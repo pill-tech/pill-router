@@ -1115,10 +1115,11 @@ impl Writer for AnthropicWriter {
             StreamEvent::Stop { reason } => self.stop = Some(reason.clone()),
             // Opaque Responses items have no Messages form.
             StreamEvent::Progress | StreamEvent::RawItem { .. } => {}
-            StreamEvent::Error { message, .. } => {
+            StreamEvent::Error { kind, message } => {
+                let ty = super::in_band_error_type(*kind, "api_error");
                 out.push(frame(
                     Some("error"),
-                    &json!({"type": "error", "error": {"type": "api_error", "message": message}})
+                    &json!({"type": "error", "error": {"type": ty, "message": message}})
                         .to_string(),
                 ));
             }

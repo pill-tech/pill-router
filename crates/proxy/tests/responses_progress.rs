@@ -9,6 +9,7 @@ use axum::body::Bytes;
 use axum::http::HeaderMap;
 use axum::routing::post;
 use common::*;
+use pill_router_core::usage::ErrorProvenance;
 use pill_router_core::{OAuthCredential, SubscriptionProvider};
 use serde_json::{Value, json};
 
@@ -611,4 +612,247 @@ async fn refusal_reaches_chat_and_anthropic_clients_when_translated() {
     assert_eq!(status, 200, "{}", String::from_utf8_lossy(&out));
     let v: Value = serde_json::from_slice(&out).unwrap();
     assert_eq!(v["content"][0]["text"], "I can't help with that.");
+}
+
+// ------------------------------------------------- content-policy refusals
+
+/// Synthetic message in the shape of the Codex backend's `cyber_policy`
+/// refusal (no real prompt or upstream text).
+const POLICY_MSG: &str = "This content was flagged for possible cybersecurity risk. \
+    If this seems wrong, try rephrasing your request.";
+
+fn policy_failed() -> Value {
+    json!({"type": "response.failed", "response": {"id": "resp_up", "status": "failed",
+        "error": {"code": "cyber_policy", "message": POLICY_MSG}}})
+}
+
+/// The upstream refuses the turn before any output.
+fn policy_refusal() -> String {
+    sse_body(vec![created(), policy_failed()])
+}
+
+/// The upstream streams some text, then refuses the turn.
+fn text_then_policy_refusal() -> String {
+    sse_body(vec![
+        created(),
+        json!({"type": "response.output_item.added", "output_index": 0,
+            "item": {"type": "message", "id": "msg_1", "role": "assistant",
+                "status": "in_progress", "content": []}}),
+        json!({"type": "response.output_text.delta", "item_id": "msg_1", "output_index": 0,
+            "content_index": 0, "delta": "Sure, "}),
+        policy_failed(),
+    ])
+}
+
+/// Upstream error rows of `kind` in the ledger.
+fn upstream_rows(h: &Harness, kind: &str) -> Vec<pill_router_core::usage::ErrorEvent> {
+    h.db.recent_errors(100)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == kind)
+        .collect()
+}
+
+/// A refusal answered to the client: a non-retryable 400
+/// `invalid_request_error` carrying the upstream's own message.
+fn assert_policy_400(status: u16, headers: &HeaderMap, out: &[u8], label: &str) {
+    let text = String::from_utf8_lossy(out);
+    assert_eq!(status, 400, "{label}: {text}");
+    let v: Value = serde_json::from_slice(out).unwrap_or_else(|_| panic!("{label}: {text}"));
+    assert_eq!(
+        v["error"]["type"], "invalid_request_error",
+        "{label}: {text}"
+    );
+    assert_eq!(
+        v["error"]["message"],
+        format!("upstream error: cyber_policy: {POLICY_MSG}"),
+        "{label}"
+    );
+    assert!(!text.contains("api_error"), "{label}: {text}");
+    assert_eq!(
+        headers.get("x-should-retry").map(|v| v.to_str().unwrap()),
+        Some("false"),
+        "{label}"
+    );
+}
+
+/// Two Codex OAuth accounts, `cx1` and `cx2`, on one route for `MODEL`.
+fn two_codex_accounts(base: &str) -> Harness {
+    let toml = format!(
+        r#"
+        [pollers]
+        openai_base_url = "{base}"
+        [[accounts]]
+        id = "cx1"
+        provider = "codex"
+        http_oauth_enabled = true
+        [[accounts]]
+        id = "cx2"
+        provider = "codex"
+        http_oauth_enabled = true
+        [[models]]
+        model = "{MODEL}"
+        [[models.tiers]]
+        target = {{ kind = "subscription_pool", provider = "codex" }}
+        "#
+    );
+    let h = Harness::new(&toml);
+    for (i, id) in ["cx1", "cx2"].into_iter().enumerate() {
+        h.db.upsert_account(id, SubscriptionProvider::Codex, "", "active")
+            .unwrap();
+        let cred = OAuthCredential {
+            access_token: format!("at-oauth-test-000{i}").into(),
+            account_ref: Some(format!("org-{i}")),
+            ..Default::default()
+        };
+        h.db.set_account_credential(&h.vault, id, &cred.to_secret(), None)
+            .unwrap();
+    }
+    h
+}
+
+#[tokio::test]
+async fn codex_content_policy_refusal_is_a_400_on_one_account_without_failover() {
+    for stream in [true, false] {
+        let rec = Recorder::default();
+        let base = codex_upstream(&rec, policy_refusal()).await;
+        let h = two_codex_accounts(&base);
+        let mut req = codex_request();
+        req["stream"] = json!(stream);
+        let (status, headers, out) = h.post("/v1/responses", req).await;
+        let label = format!("stream={stream}");
+        assert_policy_400(status.as_u16(), &headers, &out, &label);
+        // One upstream attempt: the second account was never tried.
+        assert_eq!(rec.count(), 1, "{label}");
+        let now = h.router.now();
+        for key in ["acct:cx1", "acct:cx2"] {
+            assert!(h.router.locks().get(key, now).is_none(), "{label}: {key}");
+        }
+        // One ledger row, read as an invalid request, not `other`.
+        let rows = upstream_rows(&h, "invalid");
+        assert_eq!(rows.len(), 1, "{label}: {rows:?}");
+        assert_eq!(rows[0].provenance, ErrorProvenance::Upstream, "{label}");
+        assert_eq!(rows[0].status, None, "{label}");
+        assert!(rows[0].message.starts_with("cyber_policy: "), "{label}");
+        assert!(upstream_rows(&h, "other").is_empty(), "{label}");
+    }
+}
+
+#[tokio::test]
+async fn api_content_policy_refusal_is_a_400_without_failover_or_lock() {
+    for stream in [true, false] {
+        let (r1, r2) = (Recorder::default(), Recorder::default());
+        let b1 = upstream(&r1, policy_refusal()).await;
+        let b2 = upstream(&r2, sse_body(custom_tool_call_events())).await;
+        let toml = format!(
+            r#"
+            [[api_providers]]
+            id = "first"
+            dialect = "openai_responses"
+            base_url = "{b1}/v1"
+
+            [[api_providers]]
+            id = "second"
+            dialect = "openai_responses"
+            base_url = "{b2}/v1"
+
+            [[models]]
+            model = "{MODEL}"
+            [[models.tiers]]
+            target = {{ kind = "api_provider_pool", providers = ["first"] }}
+            [[models.tiers]]
+            target = {{ kind = "api_provider_pool", providers = ["second"] }}
+            "#
+        );
+        let h = Harness::new(&toml);
+        h.add_key("first", "sk-test-first-00001");
+        h.add_key("second", "sk-test-second-0001");
+        let mut req = codex_request();
+        req["stream"] = json!(stream);
+        let (status, headers, out) = h.post("/v1/responses", req).await;
+        let label = format!("stream={stream}");
+        assert_policy_400(status.as_u16(), &headers, &out, &label);
+        assert_eq!((r1.count(), r2.count()), (1, 0), "{label}");
+        let now = h.router.now();
+        assert!(h.router.locks().get("api:first", now).is_none(), "{label}");
+        let rows = upstream_rows(&h, "invalid");
+        assert_eq!(rows.len(), 1, "{label}: {rows:?}");
+        assert_eq!(rows[0].provenance, ErrorProvenance::Upstream, "{label}");
+        assert!(upstream_rows(&h, "other").is_empty(), "{label}");
+    }
+}
+
+#[tokio::test]
+async fn a_refusal_after_output_is_an_in_band_invalid_request_error() {
+    let rec = Recorder::default();
+    let base = upstream(&rec, text_then_policy_refusal()).await;
+    let h = Harness::new(&one_provider(&base));
+    h.add_key("oa", "sk-test-oa-000000001");
+    let chat = json!({"model": MODEL, "messages": [{"role": "user", "content": "hi"}]});
+    let messages = json!({"model": MODEL, "max_tokens": 64,
+        "messages": [{"role": "user", "content": "hi"}]});
+
+    // Streaming Chat Completions client: the error frame says what it is.
+    let mut req = chat.clone();
+    req["stream"] = json!(true);
+    let (status, _, out) = h.post("/v1/chat/completions", req).await;
+    assert_eq!(status, 200);
+    let errs: Vec<Value> = frames(&out)
+        .into_iter()
+        .filter_map(|(_, v)| v.get("error").cloned())
+        .collect();
+    assert_eq!(errs.len(), 1, "{}", String::from_utf8_lossy(&out));
+    assert_eq!(errs[0]["type"], "invalid_request_error");
+    assert_eq!(errs[0]["message"], format!("cyber_policy: {POLICY_MSG}"));
+
+    // Streaming Anthropic Messages client: likewise, never `api_error`.
+    let mut req = messages.clone();
+    req["stream"] = json!(true);
+    let (status, _, out) = h.post("/v1/messages", req).await;
+    assert_eq!(status, 200);
+    let errs: Vec<Value> = frames(&out)
+        .into_iter()
+        .filter(|(e, _)| e.as_deref() == Some("error"))
+        .map(|(_, v)| v)
+        .collect();
+    assert_eq!(errs.len(), 1, "{}", String::from_utf8_lossy(&out));
+    assert_eq!(errs[0]["error"]["type"], "invalid_request_error");
+
+    // Non-streaming clients: a 400, not a 502 `api_error`.
+    for (path, body) in [("/v1/chat/completions", chat), ("/v1/messages", messages)] {
+        let (status, headers, out) = h.post(path, body).await;
+        assert_policy_400(status.as_u16(), &headers, &out, path);
+    }
+    assert!(h.router.locks().get("api:oa", h.router.now()).is_none());
+}
+
+#[tokio::test]
+async fn other_in_stream_errors_keep_their_502() {
+    // After some output, so the drained reply (not failover) answers; the
+    // policy words sit only in the message, under an unrelated code.
+    let body = sse_body(vec![
+        created(),
+        json!({"type": "response.output_item.added", "output_index": 0,
+            "item": {"type": "message", "id": "msg_1", "role": "assistant",
+                "status": "in_progress", "content": []}}),
+        json!({"type": "response.output_text.delta", "item_id": "msg_1", "output_index": 0,
+            "content_index": 0, "delta": "Sure, "}),
+        json!({"type": "response.failed", "response": {"id": "resp_up", "status": "failed",
+            "error": {"code": "mystery_failure", "message": "cyber_policy: flagged"}}}),
+    ]);
+    let rec = Recorder::default();
+    let base = upstream(&rec, body).await;
+    let h = Harness::new(&one_provider(&base));
+    h.add_key("oa", "sk-test-oa-000000001");
+    let (status, headers, out) = h
+        .post(
+            "/v1/chat/completions",
+            json!({"model": MODEL, "messages": [{"role": "user", "content": "hi"}]}),
+        )
+        .await;
+    let text = String::from_utf8_lossy(&out);
+    assert_eq!(status, 502, "{text}");
+    let v: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(v["error"]["type"], "api_error", "{text}");
+    assert_eq!(headers.get("x-should-retry"), None);
 }

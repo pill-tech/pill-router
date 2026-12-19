@@ -10,7 +10,7 @@ use bytes::Bytes;
 use pill_router_core::ApiDialect;
 use serde_json::{Value, json};
 
-use crate::canonical::{CanonicalRequest, StreamEvent, Usage};
+use crate::canonical::{CanonicalRequest, ErrorKind, StreamEvent, Usage};
 use crate::sse::SseFrame;
 
 /// Decodes upstream SSE frames into neutral events.
@@ -171,6 +171,16 @@ pub fn error_body(client: ApiDialect, kind: &str, message: &str) -> Value {
             json!({"type": "error", "error": {"type": kind, "message": message}})
         }
         _ => json!({"error": {"message": message, "type": kind, "code": kind}}),
+    }
+}
+
+/// The error type a stream writer puts on an in-band upstream error of
+/// `kind`: `invalid_request_error` for a request the upstream refused as
+/// such (it fails the same on a retry), else the writer's own `default`.
+pub(crate) fn in_band_error_type(kind: ErrorKind, default: &'static str) -> &'static str {
+    match kind {
+        ErrorKind::Invalid => "invalid_request_error",
+        _ => default,
     }
 }
 
@@ -703,6 +713,25 @@ mod tests {
             !Assembled::from_events(&[StreamEvent::RefusalDelta { text: "".into() }]).has_output()
         );
     }
+
+    #[test]
+    fn in_band_errors_name_an_invalid_request_and_keep_the_rest() {
+        assert_eq!(
+            in_band_error_type(ErrorKind::Invalid, "api_error"),
+            "invalid_request_error"
+        );
+        for kind in [
+            ErrorKind::Other,
+            ErrorKind::Transient,
+            ErrorKind::QuotaExhausted,
+            ErrorKind::Auth,
+            ErrorKind::CreditReservation,
+            ErrorKind::CreditExhausted,
+        ] {
+            assert_eq!(in_band_error_type(kind, "upstream_error"), "upstream_error");
+        }
+    }
+
     #[test]
     fn sse_error_frames_are_dialect_native() {
         let parse = |b: Bytes| {

@@ -567,6 +567,27 @@ const VALIDATION_FRAMING: [&str; 8] = [
     "does not match",
 ];
 
+/// Upstream error codes for a content-policy refusal: the upstream declined
+/// the request itself, so every account and every retry gets the same
+/// answer. Matched only as the error's own code (a decoder's `kind_hint`),
+/// never in message text, so a client cannot choose the words that make a
+/// failure read as one.
+///
+/// - `cyber_policy`: OpenAI Responses (ChatGPT Codex backend), in stream as
+///   `response.failed` with `response.error = {"code": "cyber_policy",
+///   "message": "This content was flagged for possible cybersecurity risk.
+///   ..."}` and no HTTP status.
+const CONTENT_POLICY_CODES: [&str; 1] = ["cyber_policy"];
+
+/// Whether `kind_hint` (an upstream error's own code or type) names a
+/// content-policy refusal ([`CONTENT_POLICY_CODES`]).
+pub(crate) fn is_content_policy_refusal(kind_hint: &str) -> bool {
+    let hint = kind_hint.trim();
+    CONTENT_POLICY_CODES
+        .iter()
+        .any(|c| hint.eq_ignore_ascii_case(c))
+}
+
 /// Whether an error is a validation error (a validation code, or validation
 /// wording in lowercased `s`), which echoes client input.
 fn is_validation_error(kind_hint: &str, s: &str) -> bool {
@@ -1042,6 +1063,9 @@ pub fn harness_model_unknown(message: &str, ids: &[&str]) -> bool {
 /// hold spaces, which no routable model name does, so masking never has to
 /// apply to them.
 pub fn classify_error_text_masking(kind_hint: &str, message: &str, ids: &[&str]) -> ErrorKind {
+    if is_content_policy_refusal(kind_hint) {
+        return ErrorKind::Invalid;
+    }
     let raw = format!("{kind_hint} {message}").to_ascii_lowercase();
     let masked = format!(
         "{} {}",
@@ -1077,8 +1101,14 @@ pub fn reclassify_stream_error(kind: ErrorKind, message: &str, ids: &[&str]) -> 
 /// Per-minute (TPM/RPM) rate limiting is checked *before* the broad
 /// `quota` / `limit reached` substrings, so a transient 429 never becomes a
 /// one-hour hard lock. Explicit exhaustion markers (`insufficient_quota`,
-/// `usage_limit_reached`, daily/weekly limits) always win.
+/// `usage_limit_reached`, daily/weekly limits) always win, after a
+/// content-policy code ([`CONTENT_POLICY_CODES`]), which is always `Invalid`.
 pub fn classify_error_text(kind_hint: &str, message: &str) -> ErrorKind {
+    // A content-policy refusal is the upstream's answer to the request, not
+    // the target's state: the same everywhere, whatever its message says.
+    if is_content_policy_refusal(kind_hint) {
+        return ErrorKind::Invalid;
+    }
     let s = format!("{kind_hint} {message}").to_ascii_lowercase();
     if is_explicit_credit_error(kind_hint, message) {
         return classify_credit_body(&s);
@@ -1850,6 +1880,88 @@ mod tests {
             "gpt-7",
             "gpt-7",
         ));
+    }
+
+    /// Synthetic text in the shape of the Codex backend's in-stream
+    /// `cyber_policy` refusal.
+    const POLICY_MSG: &str = "This content was flagged for possible cybersecurity risk. \
+        If this seems wrong, try rephrasing your request.";
+
+    #[test]
+    fn a_content_policy_code_is_an_invalid_request() {
+        for hint in ["cyber_policy", "CYBER_POLICY", " cyber_policy "] {
+            assert_eq!(
+                classify_error_text(hint, POLICY_MSG),
+                ErrorKind::Invalid,
+                "{hint}"
+            );
+            assert_eq!(
+                classify_error_text_masking(hint, POLICY_MSG, &["gpt-test"]),
+                ErrorKind::Invalid,
+                "{hint}"
+            );
+        }
+        // The code wins over limit or outage wording in its message.
+        for msg in [
+            "quota exceeded",
+            "usage_limit_reached",
+            "server overloaded",
+            "unauthorized",
+        ] {
+            assert_eq!(classify_error_text("cyber_policy", msg), ErrorKind::Invalid);
+        }
+        // As the Responses decoder formats it, re-read with a masked id.
+        let formatted = format!("cyber_policy: {POLICY_MSG} (gpt-test)");
+        assert_eq!(
+            reclassify_stream_error(ErrorKind::Invalid, &formatted, &["gpt-test"]),
+            ErrorKind::Invalid
+        );
+    }
+
+    #[test]
+    fn content_policy_words_in_the_message_alone_are_not_a_refusal() {
+        // The code is the upstream's; message text may echo the client.
+        for (hint, msg) in [
+            ("error", "cyber_policy: This content was flagged."),
+            ("server_error", "cyber_policy"),
+            ("", "code=cyber_policy"),
+            ("failed", "response failed"),
+        ] {
+            assert_ne!(
+                classify_error_text(hint, msg),
+                ErrorKind::Invalid,
+                "{hint}: {msg}"
+            );
+            assert_ne!(
+                classify_error_text_masking(hint, msg, &["gpt-test"]),
+                ErrorKind::Invalid,
+                "{hint}: {msg}"
+            );
+        }
+        assert_eq!(
+            classify_error_text("error", "cyber_policy: This content was flagged."),
+            ErrorKind::Other
+        );
+        // Not a prefix or substring match on the code either.
+        assert!(!is_content_policy_refusal("cyber_policy_x"));
+        assert!(!is_content_policy_refusal("not_cyber_policy"));
+        assert!(!is_content_policy_refusal(""));
+        // Quota and transient readings are unchanged.
+        assert_eq!(
+            classify_error_text("insufficient_quota", "You exceeded your current quota"),
+            ErrorKind::QuotaExhausted
+        );
+        assert_eq!(
+            classify_error_text(
+                "rate_limit_exceeded",
+                "Rate limit reached on tokens per min (TPM)"
+            ),
+            ErrorKind::Transient
+        );
+        assert_eq!(
+            classify_error_text("server_error", "An error occurred"),
+            ErrorKind::Transient
+        );
     }
 
     #[test]

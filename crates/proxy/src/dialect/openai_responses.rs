@@ -1104,11 +1104,9 @@ impl Writer for ResponsesWriter {
                 self.output_index += 1;
             }
             StreamEvent::Usage { .. } | StreamEvent::Stop { .. } | StreamEvent::Progress => {}
-            StreamEvent::Error { message, .. } => {
-                out.push(self.ev(
-                    "error",
-                    json!({"code": "upstream_error", "message": message}),
-                ));
+            StreamEvent::Error { kind, message } => {
+                let code = super::in_band_error_type(*kind, "upstream_error");
+                out.push(self.ev("error", json!({"code": code, "message": message})));
             }
         }
         out
