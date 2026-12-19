@@ -10,7 +10,10 @@
 
 mod common;
 
-use common::{CLOSED_PORT_URL, Env, env_with, mock_bin};
+use common::{
+    CLOSED_PORT_URL, Env, HELD_PROBE_TIMEOUT, count_of, env_with, held_probe_poll_loop, mock_bin,
+    wait_until,
+};
 use pill_router_acp::antigravity_project::META_PROJECT_ID;
 use pill_router_acp::{AntigravityPoller, QuotaPoller, store_vault_credential};
 use pill_router_core::config::HarnessBinary;
@@ -89,36 +92,6 @@ fn use_probe_log(e: &Env, log: &str, extra: &[String]) {
 
 const QUOTA_LOG: &str = "loadCodeAssist response: {'currentTier': {'id': 'free-tier'}}\n\
      CCPA fetchAvailableModels raw response: {\"models\": {\"gemini-4-flash\": {\"quotaInfo\": {\"remainingFraction\": 0.5}}}}\n";
-
-/// The ACP probe timeout of tests that hold probes at `session/new`: past
-/// any wait of theirs (`wait_until` gives up after 60 s, the mock's hold
-/// after 120 s), so a held probe ends only when the test releases it, never
-/// on the production timeout (45 s from spawn) however slow its start.
-const HELD_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
-
-/// The poller loop the server builds (the standard pollers), its
-/// Antigravity poller with [`HELD_PROBE_TIMEOUT`].
-fn poll_loop(e: &Env) -> pill_router_acp::PollerLoop {
-    use pill_router_acp::PollerLoop;
-    let mut pollers = PollerLoop::default_pollers(
-        &e.config,
-        &e.data_dir(),
-        reqwest::Client::new(),
-        &e.db,
-        &e.vault,
-    );
-    let ag = AntigravityPoller::new(e.config.clone(), e.data_dir())
-        .with_token_renewal(e.db.clone(), e.vault.clone(), reqwest::Client::new())
-        .with_probe_timeout(HELD_PROBE_TIMEOUT);
-    pollers.insert(AG, Arc::new(ag) as Arc<dyn QuotaPoller>);
-    PollerLoop::new(
-        e.config.clone(),
-        e.pool.clone(),
-        e.db.clone(),
-        e.vault.clone(),
-        pollers,
-    )
-}
 
 /// A probe log listing a Gemini model released after this code
 /// (`gemini-4-helium`) next to a known one.
@@ -204,28 +177,10 @@ fn methods_of(path: &std::path::Path) -> Vec<String> {
         .collect()
 }
 
-/// How many times `method` reached the mock servers logging to `path`.
-fn count_of(path: &std::path::Path, method: &str) -> usize {
-    methods_of(path).iter().filter(|m| *m == method).count()
-}
-
 /// The `--mock-ag-hold` file of `e`: probes hold `session/new` until it
 /// exists.
 fn hold_file(e: &Env) -> PathBuf {
     e.data_dir().join("ag-hold")
-}
-
-/// Wait until `ready` holds, checking every 20 ms. The deadline only ends a
-/// test whose signal never comes: no assertion depends on how long it took.
-async fn wait_until(what: &str, mut ready: impl FnMut() -> bool) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    while !ready() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "never saw {what} within 60 s"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
 }
 
 /// A poller loop holding `poller` for Antigravity.
@@ -543,7 +498,7 @@ async fn a_catalog_pass_next_to_a_quota_pass_never_times_a_quota_poll_out() {
     let hold = hold_file(&e);
     let hold_arg = hold.display().to_string();
     let methods = use_agy_probe(&e, QUOTA_LOG, &["--mock-ag-hold", &hold_arg]);
-    let lp = Arc::new(poll_loop(&e));
+    let lp = Arc::new(held_probe_poll_loop(&e));
     lp.set_poll_timeout(std::time::Duration::from_millis(100));
     // Ample for one probe that is not held; shorter than the hold below.
     let budget = std::time::Duration::from_secs(10);

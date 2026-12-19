@@ -7,7 +7,9 @@ use axum::Json;
 use axum::extract::State;
 use axum::http::{StatusCode, Uri};
 use axum::routing::post;
-use common::{Client, Env, chunk_texts, env_with, mock_bin, serve};
+use common::{
+    Client, Env, chunk_texts, count_of, env_with, held_probe_poll_loop, mock_bin, serve, wait_until,
+};
 use parking_lot::Mutex;
 use pill_router_acp::antigravity_project::META_PROJECT_ID;
 use pill_router_acp::credentials::load_vault_credential;
@@ -1013,12 +1015,15 @@ fn poll_loop(e: &Env) -> pill_router_acp::PollerLoop {
     )
 }
 
+/// Ten accounts, two probe slots: two model listings held at `session/new`
+/// keep both slots for longer than the per-account budget while all ten
+/// quota polls queue behind them. The budget must only start once an
+/// account holds a slot, so every poll still answers. The hold is a lower
+/// bound (slowness only makes the queue longer), the held listings end only
+/// on the test's release (`common::HELD_PROBE_TIMEOUT`), and the budget is ample
+/// for one probe that is not held.
 #[tokio::test]
 async fn queued_accounts_do_not_time_out_waiting_for_a_probe_slot() {
-    // Ten accounts, two probe slots, 900 ms per probe: the last accounts wait
-    // at least 3.6 s for a slot, longer than the 3.5 s per-account budget. The
-    // budget must only start once an account holds a slot. Each probe keeps
-    // 2.6 s of headroom over its delay for spawning under a loaded test run.
     let ids: Vec<String> = (0..10).map(|i| format!("q{i}")).collect();
     let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
     let (base, mock) = token_mock().await;
@@ -1026,34 +1031,55 @@ async fn queued_accounts_do_not_time_out_waiting_for_a_probe_slot() {
     for id in &refs {
         store_for(&e, id, "valid-at", expiring_in(3600));
     }
+    let hold = e.data_dir().join("ag-hold");
+    let methods = e.data_dir().join("ag-probe-methods.log");
     use_probe_log(
         &e,
         QUOTA_LOG,
         &[
-            "--mock-ag-delay-ms".into(),
-            "900".into(),
+            "--mock-ag-hold".into(),
+            hold.display().to_string(),
+            "--mock-methods-log".into(),
+            methods.display().to_string(),
             "--mock-ag-litter".into(),
         ],
     );
-    let lp = poll_loop(&e);
+    let lp = held_probe_poll_loop(&e);
     lp.set_poll_timeout(std::time::Duration::from_millis(100));
-    lp.set_antigravity_poll_timeout(std::time::Duration::from_millis(3500));
+    let budget = std::time::Duration::from_secs(10);
+    lp.set_antigravity_poll_timeout(budget);
 
-    let started = std::time::Instant::now();
-    let health = lp.poll_accounts(None, false).await;
-    let took = started.elapsed();
+    // Two model listings take both probe slots and hold them.
+    let (a0, a1) = (account_of(&e, "q0"), account_of(&e, "q1"));
+    let listings = futures::future::join(lp.list_account_models(&a0), lp.list_account_models(&a1));
+    tokio::pin!(listings);
+    tokio::select! {
+        _ = &mut listings => panic!("the model listings ended while held"),
+        () = wait_until("two held probes", || count_of(&methods, "session/new") >= 2) => {}
+    }
+    // Then the ten quota polls, queued behind them for longer than their
+    // budget; no third probe starts while both slots are held.
+    let release = async {
+        tokio::time::sleep(budget + std::time::Duration::from_millis(500)).await;
+        assert_eq!(
+            count_of(&methods, "session/new"),
+            2,
+            "a probe started while both slots were held"
+        );
+        std::fs::write(&hold, "").unwrap();
+    };
+    let (health, (l0, l1), ()) =
+        tokio::join!(lp.poll_accounts(None, false), &mut listings, release);
+    assert!(matches!(l0, Ok(Some(_))), "{l0:?}");
+    assert!(matches!(l1, Ok(Some(_))), "{l1:?}");
     assert_eq!(health.len(), 10);
     for h in &health {
         assert_eq!(h.status, "active", "{}: {:?}", h.account_id, h.error);
         assert!(!h.buckets.is_empty(), "{}", h.account_id);
     }
-    // Never more than two probes at once: five rounds of 900 ms.
-    assert!(
-        took >= std::time::Duration::from_millis(4400),
-        "probes ran {took:?}, faster than two at a time allows"
-    );
+    assert_eq!(count_of(&methods, "session/new"), 12);
     assert!(mock.posts.lock().is_empty(), "valid tokens are not renewed");
-    // Probe homes are gone; the two slot dirs stay, emptied: ten probes
+    // Probe homes are gone; the two slot dirs stay, emptied: twelve probes
     // each left files in their TMPDIR and none of them remain.
     let homes = e.data_dir().join("tmp/ag-probes");
     assert_eq!(std::fs::read_dir(&homes).unwrap().count(), 0);

@@ -85,7 +85,8 @@
 //! `mock-config-options-after-model` (JSON array) is returned as the
 //! result's `configOptions` in place of `mock-config-options`. Every request
 //! method is appended to `mock-methods.log` (and to the file named by
-//! `--mock-methods-log <file>`).
+//! `--mock-methods-log <file>`), each line in one write, so servers sharing
+//! the file never interleave their lines.
 //!
 //! `initialize` advertises `agentCapabilities.sessionCapabilities.close`
 //! unless `mock-close-unsupported` exists (a harness without it, which also
@@ -186,7 +187,9 @@ fn append_line(name: &str, line: &str) {
         .append(true)
         .open(home().join(name))
     {
-        let _ = writeln!(f, "{line}");
+        // One write per line: servers appending to the same file at once
+        // never interleave their lines.
+        let _ = f.write_all(format!("{line}\n").as_bytes());
     }
 }
 
@@ -442,7 +445,9 @@ fn main() {
                     .append(true)
                     .open(path)
                 {
-                    let _ = writeln!(f, "{method}");
+                    // One write per line (see `append_line`): two servers
+                    // logging at once never interleave their lines.
+                    let _ = f.write_all(format!("{method}\n").as_bytes());
                 }
             }
         }
