@@ -6018,8 +6018,8 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
                             }
                             Outcome::Client(r) => return r,
                             Outcome::Next(e) => {
-                                // A lock means the target failed (a decline,
-                                // such as no harness, leaves none).
+                                // A lock means the target failed (a decline
+                                // or a missing harness leaves none).
                                 other_retryable |= !claude_oauth
                                     && state.router.locks().get(&key, state.router.now()).is_some();
                                 // Declined on its only attempt (a decline

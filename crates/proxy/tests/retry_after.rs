@@ -512,11 +512,16 @@ async fn every_account_busy_is_a_local_session_limit_with_a_short_hint() {
     );
 }
 
+/// A base URL nothing listens on: for an API provider never reached.
+const UNREACHABLE: &str = "http://127.0.0.1:9";
+
 /// Account `a` (the scripted harness) in a strict-priority subscription tier
-/// of [`MODEL`], then API provider `p` (`dialect`, at `url`, keyed) in a
-/// second tier.
-fn account_then_api_env(dialect: &str, url: &str) -> Env {
-    let clock = ManualClock::new(Utc::now());
+/// of [`MODEL`], then API provider `p` (`dialect`, at `url`, keyed;
+/// `api_extra` TOML lines in its table) in a second tier, on a manual clock
+/// at noon UTC (so the UTC day never rolls over mid-test).
+fn account_then_api_env(dialect: &str, url: &str, api_extra: &str) -> Env {
+    let noon = Utc::now().date_naive().and_hms_opt(12, 0, 0).unwrap();
+    let clock = ManualClock::new(noon.and_utc());
     let backend = Arc::new(Scripted::default());
     *backend.clock.lock() = Some(clock.clone());
     let h = Harness::with(
@@ -530,6 +535,7 @@ fn account_then_api_env(dialect: &str, url: &str) -> Env {
             id = "p"
             dialect = "{dialect}"
             base_url = "{url}"
+            {api_extra}
 
             [[models]]
             model = "{MODEL}"
@@ -584,7 +590,7 @@ async fn a_compaction_decline_beside_an_upstream_failure_stays_all_targets_faile
         }),
     );
     let url = spawn(app).await;
-    let e = account_then_api_env("openai_responses", &url);
+    let e = account_then_api_env("openai_responses", &url, "");
     let (st, _hd, body) = compact(&e.h).await;
     assert_all_failed(st, &body);
     assert_eq!(rec.count(), 1, "the provider was tried upstream");
@@ -599,7 +605,7 @@ async fn a_compaction_decline_beside_an_upstream_failure_stays_all_targets_faile
     );
 
     // An Anthropic Messages provider has no compaction URL: it declines too.
-    let e = account_then_api_env("anthropic_messages", "http://127.0.0.1:9");
+    let e = account_then_api_env("anthropic_messages", UNREACHABLE, "");
     let (st, hd, body) = compact(&e.h).await;
     assert_all_failed(st, &body);
     assert_eq!(hint(&hd), None, "{body}");
@@ -731,52 +737,13 @@ async fn busy_beside_a_lock_that_ran_out_mid_request_still_sends_the_busy_floor(
     assert_eq!(rows[0].kind, "session_limit", "{rows:?}");
 }
 
-/// Account `a` (the scripted harness) in a strict-priority subscription tier
-/// of [`MODEL`], then API provider `p` (keyed, never reachable; `api_extra`
-/// TOML lines in its table) in a second tier, on a manual clock at noon UTC
-/// (so the UTC day never rolls over mid-test).
-fn busy_then_api_env(api_extra: &str) -> Env {
-    let noon = Utc::now().date_naive().and_hms_opt(12, 0, 0).unwrap();
-    let clock = ManualClock::new(noon.and_utc());
-    let backend = Arc::new(Scripted::default());
-    let h = Harness::with(
-        &format!(
-            r#"
-            [[accounts]]
-            id = "a"
-            provider = "claude_code"
-
-            [[api_providers]]
-            id = "p"
-            dialect = "anthropic_messages"
-            base_url = "http://127.0.0.1:9"
-            {api_extra}
-
-            [[models]]
-            model = "{MODEL}"
-            [[models.tiers]]
-            strategy = "strict_priority"
-            target = {{ kind = "subscription_pool", provider = "claude_code" }}
-            [[models.tiers]]
-            target = {{ kind = "api_provider_pool", providers = ["p"] }}
-            "#
-        ),
-        HarnessOpts {
-            clock: Some(Arc::new(clock.clone())),
-            backend: Some(backend.clone()),
-        },
-    );
-    h.add_key("p", "sk-test-retry-after-000011");
-    Env { h, clock, backend }
-}
-
 /// 4h. A target skipped inside the failover loop was never tried: busy `a`
 ///     beside API `p`, which the pool refuses (recorded spend already
 ///     reached its $5 daily cap), is still the router's own `session_limit`.
 ///     The cap rolls over hours later, so the busy floor is the hint.
 #[tokio::test]
 async fn busy_beside_an_api_refused_by_its_reached_cap_is_a_session_limit() {
-    let e = busy_then_api_env("daily_cap_usd = 5.0");
+    let e = account_then_api_env("anthropic_messages", UNREACHABLE, "daily_cap_usd = 5.0");
     e.backend.set("a", Reply::Busy);
     e.h.state
         .ledger
@@ -808,7 +775,7 @@ async fn busy_beside_an_api_refused_by_its_reached_cap_is_a_session_limit() {
 ///     `all_targets_failed` row, never `session_limit`.
 #[tokio::test]
 async fn busy_beside_an_out_of_credit_api_is_the_credit_503() {
-    let e = busy_then_api_env("");
+    let e = account_then_api_env("anthropic_messages", UNREACHABLE, "");
     e.backend.set("a", Reply::Busy);
     let cfg = e.h.state.config.current();
     let p = cfg.api_provider("p").unwrap();
@@ -831,6 +798,56 @@ async fn busy_beside_an_out_of_credit_api_is_the_credit_503() {
     assert_eq!(last.provenance, ErrorProvenance::Upstream, "{rows:?}");
     assert_eq!(last.kind, "all_targets_failed", "{rows:?}");
     assert!(!rows.iter().any(|r| r.kind == "session_limit"), "{rows:?}");
+}
+
+/// 4i'. The same out-of-credit guard holds for a compaction every tried
+///      target declined: `a` declines it before any upstream call and the
+///      OpenAI Responses provider `p` (which could compact) is kept from the
+///      request by its out-of-credit breaker. That is the upstream's doing:
+///      the credit 503 and an upstream `all_targets_failed` row, never the
+///      router's own `compaction_unsupported`.
+#[tokio::test]
+async fn a_compaction_decline_beside_an_out_of_credit_api_is_the_credit_503() {
+    let rec = Recorder::default();
+    let app = Router::new().route(
+        "/responses/compact",
+        post({
+            let rec = rec.clone();
+            move |h: HeaderMap, b: Bytes| {
+                let rec = rec.clone();
+                async move {
+                    rec.record(&h, &b);
+                    json_resp(500, json!({"error": {"type": "server_error"}}))
+                }
+            }
+        }),
+    );
+    let url = spawn(app).await;
+    let e = account_then_api_env("openai_responses", &url, "");
+    let cfg = e.h.state.config.current();
+    let p = cfg.api_provider("p").unwrap();
+    e.h.state.pool.record_credit_warning(
+        "p",
+        CreditWarningKind::Exhausted,
+        MODEL,
+        "insufficient credit",
+        Some(402),
+    );
+    e.h.state.pool.trip_credit_breaker(p, MODEL, None);
+    let (st, hd, body) = compact(&e.h).await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert!(body.contains("out of credit"), "{body}");
+    assert_eq!(hd["x-pill-router-upstream-status"], "402");
+    assert_eq!(rec.count(), 0, "the breaker kept `p` from the request");
+    assert_eq!(e.backend.calls("a"), 0, "no harness call");
+    let rows = errors(&e.h);
+    let last = rows.last().expect("a row");
+    assert_eq!(last.provenance, ErrorProvenance::Upstream, "{rows:?}");
+    assert_eq!(last.kind, "all_targets_failed", "{rows:?}");
+    assert!(
+        !rows.iter().any(|r| r.kind == "compaction_unsupported"),
+        "{rows:?}"
+    );
 }
 
 /// 4j. A Claude Code HTTP OAuth account whose terse 429 falls back to its
@@ -909,6 +926,88 @@ async fn a_terse_oauth_429_whose_harness_is_busy_counts_as_busy() {
     assert_eq!(rows[0].provenance, ErrorProvenance::Upstream, "{rows:?}");
     assert_eq!(rows[1].provenance, ErrorProvenance::Local, "{rows:?}");
     assert_eq!(rows[1].message, session_limit_text(1), "{rows:?}");
+}
+
+/// 4j'. A Claude Code HTTP OAuth account declines compaction on its own
+///      account type (Anthropic Messages, never OpenAI Responses) before any
+///      upstream call: no HTTP request, no harness call, and a request whose
+///      only target declined it is the router's own `compaction_unsupported`
+///      (local, no target, 503) while the client gets the usual
+///      every-target-failed 503 with no hint.
+#[tokio::test]
+async fn an_http_oauth_account_declining_compaction_is_compaction_unsupported() {
+    let rec = Recorder::default();
+    let app = Router::new().fallback({
+        let rec = rec.clone();
+        move |h: HeaderMap, b: Bytes| {
+            let rec = rec.clone();
+            async move {
+                rec.record(&h, &b);
+                json_resp(500, json!({"type": "error"}))
+            }
+        }
+    });
+    let url = spawn(app).await;
+    let clock = ManualClock::new(Utc::now());
+    let backend = Arc::new(Scripted::default());
+    let h = Harness::with(
+        &format!(
+            r#"
+            [pollers]
+            anthropic_base_url = "{url}"
+            [[accounts]]
+            id = "a"
+            provider = "claude_code"
+            http_oauth_enabled = true
+
+            [[models]]
+            model = "{MODEL}"
+            [[models.tiers]]
+            target = {{ kind = "subscription_pool", provider = "claude_code" }}
+            "#
+        ),
+        HarnessOpts {
+            clock: Some(Arc::new(clock)),
+            backend: Some(backend.clone()),
+        },
+    );
+    h.db.upsert_account("a", SubscriptionProvider::ClaudeCode, "", "active")
+        .unwrap();
+    let cred = OAuthCredential {
+        access_token: "at-retry-after-compact-decline-0001".into(),
+        ..Default::default()
+    };
+    h.db.set_account_credential(&h.vault, "a", &cred.to_secret(), None)
+        .unwrap();
+
+    let (st, hd, body) = compact(&h).await;
+    assert_all_failed(st, &body);
+    assert!(
+        body.contains(
+            "every target failed; last error: compaction is not supported on this account type"
+        ),
+        "{body}"
+    );
+    assert_eq!(hint(&hd), None, "{body}");
+    assert_eq!(
+        (rec.count(), backend.calls("a")),
+        (0, 0),
+        "no upstream call"
+    );
+    assert!(
+        h.router.locks().get("acct:a", h.router.now()).is_none(),
+        "a decline locks nothing"
+    );
+    let rows = errors(&h);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].provenance, ErrorProvenance::Local, "{rows:?}");
+    assert_eq!(rows[0].kind, "compaction_unsupported", "{rows:?}");
+    assert_eq!(rows[0].status, Some(503), "{rows:?}");
+    assert_eq!(rows[0].target, None, "{rows:?}");
+    assert_eq!(
+        rows[0].message, "every target tried (1) declined compaction before any upstream call",
+        "{rows:?}"
+    );
 }
 
 /// An Anthropic stream that ends a genuine empty turn: `end_turn` with zero
