@@ -1,0 +1,14 @@
+# No line here may be flagged: each reader consumes all of its input.
+cmd || grep -q text file
+test -f x || grep -q text file
+grep -q text <<<"$out"
+cmd | grep -c text
+cmd | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -n 1
+cmd | grep -v text
+cmd | grep -E 'a|b'
+cmd | grep -F -- -x
+cmd | tail -n 40
+cmd | sed 's/^/  /'
+cmd | grep -i text
+cmd | headless --run
+grep -qi 'release not found' view-err.txt

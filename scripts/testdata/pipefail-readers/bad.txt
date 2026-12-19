@@ -1,0 +1,22 @@
+# Each line must be flagged by scripts/check-pipefail-readers.sh.
+docker logs "$NAME" | grep -q seeded
+docker logs "$NAME" 2>&1 | grep -qF -- "$2"
+cmd | grep -Fq text
+cmd |grep -q text
+cmd | grep -i -q text
+cmd | grep --quiet text
+cmd | grep --silent text
+cmd | grep -e x -q
+cmd | grep -A1 -q text
+cmd |& grep -q text
+cmd | LC_ALL=C grep -q text
+cmd | command grep -q text
+cmd | grep -m1 text
+cmd | grep -m 1 text
+cmd | grep --max-count=1 text
+cmd | grep -l text
+cmd | grep --files-with-matches text
+cmd | head -n 1
+cmd | head
+x=$(cmd | head -1)
+cmd || true | grep -q text

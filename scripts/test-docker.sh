@@ -103,13 +103,19 @@ settings_status() { # settings_status COOKIE -> HTTP status of /api/auth/setting
 # logs_have NAME TEXT: TEXT appears literally in the container's logs. The logs
 # are captured first: under pipefail, piping docker logs into grep -q fails at random
 # when grep exits on the first match and docker logs dies of SIGPIPE (141).
+# A grep error fails the test, so `if logs_have ...` can never read it as "absent".
 logs_have() {
-	local logs
+	local logs rc=0
 	logs="$(docker logs "$1" 2>&1)" || {
 		CUR="$1"
 		fail "docker logs $1"
 	}
-	grep -qF -- "$2" <<<"$logs"
+	grep -qF -- "$2" <<<"$logs" || rc=$?
+	if ((rc > 1)); then
+		CUR="$1"
+		fail "grep docker logs $1 (exit $rc)"
+	fi
+	return "$rc"
 }
 
 # 0: entrypoint. Utilities run as given; only `serve` seeds /config.
