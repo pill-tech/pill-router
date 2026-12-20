@@ -192,7 +192,8 @@ aliases = ["opus"]
 # efforts = ["low", "medium", "high", "max"]
 # default_effort = "high"
 # Speed tiers shown in /v1/capabilities (default: what the route's targets run).
-# Listing "fast" also lets a speed asked on another API reach Anthropic fast mode.
+# An explicit list also decides whether a speed asked on another API reaches
+# Anthropic fast mode: only when it lists "fast".
 # speeds = ["standard", "fast"]
 # default_speed = "standard"
 # Input every target of this route is verified to take, beyond text (default:
