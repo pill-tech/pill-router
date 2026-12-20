@@ -1937,7 +1937,8 @@ async fn codex_inline_route(codex_base: &str, inline_url: &str, anth_url: Option
 }
 
 /// [`codex_inline_route`], with the rebuilding Responses provider only
-/// when `inline_url` is given (one of it or `anth_url` must be).
+/// when `inline_url` is given; with neither it nor `anth_url`, a route of
+/// Codex HTTP OAuth alone.
 async fn codex_route(
     codex_base: &str,
     inline_url: Option<&str>,
@@ -1961,6 +1962,14 @@ async fn codex_route(
     .flatten()
     .collect::<Vec<_>>()
     .join(", ");
+    let api_tier = if providers.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "[[models.tiers]]\nstrategy = \"strict_priority\"\n\
+             target = {{ kind = \"api_provider_pool\", providers = [{providers}] }}\n"
+        )
+    };
     let toml = format!(
         r#"
 [pollers]
@@ -1979,10 +1988,7 @@ model = "{MODEL}"
 {ALL_ROUTE}
 [[models.tiers]]
 target = {{ kind = "subscription_pool", provider = "codex" }}
-[[models.tiers]]
-strategy = "strict_priority"
-target = {{ kind = "api_provider_pool", providers = [{providers}] }}
-"#
+{api_tier}"#
     );
     let h = Harness::new(&toml);
     h.db.upsert_account("cx", SubscriptionProvider::Codex, "", "active")
@@ -2432,4 +2438,43 @@ async fn reasoning_by_id_no_target_refuses_is_never_named() {
     );
     assert_eq!(resp.count(), 0);
     assert_eq!(e.backend.calls("acp"), 0);
+}
+
+/// Codex CLI's history after it switches to a model with no image input:
+/// the generated image blanked (`result: ""`), its `ig_` id kept.
+fn blanked_image_turn() -> Value {
+    json!([
+        {"role": "user", "content": [{"type": "input_text", "text": "draw a cat"}]},
+        {"type": "image_generation_call", "id": "ig_1", "status": "completed", "result": ""},
+        {"role": "user", "content": [{"type": "input_text", "text": "now describe it"}]}
+    ])
+}
+
+/// A blanked generated image (`result: ""` with its `id`) is not stored
+/// state: a route of Codex HTTP OAuth alone serves it, the item as sent.
+/// Before, it counted as conversation state and Codex was refused (400).
+#[tokio::test]
+async fn a_blanked_generated_image_reaches_codex_oauth_verbatim() {
+    let (codex_base, codex) = codex_mock().await;
+    let h = codex_route(&codex_base, None, None).await;
+    let sent = json!({"model": MODEL, "input": blanked_image_turn()});
+    let (st, _, b) = h.post("/v1/responses", sent.clone()).await;
+    assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+    assert_eq!(codex.count(), 1);
+    assert_eq!(codex.last_body()["input"], sent["input"]);
+}
+
+/// The same blanked image on a route with no passthrough Responses target
+/// (a harness and a chat provider): it has no canonical form, so a 400
+/// naming Responses-only input items with no upstream call, never a drop.
+#[tokio::test]
+async fn a_blanked_generated_image_on_a_chat_only_route_is_a_400() {
+    let (chat_url, chat) = mock(chat_reply(), 0).await;
+    let e = env(ALL_ROUTE, &[("chat", "openai_chat", &chat_url, "")], "");
+    let sent = json!({"model": MODEL, "input": blanked_image_turn()});
+    let (st, _, b) = e.h.post("/v1/responses", sent).await;
+    assert_unsupported(st, &body_json(&b), "Responses-only input items");
+    assert_eq!(chat.count(), 0);
+    assert_eq!(e.backend.calls("acp"), 0);
+    assert_no_side_effects(&e);
 }

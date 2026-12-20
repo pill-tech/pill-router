@@ -210,8 +210,9 @@ pub(crate) fn parse_responses_part(part: &Value) -> Option<ContentPart> {
 /// A Responses `image_generation_call` input item with its `result` (the
 /// router's own output shape, resent by a client that appends the output
 /// to its input): a canonical image, `image/<output_format>` (`image/png`
-/// when none is given). `None` for any other item, a null or empty
-/// `result` included (a stored image, by `id`, is a state item).
+/// when none is given). `None` for any other item, a null, missing or
+/// empty `result` included (a stored image, by `id` with no `result`, is a
+/// state item; a blanked one is passthrough only).
 pub(crate) fn parse_image_generation_call(item: &Value) -> Option<ContentPart> {
     let data = super::image_generation_result(item)?.trim();
     let source = if data.starts_with("data:") {
@@ -1039,7 +1040,8 @@ mod tests {
     /// allow-list: every type the parser does not map, a future one
     /// included) mark [`MediaShape::wire_items`]: passthrough only, but
     /// neither conversation state nor Responses-only (a passthrough Codex
-    /// HTTP OAuth account takes them). The parser drops each of them.
+    /// HTTP OAuth account takes them). The parser drops each of them but
+    /// an item whose `type` is not a string, which it keeps as a `message`.
     #[test]
     fn responses_uncanonical_items_are_passthrough_only() {
         use crate::dialect::scan_media;
@@ -1077,11 +1079,16 @@ mod tests {
             json!({"type": "compaction", "id": "cmp_1", "encrypted_content": "gAAAcmp"}),
             json!({"type": "compaction_summary", "encrypted_content": "gAAAcmp"}),
             json!({"type": "context_compaction", "encrypted_content": "gAAAcmp"}),
-            // An image generation call with neither its image nor an `id`.
+            // An image generation call with neither its image nor an `id`,
+            // and one whose image a client blanked (Codex CLI keeps the
+            // `id`): not state, since the `result` is there.
             json!({"type": "image_generation_call", "status": "completed"}),
-            // Any future type, and a type that is not a string.
+            json!({"type": "image_generation_call", "id": "ig_1", "status": "completed",
+                   "result": ""}),
+            json!({"type": "image_generation_call", "id": "ig_1", "result": "  "}),
+            json!({"type": "image_generation_call", "id": "ig_1", "result": 7}),
+            // Any future type.
             json!({"type": "future_item", "data": 1}),
-            json!({"type": 7, "role": "user", "content": "q"}),
         ] {
             let body = json!({"model": "m", "input": [item, user]});
             let got = scan_media(R, &body);
@@ -1098,10 +1105,22 @@ mod tests {
             // Why: the parse drops it, so every build would.
             let req = parse_request(R, &body).unwrap();
             assert_eq!(req.messages.len(), 1, "{body}");
+            assert_eq!(req.messages[0].content.len(), 1, "{body}");
             // It means nothing on another client wire.
             let chat = json!({"model": "m", "messages": [item]});
             assert!(!scan_media(C, &chat).wire_items, "{chat}");
         }
+        // A `type` that is not a string: marked by default-deny. The parse
+        // keeps it as a `message` (here merged into the user turn), so the
+        // mark pins it to passthrough rather than guarding a drop.
+        let item = json!({"type": 7, "role": "user", "content": "q"});
+        let body = json!({"model": "m", "input": [item, user]});
+        let got = scan_media(R, &body);
+        assert!(got.wire_items && got.passthrough_only(), "{body}");
+        assert!(!got.state && !got.responses_only(), "{body}");
+        let req = parse_request(R, &body).unwrap();
+        assert_eq!(req.messages.len(), 1, "{body}");
+        assert_eq!(req.messages[0].content.len(), 2, "{body}");
         // The types with a canonical form, and the bare content parts
         // (their handling is unchanged), mark nothing.
         for item in [
@@ -1129,8 +1148,10 @@ mod tests {
 
     /// An `image_generation_call` with its `result` (the router's output,
     /// resent): a user image, `image/<output_format>` (`png` by default).
-    /// A tool result after it in the same user turn goes first. A null or
-    /// empty `result` with an `id` stays a state item, never an image.
+    /// A tool result after it in the same user turn goes first, and an
+    /// image between parallel tool calls never splits their turn. A null
+    /// or missing `result` with an `id` stays a state item; an empty one is
+    /// passthrough only. Neither is ever an image.
     #[test]
     fn image_generation_call_results_parse_to_user_images() {
         use crate::canonical::ImageSource;
@@ -1191,14 +1212,86 @@ mod tests {
         assert_eq!(blocks[0]["type"], "tool_result", "{built}");
         assert_eq!(blocks[1]["type"], "image", "{built}");
         assert_eq!(blocks[1]["source"]["data"], "iVBORw0KGgo=", "{built}");
-        // A null, empty or missing `result` with an `id`: a state item, no
-        // image, no media kind.
-        for result in [json!(null), json!(""), json!("  ")] {
-            let item = json!({"type": "image_generation_call", "id": "ig_1", "result": result});
+        // An image between two parallel tool calls of one turn: the calls
+        // stay one assistant turn, their results lead the next user turn,
+        // and the image follows them.
+        let body = json!({"model": "m", "input": [
+            {"role": "user", "content": "go"},
+            {"type": "function_call", "call_id": "c1", "name": "f", "arguments": "{}"},
+            {"type": "image_generation_call", "id": "ig_1", "result": "iVBORw0KGgo="},
+            {"type": "function_call", "call_id": "c2", "name": "f", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "c1", "output": "ok"},
+            {"type": "function_call_output", "call_id": "c2", "output": "ok"}]});
+        let req = parse_request(r, &body).unwrap();
+        assert_eq!(req.messages.len(), 3, "{:?}", req.messages);
+        let (asst, user) = (&req.messages[1], &req.messages[2]);
+        assert_eq!(asst.role, crate::canonical::Role::Assistant);
+        let ids: Vec<_> = asst
+            .content
+            .iter()
+            .map(|p| match p {
+                ContentPart::ToolUse { id, .. } => id.as_str(),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(ids, ["c1", "c2"], "{asst:?}");
+        assert_eq!(user.role, crate::canonical::Role::User);
+        assert_eq!(user.content.len(), 3, "{user:?}");
+        for (i, want) in ["c1", "c2"].into_iter().enumerate() {
+            assert!(
+                matches!(&user.content[i], ContentPart::ToolResult { tool_use_id, .. }
+                    if tool_use_id == want),
+                "{user:?}"
+            );
+        }
+        assert!(
+            matches!(user.content[2], ContentPart::Image { .. }),
+            "{user:?}"
+        );
+        let built = build_request(ApiDialect::AnthropicMessages, &req, "m").unwrap();
+        let msgs = built["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 3, "{built}");
+        assert_eq!(msgs[1]["role"], "assistant", "{built}");
+        let uses = msgs[1]["content"].as_array().unwrap();
+        assert_eq!(uses.len(), 2, "{built}");
+        assert!(uses.iter().all(|b| b["type"] == "tool_use"), "{built}");
+        let blocks = msgs[2]["content"].as_array().unwrap();
+        assert_eq!(blocks.len(), 3, "{built}");
+        assert_eq!(blocks[0]["type"], "tool_result", "{built}");
+        assert_eq!(blocks[0]["tool_use_id"], "c1", "{built}");
+        assert_eq!(blocks[1]["type"], "tool_result", "{built}");
+        assert_eq!(blocks[1]["tool_use_id"], "c2", "{built}");
+        assert_eq!(blocks[2]["type"], "image", "{built}");
+        // A null or missing `result` with an `id`: a state item, no image,
+        // no media kind.
+        for item in [
+            json!({"type": "image_generation_call", "id": "ig_1", "result": null}),
+            json!({"type": "image_generation_call", "id": "ig_1"}),
+        ] {
             assert!(is_state_item(&item), "{item}");
             let body = json!({"model": "m", "input": [item, {"role": "user", "content": "q"}]});
             let got = scan_media(r, &body);
             assert!(got.state_items && got.kinds.media().is_empty(), "{got:?}");
+            assert!(!got.wire_items, "{got:?}");
+            let req = parse_request(r, &body).unwrap();
+            assert_eq!(req.messages[0].content.len(), 1, "{body}");
+        }
+        // An empty or whitespace `result` with an `id` (Codex CLI blanks
+        // the image for a model without image input and keeps the `id`):
+        // not state, no image, no media kind; an item with no canonical
+        // form, passthrough only.
+        for result in [json!(""), json!("  ")] {
+            let item = json!({"type": "image_generation_call", "id": "ig_1",
+                "status": "completed", "result": result});
+            assert!(!is_state_item(&item), "{item}");
+            let body = json!({"model": "m", "input": [item, {"role": "user", "content": "q"}]});
+            let got = scan_media(r, &body);
+            assert!(
+                !got.state && !got.state_items && !got.responses_only(),
+                "{got:?}"
+            );
+            assert!(got.wire_items && got.passthrough_only(), "{got:?}");
+            assert!(got.kinds.media().is_empty(), "{got:?}");
             let req = parse_request(r, &body).unwrap();
             assert_eq!(req.messages[0].content.len(), 1, "{body}");
         }

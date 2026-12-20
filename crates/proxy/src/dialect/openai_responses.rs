@@ -54,10 +54,11 @@ pub fn parse_request(body: &Value) -> Result<CanonicalRequest, String> {
         system.push(i.to_string());
     }
     let mut messages: Vec<CanonMessage> = Vec::new();
-    // Images of `image_generation_call` items, held until the next part
-    // that is not a tool result: a tool result that follows in the same
-    // user turn goes first (Anthropic wants `tool_result` blocks to lead
-    // the turn after a `tool_use`).
+    // Images of `image_generation_call` items, held until the next
+    // `message` item (or the end): the tool calls of one turn stay one
+    // assistant turn, and their results lead the user turn after it
+    // (Anthropic and Chat want every `tool_use` answered in the next
+    // message, `tool_result` blocks first).
     let mut held_images: Vec<ContentPart> = Vec::new();
     let flush_images = |messages: &mut Vec<CanonMessage>, held: &mut Vec<ContentPart>| {
         for part in held.drain(..) {
@@ -80,7 +81,7 @@ pub fn parse_request(body: &Value) -> Result<CanonicalRequest, String> {
                     held_images.extend(super::media_wire::parse_image_generation_call(item));
                     continue;
                 }
-                if ty != "function_call_output" {
+                if ty == "message" {
                     flush_images(&mut messages, &mut held_images);
                 }
                 match ty {

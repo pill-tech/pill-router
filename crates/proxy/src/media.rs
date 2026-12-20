@@ -799,8 +799,9 @@ target = { kind = "api_provider_pool", providers = ["anth", "anth-inline", "chat
     }
 
     /// A stored-state input item (`item_reference`, the type-less `{id}`
-    /// item, an `image_generation_call` by `id`) has no canonical form:
-    /// only a Responses API provider in byte passthrough keeps it. Not one whose rewrite rebuilds the body
+    /// item, an `image_generation_call` by `id` with no `result`) has no
+    /// canonical form: only a Responses API provider in byte passthrough
+    /// keeps it. Not one whose rewrite rebuilds the body
     /// (`inline_remote_images`), not Codex HTTP OAuth (it passes the body
     /// through but stores nothing), no translation and no harness.
     #[test]

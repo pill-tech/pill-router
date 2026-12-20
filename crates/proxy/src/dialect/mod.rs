@@ -732,10 +732,14 @@ fn has_state_ref<'a>(get: impl Fn(&str) -> Option<&'a Value>) -> bool {
 ///
 /// - an `item_reference` (or an item with no `type`, `role` or `content`
 ///   but an `id`: the API's type-less item reference);
-/// - an `image_generation_call` with an `id` and no `result` (a null,
-///   empty or non-string one counts as none): the image is the stored
-///   one. With its `result` (the router's own output shape,
-///   [`image_generation_result`]) it is not one: it is image media.
+/// - an `image_generation_call` with an `id` and no `result` (a null one
+///   counts as none): the image is the stored one. With its `result` (the
+///   router's own output shape, [`image_generation_result`]) it is not
+///   one: it is image media. With an empty, whitespace or non-string
+///   `result` (Codex CLI blanks the image when it switches to a model
+///   without image input, and keeps the `id`) it is not one either: it is
+///   an item with no canonical form ([`is_uncanonical_item`]), passthrough
+///   only.
 ///
 /// A `reasoning` item by `id` is not one: see [`is_reasoning_by_id`].
 /// The one test [`scan_media`] marks [`MediaShape::state_items`] by.
@@ -744,7 +748,7 @@ pub(crate) fn is_state_item(item: &Value) -> bool {
     match item.get("type").filter(|t| !t.is_null()) {
         Some(t) => match t.as_str() {
             Some("item_reference") => true,
-            Some("image_generation_call") => has("id") && image_generation_result(item).is_none(),
+            Some("image_generation_call") => has("id") && !has("result"),
             _ => false,
         },
         None => has("id") && !has("role") && !has("content"),
@@ -772,9 +776,12 @@ pub(crate) fn image_generation_result(item: &Value) -> Option<&str> {
 /// non-string `type` is one too. The types with a canonical form are
 /// `message` (and the type-less item), `reasoning`, `function_call`,
 /// `function_call_output`, an `image_generation_call` with its `result`,
-/// the state items [`is_state_item`] pins (counted on their own), and the
-/// bare content parts `input_text`, `input_image`, `input_file` and
-/// `input_audio`, whose handling this does not change. The one test [`scan_media`] marks
+/// and the bare content parts `input_text`, `input_image`, `input_file`
+/// and `input_audio`, whose handling this does not change. The state items
+/// [`is_state_item`] pins (an `item_reference`, an `image_generation_call`
+/// with an `id` and a null or missing `result`) are counted on their own.
+/// An `image_generation_call` with an empty, whitespace or non-string
+/// `result` is one. The one test [`scan_media`] marks
 /// [`MediaShape::wire_items`] by: passthrough only, never dropped.
 pub(crate) fn is_uncanonical_item(item: &Value) -> bool {
     let Some(t) = item.get("type").filter(|t| !t.is_null()) else {
