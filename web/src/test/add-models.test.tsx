@@ -27,6 +27,9 @@ import { reply, stubFetchWithDemo, type Call } from "./fetch-demo"
 const toastMock = vi.hoisted(() => Object.assign(vi.fn(), { error: vi.fn(), warning: vi.fn(), info: vi.fn(), success: vi.fn() }))
 vi.mock("@ui-sdk/react/toast", async (orig) => ({ ...(await orig<object>()), toast: toastMock }))
 
+// Held in a variable so Vite leaves `new URL(…, import.meta.url)` alone (see brand-assets.test.tsx).
+const HERE = import.meta.url
+
 const JARGON = /\b(ACP|SSE|SQLite|TOML|PKCE|CSRF|SSRF|mutex)\b/
 
 let calls: Call[] = []
@@ -654,7 +657,7 @@ describe("Add models on a small, short phone", () => {
   /** The body of the first `@media <query>` block, comments stripped. */
   const mediaBody = (query: string) => {
     const css = new TextDecoder()
-      .decode(readFileSync(decodeURIComponent(new URL("../styles/app.css", import.meta.url).pathname)))
+      .decode(readFileSync(decodeURIComponent(new URL("../styles/app.css", HERE).pathname)))
       .replace(/\/\*[\s\S]*?\*\//g, "")
     const at = css.indexOf(`@media ${query} {`)
     expect(at).toBeGreaterThanOrEqual(0)
