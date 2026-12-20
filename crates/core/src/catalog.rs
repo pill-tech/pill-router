@@ -394,6 +394,53 @@ pub fn normalize_speed_pair(
     (speeds, default_speed)
 }
 
+/// The speeds an account's ACP harness offered for one route, read from
+/// the `speed` session config option of its last session there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HarnessSpeeds {
+    /// Canonical speeds, slowest first (standard included).
+    pub speeds: Vec<String>,
+    /// The speed the session started at, when the option named one.
+    pub default_speed: Option<String>,
+}
+
+/// What each account's ACP harness offers as a session speed option, per
+/// route model. Recorded at every harness session bind (in memory only):
+/// a route is listed with harness speeds only once a session has shown
+/// the option, and a session without it removes the entry.
+#[derive(Debug, Default)]
+pub struct HarnessSpeedBoard {
+    map: RwLock<HashMap<(String, String), HarnessSpeeds>>,
+}
+
+impl HarnessSpeedBoard {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// What `account_id`'s harness last offered for `model`.
+    pub fn get(&self, account_id: &str, model: &str) -> Option<HarnessSpeeds> {
+        self.map
+            .read()
+            .get(&(account_id.to_string(), model.to_string()))
+            .cloned()
+    }
+
+    /// Record a session's offer: `None` (or no speed beyond standard)
+    /// removes the entry.
+    pub fn record(&self, account_id: &str, model: &str, offer: Option<HarnessSpeeds>) {
+        let key = (account_id.to_string(), model.to_string());
+        match offer.filter(|o| o.speeds.iter().any(|s| s != "standard")) {
+            Some(o) => {
+                self.map.write().insert(key, o);
+            }
+            None => {
+                self.map.write().remove(&key);
+            }
+        }
+    }
+}
+
 /// Longest effort name accepted.
 pub const MAX_EFFORT_LEN: usize = 32;
 

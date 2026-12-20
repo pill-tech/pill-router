@@ -390,13 +390,14 @@ impl AcpBackend {
         // cannot carry the part).
         let known = self.acp.pool().prompt_caps().get(&account.id);
         let built = to_acp_prompt(req, known.unwrap_or_default());
-        let rx = match built {
+        let (rx, speed_used) = match built {
             Err(BuildError::MediaUnmapped { .. }) if known.is_none() => self
                 .acp
-                .run_built_prompt_on_account_for_client(
+                .run_built_prompt_on_account_at_speed(
                     &account.id,
                     &ctx.model,
                     &ctx.requested_model,
+                    ctx.speed,
                     |caps| to_acp_prompt(req, caps),
                 )
                 .await
@@ -405,16 +406,21 @@ impl AcpBackend {
             built => {
                 let prompt = built.map_err(build_exec_error)?;
                 self.acp
-                    .run_prompt_on_account_for_client(
+                    .run_prompt_on_account_at_speed(
                         &account.id,
                         &ctx.model,
                         &ctx.requested_model,
+                        ctx.speed,
                         prompt,
                     )
                     .await
                     .map_err(acp_exec_error)?
             }
         };
+        // The speed the harness session runs at, for the reply's headers.
+        if let Some(used) = speed_used {
+            let _ = ctx.speed_used.set(used);
+        }
         let model = ctx.requested_model.clone();
         let head = futures::stream::once(async move {
             Ok(StreamEvent::MessageStart {
@@ -1074,6 +1080,8 @@ mod tests {
             sent_at: Utc::now(),
             model: "m".into(),
             requested_model: "m".into(),
+            speed: None,
+            speed_used: Default::default(),
         };
         let pdf = media_req(MediaKind::Pdf, b64("application/pdf", "JVBERi0="));
         match backend.execute(&account, &pdf, &ctx).await {

@@ -349,6 +349,8 @@ async fn tool_call_images_reach_image_requests_once_and_never_chat() {
         sent_at: h.services.pool.now(),
         model: "claude-opus-5-5".into(),
         requested_model: "claude-opus-5-5".into(),
+        speed: None,
+        speed_used: Default::default(),
     };
     let is_image = |e: &StreamEvent| matches!(e, StreamEvent::ImageOutput { .. });
     let text = |evs: &[StreamEvent]| {
@@ -566,6 +568,8 @@ async fn bridge_on_a_disabled_or_unknown_account_never_names_it() {
         sent_at: h.services.pool.now(),
         model: CANON_CHAT.into(),
         requested_model: ALIAS_CHAT.into(),
+        speed: None,
+        speed_used: Default::default(),
     };
     let mut account = h.services.config.current().account("cc-1").unwrap().clone();
 

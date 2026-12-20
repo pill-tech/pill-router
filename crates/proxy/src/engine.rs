@@ -5595,7 +5595,9 @@ impl<'a> Engine<'a> {
                 )));
             }
         };
-        // A harness carries no speed: a requested one runs at standard.
+        // A requested speed runs at standard unless the backend reports
+        // its harness session runs at another (set through the harness's
+        // own speed option, see `ExecContext::speed_used`).
         self.speed_pick(None, None, false, "");
         // Remote media reach a harness as inline blobs only (ruling W2-R1:
         // never a link it may ignore); images keep their links. A harness
@@ -5627,6 +5629,8 @@ impl<'a> Engine<'a> {
             sent_at,
             model: self.plan.model.clone(),
             requested_model: self.ctx.model.clone(),
+            speed: self.speed,
+            speed_used: Default::default(),
         };
         let target = Target {
             key: key.clone(),
@@ -5674,6 +5678,11 @@ impl<'a> Engine<'a> {
                     return Ok(Outcome::Next(msg.into()));
                 }
             };
+        if self.speed.is_some()
+            && let Some(used) = ctx.speed_used.get()
+        {
+            self.speed_used = Some(*used);
+        }
         let mut source = Source::Events(stream);
         Ok(match peek(&mut source, true, started, deadline).await {
             Peek::Committed {

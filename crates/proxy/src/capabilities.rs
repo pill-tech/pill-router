@@ -423,8 +423,15 @@ fn account_speeds(
                 TargetSpeeds::Unknown
             }
         }
-        // A harness carries no speed.
-        _ => TargetSpeeds::StandardOnly,
+        // A harness: the speeds its session speed option offered for this
+        // route (forwarding works there); standard until one has shown it.
+        _ => state
+            .router
+            .harness_speeds()
+            .get(&a.id, &m.model)
+            .map_or(TargetSpeeds::StandardOnly, |h| {
+                TargetSpeeds::Known(h.speeds, h.default_speed)
+            }),
     }
 }
 
@@ -451,11 +458,14 @@ fn api_speeds(p: &pill_router_core::config::ApiProviderConfig, model: &str) -> T
 ///    plus fast for Claude Code HTTP OAuth accounts and Anthropic API
 ///    providers on a fast mode model
 ///    ([`anthropic_fast_mode`](crate::speed::anthropic_fast_mode)),
-///    intersected. Targets nothing is known about (OpenAI API providers, a
-///    Codex account with no listing) do not narrow it. Targets that cannot
-///    carry a speed (harness accounts, Gemini) narrow it to standard; when
-///    they are the only targets known, the route is `["standard"]`. With no
-///    known target at all the speeds are unknown.
+///    intersected; a harness account counts with the speeds its harness's
+///    session speed option offered for the route (see
+///    [`HarnessSpeedBoard`](pill_router_core::catalog::HarnessSpeedBoard)).
+///    Targets nothing is known about (OpenAI API providers, a Codex account
+///    with no listing) do not narrow it. Targets that cannot carry a speed
+///    (Gemini, a harness that has shown no speed option) narrow it to
+///    standard; when they are the only targets known, the route is
+///    `["standard"]`. With no known target at all the speeds are unknown.
 ///
 /// An explicit `default_speed` applies when listed; else the first known
 /// target's default that survives the intersection, else `standard` when
@@ -1276,6 +1286,54 @@ target = { kind = "api_provider_pool", providers = ["gem"] }
         );
         let unknown = find("gpt-unlisted");
         assert!(unknown.get("speeds").is_none() && unknown.get("default_speed").is_none());
+
+        // A harness account whose session showed a speed option counts with
+        // what it offered (forwarding works there); one that showed none
+        // (or a harness session without it since) stays at standard.
+        let offer = |speeds: &[&str], def: &str| pill_router_core::catalog::HarnessSpeeds {
+            speeds: v(speeds),
+            default_speed: d(def),
+        };
+        let board = s.router.harness_speeds();
+        board.record(
+            "cx-acp",
+            "gpt-acp",
+            Some(offer(&["standard", "fast", "ultrafast"], "standard")),
+        );
+        board.record(
+            "cx-acp",
+            "gpt-mixed",
+            Some(offer(&["standard", "fast"], "standard")),
+        );
+        // Another route's offer says nothing about this one.
+        board.record(
+            "cc",
+            "claude-other",
+            Some(offer(&["standard", "fast"], "standard")),
+        );
+        let c = capabilities(&s, None);
+        let m = |id: &str| {
+            let m = model(&c, id);
+            (m.speeds.clone(), m.default_speed.clone())
+        };
+        assert_eq!(
+            m("gpt-acp"),
+            (v(&["standard", "fast", "ultrafast"]), d("standard"))
+        );
+        // Intersected with the HTTP account's catalog tiers.
+        assert_eq!(m("gpt-mixed"), (v(&["standard", "fast"]), d("fast")));
+        // `cc` serves `claude-other` over HTTP OAuth, never a harness.
+        assert_eq!(m("claude-other"), (Vec::new(), None));
+        // Only standard offered, or the option gone: back to standard.
+        board.record("cx-acp", "gpt-acp", Some(offer(&["standard"], "standard")));
+        board.record("cx-acp", "gpt-mixed", None);
+        let c = capabilities(&s, None);
+        let m = |id: &str| {
+            let m = model(&c, id);
+            (m.speeds.clone(), m.default_speed.clone())
+        };
+        assert_eq!(m("gpt-acp"), (v(&["standard"]), d("standard")));
+        assert_eq!(m("gpt-mixed"), (v(&["standard"]), d("standard")));
     }
 
     #[test]
