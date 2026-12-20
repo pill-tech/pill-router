@@ -81,10 +81,13 @@ pub struct ServerConfig {
     /// Max request body for `/v1/*` data-plane routes (default 64 MiB).
     pub max_body_bytes: usize,
     /// Request-wide cap, in seconds, on the time to first output across
-    /// every failover attempt of one `/v1` request (default 540). It clamps
+    /// every failover attempt of one routed `/v1` request: messages, chat
+    /// completions, responses, compact and search (default 540).
+    /// `/v1/images/generations` runs its own loop outside it. It clamps
     /// each attempt's own first-progress budget and every wait before an
-    /// attempt; once it passes with nothing sent, the router stops failing
-    /// over and answers a retryable `504`. `0` turns it off.
+    /// attempt (media prefetch included); once it passes with nothing sent,
+    /// the router stops failing over and answers a retryable `504`. `0`
+    /// turns it off, as does a value too large to represent.
     pub first_output_deadline_secs: u64,
 }
 

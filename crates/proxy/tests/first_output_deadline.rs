@@ -377,3 +377,215 @@ async fn the_deadline_stops_failover_before_the_remaining_targets() {
     assert!(took < Duration::from_secs(5), "{took:?}");
     assert_eq!(rb.count(), 0, "no target is tried after the deadline");
 }
+
+/// `status` headers and the start of a JSON error body at once, then never
+/// another byte: the router reads the body until its (clamped) deadline.
+fn stalled_error(status: u16, first: &'static str) -> Response {
+    let s = futures::stream::once(async move { Ok::<Bytes, std::io::Error>(Bytes::from(first)) })
+        .chain(futures::stream::pending());
+    let mut r = Response::new(Body::from_stream(s));
+    *r.status_mut() = StatusCode::from_u16(status).unwrap();
+    r.headers_mut()
+        .insert("content-type", "application/json".parse().unwrap());
+    r
+}
+
+/// P2-1: a media host that answers each part, slowly (2 s a part, well
+/// inside the 15 s per-part timeout), for a target that takes images only
+/// inline. The 504 comes at the 2 s deadline, not after all three parts
+/// (6 s); the target is never sent anything and keeps no lock or row.
+#[tokio::test]
+async fn a_slow_media_prefetch_is_cut_at_the_deadline() {
+    let fetched = Recorder::default();
+    let mut img = Router::new();
+    for n in 1..=3 {
+        let f = fetched.clone();
+        img = img.route(
+            &format!("/{n}.png"),
+            axum::routing::get(move || {
+                let f = f.clone();
+                async move {
+                    f.record(&HeaderMap::new(), &Bytes::new());
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    ([("content-type", "image/png")], vec![1u8, 2, 3])
+                }
+            }),
+        );
+    }
+    let img_base = spawn(img).await;
+    let rec = Recorder::default();
+    let base = spawn(Router::new().route(
+        "/v1/messages",
+        post({
+            let r = rec.clone();
+            move |h: HeaderMap, b: Bytes| async move {
+                r.record(&h, &b);
+                sse(anthropic_text_sse("seen"))
+            }
+        }),
+    ))
+    .await;
+    let toml = config(2, &[("p", &base, None)]).replace(
+        "[[models]]",
+        "[api_providers.transforms]\ninline_remote_images = true\n[[models]]",
+    );
+    let h = Harness::new(&toml);
+    let image = |n: u8| json!({"type": "image", "source": {"type": "url", "url": format!("{img_base}/{n}.png")}});
+    let body = json!({"model": MODEL, "max_tokens": 8, "stream": true,
+    "messages": [{"role": "user", "content": [
+        {"type": "text", "text": "x"}, image(1), image(2), image(3)
+    ]}]});
+    let (status, headers, v, took) = post_bounded(&h, "/v1/messages", body).await;
+    assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{v}");
+    assert!(took >= Duration::from_millis(1900), "{took:?}");
+    assert!(took < Duration::from_millis(3500), "{took:?}");
+    assert_deadline_headers(&headers);
+    assert_eq!(v["error"]["message"], deadline_message(2), "{v}");
+    assert!(fetched.count() < 3, "the last part is never fetched");
+    assert_eq!(rec.count(), 0, "nothing is sent past the deadline");
+    let r = rows(&h, "first_output_timeout");
+    assert_eq!(r.len(), 1, "{r:?}");
+    assert!(r[0].message.contains("fetching remote media"), "{:?}", r[0]);
+    // Neither the client's 400 nor the target's fault: no other row, no lock.
+    let all = h.db.recent_errors(100).unwrap();
+    assert_eq!(all.len(), 1, "{all:?}");
+    let now = h.router.now();
+    assert!(
+        h.router
+            .locks()
+            .get(&api_model_key("p", MODEL), now)
+            .is_none()
+    );
+    assert!(h.router.locks().get("api:p", now).is_none());
+}
+
+/// P2-2: a key's 401 whose body runs to the 2 s deadline is handled after
+/// it; the next key's send is never made (one upstream hit in all), and the
+/// client gets the 504.
+#[tokio::test]
+async fn no_next_key_is_sent_once_the_deadline_has_passed() {
+    let rec = Recorder::default();
+    let base = spawn(Router::new().route(
+        "/v1/messages",
+        post({
+            let r = rec.clone();
+            move |h: HeaderMap, b: Bytes| async move {
+                r.record(&h, &b);
+                stalled_error(
+                    401,
+                    r#"{"type":"error","error":{"type":"authentication_error","message":"invalid key"}}"#,
+                )
+            }
+        }),
+    ))
+    .await;
+    let h = Harness::new(&config(2, &[("p", &base, None)]));
+    h.add_key("p", "sk-first-key-0001");
+    h.add_key("p", "sk-second-key-0002");
+    let (status, _, v, took) = post_bounded(&h, "/v1/messages", messages(true)).await;
+    assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{v}");
+    assert!(took < Duration::from_secs(5), "{took:?}");
+    // Give a send that slipped out a moment to land before counting.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(rec.count(), 1, "the second key is never sent");
+}
+
+/// M1: a 503 whose headers came in time but whose body ran to the 2 s
+/// deadline is the target's own answer, not the deadline's: it is
+/// penalized (lock and error row) even though the wait was clamped and
+/// under 60 s.
+#[tokio::test]
+async fn a_503_handled_after_the_deadline_is_still_penalized() {
+    let base = spawn(Router::new().route(
+        "/v1/messages",
+        post(|| async {
+            stalled_error(
+                503,
+                r#"{"type":"error","error":{"type":"overloaded_error","message":"overloaded"}}"#,
+            )
+        }),
+    ))
+    .await;
+    let h = Harness::new(&config(2, &[("p", &base, None)]));
+    let (status, _, v, took) = post_bounded(&h, "/v1/messages", messages(true)).await;
+    assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{v}");
+    assert!(took < Duration::from_secs(5), "{took:?}");
+    let now = h.router.now();
+    assert!(
+        h.router
+            .locks()
+            .get(&api_model_key("p", MODEL), now)
+            .is_some(),
+        "a 503 locks its target as always"
+    );
+    let all = h.db.recent_errors(100).unwrap();
+    assert!(
+        all.iter()
+            .any(|e| e.target.as_deref() == Some("api:p") && e.status == Some(503)),
+        "{all:?}"
+    );
+}
+
+/// M3-i: a non-streaming chat request translated from an Anthropic stream
+/// commits before the deadline and finishes after it: the drained reply is
+/// served in full, never the 504.
+#[tokio::test]
+async fn a_committed_non_stream_drain_outlives_the_deadline() {
+    let first = format!(
+        "{MESSAGE_START}\
+event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"text\",\"text\":\"\"}}}}\n\n\
+event: content_block_delta\ndata: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"text_delta\",\"text\":\"early \"}}}}\n\n"
+    );
+    let rest = "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"late\"}}\n\n\
+event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n\
+event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\n\
+event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+    let base = spawn(Router::new().route(
+        "/v1/messages",
+        post(move || {
+            let first = first.clone();
+            async move {
+                let s = futures::stream::once(async move {
+                    Ok::<Bytes, std::io::Error>(Bytes::from(first))
+                })
+                .chain(futures::stream::once(async move {
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                    Ok::<Bytes, std::io::Error>(Bytes::from(rest))
+                }));
+                let mut r = Response::new(Body::from_stream(s));
+                r.headers_mut()
+                    .insert("content-type", "text/event-stream".parse().unwrap());
+                r
+            }
+        }),
+    ))
+    .await;
+    let h = Harness::new(&config(2, &[("p", &base, None)]));
+    let chat = json!({"model": MODEL, "stream": false, "max_tokens": 8,
+        "messages": [{"role": "user", "content": "x"}]});
+    let (status, _, v, took) = post_bounded(&h, "/v1/chat/completions", chat).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert!(took >= Duration::from_secs(3), "{took:?}");
+    assert_eq!(v["choices"][0]["message"]["content"], "early late", "{v}");
+    assert!(rows(&h, "first_output_timeout").is_empty());
+    assert!(h.db.recent_errors(10).unwrap().is_empty());
+}
+
+/// M4: a deadline too large to represent is off, never a panic.
+#[tokio::test]
+async fn a_huge_deadline_is_off_not_a_panic() {
+    let base = spawn(Router::new().route(
+        "/v1/messages",
+        post(|| async { sse(anthropic_text_sse("fine")) }),
+    ))
+    .await;
+    let h = Harness::new(&config(i64::MAX as u64, &[("p", &base, None)]));
+    let (status, _, body) = tokio::time::timeout(
+        Duration::from_secs(30),
+        h.post("/v1/messages", messages(true)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    assert!(String::from_utf8_lossy(&body).contains("fine"));
+}

@@ -374,6 +374,9 @@ pub(crate) enum BodyError {
     MediaUnmapped(crate::canonical::MediaKind),
     /// The media fetched take the request over its inline cap (bytes): 413.
     TooLarge(u64),
+    /// The request deadline passed while remote media were being fetched:
+    /// no fault of the target's or the client's (the loop answers the 504).
+    DeadlinePassed,
 }
 
 impl From<String> for BodyError {
@@ -1434,7 +1437,7 @@ async fn peek(
             Err(_) => {
                 return Peek::Failed {
                     kind: ErrorKind::Transient,
-                    message: "timed out waiting for upstream progress".into(),
+                    message: TIMEOUT_PROGRESS.into(),
                 };
             }
         };
@@ -1744,6 +1747,33 @@ impl Target<'_> {
     }
 }
 
+/// A send whose first-progress deadline passed before response headers came
+/// (or before it was sent at all: see [`send`]).
+const TIMEOUT_HEADERS: &str = "timed out waiting for upstream response headers";
+/// A peek whose first-progress deadline passed before any output.
+const TIMEOUT_PROGRESS: &str = "timed out waiting for upstream progress";
+/// A 2xx whose first-progress deadline passed before its body could be sniffed.
+const TIMEOUT_BODY: &str = "timed out waiting for the upstream body";
+/// A harness session that did not start before its first-progress deadline.
+const TIMEOUT_HARNESS_START: &str = "timed out starting the harness session";
+/// The request deadline passed while remote media were being fetched.
+const TIMEOUT_MEDIA_PREFETCH: &str = "timed out fetching remote media";
+
+/// Whether an attempt failed because its first-progress wait ran out: no
+/// status, and one of the router's own timeout texts. Any other failure
+/// (a status, an upstream error event, a broken connection) is the
+/// target's answer, even when it is handled after the request deadline.
+fn is_wait_timeout(status: Option<StatusCode>, msg: &str) -> bool {
+    status.is_none()
+        && [
+            TIMEOUT_HEADERS,
+            TIMEOUT_PROGRESS,
+            TIMEOUT_BODY,
+            TIMEOUT_HARNESS_START,
+        ]
+        .contains(&msg)
+}
+
 /// Result of a single HTTP send.
 enum Sent {
     Ok(reqwest::Response),
@@ -1758,6 +1788,13 @@ async fn send(
     body: Vec<u8>,
     deadline: tokio::time::Instant,
 ) -> Sent {
+    // A deadline already past (a one-shot retry, the next API key or the
+    // resend after a 401 refresh that ran past the request deadline) sends
+    // nothing: `timeout_at` polls its future once before it checks the
+    // clock, and that poll may already write the request upstream.
+    if tokio::time::Instant::now() >= deadline {
+        return Sent::Network(TIMEOUT_HEADERS.into());
+    }
     let mut rb = state
         .http
         .post(url)
@@ -1767,7 +1804,7 @@ async fn send(
     }
     let fut = rb.body(body).send();
     let resp = match tokio::time::timeout_at(deadline, fut).await {
-        Err(_) => return Sent::Network("timed out waiting for upstream response headers".into()),
+        Err(_) => return Sent::Network(TIMEOUT_HEADERS.into()),
         Ok(Err(e)) => return Sent::Network(e.without_url().to_string()),
         Ok(Ok(r)) => r,
     };
@@ -3427,6 +3464,16 @@ impl<'a> Engine<'a> {
     fn body_error(&self, key: &str, e: BodyError, record: bool) -> Outcome {
         match e {
             BodyError::MediaUnmapped(_) => self.media_skip(key),
+            // No row, lock, strike or breaker failure: the admission is
+            // released untouched, and the loop sees the deadline has passed.
+            BodyError::DeadlinePassed => {
+                tracing::debug!(
+                    to = %key,
+                    model = %self.plan.model,
+                    "request deadline passed during media prefetch"
+                );
+                Outcome::Next(TIMEOUT_MEDIA_PREFETCH.into())
+            }
             BodyError::TooLarge(limit) => {
                 record_error(
                     self.state,
@@ -3473,7 +3520,26 @@ impl<'a> Engine<'a> {
     /// much media a 413: the body's inline media plus what this attempt
     /// inlined (fetched now or reused, never a part it sends as a URL) over
     /// the inline cap, an images-only prefetch included.
+    ///
+    /// Runs under the request deadline when one is set: past it, the fetches
+    /// still in flight are dropped ([`BodyError::DeadlinePassed`]); parts
+    /// already fetched stay in the memo.
     async fn prefetch_media(
+        &mut self,
+        c: &mut CanonicalRequest,
+        wire: dialect::media_wire::MediaWire,
+        images: bool,
+    ) -> Result<(), BodyError> {
+        let Some(deadline) = self.request_deadline else {
+            return self.fetch_media(c, wire, images).await;
+        };
+        tokio::time::timeout_at(deadline, self.fetch_media(c, wire, images))
+            .await
+            .unwrap_or(Err(BodyError::DeadlinePassed))
+    }
+
+    /// [`Self::prefetch_media`] without the request deadline.
+    async fn fetch_media(
         &mut self,
         c: &mut CanonicalRequest,
         wire: dialect::media_wire::MediaWire,
@@ -3825,12 +3891,18 @@ impl<'a> Engine<'a> {
         retry: Option<ChronoDuration>,
         msg: &str,
     ) {
-        // The request deadline cut this attempt's wait short before the
-        // target had [`DEADLINE_STRIKE_FLOOR_SECS`] to answer: not its
-        // fault. No error row (the request's own `first_output_timeout`
-        // carries the text), lock, strike or breaker failure; an undecided
-        // half-open probe is released untouched with the admission.
-        if kind == ErrorKind::Transient && self.deadline_cut() == Some(false) {
+        // The request deadline cut this attempt's wait short (it timed
+        // out: [`is_wait_timeout`]) before the target had
+        // [`DEADLINE_STRIKE_FLOOR_SECS`] to answer: not its fault. No error
+        // row (the request's own `first_output_timeout` carries the text),
+        // lock, strike or breaker failure; an undecided half-open probe is
+        // released untouched with the admission. A status or error event
+        // that came in time is penalized as always, even when it is
+        // handled after the deadline.
+        if kind == ErrorKind::Transient
+            && is_wait_timeout(status, msg)
+            && self.deadline_cut() == Some(false)
+        {
             tracing::debug!(
                 target = %t.key,
                 model = %self.plan.model,
@@ -3955,7 +4027,10 @@ impl<'a> Engine<'a> {
     ) -> Outcome {
         // As in [`Self::reject`]: a short wait the request deadline cut is
         // no failure of the target's (no row, no search lock).
-        if kind == ErrorKind::Transient && self.deadline_cut() == Some(false) {
+        if kind == ErrorKind::Transient
+            && is_wait_timeout(status, text)
+            && self.deadline_cut() == Some(false)
+        {
             self.search_tally.last_retry = Some(RetryAt::Unknown);
             return Outcome::Next(text.to_string());
         }
@@ -4401,7 +4476,7 @@ impl<'a> Engine<'a> {
     ) -> Result<(Source, BodyKind), String> {
         let stream = resp.bytes_stream().boxed();
         let (kind, body) = match tokio::time::timeout_at(deadline, sniff_body(stream)).await {
-            Err(_) => return Err("timed out waiting for the upstream body".into()),
+            Err(_) => return Err(TIMEOUT_BODY.into()),
             Ok(r) => r.map_err(|e| format!("upstream body error: {e}"))?,
         };
         let idle = timeouts.idle;
@@ -5911,7 +5986,7 @@ impl<'a> Engine<'a> {
                     .boxed(),
                 Ok(Err(e)) => return self.backend_error(&target, sent_at, e),
                 Err(_) => {
-                    let msg = "timed out starting the harness session";
+                    let msg = TIMEOUT_HARNESS_START;
                     let t = self.harness_failure_target(&target);
                     self.reject(&t, sent_at, ErrorKind::Transient, None, None, msg);
                     return Ok(Outcome::Next(msg.into()));
@@ -6537,8 +6612,10 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
     let config_rev = state.config.revision();
     let cfg = state.config.current();
     let deadline_secs = cfg.server.first_output_deadline_secs;
-    let request_deadline =
-        (deadline_secs > 0).then(|| entered + std::time::Duration::from_secs(deadline_secs));
+    // A deadline too far out to represent is no deadline (off), never a panic.
+    let request_deadline = (deadline_secs > 0)
+        .then(|| entered.checked_add(std::time::Duration::from_secs(deadline_secs)))
+        .flatten();
     if let Some(c) = &ctx.caller
         && !c.allows(&ctx.model)
     {
@@ -9910,6 +9987,30 @@ mod tests {
         assert!(!deadline_timeout_penalizes(Duration::from_millis(59_999)));
         assert!(deadline_timeout_penalizes(Duration::from_secs(60)));
         assert!(deadline_timeout_penalizes(Duration::from_secs(540)));
+    }
+
+    /// M1: only the router's own first-progress timeouts can go unpenalized
+    /// under the request deadline; a status or any other failure text never.
+    #[test]
+    fn only_a_wait_timeout_counts_as_the_deadline_cutting_in() {
+        for t in [
+            TIMEOUT_HEADERS,
+            TIMEOUT_PROGRESS,
+            TIMEOUT_BODY,
+            TIMEOUT_HARNESS_START,
+        ] {
+            assert!(is_wait_timeout(None, t), "{t}");
+            assert!(
+                !is_wait_timeout(Some(StatusCode::GATEWAY_TIMEOUT), t),
+                "{t}"
+            );
+        }
+        assert!(!is_wait_timeout(
+            Some(StatusCode::SERVICE_UNAVAILABLE),
+            "overloaded"
+        ));
+        assert!(!is_wait_timeout(None, "overloaded"));
+        assert!(!is_wait_timeout(None, "error sending request"));
     }
 
     /// T9 (pure part): a lock wait fits only within both the sticky wait
