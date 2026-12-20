@@ -1,4 +1,4 @@
-import { Fragment, type KeyboardEvent, useEffect, useRef, useState } from "react"
+import { Fragment, type KeyboardEvent, useEffect, useMemo, useRef, useState } from "react"
 import { Dialog, DialogBackdrop, DialogClose, DialogContent, DialogDescription, DialogTitle } from "@ui-sdk/react/dialog"
 import { Field, FieldDescription, FieldLabel } from "@ui-sdk/react/field"
 import { Input } from "@ui-sdk/react/input"
@@ -31,6 +31,7 @@ import { Icon } from "../components/Icon"
 import { BlockError, Button, Confirm, CopyButton, Empty, Loading, Pick, ReloadNotice, Seg, Stamp, SwitchRow, notifyOk } from "../components/ui"
 import { capacityFor, deriveProviderCapacity, inProviderLane, laneAccounts, lanesOf, providerDomId, providerKey, providerLabel, runwayFor, withHealth, type Lane } from "../lib/capacity"
 import { refreshCatalog, splitList } from "../lib/catalog"
+import { globMatch, patternProblem } from "../lib/providerModels"
 import { HEALTH_REASON_WORD, PROVIDERS, capParts, capSkip, dialectName, pausedTitle, plural, providerName, statusLabel, usd, when } from "../lib/format"
 import { domainKey, drainedDomains, type DomainDrain } from "../lib/health"
 import { invalidate, useNow, useResource } from "../lib/resource"
@@ -642,6 +643,10 @@ function ProviderDialog({
     setServerTaken(null)
   }, [open, editing])
 
+  const includeList = useMemo(() => splitList(include), [include])
+  const excludeList = useMemo(() => splitList(exclude), [exclude])
+  const discoveryStatus = useMemo(() => includeStatus(includeList, excludeList), [includeList, excludeList])
+  const chooseFrom = useMemo(() => (editing ? [editing] : []), [editing])
   const finalId = editing ? editing.id : id.trim() || providerSlug(name)
   const idsUnknown = !editing && takenIds === undefined
   const idError =
@@ -798,9 +803,9 @@ function ProviderDialog({
                     open={choosing}
                     onOpenChange={setChoosing}
                     title={`Choose ${editing.name || editing.id} models`}
-                    providers={[editing]}
-                    taken={(_, m) => splitList(include).includes(m)}
-                    takenLabel="Included"
+                    providers={chooseFrom}
+                    unavailable={discoveryStatus}
+                    note={includeList.length === 0 ? "Every model is discovered now. Picking limits discovery to your picks." : null}
                     actionLabel={(n) => (n > 0 ? `Include ${n.toLocaleString()} ${n === 1 ? "model" : "models"}` : "Include models")}
                     onAdd={(picks) => {
                       setInclude((cur) => appendPatterns(cur, picks.map((p) => p.model.id)))
@@ -934,6 +939,19 @@ function DegradedModels({ models, providerName }: { models: string[]; providerNa
       ) : null}
     </span>
   )
+}
+
+/**
+ * How discovery treats a model id under these patterns, matched as the router matches them: "Excluded", "Included"
+ * (only when Include lists something; empty means everything), an id that can't be a pattern, or null when picking it
+ * would add it.
+ */
+export function includeStatus(include: readonly string[], exclude: readonly string[]) {
+  return (_: ApiProvider, id: string): string | null => {
+    if (exclude.some((g) => globMatch(g, id))) return "Excluded"
+    if (include.some((g) => globMatch(g, id))) return "Included"
+    return patternProblem(id)
+  }
 }
 
 /** The Include list with `ids` added at its end, each once, comma separated as the field reads. */

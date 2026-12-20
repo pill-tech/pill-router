@@ -4008,6 +4008,10 @@ pre.snippet {
   white-space: nowrap;
   text-overflow: ellipsis;
 }
+.am-id {
+  user-select: text;
+  cursor: text;
+}
 .am-opt[aria-selected="true"] .am-id {
   font-weight: 600;
 }
@@ -4064,6 +4068,23 @@ pre.snippet {
   .am-filters {
     flex-direction: column;
     align-items: stretch;
+  }
+}
+/* Short screens (a phone on its side, a laptop zoomed in): the whole dialog scrolls and the list keeps a bounded
+   height, so Add and Cancel are always reachable. */
+@media (max-height: 560px) {
+  [data-slot="dialog-content"].am,
+  [data-slot="dialog-content"].am:has(input:focus, textarea:focus, select:focus) {
+    height: auto;
+    max-height: calc(100vh - 16px); /* taste-skill-ignore: fallback before dvh */
+    max-height: calc(100dvh - 16px - env(safe-area-inset-top) - env(safe-area-inset-bottom));
+    margin: auto;
+    overflow-y: auto;
+  }
+  .am-list {
+    flex: none;
+    height: max(160px, calc(100dvh - 240px));
+    max-height: 280px;
   }
 }
 

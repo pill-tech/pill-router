@@ -53,3 +53,46 @@ export const CAPABILITIES: ReadonlyArray<{ value: Capability; label: string; has
 ]
 
 export const hasCapability = (m: ProviderModel, c: Capability) => CAPABILITIES.find((x) => x.value === c)!.has(m)
+
+/** Longest pattern the router keeps in a discovery list, in bytes (`MAX_PATTERN_LEN`). */
+export const MAX_PATTERN_BYTES = 128
+
+/**
+ * The router's discovery match: `*`-only glob, ASCII case-insensitive (`glob_match` in the core catalog), with a single
+ * backtrack point so it never blows up.
+ */
+export function globMatch(pattern: string, text: string): boolean {
+  const lower = (c: number) => (c >= 65 && c <= 90 ? c + 32 : c)
+  const p = new TextEncoder().encode(pattern)
+  const t = new TextEncoder().encode(text)
+  let pi = 0
+  let ti = 0
+  let star: [number, number] | null = null
+  while (ti < t.length) {
+    if (pi < p.length && p[pi] === 42) {
+      pi++
+      star = [pi, ti]
+    } else if (pi < p.length && lower(p[pi]!) === lower(t[ti]!)) {
+      pi++
+      ti++
+    } else if (star) {
+      pi = star[0]
+      ti = star[1] + 1
+      star = [star[0], star[1] + 1]
+    } else {
+      return false
+    }
+  }
+  for (; pi < p.length; pi++) if (p[pi] !== 42) return false
+  return true
+}
+
+/**
+ * Why a model id can't go into a provider's Include list as typed (comma separated, each kept by the router as a
+ * pattern), or null when it can.
+ */
+export function patternProblem(id: string): string | null {
+  if (new TextEncoder().encode(id).length > MAX_PATTERN_BYTES) return "Too long"
+  if (id.includes(",") || id.trim() !== id) return "Can't include"
+  return null
+}

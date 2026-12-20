@@ -27,7 +27,7 @@ afterEach(() => {
 const providersNow = async () => (await demoFetch<{ providers: ApiProvider[] }>("GET", "/api/providers")).providers
 const puts = () => calls.filter((c) => c.method === "PUT" && c.url.startsWith("/api/models/"))
 
-/** Open New route from Accounts' "Add model" link for `provider`. */
+/** Open New route from a `/routes?new=1&provider=<id>` link (Accounts itself now opens Add models). */
 async function openFromAccounts(provider: string | null = "openrouter") {
   window.history.replaceState(null, "", provider ? `/routes?new=1&provider=${provider}` : "/routes?new=1")
   render(<Routes />)
@@ -138,6 +138,30 @@ describe("Accounts: Add models", () => {
 })
 
 describe("New route with custom APIs", () => {
+  test("a typed short name maps to a different upstream model at the linked API", async () => {
+    calls = stubFetchWithDemo()
+    const user = userEvent.setup()
+    const dlg = await openFromAccounts()
+    await waitFor(() => expect(window.location.search).toBe(""))
+    expect(within(dlg).getByRole("button", { name: "OpenRouter" })).toHaveAttribute("aria-pressed", "true")
+    await user.type(within(dlg).getByLabelText("Model name"), "deepseek-v4.1-flash")
+    const upstream = within(dlg).getByLabelText("Upstream model") as HTMLInputElement
+    expect(upstream.placeholder).toBe("deepseek-v4.1-flash")
+    await user.type(upstream, FLASH)
+    await user.click(within(dlg).getByRole("button", { name: "Create" }))
+    await waitFor(() => expect(toastMock).toHaveBeenCalledWith("Route created", undefined))
+    const put = puts()[0]!
+    expect(put.url).toBe("/api/models/deepseek-v4.1-flash")
+    expect(put.body).toEqual({
+      tiers: [{ name: null, strategy: "strict_priority", target: { kind: "api_provider_pool", providers: ["openrouter"] } }],
+      aliases: [],
+      provider_upstream_models: { openrouter: FLASH },
+    })
+    expect((await providersNow()).find((p) => p.id === "openrouter")!.model_aliases["deepseek-v4.1-flash"]).toBe(FLASH)
+    await demoFetch("DELETE", "/api/models/deepseek-v4.1-flash")
+    await demoFetch("PUT", "/api/providers/openrouter", { ...(await providersNow()).find((p) => p.id === "openrouter")!, model_aliases: { "claude-opus-5-5": "anthropic/claude-opus-5.5" } })
+  })
+
   test("Create waits for a custom API; a typed name without picking leaves upstream models alone", async () => {
     calls = stubFetchWithDemo()
     const user = userEvent.setup()
