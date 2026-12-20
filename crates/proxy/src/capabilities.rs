@@ -14,8 +14,8 @@ use pill_router_core::config::ApiAuthMode;
 use pill_router_core::modality::{ModalitySource, TargetRef, verified};
 use pill_router_core::routing::{ModelRoute, TierTarget, account_key, api_key};
 use pill_router_core::{
-    AccountConfig, ApiDialect, CallerIdentity, Modality, ModalitySet, ModelFamily, RouterConfig,
-    SubscriptionProvider,
+    AccountConfig, ApiDialect, ApiProviderConfig, CallerIdentity, Modality, ModalitySet,
+    ModelFamily, RouterConfig, SubscriptionProvider,
 };
 use serde::Serialize;
 use std::cell::RefCell;
@@ -95,6 +95,13 @@ pub struct ModelCapabilities {
     /// routes). Field names are a contract with Pill.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input: Option<InputCapabilities>,
+    /// The kinds of the route's usable tiers, `subscription` and/or `api`,
+    /// deduplicated in route order, from the same filter as `input.tiers`
+    /// (so for a route with `input`, its deduplicated `tiers[].kind`).
+    /// Present for every route, image generation routes included, and
+    /// always serialized: `[]` means no tier is usable. A contract with
+    /// Pill.
+    pub tier_kinds: Vec<&'static str>,
 }
 
 /// `ModelCapabilities.input`: what a route takes, and from which tiers.
@@ -175,23 +182,40 @@ fn api_tier_name(d: ApiDialect) -> &'static str {
     }
 }
 
-/// `ModelCapabilities.input` of route `m`: one tier per subscription
-/// provider with usable accounts (none when subscriptions are refused) and
-/// one per dialect of its enabled API providers, in route order. An API
-/// tier takes what any of its providers takes; its source is `config` when
-/// any of theirs is.
-fn input_capabilities(
-    state: &ProxyState,
+/// One usable tier of a route, in route order: a subscription provider
+/// with usable accounts (never when subscriptions are refused), or one
+/// enabled API provider. Each subscription provider and API provider
+/// appears once, at its first tier.
+enum UsableTier<'a> {
+    Subscription {
+        provider: SubscriptionProvider,
+        accounts: Vec<&'a AccountConfig>,
+    },
+    Api(&'a ApiProviderConfig),
+}
+
+impl UsableTier<'_> {
+    /// `subscription` or `api`: the `input.tiers[].kind` and `tier_kinds`
+    /// value.
+    fn kind(&self) -> &'static str {
+        match self {
+            UsableTier::Subscription { .. } => "subscription",
+            UsableTier::Api(_) => "api",
+        }
+    }
+}
+
+/// The usable tiers of route `m`, the one filter behind both `input.tiers`
+/// and `tier_kinds`.
+fn usable_tiers<'a>(
     usable: &UsableAccounts<'_>,
-    cfg: &RouterConfig,
-    m: &ModelRoute,
+    cfg: &'a RouterConfig,
+    m: &'a ModelRoute,
     sub_refused: bool,
-) -> InputCapabilities {
-    let mut tiers: Vec<InputTier> = Vec::new();
+) -> Vec<UsableTier<'a>> {
+    let mut out = Vec::new();
     let mut seen_subs: BTreeSet<SubscriptionProvider> = BTreeSet::new();
     let mut seen_apis: BTreeSet<&str> = BTreeSet::new();
-    // Index in `tiers` of each dialect's API tier.
-    let mut api_tiers: HashMap<ApiDialect, usize> = HashMap::new();
     for t in &m.tiers {
         match &t.target {
             TierTarget::SubscriptionPool { provider, .. } => {
@@ -199,15 +223,60 @@ fn input_capabilities(
                     continue;
                 }
                 let accounts = usable_tier_accounts(usable, cfg, m, *provider, |_| true);
-                if accounts.is_empty() {
-                    continue;
+                if !accounts.is_empty() {
+                    out.push(UsableTier::Subscription {
+                        provider: *provider,
+                        accounts,
+                    });
                 }
+            }
+            TierTarget::ApiProviderPool { providers } => {
+                for p in providers.iter().filter_map(|id| cfg.api_provider(id)) {
+                    if p.enabled && seen_apis.insert(p.id.as_str()) {
+                        out.push(UsableTier::Api(p));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// `ModelCapabilities.tier_kinds`: the kinds of `tiers`, deduplicated in
+/// first-seen order.
+fn tier_kinds(tiers: &[UsableTier<'_>]) -> Vec<&'static str> {
+    let mut out: Vec<&'static str> = Vec::new();
+    for t in tiers {
+        let k = t.kind();
+        if !out.contains(&k) {
+            out.push(k);
+        }
+    }
+    out
+}
+
+/// `ModelCapabilities.input` of route `m` from its [`usable_tiers`]: one
+/// tier per subscription provider and one per dialect of its API
+/// providers, in route order. An API tier takes what any of its providers
+/// takes; its source is `config` when any of theirs is.
+fn input_capabilities(
+    state: &ProxyState,
+    cfg: &RouterConfig,
+    m: &ModelRoute,
+    usable_tiers: &[UsableTier<'_>],
+) -> InputCapabilities {
+    let mut tiers: Vec<InputTier> = Vec::new();
+    // Index in `tiers` of each dialect's API tier.
+    let mut api_tiers: HashMap<ApiDialect, usize> = HashMap::new();
+    for t in usable_tiers {
+        match t {
+            UsableTier::Subscription { provider, accounts } => {
                 let board = state.router.prompt_caps();
                 // Each account by its own transport (HTTP OAuth or its ACP
                 // harness): verified for that transport ∩ carried there.
                 let mut modalities = ModalitySet::EMPTY;
                 let mut source = ModalitySource::Static;
-                for a in &accounts {
+                for a in accounts {
                     let transport = crate::media::account_transport(a);
                     let v = verified(cfg, TargetRef::Subscription(*provider, transport), &m.model);
                     let keys = [account_key(&a.id)];
@@ -226,7 +295,7 @@ fn input_capabilities(
                     .map(|c| c.advertised())
                     .reduce(ModalitySet::union);
                 tiers.push(InputTier {
-                    kind: "subscription",
+                    kind: t.kind(),
                     provider: provider.as_str().to_string(),
                     dialect: None,
                     modalities,
@@ -234,37 +303,32 @@ fn input_capabilities(
                     advertised,
                 });
             }
-            TierTarget::ApiProviderPool { providers } => {
-                for p in providers.iter().filter_map(|id| cfg.api_provider(id)) {
-                    if !p.enabled || !seen_apis.insert(p.id.as_str()) {
-                        continue;
+            UsableTier::Api(p) => {
+                let v = verified(cfg, TargetRef::Api(&p.id), &m.model);
+                let keys = [api_key(&p.id)];
+                let modalities = v.set.intersect(carried_from_every_wire(
+                    cfg,
+                    Some(state.router.prompt_caps().as_ref()),
+                    &keys,
+                ));
+                match api_tiers.get(&p.dialect) {
+                    Some(&i) => {
+                        let tier = &mut tiers[i];
+                        tier.modalities = tier.modalities.union(modalities);
+                        if v.source == ModalitySource::Config {
+                            tier.source = ModalitySource::Config;
+                        }
                     }
-                    let v = verified(cfg, TargetRef::Api(&p.id), &m.model);
-                    let keys = [api_key(&p.id)];
-                    let modalities = v.set.intersect(carried_from_every_wire(
-                        cfg,
-                        Some(state.router.prompt_caps().as_ref()),
-                        &keys,
-                    ));
-                    match api_tiers.get(&p.dialect) {
-                        Some(&i) => {
-                            let t = &mut tiers[i];
-                            t.modalities = t.modalities.union(modalities);
-                            if v.source == ModalitySource::Config {
-                                t.source = ModalitySource::Config;
-                            }
-                        }
-                        None => {
-                            api_tiers.insert(p.dialect, tiers.len());
-                            tiers.push(InputTier {
-                                kind: "api",
-                                provider: api_tier_name(p.dialect).to_string(),
-                                dialect: Some(p.dialect.as_str()),
-                                modalities,
-                                source: v.source,
-                                advertised: None,
-                            });
-                        }
+                    None => {
+                        api_tiers.insert(p.dialect, tiers.len());
+                        tiers.push(InputTier {
+                            kind: t.kind(),
+                            provider: api_tier_name(p.dialect).to_string(),
+                            dialect: Some(p.dialect.as_str()),
+                            modalities,
+                            source: v.source,
+                            advertised: None,
+                        });
                     }
                 }
             }
@@ -802,8 +866,8 @@ pub fn capabilities(state: &ProxyState, caller: Option<&CallerIdentity>) -> Capa
         } else {
             route_speeds(state, &usable, &cfg, m, sub_refused)
         };
-        let input =
-            (!m.image_generation).then(|| input_capabilities(state, &usable, &cfg, m, sub_refused));
+        let tiers = usable_tiers(&usable, &cfg, m, sub_refused);
+        let input = (!m.image_generation).then(|| input_capabilities(state, &cfg, m, &tiers));
         models.push(ModelCapabilities {
             id,
             aliases,
@@ -817,6 +881,7 @@ pub fn capabilities(state: &ProxyState, caller: Option<&CallerIdentity>) -> Capa
             speeds,
             default_speed,
             input,
+            tier_kinds: tier_kinds(&tiers),
         });
     }
 
@@ -1973,9 +2038,15 @@ target = { kind = "api_provider_pool", providers = ["gem"] }
         let t = model(&c, "text-only").input.clone().unwrap();
         assert_eq!(t.modalities.names(), vec!["text"]);
         assert_eq!(t.tiers[0].source, ModalitySource::Config);
-        // Image generation routes have no input block.
+        assert_eq!(
+            serde_json::to_value(model(&c, "claude-doc")).unwrap()["tier_kinds"],
+            json!(["subscription", "api"])
+        );
+        // Image generation routes have no input block, but do have
+        // `tier_kinds`.
         let v = serde_json::to_value(model(&c, "gemini-image")).unwrap();
         assert!(v.get("input").is_none(), "{v}");
+        assert_eq!(v["tier_kinds"], json!(["api"]));
         // A reload never changes the enforced body limit, so the advertised
         // cap stays what is enforced.
         s.config
@@ -2017,6 +2088,187 @@ target = { kind = "api_provider_pool", providers = ["gem"] }
                 .unwrap()
                 .get("advertised")
                 .is_none()
+        );
+    }
+
+    const KINDS: &str = r#"
+[[accounts]]
+id = "cc"
+provider = "claude_code"
+
+[[accounts]]
+id = "cx"
+provider = "codex"
+
+[[api_providers]]
+id = "chat"
+dialect = "openai_chat"
+base_url = "http://127.0.0.1:9/v1"
+
+[[api_providers]]
+id = "resp"
+dialect = "openai_responses"
+base_url = "http://127.0.0.1:9/v1"
+
+[[api_providers]]
+id = "off"
+dialect = "anthropic_messages"
+base_url = "http://127.0.0.1:9"
+enabled = false
+
+[[models]]
+model = "sub-only"
+[[models.tiers]]
+target = { kind = "subscription_pool", provider = "claude_code" }
+
+[[models]]
+model = "api-only"
+[[models.tiers]]
+target = { kind = "api_provider_pool", providers = ["chat"] }
+
+[[models]]
+model = "sub-then-api"
+[[models.tiers]]
+target = { kind = "subscription_pool", provider = "claude_code" }
+[[models.tiers]]
+target = { kind = "api_provider_pool", providers = ["chat"] }
+
+[[models]]
+model = "api-then-sub"
+[[models.tiers]]
+target = { kind = "api_provider_pool", providers = ["chat"] }
+[[models.tiers]]
+target = { kind = "subscription_pool", provider = "claude_code" }
+
+[[models]]
+model = "sub-then-off"
+[[models.tiers]]
+target = { kind = "subscription_pool", provider = "claude_code" }
+[[models.tiers]]
+target = { kind = "api_provider_pool", providers = ["off"] }
+
+[[models]]
+model = "off-only"
+[[models.tiers]]
+target = { kind = "api_provider_pool", providers = ["off"] }
+
+[[models]]
+model = "mixed"
+[[models.tiers]]
+target = { kind = "api_provider_pool", providers = ["off", "chat"] }
+[[models.tiers]]
+target = { kind = "subscription_pool", provider = "claude_code" }
+[[models.tiers]]
+target = { kind = "api_provider_pool", providers = ["resp", "chat"] }
+[[models.tiers]]
+target = { kind = "subscription_pool", provider = "codex" }
+
+[[models]]
+model = "image-api"
+image_generation = true
+[[models.tiers]]
+target = { kind = "api_provider_pool", providers = ["chat"] }
+[[models.tiers]]
+target = { kind = "subscription_pool", provider = "claude_code" }
+"#;
+
+    /// `input.tiers[].kind`, deduplicated in first-seen order.
+    fn input_kinds(m: &ModelCapabilities) -> Vec<&'static str> {
+        let mut out: Vec<&'static str> = Vec::new();
+        for t in &m.input.as_ref().expect("input").tiers {
+            if !out.contains(&t.kind) {
+                out.push(t.kind);
+            }
+        }
+        out
+    }
+
+    /// Every non-image route's `tier_kinds` is its deduplicated
+    /// `input.tiers[].kind`.
+    fn assert_kinds_match_input(c: &Capabilities) {
+        for m in c.models.iter().filter(|m| !m.image_generation) {
+            assert_eq!(m.tier_kinds, input_kinds(m), "{}", m.id);
+        }
+    }
+
+    #[test]
+    fn tier_kinds_follow_usable_tiers_in_route_order() {
+        let s = state(KINDS);
+        let c = capabilities(&s, None);
+        let kinds = |id: &str| model(&c, id).tier_kinds.clone();
+        assert_eq!(kinds("sub-only"), vec!["subscription"]);
+        assert_eq!(kinds("api-only"), vec!["api"]);
+        assert_eq!(kinds("sub-then-api"), vec!["subscription", "api"]);
+        assert_eq!(kinds("api-then-sub"), vec!["api", "subscription"]);
+        // A disabled API provider is no tier.
+        assert_eq!(kinds("sub-then-off"), vec!["subscription"]);
+        assert_eq!(kinds("off-only"), Vec::<&str>::new());
+        // The disabled provider leading the route does not count; `chat`
+        // in the same pool does.
+        assert_eq!(kinds("mixed"), vec!["api", "subscription"]);
+        assert_eq!(model(&c, "mixed").input.as_ref().unwrap().tiers.len(), 4);
+        assert_kinds_match_input(&c);
+
+        // No usable tier: `[]`, still serialized.
+        let v = serde_json::to_value(model(&c, "off-only")).unwrap();
+        assert_eq!(v["tier_kinds"], json!([]));
+        assert_eq!(v["input"]["tiers"], json!([]));
+
+        // Image generation routes have `tier_kinds` but no `input`.
+        let img = model(&c, "image-api");
+        assert!(img.input.is_none());
+        assert_eq!(img.tier_kinds, vec!["api", "subscription"]);
+        let v = serde_json::to_value(img).unwrap();
+        assert!(v.get("input").is_none(), "{v}");
+        assert_eq!(v["tier_kinds"], json!(["api", "subscription"]));
+    }
+
+    #[test]
+    fn tier_kinds_drop_refused_and_unusable_subscriptions() {
+        // Subscriptions refused: only API tiers remain.
+        let s = state(KINDS);
+        s.set_subscription_gate(Arc::new(|| Some("refused".to_string())));
+        let c = capabilities(&s, None);
+        let kinds = |id: &str| model(&c, id).tier_kinds.clone();
+        assert_eq!(kinds("sub-only"), Vec::<&str>::new());
+        assert_eq!(kinds("sub-then-api"), vec!["api"]);
+        assert_eq!(kinds("api-then-sub"), vec!["api"]);
+        assert_eq!(kinds("mixed"), vec!["api"]);
+        assert_eq!(kinds("image-api"), vec!["api"]);
+        assert_kinds_match_input(&c);
+
+        // The only Claude Code account needs sign-in: no subscription tier
+        // for it; the Codex account still counts.
+        let s = state(KINDS);
+        s.db.upsert_account("cc", SubscriptionProvider::ClaudeCode, "", "needs_signin")
+            .unwrap();
+        let c = capabilities(&s, None);
+        let kinds = |id: &str| model(&c, id).tier_kinds.clone();
+        assert_eq!(kinds("sub-only"), Vec::<&str>::new());
+        assert_eq!(kinds("sub-then-api"), vec!["api"]);
+        assert_eq!(kinds("mixed"), vec!["api", "subscription"]);
+        assert_eq!(kinds("image-api"), vec!["api"]);
+        assert_kinds_match_input(&c);
+    }
+
+    #[test]
+    fn tier_kinds_match_input_on_the_shared_fixtures() {
+        for toml in [BASE, MEDIA] {
+            assert_kinds_match_input(&capabilities(&state(toml), None));
+        }
+        let c = capabilities(&state(BASE), None);
+        assert_eq!(
+            model(&c, "claude-sonnet-acp").tier_kinds,
+            vec!["subscription"]
+        );
+        assert_eq!(
+            model(&c, "gemini-4-hybrid").tier_kinds,
+            vec!["subscription", "api"]
+        );
+        assert_eq!(model(&c, "llama-4").tier_kinds, vec!["api"]);
+        assert_eq!(
+            model(&c, "gemini-image").tier_kinds,
+            vec!["subscription", "api"]
         );
     }
 }

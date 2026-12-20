@@ -338,7 +338,8 @@ async fn open_data_plane_answers_with_no_store() {
                     {"kind": "api", "provider": "api:openai_chat", "dialect": "openai_chat",
                      "modalities": ["text", "image"], "source": "static"}
                 ]
-            }
+            },
+            "tier_kinds": ["subscription", "api"]
         })
     );
     let gpt = model(b, "gpt-test");
@@ -365,6 +366,7 @@ async fn open_data_plane_answers_with_no_store() {
     assert_eq!(img["wires"], json!([]));
     assert_eq!(img["recommended_harnesses"], json!([]));
     assert!(img.get("input").is_none(), "{img}");
+    assert_eq!(img["tier_kinds"], json!(["subscription"]));
     assert_no_secrets(&r.text);
 }
 
@@ -810,8 +812,12 @@ async fn body_holds_no_secrets_or_account_identity() {
         if m["image_generation"] == false {
             want.push("input");
         }
-        want.extend(["recommended_harnesses", "wires"]);
+        want.extend(["recommended_harnesses", "tier_kinds", "wires"]);
         assert_eq!(keys(m), want);
+        // Kinds only: never a provider or account name.
+        for k in m["tier_kinds"].as_array().unwrap() {
+            assert!(k == "subscription" || k == "api", "{m}");
+        }
         if let Some(input) = m.get("input") {
             assert_eq!(keys(input), ["limits", "modalities", "tiers"]);
             assert_eq!(keys(&input["limits"]), ["inline_max_bytes"]);
