@@ -13,11 +13,13 @@ use pill_router_core::config::{
 };
 use pill_router_core::events::{
     ActivityEventKind, ActivitySeverity, NewActivityEvent, summary_enabled_changed,
-    summary_priority_changed,
+    summary_model_lock_cleared, summary_priority_changed,
 };
 use pill_router_core::grants::ConsumeMode;
 use pill_router_core::harness_offer::{UnlistedHarnessModel, unlisted_harness_models};
-use pill_router_core::routing::{ModelRoute, RouteTier, RoutingPriority, account_key};
+use pill_router_core::routing::{
+    LockKind, ModelRoute, RouteTier, RoutingPriority, account_key, account_model_key,
+};
 use pill_router_core::usage::{ERROR_ROLLUP_MAX_HOURS, UsageTotals};
 use pill_router_core::{ApiDialect, CoreError, SecretString, SubscriptionProvider};
 
@@ -83,6 +85,12 @@ fn validate_upstream_model(provider: &str, upstream: &str) -> Result<(), Control
         )));
     }
     Ok(())
+}
+
+/// Whether `model` can name a model lock: 1-256 characters, none of them
+/// a control character. Anything else is refused before any lookup.
+fn valid_lock_model(model: &str) -> bool {
+    !model.is_empty() && model.chars().count() <= 256 && !model.chars().any(char::is_control)
 }
 
 /// Labels compare trimmed and case-insensitively.
@@ -339,6 +347,57 @@ impl ControlPlane {
         }
         self.set_routing_priority(&id, priority)?;
         self.account_view(&id)
+    }
+
+    /// Clear the hard lock on one (account, model) pair, such as a learned
+    /// model exclusion, so the router tries that pair again. `model` is the
+    /// name `model_locks[].model` shows. The account-wide lock, a transient
+    /// lock on the pair and every transient streak are left alone. Returns
+    /// `{cleared, model, account}`; `cleared` is false when the pair held no
+    /// hard lock still in force. A clear records an `account_control` event
+    /// and forgets an earlier "no such model" for that name.
+    pub async fn account_model_lock_clear(&self, args: Value) -> Result<Value, ControlError> {
+        let id: String = arg(&args, "account_id")?;
+        validate_resource_id("account", &id)?;
+        let model: String = arg(&args, "model")?;
+        let model = model.trim().to_string();
+        if !valid_lock_model(&model) {
+            return Err(ControlError::Invalid(
+                "model is not a valid model id (1-256 printable characters)".into(),
+            ));
+        }
+        if self.config.current().account(&id).is_none() {
+            return Err(ControlError::NotFound(format!("account `{id}`")));
+        }
+        let mut reason: Option<String> = None;
+        // An ended lock stays in the table until something replaces it; it
+        // no longer refuses the pair, so there is nothing to clear.
+        let now = self.clock.now();
+        let cleared = self
+            .router
+            .locks()
+            .clear_if(&account_model_key(&id, &model), |l| {
+                let hard = l.kind == LockKind::Hard && l.active_at(now);
+                if hard {
+                    reason = Some(l.reason.clone());
+                }
+                hard
+            });
+        if cleared {
+            // A wildcard miss cached while this pair was locked would keep
+            // refusing the name until it ran out.
+            self.router.catalog().evict_negative(&model);
+            self.record_account_control(
+                &id,
+                summary_model_lock_cleared(&self.account_label(&id), &model),
+                json!({"change": "model_lock_cleared", "model": model, "reason": reason}),
+            );
+        }
+        Ok(json!({
+            "cleared": cleared,
+            "model": model,
+            "account": self.account_view(&id)?,
+        }))
     }
 
     /// The account's display label (its id when blank or unknown).
@@ -1220,6 +1279,17 @@ mod tests {
 
     fn cap(v: Value) -> Option<Option<f64>> {
         serde_json::from_value::<Caps>(v).unwrap().cap
+    }
+
+    #[test]
+    fn a_lock_model_is_one_to_256_characters_without_control_characters() {
+        assert!(valid_lock_model("claude-opus-5-5"));
+        assert!(valid_lock_model("models/gemini 4 neon"));
+        assert!(valid_lock_model(&"é".repeat(256)));
+        assert!(!valid_lock_model(""));
+        assert!(!valid_lock_model(&"m".repeat(257)));
+        assert!(!valid_lock_model("a\nb"));
+        assert!(!valid_lock_model("a\u{7f}"));
     }
 
     #[test]

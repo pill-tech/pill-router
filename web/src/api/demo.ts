@@ -2478,6 +2478,26 @@ function handle(method: string, path: string, seg: string[], q: URLSearchParams,
     state.accounts.push(acct)
     return { result: { account_id: id, provider: flow.provider, status: "active", plan_tier: "pro", probe_error: null }, account: acct }
   }
+  if (seg[1] === "accounts" && seg[2] && seg[3] === "model-locks" && seg[4] === "clear") {
+    if (method !== "POST") throw new ApiError(405, "unsupported", "method not allowed")
+    const a = state.accounts.find((x) => x.id === seg[2])
+    if (!a) throw notFound(`account \`${seg[2]}\``)
+    const model = typeof b.model === "string" ? b.model.trim() : ""
+    if (!model || [...model].length > 256 || /[\u0000-\u001f\u007f-\u009f]/.test(model)) throw invalid("model is not a valid model id (1-256 printable characters)")
+    const lock = (a.model_locks ?? []).find((l) => l.model === model && l.kind === "hard")
+    if (lock) {
+      a.model_locks = (a.model_locks ?? []).filter((l) => l !== lock)
+      recordEvent({
+        kind: "account_control",
+        severity: "info",
+        provider: a.provider,
+        account_id: a.id,
+        summary: `${a.label} can try ${model} again`,
+        detail: { change: "model_lock_cleared", model, reason: lock.reason },
+      })
+    }
+    return { cleared: !!lock, model, account: a }
+  }
   if (seg[1] === "accounts" && seg[2] && seg[3] === "probe") {
     if (method !== "POST") throw new ApiError(405, "unsupported", "method not allowed")
     const a = state.accounts.find((x) => x.id === seg[2])

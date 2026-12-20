@@ -163,6 +163,17 @@ pub const TOOLS: &[ToolDef] = &[
         },
     },
     ToolDef {
+        name: "account_model_lock_clear",
+        description: "Clear the lock on one model of an account (as accounts_list model_locks[].model names it), such as a learned model exclusion, so the router tries that model on that account again. Never touches the account-wide lock or a transient (overload) lock on that model. Returns {cleared, model, account}; cleared is false when that model held no lock to clear.",
+        admin: true,
+        schema: || {
+            json!({"type": "object", "required": ["account_id", "model"], "properties": {
+                "account_id": {"type": "string"},
+                "model": {"type": "string", "minLength": 1, "maxLength": 256, "description": "The locked model, exactly as model_locks[].model shows it."}
+            }})
+        },
+    },
+    ToolDef {
         name: "account_remove",
         description: "Remove an account and wipe its vault entry.",
         admin: true,

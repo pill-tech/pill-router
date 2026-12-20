@@ -7,9 +7,9 @@ use chrono::{DateTime, Utc};
 use pill_router_core::Database;
 use pill_router_core::catalog::DiscoveredModel;
 use pill_router_core::harness_offer::check_harness_models;
-use pill_router_core::storage::DataDirLock;
+use pill_router_core::storage::{DataDirLock, LOCK_FILE};
 use pill_router_core::vault::KeySource;
-use pill_router_core::{MasterKey, RouterConfig, SubscriptionProvider};
+use pill_router_core::{CoreError, MasterKey, RouterConfig, SubscriptionProvider};
 
 #[derive(Debug, Serialize)]
 pub struct Check {
@@ -41,8 +41,9 @@ fn warning(name: &str, detail: impl Into<String>) -> Check {
 enum StoredLists {
     /// No database yet (the router never ran with this data dir).
     Missing,
-    /// A database that could not be opened or read.
-    Unreadable,
+    /// A database, or a path on the way to it, that could not be looked
+    /// at, opened or read. Carries where and why (no contents).
+    Unreadable(String),
     Rows(Vec<DiscoveredModel>),
 }
 
@@ -68,11 +69,10 @@ fn harness_model_checks(cfg: &RouterConfig, lists: &StoredLists, now: DateTime<U
         StoredLists::Missing => {
             return vec![check(NAME, true, "not checked: no model lists yet")];
         }
-        StoredLists::Unreadable => {
-            return vec![check(
+        StoredLists::Unreadable(cause) => {
+            return vec![warning(
                 NAME,
-                true,
-                "not checked: could not read the stored model lists",
+                format!("not checked: could not read the stored model lists ({cause})"),
             )];
         }
         StoredLists::Rows(rows) => rows,
@@ -109,6 +109,20 @@ fn harness_model_checks(cfg: &RouterConfig, lists: &StoredLists, now: DateTime<U
         .collect()
 }
 
+/// Why a core call failed, by kind only: never a message that could carry
+/// stored contents.
+fn error_kind(e: &CoreError) -> String {
+    match e {
+        CoreError::Io(e) => e.kind().to_string(),
+        CoreError::Storage(e) => match e.sqlite_error_code() {
+            Some(code) => format!("sqlite {code:?}"),
+            None => "storage error".to_string(),
+        },
+        CoreError::AlreadyRunning(_) => "held by another process".to_string(),
+        _ => "unexpected error".to_string(),
+    }
+}
+
 /// Every stored model list, read without taking the data-dir lock (the
 /// router may be running).
 fn stored_model_lists(data_dir: &Path) -> StoredLists {
@@ -116,9 +130,92 @@ fn stored_model_lists(data_dir: &Path) -> StoredLists {
         Ok(None) => StoredLists::Missing,
         Ok(Some(db)) => match db.list_discovered_models() {
             Ok(rows) => StoredLists::Rows(rows),
-            Err(_) => StoredLists::Unreadable,
+            Err(e) => {
+                let at = db.path().unwrap_or(data_dir).display().to_string();
+                StoredLists::Unreadable(format!("{at}: {}", error_kind(&e)))
+            }
         },
-        Err(_) => StoredLists::Unreadable,
+        Err(e) => {
+            StoredLists::Unreadable(format!("under {}: {}", data_dir.display(), error_kind(&e)))
+        }
+    }
+}
+
+/// The single-writer lock: free, held by a running router (fine), or not
+/// usable at all (worth a look: the router would fail the same way).
+fn lock_check(data_dir: &Path) -> Check {
+    const NAME: &str = "single_writer_lock";
+    match DataDirLock::acquire(data_dir) {
+        Ok(lock) => {
+            drop(lock);
+            check(NAME, true, "no other instance is running")
+        }
+        Err(e @ CoreError::AlreadyRunning(_)) => check(NAME, true, format!("in use: {e}")),
+        Err(e) => warning(
+            NAME,
+            format!(
+                "could not use the lockfile {}: {}",
+                data_dir.join(LOCK_FILE).display(),
+                error_kind(&e)
+            ),
+        ),
+    }
+}
+
+/// Where the master key comes from. Reads only an existing key source; an
+/// unreadable key path is a warning, never "will be created".
+fn vault_check(cfg: &RouterConfig, data_dir: &Path, env_key: Option<String>) -> Check {
+    const NAME: &str = "vault_key";
+    if let Some(v) = env_key.filter(|v| !v.trim().is_empty()) {
+        return match MasterKey::decode(&v) {
+            Ok(_) => check(NAME, true, "from PILL_ROUTER_MASTER_KEY"),
+            Err(e) => check(NAME, false, e.to_string()),
+        };
+    }
+    let layout = pill_router_core::layout::DataLayout::of(data_dir);
+    // Pre-layout location second; moved into `private/` on next start.
+    let mut keyfile = None;
+    for candidate in [layout.master_key_path(), data_dir.join("master.key")] {
+        // `NotFound` is "no"; any other failure (e.g. permission denied) is
+        // an error, never a silent "no".
+        match candidate.try_exists() {
+            Ok(true) => {
+                keyfile = Some(candidate);
+                break;
+            }
+            Ok(false) => {}
+            Err(e) => {
+                return warning(
+                    NAME,
+                    format!("could not read {}: {}", candidate.display(), e.kind()),
+                );
+            }
+        }
+    }
+    if let Some(keyfile) = keyfile {
+        return match MasterKey::load(keyfile.parent().unwrap_or(data_dir), None, None) {
+            Ok(k) => {
+                let src = match k.source() {
+                    KeySource::Keyfile(p) => format!("keyfile {}", p.display()),
+                    other => format!("{other:?}"),
+                };
+                check(NAME, true, src)
+            }
+            Err(e) => check(NAME, false, e.to_string()),
+        };
+    }
+    if cfg.vault.use_keychain {
+        check(
+            NAME,
+            true,
+            "OS keychain (created on first start if missing)",
+        )
+    } else {
+        check(
+            NAME,
+            true,
+            "keyfile will be generated (0600) on first start",
+        )
     }
 }
 
@@ -166,55 +263,9 @@ pub fn run(config_path: Option<&Path>) -> Vec<Check> {
         )),
     }
 
-    match DataDirLock::acquire(&data_dir) {
-        Ok(lock) => {
-            drop(lock);
-            out.push(check(
-                "single_writer_lock",
-                true,
-                "no other instance is running",
-            ));
-        }
-        Err(e) => out.push(check("single_writer_lock", true, format!("in use: {e}"))),
-    }
-
+    out.push(lock_check(&data_dir));
     let env_key = std::env::var(pill_router_core::vault::MASTER_KEY_ENV).ok();
-    let layout = pill_router_core::layout::DataLayout::of(&data_dir);
-    let keyfile = if layout.master_key_path().exists() {
-        layout.master_key_path()
-    } else {
-        // Pre-layout location; moved into `private/` on next start.
-        data_dir.join("master.key")
-    };
-    if let Some(v) = env_key.filter(|v| !v.trim().is_empty()) {
-        match MasterKey::decode(&v) {
-            Ok(_) => out.push(check("vault_key", true, "from PILL_ROUTER_MASTER_KEY")),
-            Err(e) => out.push(check("vault_key", false, e.to_string())),
-        }
-    } else if keyfile.exists() {
-        match MasterKey::load(keyfile.parent().unwrap_or(&data_dir), None, None) {
-            Ok(k) => {
-                let src = match k.source() {
-                    KeySource::Keyfile(p) => format!("keyfile {}", p.display()),
-                    other => format!("{other:?}"),
-                };
-                out.push(check("vault_key", true, src));
-            }
-            Err(e) => out.push(check("vault_key", false, e.to_string())),
-        }
-    } else if cfg.vault.use_keychain {
-        out.push(check(
-            "vault_key",
-            true,
-            "OS keychain (created on first start if missing)",
-        ));
-    } else {
-        out.push(check(
-            "vault_key",
-            true,
-            "keyfile will be generated (0600) on first start",
-        ));
-    }
+    out.push(vault_check(&cfg, &data_dir, env_key));
 
     for provider in SubscriptionProvider::ALL {
         let used = cfg.accounts.iter().any(|a| a.provider == provider);
@@ -331,10 +382,18 @@ target = { kind = "subscription_pool", provider = "antigravity", harness_model =
 
         let c = harness_model_checks(&cfg, &StoredLists::Missing, now);
         assert_eq!(one_ok(&c), "not checked: no model lists yet");
-        let c = harness_model_checks(&cfg, &StoredLists::Unreadable, now);
+        let c = harness_model_checks(
+            &cfg,
+            &StoredLists::Unreadable("under /data: permission denied".into()),
+            now,
+        );
+        assert_eq!(c.len(), 1, "{c:?}");
+        assert_eq!(c[0].name, "harness_models");
+        assert!(c[0].ok && c[0].warn, "{c:?}");
+        assert_eq!(status_label(&c[0]), "warn");
         assert_eq!(
-            one_ok(&c),
-            "not checked: could not read the stored model lists"
+            c[0].detail,
+            "not checked: could not read the stored model lists (under /data: permission denied)"
         );
 
         // Stale lists only: nothing can be concluded.
@@ -422,9 +481,213 @@ target = {{ kind = \"subscription_pool\", provider = \"antigravity\", accounts =
             vec![b'x'; 4096],
         )
         .unwrap();
+        match stored_model_lists(dir.path()) {
+            StoredLists::Unreadable(cause) => {
+                assert!(cause.contains(&dir.path().display().to_string()), "{cause}");
+                assert!(cause.contains("NotADatabase"), "{cause}");
+                // Kind only: nothing of the file's contents.
+                assert!(!cause.contains("xxxx"), "{cause}");
+            }
+            other => panic!("expected Unreadable, got {other:?}"),
+        }
+    }
+
+    /// Restores `path` to `mode` on drop, so a failed assert cannot leave
+    /// an undeletable temp dir behind.
+    #[cfg(unix)]
+    struct Mode<'a>(&'a Path, u32);
+
+    #[cfg(unix)]
+    impl Mode<'_> {
+        fn set(path: &Path, mode: u32) {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for Mode<'_> {
+        fn drop(&mut self) {
+            Self::set(self.0, self.1);
+        }
+    }
+
+    /// Root (or CAP_DAC_OVERRIDE) ignores modes: nothing to test there.
+    #[cfg(unix)]
+    fn ignores_modes(unreadable_dir: &Path) -> bool {
+        let ignored = std::fs::read_dir(unreadable_dir).is_ok();
+        if ignored {
+            eprintln!("skipped: running with permission overrides (root)");
+        }
+        ignored
+    }
+
+    fn no_keyfile_cfg() -> RouterConfig {
+        let mut cfg = RouterConfig::default();
+        cfg.vault.use_keychain = false;
+        cfg
+    }
+
+    #[test]
+    fn vault_check_reports_each_key_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = no_keyfile_cfg();
+        let c = vault_check(&cfg, dir.path(), None);
+        assert!(c.ok && !c.warn, "{c:?}");
+        assert_eq!(c.detail, "keyfile will be generated (0600) on first start");
+        cfg.vault.use_keychain = true;
+        let c = vault_check(&cfg, dir.path(), Some("  ".into()));
+        assert!(c.ok && !c.warn, "{c:?}");
+        assert_eq!(c.detail, "OS keychain (created on first start if missing)");
+
+        let c = vault_check(&cfg, dir.path(), Some("not a key".into()));
+        assert!(!c.ok, "{c:?}");
+
+        cfg.vault.use_keychain = false;
+        drop(Database::open(dir.path()).unwrap());
+        let key = MasterKey::load(&dir.path().join("private"), None, None).unwrap();
+        let c = vault_check(&cfg, dir.path(), None);
+        assert!(c.ok && !c.warn, "{c:?}");
+        let KeySource::Keyfile(path) = key.source() else {
+            panic!("{:?}", key.source())
+        };
+        assert_eq!(c.detail, format!("keyfile {}", path.display()));
+    }
+
+    /// An unreadable `private/` is a warning naming the path and the
+    /// cause, never "will be generated" or "created on first start".
+    #[cfg(unix)]
+    #[test]
+    fn vault_check_warns_when_private_cannot_be_read() {
+        let dir = tempfile::tempdir().unwrap();
+        drop(Database::open(dir.path()).unwrap());
+        let private = dir.path().join("private");
+        let mut cfg = no_keyfile_cfg();
+        let (plain, keychain, skipped) = {
+            let _restore = Mode(&private, 0o700);
+            Mode::set(&private, 0o000);
+            let skipped = ignores_modes(&private);
+            let plain = vault_check(&cfg, dir.path(), None);
+            cfg.vault.use_keychain = true;
+            let keychain = vault_check(&cfg, dir.path(), None);
+            (plain, keychain, skipped)
+        };
+        if skipped {
+            return;
+        }
+        let want = format!(
+            "could not read {}: permission denied",
+            private.join("master.key").display()
+        );
+        for c in [&plain, &keychain] {
+            assert!(c.ok && c.warn, "{c:?}");
+            assert_eq!(status_label(c), "warn");
+            assert_eq!(c.detail, want);
+        }
+        eprintln!(
+            "checked: vault_key {} · {}",
+            status_label(&plain),
+            plain.detail
+        );
+        // Readable again: the plain answer is back.
+        cfg.vault.use_keychain = false;
+        let c = vault_check(&cfg, dir.path(), None);
+        assert!(c.ok && !c.warn, "{c:?}");
+    }
+
+    #[test]
+    fn lock_check_tells_a_running_router_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = lock_check(dir.path());
+        assert!(c.ok && !c.warn, "{c:?}");
+        assert_eq!(c.detail, "no other instance is running");
+
+        let held = DataDirLock::acquire(dir.path()).unwrap();
+        let c = lock_check(dir.path());
+        assert!(c.ok && !c.warn, "{c:?}");
+        assert!(c.detail.starts_with("in use: "), "{}", c.detail);
+        assert!(c.detail.contains(LOCK_FILE), "{}", c.detail);
+        drop(held);
+    }
+
+    /// A lockfile that cannot be opened is a warning, not "in use".
+    #[cfg(unix)]
+    #[test]
+    fn lock_check_warns_when_the_lockfile_cannot_be_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        drop(DataDirLock::acquire(dir.path()).unwrap());
+        let lockfile = dir.path().join(LOCK_FILE);
+        let (c, skipped) = {
+            let _restore = Mode(&lockfile, 0o600);
+            Mode::set(&lockfile, 0o000);
+            // A mode-0 file opens only with permission overrides.
+            let skipped = std::fs::File::open(&lockfile).is_ok();
+            if skipped {
+                eprintln!("skipped: running with permission overrides (root)");
+            }
+            (lock_check(dir.path()), skipped)
+        };
+        if skipped {
+            return;
+        }
+        assert!(c.ok && c.warn, "{c:?}");
+        assert_eq!(status_label(&c), "warn");
+        assert_eq!(
+            c.detail,
+            format!(
+                "could not use the lockfile {}: permission denied",
+                lockfile.display()
+            )
+        );
+        eprintln!(
+            "checked: single_writer_lock {} · {}",
+            status_label(&c),
+            c.detail
+        );
+        // Usable again: free.
+        assert_eq!(
+            lock_check(dir.path()).detail,
+            "no other instance is running"
+        );
+    }
+
+    /// An unreadable `private/` makes the stored lists unreadable (with
+    /// where and why), and the harness check a warning.
+    #[cfg(unix)]
+    #[test]
+    fn stored_lists_under_an_unreadable_private_dir_warn() {
+        let dir = tempfile::tempdir().unwrap();
+        drop(Database::open(dir.path()).unwrap());
+        let private = dir.path().join("private");
+        let (lists, skipped) = {
+            let _restore = Mode(&private, 0o700);
+            Mode::set(&private, 0o000);
+            (stored_model_lists(dir.path()), ignores_modes(&private))
+        };
+        if skipped {
+            return;
+        }
+        let cause = match &lists {
+            StoredLists::Unreadable(cause) => cause.clone(),
+            other => panic!("expected Unreadable, got {other:?}"),
+        };
+        assert_eq!(
+            cause,
+            format!("under {}: permission denied", dir.path().display())
+        );
+        let cfg = RouterConfig::parse(ROUTED).unwrap();
+        let c = harness_model_checks(&cfg, &lists, Utc::now());
+        assert_eq!(c.len(), 1, "{c:?}");
+        assert!(c[0].ok && c[0].warn, "{c:?}");
+        eprintln!(
+            "checked: harness_models {} · {}",
+            status_label(&c[0]),
+            c[0].detail
+        );
+        // Readable again: no lists yet, but readable.
         assert!(matches!(
             stored_model_lists(dir.path()),
-            StoredLists::Unreadable
+            StoredLists::Rows(_)
         ));
     }
 
