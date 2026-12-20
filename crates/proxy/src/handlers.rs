@@ -139,10 +139,34 @@ async fn dispatch(
             CodexClientHeaders::default()
         },
         error_caller,
+        client_product: client_product(lookup),
         caller,
         body: value,
     };
     handle(&state, ctx).await
+}
+
+/// Longest product token [`client_product`] keeps.
+const MAX_CLIENT_PRODUCT_LEN: usize = 64;
+
+/// The client's product token for log lines: the User-Agent's first token
+/// (`codex_cli_rs/0.179.0` of `codex_cli_rs/0.179.0 (Mac OS 15.1; arm64)
+/// iTerm.app/3.5`), else the Codex `originator` header. Never the rest of
+/// the User-Agent (OS, terminal, host details). `None` when neither is
+/// sent, or the token is longer than [`MAX_CLIENT_PRODUCT_LEN`] or holds
+/// anything but ASCII letters, digits and `._+-/` (no log injection, no
+/// free text).
+fn client_product(header: impl Fn(&str) -> Option<String>) -> Option<String> {
+    let token = |v: String| {
+        let t = v.split_whitespace().next()?;
+        (t.len() <= MAX_CLIENT_PRODUCT_LEN
+            && t.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._+-/".contains(&b)))
+        .then(|| t.to_string())
+    };
+    header("user-agent")
+        .and_then(token)
+        .or_else(|| header("originator").and_then(token))
 }
 
 async fn messages(
@@ -251,4 +275,60 @@ fn no_store(body: impl serde::Serialize) -> Response {
     r.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     r
+}
+
+#[cfg(test)]
+mod tests {
+    use super::client_product;
+
+    fn product(headers: &[(&str, &str)]) -> Option<String> {
+        client_product(|name: &str| {
+            headers
+                .iter()
+                .find(|(k, _)| *k == name)
+                .map(|(_, v)| v.to_string())
+        })
+    }
+
+    #[test]
+    fn keeps_only_the_user_agent_product_token() {
+        let ua =
+            "codex_cli_rs/0.179.0 (Mac OS 15.1.1; arm64) iTerm.app/3.5.10 (codex_exec; 0.179.0)";
+        assert_eq!(
+            product(&[("user-agent", ua), ("originator", "codex_exec")]).as_deref(),
+            Some("codex_cli_rs/0.179.0")
+        );
+        assert_eq!(
+            product(&[("user-agent", "claude-cli/2.1.3 (external, cli)")]).as_deref(),
+            Some("claude-cli/2.1.3")
+        );
+    }
+
+    #[test]
+    fn falls_back_to_the_originator() {
+        assert_eq!(
+            product(&[("originator", "codex_cli_rs")]).as_deref(),
+            Some("codex_cli_rs")
+        );
+        // An unusable User-Agent token does not hide a usable originator.
+        assert_eq!(
+            product(&[("user-agent", "x=1;y"), ("originator", "my_app")]).as_deref(),
+            Some("my_app")
+        );
+    }
+
+    #[test]
+    fn drops_free_text_and_overlong_tokens() {
+        assert_eq!(product(&[]), None);
+        assert_eq!(product(&[("user-agent", "   ")]), None);
+        assert_eq!(product(&[("user-agent", "a\"b=c")]), None);
+        assert_eq!(product(&[("user-agent", "Mozilla/5.0\u{1b}[31m")]), None);
+        let long = format!("{}/1.0", "x".repeat(64));
+        assert_eq!(product(&[("user-agent", &long)]), None);
+        let max = "y".repeat(64);
+        assert_eq!(
+            product(&[("user-agent", &max)]).as_deref(),
+            Some(max.as_str())
+        );
+    }
 }

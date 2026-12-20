@@ -216,6 +216,9 @@ pub struct RequestCtx {
     pub client_headers: CodexClientHeaders,
     /// The request's non-identifying caller class, for error rows.
     pub error_caller: ErrorCaller,
+    /// The client's product token (`name/version`, never the full
+    /// User-Agent; see `handlers::client_product`), for log lines only.
+    pub client_product: Option<String>,
 }
 
 impl RequestCtx {
@@ -3835,7 +3838,10 @@ impl<'a> Engine<'a> {
     /// `upstream` body that decoded to nothing at all is logged as a
     /// "non-API 2xx response", so a search for empty completions does not
     /// count login or error pages; a harness stream is always an empty
-    /// completion (see [`empty_log_label`]).
+    /// completion (see [`empty_log_label`]). The caller is named only by
+    /// its session's [`session_tag`] and its product token, so a client
+    /// that re-sends the same request can be told apart; never by its raw
+    /// session key or full User-Agent.
     fn log_empty(&self, t: &Target<'_>, info: &EmptyInfo, from: &'static str) {
         let body_kind = if from == "harness" {
             "events"
@@ -3843,6 +3849,8 @@ impl<'a> Engine<'a> {
             body_label(info.body_kind)
         };
         tracing::warn!(
+            session = %session_tag(self.ctx.session.as_ref()),
+            client_product = self.ctx.client_product.as_deref().unwrap_or("-"),
             target = %t.key,
             model = %self.plan.model,
             decoded = info.decoded,
@@ -6237,6 +6245,16 @@ fn harness_failure_scoped_to_model(
             .any(|id| cfg.account(id).is_some_and(|a| a.provider == provider)),
         RouteSource::Discovered { .. } | RouteSource::Explicit => false,
     }
+}
+
+/// A session as log lines name it: the first 12 hex characters of its
+/// key's SHA-256 (as [`log_affinity`] logs it), never the key; `-` without
+/// one.
+fn session_tag(session: Option<&SessionKey>) -> String {
+    session.map_or_else(
+        || "-".to_string(),
+        |s| session_hash(&s.value)[..12].to_string(),
+    )
 }
 
 /// Structured, redacted log of a session's routing decision: the session is
