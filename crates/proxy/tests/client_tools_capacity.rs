@@ -13,7 +13,7 @@ use axum::Router;
 use axum::body::Bytes;
 use axum::http::HeaderMap;
 use axum::routing::post;
-use chrono::{Duration, Utc};
+use chrono::{Duration, SubsecRound, Utc};
 use common::*;
 use pill_router_core::catalog::{DiscoveredModel, DiscoveredSourceKind};
 use pill_router_core::quota::{AccountQuota, BucketKey, BucketKind, QuotaBucket};
@@ -272,12 +272,26 @@ fn without_until(body: &str) -> String {
     out
 }
 
+/// The error type of a capacity `503`: a dry pool's (its message names when
+/// capacity returns) is an `api_error` to an Anthropic client, so Claude
+/// Code honours its `x-should-retry: false`; any other is `overloaded_error`.
+fn dry_pool_error_type(body: &str) -> &'static str {
+    let v: Value = serde_json::from_str(body).unwrap_or_else(|_| panic!("{body}"));
+    let anthropic = v["type"] == "error";
+    if anthropic && without_until(body) != body {
+        "api_error"
+    } else {
+        "overloaded_error"
+    }
+}
+
 /// A retryable 503 for client tools while the tool-capable targets are out:
 /// the ledger records a local `no_capacity` naming `target` (and
 /// `ledger_reason`), while the client text names only the requested model,
 /// never the target, its id or why it is out.
 fn assert_retryable_503(h: &Harness, st: u16, body: &str, target: &str, ledger_reason: &str) {
     assert_eq!(st, 503, "{body}");
+    let kind = dry_pool_error_type(body);
     let body = &without_until(body);
     assert!(
         body.contains(&format!(
@@ -286,7 +300,7 @@ fn assert_retryable_503(h: &Harness, st: u16, body: &str, target: &str, ledger_r
         )),
         "{body}"
     );
-    assert!(body.contains("overloaded_error"), "{body}");
+    assert!(body.contains(&format!("\"type\":\"{kind}\"")), "{body}");
     for private in [target, OAUTH, API, "acct:", "api:", ledger_reason] {
         assert!(!body.contains(private), "leaked `{private}`: {body}");
     }
@@ -377,6 +391,22 @@ fn assert_waits_for_the_daily_rollover(h: &Harness, hd: &HeaderMap, body: &str, 
         assert_eq!(retry_hint(hd), None, "{label}");
         let at = midnight.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
         assert!(body.contains(&format!(" until {at}")), "{label}: {body}");
+        // A dry pool's text names no target, provider or account, nor the
+        // last error that would (the ledger keeps it).
+        for private in [
+            API,
+            OAUTH,
+            SECOND,
+            "api:",
+            "acct:",
+            "DAILY_SPEND_CAP",
+            "last error",
+        ] {
+            assert!(
+                !body.contains(private),
+                "{label}: leaked `{private}`: {body}"
+            );
+        }
     } else {
         assert!(!dry, "{label}: {hd:?}");
         assert!(retry_hint(hd).is_some(), "{label}: {hd:?}");
@@ -438,13 +468,37 @@ async fn the_client_tools_503_names_when_a_tool_capable_target_frees_up() {
     assert_eq!(rec.count(), 1);
     assert_eq!(retry_hint(&hd), Some((5, 5000)));
 
-    // Locked an hour: past the cap, no hint.
-    let (anthropic, _, _) = anthropic_mock().await;
-    let h = harness(&anthropic, true, None);
-    lock(&h, "acct:oauth-acct", LockKind::Transient, PRIVATE_REASON);
+    // Locked an hour: past the cap, no hint. The pool is dry: told not to
+    // retry, with the time the lock ends (rounded up to the second).
+    let (anthropic, rec, _) = anthropic_mock().await;
+    let h = on_clock(&anthropic);
+    let now = h.router.now();
+    let end = now + Duration::hours(1) + Duration::milliseconds(250);
+    h.router.locks().observe_rejection(
+        "acct:oauth-acct",
+        LockKind::Transient,
+        now,
+        end,
+        PRIVATE_REASON,
+    );
     let (st, hd, body) = ask(&h).await;
     assert_retryable_503(&h, st, &body, "acct:oauth-acct", PRIVATE_REASON);
     assert_eq!(retry_hint(&hd), None);
+    assert_eq!(
+        hd.get("x-should-retry").map(|v| v.to_str().unwrap()),
+        Some("false")
+    );
+    let at = (end + Duration::nanoseconds(999_999_999))
+        .trunc_subsecs(0)
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    assert!(
+        body.contains(&format!(
+            "no capacity for `{MODEL}` with client-side `tools` until {at}: every target \
+             that can run them is exhausted or locked for now"
+        )),
+        "{body}"
+    );
+    assert_eq!(rec.count(), 0);
 }
 
 #[tokio::test]

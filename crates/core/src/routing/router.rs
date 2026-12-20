@@ -441,11 +441,22 @@ impl RouteError {
     /// caller asked for (which may be an alias), never the resolved route
     /// name; `Display` keeps the resolved name for operator diagnostics.
     pub fn client_message(&self, requested_model: &str) -> String {
+        self.client_message_until(requested_model, None)
+    }
+
+    /// [`Self::client_message`], naming when capacity returns (`until`,
+    /// already formatted for the client) for a pool that stays dry past the
+    /// router's retry hint.
+    pub fn client_message_until(&self, requested_model: &str, until: Option<&str>) -> String {
         match self {
             RouteError::UnknownModel(m) => format!("unknown model `{m}`"),
-            RouteError::NoCapacity { .. } => format!(
-                "no capacity for `{requested_model}`: every tier is exhausted or ineligible"
-            ),
+            RouteError::NoCapacity { .. } => {
+                let until = until.map(|t| format!(" until {t}")).unwrap_or_default();
+                format!(
+                    "no capacity for `{requested_model}`{until}: every tier is exhausted or \
+                     ineligible"
+                )
+            }
         }
     }
 }
@@ -2229,6 +2240,13 @@ mod tests {
             "no capacity for `public-alias`: every tier is exhausted or ineligible"
         );
         assert!(!client.contains("canonical-secret"), "{client}");
+        let dry = e.client_message_until("public-alias", Some("2026-12-20T21:00:16Z"));
+        assert_eq!(
+            dry,
+            "no capacity for `public-alias` until 2026-12-20T21:00:16Z: every tier is \
+             exhausted or ineligible"
+        );
+        assert!(!dry.contains("canonical-secret"), "{dry}");
         // Operator diagnostics keep the resolved route name.
         let operator = e.to_string();
         assert!(operator.contains("canonical-secret"), "{operator}");

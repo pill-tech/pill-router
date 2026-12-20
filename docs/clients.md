@@ -71,17 +71,22 @@ a $0 spend cap counts as unavailable for good, like a disabled one. A real quota
 still locks the account and fails over. If no harness is set up, or the harness also fails, the
 usual lock and failover apply.
 
-**When no account can serve.** The router's own `503` (`overloaded_error`) says whether to retry:
+**When no target can serve.** The router's own `503` on a chat endpoint says whether to retry. A
+target is an account or an API provider; the first row that applies wins:
 
 | Pool state | Status | Headers | Message |
 | --- | --- | --- | --- |
-| First account back within 5 minutes | `503` | `Retry-After`, `retry-after-ms` | unchanged |
-| Dry pool: every account back only at a known time over 5 minutes away | `503` | `x-should-retry: false`, no `Retry-After` | names the time, e.g. ``no capacity for `<model>` until 2026-12-20T21:00:16Z`` |
-| Any account may be back at any moment (no known reset) | `503` | none | unchanged |
+| Nothing comes back by itself (every target disabled, resting, broken or signed out) | `503` | none | unchanged |
+| A target may be back at any moment (no known reset, or it failed without a lock) | `503` | none | unchanged |
+| The first target back within 5 minutes | `503` | `Retry-After`, `retry-after-ms` | unchanged |
+| Dry pool: every target that can come back does so at a known time, the first over 5 minutes away | `503` | `x-should-retry: false`, no `Retry-After` | names the time, e.g. ``no capacity for `<model>` until 2026-12-20T21:00:16Z`` |
 
 A pool known to be dry for longer than 5 minutes tells any client or gateway not to retry, and when
-capacity returns. Clients built on the Anthropic or OpenAI SDKs stop on `x-should-retry: false` and
-show the message.
+capacity returns. The Anthropic and OpenAI SDKs' built-in retry stops on `x-should-retry: false`
+and shows the message. To an Anthropic client (`/v1/messages`) this `503`'s error type is
+`api_error`, not `overloaded_error`: Claude Code retries any `overloaded_error` whatever the header
+says, but stops on this one. Other clients with their own retry logic may still retry. Web search
+(`/v1/alpha/search`) keeps its retryable `503`.
 
 | Client | Models | MCP |
 | --- | --- | --- |

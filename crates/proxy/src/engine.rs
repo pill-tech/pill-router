@@ -6306,20 +6306,23 @@ pub(crate) fn dry_pool_until(
 fn capacity_returns_at(t: DateTime<Utc>) -> String {
     let whole = t.with_nanosecond(0).unwrap_or(t);
     let up = if whole < t {
-        whole + ChronoDuration::seconds(1)
+        whole
+            .checked_add_signed(ChronoDuration::seconds(1))
+            .unwrap_or(whole)
     } else {
         whole
     };
     up.to_rfc3339_opts(SecondsFormat::Secs, true)
 }
 
-/// The router's own retryable `503` `overloaded_error` for a pool with no
-/// capacity now (plan-time, client-side tools, media, every target failed).
-/// `message` gets the time capacity returns when the pool is dry for longer
-/// than [`LOCAL_RETRY_AFTER_MAX_SECS`] ([`dry_pool_until`]): then the answer
-/// carries `x-should-retry: false` and no `Retry-After`. Otherwise it
-/// carries the usual hint, if any ([`local_retry_after`]). The status and
-/// error type never change.
+/// The router's own `503` for a pool with no capacity now (plan-time,
+/// client-side tools, media, every target failed). `message` gets the time
+/// capacity returns when the pool is dry for longer than
+/// [`LOCAL_RETRY_AFTER_MAX_SECS`] ([`dry_pool_until`]): then the answer says
+/// not to retry (`x-should-retry: false`, no `Retry-After`), and its error
+/// type is `api_error` for an Anthropic client. Otherwise it is a retryable
+/// `overloaded_error` with the usual hint, if any ([`local_retry_after`]).
+/// The status is always `503`.
 fn local_capacity_503(
     client: ApiDialect,
     earliest: Option<DateTime<Utc>>,
@@ -6328,12 +6331,14 @@ fn local_capacity_503(
 ) -> Response {
     let until = dry_pool_until(earliest, now);
     let text = message(until.map(capacity_returns_at).as_deref());
-    let mut resp = error_response(
-        client,
-        StatusCode::SERVICE_UNAVAILABLE,
-        "overloaded_error",
-        &text,
-    );
+    // Claude Code retries any `overloaded_error` before it reads
+    // `x-should-retry`, so a dry pool's Anthropic answer is an `api_error`.
+    let kind = if until.is_some() && client == ApiDialect::AnthropicMessages {
+        "api_error"
+    } else {
+        "overloaded_error"
+    };
+    let mut resp = error_response(client, StatusCode::SERVICE_UNAVAILABLE, kind, &text);
     if until.is_some() {
         resp.headers_mut().insert(
             header::HeaderName::from_static("x-should-retry"),
@@ -6637,15 +6642,22 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
                     && (!ctx.endpoint.is_json_passthrough()
                         || target_takes_json_passthrough(&cfg, k))
             });
-            return local_capacity_503(client, floor.earliest(), state.router.now(), |until| {
-                match until {
-                    // The same wording, naming only the model asked for.
-                    Some(t) => format!(
-                        "no capacity for `{}` until {t}: every tier is exhausted or ineligible",
-                        ctx.model
-                    ),
-                    None => e.client_message(&ctx.model),
-                }
+            let (earliest, now) = (floor.earliest(), state.router.now());
+            if search {
+                // A web search keeps its retry hint and is never told not to
+                // retry: it answers as when it tried targets and failed
+                // (`search_failed_response`).
+                let mut resp = error_response(
+                    client,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "overloaded_error",
+                    &e.client_message(&ctx.model),
+                );
+                local_retry_after(&mut resp, earliest, now);
+                return resp;
+            }
+            return local_capacity_503(client, earliest, now, |until| {
+                e.client_message_until(&ctx.model, until)
             });
         }
     };
@@ -7519,8 +7531,11 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
         return resp;
     }
     local_capacity_503(client, earliest, now, |until| match until {
+        // A dry pool's text names only the model asked for and the time:
+        // never the last error, which can name a provider or an account
+        // (the ledger row keeps it).
         Some(t) => format!(
-            "no capacity for `{}` until {t}: every target failed; last error: {last}",
+            "no capacity for `{}` until {t}: every target failed",
             ctx.model
         ),
         None => format!("every target failed; last error: {last}"),

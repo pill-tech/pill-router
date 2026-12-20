@@ -1730,9 +1730,11 @@ async fn a_tried_account_counts_as_the_planner_will_see_it() {
     assert_eq!(hint(&hd), Some((40, 40000)));
 }
 
-/// 7. Waits over five minutes are no retry hint: no header at all.
+/// 7. Waits over five minutes are no retry hint: no `Retry-After` or
+///    `retry-after-ms`. Every target then waits past the cap, so the 503
+///    says `x-should-retry: false` instead (see 12a-12e).
 #[tokio::test]
-async fn waits_past_the_cap_send_no_header() {
+async fn waits_past_the_cap_send_no_hint_and_say_not_to_retry() {
     // Hard lock for the default hour.
     let e = env(&[("a", "")]);
     e.h.router
@@ -1740,15 +1742,22 @@ async fn waits_past_the_cap_send_no_header() {
     let (st, hd, body) = ask(&e.h).await;
     assert_no_capacity(st, &body);
     assert_eq!(hint(&hd), None);
+    assert_eq!(should_retry(&hd).as_deref(), Some("false"));
 
-    // Exactly the cap still counts; a second more does not.
-    for (wait, want) in [(300, Some((300, 300_000))), (301, None)] {
+    // Exactly the cap still counts and stays retryable; a second more is
+    // no hint and says not to retry.
+    for (wait, want, retry) in [
+        (300, Some((300, 300_000)), None),
+        (301, None, Some("false")),
+    ] {
         let e = env(&[("a", "")]);
         e.h.router
             .observe_rejection("acct:a", LockKind::Hard, Some(secs(wait)), None, "quota");
         let (st, hd, body) = ask(&e.h).await;
         assert_no_capacity(st, &body);
         assert_eq!(hint(&hd), want, "{wait}s");
+        assert_eq!(should_retry(&hd).as_deref(), retry, "{wait}s");
+        assert_eq!(body.contains(" until "), retry.is_some(), "{wait}s: {body}");
     }
 
     // A quota reset an hour out.
@@ -1757,6 +1766,7 @@ async fn waits_past_the_cap_send_no_header() {
     let (st, hd, body) = ask(&e.h).await;
     assert_no_capacity(st, &body);
     assert_eq!(hint(&hd), None);
+    assert_eq!(should_retry(&hd).as_deref(), Some("false"));
     assert_eq!(e.backend.calls("a"), 0);
 }
 
@@ -2309,7 +2319,9 @@ async fn images_plan_time_hint_waits_for_the_open_breaker() {
 // serve now or at an unknown time) and the first is more than 300 s away,
 // the router's own 503 says `x-should-retry: false`, sends no hint, and
 // names in its message the time capacity returns (RFC 3339 UTC, rounded up
-// to the second). Status, error type and ledger kind stay as they were.
+// to the second). Status and ledger kind stay as they were; the error type
+// too, except to an Anthropic client (`api_error`, which Claude Code does
+// not retry when told not to).
 
 /// The `x-should-retry` header, if sent (once at most).
 fn should_retry(h: &HeaderMap) -> Option<String> {
@@ -2326,16 +2338,28 @@ fn named_time(t: DateTime<Utc>) -> String {
         .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
 }
 
-/// The client message of an error body in any chat dialect.
+/// The client message of an error body in any chat dialect. Its error type
+/// is `overloaded_error`, except a dry pool's (its message names a time) to
+/// an Anthropic client: `api_error`, as Claude Code retries any
+/// `overloaded_error` whatever `x-should-retry` says.
 fn error_message(body: &str) -> String {
     let v: Value = serde_json::from_str(body).unwrap_or_else(|_| panic!("{body}"));
-    assert_eq!(v["error"]["type"], "overloaded_error", "{body}");
-    v["error"]["message"].as_str().unwrap().to_string()
+    let msg = v["error"]["message"].as_str().unwrap().to_string();
+    let anthropic = v["type"] == "error";
+    let want = if anthropic && msg.contains(" until ") {
+        "api_error"
+    } else {
+        "overloaded_error"
+    };
+    assert_eq!(v["error"]["type"], want, "{body}");
+    msg
 }
 
 /// 12a. Every account is out of quota until a reset 20 minutes out: on
 ///      every chat dialect the plan-time 503 says not to retry, sends no
 ///      hint and names the reset, naming no account or canonical model.
+///      Its error type is `api_error` on `/v1/messages`, else
+///      `overloaded_error`.
 ///      Compaction, which no Claude Code account can take, has no time at
 ///      all: today's plain 503. The ledger still says `no_capacity`.
 #[tokio::test]
@@ -2363,6 +2387,15 @@ async fn a_dry_pool_past_the_cap_says_not_to_retry_and_names_when() {
             );
         } else {
             assert_eq!(should_retry(&hd).as_deref(), Some("false"), "{path}");
+            let kind = if path == "/v1/messages" {
+                "api_error"
+            } else {
+                "overloaded_error"
+            };
+            assert!(
+                text.contains(&format!("\"type\":\"{kind}\"")),
+                "{path}: {text}"
+            );
             assert_eq!(
                 msg,
                 format!(
@@ -2402,13 +2435,18 @@ async fn a_pool_that_runs_dry_mid_request_says_not_to_retry() {
     assert_all_failed(st, &text);
     assert_eq!(should_retry(&hd).as_deref(), Some("false"));
     assert_eq!(hint(&hd), None);
-    let msg = error_message(&text);
-    let head = format!(
-        "no capacity for `{ALIAS}` until {}: every target failed; last error: ",
-        named_time(reset)
+    // Only the model asked for and the time: never the last error, which
+    // names the account (the ledger keeps it).
+    assert_eq!(
+        error_message(&text),
+        format!(
+            "no capacity for `{ALIAS}` until {}: every target failed",
+            named_time(reset)
+        )
     );
-    assert!(msg.starts_with(&head), "{msg}");
-    assert!(!text.contains(MODEL), "{text}");
+    for private in [MODEL, "dry-acct", "acct:", "claude_code", "last error"] {
+        assert!(!text.contains(private), "leaked `{private}`: {text}");
+    }
     assert_eq!(last_kind(&e.h), "all_targets_failed");
     // The next request is the plan-time one, dry alike.
     let (path, body) = chat_requests(ALIAS).remove(0);

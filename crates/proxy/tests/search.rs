@@ -430,6 +430,74 @@ async fn search_beside_a_sticky_non_responses_lead_locked_past_the_wait_is_a_502
     assert_eq!(detail.status, Some(502), "{detail:?}");
 }
 
+/// Every search-capable target locked past the router's 300 s retry hint
+/// (half an hour) at plan time: a web search keeps today's 503 (no
+/// `x-should-retry`, no time in its message), unlike a chat endpoint on
+/// the same dry pool, which says not to retry and names when.
+#[tokio::test]
+async fn a_dry_search_pool_at_plan_time_keeps_todays_503() {
+    let (oa, roa) = any_upstream().await;
+    let toml = format!(
+        r#"
+        [[api_providers]]
+        id = "oa"
+        dialect = "openai_responses"
+        base_url = "{oa}/v1"
+        [[models]]
+        model = "gpt-6-astra"
+        [[models.tiers]]
+        target = {{ kind = "api_provider_pool", providers = ["oa"] }}
+        "#
+    );
+    let clock = ManualClock::new(Utc::now());
+    let h = Harness::with(
+        &toml,
+        HarnessOpts {
+            clock: Some(Arc::new(clock)),
+            backend: None,
+        },
+    );
+    h.add_key("oa", "sk-test-search-000044");
+    h.router.observe_rejection(
+        "api:oa:gpt-6-astra",
+        LockKind::Hard,
+        Some(Duration::minutes(30)),
+        None,
+        "quota",
+    );
+
+    let (status, headers, body) = h.post("/v1/alpha/search", search_req("gpt-6-astra")).await;
+    let text = String::from_utf8_lossy(&body).to_string();
+    assert_eq!(status, 503, "{text}");
+    assert!(headers.get("x-should-retry").is_none(), "{headers:?}");
+    // Past the cap: no hint either, as before.
+    assert!(headers.get("retry-after").is_none(), "{headers:?}");
+    assert!(headers.get("retry-after-ms").is_none(), "{headers:?}");
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["error"]["type"], "overloaded_error", "{text}");
+    assert_eq!(
+        v["error"]["message"],
+        "no capacity for `gpt-6-astra`: every tier is exhausted or ineligible",
+        "{text}"
+    );
+
+    // The same dry pool on a chat endpoint fails fast.
+    let (status, headers, body) = h
+        .post(
+            "/v1/responses",
+            json!({"model": "gpt-6-astra", "input": "hi"}),
+        )
+        .await;
+    let text = String::from_utf8_lossy(&body).to_string();
+    assert_eq!(status, 503, "{text}");
+    assert_eq!(headers["x-should-retry"], "false", "{text}");
+    assert!(
+        text.contains("no capacity for `gpt-6-astra` until "),
+        "{text}"
+    );
+    assert_eq!(roa.count(), 0);
+}
+
 #[tokio::test]
 async fn search_on_a_route_that_cannot_serve_it_is_a_400() {
     let (an, ran) = any_upstream().await;

@@ -1848,6 +1848,63 @@ async fn media_and_a_stored_prompt_whose_keeper_is_locked_are_a_503() {
     assert_eq!(resp.count(), 0);
 }
 
+/// The same media 503 when the only keeper stays locked past the router's
+/// 300 s retry hint (half an hour): the pool is dry, so the 503 says
+/// `x-should-retry: false`, sends no `Retry-After`, and names when the lock
+/// ends (RFC 3339 UTC, rounded up to the second), never the provider or
+/// the lock's reason. The ledger row is unchanged.
+#[tokio::test]
+async fn media_whose_keeper_is_locked_past_the_cap_is_a_dry_503() {
+    let (chat_url, chat) = mock(chat_reply(), 0).await;
+    let (resp_url, resp) = mock(responses_reply(), 0).await;
+    let e = env(
+        ALL_ROUTE,
+        &[
+            ("chat", "openai_chat", &chat_url, ""),
+            ("resp", "openai_responses", &resp_url, ""),
+        ],
+        "",
+    );
+    let now = e.h.router.now();
+    let end = now + chrono::Duration::minutes(30) + chrono::Duration::milliseconds(250);
+    e.h.router.locks().observe_rejection(
+        "api:resp",
+        pill_router_core::routing::LockKind::Transient,
+        now,
+        end,
+        "test lock",
+    );
+    let at =
+        chrono::SubsecRound::trunc_subsecs(end + chrono::Duration::nanoseconds(999_999_999), 0)
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let sent = json!({"model": MODEL, "input": responses_input(true),
+        "prompt": {"id": "pmpt_abc", "variables": {"who": "reader"}}});
+    let (st, hd, b) = e.h.post("/v1/responses", sent).await;
+    let body = body_json(&b);
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(hd["x-should-retry"], "false", "{body}");
+    assert!(hd.get("retry-after").is_none(), "{hd:?}");
+    assert!(hd.get("retry-after-ms").is_none(), "{hd:?}");
+    assert_eq!(body["error"]["type"], "overloaded_error", "{body}");
+    assert_eq!(
+        body["error"]["message"],
+        format!(
+            "no capacity for `{MODEL}` with this request's media and stored prompt until {at}: \
+             every target that can take it is exhausted or locked for now"
+        ),
+        "{body}"
+    );
+    let text = body.to_string();
+    for private in ["api:", "resp\"", "test lock"] {
+        assert!(!text.contains(private), "leaked `{private}`: {text}");
+    }
+    let rows = errors(&e.h);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].kind, "no_capacity", "{rows:?}");
+    assert_eq!(rows[0].status, Some(503), "{rows:?}");
+    assert_eq!((chat.count(), resp.count()), (0, 0));
+}
+
 /// A reasoning item by `id` with no `encrypted_content`, as the router
 /// itself emits one for reasoning from a non-OpenAI producer: a summary,
 /// no encrypted content.
