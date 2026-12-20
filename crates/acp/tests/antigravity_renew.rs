@@ -12,7 +12,7 @@ use common::{
 };
 use parking_lot::Mutex;
 use pill_router_acp::antigravity_project::META_PROJECT_ID;
-use pill_router_acp::credentials::load_vault_credential;
+use pill_router_acp::credentials::{REFRESH_SKEW_SECS, load_vault_credential};
 use pill_router_acp::harness::{ANTIGRAVITY_TOKEN_FILE, account_home};
 use pill_router_acp::{AntigravityPoller, QuotaPoller, store_vault_credential};
 use pill_router_core::config::{AccountConfig, HarnessBinary};
@@ -601,8 +601,11 @@ fn auth_token_of(e: &Env, id: &str) -> String {
 
 /// Wait (bounded) until the vault token of `id` is inside the 300s refresh skew.
 async fn wait_until_expiring(e: &Env, id: &str) {
-    let skew = chrono::Duration::seconds(300);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let skew = chrono::Duration::seconds(REFRESH_SKEW_SECS);
+    // Ends only a test whose token never nears expiry: the wait itself is
+    // at most the margin it was renewed with.
+    let deadline = std::time::Instant::now()
+        + std::time::Duration::from_secs(EXPIRY_MARGIN_SECS.unsigned_abs() + 60);
     loop {
         let exp = load_vault_credential(&e.db, &e.vault, AG, id)
             .unwrap()
@@ -617,9 +620,29 @@ async fn wait_until_expiring(e: &Env, id: &str) {
     }
 }
 
-/// Renewals answer with a token that enters the skew about two seconds later.
+/// Renewals answer with a token that enters the skew about two seconds later
+/// (for a turn that must outlast it; tests waiting for expiry use
+/// [`expiring_soon`]).
 fn short_lived(mock: &Mock, access: &str) {
     *mock.reply.lock() = (200, json!({"access_token": access, "expires_in": 302}));
+}
+
+/// How long a token renewed by [`expiring_soon`] stays clear of the refresh
+/// skew. A harness only counts as expiring if its token was clear of the
+/// skew when it spawned (see `AcpChild::token_expiring`), and that check
+/// runs after the renewal and the process spawn: a spawn slower than this
+/// margin would leave a harness that never expires, so it is generous next
+/// to a spawn under load. The tests waiting for expiry wait this long.
+const EXPIRY_MARGIN_SECS: i64 = 20;
+
+/// Renewals answer with a token that enters the skew
+/// [`EXPIRY_MARGIN_SECS`] later, for tests that spawn a harness with it and
+/// then wait for it to near expiry ([`wait_until_expiring`]).
+fn expiring_soon(mock: &Mock, access: &str) {
+    *mock.reply.lock() = (
+        200,
+        json!({"access_token": access, "expires_in": REFRESH_SKEW_SECS + EXPIRY_MARGIN_SECS}),
+    );
 }
 
 fn long_lived(mock: &Mock, access: &str) {
@@ -744,7 +767,7 @@ async fn rejected_renewal_takes_the_account_out_of_routing_until_signin() {
 async fn idle_harness_is_retired_and_respawned_before_its_token_expires() {
     let (base, mock) = token_mock().await;
     let e = ag_env(&base);
-    short_lived(&mock, "fresh-at-1");
+    expiring_soon(&mock, "fresh-at-1");
     let exp = expiring_in(-600);
     store(&e, "expired-at", "rt-1", exp);
     write_token_file(&e, &base, "expired-at", "rt-1", exp);
@@ -778,7 +801,7 @@ async fn idle_harness_is_retired_and_respawned_before_its_token_expires() {
 async fn harness_serving_a_request_is_never_retired() {
     let (base, mock) = token_mock().await;
     let e = ag_env(&base);
-    short_lived(&mock, "fresh-at-1");
+    expiring_soon(&mock, "fresh-at-1");
     let exp = expiring_in(-600);
     store(&e, "expired-at", "rt-1", exp);
     write_token_file(&e, &base, "expired-at", "rt-1", exp);
@@ -819,7 +842,7 @@ async fn harness_serving_a_request_is_never_retired() {
 async fn router_renews_between_turns_and_replays_history() {
     let (base, mock) = token_mock().await;
     let e = ag_pool_env(&base, &["a1"]);
-    short_lived(&mock, "fresh-at-1");
+    expiring_soon(&mock, "fresh-at-1");
     store_for(&e, "a1", "expired-at", expiring_in(-600));
 
     let mut c = Client::new(e.router.clone());
@@ -852,7 +875,7 @@ async fn router_renews_between_turns_and_replays_history() {
 async fn router_keeps_a_shared_harness_while_another_turn_runs_on_it() {
     let (base, mock) = token_mock().await;
     let e = ag_pool_env(&base, &["a1"]);
-    short_lived(&mock, "fresh-at-1");
+    expiring_soon(&mock, "fresh-at-1");
     store_for(&e, "a1", "expired-at", expiring_in(-600));
     let mode = account_home(&e.data_dir(), AG, "a1").join("mock-mode");
 
