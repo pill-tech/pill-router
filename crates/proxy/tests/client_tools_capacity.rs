@@ -13,7 +13,7 @@ use axum::Router;
 use axum::body::Bytes;
 use axum::http::HeaderMap;
 use axum::routing::post;
-use chrono::{Duration, Utc};
+use chrono::{Duration, SubsecRound, Utc};
 use common::*;
 use pill_router_core::catalog::{DiscoveredModel, DiscoveredSourceKind};
 use pill_router_core::quota::{AccountQuota, BucketKey, BucketKind, QuotaBucket};
@@ -247,12 +247,52 @@ fn exhaust_five_hour(h: &Harness, id: &str) {
     h.router.quotas().upsert(q);
 }
 
+/// `body` without the ` until <RFC 3339 UTC time>` a dry pool's 503 names
+/// (the first target that can serve again is over 300 s away), so one
+/// wording check covers both answers.
+fn without_until(body: &str) -> String {
+    const STAMP: usize = "2026-12-20T21:00:16Z".len();
+    let mut out = String::with_capacity(body.len());
+    let mut rest = body;
+    while let Some(i) = rest.find(" until ") {
+        let after = &rest[i + " until ".len()..];
+        let stamp = after
+            .get(..STAMP)
+            .filter(|t| chrono::DateTime::parse_from_rfc3339(t).is_ok() && t.ends_with('Z'));
+        out.push_str(&rest[..i]);
+        match stamp {
+            Some(_) => rest = &after[STAMP..],
+            None => {
+                out.push_str(" until ");
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The error type of a capacity `503`: a dry pool's (its message names when
+/// capacity returns) is an `api_error` to an Anthropic client, so Claude
+/// Code honours its `x-should-retry: false`; any other is `overloaded_error`.
+fn dry_pool_error_type(body: &str) -> &'static str {
+    let v: Value = serde_json::from_str(body).unwrap_or_else(|_| panic!("{body}"));
+    let anthropic = v["type"] == "error";
+    if anthropic && without_until(body) != body {
+        "api_error"
+    } else {
+        "overloaded_error"
+    }
+}
+
 /// A retryable 503 for client tools while the tool-capable targets are out:
 /// the ledger records a local `no_capacity` naming `target` (and
 /// `ledger_reason`), while the client text names only the requested model,
 /// never the target, its id or why it is out.
 fn assert_retryable_503(h: &Harness, st: u16, body: &str, target: &str, ledger_reason: &str) {
     assert_eq!(st, 503, "{body}");
+    let kind = dry_pool_error_type(body);
+    let body = &without_until(body);
     assert!(
         body.contains(&format!(
             "no capacity for `{MODEL}` with client-side `tools`: every target that can run \
@@ -260,7 +300,7 @@ fn assert_retryable_503(h: &Harness, st: u16, body: &str, target: &str, ledger_r
         )),
         "{body}"
     );
-    assert!(body.contains("overloaded_error"), "{body}");
+    assert!(body.contains(&format!("\"type\":\"{kind}\"")), "{body}");
     for private in [target, OAUTH, API, "acct:", "api:", ledger_reason] {
         assert!(!body.contains(private), "leaked `{private}`: {body}");
     }
@@ -336,6 +376,44 @@ fn retry_hint(hd: &HeaderMap) -> Option<(u64, u64)> {
     }
 }
 
+/// A retryable capacity `503` whose only retry time is a reached daily
+/// cap's rollover at the next UTC midnight: the usual hint when that is at
+/// most 300 s away, else a dry pool told not to retry (`x-should-retry:
+/// false`, no hint) that names the rollover. Within a few seconds of the
+/// boundary either answer passes.
+fn assert_waits_for_the_daily_rollover(h: &Harness, hd: &HeaderMap, body: &str, label: &str) {
+    let now = h.router.now();
+    let midnight = pill_router_proxy::pool::start_of_day(now) + Duration::days(1);
+    let wait = (midnight - now).num_seconds();
+    let dry = hd.get("x-should-retry").map(|v| v.to_str().unwrap()) == Some("false");
+    if wait > 305 || (wait > 295 && dry) {
+        assert!(dry, "{label}: {hd:?}");
+        assert_eq!(retry_hint(hd), None, "{label}");
+        let at = midnight.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        assert!(body.contains(&format!(" until {at}")), "{label}: {body}");
+        // A dry pool's text names no target, provider or account, nor the
+        // last error that would (the ledger keeps it).
+        for private in [
+            API,
+            OAUTH,
+            SECOND,
+            "api:",
+            "acct:",
+            "DAILY_SPEND_CAP",
+            "last error",
+        ] {
+            assert!(
+                !body.contains(private),
+                "{label}: leaked `{private}`: {body}"
+            );
+        }
+    } else {
+        assert!(!dry, "{label}: {hd:?}");
+        assert!(retry_hint(hd).is_some(), "{label}: {hd:?}");
+        assert!(!body.contains(" until "), "{label}: {body}");
+    }
+}
+
 #[tokio::test]
 async fn the_client_tools_503_names_when_a_tool_capable_target_frees_up() {
     // On a manual clock, so the times are exact however slow the reply.
@@ -390,13 +468,37 @@ async fn the_client_tools_503_names_when_a_tool_capable_target_frees_up() {
     assert_eq!(rec.count(), 1);
     assert_eq!(retry_hint(&hd), Some((5, 5000)));
 
-    // Locked an hour: past the cap, no hint.
-    let (anthropic, _, _) = anthropic_mock().await;
-    let h = harness(&anthropic, true, None);
-    lock(&h, "acct:oauth-acct", LockKind::Transient, PRIVATE_REASON);
+    // Locked an hour: past the cap, no hint. The pool is dry: told not to
+    // retry, with the time the lock ends (rounded up to the second).
+    let (anthropic, rec, _) = anthropic_mock().await;
+    let h = on_clock(&anthropic);
+    let now = h.router.now();
+    let end = now + Duration::hours(1) + Duration::milliseconds(250);
+    h.router.locks().observe_rejection(
+        "acct:oauth-acct",
+        LockKind::Transient,
+        now,
+        end,
+        PRIVATE_REASON,
+    );
     let (st, hd, body) = ask(&h).await;
     assert_retryable_503(&h, st, &body, "acct:oauth-acct", PRIVATE_REASON);
     assert_eq!(retry_hint(&hd), None);
+    assert_eq!(
+        hd.get("x-should-retry").map(|v| v.to_str().unwrap()),
+        Some("false")
+    );
+    let at = (end + Duration::nanoseconds(999_999_999))
+        .trunc_subsecs(0)
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    assert!(
+        body.contains(&format!(
+            "no capacity for `{MODEL}` with client-side `tools` until {at}: every target \
+             that can run them is exhausted or locked for now"
+        )),
+        "{body}"
+    );
+    assert_eq!(rec.count(), 0);
 }
 
 #[tokio::test]
@@ -717,6 +819,7 @@ async fn post_messages(h: &Harness, req: Value) -> (u16, HeaderMap, String) {
 
 fn assert_plan_time_503(st: u16, body: &str) {
     assert_eq!(st, 503, "{body}");
+    let body = &without_until(body);
     assert!(
         body.contains(&format!(
             "no capacity for `{MODEL}`: every tier is exhausted or ineligible"
@@ -1148,11 +1251,8 @@ async fn after_a_claude_oauth_shape_refusal_a_paused_api_is_no_retry() {
     let (st, hd, body) = post_messages(&h, tools_request(MODEL)).await;
     assert_all_failed_503(st, &body);
     assert!(hd.get("x-pill-router-error").is_none(), "{body}");
-    assert_ne!(
-        hd.get("x-should-retry").map(|v| v.to_str().unwrap()),
-        Some("false"),
-        "{body}"
-    );
+    // Retryable (no 400), until the cap rolls over at the next UTC day.
+    assert_waits_for_the_daily_rollover(&h, &hd, &body, "reached cap");
     assert_eq!(rec.count(), 1);
 }
 
@@ -1282,11 +1382,7 @@ async fn acp_only_accounts_beside_a_reached_nonzero_cap_stay_a_retryable_503() {
     assert_all_failed_503(st, &body);
     assert!(!body.contains("not supported"), "{body}");
     assert!(hd.get("x-pill-router-error").is_none(), "{body}");
-    assert_ne!(
-        hd.get("x-should-retry").map(|v| v.to_str().unwrap()),
-        Some("false"),
-        "{body}"
-    );
+    assert_waits_for_the_daily_rollover(&h, &hd, &body, "reached cap");
     assert!(errors_of_kind(&h, "client_tools_unsupported").is_empty());
     assert_eq!(rec.count(), 0);
 }

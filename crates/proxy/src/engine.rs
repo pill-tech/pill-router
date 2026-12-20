@@ -5,7 +5,7 @@ use axum::body::Body;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
-use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, SecondsFormat, Timelike, Utc};
 use futures::StreamExt;
 use futures::stream::BoxStream;
 use pill_router_core::catalog::{DiscoveredSourceKind, RouteSource};
@@ -6243,7 +6243,8 @@ fn empty_completion_response(
 
 /// Longest wait the router names in `Retry-After` on its own 503s. A longer
 /// one (a quota reset, a long hard lock) is no retry hint, and SDKs ignore
-/// large values anyway: such a 503 carries no header at all.
+/// large values anyway: such a 503 carries no `Retry-After`. When every
+/// target waits that long, it says not to retry instead ([`dry_pool_until`]).
 pub(crate) const LOCAL_RETRY_AFTER_MAX_SECS: i64 = 300;
 
 /// `(seconds, milliseconds)` until `earliest`, both rounded up (seconds at
@@ -6285,6 +6286,73 @@ pub(crate) fn local_retry_after(
             HeaderValue::from(ms),
         );
     }
+}
+
+/// When the capacity of a dry pool returns, if the router's own 503 should
+/// tell the client not to retry: every target that can serve again does so
+/// at a known time (no `Unknown`, at least one `At`: `earliest` is
+/// [`RetryFloor::earliest`]) and the first is further away than
+/// [`LOCAL_RETRY_AFTER_MAX_SECS`], so [`local_retry_after`] would send no
+/// hint. `None` whenever it would send one, or there is no such time.
+pub(crate) fn dry_pool_until(
+    earliest: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> Option<DateTime<Utc>> {
+    earliest.filter(|t| *t > now && local_retry_after_values(Some(*t), now).is_none())
+}
+
+/// `t` as the client reads it: RFC 3339 UTC, rounded up to the whole second
+/// so it is never before capacity returns.
+fn capacity_returns_at(t: DateTime<Utc>) -> String {
+    let whole = t.with_nanosecond(0).unwrap_or(t);
+    let up = if whole < t {
+        whole
+            .checked_add_signed(ChronoDuration::seconds(1))
+            .unwrap_or(whole)
+    } else {
+        whole
+    };
+    up.to_rfc3339_opts(SecondsFormat::Secs, true)
+}
+
+/// The router's own `503` for a pool with no capacity now (plan-time,
+/// client-side tools, media, every target failed). `message` gets the time
+/// capacity returns when the pool is dry for longer than
+/// [`LOCAL_RETRY_AFTER_MAX_SECS`] ([`dry_pool_until`]): then the answer says
+/// not to retry (`x-should-retry: false`, no `Retry-After`), and its error
+/// type is `api_error` for an Anthropic client. Otherwise it is a retryable
+/// `overloaded_error` with the usual hint, if any ([`local_retry_after`]).
+/// The status is always `503`.
+fn local_capacity_503(
+    client: ApiDialect,
+    earliest: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+    message: impl FnOnce(Option<&str>) -> String,
+) -> Response {
+    let until = dry_pool_until(earliest, now);
+    let text = message(until.map(capacity_returns_at).as_deref());
+    // Claude Code retries any `overloaded_error` before it reads
+    // `x-should-retry`, so a dry pool's Anthropic answer is an `api_error`.
+    let kind = if until.is_some() && client == ApiDialect::AnthropicMessages {
+        "api_error"
+    } else {
+        "overloaded_error"
+    };
+    let mut resp = error_response(client, StatusCode::SERVICE_UNAVAILABLE, kind, &text);
+    if until.is_some() {
+        resp.headers_mut().insert(
+            header::HeaderName::from_static("x-should-retry"),
+            HeaderValue::from_static("false"),
+        );
+    } else {
+        local_retry_after(&mut resp, earliest, now);
+    }
+    resp
+}
+
+/// `" until <time>"` for a dry pool's message, else nothing.
+fn until_suffix(until: Option<&str>) -> String {
+    until.map(|t| format!(" until {t}")).unwrap_or_default()
 }
 
 /// When an attempted subscription account can serve `model` again, as the
@@ -6556,12 +6624,6 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
                 "no_capacity",
                 &e.to_string(),
             );
-            let mut resp = error_response(
-                client,
-                StatusCode::SERVICE_UNAVAILABLE,
-                "overloaded_error",
-                &e.client_message(&ctx.model),
-            );
             // Only the skipped targets that could serve this request's
             // shape (no refusal is known before any attempt): for a JSON
             // passthrough, only those that can take it.
@@ -6580,8 +6642,23 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
                     && (!ctx.endpoint.is_json_passthrough()
                         || target_takes_json_passthrough(&cfg, k))
             });
-            local_retry_after(&mut resp, floor.earliest(), state.router.now());
-            return resp;
+            let (earliest, now) = (floor.earliest(), state.router.now());
+            if search {
+                // A web search keeps its retry hint and is never told not to
+                // retry: it answers as when it tried targets and failed
+                // (`search_failed_response`).
+                let mut resp = error_response(
+                    client,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "overloaded_error",
+                    &e.client_message(&ctx.model),
+                );
+                local_retry_after(&mut resp, earliest, now);
+                return resp;
+            }
+            return local_capacity_503(client, earliest, now, |until| {
+                e.client_message_until(&ctx.model, until)
+            });
         }
     };
     log_affinity(&plan, ctx.session.as_ref());
@@ -7283,16 +7360,6 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
             "no_capacity",
             &format!("every target that can take this request's {what} is temporarily unavailable"),
         );
-        let mut resp = error_response(
-            client,
-            StatusCode::SERVICE_UNAVAILABLE,
-            "overloaded_error",
-            &format!(
-                "no capacity for `{}` with this request's {what}: every target that can take \
-                 it is exhausted or locked for now",
-                ctx.model
-            ),
-        );
         retry.merge(skipped_floor(
             state,
             &cfg,
@@ -7306,8 +7373,14 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
                     && !chain.iter().any(|c| c == k)
             },
         ));
-        local_retry_after(&mut resp, retry.earliest(), state.router.now());
-        return resp;
+        return local_capacity_503(client, retry.earliest(), state.router.now(), |until| {
+            format!(
+                "no capacity for `{}` with this request's {what}{}: every target that can take \
+                 it is exhausted or locked for now",
+                ctx.model,
+                until_suffix(until)
+            )
+        });
     }
     if tool_skips > 0 && tool_skips + tool_refusals + never_admitted + media_skips == considered {
         let tool_capable_out: Vec<_> = tool_capable_skips(&cfg, &skipped, &chain)
@@ -7327,16 +7400,6 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
             "no_capacity",
             &tool_capable_unavailable_message(&tool_capable_out),
         );
-        let mut resp = error_response(
-            client,
-            StatusCode::SERVICE_UNAVAILABLE,
-            "overloaded_error",
-            &format!(
-                "no capacity for `{}` with client-side `tools`: every target that can run \
-                 them is exhausted or locked for now",
-                ctx.model
-            ),
-        );
         // Only the targets that could run the tools (and those tried), and
         // for a compaction only those that can take it.
         retry.merge(skipped_floor(
@@ -7352,8 +7415,14 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
                         || target_takes_json_passthrough(&cfg, k))
             },
         ));
-        local_retry_after(&mut resp, retry.earliest(), state.router.now());
-        return resp;
+        return local_capacity_503(client, retry.earliest(), state.router.now(), |until| {
+            format!(
+                "no capacity for `{}` with client-side `tools`{}: every target that can run \
+                 them is exhausted or locked for now",
+                ctx.model,
+                until_suffix(until)
+            )
+        });
     }
     // Targets skipped by an out-of-credit breaker count as credit failures.
     let mut credit = *engine.credit.lock();
@@ -7416,21 +7485,6 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
     if credit.any() {
         return credit.response(client, &last);
     }
-    // The client text names only the model it asked for, never an account.
-    let message = if all_busy {
-        format!(
-            "every target for `{}` is at its concurrent session limit; retry shortly",
-            ctx.model
-        )
-    } else {
-        format!("every target failed; last error: {last}")
-    };
-    let mut resp = error_response(
-        client,
-        StatusCode::SERVICE_UNAVAILABLE,
-        "overloaded_error",
-        &message,
-    );
     // The targets the plan passed over (only those that could run the
     // request's client-side tools, if it has any, once one refused its
     // shape no Claude Code HTTP OAuth account and no account reachable only
@@ -7454,12 +7508,38 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
         },
     ));
     let now = state.router.now();
-    local_retry_after(
-        &mut resp,
-        final_retry_at(retry.earliest(), all_busy, now),
-        now,
-    );
-    resp
+    let earliest = final_retry_at(retry.earliest(), all_busy, now);
+    // The client text names only the model it asked for, never an account.
+    if all_busy || all_declined {
+        // The router's own busy and compaction answers keep their hint
+        // (the busy floor at least) and are never told not to retry.
+        let message = if all_busy {
+            format!(
+                "every target for `{}` is at its concurrent session limit; retry shortly",
+                ctx.model
+            )
+        } else {
+            format!("every target failed; last error: {last}")
+        };
+        let mut resp = error_response(
+            client,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "overloaded_error",
+            &message,
+        );
+        local_retry_after(&mut resp, earliest, now);
+        return resp;
+    }
+    local_capacity_503(client, earliest, now, |until| match until {
+        // A dry pool's text names only the model asked for and the time:
+        // never the last error, which can name a provider or an account
+        // (the ledger row keeps it).
+        Some(t) => format!(
+            "no capacity for `{}` until {t}: every target failed",
+            ctx.model
+        ),
+        None => format!("every target failed; last error: {last}"),
+    })
 }
 
 /// The retry time of the every-target-failed 503. A target that may serve
@@ -9274,6 +9354,37 @@ mod tests {
         assert_eq!(local_retry_after_values(at(cap), now), Some((300, cap)));
         assert_eq!(local_retry_after_values(at(cap + 1), now), None);
         assert_eq!(local_retry_after_values(at(3_600_000), now), None);
+    }
+
+    #[test]
+    fn a_dry_pool_starts_exactly_where_the_hint_ends() {
+        let now = Utc::now();
+        let at = |ms: i64| Some(now + ChronoDuration::milliseconds(ms));
+        let cap = LOCAL_RETRY_AFTER_MAX_SECS * 1000;
+        // Exactly one of the hint and the dry pool, past `now`.
+        for ms in [1, 999, 60_000, cap - 1, cap, cap + 1, 1_200_000, 3_600_000] {
+            let hinted = local_retry_after_values(at(ms), now).is_some();
+            let dry = dry_pool_until(at(ms), now).is_some();
+            assert!(hinted != dry, "{ms}ms: hint {hinted}, dry {dry}");
+        }
+        assert_eq!(dry_pool_until(at(cap), now), None);
+        assert_eq!(dry_pool_until(at(cap + 1), now), at(cap + 1));
+        // No time (unknown, or only never), or one already past: neither.
+        for t in [None, at(0), at(-1), at(-3_600_000)] {
+            assert_eq!(dry_pool_until(t, now), None, "{t:?}");
+        }
+    }
+
+    #[test]
+    fn capacity_returns_at_rounds_up_to_the_second_in_utc() {
+        let t = DateTime::parse_from_rfc3339("2026-12-20T21:00:16Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!(capacity_returns_at(t), "2026-12-20T21:00:16Z");
+        let late = t + ChronoDuration::milliseconds(1);
+        assert_eq!(capacity_returns_at(late), "2026-12-20T21:00:17Z");
+        let tiny = t - ChronoDuration::nanoseconds(1);
+        assert_eq!(capacity_returns_at(tiny), "2026-12-20T21:00:16Z");
     }
 
     #[test]
