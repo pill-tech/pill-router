@@ -201,3 +201,72 @@ event: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reas
 event: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
     )
 }
+
+/// Everything logged on this thread while the guard lives (all levels),
+/// `log`-crate records included (bridged as production's `init()` does).
+///
+/// One global subscriber writes each event to its own thread's capture, if
+/// any (a `#[tokio::test]` runs the router, its mocks and this test on one
+/// thread): a scoped subscriber per test is unreliable, as a parallel test
+/// can register a callsite while none is live and its cached interest then
+/// hides the event.
+#[derive(Clone, Default)]
+pub struct LogCapture(Arc<Mutex<Vec<u8>>>);
+
+thread_local! {
+    static CAPTURE: std::cell::RefCell<Option<LogCapture>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Writes to the calling thread's [`LogCapture`], else nowhere: also when
+/// the event fires while the thread's locals are torn down (`try_with`),
+/// which a process-wide subscriber can see.
+struct ThreadWriter;
+
+impl std::io::Write for ThreadWriter {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        let _ = CAPTURE.try_with(|c| {
+            if let Ok(c) = c.try_borrow()
+                && let Some(cap) = c.as_ref()
+            {
+                cap.0.lock().extend_from_slice(b);
+            }
+        });
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Ends this thread's capture.
+pub struct CaptureGuard;
+
+impl Drop for CaptureGuard {
+    fn drop(&mut self) {
+        CAPTURE.with(|c| c.borrow_mut().take());
+    }
+}
+
+impl LogCapture {
+    pub fn start() -> (Self, CaptureGuard) {
+        static GLOBAL: std::sync::Once = std::sync::Once::new();
+        GLOBAL.call_once(|| {
+            // `try_init` also installs the `log` bridge (`LogTracer`), as
+            // production's `init()` does: reqwest logs through the
+            // `log` crate.
+            tracing_subscriber::fmt()
+                .with_writer(|| ThreadWriter)
+                .with_max_level(tracing::Level::TRACE)
+                .with_ansi(false)
+                .try_init()
+                .expect("one global subscriber and log bridge");
+        });
+        let cap = Self::default();
+        CAPTURE.with(|c| *c.borrow_mut() = Some(cap.clone()));
+        (cap, CaptureGuard)
+    }
+
+    pub fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock()).to_string()
+    }
+}

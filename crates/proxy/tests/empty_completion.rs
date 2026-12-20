@@ -13,7 +13,7 @@ use axum::routing::post;
 use common::*;
 use futures::StreamExt;
 use pill_router_core::ClientFamily;
-use pill_router_core::routing::{AffinityDecision, SessionKeySource};
+use pill_router_core::routing::{AffinityDecision, SessionKeySource, session_hash};
 use pill_router_core::usage::ErrorProvenance;
 use pill_router_core::{AccountConfig, OAuthCredential, SubscriptionProvider};
 use pill_router_proxy::engine::MAX_EMPTY_COMPLETION_ATTEMPTS;
@@ -376,6 +376,81 @@ async fn empty_completion_rows_name_the_client() {
     let dump = format!("{rows:?}");
     assert!(!dump.contains("conversation-key-2"), "{dump}");
     assert!(!dump.contains("codex_cli_rs"), "{dump}");
+}
+
+/// The `empty completion from upstream` warning names its caller by the
+/// first 12 hex characters of its session key's SHA-256 and its
+/// User-Agent product token, so a client re-sending one request can be
+/// attributed; nothing logged holds the raw session key or the rest of the
+/// User-Agent.
+#[tokio::test]
+async fn the_empty_completion_warning_names_a_session_hash_and_client_product() {
+    let (cap, _guard) = LogCapture::start();
+    let up = Upstream::default();
+    let (api, _) = api_mock().await;
+    let h = oauth_harness(&up.spawn().await, &api);
+    up.set_empty(&ACCOUNTS);
+    let session = "raw-session-key-5c1e9a";
+    let ua = "codex_cli_rs/0.179.0 (Mac OS 15.1.1; arm64) iTerm.app/3.5.10 (codex_exec; 0.179.0)";
+    let (st, _, body) = h
+        .post_with(
+            "/v1/messages",
+            json!({"model": OPUS, "max_tokens": 8, "stream": true,
+                   "messages": [{"role": "user", "content": "hi"}]}),
+            &[("user-agent", ua), ("x-session-id", session)],
+        )
+        .await;
+    assert_eq!(st.as_u16(), 502, "{}", String::from_utf8_lossy(&body));
+    let logs = cap.text();
+    let warns: Vec<&str> = logs
+        .lines()
+        .filter(|l| l.contains("WARN") && l.contains("empty completion from upstream"))
+        .collect();
+    assert_eq!(warns.len(), MAX_EMPTY_COMPLETION_ATTEMPTS, "{logs}");
+    let tag = format!("session={}", &session_hash(session)[..12]);
+    for l in &warns {
+        assert!(l.contains(&tag), "{l}");
+        assert!(l.contains("client_product=\"codex_cli_rs/0.179.0\""), "{l}");
+    }
+    assert!(!logs.contains(session), "{logs}");
+    for rest in ["Mac OS", "arm64", "iTerm.app", "codex_exec"] {
+        assert!(!logs.contains(rest), "{rest} in {logs}");
+    }
+}
+
+/// A harness empty completion is logged the same way; a request with no
+/// User-Agent or `originator` names no client product.
+#[tokio::test]
+async fn the_harness_empty_completion_warning_names_a_session_hash() {
+    let (cap, _guard) = LogCapture::start();
+    let (api, _) = api_mock().await;
+    let h = acp_harness(&api, AcpBackend::with_empty(&["a"]));
+    let ua = "opencode/1.0.0 (linux; x64) bun/1.2";
+    let (st, _, body) = h
+        .post_with(
+            "/v1/chat/completions",
+            json!({"model": OPUS, "stream": true,
+                   "messages": [{"role": "user", "content": "hi"}]}),
+            &[("x-session-id", "acp-1"), ("user-agent", ua)],
+        )
+        .await;
+    let body = String::from_utf8_lossy(&body);
+    assert_eq!(st, 200, "{body}");
+    let logs = cap.text();
+    let warn = logs
+        .lines()
+        .find(|l| l.contains("WARN") && l.contains("empty completion from harness"))
+        .unwrap_or_else(|| panic!("no warning in {logs}"));
+    assert!(
+        warn.contains(&format!("session={}", &session_hash("acp-1")[..12])),
+        "{warn}"
+    );
+    assert!(warn.contains("client_product=\"opencode/1.0.0\""), "{warn}");
+    // neither the raw session key nor the rest of the User-Agent, anywhere
+    assert!(!logs.contains("acp-1"), "{logs}");
+    for rest in [ua, "(linux; x64)", "bun/1.2"] {
+        assert!(!logs.contains(rest), "{rest} in {logs}");
+    }
 }
 
 #[tokio::test]
