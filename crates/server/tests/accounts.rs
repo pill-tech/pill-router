@@ -3,78 +3,8 @@
 
 mod common;
 
-use axum::Json;
-use axum::routing::{get as route_get, post};
 use common::*;
-use parking_lot::Mutex;
 use serde_json::{Value, json};
-use std::sync::Arc;
-
-/// Mock Anthropic OAuth endpoints. `tier` is the profile's rate-limit tier;
-/// `None` makes the profile endpoint fail.
-async fn mock_anthropic(tier: Arc<Mutex<Option<String>>>) -> String {
-    let app = axum::Router::new()
-        .route(
-            "/oauth/token",
-            post(|| async {
-                Json(json!({
-                    "access_token": "at-signin-test",
-                    "refresh_token": "rt-signin-test",
-                    "expires_in": 3600
-                }))
-            }),
-        )
-        .route(
-            "/api/oauth/usage",
-            route_get(|| async {
-                Json(json!({
-                    "five_hour": {"utilization": 5, "resets_at": "2030-01-01T05:00:00Z"},
-                    "seven_day": {"utilization": 20, "resets_at": "2030-01-07T00:00:00Z"}
-                }))
-            }),
-        )
-        .route(
-            "/api/oauth/profile",
-            route_get(move || {
-                let tier = tier.lock().clone();
-                async move {
-                    match tier {
-                        Some(t) => (
-                            axum::http::StatusCode::OK,
-                            Json(json!({"organization": {"rate_limit_tier": t}})),
-                        ),
-                        None => (
-                            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                            Json(json!({"error": "unavailable"})),
-                        ),
-                    }
-                }
-            }),
-        );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    });
-    format!("http://{addr}")
-}
-
-async fn with_mock(h: &Harness) -> Arc<Mutex<Option<String>>> {
-    let tier = Arc::new(Mutex::new(Some("default_claude_max_5x".to_string())));
-    let base = mock_anthropic(tier.clone()).await;
-    h.services
-        .config
-        .update(|c| {
-            c.pollers.anthropic_base_url = base.clone();
-            c.signin.claude_code = Some(pill_router_core::config::SigninProviderConfig {
-                token_url: Some(format!("{base}/oauth/token")),
-                ..Default::default()
-            });
-            Ok(())
-        })
-        .unwrap();
-    tier
-}
 
 async fn listed(h: &Harness, id: &str) -> Value {
     let r = send(&h.app, get("/api/accounts", &[])).await;
