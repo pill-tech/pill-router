@@ -3609,6 +3609,46 @@ async fn harness_notices_reach_only_clients_that_declared_them() {
 }
 
 #[tokio::test]
+async fn a_notice_for_a_dead_sink_is_never_replayed_to_the_next_client() {
+    let e = env("strict_priority");
+    e.set_mode("a1", "fast_mode_off");
+    // Client A takes notices; its writer dies while its connection lives on.
+    let mut a = Client::new(e.router.clone());
+    a.call(
+        "initialize",
+        json!({"protocolVersion": 1, "clientCapabilities": {"session": {"notices": {}}}}),
+    )
+    .await
+    .unwrap();
+    let (sid, _) = a.new_session().await;
+    let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    drop(std::mem::replace(&mut a.rx, rx));
+    // The harness sends its notice (and its reply) with no live sink.
+    a.prompt(&sid, "first").await.unwrap();
+    // Client B, which never declared notices, takes the session over.
+    let mut b = Client::new(e.router.clone());
+    b.call(
+        "initialize",
+        json!({"protocolVersion": 1, "clientCapabilities": {}}),
+    )
+    .await
+    .unwrap();
+    b.prompt(&sid, "second").await.unwrap();
+    let msgs = b.drain();
+    // The ordinary updates were kept for it; the notice was not.
+    let texts = chunk_texts(&msgs);
+    assert!(texts.iter().any(|t| t == "echo: first"), "{texts:?}");
+    assert!(texts.iter().any(|t| t == "echo: second"), "{texts:?}");
+    assert!(
+        msgs.iter()
+            .all(|m| m["params"]["update"]["sessionUpdate"] != "notice"),
+        "{msgs:?}"
+    );
+    // A's connection still lives (its opt-in never lapsed).
+    drop(a);
+}
+
+#[tokio::test]
 async fn codex_warnings_reach_only_clients_that_declared_notices() {
     let mut cfg = pill_router_core::RouterConfig::parse(
         r#"

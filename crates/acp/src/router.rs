@@ -3466,46 +3466,98 @@ fn log_notice(account_id: &str, model: &str, update: &Value) {
 /// At most `max` characters of `text` as one plain line for a log: ANSI
 /// escape sequences dropped (CSI, and OSC / DCS / SOS / PM / APC with their
 /// payloads, in 7- and 8-bit forms), bidi controls dropped, other control
-/// characters (newlines included) turned into spaces.
+/// characters and line breaks (newlines, U+2028, U+2029) turned into spaces.
+///
+/// Bounded so a stray byte never eats ordinary text: a control string ends
+/// at BEL, ST (`ESC \`, U+009C), CAN, SUB or any other ESC (which then
+/// starts the next sequence), as in ECMA-48; an 8-bit control-string
+/// introducer with no such terminator anywhere after it, or an 8-bit CSI
+/// not followed by a well-formed sequence (parameter bytes, intermediate
+/// bytes, one final byte), is a plain control character (a space). The
+/// 7-bit forms (`ESC ]`, `ESC [`) are unambiguous: an unterminated string
+/// runs to the end of the text, a malformed CSI drops its `ESC [` alone.
 fn plain_line(text: &str, max: usize) -> String {
-    /// Skip a control string's payload up to its terminator: BEL, ST
-    /// (`ESC \`, U+009C) or the end of the text.
-    fn skip_string(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
-        while let Some(c) = chars.next() {
-            match c {
-                '\u{7}' | '\u{9c}' => return,
-                '\u{1b}' if chars.next_if_eq(&'\\').is_some() => return,
-                _ => {}
+    type Chars<'a> = std::iter::Peekable<std::str::CharIndices<'a>>;
+    fn ends_string(c: char) -> bool {
+        matches!(c, '\u{7}' | '\u{9c}' | '\u{18}' | '\u{1a}' | '\u{1b}')
+    }
+    /// Skip a control string's payload up to and including its terminator
+    /// (or to the end of the text); an ESC other than `ESC \` ends it but is
+    /// left for the caller.
+    fn skip_string(chars: &mut Chars<'_>) {
+        while let Some(&(_, c)) = chars.peek() {
+            if c == '\u{1b}' {
+                let mut ahead = chars.clone();
+                ahead.next();
+                if ahead.next_if(|&(_, n)| n == '\\').is_some() {
+                    *chars = ahead;
+                }
+                return;
+            }
+            chars.next();
+            if ends_string(c) {
+                return;
             }
         }
     }
-    fn skip_csi(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
-        for f in chars.by_ref() {
-            if ('\u{40}'..='\u{7e}').contains(&f) {
-                break;
-            }
-        }
+    /// `chars` past the well-formed CSI sequence at its head, if one is.
+    fn csi_end<'a>(chars: &Chars<'a>) -> Option<Chars<'a>> {
+        let mut it = chars.clone();
+        while it
+            .next_if(|&(_, c)| ('\u{30}'..='\u{3f}').contains(&c))
+            .is_some()
+        {}
+        while it
+            .next_if(|&(_, c)| ('\u{20}'..='\u{2f}').contains(&c))
+            .is_some()
+        {}
+        it.next_if(|&(_, c)| ('\u{40}'..='\u{7e}').contains(&c))?;
+        Some(it)
     }
+    // An 8-bit introducer at a byte offset past this has no terminator.
+    let last_end = text.rfind(ends_string);
     let mut out = String::new();
     let mut count = 0;
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
+    let mut chars = text.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
         if count >= max {
             break;
         }
-        match c {
-            '\u{1b}' => match chars.next() {
-                Some('[') => skip_csi(&mut chars),
-                Some(']' | 'P' | 'X' | '^' | '_') => skip_string(&mut chars),
-                _ => {}
-            },
-            '\u{9b}' => skip_csi(&mut chars),
-            '\u{90}' | '\u{98}' | '\u{9d}' | '\u{9e}' | '\u{9f}' => skip_string(&mut chars),
-            c if is_bidi_control(c) => {}
-            c => {
-                out.push(if c.is_control() { ' ' } else { c });
-                count += 1;
+        let shown = match c {
+            '\u{1b}' => {
+                match chars.next().map(|(_, n)| n) {
+                    Some('[') => {
+                        if let Some(rest) = csi_end(&chars) {
+                            chars = rest;
+                        }
+                    }
+                    Some(']' | 'P' | 'X' | '^' | '_') => skip_string(&mut chars),
+                    _ => {}
+                }
+                None
             }
+            '\u{9b}' => match csi_end(&chars) {
+                Some(rest) => {
+                    chars = rest;
+                    None
+                }
+                None => Some(' '),
+            },
+            '\u{90}' | '\u{98}' | '\u{9d}' | '\u{9e}' | '\u{9f}' => {
+                if last_end.is_some_and(|e| e > i) {
+                    skip_string(&mut chars);
+                    None
+                } else {
+                    Some(' ')
+                }
+            }
+            '\u{2028}' | '\u{2029}' => Some(' '),
+            c if is_bidi_control(c) => None,
+            c => Some(if c.is_control() { ' ' } else { c }),
+        };
+        if let Some(c) = shown {
+            out.push(c);
+            count += 1;
         }
     }
     out
@@ -3735,6 +3787,54 @@ mod tests {
         assert_eq!(plain_line("a\u{9b}31mb", 200), "ab");
         // Any other escape drops one character, as before.
         assert_eq!(plain_line("a\u{1b}=b", 200), "ab");
+    }
+
+    #[test]
+    fn logged_notice_text_keeps_text_after_a_stray_8_bit_introducer() {
+        // No terminator after it: a plain control (a space), never the
+        // rest of the line.
+        for c in ['\u{90}', '\u{98}', '\u{9d}', '\u{9e}', '\u{9f}'] {
+            assert_eq!(
+                plain_line(&format!("Fast{c}mode off"), 200),
+                "Fast mode off",
+                "{c:?}"
+            );
+        }
+        // A terminator before it does not count.
+        assert_eq!(plain_line("a\u{7}b\u{9d}c d", 200), "a b c d");
+        // An 8-bit CSI with no well-formed sequence after it.
+        assert_eq!(plain_line("a\u{9b}\u{e9}t\u{e9}", 200), "a \u{e9}t\u{e9}");
+        assert_eq!(plain_line("a\u{9b}12", 200), "a 12");
+        assert_eq!(plain_line("a\u{9b}", 200), "a ");
+        // Terminated, the 8-bit forms are still dropped whole.
+        assert_eq!(plain_line("a\u{9d}0;t\u{7}b", 200), "ab");
+        assert_eq!(plain_line("a\u{9b}1;31mb", 200), "ab");
+        // A 7-bit CSI that is not well-formed drops its `ESC [` alone.
+        assert_eq!(plain_line("a\u{1b}[\u{e9}t\u{e9}", 200), "a\u{e9}t\u{e9}");
+        // The space stands for one character of the bound.
+        assert_eq!(plain_line("\u{9d}abc", 2), " a");
+    }
+
+    #[test]
+    fn logged_notice_control_strings_end_at_can_sub_and_any_escape() {
+        for end in ['\u{18}', '\u{1a}'] {
+            assert_eq!(plain_line(&format!("a\u{1b}]0;t{end}b"), 200), "ab");
+            assert_eq!(plain_line(&format!("a\u{9d}0;t{end}b"), 200), "ab");
+            assert_eq!(plain_line(&format!("a\u{1b}P1{end}b"), 200), "ab");
+        }
+        // Any other ESC ends the string and starts the next sequence.
+        assert_eq!(plain_line("a\u{1b}]0;t\u{1b}[31mb", 200), "ab");
+        assert_eq!(plain_line("a\u{9d}t\u{1b}[1mb c", 200), "ab c");
+        assert_eq!(plain_line("a\u{1b}]0;t\u{1b}=b c", 200), "ab c");
+        assert_eq!(plain_line("a\u{1b}_x\u{1b}]0;y\u{7}b", 200), "ab");
+    }
+
+    #[test]
+    fn logged_notice_text_turns_unicode_line_breaks_into_spaces() {
+        assert_eq!(
+            plain_line("Fast\u{2028}mode\u{2029}off\u{85}now", 200),
+            "Fast mode off now"
+        );
     }
 
     #[test]
