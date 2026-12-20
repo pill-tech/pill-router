@@ -251,41 +251,45 @@ pub fn override_for<'m>(map: &'m ModalityOverrides, model: &str) -> Option<&'m [
 /// else the legacy pair (text and images, [`ModalitySource::Static`]).
 /// A configured set always includes text.
 ///
-/// An ACP harness ([`SubTransport::Acp`]) reads only its own
-/// `[subscriptions.<p>.acp_input_modalities]` table for media beyond the
-/// legacy pair: the route's list can still take images away from it, never
-/// add a kind (deny by default, per transport).
+/// An ACP harness ([`SubTransport::Acp`]) is verified by its own
+/// `[subscriptions.<p>.acp_input_modalities]` table. With no match there it
+/// falls back to the W1 chain (the provider's `input_modalities` table,
+/// else the route's list) cut to text and images: an unchanged W1 config
+/// routes images to the harness exactly as W1 did, and that chain never
+/// adds a kind (deny by default, per transport).
 pub fn verified(cfg: &RouterConfig, target: TargetRef<'_>, model: &str) -> Verified {
+    let config = |list: &[Modality], acp: bool| {
+        let mut set = ModalitySet::of(list).with(Modality::Text);
+        if acp {
+            set = set.intersect(ModalitySet::LEGACY);
+        }
+        Verified {
+            set,
+            source: ModalitySource::Config,
+        }
+    };
+    let acp = matches!(target, TargetRef::Subscription(_, SubTransport::Acp));
     let overrides = match target {
         TargetRef::Api(id) => cfg.api_provider(id).map(|p| &p.input_modalities),
-        TargetRef::Subscription(p, SubTransport::HttpOauth) => {
-            cfg.subscriptions.get(&p).map(|s| &s.input_modalities)
-        }
-        TargetRef::Subscription(p, SubTransport::Acp) => {
-            cfg.subscriptions.get(&p).map(|s| &s.acp_input_modalities)
+        TargetRef::Subscription(p, transport) => {
+            let s = cfg.subscriptions.get(&p);
+            if transport == SubTransport::Acp
+                && let Some(list) = s.and_then(|s| override_for(&s.acp_input_modalities, model))
+            {
+                return config(list, false);
+            }
+            s.map(|s| &s.input_modalities)
         }
     };
     if let Some(list) = overrides.and_then(|o| override_for(o, model)) {
-        return Verified {
-            set: ModalitySet::of(list).with(Modality::Text),
-            source: ModalitySource::Config,
-        };
+        return config(list, acp);
     }
     let route = cfg
         .route(model)
         .filter(|r| r.model == model)
         .and_then(|r| r.input_modalities.as_deref());
     match route {
-        Some(list) => {
-            let mut set = ModalitySet::of(list).with(Modality::Text);
-            if matches!(target, TargetRef::Subscription(_, SubTransport::Acp)) {
-                set = set.intersect(ModalitySet::LEGACY);
-            }
-            Verified {
-                set,
-                source: ModalitySource::Config,
-            }
-        }
+        Some(list) => config(list, acp),
         None => Verified {
             set: ModalitySet::LEGACY,
             source: ModalitySource::Static,
@@ -501,16 +505,17 @@ target = { kind = "subscription_pool", provider = "claude_code" }
         let ag = SubscriptionProvider::Antigravity;
         let oauth = |p, m| verified(&cfg, TargetRef::Subscription(p, SubTransport::HttpOauth), m);
         let acp = |p, m| verified(&cfg, TargetRef::Subscription(p, SubTransport::Acp), m);
-        // HTTP OAuth keeps its table; the harness never inherits it.
+        // HTTP OAuth keeps its table; the harness falls back to it (no
+        // `acp_input_modalities` entry) cut to text and images: never pdf.
         assert_eq!(
             oauth(cc, "claude-x").set.names(),
             vec!["text", "image", "pdf"]
         );
-        // The route's list never adds a kind to a harness ...
         let v = acp(cc, "claude-x");
-        assert_eq!(v.set.names(), vec!["text"]);
+        assert_eq!(v.set.names(), vec!["text", "image"]);
         assert_eq!(v.source, ModalitySource::Config);
-        // ... but can still take images away; no list at all is legacy.
+        // The route's list never adds a kind to a harness but can still
+        // take images away; no list at all is legacy.
         assert_eq!(acp(cc, "no-images").set.names(), vec!["text"]);
         assert_eq!(acp(cc, "other").set, ModalitySet::LEGACY);
         assert_eq!(acp(cc, "other").source, ModalitySource::Static);
@@ -521,6 +526,54 @@ target = { kind = "subscription_pool", provider = "claude_code" }
             vec!["text", "image", "video"]
         );
         assert_eq!(acp(ag, "claude-y").set, ModalitySet::LEGACY);
+    }
+
+    /// With no `acp_input_modalities` entry a harness reads W1's chain
+    /// (the provider table, else the route's list) cut to text and images,
+    /// so an unchanged W1 config routes images to it exactly as W1 did.
+    #[test]
+    fn a_harness_without_its_own_entry_keeps_the_w1_chain() {
+        let cfg = RouterConfig::parse(
+            r#"
+[subscriptions.claude_code.input_modalities]
+"no-img-*" = ["text", "pdf"]
+"img-*" = ["text", "image", "pdf", "audio", "video", "file"]
+
+[subscriptions.claude_code.acp_input_modalities]
+"img-acp" = ["text", "pdf"]
+
+[[models]]
+model = "img-1"
+input_modalities = ["text"]
+[[models.tiers]]
+target = { kind = "subscription_pool", provider = "claude_code" }
+
+[[models]]
+model = "plain"
+input_modalities = ["text", "image", "pdf"]
+[[models.tiers]]
+target = { kind = "subscription_pool", provider = "claude_code" }
+"#,
+        )
+        .expect("config");
+        let acp = |m| {
+            verified(
+                &cfg,
+                TargetRef::Subscription(SubscriptionProvider::ClaudeCode, SubTransport::Acp),
+                m,
+            )
+        };
+        // Table without image: images stay away from the harness (W1).
+        assert_eq!(acp("no-img-1").set.names(), vec!["text"]);
+        // Table with image, route list without: the table wins (W1).
+        assert_eq!(acp("img-1").set.names(), vec!["text", "image"]);
+        // No table entry: the route's list, still cut to text and images.
+        assert_eq!(acp("plain").set.names(), vec!["text", "image"]);
+        // The harness's own entry wins outright, with no image here.
+        assert_eq!(acp("img-acp").set.names(), vec!["text", "pdf"]);
+        for m in ["no-img-1", "img-1", "plain"] {
+            assert!(acp(m).set.is_subset_of(ModalitySet::LEGACY), "{m}");
+        }
     }
 
     #[test]

@@ -451,12 +451,15 @@ pub fn api_part(
 
 /// The first media part of `req` that `wire` can neither take nor get
 /// fetched to inline bytes first (a URL part on a "prefetch" cell is taken
-/// as mapped: the build after the fetch decides). For a check before any
-/// credential or fetch; the build itself is the authority.
+/// as mapped: the build after the fetch decides). Media in an assistant
+/// turn is unmapped on every API wire but Gemini, as the builders rule.
+/// For a check before any credential or fetch; the build itself is the
+/// authority.
 pub fn precheck(
     wire: MediaWire,
     req: &crate::canonical::CanonicalRequest,
 ) -> Result<(), BuildError> {
+    let assistant_media = matches!(wire, MediaWire::Api(d) if d != ApiDialect::GeminiNative);
     for m in &req.messages {
         for p in &m.content {
             let ContentPart::Media {
@@ -467,6 +470,9 @@ pub fn precheck(
             else {
                 continue;
             };
+            if assistant_media && m.role == crate::canonical::Role::Assistant {
+                return Err(unmapped(*kind));
+            }
             if matches!(source, MediaSource::Url { .. }) && needs_prefetch(wire, *kind) {
                 continue;
             }
@@ -699,6 +705,142 @@ mod tests {
         assert!(crate::dialect::scan_media(A, &body).opaque);
     }
 
+    /// The scan's `nested` / `file_ids` / `opaque` flags, per client wire:
+    /// media the parsers flatten to text (tool results, system and
+    /// developer content) are nested; file ids are noted by provider; an
+    /// image by file id is opaque.
+    #[test]
+    fn scan_flags_per_wire() {
+        use crate::canonical::FileProviderSet;
+        use crate::dialect::{MediaShape, scan_media};
+        use ApiDialect::{AnthropicMessages as A, OpenaiChat as C, OpenaiResponses as R};
+        let du = format!("data:application/pdf;base64,{PDF}");
+        let chat_file = json!({"type": "file", "file": {"file_data": du, "filename": "a.pdf"}});
+        let resp_file = json!({"type": "input_file", "file_data": du, "filename": "a.pdf"});
+        let doc = json!({"type": "document",
+            "source": {"type": "base64", "media_type": "application/pdf", "data": PDF}});
+        let pdf = ModalitySet::of(&[Modality::Pdf]);
+        let nested = MediaShape {
+            kinds: pdf,
+            nested: pdf,
+            inline_bytes: 9,
+            ..MediaShape::default()
+        };
+        let top = MediaShape {
+            kinds: pdf,
+            inline_bytes: 9,
+            ..MediaShape::default()
+        };
+        let rows: Vec<(ApiDialect, Value, MediaShape)> = vec![
+            // Chat: `tool`, `system` and `developer` messages are nested; a
+            // user message is not.
+            (
+                C,
+                json!({"model": "m", "messages": [
+                {"role": "assistant", "content": null,
+                 "tool_calls": [{"id": "t1", "type": "function",
+                                 "function": {"name": "f", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": "t1", "content": [chat_file]}]}),
+                nested,
+            ),
+            (
+                C,
+                json!({"model": "m", "messages": [
+                {"role": "system", "content": [chat_file]},
+                {"role": "user", "content": "q"}]}),
+                nested,
+            ),
+            (
+                C,
+                json!({"model": "m", "messages": [
+                {"role": "developer", "content": [chat_file]},
+                {"role": "user", "content": "q"}]}),
+                nested,
+            ),
+            (C, chat(chat_file.clone()), top),
+            // Responses: a `function_call_output`'s output and a `system` /
+            // `developer` message (typed or not) are nested.
+            (
+                R,
+                json!({"model": "m", "input": [
+                {"type": "function_call", "call_id": "t1", "name": "f", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "t1", "output": [resp_file]}]}),
+                nested,
+            ),
+            (
+                R,
+                json!({"model": "m", "input": [
+                {"role": "system", "content": [resp_file]},
+                {"role": "user", "content": "q"}]}),
+                nested,
+            ),
+            (
+                R,
+                json!({"model": "m", "input": [
+                {"type": "message", "role": "developer", "content": [resp_file]},
+                {"role": "user", "content": "q"}]}),
+                nested,
+            ),
+            (R, responses(resp_file.clone()), top),
+            // Anthropic: a `tool_result` and the top-level `system` are nested.
+            (
+                A,
+                json!({"model": "m", "max_tokens": 10, "messages": [{"role": "user",
+                "content": [{"type": "tool_result", "tool_use_id": "t1", "content": [doc]}]}]}),
+                nested,
+            ),
+            (
+                A,
+                json!({"model": "m", "max_tokens": 10, "system": [doc],
+                "messages": [{"role": "user", "content": "q"}]}),
+                nested,
+            ),
+            (A, anthropic(doc.clone()), top),
+        ];
+        for (wire, body, want) in rows {
+            let got = scan_media(wire, &body);
+            assert_eq!(got, want, "{wire:?} {body}");
+            assert_eq!(got.passthrough_only(), want != top, "{wire:?} {body}");
+        }
+
+        // File ids: noted by provider, never opaque for a file container.
+        let openai = FileProviderSet::default().with(FileProvider::Openai);
+        for (wire, body) in [
+            (
+                C,
+                chat(json!({"type": "file", "file": {"file_id": "file-x", "filename": "a.pdf"}})),
+            ),
+            (
+                R,
+                responses(json!({"type": "input_file", "file_id": "file-x", "filename": "a.pdf"})),
+            ),
+        ] {
+            let got = scan_media(wire, &body);
+            assert_eq!(got.file_ids, openai, "{wire:?}");
+            assert_eq!(got.kinds, pdf, "{wire:?}");
+            assert!(!got.opaque && !got.passthrough_only(), "{wire:?}");
+            assert!(!got.is_empty(), "{wire:?}");
+        }
+        // A Responses image by file id: opaque, and pinned to its provider.
+        let got = scan_media(
+            R,
+            &responses(json!({"type": "input_image", "file_id": "file-i"})),
+        );
+        assert!(got.opaque && got.passthrough_only());
+        assert_eq!(got.file_ids, openai);
+        assert_eq!(got.kinds, ModalitySet::of(&[Modality::Image]));
+        // Anthropic `document` by file id: pinned, not opaque.
+        let got = scan_media(
+            A,
+            &anthropic(json!({"type": "document", "source": {"type": "file", "file_id": "f"}})),
+        );
+        assert_eq!(
+            got.file_ids,
+            FileProviderSet::default().with(FileProvider::Anthropic)
+        );
+        assert!(!got.opaque);
+    }
+
     #[test]
     fn non_base64_media_data_urls_are_refused() {
         let req = parse_request(
@@ -898,13 +1040,22 @@ mod tests {
                 }),
                 "{d:?}"
             );
+            // The precheck (before any OAuth credential) agrees.
+            assert_eq!(
+                precheck(MediaWire::Api(d), &req),
+                Err(BuildError::MediaUnmapped {
+                    kind: MediaKind::Pdf
+                }),
+                "{d:?}"
+            );
         }
         assert!(build_request(ApiDialect::GeminiNative, &req, "m").is_ok());
+        assert!(precheck(MediaWire::Api(ApiDialect::GeminiNative), &req).is_ok());
     }
 
     /// The client parts of `kind` from `source` (`b64`, `url` or `id`)
     /// each wire can express, carrying `needle` (the payload, URL or id).
-    fn client_bodies(kind: MediaKind, source: &str) -> Vec<(ApiDialect, Value, &'static str)> {
+    fn client_parts(kind: MediaKind, source: &str) -> Vec<(ApiDialect, Value, &'static str)> {
         let (mt, data) = match kind {
             MediaKind::Pdf => ("application/pdf", PDF),
             MediaKind::Audio => ("audio/wav", WAV),
@@ -930,159 +1081,315 @@ mod tests {
             (MediaKind::Audio, "b64") => {
                 let a =
                     json!({"type": "input_audio", "input_audio": {"data": data, "format": "wav"}});
-                out.push((C, chat(a.clone()), data));
-                out.push((R, responses(a), data));
+                out.push((C, a.clone(), data));
+                out.push((R, a, data));
             }
             (MediaKind::Video, "b64") => out.push((
                 C,
-                chat(json!({"type": "video_url", "video_url": {"url": du}})),
+                json!({"type": "video_url", "video_url": {"url": du}}),
                 data,
             )),
             (MediaKind::Video, "url") => out.push((
                 C,
-                chat(json!({"type": "video_url", "video_url": {"url": url}})),
+                json!({"type": "video_url", "video_url": {"url": url}}),
                 url,
             )),
             (_, "b64") => {
                 out.push((
                     C,
-                    chat(json!({"type": "file", "file": {"file_data": du, "filename": name}})),
+                    json!({"type": "file", "file": {"file_data": du, "filename": name}}),
                     data,
                 ));
                 out.push((
                     R,
-                    responses(json!({"type": "input_file", "file_data": du, "filename": name})),
+                    json!({"type": "input_file", "file_data": du, "filename": name}),
                     data,
                 ));
             }
             (_, "url") => {
-                out.push((
-                    R,
-                    responses(json!({"type": "input_file", "file_url": url})),
-                    url,
-                ));
+                out.push((R, json!({"type": "input_file", "file_url": url}), url));
             }
             (_, "id") => {
                 out.push((
                     C,
-                    chat(json!({"type": "file", "file": {"file_id": "file-x", "filename": name}})),
+                    json!({"type": "file", "file": {"file_id": "file-x", "filename": name}}),
                     "file-x",
                 ));
                 out.push((
                     R,
-                    responses(json!({"type": "input_file", "file_id": "file-x", "filename": name})),
+                    json!({"type": "input_file", "file_id": "file-x", "filename": name}),
                     "file-x",
                 ));
-                out.push((A, anthropic(json!({"type": "document", "source": {"type": "file", "file_id": "file_y"}})), "file_y"));
+                out.push((
+                    A,
+                    json!({"type": "document", "source": {"type": "file", "file_id": "file_y"}}),
+                    "file_y",
+                ));
             }
             _ => {}
         }
         if source == "b64" {
             out.push((
                 A,
-                anthropic(json!({"type": "document",
-                "source": {"type": "base64", "media_type": mt, "data": data}})),
+                json!({"type": "document",
+                "source": {"type": "base64", "media_type": mt, "data": data}}),
                 data,
             ));
         }
         if (kind, source) == (MediaKind::Pdf, "url") {
             out.push((
                 A,
-                anthropic(json!({"type": "document", "source": {"type": "url", "url": url}})),
+                json!({"type": "document", "source": {"type": "url", "url": url}}),
                 url,
             ));
         }
         out
     }
 
-    /// Never a silent drop: for every client wire × upstream wire (and the
-    /// ACP prompt, with and without caps) × kind × source, the body built
-    /// either holds the media (after the router's prefetch where the cell
-    /// says so) or the target is skipped (`MediaUnmapped`). No third
-    /// outcome.
+    /// Where a media part sits in a client body.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Place {
+        User,
+        System,
+        Developer,
+        Tool,
+        Assistant,
+    }
+
+    impl Place {
+        const ALL: [Place; 5] = [
+            Place::User,
+            Place::System,
+            Place::Developer,
+            Place::Tool,
+            Place::Assistant,
+        ];
+
+        /// Content the parsers flatten to text (tool results, system and
+        /// developer content): passthrough only (ruling W2-R2).
+        fn flattened(self) -> bool {
+            matches!(self, Place::System | Place::Developer | Place::Tool)
+        }
+    }
+
+    /// A `client` body with `part` at `place` beside a user "q" (none when
+    /// the wire has no such place: Anthropic has no developer role).
+    fn client_body(client: ApiDialect, place: Place, part: Value) -> Option<Value> {
+        let q = json!({"role": "user", "content": "q"});
+        Some(match (client, place) {
+            (_, Place::User) => match client {
+                ApiDialect::OpenaiChat => chat(part),
+                ApiDialect::OpenaiResponses => responses(part),
+                _ => anthropic(part),
+            },
+            (ApiDialect::OpenaiChat, Place::System | Place::Developer) => {
+                let role = if place == Place::System {
+                    "system"
+                } else {
+                    "developer"
+                };
+                json!({"model": "m", "messages": [{"role": role, "content": [part]}, q]})
+            }
+            (ApiDialect::OpenaiChat, Place::Tool) => json!({"model": "m", "messages": [q,
+                {"role": "assistant", "content": null, "tool_calls": [{"id": "t1",
+                    "type": "function", "function": {"name": "f", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": "t1", "content": [part]}]}),
+            (ApiDialect::OpenaiChat, Place::Assistant) => json!({"model": "m", "messages": [q,
+                {"role": "assistant", "content": [part]}]}),
+            (ApiDialect::OpenaiResponses, Place::System | Place::Developer) => {
+                let role = if place == Place::System {
+                    "system"
+                } else {
+                    "developer"
+                };
+                json!({"model": "m", "input": [{"role": role, "content": [part]}, q]})
+            }
+            (ApiDialect::OpenaiResponses, Place::Tool) => json!({"model": "m", "input": [q,
+                {"type": "function_call", "call_id": "t1", "name": "f", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "t1", "output": [part]}]}),
+            (ApiDialect::OpenaiResponses, Place::Assistant) => json!({"model": "m", "input": [q,
+                {"type": "message", "role": "assistant", "content": [part]}]}),
+            (_, Place::System) => json!({"model": "m", "max_tokens": 10, "system": [part],
+                "messages": [q]}),
+            (_, Place::Tool) => json!({"model": "m", "max_tokens": 10, "messages": [q,
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "t1", "name": "f", "input": {}}]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "t1", "content": [part]}]}]}),
+            (_, Place::Assistant) => json!({"model": "m", "max_tokens": 10, "messages": [q,
+                {"role": "assistant", "content": [part]}]}),
+            (_, Place::Developer) => return None,
+        })
+    }
+
+    /// One target per upstream wire (every kind verified, file ids opted
+    /// in) and three ACP harnesses (no caps, every cap, audio only).
+    const PROPERTY_CFG: &str = r#"
+[[api_providers]]
+id = "chat"
+dialect = "openai_chat"
+base_url = "http://127.0.0.1:9"
+file_ids = true
+
+[[api_providers]]
+id = "resp"
+dialect = "openai_responses"
+base_url = "http://127.0.0.1:9"
+file_ids = true
+
+[[api_providers]]
+id = "anth"
+dialect = "anthropic_messages"
+base_url = "http://127.0.0.1:9"
+file_ids = true
+
+[[api_providers]]
+id = "gem"
+dialect = "gemini_native"
+base_url = "http://127.0.0.1:9"
+
+[[accounts]]
+id = "ag-none"
+provider = "antigravity"
+
+[[accounts]]
+id = "ag-full"
+provider = "antigravity"
+
+[[accounts]]
+id = "ag-audio"
+provider = "antigravity"
+
+[subscriptions.antigravity.acp_input_modalities]
+"*" = ["text", "image", "pdf", "audio", "video", "file"]
+
+[[models]]
+model = "m"
+input_modalities = ["text", "image", "pdf", "audio", "video", "file"]
+[[models.tiers]]
+target = { kind = "api_provider_pool", providers = ["chat", "resp", "anth", "gem"] }
+[[models.tiers]]
+target = { kind = "subscription_pool", provider = "antigravity" }
+"#;
+
+    /// Never a silent drop, checked against the original body: for every
+    /// client wire × place (user, system/developer, tool, assistant) ×
+    /// upstream wire (and an ACP harness with and without caps) × kind ×
+    /// source, a target the router plans ([`crate::media::can_carry`] on
+    /// [`crate::dialect::scan_media`] of the body as sent) either gets a
+    /// built body holding every media payload of that original body (after
+    /// the router's prefetch where the cell says so), or the build skips it
+    /// (`MediaUnmapped`). A target not planned is skipped too; same-dialect
+    /// passthrough sends the body verbatim. No third outcome.
     #[test]
     fn never_a_silent_drop() {
+        use crate::dialect::scan_media;
+        use crate::media::{can_carry, passes_through};
         use base64::Engine as _;
+        use pill_router_core::RouterConfig;
+        use pill_router_core::modality::PromptCapsBoard;
+        let cfg = RouterConfig::parse(PROPERTY_CFG).unwrap();
+        let board = PromptCapsBoard::new();
+        let all_caps = PromptCaps {
+            image: true,
+            audio: true,
+            embedded_context: true,
+        };
+        let audio_caps = PromptCaps {
+            image: true,
+            audio: true,
+            embedded_context: false,
+        };
+        board.set("ag-none", PromptCaps::default());
+        board.set("ag-full", all_caps);
+        board.set("ag-audio", audio_caps);
+        let targets: Vec<(&str, MediaWire)> = vec![
+            ("api:chat", MediaWire::Api(ApiDialect::OpenaiChat)),
+            ("api:resp", MediaWire::Api(ApiDialect::OpenaiResponses)),
+            ("api:anth", MediaWire::Api(ApiDialect::AnthropicMessages)),
+            ("api:gem", MediaWire::Api(ApiDialect::GeminiNative)),
+            ("acct:ag-none", MediaWire::Acp(PromptCaps::default())),
+            ("acct:ag-full", MediaWire::Acp(all_caps)),
+            ("acct:ag-audio", MediaWire::Acp(audio_caps)),
+        ];
         let fetched = b"%PDF-fetched-bytes";
         let fetched_b64 = base64::engine::general_purpose::STANDARD.encode(fetched);
-        let caps = [
-            PromptCaps::default(),
-            PromptCaps {
-                image: true,
-                audio: true,
-                embedded_context: true,
-            },
-            PromptCaps {
-                image: true,
-                audio: true,
-                embedded_context: false,
-            },
-        ];
-        let mut wires: Vec<MediaWire> = [
-            ApiDialect::OpenaiChat,
-            ApiDialect::OpenaiResponses,
-            ApiDialect::AnthropicMessages,
-            ApiDialect::GeminiNative,
-        ]
-        .into_iter()
-        .map(MediaWire::Api)
-        .collect();
-        wires.extend(caps.into_iter().map(MediaWire::Acp));
-        let mut checked = 0;
-        let mut mapped = 0;
+        let (mut checked, mut mapped, mut unmapped, mut unplanned) = (0, 0, 0, 0);
         for kind in MediaKind::ALL {
             for source in ["b64", "url", "id"] {
-                for (client, body, needle) in client_bodies(kind, source) {
-                    let parsed = parse_request(client, &body).unwrap();
-                    for wire in &wires {
-                        let mut req = parsed.clone();
-                        // The router's prefetch: a URL on a prefetch cell
-                        // becomes the fetched bytes.
-                        let mut needle = needle.to_string();
-                        for (_, k, src) in req.media_mut() {
-                            if matches!(src, MediaSource::Url { .. }) && needs_prefetch(*wire, k) {
-                                let media_type = match k {
-                                    MediaKind::Pdf => "application/pdf",
-                                    MediaKind::Audio => "audio/wav",
-                                    MediaKind::Video => "video/mp4",
-                                    MediaKind::File => "application/zip",
-                                };
-                                *src = b64(media_type, &fetched_b64);
-                                needle = fetched_b64.clone();
-                            }
-                        }
-                        let built = match wire {
-                            MediaWire::Api(d) => build_request(*d, &req, "m"),
-                            MediaWire::Acp(c) => acp_prompt_for_test(&req, *c),
+                for (client, part, needle) in client_parts(kind, source) {
+                    for place in Place::ALL {
+                        let Some(body) = client_body(client, place, part.clone()) else {
+                            continue;
                         };
-                        checked += 1;
-                        match built {
-                            Ok(v) => {
-                                let text = v.to_string();
-                                assert!(
-                                    text.contains(&needle) || text.contains("hello doc"),
-                                    "dropped: {client:?} → {wire:?} {kind:?} {source}: {text}"
-                                );
-                                assert!(text.contains('q'), "{client:?} → {wire:?}");
-                                mapped += 1;
+                        // What the router plans on: the body as sent.
+                        let shape = scan_media(client, &body);
+                        assert!(
+                            shape.kinds.contains(kind.modality())
+                                || source == "id" && client == ApiDialect::AnthropicMessages,
+                            "{client:?} {place:?} {kind:?} {source}: {shape:?}"
+                        );
+                        assert!(body.to_string().contains(needle));
+                        for (key, wire) in &targets {
+                            checked += 1;
+                            let at = format!("{client:?} {place:?} → {key} {kind:?} {source}");
+                            if passes_through(&cfg, client, key) {
+                                continue; // the original body, verbatim
                             }
-                            Err(BuildError::MediaUnmapped { kind: k }) => {
-                                // The kind of the part as parsed (an
-                                // Anthropic file-id document is a `file`).
-                                assert_eq!(k, first_media(&req).0, "{client:?} → {wire:?}");
-                                // The precheck agrees with the build.
-                                assert!(
-                                    precheck(*wire, &req).is_err(),
-                                    "{client:?} → {wire:?} {kind:?}"
-                                );
+                            if !can_carry(&cfg, Some(&board), "m", client, key, &shape) {
+                                unplanned += 1;
+                                continue;
                             }
-                            Err(e) => panic!("{client:?} → {wire:?} {kind:?} {source}: {e:?}"),
+                            // Flattened content never reaches a translation.
+                            assert!(!place.flattened(), "planned a translation: {at}");
+                            let mut req = parse_request(client, &body).unwrap();
+                            // The router's prefetch: a URL on a prefetch cell
+                            // becomes the fetched bytes.
+                            let mut needle = needle.to_string();
+                            for (_, k, src) in req.media_mut() {
+                                if matches!(src, MediaSource::Url { .. })
+                                    && needs_prefetch(*wire, k)
+                                {
+                                    let media_type = match k {
+                                        MediaKind::Pdf => "application/pdf",
+                                        MediaKind::Audio => "audio/wav",
+                                        MediaKind::Video => "video/mp4",
+                                        MediaKind::File => "application/zip",
+                                    };
+                                    *src = b64(media_type, &fetched_b64);
+                                    needle = fetched_b64.clone();
+                                }
+                            }
+                            let built = match wire {
+                                MediaWire::Api(d) => build_request(*d, &req, "m"),
+                                MediaWire::Acp(c) => acp_prompt_for_test(&req, *c),
+                            };
+                            match built {
+                                Ok(v) => {
+                                    let text = v.to_string();
+                                    assert!(text.contains(&needle), "dropped: {at}: {text}");
+                                    assert!(text.contains('q'), "{at}");
+                                    mapped += 1;
+                                }
+                                Err(BuildError::MediaUnmapped { kind: k }) => {
+                                    // The kind of the part as parsed (an
+                                    // Anthropic file-id document is a `file`).
+                                    assert_eq!(k, first_media(&req).0, "{at}");
+                                    // The precheck agrees with the build.
+                                    assert!(precheck(*wire, &req).is_err(), "{at}");
+                                    unmapped += 1;
+                                }
+                                Err(e) => panic!("{at}: {e:?}"),
+                            }
                         }
                     }
                 }
             }
         }
-        assert!(checked > 150 && mapped > 50, "{checked} {mapped}");
+        assert!(
+            checked > 600 && mapped > 50 && unmapped > 20 && unplanned > 100,
+            "{checked} {mapped} {unmapped} {unplanned}"
+        );
     }
 
     /// The ACP mapping as the harness backend applies it (each part through

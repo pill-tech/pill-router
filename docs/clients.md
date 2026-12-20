@@ -577,7 +577,8 @@ config lists them:
 
 Media also cross wires: a chat or Responses client's PDF reaches an Anthropic provider as a
 `document`, and audio reaches Gemini as inline data, when those targets are verified for it. A
-target whose API cannot hold a part (Anthropic audio, say) is skipped instead. Accounts served
+target whose API cannot hold a part (Anthropic audio, say) is skipped instead. Media in a tool
+result or a system/developer message reach only a target on the client's own API. Accounts served
 through their harness are verified separately, with `acp_input_modalities`:
 
 ```toml

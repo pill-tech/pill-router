@@ -452,6 +452,48 @@ async fn nested_media_skip_a_translation_and_reach_a_passthrough_target() {
     assert_no_side_effects(&e);
 }
 
+/// Review 1 P1-1: the chat and Responses parsers keep only the text of a
+/// `system` / `developer` message, so media there are nested: a
+/// translation target is skipped (no silent drop), and with no
+/// passthrough target the client gets the 400.
+#[tokio::test]
+async fn system_and_developer_media_never_reach_a_translation() {
+    let (resp_url, resp) = mock(responses_reply(), 0).await;
+    let (anth_url, anth) = mock(anthropic_reply(), 0).await;
+    let e = env(
+        ALL_ROUTE,
+        &[
+            ("anth", "anthropic_messages", &anth_url, ""),
+            ("resp", "openai_responses", &resp_url, ""),
+        ],
+        "",
+    );
+    let du = format!("data:application/pdf;base64,{PDF_B64}");
+    for role in ["system", "developer"] {
+        let sent = json!({"model": MODEL, "input": [
+            {"role": role, "content": [{"type": "input_file", "file_data": du, "filename": "policy.pdf"}]},
+            {"role": "user", "content": "summarize"}
+        ]});
+        let (st, _, b) = e.h.post("/v1/responses", sent.clone()).await;
+        assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        assert_eq!(resp.last_body()["input"], sent["input"], "verbatim");
+    }
+    assert_eq!(anth.count(), 0, "a translation would keep the text only");
+    assert_eq!(resp.count(), 2);
+    // Chat: no chat target, so nothing may take the system PDF.
+    for role in ["system", "developer"] {
+        let sent = json!({"model": MODEL, "messages": [
+            {"role": role, "content": [{"type": "file", "file": {"file_data": du, "filename": "policy.pdf"}}]},
+            {"role": "user", "content": "summarize"}
+        ]});
+        let (st, _, b) = e.h.post("/v1/chat/completions", sent).await;
+        assert_unsupported(st, &body_json(&b), "pdf input");
+    }
+    assert_eq!(anth.count() + resp.count(), 2);
+    assert_eq!(e.backend.calls("acp"), 0);
+    assert_no_side_effects(&e);
+}
+
 const ACP_PDF_AUDIO: &str = r#"
 [subscriptions.claude_code.acp_input_modalities]
 "*" = ["image", "pdf", "audio"]
@@ -568,7 +610,8 @@ async fn a_warm_sticky_target_passed_over_for_a_file_id_pin_is_a_media_failover(
 }
 
 /// A file server counting GETs: `/doc.pdf` (a PDF), `/big.pdf` (4000
-/// bytes of PDF), `/page.pdf` (HTML), anything else 404.
+/// bytes of PDF), `/page.pdf` (HTML), `/big.png` (4000 bytes of PNG),
+/// anything else 404.
 async fn file_server() -> (String, Arc<AtomicUsize>) {
     let gets = Arc::new(AtomicUsize::new(0));
     let count = |gets: &Arc<AtomicUsize>| {
@@ -610,10 +653,20 @@ async fn file_server() -> (String, Arc<AtomicUsize>) {
             }
         }
     };
+    let big_png = {
+        let c = count(&gets);
+        move || {
+            c();
+            let mut body = b"\x89PNG\r\n\x1a\n".to_vec();
+            body.resize(4000, 0);
+            async move { ([("content-type", "image/png")], body) }
+        }
+    };
     let app = Router::new()
         .route("/doc.pdf", get(pdf))
         .route("/big.pdf", get(big))
-        .route("/page.pdf", get(html));
+        .route("/page.pdf", get(html))
+        .route("/big.png", get(big_png));
     (spawn(app).await, gets)
 }
 
@@ -669,8 +722,71 @@ async fn remote_media_are_fetched_once_across_failover_attempts() {
     }
 }
 
+/// Everything logged on this thread while the guard lives (all levels).
+///
+/// One global subscriber writes each event to its own thread's capture, if
+/// any (a `#[tokio::test]` runs the router, its mocks and this test on one
+/// thread): a scoped subscriber per test is unreliable, as a parallel test
+/// can register a callsite while none is live and its cached interest then
+/// hides the event.
+#[derive(Clone, Default)]
+struct LogCapture(Arc<Mutex<Vec<u8>>>);
+
+thread_local! {
+    static CAPTURE: std::cell::RefCell<Option<LogCapture>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Writes to the calling thread's [`LogCapture`], else nowhere.
+struct ThreadWriter;
+
+impl std::io::Write for ThreadWriter {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        CAPTURE.with(|c| {
+            if let Some(cap) = c.borrow().as_ref() {
+                cap.0.lock().extend_from_slice(b);
+            }
+        });
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Ends this thread's capture.
+struct CaptureGuard;
+
+impl Drop for CaptureGuard {
+    fn drop(&mut self) {
+        CAPTURE.with(|c| c.borrow_mut().take());
+    }
+}
+
+impl LogCapture {
+    fn start() -> (Self, CaptureGuard) {
+        static GLOBAL: std::sync::Once = std::sync::Once::new();
+        GLOBAL.call_once(|| {
+            let sub = tracing_subscriber::fmt()
+                .with_writer(|| ThreadWriter)
+                .with_max_level(tracing::Level::TRACE)
+                .with_ansi(false)
+                .finish();
+            tracing::subscriber::set_global_default(sub).expect("one global subscriber");
+        });
+        let cap = Self::default();
+        CAPTURE.with(|c| *c.borrow_mut() = Some(cap.clone()));
+        (cap, CaptureGuard)
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock()).to_string()
+    }
+}
+
 #[tokio::test]
 async fn a_presigned_media_url_never_leaks_and_a_mismatch_is_refused() {
+    let (cap, _guard) = LogCapture::start();
+    tracing::info!("log capture probe");
     let (files, _) = file_server().await;
     let (url, rec) = mock(chat_reply(), 0).await;
     let e = env(ALL_ROUTE, &[("chat", "openai_chat", &url, "")], "");
@@ -697,6 +813,50 @@ async fn a_presigned_media_url_never_leaks_and_a_mismatch_is_refused() {
         .await;
     assert!(String::from_utf8_lossy(&b).contains("is not pdf"));
     assert_eq!(rec.count(), 0);
+    // No log line (any level) carries the URL's secret, credential or path.
+    let logs = cap.text();
+    assert!(logs.contains("log capture probe"), "the capture works");
+    for leak in [
+        "X-Amz-Signature",
+        "0123456789abcdef",
+        "AKIDEXAMPLE",
+        "/private/",
+        "missing.pdf",
+        "page.pdf",
+    ] {
+        assert!(!logs.contains(leak), "{leak} logged:\n{logs}");
+    }
+}
+
+/// An images-only prefetch (Gemini takes images inline only) is held to
+/// the inline cap too.
+#[tokio::test]
+async fn fetched_images_over_the_inline_cap_are_a_413() {
+    let (files, gets) = file_server().await;
+    let (url, rec) = mock(gemini_reply(), 0).await;
+    // The harness is not verified for images here (route list: text);
+    // Gemini is, by its own table.
+    let e = env(
+        r#"input_modalities = ["text", "pdf"]"#,
+        &[(
+            "gem",
+            "gemini_native",
+            &url,
+            r#"input_modalities = { "*" = ["text", "image"] }"#,
+        )],
+        "[server]\nmax_body_bytes = 4096\n",
+    );
+    let sent = json!({"model": MODEL, "input": [{"role": "user", "content": [
+        {"type": "input_image", "image_url": format!("{files}/big.png")},
+        {"type": "input_text", "text": "describe"}
+    ]}]});
+    let (st, _, b) = e.h.post("/v1/responses", sent).await;
+    let body = body_json(&b);
+    assert_eq!(st, StatusCode::PAYLOAD_TOO_LARGE, "{body}");
+    assert_eq!(body["error"]["code"], "input_too_large", "{body}");
+    assert_eq!(gets.load(Ordering::SeqCst), 1);
+    assert_eq!(rec.count(), 0);
+    assert_eq!(e.backend.calls("acp"), 0);
 }
 
 #[tokio::test]

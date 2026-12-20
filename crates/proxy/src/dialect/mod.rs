@@ -266,9 +266,10 @@ pub struct MediaShape {
     /// they sit.
     pub kinds: MediaSet,
     /// Media kinds found inside tool results (`tool_result`, a chat `tool`
-    /// message, a `function_call_output`). A translation keeps a tool
-    /// result's text only, so non-image ones reach a same-dialect
-    /// passthrough target only.
+    /// message, a `function_call_output`) or system content (a chat or
+    /// Responses `system` / `developer` message, the Anthropic `system`).
+    /// A translation keeps only their text, so non-image ones reach a
+    /// same-dialect passthrough target only.
     pub nested: MediaSet,
     /// A part with no canonical form (an Anthropic `content`-source
     /// document, or an image given by file id): same-dialect passthrough
@@ -315,11 +316,17 @@ pub fn media_kinds(client: ApiDialect, body: &Value) -> MediaSet {
 /// Scan a raw client body for its known media parts (the body as sent, so
 /// it covers same-dialect passthrough as well as translation):
 ///
-/// - chat: `image_url`, `input_audio`, `file`, `video_url` (a `tool`
-///   message's parts are nested)
+/// - chat: `image_url`, `input_audio`, `file`, `video_url` (a `tool`,
+///   `system` or `developer` message's parts are nested)
 /// - responses: `input_image`, `input_file`, `input_audio` (inside a
-///   `function_call_output`'s `output`: nested)
-/// - anthropic: `image`, `document` (inside a `tool_result`: nested)
+///   `function_call_output`'s `output` or a `system` / `developer`
+///   message: nested)
+/// - anthropic: `image`, `document` (inside a `tool_result` or the
+///   top-level `system`: nested)
+///
+/// Nested parts are those the parsers flatten to text (tool results and
+/// system content), so a translation would lose them: passthrough only
+/// (ruling W2-R2).
 /// - gemini: `inlineData` / `fileData`, classified by MIME type
 ///
 /// Files are classified by their MIME type, else their file name's
@@ -333,13 +340,15 @@ pub fn scan_media(client: ApiDialect, body: &Value) -> MediaShape {
     let mut s = MediaShape::default();
     match client {
         ApiDialect::AnthropicMessages => {
+            // System blocks are flattened to text like tool results: nested.
+            scan_anthropic(body.get("system"), &mut s, 1);
             for m in arr(body.get("messages")) {
                 scan_anthropic(m.get("content"), &mut s, 0);
             }
         }
         ApiDialect::OpenaiChat => {
             for m in arr(body.get("messages")) {
-                let nested = str_at(m, "role") == Some("tool");
+                let nested = matches!(str_at(m, "role"), Some("tool" | "system" | "developer"));
                 for part in arr(m.get("content")) {
                     scan_chat_part(part, &mut s, nested);
                 }
@@ -544,11 +553,13 @@ fn scan_chat_part(part: &Value, s: &mut MediaShape, nested: bool) {
 }
 
 fn scan_responses_item(item: &Value, s: &mut MediaShape) {
-    // A bare part at the top level, a message's content, or a tool
-    // output's parts (nested).
+    // A bare part at the top level, a message's content (nested in a
+    // `system` / `developer` message: the parser keeps only its text), or
+    // a tool output's parts (nested).
     scan_responses_part(item, s, false);
+    let system = matches!(str_at(item, "role"), Some("system" | "developer"));
     for part in arr(item.get("content")) {
-        scan_responses_part(part, s, false);
+        scan_responses_part(part, s, system);
     }
     for part in arr(item.get("output")) {
         scan_responses_part(part, s, true);

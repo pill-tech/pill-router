@@ -3271,7 +3271,9 @@ impl<'a> Engine<'a> {
     /// Fetch the request's remote media parts that `wire` takes only as
     /// inline bytes (once per request: see [`Self::prefetched`]), and
     /// images too when `images`. A fetch failure is the client's 400; too
-    /// much media a 413.
+    /// much media a 413: the body's inline media plus what this attempt
+    /// inlined (fetched now or reused, never a part it sends as a URL) over
+    /// the inline cap, an images-only prefetch included.
     async fn prefetch_media(
         &mut self,
         c: &mut CanonicalRequest,
@@ -3279,6 +3281,7 @@ impl<'a> Engine<'a> {
         images: bool,
     ) -> Result<(), BodyError> {
         let fetcher = &self.state.fetcher;
+        self.prefetched.begin_attempt();
         if images {
             fetcher
                 .inline_images_memo(c, &mut self.prefetched)
@@ -3302,6 +3305,14 @@ impl<'a> Engine<'a> {
                     BodyError::Invalid(format!("media prefetch failed: {e}"))
                 }
             })?;
+        if self
+            .media
+            .inline_bytes
+            .saturating_add(self.prefetched.attempt_bytes())
+            > inline_cap
+        {
+            return Err(BodyError::TooLarge(inline_cap));
+        }
         Ok(())
     }
 

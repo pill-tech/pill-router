@@ -1163,12 +1163,18 @@ impl RouterConfig {
         }
         self.validate_catalog()?;
         for p in &self.api_providers {
-            validate_modality_globs(&format!("api provider `{}`", p.id), &p.input_modalities)?;
+            validate_modality_globs(
+                &format!("api provider `{}` input_modalities", p.id),
+                &p.input_modalities,
+            )?;
         }
         for (provider, s) in &self.subscriptions {
-            validate_modality_globs(&format!("subscriptions.{provider}"), &s.input_modalities)?;
             validate_modality_globs(
-                &format!("subscriptions.{provider}.acp"),
+                &format!("subscriptions.{provider}.input_modalities"),
+                &s.input_modalities,
+            )?;
+            validate_modality_globs(
+                &format!("subscriptions.{provider}.acp_input_modalities"),
                 &s.acp_input_modalities,
             )?;
         }
@@ -1183,12 +1189,12 @@ fn validate_modality_globs(what: &str, map: &crate::modality::ModalityOverrides)
     for g in map.keys() {
         if g.is_empty() || g.trim() != g {
             return Err(CoreError::Config(format!(
-                "{what} input_modalities keys must be non-empty model globs with no leading or trailing whitespace"
+                "{what} keys must be non-empty model globs with no leading or trailing whitespace"
             )));
         }
         if g.len() > crate::catalog::MAX_PATTERN_LEN {
             return Err(CoreError::Config(format!(
-                "{what} input_modalities glob is longer than {} bytes",
+                "{what} glob is longer than {} bytes",
                 crate::catalog::MAX_PATTERN_LEN
             )));
         }
@@ -2226,6 +2232,25 @@ mod tests {
                 ..AffinityConfig::default()
             };
             assert_eq!(a.effective_five_hour_headroom_floor_pct(), want, "{raw}");
+        }
+    }
+
+    #[test]
+    fn modality_table_errors_name_the_real_key() {
+        for (table, label) in [
+            (
+                "[subscriptions.claude_code.acp_input_modalities]",
+                "subscriptions.claude_code.acp_input_modalities keys",
+            ),
+            (
+                "[subscriptions.claude_code.input_modalities]",
+                "subscriptions.claude_code.input_modalities keys",
+            ),
+        ] {
+            let err = RouterConfig::parse(&format!("{table}\n\" claude-*\" = [\"pdf\"]\n"))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(label), "{err}");
         }
     }
 }

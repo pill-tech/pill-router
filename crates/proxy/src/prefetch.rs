@@ -114,11 +114,14 @@ impl Default for MediaFetcher {
 /// its one parse): failover attempts reuse it instead of fetching again.
 #[derive(Debug, Default, Clone)]
 pub struct PrefetchMemo {
-    parts: std::collections::HashMap<(usize, usize), (String, String)>,
+    /// `(media type, base64, decoded length)` of each fetched part.
+    parts: std::collections::HashMap<(usize, usize), (String, String, u64)>,
     /// Decoded bytes of every fetched image.
     image_bytes: usize,
-    /// Decoded bytes of every fetched non-image part.
-    media_bytes: u64,
+    /// Decoded bytes of the fetched parts the current attempt inlines
+    /// (fetched now or reused): a part an attempt sends as a URL is not
+    /// counted, even when an earlier attempt fetched it.
+    attempt_bytes: u64,
 }
 
 impl PrefetchMemo {
@@ -127,13 +130,31 @@ impl PrefetchMemo {
         self.parts.len()
     }
 
-    /// Decoded bytes of every part fetched (images included).
-    pub fn bytes(&self) -> u64 {
-        self.media_bytes.saturating_add(self.image_bytes as u64)
+    /// Start counting a new attempt's inlined bytes ([`Self::attempt_bytes`]).
+    pub fn begin_attempt(&mut self) {
+        self.attempt_bytes = 0;
     }
 
-    fn get(&self, at: (usize, usize)) -> Option<(String, String)> {
-        self.parts.get(&at).cloned()
+    /// Decoded bytes of the fetched parts this attempt inlined so far.
+    pub fn attempt_bytes(&self) -> u64 {
+        self.attempt_bytes
+    }
+
+    /// A memoized part, counted as inlined by this attempt.
+    fn reuse(&mut self, at: (usize, usize)) -> Option<(String, String)> {
+        let (media_type, data, len) = self.parts.get(&at).cloned()?;
+        self.attempt_bytes = self.attempt_bytes.saturating_add(len);
+        Some((media_type, data))
+    }
+
+    /// Keep a freshly fetched part (inlined by this attempt): its base64.
+    fn keep(&mut self, at: (usize, usize), media_type: &str, body: Vec<u8>) -> String {
+        let len = body.len() as u64;
+        let data = base64::engine::general_purpose::STANDARD.encode(body);
+        self.attempt_bytes = self.attempt_bytes.saturating_add(len);
+        self.parts
+            .insert(at, (media_type.to_string(), data.clone(), len));
+        data
     }
 }
 
@@ -311,7 +332,7 @@ impl MediaFetcher {
                 *src = parsed;
                 continue;
             }
-            if let Some((media_type, data)) = memo.get(at) {
+            if let Some((media_type, data)) = memo.reuse(at) {
                 *src = ImageSource::Base64 { media_type, data };
                 n += 1;
                 continue;
@@ -340,8 +361,7 @@ impl MediaFetcher {
                 r => r?,
             };
             memo.image_bytes += body.len();
-            let data = base64::engine::general_purpose::STANDARD.encode(body);
-            memo.parts.insert(at, (media_type.clone(), data.clone()));
+            let data = memo.keep(at, &media_type, body);
             *src = ImageSource::Base64 { media_type, data };
             n += 1;
         }
@@ -351,8 +371,10 @@ impl MediaFetcher {
     /// Fetch every remote media part `want` names (by kind) to inline
     /// bytes, reusing what `memo` already holds. `inline_cap` is the
     /// request's inline media cap and `inline_bytes` what the body already
-    /// holds inline: a part over `min(max_media_bytes, inline_cap)`, or a
-    /// fetch that takes the total over `inline_cap`, is a size error
+    /// holds inline (with what this attempt inlined so far,
+    /// [`PrefetchMemo::attempt_bytes`]): a part over
+    /// `min(max_media_bytes, inline_cap)`, or a fetch that takes the total
+    /// over `inline_cap`, is a size error
     /// ([`PrefetchError::is_too_large`]). At most `max_images` remote parts
     /// per request, images included.
     pub async fn inline_media(
@@ -372,7 +394,7 @@ impl MediaFetcher {
             if !want(kind) {
                 continue;
             }
-            if let Some((media_type, data)) = memo.get(at) {
+            if let Some((media_type, data)) = memo.reuse(at) {
                 *src = MediaSource::Base64 { media_type, data };
                 n += 1;
                 continue;
@@ -386,7 +408,7 @@ impl MediaFetcher {
             if memo.fetched() >= self.max_images {
                 return Err(PrefetchError::TooManyParts(self.max_images));
             }
-            let total = inline_bytes.saturating_add(memo.bytes());
+            let total = inline_bytes.saturating_add(memo.attempt_bytes());
             let left = inline_cap.saturating_sub(total);
             if left == 0 {
                 return Err(PrefetchError::MediaTotalTooLarge(inline_cap));
@@ -398,9 +420,7 @@ impl MediaFetcher {
                 }
                 r => r?,
             };
-            memo.media_bytes = memo.media_bytes.saturating_add(body.len() as u64);
-            let data = base64::engine::general_purpose::STANDARD.encode(body);
-            memo.parts.insert(at, (media_type.clone(), data.clone()));
+            let data = memo.keep(at, &media_type, body);
             *src = MediaSource::Base64 { media_type, data };
             n += 1;
         }
@@ -496,11 +516,7 @@ fn image_media_type(content_type: String, body: &[u8]) -> Result<String, Prefetc
     if let Some(t) = sniff_image_type(body) {
         return Ok(t.to_string());
     }
-    let markup = body
-        .iter()
-        .find(|b| !b.is_ascii_whitespace())
-        .is_some_and(|b| *b == b'<');
-    if content_type.starts_with("image/") && !markup {
+    if content_type.starts_with("image/") && !is_markup(body) {
         return Ok(content_type);
     }
     Err(PrefetchError::NotAnImage(if content_type.is_empty() {
@@ -510,10 +526,21 @@ fn image_media_type(content_type: String, body: &[u8]) -> Result<String, Prefetc
     }))
 }
 
+/// Whether fetched bytes are markup (HTML, SVG, XML): a leading `<` after
+/// any UTF-8 byte order mark and whitespace.
+fn is_markup(body: &[u8]) -> bool {
+    body.strip_prefix(b"\xEF\xBB\xBF")
+        .unwrap_or(body)
+        .iter()
+        .find(|b| !b.is_ascii_whitespace())
+        .is_some_and(|b| *b == b'<')
+}
+
 /// The media type of fetched `body` for a part of `expected` kind, under
 /// the response's (normalized) `content_type`:
 ///
-/// - markup (a leading `<`, after whitespace) and SVG are always refused;
+/// - markup (a leading `<`, after any UTF-8 BOM and whitespace) and SVG
+///   are always refused;
 /// - the type the bytes identify ([`sniff_media_type`]) wins over any
 ///   header, and must be of the expected kind (a `file` takes any);
 /// - bytes of no known type keep a header of the expected kind (a `file`
@@ -533,11 +560,7 @@ pub fn media_type_for(
             got.to_string()
         },
     };
-    let markup = body
-        .iter()
-        .find(|b| !b.is_ascii_whitespace())
-        .is_some_and(|b| *b == b'<');
-    if markup || content_type == "image/svg+xml" {
+    if is_markup(body) || content_type == "image/svg+xml" {
         return Err(refuse(content_type));
     }
     let kind_of = |t: &str| MediaKind::of(Modality::from_mime(t));
@@ -600,7 +623,13 @@ mod tests {
         // Bytes of no known type keep an `image/*` header ...
         assert_eq!(t("image/avif", b"\0\0\0 ftypavif"), Ok("image/avif".into()));
         // ... unless they are markup, under any header.
-        for body in [b"<!doctype html>".as_slice(), b"  \n<svg/>", b"<?xml?>"] {
+        for body in [
+            b"<!doctype html>".as_slice(),
+            b"  \n<svg/>",
+            b"<?xml?>",
+            b"\xEF\xBB\xBF<svg/>",
+            b"\xEF\xBB\xBF \n<html>",
+        ] {
             assert_eq!(
                 t("image/png", body),
                 Err(PrefetchError::NotAnImage("image/png".into()))
@@ -644,12 +673,16 @@ mod tests {
         );
         assert!(t(MediaKind::Audio, "application/octet-stream", b"\x01\x02").is_err());
         assert!(t(MediaKind::Video, "audio/ogg", b"\x01\x02").is_err());
-        // Markup and SVG never pass, whatever the header or kind.
+        // Markup and SVG never pass, whatever the header or kind, a UTF-8
+        // byte order mark before the markup included.
         for k in MediaKind::ALL {
-            assert!(
-                t(k, "application/pdf", b"  <html>login</html>").is_err(),
-                "{k:?}"
-            );
+            for body in [
+                b"  <html>login</html>".as_slice(),
+                b"\xEF\xBB\xBF<html>login</html>",
+                b"\xEF\xBB\xBF\r\n <!doctype html>",
+            ] {
+                assert!(t(k, "application/pdf", body).is_err(), "{k:?} {body:?}");
+            }
             assert!(t(k, "image/svg+xml", b"\x01").is_err(), "{k:?}");
         }
         // A file takes any other bytes, typed by sniff, header or generic.
@@ -708,7 +741,7 @@ mod tests {
         // One remote part already fetched (the image, memoized): the media
         // part would be the second of at most one.
         memo.parts
-            .insert((0, 0), ("image/png".into(), "AAAA".into()));
+            .insert((0, 0), ("image/png".into(), "AAAA".into(), 3));
         assert_eq!(
             f.inline_media(
                 &mut media("http://198.51.100.1/a.pdf"),
@@ -730,6 +763,61 @@ mod tests {
                 100,
                 100,
             )
+            .await;
+        assert!(r.as_ref().is_err_and(PrefetchError::is_too_large), "{r:?}");
+    }
+
+    /// Only what this attempt inlines counts toward the inline cap: a part
+    /// an earlier attempt fetched but this one sends as a URL does not.
+    #[tokio::test]
+    async fn the_inline_cap_counts_only_what_this_attempt_inlines() {
+        let f = MediaFetcher::default();
+        let req = || CanonicalRequest {
+            messages: vec![CanonMessage {
+                role: Role::User,
+                content: vec![
+                    ContentPart::Media {
+                        kind: MediaKind::Video,
+                        source: MediaSource::Url {
+                            url: "http://198.51.100.1/v.mp4".into(),
+                        },
+                        filename: None,
+                    },
+                    ContentPart::Media {
+                        kind: MediaKind::Pdf,
+                        source: MediaSource::Url {
+                            url: "http://198.51.100.1/a.pdf".into(),
+                        },
+                        filename: None,
+                    },
+                ],
+            }],
+            ..Default::default()
+        };
+        // An earlier attempt fetched the video (90 bytes).
+        let mut memo = PrefetchMemo::default();
+        memo.parts
+            .insert((0, 0), ("video/mp4".into(), "AAAA".into(), 90));
+        // This attempt sends the video as a URL and fetches only the PDF:
+        // 20 inline + 0 inlined so far leaves room under a 100-byte cap, so
+        // the fetch is tried (and refused for its address, not its size).
+        memo.begin_attempt();
+        let r = f
+            .inline_media(&mut req(), &mut memo, |k| k == MediaKind::Pdf, 100, 20)
+            .await;
+        assert!(matches!(r, Err(PrefetchError::PrivateAddress(_))), "{r:?}");
+        assert_eq!(memo.attempt_bytes(), 0);
+        // An attempt that inlines the video counts it (reused, no fetch).
+        memo.begin_attempt();
+        assert_eq!(
+            f.inline_media(&mut req(), &mut memo, |k| k == MediaKind::Video, 100, 20)
+                .await,
+            Ok(1)
+        );
+        assert_eq!(memo.attempt_bytes(), 90);
+        // ... and then a further fetch over the cap is a size error.
+        let r = f
+            .inline_media(&mut req(), &mut memo, |_| true, 100, 20)
             .await;
         assert!(r.as_ref().is_err_and(PrefetchError::is_too_large), "{r:?}");
     }

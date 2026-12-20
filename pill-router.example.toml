@@ -203,7 +203,8 @@ aliases = ["opus"]
 #   [subscriptions.claude_code.input_modalities]      # HTTP OAuth accounts
 #   "claude-*" = ["text", "image", "pdf", "file"]
 # Accounts served through their ACP harness are verified on their own (absent:
-# text and images only; the harness must also advertise the capability):
+# the table above or this list, cut to text and images; the harness must also
+# advertise the capability):
 #   [subscriptions.claude_code.acp_input_modalities]
 #   "claude-*" = ["text", "image", "pdf"]
 # input_modalities = ["text", "image", "pdf"]

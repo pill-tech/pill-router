@@ -424,7 +424,7 @@ impl SubscriptionBackend for AcpBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pill_router_proxy::CanonMessage;
+    use pill_router_proxy::{CanonMessage, MediaKind, MediaSource};
 
     #[test]
     fn prompt_flattening() {
@@ -922,5 +922,139 @@ mod tests {
                 unknown,
             ]
         );
+    }
+
+    fn media_req(kind: MediaKind, source: MediaSource) -> CanonicalRequest {
+        CanonicalRequest {
+            model: "m".into(),
+            messages: vec![CanonMessage {
+                role: Role::User,
+                content: vec![
+                    ContentPart::Text {
+                        text: "look".into(),
+                    },
+                    ContentPart::Media {
+                        kind,
+                        source,
+                        filename: Some("a b.pdf".into()),
+                    },
+                ],
+            }],
+            ..Default::default()
+        }
+    }
+
+    fn b64(media_type: &str, data: &str) -> MediaSource {
+        MediaSource::Base64 {
+            media_type: media_type.into(),
+            data: data.into(),
+        }
+    }
+
+    /// The real prompt builder: an `audio` block needs the harness's
+    /// `audio` capability, a `resource` blob its `embeddedContext`; with
+    /// neither (or a URL the router did not fetch) the part is unmapped,
+    /// never dropped and never a `resource_link`.
+    #[test]
+    fn media_prompt_blocks_follow_the_harness_caps() {
+        let audio_caps = PromptCaps {
+            audio: true,
+            ..PromptCaps::default()
+        };
+        let embedded = PromptCaps {
+            embedded_context: true,
+            ..PromptCaps::default()
+        };
+        let text = json!({"type": "text", "text": "look\n"});
+        let audio = media_req(MediaKind::Audio, b64("audio/wav", "UklGRg=="));
+        assert_eq!(
+            to_acp_prompt(&audio, audio_caps).unwrap(),
+            vec![
+                text.clone(),
+                json!({"type": "audio", "mimeType": "audio/wav", "data": "UklGRg=="})
+            ]
+        );
+        let pdf = media_req(MediaKind::Pdf, b64("application/pdf", "JVBERi0="));
+        assert_eq!(
+            to_acp_prompt(&pdf, embedded).unwrap(),
+            vec![
+                text,
+                json!({"type": "resource", "resource": {"uri": "attachment:///a_b.pdf",
+                    "mimeType": "application/pdf", "blob": "JVBERi0="}})
+            ]
+        );
+        // No caps, the other cap, or an unfetched URL: unmapped.
+        for (req, caps, kind) in [
+            (&pdf, PromptCaps::default(), MediaKind::Pdf),
+            (&audio, PromptCaps::default(), MediaKind::Audio),
+            (&pdf, audio_caps, MediaKind::Pdf),
+            (&audio, embedded, MediaKind::Audio),
+            (
+                &media_req(
+                    MediaKind::Video,
+                    MediaSource::Url {
+                        url: "https://x.test/v.mp4".into(),
+                    },
+                ),
+                embedded,
+                MediaKind::Video,
+            ),
+        ] {
+            assert_eq!(
+                to_acp_prompt(req, caps),
+                Err(BuildError::MediaUnmapped { kind }),
+                "{kind:?} {caps:?}"
+            );
+        }
+    }
+
+    /// `execute` turns an unmapped part into `MediaUnsupported` (a skip with
+    /// no lock), before any harness is started.
+    #[tokio::test]
+    async fn execute_skips_media_the_harness_cannot_take() {
+        use pill_router_core::routing::ModelPoolRouter;
+        use pill_router_core::{
+            ConfigStore, Database, MasterKey, RouterConfig, Vault, system_clock,
+        };
+        let cfg =
+            RouterConfig::parse("[[accounts]]\nid = \"ag\"\nprovider = \"antigravity\"\n").unwrap();
+        let account = cfg.accounts[0].clone();
+        let dir = tempfile::tempdir().unwrap();
+        let config = ConfigStore::new(cfg, None).unwrap();
+        let pool = Arc::new(ModelPoolRouter::new(system_clock()));
+        let db = Database::open_in_memory().unwrap();
+        let vault = Arc::new(Vault::new(MasterKey::generate()));
+        let harness = Arc::new(pill_router_acp::HarnessManager::new(
+            config.clone(),
+            db.clone(),
+            vault,
+            dir.path(),
+        ));
+        let backend = AcpBackend::new(AcpRouter::new(config, pool.clone(), db, harness));
+        let ctx = ExecContext {
+            private: false,
+            session: None,
+            sent_at: Utc::now(),
+            model: "m".into(),
+            requested_model: "m".into(),
+        };
+        let pdf = media_req(MediaKind::Pdf, b64("application/pdf", "JVBERi0="));
+        // Caps unknown (a cold harness), then caps without `embeddedContext`.
+        for caps in [
+            None,
+            Some(PromptCaps {
+                image: true,
+                audio: true,
+                embedded_context: false,
+            }),
+        ] {
+            if let Some(c) = caps {
+                pool.prompt_caps().set("ag", c);
+            }
+            match backend.execute(&account, &pdf, &ctx).await {
+                Err(e) => assert_eq!(e, ExecError::MediaUnsupported("pdf".into()), "{caps:?}"),
+                Ok(_) => panic!("a harness without embeddedContext got a PDF ({caps:?})"),
+            }
+        }
     }
 }
