@@ -11,7 +11,7 @@ pub use repo::*;
 pub use study::*;
 
 use parking_lot::Mutex;
-use rusqlite::Connection;
+use rusqlite::{Connection, OpenFlags};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -50,6 +50,32 @@ impl Database {
         let conn = Connection::open(&path)?;
         crate::layout::set_mode(&path, 0o600)?;
         Self::init(conn, Some(path), Some(Arc::new(lock)))
+    }
+
+    /// Open an existing database for reading only, beside a router that may
+    /// be running: no lockfile, no migrations, and writes refused
+    /// (`query_only`). `None` when there is no database yet. Reads may fail
+    /// on a database older than the table asked for.
+    pub fn open_read_only(data_dir: &Path) -> CoreResult<Option<Self>> {
+        let layout = crate::layout::DataLayout::of(data_dir);
+        // Pre-layout location; moved into `private/` on next start.
+        let path = [layout.db_path(), data_dir.join(DB_FILE)]
+            .into_iter()
+            .find(|p| p.is_file());
+        let Some(path) = path else {
+            return Ok(None);
+        };
+        let conn = Connection::open_with_flags(
+            &path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        conn.execute_batch("PRAGMA query_only=ON;")?;
+        Ok(Some(Self {
+            conn: Arc::new(Mutex::new(conn)),
+            path: Some(path),
+            _lock: None,
+        }))
     }
 
     /// In-memory database for tests (no lockfile).
@@ -164,6 +190,43 @@ mod tests {
         ] {
             assert!(tables.iter().any(|x| x == t), "missing table {t}");
         }
+    }
+
+    #[test]
+    fn read_only_open_reads_beside_a_running_writer_and_refuses_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(Database::open_read_only(dir.path()).unwrap().is_none());
+
+        let db = Database::open(dir.path()).unwrap();
+        let at = chrono::Utc::now();
+        db.upsert_discovered_models(&[crate::catalog::DiscoveredModel {
+            source_kind: crate::catalog::DiscoveredSourceKind::Subscription,
+            source_id: "ag-1".into(),
+            origin: Default::default(),
+            model_id: "gemini-pro".into(),
+            display_name: None,
+            image_generation: false,
+            efforts: Vec::new(),
+            default_effort: None,
+            speeds: Vec::new(),
+            default_speed: None,
+            first_seen_at: at,
+            last_seen_at: at,
+        }])
+        .unwrap();
+
+        // The writer still holds the lockfile.
+        let ro = Database::open_read_only(dir.path()).unwrap().unwrap();
+        let rows = ro.list_discovered_models().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].model_id, "gemini-pro");
+        assert!(ro.upsert_discovered_models(&rows).is_err());
+        assert!(
+            ro.with(|c| c.execute("DELETE FROM discovered_models", []))
+                .is_err()
+        );
+        drop(ro);
+        assert_eq!(db.list_discovered_models().unwrap().len(), 1);
     }
 
     #[test]
