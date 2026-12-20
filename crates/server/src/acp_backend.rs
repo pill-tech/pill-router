@@ -340,6 +340,30 @@ fn stop_reason(acp: &str) -> String {
     }
 }
 
+/// A prompt that could not be built as the proxy's decision: unmapped media
+/// is a skip (no lock), anything else the client's error.
+fn build_exec_error(e: BuildError) -> ExecError {
+    match e {
+        BuildError::MediaUnmapped { kind } => ExecError::MediaUnsupported(kind.as_str().into()),
+        BuildError::Invalid(m) => ExecError::Client(m),
+    }
+}
+
+/// A harness failure before the turn as the proxy's decision.
+fn acp_exec_error(e: AcpError) -> ExecError {
+    match e {
+        AcpError::Quota {
+            kind, resets_at, ..
+        } => limit_error(kind, resets_at),
+        // The account is at its concurrent session limit: the proxy
+        // moves to the next account without locking this one.
+        e @ AcpError::AtCapacity(_) => ExecError::Busy(e.to_string()),
+        // The harness rejected the model: scoped to (account, model).
+        AcpError::ModelUnsupported(m) => ExecError::ModelUnsupported(m),
+        other => ExecError::Transient(other.to_string()),
+    }
+}
+
 impl AcpBackend {
     /// Run one prompt on exactly `account`, mapping its updates with `mapper`.
     async fn run(
@@ -358,32 +382,39 @@ impl AcpBackend {
             ));
         }
         // Media blocks need the capabilities the account's harness
-        // advertised; none known yet means none allowed (a skip, no lock).
-        let caps = self
-            .acp
-            .pool()
-            .prompt_caps()
-            .get(&account.id)
-            .unwrap_or_default();
-        let prompt = to_acp_prompt(req, caps).map_err(|e| match e {
-            BuildError::MediaUnmapped { kind } => ExecError::MediaUnsupported(kind.as_str().into()),
-            BuildError::Invalid(m) => ExecError::Client(m),
-        })?;
-        let rx = self
-            .acp
-            .run_prompt_on_account_for_client(&account.id, &ctx.model, &ctx.requested_model, prompt)
-            .await
-            .map_err(|e| match e {
-                AcpError::Quota {
-                    kind, resets_at, ..
-                } => limit_error(kind, resets_at),
-                // The account is at its concurrent session limit: the proxy
-                // moves to the next account without locking this one.
-                e @ AcpError::AtCapacity(_) => ExecError::Busy(e.to_string()),
-                // The harness rejected the model: scoped to (account, model).
-                AcpError::ModelUnsupported(m) => ExecError::ModelUnsupported(m),
-                other => ExecError::Transient(other.to_string()),
-            })?;
+        // advertised at `initialize`. Known ones decide before any harness
+        // work: a part they cannot carry is a skip (no lock). Unknown ones
+        // (a cold harness) never refuse media the harness may take: the
+        // session opens first, starting the harness, and the prompt is
+        // built from what that harness advertised (still a skip if it
+        // cannot carry the part).
+        let known = self.acp.pool().prompt_caps().get(&account.id);
+        let built = to_acp_prompt(req, known.unwrap_or_default());
+        let rx = match built {
+            Err(BuildError::MediaUnmapped { .. }) if known.is_none() => self
+                .acp
+                .run_built_prompt_on_account_for_client(
+                    &account.id,
+                    &ctx.model,
+                    &ctx.requested_model,
+                    |caps| to_acp_prompt(req, caps),
+                )
+                .await
+                .map_err(acp_exec_error)?
+                .map_err(build_exec_error)?,
+            built => {
+                let prompt = built.map_err(build_exec_error)?;
+                self.acp
+                    .run_prompt_on_account_for_client(
+                        &account.id,
+                        &ctx.model,
+                        &ctx.requested_model,
+                        prompt,
+                    )
+                    .await
+                    .map_err(acp_exec_error)?
+            }
+        };
         let model = ctx.requested_model.clone();
         let head = futures::stream::once(async move {
             Ok(StreamEvent::MessageStart {
@@ -1008,16 +1039,22 @@ mod tests {
         }
     }
 
-    /// `execute` turns an unmapped part into `MediaUnsupported` (a skip with
-    /// no lock), before any harness is started.
+    /// With known caps, `execute` turns an unmapped part into
+    /// `MediaUnsupported` (a skip with no lock) before any harness work.
+    /// Unknown caps (a cold harness) are never a skip: the harness is
+    /// started first (here it cannot be: no binary), and its caps decide.
     #[tokio::test]
     async fn execute_skips_media_the_harness_cannot_take() {
         use pill_router_core::routing::ModelPoolRouter;
         use pill_router_core::{
             ConfigStore, Database, MasterKey, RouterConfig, Vault, system_clock,
         };
-        let cfg =
-            RouterConfig::parse("[[accounts]]\nid = \"ag\"\nprovider = \"antigravity\"\n").unwrap();
+        // A harness that cannot start (no such binary).
+        let cfg = RouterConfig::parse(
+            "[harness.binaries.antigravity]\npath = \"/nonexistent/acp-harness\"\n\n\
+             [[accounts]]\nid = \"ag\"\nprovider = \"antigravity\"\n",
+        )
+        .unwrap();
         let account = cfg.accounts[0].clone();
         let dir = tempfile::tempdir().unwrap();
         let config = ConfigStore::new(cfg, None).unwrap();
@@ -1039,22 +1076,24 @@ mod tests {
             requested_model: "m".into(),
         };
         let pdf = media_req(MediaKind::Pdf, b64("application/pdf", "JVBERi0="));
-        // Caps unknown (a cold harness), then caps without `embeddedContext`.
-        for caps in [
-            None,
-            Some(PromptCaps {
+        match backend.execute(&account, &pdf, &ctx).await {
+            Err(e) => assert!(
+                !matches!(e, ExecError::MediaUnsupported(_)),
+                "a cold harness refused media before it started: {e:?}"
+            ),
+            Ok(_) => panic!("a harness that cannot start served a PDF"),
+        }
+        pool.prompt_caps().set(
+            "ag",
+            PromptCaps {
                 image: true,
                 audio: true,
                 embedded_context: false,
-            }),
-        ] {
-            if let Some(c) = caps {
-                pool.prompt_caps().set("ag", c);
-            }
-            match backend.execute(&account, &pdf, &ctx).await {
-                Err(e) => assert_eq!(e, ExecError::MediaUnsupported("pdf".into()), "{caps:?}"),
-                Ok(_) => panic!("a harness without embeddedContext got a PDF ({caps:?})"),
-            }
+            },
+        );
+        match backend.execute(&account, &pdf, &ctx).await {
+            Err(e) => assert_eq!(e, ExecError::MediaUnsupported("pdf".into())),
+            Ok(_) => panic!("a harness without embeddedContext got a PDF"),
         }
     }
 }

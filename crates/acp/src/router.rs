@@ -30,6 +30,7 @@ use pill_router_core::events::{
     ActivityEventKind, ActivitySeverity, NewActivityEvent, is_duplicate_hard_lock,
     summary_account_switch, summary_quota_lock, summary_repeated_failures,
 };
+use pill_router_core::modality::PromptCaps;
 use pill_router_core::pricing::{reference_pricing, token_cost_usd};
 use pill_router_core::quota::{AccountQuota, BucketKind, SCOPED_FALLBACK_GENERAL_FULL_PCT};
 use pill_router_core::routing::{
@@ -53,7 +54,9 @@ use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
 
 use crate::error::{AcpError, AcpResult, quota_rpc};
-use crate::harness::{AcpChild, ChildEvent, ChildSessionGuard, HarnessManager};
+use crate::harness::{
+    AcpChild, ChildEvent, ChildSessionGuard, HarnessManager, prompt_capabilities,
+};
 use crate::protocol::{
     HARNESS_VALIDATION_SUMMARY, Message, PROTOCOL_VERSION, RequestId, RpcError, codes,
     harness_quota_banner, harness_validation_banner, is_harness_quota_banner, is_visible_update,
@@ -2835,6 +2838,57 @@ impl AcpRouter {
         requested_model: &str,
         prompt: Vec<Value>,
     ) -> AcpResult<mpsc::Receiver<PromptEvent>> {
+        let (session, sink_rx) = self
+            .open_pinned_session(account_id, model, requested_model)
+            .await?;
+        Ok(self.stream_session(session, sink_rx, prompt))
+    }
+
+    /// [`AcpRouter::run_prompt_on_account_for_client`] for a prompt that
+    /// depends on what the harness takes: the session opens first (starting
+    /// the account's harness when it is cold), then `build` gets the
+    /// `promptCapabilities` the bound harness advertised at `initialize`.
+    /// A build error ends the session unused (no prompt is sent, nothing is
+    /// locked or recorded) and comes back as `Ok(Err(_))`.
+    pub async fn run_built_prompt_on_account_for_client<E>(
+        self: &Arc<Self>,
+        account_id: &str,
+        model: &str,
+        requested_model: &str,
+        build: impl FnOnce(PromptCaps) -> Result<Vec<Value>, E>,
+    ) -> AcpResult<Result<mpsc::Receiver<PromptEvent>, E>> {
+        let (session, sink_rx) = self
+            .open_pinned_session(account_id, model, requested_model)
+            .await?;
+        let caps = {
+            let binding = session.binding.lock().await;
+            binding
+                .as_ref()
+                .map(|b| prompt_capabilities(&b.child.agent_info()))
+                .unwrap_or_default()
+        };
+        match build(caps) {
+            Ok(prompt) => Ok(Ok(self.stream_session(session, sink_rx, prompt))),
+            Err(e) => {
+                // Release the harness session, its concurrency slot and
+                // registry entry, as a finished turn does.
+                let binding = session.binding.lock().await.take();
+                drop(binding);
+                self.close_session(&session.id);
+                Ok(Err(e))
+            }
+        }
+    }
+
+    /// A headless session pinned to exactly `account_id` (see
+    /// [`AcpRouter::run_prompt_on_account`]), with the receiver of its
+    /// notifications.
+    async fn open_pinned_session(
+        self: &Arc<Self>,
+        account_id: &str,
+        model: &str,
+        requested_model: &str,
+    ) -> AcpResult<(Arc<RoutedSession>, mpsc::UnboundedReceiver<Value>)> {
         let cfg = self.config.current();
         let account = cfg
             .account(account_id)
@@ -2871,7 +2925,7 @@ impl AcpRouter {
                 None,
             )
             .await?;
-        Ok(self.stream_session(session, sink_rx, prompt))
+        Ok((session, sink_rx))
     }
 
     /// Drive one prompt on an ephemeral session, converting its notifications to events.

@@ -52,6 +52,8 @@
 //!   (`optionId` when selected, else the outcome kind, or `error`).
 //! - `__echo_model__`: the reply includes `model=<model from session/new>` (or `model=none`).
 //! - `__echo_cwd__`: the reply includes `cwd=<cwd from session/new>`.
+//! - `__echo_blocks__`: the reply includes `blocks=<type[:mimeType],...>`, one
+//!   entry per prompt content block (a `resource`'s inner `mimeType`).
 //!
 //! `session/set_model` switches the session's model (echoed by `__echo_model__`);
 //! a `modelId` starting with `bad-` is rejected with an invalid-params error,
@@ -91,6 +93,9 @@
 //! method is appended to `mock-methods.log` (and to the file named by
 //! `--mock-methods-log <file>`), each line in one write, so servers sharing
 //! the file never interleave their lines.
+//!
+//! `mock-prompt-caps` (a JSON object) is advertised verbatim as
+//! `agentCapabilities.promptCapabilities` from `initialize` (none without it).
 //!
 //! `initialize` advertises `agentCapabilities.sessionCapabilities.close`
 //! unless `mock-close-unsupported` exists (a harness without it, which also
@@ -469,11 +474,17 @@ fn main() {
                     .ok()
                     .and_then(|t| serde_json::from_str(&t).ok())
                     .unwrap_or_else(|| json!([]));
-                let caps = if flag_file("mock-close-unsupported") {
+                let mut caps = if flag_file("mock-close-unsupported") {
                     json!({})
                 } else {
                     json!({"sessionCapabilities": {"close": {}}})
                 };
+                if let Some(pc) = std::fs::read_to_string(home().join("mock-prompt-caps"))
+                    .ok()
+                    .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+                {
+                    caps["promptCapabilities"] = pc;
+                }
                 send(
                     &mut out,
                     json!({"jsonrpc": "2.0", "id": id, "result": {"protocolVersion": 1, "agentCapabilities": caps, "authMethods": auth}}),
@@ -597,6 +608,28 @@ fn main() {
                             .filter_map(|b| b.get("text").and_then(Value::as_str))
                             .collect::<Vec<_>>()
                             .join(" ")
+                    })
+                    .unwrap_or_default();
+                // `__echo_blocks__`: each prompt block's type, and its
+                // `mimeType` (a resource's too) when it has one.
+                let blocks = params
+                    .get("prompt")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .map(|b| {
+                                let ty = b.get("type").and_then(Value::as_str).unwrap_or("?");
+                                let mime = b
+                                    .get("mimeType")
+                                    .or_else(|| b.pointer("/resource/mimeType"))
+                                    .and_then(Value::as_str);
+                                match mime {
+                                    Some(m) => format!("{ty}:{m}"),
+                                    None => ty.to_string(),
+                                }
+                            })
+                            .collect::<Vec<_>>()
+                            .join(",")
                     })
                     .unwrap_or_default();
                 let home_s = home().display().to_string();
@@ -771,6 +804,9 @@ fn main() {
                         }
                         if text.contains("__echo_cwd__") {
                             lines.push(format!("cwd={cwd}"));
+                        }
+                        if text.contains("__echo_blocks__") {
+                            lines.push(format!("blocks={blocks}"));
                         }
                         for t in lines {
                             if slow {
