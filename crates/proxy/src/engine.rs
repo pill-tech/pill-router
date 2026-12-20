@@ -132,6 +132,23 @@ pub(crate) fn clamp_deadline(
     }
 }
 
+/// The request-wide first-output deadline of a request that entered at
+/// `entered` under `server.first_output_deadline_secs = secs`. `0` is off,
+/// and so is a deadline too far out to represent (never a panic).
+pub(crate) fn request_deadline(
+    entered: tokio::time::Instant,
+    secs: u64,
+) -> Option<tokio::time::Instant> {
+    (secs > 0)
+        .then(|| entered.checked_add(std::time::Duration::from_secs(secs)))
+        .flatten()
+}
+
+/// Whether the request deadline `d` has passed (never without one).
+pub(crate) fn deadline_passed(d: Option<tokio::time::Instant>) -> bool {
+    d.is_some_and(|d| tokio::time::Instant::now() >= d)
+}
+
 /// Whether a first-progress timeout the request deadline cut short still
 /// counts against the target: only once it waited at least
 /// [`DEADLINE_STRIKE_FLOOR_SECS`].
@@ -3261,8 +3278,7 @@ impl<'a> Engine<'a> {
 
     /// Whether the request deadline has passed.
     fn deadline_passed(&self) -> bool {
-        self.request_deadline
-            .is_some_and(|d| tokio::time::Instant::now() >= d)
+        deadline_passed(self.request_deadline)
     }
 
     /// For a transient failure of the current attempt: `Some(penalize)` when
@@ -6709,10 +6725,7 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
     let config_rev = state.config.revision();
     let cfg = state.config.current();
     let deadline_secs = cfg.server.first_output_deadline_secs;
-    // A deadline too far out to represent is no deadline (off), never a panic.
-    let request_deadline = (deadline_secs > 0)
-        .then(|| entered.checked_add(std::time::Duration::from_secs(deadline_secs)))
-        .flatten();
+    let request_deadline = request_deadline(entered, deadline_secs);
     if let Some(c) = &ctx.caller
         && !c.allows(&ctx.model)
     {
@@ -7816,7 +7829,7 @@ pub const FIRST_OUTPUT_TIMEOUT: &str = "first_output_timeout";
 /// `x-should-retry: false` (SDKs retry a 504). The ledger row keeps the last
 /// attempt's text.
 #[allow(clippy::too_many_arguments)]
-fn first_output_timeout_response(
+pub(crate) fn first_output_timeout_response(
     state: &ProxyState,
     caller: ErrorCaller,
     client: ApiDialect,
@@ -10159,6 +10172,22 @@ mod tests {
         ));
         assert!(!is_wait_timeout(None, "overloaded"));
         assert!(!is_wait_timeout(None, "error sending request"));
+    }
+
+    /// Images T8: `0` and a deadline too far out to represent are off (no
+    /// panic); an ordinary value is `entered + secs`, not passed at once.
+    #[test]
+    fn request_deadline_is_off_at_zero_and_on_overflow() {
+        let entered = tokio::time::Instant::now();
+        assert_eq!(request_deadline(entered, 0), None);
+        assert_eq!(request_deadline(entered, u64::MAX), None);
+        assert_eq!(
+            request_deadline(entered, 30),
+            Some(entered + std::time::Duration::from_secs(30))
+        );
+        assert!(!deadline_passed(None));
+        assert!(!deadline_passed(request_deadline(entered, 30)));
+        assert!(deadline_passed(Some(entered)));
     }
 
     /// T9 (pure part): a lock wait fits only within both the sticky wait
