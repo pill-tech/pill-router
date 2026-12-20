@@ -564,10 +564,18 @@ fn unknown_model_response(
 /// What the media 503 calls the part of the request only some targets
 /// take: its media, its stored prompt ([`MediaShape::template`]), its
 /// conversation state ([`MediaShape::state`], or a reasoning item by `id`,
-/// [`MediaShape::reasoning_ids`]), or several of them.
-fn media_noun(media: &MediaShape) -> &'static str {
+/// [`MediaShape::reasoning_ids`], when some of `keys`, the route's
+/// targets, refuses it: [`media::reasoning_ids_refused`]), or several of
+/// them. Input items with no canonical form ([`MediaShape::wire_items`])
+/// count as media, as an opaque part does.
+fn media_noun(
+    cfg: &RouterConfig,
+    client: ApiDialect,
+    keys: impl IntoIterator<Item = impl AsRef<str>>,
+    media: &MediaShape,
+) -> &'static str {
     let kinds = !media.kinds.media().is_empty();
-    let state = media.state || media.reasoning_ids;
+    let state = media.state || media::reasoning_ids_refused(cfg, client, keys, media);
     match (kinds, media.template, state) {
         (_, false, false) => "media",
         (false, true, false) => "stored prompt",
@@ -3230,6 +3238,8 @@ impl<'a> Engine<'a> {
             media = ?self.media.kinds.media().names(),
             template = self.media.template,
             state = self.media.state,
+            reasoning_ids = self.media.reasoning_ids,
+            wire_items = self.media.wire_items,
             reason = media::MEDIA_UNSUPPORTED,
             "skipping a target that cannot take the request's media"
         );
@@ -3341,6 +3351,8 @@ impl<'a> Engine<'a> {
             media = ?self.media.kinds.media().names(),
             template = self.media.template,
             state = self.media.state,
+            reasoning_ids = self.media.reasoning_ids,
+            wire_items = self.media.wire_items,
             reason = media::MEDIA_UNSUPPORTED,
             "skipping a target that would drop the request's media"
         );
@@ -7252,7 +7264,15 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
         ) {
             return r;
         }
-        let what = media_noun(&media);
+        let what = media_noun(
+            &cfg,
+            client,
+            skipped
+                .iter()
+                .map(|(k, _)| k.as_str())
+                .chain(chain.iter().map(String::as_str)),
+            &media,
+        );
         record_error(
             state,
             caller,

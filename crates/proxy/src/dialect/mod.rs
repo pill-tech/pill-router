@@ -160,10 +160,43 @@ pub fn build_request(
         && let Some(obj) = v.as_object_mut()
     {
         for (k, val) in &req.extra {
-            obj.entry(k.clone()).or_insert_with(|| val.clone());
+            match (upstream, k.as_str()) {
+                // A same-origin Responses build sends what passthrough
+                // would: the client's `reasoning` as sent, whole (the
+                // builder knows only its `effort`), ...
+                (ApiDialect::OpenaiResponses, "reasoning") => {
+                    obj.insert(k.clone(), val.clone());
+                }
+                // ... and its `include`, with any entry the builder asked
+                // for that it lacks.
+                (ApiDialect::OpenaiResponses, "include") => {
+                    let merged = merge_include(val, obj.get(k));
+                    obj.insert(k.clone(), merged);
+                }
+                _ => {
+                    obj.entry(k.clone()).or_insert_with(|| val.clone());
+                }
+            }
         }
     }
     Ok(v)
+}
+
+/// A same-origin Responses `include`: the client's array first, in its
+/// order, then each entry of the builder's (`built`) it does not already
+/// hold. A client value that is not an array is sent as is, as passthrough
+/// would send it.
+fn merge_include(client: &Value, built: Option<&Value>) -> Value {
+    let Some(entries) = client.as_array() else {
+        return client.clone();
+    };
+    let mut out = entries.clone();
+    for e in built.and_then(Value::as_array).into_iter().flatten() {
+        if !out.contains(e) {
+            out.push(e.clone());
+        }
+    }
+    Value::Array(out)
 }
 
 /// Assemble a non-stream client response.
@@ -317,6 +350,15 @@ pub struct MediaShape {
     /// on the Responses wire that would send it on without its stored
     /// reasoning cannot take it ([`crate::media::reasoning_ids_ok`]).
     pub reasoning_ids: bool,
+    /// Responses input items with no canonical form
+    /// ([`is_uncanonical_item`]: `custom_tool_call`, `local_shell_call`,
+    /// `web_search_call`, `mcp_*`, `compaction`, any future type, ...).
+    /// The parser drops them, so every translation and every rebuild would
+    /// lose them: they reach a passthrough target only
+    /// ([`Self::passthrough_only`]). Not conversation state (no stored
+    /// state is pointed at): a passthrough Codex HTTP OAuth account takes
+    /// them too.
+    pub wire_items: bool,
 }
 
 /// The pre-W2 name of [`MediaShape`].
@@ -324,14 +366,15 @@ pub type MediaScan = MediaShape;
 
 impl MediaShape {
     /// Whether the request carries any media at all (a file id, an opaque
-    /// part, a stored prompt, conversation state or a reasoning item by
-    /// `id` counts).
+    /// part, a stored prompt, conversation state, a reasoning item by `id`
+    /// or an input item with no canonical form counts).
     pub fn is_empty(&self) -> bool {
         self.kinds.media().is_empty()
             && !self.opaque
             && self.file_ids.is_empty()
             && !self.responses_only()
             && !self.reasoning_ids
+            && !self.wire_items
     }
 
     /// Whether the request holds a field only the Responses wire has a
@@ -354,10 +397,14 @@ impl MediaShape {
     }
 
     /// Whether some part reaches a same-dialect passthrough target only
-    /// (nested non-image media, an opaque part, or a stored-state input
-    /// item, [`Self::state_items`]).
+    /// (nested non-image media, an opaque part, a stored-state input item,
+    /// [`Self::state_items`], or an input item with no canonical form,
+    /// [`Self::wire_items`]).
     pub fn passthrough_only(&self) -> bool {
-        self.opaque || self.state_items || !self.nested.non_image().is_empty()
+        self.opaque
+            || self.state_items
+            || self.wire_items
+            || !self.nested.non_image().is_empty()
     }
 
     /// A shape of just these media kinds (top level, nothing else).
@@ -628,7 +675,13 @@ fn scan_responses_item(item: &Value, s: &mut MediaShape) {
         s.state_items = true;
         return;
     }
+    s.wire_items |= is_uncanonical_item(item);
     s.reasoning_ids |= is_reasoning_by_id(item);
+    // An image generation call with its image: top-level image media,
+    // parsed to a user image ([`media_wire::parse_image_generation_call`]).
+    if let Some(result) = image_generation_result(item) {
+        s.add(pill_router_core::Modality::Image, Some(result), false);
+    }
     // A bare part at the top level, a message's content (nested in a
     // `system` / `developer` message: the parser keeps only its text), or
     // a tool output's parts (nested).
@@ -682,9 +735,10 @@ fn has_state_ref<'a>(get: impl Fn(&str) -> Option<&'a Value>) -> bool {
 ///
 /// - an `item_reference` (or an item with no `type`, `role` or `content`
 ///   but an `id`: the API's type-less item reference);
-/// - an `image_generation_call` with an `id` and no `result` (null counts
-///   as none): the image is the stored one. With its `result` (the
-///   router's own output shape) it is not one.
+/// - an `image_generation_call` with an `id` and no `result` (a null,
+///   empty or non-string one counts as none): the image is the stored
+///   one. With its `result` (the router's own output shape,
+///   [`image_generation_result`]) it is not one: it is image media.
 ///
 /// A `reasoning` item by `id` is not one: see [`is_reasoning_by_id`].
 /// The one test [`scan_media`] marks [`MediaShape::state_items`] by.
@@ -693,10 +747,62 @@ pub(crate) fn is_state_item(item: &Value) -> bool {
     match item.get("type").filter(|t| !t.is_null()) {
         Some(t) => match t.as_str() {
             Some("item_reference") => true,
-            Some("image_generation_call") => has("id") && !has("result"),
+            Some("image_generation_call") => {
+                has("id") && image_generation_result(item).is_none()
+            }
             _ => false,
         },
         None => has("id") && !has("role") && !has("content"),
+    }
+}
+
+/// The image of Responses input item `item` when it is an
+/// `image_generation_call` with a non-empty string `result` (the router's
+/// own output shape, resent by a client that appends the output to its
+/// input): the base64 image. The scan counts it as top-level image media
+/// and the parser gives it a canonical form, a user image.
+pub(crate) fn image_generation_result(item: &Value) -> Option<&str> {
+    (str_at(item, "type") == Some("image_generation_call"))
+        .then(|| str_at(item, "result"))
+        .flatten()
+        .filter(|r| !r.trim().is_empty())
+}
+
+/// Whether Responses input item `item` has no canonical form: a default-deny
+/// allow-list, so every type the parser does not map is one, today's
+/// (`custom_tool_call` / `_output`, `local_shell_call` / `_output`,
+/// `web_search_call`, `file_search_call`, `computer_call` / `_output`,
+/// `code_interpreter_call`, `shell_call` / `_output`, `apply_patch_call` /
+/// `_output`, `mcp_*`, `compaction`, ...) and any future one. A
+/// non-string `type` is one too. The types with a canonical form are
+/// `message` (and the type-less item), `reasoning`, `function_call`,
+/// `function_call_output`, an `image_generation_call` with its `result`,
+/// the state items [`is_state_item`] pins (counted on their own), and the
+/// bare content parts `input_text`, `input_image`, `input_file` and
+/// `input_audio`, whose handling this does not change. The one test [`scan_media`] marks
+/// [`MediaShape::wire_items`] by: passthrough only, never dropped.
+pub(crate) fn is_uncanonical_item(item: &Value) -> bool {
+    let Some(t) = item.get("type").filter(|t| !t.is_null()) else {
+        return false;
+    };
+    match t.as_str() {
+        None => true,
+        Some(
+            "message"
+            | "reasoning"
+            | "function_call"
+            | "function_call_output"
+            | "item_reference"
+            // Bare top-level content parts (out of this rule's scope).
+            | "input_text"
+            | "input_image"
+            | "input_file"
+            | "input_audio",
+        ) => false,
+        Some("image_generation_call") => {
+            image_generation_result(item).is_none() && !is_state_item(item)
+        }
+        Some(_) => true,
     }
 }
 
@@ -1163,6 +1269,104 @@ mod tests {
         // A request with no origin (built in the router) is never stored.
         let v = build_request(r, &CanonicalRequest::default(), "up").unwrap();
         assert_eq!(v["store"], json!(false));
+    }
+
+    /// A same-origin Responses rebuild sends the client's `reasoning` as
+    /// sent, whole (M3): its `summary` and any other key, never the
+    /// builder's `summary: "auto"`.
+    #[test]
+    fn a_responses_rebuild_sends_the_clients_reasoning_whole() {
+        let r = ApiDialect::OpenaiResponses;
+        let body = json!({"model": "m", "input": "q",
+            "include": ["file_search_call.results"],
+            "reasoning": {"effort": "high", "summary": "detailed"}});
+        let req = parse_request(r, &body).unwrap();
+        // The effort still reaches the canonical request.
+        assert_eq!(req.thinking, Some(json!({"effort": "high"})));
+        let v = build_request(r, &req, "up").unwrap();
+        assert_eq!(
+            v["reasoning"],
+            json!({"effort": "high", "summary": "detailed"})
+        );
+        // The client's entries first, then the builder's.
+        assert_eq!(
+            v["include"],
+            json!(["file_search_call.results", "reasoning.encrypted_content"])
+        );
+        // No `summary` sent when the client set none.
+        let body = json!({"model": "m", "input": "q", "reasoning": {"effort": "low"}});
+        let v = build_request(r, &parse_request(r, &body).unwrap(), "up").unwrap();
+        assert_eq!(v["reasoning"], json!({"effort": "low"}), "{v}");
+        assert_eq!(v["include"], json!(["reasoning.encrypted_content"]), "{v}");
+        // Keys the builder never knew travel too, and so does a
+        // `reasoning` with no effort (no builder output at all).
+        let body = json!({"model": "m", "input": "q",
+            "reasoning": {"effort": "medium", "generate_summary": "concise"}});
+        let v = build_request(r, &parse_request(r, &body).unwrap(), "up").unwrap();
+        assert_eq!(
+            v["reasoning"],
+            json!({"effort": "medium", "generate_summary": "concise"})
+        );
+        let body = json!({"model": "m", "input": "q", "reasoning": {"summary": "auto"}});
+        let v = build_request(r, &parse_request(r, &body).unwrap(), "up").unwrap();
+        assert_eq!(v["reasoning"], json!({"summary": "auto"}), "{v}");
+        assert!(v.get("include").is_none(), "{v}");
+        // No client `reasoning`: the builder's output, as before.
+        let body = json!({"model": "m", "input": "q"});
+        let v = build_request(r, &parse_request(r, &body).unwrap(), "up").unwrap();
+        assert!(v.get("reasoning").is_none(), "{v}");
+        assert!(v.get("include").is_none(), "{v}");
+    }
+
+    /// A same-origin Responses `include`: the client's array first, the
+    /// builder's entries it lacks after (no duplicate); a value that is not
+    /// an array is sent verbatim, as passthrough would.
+    #[test]
+    fn a_responses_rebuild_unions_the_clients_include() {
+        let r = ApiDialect::OpenaiResponses;
+        for (include, want) in [
+            (
+                json!(["reasoning.encrypted_content", "message.output_text.logprobs"]),
+                json!(["reasoning.encrypted_content", "message.output_text.logprobs"]),
+            ),
+            (json!([]), json!(["reasoning.encrypted_content"])),
+            (json!("file_search_call.results"), json!("file_search_call.results")),
+            (json!({"x": 1}), json!({"x": 1})),
+            (json!(null), json!(null)),
+        ] {
+            let body = json!({"model": "m", "input": "q", "include": include,
+                "reasoning": {"effort": "high"}});
+            let v = build_request(r, &parse_request(r, &body).unwrap(), "up").unwrap();
+            assert_eq!(v["include"], want, "{body}");
+        }
+        // With no builder entry (no effort), the client's array as sent.
+        let body = json!({"model": "m", "input": "q", "include": ["a", "b"]});
+        let v = build_request(r, &parse_request(r, &body).unwrap(), "up").unwrap();
+        assert_eq!(v["include"], json!(["a", "b"]));
+    }
+
+    /// A build for the Responses wire from another client wire is what it
+    /// was before the same-origin precedence (M3): the builder's
+    /// `reasoning` and `include`, nothing of the client's `extra`.
+    #[test]
+    fn a_chat_to_responses_build_is_unchanged() {
+        let body = json!({"model": "m", "reasoning_effort": "high",
+            "include": ["file_search_call.results"],
+            "messages": [{"role": "user", "content": "q"}]});
+        let req = parse_request(ApiDialect::OpenaiChat, &body).unwrap();
+        let v = build_request(ApiDialect::OpenaiResponses, &req, "up").unwrap();
+        assert_eq!(
+            v,
+            json!({
+                "model": "up",
+                "input": [{"type": "message", "role": "user",
+                    "content": [{"type": "input_text", "text": "q"}]}],
+                "stream": false,
+                "store": false,
+                "reasoning": {"effort": "high", "summary": "auto"},
+                "include": ["reasoning.encrypted_content"]
+            })
+        );
     }
 
     #[test]
