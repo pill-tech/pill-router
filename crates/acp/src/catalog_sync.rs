@@ -78,8 +78,8 @@ use chrono::{DateTime, Utc};
 use futures::StreamExt;
 use parking_lot::Mutex;
 use pill_router_core::catalog::{
-    DiscoveredEntry, DiscoveredSourceKind, SpeedTier, normalize_effort_pair, normalize_speed_pair,
-    stale_cutoff,
+    DiscoveredEntry, DiscoveredSourceKind, SPEED_WIRE_DEFAULT, SpeedTier, normalize_effort_pair,
+    normalize_speed_pair, stale_cutoff,
 };
 use pill_router_core::config::{
     ANTHROPIC_API_VERSION, AccountConfig, ApiProviderConfig, PollerConfig, api_auth_headers,
@@ -1199,8 +1199,8 @@ fn entry(
 
 /// The canonical speed a Codex service tier id means, as the Codex CLI
 /// maps them (`ServiceTier::from_request_value`): `priority` (or `fast`)
-/// is fast and `flex` is flex; `default` is its explicit-standard request
-/// value. A canonical speed name stands for itself.
+/// is fast and `flex` is flex; a listed `default` means standard. A
+/// canonical speed name stands for itself.
 fn codex_speed_of(id: &str) -> Option<&'static str> {
     match id {
         "priority" | "fast" => Some("fast"),
@@ -1244,9 +1244,10 @@ fn note_unknown_speed(token: &str) -> bool {
 /// A Codex model's speed tiers and default speed, from `service_tiers[]`
 /// (`{id}`: the id is the wire value), the deprecated
 /// `additional_speed_tiers[]` (names: `fast` is sent as `priority`) and
-/// `default_service_tier`. Any listed tier also means `standard` (sent as
-/// `default`) is offered, and with no catalog default the model runs at
-/// `standard`. Nothing listed: no speeds and no default (unknown). Unknown
+/// `default_service_tier`. Any listed tier also means `standard` is offered
+/// (stored with the [`SPEED_WIRE_DEFAULT`] sentinel, never sent: a standard
+/// request omits `service_tier`), and with no catalog default the model
+/// runs at `standard`. Nothing listed: no speeds and no default (unknown). Unknown
 /// tokens are dropped and logged once.
 fn codex_speeds(m: &Value) -> (Vec<SpeedTier>, Option<String>) {
     let mut tiers: Vec<SpeedTier> = Vec::new();
@@ -1289,7 +1290,7 @@ fn codex_speeds(m: &Value) -> (Vec<SpeedTier>, Option<String>) {
     if tiers.is_empty() {
         return (Vec::new(), None);
     }
-    tiers.push(SpeedTier::new("standard", "default"));
+    tiers.push(SpeedTier::new("standard", SPEED_WIRE_DEFAULT));
     let default_speed = match str_of(m, &["default_service_tier"]) {
         Some(d) => {
             let d = d.to_ascii_lowercase();

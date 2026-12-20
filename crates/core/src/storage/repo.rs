@@ -2934,6 +2934,50 @@ mod tests {
     }
 
     #[test]
+    fn a_refresh_without_speeds_keeps_them_only_when_keeping_efforts() {
+        use crate::catalog::SpeedTier;
+        let db = Database::open_in_memory().unwrap();
+        let t0 = Utc::now();
+        let row = |speeds: Vec<SpeedTier>, def: Option<&str>, at| DiscoveredModel {
+            source_kind: DiscoveredSourceKind::Subscription,
+            source_id: "cx1".into(),
+            origin: DiscoveredOrigin::Passive,
+            model_id: "gpt-9".into(),
+            display_name: None,
+            image_generation: false,
+            efforts: Vec::new(),
+            default_effort: None,
+            speeds,
+            default_speed: def.map(str::to_string),
+            first_seen_at: at,
+            last_seen_at: at,
+        };
+        let stored = vec![
+            SpeedTier::new("standard", "default"),
+            SpeedTier::new("fast", "priority"),
+        ];
+        db.upsert_discovered_models(&[row(stored.clone(), Some("fast"), t0)])
+            .unwrap();
+        let later = t0 + chrono::Duration::minutes(5);
+        // A writer that read no speeds keeps the stored ones and default.
+        db.upsert_discovered_models_keeping_efforts(&[row(Vec::new(), None, later)])
+            .unwrap();
+        let got = &db.list_discovered_models().unwrap()[0];
+        assert_eq!(got.speeds, stored);
+        assert_eq!(got.default_speed.as_deref(), Some("fast"));
+        assert_eq!(
+            got.last_seen_at.timestamp_micros(),
+            later.timestamp_micros()
+        );
+        // The plain upsert takes the row as it is: speeds and default cleared.
+        db.upsert_discovered_models(&[row(Vec::new(), None, later)])
+            .unwrap();
+        let got = &db.list_discovered_models().unwrap()[0];
+        assert!(got.speeds.is_empty());
+        assert_eq!(got.default_speed, None);
+    }
+
+    #[test]
     fn failed_affinity_flush_keeps_its_changes_for_the_next_one() {
         use crate::routing::session_hash;
         let db = Database::open_in_memory().unwrap();

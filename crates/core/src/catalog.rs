@@ -321,9 +321,19 @@ pub fn effort_base(model: &str) -> &str {
 /// tier names map onto these; anything else is dropped.
 pub const CANONICAL_SPEEDS: [&str; 4] = ["flex", "standard", "fast", "ultrafast"];
 
+/// The stored [`SpeedTier::wire`] sentinel for a source's standard tier:
+/// standard is what the upstream applies when no tier is asked for, so
+/// this value is never sent (see [`SpeedTier::request_value`]).
+pub const SPEED_WIRE_DEFAULT: &str = "default";
+
 /// One speed tier a source offers for a model: the canonical
-/// [`CANONICAL_SPEEDS`] name and the value the upstream expects on the wire
-/// for it (Codex sends `priority` for `fast`, for one).
+/// [`CANONICAL_SPEEDS`] name and the stored value for it.
+///
+/// `wire` is the upstream's own request value for the tier (Codex sends
+/// `priority` for `fast`, for one), except [`SPEED_WIRE_DEFAULT`], the
+/// sentinel for standard, which is never sent: a request for that tier
+/// omits the tier field (`service_tier`) altogether. Read the value to send
+/// through [`Self::request_value`], never from `wire` directly.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SpeedTier {
     pub speed: String,
@@ -336,6 +346,13 @@ impl SpeedTier {
             speed: speed.into(),
             wire: wire.into(),
         }
+    }
+
+    /// The value to send upstream for this tier: `None` for the
+    /// [`SPEED_WIRE_DEFAULT`] sentinel (omit the tier field from the
+    /// request), else `Some(wire)`.
+    pub fn request_value(&self) -> Option<&str> {
+        (self.wire != SPEED_WIRE_DEFAULT).then_some(self.wire.as_str())
     }
 }
 
@@ -2024,6 +2041,21 @@ mod tests {
             vec![t("standard", "default"), t("fast", "priority")]
         );
         assert_eq!(row.default_speed.as_deref(), Some("standard"));
+    }
+
+    #[test]
+    fn speed_request_value_omits_the_default_sentinel() {
+        assert_eq!(SPEED_WIRE_DEFAULT, "default");
+        assert_eq!(
+            SpeedTier::new("standard", SPEED_WIRE_DEFAULT).request_value(),
+            None,
+            "standard is never sent: the request omits service_tier"
+        );
+        assert_eq!(
+            SpeedTier::new("fast", "priority").request_value(),
+            Some("priority")
+        );
+        assert_eq!(SpeedTier::new("flex", "flex").request_value(), Some("flex"));
     }
 
     #[test]
