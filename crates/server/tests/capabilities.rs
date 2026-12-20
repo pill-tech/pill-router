@@ -325,6 +325,10 @@ async fn open_data_plane_answers_with_no_store() {
             "http_tools_supported": true,
             "wires": ["anthropic", "openai_chat"],
             "recommended_harnesses": ["claude-code", "opencode", "pi"],
+            // A fast mode model on a Claude Code HTTP OAuth seat; the
+            // OpenAI chat API tier says nothing either way.
+            "speeds": ["standard", "fast"],
+            "default_speed": "standard",
             "input": {
                 "modalities": ["text", "image"],
                 "limits": {"inline_max_bytes": 50331648},
