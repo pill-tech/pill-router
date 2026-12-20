@@ -742,7 +742,7 @@ export interface SpendResponse {
 }
 
 export type TierTarget =
-  | { kind: "subscription_pool"; provider: Provider; accounts: string[] }
+  | { kind: "subscription_pool"; provider: Provider; accounts: string[]; harness_model?: string | null }
   | { kind: "api_provider_pool"; providers: string[] }
 
 export interface RouteTier {
@@ -769,6 +769,24 @@ export interface ModelRoute {
   efforts?: string[]
   default_effort?: string | null
   source?: RouteSource
+  /** Explicit routes only; missing on older routers. */
+  unlisted_harness_models?: UnlistedHarnessModel[]
+}
+
+/**
+ * A tier of an explicit route asking its accounts for a model that none of them lists (fresh lists only;
+ * tiers with no fresh list are left out). A warning only: the route keeps routing as set.
+ */
+export interface UnlistedHarnessModel {
+  model: string
+  /** 0-based tier index. */
+  tier: number
+  provider: Provider
+  harness_model: string
+  /** Accounts with a fresh model list. */
+  checked: number
+  /** Enabled accounts in the tier. */
+  members: number
 }
 
 export interface ModelListEntry {

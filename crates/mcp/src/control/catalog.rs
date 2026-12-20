@@ -16,6 +16,7 @@ use pill_router_core::events::{
     summary_priority_changed,
 };
 use pill_router_core::grants::ConsumeMode;
+use pill_router_core::harness_offer::{UnlistedHarnessModel, unlisted_harness_models};
 use pill_router_core::routing::{ModelRoute, RouteTier, RoutingPriority, account_key};
 use pill_router_core::usage::{ERROR_ROLLUP_MAX_HOURS, UsageTotals};
 use pill_router_core::{ApiDialect, CoreError, SecretString, SubscriptionProvider};
@@ -573,6 +574,17 @@ impl ControlPlane {
             .ok_or_else(|| ControlError::NotFound(format!("model `{model}`")))?;
         let mut v = serde_json::to_value(&resolved.route)?;
         v["source"] = serde_json::to_value(&resolved.source)?;
+        if matches!(resolved.source, RouteSource::Explicit) {
+            // Warn only: an explicit route is operator intent and keeps
+            // routing as configured.
+            let rows = self.router.catalog().discovered();
+            let unlisted: Vec<UnlistedHarnessModel> =
+                unlisted_harness_models(&cfg, &rows, self.clock.now())
+                    .into_iter()
+                    .filter(|u| u.model == resolved.route.model)
+                    .collect();
+            v["unlisted_harness_models"] = serde_json::to_value(unlisted)?;
+        }
         Ok(v)
     }
 
