@@ -79,8 +79,9 @@ usual lock and failover apply.
 | Dry pool: every account back only at a known time over 5 minutes away | `503` | `x-should-retry: false`, no `Retry-After` | names the time, e.g. ``no capacity for `<model>` until 2026-12-20T21:00:16Z`` |
 | Any account may be back at any moment (no known reset) | `503` | none | unchanged |
 
-Clients built on the Anthropic or OpenAI SDKs (Claude Code among them) stop on
-`x-should-retry: false` and show the message instead of retrying silently until the reset.
+A pool known to be dry for longer than 5 minutes tells any client or gateway not to retry, and when
+capacity returns. Clients built on the Anthropic or OpenAI SDKs stop on `x-should-retry: false` and
+show the message.
 
 | Client | Models | MCP |
 | --- | --- | --- |
