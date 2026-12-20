@@ -80,6 +80,12 @@ pub struct ServerConfig {
     pub allow_insecure_remote: bool,
     /// Max request body for `/v1/*` data-plane routes (default 64 MiB).
     pub max_body_bytes: usize,
+    /// Request-wide cap, in seconds, on the time to first output across
+    /// every failover attempt of one `/v1` request (default 540). It clamps
+    /// each attempt's own first-progress budget and every wait before an
+    /// attempt; once it passes with nothing sent, the router stops failing
+    /// over and answers a retryable `504`. `0` turns it off.
+    pub first_output_deadline_secs: u64,
 }
 
 impl Default for ServerConfig {
@@ -92,9 +98,15 @@ impl Default for ServerConfig {
             allowed_hosts: Vec::new(),
             allow_insecure_remote: false,
             max_body_bytes: 64 * 1024 * 1024,
+            first_output_deadline_secs: DEFAULT_FIRST_OUTPUT_DEADLINE_SECS,
         }
     }
 }
+
+/// Default [`ServerConfig::first_output_deadline_secs`]: 60 s under the
+/// common 600 s client timeouts (Anthropic and OpenAI SDKs, turn-silence
+/// watchdogs), so the client gets the router's own answer before it gives up.
+pub const DEFAULT_FIRST_OUTPUT_DEADLINE_SECS: u64 = 540;
 
 impl ServerConfig {
     /// Whether `bind` is a loopback address (`127.0.0.0/8`, `::1`, `localhost`).

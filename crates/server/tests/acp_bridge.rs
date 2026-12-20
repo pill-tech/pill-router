@@ -676,6 +676,106 @@ async fn healthz_and_accounts_report_harness_metrics_without_account_ids_on_heal
     }
 }
 
+/// T6 (first-output deadline): a harness that never answers, with a 900 s
+/// harness budget and a 2 s request deadline, gets the router's 504 at about
+/// 2 s; its session is cancelled and closed (no slot or session left open)
+/// and the account takes no lock for the short wait.
+#[tokio::test]
+async fn silent_harness_turn_ends_in_a_504_at_the_request_deadline_and_closes_its_session() {
+    let h = acp_harness().await;
+    // Warm the harness first, so the deadline cuts the turn, not its start.
+    let r = chat(&h, "claude-opus-5-5").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let dir = home(&h, "cc-1");
+    let closed = |dir: &PathBuf| {
+        std::fs::read_to_string(dir.join("mock-closed-sessions"))
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+    let wait_closed = |want: usize| {
+        let dir = dir.clone();
+        async move {
+            let until = std::time::Instant::now() + Duration::from_secs(10);
+            while closed(&dir) < want {
+                assert!(std::time::Instant::now() < until, "session never closed");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+    };
+    wait_closed(1).await;
+    h.services
+        .config
+        .update(|c| {
+            c.server.first_output_deadline_secs = 2;
+            c.harness.first_output_timeout_secs = Some(900);
+            Ok(())
+        })
+        .unwrap();
+    std::fs::write(dir.join("mock-mode"), "hang").unwrap();
+
+    let started = std::time::Instant::now();
+    let r = tokio::time::timeout(
+        Duration::from_secs(30),
+        send(
+            &h.app,
+            json_req(
+                "POST",
+                "/v1/messages",
+                json!({"model": "claude-opus-5-5", "max_tokens": 8, "stream": true,
+                       "messages": [{"role": "user", "content": "say nothing"}]}),
+                &[],
+            ),
+        ),
+    )
+    .await
+    .expect("the request deadline must end a silent harness turn");
+    let took = started.elapsed();
+    assert_eq!(r.status, StatusCode::GATEWAY_TIMEOUT, "{}", r.text);
+    assert!(took >= Duration::from_millis(1900), "{took:?}");
+    assert!(took < Duration::from_secs(5), "{took:?}");
+    assert_eq!(r.body["type"], "error", "{}", r.text);
+    assert_eq!(r.body["error"]["type"], "timeout_error", "{}", r.text);
+    assert_eq!(
+        r.body["error"]["message"],
+        "no output for `claude-opus-5-5` within 2s; retry"
+    );
+    assert!(r.headers.get("retry-after").is_none());
+    assert!(r.headers.get("x-should-retry").is_none());
+    assert_no_internal_names("deadline 504", &r.text);
+
+    // The abandoned turn's session is closed and its slot freed.
+    wait_closed(2).await;
+    let until = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let health = send(&h.app, get("/healthz", &[])).await;
+        if health.body["acp"]["sessions_in_use"] == 0
+            && health.body["acp"]["unclosed_sessions"] == 0
+        {
+            break;
+        }
+        assert!(std::time::Instant::now() < until, "{}", health.text);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // A 2 s wait is no fault of the account's.
+    let now = h.services.pool.now();
+    let locks = h.services.pool.locks();
+    assert!(locks.get("acct:cc-1", now).is_none());
+    assert!(locks.get("acct:cc-1:claude-opus-5-5", now).is_none());
+    let rows = h.services.db.recent_errors(50).unwrap();
+    let deadline_rows: Vec<_> = rows
+        .iter()
+        .filter(|e| e.kind == "first_output_timeout")
+        .collect();
+    assert_eq!(deadline_rows.len(), 1, "{rows:?}");
+    assert_eq!(deadline_rows[0].status, Some(504));
+    assert!(
+        rows.iter()
+            .all(|e| e.target.as_deref() != Some("acct:cc-1")),
+        "{rows:?}"
+    );
+}
+
 // ---------------------------------------------------------------- wildcard models on harnesses
 
 /// A custom wildcard rule sending `pattern` to the Claude Code accounts,

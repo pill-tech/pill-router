@@ -11,6 +11,7 @@ drain_timeout_secs = 30
 # allowed_hosts = ["router.lan:8317"]        # extra Host names served (DNS-rebinding protection)
 # max_body_bytes = 67108864                  # /v1/* request body limit (64 MiB)
 # allow_insecure_remote = false              # never expose /acp on a non-loopback bind without API keys
+# first_output_deadline_secs = 540           # one /v1 request's cap on time to first output, across all failover attempts; then a retryable 504 (0 = off)
 
 # Three independent auth gates: each `none` or enabled.
 [auth]
