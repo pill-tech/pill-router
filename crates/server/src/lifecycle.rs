@@ -136,13 +136,13 @@ mod tests {
             }
         };
 
-        // A change that leaves every plan alone lifts nothing; then `b`'s
+        // Renaming `a` leaves every plan alone and lifts nothing; then `b`'s
         // plan changes. Once `b`'s exclusion is gone, the rename (seen
         // before it, or folded into the same change) has been handled, and
         // `a`'s exclusion must still hold.
         store
             .update(|c| {
-                c.accounts[1].label = "renamed".into();
+                c.accounts[0].label = "renamed".into();
                 Ok(())
             })
             .unwrap();
