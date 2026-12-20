@@ -903,6 +903,70 @@ mod tests {
         );
         assert!(got.template && !got.is_empty() && !got.passthrough_only());
         assert!(got.kinds.media().is_empty());
+        // Text-only variables (strings, arrays of them, plain objects) are
+        // no media: not opaque.
+        let got = scan_media(
+            R,
+            &json!({"model": "m", "input": "q", "prompt": {"id": "pmpt_x", "variables": {
+                "who": "reader", "tags": ["a", "b"], "meta": {"k": "v"},
+            }}}),
+        );
+        assert!(got.template && !got.opaque && !got.passthrough_only());
+        // An image by URL in a variable has no canonical form either:
+        // opaque, so passthrough only (never a rebuild that skips the
+        // prefetch).
+        let image = ModalitySet::of(&[Modality::Image]);
+        let got = scan_media(
+            R,
+            &json!({"model": "m", "input": "q", "prompt": {"id": "pmpt_x", "variables": {
+                "pic": {"type": "input_image", "image_url": "https://example.com/a.png"},
+            }}}),
+        );
+        assert_eq!(
+            got,
+            MediaShape {
+                kinds: image,
+                nested: image,
+                opaque: true,
+                template: true,
+                ..MediaShape::default()
+            }
+        );
+        assert!(got.passthrough_only());
+        // An array value is walked one level: its parts count (kinds,
+        // inline bytes, file ids) like single values.
+        let got = scan_media(
+            R,
+            &json!({"model": "m", "input": "q", "prompt": {"id": "pmpt_x", "variables": {
+                "docs": [resp_file, {"type": "input_file", "file_id": "file-a"}, "note"],
+            }}}),
+        );
+        assert!(got.template && got.opaque && got.passthrough_only());
+        assert_eq!(got.file_ids, openai);
+        assert_eq!(got.inline_bytes, 9);
+        assert!(got.kinds.contains(Modality::Pdf) && got.nested.contains(Modality::Pdf));
+        // A `prompt` or `variables` that is not an object: contents
+        // unknown, so opaque; a null `variables` is none.
+        for prompt in [
+            json!("pmpt_x"),
+            json!(["pmpt_x"]),
+            json!({"id": "pmpt_x", "variables": "doc"}),
+            json!({"id": "pmpt_x", "variables": [resp_file]}),
+        ] {
+            let got = scan_media(R, &json!({"model": "m", "input": "q", "prompt": prompt}));
+            assert!(
+                got.template && got.opaque && got.passthrough_only(),
+                "{prompt}"
+            );
+        }
+        let got = scan_media(
+            R,
+            &json!({"model": "m", "input": "q", "prompt": {"id": "pmpt_x", "variables": null}}),
+        );
+        assert!(got.template && !got.opaque, "null variables");
+        // A null `prompt` is no template at all.
+        let got = scan_media(R, &json!({"model": "m", "input": "q", "prompt": null}));
+        assert!(!got.template && got.is_empty());
         // `prompt` means nothing on another client wire.
         let chat_prompt = json!({"model": "m", "messages": [], "prompt": {"id": "pmpt_x"}});
         assert!(!scan_media(C, &chat_prompt).template);
@@ -1680,6 +1744,7 @@ target = { kind = "subscription_pool", provider = "antigravity" }
     #[test]
     fn never_a_silent_drop() {
         use crate::dialect::scan_media;
+        use crate::media::can_carry;
         use ApiDialect::{AnthropicMessages as A, OpenaiChat as C, OpenaiResponses as R};
         let bench = Bench::new();
         let mut tally = Tally::default();
@@ -1800,14 +1865,18 @@ target = { kind = "subscription_pool", provider = "antigravity" }
         }
 
         // A Responses stored prompt (with and without media variables):
-        // only the Responses wire is planned, and it gets the template
-        // whole; every other wire is unplanned, and an API build for one is
-        // refused, never sent without the template.
+        // only a Responses API provider is planned (a subscription never,
+        // Codex HTTP OAuth included), and it gets the template whole;
+        // media in a variable are opaque, so passthrough only (no
+        // `inline_remote_images` rebuild). Every other wire is unplanned,
+        // and an API build for one is refused, never sent without the
+        // template.
         let du = format!("data:application/pdf;base64,{PDF}");
         let input = json!([{"role": "user", "content": [{"type": "input_text", "text": "q"}]}]);
         for vars in [
             json!({"who": "reader"}),
             json!({"doc": {"type": "input_file", "file_data": du, "filename": "a.pdf"}}),
+            json!({"pic": {"type": "input_image", "image_url": "https://example.com/a.png"}}),
         ] {
             let body = json!({"model": "m", "input": input,
                 "prompt": {"id": "pmpt_x", "version": "2", "variables": vars}});
@@ -1818,7 +1887,9 @@ target = { kind = "subscription_pool", provider = "antigravity" }
             for (key, wire) in &bench.targets {
                 let at = format!("prompt → {key} {vars}");
                 let planned = can_carry(&bench.cfg, Some(&bench.board), "m", r, key, &shape);
-                assert_eq!(planned, *key == "api:resp", "{at}");
+                let expected =
+                    *key == "api:resp" || (*key == "api:resp-inline" && !shape.passthrough_only());
+                assert_eq!(planned, expected, "{at}");
                 match wire {
                     MediaWire::Api(d) => match build_request(*d, &req, "m") {
                         Ok(v) => {

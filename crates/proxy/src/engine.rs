@@ -3194,6 +3194,7 @@ impl<'a> Engine<'a> {
             to = %key,
             model = %self.plan.model,
             media = ?self.media.kinds.media().names(),
+            template = self.media.template,
             reason = media::MEDIA_UNSUPPORTED,
             "skipping a target that cannot take the request's media"
         );
@@ -3273,6 +3274,7 @@ impl<'a> Engine<'a> {
             to = %key,
             model = %self.plan.model,
             media = ?self.media.kinds.media().names(),
+            template = self.media.template,
             reason = media::MEDIA_UNSUPPORTED,
             "skipping a target that would drop the request's media"
         );

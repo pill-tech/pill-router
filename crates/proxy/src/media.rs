@@ -144,26 +144,19 @@ pub fn file_ids_ok(cfg: &RouterConfig, key: &str, file_ids: FileProviderSet) -> 
         .is_some_and(|p| p.file_ids && file_ids.only(FileProvider::of_dialect(p.dialect)))
 }
 
-/// The API dialect target `key` is sent on: an API provider's, or an HTTP
-/// OAuth account's wire. `None` for an ACP harness or an unknown target.
-fn target_dialect(cfg: &RouterConfig, key: &str) -> Option<ApiDialect> {
-    if let Some(id) = key.strip_prefix("acct:") {
-        cfg.account(id)
-            .filter(|a| account_transport(a) == SubTransport::HttpOauth)
-            .and_then(|a| crate::oauth::oauth_dialect(a.provider))
-    } else {
-        key.strip_prefix("api:")
-            .and_then(|id| cfg.api_provider(id))
-            .map(|p| p.dialect)
-    }
-}
-
 /// Whether target `key` keeps the request's stored prompt
-/// ([`MediaShape::template`]): only a target on the Responses wire does
-/// (it gets the `prompt` field as sent); every other wire has no form for
-/// it, so it is skipped rather than sent the request without it.
+/// ([`MediaShape::template`]): only an API provider on the Responses wire
+/// does (it gets the `prompt` field as sent). A `pmpt_` id belongs to the
+/// Platform project that made it, so a subscription never does (like file
+/// ids, ruling W2-R4; Codex HTTP OAuth relays its 400 with no failover),
+/// and no other wire has a form for it. Every such target is skipped
+/// rather than sent the request without its template.
 pub fn template_ok(cfg: &RouterConfig, key: &str, media: &MediaShape) -> bool {
-    !media.template || target_dialect(cfg, key) == Some(ApiDialect::OpenaiResponses)
+    !media.template
+        || key
+            .strip_prefix("api:")
+            .and_then(|id| cfg.api_provider(id))
+            .is_some_and(|p| p.dialect == ApiDialect::OpenaiResponses)
 }
 
 /// Whether target `key` can take every media part of `media`: its kinds
@@ -294,7 +287,7 @@ pub(crate) fn uncarried(
     media: &MediaShape,
 ) -> Uncarried {
     let keys: Vec<_> = keys.into_iter().collect();
-    if !keys.iter().any(|k| template_ok(cfg, k.as_ref(), media)) {
+    if media.template && !keys.iter().any(|k| template_ok(cfg, k.as_ref(), media)) {
         return Uncarried::Template;
     }
     let need = media.kinds.media();
@@ -395,6 +388,17 @@ transforms = { inline_remote_images = true }
 id = "chat"
 dialect = "openai_chat"
 base_url = "http://127.0.0.1:9"
+
+[[api_providers]]
+id = "resp"
+dialect = "openai_responses"
+base_url = "http://127.0.0.1:9"
+
+[[api_providers]]
+id = "resp-lite"
+dialect = "openai_responses"
+base_url = "http://127.0.0.1:9"
+input_modalities = { "m" = ["text", "image"] }
 
 [[models]]
 model = "m"
@@ -506,7 +510,7 @@ target = { kind = "api_provider_pool", providers = ["anth", "anth-inline", "chat
     }
 
     #[test]
-    fn a_stored_prompt_is_kept_by_the_responses_wire_only() {
+    fn a_stored_prompt_is_kept_by_a_responses_api_provider_only() {
         let cfg = RouterConfig::parse(CFG).unwrap();
         let r = ApiDialect::OpenaiResponses;
         let t = MediaShape {
@@ -514,9 +518,12 @@ target = { kind = "api_provider_pool", providers = ["anth", "anth-inline", "chat
             ..MediaShape::default()
         };
         assert!(!t.is_empty());
-        // Codex HTTP OAuth speaks Responses: it keeps the template.
-        assert!(can_carry(&cfg, None, "m", r, "acct:cx-oauth", &t));
+        assert!(can_carry(&cfg, None, "m", r, "api:resp", &t));
+        assert!(template_ok(&cfg, "api:resp-lite", &t));
+        // Codex HTTP OAuth speaks Responses, but a subscription never gets
+        // a stored prompt (its id belongs to a Platform project).
         for key in [
+            "acct:cx-oauth",
             "api:chat",
             "api:anth",
             "api:anth-inline",
@@ -526,21 +533,58 @@ target = { kind = "api_provider_pool", providers = ["anth", "anth-inline", "chat
             "api:nope",
         ] {
             assert!(!can_carry(&cfg, None, "m", r, key, &t), "{key}");
+            assert!(!template_ok(&cfg, key, &t), "{key}");
         }
+        // Without a template every target passes the rule.
+        assert!(template_ok(&cfg, "acct:cx-oauth", &MediaShape::default()));
         let cc = cfg.account("cc-oauth").unwrap();
         assert!(!harness_can_take(&cfg, None, "m", cc, &t));
-        // No Responses target: the 400 names the stored prompt.
+        // No Responses API provider: the 400 names the stored prompt.
         assert_eq!(
-            uncarried(&cfg, None, "m", r, ["api:chat", "acct:ag"], &t),
+            uncarried(&cfg, None, "m", r, ["api:chat", "acct:cx-oauth"], &t),
             Uncarried::Template
         );
         assert_eq!(Uncarried::Template.describe(), "a stored prompt");
-        // With one, the 400 names what that target lacks.
-        let video = ModalitySet::of(&[Modality::Video]);
-        let tv = MediaShape { kinds: video, ..t };
+        // No keys at all (an empty tier): a template is named, and media
+        // without one names its kinds.
+        let none = std::iter::empty::<&str>;
         assert_eq!(
-            uncarried(&cfg, None, "m", r, ["api:chat", "acct:cx-oauth"], &tv),
-            Uncarried::Kinds(video)
+            uncarried(&cfg, None, "m", r, none(), &t),
+            Uncarried::Template
+        );
+        let image = ModalitySet::of(&[Modality::Image]);
+        assert_eq!(
+            uncarried(&cfg, None, "m", r, none(), &MediaShape::of_kinds(image)),
+            Uncarried::Kinds(image)
+        );
+        // With a Responses provider, the 400 names what it lacks, even
+        // where a target that drops the template takes every kind (here
+        // the chat provider takes the PDF and would make it "file
+        // references").
+        let pdf = ModalitySet::of(&[Modality::Pdf]);
+        let tp = MediaShape {
+            kinds: pdf,
+            file_ids: FileProviderSet::default().with(FileProvider::Openai),
+            ..t
+        };
+        assert_eq!(
+            uncarried(&cfg, None, "m", r, ["api:chat", "api:resp-lite"], &tp),
+            Uncarried::Kinds(pdf)
+        );
+        let no_template = MediaShape {
+            template: false,
+            ..tp
+        };
+        assert_eq!(
+            uncarried(
+                &cfg,
+                None,
+                "m",
+                r,
+                ["api:chat", "api:resp-lite"],
+                &no_template
+            ),
+            Uncarried::FileRefs
         );
     }
 
