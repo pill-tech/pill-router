@@ -3,6 +3,7 @@
 
 pub mod anthropic;
 pub mod gemini;
+pub mod media_wire;
 pub mod openai_chat;
 pub mod openai_responses;
 
@@ -10,7 +11,9 @@ use bytes::Bytes;
 use pill_router_core::ApiDialect;
 use serde_json::{Value, json};
 
-use crate::canonical::{CanonicalRequest, ErrorKind, StreamEvent, Usage};
+use crate::canonical::{
+    CanonicalRequest, ErrorKind, FileProvider, FileProviderSet, MediaKind, StreamEvent, Usage,
+};
 use crate::sse::SseFrame;
 
 /// Decodes upstream SSE frames into neutral events.
@@ -101,13 +104,46 @@ pub fn parse_request(client: ApiDialect, body: &Value) -> Result<CanonicalReques
     Ok(req)
 }
 
+/// Why a request could not be built for an upstream wire.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BuildError {
+    /// The request itself is invalid (a client 400).
+    Invalid(String),
+    /// The wire cannot hold a media part of `kind`: the target is skipped
+    /// (`media_unsupported`), never sent the request without it.
+    MediaUnmapped { kind: MediaKind },
+}
+
+impl std::fmt::Display for BuildError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            BuildError::Invalid(m) => f.write_str(m),
+            BuildError::MediaUnmapped { kind } => {
+                write!(f, "{} input cannot be sent on this wire", kind.as_str())
+            }
+        }
+    }
+}
+
+impl From<String> for BuildError {
+    fn from(m: String) -> Self {
+        BuildError::Invalid(m)
+    }
+}
+
 /// Serialize a request for an upstream dialect with the given upstream model id.
-pub fn build_request(upstream: ApiDialect, req: &CanonicalRequest, upstream_model: &str) -> Value {
+/// A media part the wire cannot hold is [`BuildError::MediaUnmapped`]:
+/// never dropped.
+pub fn build_request(
+    upstream: ApiDialect,
+    req: &CanonicalRequest,
+    upstream_model: &str,
+) -> Result<Value, BuildError> {
     let mut v = match upstream {
-        ApiDialect::AnthropicMessages => anthropic::build_request(req, upstream_model),
-        ApiDialect::OpenaiChat => openai_chat::build_request(req, upstream_model),
-        ApiDialect::OpenaiResponses => openai_responses::build_request(req, upstream_model),
-        ApiDialect::GeminiNative => gemini::build_request(req, upstream_model),
+        ApiDialect::AnthropicMessages => anthropic::build_request(req, upstream_model)?,
+        ApiDialect::OpenaiChat => openai_chat::build_request(req, upstream_model)?,
+        ApiDialect::OpenaiResponses => openai_responses::build_request(req, upstream_model)?,
+        ApiDialect::GeminiNative => gemini::build_request(req, upstream_model)?,
     };
     // Unknown fields only travel back to the dialect they came from.
     if req.origin == Some(upstream)
@@ -117,7 +153,7 @@ pub fn build_request(upstream: ApiDialect, req: &CanonicalRequest, upstream_mode
             obj.entry(k.clone()).or_insert_with(|| val.clone());
         }
     }
-    v
+    Ok(v)
 }
 
 /// Assemble a non-stream client response.
@@ -222,13 +258,53 @@ pub fn sse_error_frame(client: ApiDialect, message: &str) -> Bytes {
 /// The media kinds a request carries (never `text`).
 pub type MediaSet = pill_router_core::ModalitySet;
 
-/// What [`scan_media`] found in a raw client body.
+/// What [`scan_media`] found in a raw client body: the request's media
+/// shape, which decides what can carry it ([`crate::media::can_carry`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct MediaScan {
-    /// Media kinds of the known media parts (images included).
+pub struct MediaShape {
+    /// Media kinds of the known media parts (images included), wherever
+    /// they sit.
     pub kinds: MediaSet,
+    /// Media kinds found inside tool results (`tool_result`, a chat `tool`
+    /// message, a `function_call_output`). A translation keeps a tool
+    /// result's text only, so non-image ones reach a same-dialect
+    /// passthrough target only.
+    pub nested: MediaSet,
+    /// A part with no canonical form (an Anthropic `content`-source
+    /// document, or an image given by file id): same-dialect passthrough
+    /// only.
+    pub opaque: bool,
+    /// The providers whose file ids the request holds: only an API
+    /// provider that opted in (`file_ids`) and speaks their family takes
+    /// it.
+    pub file_ids: FileProviderSet,
     /// Base64-decoded size of every inline media payload, images included.
     pub inline_bytes: u64,
+}
+
+/// The pre-W2 name of [`MediaShape`].
+pub type MediaScan = MediaShape;
+
+impl MediaShape {
+    /// Whether the request carries any media at all (a file id or an
+    /// opaque part counts).
+    pub fn is_empty(&self) -> bool {
+        self.kinds.media().is_empty() && !self.opaque && self.file_ids.is_empty()
+    }
+
+    /// Whether some part reaches a same-dialect passthrough target only
+    /// (nested non-image media, or an opaque part).
+    pub fn passthrough_only(&self) -> bool {
+        self.opaque || !self.nested.non_image().is_empty()
+    }
+
+    /// A shape of just these media kinds (top level, nothing else).
+    pub fn of_kinds(kinds: MediaSet) -> Self {
+        MediaShape {
+            kinds,
+            ..MediaShape::default()
+        }
+    }
 }
 
 /// The media kinds in a raw `client`-dialect body (see [`scan_media`]).
@@ -239,17 +315,22 @@ pub fn media_kinds(client: ApiDialect, body: &Value) -> MediaSet {
 /// Scan a raw client body for its known media parts (the body as sent, so
 /// it covers same-dialect passthrough as well as translation):
 ///
-/// - chat: `image_url`, `input_audio`, `file`, `video_url`
-/// - responses: `input_image`, `input_file`, `input_audio` (also inside a
-///   `function_call_output`'s `output`)
-/// - anthropic: `image`, `document` (also inside a `tool_result`)
+/// - chat: `image_url`, `input_audio`, `file`, `video_url` (a `tool`
+///   message's parts are nested)
+/// - responses: `input_image`, `input_file`, `input_audio` (inside a
+///   `function_call_output`'s `output`: nested)
+/// - anthropic: `image`, `document` (inside a `tool_result`: nested)
 /// - gemini: `inlineData` / `fileData`, classified by MIME type
 ///
 /// Files are classified by their MIME type, else their file name's
-/// extension, else as a plain `file`. Any other part (text, tool use,
-/// `search_result`, ...) is no media.
-pub fn scan_media(client: ApiDialect, body: &Value) -> MediaScan {
-    let mut s = MediaScan::default();
+/// extension, else as a plain `file`; a file container (chat `file`,
+/// Responses `input_file`) or an Anthropic `document` is never `image`
+/// ([`never_image`]): an image-typed one counts as `file`, and Anthropic
+/// text and content documents are `file` too. File ids are noted by provider; an
+/// Anthropic `content` document or an image given by file id is opaque.
+/// Any other part (text, tool use, `search_result`, ...) is no media.
+pub fn scan_media(client: ApiDialect, body: &Value) -> MediaShape {
+    let mut s = MediaShape::default();
     match client {
         ApiDialect::AnthropicMessages => {
             for m in arr(body.get("messages")) {
@@ -258,8 +339,9 @@ pub fn scan_media(client: ApiDialect, body: &Value) -> MediaScan {
         }
         ApiDialect::OpenaiChat => {
             for m in arr(body.get("messages")) {
+                let nested = str_at(m, "role") == Some("tool");
                 for part in arr(m.get("content")) {
-                    scan_chat_part(part, &mut s);
+                    scan_chat_part(part, &mut s, nested);
                 }
             }
         }
@@ -290,9 +372,12 @@ fn arr(v: Option<&Value>) -> impl Iterator<Item = &Value> {
 /// Nesting cap for `tool_result` content (a hostile body cannot recurse forever).
 const MAX_MEDIA_DEPTH: usize = 4;
 
-impl MediaScan {
-    fn add(&mut self, kind: pill_router_core::Modality, inline: Option<&str>) {
+impl MediaShape {
+    fn add(&mut self, kind: pill_router_core::Modality, inline: Option<&str>, nested: bool) {
         self.kinds.insert(kind);
+        if nested {
+            self.nested.insert(kind);
+        }
         if let Some(data) = inline {
             self.inline_bytes = self.inline_bytes.saturating_add(inline_len(data));
         }
@@ -311,11 +396,7 @@ fn data_url(s: &str) -> Option<(&str, &str, bool)> {
 
 /// Decoded size of base64 text (whitespace and padding ignored).
 fn b64_decoded_len(s: &str) -> u64 {
-    let n = s
-        .bytes()
-        .filter(|b| !b.is_ascii_whitespace() && *b != b'=')
-        .count() as u64;
-    n * 3 / 4
+    crate::canonical::base64_decoded_len(s)
 }
 
 /// Decoded size of an inline payload: a `data:` URL or bare base64. A
@@ -357,17 +438,23 @@ fn file_kind(
         .unwrap_or(Modality::File)
 }
 
-/// The media kind of a chat `file` / Responses `input_file` container:
-/// [`file_kind`], except that an image-typed one stays `file`. No
-/// translation or harness keeps a file container (only `image_url` /
-/// `input_image` parts), so it is never translatable media: it reaches only
-/// a same-dialect passthrough target verified for `file`.
-fn file_container_kind(data: Option<&str>, names: &[Option<&str>]) -> pill_router_core::Modality {
+/// `kind`, except that an image stays `file`: a chat `file` / Responses
+/// `input_file` container or an Anthropic `document` is never image media
+/// (no wire keeps an image in such a container: only `image_url` /
+/// `input_image` / `image` parts), so it is a file wherever it goes.
+fn never_image(kind: pill_router_core::Modality) -> pill_router_core::Modality {
     use pill_router_core::Modality;
-    match file_kind(None, data, names) {
+    match kind {
         Modality::Image => Modality::File,
         k => k,
     }
+}
+
+/// The media kind of a chat `file` / Responses `input_file` container:
+/// [`file_kind`], except that an image-typed one stays `file`
+/// ([`never_image`]).
+fn file_container_kind(data: Option<&str>, names: &[Option<&str>]) -> pill_router_core::Modality {
+    never_image(file_kind(None, data, names))
 }
 
 fn str_at<'v>(v: &'v Value, key: &str) -> Option<&'v str> {
@@ -383,34 +470,46 @@ fn mime_of(v: &Value) -> Option<&str> {
     str_at(v, "mimeType").or_else(|| str_at(v, "mime_type"))
 }
 
-fn scan_anthropic(content: Option<&Value>, s: &mut MediaScan, depth: usize) {
+fn scan_anthropic(content: Option<&Value>, s: &mut MediaShape, depth: usize) {
     use pill_router_core::Modality;
     if depth > MAX_MEDIA_DEPTH {
         return;
     }
+    let nested = depth > 0;
     for block in arr(content) {
         let src = block.get("source");
+        let src_type = src.and_then(|x| str_at(x, "type"));
         let b64 = src
-            .filter(|x| str_at(x, "type") == Some("base64"))
+            .filter(|_| src_type == Some("base64"))
             .and_then(|x| str_at(x, "data"));
         match str_at(block, "type") {
-            Some("image") => s.add(Modality::Image, b64),
+            Some("image") => {
+                if src_type == Some("file") {
+                    // An image by file id has no canonical form.
+                    s.opaque = true;
+                    s.file_ids.insert(FileProvider::Anthropic);
+                }
+                s.add(Modality::Image, b64, nested)
+            }
             Some("document") => {
-                let kind = match src.and_then(|x| str_at(x, "type")) {
-                    // An image-typed document stays `file`: no translator
-                    // keeps a `document` block, so it is never translatable
-                    // image media.
-                    Some("base64") => {
-                        match file_kind(src.and_then(|x| str_at(x, "media_type")), None, &[]) {
-                            Modality::Image => Modality::File,
-                            k => k,
-                        }
-                    }
+                let kind = match src_type {
+                    // An image-typed document stays `file` ([`never_image`]).
+                    Some("base64") => never_image(file_kind(
+                        src.and_then(|x| str_at(x, "media_type")),
+                        None,
+                        &[],
+                    )),
                     // URL documents are PDFs.
                     Some("url") => Modality::Pdf,
                     _ => Modality::File,
                 };
-                s.add(kind, b64);
+                match src_type {
+                    Some("file") => s.file_ids.insert(FileProvider::Anthropic),
+                    Some("base64" | "url" | "text") => {}
+                    // `content` (and any unknown source) has no canonical form.
+                    _ => s.opaque = true,
+                }
+                s.add(kind, b64, nested);
             }
             Some("tool_result") => scan_anthropic(block.get("content"), s, depth + 1),
             _ => {}
@@ -418,57 +517,81 @@ fn scan_anthropic(content: Option<&Value>, s: &mut MediaScan, depth: usize) {
     }
 }
 
-fn scan_chat_part(part: &Value, s: &mut MediaScan) {
+fn scan_chat_part(part: &Value, s: &mut MediaShape, nested: bool) {
     use pill_router_core::Modality;
     match str_at(part, "type") {
-        Some("image_url") => s.add(Modality::Image, url_of(part.get("image_url"))),
+        Some("image_url") => s.add(Modality::Image, url_of(part.get("image_url")), nested),
         Some("input_audio") => s.add(
             Modality::Audio,
             part.get("input_audio").and_then(|a| str_at(a, "data")),
+            nested,
         ),
-        Some("video_url") => s.add(Modality::Video, url_of(part.get("video_url"))),
+        Some("video_url") => s.add(Modality::Video, url_of(part.get("video_url")), nested),
         Some("file") => {
             let f = part.get("file").unwrap_or(&Value::Null);
             let data = str_at(f, "file_data");
-            s.add(file_container_kind(data, &[str_at(f, "filename")]), data);
+            if data.is_none() && str_at(f, "file_id").is_some() {
+                s.file_ids.insert(FileProvider::Openai);
+            }
+            s.add(
+                file_container_kind(data, &[str_at(f, "filename")]),
+                data,
+                nested,
+            );
         }
         _ => {}
     }
 }
 
-fn scan_responses_item(item: &Value, s: &mut MediaScan) {
+fn scan_responses_item(item: &Value, s: &mut MediaShape) {
     // A bare part at the top level, a message's content, or a tool
-    // output's parts.
-    scan_responses_part(item, s);
-    for part in arr(item.get("content")).chain(arr(item.get("output"))) {
-        scan_responses_part(part, s);
+    // output's parts (nested).
+    scan_responses_part(item, s, false);
+    for part in arr(item.get("content")) {
+        scan_responses_part(part, s, false);
+    }
+    for part in arr(item.get("output")) {
+        scan_responses_part(part, s, true);
     }
 }
 
-fn scan_responses_part(part: &Value, s: &mut MediaScan) {
+fn scan_responses_part(part: &Value, s: &mut MediaShape, nested: bool) {
     use pill_router_core::Modality;
     match str_at(part, "type") {
-        Some("input_image") => s.add(Modality::Image, url_of(part.get("image_url"))),
+        Some("input_image") => {
+            let url = url_of(part.get("image_url"));
+            if url.is_none() && str_at(part, "file_id").is_some() {
+                // An image by file id has no canonical form.
+                s.opaque = true;
+                s.file_ids.insert(FileProvider::Openai);
+            }
+            s.add(Modality::Image, url, nested)
+        }
         Some("input_audio") => s.add(
             Modality::Audio,
             part.get("input_audio").and_then(|a| str_at(a, "data")),
+            nested,
         ),
         Some("input_file") => {
             let data = str_at(part, "file_data");
-            let kind =
-                file_container_kind(data, &[str_at(part, "filename"), str_at(part, "file_url")]);
-            s.add(kind, data);
+            let url = str_at(part, "file_url");
+            if data.is_none() && url.is_none() && str_at(part, "file_id").is_some() {
+                s.file_ids.insert(FileProvider::Openai);
+            }
+            let kind = file_container_kind(data, &[str_at(part, "filename"), url]);
+            s.add(kind, data, nested);
         }
         _ => {}
     }
 }
 
-fn scan_gemini_part(part: &Value, s: &mut MediaScan) {
+fn scan_gemini_part(part: &Value, s: &mut MediaShape) {
     let mime = mime_of;
     if let Some(d) = part.get("inlineData").or_else(|| part.get("inline_data")) {
         s.add(
             pill_router_core::Modality::from_mime(mime(d).unwrap_or_default()),
             str_at(d, "data"),
+            false,
         );
     }
     if let Some(f) = part.get("fileData").or_else(|| part.get("file_data")) {
@@ -477,7 +600,7 @@ fn scan_gemini_part(part: &Value, s: &mut MediaScan) {
             None,
             &[str_at(f, "fileUri").or_else(|| str_at(f, "file_uri"))],
         );
-        s.add(kind, None);
+        s.add(kind, None, false);
     }
 }
 
@@ -794,7 +917,7 @@ mod tests {
             thinking: Some(json!({"effort": "none"})),
             ..Default::default()
         };
-        let body = gemini::build_request(&req, "gemini-2.5-pro");
+        let body = gemini::build_request(&req, "gemini-2.5-pro").unwrap();
         assert!(
             body.pointer("/generationConfig/thinkingConfig").is_none(),
             "{body}"
@@ -837,17 +960,17 @@ mod tests {
             let req = parse_request(client, &body(format!("data:;base64,{png}"))).unwrap();
             assert_eq!(req.check_image_urls(), Ok(()), "{client:?}");
 
-            let a = build_request(ApiDialect::AnthropicMessages, &req, "claude-opus-5-5");
+            let a = build_request(ApiDialect::AnthropicMessages, &req, "claude-opus-5-5").unwrap();
             let img = &a["messages"][0]["content"][1];
             assert_eq!(img["type"], "image", "{client:?}: {a}");
             assert_eq!(img["source"]["media_type"], "image/png", "{client:?}: {a}");
             assert_eq!(img["source"]["data"], png.as_str(), "{client:?}");
 
-            let g = build_request(ApiDialect::GeminiNative, &req, "gemini-2.5-pro");
+            let g = build_request(ApiDialect::GeminiNative, &req, "gemini-2.5-pro").unwrap();
             let part = &g["contents"][0]["parts"][1]["inlineData"];
             assert_eq!(part["mimeType"], "image/png", "{client:?}: {g}");
 
-            let o = build_request(ApiDialect::OpenaiChat, &req, "gpt-5");
+            let o = build_request(ApiDialect::OpenaiChat, &req, "gpt-5").unwrap();
             let url = o["messages"][0]["content"][1]["image_url"]["url"]
                 .as_str()
                 .unwrap_or_default();

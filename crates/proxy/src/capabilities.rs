@@ -135,12 +135,16 @@ const DATA_PLANE_DIALECTS: [ApiDialect; 3] = [
 
 /// What the targets `keys` (any one of them) carry from every data-plane
 /// wire.
-fn carried_from_every_wire(cfg: &RouterConfig, keys: &[String]) -> ModalitySet {
+fn carried_from_every_wire(
+    cfg: &RouterConfig,
+    caps: Option<&pill_router_core::modality::PromptCapsBoard>,
+    keys: &[String],
+) -> ModalitySet {
     DATA_PLANE_DIALECTS
         .iter()
         .map(|wire| {
             keys.iter().fold(ModalitySet::EMPTY, |acc, k| {
-                acc.union(crate::media::carriable(cfg, *wire, k))
+                acc.union(crate::media::carriable(cfg, caps, *wire, k))
             })
         })
         .fold(Modality::ALL.into_iter().collect(), ModalitySet::intersect)
@@ -183,9 +187,24 @@ fn input_capabilities(
                 if accounts.is_empty() {
                     continue;
                 }
-                let keys: Vec<String> = accounts.iter().map(|a| account_key(&a.id)).collect();
-                let v = verified(cfg, TargetRef::Subscription(*provider), &m.model);
                 let board = state.router.prompt_caps();
+                // Each account by its own transport (HTTP OAuth or its ACP
+                // harness): verified for that transport ∩ carried there.
+                let mut modalities = ModalitySet::EMPTY;
+                let mut source = ModalitySource::Static;
+                for a in &accounts {
+                    let transport = crate::media::account_transport(a);
+                    let v = verified(cfg, TargetRef::Subscription(*provider, transport), &m.model);
+                    let keys = [account_key(&a.id)];
+                    modalities = modalities.union(v.set.intersect(carried_from_every_wire(
+                        cfg,
+                        Some(board.as_ref()),
+                        &keys,
+                    )));
+                    if v.source == ModalitySource::Config {
+                        source = ModalitySource::Config;
+                    }
+                }
                 let advertised = accounts
                     .iter()
                     .filter_map(|a| board.get(&a.id))
@@ -195,8 +214,8 @@ fn input_capabilities(
                     kind: "subscription",
                     provider: provider.as_str().to_string(),
                     dialect: None,
-                    modalities: v.set.intersect(carried_from_every_wire(cfg, &keys)),
-                    source: v.source,
+                    modalities,
+                    source,
                     advertised,
                 });
             }
@@ -207,7 +226,11 @@ fn input_capabilities(
                     }
                     let v = verified(cfg, TargetRef::Api(&p.id), &m.model);
                     let keys = [api_key(&p.id)];
-                    let modalities = v.set.intersect(carried_from_every_wire(cfg, &keys));
+                    let modalities = v.set.intersect(carried_from_every_wire(
+                        cfg,
+                        Some(state.router.prompt_caps().as_ref()),
+                        &keys,
+                    ));
                     match api_tiers.get(&p.dialect) {
                         Some(&i) => {
                             let t = &mut tiers[i];
@@ -1460,23 +1483,29 @@ target = { kind = "api_provider_pool", providers = ["gem"] }
         let c = capabilities(&s, None);
         let input = model(&c, "claude-doc").input.clone().expect("input");
         assert_eq!(input.limits.inline_max_bytes, 48 * 1024 * 1024);
-        // PDF reaches the Claude tiers only from the Anthropic wire (same-
-        // dialect passthrough), so no tier advertises it in W1.
-        assert_eq!(input.modalities.names(), vec!["text", "image"]);
-        assert!(input.mime.is_empty());
+        // W2: a translation carries PDFs to the Claude tiers from every
+        // wire (Anthropic `document`), and Gemini takes audio too. The
+        // Claude Code harness (`cc-acp`) has no `acp_input_modalities`,
+        // so it adds nothing beyond text and images.
+        assert_eq!(
+            input.modalities.names(),
+            vec!["text", "image", "pdf", "audio"]
+        );
+        assert_eq!(input.mime.get("pdf"), Some(&vec!["application/pdf"]));
         let v = serde_json::to_value(&input).unwrap();
         assert_eq!(
             v,
             json!({
-                "modalities": ["text", "image"],
+                "modalities": ["text", "image", "pdf", "audio"],
                 "limits": {"inline_max_bytes": 50331648},
+                "mime": {"pdf": ["application/pdf"]},
                 "tiers": [
                     {"kind": "subscription", "provider": "claude_code",
-                     "modalities": ["text", "image"], "source": "config"},
+                     "modalities": ["text", "image", "pdf"], "source": "config"},
                     {"kind": "api", "provider": "api:anthropic", "dialect": "anthropic_messages",
-                     "modalities": ["text", "image"], "source": "config"},
+                     "modalities": ["text", "image", "pdf"], "source": "config"},
                     {"kind": "api", "provider": "api:gemini", "dialect": "gemini_native",
-                     "modalities": ["text", "image"], "source": "config"}
+                     "modalities": ["text", "image", "pdf", "audio"], "source": "config"}
                 ]
             })
         );

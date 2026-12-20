@@ -170,6 +170,10 @@ dialect = "anthropic_messages"
 base_url = "https://api.anthropic.com"
 # api_keys = ["..."]   # imported into the encrypted vault at startup; never written back
 monthly_cap_usd = 100.0
+# Requests holding provider file ids (`file_id`, from a Files API upload) go
+# only to providers that opt in, of the family that issued them. Set it only
+# on the provider whose keys made the uploads (default false).
+# file_ids = true
 # Opt in to routing the models this provider lists (off by default).
 # [api_providers.discovery]
 # enabled = true
@@ -189,14 +193,19 @@ aliases = ["opus"]
 # default_effort = "high"
 # Input every target of this route is verified to take, beyond text (default:
 # text and images). PDF, audio, video and other files are refused unless listed,
-# and even then reach only targets that get the request on their own API
-# (same-dialect passthrough). A target's own table overrides it, keyed by model
-# glob (the first under an [[api_providers]] entry; `file` also lets Anthropic
-# text and content documents through):
+# and even then reach only targets whose API can hold them: on their own API
+# (same-dialect passthrough) or translated (a PDF becomes an Anthropic
+# `document`, audio Gemini inline data, ...). A target's own table overrides
+# it, keyed by model glob (the first under an [[api_providers]] entry; `file`
+# also lets Anthropic text and content documents through):
 #   [api_providers.input_modalities]
 #   "claude-*" = ["text", "image", "pdf"]
-#   [subscriptions.claude_code.input_modalities]
+#   [subscriptions.claude_code.input_modalities]      # HTTP OAuth accounts
 #   "claude-*" = ["text", "image", "pdf", "file"]
+# Accounts served through their ACP harness are verified on their own (absent:
+# text and images only; the harness must also advertise the capability):
+#   [subscriptions.claude_code.acp_input_modalities]
+#   "claude-*" = ["text", "image", "pdf"]
 # input_modalities = ["text", "image", "pdf"]
 
 [[models.tiers]]

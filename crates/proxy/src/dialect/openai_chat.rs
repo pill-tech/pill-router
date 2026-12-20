@@ -113,7 +113,7 @@ pub fn parse_request(body: &Value) -> Result<CanonicalRequest, String> {
                                         source: ImageSource::from_url(url),
                                     })
                                 }
-                                _ => {}
+                                _ => parts.extend(super::media_wire::parse_chat_part(it)),
                             }
                         }
                     }
@@ -197,7 +197,10 @@ pub fn parse_request(body: &Value) -> Result<CanonicalRequest, String> {
     })
 }
 
-pub fn build_request(req: &CanonicalRequest, upstream_model: &str) -> Value {
+pub fn build_request(
+    req: &CanonicalRequest,
+    upstream_model: &str,
+) -> Result<Value, super::BuildError> {
     let mut messages = Vec::new();
     if let Some(s) = &req.system {
         messages.push(json!({"role": "system", "content": s}));
@@ -212,6 +215,15 @@ pub fn build_request(req: &CanonicalRequest, upstream_model: &str) -> Value {
                         ContentPart::Image { source } => {
                             parts.push(json!({"type": "image_url", "image_url": {"url": source.as_data_url()}}))
                         }
+                        ContentPart::Media {
+                            kind,
+                            source,
+                            filename,
+                        } => parts.push(super::media_wire::chat_part(
+                            *kind,
+                            source,
+                            filename.as_deref(),
+                        )?),
                         ContentPart::ToolResult {
                             tool_use_id, content, ..
                         } => messages.push(json!({"role": "tool", "tool_call_id": tool_use_id, "content": content})),
@@ -239,6 +251,10 @@ pub fn build_request(req: &CanonicalRequest, upstream_model: &str) -> Value {
                             "id": id, "type": "function",
                             "function": {"name": name, "arguments": input.to_string()}
                         })),
+                        // An assistant turn holds no media on this wire.
+                        ContentPart::Media { kind, .. } => {
+                            return Err(super::BuildError::MediaUnmapped { kind: *kind });
+                        }
                         _ => {}
                     }
                 }
@@ -282,7 +298,7 @@ pub fn build_request(req: &CanonicalRequest, upstream_model: &str) -> Value {
     if let Some(e) = req.thinking.as_ref().and_then(thinking_effort) {
         o.insert("reasoning_effort".into(), json!(e));
     }
-    out
+    Ok(out)
 }
 
 /// Split every assistant message carrying more than `max` `tool_calls` into

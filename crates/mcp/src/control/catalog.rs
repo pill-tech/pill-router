@@ -855,6 +855,7 @@ impl ControlPlane {
                     timeout_secs: 600,
                     discovery: ApiProviderDiscoveryConfig::default(),
                     input_modalities: BTreeMap::new(),
+                    file_ids: false,
                 },
             };
             p.dialect = u.dialect;

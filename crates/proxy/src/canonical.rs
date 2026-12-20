@@ -154,6 +154,299 @@ pub(crate) fn sniff_base64(data: &str) -> Option<&'static str> {
     sniff_image_type(&bytes)
 }
 
+/// The kind of a non-image media part (1:1 with [`Modality`] minus text and
+/// image).
+///
+/// [`Modality`]: pill_router_core::Modality
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaKind {
+    Pdf,
+    Audio,
+    Video,
+    /// A file of no more specific kind (an unknown or generic type).
+    File,
+}
+
+impl MediaKind {
+    pub const ALL: [MediaKind; 4] = [
+        MediaKind::Pdf,
+        MediaKind::Audio,
+        MediaKind::Video,
+        MediaKind::File,
+    ];
+
+    pub fn modality(self) -> pill_router_core::Modality {
+        use pill_router_core::Modality;
+        match self {
+            MediaKind::Pdf => Modality::Pdf,
+            MediaKind::Audio => Modality::Audio,
+            MediaKind::Video => Modality::Video,
+            MediaKind::File => Modality::File,
+        }
+    }
+
+    /// The media kind of a modality; an image (never a media part: it has
+    /// its own [`ContentPart::Image`]) or text counts as a plain file.
+    pub fn of(m: pill_router_core::Modality) -> MediaKind {
+        use pill_router_core::Modality;
+        match m {
+            Modality::Pdf => MediaKind::Pdf,
+            Modality::Audio => MediaKind::Audio,
+            Modality::Video => MediaKind::Video,
+            Modality::Text | Modality::Image | Modality::File => MediaKind::File,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        self.modality().as_str()
+    }
+}
+
+/// The provider that issued a file id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileProvider {
+    Openai,
+    Anthropic,
+    Gemini,
+}
+
+impl FileProvider {
+    const fn bit(self) -> u8 {
+        1 << (self as u8)
+    }
+
+    /// The provider whose file ids an upstream of dialect `d` takes.
+    pub fn of_dialect(d: ApiDialect) -> FileProvider {
+        match d {
+            ApiDialect::OpenaiChat | ApiDialect::OpenaiResponses => FileProvider::Openai,
+            ApiDialect::AnthropicMessages => FileProvider::Anthropic,
+            ApiDialect::GeminiNative => FileProvider::Gemini,
+        }
+    }
+}
+
+/// A set of [`FileProvider`]s (the providers whose file ids a request holds).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct FileProviderSet(u8);
+
+impl FileProviderSet {
+    pub const EMPTY: FileProviderSet = FileProviderSet(0);
+
+    pub fn insert(&mut self, p: FileProvider) {
+        self.0 |= p.bit();
+    }
+
+    #[must_use]
+    pub fn with(mut self, p: FileProvider) -> Self {
+        self.insert(p);
+        self
+    }
+
+    pub fn contains(&self, p: FileProvider) -> bool {
+        self.0 & p.bit() != 0
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0 == 0
+    }
+
+    /// Whether every provider in the set is `p` (true when empty).
+    pub fn only(&self, p: FileProvider) -> bool {
+        self.0 & !p.bit() == 0
+    }
+}
+
+/// Where a media part's bytes are.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "type")]
+pub enum MediaSource {
+    /// Inline bytes; `media_type` is normalized ([`normalize_media_type`]).
+    Base64 { media_type: String, data: String },
+    /// A remote URL (never a `data:` URL that decoded).
+    Url { url: String },
+    /// An upload on one provider's Files API, by id.
+    ProviderFile { provider: FileProvider, id: String },
+}
+
+/// Redacted: never the bytes, a URL's path or query, or a signature in it.
+impl std::fmt::Debug for MediaSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            MediaSource::Base64 { media_type, data } => f
+                .debug_struct("Base64")
+                .field("media_type", media_type)
+                .field("bytes", &base64_decoded_len(data))
+                .finish(),
+            MediaSource::Url { url } => f
+                .debug_struct("Url")
+                .field("origin", &redacted_origin(url))
+                .finish(),
+            MediaSource::ProviderFile { provider, id } => f
+                .debug_struct("ProviderFile")
+                .field("provider", provider)
+                .field("id", id)
+                .finish(),
+        }
+    }
+}
+
+/// `scheme://host` of `url` (no user info, path, query or fragment), or
+/// just the scheme when it has no host.
+pub(crate) fn redacted_origin(url: &str) -> String {
+    match url::Url::parse(url.trim()) {
+        Ok(u) => match u.host_str() {
+            Some(h) => format!("{}://{h}", u.scheme()),
+            None => format!("{}:", u.scheme()),
+        },
+        Err(_) => "<invalid>".into(),
+    }
+}
+
+/// Decoded size of base64 text (whitespace and padding ignored).
+pub(crate) fn base64_decoded_len(s: &str) -> u64 {
+    let n = s
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace() && *b != b'=')
+        .count() as u64;
+    n * 3 / 4
+}
+
+impl MediaSource {
+    /// A media URL as a source: a base64 `data:` URL decodes inline (its
+    /// media type normalized; with none, read from the bytes by
+    /// [`sniff_media_type`]), anything else stays a URL. A `data:` URL that
+    /// is not base64, or of no type at all, stays a URL too, which
+    /// [`CanonicalRequest::check_media_urls`] refuses.
+    pub fn from_url(url: &str) -> MediaSource {
+        if let Some((meta, data)) = split_data_url(url) {
+            let mut params = meta.split(';');
+            let media_type = params.next().unwrap_or_default();
+            if params.any(|p| p.trim().eq_ignore_ascii_case("base64")) {
+                let data = data.trim();
+                let media_type = if media_type.trim().is_empty() {
+                    sniff_base64_media(data).map(str::to_string)
+                } else {
+                    Some(normalize_media_type(media_type))
+                };
+                if let Some(media_type) = media_type {
+                    return MediaSource::Base64 {
+                        media_type,
+                        data: data.to_string(),
+                    };
+                }
+            }
+        }
+        MediaSource::Url {
+            url: url.to_string(),
+        }
+    }
+
+    /// Inline bytes given as a `data:` URL or as bare base64 (with
+    /// `fallback_type` as the media type when it has none of its own).
+    pub fn from_inline(data: &str, fallback_type: &str) -> MediaSource {
+        if is_data_url(data) {
+            return MediaSource::from_url(data);
+        }
+        MediaSource::Base64 {
+            media_type: normalize_media_type(fallback_type),
+            data: data.trim().to_string(),
+        }
+    }
+}
+
+/// How many leading bytes [`sniff_media_type`] reads (a PDF header may sit
+/// anywhere in them; every other type is decided by the first 64).
+pub const MEDIA_SNIFF_LEN: usize = 1024;
+
+/// The type `bytes` start with: an image ([`sniff_image_type`], checked
+/// first, so a JPEG's `FF D8` never reads as an MPEG audio frame), else a
+/// PDF, audio or video container.
+pub fn sniff_media_type(bytes: &[u8]) -> Option<&'static str> {
+    sniff_image_type(bytes).or_else(|| sniff_av(bytes))
+}
+
+/// PDF, audio and video signatures (see [`sniff_media_type`]).
+fn sniff_av(bytes: &[u8]) -> Option<&'static str> {
+    let at = |i: usize, sig: &[u8]| bytes.get(i..i + sig.len()) == Some(sig);
+    if at(0, b"RIFF") && at(8, b"WAVE") {
+        return Some("audio/wav");
+    }
+    if at(0, b"RIFF") && at(8, b"AVI ") {
+        return Some("video/x-msvideo");
+    }
+    if at(0, b"FORM") && (at(8, b"AIFF") || at(8, b"AIFC")) {
+        return Some("audio/aiff");
+    }
+    if at(0, b"ID3") {
+        return Some("audio/mpeg");
+    }
+    if at(0, b"fLaC") {
+        return Some("audio/flac");
+    }
+    if at(0, b"OggS") {
+        return Some("audio/ogg");
+    }
+    if at(0, &[0x1a, 0x45, 0xdf, 0xa3]) {
+        let head = &bytes[..bytes.len().min(64)];
+        let matroska = head.windows(8).any(|w| w == b"matroska");
+        return Some(if matroska {
+            "video/x-matroska"
+        } else {
+            "video/webm"
+        });
+    }
+    if at(0, &[0x00, 0x00, 0x01, 0xba]) {
+        return Some("video/mpeg");
+    }
+    if at(4, b"ftyp") && bytes.len() >= 12 {
+        let brand = &bytes[8..12];
+        return match brand {
+            b"M4A " | b"M4B " => Some("audio/mp4"),
+            b"isom" | b"iso2" | b"mp41" | b"mp42" | b"avc1" | b"dash" | b"M4V " => {
+                Some("video/mp4")
+            }
+            b"qt  " => Some("video/quicktime"),
+            _ if brand.starts_with(b"3gp") => Some("video/3gpp"),
+            _ if brand.starts_with(b"3g2") => Some("video/3gpp2"),
+            _ => None,
+        };
+    }
+    if let [0xff, b1, ..] = bytes {
+        // ADTS AAC: sync, layer 00 (`FF F1` MPEG-4, `FF F9` MPEG-2).
+        if b1 & 0xf6 == 0xf0 {
+            return Some("audio/aac");
+        }
+        // MPEG audio frame sync: 11 set bits, a version that is not
+        // reserved (01) and a layer that is not reserved (00).
+        if b1 & 0xe0 == 0xe0 && (b1 >> 3) & 0b11 != 0b01 && (b1 >> 1) & 0b11 != 0 {
+            return Some("audio/mpeg");
+        }
+    }
+    let head = &bytes[..bytes.len().min(MEDIA_SNIFF_LEN)];
+    if head.windows(5).any(|w| w == b"%PDF-") {
+        return Some("application/pdf");
+    }
+    None
+}
+
+/// The type of base64 `data`, read from its first bytes
+/// ([`sniff_media_type`]).
+pub(crate) fn sniff_base64_media(data: &str) -> Option<&'static str> {
+    use base64::Engine;
+    // 1368 base64 characters decode to the 1026 bytes the sniffer reads.
+    let head: String = data
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .take(1368)
+        .collect();
+    let bytes = base64::engine::general_purpose::STANDARD_NO_PAD
+        .decode(head.trim_end_matches('='))
+        .ok()?;
+    sniff_media_type(&bytes)
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "type")]
 pub enum ContentPart {
@@ -162,6 +455,13 @@ pub enum ContentPart {
     },
     Image {
         source: ImageSource,
+    },
+    /// A PDF, audio, video or other file part.
+    Media {
+        kind: MediaKind,
+        source: MediaSource,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        filename: Option<String>,
     },
     Thinking {
         text: String,
@@ -269,6 +569,74 @@ impl CanonicalRequest {
             }
         }
         Ok(())
+    }
+
+    /// Refuse any media URL the parsers could not inline: a `data:` URL
+    /// that is not base64 or whose bytes are of no known type, or an empty
+    /// URL. Sent on, it would reach the upstream as a "URL" no upstream can
+    /// fetch.
+    pub fn check_media_urls(&self) -> Result<(), String> {
+        for m in &self.messages {
+            for p in &m.content {
+                let ContentPart::Media {
+                    source: MediaSource::Url { url },
+                    ..
+                } = p
+                else {
+                    continue;
+                };
+                if url.trim().is_empty() {
+                    return Err("media URL is empty".into());
+                }
+                if is_data_url(url) {
+                    return Err(match split_data_url(url) {
+                        None => "media data URL has no data".into(),
+                        Some((meta, _))
+                            if meta
+                                .split(';')
+                                .skip(1)
+                                .any(|p| p.trim().eq_ignore_ascii_case("base64")) =>
+                        {
+                            "media data URL has no media type, and its bytes are of no known type"
+                                .into()
+                        }
+                        Some(_) => "media data URL is not base64".into(),
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Every media part, with its `(message, part)` index (stable for one
+    /// parse of a request, so a prefetch can be reused across attempts).
+    pub fn media_mut(
+        &mut self,
+    ) -> impl Iterator<Item = ((usize, usize), MediaKind, &mut MediaSource)> {
+        self.messages.iter_mut().enumerate().flat_map(|(mi, m)| {
+            m.content
+                .iter_mut()
+                .enumerate()
+                .filter_map(move |(pi, p)| match p {
+                    ContentPart::Media { kind, source, .. } => Some(((mi, pi), *kind, source)),
+                    _ => None,
+                })
+        })
+    }
+
+    /// Every image part, with its `(message, part)` index.
+    pub fn indexed_images_mut(
+        &mut self,
+    ) -> impl Iterator<Item = ((usize, usize), &mut ImageSource)> {
+        self.messages.iter_mut().enumerate().flat_map(|(mi, m)| {
+            m.content
+                .iter_mut()
+                .enumerate()
+                .filter_map(move |(pi, p)| match p {
+                    ContentPart::Image { source } => Some(((mi, pi), source)),
+                    _ => None,
+                })
+        })
     }
 
     /// Mutable iterator over every image part.
@@ -2105,5 +2473,91 @@ mod tests {
         ] {
             assert_eq!(account_model_unsupported(&body, TERRA), None, "{body}");
         }
+    }
+
+    #[test]
+    fn media_sources_debug_without_bytes_paths_or_queries() {
+        let b = MediaSource::Base64 {
+            media_type: "application/pdf".into(),
+            data: "JVBERi0xLjcK".into(),
+        };
+        let d = format!("{b:?}");
+        assert!(
+            d.contains("application/pdf") && d.contains("bytes: 9"),
+            "{d}"
+        );
+        assert!(!d.contains("JVBER"), "{d}");
+        let u = MediaSource::Url {
+            url: "https://user:pw@bucket.example.com/private/a.pdf?X-Amz-Signature=deadbeef#f"
+                .into(),
+        };
+        let d = format!("{u:?}");
+        assert!(d.contains("https://bucket.example.com"), "{d}");
+        for leak in ["private", "a.pdf", "X-Amz", "deadbeef", "pw", "user"] {
+            assert!(!d.contains(leak), "{leak} in {d}");
+        }
+        let f = MediaSource::ProviderFile {
+            provider: FileProvider::Openai,
+            id: "file-1".into(),
+        };
+        assert!(format!("{f:?}").contains("file-1"));
+        // A whole part (and request) inherits the redaction.
+        let part = ContentPart::Media {
+            kind: MediaKind::Pdf,
+            source: b,
+            filename: Some("a.pdf".into()),
+        };
+        assert!(!format!("{part:?}").contains("JVBER"));
+    }
+
+    #[test]
+    fn media_sniff_table() {
+        let t = sniff_media_type;
+        assert_eq!(t(b"%PDF-1.7\n"), Some("application/pdf"));
+        let mut late = vec![b' '; 600];
+        late.extend_from_slice(b"%PDF-1.4");
+        assert_eq!(t(&late), Some("application/pdf"));
+        assert_eq!(t(b"RIFF\x24\0\0\0WAVEfmt "), Some("audio/wav"));
+        assert_eq!(t(b"RIFF\x24\0\0\0AVI LIST"), Some("video/x-msvideo"));
+        assert_eq!(t(b"ID3\x04\0\0\0\0"), Some("audio/mpeg"));
+        assert_eq!(t(&[0xff, 0xfb, 0x90, 0x64]), Some("audio/mpeg"));
+        assert_eq!(t(&[0xff, 0xf3, 0x90, 0x64]), Some("audio/mpeg"));
+        assert_eq!(t(&[0xff, 0xf1, 0x50, 0x80]), Some("audio/aac"));
+        assert_eq!(t(&[0xff, 0xf9, 0x50, 0x80]), Some("audio/aac"));
+        // A JPEG's `FF D8 FF` is an image, never an MPEG audio frame.
+        assert_eq!(t(&[0xff, 0xd8, 0xff, 0xe0]), Some("image/jpeg"));
+        // Reserved version or layer bits are no frame.
+        assert_eq!(t(&[0xff, 0xe9, 0x90, 0x64]), None);
+        assert_eq!(t(&[0xff, 0xe0, 0x90, 0x64]), None);
+        assert_eq!(t(b"fLaC\0\0\0\x22"), Some("audio/flac"));
+        assert_eq!(t(b"OggS\0\x02\0\0"), Some("audio/ogg"));
+        assert_eq!(t(b"FORM\0\0\0\x10AIFFCOMM"), Some("audio/aiff"));
+        let ftyp = |brand: &[u8]| {
+            let mut v = b"\0\0\0\x18ftyp".to_vec();
+            v.extend_from_slice(brand);
+            v.extend_from_slice(b"\0\0\0\0");
+            v
+        };
+        assert_eq!(t(&ftyp(b"M4A ")), Some("audio/mp4"));
+        assert_eq!(t(&ftyp(b"isom")), Some("video/mp4"));
+        assert_eq!(t(&ftyp(b"mp42")), Some("video/mp4"));
+        assert_eq!(t(&ftyp(b"qt  ")), Some("video/quicktime"));
+        assert_eq!(t(&ftyp(b"3gp5")), Some("video/3gpp"));
+        assert_eq!(t(&ftyp(b"3g2a")), Some("video/3gpp2"));
+        // HEIF/AVIF image brands keep winning.
+        assert_eq!(t(&ftyp(b"heic")), Some("image/heic"));
+        assert_eq!(t(&ftyp(b"avif")), Some("image/avif"));
+        assert_eq!(t(&ftyp(b"zzzz")), None);
+        assert_eq!(
+            t(b"\x1a\x45\xdf\xa3\x9f\x42\x86\x81\x01webm"),
+            Some("video/webm")
+        );
+        assert_eq!(
+            t(b"\x1a\x45\xdf\xa3\x9f\x42\x86\x81\x01\x42\x82\x88matroska"),
+            Some("video/x-matroska")
+        );
+        assert_eq!(t(&[0, 0, 1, 0xba, 0x44]), Some("video/mpeg"));
+        assert_eq!(t(b"<html>"), None);
+        assert_eq!(t(b"plain words"), None);
     }
 }

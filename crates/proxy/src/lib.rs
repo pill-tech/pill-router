@@ -52,7 +52,8 @@ pub use cache_diag::{
     CACHE_DIAG_RING_CAP, CacheDiagEntry, CacheDiagLookup, CacheDiagQuery, CacheDiagRing,
 };
 pub use canonical::{
-    CanonMessage, CanonicalRequest, ContentPart, ErrorKind, ImageSource, Role, StreamEvent, Usage,
+    CanonMessage, CanonicalRequest, ContentPart, ErrorKind, FileProvider, ImageSource, MediaKind,
+    MediaSource, Role, StreamEvent, Usage,
 };
 pub use capabilities::{Capabilities, capabilities};
 pub use handlers::{PRIVATE_HEADER, router};
@@ -60,7 +61,7 @@ pub use pool::{
     Admission, ApiProviderPool, BreakerState, CreditWarning, CreditWarningKind, ModelBreakerHealth,
     ProviderHealth, SkipReason,
 };
-pub use prefetch::{ImageFetcher, PrefetchError};
+pub use prefetch::{ImageFetcher, MediaFetcher, PrefetchError, PrefetchMemo};
 pub use report::{
     ModelEntry, ModelHealth, ModelsList, RouteTestReport, models_list, route_test,
     route_test_summary,

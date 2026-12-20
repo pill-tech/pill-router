@@ -35,6 +35,11 @@ pub enum ExecError {
     /// harness route): skip it without locking it.
     #[error("unsupported on this target: {0}")]
     Unsupported(String),
+    /// The harness's prompt cannot hold a media part of this kind (its
+    /// advertised capabilities forbid the block): the proxy skips the
+    /// target (`media_unsupported`) without locking it. Never a drop.
+    #[error("{0} input cannot reach this harness")]
+    MediaUnsupported(String),
     #[error("transient upstream failure: {0}")]
     Transient(String),
     /// The target's harness rejected the requested model (its model
@@ -75,7 +80,9 @@ impl ExecError {
             ExecError::Transient(_) | ExecError::RateLimited { .. } | ExecError::Busy(_) => {
                 ErrorKind::Transient
             }
-            ExecError::Fatal(_) | ExecError::Unsupported(_) => ErrorKind::Other,
+            ExecError::Fatal(_) | ExecError::Unsupported(_) | ExecError::MediaUnsupported(_) => {
+                ErrorKind::Other
+            }
             ExecError::Client(_) | ExecError::ModelUnsupported(_) => ErrorKind::Invalid,
         }
     }

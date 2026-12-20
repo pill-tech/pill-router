@@ -16,8 +16,11 @@ use tokio_stream::wrappers::ReceiverStream;
 use chrono::{DateTime, Utc};
 use pill_router_acp::{AcpError, AcpRouter, PromptEvent};
 use pill_router_core::AccountConfig;
+use pill_router_core::modality::PromptCaps;
 use pill_router_core::routing::LockKind;
 use pill_router_proxy::canonical::{Role, harness_model_unknown};
+use pill_router_proxy::dialect::BuildError;
+use pill_router_proxy::dialect::media_wire::acp_block;
 use pill_router_proxy::{
     CanonicalRequest, CanonicalStream, ContentPart, ErrorKind, ExecContext, ExecError, ImageSource,
     StreamEvent, SubscriptionBackend,
@@ -38,7 +41,13 @@ impl AcpBackend {
 /// HTTP clients are stateless (every request carries the full transcript),
 /// while an ACP session is stateful, so each request runs in a fresh harness
 /// session that receives the transcript as its prompt.
-pub fn to_acp_prompt(req: &CanonicalRequest) -> Vec<Value> {
+///
+/// A media part becomes an `audio` block (when the harness advertised
+/// `audio`) or a `resource` blob (when it advertised `embeddedContext`),
+/// never a `resource_link` it may ignore; any other is
+/// [`BuildError::MediaUnmapped`] (the proxy skips the target), never
+/// dropped. Remote media must have been fetched to inline bytes first.
+pub fn to_acp_prompt(req: &CanonicalRequest, caps: PromptCaps) -> Result<Vec<Value>, BuildError> {
     let mut blocks = Vec::new();
     let mut text = String::new();
     if let Some(s) = req.system.as_deref().filter(|s| !s.trim().is_empty()) {
@@ -71,6 +80,17 @@ pub fn to_acp_prompt(req: &CanonicalRequest) -> Vec<Value> {
                             .push(json!({"type": "resource_link", "uri": url, "name": "image"})),
                     }
                 }
+                ContentPart::Media {
+                    kind,
+                    source,
+                    filename,
+                } => {
+                    let block = acp_block(*kind, source, filename.as_deref(), caps)?;
+                    if !text.is_empty() {
+                        blocks.push(json!({"type": "text", "text": std::mem::take(&mut text)}));
+                    }
+                    blocks.push(block);
+                }
                 ContentPart::ToolUse { name, input, .. } => {
                     text.push_str(&format!("[tool call {name}: {input}]\n"));
                 }
@@ -99,7 +119,7 @@ pub fn to_acp_prompt(req: &CanonicalRequest) -> Vec<Value> {
     if !text.trim().is_empty() || blocks.is_empty() {
         blocks.push(json!({"type": "text", "text": text}));
     }
-    blocks
+    Ok(blocks)
 }
 
 /// A usable image MIME type (`image/<subtype>`), lowercased; anything else
@@ -337,14 +357,21 @@ impl AcpBackend {
                 pill_router_proxy::backend::CLIENT_TOOLS_UNSUPPORTED.into(),
             ));
         }
+        // Media blocks need the capabilities the account's harness
+        // advertised; none known yet means none allowed (a skip, no lock).
+        let caps = self
+            .acp
+            .pool()
+            .prompt_caps()
+            .get(&account.id)
+            .unwrap_or_default();
+        let prompt = to_acp_prompt(req, caps).map_err(|e| match e {
+            BuildError::MediaUnmapped { kind } => ExecError::MediaUnsupported(kind.as_str().into()),
+            BuildError::Invalid(m) => ExecError::Client(m),
+        })?;
         let rx = self
             .acp
-            .run_prompt_on_account_for_client(
-                &account.id,
-                &ctx.model,
-                &ctx.requested_model,
-                to_acp_prompt(req),
-            )
+            .run_prompt_on_account_for_client(&account.id, &ctx.model, &ctx.requested_model, prompt)
             .await
             .map_err(|e| match e {
                 AcpError::Quota {
@@ -440,7 +467,7 @@ mod tests {
             extra: Default::default(),
             origin: None,
         };
-        let blocks = to_acp_prompt(&req);
+        let blocks = to_acp_prompt(&req, PromptCaps::default()).unwrap();
         let all = serde_json::to_string(&blocks).unwrap();
         assert!(all.contains("be brief") && all.contains("<assistant>") && all.contains("hello"));
         assert!(!all.contains("secret reasoning"));

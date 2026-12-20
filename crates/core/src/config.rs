@@ -55,6 +55,12 @@ pub struct SubscriptionSettings {
     /// model glob (overrides the route's `input_modalities`).
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub input_modalities: crate::modality::ModalityOverrides,
+    /// Verified input modalities of this provider's accounts when served
+    /// through their ACP harness, keyed by model glob. Separate from
+    /// `input_modalities` (HTTP OAuth): absent, a harness takes text and
+    /// images only.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub acp_input_modalities: crate::modality::ModalityOverrides,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -759,6 +765,16 @@ pub struct ApiProviderConfig {
     /// (overrides the route's `input_modalities`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub input_modalities: crate::modality::ModalityOverrides,
+    /// Whether requests holding provider file ids (`file_id`) may go to
+    /// this provider. The router has no files proxy, so an id belongs to an
+    /// upload made on one provider: set this only on the provider that
+    /// issued the ids. Default `false`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub file_ids: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 impl ApiProviderConfig {
@@ -1151,6 +1167,10 @@ impl RouterConfig {
         }
         for (provider, s) in &self.subscriptions {
             validate_modality_globs(&format!("subscriptions.{provider}"), &s.input_modalities)?;
+            validate_modality_globs(
+                &format!("subscriptions.{provider}.acp"),
+                &s.acp_input_modalities,
+            )?;
         }
         Ok(())
     }

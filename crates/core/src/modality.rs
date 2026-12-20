@@ -210,13 +210,22 @@ pub struct Verified {
     pub source: ModalitySource,
 }
 
+/// How a subscription account is served: its HTTP OAuth transport or its
+/// ACP harness. Each is verified on its own (`input_modalities` for HTTP
+/// OAuth, `acp_input_modalities` for the harness).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SubTransport {
+    HttpOauth,
+    Acp,
+}
+
 /// A route target, for [`verified`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TargetRef<'a> {
     /// An API provider, by id.
     Api(&'a str),
-    /// The subscription accounts of one provider.
-    Subscription(SubscriptionProvider),
+    /// The subscription accounts of one provider, served over one transport.
+    Subscription(SubscriptionProvider, SubTransport),
 }
 
 /// Model-glob keyed modality overrides (`input_modalities` tables).
@@ -241,21 +250,42 @@ pub fn override_for<'m>(map: &'m ModalityOverrides, model: &str) -> Option<&'m [
 /// own model-glob override, else the explicit route's `input_modalities`,
 /// else the legacy pair (text and images, [`ModalitySource::Static`]).
 /// A configured set always includes text.
+///
+/// An ACP harness ([`SubTransport::Acp`]) reads only its own
+/// `[subscriptions.<p>.acp_input_modalities]` table for media beyond the
+/// legacy pair: the route's list can still take images away from it, never
+/// add a kind (deny by default, per transport).
 pub fn verified(cfg: &RouterConfig, target: TargetRef<'_>, model: &str) -> Verified {
     let overrides = match target {
         TargetRef::Api(id) => cfg.api_provider(id).map(|p| &p.input_modalities),
-        TargetRef::Subscription(p) => cfg.subscriptions.get(&p).map(|s| &s.input_modalities),
+        TargetRef::Subscription(p, SubTransport::HttpOauth) => {
+            cfg.subscriptions.get(&p).map(|s| &s.input_modalities)
+        }
+        TargetRef::Subscription(p, SubTransport::Acp) => {
+            cfg.subscriptions.get(&p).map(|s| &s.acp_input_modalities)
+        }
     };
-    let configured = overrides.and_then(|o| override_for(o, model)).or_else(|| {
-        cfg.route(model)
-            .filter(|r| r.model == model)
-            .and_then(|r| r.input_modalities.as_deref())
-    });
-    match configured {
-        Some(list) => Verified {
+    if let Some(list) = overrides.and_then(|o| override_for(o, model)) {
+        return Verified {
             set: ModalitySet::of(list).with(Modality::Text),
             source: ModalitySource::Config,
-        },
+        };
+    }
+    let route = cfg
+        .route(model)
+        .filter(|r| r.model == model)
+        .and_then(|r| r.input_modalities.as_deref());
+    match route {
+        Some(list) => {
+            let mut set = ModalitySet::of(list).with(Modality::Text);
+            if matches!(target, TargetRef::Subscription(_, SubTransport::Acp)) {
+                set = set.intersect(ModalitySet::LEGACY);
+            }
+            Verified {
+                set,
+                source: ModalitySource::Config,
+            }
+        }
         None => Verified {
             set: ModalitySet::LEGACY,
             source: ModalitySource::Static,
@@ -274,6 +304,24 @@ pub struct PromptCaps {
 }
 
 impl PromptCaps {
+    /// The media kinds an ACP prompt can hold for a harness with these
+    /// capabilities, beyond text and images: `audio` blocks need `audio`;
+    /// `resource` blobs (PDF, video, other files) need `embeddedContext`.
+    /// ACP forbids either block without its capability.
+    pub fn prompt_media(&self) -> ModalitySet {
+        let mut s = ModalitySet::EMPTY;
+        if self.audio {
+            s.insert(Modality::Audio);
+        }
+        if self.embedded_context {
+            s = s
+                .with(Modality::Pdf)
+                .with(Modality::Video)
+                .with(Modality::File);
+        }
+        s
+    }
+
     /// The media modalities the harness claims to take.
     pub fn advertised(&self) -> ModalitySet {
         let mut s = ModalitySet::EMPTY;
@@ -413,16 +461,85 @@ target = { kind = "api_provider_pool", providers = ["plain"] }
         assert_eq!(v.source, ModalitySource::Static);
         let v = verified(
             &cfg,
-            TargetRef::Subscription(SubscriptionProvider::Codex),
+            TargetRef::Subscription(SubscriptionProvider::Codex, SubTransport::HttpOauth),
             "gpt-6",
         );
         assert_eq!(v.set.names(), vec!["text", "image", "audio"]);
         let v = verified(
             &cfg,
-            TargetRef::Subscription(SubscriptionProvider::ClaudeCode),
+            TargetRef::Subscription(SubscriptionProvider::ClaudeCode, SubTransport::HttpOauth),
             "claude-x",
         );
         assert_eq!(v.set.names(), vec!["text", "pdf", "audio"]);
+    }
+
+    #[test]
+    fn acp_harnesses_are_verified_on_their_own() {
+        let cfg = RouterConfig::parse(
+            r#"
+[subscriptions.claude_code.input_modalities]
+"claude-*" = ["image", "pdf"]
+
+[subscriptions.antigravity.acp_input_modalities]
+"gemini-*" = ["image", "video"]
+
+[[models]]
+model = "claude-x"
+input_modalities = ["text", "pdf", "audio"]
+[[models.tiers]]
+target = { kind = "subscription_pool", provider = "claude_code" }
+
+[[models]]
+model = "no-images"
+input_modalities = ["text"]
+[[models.tiers]]
+target = { kind = "subscription_pool", provider = "claude_code" }
+"#,
+        )
+        .expect("config");
+        let cc = SubscriptionProvider::ClaudeCode;
+        let ag = SubscriptionProvider::Antigravity;
+        let oauth = |p, m| verified(&cfg, TargetRef::Subscription(p, SubTransport::HttpOauth), m);
+        let acp = |p, m| verified(&cfg, TargetRef::Subscription(p, SubTransport::Acp), m);
+        // HTTP OAuth keeps its table; the harness never inherits it.
+        assert_eq!(
+            oauth(cc, "claude-x").set.names(),
+            vec!["text", "image", "pdf"]
+        );
+        // The route's list never adds a kind to a harness ...
+        let v = acp(cc, "claude-x");
+        assert_eq!(v.set.names(), vec!["text"]);
+        assert_eq!(v.source, ModalitySource::Config);
+        // ... but can still take images away; no list at all is legacy.
+        assert_eq!(acp(cc, "no-images").set.names(), vec!["text"]);
+        assert_eq!(acp(cc, "other").set, ModalitySet::LEGACY);
+        assert_eq!(acp(cc, "other").source, ModalitySource::Static);
+        // Antigravity's Gemini models are verified for video, its Claude
+        // models are not.
+        assert_eq!(
+            acp(ag, "gemini-4").set.names(),
+            vec!["text", "image", "video"]
+        );
+        assert_eq!(acp(ag, "claude-y").set, ModalitySet::LEGACY);
+    }
+
+    #[test]
+    fn prompt_media_follows_the_acp_capabilities() {
+        let none = PromptCaps::default();
+        assert!(none.prompt_media().is_empty());
+        let audio = PromptCaps {
+            audio: true,
+            ..none
+        };
+        assert_eq!(audio.prompt_media().names(), vec!["audio"]);
+        let embedded = PromptCaps {
+            embedded_context: true,
+            ..none
+        };
+        assert_eq!(
+            embedded.prompt_media().names(),
+            vec!["pdf", "video", "file"]
+        );
     }
 
     #[test]

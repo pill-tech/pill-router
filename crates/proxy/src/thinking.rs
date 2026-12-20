@@ -753,12 +753,14 @@ mod tests {
         let mut r = cross_family_tool_turn(Some(json!({"budget_tokens": 4096})));
         sanitize_signatures(&mut r, ModelFamily::Claude, ns, &store);
         let body =
-            crate::dialect::build_request(ApiDialect::AnthropicMessages, &r, "claude-opus-5-5");
+            crate::dialect::build_request(ApiDialect::AnthropicMessages, &r, "claude-opus-5-5")
+                .unwrap();
         assert!(body.get("thinking").is_none(), "{body}");
         // Claude 5.5 thinks anyway: only the effort (4,096 → `low`) is kept.
         assert_eq!(body["output_config"], json!({"effort": "low"}), "{body}");
         let budget =
-            crate::dialect::build_request(ApiDialect::AnthropicMessages, &r, "claude-sonnet-4-5");
+            crate::dialect::build_request(ApiDialect::AnthropicMessages, &r, "claude-sonnet-4-5")
+                .unwrap();
         assert!(budget.get("thinking").is_none(), "{budget}");
         assert!(budget.get("output_config").is_none(), "{budget}");
         let turn = &body["messages"][1]["content"];
@@ -778,13 +780,15 @@ mod tests {
         sanitize_signatures(&mut r, ModelFamily::Claude, ns, &store);
         // Claude 5.5 takes adaptive thinking with an effort ...
         let body =
-            crate::dialect::build_request(ApiDialect::AnthropicMessages, &r, "claude-opus-5-5");
+            crate::dialect::build_request(ApiDialect::AnthropicMessages, &r, "claude-opus-5-5")
+                .unwrap();
         assert_eq!(body["thinking"], json!({"type": "adaptive"}), "{body}");
         assert_eq!(body["output_config"]["effort"], "low", "{body}");
         assert_eq!(body["messages"][1]["content"][0]["signature"], "c-sig");
         // ... and Claude 4.5 a thinking budget.
         let body =
-            crate::dialect::build_request(ApiDialect::AnthropicMessages, &r, "claude-sonnet-4-5");
+            crate::dialect::build_request(ApiDialect::AnthropicMessages, &r, "claude-sonnet-4-5")
+                .unwrap();
         assert_eq!(body["thinking"]["type"], "enabled", "{body}");
         assert_eq!(body["thinking"]["budget_tokens"], 4096, "{body}");
         assert!(body.get("output_config").is_none(), "{body}");
@@ -801,7 +805,8 @@ mod tests {
             .unwrap();
         let mut r = cross_family_tool_turn(None);
         sanitize_signatures(&mut r, ModelFamily::Gemini, ns, &store);
-        let body = crate::dialect::build_request(ApiDialect::GeminiNative, &r, "gemini-4-neon");
+        let body =
+            crate::dialect::build_request(ApiDialect::GeminiNative, &r, "gemini-4-neon").unwrap();
         let parts = &body["contents"][1]["parts"];
         let call = parts
             .as_array()

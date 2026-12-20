@@ -1,5 +1,11 @@
-//! SSRF-safe remote image prefetch (URL -> base64) for upstreams that cannot
-//! fetch remote images themselves.
+//! SSRF-safe remote media prefetch (URL -> base64) for upstreams that cannot
+//! fetch remote images, PDFs, audio, video or files themselves.
+//!
+//! Every fetch is vetted (http/https, public destinations only, the
+//! connection pinned to the vetted address, no redirects, no proxy) and
+//! bounded. Fetched bytes must be of the kind the part claims
+//! ([`media_type_for`]); markup never passes. Errors never carry the URL
+//! (a presigned query must never reach a log, an error row or a client).
 
 use base64::Engine;
 use futures::StreamExt;
@@ -8,7 +14,10 @@ use std::time::Duration;
 use thiserror::Error;
 use url::Url;
 
-use crate::canonical::{CanonicalRequest, ImageSource, normalize_media_type, sniff_image_type};
+use crate::canonical::{
+    CanonicalRequest, ImageSource, MediaKind, MediaSource, normalize_media_type, sniff_image_type,
+    sniff_media_type,
+};
 
 #[derive(Debug, Error, PartialEq)]
 pub enum PrefetchError {
@@ -30,6 +39,24 @@ pub enum PrefetchError {
     Fetch(String),
     #[error("response is not an image ({0})")]
     NotAnImage(String),
+    #[error("request has more than {0} remote media parts")]
+    TooManyParts(usize),
+    #[error("response is not {expected} ({got})")]
+    NotMedia { expected: &'static str, got: String },
+    #[error("media exceeds {0} bytes")]
+    MediaTooLarge(usize),
+    #[error("inline media exceed {0} bytes in total")]
+    MediaTotalTooLarge(u64),
+}
+
+impl PrefetchError {
+    /// Whether this is a size limit (a 413 for media), not a bad part.
+    pub fn is_too_large(&self) -> bool {
+        matches!(
+            self,
+            PrefetchError::MediaTooLarge(_) | PrefetchError::MediaTotalTooLarge(_)
+        )
+    }
 }
 
 /// A fetch error without the URL: a presigned query (`X-Amz-Signature`,
@@ -48,27 +75,65 @@ fn is_generic_content_type(ct: &str) -> bool {
 
 /// Bounded, SSRF-safe fetcher.
 #[derive(Debug, Clone)]
-pub struct ImageFetcher {
+pub struct MediaFetcher {
     /// Per-image byte cap.
     pub max_bytes: usize,
-    /// Max remote images fetched for one request.
+    /// Max remote parts (images and other media) fetched for one request.
     pub max_images: usize,
     /// Cap on the decoded bytes of all images fetched for one request.
     pub max_total_bytes: usize,
+    /// Timeout of one image fetch.
     pub timeout: Duration,
+    /// Per-part byte cap of other media (also never above the request's
+    /// inline media cap).
+    pub max_media_bytes: usize,
+    /// Timeout of one non-image media fetch.
+    pub media_timeout: Duration,
     /// Allow loopback/private destinations (tests and trusted local setups only).
     pub allow_private: bool,
 }
 
-impl Default for ImageFetcher {
+/// The pre-W2 name of [`MediaFetcher`].
+pub type ImageFetcher = MediaFetcher;
+
+impl Default for MediaFetcher {
     fn default() -> Self {
         Self {
             max_bytes: 20 * 1024 * 1024,
             max_images: 16,
             max_total_bytes: 48 * 1024 * 1024,
             timeout: Duration::from_secs(15),
+            max_media_bytes: 48 * 1024 * 1024,
+            media_timeout: Duration::from_secs(60),
             allow_private: false,
         }
+    }
+}
+
+/// What one request already fetched, by part index (`(message, part)` of
+/// its one parse): failover attempts reuse it instead of fetching again.
+#[derive(Debug, Default, Clone)]
+pub struct PrefetchMemo {
+    parts: std::collections::HashMap<(usize, usize), (String, String)>,
+    /// Decoded bytes of every fetched image.
+    image_bytes: usize,
+    /// Decoded bytes of every fetched non-image part.
+    media_bytes: u64,
+}
+
+impl PrefetchMemo {
+    /// How many remote parts were fetched.
+    pub fn fetched(&self) -> usize {
+        self.parts.len()
+    }
+
+    /// Decoded bytes of every part fetched (images included).
+    pub fn bytes(&self) -> u64 {
+        self.media_bytes.saturating_add(self.image_bytes as u64)
+    }
+
+    fn get(&self, at: (usize, usize)) -> Option<(String, String)> {
+        self.parts.get(&at).cloned()
     }
 }
 
@@ -141,7 +206,7 @@ fn is_public_v4(ip: Ipv4Addr) -> bool {
         || o[0] >= 240)
 }
 
-impl ImageFetcher {
+impl MediaFetcher {
     /// Validate scheme and destination, returning the vetted socket address.
     pub async fn vet(&self, raw: &str) -> Result<(Url, SocketAddr), PrefetchError> {
         let url = Url::parse(raw).map_err(|e| PrefetchError::InvalidUrl(e.to_string()))?;
@@ -172,6 +237,174 @@ impl ImageFetcher {
             return Err(PrefetchError::PrivateAddress(bad.ip().to_string()));
         }
         Ok((url, addrs[0]))
+    }
+
+    /// Fetch at most `limit` bytes for a part of `expected` kind:
+    /// `(media_type, bytes)`, typed by [`media_type_for`].
+    pub async fn fetch_media(
+        &self,
+        raw: &str,
+        expected: MediaKind,
+        limit: usize,
+    ) -> Result<(String, Vec<u8>), PrefetchError> {
+        let (content_type, body) = self.get_bounded(raw, limit, self.media_timeout).await?;
+        Ok((media_type_for(expected, &content_type, &body)?, body))
+    }
+
+    /// GET `raw` (vetted), reading at most `limit` bytes:
+    /// `(normalized content type, body)`.
+    async fn get_bounded(
+        &self,
+        raw: &str,
+        limit: usize,
+        timeout: Duration,
+    ) -> Result<(String, Vec<u8>), PrefetchError> {
+        let (url, addr) = self.vet(raw).await?;
+        let host = url.host_str().unwrap_or_default().to_string();
+        let client = reqwest::Client::builder()
+            .resolve(&host, addr)
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(timeout)
+            .build()
+            .map_err(fetch_error)?;
+        let resp = client.get(url).send().await.map_err(fetch_error)?;
+        if !resp.status().is_success() {
+            return Err(PrefetchError::Fetch(format!("status {}", resp.status())));
+        }
+        let content_type = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(normalize_media_type)
+            .unwrap_or_default();
+        if resp.content_length().is_some_and(|l| l > limit as u64) {
+            return Err(PrefetchError::MediaTooLarge(limit));
+        }
+        let mut body = Vec::new();
+        let mut stream = resp.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(fetch_error)?;
+            if body.len() + chunk.len() > limit {
+                return Err(PrefetchError::MediaTooLarge(limit));
+            }
+            body.extend_from_slice(&chunk);
+        }
+        Ok((content_type, body))
+    }
+
+    /// Inline every remote image URL in the request, reusing what `memo`
+    /// already holds (see [`Self::inline_images`]); what is fetched is
+    /// added to it.
+    pub async fn inline_images_memo(
+        &self,
+        req: &mut CanonicalRequest,
+        memo: &mut PrefetchMemo,
+    ) -> Result<usize, PrefetchError> {
+        let mut n = 0;
+        for (at, src) in req.indexed_images_mut() {
+            let ImageSource::Url { url } = src else {
+                continue;
+            };
+            let parsed = ImageSource::from_url(url);
+            if matches!(parsed, ImageSource::Base64 { .. }) {
+                *src = parsed;
+                continue;
+            }
+            if let Some((media_type, data)) = memo.get(at) {
+                *src = ImageSource::Base64 { media_type, data };
+                n += 1;
+                continue;
+            }
+            let u = url.trim();
+            if u.is_empty() {
+                return Err(PrefetchError::InvalidUrl("empty image url".into()));
+            }
+            if u.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("data:")) {
+                return Err(PrefetchError::InvalidUrl(
+                    "data URL is not base64 or not an image".into(),
+                ));
+            }
+            if memo.fetched() >= self.max_images {
+                return Err(PrefetchError::TooManyImages(self.max_images));
+            }
+            let left = self.max_total_bytes.saturating_sub(memo.image_bytes);
+            if left == 0 {
+                return Err(PrefetchError::TotalTooLarge(self.max_total_bytes));
+            }
+            let limit = self.max_bytes.min(left);
+            let (media_type, body) = match self.fetch(u, limit).await {
+                Err(PrefetchError::TooLarge(_)) if limit < self.max_bytes => {
+                    return Err(PrefetchError::TotalTooLarge(self.max_total_bytes));
+                }
+                r => r?,
+            };
+            memo.image_bytes += body.len();
+            let data = base64::engine::general_purpose::STANDARD.encode(body);
+            memo.parts.insert(at, (media_type.clone(), data.clone()));
+            *src = ImageSource::Base64 { media_type, data };
+            n += 1;
+        }
+        Ok(n)
+    }
+
+    /// Fetch every remote media part `want` names (by kind) to inline
+    /// bytes, reusing what `memo` already holds. `inline_cap` is the
+    /// request's inline media cap and `inline_bytes` what the body already
+    /// holds inline: a part over `min(max_media_bytes, inline_cap)`, or a
+    /// fetch that takes the total over `inline_cap`, is a size error
+    /// ([`PrefetchError::is_too_large`]). At most `max_images` remote parts
+    /// per request, images included.
+    pub async fn inline_media(
+        &self,
+        req: &mut CanonicalRequest,
+        memo: &mut PrefetchMemo,
+        want: impl Fn(MediaKind) -> bool,
+        inline_cap: u64,
+        inline_bytes: u64,
+    ) -> Result<usize, PrefetchError> {
+        let part_cap = (self.max_media_bytes as u64).min(inline_cap);
+        let mut n = 0;
+        for (at, kind, src) in req.media_mut() {
+            let MediaSource::Url { url } = src else {
+                continue;
+            };
+            if !want(kind) {
+                continue;
+            }
+            if let Some((media_type, data)) = memo.get(at) {
+                *src = MediaSource::Base64 { media_type, data };
+                n += 1;
+                continue;
+            }
+            let u = url.trim();
+            if u.is_empty() || u.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("data:")) {
+                return Err(PrefetchError::InvalidUrl(
+                    "media URL is empty or an unusable data URL".into(),
+                ));
+            }
+            if memo.fetched() >= self.max_images {
+                return Err(PrefetchError::TooManyParts(self.max_images));
+            }
+            let total = inline_bytes.saturating_add(memo.bytes());
+            let left = inline_cap.saturating_sub(total);
+            if left == 0 {
+                return Err(PrefetchError::MediaTotalTooLarge(inline_cap));
+            }
+            let limit = part_cap.min(left);
+            let (media_type, body) = match self.fetch_media(u, kind, limit as usize).await {
+                Err(PrefetchError::MediaTooLarge(_)) if limit < part_cap => {
+                    return Err(PrefetchError::MediaTotalTooLarge(inline_cap));
+                }
+                r => r?,
+            };
+            memo.media_bytes = memo.media_bytes.saturating_add(body.len() as u64);
+            let data = base64::engine::general_purpose::STANDARD.encode(body);
+            memo.parts.insert(at, (media_type.clone(), data.clone()));
+            *src = MediaSource::Base64 { media_type, data };
+            n += 1;
+        }
+        Ok(n)
     }
 
     /// Fetch an image and return `(media_type, base64)`.
@@ -245,47 +478,8 @@ impl ImageFetcher {
     /// URL, an empty URL or a relative one is refused. Each fetch reads no more than what is left of
     /// `max_total_bytes`.
     pub async fn inline_images(&self, req: &mut CanonicalRequest) -> Result<usize, PrefetchError> {
-        let mut n = 0;
-        let mut total = 0usize;
-        for src in req.images_mut() {
-            if let ImageSource::Url { url } = src {
-                let parsed = ImageSource::from_url(url);
-                if matches!(parsed, ImageSource::Base64 { .. }) {
-                    *src = parsed;
-                    continue;
-                }
-                let u = url.trim();
-                if u.is_empty() {
-                    return Err(PrefetchError::InvalidUrl("empty image url".into()));
-                }
-                if u.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("data:")) {
-                    return Err(PrefetchError::InvalidUrl(
-                        "data URL is not base64 or not an image".into(),
-                    ));
-                }
-                if n >= self.max_images {
-                    return Err(PrefetchError::TooManyImages(self.max_images));
-                }
-                let left = self.max_total_bytes.saturating_sub(total);
-                if left == 0 {
-                    return Err(PrefetchError::TotalTooLarge(self.max_total_bytes));
-                }
-                let limit = self.max_bytes.min(left);
-                let (media_type, body) = match self.fetch(u, limit).await {
-                    Err(PrefetchError::TooLarge(_)) if limit < self.max_bytes => {
-                        return Err(PrefetchError::TotalTooLarge(self.max_total_bytes));
-                    }
-                    r => r?,
-                };
-                total += body.len();
-                *src = ImageSource::Base64 {
-                    media_type,
-                    data: base64::engine::general_purpose::STANDARD.encode(body),
-                };
-                n += 1;
-            }
-        }
-        Ok(n)
+        self.inline_images_memo(req, &mut PrefetchMemo::default())
+            .await
     }
 }
 
@@ -314,6 +508,61 @@ fn image_media_type(content_type: String, body: &[u8]) -> Result<String, Prefetc
     } else {
         content_type
     }))
+}
+
+/// The media type of fetched `body` for a part of `expected` kind, under
+/// the response's (normalized) `content_type`:
+///
+/// - markup (a leading `<`, after whitespace) and SVG are always refused;
+/// - the type the bytes identify ([`sniff_media_type`]) wins over any
+///   header, and must be of the expected kind (a `file` takes any);
+/// - bytes of no known type keep a header of the expected kind (a `file`
+///   keeps any specific header, else `application/octet-stream`); a
+///   generic or other header is refused for a PDF, audio or video part.
+pub fn media_type_for(
+    expected: MediaKind,
+    content_type: &str,
+    body: &[u8],
+) -> Result<String, PrefetchError> {
+    use pill_router_core::Modality;
+    let refuse = |got: &str| PrefetchError::NotMedia {
+        expected: expected.as_str(),
+        got: if got.is_empty() {
+            "no content type".into()
+        } else {
+            got.to_string()
+        },
+    };
+    let markup = body
+        .iter()
+        .find(|b| !b.is_ascii_whitespace())
+        .is_some_and(|b| *b == b'<');
+    if markup || content_type == "image/svg+xml" {
+        return Err(refuse(content_type));
+    }
+    let kind_of = |t: &str| MediaKind::of(Modality::from_mime(t));
+    if let Some(t) = sniff_media_type(body) {
+        let image = Modality::from_mime(t) == Modality::Image;
+        return if expected == MediaKind::File || (!image && kind_of(t) == expected) {
+            Ok(t.to_string())
+        } else {
+            Err(refuse(t))
+        };
+    }
+    if expected == MediaKind::File {
+        return Ok(if is_generic_content_type(content_type) {
+            "application/octet-stream".into()
+        } else {
+            content_type.to_string()
+        });
+    }
+    if !is_generic_content_type(content_type)
+        && Modality::from_mime(content_type) != Modality::Image
+        && kind_of(content_type) == expected
+    {
+        return Ok(content_type.to_string());
+    }
+    Err(refuse(content_type))
 }
 
 #[cfg(test)]
@@ -361,6 +610,128 @@ mod tests {
             t("", b"plain words"),
             Err(PrefetchError::NotAnImage("no content type".into()))
         );
+    }
+
+    #[test]
+    fn fetched_media_must_be_of_the_expected_kind() {
+        let t = |k: MediaKind, ct: &str, body: &[u8]| media_type_for(k, ct, body);
+        let pdf = b"%PDF-1.7\n".as_slice();
+        let wav = b"RIFF\x24\0\0\0WAVEfmt ".as_slice();
+        let png = b"\x89PNG\r\n\x1a\n\0\0".as_slice();
+        // The sniffed type wins over any header.
+        assert_eq!(
+            t(MediaKind::Pdf, "application/octet-stream", pdf),
+            Ok("application/pdf".into())
+        );
+        assert_eq!(
+            t(MediaKind::Pdf, "text/plain", pdf),
+            Ok("application/pdf".into())
+        );
+        assert_eq!(t(MediaKind::Audio, "", wav), Ok("audio/wav".into()));
+        // Bytes of another kind are refused, an image included.
+        assert!(matches!(
+            t(MediaKind::Pdf, "application/pdf", wav),
+            Err(PrefetchError::NotMedia { .. })
+        ));
+        assert!(matches!(
+            t(MediaKind::Audio, "audio/wav", png),
+            Err(PrefetchError::NotMedia { .. })
+        ));
+        // Unknown bytes keep a header of the expected kind only.
+        assert_eq!(
+            t(MediaKind::Audio, "audio/opus", b"\x01\x02opus"),
+            Ok("audio/opus".into())
+        );
+        assert!(t(MediaKind::Audio, "application/octet-stream", b"\x01\x02").is_err());
+        assert!(t(MediaKind::Video, "audio/ogg", b"\x01\x02").is_err());
+        // Markup and SVG never pass, whatever the header or kind.
+        for k in MediaKind::ALL {
+            assert!(
+                t(k, "application/pdf", b"  <html>login</html>").is_err(),
+                "{k:?}"
+            );
+            assert!(t(k, "image/svg+xml", b"\x01").is_err(), "{k:?}");
+        }
+        // A file takes any other bytes, typed by sniff, header or generic.
+        assert_eq!(t(MediaKind::File, "", png), Ok("image/png".into()));
+        assert_eq!(
+            t(MediaKind::File, "application/zip", b"PK\x03\x04"),
+            Ok("application/zip".into())
+        );
+        assert_eq!(
+            t(MediaKind::File, "", b"PK\x03\x04"),
+            Ok("application/octet-stream".into())
+        );
+        // The error names the kind, never the URL.
+        assert_eq!(
+            t(MediaKind::Pdf, "", b"\x01").unwrap_err().to_string(),
+            "response is not pdf (no content type)"
+        );
+    }
+
+    #[tokio::test]
+    async fn media_prefetch_refuses_unusable_urls_and_counts_parts_with_images() {
+        let f = MediaFetcher {
+            max_images: 1,
+            ..Default::default()
+        };
+        let media = |url: &str| CanonicalRequest {
+            messages: vec![CanonMessage {
+                role: Role::User,
+                content: vec![
+                    ContentPart::Image {
+                        source: ImageSource::Url {
+                            url: "http://198.51.100.1/a.png".into(),
+                        },
+                    },
+                    ContentPart::Media {
+                        kind: MediaKind::Pdf,
+                        source: MediaSource::Url { url: url.into() },
+                        filename: None,
+                    },
+                ],
+            }],
+            ..Default::default()
+        };
+        let mut memo = PrefetchMemo::default();
+        // An unwanted kind is never touched.
+        assert_eq!(
+            f.inline_media(&mut media(""), &mut memo, |_| false, 1 << 20, 0)
+                .await,
+            Ok(0)
+        );
+        assert!(matches!(
+            f.inline_media(&mut media(" "), &mut memo, |_| true, 1 << 20, 0)
+                .await,
+            Err(PrefetchError::InvalidUrl(_))
+        ));
+        // One remote part already fetched (the image, memoized): the media
+        // part would be the second of at most one.
+        memo.parts
+            .insert((0, 0), ("image/png".into(), "AAAA".into()));
+        assert_eq!(
+            f.inline_media(
+                &mut media("http://198.51.100.1/a.pdf"),
+                &mut memo,
+                |_| true,
+                1 << 20,
+                0
+            )
+            .await,
+            Err(PrefetchError::TooManyParts(1))
+        );
+        // Inline media already at the cap: a size error before any fetch.
+        let mut memo = PrefetchMemo::default();
+        let r = f
+            .inline_media(
+                &mut media("http://198.51.100.1/a.pdf"),
+                &mut memo,
+                |_| true,
+                100,
+                100,
+            )
+            .await;
+        assert!(r.as_ref().is_err_and(PrefetchError::is_too_large), "{r:?}");
     }
 
     fn one_image(url: &str) -> CanonicalRequest {

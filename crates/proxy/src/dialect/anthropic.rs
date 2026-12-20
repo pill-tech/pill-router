@@ -87,6 +87,7 @@ fn parse_block(b: &Value) -> Option<ContentPart> {
             input: b.get("input").cloned().unwrap_or_else(|| json!({})),
             signature: None,
         },
+        "document" => return super::media_wire::parse_anthropic_document(b),
         "tool_result" => ContentPart::ToolResult {
             tool_use_id: b
                 .get("tool_use_id")
@@ -238,7 +239,10 @@ fn image_block(src: &ImageSource) -> Value {
     }
 }
 
-pub fn build_request(req: &CanonicalRequest, upstream_model: &str) -> Value {
+pub fn build_request(
+    req: &CanonicalRequest,
+    upstream_model: &str,
+) -> Result<Value, super::BuildError> {
     let mut messages = Vec::new();
     for m in &req.messages {
         let mut blocks = Vec::new();
@@ -246,6 +250,13 @@ pub fn build_request(req: &CanonicalRequest, upstream_model: &str) -> Value {
             match p {
                 ContentPart::Text { text } => blocks.push(json!({"type": "text", "text": text})),
                 ContentPart::Image { source } => blocks.push(image_block(source)),
+                // An assistant turn holds no documents.
+                ContentPart::Media { kind, .. } if m.role == Role::Assistant => {
+                    return Err(super::BuildError::MediaUnmapped { kind: *kind });
+                }
+                ContentPart::Media { kind, source, filename } => blocks.push(
+                    super::media_wire::anthropic_block(*kind, source, filename.as_deref())?,
+                ),
                 // Anthropic rejects unsigned thinking blocks in history.
                 ContentPart::Thinking { text, signature: Some(sig) } => {
                     blocks.push(json!({"type": "thinking", "thinking": text, "signature": sig}))
@@ -371,7 +382,7 @@ pub fn build_request(req: &CanonicalRequest, upstream_model: &str) -> Value {
         oc.insert("effort".into(), json!(e));
         o.insert("output_config".into(), Value::Object(oc));
     }
-    out
+    Ok(out)
 }
 
 /// How a model takes extended thinking.
@@ -1566,6 +1577,11 @@ mod writer_tests {
 mod max_tokens_tests {
     use super::*;
 
+    /// The builder, for requests with no media (never unmapped).
+    fn build_request(req: &CanonicalRequest, upstream_model: &str) -> Value {
+        super::build_request(req, upstream_model).expect("no media")
+    }
+
     #[test]
     fn default_max_tokens_follow_the_model() {
         let legacy = (4_096, Some(4_096));
@@ -2152,7 +2168,8 @@ mod max_tokens_tests {
             "output_config": {"effort": "max", "format": {"type": "json_schema"}}
         })));
         r.origin = Some(ApiDialect::AnthropicMessages);
-        let v = super::super::build_request(ApiDialect::AnthropicMessages, &r, "claude-opus-5-5");
+        let v = super::super::build_request(ApiDialect::AnthropicMessages, &r, "claude-opus-5-5")
+            .unwrap();
         assert_eq!(v["thinking"], json!({"type": "adaptive"}));
         assert_eq!(
             v["output_config"],
@@ -2165,7 +2182,8 @@ mod max_tokens_tests {
         })));
         r.origin = Some(ApiDialect::AnthropicMessages);
         assert_eq!(r.thinking, None);
-        let v = super::super::build_request(ApiDialect::AnthropicMessages, &r, "claude-opus-5-5");
+        let v = super::super::build_request(ApiDialect::AnthropicMessages, &r, "claude-opus-5-5")
+            .unwrap();
         assert_eq!(
             v["output_config"],
             json!({"format": {"type": "json_schema"}})
@@ -2174,7 +2192,8 @@ mod max_tokens_tests {
         // To a budget model, adaptive becomes a 6,000-token budget.
         let mut r = parse(base(json!({"thinking": {"type": "adaptive"}})));
         r.origin = Some(ApiDialect::AnthropicMessages);
-        let v = super::super::build_request(ApiDialect::AnthropicMessages, &r, "claude-sonnet-4-5");
+        let v = super::super::build_request(ApiDialect::AnthropicMessages, &r, "claude-sonnet-4-5")
+            .unwrap();
         assert_eq!(
             v["thinking"],
             json!({"type": "enabled", "budget_tokens": 6_000})

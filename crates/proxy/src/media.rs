@@ -4,17 +4,21 @@
 //! [`crate::dialect::scan_media`]) are all in its effective set for this
 //! request: what it is verified to take ([`pill_router_core::modality::verified`],
 //! deny by default) and what can reach it intact from the client's wire
-//! ([`carriable`]). A target that cannot is skipped (`media_unsupported`)
+//! ([`carriable`]), with nested and opaque parts passthrough-only and file
+//! ids pinned to opted-in providers ([`can_carry`]). A target that cannot
+//! is skipped (`media_unsupported`)
 //! with no lock, breaker, error row or health effect (the target that serves
 //! binds the session as usual); when every candidate is skipped so, the
 //! client gets a 400 `unsupported_input_modality`. Never a silent drop.
 
 use axum::http::StatusCode;
 use axum::response::Response;
-use pill_router_core::modality::{TargetRef, verified};
-use pill_router_core::{ApiDialect, ModalitySet, RouterConfig};
+use pill_router_core::modality::{PromptCaps, PromptCapsBoard, SubTransport, TargetRef, verified};
+use pill_router_core::{AccountConfig, ApiDialect, ModalitySet, RouterConfig};
 
-use crate::dialect::{self, MediaSet};
+use crate::canonical::{FileProvider, FileProviderSet};
+use crate::dialect::media_wire::{acp_kinds, base64_kinds};
+use crate::dialect::{self, MediaSet, MediaShape};
 use crate::engine::json_response;
 
 /// Skip reason of a target that cannot take the request's media.
@@ -33,6 +37,16 @@ pub const INPUT_TOO_LARGE: &str = "input_too_large";
 /// does not change the enforced limit, so neither does this cap.
 pub fn inline_max_bytes(body_limit: usize) -> u64 {
     (body_limit as u64).saturating_mul(3) / 4
+}
+
+/// How a subscription account is served: HTTP OAuth when allowed, else its
+/// ACP harness (as the engine decides).
+pub(crate) fn account_transport(a: &AccountConfig) -> SubTransport {
+    if crate::oauth::http_oauth_allowed(a).is_ok() {
+        SubTransport::HttpOauth
+    } else {
+        SubTransport::Acp
+    }
 }
 
 /// Whether target `key` gets a `client`-dialect body verbatim (same-dialect
@@ -54,21 +68,52 @@ pub(crate) fn passes_through(cfg: &RouterConfig, client: ApiDialect, key: &str) 
     }
 }
 
-/// What can reach target `key` intact from a `client`-dialect request:
-/// text and images always (the legacy behaviour); every other media kind
-/// only through same-dialect passthrough ([`passes_through`]).
-pub fn carriable(cfg: &RouterConfig, client: ApiDialect, key: &str) -> ModalitySet {
+/// The prompt capabilities account `id`'s harness last advertised (none
+/// until one initialized, or with no board).
+fn caps_of(caps: Option<&PromptCapsBoard>, id: &str) -> Option<PromptCaps> {
+    caps.and_then(|b| b.get(id))
+}
+
+/// What can reach target `key` intact from a `client`-dialect request, by
+/// kind: text and images always; every kind through same-dialect
+/// passthrough; else the kinds the target's wire maps from inline bytes
+/// (a translation to an API provider's or an HTTP OAuth account's wire),
+/// or, for an ACP harness, those its advertised capabilities allow (all
+/// while none are known: the prompt-time build decides). `caps` is the
+/// router's [`PromptCapsBoard`].
+pub fn carriable(
+    cfg: &RouterConfig,
+    caps: Option<&PromptCapsBoard>,
+    client: ApiDialect,
+    key: &str,
+) -> ModalitySet {
     if passes_through(cfg, client, key) {
-        pill_router_core::Modality::ALL.into_iter().collect()
-    } else {
-        ModalitySet::LEGACY
+        return pill_router_core::Modality::ALL.into_iter().collect();
     }
+    let wire = if let Some(id) = key.strip_prefix("acct:") {
+        match cfg.account(id) {
+            Some(a) => match account_transport(a) {
+                SubTransport::HttpOauth => {
+                    crate::oauth::oauth_dialect(a.provider).map_or(ModalitySet::EMPTY, base64_kinds)
+                }
+                SubTransport::Acp => acp_kinds(caps_of(caps, id)),
+            },
+            None => ModalitySet::EMPTY,
+        }
+    } else if let Some(id) = key.strip_prefix("api:") {
+        cfg.api_provider(id)
+            .map_or(ModalitySet::EMPTY, |p| base64_kinds(p.dialect))
+    } else {
+        ModalitySet::EMPTY
+    };
+    ModalitySet::LEGACY.union(wire)
 }
 
 /// The route target `key` names, for the verified lookup.
 pub(crate) fn target_ref<'k>(cfg: &RouterConfig, key: &'k str) -> Option<TargetRef<'k>> {
     if let Some(id) = key.strip_prefix("acct:") {
-        cfg.account(id).map(|a| TargetRef::Subscription(a.provider))
+        cfg.account(id)
+            .map(|a| TargetRef::Subscription(a.provider, account_transport(a)))
     } else {
         key.strip_prefix("api:").map(TargetRef::Api)
     }
@@ -76,21 +121,79 @@ pub(crate) fn target_ref<'k>(cfg: &RouterConfig, key: &'k str) -> Option<TargetR
 
 /// What target `key` can take on this request for canonical `model`:
 /// verified ∩ carriable. An unknown target keeps the legacy pair.
-pub fn effective(cfg: &RouterConfig, model: &str, client: ApiDialect, key: &str) -> ModalitySet {
-    let v = target_ref(cfg, key).map_or(ModalitySet::LEGACY, |t| verified(cfg, t, model).set);
-    v.intersect(carriable(cfg, client, key))
-}
-
-/// Whether target `key` can take every media kind in `media`.
-pub fn can_carry(
+pub fn effective(
     cfg: &RouterConfig,
+    caps: Option<&PromptCapsBoard>,
     model: &str,
     client: ApiDialect,
     key: &str,
-    media: MediaSet,
+) -> ModalitySet {
+    let v = target_ref(cfg, key).map_or(ModalitySet::LEGACY, |t| verified(cfg, t, model).set);
+    v.intersect(carriable(cfg, caps, client, key))
+}
+
+/// Whether target `key` may get a request holding file ids of `file_ids`
+/// (ruling W2-R4): only an API provider that opted in (`file_ids = true`)
+/// and whose dialect family issued every id. Subscriptions never.
+pub fn file_ids_ok(cfg: &RouterConfig, key: &str, file_ids: FileProviderSet) -> bool {
+    if file_ids.is_empty() {
+        return true;
+    }
+    key.strip_prefix("api:")
+        .and_then(|id| cfg.api_provider(id))
+        .is_some_and(|p| p.file_ids && file_ids.only(FileProvider::of_dialect(p.dialect)))
+}
+
+/// Whether target `key` can take every media part of `media`: its kinds
+/// are all in [`effective`]; nested or opaque parts only through
+/// same-dialect passthrough (ruling W2-R2); file ids only per
+/// [`file_ids_ok`]. Plan-time skips, `may_serve`, the `Retry-After` logic,
+/// the 400 and the capabilities all read this one rule.
+pub fn can_carry(
+    cfg: &RouterConfig,
+    caps: Option<&PromptCapsBoard>,
+    model: &str,
+    client: ApiDialect,
+    key: &str,
+    media: &MediaShape,
 ) -> bool {
-    let need = media.media();
-    need.is_empty() || need.is_subset_of(effective(cfg, model, client, key))
+    if media.is_empty() {
+        return true;
+    }
+    media
+        .kinds
+        .media()
+        .is_subset_of(effective(cfg, caps, model, client, key))
+        && (!media.passthrough_only() || passes_through(cfg, client, key))
+        && file_ids_ok(cfg, key, media.file_ids)
+}
+
+/// Whether an HTTP OAuth account's ACP harness could take the request's
+/// media (the Claude Code terse-429 fallback): no file ids, no
+/// passthrough-only part, and every kind verified for the harness
+/// transport and allowed by the capabilities it advertised (unknown caps:
+/// none beyond text and images).
+pub(crate) fn harness_can_take(
+    cfg: &RouterConfig,
+    caps: Option<&PromptCapsBoard>,
+    model: &str,
+    acct: &AccountConfig,
+    media: &MediaShape,
+) -> bool {
+    if media.is_empty() {
+        return true;
+    }
+    let v = verified(
+        cfg,
+        TargetRef::Subscription(acct.provider, SubTransport::Acp),
+        model,
+    )
+    .set;
+    let wire = ModalitySet::LEGACY
+        .union(caps_of(caps, &acct.id).map_or(ModalitySet::EMPTY, |c| c.prompt_media()));
+    media.file_ids.is_empty()
+        && !media.passthrough_only()
+        && media.kinds.media().is_subset_of(v.intersect(wire))
 }
 
 /// The media kind the 400 names, of those [`uncarried`] found: a non-image
@@ -104,52 +207,95 @@ fn named_kind(missing: MediaSet) -> &'static str {
         .map_or("media", |m| m.as_str())
 }
 
+/// What the 400 says is missing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Uncarried {
+    /// No target takes these kinds (see [`uncarried`]).
+    Kinds(MediaSet),
+    /// The kinds are taken, but no target may get the request's file ids.
+    FileRefs,
+}
+
+impl Uncarried {
+    pub(crate) fn describe(&self) -> String {
+        match self {
+            Uncarried::Kinds(k) => format!("{} input", k.names().join(", ")),
+            Uncarried::FileRefs => "file references".into(),
+        }
+    }
+}
+
 /// The client 400 when no target of the route can take the request's
 /// media. Names the model the client asked for and one media kind
-/// ([`named_kind`] of [`uncarried`]), never a target.
+/// ([`named_kind`] of [`uncarried`]) or the file references, never a
+/// target.
 pub(crate) fn unsupported_modality_response(
     client: ApiDialect,
     requested: &str,
-    missing: MediaSet,
+    missing: Uncarried,
 ) -> Response {
-    let kind = named_kind(missing);
+    let what = match missing {
+        Uncarried::Kinds(k) => format!("{} input", named_kind(k)),
+        Uncarried::FileRefs => "file references".into(),
+    };
     json_response(
         StatusCode::BAD_REQUEST,
         dialect::error_body_with_code(
             client,
             "invalid_request_error",
             UNSUPPORTED_INPUT_MODALITY,
-            &format!("model {requested} cannot take {kind} input on this route"),
+            &format!("model {requested} cannot take {what} on this route"),
         ),
     )
 }
 
-/// The media kinds of `media` none of `keys` can take, for the 400 text.
-/// When each kind is taken somewhere but no single target takes them all,
-/// the kinds some target lacks: each is really missing where it is asked.
+/// What of `media` none of `keys` can take, for the 400 text: the kinds no
+/// target takes; when each kind is taken somewhere but no single target
+/// takes them all, the kinds some target lacks (each is really missing
+/// where it is asked). When some target takes every kind, the request's
+/// structure is what no target can take: its file references, else its
+/// nested or opaque parts (passthrough only), named by kind.
 pub(crate) fn uncarried(
     cfg: &RouterConfig,
+    caps: Option<&PromptCapsBoard>,
     model: &str,
     client: ApiDialect,
     keys: impl IntoIterator<Item = impl AsRef<str>>,
-    media: MediaSet,
-) -> MediaSet {
-    let need = media.media();
+    media: &MediaShape,
+) -> Uncarried {
+    let need = media.kinds.media();
     let mut taken = ModalitySet::EMPTY;
     let mut lacked = ModalitySet::EMPTY;
+    let mut all_kinds = false;
+    let mut pinned = false;
     for k in keys {
-        let e = effective(cfg, model, client, k.as_ref());
+        let k = k.as_ref();
+        let e = effective(cfg, caps, model, client, k);
         taken = taken.union(e);
         lacked = lacked.union(need.minus(e));
+        if need.is_subset_of(e) {
+            all_kinds = true;
+            pinned |= file_ids_ok(cfg, k, media.file_ids);
+        }
     }
     let missing = need.minus(taken);
     if !missing.is_empty() {
-        missing
-    } else if !lacked.is_empty() {
-        lacked
-    } else {
-        need
+        return Uncarried::Kinds(missing);
     }
+    if all_kinds {
+        if !media.file_ids.is_empty() && !pinned {
+            return Uncarried::FileRefs;
+        }
+        let structural = media.nested.non_image();
+        if !structural.is_empty() {
+            return Uncarried::Kinds(structural);
+        }
+        if media.opaque {
+            return Uncarried::Kinds(MediaSet::EMPTY.with(pill_router_core::Modality::File));
+        }
+        return Uncarried::Kinds(need);
+    }
+    Uncarried::Kinds(if lacked.is_empty() { need } else { lacked })
 }
 
 /// The client 413 for a request over the inline media cap (or the body
@@ -225,52 +371,258 @@ target = { kind = "subscription_pool", provider = "claude_code" }
 target = { kind = "api_provider_pool", providers = ["anth", "anth-inline", "chat"] }
 "#;
 
+    fn set(names: &[Modality]) -> ModalitySet {
+        ModalitySet::LEGACY.union(ModalitySet::of(names))
+    }
+
+    fn kinds(ms: &[Modality]) -> MediaShape {
+        MediaShape::of_kinds(ModalitySet::of(ms))
+    }
+
     #[test]
-    fn carriable_is_passthrough_only_for_non_image_media() {
+    fn carriable_is_what_the_target_wire_maps() {
+        use Modality::{Audio, File, Pdf, Video};
         let cfg = RouterConfig::parse(CFG).unwrap();
         let a = ApiDialect::AnthropicMessages;
         let all: ModalitySet = Modality::ALL.into_iter().collect();
-        assert_eq!(carriable(&cfg, a, "api:anth"), all);
-        assert_eq!(carriable(&cfg, a, "api:anth-inline"), ModalitySet::LEGACY);
-        assert_eq!(carriable(&cfg, a, "api:chat"), ModalitySet::LEGACY);
-        assert_eq!(carriable(&cfg, a, "acct:cc-oauth"), all);
-        assert_eq!(carriable(&cfg, a, "acct:cc-acp"), ModalitySet::LEGACY);
-        assert_eq!(carriable(&cfg, a, "acct:ag"), ModalitySet::LEGACY);
-        assert_eq!(carriable(&cfg, a, "acct:cx-oauth"), ModalitySet::LEGACY);
+        // Same-dialect passthrough carries everything.
+        assert_eq!(carriable(&cfg, None, a, "api:anth"), all);
+        assert_eq!(carriable(&cfg, None, a, "acct:cc-oauth"), all);
+        // A translation carries what the target wire's builder maps.
+        assert_eq!(
+            carriable(&cfg, None, a, "api:anth-inline"),
+            set(&[Pdf, File])
+        );
+        assert_eq!(carriable(&cfg, None, a, "api:chat"), all);
+        assert_eq!(
+            carriable(&cfg, None, a, "acct:cx-oauth"),
+            set(&[Pdf, Audio, File])
+        );
+        // A harness whose caps are unknown: every kind at plan time.
+        assert_eq!(carriable(&cfg, None, a, "acct:cc-acp"), all);
+        assert_eq!(carriable(&cfg, None, a, "acct:ag"), all);
         let r = ApiDialect::OpenaiResponses;
-        assert_eq!(carriable(&cfg, r, "acct:cx-oauth"), all);
-        assert_eq!(carriable(&cfg, r, "acct:cc-oauth"), ModalitySet::LEGACY);
-        assert_eq!(carriable(&cfg, r, "api:nope"), ModalitySet::LEGACY);
+        assert_eq!(carriable(&cfg, None, r, "acct:cx-oauth"), all);
+        assert_eq!(carriable(&cfg, None, r, "acct:cc-oauth"), set(&[Pdf, File]));
+        assert_eq!(carriable(&cfg, None, r, "api:nope"), ModalitySet::LEGACY);
+        // Known caps gate a harness: audio needs `audio`, blobs need
+        // `embeddedContext`.
+        let board = PromptCapsBoard::new();
+        board.set(
+            "ag",
+            PromptCaps {
+                image: true,
+                audio: true,
+                embedded_context: false,
+            },
+        );
+        board.set(
+            "cc-acp",
+            PromptCaps {
+                image: true,
+                audio: false,
+                embedded_context: true,
+            },
+        );
+        assert_eq!(carriable(&cfg, Some(&board), a, "acct:ag"), set(&[Audio]));
+        assert_eq!(
+            carriable(&cfg, Some(&board), a, "acct:cc-acp"),
+            set(&[Pdf, Video, File])
+        );
     }
 
     #[test]
     fn effective_is_verified_and_carriable() {
         let cfg = RouterConfig::parse(CFG).unwrap();
         let a = ApiDialect::AnthropicMessages;
-        let pdf = MediaSet::EMPTY.with(Modality::Pdf);
-        assert!(can_carry(&cfg, "m", a, "api:anth", pdf));
-        assert!(can_carry(&cfg, "m", a, "acct:cc-oauth", pdf));
-        assert!(!can_carry(&cfg, "m", a, "api:chat", pdf));
-        assert!(!can_carry(&cfg, "m", a, "acct:cc-acp", pdf));
+        let pdf = kinds(&[Modality::Pdf]);
+        assert!(can_carry(&cfg, None, "m", a, "api:anth", &pdf));
+        assert!(can_carry(&cfg, None, "m", a, "acct:cc-oauth", &pdf));
+        // W2: a translation now carries the PDF.
+        assert!(can_carry(&cfg, None, "m", a, "api:chat", &pdf));
+        assert!(can_carry(&cfg, None, "m", a, "api:anth-inline", &pdf));
+        // A harness reads its own table only: the route's list adds nothing.
+        assert!(!can_carry(&cfg, None, "m", a, "acct:cc-acp", &pdf));
         // Not verified on another route: deny by default.
-        assert!(!can_carry(&cfg, "other", a, "api:anth", pdf));
+        assert!(!can_carry(&cfg, None, "other", a, "api:anth", &pdf));
         // Images and text pass everywhere unless the config leaves them out.
-        let img = MediaSet::EMPTY.with(Modality::Image);
-        assert!(can_carry(&cfg, "other", a, "acct:ag", img));
-        assert!(can_carry(&cfg, "m", a, "api:chat", MediaSet::EMPTY));
-        let audio = MediaSet::EMPTY.with(Modality::Audio);
-        assert!(!can_carry(&cfg, "m", a, "api:anth", audio));
+        let img = kinds(&[Modality::Image]);
+        assert!(can_carry(&cfg, None, "other", a, "acct:ag", &img));
+        assert!(can_carry(
+            &cfg,
+            None,
+            "m",
+            a,
+            "api:chat",
+            &MediaShape::default()
+        ));
+        let audio = kinds(&[Modality::Audio]);
+        assert!(!can_carry(&cfg, None, "m", a, "api:anth", &audio));
         assert_eq!(
             uncarried(
                 &cfg,
+                None,
                 "m",
                 a,
                 ["api:anth", "api:chat"],
-                pdf.with(Modality::Audio)
-            )
-            .names(),
-            vec!["audio"]
+                &kinds(&[Modality::Pdf, Modality::Audio])
+            ),
+            Uncarried::Kinds(ModalitySet::of(&[Modality::Audio]))
         );
+    }
+
+    #[test]
+    fn nested_and_opaque_media_are_passthrough_only() {
+        let cfg = RouterConfig::parse(CFG).unwrap();
+        let a = ApiDialect::AnthropicMessages;
+        let mut nested = kinds(&[Modality::Pdf]);
+        nested.nested = ModalitySet::of(&[Modality::Pdf]);
+        assert!(can_carry(&cfg, None, "m", a, "api:anth", &nested));
+        assert!(can_carry(&cfg, None, "m", a, "acct:cc-oauth", &nested));
+        assert!(!can_carry(&cfg, None, "m", a, "api:chat", &nested));
+        assert!(!can_carry(&cfg, None, "m", a, "api:anth-inline", &nested));
+        // Nested images keep the W1 behaviour (no passthrough rule).
+        let mut img = kinds(&[Modality::Image]);
+        img.nested = ModalitySet::of(&[Modality::Image]);
+        assert!(can_carry(&cfg, None, "m", a, "api:chat", &img));
+        let mut opaque = kinds(&[Modality::File]);
+        opaque.opaque = true;
+        let cfg_file = RouterConfig::parse(&CFG.replace(
+            r#"input_modalities = ["text", "image", "pdf"]"#,
+            r#"input_modalities = ["text", "image", "pdf", "file"]"#,
+        ))
+        .unwrap();
+        assert!(can_carry(&cfg_file, None, "m", a, "api:anth", &opaque));
+        assert!(!can_carry(&cfg_file, None, "m", a, "api:chat", &opaque));
+        // The 400 names the nested kind when every kind is taken somewhere.
+        assert_eq!(
+            uncarried(&cfg, None, "m", a, ["api:chat"], &nested),
+            Uncarried::Kinds(ModalitySet::of(&[Modality::Pdf]))
+        );
+    }
+
+    #[test]
+    fn file_ids_are_pinned_to_opted_in_providers_of_their_family() {
+        let cfg = RouterConfig::parse(
+            r#"
+[[accounts]]
+id = "cx-oauth"
+provider = "codex"
+http_oauth_enabled = true
+
+[[api_providers]]
+id = "oai"
+dialect = "openai_responses"
+base_url = "http://127.0.0.1:9"
+file_ids = true
+
+[[api_providers]]
+id = "oai-chat"
+dialect = "openai_chat"
+base_url = "http://127.0.0.1:9"
+file_ids = true
+
+[[api_providers]]
+id = "oai-plain"
+dialect = "openai_responses"
+base_url = "http://127.0.0.1:9"
+
+[[api_providers]]
+id = "anth"
+dialect = "anthropic_messages"
+base_url = "http://127.0.0.1:9"
+file_ids = true
+
+[[models]]
+model = "m"
+input_modalities = ["text", "image", "file", "pdf"]
+[[models.tiers]]
+target = { kind = "subscription_pool", provider = "codex" }
+[[models.tiers]]
+target = { kind = "api_provider_pool", providers = ["oai", "oai-chat", "oai-plain", "anth"] }
+"#,
+        )
+        .unwrap();
+        let r = ApiDialect::OpenaiResponses;
+        let mut ids = kinds(&[Modality::File]);
+        ids.file_ids = FileProviderSet::EMPTY.with(FileProvider::Openai);
+        // Opt-in and family match, passthrough or translation.
+        assert!(can_carry(&cfg, None, "m", r, "api:oai", &ids));
+        assert!(can_carry(&cfg, None, "m", r, "api:oai-chat", &ids));
+        // Not opted in (even same-dialect passthrough: W1 tightened), the
+        // wrong family, or a subscription: never.
+        assert!(!can_carry(&cfg, None, "m", r, "api:oai-plain", &ids));
+        assert!(!can_carry(&cfg, None, "m", r, "api:anth", &ids));
+        assert!(!can_carry(&cfg, None, "m", r, "acct:cx-oauth", &ids));
+        // Mixed providers: no target, and the 400 names file references.
+        let mut mixed = ids;
+        mixed.file_ids = mixed.file_ids.with(FileProvider::Anthropic);
+        let keys = [
+            "api:oai",
+            "api:oai-chat",
+            "api:oai-plain",
+            "api:anth",
+            "acct:cx-oauth",
+        ];
+        assert!(
+            keys.iter()
+                .all(|k| !can_carry(&cfg, None, "m", r, k, &mixed))
+        );
+        assert_eq!(
+            uncarried(&cfg, None, "m", r, keys, &mixed),
+            Uncarried::FileRefs
+        );
+        assert!(file_ids_ok(&cfg, "acct:cx-oauth", FileProviderSet::EMPTY));
+    }
+
+    #[test]
+    fn harness_fallback_takes_only_media_its_caps_and_table_allow() {
+        let cfg = RouterConfig::parse(
+            r#"
+[[accounts]]
+id = "cc"
+provider = "claude_code"
+http_oauth_enabled = true
+
+[subscriptions.claude_code.input_modalities]
+"*" = ["image", "pdf"]
+
+[subscriptions.claude_code.acp_input_modalities]
+"m" = ["image", "pdf"]
+
+[[models]]
+model = "m"
+[[models.tiers]]
+target = { kind = "subscription_pool", provider = "claude_code" }
+"#,
+        )
+        .unwrap();
+        let acct = cfg.account("cc").unwrap();
+        let pdf = kinds(&[Modality::Pdf]);
+        let board = PromptCapsBoard::new();
+        // Unknown caps: no media beyond images.
+        assert!(!harness_can_take(&cfg, Some(&board), "m", acct, &pdf));
+        assert!(harness_can_take(
+            &cfg,
+            Some(&board),
+            "m",
+            acct,
+            &kinds(&[Modality::Image])
+        ));
+        board.set(
+            "cc",
+            PromptCaps {
+                image: true,
+                audio: false,
+                embedded_context: true,
+            },
+        );
+        assert!(harness_can_take(&cfg, Some(&board), "m", acct, &pdf));
+        // Not verified for the harness on another model.
+        assert!(!harness_can_take(&cfg, Some(&board), "other", acct, &pdf));
+        let mut ids = pdf;
+        ids.file_ids = FileProviderSet::EMPTY.with(FileProvider::Anthropic);
+        assert!(!harness_can_take(&cfg, Some(&board), "m", acct, &ids));
     }
 
     #[test]
@@ -308,34 +660,42 @@ target = { kind = "api_provider_pool", providers = ["anth", "chat"] }
         )
         .unwrap();
         let a = ApiDialect::AnthropicMessages;
-        let both = MediaSet::EMPTY.with(Modality::Image).with(Modality::Pdf);
+        let both = kinds(&[Modality::Image, Modality::Pdf]);
         // Each kind is taken somewhere, never both by one target.
         assert!(can_carry(
             &cfg,
+            None,
             "m",
             a,
             "api:anth",
-            MediaSet::EMPTY.with(Modality::Pdf)
+            &kinds(&[Modality::Pdf])
         ));
         assert!(can_carry(
             &cfg,
+            None,
             "m",
             a,
             "api:chat",
-            MediaSet::EMPTY.with(Modality::Image)
+            &kinds(&[Modality::Image])
         ));
-        assert!(!can_carry(&cfg, "m", a, "api:anth", both));
-        assert!(!can_carry(&cfg, "m", a, "api:chat", both));
-        let missing = uncarried(&cfg, "m", a, ["api:anth", "api:chat"], both);
-        assert_eq!(missing.names(), vec!["image", "pdf"]);
-        assert_eq!(named_kind(missing), "pdf", "a non-image kind first");
+        assert!(!can_carry(&cfg, None, "m", a, "api:anth", &both));
+        assert!(!can_carry(&cfg, None, "m", a, "api:chat", &both));
+        let missing = uncarried(&cfg, None, "m", a, ["api:anth", "api:chat"], &both);
+        assert_eq!(
+            missing,
+            Uncarried::Kinds(ModalitySet::of(&[Modality::Image, Modality::Pdf]))
+        );
+        assert_eq!(
+            named_kind(ModalitySet::of(&[Modality::Image, Modality::Pdf])),
+            "pdf"
+        );
         // Only images lacking: they are named.
         assert_eq!(named_kind(MediaSet::EMPTY.with(Modality::Image)), "image");
         // A kind nothing takes is named over one that is merely split.
-        let audio = both.with(Modality::Audio);
+        let audio = kinds(&[Modality::Image, Modality::Pdf, Modality::Audio]);
         assert_eq!(
-            uncarried(&cfg, "m", a, ["api:anth", "api:chat"], audio).names(),
-            vec!["audio"]
+            uncarried(&cfg, None, "m", a, ["api:anth", "api:chat"], &audio),
+            Uncarried::Kinds(ModalitySet::of(&[Modality::Audio]))
         );
     }
 }

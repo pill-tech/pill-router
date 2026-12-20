@@ -1,7 +1,8 @@
-//! Media-aware routing (W1): a request carrying non-image media (PDF, audio,
-//! video, files) reaches only targets verified to take it (config, deny by
-//! default) that get it intact from the client's wire (same-dialect
-//! passthrough). Every other target is skipped as `media_unsupported` with
+//! Media-aware routing (W1, widened by W2's translation): a request
+//! carrying non-image media (PDF, audio, video, files) reaches only targets
+//! verified to take it (config, deny by default) that get it intact from
+//! the client's wire (same-dialect passthrough, or a translation whose wire
+//! holds the part; see `media_translation.rs`). Every other target is skipped as `media_unsupported` with
 //! no lock, breaker, error row or health effect (the target that serves
 //! binds the session as usual); when every candidate is skipped so, the
 //! client gets a 400 `unsupported_input_modality`. Never a silent drop. Too
@@ -283,10 +284,11 @@ async fn a_pdf_passes_through_verbatim_to_a_verified_anthropic_api() {
 }
 
 #[tokio::test]
-async fn the_same_pdf_never_reaches_a_chat_target_and_is_never_dropped() {
+async fn the_same_pdf_reaches_a_chat_target_translated_and_is_never_dropped() {
+    // W2 (media translation): the chat provider now gets the PDF as a
+    // `file` part; in W1 it was skipped because a translation dropped it.
     let (chat_url, chat) = chat_mock().await;
     let (anth_url, anth) = anthropic_mock(false).await;
-    // The chat provider comes first: a translation would drop the PDF.
     let e = env(
         PDF_ROUTE,
         &[
@@ -297,16 +299,29 @@ async fn the_same_pdf_never_reaches_a_chat_target_and_is_never_dropped() {
     );
     let (st, _, b) = e.h.post("/v1/messages", pdf_message()).await;
     assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
-    assert_eq!(chat.count(), 0, "skipped, never sent a translated body");
-    assert_eq!(anth.count(), 1);
+    assert_eq!(chat.count(), 1);
+    assert_eq!(anth.count(), 0);
+    assert_eq!(
+        chat.last_body()["messages"][0]["content"][0]["file"]["file_data"],
+        format!("data:application/pdf;base64,{PDF_B64}")
+    );
     assert_no_side_effects(&e);
 
-    // With only the chat provider left, nothing can take it: a 400.
-    let e = env(PDF_ROUTE, &[("chat", "openai_chat", &chat_url, "")], "");
+    // A chat provider not verified for PDFs: nothing can take it, a 400.
+    let e = env(
+        PDF_ROUTE,
+        &[(
+            "chat",
+            "openai_chat",
+            &chat_url,
+            r#"input_modalities = { "*" = ["text", "image"] }"#,
+        )],
+        "",
+    );
     let (st, _, b) = e.h.post("/v1/messages", pdf_message()).await;
     let body = body_json(&b);
     assert_unsupported_modality(st, &body, "pdf");
-    assert_eq!(chat.count(), 0);
+    assert_eq!(chat.count(), 1);
     assert_eq!(e.backend.calls("acp"), 0);
     assert_no_side_effects(&e);
     // One local row for the 400 itself, naming no target.
@@ -386,7 +401,9 @@ async fn an_image_typed_chat_file_never_reaches_a_translation_or_the_harness() {
 }
 
 #[tokio::test]
-async fn an_image_typed_responses_input_file_never_reaches_a_translation_or_the_harness() {
+async fn an_image_typed_responses_input_file_stays_a_file_and_never_reaches_the_harness() {
+    // W2: a chat translation keeps a file container (`file`), so the chat
+    // provider now takes it as a file; in W1 it was skipped.
     let (chat_url, chat) = chat_mock().await;
     let (resp_url, resp) = responses_mock().await;
     let e = env(
@@ -403,17 +420,33 @@ async fn an_image_typed_responses_input_file_never_reaches_a_translation_or_the_
     ]}]});
     let (st, _, b) = e.h.post("/v1/responses", sent.clone()).await;
     assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
-    assert_eq!(chat.count(), 0, "never sent a translated body");
     assert_eq!(e.backend.calls("acp"), 0, "the harness never saw it");
-    assert_eq!(resp.count(), 1);
-    assert_eq!(resp.last_body()["input"], sent["input"], "verbatim");
+    assert_eq!(resp.count(), 0);
+    assert_eq!(chat.count(), 1);
+    let part = &chat.last_body()["messages"][0]["content"][0];
+    assert_eq!(part["type"], "file", "still a file, never an image: {part}");
+    assert_eq!(part["file"]["filename"], "x.png");
+    assert!(
+        part["file"]["file_data"]
+            .as_str()
+            .is_some_and(|d| d.ends_with("iVBORw0KGgo=")),
+        "{part}"
+    );
     assert_no_side_effects(&e);
 
-    let e = env(FILE_ROUTE, &[("chat", "openai_chat", &chat_url, "")], "");
+    // Anthropic holds no such file (only text files as documents): a skip,
+    // then the 400 naming `file`, never a drop.
+    let (anth_url, anth) = anthropic_mock(false).await;
+    let e = env(
+        FILE_ROUTE,
+        &[("anth", "anthropic_messages", &anth_url, "")],
+        "",
+    );
     let (st, _, b) = e.h.post("/v1/responses", sent).await;
     assert_unsupported_modality(st, &body_json(&b), "file");
-    assert_eq!(chat.count(), 0);
+    assert_eq!(anth.count(), 0);
     assert_eq!(e.backend.calls("acp"), 0);
+    assert_no_side_effects(&e);
 }
 
 #[tokio::test]
@@ -494,9 +527,9 @@ async fn warm_affinity_never_overrides_a_media_skip_and_the_serving_target_binds
 }
 
 #[tokio::test]
-async fn a_same_dialect_provider_that_rewrites_the_body_is_skipped() {
-    // `inline_remote_images` re-encodes the request through translation,
-    // which would drop the PDF.
+async fn a_same_dialect_provider_that_rewrites_the_body_translates_the_pdf() {
+    // `inline_remote_images` re-encodes the request through translation:
+    // W2 keeps the PDF as a `document` there (W1 skipped the provider).
     let (url, rec) = anthropic_mock(false).await;
     let e = env(
         PDF_ROUTE,
@@ -509,8 +542,13 @@ async fn a_same_dialect_provider_that_rewrites_the_body_is_skipped() {
         "",
     );
     let (st, _, b) = e.h.post("/v1/messages", pdf_message()).await;
-    assert_unsupported_modality(st, &body_json(&b), "pdf");
-    assert_eq!(rec.count(), 0);
+    assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+    assert_eq!(rec.count(), 1);
+    assert_eq!(
+        rec.last_body()["messages"][0]["content"][0],
+        json!({"type": "document", "source": {
+            "type": "base64", "media_type": "application/pdf", "data": PDF_B64}})
+    );
     assert_no_side_effects(&e);
 }
 

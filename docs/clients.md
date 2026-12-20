@@ -575,6 +575,19 @@ config lists them:
 "claude-*" = ["text", "image", "pdf", "file"]
 ```
 
+Media also cross wires: a chat or Responses client's PDF reaches an Anthropic provider as a
+`document`, and audio reaches Gemini as inline data, when those targets are verified for it. A
+target whose API cannot hold a part (Anthropic audio, say) is skipped instead. Accounts served
+through their harness are verified separately, with `acp_input_modalities`:
+
+```toml
+[subscriptions.antigravity.acp_input_modalities]
+"gemini-*" = ["text", "image", "pdf", "video"]
+```
+
+A file id (`file_id`) from a provider's Files API only works on that provider, so the router sends
+requests that hold one only to an API provider marked `file_ids = true`.
+
 ```bash
 curl http://127.0.0.1:8317/v1/capabilities -H 'Authorization: Bearer <api-key>'
 ```

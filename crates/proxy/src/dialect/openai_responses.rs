@@ -170,14 +170,24 @@ pub fn parse_request(body: &Value) -> Result<CanonicalRequest, String> {
                                                 },
                                             )
                                         }
-                                        _ => {}
+                                        _ => {
+                                            if let Some(part) =
+                                                super::media_wire::parse_responses_part(p)
+                                            {
+                                                push_part(&mut messages, r, part)
+                                            }
+                                        }
                                     }
                                 }
                             }
                             _ => {}
                         }
                     }
-                    _ => {}
+                    _ => {
+                        if let Some(part) = super::media_wire::parse_responses_part(item) {
+                            push_part(&mut messages, Role::User, part)
+                        }
+                    }
                 }
             }
         }
@@ -229,7 +239,10 @@ pub fn parse_request(body: &Value) -> Result<CanonicalRequest, String> {
     })
 }
 
-pub fn build_request(req: &CanonicalRequest, upstream_model: &str) -> Value {
+pub fn build_request(
+    req: &CanonicalRequest,
+    upstream_model: &str,
+) -> Result<Value, super::BuildError> {
     let mut input = Vec::new();
     for m in &req.messages {
         let (role, text_type) = match m.role {
@@ -250,6 +263,19 @@ pub fn build_request(req: &CanonicalRequest, upstream_model: &str) -> Value {
                 ContentPart::Image { source } => {
                     parts.push(json!({"type": "input_image", "image_url": source.as_data_url()}))
                 }
+                // An assistant turn holds no media on this wire.
+                ContentPart::Media { kind, .. } if m.role == Role::Assistant => {
+                    return Err(super::BuildError::MediaUnmapped { kind: *kind });
+                }
+                ContentPart::Media {
+                    kind,
+                    source,
+                    filename,
+                } => parts.push(super::media_wire::responses_part(
+                    *kind,
+                    source,
+                    filename.as_deref(),
+                )?),
                 ContentPart::Thinking {
                     text,
                     signature: Some(sig),
@@ -313,7 +339,7 @@ pub fn build_request(req: &CanonicalRequest, upstream_model: &str) -> Value {
         o.insert("reasoning".into(), json!({"effort": e, "summary": "auto"}));
         o.insert("include".into(), json!(["reasoning.encrypted_content"]));
     }
-    out
+    Ok(out)
 }
 
 pub(crate) fn usage_from(u: &Value) -> Usage {

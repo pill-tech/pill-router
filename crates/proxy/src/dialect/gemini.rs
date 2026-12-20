@@ -50,7 +50,10 @@ pub fn path(upstream_model: &str, stream: bool) -> String {
     }
 }
 
-pub fn build_request(req: &CanonicalRequest, upstream_model: &str) -> Value {
+pub fn build_request(
+    req: &CanonicalRequest,
+    upstream_model: &str,
+) -> Result<Value, super::BuildError> {
     // functionResponse needs the function name: recover it from earlier tool calls.
     let mut names: HashMap<&str, &str> = HashMap::new();
     for m in &req.messages {
@@ -72,6 +75,9 @@ pub fn build_request(req: &CanonicalRequest, upstream_model: &str) -> Value {
                     }
                     ImageSource::Url { url } => parts.push(json!({"fileData": {"fileUri": url}})),
                 },
+                ContentPart::Media { kind, source, .. } => {
+                    parts.push(super::media_wire::gemini_part(*kind, source)?)
+                }
                 // Gemini thought parts are only replayed when they carry a signature.
                 ContentPart::Thinking {
                     text,
@@ -147,7 +153,7 @@ pub fn build_request(req: &CanonicalRequest, upstream_model: &str) -> Value {
             "name": t.name, "description": t.description, "parameters": t.input_schema
         })).collect::<Vec<_>>()}]);
     }
-    out
+    Ok(out)
 }
 
 fn usage_from(u: &Value) -> Usage {
@@ -361,6 +367,7 @@ mod tests {
         };
         let cfg = |r: &CanonicalRequest, m: &str| {
             build_request(r, m)
+                .unwrap()
                 .pointer("/generationConfig/thinkingConfig")
                 .cloned()
         };
@@ -453,7 +460,7 @@ mod tests {
             }],
             ..Default::default()
         };
-        let body = build_request(&req, "gemini-2.5-pro");
+        let body = build_request(&req, "gemini-2.5-pro").unwrap();
         assert_eq!(
             body["contents"][0]["parts"][0]["thoughtSignature"],
             "sig-part"

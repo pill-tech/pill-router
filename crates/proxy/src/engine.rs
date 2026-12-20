@@ -33,14 +33,14 @@ use std::time::Instant;
 
 use crate::backend::{CanonicalStream, ExecContext, ExecError};
 use crate::canonical::{
-    CanonicalRequest, ErrorKind, StreamEvent, Usage, classify_credit_body,
+    CanonicalRequest, ContentPart, ErrorKind, StreamEvent, Usage, classify_credit_body,
     credit_affordable_tokens, extract_error_message, is_explicit_credit_error,
 };
 use crate::diagnostics::{
     self, CommitDiag, PrefixDiag, PrefixLaneKey, RouteSwitchReason, TransportKind,
 };
 use crate::dialect::openai_responses::ResponsesCollector;
-use crate::dialect::{self, Decoder, MediaSet, gemini};
+use crate::dialect::{self, Decoder, MediaShape, gemini};
 use crate::media;
 use crate::oauth::{
     CodexClientHeaders, CodexRoute, UnifiedRateLimit, codex_client_headers,
@@ -327,19 +327,49 @@ fn tried_floor<'f>(
     if claude_oauth { cc_oauth_retry } else { retry }
 }
 
+/// Why an upstream body could not be built.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum BodyError {
+    /// The request is invalid (or a remote part could not be fetched): the
+    /// client's 400.
+    Invalid(String),
+    /// The target's wire cannot hold a media part of this kind: a
+    /// `media_unsupported` skip, never a drop.
+    MediaUnmapped(crate::canonical::MediaKind),
+    /// The media fetched take the request over its inline cap (bytes): 413.
+    TooLarge(u64),
+}
+
+impl From<String> for BodyError {
+    fn from(e: String) -> Self {
+        BodyError::Invalid(e)
+    }
+}
+
+impl From<dialect::BuildError> for BodyError {
+    fn from(e: dialect::BuildError) -> Self {
+        match e {
+            dialect::BuildError::Invalid(m) => BodyError::Invalid(m),
+            dialect::BuildError::MediaUnmapped { kind } => BodyError::MediaUnmapped(kind),
+        }
+    }
+}
+
 /// What this request's shape rules out, for the `Retry-After` of a local
 /// `503`: a plan-skipped target counts only if it could serve this request
 /// once it is back in service.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct RequestShape<'a> {
     /// The request carries client-side `tools` ([`carries_client_tools`]).
     pub(crate) client_tools: bool,
     /// Anthropic refused this request's shape over Claude Code HTTP OAuth
     /// (terse 429): every such account would refuse it alike.
     pub(crate) claude_oauth_refused: bool,
-    /// The request's media kinds ([`dialect::scan_media`]): only a target
-    /// that can take them all ([`media::can_carry`]) counts.
-    pub(crate) media: MediaSet,
+    /// The request's media ([`dialect::scan_media`]): only a target that
+    /// can take it all ([`media::can_carry`]) counts.
+    pub(crate) media: MediaShape,
+    /// The harnesses' advertised prompt capabilities, for [`media::can_carry`].
+    pub(crate) caps: Option<&'a pill_router_core::modality::PromptCapsBoard>,
     /// The client's dialect, for [`media::can_carry`].
     pub(crate) client: ApiDialect,
     /// The route's canonical model, for [`media::can_carry`].
@@ -351,7 +381,8 @@ impl Default for RequestShape<'_> {
         Self {
             client_tools: false,
             claude_oauth_refused: false,
-            media: MediaSet::EMPTY,
+            media: MediaShape::default(),
+            caps: None,
             client: ApiDialect::OpenaiChat,
             model: "",
         }
@@ -371,7 +402,7 @@ impl RequestShape<'_> {
     pub(crate) fn may_serve(&self, cfg: &RouterConfig, key: &str, why: &str) -> bool {
         // A target that cannot take the request's media never serves it,
         // however long one waits.
-        if !media::can_carry(cfg, self.model, self.client, key, self.media) {
+        if !media::can_carry(cfg, self.caps, self.model, self.client, key, &self.media) {
             return false;
         }
         if self.client_tools && !can_run_client_tools(cfg, key, why) {
@@ -545,13 +576,14 @@ fn media_unservable(
     client: ApiDialect,
     requested: &str,
     model: &str,
-    media_kinds: MediaSet,
+    media: &MediaShape,
     skipped: &[(String, String)],
     remaining: &[String],
 ) -> Option<Response> {
-    if media_kinds.media().is_empty() {
+    if media.is_empty() {
         return None;
     }
+    let caps = Some(state.router.prompt_caps().as_ref());
     let capable = skipped.iter().any(|(k, why)| {
         !remaining.contains(k)
             && why != DISABLED
@@ -561,7 +593,7 @@ fn media_unservable(
                 .strip_prefix("api:")
                 .and_then(|id| cfg.api_provider(id))
                 .is_some_and(paused_by_cap)
-            && media::can_carry(cfg, model, client, k, media_kinds)
+            && media::can_carry(cfg, caps, model, client, k, media)
     });
     if capable {
         return None;
@@ -570,7 +602,7 @@ fn media_unservable(
         .iter()
         .map(|(k, _)| k.as_str())
         .chain(remaining.iter().map(String::as_str));
-    let missing = media::uncarried(cfg, model, client, keys, media_kinds);
+    let missing = media::uncarried(cfg, caps, model, client, keys, media);
     record_error(
         state,
         caller,
@@ -579,10 +611,7 @@ fn media_unservable(
         None,
         Some(400),
         media::UNSUPPORTED_INPUT_MODALITY,
-        &format!(
-            "no target of this route can take {} input",
-            missing.names().join(", ")
-        ),
+        &format!("no target of this route can take {}", missing.describe()),
     );
     Some(media::unsupported_modality_response(
         client, requested, missing,
@@ -3078,8 +3107,11 @@ struct Engine<'a> {
     config_rev: u64,
     /// Web search only: what its failed attempts say about the final answer.
     search_tally: SearchTally,
-    /// The request's media kinds ([`dialect::scan_media`]; none for web search).
-    media: MediaSet,
+    /// The request's media ([`dialect::scan_media`]; none for web search).
+    media: MediaShape,
+    /// Remote parts this request already fetched: failover attempts reuse
+    /// them instead of fetching again.
+    prefetched: crate::prefetch::PrefetchMemo,
 }
 
 impl<'a> Engine<'a> {
@@ -3153,7 +3185,7 @@ impl<'a> Engine<'a> {
         tracing::debug!(
             to = %key,
             model = %self.plan.model,
-            media = ?self.media.media().names(),
+            media = ?self.media.kinds.media().names(),
             reason = media::MEDIA_UNSUPPORTED,
             "skipping a target that cannot take the request's media"
         );
@@ -3162,24 +3194,115 @@ impl<'a> Engine<'a> {
         }
     }
 
-    /// Whether the body holds media a translation or a harness would drop
-    /// (anything but text and images).
-    fn has_untranslatable_media(&self) -> bool {
-        !self.media.non_image().is_empty()
+    /// The harnesses' advertised prompt capabilities.
+    fn caps(&self) -> Option<&pill_router_core::modality::PromptCapsBoard> {
+        Some(self.state.router.prompt_caps().as_ref())
+    }
+
+    /// The safety net before a translation (or a harness) to target `key`:
+    /// whether the request holds a part only same-dialect passthrough keeps
+    /// (nested non-image media, an opaque part) or file ids `key` may not
+    /// get. The builder decides every other part ([`BodyError::MediaUnmapped`]).
+    fn media_blocked(&self, key: &str, passthrough: bool) -> bool {
+        (!passthrough && self.media.passthrough_only())
+            || !media::file_ids_ok(self.cfg, key, self.media.file_ids)
     }
 
     /// The safety-net skip (`media_unsupported`) of target `key`, which
-    /// would get this request's non-image media through a translation or a
-    /// harness: never a silent drop, never a lock or error row.
+    /// would get this request's media through a translation or a harness
+    /// that cannot hold it: never a silent drop, never a lock or error row.
     fn media_skip(&self, key: &str) -> Outcome {
         tracing::debug!(
             to = %key,
             model = %self.plan.model,
-            media = ?self.media.non_image().names(),
+            media = ?self.media.kinds.media().names(),
             reason = media::MEDIA_UNSUPPORTED,
             "skipping a target that would drop the request's media"
         );
         Outcome::MediaUnsupported
+    }
+
+    /// The outcome of a body that could not be built: a media skip, a 413
+    /// for too much media, or the client's 400 (recorded as `request_build`
+    /// when `record` names the target).
+    fn body_error(&self, key: &str, e: BodyError, record: bool) -> Outcome {
+        match e {
+            BodyError::MediaUnmapped(_) => self.media_skip(key),
+            BodyError::TooLarge(limit) => {
+                record_error(
+                    self.state,
+                    self.ctx.error_caller,
+                    ErrorProvenance::Local,
+                    &self.plan.model,
+                    None,
+                    Some(413),
+                    media::INPUT_TOO_LARGE,
+                    &format!("inline media exceed the {limit}-byte limit after prefetch"),
+                );
+                Outcome::Client(media::too_large_response(
+                    self.client(),
+                    limit,
+                    "inline media",
+                ))
+            }
+            BodyError::Invalid(e) => {
+                if record {
+                    record_error(
+                        self.state,
+                        self.ctx.error_caller,
+                        ErrorProvenance::Local,
+                        &self.plan.model,
+                        Some(key),
+                        None,
+                        "request_build",
+                        &e,
+                    );
+                }
+                Outcome::Client(error_response(
+                    self.client(),
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    &e,
+                ))
+            }
+        }
+    }
+
+    /// Fetch the request's remote media parts that `wire` takes only as
+    /// inline bytes (once per request: see [`Self::prefetched`]), and
+    /// images too when `images`. A fetch failure is the client's 400; too
+    /// much media a 413.
+    async fn prefetch_media(
+        &mut self,
+        c: &mut CanonicalRequest,
+        wire: dialect::media_wire::MediaWire,
+        images: bool,
+    ) -> Result<(), BodyError> {
+        let fetcher = &self.state.fetcher;
+        if images {
+            fetcher
+                .inline_images_memo(c, &mut self.prefetched)
+                .await
+                .map_err(|e| BodyError::Invalid(format!("image prefetch failed: {e}")))?;
+        }
+        let inline_cap = media::inline_max_bytes(self.state.body_limit);
+        fetcher
+            .inline_media(
+                c,
+                &mut self.prefetched,
+                |kind| dialect::media_wire::needs_prefetch(wire, kind),
+                inline_cap,
+                self.media.inline_bytes,
+            )
+            .await
+            .map_err(|e| {
+                if e.is_too_large() {
+                    BodyError::TooLarge(inline_cap)
+                } else {
+                    BodyError::Invalid(format!("media prefetch failed: {e}"))
+                }
+            })?;
+        Ok(())
     }
 
     /// The session's last committed prefix state on `lane` (none when private).
@@ -3328,7 +3451,7 @@ impl<'a> Engine<'a> {
         producer: pill_router_core::ModelFamily,
         passthrough: bool,
         inline_images: bool,
-    ) -> Result<(Value, bool), String> {
+    ) -> Result<(Value, bool), BodyError> {
         self.strip_usage_chunk = false;
         if passthrough {
             let mut b = self.ctx.body.clone();
@@ -3350,17 +3473,20 @@ impl<'a> Engine<'a> {
         }
         let mut c = self.canonical()?;
         c.check_image_urls()?;
+        c.check_media_urls()?;
+        // A part the wire cannot hold at all skips the target before any fetch.
+        let wire = dialect::media_wire::MediaWire::Api(dialect);
+        dialect::media_wire::precheck(wire, &c).map_err(BodyError::from)?;
         c.stream = self.ctx.client_stream || dialect == ApiDialect::AnthropicMessages;
         self.sanitizer_modified =
             sanitize_signatures(&mut c, producer, self.ctx.ns(), &self.state.signatures) > 0;
-        if inline_images || dialect == ApiDialect::GeminiNative {
-            self.state
-                .fetcher
-                .inline_images(&mut c)
-                .await
-                .map_err(|e| format!("image prefetch failed: {e}"))?;
-        }
-        let body = dialect::build_request(dialect, &c, upstream_model);
+        self.prefetch_media(
+            &mut c,
+            wire,
+            inline_images || dialect == ApiDialect::GeminiNative,
+        )
+        .await?;
+        let body = dialect::build_request(dialect, &c, upstream_model)?;
         let defaulted = c.max_tokens.is_none() && body.get("max_tokens").is_some_and(Value::is_u64);
         Ok((body, defaulted))
     }
@@ -4294,7 +4420,7 @@ impl<'a> Engine<'a> {
         let search = self.ctx.endpoint == Endpoint::Search;
         let inline_images = p.transforms.inline_remote_images && !search;
         let passthrough = p.dialect == self.client() && !inline_images;
-        if !passthrough && self.has_untranslatable_media() {
+        if self.media_blocked(&target.key, passthrough) {
             return self.media_skip(&target.key);
         }
         let (mut body, defaulted) = match self
@@ -4308,24 +4434,7 @@ impl<'a> Engine<'a> {
             .await
         {
             Ok(b) => b,
-            Err(e) => {
-                record_error(
-                    self.state,
-                    self.ctx.error_caller,
-                    ErrorProvenance::Local,
-                    &self.plan.model,
-                    Some(&api_key(&p.id)),
-                    None,
-                    "request_build",
-                    &e,
-                );
-                return Outcome::Client(error_response(
-                    self.client(),
-                    StatusCode::BAD_REQUEST,
-                    "invalid_request_error",
-                    &e,
-                ));
-            }
+            Err(e) => return self.body_error(&api_key(&p.id), e, true),
         };
         let defaulted = !search && prepare_api_body(&mut body, p, &upstream_model, defaulted);
         // A requested effort this provider's model recently rejected, and
@@ -4768,18 +4877,28 @@ impl<'a> Engine<'a> {
             self.passthrough_declined = true;
             return Outcome::Next(self.ctx.endpoint.unsupported("on this account type"));
         }
-        // Non-image media reach the account only on its own wire: a
-        // translated body would drop them. Skip before the credential.
-        if self.has_untranslatable_media() && oauth_dialect(acct.provider) != Some(self.client()) {
+        // Media the account's wire cannot hold skip it before the
+        // credential: file ids (never a subscription's), a passthrough-only
+        // part on a translation, or a part its wire's builder cannot map.
+        let own_wire = oauth_dialect(acct.provider) == Some(self.client());
+        if self.media_blocked(&key, own_wire) {
+            return self.media_skip(&key);
+        }
+        if !own_wire
+            && !self.media.is_empty()
+            && let Some(d) = oauth_dialect(acct.provider)
+            && let Ok(c) = self.canonical_ref()
+            && dialect::media_wire::precheck(dialect::media_wire::MediaWire::Api(d), c).is_err()
+        {
             return self.media_skip(&key);
         }
         // Only a request the harness can serve may take any terse-429 path
-        // (the body must also parse to the neutral form, checked last). A
-        // harness drops non-image media, so a request with any never does.
+        // (the body must also parse to the neutral form, checked last):
+        // media only when the harness could carry them.
         let harness_ok = acct.provider == SubscriptionProvider::ClaudeCode
             && !client_tools
             && !compact
-            && !self.has_untranslatable_media()
+            && media::harness_can_take(self.cfg, self.caps(), &self.plan.model, acct, &self.media)
             && self.state.backend.is_some();
         // Anthropic just refused this account's raw HTTP transport for this
         // model while its harness served it: skip the doomed HTTP round trip.
@@ -4852,7 +4971,7 @@ impl<'a> Engine<'a> {
             account: Some(acct),
         };
         let passthrough = ot.dialect == self.client();
-        if !passthrough && self.has_untranslatable_media() {
+        if self.media_blocked(&key, passthrough) {
             return self.media_skip(&key);
         }
         let (mut body, _) = match self
@@ -4866,14 +4985,7 @@ impl<'a> Engine<'a> {
             .await
         {
             Ok(b) => b,
-            Err(e) => {
-                return Outcome::Client(error_response(
-                    self.client(),
-                    StatusCode::BAD_REQUEST,
-                    "invalid_request_error",
-                    &e,
-                ));
-            }
+            Err(e) => return self.body_error(&key, e, false),
         };
         // Codex `/responses` only takes streamed, unstored bodies: this applies to
         // both the passthrough and the translated body. A non-streaming client
@@ -5117,16 +5229,22 @@ impl<'a> Engine<'a> {
                         && is_anthropic_terse_oauth_429(acct.provider, &headers, &text);
                     // A request shape no harness can take over (client-side
                     // `tools`, compaction, a body that does not parse to the
-                    // neutral form, or non-image media a harness would
-                    // drop), which every Claude Code HTTP OAuth account
-                    // refuses alike: never lock (or count a strike against)
-                    // a healthy account for it, and stop the fanout across
-                    // its siblings.
+                    // neutral form, or media the harness could not carry),
+                    // which every Claude Code HTTP OAuth account refuses
+                    // alike: never lock (or count a strike against) a
+                    // healthy account for it, and stop the fanout across its
+                    // siblings.
                     if terse
                         && (client_tools
                             || compact
                             || !self.has_valid_canonical()
-                            || self.has_untranslatable_media())
+                            || !media::harness_can_take(
+                                self.cfg,
+                                self.caps(),
+                                &self.plan.model,
+                                acct,
+                                &self.media,
+                            ))
                     {
                         return self.oauth_transport_refused(acct, &target, client_tools, compact);
                     }
@@ -5236,8 +5354,10 @@ impl<'a> Engine<'a> {
     /// fallback can treat it as the original 429.
     async fn run_backend(&mut self, acct: &'a AccountConfig) -> Result<Outcome, String> {
         let key = account_key(&acct.id);
-        // The harness takes text and images only.
-        if self.has_untranslatable_media() {
+        // A harness never takes file ids or a passthrough-only part; the
+        // prompt build decides every other part (by the caps the harness
+        // advertised).
+        if self.media_blocked(&key, false) {
             return Ok(self.media_skip(&key));
         }
         // Search skips before anything is recorded; compaction keeps its old
@@ -5267,10 +5387,11 @@ impl<'a> Engine<'a> {
                 self.ctx.endpoint.unsupported("through the harness backend"),
             ));
         }
-        let mut req = match self
-            .canonical()
-            .and_then(|c| c.check_image_urls().map(|()| c))
-        {
+        let mut req = match self.canonical().and_then(|c| {
+            c.check_image_urls()?;
+            c.check_media_urls()?;
+            Ok(c)
+        }) {
             Ok(c) => c,
             Err(e) => {
                 return Ok(Outcome::Client(error_response(
@@ -5281,6 +5402,26 @@ impl<'a> Engine<'a> {
                 )));
             }
         };
+        // Remote media reach a harness as inline blobs only (ruling W2-R1:
+        // never a link it may ignore); images keep their links. With no
+        // known caps a media part is unmapped anyway, so nothing is fetched.
+        let caps = self.caps().and_then(|b| b.get(&acct.id));
+        if req.messages.iter().any(|m| {
+            m.content
+                .iter()
+                .any(|p| matches!(p, ContentPart::Media { .. }))
+        }) {
+            let Some(caps) = caps else {
+                return Ok(self.media_skip(&key));
+            };
+            let wire = dialect::media_wire::MediaWire::Acp(caps);
+            if dialect::media_wire::precheck(wire, &req).is_err() {
+                return Ok(self.media_skip(&key));
+            }
+            if let Err(e) = self.prefetch_media(&mut req, wire, false).await {
+                return Ok(self.body_error(&key, e, false));
+            }
+        }
         req.model = self.plan.model.clone();
         let sent_at = self.state.router.now();
         let ctx = ExecContext {
@@ -5453,6 +5594,9 @@ impl<'a> Engine<'a> {
                 Outcome::Next(e.to_string())
             }
             ExecError::Unsupported(m) => return Err(m.clone()),
+            // The harness's prompt cannot hold a media part: a skip like
+            // the plan's, never a lock or error row.
+            ExecError::MediaUnsupported(_) => return Ok(self.media_skip(&target.key)),
             // The harness rejected the model: lock only the (account, model)
             // pair, like a plan refusal, and move on. The client gets a 400
             // (a 404 for a wildcard every harness rejected) only when no
@@ -5942,7 +6086,7 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
     // is no conversation turn: none). Too much inline media is a 413
     // before any planning.
     let scan = if search {
-        dialect::MediaScan::default()
+        MediaShape::default()
     } else {
         dialect::scan_media(client, &ctx.body)
     };
@@ -5963,7 +6107,8 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
         );
         return media::too_large_response(client, inline_cap, "inline media");
     }
-    let media_kinds = scan.kinds;
+    let media = scan;
+    let caps = Some(state.router.prompt_caps().as_ref());
     // A web search reads the session's binding but never changes it: no
     // warm-window slide, unbind or round-robin advance (see
     // `ModelPoolRouter::plan_readonly`).
@@ -6002,7 +6147,7 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
                 client,
                 &ctx.model,
                 route_model,
-                media_kinds,
+                &media,
                 skipped,
                 &[],
             ) {
@@ -6040,7 +6185,8 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
                     dialect::parse_request(client, &ctx.body).map_or(0, |c| c.tools.len())
                 }),
                 claude_oauth_refused: false,
-                media: media_kinds,
+                media,
+                caps,
                 client,
                 model: route_model,
             };
@@ -6086,7 +6232,8 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
         sticky_fail: None,
         config_rev,
         search_tally: SearchTally::default(),
-        media: media_kinds,
+        media,
+        prefetched: Default::default(),
     };
     let mut last = String::from("no eligible target");
     // Harness targets cannot run client-side tool schemas: such requests skip
@@ -6175,7 +6322,7 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
                     considered += 1;
                     let key = cand.key();
                     let is_sticky = sticky.as_deref() == Some(key.as_str());
-                    if !media::can_carry(&cfg, &plan.model, client, &key, media_kinds) {
+                    if !media::can_carry(&cfg, caps, &plan.model, client, &key, &media) {
                         media_skips += 1;
                         engine.plan_media_skip(&key, is_sticky);
                         continue;
@@ -6451,7 +6598,7 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
                     };
                     considered += 1;
                     let is_sticky = sticky.as_deref() == Some(api_key(&id).as_str());
-                    if !media::can_carry(&cfg, &plan.model, client, &api_key(&id), media_kinds) {
+                    if !media::can_carry(&cfg, caps, &plan.model, client, &api_key(&id), &media) {
                         media_skips += 1;
                         engine.plan_media_skip(&api_key(&id), is_sticky);
                         continue;
@@ -6677,7 +6824,7 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
             .iter()
             .any(|(key, _)| {
                 !is_claude_code_account(&cfg, key)
-                    && media::can_carry(&cfg, &plan.model, client, key, media_kinds)
+                    && media::can_carry(&cfg, caps, &plan.model, client, key, &media)
             })
     {
         return oauth_transport_refused_response(client, &ctx.model, client_tools);
@@ -6699,7 +6846,8 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
     let shape = RequestShape {
         client_tools,
         claude_oauth_refused: claude_oauth_transport_refused,
-        media: media_kinds,
+        media,
+        caps,
         client,
         model: &plan.model,
     };
@@ -6719,7 +6867,7 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
             client,
             &ctx.model,
             &plan.model,
-            media_kinds,
+            &media,
             &skipped,
             &chain,
         ) {
@@ -6764,7 +6912,7 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
     if tool_skips > 0 && tool_skips + tool_refusals + never_admitted + media_skips == considered {
         let tool_capable_out: Vec<_> = tool_capable_skips(&cfg, &skipped, &chain)
             .into_iter()
-            .filter(|(k, _)| media::can_carry(&cfg, &plan.model, client, k, media_kinds))
+            .filter(|(k, _)| media::can_carry(&cfg, caps, &plan.model, client, k, &media))
             .collect();
         if tool_capable_out.is_empty() {
             return client_tools_unsupported_response(state, caller, client, &plan.model);
