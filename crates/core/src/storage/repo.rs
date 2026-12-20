@@ -54,8 +54,9 @@ fn parse_opt(s: Option<String>) -> Option<DateTime<Utc>> {
 /// Upsert discovered rows inside `tx`, keyed by (kind, source, origin,
 /// model): an existing row keeps its `first_seen_at`; every other column
 /// takes the new values, except that with `keep_efforts` a row bringing no
-/// efforts keeps the stored efforts and default (a writer that did not
-/// read a model's efforts never clears them).
+/// efforts keeps the stored efforts and default, and one bringing no speeds
+/// keeps the stored speeds and default speed (a writer that did not read a
+/// model's efforts or speeds never clears them).
 fn upsert_discovered_rows(
     tx: &rusqlite::Transaction<'_>,
     rows: &[DiscoveredModel],
@@ -67,9 +68,14 @@ fn upsert_discovered_rows(
         } else {
             serde_json::to_string(&m.efforts).ok()
         };
+        let speeds_json = if m.speeds.is_empty() {
+            None
+        } else {
+            serde_json::to_string(&m.speeds).ok()
+        };
         tx.execute(
-            "INSERT INTO discovered_models(source_kind, source_id, model_id, display_name, image_generation, first_seen_at, last_seen_at, efforts_json, default_effort, origin)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
+            "INSERT INTO discovered_models(source_kind, source_id, model_id, display_name, image_generation, first_seen_at, last_seen_at, efforts_json, default_effort, origin, speeds_json, default_speed)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?12,?13)
              ON CONFLICT(source_kind, source_id, origin, model_id) DO UPDATE SET
                 display_name=excluded.display_name,
                 image_generation=excluded.image_generation,
@@ -77,7 +83,11 @@ fn upsert_discovered_rows(
                 efforts_json=CASE WHEN ?11 AND excluded.efforts_json IS NULL
                     THEN discovered_models.efforts_json ELSE excluded.efforts_json END,
                 default_effort=CASE WHEN ?11 AND excluded.efforts_json IS NULL
-                    THEN discovered_models.default_effort ELSE excluded.default_effort END",
+                    THEN discovered_models.default_effort ELSE excluded.default_effort END,
+                speeds_json=CASE WHEN ?11 AND excluded.speeds_json IS NULL
+                    THEN discovered_models.speeds_json ELSE excluded.speeds_json END,
+                default_speed=CASE WHEN ?11 AND excluded.speeds_json IS NULL
+                    THEN discovered_models.default_speed ELSE excluded.default_speed END",
             params![
                 m.source_kind.as_str(),
                 m.source_id,
@@ -90,6 +100,8 @@ fn upsert_discovered_rows(
                 m.default_effort,
                 m.origin.as_str(),
                 keep_efforts,
+                speeds_json,
+                m.default_speed,
             ],
         )?;
     }
@@ -1205,7 +1217,7 @@ impl Database {
 
     /// Every discovered row, by model, source, then origin. Rows with an
     /// unknown source kind or origin, or an unreadable timestamp, are
-    /// skipped; missing or unreadable effort data reads as none.
+    /// skipped; missing or unreadable effort or speed data reads as none.
     pub fn list_discovered_models(&self) -> CoreResult<Vec<DiscoveredModel>> {
         struct Row {
             kind: String,
@@ -1218,10 +1230,12 @@ impl Database {
             efforts_json: Option<String>,
             default_effort: Option<String>,
             origin: String,
+            speeds_json: Option<String>,
+            default_speed: Option<String>,
         }
         let rows: Vec<Row> = self.with(|c| {
             let mut st = c.prepare(
-                "SELECT source_kind, source_id, model_id, display_name, image_generation, first_seen_at, last_seen_at, efforts_json, default_effort, origin
+                "SELECT source_kind, source_id, model_id, display_name, image_generation, first_seen_at, last_seen_at, efforts_json, default_effort, origin, speeds_json, default_speed
                  FROM discovered_models ORDER BY model_id, source_kind, source_id, origin",
             )?;
             let rows = st.query_map([], |r| {
@@ -1236,6 +1250,8 @@ impl Database {
                     efforts_json: r.get(7)?,
                     default_effort: r.get(8)?,
                     origin: r.get(9)?,
+                    speeds_json: r.get(10)?,
+                    default_speed: r.get(11)?,
                 })
             })?;
             rows.collect()
@@ -1250,6 +1266,13 @@ impl Database {
                     .unwrap_or_default();
                 let (efforts, default_effort) =
                     crate::catalog::normalize_effort_pair(raw, r.default_effort.as_deref());
+                let raw_speeds: Vec<crate::catalog::SpeedTier> = r
+                    .speeds_json
+                    .as_deref()
+                    .and_then(|j| serde_json::from_str(j).ok())
+                    .unwrap_or_default();
+                let (speeds, default_speed) =
+                    crate::catalog::normalize_speed_pair(raw_speeds, r.default_speed.as_deref());
                 Some(DiscoveredModel {
                     source_kind: DiscoveredSourceKind::parse(&r.kind)?,
                     source_id: r.source_id,
@@ -1259,6 +1282,8 @@ impl Database {
                     image_generation: r.image,
                     efforts,
                     default_effort,
+                    speeds,
+                    default_speed,
                     first_seen_at: parse_ts(&r.first)?,
                     last_seen_at: parse_ts(&r.last)?,
                 })
@@ -2675,6 +2700,8 @@ mod tests {
                 image_generation: false,
                 efforts: efforts.iter().map(|e| e.to_string()).collect(),
                 default_effort: def.map(str::to_string),
+                speeds: Vec::new(),
+                default_speed: None,
                 first_seen_at: at,
                 last_seen_at: at,
             }
@@ -2747,6 +2774,8 @@ mod tests {
             image_generation: false,
             efforts: efforts.iter().map(|e| e.to_string()).collect(),
             default_effort: def.map(str::to_string),
+            speeds: Vec::new(),
+            default_speed: None,
             first_seen_at: t0,
             last_seen_at: t0,
         };
@@ -2819,6 +2848,8 @@ mod tests {
             image_generation: false,
             efforts: Vec::new(),
             default_effort: None,
+            speeds: Vec::new(),
+            default_speed: None,
             first_seen_at: at,
             last_seen_at: at,
         };
@@ -2869,6 +2900,8 @@ mod tests {
             image_generation: false,
             efforts: efforts.iter().map(|e| e.to_string()).collect(),
             default_effort: def.map(str::to_string),
+            speeds: Vec::new(),
+            default_speed: None,
             first_seen_at: at,
             last_seen_at: at,
         };

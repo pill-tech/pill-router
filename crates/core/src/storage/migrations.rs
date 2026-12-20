@@ -421,6 +421,16 @@ ALTER TABLE error_events ADD COLUMN session_source TEXT;
 UPDATE error_events SET kind = 'quota_exhausted' WHERE kind = 'quotaexhausted';
 "#,
     ),
+    (
+        11,
+        r#"
+-- Speed tiers a source advertises for a model (JSON array of
+-- `{speed, wire}`: the canonical speed and the upstream's own value for it)
+-- and the tier it applies by default; NULL: none advertised (unknown).
+ALTER TABLE discovered_models ADD COLUMN speeds_json TEXT;
+ALTER TABLE discovered_models ADD COLUMN default_speed TEXT;
+"#,
+    ),
 ];
 
 /// Schema version that added the usage study tables.

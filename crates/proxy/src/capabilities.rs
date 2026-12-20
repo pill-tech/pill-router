@@ -828,6 +828,8 @@ target = { kind = "api_provider_pool", providers = ["paid"] }
                 image_generation: false,
                 efforts: efforts.iter().map(|e| e.to_string()).collect(),
                 default_effort: def.map(str::to_string),
+                speeds: Vec::new(),
+                default_speed: None,
                 first_seen_at: now,
                 last_seen_at: now,
             };
@@ -1332,6 +1334,8 @@ target = { kind = "api_provider_pool", providers = ["ladder-prov-off"] }
             image_generation: false,
             efforts: vec!["low".into(), "medium".into()],
             default_effort: Some("medium".into()),
+            speeds: Vec::new(),
+            default_speed: None,
             first_seen_at: t0,
             last_seen_at: t0,
         }]);

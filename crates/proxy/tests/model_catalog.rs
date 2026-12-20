@@ -162,6 +162,8 @@ fn discovered(kind: DiscoveredSourceKind, source: &str, model: &str) -> Discover
         image_generation: false,
         efforts: Vec::new(),
         default_effort: None,
+        speeds: Vec::new(),
+        default_speed: None,
         first_seen_at: Utc::now(),
         last_seen_at: Utc::now(),
     }
