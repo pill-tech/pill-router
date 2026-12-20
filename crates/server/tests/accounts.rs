@@ -1183,6 +1183,50 @@ async fn clearing_a_model_lock_lifts_only_that_pair_and_logs_once() {
 }
 
 #[tokio::test]
+async fn clearing_an_ended_model_lock_clears_nothing() {
+    use chrono::Duration;
+    use pill_router_core::events::{ActivityEventKind, ActivityQuery};
+    use pill_router_core::routing::{HARNESS_MODEL_EXCLUDED, LockKind, account_model_key};
+    let h = harness().await;
+    let locks = h.services.pool.locks();
+    let now = h.services.pool.now();
+    // A hard lock whose `until` has passed: nothing sweeps it, so it is
+    // still in the table, but it no longer refuses the pair.
+    let key = account_model_key("cc-1", "model-x");
+    locks.observe_rejection(
+        &key,
+        LockKind::Hard,
+        now - Duration::hours(25),
+        now - Duration::hours(1),
+        HARNESS_MODEL_EXCLUDED,
+    );
+    assert!(locks.get(&key, now).is_none());
+    let catalog = h.services.pool.catalog();
+    catalog.record_negative("model-x", now, 300);
+
+    let r = send(
+        &h.app,
+        clear_model_lock("cc-1", json!({"model": "model-x"})),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.text);
+    assert_eq!(r.body["cleared"], false);
+    assert_eq!(locked_models(&r.body["account"]), Vec::<String>::new());
+    // No false event, and the cached miss stays.
+    let events = h
+        .services
+        .db
+        .query_activity_events(&ActivityQuery {
+            kind: Some(ActivityEventKind::AccountControl),
+            ..Default::default()
+        })
+        .unwrap()
+        .events;
+    assert_eq!(events.len(), 0);
+    assert!(catalog.is_negative("model-x", now));
+}
+
+#[tokio::test]
 async fn listed_accounts_show_email_and_pending_plan_but_the_data_plane_never_does() {
     use pill_router_acp::account_identity::{
         META_EMAIL, META_WORKSPACE_DOMAIN, mark_workspace_tier_pending,

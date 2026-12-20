@@ -2765,6 +2765,10 @@ pre.snippet {
   .ctrl-row {
     row-gap: 16px;
   }
+  /* Stacked model-lock rows each holding a Clear button: 10px row gap + 6px = 16px. */
+  .drw-kv > div:has(.drw-ml .btn) + div:has(.drw-ml .btn) {
+    margin-top: 6px;
+  }
   .switch-row {
     min-height: 44px;
   }

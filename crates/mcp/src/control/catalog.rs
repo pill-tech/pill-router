@@ -87,13 +87,13 @@ fn validate_upstream_model(provider: &str, upstream: &str) -> Result<(), Control
     Ok(())
 }
 
-/// Labels compare trimmed and case-insensitively.
 /// Whether `model` can name a model lock: 1-256 characters, none of them
 /// a control character. Anything else is refused before any lookup.
 fn valid_lock_model(model: &str) -> bool {
     !model.is_empty() && model.chars().count() <= 256 && !model.chars().any(char::is_control)
 }
 
+/// Labels compare trimmed and case-insensitively.
 fn label_key(label: &str) -> String {
     label.trim().to_lowercase()
 }
@@ -354,8 +354,8 @@ impl ControlPlane {
     /// name `model_locks[].model` shows. The account-wide lock, a transient
     /// lock on the pair and every transient streak are left alone. Returns
     /// `{cleared, model, account}`; `cleared` is false when the pair held no
-    /// hard lock. A clear records an `account_control` event and forgets an
-    /// earlier "no such model" for that name.
+    /// hard lock still in force. A clear records an `account_control` event
+    /// and forgets an earlier "no such model" for that name.
     pub async fn account_model_lock_clear(&self, args: Value) -> Result<Value, ControlError> {
         let id: String = arg(&args, "account_id")?;
         validate_resource_id("account", &id)?;
@@ -370,11 +370,14 @@ impl ControlPlane {
             return Err(ControlError::NotFound(format!("account `{id}`")));
         }
         let mut reason: Option<String> = None;
+        // An ended lock stays in the table until something replaces it; it
+        // no longer refuses the pair, so there is nothing to clear.
+        let now = self.clock.now();
         let cleared = self
             .router
             .locks()
             .clear_if(&account_model_key(&id, &model), |l| {
-                let hard = l.kind == LockKind::Hard;
+                let hard = l.kind == LockKind::Hard && l.active_at(now);
                 if hard {
                     reason = Some(l.reason.clone());
                 }

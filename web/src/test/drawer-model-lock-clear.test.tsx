@@ -25,7 +25,7 @@ const cooling: ModelQuotaLock = {
   reason: "529",
 }
 
-test("the drawer clears a model lock by hand and leaves a short cooldown alone", async () => {
+test("the drawer clears a model lock by hand and leaves a transient lock alone", async () => {
   const { accounts } = await demoFetch<{ accounts: Account[] }>("GET", "/api/accounts")
   const withLocks = (locks: ModelQuotaLock[]) => accounts.map((a) => (a.id === "ag-team-1" ? { ...a, model_locks: locks } : a))
   const overrides: Record<string, unknown> = { "GET /api/accounts": { accounts: withLocks([excluded, cooling]) } }
@@ -37,7 +37,7 @@ test("the drawer clears a model lock by hand and leaves a short cooldown alone",
   const drawer = await screen.findByRole("dialog", { name: "Antigravity Team #1" })
   expect(within(drawer).getByText("model-excluded-x")).toBeInTheDocument()
   expect(within(drawer).getByText("model-cooling-y")).toBeInTheDocument()
-  // A cooldown ends on its own within minutes: no button for it.
+  // A transient (overload) lock on a model ends on its own: no button for it.
   expect(within(drawer).queryByRole("button", { name: "Clear the lock on model-cooling-y for Antigravity Team #1" })).not.toBeInTheDocument()
 
   const after = withLocks([cooling])
