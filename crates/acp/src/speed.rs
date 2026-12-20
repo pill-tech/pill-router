@@ -110,7 +110,12 @@ pub enum SpeedSelect {
 /// speed when it offers one, else its standard value. Without a speed
 /// option, or one with no id or no value for the speed to set, nothing is
 /// sent and the session counts as standard.
-pub fn select(session: &Value, requested: &'static str) -> SpeedSelect {
+///
+/// `options_current` is false when the options may be another model's (a
+/// legacy `session/set_model` answers without them): their current value
+/// then says nothing about the routed model, so the set is always sent and
+/// its answer decides the speed.
+pub fn select(session: &Value, requested: &'static str, options_current: bool) -> SpeedSelect {
     let Some(opt) = speed_option(session) else {
         return SpeedSelect::Keep(STANDARD);
     };
@@ -120,7 +125,7 @@ pub fn select(session: &Value, requested: &'static str) -> SpeedSelect {
     } else {
         STANDARD
     };
-    if current_speed(session) == Some(target) {
+    if options_current && current_speed(session) == Some(target) {
         return SpeedSelect::Keep(target);
     }
     let (Some(config_id), Some((value, _))) = (
@@ -186,7 +191,7 @@ mod tests {
     fn select_maps_each_harness_shape() {
         let c = codex("off", &["off", "fast", "ultrafast"]);
         assert_eq!(
-            select(&c, "fast"),
+            select(&c, "fast", true),
             SpeedSelect::Set {
                 config_id: "fast-mode".into(),
                 value: json!("fast"),
@@ -195,7 +200,7 @@ mod tests {
             }
         );
         assert_eq!(
-            select(&c, "ultrafast"),
+            select(&c, "ultrafast", true),
             SpeedSelect::Set {
                 config_id: "fast-mode".into(),
                 value: json!("ultrafast"),
@@ -204,15 +209,18 @@ mod tests {
             }
         );
         // Flex is not offered: standard, already set.
-        assert_eq!(select(&c, "flex"), SpeedSelect::Keep(STANDARD));
-        assert_eq!(select(&c, "standard"), SpeedSelect::Keep(STANDARD));
+        assert_eq!(select(&c, "flex", true), SpeedSelect::Keep(STANDARD));
+        assert_eq!(select(&c, "standard", true), SpeedSelect::Keep(STANDARD));
         // Ultrafast not on this plan: standard.
         let fast_only = codex("off", &["off", "fast"]);
-        assert_eq!(select(&fast_only, "ultrafast"), SpeedSelect::Keep(STANDARD));
+        assert_eq!(
+            select(&fast_only, "ultrafast", true),
+            SpeedSelect::Keep(STANDARD)
+        );
         // A session that starts fast is set back for a requested standard.
         let starts_fast = codex("fast", &["off", "fast"]);
         assert_eq!(
-            select(&starts_fast, "standard"),
+            select(&starts_fast, "standard", true),
             SpeedSelect::Set {
                 config_id: "fast-mode".into(),
                 value: json!("off"),
@@ -220,13 +228,16 @@ mod tests {
                 speed: STANDARD
             }
         );
-        assert_eq!(select(&starts_fast, "fast"), SpeedSelect::Keep("fast"));
+        assert_eq!(
+            select(&starts_fast, "fast", true),
+            SpeedSelect::Keep("fast")
+        );
         // claude-agent-acp's select fallback.
         let claude = json!({"configOptions": [{"id": "fast", "category": "speed",
             "type": "select", "currentValue": "off",
             "options": [{"value": "off", "name": "Off"}, {"value": "on", "name": "On"}]}]});
         assert_eq!(
-            select(&claude, "fast"),
+            select(&claude, "fast", true),
             SpeedSelect::Set {
                 config_id: "fast".into(),
                 value: json!("on"),
@@ -234,10 +245,13 @@ mod tests {
                 speed: "fast"
             }
         );
-        assert_eq!(select(&claude, "ultrafast"), SpeedSelect::Keep(STANDARD));
+        assert_eq!(
+            select(&claude, "ultrafast", true),
+            SpeedSelect::Keep(STANDARD)
+        );
         // A boolean option.
         assert_eq!(
-            select(&claude_bool(false), "fast"),
+            select(&claude_bool(false), "fast", true),
             SpeedSelect::Set {
                 config_id: "fast".into(),
                 value: json!(true),
@@ -246,15 +260,46 @@ mod tests {
             }
         );
         assert_eq!(
-            select(&claude_bool(true), "fast"),
+            select(&claude_bool(true), "fast", true),
             SpeedSelect::Keep("fast")
+        );
+    }
+
+    #[test]
+    fn stale_options_always_send_the_set() {
+        // After a legacy `session/set_model` the options may be another
+        // model's: their current value is no reason to send nothing.
+        let starts_fast = codex("fast", &["off", "fast"]);
+        assert_eq!(
+            select(&starts_fast, "fast", false),
+            SpeedSelect::Set {
+                config_id: "fast-mode".into(),
+                value: json!("fast"),
+                boolean: false,
+                speed: "fast"
+            }
+        );
+        let off = codex("off", &["off", "fast"]);
+        assert_eq!(
+            select(&off, "standard", false),
+            SpeedSelect::Set {
+                config_id: "fast-mode".into(),
+                value: json!("off"),
+                boolean: false,
+                speed: STANDARD
+            }
+        );
+        // Without an option there is still nothing to set: standard.
+        assert_eq!(
+            select(&json!({"sessionId": "s"}), "fast", false),
+            SpeedSelect::Keep(STANDARD)
         );
     }
 
     #[test]
     fn no_speed_option_is_standard() {
         assert_eq!(
-            select(&json!({"sessionId": "s"}), "fast"),
+            select(&json!({"sessionId": "s"}), "fast", true),
             SpeedSelect::Keep(STANDARD)
         );
         // Matched on the category only: an option with the id `speed` but
@@ -262,12 +307,12 @@ mod tests {
         let other = json!({"configOptions": [{"id": "speed", "category": "model_config",
             "type": "select", "currentValue": "off",
             "options": [{"value": "off", "name": "Off"}, {"value": "fast", "name": "Fast"}]}]});
-        assert_eq!(select(&other, "fast"), SpeedSelect::Keep(STANDARD));
+        assert_eq!(select(&other, "fast", true), SpeedSelect::Keep(STANDARD));
         assert_eq!(offer(&other), None);
         // No id to set it by.
         let no_id = json!({"configOptions": [{"category": "speed", "type": "select",
             "currentValue": "off", "options": [{"value": "fast", "name": "Fast"}]}]});
-        assert_eq!(select(&no_id, "fast"), SpeedSelect::Keep(STANDARD));
+        assert_eq!(select(&no_id, "fast", true), SpeedSelect::Keep(STANDARD));
     }
 
     #[test]

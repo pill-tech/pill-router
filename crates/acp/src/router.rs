@@ -2457,7 +2457,9 @@ impl AcpRouter {
             );
             if let Some(requested) = session.speed {
                 let used = if speed_capable {
-                    match apply_speed(&child, &child_sid, &created, requested).await {
+                    match apply_speed(&child, &child_sid, &created, options_current, requested)
+                        .await
+                    {
                         Ok(used) => used,
                         // No answer (timeout, lost harness): the set may
                         // still land, so the session's speed is unknown.
@@ -3175,15 +3177,18 @@ impl AcpRouter {
 /// Run a new harness session at `requested` through its `speed` config
 /// option ([`crate::speed::select`]), returning the speed it runs at. A set
 /// the harness answers with an error leaves the session at the speed it
-/// started with (standard when that is unknown); a set it never answered
-/// (timeout, lost harness) is the error, as the speed is then unknown.
+/// started with (standard when that is unknown, or when `options_current`
+/// is false and `created`'s options may be another model's); a set it never
+/// answered (timeout, lost harness) is the error, as the speed is then
+/// unknown.
 async fn apply_speed(
     child: &AcpChild,
     child_sid: &str,
     created: &Value,
+    options_current: bool,
     requested: &'static str,
 ) -> Result<&'static str, RpcError> {
-    match crate::speed::select(created, requested) {
+    match crate::speed::select(created, requested, options_current) {
         crate::speed::SpeedSelect::Keep(s) => Ok(s),
         crate::speed::SpeedSelect::Set {
             config_id,
@@ -3204,7 +3209,9 @@ async fn apply_speed(
                     code = e.code,
                     "harness refused its speed option; the session keeps its own speed"
                 );
-                Ok(crate::speed::current_speed(created).unwrap_or(crate::speed::STANDARD))
+                Ok(crate::speed::current_speed(created)
+                    .filter(|_| options_current)
+                    .unwrap_or(crate::speed::STANDARD))
             }
             Err(e) => Err(e),
         },

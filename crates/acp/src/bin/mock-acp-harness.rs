@@ -89,7 +89,9 @@
 //! with its `currentValue` set to the value, and rejects values starting
 //! with `bad-` (on a `speed` category option, also every value while
 //! `mock-speed-refuse` exists; `mock-speed-ignore` answers without changing
-//! it, and `mock-speed-exit` exits without answering). On the model option, `mock-set-config-option-error` (a JSON-RPC
+//! it, `mock-speed-exit` exits without answering, and `mock-speed-answer`
+//! (JSON array) is the answer's `configOptions`, as the routed model's).
+//! On the model option, `mock-set-config-option-error` (a JSON-RPC
 //! error code) makes it fail with that code instead, and
 //! `mock-config-options-after-model` (JSON array) is returned as the
 //! result's `configOptions` in place of `mock-config-options`. Every request
@@ -957,10 +959,26 @@ fn main() {
                 if is_model && let Some(s) = sessions.get_mut(&sid) {
                     s.0 = Some(value);
                 }
-                let mut opts = after.or_else(config_options).unwrap_or(json!([]));
+                // `mock-speed-answer`: a speed set answers with these
+                // options verbatim (the routed model's, e.g. one that does
+                // not offer the speed asked for).
+                let speed_answer = is_speed
+                    .then(|| {
+                        std::fs::read_to_string(home().join("mock-speed-answer"))
+                            .ok()
+                            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+                            .filter(Value::is_array)
+                    })
+                    .flatten();
+                let answered = speed_answer.is_some();
+                let mut opts = speed_answer
+                    .or(after)
+                    .or_else(config_options)
+                    .unwrap_or(json!([]));
                 // Any other option takes the value it was set to (unless
                 // `mock-speed-ignore` keeps a speed option as it was).
                 if !is_model
+                    && !answered
                     && !(is_speed && flag_file("mock-speed-ignore"))
                     && let Some(o) = opts.as_array_mut().and_then(|a| {
                         a.iter_mut().find(|o| {
