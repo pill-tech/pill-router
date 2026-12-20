@@ -2315,16 +2315,15 @@ async fn auth_method_refusal_excludes_the_model_pair_for_a_day() {
         .count()
     };
     let before = (calls("a1"), calls("a2"));
+    // Every pair is excluded, so the plan itself has no candidate (as with
+    // any pair lock on this path; the proxy answers it as a 400).
     let err = e
         .router
         .run_prompt("claude-opus-5-5", None, text("hi"))
         .await
         .unwrap_err();
     assert!(
-        matches!(
-            err,
-            pill_router_acp::AcpError::ModelUnsupported(_, HarnessRejection::Excluded)
-        ),
+        matches!(err, pill_router_acp::AcpError::NoCapacity(_)),
         "{err:?}"
     );
     assert_eq!((calls("a1"), calls("a2")), before);
