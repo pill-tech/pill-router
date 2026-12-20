@@ -1008,6 +1008,134 @@ async fn harness_left_on_an_old_token_is_retired_once_a_later_renewal_lands() {
     }
 }
 
+/// How early a grant lease renews an Antigravity token (the server's
+/// `GRANT_REFRESH_SKEW_SECS`): well before the harness's own refresh skew.
+const GRANT_RENEWAL_SKEW_SECS: i64 = 900;
+
+/// Which reuse check meets a harness whose token a router-side renewal
+/// replaced: the router's pre-turn check (the next turn in its session) or
+/// `HarnessManager::child` (a new session opened first).
+#[derive(Clone, Copy, Debug)]
+enum FirstAfterRenewal {
+    Turn,
+    NewSession,
+}
+
+/// A harness spawned on a token clear of the refresh skew is watched. A
+/// renewal by the router (here a grant lease, renewing 900 s before expiry)
+/// then writes a fresh token into its home, which the running harness never
+/// reads. Once its own token enters the skew, it is retired on the next idle
+/// reuse and respawned once on the fresh token, without another renewal:
+/// otherwise its in-process refresh would run on the old grant.
+async fn harness_is_retired_after_a_router_renewal(first_after: FirstAfterRenewal) {
+    let (base, mock) = token_mock().await;
+    let e = ag_pool_env(&base, &["a1"]);
+    let spawned_on = expiring_in(REFRESH_SKEW_SECS + EXPIRY_MARGIN_SECS);
+    store_for(&e, "a1", "spawn-at", spawned_on);
+
+    let mut c = Client::new(e.router.clone());
+    let (sid, _) = c.new_session().await;
+    c.prompt(&sid, "first question").await.unwrap();
+    assert_eq!(chunk_texts(&c.drain())[0], "echo: first question");
+    assert_eq!(auth_token_of(&e, "a1"), "spawn-at");
+    assert_eq!(mock.posts.lock().len(), 0, "clear of the skew: not renewed");
+    let first = e.harness.current("a1").expect("a live harness");
+    assert!(!first.token_expiring());
+
+    // A grant lease renews the token early, into the vault and the live home.
+    long_lived(&mock, "fresh-at");
+    let renewed = pill_router_acp::harness::renew_expiring_antigravity_token_with_skew(
+        &e.config,
+        &e.db,
+        &e.vault,
+        &reqwest::Client::new(),
+        &e.data_dir(),
+        "a1",
+        GRANT_RENEWAL_SKEW_SECS,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(renewed.access_token.expose(), "fresh-at");
+    assert_eq!(mock.posts.lock().len(), 1);
+    assert_eq!(token_file_of(&e, "a1")["token"], "fresh-at");
+    // The harness still runs on the token it was spawned with.
+    assert_eq!(auth_token_of(&e, "a1"), "spawn-at");
+
+    // Its token enters the skew (it only drifts deeper from here).
+    let skew = chrono::Duration::seconds(REFRESH_SKEW_SECS);
+    wait_until("the spawn token inside the refresh skew", || {
+        spawned_on <= chrono::Utc::now() + skew
+    })
+    .await;
+
+    let mut c2 = Client::new(e.router.clone());
+    let sid2 = match first_after {
+        FirstAfterRenewal::Turn => None,
+        FirstAfterRenewal::NewSession => {
+            let (sid2, _) = c2.new_session().await;
+            assert!(first.was_retired(), "{first_after:?}: kept by child()");
+            Some(sid2)
+        }
+    };
+    // The next turn of the first session runs on a new harness and replays
+    // the history.
+    c.prompt(&sid, "second question").await.unwrap();
+    assert_eq!(spawns(&e, "a1"), 2, "{first_after:?}: kept on the old token");
+    let texts = chunk_texts(&c.drain());
+    let echo = &texts[0];
+    assert!(echo.contains("User: first question"), "{first_after:?}: {echo}");
+    assert!(echo.ends_with("second question"), "{first_after:?}: {echo}");
+    assert_eq!(auth_token_of(&e, "a1"), "fresh-at", "{first_after:?}");
+    assert!(first.was_retired(), "{first_after:?}");
+    assert!(!first.is_alive(), "{first_after:?}");
+    let second = e.harness.current("a1").expect("a live harness");
+    assert!(!Arc::ptr_eq(&first, &second), "{first_after:?}");
+    assert!(!second.token_expiring(), "{first_after:?}");
+    assert_eq!(
+        mock.posts.lock().len(),
+        1,
+        "{first_after:?}: the respawn renewed again"
+    );
+
+    // Later turns, in the same session and a new one, stay on it.
+    c.prompt(&sid, "third question").await.unwrap();
+    assert_eq!(
+        chunk_texts(&c.drain())[0],
+        "echo: third question",
+        "{first_after:?}"
+    );
+    let sid2 = match sid2 {
+        Some(sid2) => sid2,
+        None => c2.new_session().await.0,
+    };
+    c2.prompt(&sid2, "fourth question").await.unwrap();
+    assert_eq!(
+        chunk_texts(&c2.drain())[0],
+        "echo: fourth question",
+        "{first_after:?}"
+    );
+    let now = e.harness.current("a1").expect("a live harness");
+    assert!(Arc::ptr_eq(&second, &now), "{first_after:?}: respawned again");
+    assert_eq!(spawns(&e, "a1"), 2, "{first_after:?}");
+    assert_eq!(mock.posts.lock().len(), 1, "{first_after:?}: renewed again");
+    assert_eq!(
+        e.db.get_account("a1").unwrap().unwrap().status,
+        "active",
+        "{first_after:?}"
+    );
+}
+
+#[tokio::test]
+async fn next_turn_retires_a_harness_whose_token_a_router_renewal_replaced() {
+    harness_is_retired_after_a_router_renewal(FirstAfterRenewal::Turn).await;
+}
+
+#[tokio::test]
+async fn new_session_retires_a_harness_whose_token_a_router_renewal_replaced() {
+    harness_is_retired_after_a_router_renewal(FirstAfterRenewal::NewSession).await;
+}
+
 #[tokio::test]
 async fn router_keeps_a_shared_harness_while_another_turn_runs_on_it() {
     let (base, mock) = token_mock().await;
