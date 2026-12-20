@@ -5621,7 +5621,7 @@ pub(crate) fn local_retry_after(
 /// an exhaustion with no known reset, or nothing holding it at all (it may
 /// serve again at any moment), is unknown. Health (`BROKEN`) and resting are
 /// not checked, so the time can only come early, never late.
-fn account_retry_at(state: &ProxyState, acct: &AccountConfig, model: &str) -> RetryAt {
+pub(crate) fn account_retry_at(state: &ProxyState, acct: &AccountConfig, model: &str) -> RetryAt {
     let now = state.router.now();
     let locks = state.router.locks();
     let account = locks.get(&account_key(&acct.id), now);
@@ -5656,7 +5656,7 @@ fn account_retry_at(state: &ProxyState, acct: &AccountConfig, model: &str) -> Re
 /// [`BUSY_RETRY_FLOOR_SECS`] from now, nor before anything else holding it
 /// ([`account_retry_at`]) runs out. Busy sets no lock, so that is usually
 /// the floor itself; a target nothing brings back stays never.
-fn busy_retry_at(state: &ProxyState, acct: &AccountConfig, model: &str) -> RetryAt {
+pub(crate) fn busy_retry_at(state: &ProxyState, acct: &AccountConfig, model: &str) -> RetryAt {
     let floor = state.router.now() + ChronoDuration::seconds(BUSY_RETRY_FLOOR_SECS);
     match account_retry_at(state, acct, model) {
         RetryAt::At(t) => RetryAt::At(t.max(floor)),
@@ -5668,7 +5668,11 @@ fn busy_retry_at(state: &ProxyState, acct: &AccountConfig, model: &str) -> Retry
 /// When an attempted API provider can serve `upstream_model` again: once
 /// its provider-wide and per-model locks and that model's open breaker have
 /// all run out; unknown when none of them holds it.
-fn api_retry_at(state: &ProxyState, p: &ApiProviderConfig, upstream_model: &str) -> RetryAt {
+pub(crate) fn api_retry_at(
+    state: &ProxyState,
+    p: &ApiProviderConfig,
+    upstream_model: &str,
+) -> RetryAt {
     let now = state.router.now();
     let locks = state.router.locks();
     let wide = locks.get(&api_key(&p.id), now);
