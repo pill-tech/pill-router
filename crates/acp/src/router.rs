@@ -659,6 +659,11 @@ struct RoutedSession {
     /// No interactive client (HTTP `/v1/*` bridge): agent->client requests are
     /// answered (cancelled) immediately so a prompt can never hang.
     headless: bool,
+    /// The canonical speed asked for, set on each harness session through
+    /// its `speed` config option (see [`crate::speed`]).
+    speed: Option<&'static str>,
+    /// The speed the current harness session runs at (when one was asked).
+    speed_used: Mutex<Option<&'static str>>,
     /// Completed turns (user text, assistant text) for failover replay.
     history: Mutex<Vec<(String, String)>>,
     /// Assistant text streamed during the current turn.
@@ -1077,6 +1082,7 @@ impl AcpRouter {
                             owner_conn: ctx.conn_id.clone(),
                             owner_key: ctx.caller.api_key_id.clone(),
                             headless: false,
+                            speed: None,
                         },
                     )
                     .await
@@ -1427,6 +1433,8 @@ impl AcpRouter {
             owner_conn: Mutex::new(opts.owner_conn),
             owner_key: opts.owner_key,
             headless: opts.headless,
+            speed: opts.speed,
+            speed_used: Mutex::new(None),
             history: Mutex::new(Vec::new()),
             turn_text: Mutex::new(String::new()),
             _scratch: opts.scratch,
@@ -2422,6 +2430,26 @@ impl AcpRouter {
                     .request(method, params, Some(Duration::from_secs(10)))
                     .await;
             }
+            // What the harness offers as a speed here (for
+            // `/v1/capabilities`), and the requested speed set through it.
+            self.pool.harness_speeds().record(
+                &account.id,
+                &session.model,
+                crate::speed::offer(&created),
+            );
+            if let Some(requested) = session.speed {
+                let used = apply_speed(&child, &child_sid, &created, requested).await;
+                if used != requested {
+                    tracing::info!(
+                        model = %session.model,
+                        account = %account.id,
+                        requested,
+                        used,
+                        "harness session runs at another speed than requested"
+                    );
+                }
+                *session.speed_used.lock() = Some(used);
+            }
             let rx = child.subscribe(&child_sid);
             let gate = Arc::new(Gate {
                 harness_model,
@@ -2798,6 +2826,7 @@ impl AcpRouter {
                     owner_conn: format!("bridge-{}", uuid::Uuid::new_v4().simple()),
                     owner_key: None,
                     headless: true,
+                    speed: None,
                 },
             )
             .await?;
@@ -2838,10 +2867,28 @@ impl AcpRouter {
         requested_model: &str,
         prompt: Vec<Value>,
     ) -> AcpResult<mpsc::Receiver<PromptEvent>> {
+        self.run_prompt_on_account_at_speed(account_id, model, requested_model, None, prompt)
+            .await
+            .map(|(rx, _)| rx)
+    }
+
+    /// [`AcpRouter::run_prompt_on_account_for_client`] at the canonical
+    /// `speed` the caller asked for, set on the harness session through its
+    /// `speed` config option (see [`crate::speed`]). Also returns the speed
+    /// that session runs at (`None` when no speed was asked for).
+    pub async fn run_prompt_on_account_at_speed(
+        self: &Arc<Self>,
+        account_id: &str,
+        model: &str,
+        requested_model: &str,
+        speed: Option<&'static str>,
+        prompt: Vec<Value>,
+    ) -> AcpResult<(mpsc::Receiver<PromptEvent>, Option<&'static str>)> {
         let (session, sink_rx) = self
-            .open_pinned_session(account_id, model, requested_model)
+            .open_pinned_session(account_id, model, requested_model, speed)
             .await?;
-        Ok(self.stream_session(session, sink_rx, prompt))
+        let used = *session.speed_used.lock();
+        Ok((self.stream_session(session, sink_rx, prompt), used))
     }
 
     /// [`AcpRouter::run_prompt_on_account_for_client`] for a prompt that
@@ -2857,9 +2904,26 @@ impl AcpRouter {
         requested_model: &str,
         build: impl FnOnce(PromptCaps) -> Result<Vec<Value>, E>,
     ) -> AcpResult<Result<mpsc::Receiver<PromptEvent>, E>> {
+        Ok(self
+            .run_built_prompt_on_account_at_speed(account_id, model, requested_model, None, build)
+            .await?
+            .map(|(rx, _)| rx))
+    }
+
+    /// [`AcpRouter::run_built_prompt_on_account_for_client`] at a requested
+    /// speed, as [`AcpRouter::run_prompt_on_account_at_speed`].
+    pub async fn run_built_prompt_on_account_at_speed<E>(
+        self: &Arc<Self>,
+        account_id: &str,
+        model: &str,
+        requested_model: &str,
+        speed: Option<&'static str>,
+        build: impl FnOnce(PromptCaps) -> Result<Vec<Value>, E>,
+    ) -> AcpResult<Result<(mpsc::Receiver<PromptEvent>, Option<&'static str>), E>> {
         let (session, sink_rx) = self
-            .open_pinned_session(account_id, model, requested_model)
+            .open_pinned_session(account_id, model, requested_model, speed)
             .await?;
+        let used = *session.speed_used.lock();
         // The session is registered now: nothing below may yield until it
         // is streaming or closed, or a request dropped there would hold its
         // slot and harness session until `prune_idle`. Its binding is
@@ -2876,7 +2940,7 @@ impl AcpRouter {
             })
             .unwrap_or_default();
         match build(caps) {
-            Ok(prompt) => Ok(Ok(self.stream_session(session, sink_rx, prompt))),
+            Ok(prompt) => Ok(Ok((self.stream_session(session, sink_rx, prompt), used))),
             Err(e) => {
                 // Release the harness session, its concurrency slot and
                 // registry entry, as a finished turn does.
@@ -2897,6 +2961,7 @@ impl AcpRouter {
         account_id: &str,
         model: &str,
         requested_model: &str,
+        speed: Option<&'static str>,
     ) -> AcpResult<(Arc<RoutedSession>, mpsc::UnboundedReceiver<Value>)> {
         let cfg = self.config.current();
         let account = cfg
@@ -2928,6 +2993,7 @@ impl AcpRouter {
                     owner_conn: format!("bridge-{}", uuid::Uuid::new_v4().simple()),
                     owner_key: None,
                     headless: true,
+                    speed,
                 },
                 VecDeque::from([cand]),
                 true,
@@ -3069,6 +3135,43 @@ impl AcpRouter {
     }
 }
 
+/// Run a new harness session at `requested` through its `speed` config
+/// option ([`crate::speed::select`]), returning the speed it runs at. A
+/// refused or unanswered set leaves the session at the speed it started
+/// with (standard when that is unknown).
+async fn apply_speed(
+    child: &AcpChild,
+    child_sid: &str,
+    created: &Value,
+    requested: &'static str,
+) -> &'static str {
+    match crate::speed::select(created, requested) {
+        crate::speed::SpeedSelect::Keep(s) => s,
+        crate::speed::SpeedSelect::Set {
+            config_id,
+            value,
+            boolean,
+            speed,
+        } => match child
+            .request(
+                methods::SESSION_SET_CONFIG_OPTION,
+                crate::speed::set_params(child_sid, &config_id, &value, boolean),
+                Some(Duration::from_secs(10)),
+            )
+            .await
+        {
+            Ok(v) => crate::speed::after_set(&v, speed),
+            Err(e) => {
+                tracing::info!(
+                    code = e.code,
+                    "harness refused its speed option; the session keeps its own speed"
+                );
+                crate::speed::current_speed(created).unwrap_or(crate::speed::STANDARD)
+            }
+        },
+    }
+}
+
 /// Options for opening a routed session.
 struct SessionOpts {
     cwd: String,
@@ -3079,6 +3182,9 @@ struct SessionOpts {
     owner_conn: String,
     owner_key: Option<String>,
     headless: bool,
+    /// The canonical speed the caller asked for (`None`: none; the
+    /// harness's speed option is then left alone).
+    speed: Option<&'static str>,
 }
 
 /// The error a pinned session gets when its account needs verification: a

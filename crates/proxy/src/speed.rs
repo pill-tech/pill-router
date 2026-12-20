@@ -23,7 +23,11 @@
 //!   another wire is sent as `fast` only where fast mode is known to work
 //!   ([`anthropic_fast_allowed`]); an Anthropic client's own `speed` goes
 //!   through as sent.
-//! - Gemini and harness (ACP) targets carry no speed: standard.
+//! - Gemini carries no speed: standard.
+//! - Harness (ACP) accounts: the harness session's own `speed` config
+//!   option, set by the ACP router (`pill_router_acp::speed`); the backend
+//!   reports the speed the session runs at. A harness without the option
+//!   (or one that does not offer the speed) runs at standard.
 //!
 //! The router never picks a speed of its own: with no speed requested, no
 //! speed field is added or changed. Only an OpenAI API provider is ever

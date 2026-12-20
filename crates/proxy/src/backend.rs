@@ -22,7 +22,16 @@ pub struct ExecContext {
     /// Model name the client asked for (canonical name or alias): the only
     /// model name client-facing messages and synthesized fields may carry.
     pub requested_model: String,
+    /// The canonical speed the client asked for
+    /// ([`requested_speed`](crate::speed::requested_speed)); `None`: none.
+    pub speed: Option<&'static str>,
+    /// Where the backend reports the speed the attempt runs at, once its
+    /// harness session is set up (left empty: standard).
+    pub speed_used: SpeedSlot,
 }
+
+/// The speed an attempt runs at, as its backend reports it.
+pub type SpeedSlot = std::sync::Arc<std::sync::OnceLock<&'static str>>;
 
 #[derive(Debug, Clone, Error, PartialEq)]
 pub enum ExecError {
