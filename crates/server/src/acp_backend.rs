@@ -439,7 +439,7 @@ impl AcpBackend {
         };
         // The speed the harness session runs at, for the reply's headers.
         if let Some(used) = speed_used {
-            let _ = ctx.speed_used.set(used);
+            ctx.speed_used.set(used);
         }
         let model = ctx.requested_model.clone();
         let head = futures::stream::once(async move {
