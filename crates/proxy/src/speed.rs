@@ -557,7 +557,7 @@ mod tests {
         assert!(names_speed("fast mode is not available for this model"));
         // camelCase field names, as a strict deserializer words them.
         assert!(names_speed("unknown field `serviceTier`"));
-        assert!(names_speed("Invalid value for serviceTier: flex"));
+        assert!(names_speed("Invalid value for serviceTier: auto"));
         assert!(refuses_speed(
             ErrorKind::Invalid,
             Some(StatusCode::BAD_REQUEST),
