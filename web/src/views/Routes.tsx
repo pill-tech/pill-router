@@ -21,7 +21,7 @@ import type {
   UnlistedHarnessModel,
 } from "../api/types"
 import { Icon } from "../components/Icon"
-import { ModelPicker } from "../components/ModelPicker"
+import { AddModelsDialog, type AddOutcome, type ModelPick } from "../components/AddModelsDialog"
 import { Bar, BlockError, Button, Confirm, Empty, Loading, Pick, ReloadNotice, Seg, Stamp, notifyOk, run } from "../components/ui"
 import { refreshCatalog, sourceLabels, splitList } from "../lib/catalog"
 import {
@@ -372,6 +372,52 @@ function pickedExtras(m: ProviderModel | null): { image_generation?: boolean; ef
   }
 }
 
+/** A model already routed here: by name, or as some route's upstream model at this custom API. */
+export function routeTaken(existing: readonly string[]) {
+  const names = new Set(existing)
+  return (p: ApiProvider, id: string) => names.has(id) || Object.values(p.model_aliases ?? {}).includes(id)
+}
+
+/**
+ * One route per picked model, named by its exact id and served by every custom API it was picked from, in pick
+ * order. Built as New route builds one: a Custom APIs tier, the model asked for by that id, and the first pick's extras.
+ */
+export function routeBatch(picks: readonly ModelPick[]): Array<{ model: string; body: ModelRouteSetBody }> {
+  const byModel = new Map<string, ModelPick[]>()
+  for (const p of picks) {
+    const same = byModel.get(p.model.id) ?? []
+    if (!same.some((x) => x.provider.id === p.provider.id)) same.push(p)
+    byModel.set(p.model.id, same)
+  }
+  return [...byModel].map(([model, same]) => {
+    const ids = same.map((p) => p.provider.id)
+    const tier = newTier("api")
+    if (tier.target.kind === "api_provider_pool") tier.target.providers = ids
+    const body: ModelRouteSetBody = { tiers: [tier], aliases: [], ...pickedExtras(same[0]!.model) }
+    const mapped = upstreamBody(ids, Object.fromEntries(ids.map((id) => [id, model])))
+    if (mapped) body.provider_upstream_models = mapped
+    return { model, body }
+  })
+}
+
+/** `PUT /api/models/{model}` for each route in turn. A failure never stops the rest; each reads in plain words. */
+export async function addRoutes(
+  picks: readonly ModelPick[],
+  send: (model: string, body: ModelRouteSetBody) => Promise<unknown> = (model, body) => put(`/api/models/${encodeURIComponent(model)}`, body)
+): Promise<{ created: string[] } & AddOutcome> {
+  const created: string[] = []
+  const failed: AddOutcome["failed"] = []
+  for (const { model, body } of routeBatch(picks)) {
+    try {
+      await send(model, body)
+      created.push(model)
+    } catch (e) {
+      failed.push({ model, message: errorMessage(e) })
+    }
+  }
+  return { created, failed }
+}
+
 function NewRoute({
   existing,
   providers,
@@ -392,7 +438,6 @@ function NewRoute({
   // Once the person picks or unpicks an API, the dialog stops choosing for them.
   const [chosenTouched, setChosenTouched] = useState(false)
   const [upstream, setUpstream] = useState<Record<string, string>>({})
-  const [picked, setPicked] = useState<ProviderModel | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [open, setOpen] = useState(false)
   const clean = name.trim()
@@ -410,7 +455,6 @@ function NewRoute({
     setChosen(known ? [known] : [])
     setChosenTouched(!!known)
     setUpstream({})
-    setPicked(null)
     setError(null)
   }
 
@@ -426,8 +470,6 @@ function NewRoute({
     setChosenTouched(true)
     setChosen(on ? [...ids.filter((x) => x !== id), id] : ids.filter((x) => x !== id))
   }
-  // A model already routed here, by name or as some route's upstream model at this API.
-  const taken = (p: ApiProvider, id: string) => existing.includes(id) || Object.values(p.model_aliases ?? {}).includes(id)
   const blocked = !clean || (api && selected.length === 0)
 
   return (
@@ -499,19 +541,6 @@ function NewRoute({
               onChange={(id, v) => setUpstream((u) => ({ ...u, [id]: v }))}
             />
           ) : null}
-          {api && selected.length > 0 ? (
-            <ModelPicker
-              providers={selected}
-              picked={picked?.id ?? null}
-              taken={taken}
-              onPick={(p, m) => {
-                setName(m.id)
-                setUpstream((u) => ({ ...u, [p.id]: m.id }))
-                setPicked(m)
-                setError(null)
-              }}
-            />
-          ) : null}
           <Field>
             <FieldLabel>Aliases</FieldLabel>
             <Input className="mono" value={aliases} onValueChange={(v) => setAliases(v)} placeholder="opus, opus-latest…" autoComplete="off" spellCheck={false} />
@@ -535,13 +564,7 @@ function NewRoute({
                 }
                 const tier = newTier(first as TierKind)
                 if (tier.target.kind === "api_provider_pool") tier.target.providers = selected.map((p) => p.id)
-                // The picked model's extras apply while the route still asks for it somewhere.
-                const usesPick = !!picked && (clean === picked.id || selected.some((p) => (typedUpstream(upstream, p.id) ?? "").trim() === picked.id))
-                const body: ModelRouteSetBody = {
-                  tiers: [tier],
-                  aliases: splitList(aliases),
-                  ...(api && usesPick ? pickedExtras(picked) : {}),
-                }
+                const body: ModelRouteSetBody = { tiers: [tier], aliases: splitList(aliases) }
                 const mapped = api ? upstreamBody(selected.map((p) => p.id), upstream) : undefined
                 if (mapped) body.provider_upstream_models = mapped
                 try {
@@ -912,6 +935,8 @@ export function Routes() {
   const [upstreamDraft, setUpstreamDraft] = useState<Record<string, string>>({})
   const [addKind, setAddKind] = useState<string>("api")
   const [newSeed, setNewSeed] = useState<NewRouteSeed | null>(null)
+  // Add models: open, and the custom APIs it starts on (null: every enabled one).
+  const [adding, setAdding] = useState<{ providers: string[] | null } | null>(null)
   const [refreshing, setRefreshing] = useState(false)
   const accts = accounts.data?.accounts ?? []
   const provs = providers.data?.providers ?? []
@@ -937,6 +962,16 @@ export function Routes() {
     setNewSeed({ provider: providerParam })
     navigate("/routes", { replace: true })
   }, [newParam, providerParam, providersReady])
+  // Accounts' "Add models" lands on `?add=1&provider=<id>`: open Add models on that API, then drop the params.
+  const addParam = q.get("add")
+  useEffect(() => {
+    if (addParam !== "1" || !providersReady) return
+    setAdding({ providers: providerParam ? [providerParam] : null })
+    navigate("/routes", { replace: true })
+  }, [addParam, providerParam, providersReady])
+  const explicit = useMemo(() => models.filter((m) => entrySource(m) === "explicit").map((m) => m.model), [models])
+  const enabledApis = useMemo(() => provs.filter((p) => p.enabled), [provs])
+  const taken = useMemo(() => routeTaken(explicit), [explicit])
   useEffect(stopEditing, [model])
   useEffect(() => {
     if (!editing) return
@@ -980,6 +1015,26 @@ export function Routes() {
 
       <ReloadNotice resources={[list, accounts, providers]} />
 
+      <AddModelsDialog
+        open={adding !== null}
+        onOpenChange={(o) => {
+          if (!o) setAdding(null)
+        }}
+        title="Add models"
+        providers={enabledApis}
+        initial={adding?.providers}
+        taken={taken}
+        onAdd={async (picks) => {
+          const { created, failed } = await addRoutes(picks)
+          if (created.length > 0) {
+            invalidate()
+            notifyOk(created.length === 1 ? "Route created" : `${created.length} routes created`)
+            keepInView(created[0]!)
+          }
+          return { failed }
+        }}
+      />
+
       {list.error && !list.data ? (
         <BlockError error={list.error} what="routes" onRetry={list.reload} />
       ) : !list.data ? (
@@ -994,8 +1049,14 @@ export function Routes() {
                 {unpinned ? "Pin route" : "Edit"}
               </Button>
             ) : null}
+            {enabledApis.length > 0 ? (
+              <Button className="btn btn-line" onClick={() => setAdding({ providers: null })}>
+                <Icon name="plus" size="sm" />
+                Add models
+              </Button>
+            ) : null}
             <NewRoute
-              existing={models.filter((m) => entrySource(m) === "explicit").map((m) => m.model)}
+              existing={explicit}
               providers={provs}
               seed={newSeed}
               onSeedUsed={() => setNewSeed(null)}

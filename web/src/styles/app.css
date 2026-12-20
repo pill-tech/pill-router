@@ -3812,78 +3812,6 @@ pre.snippet {
   margin: 0;
   font-size: 13px;
 }
-.mp {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  min-width: 0;
-}
-.mp-bar {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-}
-.mp-bar .mp-search {
-  flex: 1 1 200px;
-  width: auto;
-}
-.mp-note {
-  margin: 0;
-  min-height: 18px;
-  font-size: 13px;
-  line-height: 18px;
-  color: var(--mu);
-}
-.mp-list {
-  max-height: 280px;
-  margin: 0;
-  padding: 0;
-  list-style: none;
-  overflow-y: auto;
-  overscroll-behavior: contain;
-  border: 1px solid var(--edge); /* taste-skill-ignore: a scrolling list needs its edge, like the ledger rows */
-  border-radius: var(--r-md);
-}
-.mp-item {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  gap: 2px 10px;
-  width: 100%;
-  min-height: 40px;
-  padding: 10px 14px;
-  border: 0;
-  border-top: 1px solid var(--edge); /* taste-skill-ignore: ledger row rule, as .m and .row */
-  background: transparent;
-  color: var(--tx);
-  font: 400 13px/18px var(--sans);
-  text-align: start;
-  cursor: pointer;
-}
-.mp-list li:first-child .mp-item {
-  border-top: 0;
-}
-.mp-item:hover {
-  background: var(--s1);
-}
-.mp-item[aria-pressed="true"] {
-  background: var(--s2);
-}
-.mp-item[aria-pressed="true"] .mono {
-  font-weight: 600;
-}
-.mp-item .mono {
-  min-width: 0;
-  overflow-wrap: anywhere;
-}
-/* The first tag after the id and name takes the slack, so tags sit at the row's end. */
-.mp-item > :not(.tag) + .tag {
-  margin-inline-start: auto;
-}
-.mp-item:focus-visible {
-  outline-offset: -2px;
-}
 /* Per custom API, the model it is asked for under the route's name. */
 .upstreams {
   display: grid;
@@ -3916,15 +3844,226 @@ pre.snippet {
   color: var(--mu);
   overflow-wrap: anywhere;
 }
+/* Add models: search, filter and pick from the custom APIs' live lists. */
+[data-slot="dialog-content"].am {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  width: min(880px, calc(100vw - 32px));
+  height: min(760px, calc(100vh - 48px)); /* taste-skill-ignore: fallback before dvh */
+  height: min(760px, calc(100dvh - 48px));
+  overflow: hidden;
+}
+.am .dlg-head {
+  margin-bottom: 4px;
+}
+.am .dlg-actions {
+  margin-top: 4px;
+}
+.am-search {
+  flex: none;
+}
+.am-filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 20px;
+}
+.am-provs,
+.am-caps {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.am-prov {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+.am-prov-name {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 500;
+}
+.am-n {
+  font-variant-numeric: tabular-nums;
+  opacity: 0.7;
+}
+.am-notes {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: 13px;
+  line-height: 18px;
+  color: var(--mu);
+}
+.am-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+  min-height: 28px;
+  font-size: 13px;
+  color: var(--mu);
+  font-variant-numeric: tabular-nums;
+}
+.am-meta span + span::before {
+  content: "·";
+  margin-inline-end: 12px;
+}
+.am-list {
+  --am-row: 52px;
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 160px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  border: 1px solid var(--edge); /* taste-skill-ignore: a scrolling list needs its edge, like the ledger rows */
+  border-radius: var(--r-md);
+}
+.am-list:focus-visible {
+  outline-offset: 2px;
+}
+.am-list-empty {
+  display: grid;
+  place-items: center;
+}
+.am-empty {
+  margin: 0;
+  font-size: 13px;
+  color: var(--mu);
+}
+.am-space {
+  position: relative;
+}
+.am-opt {
+  position: absolute;
+  top: 0;
+  inset-inline: 0;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  height: var(--am-row);
+  padding: 0 14px;
+  border-top: 1px solid var(--edge); /* taste-skill-ignore: ledger row rule, as .m and .row */
+  font-size: 13px;
+  line-height: 18px;
+  cursor: pointer;
+  user-select: none;
+}
+.am-opt[data-first] {
+  border-top: 0;
+}
+.am-opt:hover {
+  background: var(--s1);
+}
+.am-opt[aria-selected="true"] {
+  background: var(--s2);
+}
+.am-opt[aria-disabled="true"] {
+  color: var(--mu);
+  cursor: default;
+}
+.am-opt[aria-disabled="true"]:hover {
+  background: transparent;
+}
+.am-list:focus-visible .am-opt[data-active] {
+  box-shadow: inset 0 0 0 2px var(--sig);
+}
+.am-box {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  border: 1px solid var(--ctrl-edge);
+  border-radius: 5px;
+}
+.am-opt[aria-selected="true"] .am-box {
+  background: var(--inv);
+  border-color: var(--inv);
+  color: var(--oninv);
+}
+.am-opt[aria-disabled="true"] .am-box {
+  border-color: var(--edge-strong);
+  background: var(--s2);
+}
+.am-txt {
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.am-id,
+.am-sub {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.am-opt[aria-selected="true"] .am-id {
+  font-weight: 600;
+}
+.am-sub {
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--mu);
+}
+.am-failed {
+  font-size: 13px;
+  line-height: 18px;
+}
+.am-failed p {
+  margin: 0 0 4px;
+  color: var(--sigtx);
+}
+.am-failed ul {
+  display: grid;
+  gap: 2px;
+  max-height: 96px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  overflow-y: auto;
+}
+.am-failed li {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 10px;
+}
+.form-acts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: -6px;
+}
 @media (pointer: coarse), (max-width: 768px) {
-  .mp-item {
-    min-height: 44px;
+  .am-list {
+    --am-row: 56px;
   }
 }
+/* Phones: a full-height sheet, the list taking what the controls leave. */
 @media (max-width: 640px) {
-  .mp-list {
-    max-height: 40vh; /* taste-skill-ignore: fallback before dvh */
-    max-height: 40dvh;
+  [data-slot="dialog-content"].am,
+  [data-slot="dialog-content"].am:has(input:focus, textarea:focus, select:focus) {
+    width: 100vw;
+    max-width: none;
+    height: 100vh; /* taste-skill-ignore: fallback before dvh */
+    height: 100dvh;
+    max-height: none;
+    margin: 0;
+    border-radius: 0;
+    padding: calc(16px + env(safe-area-inset-top)) max(16px, env(safe-area-inset-right)) calc(12px + env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left));
+  }
+  .am-filters {
+    flex-direction: column;
+    align-items: stretch;
   }
 }
 

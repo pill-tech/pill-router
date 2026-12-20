@@ -25,6 +25,7 @@ import type {
   Runway,
 } from "../api/types"
 import { AccountDrawer } from "../components/AccountDrawer"
+import { AddModelsDialog } from "../components/AddModelsDialog"
 import { AccountList, ProviderHead, plansName, type RowAction } from "../components/Capacity"
 import { Icon } from "../components/Icon"
 import { BlockError, Button, Confirm, CopyButton, Empty, Loading, Pick, ReloadNotice, Seg, Stamp, SwitchRow, notifyOk } from "../components/ui"
@@ -606,6 +607,7 @@ function ProviderDialog({
   const [include, setInclude] = useState("")
   const [exclude, setExclude] = useState("")
   const [modelsPath, setModelsPath] = useState("")
+  const [choosing, setChoosing] = useState(false)
   const [error, setError] = useState<string | null>(null)
   // An ID the router said is saved (409) though the list here didn't have it yet.
   const [serverTaken, setServerTaken] = useState<string | null>(null)
@@ -635,6 +637,7 @@ function ProviderDialog({
     setInclude((editing?.discovery?.include ?? []).join(", "))
     setExclude((editing?.discovery?.exclude ?? []).join(", "))
     setModelsPath(editing?.discovery?.models_path ?? "")
+    setChoosing(false)
     setError(null)
     setServerTaken(null)
   }, [open, editing])
@@ -784,6 +787,28 @@ function ProviderDialog({
                   <Input className="mono" value={exclude} onValueChange={(v) => setExclude(v)} placeholder="None" autoComplete="off" spellCheck={false} />
                 </Field>
               </div>
+              {editing ? (
+                <>
+                  <div className="form-acts">
+                    <Button className="btn btn-sm btn-line" onClick={() => setChoosing(true)}>
+                      Choose models
+                    </Button>
+                  </div>
+                  <AddModelsDialog
+                    open={choosing}
+                    onOpenChange={setChoosing}
+                    title={`Choose ${editing.name || editing.id} models`}
+                    providers={[editing]}
+                    taken={(_, m) => splitList(include).includes(m)}
+                    takenLabel="Included"
+                    actionLabel={(n) => (n > 0 ? `Include ${n.toLocaleString()} ${n === 1 ? "model" : "models"}` : "Include models")}
+                    onAdd={(picks) => {
+                      setInclude((cur) => appendPatterns(cur, picks.map((p) => p.model.id)))
+                      return { failed: [] }
+                    }}
+                  />
+                </>
+              ) : null}
               <Field>
                 <FieldLabel>Models path</FieldLabel>
                 <Input className="mono" value={modelsPath} onValueChange={(v) => setModelsPath(v)} placeholder="Default" autoComplete="off" spellCheck={false} />
@@ -911,6 +936,13 @@ function DegradedModels({ models, providerName }: { models: string[]; providerNa
   )
 }
 
+/** The Include list with `ids` added at its end, each once, comma separated as the field reads. */
+export function appendPatterns(current: string, ids: readonly string[]): string {
+  const list = splitList(current)
+  for (const id of ids) if (!list.includes(id)) list.push(id)
+  return list.join(", ")
+}
+
 /** Hover text for the Discovery tag: the include and exclude patterns, when set. */
 export function discoveryTitle(p: ApiProvider): string | undefined {
   const inc = p.discovery?.include ?? []
@@ -987,10 +1019,10 @@ export function ProviderRow({ p, onEdit }: { p: ApiProvider; onEdit: (p: ApiProv
         {p.enabled ? (
           <Button
             className="btn btn-sm btn-ghost"
-            aria-label={`Add model from ${name}`}
-            onClick={() => navigate(`/routes?new=1&provider=${encodeURIComponent(p.id)}`)}
+            aria-label={`Add models from ${name}`}
+            onClick={() => navigate(`/routes?add=1&provider=${encodeURIComponent(p.id)}`)}
           >
-            Add model
+            Add models
           </Button>
         ) : null}
         {p.enabled && p.discovery?.enabled ? (
