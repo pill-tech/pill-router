@@ -401,10 +401,7 @@ impl MediaShape {
     /// [`Self::state_items`], or an input item with no canonical form,
     /// [`Self::wire_items`]).
     pub fn passthrough_only(&self) -> bool {
-        self.opaque
-            || self.state_items
-            || self.wire_items
-            || !self.nested.non_image().is_empty()
+        self.opaque || self.state_items || self.wire_items || !self.nested.non_image().is_empty()
     }
 
     /// A shape of just these media kinds (top level, nothing else).
@@ -747,9 +744,7 @@ pub(crate) fn is_state_item(item: &Value) -> bool {
     match item.get("type").filter(|t| !t.is_null()) {
         Some(t) => match t.as_str() {
             Some("item_reference") => true,
-            Some("image_generation_call") => {
-                has("id") && image_generation_result(item).is_none()
-            }
+            Some("image_generation_call") => has("id") && image_generation_result(item).is_none(),
             _ => false,
         },
         None => has("id") && !has("role") && !has("content"),
@@ -1326,11 +1321,20 @@ mod tests {
         let r = ApiDialect::OpenaiResponses;
         for (include, want) in [
             (
-                json!(["reasoning.encrypted_content", "message.output_text.logprobs"]),
-                json!(["reasoning.encrypted_content", "message.output_text.logprobs"]),
+                json!([
+                    "reasoning.encrypted_content",
+                    "message.output_text.logprobs"
+                ]),
+                json!([
+                    "reasoning.encrypted_content",
+                    "message.output_text.logprobs"
+                ]),
             ),
             (json!([]), json!(["reasoning.encrypted_content"])),
-            (json!("file_search_call.results"), json!("file_search_call.results")),
+            (
+                json!("file_search_call.results"),
+                json!("file_search_call.results"),
+            ),
             (json!({"x": 1}), json!({"x": 1})),
             (json!(null), json!(null)),
         ] {

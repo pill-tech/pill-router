@@ -1938,7 +1938,11 @@ async fn codex_inline_route(codex_base: &str, inline_url: &str, anth_url: Option
 
 /// [`codex_inline_route`], with the rebuilding Responses provider only
 /// when `inline_url` is given (one of it or `anth_url` must be).
-async fn codex_route(codex_base: &str, inline_url: Option<&str>, anth_url: Option<&str>) -> Harness {
+async fn codex_route(
+    codex_base: &str,
+    inline_url: Option<&str>,
+    anth_url: Option<&str>,
+) -> Harness {
     let anth = anth_url.map_or(String::new(), |u| {
         format!(
             "\n[[api_providers]]\nid = \"anth\"\ndialect = \"anthropic_messages\"\nbase_url = \"{u}\"\n"
@@ -1949,11 +1953,14 @@ async fn codex_route(codex_base: &str, inline_url: Option<&str>, anth_url: Optio
             "\n[[api_providers]]\nid = \"inline\"\ndialect = \"openai_responses\"\nbase_url = \"{u}\"\n[api_providers.transforms]\ninline_remote_images = true\n"
         )
     });
-    let providers = [inline_url.map(|_| "\"inline\""), anth_url.map(|_| "\"anth\"")]
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>()
-        .join(", ");
+    let providers = [
+        inline_url.map(|_| "\"inline\""),
+        anth_url.map(|_| "\"anth\""),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(", ");
     let toml = format!(
         r#"
 [pollers]
@@ -2273,7 +2280,10 @@ async fn a_replayed_router_image_is_user_image_input() {
     assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
     let up = gem.last_body();
     assert_eq!(up["contents"][0]["role"], "user", "{up}");
-    assert!(up.to_string().contains("iVBORw0KGgoAAAANSUhEUgAAAAE="), "{up}");
+    assert!(
+        up.to_string().contains("iVBORw0KGgoAAAANSUhEUgAAAAE="),
+        "{up}"
+    );
 
     let (inline_url, inline) = mock(responses_reply(), 0).await;
     let h = api_route(&[(
@@ -2376,7 +2386,11 @@ async fn reasoning_only_whose_taker_is_locked_is_a_conversation_state_503() {
 async fn reasoning_by_id_no_target_refuses_is_never_named() {
     let (resp_url, resp) = mock(responses_reply(), 0).await;
     let sent = json!({"model": MODEL, "input": input_with_item(&router_reasoning(), true)});
-    let e = env(ALL_ROUTE, &[("resp", "openai_responses", &resp_url, "")], "");
+    let e = env(
+        ALL_ROUTE,
+        &[("resp", "openai_responses", &resp_url, "")],
+        "",
+    );
     let now = e.h.router.now();
     e.h.router.locks().observe_rejection(
         "api:resp",
@@ -2412,7 +2426,10 @@ async fn reasoning_by_id_no_target_refuses_is_never_named() {
     assert_unsupported(st, &body_json(&b), "pdf input");
     let rows = errors(&e.h);
     assert_eq!(rows.len(), 1, "{rows:?}");
-    assert_eq!(rows[0].message, "no target of this route can take pdf input");
+    assert_eq!(
+        rows[0].message,
+        "no target of this route can take pdf input"
+    );
     assert_eq!(resp.count(), 0);
     assert_eq!(e.backend.calls("acp"), 0);
 }

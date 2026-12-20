@@ -1086,8 +1086,14 @@ mod tests {
             let body = json!({"model": "m", "input": [item, user]});
             let got = scan_media(R, &body);
             assert!(got.wire_items && got.passthrough_only(), "{body}");
-            assert!(!got.state && !got.state_items && !got.responses_only(), "{body}");
-            assert!(!got.reasoning_ids && !got.opaque && !got.is_empty(), "{body}");
+            assert!(
+                !got.state && !got.state_items && !got.responses_only(),
+                "{body}"
+            );
+            assert!(
+                !got.reasoning_ids && !got.opaque && !got.is_empty(),
+                "{body}"
+            );
             assert!(got.kinds.media().is_empty(), "{body}");
             // Why: the parse drops it, so every build would.
             let req = parse_request(R, &body).unwrap();
@@ -1168,9 +1174,18 @@ mod tests {
             {"role": "user", "content": "next"}]});
         let req = parse_request(r, &body).unwrap();
         let last = req.messages.last().unwrap();
-        assert!(matches!(last.content[0], ContentPart::ToolResult { .. }), "{last:?}");
-        assert!(matches!(last.content[1], ContentPart::Image { .. }), "{last:?}");
-        assert!(matches!(last.content[2], ContentPart::Text { .. }), "{last:?}");
+        assert!(
+            matches!(last.content[0], ContentPart::ToolResult { .. }),
+            "{last:?}"
+        );
+        assert!(
+            matches!(last.content[1], ContentPart::Image { .. }),
+            "{last:?}"
+        );
+        assert!(
+            matches!(last.content[2], ContentPart::Text { .. }),
+            "{last:?}"
+        );
         let built = build_request(ApiDialect::AnthropicMessages, &req, "m").unwrap();
         let blocks = built["messages"].as_array().unwrap().last().unwrap()["content"].clone();
         assert_eq!(blocks[0]["type"], "tool_result", "{built}");
