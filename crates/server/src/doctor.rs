@@ -50,6 +50,10 @@ fn tiers(n: usize) -> String {
     format!("{n} {}", if n == 1 { "tier" } else { "tiers" })
 }
 
+fn accounts(n: usize) -> String {
+    format!("{n} {}", if n == 1 { "account" } else { "accounts" })
+}
+
 /// Explicit routes asking a subscription pool for a harness model none of
 /// its accounts lists (fresh rows only), one warning each. Warn only: the
 /// routes keep routing as configured, and every outcome here is `ok`.
@@ -93,12 +97,12 @@ fn harness_model_checks(cfg: &RouterConfig, lists: &StoredLists, now: DateTime<U
             warning(
                 &format!("route:{}", u.model),
                 format!(
-                    "harness_model `{}` is not listed by any account in the {} pool (tier {}; {} of {} accounts checked)",
+                    "harness_model `{}` is not listed by any account in the {} pool (tier {}; {} of {} checked)",
                     u.harness_model,
                     u.provider,
                     u.tier + 1,
                     u.checked,
-                    u.members
+                    accounts(u.members)
                 ),
             )
         })
@@ -380,6 +384,21 @@ target = {{ kind = \"subscription_pool\", provider = \"antigravity\", accounts =
         );
         let c = harness_model_checks(&cfg, &StoredLists::Rows(Vec::new()), now);
         assert_eq!(one_ok(&c), "not checked: no fresh model list for 2 tiers");
+
+        // A one-account tier: singular wording.
+        let rows = StoredLists::Rows(vec![
+            listed("ag-1", "gemini-9-flash-high", now),
+            listed("ag-2", "gemini-9-flash-high", now),
+        ]);
+        let c = harness_model_checks(&cfg, &rows, now);
+        assert_eq!(c.len(), 1, "{c:?}");
+        assert_eq!(c[0].name, "route:pro");
+        assert!(c[0].ok && c[0].warn);
+        assert_eq!(
+            c[0].detail,
+            "harness_model `gemini-9-pro` is not listed by any account in the \
+             antigravity pool (tier 1; 1 of 1 account checked)"
+        );
 
         cfg.catalog.enabled = false;
         let rows = StoredLists::Rows(vec![listed("ag-1", "gemini-9-pro", now)]);

@@ -54,15 +54,26 @@ impl Database {
 
     /// Open an existing database for reading only, beside a router that may
     /// be running: no lockfile, no migrations, and writes refused
-    /// (`query_only`). `None` when there is no database yet. Reads may fail
-    /// on a database older than the table asked for.
+    /// (`query_only`). `None` when there is no database yet; a path that
+    /// cannot be looked at (for example, permission denied) is an error, not
+    /// a missing database. Reads may fail on a database older than the table
+    /// asked for.
     pub fn open_read_only(data_dir: &Path) -> CoreResult<Option<Self>> {
         let layout = crate::layout::DataLayout::of(data_dir);
-        // Pre-layout location; moved into `private/` on next start.
-        let path = [layout.db_path(), data_dir.join(DB_FILE)]
-            .into_iter()
-            .find(|p| p.is_file());
-        let Some(path) = path else {
+        let mut found = None;
+        // Pre-layout location second; moved into `private/` on next start.
+        for candidate in [layout.db_path(), data_dir.join(DB_FILE)] {
+            match std::fs::metadata(&candidate) {
+                Ok(m) if m.is_file() => {
+                    found = Some(candidate);
+                    break;
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let Some(path) = found else {
             return Ok(None);
         };
         let conn = Connection::open_with_flags(
@@ -227,6 +238,35 @@ mod tests {
         );
         drop(ro);
         assert_eq!(db.list_discovered_models().unwrap().len(), 1);
+    }
+
+    /// An unreadable data dir is an error, never "no database yet".
+    #[cfg(unix)]
+    #[test]
+    fn read_only_open_reports_an_unreadable_data_dir() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        drop(Database::open(dir.path()).unwrap());
+        let private = dir.path().join("private");
+        std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Root (or a process with CAP_DAC_OVERRIDE) ignores the mode: nothing
+        // to test there.
+        let ignores_modes = std::fs::read_dir(&private).is_ok();
+        let res = Database::open_read_only(dir.path());
+        std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o700)).unwrap();
+        if ignores_modes {
+            eprintln!("skipped: running with permission overrides (root)");
+            return;
+        }
+        match res {
+            Err(CoreError::Io(e)) => {
+                assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied, "{e}")
+            }
+            Err(other) => panic!("expected an I/O error, got {other:?}"),
+            Ok(db) => panic!("expected an error, got {:?}", db.map(|d| d.path)),
+        }
+        // Readable again: opens.
+        assert!(Database::open_read_only(dir.path()).unwrap().is_some());
     }
 
     #[test]
