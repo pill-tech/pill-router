@@ -32,6 +32,6 @@ cmd | head&& echo done
 cmd | \grep -q text
 cmd | grep -E '(a)' -q
 cmd | grep "$(printf x)" -q
-docker logs "$(id)" | grep -F -- "$(cat f)" -l
+docker logs "$(id)" | grep -F "$(cat f)" -l
 cmd | /usr/bin/grep -q x
 cmd | /usr/bin/head -n1

@@ -397,8 +397,14 @@ fn scan_anthropic(content: Option<&Value>, s: &mut MediaScan, depth: usize) {
             Some("image") => s.add(Modality::Image, b64),
             Some("document") => {
                 let kind = match src.and_then(|x| str_at(x, "type")) {
+                    // An image-typed document stays `file`: no translator
+                    // keeps a `document` block, so it is never translatable
+                    // image media.
                     Some("base64") => {
-                        file_kind(src.and_then(|x| str_at(x, "media_type")), None, &[])
+                        match file_kind(src.and_then(|x| str_at(x, "media_type")), None, &[]) {
+                            Modality::Image => Modality::File,
+                            k => k,
+                        }
                     }
                     // URL documents are PDFs.
                     Some("url") => Modality::Pdf,
@@ -1275,6 +1281,10 @@ mod tests {
             vec!["file"]
         );
         assert_eq!(doc(json!({"type": "file", "file_id": "f"})), vec!["file"]);
+        assert_eq!(
+            doc(json!({"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="})),
+            vec!["file"]
+        );
         // Non-media blocks keep today's behaviour: no media.
         assert!(
             kinds(

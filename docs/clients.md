@@ -567,7 +567,8 @@ largest inline media one request may carry (`limits.inline_max_bytes`), and the 
 PDF, audio and video are only accepted where the router's config says a target takes them; a
 request carrying one no target takes is refused with a 400 (`unsupported_input_modality`), never
 sent on with the file left out. For example, Claude Code sends PDFs (and text documents) as
-Anthropic `document` blocks, which reach Claude Code accounts once the router's config lists them:
+Anthropic `document` blocks, which reach Claude Code HTTP OAuth accounts only once the router's
+config lists them:
 
 ```toml
 [subscriptions.claude_code.input_modalities]
