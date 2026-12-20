@@ -31,6 +31,11 @@ describe("UnlistedNote", () => {
     expect(note.querySelector(".dot-sig, .tag-crit")).toBeNull()
     expect(note.textContent).not.toMatch(/harness|discover|catalog/i)
   })
+
+  test("a one-account pool reads in the singular", () => {
+    render(<UnlistedNote unlisted={{ ...unlisted, checked: 1, members: 1 }} />)
+    expect(screen.getByRole("note")).toHaveTextContent("1 of 1 account checked")
+  })
 })
 
 describe("Routes: an explicit route whose tier asks for a model no account offers", () => {

@@ -33,6 +33,7 @@ import {
   clamp,
   isLive,
   pct,
+  plural,
   providerName,
   skipReason,
   statusLabel,
@@ -155,7 +156,7 @@ export function UnlistedNote({ unlisted }: { unlisted: UnlistedHarnessModel }) {
         {unlisted.harness_model}
       </span>
       <span>
-        {unlisted.checked} of {unlisted.members} accounts checked
+        {unlisted.checked} of {plural(unlisted.members, "account")} checked
       </span>
     </div>
   )

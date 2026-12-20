@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use chrono::{DateTime, Utc};
 use pill_router_core::Database;
 use pill_router_core::catalog::DiscoveredModel;
-use pill_router_core::harness_offer::unlisted_harness_models;
+use pill_router_core::harness_offer::check_harness_models;
 use pill_router_core::storage::DataDirLock;
 use pill_router_core::vault::KeySource;
 use pill_router_core::{MasterKey, RouterConfig, SubscriptionProvider};
@@ -36,28 +36,58 @@ fn warning(name: &str, detail: impl Into<String>) -> Check {
     }
 }
 
+/// The stored model lists as the doctor found them.
+#[derive(Debug)]
+enum StoredLists {
+    /// No database yet (the router never ran with this data dir).
+    Missing,
+    /// A database that could not be opened or read.
+    Unreadable,
+    Rows(Vec<DiscoveredModel>),
+}
+
+fn tiers(n: usize) -> String {
+    format!("{n} {}", if n == 1 { "tier" } else { "tiers" })
+}
+
 /// Explicit routes asking a subscription pool for a harness model none of
 /// its accounts lists (fresh rows only), one warning each. Warn only: the
-/// routes keep routing as configured. `rows` is `None` when there is no
-/// readable store of model lists; tiers whose members have no fresh list
-/// are left out, since nothing can be concluded about them.
-fn harness_model_checks(
-    cfg: &RouterConfig,
-    rows: Option<&[DiscoveredModel]>,
-    now: DateTime<Utc>,
-) -> Vec<Check> {
-    let Some(rows) = rows else {
-        return vec![check(
-            "harness_models",
-            true,
-            "not checked: no model lists yet",
-        )];
-    };
-    let unlisted = unlisted_harness_models(cfg, rows, now);
-    if unlisted.is_empty() {
-        return vec![check("harness_models", true, "no unlisted harness models")];
+/// routes keep routing as configured, and every outcome here is `ok`.
+/// Tiers whose members have no fresh list are counted as unchecked, since
+/// nothing can be concluded about them.
+fn harness_model_checks(cfg: &RouterConfig, lists: &StoredLists, now: DateTime<Utc>) -> Vec<Check> {
+    const NAME: &str = "harness_models";
+    if !cfg.catalog.enabled {
+        return vec![check(NAME, true, "not checked: model catalog off")];
     }
-    unlisted
+    let rows = match lists {
+        StoredLists::Missing => {
+            return vec![check(NAME, true, "not checked: no model lists yet")];
+        }
+        StoredLists::Unreadable => {
+            return vec![check(
+                NAME,
+                true,
+                "not checked: could not read the stored model lists",
+            )];
+        }
+        StoredLists::Rows(rows) => rows,
+    };
+    let found = check_harness_models(cfg, rows, now);
+    if found.unlisted.is_empty() {
+        let detail = match (found.checked, found.unchecked) {
+            (0, 0) => "no route sets a harness_model".to_string(),
+            (0, u) => format!("not checked: no fresh model list for {}", tiers(u)),
+            (c, 0) => format!("no unlisted harness models · {} checked", tiers(c)),
+            (c, u) => format!(
+                "no unlisted harness models · {} checked · {u} unchecked (no fresh model list)",
+                tiers(c)
+            ),
+        };
+        return vec![check(NAME, true, detail)];
+    }
+    found
+        .unlisted
         .iter()
         .map(|u| {
             warning(
@@ -76,13 +106,16 @@ fn harness_model_checks(
 }
 
 /// Every stored model list, read without taking the data-dir lock (the
-/// router may be running). `None` when there is none or it can't be read.
-fn stored_model_lists(data_dir: &Path) -> Option<Vec<DiscoveredModel>> {
-    Database::open_read_only(data_dir)
-        .ok()
-        .flatten()?
-        .list_discovered_models()
-        .ok()
+/// router may be running).
+fn stored_model_lists(data_dir: &Path) -> StoredLists {
+    match Database::open_read_only(data_dir) {
+        Ok(None) => StoredLists::Missing,
+        Ok(Some(db)) => match db.list_discovered_models() {
+            Ok(rows) => StoredLists::Rows(rows),
+            Err(_) => StoredLists::Unreadable,
+        },
+        Err(_) => StoredLists::Unreadable,
+    }
 }
 
 /// The fixed-width status column of the plain-text report.
@@ -200,8 +233,8 @@ pub fn run(config_path: Option<&Path>) -> Vec<Check> {
         }
     }
 
-    let rows = stored_model_lists(&data_dir);
-    out.extend(harness_model_checks(&cfg, rows.as_deref(), Utc::now()));
+    let lists = stored_model_lists(&data_dir);
+    out.extend(harness_model_checks(&cfg, &lists, Utc::now()));
 
     let ui = crate::ui::portal_built();
     out.push(check(
@@ -280,25 +313,34 @@ target = { kind = "subscription_pool", provider = "antigravity", harness_model =
         }
     }
 
+    fn one_ok(c: &[Check]) -> &str {
+        assert_eq!(c.len(), 1, "{c:?}");
+        assert_eq!(c[0].name, "harness_models");
+        assert!(c[0].ok && !c[0].warn, "{c:?}");
+        &c[0].detail
+    }
+
     #[test]
     fn harness_model_checks_warn_only_when_a_fresh_list_leaves_it_out() {
         let cfg = RouterConfig::parse(ROUTED).unwrap();
         let now = Utc::now();
 
-        let c = harness_model_checks(&cfg, None, now);
-        assert_eq!(c.len(), 1);
-        assert_eq!(c[0].name, "harness_models");
-        assert!(c[0].ok && !c[0].warn);
+        let c = harness_model_checks(&cfg, &StoredLists::Missing, now);
+        assert_eq!(one_ok(&c), "not checked: no model lists yet");
+        let c = harness_model_checks(&cfg, &StoredLists::Unreadable, now);
+        assert_eq!(
+            one_ok(&c),
+            "not checked: could not read the stored model lists"
+        );
 
         // Stale lists only: nothing can be concluded.
         let old = now - chrono::Duration::seconds(cfg.catalog.stale_ttl_secs as i64 + 60);
-        let rows = [listed("ag-1", "gemini-9-pro", old)];
-        let c = harness_model_checks(&cfg, Some(&rows), now);
-        assert_eq!(c.len(), 1);
-        assert!(c[0].name == "harness_models" && c[0].ok && !c[0].warn);
+        let rows = StoredLists::Rows(vec![listed("ag-1", "gemini-9-pro", old)]);
+        let c = harness_model_checks(&cfg, &rows, now);
+        assert_eq!(one_ok(&c), "not checked: no fresh model list for 1 tier");
 
-        let rows = [listed("ag-1", "gemini-9-pro", now)];
-        let c = harness_model_checks(&cfg, Some(&rows), now);
+        let rows = StoredLists::Rows(vec![listed("ag-1", "gemini-9-pro", now)]);
+        let c = harness_model_checks(&cfg, &rows, now);
         assert_eq!(c.len(), 1);
         assert_eq!(c[0].name, "route:flash-high");
         assert!(c[0].ok && c[0].warn);
@@ -309,12 +351,62 @@ target = { kind = "subscription_pool", provider = "antigravity", harness_model =
              antigravity pool (tier 1; 1 of 2 accounts checked)"
         );
 
-        let rows = [
+        // Listed with an effort suffix and another case: offered.
+        let rows = StoredLists::Rows(vec![
             listed("ag-1", "gemini-9-pro", now),
-            listed("ag-2", "gemini-9-flash-high", now),
-        ];
-        let c = harness_model_checks(&cfg, Some(&rows), now);
-        assert!(c.iter().all(|c| c.ok && !c.warn), "{c:?}");
+            listed("ag-2", "Gemini-9-Flash-Low", now),
+        ]);
+        let c = harness_model_checks(&cfg, &rows, now);
+        assert_eq!(one_ok(&c), "no unlisted harness models · 1 tier checked");
+    }
+
+    #[test]
+    fn harness_model_checks_count_unchecked_tiers_and_respect_the_catalog_switch() {
+        let two = format!(
+            "{ROUTED}
+[[models]]
+model = \"pro\"
+[[models.tiers]]
+target = {{ kind = \"subscription_pool\", provider = \"antigravity\", accounts = [\"ag-2\"], harness_model = \"gemini-9-pro\" }}
+"
+        );
+        let mut cfg = RouterConfig::parse(&two).unwrap();
+        let now = Utc::now();
+        let rows = StoredLists::Rows(vec![listed("ag-1", "gemini-9-flash-high", now)]);
+        let c = harness_model_checks(&cfg, &rows, now);
+        assert_eq!(
+            one_ok(&c),
+            "no unlisted harness models · 1 tier checked · 1 unchecked (no fresh model list)"
+        );
+        let c = harness_model_checks(&cfg, &StoredLists::Rows(Vec::new()), now);
+        assert_eq!(one_ok(&c), "not checked: no fresh model list for 2 tiers");
+
+        cfg.catalog.enabled = false;
+        let rows = StoredLists::Rows(vec![listed("ag-1", "gemini-9-pro", now)]);
+        let c = harness_model_checks(&cfg, &rows, now);
+        assert_eq!(one_ok(&c), "not checked: model catalog off");
+
+        let none = RouterConfig::parse("").unwrap();
+        let c = harness_model_checks(&none, &StoredLists::Rows(Vec::new()), now);
+        assert_eq!(one_ok(&c), "no route sets a harness_model");
+    }
+
+    #[test]
+    fn an_unreadable_store_is_told_apart_from_a_missing_one() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(matches!(
+            stored_model_lists(dir.path()),
+            StoredLists::Missing
+        ));
+        std::fs::write(
+            dir.path().join(pill_router_core::storage::DB_FILE),
+            vec![b'x'; 4096],
+        )
+        .unwrap();
+        assert!(matches!(
+            stored_model_lists(dir.path()),
+            StoredLists::Unreadable
+        ));
     }
 
     #[test]
