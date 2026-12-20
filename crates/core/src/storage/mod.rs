@@ -6,7 +6,7 @@ mod migrations;
 mod repo;
 mod study;
 
-pub use lockfile::DataDirLock;
+pub use lockfile::{DataDirLock, LOCK_FILE};
 pub use repo::*;
 pub use study::*;
 
@@ -267,6 +267,22 @@ mod tests {
         }
         // Readable again: opens.
         assert!(Database::open_read_only(dir.path()).unwrap().is_some());
+    }
+
+    /// A directory where the `private/` database belongs is not a
+    /// database: the read-only open falls through to the legacy root one,
+    /// or finds none.
+    #[test]
+    fn read_only_open_skips_a_directory_at_the_private_db_path() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("private").join(DB_FILE)).unwrap();
+        assert!(Database::open_read_only(dir.path()).unwrap().is_none());
+
+        let legacy = dir.path().join(DB_FILE);
+        drop(Database::init(Connection::open(&legacy).unwrap(), None, None).unwrap());
+        let ro = Database::open_read_only(dir.path()).unwrap().unwrap();
+        assert_eq!(ro.path(), Some(legacy.as_path()));
+        assert!(ro.list_discovered_models().unwrap().is_empty());
     }
 
     #[test]
