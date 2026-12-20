@@ -2626,6 +2626,29 @@ target = { kind = "subscription_pool", provider = "antigravity" }
         );
     }
 
+    /// A `refusal` part in a `system` / `developer` message joins the
+    /// system text, exactly as sent; an empty one carries nothing.
+    #[test]
+    fn responses_refusal_in_system_message_joins_system_text() {
+        let r = ApiDialect::OpenaiResponses;
+        for (refusal, want) in [
+            (json!("No."), "a\nNo."),
+            (json!(""), "a"),
+            (json!("  "), "a"),
+            (json!(null), "a"),
+        ] {
+            for role in ["developer", "system"] {
+                let body = json!({"model": "m", "input": [
+                    {"type": "message", "role": role, "content": [
+                        {"type": "input_text", "text": "a"},
+                        {"type": "refusal", "refusal": refusal}]},
+                    {"role": "user", "content": "q"}]});
+                let req = parse_request(r, &body).unwrap();
+                assert_eq!(req.system.as_deref(), Some(want), "{body}");
+            }
+        }
+    }
+
     /// A Chat assistant's `refusal` (the field, after any content and
     /// before tool calls, or a `refusal` content part, in place) parses to
     /// assistant text; an empty one to nothing.
@@ -2720,13 +2743,20 @@ target = { kind = "subscription_pool", provider = "antigravity" }
         let body = json!({"model": "m", "input": [
             user, {"role": "assistant", "content": "a"}]});
         assert!(!scan_media(r, &body).wire_items, "{body}");
+        // A non-message item's `content` is not checked: a replayed
+        // `reasoning` item with `reasoning_text` content stays unmarked.
+        let body = json!({"model": "m", "input": [
+            user, {"type": "reasoning", "id": "rs_1", "summary": [],
+                   "encrypted_content": "gAAA",
+                   "content": [{"type": "reasoning_text", "text": "t"}]}]});
+        assert!(!scan_media(r, &body).wire_items, "{body}");
     }
 
     /// Held images (a resent `image_generation_call` with its `result`)
     /// flush at the end of `input`, before a user-role message, and before
-    /// any other item but a `function_call_output` when the last turn is
-    /// not an assistant's: never between a turn's tool calls and their
-    /// results.
+    /// any other item but a `function_call_output` or a `system` /
+    /// `developer` message (no turn) when the last turn is not an
+    /// assistant's: never between a turn's tool calls and their results.
     #[test]
     fn held_images_flush_at_turn_boundaries_only() {
         let r = ApiDialect::OpenaiResponses;
@@ -2793,6 +2823,19 @@ target = { kind = "subscription_pool", provider = "antigravity" }
                 json!([fc("c1"), igc, fc("c2"), fco("c1"), fco("c2")]),
                 vec!["Asst[tu c1, tu c2]", "User[tr c1, tr c2, img]"],
                 None,
+            ),
+            // A developer message (no turn) between parallel outputs.
+            (
+                json!([
+                    fc("c1"),
+                    fc("c2"),
+                    igc,
+                    fco("c1"),
+                    msg("developer", "d"),
+                    fco("c2")
+                ]),
+                vec!["Asst[tu c1, tu c2]", "User[tr c1, tr c2, img]"],
+                Some("d"),
             ),
             // Before a user message, and at the end.
             (

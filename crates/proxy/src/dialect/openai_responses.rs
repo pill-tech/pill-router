@@ -5,7 +5,7 @@ use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 
 use super::{
-    Assembled, Decoder, OutPart, Writer, flatten_text, new_id, norm_stop, now_unix,
+    Assembled, Decoder, OutPart, Writer, flatten_text, new_id, norm_stop, now_unix, refusal_text,
     thinking_effort, tool_choice_from_openai, tool_choice_to_openai,
 };
 use crate::canonical::{
@@ -59,10 +59,11 @@ pub fn parse_request(body: &Value) -> Result<CanonicalRequest, String> {
     // want every `tool_use` answered in the next message, `tool_result`
     // blocks first). They flush at the end of `input`; before a user-role
     // `message` (role `user` or none); and before any other item but a
-    // `function_call_output` when the last parsed turn is not an assistant
-    // turn. So an image never lands between an assistant turn's tool calls
-    // and their results, whatever (a message, reasoning, another call)
-    // sits between them.
+    // `function_call_output` or a `system` / `developer` message (it adds
+    // no turn), when the last parsed turn is not an assistant turn. So an
+    // image never lands between an assistant turn's tool calls and their
+    // results, whatever (a message, reasoning, another call) sits between
+    // them.
     let mut held_images: Vec<ContentPart> = Vec::new();
     let flush_images = |messages: &mut Vec<CanonMessage>, held: &mut Vec<ContentPart>| {
         for part in held.drain(..) {
@@ -90,8 +91,13 @@ pub fn parse_request(body: &Value) -> Result<CanonicalRequest, String> {
                         item.get("role").and_then(Value::as_str),
                         None | Some("user")
                     );
+                let turnless = ty == "message"
+                    && matches!(
+                        item.get("role").and_then(Value::as_str),
+                        Some("system" | "developer")
+                    );
                 let after_user = messages.last().is_none_or(|m| m.role == Role::User);
-                if user_message || (ty != "function_call_output" && after_user) {
+                if user_message || (ty != "function_call_output" && !turnless && after_user) {
                     flush_images(&mut messages, &mut held_images);
                 }
                 match ty {
@@ -435,20 +441,6 @@ fn is_opaque_item(ty: &str) -> bool {
             ty,
             "message" | "reasoning" | "function_call" | "image_generation_call"
         )
-}
-
-/// The text of a `refusal` content part (Responses, or a Chat assistant
-/// message's): its `refusal` as sent, or `None` when that is missing,
-/// empty, whitespace only or not a string (it carries nothing). The parse
-/// gives it a canonical form, assistant text with no marker added (the
-/// router never puts its own words in model context), as the Anthropic
-/// writer renders a refusal; a same-origin rebuild sends it as
-/// `output_text`.
-pub(crate) fn refusal_text(part: &Value) -> Option<String> {
-    part.get("refusal")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .map(str::to_string)
 }
 
 /// The text of a `system` / `developer` message's `content`: as

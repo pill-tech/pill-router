@@ -115,8 +115,7 @@ pub fn parse_request(body: &Value) -> Result<CanonicalRequest, String> {
                                 }
                                 // A refusal part: its text, as sent.
                                 Some("refusal") => parts.extend(
-                                    super::openai_responses::refusal_text(it)
-                                        .map(|text| ContentPart::Text { text }),
+                                    super::refusal_text(it).map(|text| ContentPart::Text { text }),
                                 ),
                                 _ => parts.extend(super::media_wire::parse_chat_part(it)),
                             }
@@ -128,10 +127,7 @@ pub fn parse_request(body: &Value) -> Result<CanonicalRequest, String> {
                 // resent): assistant text after its content, before its
                 // tool calls, with no marker added.
                 if r == Role::Assistant {
-                    parts.extend(
-                        super::openai_responses::refusal_text(m)
-                            .map(|text| ContentPart::Text { text }),
-                    );
+                    parts.extend(super::refusal_text(m).map(|text| ContentPart::Text { text }));
                 }
                 for tc in m
                     .get("tool_calls")

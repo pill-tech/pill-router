@@ -352,7 +352,9 @@ pub struct MediaShape {
     pub reasoning_ids: bool,
     /// Responses input items with no canonical form
     /// ([`is_uncanonical_item`]: `custom_tool_call`, `local_shell_call`,
-    /// `web_search_call`, `mcp_*`, `compaction`, any future type, ...).
+    /// `web_search_call`, `mcp_*`, `compaction`, any future type, ...),
+    /// and `message` content parts with none ([`is_uncanonical_part`]:
+    /// `output_audio`, any future type, ...), in a message of any role.
     /// The parser drops them, so every translation and every rebuild would
     /// lose them: they reach a passthrough target only
     /// ([`Self::passthrough_only`]). Not conversation state (no stored
@@ -1139,6 +1141,21 @@ pub(crate) fn new_id(prefix: &str) -> String {
 
 pub(crate) fn now_unix() -> i64 {
     chrono::Utc::now().timestamp()
+}
+
+/// The text of a `refusal` content part (Responses, or a Chat assistant
+/// message's): its `refusal` as sent, or `None` when that is missing,
+/// empty, whitespace only or not a string (it carries nothing). The parse
+/// gives it a canonical form, text in its message's turn with no marker
+/// added (the router never puts its own words in model context):
+/// assistant text in an assistant message, as the Anthropic writer renders
+/// a refusal (a same-origin rebuild sends it as `output_text`), and system
+/// text in a `system` / `developer` message.
+pub(crate) fn refusal_text(part: &Value) -> Option<String> {
+    part.get("refusal")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string)
 }
 
 /// Text content of a tool result value (string or array of text blocks).
