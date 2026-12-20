@@ -98,9 +98,10 @@ pub struct ModelCapabilities {
     /// The kinds of the route's usable tiers, `subscription` and/or `api`,
     /// deduplicated in route order, from the same filter as `input.tiers`
     /// (so for a route with `input`, its deduplicated `tiers[].kind`).
-    /// Present for every route, image generation routes included, and
-    /// always serialized: `[]` means no tier is usable. A contract with
-    /// Pill.
+    /// Set up, not live: cooldowns, spent quota, locks and open breakers do
+    /// not change it (`available` follows those). Present for every route,
+    /// image generation routes included, and always serialized: `[]` means
+    /// no tier is usable. A contract with Pill.
     pub tier_kinds: Vec<&'static str>,
 }
 
@@ -2236,6 +2237,11 @@ target = { kind = "subscription_pool", provider = "claude_code" }
         assert_eq!(kinds("mixed"), vec!["api"]);
         assert_eq!(kinds("image-api"), vec!["api"]);
         assert_kinds_match_input(&c);
+        // A refused mixed route still lists its API kind, but is not
+        // available: `tier_kinds` is what is set up, not what serves now.
+        let mixed = model(&c, "mixed");
+        assert!(!mixed.available);
+        assert_eq!(mixed.tier_kinds, vec!["api"]);
 
         // The only Claude Code account needs sign-in: no subscription tier
         // for it; the Codex account still counts.
@@ -2247,6 +2253,19 @@ target = { kind = "subscription_pool", provider = "claude_code" }
         assert_eq!(kinds("sub-only"), Vec::<&str>::new());
         assert_eq!(kinds("sub-then-api"), vec!["api"]);
         assert_eq!(kinds("mixed"), vec!["api", "subscription"]);
+        // Claude Code dropped, Codex stayed.
+        let providers: Vec<&str> = model(&c, "mixed")
+            .input
+            .as_ref()
+            .unwrap()
+            .tiers
+            .iter()
+            .map(|t| t.provider.as_str())
+            .collect();
+        assert_eq!(
+            providers,
+            ["api:openai_chat", "api:openai_responses", "codex"]
+        );
         assert_eq!(kinds("image-api"), vec!["api"]);
         assert_kinds_match_input(&c);
     }
