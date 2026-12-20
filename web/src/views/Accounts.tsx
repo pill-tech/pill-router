@@ -31,7 +31,7 @@ import { Icon } from "../components/Icon"
 import { BlockError, Button, Confirm, CopyButton, Empty, Loading, Pick, ReloadNotice, Seg, Stamp, SwitchRow, notifyOk } from "../components/ui"
 import { capacityFor, deriveProviderCapacity, inProviderLane, laneAccounts, lanesOf, providerDomId, providerKey, providerLabel, runwayFor, withHealth, type Lane } from "../lib/capacity"
 import { refreshCatalog, splitList } from "../lib/catalog"
-import { globMatch, patternProblem } from "../lib/providerModels"
+import { compileGlob, patternProblem } from "../lib/providerModels"
 import { HEALTH_REASON_WORD, PROVIDERS, capParts, capSkip, dialectName, pausedTitle, plural, providerName, statusLabel, usd, when } from "../lib/format"
 import { domainKey, drainedDomains, type DomainDrain } from "../lib/health"
 import { invalidate, useNow, useResource } from "../lib/resource"
@@ -947,9 +947,11 @@ function DegradedModels({ models, providerName }: { models: string[]; providerNa
  * would add it.
  */
 export function includeStatus(include: readonly string[], exclude: readonly string[]) {
+  const inc = include.map(compileGlob)
+  const exc = exclude.map(compileGlob)
   return (_: ApiProvider, id: string): string | null => {
-    if (exclude.some((g) => globMatch(g, id))) return "Excluded"
-    if (include.some((g) => globMatch(g, id))) return "Included"
+    if (exc.some((m) => m(id))) return "Excluded"
+    if (inc.some((m) => m(id))) return "Included"
     return patternProblem(id)
   }
 }

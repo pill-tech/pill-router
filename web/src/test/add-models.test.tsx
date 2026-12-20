@@ -11,6 +11,8 @@ import {
   offeredCapabilities,
   pickKey,
   picksAfterAdd,
+  pressSelectedText,
+  revealsOnFocus,
   rowWindow,
   togglePick,
   type ModelPick,
@@ -154,6 +156,26 @@ describe("list keys and window", () => {
     expect(moveActive(0, 0, "ArrowDown")).toBeNull()
     expect(moveActive(0, 5, "a")).toBeNull()
     expect(moveActive(0, 5, " ")).toBeNull()
+  })
+
+  test("only keyboard focus scrolls to the active row; a tap's focus never moves the list", () => {
+    expect(revealsOnFocus({ matches: (q: string) => q === ":focus-visible" })).toBe(true)
+    expect(revealsOnFocus({ matches: () => false })).toBe(false)
+    // A browser that can't answer the question never scrolls.
+    expect(
+      revealsOnFocus({
+        matches: () => {
+          throw new SyntaxError("unsupported")
+        },
+      })
+    ).toBe(false)
+  })
+
+  test("a click skips the toggle only when that press made a text selection", () => {
+    expect(pressSelectedText("", "")).toBe(false)
+    expect(pressSelectedText("", "qwen/qwen-4-coder")).toBe(true)
+    // Text selected before the press (somewhere else) doesn't block picking.
+    expect(pressSelectedText("older", "older")).toBe(false)
   })
 
   test("only the rows in view, plus a margin, render", () => {
@@ -489,7 +511,10 @@ describe("Add models: never overwrites, never half-finishes", () => {
     await user.click(option(dlg, /qwen\/qwen-4-coder/))
     await user.click(within(dlg).getByRole("button", { name: "Add 2 models" }))
     const busy = await within(dlg).findByRole("button", { name: "Adding 1 of 2…" })
-    expect(busy).toBeDisabled()
+    // Disabled, yet it keeps focus rather than dropping it to the page.
+    expect(busy).toHaveAttribute("aria-disabled", "true")
+    expect(document.activeElement).toBe(busy)
+    expect(within(dlg).getAllByText("Adding 1 of 2…")).toHaveLength(2)
     expect(within(dlg).getByRole("button", { name: "Cancel" })).toBeDisabled()
     await user.keyboard("{Escape}")
     expect(screen.getByRole("dialog", { name: "Add models" })).toBe(dlg)
@@ -502,7 +527,10 @@ describe("Add models: never overwrites, never half-finishes", () => {
     // The 409 below only simulates a refusal; the router itself has no create-only guard.
     const or = await demoFetch<{ models: ProviderModel[] }>("GET", "/api/providers/openrouter/models")
     const pro = or.models.find((m) => m.id === "deepseek/deepseek-v4.1-pro")!
+    // The routes list stays as it was before the add, so only the dialog's own record can mark the second API's row.
+    const frozen = await demoFetch<ModelsListResponse>("GET", "/api/models")
     calls = stubFetchWithDemo({
+      "GET /api/models": frozen,
       "GET /api/providers/anthropic-api/models": { provider_id: "anthropic-api", models: [pro], cached: false, fetched_at: new Date().toISOString() },
       "PUT /api/models/qwen%2Fqwen-4-coder": reply(409, { error: { type: "conflict", message: "simulated refusal" } }),
     })
@@ -522,7 +550,11 @@ describe("Add models: never overwrites, never half-finishes", () => {
     await user.type(search, "v4.1 pro")
     const rows = within(await listbox(dlg)).getAllByRole("option")
     expect(rows).toHaveLength(2)
-    for (const r of rows) expect(r).toHaveAttribute("aria-disabled", "true")
+    for (const r of rows) {
+      expect(r).toHaveAttribute("aria-disabled", "true")
+      expect(r).toHaveAttribute("aria-selected", "false")
+      expect(r).toHaveAccessibleName(/, Added$/)
+    }
   })
 
   test("with no enabled custom API it points to Accounts", async () => {

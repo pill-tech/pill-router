@@ -210,7 +210,7 @@ describe("discovered routes", () => {
     await waitFor(() => expect(lists()).toBeGreaterThan(before))
   })
 
-  test("New route only refuses names that already have an explicit route", async () => {
+  test("New route refuses a name that already has a route", async () => {
     calls = stubFetchWithDemo()
     const user = userEvent.setup()
     render(<Routes />)
@@ -220,6 +220,25 @@ describe("discovered routes", () => {
     await user.type(within(dlg).getByLabelText("Model name"), "claude-opus-5-5")
     await user.click(within(dlg).getByRole("button", { name: "Create" }))
     expect(await within(dlg).findByRole("alert")).toHaveTextContent("A route with that name already exists")
+    expect(calls.some((c) => c.method === "PUT")).toBe(false)
+  })
+
+  test("New route refuses an alias or a discovered name too: creating it would replace what clients call", async () => {
+    calls = stubFetchWithDemo()
+    const user = userEvent.setup()
+    render(<Routes />)
+    await tiersOf("claude-opus-5-5")
+    const list = await demoFetch<ModelsListResponse>("GET", "/api/models")
+    const discovered = list.models.find((m) => m.source === "discovered")!.model
+    await user.click(screen.getByRole("button", { name: "New route" }))
+    const dlg = await screen.findByRole("dialog")
+    const name = within(dlg).getByLabelText("Model name")
+    for (const taken of ["opus", discovered]) {
+      await user.clear(name)
+      await user.type(name, taken)
+      await user.click(within(dlg).getByRole("button", { name: "Create" }))
+      expect(await within(dlg).findByRole("alert")).toHaveTextContent("That name is already routed")
+    }
     expect(calls.some((c) => c.method === "PUT")).toBe(false)
   })
 })

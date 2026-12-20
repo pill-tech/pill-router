@@ -129,6 +129,20 @@ export function rowWindow(scrollTop: number, viewport: number, rowHeight: number
   return [Math.max(0, first - overscan), Math.min(count, first + seen + 1 + overscan)]
 }
 
+/** Whether focus arriving on the list came from the keyboard (or script after a key), so it may scroll the list. */
+export function revealsOnFocus(el: Pick<Element, "matches">): boolean {
+  try {
+    return el.matches(":focus-visible")
+  } catch {
+    return false
+  }
+}
+
+const selectedText = () => (typeof window === "undefined" ? "" : (window.getSelection()?.toString() ?? ""))
+
+/** A press made a text selection of its own (dragging across an id to copy it), so its click is not a pick. */
+export const pressSelectedText = (atPress: string, atClick: string) => atClick !== "" && atClick !== atPress
+
 const plural = (n: number, one: string, many = `${one}s`) => `${n.toLocaleString()} ${n === 1 ? one : many}`
 
 /** Before the list has a size of its own (or in tests), it renders this many pixels of rows. */
@@ -450,6 +464,9 @@ function AddModelsBody({
           ))}
         </ul>
       ) : null}
+      <p className="sr-only" aria-live="polite">
+        {progress ? label : ""}
+      </p>
       <div className="am-meta" aria-live="polite">
         {countText ? <span>{countText}</span> : null}
         {picks.length > 0 ? (
@@ -501,7 +518,13 @@ function AddModelsBody({
         </div>
       ) : null}
       <div className="dlg-actions">
-        <Button className="btn btn-inv" disabled={picks.length === 0 || busy || !!blocked} onClick={() => void submit()}>
+        <Button
+          className="btn btn-inv"
+          disabled={picks.length === 0 || busy || !!blocked}
+          // Keeps focus on the button while it reads "Adding N of M…", so it isn't dropped to the page.
+          focusableWhenDisabled={busy}
+          onClick={() => void submit()}
+        >
           {label}
         </Button>
         <DialogClose className="btn btn-ghost" disabled={busy}>
@@ -544,8 +567,8 @@ function ModelList({
   onSearch: (typed: string | null) => void
 }) {
   const ref = useRef<HTMLDivElement>(null)
-  // A press on a row focuses the list too; that focus must not scroll back to the old active row.
-  const pressing = useRef(false)
+  // The text selected when a press began: a press that selects text (to copy an id) is not a pick.
+  const selectedAtPress = useRef("")
   const [scrollTop, setScrollTop] = useState(0)
   const [viewport, setViewport] = useState(0)
   const [rowHeight, setRowHeight] = useState(FALLBACK_ROW)
@@ -627,16 +650,11 @@ function ModelList({
       aria-activedescendant={blank ? undefined : optId(current)}
       tabIndex={blank ? undefined : 0}
       onKeyDown={blank ? undefined : onKey}
-      // Arriving from the search shows the active row wherever the list was scrolled.
-      onFocus={blank ? undefined : () => (pressing.current ? undefined : reveal(current))}
+      // Arriving by keyboard shows the active row wherever the list was scrolled. A tap or click focuses the list
+      // too (on touch, after pointerup), and must never scroll it out from under the finger.
+      onFocus={blank ? undefined : (e) => (revealsOnFocus(e.currentTarget) ? reveal(current) : undefined)}
       onPointerDown={() => {
-        pressing.current = true
-      }}
-      onPointerUp={() => {
-        pressing.current = false
-      }}
-      onPointerCancel={() => {
-        pressing.current = false
+        selectedAtPress.current = selectedText()
       }}
       onScroll={(e) => setScrollTop(e.currentTarget.scrollTop)}
     >
@@ -663,7 +681,7 @@ function ModelList({
                 role="option"
                 className="am-opt"
                 aria-label={[m.id, ...sub, row.tag].filter(Boolean).join(", ")}
-                aria-selected={on}
+                aria-selected={on && !row.tag}
                 aria-disabled={row.tag ? true : undefined}
                 aria-posinset={i + 1}
                 aria-setsize={count}
@@ -671,14 +689,13 @@ function ModelList({
                 data-first={i === 0 ? "" : undefined}
                 style={{ transform: `translateY(${i * rowHeight}px)` }}
                 onClick={() => {
-                  // Selecting an id's text to copy it is not a pick.
-                  if (window.getSelection()?.toString()) return
+                  if (pressSelectedText(selectedAtPress.current, selectedText())) return
                   onActive(i)
                   onToggle(row)
                 }}
               >
                 <span className="am-box" aria-hidden="true">
-                  {on ? <Icon name="check" size="sm" /> : null}
+                  {on && !row.tag ? <Icon name="check" size="sm" /> : null}
                 </span>
                 <span className="am-txt">
                   <span className="am-id mono" translate="no" title={m.id}>

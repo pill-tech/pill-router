@@ -58,34 +58,39 @@ export const hasCapability = (m: ProviderModel, c: Capability) => CAPABILITIES.f
 export const MAX_PATTERN_BYTES = 128
 
 /**
- * The router's discovery match: `*`-only glob, ASCII case-insensitive (`glob_match` in the core catalog), with a single
- * backtrack point so it never blows up.
+ * The router's discovery match for one pattern: `*`-only glob, ASCII case-insensitive (`glob_match` in the core
+ * catalog), with a single backtrack point so it never blows up. The pattern is encoded once; call the result per id.
  */
-export function globMatch(pattern: string, text: string): boolean {
+export function compileGlob(pattern: string): (text: string) => boolean {
   const lower = (c: number) => (c >= 65 && c <= 90 ? c + 32 : c)
-  const p = new TextEncoder().encode(pattern)
-  const t = new TextEncoder().encode(text)
-  let pi = 0
-  let ti = 0
-  let star: [number, number] | null = null
-  while (ti < t.length) {
-    if (pi < p.length && p[pi] === 42) {
-      pi++
-      star = [pi, ti]
-    } else if (pi < p.length && lower(p[pi]!) === lower(t[ti]!)) {
-      pi++
-      ti++
-    } else if (star) {
-      pi = star[0]
-      ti = star[1] + 1
-      star = [star[0], star[1] + 1]
-    } else {
-      return false
+  const enc = new TextEncoder()
+  const p = enc.encode(pattern)
+  return (text) => {
+    const t = enc.encode(text)
+    let pi = 0
+    let ti = 0
+    let star: [number, number] | null = null
+    while (ti < t.length) {
+      if (pi < p.length && p[pi] === 42) {
+        pi++
+        star = [pi, ti]
+      } else if (pi < p.length && lower(p[pi]!) === lower(t[ti]!)) {
+        pi++
+        ti++
+      } else if (star) {
+        pi = star[0]
+        ti = star[1] + 1
+        star = [star[0], star[1] + 1]
+      } else {
+        return false
+      }
     }
+    for (; pi < p.length; pi++) if (p[pi] !== 42) return false
+    return true
   }
-  for (; pi < p.length; pi++) if (p[pi] !== 42) return false
-  return true
 }
+
+export const globMatch = (pattern: string, text: string) => compileGlob(pattern)(text)
 
 /**
  * Why a model id can't go into a provider's Include list as typed (comma separated, each kept by the router as a

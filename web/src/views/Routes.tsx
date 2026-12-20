@@ -444,12 +444,15 @@ export async function addRoutes(
 
 function NewRoute({
   existing,
+  routed,
   providers,
   seed,
   onSeedUsed,
   onCreated,
 }: {
   existing: string[]
+  /** Every name a client can already call (routes, discovered models, aliases): a new route must not replace one. */
+  routed: ReadonlySet<string>
   providers: ApiProvider[]
   seed: NewRouteSeed | null
   onSeedUsed: () => void
@@ -584,6 +587,10 @@ function NewRoute({
                 if (blocked) return
                 if (existing.includes(clean)) {
                   setError("A route with that name already exists")
+                  return
+                }
+                if (routed.has(clean)) {
+                  setError("That name is already routed")
                   return
                 }
                 const tier = newTier(first as TierKind)
@@ -997,7 +1004,9 @@ export function Routes() {
   }, [addParam, providerParam, providersReady, routesReady])
   const explicit = useMemo(() => models.filter((m) => entrySource(m) === "explicit").map((m) => m.model), [models])
   const enabledApis = useMemo(() => provs.filter((p) => p.enabled), [provs])
-  const taken = useMemo(() => routeTaken(routedNames(models)), [models])
+  const routedList = useMemo(() => routedNames(models), [models])
+  const routedSet = useMemo(() => new Set(routedList), [routedList])
+  const taken = useMemo(() => routeTaken(routedList), [routedList])
   const routed = useCallback((p: ApiProvider, id: string) => (taken(p, id) ? "Routed" : null), [taken])
   useEffect(stopEditing, [model])
   useEffect(() => {
@@ -1085,6 +1094,7 @@ export function Routes() {
             ) : null}
             <NewRoute
               existing={explicit}
+              routed={routedSet}
               providers={provs}
               seed={newSeed}
               onSeedUsed={() => setNewSeed(null)}

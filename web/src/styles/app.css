@@ -3955,6 +3955,7 @@ pre.snippet {
   font-size: 13px;
   line-height: 18px;
   cursor: pointer;
+  -webkit-user-select: none;
   user-select: none;
 }
 .am-opt[data-first] {
@@ -4009,6 +4010,7 @@ pre.snippet {
   text-overflow: ellipsis;
 }
 .am-id {
+  -webkit-user-select: text;
   user-select: text;
   cursor: text;
 }
@@ -4070,9 +4072,9 @@ pre.snippet {
     align-items: stretch;
   }
 }
-/* Short screens (a phone on its side, a laptop zoomed in): the whole dialog scrolls and the list keeps a bounded
-   height, so Add and Cancel are always reachable. */
-@media (max-height: 560px) {
+/* Short, wide screens (a phone on its side, a laptop zoomed in): the whole dialog scrolls and the list keeps a
+   bounded height, so Add and Cancel are always reachable. A portrait phone with its keyboard up keeps the full sheet. */
+@media (max-height: 560px) and (min-width: 641px) {
   [data-slot="dialog-content"].am,
   [data-slot="dialog-content"].am:has(input:focus, textarea:focus, select:focus) {
     height: auto;
