@@ -724,7 +724,7 @@ struct RoutedSession {
 
 impl RoutedSession {
     /// `ctx`'s connection owns this session from now on (its agent->client
-    /// requests and notices go there).
+    /// requests and notices go there). Lock order: `outbox` before these.
     fn set_owner(&self, ctx: &ConnCtx) {
         *self.owner_conn.lock() = ctx.conn_id.clone();
         *self.owner_notices.lock() = ctx.notices.handle();
@@ -760,8 +760,28 @@ impl RoutedSession {
         }
     }
 
-    fn attach(&self, sink: ClientSink) {
+    /// Send a `notice` update only to a live sink whose owner connection
+    /// takes notices, decided under the outbox lock (so a re-attach never
+    /// slips in between); never backlogged, so nothing decided for one
+    /// connection is replayed to another.
+    fn emit_notice(&self, v: Value) {
         let mut ob = self.outbox.lock();
+        if !self.takes_notices() {
+            return;
+        }
+        if let Some(sink) = &ob.sink
+            && sink.send(v).is_err()
+        {
+            ob.sink = None;
+        }
+    }
+
+    /// `ctx`'s connection takes over this session with `sink`: owner first,
+    /// then the backlog flushed to it, both under the outbox lock (a notice
+    /// is decided on the new owner's opt-in from then on).
+    fn reattach(&self, sink: ClientSink, ctx: &ConnCtx) {
+        let mut ob = self.outbox.lock();
+        self.set_owner(ctx);
         while let Some(v) = ob.backlog.pop_front() {
             if sink.send(v).is_err() {
                 return;
@@ -1210,8 +1230,7 @@ impl AcpRouter {
                         .as_ref()
                         .is_some_and(|x| !x.is_closed());
                     if !attached {
-                        session.attach(s.clone());
-                        session.set_owner(ctx);
+                        session.reattach(s.clone(), ctx);
                     }
                 }
                 self.prompt_session(&session, prompt).await
@@ -1302,19 +1321,7 @@ impl AcpRouter {
     pub fn attach_owned(&self, session_id: &str, sink: ClientSink, ctx: &ConnCtx) -> bool {
         match self.owned_session(session_id, ctx) {
             Some(s) => {
-                s.attach(sink);
-                s.set_owner(ctx);
-                true
-            }
-            None => false,
-        }
-    }
-
-    /// Attach a client sink (e.g. an SSE stream) to a session, flushing any backlog.
-    pub fn attach(&self, session_id: &str, sink: ClientSink) -> bool {
-        match self.sessions.lock().get(session_id).cloned() {
-            Some(s) => {
-                s.attach(sink);
+                s.reattach(sink, ctx);
                 true
             }
             None => false,
@@ -3457,32 +3464,64 @@ fn log_notice(account_id: &str, model: &str, update: &Value) {
 }
 
 /// At most `max` characters of `text` as one plain line for a log: ANSI
-/// escape sequences dropped, other control characters (newlines included)
-/// turned into spaces.
+/// escape sequences dropped (CSI, and OSC / DCS / SOS / PM / APC with their
+/// payloads, in 7- and 8-bit forms), bidi controls dropped, other control
+/// characters (newlines included) turned into spaces.
 fn plain_line(text: &str, max: usize) -> String {
-    let mut out = String::new();
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        if out.chars().count() >= max {
-            break;
-        }
-        if c == '\u{1b}' {
-            // CSI (`ESC [ ... final`): skip to its final byte; any other
-            // escape: skip the one character after ESC.
-            if chars.next_if_eq(&'[').is_some() {
-                for f in chars.by_ref() {
-                    if ('\u{40}'..='\u{7e}').contains(&f) {
-                        break;
+    /// Skip a control string's payload up to its terminator: BEL, ST
+    /// (`ESC \`, U+009C) or the end of the text.
+    fn skip_string(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+        while let Some(c) = chars.next() {
+            match c {
+                '\u{7}' | '\u{9c}' => return,
+                '\u{1b}' => {
+                    if chars.next_if_eq(&'\\').is_some() {
+                        return;
                     }
                 }
-            } else {
-                chars.next();
+                _ => {}
             }
-            continue;
         }
-        out.push(if c.is_control() { ' ' } else { c });
+    }
+    fn skip_csi(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+        for f in chars.by_ref() {
+            if ('\u{40}'..='\u{7e}').contains(&f) {
+                break;
+            }
+        }
+    }
+    let mut out = String::new();
+    let mut count = 0;
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if count >= max {
+            break;
+        }
+        match c {
+            '\u{1b}' => match chars.next() {
+                Some('[') => skip_csi(&mut chars),
+                Some(']' | 'P' | 'X' | '^' | '_') => skip_string(&mut chars),
+                _ => {}
+            },
+            '\u{9b}' => skip_csi(&mut chars),
+            '\u{90}' | '\u{98}' | '\u{9d}' | '\u{9e}' | '\u{9f}' => skip_string(&mut chars),
+            c if is_bidi_control(c) => {}
+            c => {
+                out.push(if c.is_control() { ' ' } else { c });
+                count += 1;
+            }
+        }
     }
     out
+}
+
+/// Unicode `Cf` bidi controls (marks, embeddings, overrides, isolates): a
+/// log line holding one can display reordered.
+fn is_bidi_control(c: char) -> bool {
+    matches!(
+        c,
+        '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+    )
 }
 
 /// A `config_option_update` on a session whose speed the router set says it
@@ -3551,11 +3590,8 @@ async fn forward_events(
                         // sent on only to a client that declared notices.
                         drop(st);
                         log_notice(&gate.account_id, &sess.model, &update);
-                        if !sess.takes_notices() {
-                            continue;
-                        }
                         params["sessionId"] = json!(sess.id);
-                        sess.emit(Message::notification(&method, params).to_value());
+                        sess.emit_notice(Message::notification(&method, params).to_value());
                         continue;
                     }
                     if gate.speed_watch
@@ -3681,9 +3717,155 @@ mod tests {
             plain_line("\u{1b}[31mFast\u{1b}[0m mode\nturned\toff\u{7}", 200),
             "Fast mode turned off "
         );
-        assert_eq!(plain_line("a\u{1b}]x", 200), "ax");
         assert_eq!(plain_line(&"é".repeat(300), 200).chars().count(), 200);
         assert_eq!(plain_line("", 200), "");
+    }
+
+    #[test]
+    fn logged_notice_text_drops_osc_and_other_control_strings() {
+        // OSC payloads (a window title, an OSC 8 hyperlink target) go with
+        // their introducer, whether BEL, ST or the end of text ends them.
+        assert_eq!(plain_line("a\u{1b}]0;title\u{7}b", 200), "ab");
+        assert_eq!(
+            plain_line("\u{1b}]8;;https://x.test\u{1b}\\link\u{1b}]8;;\u{1b}\\ off", 200),
+            "link off"
+        );
+        assert_eq!(plain_line("a\u{1b}]x", 200), "a");
+        assert_eq!(plain_line("a\u{9d}0;t\u{9c}b", 200), "ab");
+        assert_eq!(plain_line("a\u{1b}Pq#0\u{1b}\\b", 200), "ab");
+        assert_eq!(plain_line("a\u{9b}31mb", 200), "ab");
+        // Any other escape drops one character, as before.
+        assert_eq!(plain_line("a\u{1b}=b", 200), "ab");
+    }
+
+    #[test]
+    fn logged_notice_text_drops_bidi_controls() {
+        assert_eq!(
+            plain_line("Fast \u{202e}ffo\u{202c} mode\u{2066}x\u{2069}\u{200f}\u{61c}", 200),
+            "Fast ffo modex"
+        );
+        for c in ['\u{202a}', '\u{202b}', '\u{202d}', '\u{2067}', '\u{2068}', '\u{200e}'] {
+            assert_eq!(plain_line(&format!("a{c}b"), 200), "ab", "{:?}", c);
+        }
+        // Dropped characters do not count toward the bound.
+        assert_eq!(plain_line(&"\u{202e}a".repeat(10), 5), "aaaaa");
+    }
+
+    /// An interactive session owned by `owner`, with `sink` attached.
+    fn session_owned_by(owner: &ConnCtx, sink: Option<ClientSink>) -> RoutedSession {
+        RoutedSession {
+            id: "pr-test".into(),
+            model: "m".into(),
+            requested_model: "m".into(),
+            cwd: String::new(),
+            mcp_servers: Value::Null,
+            session_key: None,
+            pinned: false,
+            dynamic_route: false,
+            harness_rejections: AtomicUsize::new(0),
+            candidates: Mutex::new(VecDeque::new()),
+            binding: tokio::sync::Mutex::new(None),
+            current: Mutex::new(None),
+            served_by: Mutex::new(None),
+            outbox: Mutex::new(Outbox {
+                sink,
+                backlog: VecDeque::new(),
+            }),
+            last_used: Mutex::new(Instant::now()),
+            last_error: Mutex::new(None),
+            owner_conn: Mutex::new(owner.conn_id.clone()),
+            owner_notices: Mutex::new(owner.notices.handle()),
+            owner_key: None,
+            headless: false,
+            speed: None,
+            speed_used: Mutex::new(None),
+            history: Mutex::new(Vec::new()),
+            turn_text: Mutex::new(String::new()),
+            _scratch: None,
+        }
+    }
+
+    fn conn(declares_notices: bool) -> ConnCtx {
+        let ctx = ConnCtx::connection("ws", CallerIdentity::default());
+        note_client_notices(
+            &ctx,
+            &json!({"clientCapabilities": {"session":
+                {"notices": if declares_notices { json!({}) } else { Value::Null }}}}),
+        );
+        ctx
+    }
+
+    fn update(kind: &str) -> Value {
+        json!({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "pr-test",
+            "update": {"sessionUpdate": kind, "title": "Fast mode turned off"}}})
+    }
+
+    fn drain(rx: &mut mpsc::UnboundedReceiver<Value>) -> Vec<String> {
+        std::iter::from_fn(|| rx.try_recv().ok())
+            .map(|m| m["params"]["update"]["sessionUpdate"].as_str().unwrap_or_default().to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn a_detached_sessions_notice_never_reaches_the_connection_that_reattaches() {
+        // The declared owner's writer died before its reader noticed: the
+        // sink is gone but the connection (and its opt-in) still lives.
+        let a = conn(true);
+        let (tx, rx) = mpsc::unbounded_channel();
+        let s = session_owned_by(&a, Some(tx));
+        drop(rx);
+        assert!(s.takes_notices());
+        s.emit_notice(update("notice"));
+        s.emit(update("agent_message_chunk"));
+        assert_eq!(s.outbox.lock().backlog.len(), 1, "only the chunk waits");
+        // An undeclared connection's `session/prompt` takes it over: the
+        // backlog reaches it, the notice never does.
+        let b = conn(false);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        s.reattach(tx, &b);
+        assert_eq!(drain(&mut rx), ["agent_message_chunk"]);
+        assert_eq!(*s.owner_conn.lock(), b.conn_id);
+        // Nor would a declared one get it replayed.
+        let (tx, rx) = mpsc::unbounded_channel();
+        let s = session_owned_by(&a, Some(tx));
+        drop(rx);
+        s.emit_notice(update("notice"));
+        let c = conn(true);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        s.reattach(tx, &c);
+        assert!(drain(&mut rx).is_empty());
+        drop(a);
+    }
+
+    #[test]
+    fn a_reattached_session_decides_notices_on_the_new_owners_opt_in() {
+        // Declared old owner, undeclared new one: no notice.
+        let a = conn(true);
+        let (tx, rx) = mpsc::unbounded_channel();
+        let s = session_owned_by(&a, Some(tx));
+        drop(rx);
+        let b = conn(false);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        s.reattach(tx, &b);
+        assert!(!s.takes_notices());
+        s.emit_notice(update("notice"));
+        s.emit(update("agent_message_chunk"));
+        assert_eq!(drain(&mut rx), ["agent_message_chunk"]);
+        // Undeclared old owner, declared new one: the notice goes through.
+        let (tx, rx) = mpsc::unbounded_channel();
+        let s = session_owned_by(&b, Some(tx));
+        drop(rx);
+        s.emit_notice(update("notice"));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        s.reattach(tx, &a);
+        assert!(s.takes_notices());
+        s.emit_notice(update("notice"));
+        assert_eq!(drain(&mut rx), ["notice"]);
+        // With no live sink, a notice is dropped, never backlogged.
+        drop(rx);
+        s.emit_notice(update("notice"));
+        assert!(s.outbox.lock().sink.is_none());
+        assert!(s.outbox.lock().backlog.is_empty());
     }
 
     #[test]
