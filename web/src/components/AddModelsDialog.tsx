@@ -395,7 +395,7 @@ function AddModelsBody({
       />
       {failed.length > 0 ? (
         <div className="am-failed" role="alert">
-          <p>Couldn't add {plural(failed.length, "model")}:</p>
+          <p className="inline-err">Couldn't add {plural(failed.length, "model")}:</p>
           <ul>
             {failed.map((f) => (
               <li key={f.model}>
@@ -554,6 +554,7 @@ function ModelList({
                 id={`am-opt-${i}`}
                 role="option"
                 className="am-opt"
+                aria-label={[m.id, ...sub, row.taken ? takenLabel : null].filter(Boolean).join(", ")}
                 aria-selected={on}
                 aria-disabled={row.taken || undefined}
                 aria-posinset={i + 1}

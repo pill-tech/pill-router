@@ -303,7 +303,7 @@ describe("Add models dialog", () => {
     expect(await within(dlg).findByText("OpenRouter: Its key was rejected.", undefined, { timeout: 5000 })).toBeInTheDocument()
     expect(await within(dlg).findByText("OpenAI API can't list its models here.")).toBeInTheDocument()
     const list = await listbox(dlg)
-    expect(within(list).getByRole("option", { name: /^claude-haiku-5 / })).toBeInTheDocument()
+    expect(within(list).getByRole("option", { name: "claude-haiku-5, Claude Haiku 5, Anthropic API" })).toBeInTheDocument()
     expect(dlg.textContent).not.toMatch(JARGON)
     await user.click(within(dlg).getByRole("button", { name: "Refresh models from OpenRouter" }))
     await waitFor(() => expect(modelLists().map((c) => c.url)).toContain("/api/providers/openrouter/models?refresh=1"))

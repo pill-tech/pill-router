@@ -4022,7 +4022,6 @@ pre.snippet {
 }
 .am-failed p {
   margin: 0 0 4px;
-  color: var(--sigtx);
 }
 .am-failed ul {
   display: grid;
