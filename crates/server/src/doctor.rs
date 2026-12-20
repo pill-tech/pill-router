@@ -7,8 +7,9 @@ use chrono::{DateTime, Utc};
 use pill_router_core::Database;
 use pill_router_core::catalog::DiscoveredModel;
 use pill_router_core::harness_offer::check_harness_models;
+use pill_router_core::layout::MASTER_KEY_FILE;
 use pill_router_core::storage::{DataDirLock, LOCK_FILE};
-use pill_router_core::vault::KeySource;
+use pill_router_core::vault::{KEYCHAIN_SERVICE, KeychainHook, KeychainLookup, SystemKeychain};
 use pill_router_core::{CoreError, MasterKey, RouterConfig, SubscriptionProvider};
 
 #[derive(Debug, Serialize)]
@@ -162,60 +163,150 @@ fn lock_check(data_dir: &Path) -> Check {
     }
 }
 
-/// Where the master key comes from. Reads only an existing key source; an
-/// unreadable key path is a warning, never "will be created".
-fn vault_check(cfg: &RouterConfig, data_dir: &Path, env_key: Option<String>) -> Check {
+/// A keyfile path as the doctor found it. Looked at and read only: no
+/// path here is ever created or written.
+#[derive(Debug, PartialEq)]
+enum Keyfile {
+    Missing,
+    /// A symlink whose target is gone.
+    Dangling,
+    /// Present, `0600` (unix) and decodes to a 32-byte key.
+    Valid,
+    /// Present but the router would refuse it (mode or encoding). Carries
+    /// the path and why, never the contents.
+    Invalid(String),
+    /// Could not be looked at or read (e.g. permission denied). Carries the
+    /// path and the error kind.
+    Unreadable(String),
+}
+
+fn unreadable(path: &Path, e: &std::io::Error) -> Keyfile {
+    Keyfile::Unreadable(format!("could not read {}: {}", path.display(), e.kind()))
+}
+
+/// Read and decode the keyfile at `path` with no create path: a file that
+/// is gone by the time it is read (e.g. a starting router just moved it)
+/// is `Missing`, never replaced. Mirrors the router's checks on an
+/// existing keyfile (`0600`, 32 bytes as base64 or hex).
+fn probe_keyfile(path: &Path) -> Keyfile {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Keyfile::Missing,
+        Err(e) => return unreadable(path, &e),
+    }
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => zeroize::Zeroizing::new(text),
+        // The entry itself is there (or was): a dangling symlink, or a file
+        // that went away between the two looks.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return match std::fs::symlink_metadata(path) {
+                Ok(_) => Keyfile::Dangling,
+                Err(_) => Keyfile::Missing,
+            };
+        }
+        Err(e) => return unreadable(path, &e),
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        match std::fs::metadata(path) {
+            Ok(m) => {
+                let mode = m.permissions().mode() & 0o777;
+                if mode & 0o077 != 0 {
+                    return Keyfile::Invalid(format!(
+                        "keyfile {} must be 0600 (found {mode:o})",
+                        path.display()
+                    ));
+                }
+            }
+            Err(e) => return unreadable(path, &e),
+        }
+    }
+    match MasterKey::decode(&text).map(zeroize::Zeroizing::new) {
+        Ok(_) => Keyfile::Valid,
+        Err(e) => Keyfile::Invalid(format!("keyfile {}: {e}", path.display())),
+    }
+}
+
+/// Where the master key comes from, in the router's order
+/// (`MasterKey::load`): `PILL_ROUTER_MASTER_KEY`, then the OS keychain when
+/// `keychain` is given (`vault.use_keychain`), then the keyfile. Reads only:
+/// nothing is created in the keychain or on disk, and no key material
+/// reaches the detail. An unreadable key path is a warning, never "will be
+/// generated".
+fn vault_check(
+    data_dir: &Path,
+    env_key: Option<String>,
+    keychain: Option<&dyn KeychainHook>,
+) -> Check {
     const NAME: &str = "vault_key";
-    if let Some(v) = env_key.filter(|v| !v.trim().is_empty()) {
-        return match MasterKey::decode(&v) {
+    let env_key = env_key.map(zeroize::Zeroizing::new);
+    if let Some(v) = env_key.as_ref().filter(|v| !v.trim().is_empty()) {
+        return match MasterKey::decode(v).map(zeroize::Zeroizing::new) {
             Ok(_) => check(NAME, true, "from PILL_ROUTER_MASTER_KEY"),
             Err(e) => check(NAME, false, e.to_string()),
         };
     }
-    let layout = pill_router_core::layout::DataLayout::of(data_dir);
-    // Pre-layout location second; moved into `private/` on next start.
-    let mut keyfile = None;
-    for candidate in [layout.master_key_path(), data_dir.join("master.key")] {
-        // `NotFound` is "no"; any other failure (e.g. permission denied) is
-        // an error, never a silent "no".
-        match candidate.try_exists() {
-            Ok(true) => {
-                keyfile = Some(candidate);
-                break;
+    let private = pill_router_core::layout::DataLayout::of(data_dir).master_key_path();
+    // Pre-layout location; moved into `private/` on next start.
+    let legacy = data_dir.join(MASTER_KEY_FILE);
+    if let Some(kc) = keychain {
+        let mut detail = match kc.get(KEYCHAIN_SERVICE) {
+            Ok(KeychainLookup::Found(v)) => {
+                let v = zeroize::Zeroizing::new(v);
+                match MasterKey::decode(&v).map(zeroize::Zeroizing::new) {
+                    Ok(_) => "OS keychain".to_string(),
+                    Err(e) => return check(NAME, false, format!("OS keychain: {e}")),
+                }
             }
-            Ok(false) => {}
-            Err(e) => {
-                return warning(
-                    NAME,
-                    format!("could not read {}: {}", candidate.display(), e.kind()),
-                );
+            Ok(KeychainLookup::NotFound) => {
+                "OS keychain (no key yet; created on first start)".to_string()
             }
+            // The router fails closed on these too.
+            Err(e) => return check(NAME, false, format!("OS keychain: {e}")),
+        };
+        // A keyfile is never read in keychain mode: mention it, nothing more.
+        if let Some(stray) = [&private, &legacy]
+            .into_iter()
+            .find(|p| std::fs::symlink_metadata(p).is_ok())
+        {
+            detail.push_str(&format!(" · keyfile {} is not used", stray.display()));
+        }
+        return check(NAME, true, detail);
+    }
+    let mut at = &private;
+    let mut found = probe_keyfile(at);
+    if found == Keyfile::Missing {
+        at = &legacy;
+        found = probe_keyfile(at);
+        if found == Keyfile::Missing {
+            // A router starting between the two looks moves the legacy
+            // file into `private/`: look there once more.
+            at = &private;
+            found = probe_keyfile(at);
         }
     }
-    if let Some(keyfile) = keyfile {
-        return match MasterKey::load(keyfile.parent().unwrap_or(data_dir), None, None) {
-            Ok(k) => {
-                let src = match k.source() {
-                    KeySource::Keyfile(p) => format!("keyfile {}", p.display()),
-                    other => format!("{other:?}"),
-                };
-                check(NAME, true, src)
-            }
-            Err(e) => check(NAME, false, e.to_string()),
-        };
-    }
-    if cfg.vault.use_keychain {
-        check(
-            NAME,
-            true,
-            "OS keychain (created on first start if missing)",
-        )
-    } else {
-        check(
+    match found {
+        Keyfile::Missing => check(
             NAME,
             true,
             "keyfile will be generated (0600) on first start",
-        )
+        ),
+        Keyfile::Valid if at == &legacy => check(
+            NAME,
+            true,
+            format!(
+                "keyfile {} (moved into private/ on next start)",
+                at.display()
+            ),
+        ),
+        Keyfile::Valid => check(NAME, true, format!("keyfile {}", at.display())),
+        Keyfile::Dangling => warning(
+            NAME,
+            format!("{} is a symlink to a missing file", at.display()),
+        ),
+        Keyfile::Unreadable(detail) => warning(NAME, detail),
+        Keyfile::Invalid(detail) => check(NAME, false, detail),
     }
 }
 
@@ -265,7 +356,12 @@ pub fn run(config_path: Option<&Path>) -> Vec<Check> {
 
     out.push(lock_check(&data_dir));
     let env_key = std::env::var(pill_router_core::vault::MASTER_KEY_ENV).ok();
-    out.push(vault_check(&cfg, &data_dir, env_key));
+    let system_keychain = SystemKeychain;
+    let keychain = cfg
+        .vault
+        .use_keychain
+        .then_some(&system_keychain as &dyn KeychainHook);
+    out.push(vault_check(&data_dir, env_key, keychain));
 
     for provider in SubscriptionProvider::ALL {
         let used = cfg.accounts.iter().any(|a| a.provider == provider);
@@ -307,6 +403,9 @@ pub fn run(config_path: Option<&Path>) -> Vec<Check> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pill_router_core::CoreResult;
+    use pill_router_core::vault::KeySource;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
     fn doctor_runs_on_defaults_and_bad_config() {
@@ -522,76 +621,290 @@ target = {{ kind = \"subscription_pool\", provider = \"antigravity\", accounts =
         ignored
     }
 
-    fn no_keyfile_cfg() -> RouterConfig {
-        let mut cfg = RouterConfig::default();
-        cfg.vault.use_keychain = false;
-        cfg
+    /// A test keychain: answers `get` as told and counts the calls.
+    /// `create` must never be reached from the doctor.
+    enum Answer {
+        Found(String),
+        NotFound,
+        Fails,
+    }
+
+    struct FakeKeychain {
+        answer: Answer,
+        gets: AtomicUsize,
+    }
+
+    impl FakeKeychain {
+        fn new(answer: Answer) -> Self {
+            Self {
+                answer,
+                gets: AtomicUsize::new(0),
+            }
+        }
+
+        fn gets(&self) -> usize {
+            self.gets.load(Ordering::SeqCst)
+        }
+    }
+
+    impl KeychainHook for FakeKeychain {
+        fn get(&self, service: &str) -> CoreResult<KeychainLookup> {
+            assert_eq!(service, KEYCHAIN_SERVICE);
+            self.gets.fetch_add(1, Ordering::SeqCst);
+            match &self.answer {
+                Answer::Found(v) => Ok(KeychainLookup::Found(v.clone())),
+                Answer::NotFound => Ok(KeychainLookup::NotFound),
+                Answer::Fails => Err(CoreError::Vault(
+                    "keychain lookup failed (security exit 51)".into(),
+                )),
+            }
+        }
+
+        fn create(&self, _service: &str, _value: &str) -> CoreResult<()> {
+            panic!("the doctor must never create a keychain item");
+        }
+    }
+
+    /// A well-formed test key (32 bytes as hex), not a real one.
+    fn test_key() -> String {
+        "11".repeat(32)
+    }
+
+    /// The `private/master.key` the router itself would write.
+    fn router_keyfile(data_dir: &Path) -> PathBuf {
+        let private = data_dir.join("private");
+        std::fs::create_dir_all(&private).unwrap();
+        let key = MasterKey::load(&private, None, None).unwrap();
+        let KeySource::Keyfile(path) = key.source() else {
+            panic!("{:?}", key.source())
+        };
+        assert_eq!(path, &private.join(MASTER_KEY_FILE));
+        path.clone()
     }
 
     #[test]
     fn vault_check_reports_each_key_source() {
         let dir = tempfile::tempdir().unwrap();
-        let mut cfg = no_keyfile_cfg();
-        let c = vault_check(&cfg, dir.path(), None);
+        let c = vault_check(dir.path(), None, None);
         assert!(c.ok && !c.warn, "{c:?}");
         assert_eq!(c.detail, "keyfile will be generated (0600) on first start");
-        cfg.vault.use_keychain = true;
-        let c = vault_check(&cfg, dir.path(), Some("  ".into()));
-        assert!(c.ok && !c.warn, "{c:?}");
-        assert_eq!(c.detail, "OS keychain (created on first start if missing)");
 
-        let c = vault_check(&cfg, dir.path(), Some("not a key".into()));
+        // A blank env value falls through to the keychain.
+        let kc = FakeKeychain::new(Answer::NotFound);
+        let c = vault_check(dir.path(), Some("  ".into()), Some(&kc));
+        assert!(c.ok && !c.warn, "{c:?}");
+        assert_eq!(c.detail, "OS keychain (no key yet; created on first start)");
+        assert_eq!(kc.gets(), 1);
+        let kc = FakeKeychain::new(Answer::Found(test_key()));
+        let c = vault_check(dir.path(), None, Some(&kc));
+        assert!(c.ok && !c.warn, "{c:?}");
+        assert_eq!(c.detail, "OS keychain");
+
+        let c = vault_check(dir.path(), Some("not a key".into()), None);
         assert!(!c.ok, "{c:?}");
-
-        cfg.vault.use_keychain = false;
-        drop(Database::open(dir.path()).unwrap());
-        let key = MasterKey::load(&dir.path().join("private"), None, None).unwrap();
-        let c = vault_check(&cfg, dir.path(), None);
+        let c = vault_check(dir.path(), Some(test_key()), None);
         assert!(c.ok && !c.warn, "{c:?}");
-        let KeySource::Keyfile(path) = key.source() else {
-            panic!("{:?}", key.source())
-        };
+        assert_eq!(c.detail, "from PILL_ROUTER_MASTER_KEY");
+
+        let path = router_keyfile(dir.path());
+        let c = vault_check(dir.path(), None, None);
+        assert!(c.ok && !c.warn, "{c:?}");
         assert_eq!(c.detail, format!("keyfile {}", path.display()));
+
+        // A pre-layout keyfile is still found, and said to move.
+        let legacy = dir.path().join(MASTER_KEY_FILE);
+        std::fs::rename(&path, &legacy).unwrap();
+        let c = vault_check(dir.path(), None, None);
+        assert!(c.ok && !c.warn, "{c:?}");
+        assert_eq!(
+            c.detail,
+            format!(
+                "keyfile {} (moved into private/ on next start)",
+                legacy.display()
+            )
+        );
+    }
+
+    /// Env, then the keychain when on, then the keyfile: the order
+    /// `MasterKey::load` uses, so the doctor names the key the router uses.
+    #[test]
+    fn vault_check_follows_the_router_precedence() {
+        let dir = tempfile::tempdir().unwrap();
+        let keyfile = router_keyfile(dir.path());
+        let kc = FakeKeychain::new(Answer::Found(test_key()));
+
+        // Env first: the keychain is not even asked.
+        let c = vault_check(dir.path(), Some(test_key()), Some(&kc));
+        assert!(c.ok && !c.warn, "{c:?}");
+        assert_eq!(c.detail, "from PILL_ROUTER_MASTER_KEY");
+        let c = vault_check(dir.path(), Some("not a key".into()), Some(&kc));
+        assert!(!c.ok, "{c:?}");
+        assert_eq!(kc.gets(), 0);
+
+        // Keychain mode with a stray keyfile: the keychain, as the router.
+        let c = vault_check(dir.path(), None, Some(&kc));
+        assert!(c.ok && !c.warn, "{c:?}");
+        assert_eq!(
+            c.detail,
+            format!("OS keychain · keyfile {} is not used", keyfile.display())
+        );
+        assert_eq!(kc.gets(), 1);
+        let used = MasterKey::load(&dir.path().join("private"), None, Some(&kc)).unwrap();
+        assert_eq!(used.source(), &KeySource::Keychain);
+
+        let kc = FakeKeychain::new(Answer::NotFound);
+        let c = vault_check(dir.path(), None, Some(&kc));
+        assert!(c.ok && !c.warn, "{c:?}");
+        assert_eq!(
+            c.detail,
+            format!(
+                "OS keychain (no key yet; created on first start) · keyfile {} is not used",
+                keyfile.display()
+            )
+        );
+
+        // A failing keychain fails closed, like the router: the keyfile is
+        // no fallback.
+        let kc = FakeKeychain::new(Answer::Fails);
+        let c = vault_check(dir.path(), None, Some(&kc));
+        assert!(!c.ok, "{c:?}");
+        assert_eq!(
+            c.detail,
+            "OS keychain: vault error: keychain lookup failed (security exit 51)"
+        );
+
+        // A keychain value that does not decode fails without showing it.
+        let kc = FakeKeychain::new(Answer::Found("not-a-key-value".into()));
+        let c = vault_check(dir.path(), None, Some(&kc));
+        assert!(!c.ok, "{c:?}");
+        assert!(c.detail.starts_with("OS keychain: "), "{}", c.detail);
+        assert!(!c.detail.contains("not-a-key-value"), "{}", c.detail);
+
+        // Keychain off: the keyfile.
+        let c = vault_check(dir.path(), None, None);
+        assert!(c.ok && !c.warn, "{c:?}");
+        assert_eq!(c.detail, format!("keyfile {}", keyfile.display()));
+    }
+
+    /// The doctor reads the keyfile itself and has no create path: a
+    /// missing keyfile (e.g. one a starting router just moved) is reported
+    /// as missing and nothing is written.
+    #[test]
+    fn vault_check_never_creates_a_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let private = dir.path().join("private");
+        let keyfile = private.join(MASTER_KEY_FILE);
+        for _ in 0..2 {
+            let c = vault_check(dir.path(), None, None);
+            assert!(c.ok && !c.warn, "{c:?}");
+            assert_eq!(c.detail, "keyfile will be generated (0600) on first start");
+        }
+        assert!(!private.exists(), "the doctor made {}", private.display());
+        assert_eq!(probe_keyfile(&keyfile), Keyfile::Missing);
+
+        std::fs::create_dir_all(&private).unwrap();
+        let c = vault_check(dir.path(), None, None);
+        assert_eq!(c.detail, "keyfile will be generated (0600) on first start");
+        // `FakeKeychain::create` panics if reached.
+        let kc = FakeKeychain::new(Answer::NotFound);
+        let c = vault_check(dir.path(), None, Some(&kc));
+        assert!(c.ok, "{c:?}");
+        assert_eq!(std::fs::read_dir(&private).unwrap().count(), 0);
+        assert!(!dir.path().join(MASTER_KEY_FILE).exists());
+    }
+
+    /// A keyfile the router would refuse (mode, encoding) fails, naming the
+    /// path and why but never the contents, and is left as it was.
+    #[cfg(unix)]
+    #[test]
+    fn vault_check_fails_on_a_keyfile_the_router_refuses() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = router_keyfile(dir.path());
+        Mode::set(&path, 0o644);
+        let c = vault_check(dir.path(), None, None);
+        assert!(!c.ok, "{c:?}");
+        assert_eq!(
+            c.detail,
+            format!("keyfile {} must be 0600 (found 644)", path.display())
+        );
+        // The router refuses the same file.
+        assert!(MasterKey::load(&dir.path().join("private"), None, None).is_err());
+
+        Mode::set(&path, 0o600);
+        std::fs::write(&path, "not-a-key-value\n").unwrap();
+        let c = vault_check(dir.path(), None, None);
+        assert!(!c.ok, "{c:?}");
+        assert!(
+            c.detail
+                .starts_with(&format!("keyfile {}: ", path.display())),
+            "{}",
+            c.detail
+        );
+        assert!(!c.detail.contains("not-a-key-value"), "{}", c.detail);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "not-a-key-value\n");
+    }
+
+    /// A dangling `private/master.key` symlink is a warning, not "missing"
+    /// (the router could not create a key through it either).
+    #[cfg(unix)]
+    #[test]
+    fn vault_check_warns_on_a_dangling_keyfile_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let private = dir.path().join("private");
+        std::fs::create_dir_all(&private).unwrap();
+        let link = private.join(MASTER_KEY_FILE);
+        let target = dir.path().join("gone.key");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let c = vault_check(dir.path(), None, None);
+        assert!(c.ok && c.warn, "{c:?}");
+        assert_eq!(status_label(&c), "warn");
+        assert_eq!(
+            c.detail,
+            format!("{} is a symlink to a missing file", link.display())
+        );
+        assert!(!target.exists(), "the doctor wrote through the link");
     }
 
     /// An unreadable `private/` is a warning naming the path and the
-    /// cause, never "will be generated" or "created on first start".
+    /// cause, never "will be generated". In keychain mode the key comes
+    /// from the keychain, so `private/` says nothing about it.
     #[cfg(unix)]
     #[test]
     fn vault_check_warns_when_private_cannot_be_read() {
         let dir = tempfile::tempdir().unwrap();
         drop(Database::open(dir.path()).unwrap());
         let private = dir.path().join("private");
-        let mut cfg = no_keyfile_cfg();
+        let kc = FakeKeychain::new(Answer::Found(test_key()));
         let (plain, keychain, skipped) = {
             let _restore = Mode(&private, 0o700);
             Mode::set(&private, 0o000);
             let skipped = ignores_modes(&private);
-            let plain = vault_check(&cfg, dir.path(), None);
-            cfg.vault.use_keychain = true;
-            let keychain = vault_check(&cfg, dir.path(), None);
+            let plain = vault_check(dir.path(), None, None);
+            let keychain = vault_check(dir.path(), None, Some(&kc));
             (plain, keychain, skipped)
         };
         if skipped {
             return;
         }
-        let want = format!(
-            "could not read {}: permission denied",
-            private.join("master.key").display()
+        assert!(plain.ok && plain.warn, "{plain:?}");
+        assert_eq!(status_label(&plain), "warn");
+        assert_eq!(
+            plain.detail,
+            format!(
+                "could not read {}: permission denied",
+                private.join(MASTER_KEY_FILE).display()
+            )
         );
-        for c in [&plain, &keychain] {
-            assert!(c.ok && c.warn, "{c:?}");
-            assert_eq!(status_label(c), "warn");
-            assert_eq!(c.detail, want);
-        }
         eprintln!(
             "checked: vault_key {} · {}",
             status_label(&plain),
             plain.detail
         );
+        assert!(keychain.ok && !keychain.warn, "{keychain:?}");
+        assert_eq!(keychain.detail, "OS keychain");
         // Readable again: the plain answer is back.
-        cfg.vault.use_keychain = false;
-        let c = vault_check(&cfg, dir.path(), None);
+        let c = vault_check(dir.path(), None, None);
         assert!(c.ok && !c.warn, "{c:?}");
     }
 
