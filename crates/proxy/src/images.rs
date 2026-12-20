@@ -19,7 +19,7 @@ use crate::canonical::{
 use crate::dialect;
 use crate::engine::{
     DEFAULT_TRANSIENT_LOCK_SECS, RequestShape, auth_headers, json_response, local_retry_after,
-    reference_pricing, retry_hint, skipped_floor,
+    model_unsupported_everywhere, reference_pricing, retry_hint, skipped_floor,
 };
 use crate::state::{AccountLock, ProxyState};
 
@@ -1176,16 +1176,16 @@ pub async fn handle_images(
     let cfg: std::sync::Arc<RouterConfig> = state.config.current();
     // Resolved like the chat routes (explicit, discovered, then wildcard),
     // only after the caller's allowlist has admitted the requested name.
-    match state.router.resolve_route(&cfg, &model).map(|r| r.route) {
+    let source = match state.router.resolve_route(&cfg, &model) {
         None => return err(StatusCode::NOT_FOUND, &format!("unknown model `{model}`")),
-        Some(r) if !r.image_generation => {
+        Some(r) if !r.route.image_generation => {
             return err(
                 StatusCode::BAD_REQUEST,
                 &format!("model `{model}` is not an image generation model"),
             );
         }
-        _ => {}
-    }
+        Some(r) => r.source,
+    };
     let plan = match state.router.plan(&cfg, &model, None) {
         Ok(p) => p,
         Err(RouteError::UnknownModel(m)) => {
@@ -1199,6 +1199,31 @@ pub async fn handle_images(
                 ..
             },
         ) => {
+            // Every target refused the model itself (a harness rejection, a
+            // learned exclusion or a plan refusal) or is disabled: the same
+            // 400 as the chat routes, never a 503 no wait would end. A
+            // wildcard name every harness rejected is negative-cached and
+            // answers 404, as after an attempt.
+            if let Some(reason) =
+                model_unsupported_everywhere(skipped, &[], &std::collections::HashMap::new())
+            {
+                if source.is_wildcard()
+                    && skipped
+                        .iter()
+                        .all(|(_, why)| skip_is_harness_rejection(why))
+                {
+                    state.router.catalog().record_negative(
+                        route_model,
+                        state.router.now(),
+                        cfg.catalog.negative_cache_ttl_secs,
+                    );
+                    return err(StatusCode::NOT_FOUND, &format!("unknown model `{model}`"));
+                }
+                return err(
+                    StatusCode::BAD_REQUEST,
+                    &format!("no account in this route can use `{model}`: {reason}"),
+                );
+            }
             let mut resp = err(StatusCode::SERVICE_UNAVAILABLE, &e.client_message(&model));
             // Every skipped target counts: no request shape rules one out.
             let shape = RequestShape::default();

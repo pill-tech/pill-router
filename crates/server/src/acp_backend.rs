@@ -312,11 +312,7 @@ where
                         Some(requested) if harness_model_unknown(&message, &ids) => {
                             // Read from the harness's own words, which the
                             // client-safe message drops.
-                            let rejection = ids
-                                .iter()
-                                .map(|id| HarnessRejection::classify(&message, Some(id)))
-                                .find(|r| *r == HarnessRejection::Excluded)
-                                .unwrap_or_default();
+                            let rejection = HarnessRejection::classify(&message);
                             vec![Err(ExecError::ModelUnsupported(
                                 format!("harness does not know model `{requested}`"),
                                 rejection,
@@ -949,10 +945,11 @@ mod tests {
         )
         .collect()
         .await;
-        // "model `x` not found" reads as `model_disabled`: an exclusion.
+        // "model `x` not found" says nothing about the account (a rollout
+        // or a client-typed name): the short rejection, never an exclusion.
         let unknown = Err(ExecError::ModelUnsupported(
             "harness does not know model `claude-wild-1`".into(),
-            HarnessRejection::Excluded,
+            HarnessRejection::Rejected,
         ));
         assert_eq!(
             out,

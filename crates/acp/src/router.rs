@@ -1368,7 +1368,19 @@ impl AcpRouter {
             .plan(&cfg, &model, opts.session_key.as_ref())
             .map_err(|e| match e {
                 RouteError::UnknownModel(m) => AcpError::UnknownModel(m),
-                RouteError::NoCapacity { .. } => AcpError::NoCapacity(model.clone()),
+                // Every target's harness already refused the model (or is
+                // disabled): the same client error as the refusal itself,
+                // never a retryable "no capacity" that lasts as long as an
+                // exclusion.
+                RouteError::NoCapacity { skipped, .. } => {
+                    match HarnessRejection::of_skips(&skipped) {
+                        Some(rejection) => AcpError::ModelUnsupported(
+                            format!("harness rejected model `{model}`"),
+                            rejection,
+                        ),
+                        None => AcpError::NoCapacity(model.clone()),
+                    }
+                }
             })?;
         let mut candidates = VecDeque::new();
         for tier in &plan.tiers {
@@ -2384,7 +2396,7 @@ impl AcpRouter {
                     // What the refusal says about this account and model:
                     // read from the harness's own words, before they are
                     // rewritten for the record and the client.
-                    let rejection = HarnessRejection::classify(&e.message, Some(hm.as_str()));
+                    let rejection = HarnessRejection::classify(&e.message);
                     // The operator record names the harness model; the client
                     // only ever sees the model it asked for.
                     let mut client = None;

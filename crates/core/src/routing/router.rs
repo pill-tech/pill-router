@@ -16,10 +16,8 @@ use super::org::OrgBoard;
 use super::priority::PriorityBoard;
 use super::session::{AffinityTable, SessionKey};
 use super::{RoutingStrategy, TierTarget};
-use crate::account_health::{
-    HealthBoard, ProbeErrorClass, account_of_key, classify_probe_error_for,
-};
-use crate::catalog::{ModelCatalog, ResolvedRoute, RouteSource};
+use crate::account_health::{HealthBoard, account_of_key};
+use crate::catalog::{ModelCatalog, ResolvedRoute, RouteSource, lists_model};
 use crate::clock::SharedClock;
 use crate::config::{AccountConfig, RouterConfig};
 use crate::provider::SubscriptionProvider;
@@ -144,10 +142,9 @@ pub const HARNESS_MODEL_REJECTED: &str = "harness rejected this model";
 pub const HARNESS_MODEL_REJECT_LOCK_SECS: i64 = 300;
 
 /// Lock reason for a learned model exclusion: the harness said this account
-/// cannot use the model at all (Antigravity: "not available for the current
-/// authentication method"; any refusal
-/// [`crate::account_health::classify_probe_error_for`] reads as
-/// `model_disabled`). Locked on [`account_model_key`] only, for
+/// cannot use the model as signed in (Antigravity: "not available for the
+/// current authentication method"; any of [`ACCOUNT_REFUSAL_WORDINGS`]).
+/// Locked on [`account_model_key`] only, for
 /// [`HARNESS_MODEL_EXCLUDED_SECS`]. Such a refusal holds until the account's
 /// sign-in or plan changes, so a short lock only makes every request walk
 /// the pool again. Lifted early by a success on the pair, the account
@@ -158,6 +155,25 @@ pub const HARNESS_MODEL_EXCLUDED: &str = "model not available for this account";
 
 /// How long a learned model exclusion keeps the (account, model) pair off.
 pub const HARNESS_MODEL_EXCLUDED_SECS: i64 = 86_400;
+
+/// The harness wordings (matched lowercase, anywhere in the refusal) that
+/// say this account, as signed in, cannot use the model: the only refusals
+/// [`HarnessRejection::classify`] reads as a learned exclusion. Deliberately
+/// narrower than the probe classifier
+/// ([`crate::account_health::classify_probe_error_for`]): "not found",
+/// "unknown model", "unsupported model", "model is not available" or a bare
+/// "model disabled" describe a harness version, a rollout or a client-typed
+/// name, never the account, so they keep the short
+/// [`HARNESS_MODEL_REJECTED`] lock.
+pub const ACCOUNT_REFUSAL_WORDINGS: &[&str] = &[
+    // Antigravity: "Model 'x' is not available for the current
+    // authentication method." (also covers a shortened "auth").
+    "not available for the current auth",
+    "not available for your plan",
+    "not supported for this account",
+    "does not have access to model",
+    "not enabled for",
+];
 
 /// What a harness's refusal of a model says about the (account, model)
 /// pair. Read from the harness's own words where they are seen
@@ -176,11 +192,14 @@ pub enum HarnessRejection {
 }
 
 impl HarnessRejection {
-    /// Classify a harness's refusal `message` of `harness_model` (the model
-    /// it was asked to select, when known): [`HarnessRejection::Excluded`]
-    /// exactly when the probe classifier reads it as `model_disabled`.
-    pub fn classify(message: &str, harness_model: Option<&str>) -> Self {
-        if classify_probe_error_for(message, harness_model) == ProbeErrorClass::ModelDisabled {
+    /// Classify a harness's refusal `message` of a model:
+    /// [`HarnessRejection::Excluded`] exactly when it carries one of the
+    /// account-scoped [`ACCOUNT_REFUSAL_WORDINGS`]; anything else (a model
+    /// not found, unknown, unsupported or disabled harness-wide) is
+    /// [`HarnessRejection::Rejected`].
+    pub fn classify(message: &str) -> Self {
+        let t = message.to_ascii_lowercase();
+        if ACCOUNT_REFUSAL_WORDINGS.iter().any(|w| t.contains(w)) {
             HarnessRejection::Excluded
         } else {
             HarnessRejection::Rejected
@@ -215,6 +234,26 @@ impl HarnessRejection {
         }
     }
 
+    /// What a plan that left nothing says about the model (`skipped` is
+    /// its `(key, reason)` skips): `Some` only when every skip is
+    /// [`skip_is_harness_rejection`] and at least one is a harness's own
+    /// refusal, an exclusion only when every refusal is one. `None` when any
+    /// target may serve once a lock, quota or plan clears.
+    pub fn of_skips<'a>(skipped: impl IntoIterator<Item = &'a (String, String)>) -> Option<Self> {
+        let mut seen: Option<Self> = None;
+        for (_, why) in skipped {
+            if why == DISABLED {
+                continue;
+            }
+            let r = why
+                .strip_prefix(MODEL_UNSUPPORTED)
+                .and_then(|r| r.strip_prefix(':'))
+                .and_then(Self::of_reason)?;
+            seen = Some(seen.map_or(r, |s| s.and(r)));
+        }
+        seen
+    }
+
     /// Two refusals as one: an exclusion only when both are.
     pub fn and(self, other: Self) -> Self {
         if self == HarnessRejection::Excluded && other == HarnessRejection::Excluded {
@@ -223,12 +262,6 @@ impl HarnessRejection {
             HarnessRejection::Rejected
         }
     }
-}
-
-/// The pair lock for a harness's refusal `message` of `harness_model`:
-/// [`HarnessRejection::classify`] then [`HarnessRejection::lock`].
-pub fn harness_rejection_lock(message: &str, harness_model: &str) -> (Duration, &'static str) {
-    HarnessRejection::classify(message, Some(harness_model)).lock()
 }
 
 /// Whether a pair lock reason is a harness's own refusal of the model
@@ -679,7 +712,7 @@ impl ModelPoolRouter {
         }
         let listed: Vec<&str> = listed.into_iter().collect();
         let account = cfg.account(account_id);
-        let lists = |id: &str| listed.iter().any(|l| l.eq_ignore_ascii_case(id));
+        let lists = |id: &str| lists_model(listed.iter().copied(), id);
         let mut lifted = 0;
         for key in excluded {
             let canonical = &key[prefix.len()..];
@@ -706,16 +739,19 @@ impl ModelPoolRouter {
     /// serve now. Other locks are never touched. Returns how many it lifted.
     pub fn lift_exclusions(&self, account_id: &str) -> usize {
         let prefix = format!("{}:", account_key(account_id));
-        self.locks
-            .snapshot_prefix(&prefix, self.clock.now())
-            .into_iter()
-            .filter(|(k, l)| {
-                l.reason == HARNESS_MODEL_EXCLUDED
-                    && self
-                        .locks
-                        .clear_if(k, |l| l.reason == HARNESS_MODEL_EXCLUDED)
-            })
-            .count()
+        let mut lifted = 0;
+        for (key, lock) in self.locks.snapshot_prefix(&prefix, self.clock.now()) {
+            if lock.reason != HARNESS_MODEL_EXCLUDED {
+                continue;
+            }
+            if self
+                .locks
+                .clear_if(&key, |l| l.reason == HARNESS_MODEL_EXCLUDED)
+            {
+                lifted += 1;
+            }
+        }
+        lifted
     }
 
     /// Lift the learned model exclusions of every account whose plan tier
@@ -2798,7 +2834,6 @@ mod tests {
     #[test]
     fn an_account_or_plan_refusal_is_a_day_long_exclusion_anything_else_five_minutes() {
         use HarnessRejection::{Excluded, Rejected};
-        let m = "gemini-3.8-flash-high";
         for (text, want) in [
             // Antigravity, word for word (and as the router records it).
             (
@@ -2809,16 +2844,44 @@ mod tests {
                 "-32603: Model 'gemini-3.8-flash-high' is not available for the current auth",
                 Excluded,
             ),
+            // Every account-scoped wording, any case.
             ("This model is not available for your plan", Excluded),
-            ("model `gemini-3.8-flash-high` not found", Excluded),
-            // Says nothing about the account being unable to use it.
+            ("Model x is NOT SUPPORTED FOR THIS ACCOUNT", Excluded),
+            ("user does not have access to model x", Excluded),
+            ("model x is not enabled for this organization", Excluded),
+            // A harness version, a rollout or a client-typed name, never the
+            // account: the short lock, even where the probe reads the model
+            // as disabled.
+            ("model `gemini-3.8-flash-high` not found", Rejected),
+            ("model gemini-3.8-flash-high does not exist", Rejected),
+            ("not_found_error: gemini-3.8-flash-high", Rejected),
+            ("model not found", Rejected),
+            ("model_not_found", Rejected),
+            ("unknown model: x", Rejected),
+            ("unsupported model x", Rejected),
+            ("model is not available", Rejected),
+            ("model disabled", Rejected),
+            ("model is disabled", Rejected),
+            ("model x has been disabled", Rejected),
             ("invalid model: gemini-3.8-flash-high", Rejected),
             ("set_model refused", Rejected),
             ("Method not found", Rejected),
             ("", Rejected),
         ] {
-            assert_eq!(HarnessRejection::classify(text, Some(m)), want, "{text}");
+            assert_eq!(HarnessRejection::classify(text), want, "{text}");
         }
+        for w in ACCOUNT_REFUSAL_WORDINGS {
+            assert_eq!(HarnessRejection::classify(w), Excluded, "{w}");
+            assert_eq!(
+                HarnessRejection::classify(w).lock().0,
+                Duration::seconds(86_400),
+                "{w}"
+            );
+        }
+        assert_eq!(
+            HarnessRejection::classify("model `x` not found").lock().0,
+            Duration::seconds(300)
+        );
         assert_eq!(
             Excluded.lock(),
             (
@@ -2834,18 +2897,6 @@ mod tests {
                 HARNESS_MODEL_REJECTED
             )
         );
-        assert_eq!(
-            harness_rejection_lock(
-                "Model 'x' is not available for the current authentication method.",
-                "x"
-            )
-            .1,
-            HARNESS_MODEL_EXCLUDED
-        );
-        assert_eq!(
-            harness_rejection_lock("boom", "x").1,
-            HARNESS_MODEL_REJECTED
-        );
         // Round trip through the lock reason; other reasons are not one.
         for r in [Excluded, Rejected] {
             assert_eq!(HarnessRejection::of_reason(r.reason()), Some(r));
@@ -2856,6 +2907,21 @@ mod tests {
         assert_eq!(Excluded.and(Excluded), Excluded);
         assert_eq!(Excluded.and(Rejected), Rejected);
         assert_eq!(Rejected.and(Excluded), Rejected);
+        // A plan's skips: every refused target, disabled ones aside.
+        let skip = |why: String| ("acct:a".to_string(), why);
+        let ex = skip(format!("{MODEL_UNSUPPORTED}:{HARNESS_MODEL_EXCLUDED}"));
+        let rj = skip(format!("{MODEL_UNSUPPORTED}:{HARNESS_MODEL_REJECTED}"));
+        let off = skip(DISABLED.to_string());
+        let of = |s: &[&(String, String)]| HarnessRejection::of_skips(s.iter().copied());
+        assert_eq!(of(&[&ex, &off, &ex]), Some(Excluded));
+        assert_eq!(of(&[&ex, &rj]), Some(Rejected));
+        // Nothing refused, or a target that may serve later: none.
+        assert_eq!(of(&[]), None);
+        assert_eq!(of(&[&off]), None);
+        let plan = skip(format!("{MODEL_UNSUPPORTED}:model not on plan"));
+        let locked = skip("LOCKED".to_string());
+        assert_eq!(of(&[&ex, &plan]), None);
+        assert_eq!(of(&[&ex, &locked]), None);
     }
 
     /// An excluded (account, model) pair is skipped by the plan for that
@@ -2988,6 +3054,56 @@ mod tests {
         assert!(held(&account_model_key("b", "flash-alias")));
         // Nothing excluded: nothing to do.
         assert_eq!(r.lift_listed_exclusions(&c, "a", ["nope"], r.now()), 0);
+    }
+
+    /// A listing lifts an exclusion the way the probe and the unlisted-model
+    /// warning read a listing ([`lists_model`]): an effort suffix on either
+    /// side (`-<effort>` or `/<effort>`) still matches the bare id.
+    #[test]
+    fn a_listing_lifts_an_exclusion_of_an_effort_suffixed_harness_model() {
+        let (r, _) = router();
+        let c = RouterConfig::parse(
+            r#"
+            [[accounts]]
+            id = "ag"
+            provider = "antigravity"
+            [[accounts]]
+            id = "cx"
+            provider = "codex"
+
+            [[models]]
+            model = "neon-low"
+            [[models.tiers]]
+            target = { kind = "subscription_pool", provider = "antigravity", harness_model = "gemini-4-neon-low" }
+
+            [[models]]
+            model = "codex-high"
+            [[models.tiers]]
+            target = { kind = "subscription_pool", provider = "codex", harness_model = "gpt-9-codex/high" }
+            "#,
+        )
+        .unwrap();
+        let (for_, excluded) = HarnessRejection::Excluded.lock();
+        for key in [
+            account_model_key("ag", "neon-low"),
+            account_model_key("cx", "codex-high"),
+        ] {
+            r.observe_rejection(&key, LockKind::Hard, Some(for_), None, excluded);
+        }
+        let listed_at = r.now();
+        let held = |key: &str| r.locks().get(key, r.now()).is_some();
+        // agy lists the bare id; the route selects its `-low` effort.
+        assert_eq!(
+            r.lift_listed_exclusions(&c, "ag", ["gemini-4-neon"], listed_at),
+            1
+        );
+        assert!(!held(&account_model_key("ag", "neon-low")));
+        // A Codex listing folds efforts apart; the route asks `/high`.
+        assert_eq!(
+            r.lift_listed_exclusions(&c, "cx", ["gpt-9-codex"], listed_at),
+            1
+        );
+        assert!(!held(&account_model_key("cx", "codex-high")));
     }
 
     #[test]

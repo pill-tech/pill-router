@@ -245,7 +245,7 @@ const DISCOVERED_MODEL_NOT_FOUND: &str = "upstream does not serve this model (mo
 /// promoted into the plan anyway (a sticky session waiting out a short lock
 /// keeps its `LOCKED:Transient` skip in its own tier), so it is judged only
 /// by how this request went for it.
-fn model_unsupported_everywhere(
+pub(crate) fn model_unsupported_everywhere(
     skipped: &[(String, String)],
     remaining: &[String],
     unsupported: &HashMap<String, String>,

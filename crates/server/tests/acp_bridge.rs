@@ -760,15 +760,20 @@ async fn wildcard_model_every_harness_rejects_is_a_cached_404_without_account_lo
             .locks()
             .get(&format!("acct:cc-1:{model}"), now)
             .unwrap_or_else(|| panic!("{model}: no pair lock"));
-        // "model `x` not found" says the account cannot use it at all (a
-        // learned exclusion); "invalid model: x" is a short rejection.
-        // Either may be negative-cached.
-        let want = if model.starts_with("ghost-") {
-            pill_router_core::routing::HARNESS_MODEL_EXCLUDED
-        } else {
-            pill_router_core::routing::HARNESS_MODEL_REJECTED
-        };
-        assert_eq!(pair.reason, want, "{model}");
+        // Neither "invalid model: x" at selection nor a turn failing with
+        // "model `x` not found" says this account cannot use the model (a
+        // rollout or a client-typed name): the short five-minute lock,
+        // never a day-long exclusion.
+        assert_eq!(
+            pair.reason,
+            pill_router_core::routing::HARNESS_MODEL_REJECTED,
+            "{model}"
+        );
+        assert_eq!(
+            pair.until - pair.rejected_at,
+            chrono::Duration::seconds(pill_router_core::routing::HARNESS_MODEL_REJECT_LOCK_SECS),
+            "{model}"
+        );
         assert!(pool.catalog().is_negative(model, now), "{model}");
 
         // The explicit model on the same account is served at once.
@@ -1162,4 +1167,96 @@ async fn other_harness_refusals_keep_the_five_minute_pair_lock() {
         pair.until - pair.rejected_at,
         chrono::Duration::seconds(HARNESS_MODEL_REJECT_LOCK_SECS)
     );
+}
+
+/// Images with every pool member's (account, model) pair excluded are
+/// refused at plan time like chat: a 400 on an explicit route, a
+/// negative-cached 404 on a wildcard, never a 503 no wait would end. No
+/// harness session is opened for either.
+#[tokio::test]
+async fn images_refuse_a_fully_excluded_pool_at_plan_time() {
+    use pill_router_core::config::WildcardRoute;
+    use pill_router_core::routing::{
+        HarnessRejection, LockKind, RouteTier, RoutingStrategy, TierTarget,
+    };
+    let h = acp_harness().await;
+    h.services
+        .config
+        .update(|c| {
+            let mut r = c
+                .models
+                .iter()
+                .find(|m| m.model == "claude-opus-5-5")
+                .unwrap()
+                .clone();
+            r.model = "img-explicit".into();
+            r.aliases.clear();
+            r.image_generation = true;
+            c.models.push(r);
+            c.catalog.wildcards.push(WildcardRoute {
+                pattern: "img-wild-*".into(),
+                image_generation: true,
+                tiers: vec![RouteTier {
+                    name: None,
+                    strategy: RoutingStrategy::OptimalDefault,
+                    target: TierTarget::SubscriptionPool {
+                        provider: SubscriptionProvider::ClaudeCode,
+                        accounts: Vec::new(),
+                        harness_model: None,
+                    },
+                }],
+            });
+            Ok(())
+        })
+        .unwrap();
+    let pool = &h.services.pool;
+    let (for_, excluded) = HarnessRejection::Excluded.lock();
+    for model in ["img-explicit", "img-wild-1"] {
+        pool.observe_rejection(
+            &format!("acct:cc-1:{model}"),
+            LockKind::Hard,
+            Some(for_),
+            None,
+            excluded,
+        );
+    }
+    let app = &h.app;
+    let image = |model: &'static str| async move {
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            send(
+                app,
+                json_req(
+                    "POST",
+                    "/v1/images/generations",
+                    json!({"model": model, "prompt": "a cat"}),
+                    &[],
+                ),
+            ),
+        )
+        .await
+        .expect("images request must not hang")
+    };
+    let sessions = sessions_opened(&h);
+
+    let r = image("img-explicit").await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text);
+    assert!(r.text.contains("img-explicit"), "{}", r.text);
+    assert_no_secrets(&r.text);
+    assert!(!pool.catalog().is_negative("img-explicit", pool.now()));
+
+    let r = image("img-wild-1").await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.text);
+    assert!(r.text.contains("unknown model `img-wild-1`"), "{}", r.text);
+    assert!(pool.catalog().is_negative("img-wild-1", pool.now()));
+    // The repeat is the cached 404.
+    let again = image("img-wild-1").await;
+    assert_eq!(again.status, StatusCode::NOT_FOUND, "{}", again.text);
+
+    assert_eq!(
+        sessions_opened(&h),
+        sessions,
+        "a harness session was opened"
+    );
+    assert!(pool.locks().get("acct:cc-1", pool.now()).is_none());
 }

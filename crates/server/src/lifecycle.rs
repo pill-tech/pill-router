@@ -121,36 +121,58 @@ mod tests {
         }
         let watch = spawn_plan_change_watch(&store, pool.clone());
         let locked = |key: &str| pool.locks().get(key, pool.now()).is_some();
+        // The watcher works through changes in order: wait (bounded) for
+        // the lift a change makes, never for a fixed time.
+        let lifted = |key: String| {
+            let pool = pool.clone();
+            async move {
+                for _ in 0..500 {
+                    if pool.locks().get(&key, pool.now()).is_none() {
+                        return true;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                false
+            }
+        };
 
-        // A change that leaves every plan alone lifts nothing.
+        // A change that leaves every plan alone lifts nothing; then `b`'s
+        // plan changes. Once `b`'s exclusion is gone, the rename (seen
+        // before it, or folded into the same change) has been handled, and
+        // `a`'s exclusion must still hold.
         store
             .update(|c| {
                 c.accounts[1].label = "renamed".into();
                 Ok(())
             })
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        assert!(locked(&account_model_key("a", "m1")));
+        store
+            .update(|c| {
+                c.accounts[1].plan_tier = "g1-ultra-tier".into();
+                Ok(())
+            })
+            .unwrap();
+        assert!(
+            lifted(account_model_key("b", "m1")).await,
+            "plan change did not lift b's exclusion"
+        );
+        assert!(
+            locked(&account_model_key("a", "m1")),
+            "a rename lifted a's exclusion"
+        );
 
-        // `a`'s plan changes: its exclusion goes, its short rejection stays,
-        // and `b` is untouched.
+        // `a`'s plan changes: its exclusion goes, its short rejection stays.
         store
             .update(|c| {
                 c.accounts[0].plan_tier = "g1-ultra-tier".into();
                 Ok(())
             })
             .unwrap();
-        let mut lifted = false;
-        for _ in 0..100 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-            if !locked(&account_model_key("a", "m1")) {
-                lifted = true;
-                break;
-            }
-        }
-        assert!(lifted, "plan change did not lift the exclusion");
+        assert!(
+            lifted(account_model_key("a", "m1")).await,
+            "plan change did not lift the exclusion"
+        );
         assert!(locked(&account_model_key("a", "m2")));
-        assert!(locked(&account_model_key("b", "m1")));
         watch.abort();
     }
 

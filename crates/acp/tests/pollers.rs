@@ -2205,3 +2205,80 @@ async fn poller_loop_clears_a_stale_quota_lock_once_the_poll_shows_headroom() {
     assert_eq!(h.status, "active");
     assert!(e.pool.locks().get("acct:a1", e.pool.now()).is_none());
 }
+
+/// Reports a scripted model list per account (none for the others).
+#[derive(Default)]
+struct ModelsPoller(Mutex<std::collections::HashMap<String, Vec<String>>>);
+
+#[async_trait]
+impl QuotaPoller for ModelsPoller {
+    fn provider(&self) -> SubscriptionProvider {
+        SubscriptionProvider::ClaudeCode
+    }
+    async fn poll(
+        &self,
+        account: &AccountConfig,
+        _credential: Option<&OAuthCredential>,
+    ) -> Result<pill_router_acp::PollResult, pill_router_acp::PollError> {
+        let models = self.0.lock().get(&account.id).map(|ids| {
+            ids.iter()
+                .map(|id| pill_router_core::catalog::DiscoveredEntry::new(id.as_str()))
+                .collect()
+        });
+        Ok(pill_router_acp::PollResult {
+            models,
+            ..Default::default()
+        })
+    }
+}
+
+/// A quota poll that lists models lifts the polled account's learned
+/// exclusions of exactly those models; unlisted models, other accounts and
+/// other locks keep theirs.
+#[tokio::test]
+async fn a_poll_listing_a_model_lifts_that_accounts_exclusion_of_it() {
+    use pill_router_core::routing::{
+        HARNESS_MODEL_REJECTED, HarnessRejection, LockKind, account_model_key,
+    };
+    let e = env_with(base_config("strict_priority"));
+    e.store_credential("a1", SubscriptionProvider::ClaudeCode, "t1");
+    e.store_credential("a2", SubscriptionProvider::ClaudeCode, "t2");
+    let poller = Arc::new(ModelsPoller::default());
+    poller.0.lock().insert(
+        "a1".into(),
+        vec!["claude-opus-5-5".into(), "claude-haiku-9".into()],
+    );
+    let mut pollers = pill_router_acp::PollerRegistry::new();
+    pollers.insert(SubscriptionProvider::ClaudeCode, poller.clone());
+    let lp = PollerLoop::new(
+        e.config.clone(),
+        e.pool.clone(),
+        e.db.clone(),
+        e.vault.clone(),
+        pollers,
+    );
+    let (for_, excluded) = HarnessRejection::Excluded.lock();
+    let lock = |key: &str, reason: &str| {
+        e.pool
+            .observe_rejection(key, LockKind::Hard, Some(for_), None, reason)
+    };
+    let lifted = account_model_key("a1", "claude-opus-5-5");
+    let kept = [
+        account_model_key("a1", "claude-unlisted"),
+        // a2's poll lists nothing.
+        account_model_key("a2", "claude-opus-5-5"),
+    ];
+    let short = account_model_key("a1", "claude-haiku-9");
+    lock(&lifted, excluded);
+    for k in &kept {
+        lock(k, excluded);
+    }
+    lock(&short, HARNESS_MODEL_REJECTED);
+
+    lp.poll_now(None).await;
+    let held = |key: &str| e.pool.locks().get(key, e.pool.now()).is_some();
+    assert!(!held(&lifted), "the poll did not lift the exclusion");
+    for k in kept.iter().chain([&short]) {
+        assert!(held(k), "{k}: lifted");
+    }
+}
