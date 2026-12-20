@@ -14,7 +14,9 @@ use crate::routing::{SessionKey, SessionKeySource};
 )]
 #[serde(rename_all = "kebab-case")]
 pub enum ClientFamily {
-    /// The Codex CLI or another Codex surface (`originator: codex_*`).
+    /// The Codex CLI or another Codex surface (`originator: codex_*`),
+    /// including an app that embeds the Codex app-server under its own
+    /// client name (see [`CODEX_HEADERS`]).
     CodexCli,
     /// Claude Code (`claude-cli/...`), including the Agent SDK it powers.
     ClaudeCode,
@@ -56,6 +58,17 @@ impl ClientFamily {
     }
 }
 
+/// Request headers only the Codex binary sends, whatever client name it was
+/// given. An app embedding the Codex app-server sets its own `clientInfo.name`,
+/// which Codex then sends as `originator` and the User-Agent prefix, so those
+/// alone miss it; these `x-codex-*` headers are still there (Codex 0.178).
+/// Only their presence is read, never their values.
+pub const CODEX_HEADERS: [&str; 3] = [
+    "x-codex-turn-metadata",
+    "x-codex-window-id",
+    "x-codex-beta-features",
+];
+
 /// Classify a request by its headers (looked up by lowercase name).
 ///
 /// Order matters: Claude Code is built on the Anthropic SDK and sends its
@@ -71,7 +84,10 @@ where
     };
     let ua = get("user-agent").unwrap_or_default();
     let originator = get("originator").unwrap_or_default();
-    if originator.starts_with("codex") || ua.starts_with("codex") {
+    if originator.starts_with("codex")
+        || ua.starts_with("codex")
+        || CODEX_HEADERS.iter().any(|h| get(h).is_some())
+    {
         return ClientFamily::CodexCli;
     }
     if ua.starts_with("claude-cli/")
@@ -183,9 +199,95 @@ mod tests {
             (&[("user-agent", "AsyncOpenAI/Python 1.55.0")], Sdk),
             (&[("user-agent", "AsyncAnthropic/Python 0.40.0")], Sdk),
             (&[("user-agent", "openai-compatible-proxy/1.0")], Other),
+            // An OpenAI SDK request with session headers of its own (none
+            // of Codex's) stays `sdk`.
+            (
+                &[
+                    ("user-agent", "OpenAI/Python 1.55.0"),
+                    ("x-stainless-lang", "python"),
+                    ("x-stainless-package-version", "1.55.0"),
+                    ("session-id", "s-1"),
+                    ("x-client-request-id", "r-1"),
+                ],
+                Sdk,
+            ),
+            // A Codex-like name or a lookalike header is not enough.
+            (&[("x-codex", "1")], Other),
+            (&[("x-codex-anything", "1")], Other),
+            (&[("x-codex-window-id", "  ")], Other),
+            (&[("x-codex-window-id", "w:0")], CodexCli),
+            (
+                &[
+                    ("user-agent", "OpenAI/Python 1.55.0"),
+                    ("x-codex-turn-metadata", "{}"),
+                ],
+                CodexCli,
+            ),
         ];
         for (headers, want) in cases {
             assert_eq!(classify(headers), *want, "{headers:?}");
+        }
+    }
+
+    // Header names and shapes as Codex CLI 0.178 sent them to a custom
+    // Responses provider; ids, metadata and the key are placeholders.
+    const CODEX_0178_SHARED: &[(&str, &str)] = &[
+        (
+            "x-codex-exclude-stream-fields",
+            "delta.sequence_number,reasoning.added.encrypted_content",
+        ),
+        ("x-codex-exclude", "tools,usage.attribution"),
+        ("x-codex-beta-features", "remote_compaction_v2"),
+        ("x-codex-window-id", "thread-1:0"),
+        (
+            "x-codex-turn-metadata",
+            r#"{"session_id":"thread-1","turn_id":"turn-1","request_kind":"turn"}"#,
+        ),
+        ("x-client-request-id", "thread-1"),
+        ("session-id", "thread-1"),
+        ("thread-id", "thread-1"),
+        ("accept", "text/event-stream"),
+        ("content-type", "application/json"),
+        ("authorization", "Bearer sk-placeholder"),
+        ("accept-encoding", "zstd,gzip"),
+    ];
+
+    fn with_shared(identity: &[(&'static str, &'static str)]) -> Vec<(&'static str, &'static str)> {
+        CODEX_0178_SHARED.iter().chain(identity).copied().collect()
+    }
+
+    #[test]
+    fn codex_app_server_under_a_custom_client_name_is_codex_cli() {
+        // `codex app-server` after `initialize` with
+        // `clientInfo: {name: "acme-agent", version: "1.2.3"}`.
+        let embedded = with_shared(&[
+            ("originator", "acme-agent"),
+            (
+                "user-agent",
+                "acme-agent/0.178.0 (Ubuntu 24.4.0; x86_64) unknown (acme-agent; 1.2.3)",
+            ),
+        ]);
+        assert_eq!(classify(&embedded), ClientFamily::CodexCli);
+        // Stock `codex exec`: matched by its originator as before.
+        let stock = with_shared(&[
+            ("originator", "codex_exec"),
+            (
+                "user-agent",
+                "codex_exec/0.178.0 (Ubuntu 24.4.0; x86_64) unknown (codex_exec; 0.178.0)",
+            ),
+        ]);
+        assert_eq!(classify(&stock), ClientFamily::CodexCli);
+        // Without its Codex headers the custom name alone is not Codex.
+        let bare: Vec<_> = embedded
+            .iter()
+            .copied()
+            .filter(|(k, _)| !k.starts_with("x-codex-"))
+            .collect();
+        assert_eq!(classify(&bare), ClientFamily::Other);
+        // Any one of the Codex headers is enough.
+        for h in CODEX_HEADERS {
+            let one = [(h, "x"), ("originator", "acme-agent")];
+            assert_eq!(classify(&one), ClientFamily::CodexCli, "{h}");
         }
     }
 
