@@ -2686,16 +2686,22 @@ impl AcpRouter {
         // account verification (e.g. by another session's turn), since: such
         // an account takes no more turns, so the conversation moves on. (A
         // pinned session never moves; its caller decides.)
-        if slot.as_ref().is_some_and(|b| {
-            !b.child.is_alive()
-                || (!session.pinned && self.pool.priorities().get(&b.account.id).is_rest())
+        let moves_on = slot.as_ref().is_some_and(|b| {
+            (!session.pinned && self.pool.priorities().get(&b.account.id).is_rest())
                 || self.awaits_verification(session, &b.account.id)
-        }) {
+        });
+        // A same-account rebind hands its concurrency slot to the new binding.
+        let mut reused: Option<(String, SessionPermit)> = None;
+        // A harness retired between turns (for its access token, by another
+        // session's `HarnessManager::child`) left its account usable: the
+        // same account is bound again, like the pre-turn retire below. The
+        // session's planned candidates may well be used up by now.
+        if !moves_on && slot.as_ref().is_some_and(|b| b.child.was_retired()) {
+            reused = self.rebind_same_account(session, &mut slot).await;
+        } else if moves_on || slot.as_ref().is_some_and(|b| !b.child.is_alive()) {
             *slot = None;
             *session.current.lock() = None;
         }
-        // A same-account rebind hands its concurrency slot to the new binding.
-        let mut reused: Option<(String, SessionPermit)> = None;
         // An idle Antigravity harness due to be retired for its access token
         // (see `AcpChild::token_expiring`) is retired before this turn: the
         // same account is bound again, which renews the token if need be,
