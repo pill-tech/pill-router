@@ -7774,11 +7774,7 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
         );
     }
     if credit.any() {
-        // Like every client text here, it names no target.
-        return credit.response(
-            client,
-            &redact_target_names(&cfg, &ctx.model, &plan.model, &last),
-        );
+        return credit.response(client, &last);
     }
     // The targets the plan passed over (only those that could run the
     // request's client-side tools, if it has any, once one refused its
@@ -7958,8 +7954,8 @@ fn redact_names(text: &str, names: &[&str]) -> String {
     let mut prev: Option<char> = None;
     while let Some(c) = text[i..].chars().next() {
         let rest = &text[i..];
-        if prev.is_none_or(|p| !name_char(p)) {
-            if let Some(len) = target_key_len(rest)
+        if prev.is_none_or(|p| !name_char(p))
+            && let Some(len) = target_key_len(rest)
                 .or_else(|| email_len(rest))
                 .or_else(|| {
                     names
@@ -7970,12 +7966,11 @@ fn redact_names(text: &str, names: &[&str]) -> String {
                         })
                         .map(|n| n.len())
                 })
-            {
-                out.push_str(REDACTED_NAME);
-                i += len;
-                prev = text[..i].chars().next_back();
-                continue;
-            }
+        {
+            out.push_str(REDACTED_NAME);
+            i += len;
+            prev = text[..i].chars().next_back();
+            continue;
         }
         out.push(c);
         i += c.len_utf8();
