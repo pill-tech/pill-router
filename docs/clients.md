@@ -560,6 +560,9 @@ while every account is cooling down.
 `grant_brokers.antigravity.available` only says that signed-in Antigravity accounts are set up, so it
 stays true through a cooldown. `wires` lists the HTTP APIs that accept client-side tools for that
 model, plus `antigravity_grant` when you can lease an Antigravity token for it.
+`tier_kinds` says what can serve a model right now, in the order the router tries it:
+`subscription` (a signed-in subscription account), `api` (an API provider), or both. It is `[]`
+when neither can, and image generation models have it too.
 When the router knows them, `efforts` lists the reasoning efforts a model accepts (lowest first)
 and `default_effort` the provider's default; both are left out otherwise.
 `speeds` lists the speed tiers a model runs at (slowest first: `flex`, `standard`, `fast`,
