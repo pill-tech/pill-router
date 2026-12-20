@@ -300,6 +300,20 @@ impl QuotaLockTable {
         self.cleared_one(target, removed)
     }
 
+    /// Clear `target`'s lock only while `may_clear` says it may go, judged
+    /// under the table's write lock (so a lock replaced since the caller
+    /// read it is judged as it now stands). The transient streak is left
+    /// alone. Returns `true` when a lock was cleared.
+    pub fn clear_if(&self, target: &str, may_clear: impl FnOnce(&QuotaLock) -> bool) -> bool {
+        let mut g = self.locks.write();
+        let removed = match g.get(target) {
+            Some(lock) if may_clear(lock) => g.remove(target),
+            _ => None,
+        };
+        drop(g);
+        self.cleared_one(target, removed)
+    }
+
     pub fn get(&self, target: &str, now: DateTime<Utc>) -> Option<QuotaLock> {
         self.locks
             .read()
@@ -532,6 +546,23 @@ mod tests {
         assert_eq!(table.transient_streak("x"), 1);
         // a missing lock clears nothing
         assert!(!table.clear_hard_lock("none", t(30)));
+    }
+
+    #[test]
+    fn clear_if_removes_only_a_lock_the_check_accepts_and_reports_it() {
+        let table = QuotaLockTable::new();
+        let seen = Arc::new(Seen::default());
+        table.add_observer(seen.clone());
+        table.observe_rejection("k", LockKind::Hard, t(0), t(100), "excluded");
+        assert!(!table.clear_if("k", |l| l.reason == "other"));
+        assert!(!table.clear_if("missing", |_| true));
+        assert!(table.get("k", t(1)).is_some());
+        assert!(table.clear_if("k", |l| l.reason == "excluded"));
+        assert!(table.get("k", t(1)).is_none());
+        assert_eq!(
+            seen.0.lock().last().map(String::as_str),
+            Some("-k excluded")
+        );
     }
 
     #[test]

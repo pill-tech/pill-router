@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use futures::stream::BoxStream;
 use pill_router_core::AccountConfig;
-use pill_router_core::routing::SessionKey;
+use pill_router_core::routing::{HarnessRejection, SessionKey};
 use thiserror::Error;
 
 use crate::canonical::{CanonicalRequest, ErrorKind, StreamEvent};
@@ -56,9 +56,10 @@ pub enum ExecError {
     /// unknown). Scoped to the (account, model) pair: the proxy locks only
     /// that pair, fails over, and answers a client error when every target
     /// refused. The message is client-safe (it names only the model the
-    /// client asked for).
+    /// client asked for); the [`HarnessRejection`], read from the harness's
+    /// own words, says how long the pair is locked.
     #[error("model unsupported on this target: {0}")]
-    ModelUnsupported(String),
+    ModelUnsupported(String, HarnessRejection),
     /// The target is healthy but has no free slot right now (e.g. a harness
     /// account at its concurrent session limit): move on to the next target
     /// at once, without locking or penalising this one.
@@ -92,7 +93,7 @@ impl ExecError {
             ExecError::Fatal(_) | ExecError::Unsupported(_) | ExecError::MediaUnsupported(_) => {
                 ErrorKind::Other
             }
-            ExecError::Client(_) | ExecError::ModelUnsupported(_) => ErrorKind::Invalid,
+            ExecError::Client(_) | ExecError::ModelUnsupported(..) => ErrorKind::Invalid,
         }
     }
 }

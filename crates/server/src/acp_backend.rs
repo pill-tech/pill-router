@@ -17,7 +17,7 @@ use chrono::{DateTime, Utc};
 use pill_router_acp::{AcpError, AcpRouter, PromptEvent};
 use pill_router_core::AccountConfig;
 use pill_router_core::modality::PromptCaps;
-use pill_router_core::routing::LockKind;
+use pill_router_core::routing::{HarnessRejection, LockKind};
 use pill_router_proxy::canonical::{Role, harness_model_unknown};
 use pill_router_proxy::dialect::media_wire::acp_block;
 use pill_router_proxy::dialect::{self, BuildError};
@@ -309,9 +309,13 @@ where
                     let ids: Vec<&str> = model_ids.iter().map(String::as_str).collect();
                     match ids.last() {
                         Some(requested) if harness_model_unknown(&message, &ids) => {
-                            vec![Err(ExecError::ModelUnsupported(format!(
-                                "harness does not know model `{requested}`"
-                            )))]
+                            // Read from the harness's own words, which the
+                            // client-safe message drops.
+                            let rejection = HarnessRejection::classify(&message);
+                            vec![Err(ExecError::ModelUnsupported(
+                                format!("harness does not know model `{requested}`"),
+                                rejection,
+                            ))]
                         }
                         _ => vec![Ok(StreamEvent::Error {
                             kind: ErrorKind::Transient,
@@ -365,7 +369,7 @@ fn acp_exec_error(e: AcpError) -> ExecError {
         // moves to the next account without locking this one.
         e @ AcpError::AtCapacity(_) => ExecError::Busy(e.to_string()),
         // The harness rejected the model: scoped to (account, model).
-        AcpError::ModelUnsupported(m) => ExecError::ModelUnsupported(m),
+        AcpError::ModelUnsupported(m, rejection) => ExecError::ModelUnsupported(m, rejection),
         other => ExecError::Transient(other.to_string()),
     }
 }
@@ -946,8 +950,11 @@ mod tests {
         )
         .collect()
         .await;
+        // "model `x` not found" says nothing about the account (a rollout
+        // or a client-typed name): the short rejection, never an exclusion.
         let unknown = Err(ExecError::ModelUnsupported(
             "harness does not know model `claude-wild-1`".into(),
+            HarnessRejection::Rejected,
         ));
         assert_eq!(
             out,

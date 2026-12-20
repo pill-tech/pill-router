@@ -34,9 +34,9 @@ use pill_router_core::modality::PromptCaps;
 use pill_router_core::pricing::{reference_pricing, token_cost_usd};
 use pill_router_core::quota::{AccountQuota, BucketKind, SCOPED_FALLBACK_GENERAL_FULL_PCT};
 use pill_router_core::routing::{
-    Candidate, HARNESS_MODEL_REJECT_LOCK_SECS, HARNESS_MODEL_REJECTED, LockKind, ModelPoolRouter,
-    PlannedTierKind, RouteError, SessionGuard, SessionKey, SessionKeySource,
-    TRANSIENT_ESCALATION_THRESHOLD, account_key, account_model_key, skip_is_harness_rejection,
+    Candidate, HarnessRejection, LockKind, ModelPoolRouter, PlannedTierKind, RouteError,
+    SessionGuard, SessionKey, SessionKeySource, TRANSIENT_ESCALATION_THRESHOLD, account_key,
+    account_model_key, skip_is_harness_rejection,
 };
 use pill_router_core::usage::{ErrorEvent, ErrorProvenance, UsageRecord};
 use pill_router_core::usage_study::{
@@ -400,9 +400,11 @@ enum Failure {
     },
     /// The account is at its concurrent session limit (not its fault).
     AtCapacity,
-    /// The harness rejected the model itself (client-safe message). Kept
-    /// only while every failure so far was one: see [`note_model_rejected`].
-    ModelUnsupported(String),
+    /// The harness rejected the model itself (client-safe message), and
+    /// what the rejections said (an exclusion only while every one was).
+    /// Kept only while every failure so far was one: see
+    /// [`note_model_rejected`].
+    ModelUnsupported(String, HarnessRejection),
     Other(String),
 }
 
@@ -410,12 +412,19 @@ enum Failure {
 /// failure already seen wins (the model may still be servable once that
 /// clears), so the session reports `ModelUnsupported` only when every
 /// candidate that failed rejected the model.
-fn note_model_rejected(session: &RoutedSession, client_message: String) {
+fn note_model_rejected(
+    session: &RoutedSession,
+    client_message: String,
+    rejection: HarnessRejection,
+) {
     session.harness_rejections.fetch_add(1, Ordering::SeqCst);
     let mut last = session.last_error.lock();
-    if matches!(*last, None | Some(Failure::ModelUnsupported(_))) {
-        *last = Some(Failure::ModelUnsupported(client_message));
-    }
+    let rejection = match &*last {
+        None => rejection,
+        Some(Failure::ModelUnsupported(_, seen)) => seen.and(rejection),
+        Some(_) => return,
+    };
+    *last = Some(Failure::ModelUnsupported(client_message, rejection));
 }
 
 /// Whether a failed model selection is the harness's own answer, as opposed
@@ -825,7 +834,15 @@ impl AcpRouter {
     /// rows: added or refreshed, never removed (a session may offer only
     /// part of what the account can use), and kept apart from the rows a
     /// poll lists, whose metadata wins (see `pill_router_core::catalog`).
-    pub fn capture_session_models(&self, account: &AccountConfig, created: &Value) {
+    /// A recorded offer also lifts the account's learned exclusions of the
+    /// models it offers that predate `asked_at` (when `session/new` was
+    /// sent; see [`ModelPoolRouter::lift_listed_exclusions`]).
+    pub fn capture_session_models(
+        &self,
+        account: &AccountConfig,
+        created: &Value,
+        asked_at: DateTime<Utc>,
+    ) {
         use std::hash::{Hash, Hasher};
         if !self.config.current().catalog.enabled {
             return;
@@ -850,6 +867,7 @@ impl AcpRouter {
             }
             seen.insert(account.id.clone(), (now, digest));
         }
+        let ids: Vec<String> = models.iter().map(|m| m.model_id.clone()).collect();
         if let Err(e) = self.pool.catalog().upsert_discovery(
             &self.db,
             pill_router_core::catalog::DiscoveredSourceKind::Subscription,
@@ -858,7 +876,15 @@ impl AcpRouter {
             self.pool.now(),
         ) {
             tracing::warn!(account = %account.id, error = %e, "could not record the models a harness offered");
+            return;
         }
+        let cfg = self.config.current();
+        self.pool.lift_listed_exclusions(
+            &cfg,
+            &account.id,
+            ids.iter().map(String::as_str),
+            asked_at,
+        );
     }
 
     /// Test hook: how long each event left after a one-shot prompt ends may
@@ -1349,7 +1375,19 @@ impl AcpRouter {
             .plan(&cfg, &model, opts.session_key.as_ref())
             .map_err(|e| match e {
                 RouteError::UnknownModel(m) => AcpError::UnknownModel(m),
-                RouteError::NoCapacity { .. } => AcpError::NoCapacity(model.clone()),
+                // Every target's harness already refused the model (or is
+                // disabled): the same client error as the refusal itself,
+                // never a retryable "no capacity" that lasts as long as an
+                // exclusion.
+                RouteError::NoCapacity { skipped, .. } => {
+                    match HarnessRejection::of_skips(&skipped) {
+                        Some(rejection) => AcpError::ModelUnsupported(
+                            format!("harness rejected model `{model}`"),
+                            rejection,
+                        ),
+                        None => AcpError::NoCapacity(model.clone()),
+                    }
+                }
             })?;
         let mut candidates = VecDeque::new();
         for tier in &plan.tiers {
@@ -1449,7 +1487,7 @@ impl AcpRouter {
                     // skipped or failed otherwise): nobody here serves it,
                     // so repeats fail fast without a harness.
                     if let Some(ttl) = negative_cache.filter(|_| {
-                        matches!(e, AcpError::ModelUnsupported(_))
+                        matches!(e, AcpError::ModelUnsupported(..))
                             && session.harness_rejections.load(Ordering::SeqCst) >= planned
                     }) {
                         self.pool
@@ -1913,10 +1951,10 @@ impl AcpRouter {
                 resets_at,
             },
             Some(Failure::AtCapacity) => AcpError::AtCapacity(session.requested_model.clone()),
-            Some(Failure::ModelUnsupported(e)) => AcpError::ModelUnsupported(format!(
-                "no harness could serve `{}` ({e})",
-                session.requested_model
-            )),
+            Some(Failure::ModelUnsupported(e, rejection)) => AcpError::ModelUnsupported(
+                format!("no harness could serve `{}` ({e})", session.requested_model),
+                rejection,
+            ),
             Some(Failure::Other(e)) => AcpError::Unavailable(format!(
                 "no harness could serve `{}` ({e})",
                 session.requested_model
@@ -2087,10 +2125,11 @@ impl AcpRouter {
                         self.pool.locks().get(&pair, now)
                     };
                     if let Some(l) = pair_lock.filter(|l| l.kind == LockKind::Hard) {
-                        if l.reason == HARNESS_MODEL_REJECTED {
+                        if let Some(rejection) = HarnessRejection::of_reason(&l.reason) {
                             note_model_rejected(
                                 session,
                                 format!("harness rejected model `{}`", session.requested_model),
+                                rejection,
                             );
                         }
                         continue;
@@ -2206,6 +2245,9 @@ impl AcpRouter {
                 cancel_first: false,
                 permit: Some(permit),
             };
+            // When the harness was asked: a model exclusion its offer would
+            // lift must be older than the offer.
+            let asked_at = self.pool.now();
             let created = tokio::time::timeout(
                 SESSION_NEW_TIMEOUT,
                 child.request(
@@ -2236,7 +2278,7 @@ impl AcpRouter {
                 Ok(v) => match v.get("sessionId").and_then(Value::as_str) {
                     Some(s) => {
                         lease.child_sid = Some(s.to_string());
-                        self.capture_session_models(&account, &v);
+                        self.capture_session_models(&account, &v, asked_at);
                         (s.to_string(), v.clone())
                     }
                     None => {
@@ -2368,6 +2410,10 @@ impl AcpRouter {
                 if let Err(mut e) = set {
                     // Classified before `hm` is spliced into the message below.
                     let kind = limit(&e);
+                    // What the refusal says about this account and model:
+                    // read from the harness's own words, before they are
+                    // rewritten for the record and the client.
+                    let rejection = HarnessRejection::classify(&e.message);
                     // The operator record names the harness model; the client
                     // only ever sees the model it asked for.
                     let mut client = None;
@@ -2402,12 +2448,16 @@ impl AcpRouter {
                             &e.message,
                         );
                         if !session.pinned {
+                            // An account that cannot use the model at all
+                            // (a learned exclusion) is kept off it for a
+                            // day; any other refusal for a few minutes.
+                            let (lock_for, reason) = rejection.lock();
                             self.pool.observe_rejection(
                                 &account_model_key(&account.id, &session.model),
                                 LockKind::Hard,
-                                Some(chrono::Duration::seconds(HARNESS_MODEL_REJECT_LOCK_SECS)),
+                                Some(lock_for),
                                 None,
-                                HARNESS_MODEL_REJECTED,
+                                reason,
                             );
                         }
                         note_model_rejected(
@@ -2415,6 +2465,7 @@ impl AcpRouter {
                             client.unwrap_or_else(|| {
                                 format!("harness rejected model `{}`", session.requested_model)
                             }),
+                            rejection,
                         );
                     } else {
                         self.note_failure(session, &account.id, "set_model", &e, kind, client);

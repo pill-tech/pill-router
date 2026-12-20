@@ -1,9 +1,12 @@
 //! Config hot reload (file mtime watch + SIGHUP) and the shutdown signal.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use pill_router_core::ConfigStore;
+use pill_router_core::routing::ModelPoolRouter;
+use tokio::task::JoinHandle;
 
 /// Resolves on Ctrl-C or SIGTERM.
 pub async fn shutdown_signal() {
@@ -69,10 +72,109 @@ pub fn spawn_config_watcher(store: ConfigStore, poll: Duration) {
     });
 }
 
+/// Lift an account's learned model exclusions whenever its plan tier
+/// changes in the live config (a poll learned a new plan, or an operator
+/// edited it): a new plan may include what the old one refused. See
+/// [`ModelPoolRouter::lift_exclusions_for_plan_changes`]. Ends with the
+/// store.
+pub fn spawn_plan_change_watch(store: &ConfigStore, pool: Arc<ModelPoolRouter>) -> JoinHandle<()> {
+    let mut rx = store.subscribe();
+    let mut seen = rx.borrow_and_update().clone();
+    tokio::spawn(async move {
+        while rx.changed().await.is_ok() {
+            let next = rx.borrow_and_update().clone();
+            pool.lift_exclusions_for_plan_changes(&seen, &next);
+            seen = next;
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pill_router_core::ManualClock;
     use pill_router_core::RouterConfig;
+    use pill_router_core::routing::{
+        HARNESS_MODEL_EXCLUDED, HARNESS_MODEL_REJECTED, LockKind, account_model_key,
+    };
+
+    #[tokio::test]
+    async fn a_plan_change_lifts_only_that_accounts_exclusions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c.toml");
+        std::fs::write(
+            &path,
+            "[[accounts]]\nid='a'\nprovider='antigravity'\nplan_tier='g1-pro-tier'\n\
+             [[accounts]]\nid='b'\nprovider='antigravity'\nplan_tier='g1-pro-tier'\n",
+        )
+        .unwrap();
+        let store = ConfigStore::load(&path).unwrap();
+        let clock: pill_router_core::SharedClock = Arc::new(ManualClock::new(chrono::Utc::now()));
+        let pool = Arc::new(ModelPoolRouter::new(clock));
+        let hold = chrono::Duration::hours(24);
+        for (key, reason) in [
+            (account_model_key("a", "m1"), HARNESS_MODEL_EXCLUDED),
+            (account_model_key("a", "m2"), HARNESS_MODEL_REJECTED),
+            (account_model_key("b", "m1"), HARNESS_MODEL_EXCLUDED),
+        ] {
+            pool.observe_rejection(&key, LockKind::Hard, Some(hold), None, reason);
+        }
+        let watch = spawn_plan_change_watch(&store, pool.clone());
+        let locked = |key: &str| pool.locks().get(key, pool.now()).is_some();
+        // The watcher works through changes in order: wait (bounded) for
+        // the lift a change makes, never for a fixed time.
+        let lifted = |key: String| {
+            let pool = pool.clone();
+            async move {
+                for _ in 0..500 {
+                    if pool.locks().get(&key, pool.now()).is_none() {
+                        return true;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                false
+            }
+        };
+
+        // A change that leaves every plan alone lifts nothing; then `b`'s
+        // plan changes. Once `b`'s exclusion is gone, the rename (seen
+        // before it, or folded into the same change) has been handled, and
+        // `a`'s exclusion must still hold.
+        store
+            .update(|c| {
+                c.accounts[1].label = "renamed".into();
+                Ok(())
+            })
+            .unwrap();
+        store
+            .update(|c| {
+                c.accounts[1].plan_tier = "g1-ultra-tier".into();
+                Ok(())
+            })
+            .unwrap();
+        assert!(
+            lifted(account_model_key("b", "m1")).await,
+            "plan change did not lift b's exclusion"
+        );
+        assert!(
+            locked(&account_model_key("a", "m1")),
+            "a rename lifted a's exclusion"
+        );
+
+        // `a`'s plan changes: its exclusion goes, its short rejection stays.
+        store
+            .update(|c| {
+                c.accounts[0].plan_tier = "g1-ultra-tier".into();
+                Ok(())
+            })
+            .unwrap();
+        assert!(
+            lifted(account_model_key("a", "m1")).await,
+            "plan change did not lift the exclusion"
+        );
+        assert!(locked(&account_model_key("a", "m2")));
+        watch.abort();
+    }
 
     #[tokio::test]
     async fn watcher_reloads_valid_and_ignores_invalid_edits() {
