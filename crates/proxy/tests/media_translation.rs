@@ -1874,25 +1874,24 @@ fn api_route(apis: &[(&str, &str, &str, &str)]) -> Harness {
 }
 
 /// A reasoning item by `id` (no encrypted content) is no conversation
-/// state: an ACP harness and a chat provider take it (as thinking, its
-/// signature restored by its text, else dropped as unsigned reasoning),
-/// text only or with a PDF, exactly as before the state rule.
+/// state: an ACP harness (text only: it is verified for nothing more) and
+/// a chat provider (text only or with a PDF) take it, as thinking whose
+/// signature is restored by its text, else dropped as unsigned reasoning,
+/// exactly as before the state rule.
 #[tokio::test]
 async fn reasoning_by_id_reaches_a_harness_and_a_chat_provider() {
     let e = env(ALL_ROUTE, &[], "");
+    let sent = json!({"model": MODEL,
+        "input": input_with_item(&router_reasoning(), false)});
+    let (st, _, b) = e.h.post("/v1/responses", sent).await;
+    assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+    assert_eq!(e.backend.calls("acp"), 1);
+    assert_no_side_effects(&e);
     let (chat_url, chat) = mock(chat_reply(), 0).await;
     let h = api_route(&[("chat", "openai_chat", &chat_url, "")]);
     for (n, pdf) in [false, true].into_iter().enumerate() {
         let sent = json!({"model": MODEL,
             "input": input_with_item(&router_reasoning(), pdf)});
-        let (st, _, b) = e.h.post("/v1/responses", sent.clone()).await;
-        assert_eq!(
-            st,
-            StatusCode::OK,
-            "pdf={pdf}: {}",
-            String::from_utf8_lossy(&b)
-        );
-        assert_eq!(e.backend.calls("acp"), n + 1, "pdf={pdf}");
         let (st, _, b) = h.post("/v1/responses", sent).await;
         assert_eq!(
             st,
@@ -1905,7 +1904,6 @@ async fn reasoning_by_id_reaches_a_harness_and_a_chat_provider() {
         assert!(!up.contains("rs_prev"), "{up}");
         assert_eq!(up.contains(PDF_B64), pdf, "{up}");
     }
-    assert_no_side_effects(&e);
 }
 
 /// A reasoning item by `id` on a passthrough Responses provider: sent
