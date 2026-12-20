@@ -970,3 +970,212 @@ async fn fetched_media_over_the_inline_cap_are_a_413() {
     assert_eq!(body["error"]["code"], "input_too_large", "{body}");
     assert_eq!(rec.count(), 0);
 }
+
+/// A Responses request with a stored prompt (`prompt`, here with an
+/// `input_file` variable) on a route with no Responses target: the chat
+/// provider and the harness are skipped, and the client gets the 400. The
+/// template is never dropped.
+#[tokio::test]
+async fn a_stored_prompt_on_a_chat_only_route_is_a_400_never_a_drop() {
+    let (chat_url, chat) = mock(chat_reply(), 0).await;
+    let e = env(ALL_ROUTE, &[("chat", "openai_chat", &chat_url, "")], "");
+    for vars in [
+        json!({"who": "reader"}),
+        json!({"doc": {"type": "input_file", "filename": "a.pdf",
+            "file_data": format!("data:application/pdf;base64,{PDF_B64}")}}),
+    ] {
+        let sent = json!({"model": MODEL, "input": "summarize",
+            "prompt": {"id": "pmpt_abc", "variables": vars}});
+        let (st, _, b) = e.h.post("/v1/responses", sent).await;
+        assert_unsupported(st, &body_json(&b), "a stored prompt");
+    }
+    assert_eq!(chat.count(), 0);
+    assert_eq!(e.backend.calls("acp"), 0);
+    assert_no_side_effects(&e);
+    // One local row per 400, naming no target and the stored prompt.
+    let rows = errors(&e.h);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    for r in &rows {
+        assert_eq!(r.kind, "unsupported_input_modality", "{r:?}");
+        assert_eq!(r.status, Some(400), "{r:?}");
+        assert_eq!(r.target, None, "{r:?}");
+        assert_eq!(
+            r.message, "no target of this route can take a stored prompt",
+            "{r:?}"
+        );
+    }
+}
+
+/// A stored prompt with no media whose only keeper, a Responses API
+/// provider, can never serve now (disabled, or paused by a $0 cap) is a
+/// 400 naming the stored prompt; locked for now, a 503 naming it. Never
+/// "media": the client sent none.
+#[tokio::test]
+async fn a_stored_prompt_whose_keeper_is_out_of_service_names_the_template() {
+    let sent = json!({"model": MODEL, "input": "summarize",
+        "prompt": {"id": "pmpt_abc", "variables": {"who": "reader"}}});
+    let (chat_url, chat) = mock(chat_reply(), 0).await;
+    let (resp_url, resp) = mock(responses_reply(), 0).await;
+    for more in ["enabled = false", "daily_cap_usd = 0.0"] {
+        let e = env(
+            ALL_ROUTE,
+            &[
+                ("chat", "openai_chat", &chat_url, ""),
+                ("resp", "openai_responses", &resp_url, more),
+            ],
+            "",
+        );
+        let (st, _, b) = e.h.post("/v1/responses", sent.clone()).await;
+        assert_unsupported(st, &body_json(&b), "a stored prompt");
+        assert_eq!(e.backend.calls("acp"), 0, "{more}");
+        assert_no_side_effects(&e);
+        let rows = errors(&e.h);
+        assert_eq!(rows.len(), 1, "{more}: {rows:?}");
+        assert_eq!(rows[0].kind, "unsupported_input_modality", "{more}");
+        assert_eq!(
+            rows[0].message, "no target of this route can take a stored prompt",
+            "{more}"
+        );
+    }
+    let e = env(
+        ALL_ROUTE,
+        &[
+            ("chat", "openai_chat", &chat_url, ""),
+            ("resp", "openai_responses", &resp_url, ""),
+        ],
+        "",
+    );
+    let now = e.h.router.now();
+    e.h.router.locks().observe_rejection(
+        "api:resp",
+        pill_router_core::routing::LockKind::Transient,
+        now,
+        now + chrono::Duration::seconds(30),
+        "test lock",
+    );
+    let (st, _, b) = e.h.post("/v1/responses", sent).await;
+    let body = body_json(&b);
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    let msg = body["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        msg.starts_with(&format!(
+            "no capacity for `{MODEL}` with this request's stored prompt:"
+        )),
+        "{body}"
+    );
+    let rows = errors(&e.h);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].kind, "no_capacity");
+    assert_eq!(
+        rows[0].message,
+        "every target that can take this request's stored prompt is temporarily unavailable"
+    );
+    assert_eq!(e.backend.calls("acp"), 0);
+    assert_eq!(chat.count(), 0);
+    assert_eq!(resp.count(), 0);
+}
+
+/// `"prompt": null` is no stored prompt: the request is translated as
+/// usual (the null dropped), never refused.
+#[tokio::test]
+async fn a_null_prompt_is_no_template() {
+    let (chat_url, chat) = mock(chat_reply(), 0).await;
+    let e = env(ALL_ROUTE, &[("chat", "openai_chat", &chat_url, "")], "");
+    // A PDF the harness is not verified for, so the chat provider serves.
+    let sent = json!({"model": MODEL, "prompt": null, "input": [{"role": "user", "content": [
+        {"type": "input_file", "filename": "a.pdf",
+            "file_data": format!("data:application/pdf;base64,{PDF_B64}")},
+        {"type": "input_text", "text": "summarize"}
+    ]}]});
+    let (st, _, b) = e.h.post("/v1/responses", sent).await;
+    assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+    assert_eq!(chat.count(), 1);
+    assert!(chat.last_body().get("prompt").is_none());
+    assert_eq!(e.backend.calls("acp"), 0);
+    assert_no_side_effects(&e);
+    assert!(errors(&e.h).is_empty(), "{:?}", errors(&e.h));
+}
+
+/// A file id in a stored prompt's variable is pinned like any other
+/// (ruling W2-R4): a Responses provider that did not opt in is skipped
+/// (the 400 names the file references); one that did gets it whole.
+#[tokio::test]
+async fn a_file_id_in_a_prompt_variable_reaches_an_opted_in_provider_only() {
+    let sent = json!({"model": MODEL, "input": "summarize", "prompt": {"id": "pmpt_abc",
+        "variables": {"doc": {"type": "input_file", "file_id": "file-abc"}}}});
+    for opted_in in [false, true] {
+        let (resp_url, resp) = mock(responses_reply(), 0).await;
+        let more = if opted_in { "file_ids = true" } else { "" };
+        let e = env(
+            ALL_ROUTE,
+            &[("resp", "openai_responses", &resp_url, more)],
+            "",
+        );
+        let (st, _, b) = e.h.post("/v1/responses", sent.clone()).await;
+        if opted_in {
+            assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+            assert_eq!(resp.count(), 1);
+            assert_eq!(resp.last_body()["prompt"], sent["prompt"]);
+        } else {
+            assert_unsupported(st, &body_json(&b), "file references");
+            assert_eq!(resp.count(), 0);
+        }
+        assert_eq!(e.backend.calls("acp"), 0, "{opted_in}");
+        assert_no_side_effects(&e);
+    }
+}
+
+/// With a Responses target behind the chat one, the chat target is skipped
+/// and the Responses target gets the template whole, through same-dialect
+/// passthrough and through a Responses-to-Responses rebuild alike.
+#[tokio::test]
+async fn a_stored_prompt_skips_other_wires_and_reaches_a_responses_target() {
+    let sent = json!({"model": MODEL, "input": "summarize",
+        "prompt": {"id": "pmpt_abc", "version": "3", "variables": {"who": "reader"}}});
+    for more in [
+        "",
+        "[api_providers.transforms]\ninline_remote_images = true",
+    ] {
+        let (chat_url, chat) = mock(chat_reply(), 0).await;
+        let (resp_url, resp) = mock(responses_reply(), 0).await;
+        let e = env(
+            ALL_ROUTE,
+            &[
+                ("chat", "openai_chat", &chat_url, ""),
+                ("resp", "openai_responses", &resp_url, more),
+            ],
+            "",
+        );
+        let (st, _, b) = e.h.post("/v1/responses", sent.clone()).await;
+        assert_eq!(
+            st,
+            StatusCode::OK,
+            "{more}: {}",
+            String::from_utf8_lossy(&b)
+        );
+        assert_eq!(chat.count(), 0, "{more}");
+        assert_eq!(e.backend.calls("acp"), 0, "{more}");
+        assert_eq!(resp.count(), 1, "{more}");
+        assert_eq!(resp.last_body()["prompt"], sent["prompt"], "{more}");
+        assert_no_side_effects(&e);
+        // A remote image in a variable has no canonical form (prefetch
+        // never sees it): passthrough only, never a rebuild that would
+        // send it un-inlined.
+        let image = json!({"model": MODEL, "input": "describe", "prompt": {"id": "pmpt_abc",
+            "variables": {"pic": {"type": "input_image",
+                "image_url": "https://example.com/a.png"}}}});
+        let (st, _, b) = e.h.post("/v1/responses", image.clone()).await;
+        let body = String::from_utf8_lossy(&b);
+        if more.is_empty() {
+            assert_eq!(st, StatusCode::OK, "{body}");
+            assert_eq!(resp.count(), 2);
+            assert_eq!(resp.last_body()["prompt"], image["prompt"]);
+        } else {
+            assert_eq!(st, StatusCode::BAD_REQUEST, "{more}: {body}");
+            assert_eq!(resp.count(), 1, "{more}");
+        }
+        assert_eq!(chat.count(), 0, "{more}");
+        assert_eq!(e.backend.calls("acp"), 0, "{more}");
+        assert_no_side_effects(&e);
+    }
+}

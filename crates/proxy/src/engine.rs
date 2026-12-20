@@ -562,6 +562,16 @@ fn unknown_model_response(
     )
 }
 
+/// What the media 503 calls the part of the request only some targets
+/// take: its media, its stored prompt ([`MediaShape::template`]), or both.
+fn media_noun(media: &MediaShape) -> &'static str {
+    match (media.template, media.kinds.media().is_empty()) {
+        (true, true) => "stored prompt",
+        (true, false) => "media and stored prompt",
+        (false, _) => "media",
+    }
+}
+
 /// The client 400 when no target of the route could ever take the
 /// request's media: none of the plan-skipped targets (`skipped`, except
 /// those in `remaining`, the planned chain, and any that never comes back
@@ -3194,6 +3204,7 @@ impl<'a> Engine<'a> {
             to = %key,
             model = %self.plan.model,
             media = ?self.media.kinds.media().names(),
+            template = self.media.template,
             reason = media::MEDIA_UNSUPPORTED,
             "skipping a target that cannot take the request's media"
         );
@@ -3257,10 +3268,12 @@ impl<'a> Engine<'a> {
     /// The safety net before a translation (or a harness) to target `key`:
     /// whether the request holds a part only same-dialect passthrough keeps
     /// (nested non-image media, an opaque part) or file ids `key` may not
-    /// get. The builder decides every other part ([`BodyError::MediaUnmapped`]).
+    /// get, or a stored prompt `key` cannot keep ([`media::template_ok`]).
+    /// The builder decides every other part ([`BodyError::MediaUnmapped`]).
     fn media_blocked(&self, key: &str, passthrough: bool) -> bool {
         (!passthrough && self.media.passthrough_only())
             || !media::file_ids_ok(self.cfg, key, self.media.file_ids)
+            || !media::template_ok(self.cfg, key, &self.media)
     }
 
     /// The safety-net skip (`media_unsupported`) of target `key`, which
@@ -3271,6 +3284,7 @@ impl<'a> Engine<'a> {
             to = %key,
             model = %self.plan.model,
             media = ?self.media.kinds.media().names(),
+            template = self.media.template,
             reason = media::MEDIA_UNSUPPORTED,
             "skipping a target that would drop the request's media"
         );
@@ -7136,6 +7150,7 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
         ) {
             return r;
         }
+        let what = media_noun(&media);
         record_error(
             state,
             caller,
@@ -7144,14 +7159,14 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
             None,
             Some(503),
             "no_capacity",
-            "every target that can take this request's media is temporarily unavailable",
+            &format!("every target that can take this request's {what} is temporarily unavailable"),
         );
         let mut resp = error_response(
             client,
             StatusCode::SERVICE_UNAVAILABLE,
             "overloaded_error",
             &format!(
-                "no capacity for `{}` with this request's media: every target that can take \
+                "no capacity for `{}` with this request's {what}: every target that can take \
                  it is exhausted or locked for now",
                 ctx.model
             ),

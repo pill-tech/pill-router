@@ -19,8 +19,8 @@ use pill_router_core::AccountConfig;
 use pill_router_core::modality::PromptCaps;
 use pill_router_core::routing::LockKind;
 use pill_router_proxy::canonical::{Role, harness_model_unknown};
-use pill_router_proxy::dialect::BuildError;
 use pill_router_proxy::dialect::media_wire::acp_block;
+use pill_router_proxy::dialect::{self, BuildError};
 use pill_router_proxy::{
     CanonicalRequest, CanonicalStream, ContentPart, ErrorKind, ExecContext, ExecError, ImageSource,
     StreamEvent, SubscriptionBackend,
@@ -47,7 +47,14 @@ impl AcpBackend {
 /// never a `resource_link` it may ignore; any other is
 /// [`BuildError::MediaUnmapped`] (the proxy skips the target), never
 /// dropped. Remote media must have been fetched to inline bytes first.
+/// A Responses stored prompt has no ACP form: [`BuildError::Invalid`],
+/// before any harness work (the router never plans a harness for one).
 pub fn to_acp_prompt(req: &CanonicalRequest, caps: PromptCaps) -> Result<Vec<Value>, BuildError> {
+    if dialect::has_stored_prompt(req) {
+        return Err(BuildError::Invalid(
+            dialect::STORED_PROMPT_RESPONSES_ONLY.into(),
+        ));
+    }
     let mut blocks = Vec::new();
     let mut text = String::new();
     if let Some(s) = req.system.as_deref().filter(|s| !s.trim().is_empty()) {
@@ -1075,6 +1082,27 @@ mod tests {
             model: "m".into(),
             requested_model: "m".into(),
         };
+        // A stored prompt is refused before the cold harness starts (a
+        // start would fail here with another error).
+        let mut template = media_req(MediaKind::Pdf, b64("application/pdf", "JVBERi0="));
+        template.origin = Some(pill_router_core::ApiDialect::OpenaiResponses);
+        template
+            .extra
+            .insert("prompt".into(), json!({"id": "pmpt_x"}));
+        match backend.execute(&account, &template, &ctx).await {
+            Err(ExecError::Client(m)) => assert!(m.contains("stored prompt"), "{m}"),
+            Err(e) => panic!("a stored prompt reached the harness: {e:?}"),
+            Ok(_) => panic!("a harness served a stored prompt"),
+        }
+        // A null one is no template: the PDF reaches the harness start.
+        template.extra.insert("prompt".into(), Value::Null);
+        match backend.execute(&account, &template, &ctx).await {
+            Err(e) => assert!(
+                !matches!(e, ExecError::Client(_) | ExecError::MediaUnsupported(_)),
+                "{e:?}"
+            ),
+            Ok(_) => panic!("a harness that cannot start served a PDF"),
+        }
         let pdf = media_req(MediaKind::Pdf, b64("application/pdf", "JVBERi0="));
         match backend.execute(&account, &pdf, &ctx).await {
             Err(e) => assert!(
