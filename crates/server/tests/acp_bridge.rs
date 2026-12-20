@@ -1311,7 +1311,7 @@ async fn chat_surfaces_refuse_a_fully_excluded_pool_at_plan_time() {
             path.trim_start_matches("/v1/").replace('/', "-")
         )
     };
-    let mut models: Vec<String> = surfaces("x").iter().map(|(p, _)| wild(*p)).collect();
+    let mut models: Vec<String> = surfaces("x").iter().map(|(p, _)| wild(p)).collect();
     models.push("chat-explicit".into());
     models.push("chat-wild-search".into());
     let (for_, excluded) = HarnessRejection::Excluded.lock();
