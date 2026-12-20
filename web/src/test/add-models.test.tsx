@@ -116,8 +116,7 @@ describe("selection", () => {
     let s = new Map<string, ModelPick>()
     for (const r of rows) s = togglePick(s, r)
     // Routed since it was picked, or its API hidden: neither counts.
-    const later = routeTaken(["qwen/qwen-4-coder"])
-    const live = livePicks(s, ["openrouter"], (p, id) => (later(p, id) ? "Routed" : null))
+    const live = livePicks(s, ["openrouter"], (_, id) => (id === "qwen/qwen-4-coder" ? "Routed" : null))
     expect(live.map((p) => p.model.id)).toEqual(["anthropic/claude-opus-5.5", "deepseek/deepseek-v4.1-pro", "google/gemini-nano-banana-3"])
   })
 
