@@ -511,6 +511,67 @@ pub fn harness_validation_banner(provider: SubscriptionProvider, update: &Value)
         .map(str::to_string)
 }
 
+/// Start of the first line of the notice Antigravity's ACP server sends, as a
+/// plain `agent_message_chunk`, when Google has disabled the account for a
+/// Terms of Service violation (the turn then still ends normally).
+const ANTIGRAVITY_TOS_BAN_TITLE: &str =
+    "this service has been disabled in this account for violation of terms of service";
+/// The appeal link the notice carries.
+const ANTIGRAVITY_TOS_BAN_APPEAL: &str = "https://antigravity.google.com/appeal";
+/// The error reason Google gives such an account.
+const ANTIGRAVITY_TOS_BAN_REASON: &str = "tos_violation";
+
+/// Fixed, safe description of Antigravity's Terms of Service ban notice,
+/// stored and shown instead of the notice itself. Classified as
+/// [`ProbeErrorClass::TosSuspended`](pill_router_core::account_health::ProbeErrorClass::TosSuspended).
+pub const HARNESS_TOS_BAN_SUMMARY: &str = "Account disabled for a Terms of Service violation";
+
+/// Whether `text` is Antigravity's Terms of Service ban notice: its first
+/// non-empty line starts with "This service has been disabled in this
+/// account for violation of Terms of Service", and the text holds the
+/// `https://antigravity.google.com/appeal` link or a `TOS_VIOLATION` token.
+/// Matched case-insensitively but anchored on both parts, so assistant prose
+/// about terms of service never matches. Like [`is_harness_quota_banner`],
+/// `text` is one whole `agent_message_chunk`; chunks are not stitched
+/// together.
+pub fn is_harness_tos_ban_banner(text: &str) -> bool {
+    let Some(first) = text.lines().map(str::trim).find(|l| !l.is_empty()) else {
+        return false;
+    };
+    if !first
+        .to_ascii_lowercase()
+        .starts_with(ANTIGRAVITY_TOS_BAN_TITLE)
+    {
+        return false;
+    }
+    let lower = text.to_ascii_lowercase();
+    lower.contains(ANTIGRAVITY_TOS_BAN_APPEAL) || has_word(&lower, ANTIGRAVITY_TOS_BAN_REASON)
+}
+
+/// Whether `word` occurs in `text` with no identifier character (ASCII
+/// alphanumeric or `_`) on either side.
+fn has_word(text: &str, word: &str) -> bool {
+    let id = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    text.match_indices(word)
+        .any(|(i, w)| !text[..i].ends_with(id) && !text[i + w.len()..].starts_with(id))
+}
+
+/// The text of `update` when it is an `agent_message_chunk` holding the
+/// Antigravity Terms of Service ban notice and `provider` is Antigravity.
+/// Callers record [`HARNESS_TOS_BAN_SUMMARY`], never the notice.
+pub fn harness_tos_ban_banner(provider: SubscriptionProvider, update: &Value) -> Option<String> {
+    if provider != SubscriptionProvider::Antigravity
+        || update.get("sessionUpdate").and_then(Value::as_str) != Some("agent_message_chunk")
+    {
+        return None;
+    }
+    update
+        .pointer("/content/text")
+        .and_then(Value::as_str)
+        .filter(|t| is_harness_tos_ban_banner(t))
+        .map(str::to_string)
+}
+
 // One-time sign-in tokens never reach a lock reason, log or stored error
 // (also used by the usage study ledger, hence in core).
 pub use pill_router_core::secret::redact_url_queries;
@@ -812,6 +873,107 @@ mod tests {
             "",
         ] {
             assert!(!is_harness_validation_banner(text), "{text:?}");
+        }
+    }
+
+    /// Antigravity's ban notice for an account Google disabled for a Terms
+    /// of Service violation, word for word as the live account sent it (one
+    /// `agent_message_chunk`).
+    const TOS_BAN_BANNER: &str = "This service has been disabled in this account for violation of Terms of Service. Please submit an appeal to continue using this product.\n\nSubmit Appeal: https://antigravity.google.com/appeal";
+
+    #[test]
+    fn antigravity_tos_ban_banner_is_detected() {
+        const AG: SubscriptionProvider = SubscriptionProvider::Antigravity;
+        let chunk = |t: &str| json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": t}});
+        assert!(is_harness_tos_ban_banner(TOS_BAN_BANNER));
+        assert_eq!(
+            harness_tos_ban_banner(AG, &chunk(TOS_BAN_BANNER)).as_deref(),
+            Some(TOS_BAN_BANNER)
+        );
+        for variant in [
+            // The bare appeal link, without the "Submit Appeal: " label.
+            TOS_BAN_BANNER.replace("Submit Appeal: ", ""),
+            // On one line, with no full stop after the title.
+            "This service has been disabled in this account for violation of Terms of Service https://antigravity.google.com/appeal".to_string(),
+            // Case and surrounding whitespace do not matter.
+            format!("\n  {}  \n", TOS_BAN_BANNER.to_uppercase()),
+            TOS_BAN_BANNER.replace("\n\n", "\r\n   \r\n\t"),
+            // The error reason instead of the appeal link.
+            "This service has been disabled in this account for violation of Terms of Service.\nReason: TOS_VIOLATION".to_string(),
+            "This service has been disabled in this account for violation of Terms of Service. (tos_violation)".to_string(),
+        ] {
+            assert!(
+                harness_tos_ban_banner(AG, &chunk(&variant)).is_some(),
+                "{variant:?}"
+            );
+        }
+        // Neither a quota nor a verification banner, and they are not this.
+        assert!(!is_harness_quota_banner(TOS_BAN_BANNER));
+        assert!(quota_signal(AG, &chunk(TOS_BAN_BANNER)).is_none());
+        assert!(!is_harness_validation_banner(TOS_BAN_BANNER));
+        assert!(!is_harness_tos_ban_banner(VALIDATION_BANNER));
+        assert!(!is_harness_tos_ban_banner(
+            "Usage Limit Reached\n\nYou have reached your current quota for this period."
+        ));
+    }
+
+    #[test]
+    fn tos_ban_summary_classifies_as_tos_suspended() {
+        use pill_router_core::account_health::{ProbeErrorClass, classify_probe_error_for};
+        for model in [None, Some("gemini-3-flash"), Some("claude-sonnet-4-6")] {
+            assert_eq!(
+                classify_probe_error_for(HARNESS_TOS_BAN_SUMMARY, model),
+                ProbeErrorClass::TosSuspended,
+                "{model:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn tos_ban_banner_is_antigravity_only() {
+        let chunk = json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": TOS_BAN_BANNER}});
+        for p in [
+            SubscriptionProvider::ClaudeCode,
+            SubscriptionProvider::Codex,
+            SubscriptionProvider::Muse,
+        ] {
+            assert!(harness_tos_ban_banner(p, &chunk).is_none(), "{p}");
+        }
+        // Only message chunks are inspected.
+        const AG: SubscriptionProvider = SubscriptionProvider::Antigravity;
+        for kind in ["agent_thought_chunk", "user_message_chunk", "error"] {
+            let u =
+                json!({"sessionUpdate": kind, "content": {"type": "text", "text": TOS_BAN_BANNER}});
+            assert!(harness_tos_ban_banner(AG, &u).is_none(), "{kind}");
+        }
+        let no_text = json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "image"}});
+        assert!(harness_tos_ban_banner(AG, &no_text).is_none());
+    }
+
+    #[test]
+    fn prose_and_partial_tos_ban_banners_do_not_match() {
+        for text in [
+            // Prose about terms of service.
+            "Using this tool may violate the Terms of Service; see https://antigravity.google.com/appeal.",
+            "Your account could be disabled for violation of Terms of Service (TOS_VIOLATION).",
+            "Here is the notice:\nThis service has been disabled in this account for violation of Terms of Service. https://antigravity.google.com/appeal",
+            "Google says: This service has been disabled in this account for violation of Terms of Service. https://antigravity.google.com/appeal",
+            // The sentence without the link or the reason, or with neither
+            // in a form that counts.
+            "This service has been disabled in this account for violation of Terms of Service.",
+            "This service has been disabled in this account for violation of Terms of Service.\n\n",
+            "This service has been disabled in this account for violation of Terms of Service. Appeal at https://example.com/appeal",
+            "This service has been disabled in this account for violation of Terms of Service. http://antigravity.google.com/appeal",
+            "This service has been disabled in this account for violation of Terms of Service. NOT_A_TOS_VIOLATION_CODE",
+            // Link or reason only, or the sentence cut short.
+            "https://antigravity.google.com/appeal",
+            "TOS_VIOLATION",
+            "This service has been disabled in this account. https://antigravity.google.com/appeal",
+            // Split across chunks: each part on its own.
+            "\n\nhttps://antigravity.google.com/appeal",
+            "",
+        ] {
+            assert!(!is_harness_tos_ban_banner(text), "{text:?}");
         }
     }
 

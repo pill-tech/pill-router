@@ -37,13 +37,15 @@
 //! harness default.
 //!
 //! A turn fails when `session/new`, the model selection or `session/prompt`
-//! returns an error, or when the harness reports a limit or asks for
-//! account verification inside the turn (an error frame or Antigravity's
-//! quota or verification banner), even if the prompt itself then ends
-//! normally. The reply text is not checked. Error text is classified and
+//! returns an error, or when the harness reports a limit, asks for account
+//! verification or says the account is banned inside the turn (an error
+//! frame or Antigravity's quota, verification or Terms of Service ban
+//! banner), even if the prompt itself then ends normally. Beyond those
+//! banners, the reply text is not checked. Error text is classified and
 //! scrubbed by [`ProbeResult::failed`]; the verification banner (which
 //! carries a one-time sign-in link) is never used as text, only
-//! [`HARNESS_VALIDATION_SUMMARY`].
+//! [`HARNESS_VALIDATION_SUMMARY`], and the ban banner only as
+//! [`HARNESS_TOS_BAN_SUMMARY`] (a `tos_suspended` failure).
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -59,7 +61,8 @@ use serde_json::{Value, json};
 use crate::error::AcpError;
 use crate::harness::{AcpChild, ChildEvent, ChildSessionGuard, HarnessManager};
 use crate::protocol::{
-    HARNESS_VALIDATION_SUMMARY, RpcError, codes, harness_validation_banner, methods, quota_signal,
+    HARNESS_TOS_BAN_SUMMARY, HARNESS_VALIDATION_SUMMARY, RpcError, codes, harness_tos_ban_banner,
+    harness_validation_banner, methods, quota_signal,
 };
 use crate::router::{
     HeadlessModeSelect, ModelSelect, ScratchDir, config_option, config_option_values,
@@ -594,7 +597,8 @@ async fn attempt(
 }
 
 /// Handle one harness event during the probe turn: answer flushes, refuse
-/// agent->client requests, and keep the first limit or verification signal.
+/// agent->client requests, and keep the first limit, verification or ban
+/// signal.
 fn on_event(
     child: &AcpChild,
     provider: SubscriptionProvider,
@@ -616,6 +620,10 @@ fn on_event(
             if harness_validation_banner(provider, update).is_some() {
                 // The banner holds a one-time sign-in link: never kept.
                 *signal = Some(HARNESS_VALIDATION_SUMMARY.to_string());
+            } else if harness_tos_ban_banner(provider, update).is_some() {
+                // Google disabled the account for a Terms of Service
+                // violation; the turn still ends normally.
+                *signal = Some(HARNESS_TOS_BAN_SUMMARY.to_string());
             } else if let Some(q) = quota_signal(provider, update) {
                 *signal = Some(q);
             }
