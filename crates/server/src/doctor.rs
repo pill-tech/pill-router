@@ -9,7 +9,9 @@ use pill_router_core::catalog::DiscoveredModel;
 use pill_router_core::harness_offer::check_harness_models;
 use pill_router_core::layout::MASTER_KEY_FILE;
 use pill_router_core::storage::{DataDirLock, LOCK_FILE};
-use pill_router_core::vault::{KEYCHAIN_SERVICE, KeychainHook, KeychainLookup, SystemKeychain};
+use pill_router_core::vault::{
+    CANARY_FILE, KEYCHAIN_SERVICE, KeychainHook, KeychainLookup, SystemKeychain,
+};
 use pill_router_core::{CoreError, MasterKey, RouterConfig, SubscriptionProvider};
 
 #[derive(Debug, Serialize)]
@@ -181,6 +183,18 @@ enum Keyfile {
     Unreadable(String),
 }
 
+/// What a keyfile path that `open` did not find is, given its
+/// `symlink_metadata` taken just after. Only a symlink is `Dangling`: a
+/// regular file there now was put there after the `open` (e.g. a starting
+/// router moving the legacy keyfile into `private/`), so the path is
+/// `Missing` and the next look finds the file.
+fn not_found(meta: std::io::Result<std::fs::Metadata>) -> Keyfile {
+    match meta {
+        Ok(m) if m.file_type().is_symlink() => Keyfile::Dangling,
+        _ => Keyfile::Missing,
+    }
+}
+
 fn unreadable(path: &Path, e: &std::io::Error) -> Keyfile {
     Keyfile::Unreadable(format!("could not read {}: {}", path.display(), e.kind()))
 }
@@ -200,10 +214,7 @@ fn probe_keyfile(path: &Path) -> Keyfile {
         Ok(file) => file,
         // A dangling symlink, or no entry at all.
         Err(e) if e.kind() == ErrorKind::NotFound => {
-            return match std::fs::symlink_metadata(path) {
-                Ok(_) => Keyfile::Dangling,
-                Err(_) => Keyfile::Missing,
-            };
+            return not_found(std::fs::symlink_metadata(path));
         }
         Err(e) if e.kind() == ErrorKind::IsADirectory => return refused(&e),
         Err(e) => return unreadable(path, &e),
@@ -240,12 +251,30 @@ fn probe_keyfile(path: &Path) -> Keyfile {
     }
 }
 
+/// Why a key the router would generate cannot be used: the data directory
+/// already has a canary sealed with another key, so `verify_canary` would
+/// refuse it at startup and the new key would be left behind. `fix` says
+/// what to do instead.
+fn new_key_refused(canary: &Path, fix: &str) -> String {
+    format!(
+        "{} exists: a new key would not open this data directory; {fix}",
+        canary.display()
+    )
+}
+
+const RESTORE_KEY: &str = "restore the original master key";
+
 /// Where the master key comes from, in the router's order
 /// (`MasterKey::load`): `PILL_ROUTER_MASTER_KEY`, then the OS keychain when
 /// `keychain` is given (`vault.use_keychain`), then the keyfile. Reads only:
 /// nothing is created in the keychain or on disk, and no key material
 /// reaches the detail. An unreadable key path is a warning, never "will be
 /// generated".
+///
+/// Before any key source, as at startup (`Database::open` moves the legacy
+/// keyfile into `private/` before the key is loaded): both keyfiles present
+/// fails whatever the key source. A key that would be generated (no keyfile,
+/// or no keychain item) fails when `private/vault.canary` exists.
 fn vault_check(
     data_dir: &Path,
     env_key: Option<String>,
@@ -253,38 +282,70 @@ fn vault_check(
 ) -> Check {
     const NAME: &str = "vault_key";
     let env_key = env_key.map(zeroize::Zeroizing::new);
+    let layout = pill_router_core::layout::DataLayout::of(data_dir);
+    let private = layout.master_key_path();
+    // Pre-layout location; moved into `private/` on next start.
+    let legacy = data_dir.join(MASTER_KEY_FILE);
+    // `DataLayout::migrate_legacy` refuses both, with these words and the
+    // same `exists` test, before any key source is looked at. `private`
+    // first: a starting router's legacy → private rename landing between
+    // the two looks then cannot pass for both.
+    if private.exists() && legacy.exists() {
+        let refused = CoreError::Vault(format!(
+            "both {} and {} exist; remove the stale one",
+            legacy.display(),
+            private.display()
+        ));
+        return check(NAME, false, refused.to_string());
+    }
+    let canary = layout.private.join(CANARY_FILE);
+    let has_canary = || std::fs::symlink_metadata(&canary).is_ok();
     if let Some(v) = env_key.as_ref().filter(|v| !v.trim().is_empty()) {
         return match MasterKey::decode(v).map(zeroize::Zeroizing::new) {
             Ok(_) => check(NAME, true, "from PILL_ROUTER_MASTER_KEY"),
             Err(e) => check(NAME, false, e.to_string()),
         };
     }
-    let private = pill_router_core::layout::DataLayout::of(data_dir).master_key_path();
-    // Pre-layout location; moved into `private/` on next start.
-    let legacy = data_dir.join(MASTER_KEY_FILE);
     if let Some(kc) = keychain {
-        let mut detail = match kc.get(KEYCHAIN_SERVICE) {
+        // A keyfile is never read in keychain mode: mention it, nothing more.
+        let stray = [&private, &legacy]
+            .into_iter()
+            .find(|p| std::fs::symlink_metadata(p).is_ok());
+        let (ok, mut detail) = match kc.get(KEYCHAIN_SERVICE) {
             Ok(KeychainLookup::Found(v)) => {
                 let v = zeroize::Zeroizing::new(v);
                 match MasterKey::decode(&v).map(zeroize::Zeroizing::new) {
-                    Ok(_) => "OS keychain".to_string(),
+                    Ok(_) => (true, "OS keychain".to_string()),
                     Err(e) => return check(NAME, false, format!("OS keychain: {e}")),
                 }
             }
-            Ok(KeychainLookup::NotFound) => {
-                "OS keychain (no key yet; created on first start)".to_string()
+            Ok(KeychainLookup::NotFound) if has_canary() => {
+                // With a keyfile there (typically `use_keychain` turned on
+                // for a keyfile install), that keyfile is the original key.
+                let fix = if stray.is_some() {
+                    "turn vault.use_keychain off, or put the unused keyfile's key in the keychain"
+                } else {
+                    RESTORE_KEY
+                };
+                (
+                    false,
+                    format!(
+                        "OS keychain has no key, and {}",
+                        new_key_refused(&canary, fix)
+                    ),
+                )
             }
+            Ok(KeychainLookup::NotFound) => (
+                true,
+                "OS keychain (no key yet; created on first start)".to_string(),
+            ),
             // The router fails closed on these too.
             Err(e) => return check(NAME, false, format!("OS keychain: {e}")),
         };
-        // A keyfile is never read in keychain mode: mention it, nothing more.
-        if let Some(stray) = [&private, &legacy]
-            .into_iter()
-            .find(|p| std::fs::symlink_metadata(p).is_ok())
-        {
+        if let Some(stray) = stray {
             detail.push_str(&format!(" · keyfile {} is not used", stray.display()));
         }
-        return check(NAME, true, detail);
+        return check(NAME, ok, detail);
     }
     let mut at = &private;
     let mut found = probe_keyfile(at);
@@ -296,6 +357,18 @@ fn vault_check(
             // file into `private/`: look there once more.
             at = &private;
             found = probe_keyfile(at);
+        }
+    }
+    if found == Keyfile::Missing && has_canary() {
+        // A starting router writes its new keyfile before the canary: one
+        // more look, so that race is not taken for a lost key.
+        found = probe_keyfile(at);
+        if found == Keyfile::Missing {
+            return check(
+                NAME,
+                false,
+                format!("no keyfile, and {}", new_key_refused(&canary, RESTORE_KEY)),
+            );
         }
     }
     match found {
@@ -941,6 +1014,200 @@ target = {{ kind = \"subscription_pool\", provider = \"antigravity\", accounts =
             format!("{} is a symlink to a missing file", link.display())
         );
         assert!(!target.exists(), "the doctor wrote through the link");
+    }
+
+    /// Every path under `root`, sorted: what the doctor must leave as is.
+    fn tree(root: &Path) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        let mut todo = vec![root.to_path_buf()];
+        while let Some(d) = todo.pop() {
+            for e in std::fs::read_dir(&d).unwrap() {
+                let p = e.unwrap().path();
+                if std::fs::symlink_metadata(&p).unwrap().is_dir() {
+                    todo.push(p.clone());
+                }
+                out.push(p);
+            }
+        }
+        out.sort();
+        out
+    }
+
+    /// Both the legacy and the `private/` keyfile: the router refuses to
+    /// start before it picks a key source, so the doctor fails in every
+    /// mode, with the router's words, and touches neither file.
+    #[test]
+    fn vault_check_fails_when_both_keyfiles_exist() {
+        let dir = tempfile::tempdir().unwrap();
+        let private = router_keyfile(dir.path());
+        let legacy = dir.path().join(MASTER_KEY_FILE);
+        std::fs::copy(&private, &legacy).unwrap();
+        let before = tree(dir.path());
+        let want = format!(
+            "vault error: both {} and {} exist; remove the stale one",
+            legacy.display(),
+            private.display()
+        );
+
+        let found = FakeKeychain::new(Answer::Found(test_key()));
+        // `FakeKeychain::create` panics if reached.
+        let missing = FakeKeychain::new(Answer::NotFound);
+        for (mode, c) in [
+            ("keyfile", vault_check(dir.path(), None, None)),
+            ("env", vault_check(dir.path(), Some(test_key()), None)),
+            (
+                "env+keychain",
+                vault_check(dir.path(), Some(test_key()), Some(&found)),
+            ),
+            ("keychain", vault_check(dir.path(), None, Some(&found))),
+            (
+                "new keychain item",
+                vault_check(dir.path(), None, Some(&missing)),
+            ),
+        ] {
+            assert!(!c.ok, "{mode}: {c:?}");
+            assert_eq!(status_label(&c), "FAIL", "{mode}");
+            assert_eq!(c.detail, want, "{mode}");
+        }
+        // Refused before any key source is asked.
+        assert_eq!(found.gets() + missing.gets(), 0);
+        assert_eq!(tree(dir.path()), before, "the doctor changed the data dir");
+
+        // The router refuses the same layout, in the same words.
+        let refused = pill_router_core::layout::DataLayout::prepare(dir.path()).unwrap_err();
+        assert_eq!(refused.to_string(), want);
+        assert!(legacy.exists() && private.exists());
+    }
+
+    /// A key the router would generate (no keyfile, or no keychain item)
+    /// next to an existing `private/vault.canary`: the router would make
+    /// the key and then refuse to start, so the doctor fails and makes
+    /// nothing.
+    #[test]
+    fn vault_check_fails_when_a_new_key_would_meet_an_existing_canary() {
+        let dir = tempfile::tempdir().unwrap();
+        let private = dir.path().join("private");
+        std::fs::create_dir_all(&private).unwrap();
+        let sealed_with = MasterKey::load(&private, Some(test_key()), None).unwrap();
+        pill_router_core::vault::Vault::new(sealed_with)
+            .verify_canary(&private)
+            .unwrap();
+        let canary = private.join(CANARY_FILE);
+        assert!(canary.is_file());
+        let before = tree(dir.path());
+        let refused = format!(
+            "{} exists: a new key would not open this data directory; restore the original master key",
+            canary.display()
+        );
+
+        let c = vault_check(dir.path(), None, None);
+        assert!(!c.ok, "{c:?}");
+        assert_eq!(status_label(&c), "FAIL");
+        assert_eq!(c.detail, format!("no keyfile, and {refused}"));
+
+        // `FakeKeychain::create` panics if reached.
+        let kc = FakeKeychain::new(Answer::NotFound);
+        let c = vault_check(dir.path(), None, Some(&kc));
+        assert!(!c.ok, "{c:?}");
+        assert_eq!(c.detail, format!("OS keychain has no key, and {refused}"));
+        assert_eq!(kc.gets(), 1);
+        assert_eq!(tree(dir.path()), before, "the doctor changed the data dir");
+
+        // The usual way into it: `use_keychain` turned on for a keyfile
+        // install. The keyfile is the original key, so the fix names it.
+        let path = router_keyfile(dir.path());
+        let before_keyfile = tree(dir.path());
+        let kc = FakeKeychain::new(Answer::NotFound);
+        let c = vault_check(dir.path(), None, Some(&kc));
+        assert!(!c.ok, "{c:?}");
+        assert_eq!(
+            c.detail,
+            format!(
+                "OS keychain has no key, and {} exists: a new key would not open this data directory; \
+                 turn vault.use_keychain off, or put the unused keyfile's key in the keychain \
+                 · keyfile {} is not used",
+                canary.display(),
+                path.display()
+            )
+        );
+        assert_eq!(
+            tree(dir.path()),
+            before_keyfile,
+            "the doctor changed the data dir"
+        );
+
+        // A legacy keyfile is moved into `private/` and used, not replaced:
+        // it is found, never "no keyfile".
+        let legacy = dir.path().join(MASTER_KEY_FILE);
+        std::fs::rename(&path, &legacy).unwrap();
+        let c = vault_check(dir.path(), None, None);
+        assert!(c.ok && !c.warn, "{c:?}");
+        assert_eq!(
+            c.detail,
+            format!(
+                "keyfile {} (moved into private/ on next start)",
+                legacy.display()
+            )
+        );
+        std::fs::remove_file(&legacy).unwrap();
+        assert_eq!(tree(dir.path()), before);
+
+        // A key that exists is not new: no fail from the canary here.
+        let kc = FakeKeychain::new(Answer::Found(test_key()));
+        let c = vault_check(dir.path(), None, Some(&kc));
+        assert!(c.ok && !c.warn, "{c:?}");
+        assert_eq!(c.detail, "OS keychain");
+        let c = vault_check(dir.path(), Some(test_key()), None);
+        assert!(c.ok && !c.warn, "{c:?}");
+
+        // A dangling canary symlink is still an entry the router trips on.
+        #[cfg(unix)]
+        {
+            let sealed = std::fs::read(&canary).unwrap();
+            std::fs::remove_file(&canary).unwrap();
+            std::os::unix::fs::symlink(dir.path().join("gone.canary"), &canary).unwrap();
+            let c = vault_check(dir.path(), None, None);
+            assert!(!c.ok, "{c:?}");
+            assert_eq!(c.detail, format!("no keyfile, and {refused}"));
+            std::fs::remove_file(&canary).unwrap();
+            std::fs::write(&canary, sealed).unwrap();
+        }
+
+        // The router would make a new keyfile and then refuse it.
+        let fresh = MasterKey::load(&private, None, None).unwrap();
+        assert!(
+            pill_router_core::vault::Vault::new(fresh)
+                .verify_canary(&private)
+                .is_err()
+        );
+    }
+
+    /// A path `open` did not find is `Dangling` only when it is a symlink:
+    /// a regular file there was put there after the `open` (a router moving
+    /// the legacy keyfile into `private/`) and is found by the next look.
+    #[test]
+    fn a_keyfile_that_appears_after_open_is_missing_not_dangling() {
+        let dir = tempfile::tempdir().unwrap();
+        let moved_in = dir.path().join(MASTER_KEY_FILE);
+        std::fs::write(&moved_in, test_key()).unwrap();
+        assert_eq!(
+            not_found(std::fs::symlink_metadata(&moved_in)),
+            Keyfile::Missing
+        );
+        let gone = dir.path().join("gone.key");
+        assert_eq!(
+            not_found(std::fs::symlink_metadata(&gone)),
+            Keyfile::Missing
+        );
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link.key");
+            std::os::unix::fs::symlink(&gone, &link).unwrap();
+            assert_eq!(
+                not_found(std::fs::symlink_metadata(&link)),
+                Keyfile::Dangling
+            );
+        }
     }
 
     /// An unreadable `private/` is a warning naming the path and the
