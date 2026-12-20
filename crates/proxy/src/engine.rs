@@ -49,7 +49,7 @@ use crate::oauth::{
 use crate::pool::{
     Admission, CREDIT_EXHAUSTED_BASE_COOLDOWN_SECS, CREDIT_EXHAUSTED_MAX_COOLDOWN_SECS,
     CREDIT_EXHAUSTED_MIN_COOLDOWN_SECS, CreditWarningKind, InFlightGuard, SkipReason,
-    sanitize_credit_message,
+    redact_credentials, sanitize_credit_message,
 };
 use crate::sniff::{BodyKind, sniff_body};
 use crate::speed;
@@ -7774,7 +7774,11 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
         );
     }
     if credit.any() {
-        return credit.response(client, &last);
+        // Like every client text here, it names no target.
+        return credit.response(
+            client,
+            &redact_target_names(&cfg, &ctx.model, &plan.model, &last),
+        );
     }
     // The targets the plan passed over (only those that could run the
     // request's client-side tools, if it has any, once one refused its
@@ -7800,7 +7804,9 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
     ));
     let now = state.router.now();
     let earliest = final_retry_at(retry.earliest(), all_busy, now);
-    // The client text names only the model it asked for, never an account.
+    // The client text names only the model it asked for, never an account,
+    // provider or canonical model: the last error it may carry goes through
+    // [`client_last_error`].
     if all_busy || all_declined {
         // The router's own busy and compaction answers keep their hint
         // (the busy floor at least) and are never told not to retry.
@@ -7810,7 +7816,10 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
                 ctx.model
             )
         } else {
-            format!("every target failed; last error: {last}")
+            format!(
+                "every target failed; last error: {}",
+                client_last_error(&cfg, &ctx.model, &plan.model, &last)
+            )
         };
         let mut resp = error_response(
             client,
@@ -7829,7 +7838,10 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
             "no capacity for `{}` until {t}: every target failed",
             ctx.model
         ),
-        None => format!("every target failed; last error: {last}"),
+        None => format!(
+            "every target failed; last error: {}",
+            client_last_error(&cfg, &ctx.model, &plan.model, &last)
+        ),
     })
 }
 
@@ -7879,6 +7891,125 @@ pub(crate) fn first_output_timeout_response(
         "timeout_error",
         &format!("no output for `{client_model}` within {deadline_secs}s; retry"),
     )
+}
+
+/// What stands in for a name cut out of a client message.
+const REDACTED_NAME: &str = "[redacted]";
+
+/// The last error as the client reads it at the end of an every-target-
+/// failed `503`: credentials redacted ([`redact_credentials`]) and every
+/// name that tells which target failed cut out ([`redact_target_names`]).
+/// The error log keeps it whole.
+fn client_last_error(cfg: &RouterConfig, requested: &str, canonical: &str, last: &str) -> String {
+    redact_target_names(cfg, requested, canonical, &redact_credentials(last))
+}
+
+/// `text` with every name that tells which target failed replaced by
+/// [`REDACTED_NAME`]: any `acct:` or `api:` target key, an email address,
+/// and each name the config holds (account ids and labels, API provider
+/// ids, names, base URL hosts and upstream model ids, the routes' canonical
+/// model ids) plus `canonical`, the request's own. A name matches whole,
+/// ASCII case aside, never inside a longer word; one of a single character
+/// is left alone (it would cut every such word, and names nothing), and so
+/// is `requested`, the model the client asked for (the client knows it).
+fn redact_target_names(cfg: &RouterConfig, requested: &str, canonical: &str, text: &str) -> String {
+    let hosts: Vec<String> = cfg
+        .api_providers
+        .iter()
+        .filter_map(|p| Some(url::Url::parse(&p.base_url).ok()?.host_str()?.to_string()))
+        .collect();
+    let mut names: Vec<&str> = hosts.iter().map(String::as_str).collect();
+    for a in &cfg.accounts {
+        names.extend([a.id.as_str(), a.label.as_str()]);
+    }
+    for p in &cfg.api_providers {
+        names.extend([p.id.as_str(), p.name.as_str()]);
+        names.extend(p.model_aliases.values().map(String::as_str));
+    }
+    names.extend(cfg.models.iter().map(|m| m.model.as_str()));
+    names.push(canonical);
+    let mut names: Vec<&str> = names
+        .into_iter()
+        .map(str::trim)
+        .filter(|n| n.len() >= 2 && !n.eq_ignore_ascii_case(requested))
+        .collect();
+    // The longest first, so a name never leaves part of a longer one.
+    names.sort_unstable_by(|a, b| b.len().cmp(&a.len()).then(a.cmp(b)));
+    names.dedup();
+    redact_names(text, &names)
+}
+
+/// A character inside a name: a name matches only where none is next to it.
+fn name_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '-' || c == '_'
+}
+
+/// Whether `s` starts with `prefix`, ASCII case aside.
+fn starts_with_ignore_case(s: &str, prefix: &str) -> bool {
+    s.len() >= prefix.len()
+        && s.is_char_boundary(prefix.len())
+        && s.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+}
+
+/// The core of [`redact_target_names`]: `names` sorted longest first.
+fn redact_names(text: &str, names: &[&str]) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    let mut prev: Option<char> = None;
+    while let Some(c) = text[i..].chars().next() {
+        let rest = &text[i..];
+        if prev.is_none_or(|p| !name_char(p)) {
+            if let Some(len) = target_key_len(rest)
+                .or_else(|| email_len(rest))
+                .or_else(|| {
+                    names
+                        .iter()
+                        .find(|n| {
+                            starts_with_ignore_case(rest, n)
+                                && rest[n.len()..].chars().next().is_none_or(|c| !name_char(c))
+                        })
+                        .map(|n| n.len())
+                })
+            {
+                out.push_str(REDACTED_NAME);
+                i += len;
+                prev = text[..i].chars().next_back();
+                continue;
+            }
+        }
+        out.push(c);
+        i += c.len_utf8();
+        prev = Some(c);
+    }
+    out
+}
+
+/// The length of the `acct:` or `api:` target key `s` starts with (its
+/// id, model and the like after the prefix), if it starts with one.
+fn target_key_len(s: &str) -> Option<usize> {
+    let prefix = ["acct:", "api:"]
+        .into_iter()
+        .find(|p| starts_with_ignore_case(s, p))?;
+    let after = &s[prefix.len()..];
+    let end = after
+        .find(|c: char| !(name_char(c) || matches!(c, ':' | '.' | '/' | '@')))
+        .unwrap_or(after.len());
+    let key = after[..end].trim_end_matches(['.', ':', '/']);
+    (!key.is_empty()).then_some(prefix.len() + key.len())
+}
+
+/// The length of the email address `s` starts with, if it starts with one.
+fn email_len(s: &str) -> Option<usize> {
+    let end = s
+        .find(|c: char| !(name_char(c) || matches!(c, '.' | '+' | '@')))
+        .unwrap_or(s.len());
+    let word = s[..end].trim_end_matches('.');
+    let (local, domain) = word.split_once('@')?;
+    let ok = !local.is_empty()
+        && !domain.contains('@')
+        && domain.split('.').count() >= 2
+        && domain.split('.').all(|part| !part.is_empty());
+    ok.then_some(word.len())
 }
 
 /// The retry time of the every-target-failed 503. A target that may serve
@@ -9724,6 +9855,84 @@ mod tests {
         assert_eq!(capacity_returns_at(late), "2026-12-20T21:00:17Z");
         let tiny = t - ChronoDuration::nanoseconds(1);
         assert_eq!(capacity_returns_at(tiny), "2026-12-20T21:00:16Z");
+    }
+
+    #[test]
+    fn the_client_last_error_names_no_target() {
+        let cfg = RouterConfig::parse(
+            r#"
+            [[accounts]]
+            id = "work-max-2"
+            provider = "claude_code"
+            label = "Team Seat Nine"
+
+            [[api_providers]]
+            id = "gateway-east"
+            name = "Acme Relay"
+            dialect = "openai_chat"
+            base_url = "https://relay.internal.example:8443/v1"
+            model_aliases = { "claude-opus-5-5" = "acme/opus-five" }
+
+            [[models]]
+            model = "claude-opus-5-5"
+            aliases = ["opus"]
+            [[models.tiers]]
+            target = { kind = "api_provider_pool", providers = ["gateway-east"] }
+            "#,
+        )
+        .unwrap();
+        let shown = |last: &str| client_last_error(&cfg, "opus", "claude-opus-5-5", last);
+        // The router's own texts.
+        assert_eq!(
+            shown("acct:work-max-2 stayed locked past the wait budget"),
+            "[redacted] stayed locked past the wait budget"
+        );
+        assert_eq!(
+            shown("provider `gateway-east` skipped: DAILY_SPEND_CAP"),
+            "provider `[redacted]` skipped: DAILY_SPEND_CAP"
+        );
+        assert_eq!(
+            shown("all keys of provider `gateway-east` refused: auth"),
+            "all keys of provider `[redacted]` refused: auth"
+        );
+        assert_eq!(
+            shown("api:gateway-east:acme/opus-five: web search backing off (429)"),
+            "[redacted]: web search backing off (429)"
+        );
+        // An upstream's own text, any case, with a key in it.
+        let raw = "Acme relay: model ACME/OPUS-FIVE (claude-opus-5-5) is overloaded for \
+                   team seat nine <ops@corp.example.com> at relay.internal.example, \
+                   key sk-abcdef1234567890; retry later";
+        let out = shown(raw);
+        assert_eq!(
+            out,
+            "[redacted]: model [redacted] ([redacted]) is overloaded for [redacted] \
+             <[redacted]> at [redacted], key [redacted] retry later"
+        );
+        // The model the client asked for stays, and a name inside a longer
+        // word is no match; plain upstream words stay readable.
+        assert_eq!(
+            shown("opus is overloaded; work-max-20 and gateway-eastern are not ours"),
+            "opus is overloaded; work-max-20 and gateway-eastern are not ours"
+        );
+        assert_eq!(
+            shown("API: rate limited (upstream 529)"),
+            "API: rate limited (upstream 529)"
+        );
+        assert_eq!(
+            shown("compaction is not supported on this account type"),
+            "compaction is not supported on this account type"
+        );
+        // Asked by the canonical name, it stays too.
+        assert_eq!(
+            client_last_error(
+                &cfg,
+                "claude-opus-5-5",
+                "claude-opus-5-5",
+                "claude-opus-5-5 busy"
+            ),
+            "claude-opus-5-5 busy"
+        );
     }
 
     #[test]

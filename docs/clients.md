@@ -52,9 +52,10 @@ and the harness runs its own tools. A `/v1/*` request that carries client-side `
 CLIs send them by default) gets `400` when the model has only ACP subscription tiers, or when its
 other targets can never run them: disabled, or an API provider paused by a $0 spend cap (locked or
 not). While a target that can run them is only out for now (locked, used up, or past a nonzero
-spend cap until it rolls over), the answer is a retryable `503` instead. For a coding
-CLI over `/v1/*`, give the model an API provider tier, or turn on **HTTP OAuth**
-(`http_oauth_enabled = true`) for a Claude Code or Codex account. A Claude Code account added by
+spend cap until it rolls over), the answer is a `503` instead (**When no target can serve**
+below says when it says not to retry). For a coding CLI over `/v1/*`, give the model an API
+provider tier, or turn on **HTTP OAuth** (`http_oauth_enabled = true`) for a Claude Code or Codex
+account. A Claude Code account added by
 sign-in starts with it on, unless the sign-in passes `http_oauth_enabled: false`. Antigravity and
 Muse are ACP-only: use them in tool-using sessions through `pill-router acp-stdio`.
 
@@ -65,9 +66,10 @@ that account go straight to the harness. If the request carries client-side tool
 the ACP harness cannot take over), the router skips the remaining Claude Code HTTP OAuth accounts
 without locking them and still fails over to any configured API provider tier; when no non-OAuth
 target can serve, it returns a non-retryable `400` (`x-pill-router-error: oauth_terse_429_unsupported`,
-`x-should-retry: false`), or a retryable `503` (which may carry `Retry-After` and
-`retry-after-ms`) if a fallback provider is only temporarily unavailable. An API provider paused by
-a $0 spend cap counts as unavailable for good, like a disabled one. A real quota rejection
+`x-should-retry: false`), or a `503` if a fallback provider is only temporarily unavailable
+(with `Retry-After` and `retry-after-ms` when it is back within 5 minutes, told not to retry when
+it is back only later). An API provider paused by a $0 spend cap counts as unavailable for good,
+like a disabled one. A real quota rejection
 still locks the account and fails over. If no harness is set up, or the harness also fails, the
 usual lock and failover apply.
 
@@ -86,7 +88,13 @@ capacity returns. The Anthropic and OpenAI SDKs' built-in retry stops on `x-shou
 and shows the message. To an Anthropic client (`/v1/messages`) this `503`'s error type is
 `api_error`, not `overloaded_error`: Claude Code retries any `overloaded_error` whatever the header
 says, but stops on this one. Other clients with their own retry logic may still retry. Web search
-(`/v1/alpha/search`) keeps its retryable `503`.
+(`/v1/alpha/search`) keeps its `503` without `x-should-retry`. The named time is the earliest the
+router knows of: capacity can come back sooner, when a probe heals a broken account or a quota poll
+lifts a lock early.
+
+No chat endpoint's `503` message names an account, provider or the router's own model id: when
+every target failed, the last error it ends with has those names replaced by `[redacted]` (the
+error log keeps them).
 
 | Client | Models | MCP |
 | --- | --- | --- |

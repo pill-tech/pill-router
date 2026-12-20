@@ -108,13 +108,25 @@ fn secret_like(word: &str) -> bool {
     prefixed || long_run
 }
 
-/// Make an upstream message safe to keep and show: control characters
-/// dropped, whitespace collapsed, credentials redacted (the value after
-/// `Bearer`, `Authorization:` or `Token:`, `key=`/`token=`/`secret=`-style
-/// pairs, known key prefixes such as `sk-...`, and long key-like runs), and
-/// cut to [`CREDIT_WARNING_MAX_CHARS`] characters on a character boundary.
-/// Plain words such as "token" or "basic" in a sentence stay as they are.
+/// Make an upstream message safe to keep and show: as
+/// [`redact_credentials`], cut to [`CREDIT_WARNING_MAX_CHARS`] characters on
+/// a character boundary.
 pub fn sanitize_credit_message(msg: &str) -> String {
+    let joined = redact_credentials(msg);
+    if joined.chars().count() <= CREDIT_WARNING_MAX_CHARS {
+        return joined;
+    }
+    let mut out: String = joined.chars().take(CREDIT_WARNING_MAX_CHARS - 1).collect();
+    out.push('…');
+    out
+}
+
+/// An upstream message with control characters dropped, whitespace
+/// collapsed and credentials redacted: the value after `Bearer`,
+/// `Authorization:` or `Token:`, `key=`/`token=`/`secret=`-style pairs,
+/// known key prefixes such as `sk-...`, and long key-like runs. Plain words
+/// such as "token" or "basic" in a sentence stay as they are.
+pub fn redact_credentials(msg: &str) -> String {
     let mut words: Vec<String> = Vec::new();
     let mut redact_next = false;
     for word in msg.split(|c: char| c.is_whitespace() || c.is_control()) {
@@ -157,13 +169,7 @@ pub fn sanitize_credit_message(msg: &str) -> String {
             words.push(word.to_string());
         }
     }
-    let joined = words.join(" ");
-    if joined.chars().count() <= CREDIT_WARNING_MAX_CHARS {
-        return joined;
-    }
-    let mut out: String = joined.chars().take(CREDIT_WARNING_MAX_CHARS - 1).collect();
-    out.push('…');
-    out
+    words.join(" ")
 }
 
 /// Circuit breaker of one upstream model on one provider. Only models that

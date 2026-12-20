@@ -1836,6 +1836,69 @@ async fn media_whose_keeper_is_locked_past_the_cap_is_a_dry_503() {
     assert_eq!((chat.count(), resp.count()), (0, 0));
 }
 
+/// The dry media 503 on `/v1/messages`: a PDF inside a tool result only the
+/// Anthropic passthrough provider takes (a chat translation would keep the
+/// tool result's text only), locked for half an hour. An Anthropic client
+/// gets `api_error` (Claude Code stops on it when told not to retry), with
+/// `x-should-retry: false`, no hint, and the time the lock ends.
+#[tokio::test]
+async fn an_anthropic_client_gets_api_error_from_a_dry_media_503() {
+    let (chat_url, chat) = mock(chat_reply(), 0).await;
+    let (anth_url, anth) = mock(anthropic_reply(), 0).await;
+    let e = env(
+        ALL_ROUTE,
+        &[
+            ("chat", "openai_chat", &chat_url, ""),
+            ("anth", "anthropic_messages", &anth_url, ""),
+        ],
+        "",
+    );
+    let now = e.h.router.now();
+    let end = now + chrono::Duration::minutes(30) + chrono::Duration::milliseconds(250);
+    e.h.router.locks().observe_rejection(
+        "api:anth",
+        pill_router_core::routing::LockKind::Transient,
+        now,
+        end,
+        "test lock",
+    );
+    let at =
+        chrono::SubsecRound::trunc_subsecs(end + chrono::Duration::nanoseconds(999_999_999), 0)
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let sent = json!({"model": MODEL, "max_tokens": 64, "messages": [
+        {"role": "user", "content": "fetch the report"},
+        {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "get", "input": {}}]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": [
+            {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": PDF_B64}}
+        ]}]}
+    ]});
+    let (st, hd, b) = e.h.post("/v1/messages", sent).await;
+    let body = body_json(&b);
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(hd["x-should-retry"], "false", "{body}");
+    assert!(hd.get("retry-after").is_none(), "{hd:?}");
+    assert!(hd.get("retry-after-ms").is_none(), "{hd:?}");
+    assert_eq!(body["type"], "error", "{body}");
+    assert_eq!(body["error"]["type"], "api_error", "{body}");
+    assert_eq!(
+        body["error"]["message"],
+        format!(
+            "no capacity for `{MODEL}` with this request's media until {at}: every target \
+             that can take it is exhausted or locked for now"
+        ),
+        "{body}"
+    );
+    let text = body.to_string();
+    for private in ["api:", "anth\"", "test lock"] {
+        assert!(!text.contains(private), "leaked `{private}`: {text}");
+    }
+    let rows = errors(&e.h);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].kind, "no_capacity", "{rows:?}");
+    assert_eq!((chat.count(), anth.count()), (0, 0));
+    assert_eq!(e.backend.calls("acp"), 0);
+}
+
 /// A reasoning item by `id` with no `encrypted_content`, as the router
 /// itself emits one for reasoning from a non-OpenAI producer: a summary,
 /// no encrypted content.
