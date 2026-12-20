@@ -1482,6 +1482,11 @@ target = { kind = "subscription_pool", provider = "antigravity" }
         unplanned: usize,
         mapped_by_target: std::collections::BTreeMap<&'static str, usize>,
         mapped_multi_by_target: std::collections::BTreeMap<&'static str, usize>,
+        /// Mapped bodies from an Anthropic Messages client, per target: the
+        /// per-target counts above cannot tell which client wire a body
+        /// came from.
+        mapped_from_anth_by_target: std::collections::BTreeMap<&'static str, usize>,
+        mapped_multi_from_anth_by_target: std::collections::BTreeMap<&'static str, usize>,
     }
 
     /// The media kinds of `req`'s parts.
@@ -1601,6 +1606,15 @@ target = { kind = "subscription_pool", provider = "antigravity" }
                         *tally.mapped_multi_by_target.entry(*key).or_default() += 1;
                     }
                     *tally.mapped_by_target.entry(*key).or_default() += 1;
+                    if client == ApiDialect::AnthropicMessages {
+                        *tally.mapped_from_anth_by_target.entry(*key).or_default() += 1;
+                        if parts.len() > 1 {
+                            *tally
+                                .mapped_multi_from_anth_by_target
+                                .entry(*key)
+                                .or_default() += 1;
+                        }
+                    }
                 }
                 Err(BuildError::MediaUnmapped { kind: k }) => {
                     // The kind of a part as parsed (an Anthropic file-id
@@ -1728,6 +1742,26 @@ target = { kind = "subscription_pool", provider = "antigravity" }
             assert_eq!(n > 0, *key != "acct:ag-none", "{key}: {t:?}");
             let n = t.mapped_multi_by_target.get(key).copied().unwrap_or(0);
             assert_eq!(n > 0, *key != "acct:ag-none", "multi {key}: {t:?}");
+        }
+        // The Anthropic → Responses direction: every Responses target (a
+        // custom API, its inline-only twin, the Codex OAuth account) maps
+        // some Anthropic client body, and some body of several parts.
+        let resp: Vec<_> = bench
+            .targets
+            .iter()
+            .filter(|(_, w)| *w == MediaWire::Api(R))
+            .map(|(key, _)| *key)
+            .collect();
+        assert_eq!(resp.len(), 3, "{resp:?}");
+        for key in resp {
+            let n = t.mapped_from_anth_by_target.get(key).copied().unwrap_or(0);
+            assert!(n > 0, "anth → {key}: {t:?}");
+            let n = t
+                .mapped_multi_from_anth_by_target
+                .get(key)
+                .copied()
+                .unwrap_or(0);
+            assert!(n > 0, "anth multi → {key}: {t:?}");
         }
     }
 
