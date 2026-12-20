@@ -563,12 +563,18 @@ fn unknown_model_response(
 }
 
 /// What the media 503 calls the part of the request only some targets
-/// take: its media, its stored prompt ([`MediaShape::template`]), or both.
+/// take: its media, its stored prompt ([`MediaShape::template`]), its
+/// conversation state ([`MediaShape::state`]), or several of them.
 fn media_noun(media: &MediaShape) -> &'static str {
-    match (media.template, media.kinds.media().is_empty()) {
-        (true, true) => "stored prompt",
-        (true, false) => "media and stored prompt",
-        (false, _) => "media",
+    let kinds = !media.kinds.media().is_empty();
+    match (kinds, media.template, media.state) {
+        (_, false, false) => "media",
+        (false, true, false) => "stored prompt",
+        (true, true, false) => "media and stored prompt",
+        (false, false, true) => "conversation state",
+        (true, false, true) => "media and conversation state",
+        (false, true, true) => "stored prompt and conversation state",
+        (true, true, true) => "media, stored prompt and conversation state",
     }
 }
 
@@ -3205,6 +3211,7 @@ impl<'a> Engine<'a> {
             model = %self.plan.model,
             media = ?self.media.kinds.media().names(),
             template = self.media.template,
+            state = self.media.state,
             reason = media::MEDIA_UNSUPPORTED,
             "skipping a target that cannot take the request's media"
         );
@@ -3268,12 +3275,13 @@ impl<'a> Engine<'a> {
     /// The safety net before a translation (or a harness) to target `key`:
     /// whether the request holds a part only same-dialect passthrough keeps
     /// (nested non-image media, an opaque part) or file ids `key` may not
-    /// get, or a stored prompt `key` cannot keep ([`media::template_ok`]).
+    /// get, or a stored prompt or conversation state `key` cannot keep
+    /// ([`media::responses_only_ok`]).
     /// The builder decides every other part ([`BodyError::MediaUnmapped`]).
     fn media_blocked(&self, key: &str, passthrough: bool) -> bool {
         (!passthrough && self.media.passthrough_only())
             || !media::file_ids_ok(self.cfg, key, self.media.file_ids)
-            || !media::template_ok(self.cfg, key, &self.media)
+            || !media::responses_only_ok(self.cfg, key, &self.media)
     }
 
     /// The safety-net skip (`media_unsupported`) of target `key`, which
@@ -3285,6 +3293,7 @@ impl<'a> Engine<'a> {
             model = %self.plan.model,
             media = ?self.media.kinds.media().names(),
             template = self.media.template,
+            state = self.media.state,
             reason = media::MEDIA_UNSUPPORTED,
             "skipping a target that would drop the request's media"
         );
