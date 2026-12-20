@@ -643,6 +643,8 @@ impl CatalogSync {
         let timeout = *self.acp_source_timeout.lock();
         futures::stream::iter(accounts)
             .map(|a| async move {
+                // A model exclusion this listing lifts must be older than it.
+                let asked_at = self.pool.now();
                 let listed: AcpListed =
                     match tokio::time::timeout(timeout, self.list_acp_account(&a)).await {
                         Ok(r) => r,
@@ -650,7 +652,9 @@ impl CatalogSync {
                     };
                 let outcome = match listed {
                     Ok(None) => None,
-                    Ok(Some(listed)) => Some(self.store_listed(&a, listed, self.pool.now())),
+                    Ok(Some(listed)) => {
+                        Some(self.store_listed(&a, listed, self.pool.now(), asked_at))
+                    }
                     Err(e) => Some(Err(e)),
                 };
                 match &outcome {
@@ -675,8 +679,16 @@ impl CatalogSync {
     /// Store what a probe listed for `a`: the server's own list replaces the
     /// account's poll rows (only when it gave one); the offered models are
     /// added or refreshed as passive rows, never removing anything. The
-    /// number of distinct usable ids it listed.
-    fn store_listed(&self, a: &AccountConfig, listed: ListedModels, now: DateTime<Utc>) -> Stored {
+    /// number of distinct usable ids it listed. Once stored, the account's
+    /// learned exclusions of listed models that predate `asked_at` (when
+    /// the probe started) are lifted.
+    fn store_listed(
+        &self,
+        a: &AccountConfig,
+        listed: ListedModels,
+        now: DateTime<Utc>,
+        asked_at: DateTime<Utc>,
+    ) -> Stored {
         let catalog = self.pool.catalog();
         let kind = DiscoveredSourceKind::Subscription;
         let ids: std::collections::BTreeSet<String> = listed
@@ -702,6 +714,9 @@ impl CatalogSync {
         if ids.is_empty() {
             return Err("listed no usable models".to_string());
         }
+        let cfg = self.config.current();
+        self.pool
+            .lift_listed_exclusions(&cfg, &a.id, ids.iter().map(String::as_str), asked_at);
         Ok(ids.len())
     }
 

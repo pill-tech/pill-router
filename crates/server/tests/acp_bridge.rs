@@ -760,10 +760,15 @@ async fn wildcard_model_every_harness_rejects_is_a_cached_404_without_account_lo
             .locks()
             .get(&format!("acct:cc-1:{model}"), now)
             .unwrap_or_else(|| panic!("{model}: no pair lock"));
-        assert_eq!(
-            pair.reason,
+        // "model `x` not found" says the account cannot use it at all (a
+        // learned exclusion); "invalid model: x" is a short rejection.
+        // Either may be negative-cached.
+        let want = if model.starts_with("ghost-") {
+            pill_router_core::routing::HARNESS_MODEL_EXCLUDED
+        } else {
             pill_router_core::routing::HARNESS_MODEL_REJECTED
-        );
+        };
+        assert_eq!(pair.reason, want, "{model}");
         assert!(pool.catalog().is_negative(model, now), "{model}");
 
         // The explicit model on the same account is served at once.
@@ -843,7 +848,7 @@ async fn harness_lost_during_model_selection_is_no_rejection_and_no_limit() {
         let pair = pool.locks().get("acct:cc-1:bad-quota", now);
         assert!(
             pair.as_ref()
-                .is_none_or(|l| l.reason != pill_router_core::routing::HARNESS_MODEL_REJECTED),
+                .is_none_or(|l| !pill_router_core::routing::is_harness_rejection_reason(&l.reason)),
             "{failure}: {pair:?}"
         );
         assert!(
@@ -1019,4 +1024,142 @@ async fn account_probe_takes_an_optional_model_body() {
     )
     .await;
     assert_eq!(r.status, StatusCode::UNSUPPORTED_MEDIA_TYPE, "{}", r.text);
+}
+
+/// Antigravity's "not available for the current authentication method" on
+/// an explicit route (the proxy path pins one account per attempt): the
+/// (account, model) pair is excluded for a day, never the account. The
+/// client gets a 400, `/v1/capabilities` stops listing the model as
+/// available, repeats never select it on the account again, and the
+/// account offering the model in a later `session/new` lifts the exclusion.
+#[tokio::test]
+async fn auth_method_refusal_on_an_explicit_route_is_a_day_long_pair_exclusion() {
+    use pill_router_core::routing::{HARNESS_MODEL_EXCLUDED, HARNESS_MODEL_EXCLUDED_SECS};
+    let h = acp_harness().await;
+    h.services
+        .config
+        .update(|c| {
+            let mut r = c
+                .models
+                .iter()
+                .find(|m| m.model == "claude-opus-5-5")
+                .unwrap()
+                .clone();
+            r.model = "noauth-x".into();
+            r.aliases.clear();
+            for t in &mut r.tiers {
+                if let TierTarget::SubscriptionPool { harness_model, .. } = &mut t.target {
+                    *harness_model = Some("noauth-x".into());
+                }
+            }
+            c.models.push(r);
+            Ok(())
+        })
+        .unwrap();
+    let pool = &h.services.pool;
+    let available = |b: &serde_json::Value| {
+        b["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["id"] == "noauth-x")
+            .unwrap_or_else(|| panic!("noauth-x missing: {b}"))["available"]
+            .clone()
+    };
+    let caps = || async {
+        let r = send(&h.app, get("/v1/capabilities", &[])).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+        r.body
+    };
+    assert_eq!(available(&caps().await), true);
+
+    let r = chat(&h, "noauth-x").await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text);
+    assert_no_secrets(&r.text);
+    let now = pool.now();
+    assert!(
+        pool.locks().get("acct:cc-1", now).is_none(),
+        "account locked"
+    );
+    let pair = pool
+        .locks()
+        .get("acct:cc-1:noauth-x", now)
+        .expect("pair lock");
+    assert_eq!(pair.kind, pill_router_core::routing::LockKind::Hard);
+    assert_eq!(pair.reason, HARNESS_MODEL_EXCLUDED);
+    assert_eq!(
+        pair.until - pair.rejected_at,
+        chrono::Duration::seconds(HARNESS_MODEL_EXCLUDED_SECS)
+    );
+    // Every member excluded: not available.
+    assert_eq!(available(&caps().await), false);
+
+    // The repeat is a 400 without selecting the model on the account.
+    let set_models = || {
+        std::fs::read_to_string(home(&h, "cc-1").join("mock-methods.log"))
+            .unwrap_or_default()
+            .matches("session/set_model")
+            .count()
+    };
+    let (sessions, selects) = (sessions_opened(&h), set_models());
+    let again = chat(&h, "noauth-x").await;
+    assert_eq!(again.status, StatusCode::BAD_REQUEST, "{}", again.text);
+    assert_eq!((sessions_opened(&h), set_models()), (sessions, selects));
+    // The account keeps serving its other model.
+    let ok = chat(&h, "claude-opus-5-5").await;
+    assert_eq!(ok.status, StatusCode::OK, "{}", ok.text);
+    assert!(pool.locks().get("acct:cc-1:noauth-x", pool.now()).is_some());
+
+    // A later `session/new` on the account offers the model: lifted.
+    std::fs::write(
+        home(&h, "cc-1").join("mock-session-models"),
+        json!({"currentModelId": "claude-opus-5-5", "availableModels": [
+            {"modelId": "claude-opus-5-5"}, {"modelId": "noauth-x"}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    let ok = chat(&h, "claude-opus-5-5").await;
+    assert_eq!(ok.status, StatusCode::OK, "{}", ok.text);
+    assert!(
+        pool.locks().get("acct:cc-1:noauth-x", pool.now()).is_none(),
+        "the offer did not lift the exclusion"
+    );
+    assert_eq!(available(&caps().await), true);
+}
+
+/// Any other harness refusal of an explicit route's model keeps the short
+/// five-minute pair lock.
+#[tokio::test]
+async fn other_harness_refusals_keep_the_five_minute_pair_lock() {
+    use pill_router_core::routing::{HARNESS_MODEL_REJECT_LOCK_SECS, HARNESS_MODEL_REJECTED};
+    let h = acp_harness().await;
+    h.services
+        .config
+        .update(|c| {
+            let m = c
+                .models
+                .iter_mut()
+                .find(|m| m.model == "claude-opus-5-5")
+                .unwrap();
+            for t in &mut m.tiers {
+                if let TierTarget::SubscriptionPool { harness_model, .. } = &mut t.target {
+                    *harness_model = Some("bad-model".into());
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+    let r = chat(&h, "claude-opus-5-5").await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text);
+    let pool = &h.services.pool;
+    let pair = pool
+        .locks()
+        .get("acct:cc-1:claude-opus-5-5", pool.now())
+        .expect("pair lock");
+    assert_eq!(pair.reason, HARNESS_MODEL_REJECTED);
+    assert_eq!(
+        pair.until - pair.rejected_at,
+        chrono::Duration::seconds(HARNESS_MODEL_REJECT_LOCK_SECS)
+    );
 }

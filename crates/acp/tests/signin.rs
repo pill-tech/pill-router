@@ -581,6 +581,15 @@ async fn resignin_updates_the_existing_account_in_place() {
             "model not on plan",
         );
     }
+    // A learned model exclusion (a day long) goes with a fresh sign-in too.
+    let (excluded_for, excluded) = pill_router_core::routing::HarnessRejection::Excluded.lock();
+    e.pool.locks().observe_rejection(
+        "acct:a1:noauth-x",
+        LockKind::Hard,
+        now,
+        now + excluded_for,
+        excluded,
+    );
     // The harness home still holds the old credential, with a later expiry
     // than the new one: it must not win reconciliation afterwards.
     let home = e.home(SubscriptionProvider::ClaudeCode, "a1");
@@ -682,6 +691,7 @@ async fn resignin_updates_the_existing_account_in_place() {
     assert!(e.pool.locks().get(&account_key("a1"), now).is_none());
     // The new plan gets a fresh look at every model; other accounts keep theirs.
     assert!(e.pool.locks().get("acct:a1:claude-opus-5-5", now).is_none());
+    assert!(e.pool.locks().get("acct:a1:noauth-x", now).is_none());
     assert!(e.pool.locks().get("acct:a2:claude-opus-5-5", now).is_some());
 }
 

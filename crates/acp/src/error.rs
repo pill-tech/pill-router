@@ -2,7 +2,7 @@
 
 use chrono::{DateTime, Utc};
 use pill_router_core::CoreError;
-use pill_router_core::routing::LockKind;
+use pill_router_core::routing::{HarnessRejection, LockKind};
 use serde_json::json;
 use thiserror::Error;
 
@@ -36,8 +36,11 @@ pub enum AcpError {
     /// Every candidate harness rejected the model itself (`session/set_model`
     /// or its model option refused it). Scoped to the model: no account is
     /// locked as a whole, and callers answer a client error, not a retry.
+    /// The [`HarnessRejection`] says how a caller that owns the locks (the
+    /// proxy, for a pinned session) locks the pair: read from the harness's
+    /// own words, which the client-safe message no longer holds.
     #[error("model unsupported: {0}")]
-    ModelUnsupported(String),
+    ModelUnsupported(String, HarnessRejection),
     /// Every usable account for the model is at its concurrent session limit
     /// (`acp.max_concurrent_sessions_per_account`). Not the account's fault:
     /// callers move on without locking it.
@@ -67,7 +70,9 @@ impl AcpError {
             AcpError::Quota {
                 kind, resets_at, ..
             } => quota_rpc(self.to_string(), *kind, *resets_at),
-            AcpError::ModelUnsupported(_) => RpcError::new(codes::INVALID_PARAMS, self.to_string()),
+            AcpError::ModelUnsupported(..) => {
+                RpcError::new(codes::INVALID_PARAMS, self.to_string())
+            }
             AcpError::Unavailable(_) | AcpError::AtCapacity(_) => {
                 RpcError::new(codes::NO_CAPACITY, self.to_string())
             }

@@ -14,10 +14,9 @@ use pill_router_core::quota::{
     DISABLED, SCOPED_FALLBACK_GENERAL_FULL_PCT, scoped_weekly_matches_model,
 };
 use pill_router_core::routing::{
-    AffinityDecision, HARNESS_MODEL_REJECT_LOCK_SECS, HARNESS_MODEL_REJECTED, LockKind,
-    MODEL_UNSUPPORTED, PlannedTierKind, RetryAt, RetryFloor, RouteError, RoutePlan, SessionGuard,
-    SessionKey, TierTarget, UNKNOWN_TARGET, account_key, account_model_key, api_key, api_model_key,
-    session_hash,
+    AffinityDecision, LockKind, MODEL_UNSUPPORTED, PlannedTierKind, RetryAt, RetryFloor,
+    RouteError, RoutePlan, SessionGuard, SessionKey, TierTarget, UNKNOWN_TARGET, account_key,
+    account_model_key, api_key, api_model_key, is_harness_rejection_reason, session_hash,
 };
 use pill_router_core::signatures::SignatureNamespace;
 use pill_router_core::usage::{ErrorEvent, ErrorProvenance, UsageRecord};
@@ -532,7 +531,7 @@ fn harness_rejected_everywhere(
     unsupported: &HashMap<String, String>,
 ) -> bool {
     refusal_reasons(skipped, remaining, unsupported)
-        .is_some_and(|r| r.iter().all(|x| x == HARNESS_MODEL_REJECTED))
+        .is_some_and(|r| r.iter().all(|x| is_harness_rejection_reason(x)))
 }
 
 /// The client 404 for a model nothing routes (or a wildcard model every
@@ -5614,7 +5613,7 @@ impl<'a> Engine<'a> {
             // pair, like a plan refusal, and move on. The client gets a 400
             // (a 404 for a wildcard every harness rejected) only when no
             // target of the route can serve the model.
-            ExecError::ModelUnsupported(m) => {
+            ExecError::ModelUnsupported(m, rejection) => {
                 record_error(
                     self.state,
                     self.ctx.error_caller,
@@ -5625,18 +5624,23 @@ impl<'a> Engine<'a> {
                     "model_unsupported",
                     m,
                 );
+                // An account that cannot use the model at all (a learned
+                // exclusion) is kept off it for a day; any other refusal
+                // for a few minutes.
+                let (lock_for, reason) = rejection.lock();
                 if let Some(acct) = target.account {
                     tracing::warn!(
                         account = %acct.id,
                         model = %self.plan.model,
+                        reason,
                         "harness rejected model; locking (account, model) and failing over"
                     );
                     self.state.router.observe_rejection(
                         &account_model_key(&acct.id, &self.plan.model),
                         LockKind::Hard,
-                        Some(ChronoDuration::seconds(HARNESS_MODEL_REJECT_LOCK_SECS)),
+                        Some(lock_for),
                         None,
-                        HARNESS_MODEL_REJECTED,
+                        reason,
                     );
                 }
                 Outcome::ModelUnsupported {
@@ -5646,7 +5650,7 @@ impl<'a> Engine<'a> {
                         "invalid_request_error",
                         m,
                     ),
-                    reason: HARNESS_MODEL_REJECTED.to_string(),
+                    reason: reason.to_string(),
                 }
             }
             // Busy, not failing: no lock, no failure count, no retry blip.

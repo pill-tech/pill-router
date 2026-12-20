@@ -5,9 +5,8 @@ use axum::response::Response;
 use futures::StreamExt;
 use pill_router_core::config::ApiProviderConfig;
 use pill_router_core::routing::{
-    HARNESS_MODEL_REJECT_LOCK_SECS, HARNESS_MODEL_REJECTED, LockKind, MODEL_UNSUPPORTED,
-    PlannedTierKind, RetryAt, RetryFloor, RouteError, account_key, account_model_key, api_key,
-    api_model_key, skip_is_harness_rejection,
+    LockKind, MODEL_UNSUPPORTED, PlannedTierKind, RetryAt, RetryFloor, RouteError, account_key,
+    account_model_key, api_key, api_model_key, skip_is_harness_rejection,
 };
 use pill_router_core::usage::{ErrorEvent, ErrorProvenance, UsageRecord};
 use pill_router_core::{ApiDialect, CallerIdentity, ErrorCaller, RouterConfig};
@@ -964,13 +963,14 @@ fn harness_error(
         ExecError::Busy(m) => return HarnessFailure::Busy(m.clone()),
         // The harness rejected the model: lock only the (account, model)
         // pair, as the chat engine does, never the account.
-        ExecError::ModelUnsupported(m) => {
+        ExecError::ModelUnsupported(m, rejection) => {
+            let (lock_for, reason) = rejection.lock();
             state.router.observe_rejection(
                 &account_model_key(account_id, model),
                 LockKind::Hard,
-                Some(chrono::Duration::seconds(HARNESS_MODEL_REJECT_LOCK_SECS)),
+                Some(lock_for),
                 None,
-                HARNESS_MODEL_REJECTED,
+                reason,
             );
             record_upstream(
                 state,
