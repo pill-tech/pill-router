@@ -502,6 +502,9 @@ mod tests {
     const PDF: &str = "JVBERi0xLjcK"; // "%PDF-1.7\n"
     const WAV: &str = "UklGRiQAAABXQVZF"; // "RIFF$\0\0\0WAVE"
     const MP4: &str = "AAAAGGZ0eXBpc29t"; // "\0\0\0\x18ftypisom"
+    // Second payloads, so that two parts of one body never share one.
+    const WAV2: &str = "UklGRiwAAABXQVZF"; // "RIFF,\0\0\0WAVE"
+    const MP4_2: &str = "AAAAIGZ0eXBtcDQy"; // "\0\0\0\x20ftypmp42"
     const BLOB: &str = "AAECAwQF";
     const TXT: &str = "aGVsbG8gZG9j"; // "hello doc"
 
@@ -840,11 +843,34 @@ mod tests {
             A,
             &anthropic(json!({"type": "document", "source": {"type": "file", "file_id": "f"}})),
         );
-        assert_eq!(
-            got.file_ids,
-            FileProviderSet::default().with(FileProvider::Anthropic)
-        );
+        let anthropic_ids = FileProviderSet::default().with(FileProvider::Anthropic);
+        assert_eq!(got.file_ids, anthropic_ids);
         assert!(!got.opaque);
+        // An Anthropic image by file id: opaque, and pinned to its provider,
+        // at the top level and inside a tool result alike.
+        let image = json!({"type": "image", "source": {"type": "file", "file_id": "file_i"}});
+        let image_kinds = ModalitySet::of(&[Modality::Image]);
+        for body in [
+            anthropic(image.clone()),
+            json!({"model": "m", "max_tokens": 10, "messages": [{"role": "user",
+                "content": [{"type": "tool_result", "tool_use_id": "t1", "content": [image]}]}]}),
+        ] {
+            let got = scan_media(A, &body);
+            assert!(got.opaque && got.passthrough_only(), "{body}");
+            assert_eq!(got.file_ids, anthropic_ids, "{body}");
+            assert_eq!(got.kinds, image_kinds, "{body}");
+            assert_eq!(got.inline_bytes, 0, "{body}");
+            assert!(!got.is_empty(), "{body}");
+        }
+        // The same image inline is neither.
+        let got = scan_media(
+            A,
+            &anthropic(json!({"type": "image",
+                "source": {"type": "base64", "media_type": "image/png", "data": BLOB}})),
+        );
+        assert!(!got.opaque && !got.passthrough_only());
+        assert!(got.file_ids.is_empty());
+        assert_eq!(got.kinds, image_kinds);
     }
 
     #[test]
@@ -1059,103 +1085,172 @@ mod tests {
         assert!(precheck(MediaWire::Api(ApiDialect::GeminiNative), &req).is_ok());
     }
 
-    /// The client parts of `kind` from `source` (`b64`, `url` or `id`)
-    /// each wire can express, carrying `needle` (the payload, URL or id).
-    fn client_parts(kind: MediaKind, source: &str) -> Vec<(ApiDialect, Value, &'static str)> {
+    /// A client media part and the payload a body built from it must hold
+    /// (`needle`: the base64 data, URL or file id; `alt`: the same payload
+    /// in the other form a build may give it, as an Anthropic text
+    /// document's text becomes base64 on other wires).
+    #[derive(Debug, Clone)]
+    struct ClientPart {
+        client: ApiDialect,
+        part: Value,
+        needle: &'static str,
+        alt: &'static str,
+    }
+
+    fn cp(client: ApiDialect, part: Value, needle: &'static str) -> ClientPart {
+        ClientPart {
+            client,
+            part,
+            needle,
+            alt: needle,
+        }
+    }
+
+    /// The sources [`client_parts`] knows: inline bytes, a URL, a provider
+    /// file id, a text document (plain-text bytes in a file container or an
+    /// Anthropic text document).
+    const SOURCES: [&str; 4] = ["b64", "url", "id", "text"];
+
+    /// The client parts of `kind` from `source` (see [`SOURCES`]) each wire
+    /// can express. No two parts of one wire share a payload, so a build
+    /// that keeps one and drops another fails the needle check.
+    fn client_parts(kind: MediaKind, source: &str) -> Vec<ClientPart> {
         let (mt, data) = match kind {
             MediaKind::Pdf => ("application/pdf", PDF),
             MediaKind::Audio => ("audio/wav", WAV),
             MediaKind::Video => ("video/mp4", MP4),
             MediaKind::File => ("application/zip", BLOB),
         };
-        let url = match kind {
-            MediaKind::Pdf => "https://x.test/m.pdf",
-            MediaKind::Audio => "https://x.test/m.wav",
-            MediaKind::Video => "https://x.test/m.mp4",
-            MediaKind::File => "https://x.test/m.bin",
+        let (url, name) = match kind {
+            MediaKind::Pdf => ("https://x.test/m.pdf", "m.pdf"),
+            MediaKind::Audio => ("https://x.test/m.wav", "m.wav"),
+            MediaKind::Video => ("https://x.test/m.mp4", "m.mp4"),
+            MediaKind::File => ("https://x.test/m.bin", "m.bin"),
         };
         let du = format!("data:{mt};base64,{data}");
-        let name = match kind {
-            MediaKind::Pdf => "m.pdf",
-            MediaKind::Audio => "m.wav",
-            MediaKind::Video => "m.mp4",
-            MediaKind::File => "m.bin",
+        // A file id per kind (one body holds the id parts of every kind).
+        let (oai_id, anth_id) = match kind {
+            MediaKind::Pdf => ("file-x-pdf", "file_y_pdf"),
+            MediaKind::Audio => ("file-x-wav", "file_y_wav"),
+            MediaKind::Video => ("file-x-mp4", "file_y_mp4"),
+            MediaKind::File => ("file-x-bin", "file_y_bin"),
         };
-        let mut out = Vec::new();
         use ApiDialect::{AnthropicMessages as A, OpenaiChat as C, OpenaiResponses as R};
-        match (kind, source) {
-            (MediaKind::Audio, "b64") => {
-                let a =
-                    json!({"type": "input_audio", "input_audio": {"data": data, "format": "wav"}});
-                out.push((C, a.clone(), data));
-                out.push((R, a, data));
-            }
-            (MediaKind::Video, "b64") => out.push((
-                C,
-                json!({"type": "video_url", "video_url": {"url": du}}),
-                data,
-            )),
-            (MediaKind::Video, "url") => out.push((
-                C,
-                json!({"type": "video_url", "video_url": {"url": url}}),
-                url,
-            )),
-            (_, "b64") => {
-                out.push((
+        let mut out = Vec::new();
+        match source {
+            "b64" => {
+                // A file container or a document of any kind (audio and
+                // video too).
+                out.push(cp(
                     C,
                     json!({"type": "file", "file": {"file_data": du, "filename": name}}),
                     data,
                 ));
-                out.push((
+                out.push(cp(
                     R,
                     json!({"type": "input_file", "file_data": du, "filename": name}),
                     data,
                 ));
-            }
-            (_, "url") => {
-                out.push((R, json!({"type": "input_file", "file_url": url}), url));
-            }
-            (_, "id") => {
-                out.push((
-                    C,
-                    json!({"type": "file", "file": {"file_id": "file-x", "filename": name}}),
-                    "file-x",
-                ));
-                out.push((
-                    R,
-                    json!({"type": "input_file", "file_id": "file-x", "filename": name}),
-                    "file-x",
-                ));
-                out.push((
+                out.push(cp(
                     A,
-                    json!({"type": "document", "source": {"type": "file", "file_id": "file_y"}}),
-                    "file_y",
+                    json!({"type": "document",
+                        "source": {"type": "base64", "media_type": mt, "data": data}}),
+                    data,
                 ));
+                // The audio and video parts carry their own payloads, apart
+                // from the file containers' above.
+                match kind {
+                    MediaKind::Audio => {
+                        let a = json!({"type": "input_audio",
+                            "input_audio": {"data": WAV2, "format": "wav"}});
+                        out.push(cp(C, a.clone(), WAV2));
+                        out.push(cp(R, a, WAV2));
+                    }
+                    MediaKind::Video => out.push(cp(
+                        C,
+                        json!({"type": "video_url",
+                            "video_url": {"url": format!("data:video/mp4;base64,{MP4_2}")}}),
+                        MP4_2,
+                    )),
+                    _ => {}
+                }
+            }
+            "url" => {
+                // A Responses `file_url` of any kind (a video or audio URL
+                // too).
+                out.push(cp(R, json!({"type": "input_file", "file_url": url}), url));
+                match kind {
+                    MediaKind::Video => out.push(cp(
+                        C,
+                        json!({"type": "video_url", "video_url": {"url": url}}),
+                        url,
+                    )),
+                    MediaKind::Pdf => out.push(cp(
+                        A,
+                        json!({"type": "document", "source": {"type": "url", "url": url}}),
+                        url,
+                    )),
+                    _ => {}
+                }
+            }
+            "id" => {
+                out.push(cp(
+                    C,
+                    json!({"type": "file", "file": {"file_id": oai_id, "filename": name}}),
+                    oai_id,
+                ));
+                out.push(cp(
+                    R,
+                    json!({"type": "input_file", "file_id": oai_id, "filename": name}),
+                    oai_id,
+                ));
+                out.push(cp(
+                    A,
+                    json!({"type": "document", "source": {"type": "file", "file_id": anth_id}}),
+                    anth_id,
+                ));
+            }
+            "text" if kind == MediaKind::File => {
+                // Plain-text bytes in a file container (an Anthropic text
+                // document on that wire) and an Anthropic text document
+                // (base64 text/plain on the other wires).
+                let txt = format!("data:text/plain;base64,{TXT}");
+                for (client, part) in [
+                    (
+                        C,
+                        json!({"type": "file", "file": {"file_data": txt, "filename": "m.txt"}}),
+                    ),
+                    (
+                        R,
+                        json!({"type": "input_file", "file_data": txt, "filename": "m.txt"}),
+                    ),
+                ] {
+                    out.push(ClientPart {
+                        client,
+                        part,
+                        needle: TXT,
+                        alt: "hello doc",
+                    });
+                }
+                out.push(ClientPart {
+                    client: A,
+                    part: json!({"type": "document", "source": {
+                        "type": "text", "media_type": "text/plain", "data": "hello doc"}}),
+                    needle: "hello doc",
+                    alt: TXT,
+                });
             }
             _ => {}
-        }
-        if source == "b64" {
-            out.push((
-                A,
-                json!({"type": "document",
-                "source": {"type": "base64", "media_type": mt, "data": data}}),
-                data,
-            ));
-        }
-        if (kind, source) == (MediaKind::Pdf, "url") {
-            out.push((
-                A,
-                json!({"type": "document", "source": {"type": "url", "url": url}}),
-                url,
-            ));
         }
         out
     }
 
-    /// Where a media part sits in a client body.
+    /// Where media parts sit in a client body.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum Place {
         User,
+        /// Responses only: bare parts in `input`, outside any message.
+        Bare,
         System,
         Developer,
         Tool,
@@ -1163,8 +1258,9 @@ mod tests {
     }
 
     impl Place {
-        const ALL: [Place; 5] = [
+        const ALL: [Place; 6] = [
             Place::User,
+            Place::Bare,
             Place::System,
             Place::Developer,
             Place::Tool,
@@ -1178,58 +1274,70 @@ mod tests {
         }
     }
 
-    /// A `client` body with `part` at `place` beside a user "q" (none when
-    /// the wire has no such place: Anthropic has no developer role).
-    fn client_body(client: ApiDialect, place: Place, part: Value) -> Option<Value> {
+    /// A `client` body with `parts` at `place` beside a user "q" (none when
+    /// the wire has no such place: Anthropic has no developer role, only
+    /// Responses has bare parts).
+    fn client_body(client: ApiDialect, place: Place, parts: Vec<Value>) -> Option<Value> {
+        use ApiDialect::{OpenaiChat as C, OpenaiResponses as R};
         let q = json!({"role": "user", "content": "q"});
+        let with_q = |text: &str| {
+            let mut c = vec![json!({"type": text, "text": "q"})];
+            c.extend(parts.iter().cloned());
+            c
+        };
+        let role = if place == Place::System {
+            "system"
+        } else {
+            "developer"
+        };
         Some(match (client, place) {
-            (_, Place::User) => match client {
-                ApiDialect::OpenaiChat => chat(part),
-                ApiDialect::OpenaiResponses => responses(part),
-                _ => anthropic(part),
-            },
-            (ApiDialect::OpenaiChat, Place::System | Place::Developer) => {
-                let role = if place == Place::System {
-                    "system"
-                } else {
-                    "developer"
-                };
-                json!({"model": "m", "messages": [{"role": role, "content": [part]}, q]})
+            (C, Place::User) => json!({"model": "m", "messages": [
+                {"role": "user", "content": with_q("text")}]}),
+            (R, Place::User) => json!({"model": "m", "input": [
+                {"role": "user", "content": with_q("input_text")}]}),
+            (_, Place::User) => json!({"model": "m", "max_tokens": 10, "messages": [
+                {"role": "user", "content": with_q("text")}]}),
+            (R, Place::Bare) => {
+                let mut input = vec![q];
+                input.extend(parts);
+                json!({"model": "m", "input": input})
             }
-            (ApiDialect::OpenaiChat, Place::Tool) => json!({"model": "m", "messages": [q,
+            (_, Place::Bare) => return None,
+            (C, Place::System | Place::Developer) => {
+                json!({"model": "m", "messages": [{"role": role, "content": parts}, q]})
+            }
+            (C, Place::Tool) => json!({"model": "m", "messages": [q,
                 {"role": "assistant", "content": null, "tool_calls": [{"id": "t1",
                     "type": "function", "function": {"name": "f", "arguments": "{}"}}]},
-                {"role": "tool", "tool_call_id": "t1", "content": [part]}]}),
-            (ApiDialect::OpenaiChat, Place::Assistant) => json!({"model": "m", "messages": [q,
-                {"role": "assistant", "content": [part]}]}),
-            (ApiDialect::OpenaiResponses, Place::System | Place::Developer) => {
-                let role = if place == Place::System {
-                    "system"
-                } else {
-                    "developer"
-                };
-                json!({"model": "m", "input": [{"role": role, "content": [part]}, q]})
+                {"role": "tool", "tool_call_id": "t1", "content": parts}]}),
+            (C, Place::Assistant) => json!({"model": "m", "messages": [q,
+                {"role": "assistant", "content": parts}]}),
+            (R, Place::System | Place::Developer) => {
+                json!({"model": "m", "input": [{"role": role, "content": parts}, q]})
             }
-            (ApiDialect::OpenaiResponses, Place::Tool) => json!({"model": "m", "input": [q,
+            (R, Place::Tool) => json!({"model": "m", "input": [q,
                 {"type": "function_call", "call_id": "t1", "name": "f", "arguments": "{}"},
-                {"type": "function_call_output", "call_id": "t1", "output": [part]}]}),
-            (ApiDialect::OpenaiResponses, Place::Assistant) => json!({"model": "m", "input": [q,
-                {"type": "message", "role": "assistant", "content": [part]}]}),
-            (_, Place::System) => json!({"model": "m", "max_tokens": 10, "system": [part],
+                {"type": "function_call_output", "call_id": "t1", "output": parts}]}),
+            (R, Place::Assistant) => json!({"model": "m", "input": [q,
+                {"type": "message", "role": "assistant", "content": parts}]}),
+            (_, Place::System) => json!({"model": "m", "max_tokens": 10, "system": parts,
                 "messages": [q]}),
             (_, Place::Tool) => json!({"model": "m", "max_tokens": 10, "messages": [q,
                 {"role": "assistant", "content": [
                     {"type": "tool_use", "id": "t1", "name": "f", "input": {}}]},
                 {"role": "user", "content": [
-                    {"type": "tool_result", "tool_use_id": "t1", "content": [part]}]}]}),
+                    {"type": "tool_result", "tool_use_id": "t1", "content": parts}]}]}),
             (_, Place::Assistant) => json!({"model": "m", "max_tokens": 10, "messages": [q,
-                {"role": "assistant", "content": [part]}]}),
+                {"role": "assistant", "content": parts}]}),
             (_, Place::Developer) => return None,
         })
     }
 
     /// One target per upstream wire (every kind verified, file ids opted
-    /// in) and three ACP harnesses (no caps, every cap, audio only).
+    /// in), a same-dialect provider per client wire that is not passthrough
+    /// (`inline_remote_images`), the two HTTP OAuth accounts (Claude Code on
+    /// Anthropic Messages, Codex on Responses) and three ACP harnesses (no
+    /// caps, every cap, audio only).
     const PROPERTY_CFG: &str = r#"
 [[api_providers]]
 id = "chat"
@@ -1254,6 +1362,37 @@ id = "gem"
 dialect = "gemini_native"
 base_url = "http://127.0.0.1:9"
 
+[[api_providers]]
+id = "chat-inline"
+dialect = "openai_chat"
+base_url = "http://127.0.0.1:9"
+file_ids = true
+transforms = { inline_remote_images = true }
+
+[[api_providers]]
+id = "resp-inline"
+dialect = "openai_responses"
+base_url = "http://127.0.0.1:9"
+file_ids = true
+transforms = { inline_remote_images = true }
+
+[[api_providers]]
+id = "anth-inline"
+dialect = "anthropic_messages"
+base_url = "http://127.0.0.1:9"
+file_ids = true
+transforms = { inline_remote_images = true }
+
+[[accounts]]
+id = "cc-oauth"
+provider = "claude_code"
+http_oauth_enabled = true
+
+[[accounts]]
+id = "cx-oauth"
+provider = "codex"
+http_oauth_enabled = true
+
 [[accounts]]
 id = "ag-none"
 provider = "antigravity"
@@ -1273,129 +1412,323 @@ provider = "antigravity"
 model = "m"
 input_modalities = ["text", "image", "pdf", "audio", "video", "file"]
 [[models.tiers]]
-target = { kind = "api_provider_pool", providers = ["chat", "resp", "anth", "gem"] }
+target = { kind = "api_provider_pool", providers = ["chat", "resp", "anth", "gem", "chat-inline", "resp-inline", "anth-inline"] }
+[[models.tiers]]
+target = { kind = "subscription_pool", provider = "claude_code" }
+[[models.tiers]]
+target = { kind = "subscription_pool", provider = "codex" }
 [[models.tiers]]
 target = { kind = "subscription_pool", provider = "antigravity" }
 "#;
 
-    /// Never a silent drop, checked against the original body: for every
-    /// client wire × place (user, system/developer, tool, assistant) ×
-    /// upstream wire (and an ACP harness with and without caps) × kind ×
-    /// source, a target the router plans ([`crate::media::can_carry`] on
-    /// [`crate::dialect::scan_media`] of the body as sent) either gets a
-    /// built body holding every media payload of that original body (after
-    /// the router's prefetch where the cell says so), or the build skips it
-    /// (`MediaUnmapped`). A target not planned is skipped too; same-dialect
-    /// passthrough sends the body verbatim. No third outcome.
-    #[test]
-    fn never_a_silent_drop() {
+    /// The property test's router: config, caps board and the targets with
+    /// the wire each is built for.
+    struct Bench {
+        cfg: pill_router_core::RouterConfig,
+        board: pill_router_core::modality::PromptCapsBoard,
+        targets: Vec<(&'static str, MediaWire)>,
+    }
+
+    impl Bench {
+        fn new() -> Self {
+            let cfg = pill_router_core::RouterConfig::parse(PROPERTY_CFG).unwrap();
+            let board = pill_router_core::modality::PromptCapsBoard::new();
+            let all_caps = PromptCaps {
+                image: true,
+                audio: true,
+                embedded_context: true,
+            };
+            let audio_caps = PromptCaps {
+                image: true,
+                audio: true,
+                embedded_context: false,
+            };
+            board.set("ag-none", PromptCaps::default());
+            board.set("ag-full", all_caps);
+            board.set("ag-audio", audio_caps);
+            use ApiDialect::{
+                AnthropicMessages as A, GeminiNative as G, OpenaiChat as C, OpenaiResponses as R,
+            };
+            let targets = vec![
+                ("api:chat", MediaWire::Api(C)),
+                ("api:resp", MediaWire::Api(R)),
+                ("api:anth", MediaWire::Api(A)),
+                ("api:gem", MediaWire::Api(G)),
+                ("api:chat-inline", MediaWire::Api(C)),
+                ("api:resp-inline", MediaWire::Api(R)),
+                ("api:anth-inline", MediaWire::Api(A)),
+                ("acct:cc-oauth", MediaWire::Api(A)),
+                ("acct:cx-oauth", MediaWire::Api(R)),
+                ("acct:ag-none", MediaWire::Acp(PromptCaps::default())),
+                ("acct:ag-full", MediaWire::Acp(all_caps)),
+                ("acct:ag-audio", MediaWire::Acp(audio_caps)),
+            ];
+            Bench {
+                cfg,
+                board,
+                targets,
+            }
+        }
+    }
+
+    /// What the property test saw, overall and per target.
+    #[derive(Debug, Default)]
+    struct Tally {
+        checked: usize,
+        passthrough: usize,
+        mapped: usize,
+        mapped_multi: usize,
+        unmapped: usize,
+        unplanned: usize,
+        mapped_by_target: std::collections::BTreeMap<&'static str, usize>,
+        mapped_multi_by_target: std::collections::BTreeMap<&'static str, usize>,
+    }
+
+    /// The media kinds of `req`'s parts.
+    fn media_kinds_of(req: &CanonicalRequest) -> Vec<MediaKind> {
+        req.messages
+            .iter()
+            .flat_map(|m| &m.content)
+            .filter_map(|p| match p {
+                ContentPart::Media { kind, .. } => Some(*kind),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The property for one body: `parts` (all of wire `client`) at
+    /// `place`, against every target of `bench`.
+    fn check_body(
+        bench: &Bench,
+        client: ApiDialect,
+        place: Place,
+        parts: &[ClientPart],
+        what: &str,
+        tally: &mut Tally,
+    ) {
         use crate::dialect::scan_media;
         use crate::media::{can_carry, passes_through};
         use base64::Engine as _;
-        use pill_router_core::RouterConfig;
-        use pill_router_core::modality::PromptCapsBoard;
-        let cfg = RouterConfig::parse(PROPERTY_CFG).unwrap();
-        let board = PromptCapsBoard::new();
-        let all_caps = PromptCaps {
-            image: true,
-            audio: true,
-            embedded_context: true,
+        let Some(body) = client_body(
+            client,
+            place,
+            parts.iter().map(|p| p.part.clone()).collect(),
+        ) else {
+            return;
         };
-        let audio_caps = PromptCaps {
-            image: true,
-            audio: true,
-            embedded_context: false,
-        };
-        board.set("ag-none", PromptCaps::default());
-        board.set("ag-full", all_caps);
-        board.set("ag-audio", audio_caps);
-        let targets: Vec<(&str, MediaWire)> = vec![
-            ("api:chat", MediaWire::Api(ApiDialect::OpenaiChat)),
-            ("api:resp", MediaWire::Api(ApiDialect::OpenaiResponses)),
-            ("api:anth", MediaWire::Api(ApiDialect::AnthropicMessages)),
-            ("api:gem", MediaWire::Api(ApiDialect::GeminiNative)),
-            ("acct:ag-none", MediaWire::Acp(PromptCaps::default())),
-            ("acct:ag-full", MediaWire::Acp(all_caps)),
-            ("acct:ag-audio", MediaWire::Acp(audio_caps)),
-        ];
-        let fetched = b"%PDF-fetched-bytes";
-        let fetched_b64 = base64::engine::general_purpose::STANDARD.encode(fetched);
-        let (mut checked, mut mapped, mut unmapped, mut unplanned) = (0, 0, 0, 0);
-        for kind in MediaKind::ALL {
-            for source in ["b64", "url", "id"] {
-                for (client, part, needle) in client_parts(kind, source) {
-                    for place in Place::ALL {
-                        let Some(body) = client_body(client, place, part.clone()) else {
-                            continue;
-                        };
-                        // What the router plans on: the body as sent.
-                        let shape = scan_media(client, &body);
-                        assert!(
-                            shape.kinds.contains(kind.modality())
-                                || source == "id" && client == ApiDialect::AnthropicMessages,
-                            "{client:?} {place:?} {kind:?} {source}: {shape:?}"
-                        );
-                        assert!(body.to_string().contains(needle));
-                        for (key, wire) in &targets {
-                            checked += 1;
-                            let at = format!("{client:?} {place:?} → {key} {kind:?} {source}");
-                            if passes_through(&cfg, client, key) {
-                                continue; // the original body, verbatim
-                            }
-                            if !can_carry(&cfg, Some(&board), "m", client, key, &shape) {
-                                unplanned += 1;
-                                continue;
-                            }
-                            // Flattened content never reaches a translation.
-                            assert!(!place.flattened(), "planned a translation: {at}");
-                            let mut req = parse_request(client, &body).unwrap();
-                            // The router's prefetch: a URL on a prefetch cell
-                            // becomes the fetched bytes.
-                            let mut needle = needle.to_string();
-                            for (_, k, src) in req.media_mut() {
-                                if matches!(src, MediaSource::Url { .. })
-                                    && needs_prefetch(*wire, k)
-                                {
-                                    let media_type = match k {
-                                        MediaKind::Pdf => "application/pdf",
-                                        MediaKind::Audio => "audio/wav",
-                                        MediaKind::Video => "video/mp4",
-                                        MediaKind::File => "application/zip",
-                                    };
-                                    *src = b64(media_type, &fetched_b64);
-                                    needle = fetched_b64.clone();
-                                }
-                            }
-                            let built = match wire {
-                                MediaWire::Api(d) => build_request(*d, &req, "m"),
-                                MediaWire::Acp(c) => acp_prompt_for_test(&req, *c),
-                            };
-                            match built {
-                                Ok(v) => {
-                                    let text = v.to_string();
-                                    assert!(text.contains(&needle), "dropped: {at}: {text}");
-                                    assert!(text.contains('q'), "{at}");
-                                    mapped += 1;
-                                }
-                                Err(BuildError::MediaUnmapped { kind: k }) => {
-                                    // The kind of the part as parsed (an
-                                    // Anthropic file-id document is a `file`).
-                                    assert_eq!(k, first_media(&req).0, "{at}");
-                                    // The precheck agrees with the build.
-                                    assert!(precheck(*wire, &req).is_err(), "{at}");
-                                    unmapped += 1;
-                                }
-                                Err(e) => panic!("{at}: {e:?}"),
-                            }
+        let sent = body.to_string();
+        for p in parts {
+            assert_eq!(p.client, client);
+            assert!(sent.contains(p.needle), "{what}: {sent}");
+        }
+        // Each part's payload is its own: no needle (or alt) of one part
+        // contains another's, so a build that keeps one part and drops
+        // another fails the check below.
+        for (i, p) in parts.iter().enumerate() {
+            for (j, o) in parts.iter().enumerate() {
+                if i != j {
+                    for mine in [p.needle, p.alt] {
+                        for theirs in [o.needle, o.alt] {
+                            assert!(!mine.contains(theirs), "{what}: {p:?} shares with {o:?}");
                         }
                     }
                 }
             }
         }
+        // What the router plans on: the body as sent.
+        let shape = scan_media(client, &body);
+        for (key, wire) in &bench.targets {
+            tally.checked += 1;
+            let at = format!("{client:?} {place:?} {what} → {key}");
+            if passes_through(&bench.cfg, client, key) {
+                tally.passthrough += 1;
+                continue; // the original body, verbatim
+            }
+            if !can_carry(&bench.cfg, Some(&bench.board), "m", client, key, &shape) {
+                tally.unplanned += 1;
+                continue;
+            }
+            // Flattened content never reaches a translation.
+            assert!(!place.flattened(), "planned a translation: {at}");
+            // The request as the engine prechecks it: before any fetch.
+            let before = parse_request(client, &body).unwrap();
+            assert_eq!(media_kinds_of(&before).len(), parts.len(), "{at}");
+            // The router's prefetch: each URL on a prefetch cell becomes
+            // its own fetched bytes.
+            let mut req = before.clone();
+            let mut fetched = std::collections::HashMap::new();
+            for (_, k, src) in req.media_mut() {
+                let url = match &*src {
+                    MediaSource::Url { url } if needs_prefetch(*wire, k) => url.clone(),
+                    _ => continue,
+                };
+                let media_type = match k {
+                    MediaKind::Pdf => "application/pdf",
+                    MediaKind::Audio => "audio/wav",
+                    MediaKind::Video => "video/mp4",
+                    MediaKind::File => "application/zip",
+                };
+                let data =
+                    base64::engine::general_purpose::STANDARD.encode(format!("fetched {url}"));
+                *src = b64(media_type, &data);
+                fetched.insert(url, data);
+            }
+            let built = match wire {
+                MediaWire::Api(d) => build_request(*d, &req, "m"),
+                MediaWire::Acp(c) => acp_prompt_for_test(&req, *c),
+            };
+            match built {
+                Ok(v) => {
+                    let text = v.to_string();
+                    // Every payload of the original body.
+                    for p in parts {
+                        let (want, alt) = match fetched.get(p.needle) {
+                            Some(f) => (f.as_str(), f.as_str()),
+                            None => (p.needle, p.alt),
+                        };
+                        assert!(
+                            text.contains(want) || text.contains(alt),
+                            "dropped {want}: {at}: {text}"
+                        );
+                    }
+                    assert!(text.contains('q'), "{at}");
+                    // The direction the engine relies on: a build that maps
+                    // passed the precheck on the request before the fetch.
+                    assert_eq!(precheck(*wire, &before), Ok(()), "{at}");
+                    tally.mapped += 1;
+                    if parts.len() > 1 {
+                        tally.mapped_multi += 1;
+                        *tally.mapped_multi_by_target.entry(*key).or_default() += 1;
+                    }
+                    *tally.mapped_by_target.entry(*key).or_default() += 1;
+                }
+                Err(BuildError::MediaUnmapped { kind: k }) => {
+                    // The kind of a part as parsed (an Anthropic file-id
+                    // document is a `file`).
+                    assert!(media_kinds_of(&req).contains(&k), "{at}: {k:?}");
+                    // The precheck agrees with the build.
+                    assert!(precheck(*wire, &req).is_err(), "{at}");
+                    tally.unmapped += 1;
+                }
+                Err(e) => panic!("{at}: {e:?}"),
+            }
+        }
+    }
+
+    /// Never a silent drop, checked against the original body: for every
+    /// client wire × place (user, bare, system/developer, tool, assistant)
+    /// × target (each upstream wire, a same-dialect provider that is not
+    /// passthrough, the HTTP OAuth accounts, an ACP harness with and
+    /// without caps) × kind × source, and for bodies of several parts, a
+    /// target the router plans ([`crate::media::can_carry`] on
+    /// [`crate::dialect::scan_media`] of the body as sent) either gets a
+    /// built body holding every media payload of that original body (after
+    /// the router's prefetch where the cell says so; and then the precheck
+    /// on the request before the fetch passed), or the build skips it
+    /// (`MediaUnmapped`, and the precheck agrees). A target not planned is
+    /// skipped too; same-dialect passthrough sends the body verbatim. No
+    /// third outcome.
+    #[test]
+    fn never_a_silent_drop() {
+        use crate::dialect::scan_media;
+        use ApiDialect::{AnthropicMessages as A, OpenaiChat as C, OpenaiResponses as R};
+        let bench = Bench::new();
+        let mut tally = Tally::default();
+        // One part per body.
+        for kind in MediaKind::ALL {
+            for source in SOURCES {
+                for p in client_parts(kind, source) {
+                    let shape = scan_media(
+                        p.client,
+                        &client_body(p.client, Place::User, vec![p.part.clone()]).unwrap(),
+                    );
+                    assert!(
+                        shape.kinds.contains(kind.modality()) || source == "id" && p.client == A,
+                        "{p:?}: {shape:?}"
+                    );
+                    for place in Place::ALL {
+                        let what = format!("{kind:?} {source}");
+                        check_body(
+                            &bench,
+                            p.client,
+                            place,
+                            std::slice::from_ref(&p),
+                            &what,
+                            &mut tally,
+                        );
+                    }
+                }
+            }
+        }
+        // Several parts per body: every inline part of a wire, every part of
+        // one kind, every part of a wire, and the groups without file ids or
+        // video that reach the wires carrying fewer kinds (Anthropic: PDF and
+        // text documents; an ACP harness with audio only; Responses: no
+        // video).
+        for client in [C, R, A] {
+            let of = |kinds: &[MediaKind], sources: &[&str]| -> Vec<ClientPart> {
+                kinds
+                    .iter()
+                    .flat_map(|&k| sources.iter().flat_map(move |&s| client_parts(k, s)))
+                    .filter(|p| p.client == client)
+                    .collect()
+            };
+            let mut groups = vec![
+                (
+                    "inline, every kind".to_string(),
+                    of(&MediaKind::ALL[..], &["b64"][..]),
+                ),
+                (
+                    "every part".to_string(),
+                    of(&MediaKind::ALL[..], &SOURCES[..]),
+                ),
+            ];
+            for kind in MediaKind::ALL {
+                groups.push((
+                    format!("every {kind:?} part"),
+                    of(&[kind][..], &SOURCES[..]),
+                ));
+            }
+            use MediaKind::{Audio, File, Pdf};
+            groups.push((
+                "no ids or video".to_string(),
+                of(&[Pdf, Audio, File][..], &["b64", "url", "text"][..]),
+            ));
+            let mut docs = of(&[Pdf][..], &["b64", "url"][..]);
+            docs.extend(of(&[File][..], &["text"][..]));
+            groups.push(("PDF and text documents, no ids".to_string(), docs));
+            groups.push((
+                "audio, no ids".to_string(),
+                of(&[Audio][..], &["b64", "url"][..]),
+            ));
+            for (what, parts) in groups {
+                if parts.len() < 2 {
+                    continue;
+                }
+                for place in Place::ALL {
+                    check_body(&bench, client, place, &parts, &what, &mut tally);
+                }
+            }
+        }
+        eprintln!("never_a_silent_drop: {tally:?}");
+        let t = &tally;
         assert!(
-            checked > 600 && mapped > 50 && unmapped > 20 && unplanned > 100,
-            "{checked} {mapped} {unmapped} {unplanned}"
+            t.checked > 1500
+                && t.passthrough > 200
+                && t.mapped > 150
+                && t.mapped_multi > 10
+                && t.unmapped > 50
+                && t.unplanned > 400,
+            "{t:?}"
         );
+        // Every target but the harness with no caps serves some body, and
+        // some body of several parts.
+        for (key, _) in &bench.targets {
+            let n = t.mapped_by_target.get(key).copied().unwrap_or(0);
+            assert_eq!(n > 0, *key != "acct:ag-none", "{key}: {t:?}");
+            let n = t.mapped_multi_by_target.get(key).copied().unwrap_or(0);
+            assert_eq!(n > 0, *key != "acct:ag-none", "multi {key}: {t:?}");
+        }
     }
 
     /// The ACP mapping as the harness backend applies it (each part through

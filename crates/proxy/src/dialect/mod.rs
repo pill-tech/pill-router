@@ -323,11 +323,11 @@ pub fn media_kinds(client: ApiDialect, body: &Value) -> MediaSet {
 ///   message: nested)
 /// - anthropic: `image`, `document` (inside a `tool_result` or the
 ///   top-level `system`: nested)
+/// - gemini: `inlineData` / `fileData`, classified by MIME type
 ///
 /// Nested parts are those the parsers flatten to text (tool results and
 /// system content), so a translation would lose them: passthrough only
 /// (ruling W2-R2).
-/// - gemini: `inlineData` / `fileData`, classified by MIME type
 ///
 /// Files are classified by their MIME type, else their file name's
 /// extension, else as a plain `file`; a file container (chat `file`,

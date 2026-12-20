@@ -800,7 +800,8 @@ async fn remote_media_for_a_harness_with_unknown_caps_are_fetched_once() {
     }
 }
 
-/// Everything logged on this thread while the guard lives (all levels).
+/// Everything logged on this thread while the guard lives (all levels),
+/// `log`-crate records included (bridged as production's `init()` does).
 ///
 /// One global subscriber writes each event to its own thread's capture, if
 /// any (a `#[tokio::test]` runs the router, its mocks and this test on one
@@ -814,13 +815,17 @@ thread_local! {
     static CAPTURE: std::cell::RefCell<Option<LogCapture>> = const { std::cell::RefCell::new(None) };
 }
 
-/// Writes to the calling thread's [`LogCapture`], else nowhere.
+/// Writes to the calling thread's [`LogCapture`], else nowhere: also when
+/// the event fires while the thread's locals are torn down (`try_with`),
+/// which a process-wide subscriber can see.
 struct ThreadWriter;
 
 impl std::io::Write for ThreadWriter {
     fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-        CAPTURE.with(|c| {
-            if let Some(cap) = c.borrow().as_ref() {
+        let _ = CAPTURE.try_with(|c| {
+            if let Ok(c) = c.try_borrow()
+                && let Some(cap) = c.as_ref()
+            {
                 cap.0.lock().extend_from_slice(b);
             }
         });
@@ -844,12 +849,15 @@ impl LogCapture {
     fn start() -> (Self, CaptureGuard) {
         static GLOBAL: std::sync::Once = std::sync::Once::new();
         GLOBAL.call_once(|| {
-            let sub = tracing_subscriber::fmt()
+            // `try_init` also installs the `log` bridge (`LogTracer`), as
+            // production's `init()` does: reqwest logs through the
+            // `log` crate.
+            tracing_subscriber::fmt()
                 .with_writer(|| ThreadWriter)
                 .with_max_level(tracing::Level::TRACE)
                 .with_ansi(false)
-                .finish();
-            tracing::subscriber::set_global_default(sub).expect("one global subscriber");
+                .try_init()
+                .expect("one global subscriber and log bridge");
         });
         let cap = Self::default();
         CAPTURE.with(|c| *c.borrow_mut() = Some(cap.clone()));
@@ -865,6 +873,7 @@ impl LogCapture {
 async fn a_presigned_media_url_never_leaks_and_a_mismatch_is_refused() {
     let (cap, _guard) = LogCapture::start();
     tracing::info!("log capture probe");
+    log::info!("log crate probe");
     let (files, _) = file_server().await;
     let (url, rec) = mock(chat_reply(), 0).await;
     let e = env(ALL_ROUTE, &[("chat", "openai_chat", &url, "")], "");
@@ -894,6 +903,10 @@ async fn a_presigned_media_url_never_leaks_and_a_mismatch_is_refused() {
     // No log line (any level) carries the URL's secret, credential or path.
     let logs = cap.text();
     assert!(logs.contains("log capture probe"), "the capture works");
+    assert!(
+        logs.contains("log crate probe"),
+        "the capture sees `log` records"
+    );
     for leak in [
         "X-Amz-Signature",
         "0123456789abcdef",

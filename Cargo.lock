@@ -1437,6 +1437,7 @@ dependencies = [
  "hex",
  "http",
  "http-body-util",
+ "log",
  "lru",
  "parking_lot",
  "pill-router-core",
