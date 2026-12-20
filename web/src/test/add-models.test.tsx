@@ -159,7 +159,7 @@ describe("list keys and window", () => {
   })
 
   test("only keyboard focus scrolls to the active row; a tap's focus never moves the list", () => {
-    expect(revealsOnFocus({ matches: (q: string) => q === ":focus-visible" })).toBe(true)
+    expect(revealsOnFocus({ matches: (q: string): boolean => q === ":focus-visible" })).toBe(true)
     expect(revealsOnFocus({ matches: () => false })).toBe(false)
     // A browser that can't answer the question never scrolls.
     expect(

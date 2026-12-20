@@ -130,7 +130,7 @@ export function rowWindow(scrollTop: number, viewport: number, rowHeight: number
 }
 
 /** Whether focus arriving on the list came from the keyboard (or script after a key), so it may scroll the list. */
-export function revealsOnFocus(el: Pick<Element, "matches">): boolean {
+export function revealsOnFocus(el: { matches(selectors: string): boolean }): boolean {
   try {
     return el.matches(":focus-visible")
   } catch {
