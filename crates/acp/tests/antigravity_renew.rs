@@ -1081,10 +1081,17 @@ async fn harness_is_retired_after_a_router_renewal(first_after: FirstAfterRenewa
     // The next turn of the first session runs on a new harness and replays
     // the history.
     c.prompt(&sid, "second question").await.unwrap();
-    assert_eq!(spawns(&e, "a1"), 2, "{first_after:?}: kept on the old token");
+    assert_eq!(
+        spawns(&e, "a1"),
+        2,
+        "{first_after:?}: kept on the old token"
+    );
     let texts = chunk_texts(&c.drain());
     let echo = &texts[0];
-    assert!(echo.contains("User: first question"), "{first_after:?}: {echo}");
+    assert!(
+        echo.contains("User: first question"),
+        "{first_after:?}: {echo}"
+    );
     assert!(echo.ends_with("second question"), "{first_after:?}: {echo}");
     assert_eq!(auth_token_of(&e, "a1"), "fresh-at", "{first_after:?}");
     assert!(first.was_retired(), "{first_after:?}");
@@ -1116,7 +1123,10 @@ async fn harness_is_retired_after_a_router_renewal(first_after: FirstAfterRenewa
         "{first_after:?}"
     );
     let now = e.harness.current("a1").expect("a live harness");
-    assert!(Arc::ptr_eq(&second, &now), "{first_after:?}: respawned again");
+    assert!(
+        Arc::ptr_eq(&second, &now),
+        "{first_after:?}: respawned again"
+    );
     assert_eq!(spawns(&e, "a1"), 2, "{first_after:?}");
     assert_eq!(mock.posts.lock().len(), 1, "{first_after:?}: renewed again");
     assert_eq!(

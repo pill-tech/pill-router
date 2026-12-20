@@ -2696,9 +2696,10 @@ impl AcpRouter {
         }
         // A same-account rebind hands its concurrency slot to the new binding.
         let mut reused: Option<(String, SessionPermit)> = None;
-        // An idle Antigravity harness whose access token is about to expire
-        // is retired before this turn: the same account is bound again, which
-        // renews the token, respawns the harness and replays the history.
+        // An idle Antigravity harness due to be retired for its access token
+        // (see `AcpChild::token_expiring`) is retired before this turn: the
+        // same account is bound again, which renews the token if need be,
+        // respawns the harness and replays the history.
         let expiring = slot
             .as_ref()
             .filter(|b| b.child.token_expiring())
