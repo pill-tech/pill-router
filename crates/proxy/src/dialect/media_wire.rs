@@ -895,6 +895,7 @@ mod tests {
                 template: true,
                 state: false,
                 state_items: false,
+                reasoning_ids: false,
             }
         );
         assert!(got.passthrough_only() && !got.is_empty());
@@ -1011,11 +1012,14 @@ mod tests {
         assert!(got.kinds.contains(Modality::Pdf), "{got:?}");
     }
 
-    /// Input items that point at stored state (`item_reference`, a
-    /// reasoning item by `id` only) have no canonical form: the scan marks
-    /// them conversation state and passthrough only. A reasoning item with
-    /// `encrypted_content` (Codex CLI's `store: false` shape) carries its
-    /// own state and is neither.
+    /// Input items that point at stored state (`item_reference`, the
+    /// type-less `{id}` item, an `image_generation_call` by `id`) have no
+    /// canonical form: the scan marks them conversation state and
+    /// passthrough only. A reasoning item by `id` with no
+    /// `encrypted_content` is neither: it marks
+    /// [`MediaShape::reasoning_ids`] only. With `encrypted_content`
+    /// (Codex CLI's `store: false` shape), or an `image_generation_call`
+    /// with its `result`, no mark at all.
     #[test]
     fn responses_stored_state_items_are_scanned() {
         use crate::dialect::scan_media;
@@ -1024,12 +1028,13 @@ mod tests {
         for item in [
             json!({"type": "item_reference", "id": "msg_x"}),
             json!({"id": "msg_x"}),
-            json!({"type": "reasoning", "id": "rs_x", "summary": []}),
-            json!({"type": "reasoning", "id": "rs_x", "summary": [], "encrypted_content": null}),
+            json!({"type": "image_generation_call", "id": "ig_x"}),
+            json!({"type": "image_generation_call", "id": "ig_x", "status": "completed",
+                   "result": null}),
         ] {
             let body = json!({"model": "m", "input": [item, user]});
             let got = scan_media(R, &body);
-            assert!(got.state && got.state_items, "{body}");
+            assert!(got.state && got.state_items && !got.reasoning_ids, "{body}");
             assert!(got.responses_only() && got.passthrough_only(), "{body}");
             assert!(!got.opaque && !got.template && !got.is_empty(), "{body}");
             assert!(got.kinds.media().is_empty(), "{body}");
@@ -1043,6 +1048,35 @@ mod tests {
             let chat = json!({"model": "m", "messages": [item]});
             assert!(!scan_media(C, &chat).state, "{chat}");
         }
+        // Reasoning by `id` with no encrypted content (empty summary, the
+        // router's own shape with one, a null `encrypted_content`): its
+        // own mark only, never state, never passthrough only.
+        for item in [
+            json!({"type": "reasoning", "id": "rs_x", "summary": []}),
+            json!({"type": "reasoning", "id": "rs_x",
+                   "summary": [{"type": "summary_text", "text": "thought"}]}),
+            json!({"type": "reasoning", "id": "rs_x", "summary": [], "encrypted_content": null}),
+        ] {
+            let body = json!({"model": "m", "input": [item, user]});
+            let got = scan_media(R, &body);
+            assert!(got.reasoning_ids, "{body}");
+            assert!(!got.state && !got.state_items, "{body}");
+            assert!(!got.responses_only() && !got.passthrough_only(), "{body}");
+            assert!(!got.is_empty() && got.kinds.media().is_empty(), "{body}");
+            assert_eq!(got.responses_only_noun(), None, "{body}");
+            let chat = json!({"model": "m", "messages": [item]});
+            assert!(!scan_media(C, &chat).reasoning_ids, "{chat}");
+        }
+        // An image generation call with its image: none.
+        let body = json!({"model": "m", "input": [
+            {"type": "image_generation_call", "id": "ig_1", "status": "completed",
+             "result": "iVBORw0KGgo="}, user]});
+        let got = scan_media(R, &body);
+        assert!(
+            !got.state && !got.state_items && !got.reasoning_ids,
+            "{got:?}"
+        );
+        assert!(!got.passthrough_only(), "{got:?}");
         // Codex CLI traffic: reasoning replayed by its encrypted content
         // (with or without an id), messages with ids, tool calls. No mark.
         let codex = json!({"model": "m", "store": false, "input": [
@@ -1057,7 +1091,10 @@ mod tests {
             {"id": "msg_2", "role": "assistant", "content": "a"}
         ]});
         let got = scan_media(R, &codex);
-        assert!(!got.state && !got.state_items, "{got:?}");
+        assert!(
+            !got.state && !got.state_items && !got.reasoning_ids,
+            "{got:?}"
+        );
         assert!(!got.passthrough_only() && got.is_empty(), "{got:?}");
         // Nothing there: none.
         for body in [
@@ -1073,6 +1110,7 @@ mod tests {
             let refs = body["input"][0]["type"] == "item_reference";
             assert_eq!(got.state, refs, "{body}");
             assert_eq!(got.state_items, refs, "{body}");
+            assert!(!got.reasoning_ids, "{body}");
         }
         // With conversation state fields too: one state, both marks.
         let got = scan_media(
@@ -1854,7 +1892,7 @@ target = { kind = "subscription_pool", provider = "antigravity" }
     /// third outcome.
     #[test]
     fn never_a_silent_drop() {
-        use crate::dialect::scan_media;
+        use crate::dialect::{MediaShape, scan_media};
         use crate::media::can_carry;
         use ApiDialect::{AnthropicMessages as A, OpenaiChat as C, OpenaiResponses as R};
         let bench = Bench::new();
@@ -2071,16 +2109,17 @@ target = { kind = "subscription_pool", provider = "antigravity" }
             }
         }
 
-        // Input items that point at stored state (`item_reference`, a
-        // reasoning item by `id` only), text only or with a PDF: no
-        // canonical form holds them (a parse drops them, so every build
-        // would), so only the passthrough Responses API provider is
-        // planned. Not its rebuilding twin (`inline_remote_images`), not
-        // Codex HTTP OAuth (passthrough, but it stores nothing), no other
-        // wire and no harness.
+        // Input items that point at stored state (`item_reference`, the
+        // type-less `{id}` item, an `image_generation_call` by `id`), text
+        // only or with a PDF: no canonical form holds them (a parse drops
+        // them, so every build would), so only the passthrough Responses
+        // API provider is planned. Not its rebuilding twin
+        // (`inline_remote_images`), not Codex HTTP OAuth (passthrough, but
+        // it stores nothing), no other wire and no harness.
         let items = [
             json!({"type": "item_reference", "id": "msg_x"}),
-            json!({"type": "reasoning", "id": "rs_x", "summary": []}),
+            json!({"id": "msg_x"}),
+            json!({"type": "image_generation_call", "id": "ig_x"}),
         ];
         let mut served = 0;
         for item in &items {
@@ -2103,6 +2142,53 @@ target = { kind = "subscription_pool", provider = "antigravity" }
             }
         }
         assert_eq!(served, items.len() * contents.len());
+
+        // A reasoning item by `id` (the router's own shape: a summary, no
+        // `encrypted_content`), text only or with a PDF: planned on every
+        // target that takes the same request without it, except a
+        // Responses rebuild (`resp-inline`) and Codex HTTP OAuth, which
+        // would send it on without the reasoning it points at. Every other
+        // target gets it as thinking (or, passthrough, verbatim).
+        let reasoning = json!({"type": "reasoning", "id": "rs_x",
+            "summary": [{"type": "summary_text", "text": "thought"}]});
+        let r = ApiDialect::OpenaiResponses;
+        for content in &contents {
+            let plain = json!({"model": "m", "input": [{"role": "user", "content": content}]});
+            let body = json!({"model": "m", "input": [
+                reasoning, {"role": "user", "content": content}]});
+            let shape = scan_media(r, &body);
+            let plain = scan_media(r, &plain);
+            assert!(shape.reasoning_ids && !shape.state && !shape.passthrough_only());
+            assert_eq!(
+                MediaShape {
+                    reasoning_ids: false,
+                    ..shape
+                },
+                plain
+            );
+            let mut planned_on = Vec::new();
+            for (key, _) in &bench.targets {
+                let at = format!("reasoning → {key} {content}");
+                let planned = can_carry(&bench.cfg, Some(&bench.board), "m", r, key, &shape);
+                let takes = can_carry(&bench.cfg, Some(&bench.board), "m", r, key, &plain);
+                let refused = matches!(*key, "api:resp-inline" | "acct:cx-oauth");
+                assert_eq!(planned, takes && !refused, "{at}");
+                if planned {
+                    planned_on.push(*key);
+                }
+            }
+            assert!(
+                planned_on.contains(&"api:resp"),
+                "{content}: {planned_on:?}"
+            );
+            if !content.to_string().contains(PDF) {
+                // Text only: every target but the two.
+                assert_eq!(planned_on.len(), bench.targets.len() - 2, "{planned_on:?}");
+                for key in ["api:anth", "api:chat", "acct:cc-oauth", "acct:ag-none"] {
+                    assert!(planned_on.contains(&key), "{key}: {planned_on:?}");
+                }
+            }
+        }
     }
 
     /// The ACP mapping as the harness backend applies it (each part through

@@ -164,13 +164,52 @@ pub fn responses_only_ok(cfg: &RouterConfig, key: &str, media: &MediaShape) -> b
             .is_some_and(|p| p.dialect == ApiDialect::OpenaiResponses)
 }
 
+/// Whether target `key` can take a `client`-dialect request holding a
+/// reasoning item by `id` ([`MediaShape::reasoning_ids`]): every target
+/// but one on the OpenAI Responses wire that would send the item on
+/// without the reasoning it points at. That is a Responses API provider
+/// whose rewrite rebuilds the body (`inline_remote_images`, not
+/// [`passes_through`]: the parse keeps the reasoning as text, so the
+/// rebuild sends it with no stored state), and a Codex HTTP OAuth account
+/// (it passes the body through, but the router sends it `store: false`,
+/// so nothing is stored there for the `id` to point at). A passthrough
+/// Responses API provider gets the item verbatim; any other wire (an
+/// Anthropic or Gemini API, Claude Code HTTP OAuth, chat, an ACP harness)
+/// gets it parsed to thinking, its signature restored by its text, else
+/// dropped as unsigned reasoning, as any foreign reasoning. Plan time
+/// ([`can_carry`]) and attempt time (the engine's safety net) both read
+/// this one rule; the Claude Code terse-429 harness fallback
+/// ([`harness_can_take`]) does not need it.
+pub(crate) fn reasoning_ids_ok(
+    cfg: &RouterConfig,
+    client: ApiDialect,
+    key: &str,
+    media: &MediaShape,
+) -> bool {
+    if !media.reasoning_ids {
+        return true;
+    }
+    let responses = ApiDialect::OpenaiResponses;
+    if let Some(id) = key.strip_prefix("acct:") {
+        !cfg.account(id).is_some_and(|a| {
+            account_transport(a) == SubTransport::HttpOauth
+                && crate::oauth::oauth_dialect(a.provider) == Some(responses)
+        })
+    } else if let Some(id) = key.strip_prefix("api:") {
+        !cfg.api_provider(id)
+            .is_some_and(|p| p.dialect == responses && !passes_through(cfg, client, key))
+    } else {
+        true
+    }
+}
+
 /// Whether target `key` can take every media part of `media`: its kinds
 /// are all in [`effective`]; nested or opaque parts only through
 /// same-dialect passthrough (ruling W2-R2); file ids only per
 /// [`file_ids_ok`]; a stored prompt or conversation state only per
-/// [`responses_only_ok`]. Plan-time skips, `may_serve`, the
-/// `Retry-After` logic, the 400 and the capabilities all read this one
-/// rule.
+/// [`responses_only_ok`]; a reasoning item by `id` only per
+/// [`reasoning_ids_ok`]. Plan-time skips, `may_serve`, the `Retry-After`
+/// logic, the 400 and the capabilities all read this one rule.
 pub fn can_carry(
     cfg: &RouterConfig,
     caps: Option<&PromptCapsBoard>,
@@ -189,13 +228,16 @@ pub fn can_carry(
         && (!media.passthrough_only() || passes_through(cfg, client, key))
         && file_ids_ok(cfg, key, media.file_ids)
         && responses_only_ok(cfg, key, media)
+        && reasoning_ids_ok(cfg, client, key, media)
 }
 
 /// Whether an HTTP OAuth account's ACP harness could take the request's
 /// media (the Claude Code terse-429 fallback): no file ids, no
 /// passthrough-only part, and every kind verified for the harness
 /// transport and allowed by the capabilities it advertised (unknown caps:
-/// none beyond text and images).
+/// none beyond text and images). A reasoning item by `id`
+/// ([`MediaShape::reasoning_ids`]) never stops it: the harness gets it as
+/// thinking, like any translation.
 pub(crate) fn harness_can_take(
     cfg: &RouterConfig,
     caps: Option<&PromptCapsBoard>,
@@ -288,8 +330,9 @@ pub(crate) fn unsupported_modality_response(
 /// nested or opaque parts (passthrough only), named by kind, else its
 /// stored prompt or conversation state (whose keeper is out of service). A
 /// stored prompt or conversation state no target keeps
-/// ([`responses_only_ok`]) is named before any kind, and so are they with
-/// no media kind at all.
+/// ([`responses_only_ok`]; a reasoning item by `id` counts as
+/// conversation state, kept per [`reasoning_ids_ok`]) is named before any
+/// kind, and so are they with no media kind at all.
 pub(crate) fn uncarried(
     cfg: &RouterConfig,
     caps: Option<&PromptCapsBoard>,
@@ -299,11 +342,17 @@ pub(crate) fn uncarried(
     media: &MediaShape,
 ) -> Uncarried {
     let keys: Vec<_> = keys.into_iter().collect();
-    let responses_only = media.responses_only_noun().map(Uncarried::ResponsesOnly);
+    // A reasoning item by `id` is named as the conversation state it
+    // points at, kept by a target per [`reasoning_ids_ok`].
+    let named = MediaShape {
+        state: media.state || media.reasoning_ids,
+        ..*media
+    };
+    let keeps =
+        |k: &str| responses_only_ok(cfg, k, media) && reasoning_ids_ok(cfg, client, k, media);
+    let responses_only = named.responses_only_noun().map(Uncarried::ResponsesOnly);
     if let Some(r) = responses_only
-        && !keys
-            .iter()
-            .any(|k| responses_only_ok(cfg, k.as_ref(), media))
+        && !keys.iter().any(|k| keeps(k.as_ref()))
     {
         return r;
     }
@@ -325,7 +374,7 @@ pub(crate) fn uncarried(
         let e = effective(cfg, caps, model, client, k);
         taken = taken.union(e);
         lacked = lacked.union(need.minus(e));
-        if need.is_subset_of(e) && responses_only_ok(cfg, k, media) {
+        if need.is_subset_of(e) && keeps(k) {
             all_kinds = true;
             pinned |= file_ids_ok(cfg, k, media.file_ids);
         }
@@ -717,8 +766,8 @@ target = { kind = "api_provider_pool", providers = ["anth", "anth-inline", "chat
         ));
     }
 
-    /// A stored-state input item (`item_reference`, reasoning by `id`)
-    /// has no canonical form: only a Responses API provider in byte
+    /// A stored-state input item (`item_reference`, the type-less `{id}`
+    /// item, an `image_generation_call` by `id`) has no canonical form: only a Responses API provider in byte
     /// passthrough keeps it. Not one whose rewrite rebuilds the body
     /// (`inline_remote_images`), not Codex HTTP OAuth (it passes the body
     /// through but stores nothing), no translation and no harness.
@@ -763,6 +812,74 @@ target = { kind = "api_provider_pool", providers = ["anth", "anth-inline", "chat
         assert_eq!(
             uncarried(&cfg, None, "m", r, ["api:resp-inline", "api:chat"], &pdf),
             state
+        );
+    }
+
+    /// A reasoning item by `id` (no `encrypted_content`) is not
+    /// conversation state: every target takes it (a passthrough Responses
+    /// provider verbatim; any other wire, or a harness, as thinking whose
+    /// signature is restored by its text) except one on the Responses wire
+    /// that would send it on without its stored reasoning: a rebuilding
+    /// Responses provider (`inline_remote_images`) and Codex HTTP OAuth
+    /// (`store: false`). With no other target, the 400 names conversation
+    /// state.
+    #[test]
+    fn reasoning_by_id_is_refused_by_a_responses_rebuild_and_codex_oauth_only() {
+        let cfg = RouterConfig::parse(CFG).unwrap();
+        let r = ApiDialect::OpenaiResponses;
+        let ri = MediaShape {
+            reasoning_ids: true,
+            ..MediaShape::default()
+        };
+        assert!(!ri.is_empty() && !ri.responses_only() && !ri.passthrough_only());
+        assert_eq!(ri.responses_only_noun(), None);
+        for key in [
+            "api:resp",
+            "api:resp-lite",
+            "api:anth",
+            "api:anth-inline",
+            "api:chat",
+            "acct:cc-oauth",
+            "acct:cc-acp",
+            "acct:ag",
+        ] {
+            assert!(reasoning_ids_ok(&cfg, r, key, &ri), "{key}");
+            assert!(can_carry(&cfg, None, "m", r, key, &ri), "{key}");
+        }
+        for key in ["api:resp-inline", "acct:cx-oauth"] {
+            assert!(!reasoning_ids_ok(&cfg, r, key, &ri), "{key}");
+            assert!(!can_carry(&cfg, None, "m", r, key, &ri), "{key}");
+        }
+        // Without the flag, both take the same request.
+        let plain = MediaShape::default();
+        for key in ["api:resp-inline", "acct:cx-oauth"] {
+            assert!(reasoning_ids_ok(&cfg, r, key, &plain), "{key}");
+            assert!(can_carry(&cfg, None, "m", r, key, &plain), "{key}");
+        }
+        // The terse-429 harness fallback ignores it.
+        let cc = cfg.account("cc-oauth").unwrap();
+        assert!(harness_can_take(&cfg, None, "m", cc, &ri));
+        // With a PDF, the same rule (and the PDF's own).
+        let pdf = MediaShape {
+            kinds: ModalitySet::of(&[Modality::Pdf]),
+            ..ri
+        };
+        assert!(can_carry(&cfg, None, "m", r, "api:anth", &pdf));
+        assert!(can_carry(&cfg, None, "m", r, "api:resp", &pdf));
+        assert!(!can_carry(&cfg, None, "m", r, "api:resp-inline", &pdf));
+        // Only refusing targets: the 400 names conversation state, with or
+        // without a PDF; with a stored prompt too, both.
+        let state = Uncarried::ResponsesOnly("conversation state");
+        let keys = ["api:resp-inline", "acct:cx-oauth"];
+        assert_eq!(uncarried(&cfg, None, "m", r, keys, &ri), state);
+        assert_eq!(uncarried(&cfg, None, "m", r, keys, &pdf), state);
+        let tp = MediaShape {
+            template: true,
+            ..ri
+        };
+        assert_eq!(
+            uncarried(&cfg, None, "m", r, keys, &tp),
+            Uncarried::ResponsesOnly("a stored prompt and conversation state")
         );
     }
 

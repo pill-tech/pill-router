@@ -563,10 +563,12 @@ fn unknown_model_response(
 
 /// What the media 503 calls the part of the request only some targets
 /// take: its media, its stored prompt ([`MediaShape::template`]), its
-/// conversation state ([`MediaShape::state`]), or several of them.
+/// conversation state ([`MediaShape::state`], or a reasoning item by `id`,
+/// [`MediaShape::reasoning_ids`]), or several of them.
 fn media_noun(media: &MediaShape) -> &'static str {
     let kinds = !media.kinds.media().is_empty();
-    match (kinds, media.template, media.state) {
+    let state = media.state || media.reasoning_ids;
+    match (kinds, media.template, state) {
         (_, false, false) => "media",
         (false, true, false) => "stored prompt",
         (true, true, false) => "media and stored prompt",
@@ -599,6 +601,22 @@ fn media_unservable(
     if media.is_empty() {
         return None;
     }
+    let keys = || {
+        skipped
+            .iter()
+            .map(|(k, _)| k.as_str())
+            .chain(remaining.iter().map(String::as_str))
+    };
+    // A reasoning item by `id` that no target of the route refuses
+    // ([`media::reasoning_ids_ok`]), and nothing else: it is not what
+    // stops the request, so the answer is the one with no media.
+    let others = MediaShape {
+        reasoning_ids: false,
+        ..*media
+    };
+    if others.is_empty() && keys().all(|k| media::reasoning_ids_ok(cfg, client, k, media)) {
+        return None;
+    }
     let caps = Some(state.router.prompt_caps().as_ref());
     let capable = skipped.iter().any(|(k, why)| {
         !remaining.contains(k)
@@ -614,11 +632,7 @@ fn media_unservable(
     if capable {
         return None;
     }
-    let keys = skipped
-        .iter()
-        .map(|(k, _)| k.as_str())
-        .chain(remaining.iter().map(String::as_str));
-    let missing = media::uncarried(cfg, caps, model, client, keys, media);
+    let missing = media::uncarried(cfg, caps, model, client, keys(), media);
     record_error(
         state,
         caller,
@@ -3305,13 +3319,16 @@ impl<'a> Engine<'a> {
     /// The safety net before a translation (or a harness) to target `key`:
     /// whether the request holds a part only same-dialect passthrough keeps
     /// (nested non-image media, an opaque part) or file ids `key` may not
-    /// get, or a stored prompt or conversation state `key` cannot keep
-    /// ([`media::responses_only_ok`]).
+    /// get, a stored prompt or conversation state `key` cannot keep
+    /// ([`media::responses_only_ok`]), or a reasoning item by `id` `key`
+    /// would send on without its stored reasoning
+    /// ([`media::reasoning_ids_ok`], the plan-time rule).
     /// The builder decides every other part ([`BodyError::MediaUnmapped`]).
     fn media_blocked(&self, key: &str, passthrough: bool) -> bool {
         (!passthrough && self.media.passthrough_only())
             || !media::file_ids_ok(self.cfg, key, self.media.file_ids)
             || !media::responses_only_ok(self.cfg, key, &self.media)
+            || !media::reasoning_ids_ok(self.cfg, self.client(), key, &self.media)
     }
 
     /// The safety-net skip (`media_unsupported`) of target `key`, which

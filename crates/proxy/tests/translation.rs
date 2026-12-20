@@ -248,6 +248,68 @@ event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason
     );
 }
 
+/// The Responses twin of
+/// `openai_chat_client_to_anthropic_upstream_captures_signature`: a
+/// Responses client replays the router's own output (a reasoning item by
+/// `id`, no `encrypted_content`) on the next turn. It is no conversation
+/// state: the Anthropic upstream gets it as thinking with the captured
+/// signature restored by its text.
+#[tokio::test]
+async fn a_responses_client_replays_reasoning_by_id_to_an_anthropic_upstream() {
+    let rec = Recorder::default();
+    let up = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"usage\":{\"input_tokens\":5}}}\n\n\
+event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n\
+event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"Deep thought.\"}}\n\n\
+event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"s9\"}}\n\n\
+event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n\
+event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"42\"}}\n\n\
+event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":9}}\n\n";
+    let base = spawn(mock("/v1/messages", rec.clone(), move || sse(up))).await;
+    let h = Harness::new(&route("an", "anthropic_messages", &base, "claude-opus-5-5"));
+    let (status, _, out) = h
+        .post(
+            "/v1/responses",
+            json!({"model": "claude-opus-5-5", "input": "q", "reasoning": {"effort": "high"}}),
+        )
+        .await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&out));
+    let v: Value = serde_json::from_slice(&out).unwrap();
+    let output = v["output"].as_array().unwrap().clone();
+    let reasoning = output
+        .iter()
+        .find(|it| it["type"] == "reasoning")
+        .unwrap_or_else(|| panic!("{v}"));
+    assert!(reasoning["id"].is_string(), "{reasoning}");
+    assert!(reasoning.get("encrypted_content").is_none(), "{reasoning}");
+    assert_eq!(
+        reasoning["summary"][0]["text"], "Deep thought.",
+        "{reasoning}"
+    );
+
+    // Turn 2 resends the output as input.
+    let mut input = vec![json!({"role": "user", "content": "q"})];
+    input.extend(output);
+    input.push(json!({"role": "user", "content": "and?"}));
+    let (status, _, out) = h
+        .post(
+            "/v1/responses",
+            json!({"model": "claude-opus-5-5", "input": input, "reasoning": {"effort": "high"}}),
+        )
+        .await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&out));
+    assert_eq!(rec.count(), 2);
+    let upb = rec.last_body();
+    let thinking = json!({"type": "thinking", "thinking": "Deep thought.", "signature": "s9"});
+    let msgs = upb["messages"].as_array().unwrap();
+    assert!(
+        msgs.iter()
+            .filter(|m| m["role"] == "assistant")
+            .flat_map(|m| m["content"].as_array().into_iter().flatten())
+            .any(|p| *p == thinking),
+        "{upb}"
+    );
+}
+
 #[tokio::test]
 async fn signatures_never_cross_claude_and_gemini() {
     let rec = Recorder::default();

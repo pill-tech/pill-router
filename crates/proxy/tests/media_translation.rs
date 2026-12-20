@@ -1344,6 +1344,10 @@ async fn conversation_state_whose_keeper_is_out_of_service_names_the_state() {
     let rows = errors(&e.h);
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0].kind, "no_capacity");
+    assert_eq!(
+        rows[0].message,
+        "every target that can take this request's conversation state is temporarily unavailable"
+    );
     assert_eq!(e.backend.calls("acp"), 0);
     assert_eq!(chat.count(), 0);
     assert_eq!(resp.count(), 0);
@@ -1570,11 +1574,14 @@ async fn a_responses_rebuild_keeps_the_clients_store() {
     assert_no_side_effects(&e);
 }
 
-/// Input items that point at stored state, each as a client may send it.
-fn state_items() -> [Value; 2] {
+/// Input items that point at stored state, each as a client may send it:
+/// an `item_reference`, the type-less `{id}` item, an
+/// `image_generation_call` by `id` (no `result`).
+fn state_items() -> [Value; 3] {
     [
         json!({"type": "item_reference", "id": "msg_prev"}),
-        json!({"type": "reasoning", "id": "rs_prev", "summary": []}),
+        json!({"id": "msg_prev"}),
+        json!({"type": "image_generation_call", "id": "ig_prev"}),
     ]
 }
 
@@ -1585,9 +1592,8 @@ fn input_with_item(item: &Value, pdf: bool) -> Value {
     input
 }
 
-/// A stored-state input item (`item_reference`, reasoning by `id`) has no
-/// canonical form: only a Responses provider in byte passthrough keeps
-/// it. One whose rewrite rebuilds the body (`inline_remote_images`, first
+/// A stored-state input item ([`state_items`]) has no canonical form:
+/// only a Responses provider in byte passthrough keeps it. One whose rewrite rebuilds the body (`inline_remote_images`, first
 /// in the tier) is skipped with no call; the passthrough one gets the item
 /// as sent.
 #[tokio::test]
@@ -1769,7 +1775,7 @@ target = {{ kind = "subscription_pool", provider = "codex" }}
             }
         }
         assert_eq!(codex.count(), codex_before, "with_api={with_api}");
-        let served = if with_api { 5 } else { 0 };
+        let served = if with_api { 6 } else { 0 };
         assert_eq!(resp.count(), resp_before + served, "with_api={with_api}");
     }
 }
@@ -1840,4 +1846,225 @@ async fn media_and_a_stored_prompt_whose_keeper_is_locked_are_a_503() {
     assert_eq!(e.backend.calls("acp"), 0);
     assert_eq!(chat.count(), 0);
     assert_eq!(resp.count(), 0);
+}
+
+/// A reasoning item by `id` with no `encrypted_content`, as the router
+/// itself emits one for reasoning from a non-OpenAI producer: a summary,
+/// no encrypted content.
+fn router_reasoning() -> Value {
+    json!({"type": "reasoning", "id": "rs_prev",
+        "summary": [{"type": "summary_text", "text": "Deep thought."}]})
+}
+
+/// A route of [`MODEL`] whose one tier is the API providers `apis`
+/// (`(id, dialect, base_url, extra TOML)`), in order, with no harness.
+fn api_route(apis: &[(&str, &str, &str, &str)]) -> Harness {
+    let mut toml = String::new();
+    for (id, dialect, url, more) in apis {
+        toml.push_str(&format!(
+            "\n[[api_providers]]\nid = \"{id}\"\ndialect = \"{dialect}\"\nbase_url = \"{url}\"\n{more}\n"
+        ));
+    }
+    let ids: Vec<String> = apis.iter().map(|(id, ..)| format!("\"{id}\"")).collect();
+    toml.push_str(&format!(
+        "\n[[models]]\nmodel = \"{MODEL}\"\n{ALL_ROUTE}\n[[models.tiers]]\nstrategy = \"strict_priority\"\ntarget = {{ kind = \"api_provider_pool\", providers = [{}] }}\n",
+        ids.join(", ")
+    ));
+    Harness::new(&toml)
+}
+
+/// A reasoning item by `id` (no encrypted content) is no conversation
+/// state: an ACP harness and a chat provider take it (as thinking, its
+/// signature restored by its text, else dropped as unsigned reasoning),
+/// text only or with a PDF, exactly as before the state rule.
+#[tokio::test]
+async fn reasoning_by_id_reaches_a_harness_and_a_chat_provider() {
+    let e = env(ALL_ROUTE, &[], "");
+    let (chat_url, chat) = mock(chat_reply(), 0).await;
+    let h = api_route(&[("chat", "openai_chat", &chat_url, "")]);
+    for (n, pdf) in [false, true].into_iter().enumerate() {
+        let sent = json!({"model": MODEL,
+            "input": input_with_item(&router_reasoning(), pdf)});
+        let (st, _, b) = e.h.post("/v1/responses", sent.clone()).await;
+        assert_eq!(
+            st,
+            StatusCode::OK,
+            "pdf={pdf}: {}",
+            String::from_utf8_lossy(&b)
+        );
+        assert_eq!(e.backend.calls("acp"), n + 1, "pdf={pdf}");
+        let (st, _, b) = h.post("/v1/responses", sent).await;
+        assert_eq!(
+            st,
+            StatusCode::OK,
+            "pdf={pdf}: {}",
+            String::from_utf8_lossy(&b)
+        );
+        assert_eq!(chat.count(), n + 1, "pdf={pdf}");
+        let up = chat.last_body().to_string();
+        assert!(!up.contains("rs_prev"), "{up}");
+        assert_eq!(up.contains(PDF_B64), pdf, "{up}");
+    }
+    assert_no_side_effects(&e);
+}
+
+/// A reasoning item by `id` on a passthrough Responses provider: sent
+/// verbatim, its `id` intact.
+#[tokio::test]
+async fn reasoning_by_id_passes_through_a_responses_provider_verbatim() {
+    let (resp_url, resp) = mock(responses_reply(), 0).await;
+    let h = api_route(&[("resp", "openai_responses", &resp_url, "")]);
+    for pdf in [false, true] {
+        let sent = json!({"model": MODEL,
+            "input": input_with_item(&router_reasoning(), pdf)});
+        let (st, _, b) = h.post("/v1/responses", sent.clone()).await;
+        assert_eq!(
+            st,
+            StatusCode::OK,
+            "pdf={pdf}: {}",
+            String::from_utf8_lossy(&b)
+        );
+        let up = resp.last_body();
+        assert_eq!(up["input"], sent["input"], "pdf={pdf}");
+        assert_eq!(up["input"][0]["id"], "rs_prev", "pdf={pdf}");
+    }
+    assert_eq!(resp.count(), 2);
+}
+
+/// A route with Codex HTTP OAuth first, then (one tier) a rebuilding
+/// Responses provider (`inline_remote_images`) and, with `anth`, an
+/// Anthropic provider at `anth_url`. The Codex account is signed in.
+async fn codex_inline_route(codex_base: &str, inline_url: &str, anth_url: Option<&str>) -> Harness {
+    let anth = anth_url.map_or(String::new(), |u| {
+        format!(
+            "\n[[api_providers]]\nid = \"anth\"\ndialect = \"anthropic_messages\"\nbase_url = \"{u}\"\n"
+        )
+    });
+    let providers = if anth_url.is_some() {
+        "\"inline\", \"anth\""
+    } else {
+        "\"inline\""
+    };
+    let toml = format!(
+        r#"
+[pollers]
+openai_base_url = "{codex_base}"
+
+[subscriptions.codex.input_modalities]
+"*" = ["image", "pdf"]
+
+[[accounts]]
+id = "cx"
+provider = "codex"
+http_oauth_enabled = true
+
+[[api_providers]]
+id = "inline"
+dialect = "openai_responses"
+base_url = "{inline_url}"
+[api_providers.transforms]
+inline_remote_images = true
+{anth}
+[[models]]
+model = "{MODEL}"
+{ALL_ROUTE}
+[[models.tiers]]
+target = {{ kind = "subscription_pool", provider = "codex" }}
+[[models.tiers]]
+strategy = "strict_priority"
+target = {{ kind = "api_provider_pool", providers = [{providers}] }}
+"#
+    );
+    let h = Harness::new(&toml);
+    h.db.upsert_account("cx", SubscriptionProvider::Codex, "", "active")
+        .unwrap();
+    let cred = OAuthCredential {
+        access_token: "at-media-test-0002".into(),
+        account_ref: Some("org-1".into()),
+        ..Default::default()
+    };
+    h.db.set_account_credential(&h.vault, "cx", &cred.to_secret(), None)
+        .unwrap();
+    h
+}
+
+/// A mock Codex HTTP OAuth upstream answering with [`codex_sse`].
+async fn codex_mock() -> (String, Recorder) {
+    let codex = Recorder::default();
+    let app = Router::new().route(
+        "/backend-api/codex/responses",
+        post({
+            let codex = codex.clone();
+            move |h: HeaderMap, b: Bytes| {
+                let codex = codex.clone();
+                async move {
+                    codex.record(&h, &b);
+                    sse(codex_sse())
+                }
+            }
+        }),
+    );
+    (spawn(app).await, codex)
+}
+
+/// A reasoning item by `id` on a route whose first targets are Codex
+/// HTTP OAuth and a rebuilding Responses provider, then an Anthropic
+/// provider: both would send it on without the reasoning it points at,
+/// so both are skipped (no call) and the Anthropic provider serves, text
+/// only or with a PDF. Without it, Codex serves the same request.
+#[tokio::test]
+async fn reasoning_by_id_skips_codex_oauth_and_a_responses_rebuild() {
+    let (codex_base, codex) = codex_mock().await;
+    let (inline_url, inline) = mock(responses_reply(), 0).await;
+    let (anth_url, anth) = mock(anthropic_reply(), 0).await;
+    let h = codex_inline_route(&codex_base, &inline_url, Some(&anth_url)).await;
+    let plain = json!({"model": MODEL, "input": responses_input(true)});
+    let (st, _, b) = h.post("/v1/responses", plain).await;
+    assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+    assert_eq!(codex.count(), 1);
+    for (n, pdf) in [false, true].into_iter().enumerate() {
+        let sent = json!({"model": MODEL,
+            "input": input_with_item(&router_reasoning(), pdf)});
+        let (st, _, b) = h.post("/v1/responses", sent).await;
+        assert_eq!(
+            st,
+            StatusCode::OK,
+            "pdf={pdf}: {}",
+            String::from_utf8_lossy(&b)
+        );
+        assert_eq!(anth.count(), n + 1, "pdf={pdf}");
+        let up = anth.last_body().to_string();
+        assert!(!up.contains("rs_prev"), "{up}");
+        assert_eq!(up.contains(PDF_B64), pdf, "{up}");
+    }
+    assert_eq!(codex.count(), 1);
+    assert_eq!(inline.count(), 0);
+}
+
+/// A reasoning item by `id` on a route of only Codex HTTP OAuth and a
+/// rebuilding Responses provider: no target can take it, so a 400 naming
+/// conversation state, with no upstream call.
+#[tokio::test]
+async fn reasoning_by_id_with_no_target_to_take_it_is_a_400() {
+    let (codex_base, codex) = codex_mock().await;
+    let (inline_url, inline) = mock(responses_reply(), 0).await;
+    let h = codex_inline_route(&codex_base, &inline_url, None).await;
+    for pdf in [false, true] {
+        let sent = json!({"model": MODEL,
+            "input": input_with_item(&router_reasoning(), pdf)});
+        let (st, _, b) = h.post("/v1/responses", sent).await;
+        assert_unsupported(st, &body_json(&b), "conversation state");
+    }
+    assert_eq!(codex.count(), 0);
+    assert_eq!(inline.count(), 0);
+    let rows = errors(&h);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    for r in &rows {
+        assert_eq!(r.kind, "unsupported_input_modality", "{r:?}");
+        assert_eq!(r.target, None, "{r:?}");
+        assert_eq!(
+            r.message, "no target of this route can take conversation state",
+            "{r:?}"
+        );
+    }
 }

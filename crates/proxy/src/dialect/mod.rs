@@ -302,11 +302,21 @@ pub struct MediaShape {
     /// by [`Self::state_items`].
     pub state: bool,
     /// Responses input items that point at state the upstream stored
-    /// ([`is_state_item`]: an `item_reference`, or a `reasoning` item by
-    /// `id` with no `encrypted_content`). They have no canonical form, so
-    /// they reach a same-dialect passthrough Responses API provider only:
-    /// [`Self::passthrough_only`], and [`Self::state`] too.
+    /// ([`is_state_item`]: an `item_reference`, the type-less `{id}` item,
+    /// or an `image_generation_call` by `id` with no `result`). They have
+    /// no canonical form, so they reach a same-dialect passthrough
+    /// Responses API provider only: [`Self::passthrough_only`], and
+    /// [`Self::state`] too.
     pub state_items: bool,
+    /// A Responses `reasoning` input item by `id` with no
+    /// `encrypted_content` ([`is_reasoning_by_id`]; the router's own
+    /// output shape for a non-OpenAI producer). Not conversation state: a
+    /// translation parses it to thinking (signature restored by its text,
+    /// else dropped as unsigned, as any foreign reasoning), and a
+    /// passthrough Responses API provider gets it verbatim. Only a target
+    /// on the Responses wire that would send it on without its stored
+    /// reasoning cannot take it ([`crate::media::reasoning_ids_ok`]).
+    pub reasoning_ids: bool,
 }
 
 /// The pre-W2 name of [`MediaShape`].
@@ -314,12 +324,14 @@ pub type MediaScan = MediaShape;
 
 impl MediaShape {
     /// Whether the request carries any media at all (a file id, an opaque
-    /// part, a stored prompt or conversation state counts).
+    /// part, a stored prompt, conversation state or a reasoning item by
+    /// `id` counts).
     pub fn is_empty(&self) -> bool {
         self.kinds.media().is_empty()
             && !self.opaque
             && self.file_ids.is_empty()
             && !self.responses_only()
+            && !self.reasoning_ids
     }
 
     /// Whether the request holds a field only the Responses wire has a
@@ -373,7 +385,8 @@ pub fn media_kinds(client: ApiDialect, body: &Value) -> MediaSet {
 ///   arrays of them: nested and opaque, and the `prompt` itself marks the
 ///   shape a [`MediaShape::template`]; a `previous_response_id` or
 ///   `conversation` marks it [`MediaShape::state`], and so does an input
-///   item that points at stored state, [`MediaShape::state_items`])
+///   item that points at stored state, [`MediaShape::state_items`]; a
+///   reasoning item by `id` marks it [`MediaShape::reasoning_ids`])
 /// - anthropic: `image`, `document` (inside a `tool_result` or the
 ///   top-level `system`: nested)
 /// - gemini: `inlineData` / `fileData`, classified by MIME type
@@ -615,6 +628,7 @@ fn scan_responses_item(item: &Value, s: &mut MediaShape) {
         s.state_items = true;
         return;
     }
+    s.reasoning_ids |= is_reasoning_by_id(item);
     // A bare part at the top level, a message's content (nested in a
     // `system` / `developer` message: the parser keeps only its text), or
     // a tool output's parts (nested).
@@ -668,22 +682,43 @@ fn has_state_ref<'a>(get: impl Fn(&str) -> Option<&'a Value>) -> bool {
 ///
 /// - an `item_reference` (or an item with no `type`, `role` or `content`
 ///   but an `id`: the API's type-less item reference);
-/// - a `reasoning` item with an `id` and no `encrypted_content` (null
-///   counts as none): its reasoning is the stored one. A reasoning item
-///   with `encrypted_content` (the `store: false` shape Codex CLI sends)
-///   carries its state and is not one.
+/// - an `image_generation_call` with an `id` and no `result` (null counts
+///   as none): the image is the stored one. With its `result` (the
+///   router's own output shape) it is not one.
 ///
+/// A `reasoning` item by `id` is not one: see [`is_reasoning_by_id`].
 /// The one test [`scan_media`] marks [`MediaShape::state_items`] by.
 pub(crate) fn is_state_item(item: &Value) -> bool {
-    let present = |k: &str| item.get(k).is_some_and(|v| !v.is_null());
+    let has = |k: &str| present(item, k);
     match item.get("type").filter(|t| !t.is_null()) {
         Some(t) => match t.as_str() {
             Some("item_reference") => true,
-            Some("reasoning") => present("id") && !present("encrypted_content"),
+            Some("image_generation_call") => has("id") && !has("result"),
             _ => false,
         },
-        None => present("id") && !present("role") && !present("content"),
+        None => has("id") && !has("role") && !has("content"),
     }
+}
+
+/// Whether Responses input item `item` is a `reasoning` item with an `id`
+/// and no `encrypted_content` (null counts as none): what the router
+/// itself emits for reasoning from a non-OpenAI producer, and what a
+/// stored OpenAI response's reasoning replays as. It stays family-bound
+/// like any reasoning (a translation restores its signature by its text,
+/// else drops it as unsigned). A reasoning item with `encrypted_content`
+/// (the `store: false` shape Codex CLI sends) carries its own state and is
+/// not one. The one test [`scan_media`] marks
+/// [`MediaShape::reasoning_ids`] by, whose target rule is
+/// [`crate::media::reasoning_ids_ok`].
+pub(crate) fn is_reasoning_by_id(item: &Value) -> bool {
+    item.get("type").and_then(Value::as_str) == Some("reasoning")
+        && present(item, "id")
+        && !present(item, "encrypted_content")
+}
+
+/// Whether `item` has key `k` with a non-null value.
+fn present(item: &Value, k: &str) -> bool {
+    item.get(k).is_some_and(|v| !v.is_null())
 }
 
 /// Whether parsed request `req` refers to Responses conversation state
