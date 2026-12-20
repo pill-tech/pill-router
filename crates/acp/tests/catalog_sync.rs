@@ -1305,3 +1305,71 @@ async fn a_list_asked_before_an_invalidation_is_never_stored() {
     );
     assert_eq!(hits_of(&seen, "gated"), 2);
 }
+
+/// A Codex or Claude Code account's stored model list lifts its learned
+/// exclusions ([`HARNESS_MODEL_EXCLUDED`]) of the models it lists, matched
+/// by canonical name or by the route's harness model (an effort suffix on
+/// either side still matches). Unlisted models, other locks and a source
+/// that failed to list keep theirs.
+#[tokio::test]
+async fn a_subscription_http_listing_lifts_the_accounts_exclusions_of_listed_models() {
+    use pill_router_core::routing::{
+        HARNESS_MODEL_REJECTED, HarnessRejection, LockKind, account_model_key,
+    };
+    let seen = Arc::new(Seen::default());
+    let sub = subscription_mock(seen.clone()).await;
+    let api = api_mock(seen.clone()).await;
+    let extra = r#"
+        [[models]]
+        model = "codex-high"
+        [[models.tiers]]
+        target = { kind = "subscription_pool", provider = "codex", harness_model = "gpt-9-codex/high" }
+
+        [[models]]
+        model = "claude-fable-9"
+        [[models.tiers]]
+        target = { kind = "subscription_pool", provider = "claude_code" }
+    "#;
+    let e = env_with(&sub, &api, extra, &[], &[]);
+    let (for_, excluded) = HarnessRejection::Excluded.lock();
+    let lock = |key: &str, reason: &str| {
+        e.pool
+            .observe_rejection(key, LockKind::Hard, Some(for_), None, reason)
+    };
+    let lifted = [
+        // The route selects `gpt-9-codex/high`; Codex lists `gpt-9-codex`.
+        account_model_key("cx-1", "codex-high"),
+        // Claude Code lists the canonical name itself.
+        account_model_key("cc-1", "claude-fable-9"),
+    ];
+    let kept = [
+        // Not listed by the account.
+        account_model_key("cx-1", "gpt-unlisted"),
+        // Listed, but by another account.
+        account_model_key("cc-1", "codex-high"),
+        // No credential: its list failed, so it lists nothing.
+        account_model_key("cx-nocred", "codex-high"),
+    ];
+    for key in lifted.iter().chain(&kept) {
+        lock(key, excluded);
+    }
+    // A short rejection of a listed model is not an exclusion: kept.
+    let short = account_model_key("cx-1", "gpt-9-codex");
+    lock(&short, HARNESS_MODEL_REJECTED);
+
+    let s = e.sync.refresh(&RefreshScope::default()).await.unwrap();
+    assert!(
+        s.refreshed_sources
+            .iter()
+            .any(|r| r.source_id == "cx-1" && r.models > 0)
+            && s.refreshed_sources.iter().any(|r| r.source_id == "cc-1"),
+        "{s:?}"
+    );
+    let held = |key: &str| e.pool.locks().get(key, e.pool.now()).is_some();
+    for key in &lifted {
+        assert!(!held(key), "{key}: exclusion not lifted");
+    }
+    for key in kept.iter().chain([&short]) {
+        assert!(held(key), "{key}: lifted");
+    }
+}

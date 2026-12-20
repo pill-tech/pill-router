@@ -432,3 +432,45 @@ async fn fast_mode_turned_off_after_output_is_still_noted() {
             .refused("cc1", OPUS, "fast", chrono::Utc::now())
     );
 }
+
+#[tokio::test]
+async fn after_a_legacy_set_model_the_speed_set_is_always_sent() {
+    // The options read at `session/new` are the default model's and start
+    // fast (e.g. a `service_tier` in the account's Codex config); the routed
+    // model, selected through the legacy `session/set_model`, offers no
+    // fast. Their stale `currentValue` is no reason to send nothing: the
+    // set goes out and its answer (codex-acp shows standard for a speed the
+    // model does not offer) is what the session runs at.
+    let e = env();
+    let opts = codex_speed("fast", &["off", "fast"]);
+    write(&e, GPT_PINNED, "mock-config-options", &opts.to_string());
+    write(
+        &e,
+        GPT_PINNED,
+        "mock-speed-answer",
+        &codex_speed("off", &["off"]).to_string(),
+    );
+    assert_eq!(run(&e, GPT_PINNED, Some("fast")).await, Some("standard"));
+    assert_eq!(
+        set_lines(&e, GPT_PINNED),
+        vec!["fast-mode=fast".to_string()]
+    );
+
+    // A requested standard turns the session off even when the stale
+    // options already say off.
+    let e = env();
+    let opts = codex_speed("off", &["off", "fast"]);
+    write(&e, GPT_PINNED, "mock-config-options", &opts.to_string());
+    assert_eq!(
+        run(&e, GPT_PINNED, Some("standard")).await,
+        Some("standard")
+    );
+    assert_eq!(set_lines(&e, GPT_PINNED), vec!["fast-mode=off".to_string()]);
+
+    // A refused set reports standard, not the stale start speed.
+    let e = env();
+    let opts = codex_speed("fast", &["off", "fast"]);
+    write(&e, GPT_PINNED, "mock-config-options", &opts.to_string());
+    write(&e, GPT_PINNED, "mock-speed-refuse", "");
+    assert_eq!(run(&e, GPT_PINNED, Some("fast")).await, Some("standard"));
+}

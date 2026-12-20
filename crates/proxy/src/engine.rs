@@ -14,10 +14,9 @@ use pill_router_core::quota::{
     DISABLED, SCOPED_FALLBACK_GENERAL_FULL_PCT, scoped_weekly_matches_model,
 };
 use pill_router_core::routing::{
-    AffinityDecision, HARNESS_MODEL_REJECT_LOCK_SECS, HARNESS_MODEL_REJECTED, LockKind,
-    MODEL_UNSUPPORTED, PlannedTierKind, RetryAt, RetryFloor, RouteError, RoutePlan, SessionGuard,
-    SessionKey, TierTarget, UNKNOWN_TARGET, account_key, account_model_key, api_key, api_model_key,
-    session_hash,
+    AffinityDecision, LockKind, MODEL_UNSUPPORTED, PlannedTierKind, RetryAt, RetryFloor,
+    RouteError, RoutePlan, SessionGuard, SessionKey, TierTarget, UNKNOWN_TARGET, account_key,
+    account_model_key, api_key, api_model_key, is_harness_rejection_reason, session_hash,
 };
 use pill_router_core::signatures::SignatureNamespace;
 use pill_router_core::usage::{ErrorEvent, ErrorProvenance, UsageRecord};
@@ -246,7 +245,7 @@ const DISCOVERED_MODEL_NOT_FOUND: &str = "upstream does not serve this model (mo
 /// promoted into the plan anyway (a sticky session waiting out a short lock
 /// keeps its `LOCKED:Transient` skip in its own tier), so it is judged only
 /// by how this request went for it.
-fn model_unsupported_everywhere(
+pub(crate) fn model_unsupported_everywhere(
     skipped: &[(String, String)],
     remaining: &[String],
     unsupported: &HashMap<String, String>,
@@ -533,7 +532,7 @@ fn harness_rejected_everywhere(
     unsupported: &HashMap<String, String>,
 ) -> bool {
     refusal_reasons(skipped, remaining, unsupported)
-        .is_some_and(|r| r.iter().all(|x| x == HARNESS_MODEL_REJECTED))
+        .is_some_and(|r| r.iter().all(|x| is_harness_rejection_reason(x)))
 }
 
 /// The client 404 for a model nothing routes (or a wildcard model every
@@ -563,12 +562,18 @@ fn unknown_model_response(
 }
 
 /// What the media 503 calls the part of the request only some targets
-/// take: its media, its stored prompt ([`MediaShape::template`]), or both.
+/// take: its media, its stored prompt ([`MediaShape::template`]), its
+/// conversation state ([`MediaShape::state`]), or several of them.
 fn media_noun(media: &MediaShape) -> &'static str {
-    match (media.template, media.kinds.media().is_empty()) {
-        (true, true) => "stored prompt",
-        (true, false) => "media and stored prompt",
-        (false, _) => "media",
+    let kinds = !media.kinds.media().is_empty();
+    match (kinds, media.template, media.state) {
+        (_, false, false) => "media",
+        (false, true, false) => "stored prompt",
+        (true, true, false) => "media and stored prompt",
+        (false, false, true) => "conversation state",
+        (true, false, true) => "media and conversation state",
+        (false, true, true) => "stored prompt and conversation state",
+        (true, true, true) => "media, stored prompt and conversation state",
     }
 }
 
@@ -3205,6 +3210,7 @@ impl<'a> Engine<'a> {
             model = %self.plan.model,
             media = ?self.media.kinds.media().names(),
             template = self.media.template,
+            state = self.media.state,
             reason = media::MEDIA_UNSUPPORTED,
             "skipping a target that cannot take the request's media"
         );
@@ -3286,12 +3292,13 @@ impl<'a> Engine<'a> {
     /// The safety net before a translation (or a harness) to target `key`:
     /// whether the request holds a part only same-dialect passthrough keeps
     /// (nested non-image media, an opaque part) or file ids `key` may not
-    /// get, or a stored prompt `key` cannot keep ([`media::template_ok`]).
+    /// get, or a stored prompt or conversation state `key` cannot keep
+    /// ([`media::responses_only_ok`]).
     /// The builder decides every other part ([`BodyError::MediaUnmapped`]).
     fn media_blocked(&self, key: &str, passthrough: bool) -> bool {
         (!passthrough && self.media.passthrough_only())
             || !media::file_ids_ok(self.cfg, key, self.media.file_ids)
-            || !media::template_ok(self.cfg, key, &self.media)
+            || !media::responses_only_ok(self.cfg, key, &self.media)
     }
 
     /// The safety-net skip (`media_unsupported`) of target `key`, which
@@ -3303,6 +3310,7 @@ impl<'a> Engine<'a> {
             model = %self.plan.model,
             media = ?self.media.kinds.media().names(),
             template = self.media.template,
+            state = self.media.state,
             reason = media::MEDIA_UNSUPPORTED,
             "skipping a target that would drop the request's media"
         );
@@ -5903,7 +5911,7 @@ impl<'a> Engine<'a> {
             // pair, like a plan refusal, and move on. The client gets a 400
             // (a 404 for a wildcard every harness rejected) only when no
             // target of the route can serve the model.
-            ExecError::ModelUnsupported(m) => {
+            ExecError::ModelUnsupported(m, rejection) => {
                 record_error(
                     self.state,
                     self.ctx.error_caller,
@@ -5914,18 +5922,23 @@ impl<'a> Engine<'a> {
                     "model_unsupported",
                     m,
                 );
+                // An account that cannot use the model at all (a learned
+                // exclusion) is kept off it for a day; any other refusal
+                // for a few minutes.
+                let (lock_for, reason) = rejection.lock();
                 if let Some(acct) = target.account {
                     tracing::warn!(
                         account = %acct.id,
                         model = %self.plan.model,
+                        reason,
                         "harness rejected model; locking (account, model) and failing over"
                     );
                     self.state.router.observe_rejection(
                         &account_model_key(&acct.id, &self.plan.model),
                         LockKind::Hard,
-                        Some(ChronoDuration::seconds(HARNESS_MODEL_REJECT_LOCK_SECS)),
+                        Some(lock_for),
                         None,
-                        HARNESS_MODEL_REJECTED,
+                        reason,
                     );
                 }
                 Outcome::ModelUnsupported {
@@ -5935,7 +5948,7 @@ impl<'a> Engine<'a> {
                         "invalid_request_error",
                         m,
                     ),
-                    reason: HARNESS_MODEL_REJECTED.to_string(),
+                    reason: reason.to_string(),
                 }
             }
             // Busy, not failing: no lock, no failure count, no retry blip.

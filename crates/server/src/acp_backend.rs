@@ -17,7 +17,7 @@ use chrono::{DateTime, Utc};
 use pill_router_acp::{AcpError, AcpRouter, PromptEvent};
 use pill_router_core::AccountConfig;
 use pill_router_core::modality::PromptCaps;
-use pill_router_core::routing::LockKind;
+use pill_router_core::routing::{HarnessRejection, LockKind};
 use pill_router_proxy::canonical::{Role, harness_model_unknown};
 use pill_router_proxy::dialect::media_wire::acp_block;
 use pill_router_proxy::dialect::{self, BuildError};
@@ -47,13 +47,12 @@ impl AcpBackend {
 /// never a `resource_link` it may ignore; any other is
 /// [`BuildError::MediaUnmapped`] (the proxy skips the target), never
 /// dropped. Remote media must have been fetched to inline bytes first.
-/// A Responses stored prompt has no ACP form: [`BuildError::Invalid`],
-/// before any harness work (the router never plans a harness for one).
+/// A Responses stored prompt or conversation state has no ACP form:
+/// [`BuildError::Invalid`], before any harness work (the router never
+/// plans a harness for one).
 pub fn to_acp_prompt(req: &CanonicalRequest, caps: PromptCaps) -> Result<Vec<Value>, BuildError> {
-    if dialect::has_stored_prompt(req) {
-        return Err(BuildError::Invalid(
-            dialect::STORED_PROMPT_RESPONSES_ONLY.into(),
-        ));
+    if let Some(m) = dialect::responses_only_refusal(req) {
+        return Err(BuildError::Invalid(m.into()));
     }
     let mut blocks = Vec::new();
     let mut text = String::new();
@@ -310,9 +309,13 @@ where
                     let ids: Vec<&str> = model_ids.iter().map(String::as_str).collect();
                     match ids.last() {
                         Some(requested) if harness_model_unknown(&message, &ids) => {
-                            vec![Err(ExecError::ModelUnsupported(format!(
-                                "harness does not know model `{requested}`"
-                            )))]
+                            // Read from the harness's own words, which the
+                            // client-safe message drops.
+                            let rejection = HarnessRejection::classify(&message);
+                            vec![Err(ExecError::ModelUnsupported(
+                                format!("harness does not know model `{requested}`"),
+                                rejection,
+                            ))]
                         }
                         _ => vec![Ok(StreamEvent::Error {
                             kind: ErrorKind::Transient,
@@ -379,7 +382,7 @@ fn acp_exec_error(e: AcpError) -> ExecError {
         // moves to the next account without locking this one.
         e @ AcpError::AtCapacity(_) => ExecError::Busy(e.to_string()),
         // The harness rejected the model: scoped to (account, model).
-        AcpError::ModelUnsupported(m) => ExecError::ModelUnsupported(m),
+        AcpError::ModelUnsupported(m, rejection) => ExecError::ModelUnsupported(m, rejection),
         other => ExecError::Transient(other.to_string()),
     }
 }
@@ -994,8 +997,11 @@ mod tests {
         )
         .collect()
         .await;
+        // "model `x` not found" says nothing about the account (a rollout
+        // or a client-typed name): the short rejection, never an exclusion.
         let unknown = Err(ExecError::ModelUnsupported(
             "harness does not know model `claude-wild-1`".into(),
+            HarnessRejection::Rejected,
         ));
         assert_eq!(
             out,
@@ -1157,6 +1163,33 @@ mod tests {
                 "{e:?}"
             ),
             Ok(_) => panic!("a harness that cannot start served a PDF"),
+        }
+        // Conversation state is refused the same way, never dropped (the
+        // harness would answer without the earlier turns); a null one is
+        // none.
+        template.extra.remove("prompt");
+        for (field, value) in [
+            ("previous_response_id", json!("resp_x")),
+            ("conversation", json!("conv_x")),
+            ("conversation", json!({"id": "conv_x"})),
+        ] {
+            template.extra.insert(field.into(), value);
+            match backend.execute(&account, &template, &ctx).await {
+                Err(ExecError::Client(m)) => {
+                    assert!(m.contains("conversation state"), "{field}: {m}")
+                }
+                Err(e) => panic!("{field} reached the harness: {e:?}"),
+                Ok(_) => panic!("a harness served {field}"),
+            }
+            template.extra.insert(field.into(), Value::Null);
+            match backend.execute(&account, &template, &ctx).await {
+                Err(e) => assert!(
+                    !matches!(e, ExecError::Client(_) | ExecError::MediaUnsupported(_)),
+                    "null {field}: {e:?}"
+                ),
+                Ok(_) => panic!("a harness that cannot start served a PDF"),
+            }
+            template.extra.remove(field);
         }
         let pdf = media_req(MediaKind::Pdf, b64("application/pdf", "JVBERi0="));
         match backend.execute(&account, &pdf, &ctx).await {

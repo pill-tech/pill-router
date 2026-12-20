@@ -1953,7 +1953,7 @@ async fn rejected_config_option_model_fails_over_with_a_clear_error() {
     // The client sees the model it asked for; the operator record keeps the
     // harness model.
     assert!(
-        matches!(&err, pill_router_acp::AcpError::ModelUnsupported(m)
+        matches!(&err, pill_router_acp::AcpError::ModelUnsupported(m, _)
             if m.contains("claude-opus-5-5") && !m.contains("bad-model")),
         "{err:?}"
     );
@@ -2090,7 +2090,7 @@ async fn failed_model_option_retry_names_set_config_option_and_fails_over() {
             .run_prompt_on_account("a1", "claude-opus-5-5", text("hi"))
             .await
             .unwrap_err();
-        let pill_router_acp::AcpError::ModelUnsupported(msg) = &err else {
+        let pill_router_acp::AcpError::ModelUnsupported(msg, _) = &err else {
             panic!("{code}: {err:?}");
         };
         assert!(msg.contains("claude-opus-5-5"), "{code}: {msg}");
@@ -2181,7 +2181,7 @@ async fn rejected_harness_model_locks_only_the_model_pair() {
         .await
         .unwrap_err();
     assert!(
-        matches!(&err, pill_router_acp::AcpError::ModelUnsupported(m)
+        matches!(&err, pill_router_acp::AcpError::ModelUnsupported(m, _)
             if m.contains("claude-opus-5-5") && !m.contains("bad-model")),
         "{err:?}"
     );
@@ -2197,7 +2197,7 @@ async fn rejected_harness_model_locks_only_the_model_pair() {
         .await
         .unwrap_err();
     assert!(
-        matches!(err, pill_router_acp::AcpError::ModelUnsupported(_)),
+        matches!(err, pill_router_acp::AcpError::ModelUnsupported(..)),
         "{err:?}"
     );
     let now = e.pool.now();
@@ -2215,6 +2215,12 @@ async fn rejected_harness_model_locks_only_the_model_pair() {
         assert_eq!(
             pair.reason,
             pill_router_core::routing::HARNESS_MODEL_REJECTED
+        );
+        // A refusal that says nothing about the account: five minutes.
+        assert_eq!(
+            pair.until - pair.rejected_at,
+            chrono::Duration::seconds(pill_router_core::routing::HARNESS_MODEL_REJECT_LOCK_SECS),
+            "{a}"
         );
     }
     // A repeat is refused without opening a harness session.
@@ -2234,6 +2240,99 @@ async fn rejected_harness_model_locks_only_the_model_pair() {
         .matches("session/new")
         .count();
     assert_eq!(before, after);
+}
+
+/// Antigravity's "not available for the current authentication method"
+/// is a learned exclusion: the (account, model) pair is locked for a day
+/// (never the account), and the next request selects nothing on it.
+#[tokio::test]
+async fn auth_method_refusal_excludes_the_model_pair_for_a_day() {
+    use pill_router_core::routing::{
+        HARNESS_MODEL_EXCLUDED, HARNESS_MODEL_EXCLUDED_SECS, HarnessRejection,
+    };
+    let e = env("strict_priority");
+    set_harness_model(&e, Some("noauth-model"));
+    // Pinned (proxy) path: no lock here, but the error says how the proxy
+    // locks the pair.
+    let err = e
+        .router
+        .run_prompt_on_account("a1", "claude-opus-5-5", text("hi"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, pill_router_acp::AcpError::ModelUnsupported(m, HarnessRejection::Excluded)
+            if m.contains("claude-opus-5-5") && !m.contains("noauth-model")),
+        "{err:?}"
+    );
+    assert!(
+        e.pool
+            .locks()
+            .get("acct:a1:claude-opus-5-5", e.pool.now())
+            .is_none()
+    );
+    // Pooled path: every account refuses it.
+    let err = e
+        .router
+        .run_prompt("claude-opus-5-5", None, text("hi"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            pill_router_acp::AcpError::ModelUnsupported(_, HarnessRejection::Excluded)
+        ),
+        "{err:?}"
+    );
+    let now = e.pool.now();
+    for a in ["a1", "a2"] {
+        assert!(
+            e.pool.locks().get(&format!("acct:{a}"), now).is_none(),
+            "{a}"
+        );
+        let pair = e
+            .pool
+            .locks()
+            .get(&format!("acct:{a}:claude-opus-5-5"), now)
+            .unwrap_or_else(|| panic!("{a}: no pair lock"));
+        assert_eq!(pair.kind, LockKind::Hard, "{a}");
+        assert_eq!(pair.reason, HARNESS_MODEL_EXCLUDED, "{a}");
+        assert_eq!(
+            pair.until - pair.rejected_at,
+            chrono::Duration::seconds(HARNESS_MODEL_EXCLUDED_SECS),
+            "{a}"
+        );
+    }
+    // The next request is refused without selecting the model on any
+    // account (no `session/set_model`, no `session/new`).
+    let calls = |a: &str| {
+        std::fs::read_to_string(
+            e.home(SubscriptionProvider::ClaudeCode, a)
+                .join("mock-methods.log"),
+        )
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| l.contains("session/set_model") || l.contains("session/new"))
+        .count()
+    };
+    let before = (calls("a1"), calls("a2"));
+    // Every pair is excluded, so the plan itself has no candidate: the
+    // same model error as the refusal (never a retryable "no capacity"),
+    // as the proxy answers it with a 400.
+    let err = e
+        .router
+        .run_prompt("claude-opus-5-5", None, text("hi"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            &err,
+            pill_router_acp::AcpError::ModelUnsupported(m, HarnessRejection::Excluded)
+                if m.contains("claude-opus-5-5") && !m.contains("noauth-model")
+        ),
+        "{err:?}"
+    );
+    assert_eq!(err.to_rpc().code, codes::INVALID_PARAMS);
+    assert_eq!((calls("a1"), calls("a2")), before);
 }
 
 #[tokio::test]
@@ -2947,7 +3046,7 @@ async fn alias_session_rejected_harness_model_never_names_the_harness_model() {
             .unwrap_err();
         let pmsg = perr.to_string();
         assert!(
-            matches!(perr, pill_router_acp::AcpError::ModelUnsupported(_)),
+            matches!(perr, pill_router_acp::AcpError::ModelUnsupported(..)),
             "{pmsg}"
         );
         assert!(pmsg.contains(ALIAS), "{pmsg}");
@@ -3375,8 +3474,9 @@ async fn a_failed_model_selection_that_is_no_harness_answer_never_counts_as_a_re
         for a in ["a1", "a2"] {
             let pair = e.pool.locks().get(&format!("acct:{a}:bad-quota"), now);
             assert!(
-                pair.as_ref()
-                    .is_none_or(|l| l.reason != pill_router_core::routing::HARNESS_MODEL_REJECTED),
+                pair.as_ref().is_none_or(|l| {
+                    !pill_router_core::routing::is_harness_rejection_reason(&l.reason)
+                }),
                 "{failure}: {a} pair lock {pair:?}"
             );
         }

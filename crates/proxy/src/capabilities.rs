@@ -86,7 +86,9 @@ pub struct ModelCapabilities {
     pub speeds: Vec<String>,
     /// The tier the upstream's own client picks when its user names none
     /// (one of `speeds`; omitted when unknown). The router itself never
-    /// picks a speed: a request that names none runs at standard.
+    /// picks a speed: a request that names none is sent no speed (an HTTP
+    /// upstream runs its own default, a harness session as the harness
+    /// starts it).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_speed: Option<String>,
     /// The input modalities this route takes (omitted for image generation
