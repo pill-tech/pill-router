@@ -4,10 +4,17 @@
 //! first). `codex-acp` offers it as `fast-mode`: from 2.8.0 a boolean (sent
 //! to a client without boolean options, as this router, as an `off`/`on`
 //! select), and from 2.16.0 an `off`/`fast`/`ultrafast` select (each value
-//! listed only when the model and plan offer it). The router sets it on
-//! `codex-acp` sessions only (see the bind in [`crate::router`]):
-//! `claude-agent-acp`'s `fast` option (0.109.0 and later) answers a set
-//! with the value asked for even when Claude Code then runs at standard.
+//! listed only when the model and plan offer it). `claude-agent-acp`
+//! offers it as `fast` (0.109.0 and later), an `off`/`on` select here.
+//!
+//! The router sets it on `codex-acp` and `claude-agent-acp` sessions (see
+//! the bind in [`crate::router`]). `claude-agent-acp`'s set reply is not
+//! the last word: it answers with the value asked for, and when Claude
+//! Code then refuses fast mode (no usage credits, out of credits) it turns
+//! the option off in a later `config_option_update` (after a "Fast mode
+//! turned off" `notice`). [`update_speed`] reads such an update; the
+//! router and the bridge treat one that reads slower as the speed the
+//! session runs at (see [`slower`]).
 //!
 //! A requested canonical speed the option does not offer runs at standard;
 //! a session without the option runs as the harness starts it, reported as
@@ -158,6 +165,31 @@ pub fn after_set(result: &Value, asked: &'static str) -> &'static str {
     }
 }
 
+/// The speed a `config_option_update` (`params.update`, carrying the
+/// session's complete `configOptions`) says the session runs at: its speed
+/// option's current value (standard when that names no known speed, or
+/// when the list holds no speed option any more). `None` for any other
+/// update.
+pub fn update_speed(update: &Value) -> Option<&'static str> {
+    if update.get("sessionUpdate").and_then(Value::as_str) != Some("config_option_update") {
+        return None;
+    }
+    update.get("configOptions")?.as_array()?;
+    Some(after_set(update, STANDARD))
+}
+
+/// Whether canonical speed `a` is slower than `b` (both canonical).
+pub fn slower(a: &str, b: &str) -> bool {
+    let rank = |s: &str| CANONICAL_SPEEDS.iter().position(|c| *c == s);
+    matches!((rank(a), rank(b)), (Some(x), Some(y)) if x < y)
+}
+
+/// Whether `update` is an ACP `notice` session update: a live message for
+/// the user that is never reply text or history.
+pub fn is_notice(update: &Value) -> bool {
+    update.get("sessionUpdate").and_then(Value::as_str) == Some("notice")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -287,6 +319,45 @@ mod tests {
         assert_eq!(after_set(&json!({"configOptions": []}), "fast"), STANDARD);
         // No list in the answer: what was asked.
         assert_eq!(after_set(&json!({}), "fast"), "fast");
+    }
+
+    #[test]
+    fn config_option_updates_say_the_speed_they_read() {
+        let upd =
+            |opts: Value| json!({"sessionUpdate": "config_option_update", "configOptions": opts});
+        let claude = |current: &str| {
+            json!([{"id": "fast", "category": "speed", "type": "select", "currentValue": current,
+                "options": [{"value": "off", "name": "Off"}, {"value": "on", "name": "On"}]}])
+        };
+        assert_eq!(update_speed(&upd(claude("off"))), Some(STANDARD));
+        assert_eq!(update_speed(&upd(claude("on"))), Some("fast"));
+        assert_eq!(
+            update_speed(&upd(
+                json!([{"id": "fast", "category": "speed", "type": "boolean",
+                "currentValue": false}])
+            )),
+            Some(STANDARD)
+        );
+        // The option is gone (a model without fast mode): standard.
+        assert_eq!(update_speed(&upd(json!([]))), Some(STANDARD));
+        // Not a config option update, or no list.
+        assert_eq!(
+            update_speed(&json!({"sessionUpdate": "agent_message_chunk"})),
+            None
+        );
+        assert_eq!(
+            update_speed(&json!({"sessionUpdate": "config_option_update"})),
+            None
+        );
+        assert!(slower(STANDARD, "fast"));
+        assert!(slower("fast", "ultrafast"));
+        assert!(!slower("fast", "fast"));
+        assert!(!slower("fast", STANDARD));
+        assert!(!slower("turbo", "fast"));
+        assert!(is_notice(
+            &json!({"sessionUpdate": "notice", "severity": "warning", "title": "t"})
+        ));
+        assert!(!is_notice(&json!({"sessionUpdate": "agent_message_chunk"})));
     }
 
     #[test]

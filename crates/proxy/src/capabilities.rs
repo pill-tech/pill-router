@@ -423,13 +423,14 @@ fn account_speeds(
                 TargetSpeeds::Unknown
             }
         }
-        // A codex-acp harness: the speeds its session speed option offered
-        // for this route (forwarding works there); standard until one has
+        // A codex-acp or claude-agent-acp harness: the speeds its session
+        // speed option offered for this route (forwarding works there),
+        // without any it lately turned off here; standard until one has
         // shown it.
-        SubscriptionProvider::Codex => state
+        SubscriptionProvider::Codex | SubscriptionProvider::ClaudeCode => state
             .router
             .harness_speeds()
-            .get(&a.id, &m.model)
+            .offered(&a.id, &m.model, state.router.now())
             .map_or(TargetSpeeds::StandardOnly, |h| {
                 TargetSpeeds::Known(h.speeds, h.default_speed)
             }),
@@ -461,8 +462,9 @@ fn api_speeds(p: &pill_router_core::config::ApiProviderConfig, model: &str) -> T
 ///    plus fast for Claude Code HTTP OAuth accounts and Anthropic API
 ///    providers on a fast mode model
 ///    ([`anthropic_fast_mode`](crate::speed::anthropic_fast_mode)),
-///    intersected; a Codex harness account counts with the speeds its
-///    harness's session speed option offered for the route (see
+///    intersected; a Codex or Claude Code harness account counts with the
+///    speeds its harness's session speed option offered for the route,
+///    less any it lately turned off there (see
 ///    [`HarnessSpeedBoard`](pill_router_core::catalog::HarnessSpeedBoard)).
 ///    Targets nothing is known about (OpenAI API providers, a Codex account
 ///    with no listing) do not narrow it. Targets that cannot carry a speed
@@ -1325,8 +1327,7 @@ target = { kind = "api_provider_pool", providers = ["gem"] }
             "claude-other",
             Some(offer(&["standard", "fast"], "standard")),
         );
-        // Only codex-acp is set a speed: an entry for a Claude Code harness
-        // account (never recorded by the bind) still counts as standard.
+        // A Claude Code harness counts with what its option offered too.
         board.record(
             "cc-acp",
             "claude-acp",
@@ -1345,7 +1346,30 @@ target = { kind = "api_provider_pool", providers = ["gem"] }
         assert_eq!(m("gpt-mixed"), (v(&["standard", "fast"]), d("fast")));
         // `cc` serves `claude-other` over HTTP OAuth, never a harness.
         assert_eq!(m("claude-other"), (Vec::new(), None));
-        assert_eq!(m("claude-acp"), (v(&["standard"]), d("standard")));
+        assert_eq!(m("claude-acp"), (v(&["standard", "fast"]), d("standard")));
+        // A harness that turned fast off there lately: standard until the
+        // note expires.
+        let now = s.router.now();
+        let claude_acp = |s: &ProxyState| {
+            let c = capabilities(s, None);
+            let m = model(&c, "claude-acp");
+            (m.speeds.clone(), m.default_speed.clone())
+        };
+        board.refuse(
+            "cc-acp",
+            "claude-acp",
+            "fast",
+            now + chrono::Duration::minutes(5),
+        );
+        assert_eq!(claude_acp(&s), (v(&["standard"]), d("standard")));
+        // An expired note no longer counts.
+        board.refuse(
+            "cc-acp",
+            "claude-acp",
+            "fast",
+            now - chrono::Duration::seconds(1),
+        );
+        assert_eq!(claude_acp(&s), (v(&["standard", "fast"]), d("standard")));
         // Only standard offered, or the option gone: back to standard.
         board.record("cx-acp", "gpt-acp", Some(offer(&["standard"], "standard")));
         board.record("cx-acp", "gpt-mixed", None);

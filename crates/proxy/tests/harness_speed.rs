@@ -3,8 +3,12 @@
 //! own speed option and reports the speed the session runs at. The reply
 //! says that speed (`x-pill-router-speed`), with `speed_downgraded` when
 //! the harness could not run the one asked for, exactly as on the HTTP
-//! paths. (Only codex-acp sessions are set a speed; the backend here
-//! stands in for one. The real wiring is `crates/server/tests/acp_speed.rs`.)
+//! paths. A harness that turns its speed down before any output is
+//! reported at the slower speed, and a Claude Code harness serving a client
+//! on another wire is asked for standard where Anthropic fast mode is not
+//! allowed. (codex-acp and claude-agent-acp sessions are set a speed; the
+//! backends here stand in for one. The real wiring is
+//! `crates/server/tests/acp_speed.rs`.)
 
 mod common;
 
@@ -67,7 +71,7 @@ impl SubscriptionBackend for SpeedBackend {
             } else {
                 "standard"
             };
-            ctx.speed_used.set(used).unwrap();
+            ctx.speed_used.set(used);
         }
         Ok(futures::stream::iter(vec![
             Ok(StreamEvent::MessageStart {
@@ -203,4 +207,148 @@ async fn a_backend_that_reports_nothing_runs_at_standard() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(header(&hd, HEADER_SPEED), Some("standard"));
     assert_eq!(header(&hd, REASON), Some(SPEED_DOWNGRADED));
+}
+
+/// A backend that reports `fast`, then lowers the slot to standard while
+/// its stream runs: before the first text (`early`), or after it.
+struct TurnsDown {
+    early: bool,
+}
+
+#[async_trait]
+impl SubscriptionBackend for TurnsDown {
+    async fn execute(
+        &self,
+        _account: &AccountConfig,
+        _req: &CanonicalRequest,
+        ctx: &ExecContext,
+    ) -> Result<CanonicalStream, ExecError> {
+        ctx.speed_used.set("fast");
+        let slot = ctx.speed_used.clone();
+        let early = self.early;
+        Ok(futures::stream::iter(vec![
+            Ok(StreamEvent::MessageStart {
+                id: None,
+                model: None,
+            }),
+            Ok(StreamEvent::TextDelta { text: "ok".into() }),
+            Ok(StreamEvent::TextDelta { text: "!".into() }),
+            Ok(StreamEvent::Stop {
+                reason: "end_turn".into(),
+            }),
+        ])
+        .inspect(move |ev| {
+            let turn = match ev {
+                Ok(StreamEvent::MessageStart { .. }) => early,
+                // Pulled only after the first text committed the reply.
+                Ok(StreamEvent::TextDelta { text }) => !early && text == "!",
+                _ => false,
+            };
+            if turn {
+                slot.set("standard");
+            }
+        })
+        .boxed())
+    }
+}
+
+#[tokio::test]
+async fn a_speed_turned_down_before_output_is_reported() {
+    for (early, want, downgraded) in [(true, "standard", true), (false, "fast", false)] {
+        let h = Harness::with(
+            CONFIG,
+            HarnessOpts {
+                backend: Some(Arc::new(TurnsDown { early })),
+                ..Default::default()
+            },
+        );
+        let (st, hd, out) = h.post("/v1/chat/completions", chat(Some("priority"))).await;
+        assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&out));
+        assert_eq!(header(&hd, HEADER_SPEED), Some(want), "early={early}");
+        assert_eq!(
+            header(&hd, REASON) == Some(SPEED_DOWNGRADED),
+            downgraded,
+            "early={early}"
+        );
+    }
+}
+
+const CLAUDE_CONFIG: &str = r#"
+    [[accounts]]
+    id = "cc"
+    provider = "claude_code"
+
+    [[models]]
+    model = "claude-opus-5-5"
+    [[models.tiers]]
+    target = { kind = "subscription_pool", provider = "claude_code", accounts = ["cc"] }
+
+    [[models]]
+    model = "claude-plain"
+    [[models.tiers]]
+    target = { kind = "subscription_pool", provider = "claude_code", accounts = ["cc"] }
+
+    [[models]]
+    model = "claude-listed"
+    speeds = ["standard", "fast"]
+    [[models.tiers]]
+    target = { kind = "subscription_pool", provider = "claude_code", accounts = ["cc"] }
+"#;
+
+#[tokio::test]
+async fn claude_code_harness_gets_fast_only_where_anthropic_fast_mode_is_allowed() {
+    let b = SpeedBackend::new(&["fast"]);
+    let h = Harness::with(
+        CLAUDE_CONFIG,
+        HarnessOpts {
+            backend: Some(b.clone()),
+            ..Default::default()
+        },
+    );
+    let chat_on = |model: &str| {
+        json!({"model": model, "service_tier": "priority",
+            "messages": [{"role": "user", "content": "hi"}]})
+    };
+    let messages_on = |model: &str| {
+        json!({"model": model, "max_tokens": 64, "speed": "fast",
+            "messages": [{"role": "user", "content": "hi"}]})
+    };
+    for (path, body, asked, ran) in [
+        // A fast mode model, or a route listing fast: fast.
+        (
+            "/v1/chat/completions",
+            chat_on("claude-opus-5-5"),
+            "fast",
+            "fast",
+        ),
+        (
+            "/v1/chat/completions",
+            chat_on("claude-listed"),
+            "fast",
+            "fast",
+        ),
+        // Neither: a speed from another wire is asked as standard.
+        (
+            "/v1/chat/completions",
+            chat_on("claude-plain"),
+            "standard",
+            "standard",
+        ),
+        // An Anthropic client's own `speed` goes as sent.
+        ("/v1/messages", messages_on("claude-plain"), "fast", "fast"),
+    ] {
+        let (st, hd, out) = h.post(path, body.clone()).await;
+        assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&out));
+        assert_eq!(
+            b.asked.lock().last().copied().flatten(),
+            Some(asked),
+            "{body}"
+        );
+        assert_eq!(header(&hd, HEADER_SPEED), Some(ran), "{body}");
+        assert_eq!(
+            header(&hd, REASON) == Some(SPEED_DOWNGRADED),
+            ran != "fast",
+            "{body}"
+        );
+    }
 }

@@ -78,6 +78,7 @@ where
     }
     // The connection is gone: its sessions (which hold sink clones) go with it.
     router.close_sessions_for(&out_tx);
+    router.forget_connection(&ctx.conn_id);
     drop(out_tx);
     // In-flight requests hold sender clones; the writer drains until they finish.
     let _ = writer_task.await;
@@ -178,6 +179,7 @@ async fn serve_ws(router: Arc<AcpRouter>, socket: WebSocket, ctx: Arc<ConnCtx>) 
         }
     }
     router.close_sessions_for(&out_tx);
+    router.forget_connection(&ctx.conn_id);
     drop(out_tx);
     writer.abort();
 }

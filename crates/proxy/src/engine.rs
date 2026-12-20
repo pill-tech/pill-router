@@ -3240,15 +3240,8 @@ impl<'a> Engine<'a> {
                 )
             })
             .map(|(t, _)| t);
-        let anthropic_fast = dialect == Some(ApiDialect::AnthropicMessages) && {
-            let route_speeds = self
-                .cfg
-                .models
-                .iter()
-                .find(|m| m.model == self.plan.model)
-                .map_or(&[][..], |m| m.speeds.as_slice());
-            speed::anthropic_fast_allowed(route_speeds, upstream_model)
-        };
+        let anthropic_fast = dialect == Some(ApiDialect::AnthropicMessages)
+            && speed::anthropic_fast_allowed(self.route_speeds(), upstream_model);
         let up = speed::Upstream {
             dialect,
             tiers: tiers.as_deref(),
@@ -3258,6 +3251,31 @@ impl<'a> Engine<'a> {
         let pick = speed::pick_for(requested, self.client(), &up);
         self.speed_used = Some(pick.used);
         Some(pick)
+    }
+
+    /// The route's explicit `speeds` (empty when it lists none).
+    fn route_speeds(&self) -> &[String] {
+        self.cfg
+            .models
+            .iter()
+            .find(|m| m.model == self.plan.model)
+            .map_or(&[][..], |m| m.speeds.as_slice())
+    }
+
+    /// The speed a harness attempt on `acct` asks its session for: the
+    /// requested one, except that a Claude Code harness serving a client on
+    /// another wire than Anthropic's is asked for standard unless fast mode
+    /// is allowed there ([`speed::anthropic_fast_allowed`], as for Claude
+    /// Code over HTTP). An Anthropic client's own `speed` goes as sent.
+    fn harness_speed(&self, acct: &AccountConfig) -> Option<&'static str> {
+        let requested = self.speed?;
+        if acct.provider == SubscriptionProvider::ClaudeCode
+            && self.client() != ApiDialect::AnthropicMessages
+            && !speed::anthropic_fast_allowed(self.route_speeds(), &self.plan.model)
+        {
+            return Some(speed::STANDARD);
+        }
+        Some(requested)
     }
 
     /// The harnesses' advertised prompt capabilities.
@@ -5704,7 +5722,7 @@ impl<'a> Engine<'a> {
             sent_at,
             model: self.plan.model.clone(),
             requested_model: self.ctx.model.clone(),
-            speed: self.speed,
+            speed: self.harness_speed(acct),
             speed_used: Default::default(),
         };
         let target = Target {
@@ -5753,13 +5771,16 @@ impl<'a> Engine<'a> {
                     return Ok(Outcome::Next(msg.into()));
                 }
             };
+        let mut source = Source::Events(stream);
+        let peeked = peek(&mut source, true, started, deadline).await;
+        // Read once the first output (or the end) is in: a harness that
+        // turned its speed down before it is reported at the slower speed.
         if self.speed.is_some()
             && let Some(used) = ctx.speed_used.get()
         {
-            self.speed_used = Some(*used);
+            self.speed_used = Some(used);
         }
-        let mut source = Source::Events(stream);
-        Ok(match peek(&mut source, true, started, deadline).await {
+        Ok(match peeked {
             Peek::Committed {
                 buffered,
                 ttft_ms,

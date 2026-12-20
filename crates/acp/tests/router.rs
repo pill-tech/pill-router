@@ -3448,3 +3448,52 @@ async fn a_wildcard_miss_is_not_negative_cached_while_another_account_was_skippe
     assert_eq!(err.code, codes::INVALID_PARAMS, "{err:?}");
     assert!(!e.pool.catalog().is_negative("bad-wild-2", e.pool.now()));
 }
+
+#[tokio::test]
+async fn harness_notices_reach_only_clients_that_declared_them() {
+    for declared in [true, false] {
+        let e = env("strict_priority");
+        e.store_credential("a1", SubscriptionProvider::ClaudeCode, "access-a1");
+        let home = e.home(SubscriptionProvider::ClaudeCode, "a1");
+        std::fs::create_dir_all(&home).unwrap();
+        // The harness turns fast mode off with a notice (it was told the
+        // router takes notices), then answers as usual.
+        std::fs::write(home.join("mock-mode"), "fast_mode_off").unwrap();
+        let mut c = Client::new(e.router.clone());
+        let caps = if declared {
+            json!({"session": {"notices": {}}})
+        } else {
+            json!({"session": {"notices": null}})
+        };
+        c.call(
+            "initialize",
+            json!({"protocolVersion": 1, "clientCapabilities": caps}),
+        )
+        .await
+        .unwrap();
+        let (sid, _) = c.new_session().await;
+        c.prompt(&sid, "hello").await.unwrap();
+        let msgs = c.drain();
+        let notices: Vec<&Value> = msgs
+            .iter()
+            .filter(|m| m["params"]["update"]["sessionUpdate"] == "notice")
+            .collect();
+        assert_eq!(notices.len(), usize::from(declared), "{msgs:?}");
+        if declared {
+            assert_eq!(notices[0]["params"]["sessionId"], sid.as_str());
+            assert_eq!(
+                notices[0]["params"]["update"]["title"],
+                "Fast mode turned off"
+            );
+        }
+        // Never reply text, and not replayed as history.
+        let texts = chunk_texts(&msgs);
+        assert_eq!(texts[0], "echo: hello", "{declared}");
+        assert!(texts.iter().all(|t| !t.contains("Fast mode")), "{texts:?}");
+        let harness_caps: Value = serde_json::from_str(
+            &std::fs::read_to_string(home.join("mock-client-capabilities")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(harness_caps["session"]["notices"], json!({}));
+    }
+}

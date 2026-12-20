@@ -326,6 +326,19 @@ where
         .boxed()
 }
 
+/// Lower the attempt's reported speed when `ev` is a `config_option_update`
+/// whose speed option reads slower than the speed reported so far (nothing
+/// when no speed was reported: none was asked for).
+fn lower_speed_on_update(slot: &pill_router_proxy::backend::SpeedSlot, ev: &PromptEvent) {
+    if let PromptEvent::Update(u) = ev
+        && let Some(reads) = pill_router_acp::speed::update_speed(u)
+        && let Some(was) = slot.get()
+        && pill_router_acp::speed::slower(reads, was)
+    {
+        slot.set(reads);
+    }
+}
+
 /// A typed harness limit as the proxy's lock decision.
 fn limit_error(kind: LockKind, resets_at: Option<DateTime<Utc>>) -> ExecError {
     match kind {
@@ -435,8 +448,13 @@ impl AcpBackend {
                 model: Some(model),
             })
         });
+        // A harness that turns its speed down before any output (Claude
+        // Code refusing fast mode) is reported at the slower speed: the
+        // engine reads the slot when the reply commits.
+        let slot = ctx.speed_used.clone();
+        let events = ReceiverStream::new(rx).inspect(move |ev| lower_speed_on_update(&slot, ev));
         let body = map_prompt_events_for(
-            ReceiverStream::new(rx),
+            events,
             mapper,
             vec![ctx.model.clone(), ctx.requested_model.clone()],
         );
@@ -846,6 +864,35 @@ mod tests {
                 account_id: "a".into(),
             },
         ]
+    }
+
+    #[test]
+    fn a_slower_speed_update_lowers_the_reported_speed() {
+        let slot = pill_router_proxy::backend::SpeedSlot::default();
+        let upd = |current: &str| {
+            PromptEvent::Update(
+                json!({"sessionUpdate": "config_option_update", "configOptions": [
+                {"id": "fast", "category": "speed", "type": "select", "currentValue": current,
+                 "options": [{"value": "off", "name": "Off"}, {"value": "on", "name": "On"}]}]}),
+            )
+        };
+        // No speed asked for: nothing reported, nothing lowered.
+        lower_speed_on_update(&slot, &upd("off"));
+        assert_eq!(slot.get(), None);
+        slot.set("fast");
+        // Faster or the same: unchanged; other updates: unchanged.
+        lower_speed_on_update(&slot, &upd("on"));
+        lower_speed_on_update(
+            &slot,
+            &PromptEvent::Update(json!({"sessionUpdate": "notice", "severity": "warning",
+                "title": "Fast mode turned off"})),
+        );
+        assert_eq!(slot.get(), Some("fast"));
+        lower_speed_on_update(&slot, &upd("off"));
+        assert_eq!(slot.get(), Some("standard"));
+        // Never raised again.
+        lower_speed_on_update(&slot, &upd("on"));
+        assert_eq!(slot.get(), Some("standard"));
     }
 
     async fn collect(mapper: UpdateMapper) -> Vec<StreamEvent> {

@@ -1395,9 +1395,13 @@ impl AcpChild {
                 methods::INITIALIZE,
                 json!({
                     "protocolVersion": PROTOCOL_VERSION,
+                    // `session.notices`: a harness's user notices (e.g.
+                    // claude-agent-acp's "Fast mode turned off") arrive as
+                    // `notice` updates, never as reply text.
                     "clientCapabilities": {
                         "fs": {"readTextFile": true, "writeTextFile": true},
-                        "terminal": false
+                        "terminal": false,
+                        "session": {"notices": {}}
                     }
                 }),
                 Some(initialize_timeout(self.provider)),

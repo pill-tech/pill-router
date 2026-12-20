@@ -3,8 +3,10 @@
 //! `off`/`on` select from 2.8.0, `off`/`fast`/`ultrafast` from 2.16.0), the
 //! speed the session runs at reported back, and what the option offers
 //! recorded for `/v1/capabilities`. A harness without the option, or one
-//! refusing it, runs at standard. Claude Code harness sessions are never
-//! set a speed.
+//! refusing it, runs at standard. Claude Code harness sessions are set
+//! their `fast` option too; when Claude Code then turns it off (a
+//! `config_option_update` after a "Fast mode turned off" notice) the
+//! refusal is noted for the (account, route) and not asked for again.
 
 mod common;
 
@@ -121,6 +123,15 @@ async fn try_run(
     model: &str,
     speed: Option<&'static str>,
 ) -> Result<Option<&'static str>, pill_router_acp::AcpError> {
+    try_run_events(e, model, speed).await.map(|(used, _)| used)
+}
+
+/// The speed the bind reports and every event of the turn.
+async fn try_run_events(
+    e: &common::Env,
+    model: &str,
+    speed: Option<&'static str>,
+) -> Result<(Option<&'static str>, Vec<PromptEvent>), pill_router_acp::AcpError> {
     let (id, p) = account(model);
     e.store_credential(id, p, &format!("access-{id}"));
     let (mut rx, used) = e
@@ -141,7 +152,7 @@ async fn try_run(
         matches!(events.last(), Some(PromptEvent::Done { .. })),
         "{events:?}"
     );
-    Ok(used)
+    Ok((used, events))
 }
 
 async fn run(e: &common::Env, model: &str, speed: Option<&'static str>) -> Option<&'static str> {
@@ -300,8 +311,13 @@ async fn after_a_legacy_set_model_no_speed_offer_is_recorded() {
 }
 
 #[tokio::test]
-async fn claude_code_harness_is_never_set_a_speed() {
-    for asked in ["fast", "standard", "ultrafast"] {
+async fn claude_code_fast_mode_is_set_through_its_option() {
+    for (asked, used, set) in [
+        ("fast", "fast", vec!["fast=on".to_string()]),
+        ("standard", "standard", vec![]),
+        // Not offered: standard, nothing set.
+        ("ultrafast", "standard", vec![]),
+    ] {
         let e = env();
         write(
             &e,
@@ -309,16 +325,110 @@ async fn claude_code_harness_is_never_set_a_speed() {
             "mock-config-options",
             &claude_fast("off").to_string(),
         );
-        // Even a stale entry is cleared: the account counts as standard.
-        e.pool
-            .harness_speeds()
-            .record("cc1", OPUS, offer(&["standard", "fast"], "standard"));
+        assert_eq!(run(&e, OPUS, Some(asked)).await, Some(used), "{asked}");
+        assert_eq!(set_lines(&e, OPUS), set, "{asked}");
         assert_eq!(
-            run(&e, OPUS, Some(asked)).await,
-            Some("standard"),
+            e.pool.harness_speeds().get("cc1", OPUS),
+            offer(&["standard", "fast"], "standard"),
             "{asked}"
         );
-        assert!(set_lines(&e, OPUS).is_empty(), "{asked}");
-        assert_eq!(e.pool.harness_speeds().get("cc1", OPUS), None, "{asked}");
     }
+}
+
+fn texts(events: &[PromptEvent]) -> String {
+    events
+        .iter()
+        .filter_map(|ev| match ev {
+            PromptEvent::Update(u) => u.pointer("/content/text").and_then(Value::as_str),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn claude_code_turning_fast_mode_off_is_noted_and_not_asked_again() {
+    let e = env();
+    write(
+        &e,
+        OPUS,
+        "mock-config-options",
+        &claude_fast("off").to_string(),
+    );
+    write(&e, OPUS, "mock-mode", "fast_mode_off");
+    // The set's reply says on: the bind reports fast.
+    let (used, events) = try_run_events(&e, OPUS, Some("fast")).await.unwrap();
+    assert_eq!(used, Some("fast"));
+    assert_eq!(set_lines(&e, OPUS), vec!["fast=on".to_string()]);
+    // The router declared notices, so the harness sent one: it reaches
+    // neither the bridge nor the reply text. The update turning the option
+    // off does (the bridge reads it for the reply's speed).
+    let (id, p) = account(OPUS);
+    let caps: Value = serde_json::from_str(
+        &std::fs::read_to_string(e.home(p, id).join("mock-client-capabilities")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(caps["session"]["notices"], json!({}), "{caps}");
+    assert!(
+        !events
+            .iter()
+            .any(|ev| matches!(ev, PromptEvent::Update(u) if u["sessionUpdate"] == "notice")),
+        "{events:?}"
+    );
+    let text = texts(&events);
+    assert!(text.contains("echo: hi"), "{text}");
+    assert!(!text.contains("Fast mode"), "{text}");
+    assert!(
+        events.iter().any(|ev| matches!(ev, PromptEvent::Update(u)
+            if pill_router_acp::speed::update_speed(u) == Some("standard"))),
+        "{events:?}"
+    );
+    // Noted for this account and route: fast is not offered any more.
+    let now = chrono::Utc::now();
+    let board = e.pool.harness_speeds();
+    assert!(board.refused("cc1", OPUS, "fast", now));
+    assert!(!board.refused("cc1", GPT, "fast", now));
+    assert_eq!(board.offered("cc1", OPUS, now), None);
+    // The next request skips the set and runs at standard.
+    assert_eq!(run(&e, OPUS, Some("fast")).await, Some("standard"));
+    assert_eq!(set_lines(&e, OPUS), vec!["fast=on".to_string()]);
+    // Once the note expires, fast is asked for again.
+    board.refuse("cc1", OPUS, "fast", now - chrono::Duration::seconds(1));
+    write(&e, OPUS, "mock-mode", "ok");
+    assert_eq!(run(&e, OPUS, Some("fast")).await, Some("fast"));
+    assert_eq!(set_lines(&e, OPUS).len(), 2);
+}
+
+#[tokio::test]
+async fn fast_mode_turned_off_after_output_is_still_noted() {
+    let e = env();
+    write(
+        &e,
+        OPUS,
+        "mock-config-options",
+        &claude_fast("off").to_string(),
+    );
+    write(&e, OPUS, "mock-mode", "fast_mode_off_after_output");
+    let (used, events) = try_run_events(&e, OPUS, Some("fast")).await.unwrap();
+    assert_eq!(used, Some("fast"));
+    assert!(!texts(&events).contains("Fast mode"));
+    assert!(
+        e.pool
+            .harness_speeds()
+            .refused("cc1", OPUS, "fast", chrono::Utc::now())
+    );
+    // A speed option that turns off with no speed asked is no refusal.
+    let e = env();
+    write(
+        &e,
+        OPUS,
+        "mock-config-options",
+        &claude_fast("off").to_string(),
+    );
+    write(&e, OPUS, "mock-mode", "fast_mode_off");
+    assert_eq!(run(&e, OPUS, None).await, None);
+    assert!(
+        !e.pool
+            .harness_speeds()
+            .refused("cc1", OPUS, "fast", chrono::Utc::now())
+    );
 }

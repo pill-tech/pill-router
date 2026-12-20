@@ -41,6 +41,14 @@
 //!   carrying one image (`TOOL_IMAGE`), the same image under a second
 //!   `toolCallId` and again as an assistant image chunk, then the text chunk
 //!   `image ready`, then `end_turn`.
+//! - `fast_mode_off`: like `ok`, after first turning fast mode off the way
+//!   `claude-agent-acp` does when Claude Code refuses it: a "Fast mode
+//!   turned off" notice (a `notice` update when the client's `initialize`
+//!   declared `clientCapabilities.session.notices`, else its transcript
+//!   line as an assistant message chunk), then a `config_option_update`
+//!   with every `speed` option off (`false`, or `"off"`).
+//! - `fast_mode_off_after_output`: like `ok`, turning fast mode off the
+//!   same way after its output (a refusal a turn's result reports).
 //!
 //! The banners reset "in 3 days, 59 minutes" unless `$HOME/mock-banner-reset`
 //! names another duration (e.g. `45 minutes`). Usage-limit errors carry
@@ -96,6 +104,9 @@
 //! method is appended to `mock-methods.log` (and to the file named by
 //! `--mock-methods-log <file>`), each line in one write, so servers sharing
 //! the file never interleave their lines.
+//!
+//! `initialize` writes the client's `clientCapabilities` to
+//! `mock-client-capabilities`.
 //!
 //! `mock-prompt-caps` (a JSON object) is advertised verbatim as
 //! `agentCapabilities.promptCapabilities` from `initialize` (none without it).
@@ -239,6 +250,39 @@ fn chunk(out: &mut impl Write, sid: &str, text: &str) {
             "sessionId": sid,
             "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}}
         }}),
+    );
+}
+
+/// `claude-agent-acp` turning fast mode off: its notice (a `notice` update
+/// when the client takes notices, else the transcript line as an assistant
+/// message chunk), then a `config_option_update` with the speed option off.
+fn fast_mode_off(out: &mut impl Write, sid: &str, notices: bool) {
+    let update = if notices {
+        json!({"sessionUpdate": "notice", "severity": "warning",
+            "title": "Fast mode turned off",
+            "description": "Extra usage is turned off for this account."})
+    } else {
+        json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text",
+            "text": "\n\n> **Fast mode turned off:** extra usage is turned off for this account.\n\n"}})
+    };
+    send(
+        out,
+        json!({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": update}}),
+    );
+    let mut opts = config_options().unwrap_or_else(|| json!([]));
+    for o in opts.as_array_mut().into_iter().flatten() {
+        if o.get("category").and_then(Value::as_str) == Some("speed") {
+            o["currentValue"] = if o.get("type").and_then(Value::as_str) == Some("boolean") {
+                json!(false)
+            } else {
+                json!("off")
+            };
+        }
+    }
+    send(
+        out,
+        json!({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid,
+            "update": {"sessionUpdate": "config_option_update", "configOptions": opts}}}),
     );
 }
 
@@ -449,6 +493,8 @@ fn main() {
     let mut workers: HashMap<String, Child> = HashMap::new();
     // `hang` mode: the unanswered prompt of each session.
     let mut hung: HashMap<String, Value> = HashMap::new();
+    // The client declared `session.notices` at `initialize`.
+    let mut client_notices = false;
     while let Some(Ok(line)) = lines.next() {
         let Ok(msg) = serde_json::from_str::<Value>(&line) else {
             continue;
@@ -473,6 +519,17 @@ fn main() {
         }
         match method {
             "initialize" => {
+                let client_caps = params
+                    .get("clientCapabilities")
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                client_notices = client_caps
+                    .pointer("/session/notices")
+                    .is_some_and(Value::is_object);
+                let _ = std::fs::write(
+                    home().join("mock-client-capabilities"),
+                    client_caps.to_string(),
+                );
                 let auth: Value = std::fs::read_to_string(home().join("mock-auth-methods"))
                     .ok()
                     .and_then(|t| serde_json::from_str(&t).ok())
@@ -801,6 +858,9 @@ fn main() {
                     }
                     m => {
                         let slow = m == "slow";
+                        if m == "fast_mode_off" {
+                            fast_mode_off(&mut out, &sid, client_notices);
+                        }
                         let mut lines = vec![format!("echo: {text}"), format!("home: {home_s}")];
                         if text.contains("__echo_model__") {
                             lines.push(format!("model={}", model.as_deref().unwrap_or("none")));
@@ -816,6 +876,9 @@ fn main() {
                                 std::thread::sleep(std::time::Duration::from_millis(150));
                             }
                             chunk(&mut out, &sid, &t);
+                        }
+                        if m == "fast_mode_off_after_output" {
+                            fast_mode_off(&mut out, &sid, client_notices);
                         }
                         send(
                             &mut out,

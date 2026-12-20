@@ -26,12 +26,29 @@ pub struct ExecContext {
     /// ([`requested_speed`](crate::speed::requested_speed)); `None`: none.
     pub speed: Option<&'static str>,
     /// Where the backend reports the speed the attempt runs at, once its
-    /// harness session is set up (left empty: standard).
+    /// harness session is set up (left empty: standard). The engine reads
+    /// it when the reply commits, so a harness that turns its speed down
+    /// before any output is reported at the slower speed.
     pub speed_used: SpeedSlot,
 }
 
-/// The speed an attempt runs at, as its backend reports it.
-pub type SpeedSlot = std::sync::Arc<std::sync::OnceLock<&'static str>>;
+/// The speed an attempt runs at, as its backend reports it: set when its
+/// harness session is set up, and lowered when the harness turns the
+/// speed down before any output.
+#[derive(Debug, Clone, Default)]
+pub struct SpeedSlot(std::sync::Arc<parking_lot::Mutex<Option<&'static str>>>);
+
+impl SpeedSlot {
+    /// Report the speed the attempt runs at.
+    pub fn set(&self, speed: &'static str) {
+        *self.0.lock() = Some(speed);
+    }
+
+    /// The speed reported so far (`None`: none).
+    pub fn get(&self) -> Option<&'static str> {
+        *self.0.lock()
+    }
+}
 
 #[derive(Debug, Clone, Error, PartialEq)]
 pub enum ExecError {

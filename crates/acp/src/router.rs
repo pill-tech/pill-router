@@ -24,7 +24,7 @@
 use chrono::{DateTime, Utc};
 use parking_lot::Mutex;
 use pill_router_core::ClientFamily;
-use pill_router_core::catalog::RouteSource;
+use pill_router_core::catalog::{HARNESS_SPEED_REFUSAL_SECS, RouteSource};
 use pill_router_core::config::AccountConfig;
 use pill_router_core::events::{
     ActivityEventKind, ActivitySeverity, NewActivityEvent, is_duplicate_hard_lock,
@@ -45,7 +45,7 @@ use pill_router_core::usage_study::{
 use pill_router_core::{CallerIdentity, CallerPolicy, ConfigStore, Database, SubscriptionProvider};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
@@ -467,6 +467,11 @@ struct Gate {
     /// like the session's model names, out of error text before it is read
     /// as a limit.
     harness_model: Option<String>,
+    /// The account this binding runs on.
+    account_id: String,
+    /// The router set this session's speed option: a `config_option_update`
+    /// that turns it slower is a refusal (see `forward_events`).
+    speed_watch: bool,
 }
 
 #[derive(Default)]
@@ -659,9 +664,9 @@ struct RoutedSession {
     /// No interactive client (HTTP `/v1/*` bridge): agent->client requests are
     /// answered (cancelled) immediately so a prompt can never hang.
     headless: bool,
-    /// The canonical speed asked for, set on each `codex-acp` harness
-    /// session through its `speed` config option (see [`crate::speed`]);
-    /// other harnesses run at standard.
+    /// The canonical speed asked for, set on each `codex-acp` and
+    /// `claude-agent-acp` harness session through its `speed` config option
+    /// (see [`crate::speed`]); other harnesses run at standard.
     speed: Option<&'static str>,
     /// The speed the current harness session runs at (when one was asked).
     speed_used: Mutex<Option<&'static str>>,
@@ -791,6 +796,10 @@ pub struct AcpRouter {
     /// Serializes "was it already paused?" with the pause itself, so
     /// sessions hitting one account's limit together log one `quota_lock`.
     lock_notes: Mutex<()>,
+    /// Connections whose client declared `clientCapabilities.session.notices`
+    /// at its last `initialize`: only their sessions are sent the harness's
+    /// `notice` updates.
+    notice_conns: Mutex<HashSet<String>>,
 }
 
 impl AcpRouter {
@@ -815,6 +824,7 @@ impl AcpRouter {
             model_select_timeout: Mutex::new(SESSION_NEW_TIMEOUT),
             model_captures: Mutex::new(HashMap::new()),
             lock_notes: Mutex::new(()),
+            notice_conns: Mutex::new(HashSet::new()),
         })
     }
 
@@ -1052,7 +1062,10 @@ impl AcpRouter {
         ctx: &ConnCtx,
     ) -> Result<Value, RpcError> {
         match method {
-            methods::INITIALIZE => Ok(self.initialize(&params)),
+            methods::INITIALIZE => {
+                self.note_client_notices(&ctx.conn_id, &params);
+                Ok(self.initialize(&params))
+            }
             methods::SESSION_NEW => {
                 let model = params
                     .get("model")
@@ -1143,6 +1156,36 @@ impl AcpRouter {
             )),
             other => Err(RpcError::method_not_found(other)),
         }
+    }
+
+    /// Remember whether the client on `conn_id` takes `notice` updates
+    /// (ACP v1: `clientCapabilities.session.notices` is an object; omitted
+    /// or `null` means it does not).
+    fn note_client_notices(&self, conn_id: &str, params: &Value) {
+        let declared = params
+            .pointer("/clientCapabilities/session/notices")
+            .is_some_and(Value::is_object);
+        let mut g = self.notice_conns.lock();
+        if declared {
+            g.insert(conn_id.to_string());
+        } else {
+            g.remove(conn_id);
+        }
+    }
+
+    /// Forget what a closed connection declared (see
+    /// [`AcpRouter::note_client_notices`]).
+    pub fn forget_connection(&self, conn_id: &str) {
+        self.notice_conns.lock().remove(conn_id);
+    }
+
+    /// Whether the client that owns `session` takes `notice` updates.
+    fn client_takes_notices(&self, session: &RoutedSession) -> bool {
+        if session.headless {
+            return false;
+        }
+        let owner = session.owner_conn.lock().clone();
+        self.notice_conns.lock().contains(&owner)
     }
 
     fn initialize(&self, params: &Value) -> Value {
@@ -2439,14 +2482,18 @@ impl AcpRouter {
                     .request(method, params, Some(Duration::from_secs(10)))
                     .await;
             }
-            // Speed is set only on codex-acp, whose set reply is the speed
-            // the turn runs at. claude-agent-acp's reply is not (a refused
-            // fast mode keeps the option on until the next init, with a
-            // notice), so Claude Code harness accounts run and report
-            // standard; Claude Code ACP speed is a separate follow-up (and
-            // would also need S2's `anthropic_fast_allowed` gate for speeds
-            // mapped from another wire).
-            let speed_capable = account.provider == SubscriptionProvider::Codex;
+            // Speed is set on codex-acp and claude-agent-acp sessions.
+            // claude-agent-acp's set reply is not the last word (a refused
+            // fast mode is turned off later, by a `config_option_update`):
+            // the forwarder watches the option and notes a refusal (see
+            // `forward_events`). The proxy asks a Claude Code harness for
+            // standard when fast mode is not allowed for the client's wire
+            // (`anthropic_fast_allowed`). Antigravity and Muse are never
+            // set a speed.
+            let speed_capable = matches!(
+                account.provider,
+                SubscriptionProvider::Codex | SubscriptionProvider::ClaudeCode
+            );
             // What the harness offers as a speed here, for
             // `/v1/capabilities`: only from options known to be the routed
             // model's (none recorded otherwise, so it counts as standard).
@@ -2456,8 +2503,23 @@ impl AcpRouter {
                 crate::speed::offer(&created).filter(|_| speed_capable && options_current),
             );
             if let Some(requested) = session.speed {
+                // A speed this harness turned off here lately is not asked
+                // for again until the note expires: the session is run at
+                // standard (set only if it starts faster).
+                let refused = speed_capable
+                    && self.pool.harness_speeds().refused(
+                        &account.id,
+                        &session.model,
+                        requested,
+                        self.pool.now(),
+                    );
+                let ask = if refused {
+                    crate::speed::STANDARD
+                } else {
+                    requested
+                };
                 let used = if speed_capable {
-                    match apply_speed(&child, &child_sid, &created, requested).await {
+                    match apply_speed(&child, &child_sid, &created, ask).await {
                         Ok(used) => used,
                         // No answer (timeout, lost harness): the set may
                         // still land, so the session's speed is unknown.
@@ -2482,6 +2544,7 @@ impl AcpRouter {
                         account = %account.id,
                         requested,
                         used,
+                        refused,
                         "harness session runs at another speed than requested"
                     );
                 }
@@ -2490,6 +2553,8 @@ impl AcpRouter {
             let rx = child.subscribe(&child_sid);
             let gate = Arc::new(Gate {
                 harness_model,
+                account_id: account.id.clone(),
+                speed_watch: speed_capable && session.speed.is_some(),
                 ..Gate::default()
             });
             let forwarder = tokio::spawn(forward_events(
@@ -3279,6 +3344,66 @@ fn rebind_candidate(account: &AccountConfig) -> Candidate {
     }
 }
 
+/// Log a harness `notice` update: its severity and title, bounded (never
+/// its free-form description, which may quote an upstream error).
+fn log_notice(account_id: &str, model: &str, update: &Value) {
+    let field = |k: &str| -> String {
+        update
+            .get(k)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .chars()
+            .take(200)
+            .collect()
+    };
+    tracing::info!(
+        account = %account_id,
+        model = %model,
+        severity = %field("severity"),
+        title = %field("title"),
+        "harness notice"
+    );
+}
+
+/// A `config_option_update` on a session whose speed the router set says it
+/// now runs at `reads`. Slower than the speed it was set to: the harness
+/// refused that speed (Claude Code turning fast mode off: no usage credits,
+/// out of credits), noted for the (account, route) for
+/// [`HARNESS_SPEED_REFUSAL_SECS`] so later requests skip it, and, before
+/// any output was committed, the session's speed becomes `reads`.
+fn note_speed_change(
+    router: &Weak<AcpRouter>,
+    sess: &RoutedSession,
+    gate: &Gate,
+    reads: &'static str,
+    committed: bool,
+) {
+    let mut used = sess.speed_used.lock();
+    let Some(was) = *used else { return };
+    if !crate::speed::slower(reads, was) {
+        return;
+    }
+    if let Some(r) = router.upgrade() {
+        r.pool.harness_speeds().refuse(
+            &gate.account_id,
+            &sess.model,
+            was,
+            r.pool.now() + chrono::Duration::seconds(HARNESS_SPEED_REFUSAL_SECS),
+        );
+    }
+    tracing::info!(
+        account = %gate.account_id,
+        model = %sess.model,
+        was,
+        now = reads,
+        committed,
+        "harness turned its speed down; not asked for again for a while"
+    );
+    if !committed {
+        *used = Some(reads);
+    }
+}
+
 /// Relay harness events for one binding to the client session, enforcing the
 /// pre-commit gate (quota signals before visible output are withheld).
 async fn forward_events(
@@ -3301,6 +3426,31 @@ async fn forward_events(
                     let mut st = gate.state.lock();
                     if st.quota_msg.is_some() || (st.validation && !st.committed) {
                         continue;
+                    }
+                    if crate::speed::is_notice(&update) {
+                        // A live notice for the user (ACP `session.notices`,
+                        // e.g. claude-agent-acp's "Fast mode turned off"):
+                        // never reply text, history or a commit. Logged, and
+                        // sent on only to a client that declared notices.
+                        drop(st);
+                        log_notice(&gate.account_id, &sess.model, &update);
+                        if !router
+                            .upgrade()
+                            .is_some_and(|r| r.client_takes_notices(&sess))
+                        {
+                            continue;
+                        }
+                        params["sessionId"] = json!(sess.id);
+                        sess.emit(Message::notification(&method, params).to_value());
+                        continue;
+                    }
+                    if gate.speed_watch
+                        && let Some(reads) = crate::speed::update_speed(&update)
+                    {
+                        let committed = st.committed;
+                        drop(st);
+                        note_speed_change(&router, &sess, &gate, reads, committed);
+                        st = gate.state.lock();
                     }
                     if st.active && harness_validation_banner(provider, &update).is_some() {
                         // Google wants the account verified: the banner's

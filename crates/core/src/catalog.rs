@@ -431,15 +431,28 @@ pub struct HarnessSpeeds {
     pub default_speed: Option<String>,
 }
 
+/// How long a harness that turned a speed off mid-session is taken not to
+/// run it (see [`HarnessSpeedBoard::refuse`]).
+pub const HARNESS_SPEED_REFUSAL_SECS: i64 = 30 * 60;
+
 /// What each account's ACP harness offers as a session speed option, per
 /// route model. Recorded at every harness session bind (in memory only):
 /// a route is listed with harness speeds only once a session has shown
-/// the option, and a session without it removes the entry. Only `codex-acp`
-/// sessions record an offer (other harnesses are never set a speed), and
-/// only from options read for the routed model.
+/// the option, and a session without it removes the entry. Only harnesses
+/// the router sets a speed on (`codex-acp`, `claude-agent-acp`) record an
+/// offer, and only from options read for the routed model.
+///
+/// It also keeps, per (account, route), a time-limited note that the
+/// harness does not run a speed: set when a session's speed option turned
+/// slower on its own after the router set it (Claude Code refusing fast
+/// mode: credits off, out of credits). Until it expires, that speed and
+/// every faster one count as not offered ([`HarnessSpeedBoard::offered`])
+/// and are not asked for ([`HarnessSpeedBoard::refused`]).
 #[derive(Debug, Default)]
 pub struct HarnessSpeedBoard {
     map: RwLock<HashMap<(String, String), HarnessSpeeds>>,
+    /// (account, route) -> (slowest speed refused, until when).
+    refusals: RwLock<HashMap<(String, String), (String, DateTime<Utc>)>>,
 }
 
 impl HarnessSpeedBoard {
@@ -466,6 +479,68 @@ impl HarnessSpeedBoard {
             None => {
                 self.map.write().remove(&key);
             }
+        }
+    }
+
+    /// What `account_id`'s harness offers for `model` at `now`: its last
+    /// offer without the speeds it is noted not to run (`None` when no
+    /// speed beyond standard is left). A default that was dropped becomes
+    /// `standard`.
+    pub fn offered(
+        &self,
+        account_id: &str,
+        model: &str,
+        now: DateTime<Utc>,
+    ) -> Option<HarnessSpeeds> {
+        let mut h = self.get(account_id, model)?;
+        h.speeds
+            .retain(|s| s == "standard" || !self.refused(account_id, model, s, now));
+        if !h.speeds.iter().any(|s| s != "standard") {
+            return None;
+        }
+        if h.default_speed
+            .as_ref()
+            .is_some_and(|d| !h.speeds.contains(d))
+        {
+            h.default_speed = Some("standard".to_string());
+        }
+        Some(h)
+    }
+
+    /// Note that `account_id`'s harness does not run `speed` (nor anything
+    /// faster) for `model` until `until`. A note already holding a slower
+    /// speed keeps it; standard (or a non-canonical name) is never noted.
+    pub fn refuse(&self, account_id: &str, model: &str, speed: &str, until: DateTime<Utc>) {
+        let Some(rank) = speed_rank(speed).filter(|r| Some(*r) > speed_rank("standard")) else {
+            return;
+        };
+        let key = (account_id.to_string(), model.to_string());
+        let mut g = self.refusals.write();
+        let speed = match g.get(&key) {
+            Some((s, _)) if speed_rank(s).is_some_and(|r| r < rank) => s.clone(),
+            _ => speed.to_string(),
+        };
+        g.insert(key, (speed, until));
+    }
+
+    /// Whether `account_id`'s harness is noted not to run `speed` for
+    /// `model` at `now` (an expired note is dropped).
+    pub fn refused(&self, account_id: &str, model: &str, speed: &str, now: DateTime<Utc>) -> bool {
+        let key = (account_id.to_string(), model.to_string());
+        let note = self.refusals.read().get(&key).cloned();
+        match note {
+            Some((_, until)) if until <= now => {
+                let mut g = self.refusals.write();
+                if g.get(&key).is_some_and(|(_, u)| *u <= now) {
+                    g.remove(&key);
+                }
+                false
+            }
+            Some((s, _)) => matches!(
+                (speed_rank(speed), speed_rank(&s)),
+                (Some(asked), Some(noted)) if asked >= noted
+            ),
+            None => false,
         }
     }
 }
@@ -2781,5 +2856,57 @@ mod tests {
         .into_row(Api, "paid-a", t0());
         assert_eq!(row.display_name.as_deref(), Some("[31mRed[0m"));
         assert_eq!(row.origin, DiscoveredOrigin::Poll);
+    }
+
+    #[test]
+    fn harness_speed_refusals_hide_a_speed_until_they_expire() {
+        let b = HarnessSpeedBoard::new();
+        let now = Utc::now();
+        let offer = |speeds: &[&str], d: &str| HarnessSpeeds {
+            speeds: speeds.iter().map(|s| s.to_string()).collect(),
+            default_speed: Some(d.to_string()),
+        };
+        b.record("cc", "m", Some(offer(&["standard", "fast"], "fast")));
+        assert_eq!(
+            b.offered("cc", "m", now),
+            Some(offer(&["standard", "fast"], "fast"))
+        );
+        // Standard and unknown names are never noted.
+        b.refuse("cc", "m", "standard", now + Duration::minutes(5));
+        b.refuse("cc", "m", "turbo", now + Duration::minutes(5));
+        assert!(!b.refused("cc", "m", "fast", now));
+        b.refuse("cc", "m", "fast", now + Duration::minutes(5));
+        assert!(b.refused("cc", "m", "fast", now));
+        assert!(
+            b.refused("cc", "m", "ultrafast", now),
+            "faster is refused too"
+        );
+        assert!(!b.refused("cc", "m", "standard", now));
+        assert!(!b.refused("cc", "m", "flex", now));
+        assert!(!b.refused("cc", "other", "fast", now), "per route");
+        assert!(!b.refused("cx", "m", "fast", now), "per account");
+        // Nothing beyond standard is left: no offer.
+        assert_eq!(b.offered("cc", "m", now), None);
+        // A faster refusal keeps the slower note.
+        b.refuse("cc", "m", "ultrafast", now + Duration::minutes(10));
+        assert!(b.refused("cc", "m", "fast", now));
+        // Expired: offered again, and the note is gone.
+        let later = now + Duration::minutes(11);
+        assert!(!b.refused("cc", "m", "fast", later));
+        assert_eq!(
+            b.offered("cc", "m", later),
+            Some(offer(&["standard", "fast"], "fast"))
+        );
+        // A dropped default reads standard.
+        b.record(
+            "cx",
+            "m",
+            Some(offer(&["standard", "fast", "ultrafast"], "ultrafast")),
+        );
+        b.refuse("cx", "m", "ultrafast", now + Duration::minutes(5));
+        assert_eq!(
+            b.offered("cx", "m", now),
+            Some(offer(&["standard", "fast"], "standard"))
+        );
     }
 }
