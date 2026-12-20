@@ -684,7 +684,12 @@ fn scan_responses_item(item: &Value, s: &mut MediaShape) {
     // a tool output's parts (nested).
     scan_responses_part(item, s, false);
     let system = matches!(str_at(item, "role"), Some("system" | "developer"));
+    let message = matches!(
+        item.get("type").filter(|t| !t.is_null()).map(Value::as_str),
+        None | Some(Some("message"))
+    );
     for part in arr(item.get("content")) {
+        s.wire_items |= message && is_uncanonical_part(part);
         scan_responses_part(part, s, system);
     }
     for part in arr(item.get("output")) {
@@ -806,6 +811,34 @@ pub(crate) fn is_uncanonical_item(item: &Value) -> bool {
         }
         Some(_) => true,
     }
+}
+
+/// Whether part `part` of a Responses `message` item's `content` array has
+/// no canonical form: a default-deny allow-list, as [`is_uncanonical_item`].
+/// The part types with one are `input_text`, `output_text`, `text`,
+/// `refusal` (assistant text), `input_image`, `input_file` and
+/// `input_audio`; any other string `type` (`output_audio`, any future one)
+/// is one, and so is a non-string `type`. The parser drops it (a `system` /
+/// `developer` message keeps only its text), so it reaches a passthrough
+/// target only, in a message of any role. A part with no `type` (or a null
+/// one) is not: its handling is unchanged. The one test [`scan_media`]
+/// marks [`MediaShape::wire_items`] by for message content.
+pub(crate) fn is_uncanonical_part(part: &Value) -> bool {
+    let Some(t) = part.get("type").filter(|t| !t.is_null()) else {
+        return false;
+    };
+    !matches!(
+        t.as_str(),
+        Some(
+            "input_text"
+                | "output_text"
+                | "text"
+                | "refusal"
+                | "input_image"
+                | "input_file"
+                | "input_audio"
+        )
+    )
 }
 
 /// Whether Responses input item `item` is a `reasoning` item with an `id`
