@@ -13,9 +13,12 @@ use common::{
 use parking_lot::Mutex;
 use pill_router_acp::antigravity_project::META_PROJECT_ID;
 use pill_router_acp::credentials::{REFRESH_SKEW_SECS, load_vault_credential};
-use pill_router_acp::harness::{ANTIGRAVITY_TOKEN_FILE, account_home};
-use pill_router_acp::{AntigravityPoller, QuotaPoller, store_vault_credential};
+use pill_router_acp::harness::{ANTIGRAVITY_TOKEN_FILE, AcpChild, account_home};
+use pill_router_acp::protocol::codes;
+use pill_router_acp::{AcpError, AntigravityPoller, QuotaPoller, RpcError, store_vault_credential};
 use pill_router_core::config::{AccountConfig, HarnessBinary};
+use pill_router_core::quota::AccountQuota;
+use pill_router_core::routing::RoutingPriority;
 use pill_router_core::{OAuthCredential, RouterConfig, SubscriptionProvider};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -358,8 +361,8 @@ async fn rejected_renewal_marks_needs_signin_and_never_spawns() {
 }
 
 /// A rejected renewal reaches an alias-only client as "needs sign-in" naming
-/// only the alias it asked for; the operator record keeps the account id and
-/// the canonical model.
+/// only the alias it asked for, and so does a pinned call on the account it
+/// flagged; the operator record keeps the account id and the canonical model.
 #[tokio::test]
 async fn needs_signin_reaches_alias_clients_without_internal_names() {
     const CANON: &str = "canonical-acp-secret";
@@ -428,7 +431,10 @@ async fn needs_signin_reaches_alias_clients_without_internal_names() {
     };
     assert_client_safe("session/new", &serde_json::to_string(&err).unwrap());
 
-    // Pinned bridge path.
+    assert_eq!(mock.posts.lock().len(), 1);
+
+    // Pinned bridge path: the account is flagged by now, so it is skipped
+    // without sending the rejected refresh token again.
     let err = e
         .router
         .run_prompt_on_account_for_client("ag1", CANON, ALIAS, vec![])
@@ -439,6 +445,7 @@ async fn needs_signin_reaches_alias_clients_without_internal_names() {
         "{err:?}"
     );
     assert_client_safe("pinned", &err.to_string());
+    assert_eq!(mock.posts.lock().len(), 1, "the rejected token again");
 
     // The operator record keeps both.
     let errs = e.db.recent_errors(20).unwrap();
@@ -1181,6 +1188,261 @@ async fn router_keeps_a_shared_harness_while_another_turn_runs_on_it() {
     assert_eq!(mock.posts.lock().len(), 1);
     assert_eq!(spawns(&e, "a1"), 1);
     t1.abort();
+}
+
+// ---- Sessions left on a harness another session retired ----
+
+/// Account switches in the activity log.
+fn account_switches(e: &Env) -> Vec<pill_router_core::events::ActivityEvent> {
+    e.db.query_activity_events(&pill_router_core::events::ActivityQuery {
+        kind: Some(pill_router_core::events::ActivityEventKind::AccountSwitch),
+        ..Default::default()
+    })
+    .unwrap()
+    .events
+}
+
+/// `needs_signin` error rows for account `id`.
+fn needs_signin_rows(e: &Env, id: &str) -> usize {
+    let target = format!("acct:{id}");
+    e.db.recent_errors(100)
+        .unwrap()
+        .iter()
+        .filter(|x| x.kind == "needs_signin" && x.target.as_deref() == Some(target.as_str()))
+        .count()
+}
+
+/// Who retires the shared harness once its token nears expiry: a peer
+/// session's pre-turn check (`retire_if_idle`) or a new session's
+/// `HarnessManager::child`.
+#[derive(Clone, Copy, Debug)]
+enum Retirer {
+    PeerTurn,
+    NewSession,
+}
+
+/// Two sessions on one a1 harness (a2, when listed, is the spare), both with
+/// a turn behind them, and that harness, once its token is inside the
+/// refresh skew. One renewal so far: the spawn's.
+async fn two_sessions_on_an_expiring_a1_harness(
+    ids: &[&str],
+) -> (Env, Mock, Client, String, Client, String, Arc<AcpChild>) {
+    let (base, mock) = token_mock().await;
+    let e = ag_pool_env(&base, ids);
+    expiring_soon(&mock, "fresh-at-1");
+    store_for(&e, "a1", "expired-at", expiring_in(-600));
+    if ids.contains(&"a2") {
+        store_for(&e, "a2", "valid-at", expiring_in(3600));
+    }
+    let mut c1 = Client::new(e.router.clone());
+    let mut c2 = Client::new(e.router.clone());
+    let (s1, m1) = c1.new_session().await;
+    let (s2, m2) = c2.new_session().await;
+    assert_eq!(m1["_meta"]["pillRouter"]["accountId"], "a1");
+    assert_eq!(m2["_meta"]["pillRouter"]["accountId"], "a1");
+    c1.prompt(&s1, "first question").await.unwrap();
+    assert_eq!(chunk_texts(&c1.drain())[0], "echo: first question");
+    c2.prompt(&s2, "first question").await.unwrap();
+    assert_eq!(chunk_texts(&c2.drain())[0], "echo: first question");
+    let first = e.harness.current("a1").expect("a live harness");
+    assert_eq!(spawns(&e, "a1"), 1);
+    assert_eq!(mock.posts.lock().len(), 1);
+    wait_until_expiring(&e, "a1").await;
+    assert!(first.token_expiring());
+    (e, mock, c1, s1, c2, s2, first)
+}
+
+/// `c2`'s binding is left on a harness another session retired for its
+/// token: by `c1`'s next turn, or by a new session (`c3`, returned).
+async fn retire_under_a_peer(
+    e: &Env,
+    retirer: Retirer,
+    c1: &mut Client,
+    s1: &str,
+) -> (Option<Client>, Result<Value, RpcError>) {
+    match retirer {
+        Retirer::PeerTurn => (None, c1.prompt(s1, "second question").await),
+        Retirer::NewSession => {
+            let mut c3 = Client::new(e.router.clone());
+            let r = c3
+                .call("session/new", json!({"cwd": "/tmp", "mcpServers": []}))
+                .await;
+            (Some(c3), r)
+        }
+    }
+}
+
+/// A session whose harness another session retired for its token binds the
+/// same account again (history replayed on the new harness), never the
+/// next account in its plan.
+async fn stranded_session_stays_on_its_account(retirer: Retirer) {
+    let (e, mock, mut c1, s1, mut c2, s2, first) =
+        two_sessions_on_an_expiring_a1_harness(&["a1", "a2"]).await;
+    long_lived(&mock, "fresh-at-2");
+
+    let (_c3, r) = retire_under_a_peer(&e, retirer, &mut c1, &s1).await;
+    let r = r.unwrap();
+    if let Retirer::NewSession = retirer {
+        assert_eq!(r["_meta"]["pillRouter"]["accountId"], "a1", "{retirer:?}");
+    }
+    assert!(first.was_retired(), "{retirer:?}");
+    assert_eq!(spawns(&e, "a1"), 2, "{retirer:?}");
+    c1.drain();
+
+    // c2's binding is on the retired harness: its next turn rebinds a1.
+    c2.prompt(&s2, "second question").await.unwrap();
+    let texts = chunk_texts(&c2.drain());
+    let echo = &texts[0];
+    assert!(echo.contains("User: first question"), "{retirer:?}: {echo}");
+    assert!(echo.ends_with("second question"), "{retirer:?}: {echo}");
+    assert!(texts[1].ends_with("/a1"), "{retirer:?}: {texts:?}");
+    assert_eq!(spawns(&e, "a1"), 2, "{retirer:?}: respawned again");
+    assert_eq!(spawns(&e, "a2"), 0, "{retirer:?}");
+    assert_eq!(mock.posts.lock().len(), 2, "{retirer:?}");
+    assert_eq!(auth_token_of(&e, "a1"), "fresh-at-2", "{retirer:?}");
+    assert!(account_switches(&e).is_empty(), "{retirer:?}");
+
+    // The replay happens once.
+    c2.prompt(&s2, "third").await.unwrap();
+    assert_eq!(chunk_texts(&c2.drain())[0], "echo: third", "{retirer:?}");
+}
+
+#[tokio::test]
+async fn session_left_on_a_harness_a_new_session_retired_stays_on_its_account() {
+    stranded_session_stays_on_its_account(Retirer::NewSession).await;
+}
+
+#[tokio::test]
+async fn session_left_on_a_harness_a_peer_turn_retired_stays_on_its_account() {
+    stranded_session_stays_on_its_account(Retirer::PeerTurn).await;
+}
+
+#[tokio::test]
+async fn session_left_on_a_retired_harness_of_a_rested_account_moves_on() {
+    let (e, mock, mut c1, s1, mut c2, s2, first) =
+        two_sessions_on_an_expiring_a1_harness(&["a1", "a2"]).await;
+    long_lived(&mock, "fresh-at-2");
+    let (_c3, r) = retire_under_a_peer(&e, Retirer::NewSession, &mut c1, &s1).await;
+    r.unwrap();
+    assert!(first.was_retired());
+    assert_eq!(spawns(&e, "a1"), 2);
+
+    // Rested since: the conversation moves to a2, not back to a1.
+    e.pool.priorities().set("a1", RoutingPriority::Rest);
+    c2.prompt(&s2, "second question").await.unwrap();
+    let texts = chunk_texts(&c2.drain());
+    assert!(texts[0].contains("User: first question"), "{texts:?}");
+    assert!(texts[1].ends_with("/a2"), "{texts:?}");
+    assert_eq!(spawns(&e, "a1"), 2);
+    assert_eq!(spawns(&e, "a2"), 1);
+    assert_eq!(mock.posts.lock().len(), 2);
+    let info = e
+        .router
+        .sessions()
+        .into_iter()
+        .find(|s| s.session_id == s2)
+        .unwrap();
+    assert_eq!(info.account_id.as_deref(), Some("a2"));
+}
+
+/// The harness's token nears expiry and its renewal is then rejected, by
+/// whichever session retires it first. A session left on that harness
+/// rebinds without sending the rejected refresh token again: it moves to
+/// the spare account, or (with none) fails with the usual no-capacity
+/// error.
+async fn stranded_session_skips_an_account_needing_signin(retirer: Retirer, spare: bool) {
+    let ids: &[&str] = if spare { &["a1", "a2"] } else { &["a1"] };
+    let (e, mock, mut c1, s1, mut c2, s2, first) =
+        two_sessions_on_an_expiring_a1_harness(ids).await;
+    let case = format!("{retirer:?}, spare: {spare}");
+    *mock.reply.lock() = (
+        400,
+        json!({"error": "invalid_grant", "error_description": "Token has been expired or revoked."}),
+    );
+
+    let (_c3, r) = retire_under_a_peer(&e, retirer, &mut c1, &s1).await;
+    match (spare, retirer) {
+        (true, Retirer::NewSession) => {
+            assert_eq!(
+                r.unwrap()["_meta"]["pillRouter"]["accountId"],
+                "a2",
+                "{case}"
+            )
+        }
+        (true, Retirer::PeerTurn) => {
+            r.unwrap();
+            assert!(chunk_texts(&c1.drain())[1].ends_with("/a2"), "{case}");
+        }
+        (false, _) => {
+            let err = r.unwrap_err();
+            assert!(err.message.contains("needs sign-in"), "{case}: {err:?}");
+        }
+    }
+    assert!(first.was_retired(), "{case}");
+    assert!(e.pool.quotas().get("a1").unwrap().needs_signin, "{case}");
+    assert_eq!(mock.posts.lock().len(), 2, "{case}");
+    assert_eq!(needs_signin_rows(&e, "a1"), 1, "{case}");
+
+    let r = c2.prompt(&s2, "second question").await;
+    if spare {
+        r.unwrap();
+        let texts = chunk_texts(&c2.drain());
+        assert!(
+            texts[0].contains("User: first question"),
+            "{case}: {texts:?}"
+        );
+        assert!(texts[1].ends_with("/a2"), "{case}: {texts:?}");
+    } else {
+        let err = r.unwrap_err();
+        assert_eq!(err.code, codes::NO_CAPACITY, "{case}: {err:?}");
+    }
+    // No second token request, no second error row, no respawn.
+    assert_eq!(
+        mock.posts.lock().len(),
+        2,
+        "{case}: the rejected token again"
+    );
+    assert_eq!(needs_signin_rows(&e, "a1"), 1, "{case}");
+    assert_eq!(spawns(&e, "a1"), 1, "{case}");
+    assert!(!e.harness.is_live("a1"), "{case}");
+}
+
+#[tokio::test]
+async fn session_left_on_a_harness_whose_renewal_a_peer_turn_got_rejected_moves_on() {
+    stranded_session_skips_an_account_needing_signin(Retirer::PeerTurn, true).await;
+}
+
+#[tokio::test]
+async fn session_left_on_a_harness_whose_renewal_a_new_session_got_rejected_moves_on() {
+    stranded_session_skips_an_account_needing_signin(Retirer::NewSession, true).await;
+}
+
+#[tokio::test]
+async fn session_left_on_a_harness_whose_renewal_was_rejected_has_no_capacity_without_a_spare() {
+    stranded_session_skips_an_account_needing_signin(Retirer::PeerTurn, false).await;
+}
+
+#[tokio::test]
+async fn pinned_prompt_skips_an_account_needing_signin() {
+    let (base, mock) = token_mock().await;
+    let e = ag_pool_env(&base, &["a1"]);
+    store_for(&e, "a1", "valid-at", expiring_in(3600));
+    let mut q = AccountQuota::new("a1", AG, chrono::Utc::now());
+    q.needs_signin = true;
+    e.pool.quotas().upsert(q);
+
+    let err = e
+        .router
+        .run_prompt_on_account("a1", AG_MODEL, vec![json!({"type": "text", "text": "hi"})])
+        .await
+        .unwrap_err();
+    // The caller learns why, as from a rejected renewal.
+    assert!(matches!(err, AcpError::Unavailable(_)), "{err:?}");
+    assert!(err.to_string().contains("needs sign-in"), "{err}");
+    assert!(!err.to_string().contains("a1"), "{err}");
+    assert_eq!(spawns(&e, "a1"), 0);
+    assert!(!e.harness.is_live("a1"));
+    assert_eq!(mock.posts.lock().len(), 0);
 }
 
 /// An Antigravity poller probing the mock server, which logs quota on `--debug`.
