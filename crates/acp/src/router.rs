@@ -3474,11 +3474,7 @@ fn plain_line(text: &str, max: usize) -> String {
         while let Some(c) = chars.next() {
             match c {
                 '\u{7}' | '\u{9c}' => return,
-                '\u{1b}' => {
-                    if chars.next_if_eq(&'\\').is_some() {
-                        return;
-                    }
-                }
+                '\u{1b}' if chars.next_if_eq(&'\\').is_some() => return,
                 _ => {}
             }
         }
@@ -3727,7 +3723,10 @@ mod tests {
         // their introducer, whether BEL, ST or the end of text ends them.
         assert_eq!(plain_line("a\u{1b}]0;title\u{7}b", 200), "ab");
         assert_eq!(
-            plain_line("\u{1b}]8;;https://x.test\u{1b}\\link\u{1b}]8;;\u{1b}\\ off", 200),
+            plain_line(
+                "\u{1b}]8;;https://x.test\u{1b}\\link\u{1b}]8;;\u{1b}\\ off",
+                200
+            ),
             "link off"
         );
         assert_eq!(plain_line("a\u{1b}]x", 200), "a");
@@ -3741,10 +3740,15 @@ mod tests {
     #[test]
     fn logged_notice_text_drops_bidi_controls() {
         assert_eq!(
-            plain_line("Fast \u{202e}ffo\u{202c} mode\u{2066}x\u{2069}\u{200f}\u{61c}", 200),
+            plain_line(
+                "Fast \u{202e}ffo\u{202c} mode\u{2066}x\u{2069}\u{200f}\u{61c}",
+                200
+            ),
             "Fast ffo modex"
         );
-        for c in ['\u{202a}', '\u{202b}', '\u{202d}', '\u{2067}', '\u{2068}', '\u{200e}'] {
+        for c in [
+            '\u{202a}', '\u{202b}', '\u{202d}', '\u{2067}', '\u{2068}', '\u{200e}',
+        ] {
             assert_eq!(plain_line(&format!("a{c}b"), 200), "ab", "{:?}", c);
         }
         // Dropped characters do not count toward the bound.
@@ -3802,7 +3806,12 @@ mod tests {
 
     fn drain(rx: &mut mpsc::UnboundedReceiver<Value>) -> Vec<String> {
         std::iter::from_fn(|| rx.try_recv().ok())
-            .map(|m| m["params"]["update"]["sessionUpdate"].as_str().unwrap_or_default().to_owned())
+            .map(|m| {
+                m["params"]["update"]["sessionUpdate"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned()
+            })
             .collect()
     }
 
