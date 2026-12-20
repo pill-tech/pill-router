@@ -595,6 +595,17 @@ impl ControlPlane {
             Some(Value::Null) => Some(None),
             Some(_) => Some(opt_arg(&args, "default_effort")?),
         };
+        // Speed overrides, the same way: absent keeps, `null`/`[]` clears.
+        let speeds: Option<Vec<String>> = match args.get("speeds") {
+            None => None,
+            Some(Value::Null) => Some(Vec::new()),
+            Some(_) => opt_arg(&args, "speeds")?,
+        };
+        let default_speed: Option<Option<String>> = match args.get("default_speed") {
+            None => None,
+            Some(Value::Null) => Some(None),
+            Some(_) => Some(opt_arg(&args, "default_speed")?),
+        };
         // Per API provider, the upstream model this route's name maps to
         // (`model_aliases[model]`), set in the same write as the route.
         // Left out: every provider keeps its aliases. `null`, blank or the
@@ -654,6 +665,20 @@ impl ControlPlane {
                     }
                 }),
             };
+            let speeds_given = speeds.is_some();
+            let speeds = speeds
+                .or_else(|| existing.map(|m| m.speeds.clone()))
+                .unwrap_or_default();
+            let default_speed = match default_speed {
+                Some(d) => d,
+                None => existing.and_then(|m| m.default_speed.clone()).filter(|d| {
+                    if speeds_given {
+                        speeds.contains(d)
+                    } else {
+                        speeds.is_empty() || speeds.contains(d)
+                    }
+                }),
+            };
             // Not edited here: kept from the route being replaced.
             let input_modalities = existing.and_then(|m| m.input_modalities.clone());
             let route = ModelRoute {
@@ -662,6 +687,8 @@ impl ControlPlane {
                 image_generation,
                 efforts,
                 default_effort,
+                speeds,
+                default_speed,
                 input_modalities,
                 tiers,
             };

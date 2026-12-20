@@ -116,6 +116,8 @@ fn route(model: &str, provider: SubscriptionProvider) -> ModelRoute {
         image_generation: false,
         efforts: Vec::new(),
         default_effort: None,
+        speeds: Vec::new(),
+        default_speed: None,
         input_modalities: None,
         tiers: vec![RouteTier {
             name: None,

@@ -112,6 +112,17 @@ pub struct ModelRoute {
     /// of `efforts` when both are set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_effort: Option<String>,
+    /// Speed tiers clients may pick (canonical names from
+    /// [`CANONICAL_SPEEDS`](crate::catalog::CANONICAL_SPEEDS)), overriding
+    /// what providers advertise (`/v1/capabilities`). `["standard"]` says
+    /// the route is known to run at standard only. Empty: use discovered
+    /// metadata.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub speeds: Vec<String>,
+    /// The speed used when a request names none, overriding what providers
+    /// advertise. Must be one of `speeds` when both are set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_speed: Option<String>,
     /// Input modalities every target of this route is verified to take
     /// (text is implied). Unset: text and images only. A target's own
     /// `input_modalities` override wins.

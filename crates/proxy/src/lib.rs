@@ -31,6 +31,7 @@ pub mod pool;
 pub mod prefetch;
 pub mod report;
 pub mod sniff;
+pub mod speed;
 pub mod sse;
 pub mod state;
 pub mod thinking;

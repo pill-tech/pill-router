@@ -53,6 +53,7 @@ use crate::pool::{
     sanitize_credit_message,
 };
 use crate::sniff::{BodyKind, sniff_body};
+use crate::speed;
 use crate::sse::SseParser;
 use crate::state::{AccountLock, ProxyState, RequestGuard};
 use crate::thinking::{
@@ -1559,6 +1560,7 @@ impl Tracker {
             output_tokens = self.usage.output_tokens,
             ttft_ms = d.ttft_ms,
             wait_ms = d.wait_ms,
+            speed = d.speed_used.unwrap_or(""),
             "cache diagnostic"
         );
     }
@@ -3112,6 +3114,11 @@ struct Engine<'a> {
     /// Remote parts this request already fetched: failover attempts reuse
     /// them instead of fetching again.
     prefetched: crate::prefetch::PrefetchMemo,
+    /// The canonical speed the client asked for ([`speed::requested_speed`]);
+    /// `None` when it asked for none (nothing speed-related is then changed).
+    speed: Option<&'static str>,
+    /// The speed the current attempt runs at (set when it maps the request).
+    speed_used: Option<&'static str>,
 }
 
 impl<'a> Engine<'a> {
@@ -3152,6 +3159,7 @@ impl<'a> Engine<'a> {
         self.transport_fallback = false;
         self.passthrough_declined = false;
         self.api_key_id = None;
+        self.speed_used = None;
         *self.attempt_fail.lock() = None;
         self.headers_hard_locked.store(false, Ordering::Relaxed);
     }
@@ -3195,6 +3203,32 @@ impl<'a> Engine<'a> {
     }
 
     /// The harnesses' advertised prompt capabilities.
+    /// What the current attempt sends for the requested speed on an
+    /// upstream of `dialect` (`None`: a harness), and the speed it runs at;
+    /// `None` when no speed was requested. A Codex account's own catalog
+    /// tiers decide for it (see [`speed::pick`]).
+    fn speed_pick(
+        &mut self,
+        dialect: Option<ApiDialect>,
+        account: Option<&AccountConfig>,
+    ) -> Option<speed::SpeedPick> {
+        let requested = self.speed?;
+        let tiers = account
+            .filter(|a| a.provider == SubscriptionProvider::Codex)
+            .and_then(|a| {
+                self.state.router.catalog().account_speeds(
+                    self.cfg,
+                    &a.id,
+                    &[self.plan.model.as_str()],
+                    self.state.router.now(),
+                )
+            })
+            .map(|(t, _)| t);
+        let pick = speed::pick(requested, dialect, tiers.as_deref());
+        self.speed_used = Some(pick.used);
+        Some(pick)
+    }
+
     fn caps(&self) -> Option<&pill_router_core::modality::PromptCapsBoard> {
         Some(self.state.router.prompt_caps().as_ref())
     }
@@ -3429,6 +3463,11 @@ impl<'a> Engine<'a> {
                 .map(|s| diagnostics::session_source_str(s.source)),
             ttft_ms: ttft_ms.max(0.0).round() as u64,
             wait_ms: self.waited_ms,
+            speed_requested: self.speed,
+            // Every attempt that maps the request sets it; standard otherwise.
+            speed_used: self
+                .speed
+                .map(|_| self.speed_used.unwrap_or(speed::STANDARD)),
         }
     }
 
@@ -4447,7 +4486,32 @@ impl<'a> Engine<'a> {
             Ok(b) => b,
             Err(e) => return self.body_error(&api_key(&p.id), e, true),
         };
+        // The requested speed, in this provider's own field (web search
+        // never has one: its body goes as sent).
+        let speed_pick = self.speed_pick(Some(p.dialect), None);
+        if let Some(sp) = &speed_pick {
+            speed::set_speed_field(&mut body, p.dialect, sp.wire.as_deref());
+        }
         let defaulted = !search && prepare_api_body(&mut body, p, &upstream_model, defaulted);
+        // What the body now asks for after the provider's transforms (an
+        // enforced `service_tier` or a dropped field decides over the
+        // request), and whether a 400 about it gets one retry at standard:
+        // never one that undoes an enforced tier.
+        let speed_sent = speed_pick
+            .as_ref()
+            .map(|_| speed::requested_speed(p.dialect, &body).unwrap_or(speed::STANDARD));
+        let speed_downgradable = speed_pick.as_ref().is_some_and(|sp| sp.wire.is_some())
+            && speed_sent.is_some_and(|s| s != speed::STANDARD)
+            && (p.dialect == ApiDialect::AnthropicMessages
+                || p.transforms.enforce_service_tier.is_none());
+        // Anthropic fast mode rides on its beta.
+        let beta: Option<String> = if speed_sent.is_some()
+            && speed::needs_fast_beta(p.dialect, body.get("speed").and_then(Value::as_str))
+        {
+            Some(speed::with_fast_beta(self.ctx.anthropic_beta.as_deref()))
+        } else {
+            self.ctx.anthropic_beta.clone()
+        };
         // A requested effort this provider's model recently rejected, and
         // then served at a supported one, is sent at that one straight away.
         let config_rev = self.config_rev;
@@ -4495,16 +4559,17 @@ impl<'a> Engine<'a> {
         let mut search_credit = false;
         for (key_id, key) in key_iter {
             self.api_key_id = key_id;
-            // Each key starts from `body`, not from a retry an earlier key
-            // rewrote, so its prefix diagnostics do too.
+            // Each key starts from `body` (and its speed), not from a retry
+            // an earlier key rewrote, so its prefix diagnostics do too.
+            self.speed_used = speed_sent;
             self.note_outbound_json(
                 TransportKind::Api,
                 p.dialect,
                 &upstream_model,
-                self.ctx.anthropic_beta.as_deref(),
+                beta.as_deref(),
                 &body,
             );
-            let headers = auth_headers(p, key.as_deref(), self.ctx.anthropic_beta.as_deref());
+            let headers = auth_headers(p, key.as_deref(), beta.as_deref());
             let mut payload = body_bytes.clone();
             // What this key last sent: each one-shot retry below builds on
             // it, so neither undoes the other.
@@ -4517,6 +4582,9 @@ impl<'a> Engine<'a> {
             let mut may_clamp_effort = !search;
             // Whether `attempt_body` still carries the proactive clamp.
             let mut proactive_live = proactive_clamp.is_some();
+            // A speed tier the upstream rejects gets one try on the same
+            // key at standard.
+            let mut may_downgrade_speed = speed_downgradable;
             // A reactive clamp being retried.
             let mut pending_clamp: Option<PendingEffortClamp> = None;
             let (result, sent_at) = loop {
@@ -4625,7 +4693,7 @@ impl<'a> Engine<'a> {
                                 TransportKind::Api,
                                 p.dialect,
                                 &target.upstream_model,
-                                self.ctx.anthropic_beta.as_deref(),
+                                beta.as_deref(),
                                 &attempt_body,
                             );
                             continue;
@@ -4643,7 +4711,7 @@ impl<'a> Engine<'a> {
                                 TransportKind::Api,
                                 p.dialect,
                                 &target.upstream_model,
-                                self.ctx.anthropic_beta.as_deref(),
+                                beta.as_deref(),
                                 &attempt_body,
                             );
                             continue;
@@ -4673,7 +4741,31 @@ impl<'a> Engine<'a> {
                         TransportKind::Api,
                         p.dialect,
                         &target.upstream_model,
-                        self.ctx.anthropic_beta.as_deref(),
+                        beta.as_deref(),
+                        &attempt_body,
+                    );
+                    continue;
+                }
+                if let Err((ErrorKind::Invalid, Some(StatusCode::BAD_REQUEST), _, text)) = &result
+                    && std::mem::take(&mut may_downgrade_speed)
+                    && speed::names_speed(text)
+                {
+                    tracing::info!(
+                        provider = %p.id,
+                        model = %target.upstream_model,
+                        from = self.speed_used.unwrap_or(speed::STANDARD),
+                        "upstream rejected the requested speed; retrying this key once at standard"
+                    );
+                    let mut retry = Value::clone(&attempt_body);
+                    speed::set_speed_field(&mut retry, p.dialect, None);
+                    self.speed_used = Some(speed::STANDARD);
+                    attempt_body = Cow::Owned(retry);
+                    payload = attempt_body.to_string().into_bytes();
+                    self.note_outbound_json(
+                        TransportKind::Api,
+                        p.dialect,
+                        &target.upstream_model,
+                        beta.as_deref(),
                         &attempt_body,
                     );
                     continue;
@@ -5003,6 +5095,21 @@ impl<'a> Engine<'a> {
         // still gets JSON because `mode_for` then picks `Mode::Translate` and
         // `commit` assembles the SSE reply.
         normalize_oauth_body(acct.provider, self.ctx.endpoint.codex_route(), &mut body);
+        // The requested speed, in the account's own field: a Codex
+        // account's catalog tiers decide what it is sent as.
+        let speed_pick = self.speed_pick(Some(ot.dialect), Some(acct));
+        if let Some(sp) = &speed_pick {
+            speed::set_speed_field(&mut body, ot.dialect, sp.wire.as_deref());
+        }
+        // Anthropic fast mode rides on its beta (kept across a re-sign-in).
+        let fast_beta = speed_pick
+            .as_ref()
+            .is_some_and(|sp| speed::needs_fast_beta(ot.dialect, sp.wire.as_deref()));
+        if fast_beta {
+            speed::add_fast_beta_header(&mut ot.headers);
+        }
+        // A speed tier the upstream rejects gets one try at standard.
+        let mut may_downgrade_speed = speed_pick.as_ref().is_some_and(|sp| sp.wire.is_some());
         let beta = ot
             .headers
             .iter()
@@ -5017,7 +5124,7 @@ impl<'a> Engine<'a> {
             beta.as_deref(),
             &body,
         );
-        let body_bytes = body.to_string().into_bytes();
+        let mut body_bytes = body.to_string().into_bytes();
         let timeouts = Timeouts::for_secs(600);
         let mut refreshed = false;
         loop {
@@ -5077,6 +5184,9 @@ impl<'a> Engine<'a> {
                         match build(&cred) {
                             Ok(t) => {
                                 ot = t;
+                                if fast_beta {
+                                    speed::add_fast_beta_header(&mut ot.headers);
+                                }
                                 continue;
                             }
                             Err(e) => return Outcome::Next(e.to_string()),
@@ -5102,6 +5212,28 @@ impl<'a> Engine<'a> {
                     deadline,
                 )
                 .await;
+            if let Err((ErrorKind::Invalid, Some(StatusCode::BAD_REQUEST), _, text)) = &result
+                && std::mem::take(&mut may_downgrade_speed)
+                && speed::names_speed(text)
+            {
+                tracing::info!(
+                    account = %acct.id,
+                    model = %self.plan.model,
+                    from = self.speed_used.unwrap_or(speed::STANDARD),
+                    "upstream rejected the requested speed; retrying this account once at standard"
+                );
+                speed::set_speed_field(&mut body, ot.dialect, None);
+                body_bytes = body.to_string().into_bytes();
+                self.speed_used = Some(speed::STANDARD);
+                self.note_outbound_json(
+                    TransportKind::HttpOauth,
+                    ot.dialect,
+                    &upstream_model,
+                    beta.as_deref(),
+                    &body,
+                );
+                continue;
+            }
             if search {
                 return match result {
                     Ok(o) => o,
@@ -5413,6 +5545,8 @@ impl<'a> Engine<'a> {
                 )));
             }
         };
+        // A harness carries no speed: a requested one runs at standard.
+        self.speed_pick(None, None);
         // Remote media reach a harness as inline blobs only (ruling W2-R1:
         // never a link it may ignore); images keep their links. A harness
         // not started yet has no known caps: it is checked as taking every
@@ -6247,6 +6381,11 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
         search_tally: SearchTally::default(),
         media,
         prefetched: Default::default(),
+        // The side endpoints (compaction, web search) go upstream as sent.
+        speed: (!ctx.endpoint.is_json_passthrough())
+            .then(|| speed::requested_speed(client, &ctx.body))
+            .flatten(),
+        speed_used: None,
     };
     let mut last = String::from("no eligible target");
     // Harness targets cannot run client-side tool schemas: such requests skip

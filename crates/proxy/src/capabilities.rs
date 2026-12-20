@@ -76,6 +76,17 @@ pub struct ModelCapabilities {
     /// The effort used when a request names none (omitted when unknown).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_effort: Option<String>,
+    /// Speed tiers a request may ask for, slowest first (`flex`,
+    /// `standard`, `fast`, `ultrafast`): only those every target that could
+    /// serve it runs. `["standard"]`: known to run at standard only.
+    /// Omitted when unknown. Field names are a contract with Pill.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub speeds: Vec<String>,
+    /// The tier the upstream's own client picks when its user names none
+    /// (one of `speeds`; omitted when unknown). The router itself never
+    /// picks a speed: a request that names none runs at standard.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_speed: Option<String>,
     /// The input modalities this route takes (omitted for image generation
     /// routes). Field names are a contract with Pill.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -372,6 +383,161 @@ fn learned_efforts(
     pill_router_core::catalog::normalize_efforts(learned)
 }
 
+/// What one target of a route says about speeds.
+enum TargetSpeeds {
+    /// It runs these tiers (canonical, with its own default if known).
+    Known(Vec<String>, Option<String>),
+    /// It cannot carry a speed at all: it runs at standard.
+    StandardOnly,
+    /// Nothing is known.
+    Unknown,
+}
+
+/// What a usable subscription account of a route runs.
+fn account_speeds(
+    state: &ProxyState,
+    cfg: &RouterConfig,
+    m: &ModelRoute,
+    a: &AccountConfig,
+) -> TargetSpeeds {
+    let standard_fast = || {
+        TargetSpeeds::Known(
+            vec!["standard".to_string(), "fast".to_string()],
+            Some("standard".to_string()),
+        )
+    };
+    match a.provider {
+        SubscriptionProvider::Codex if a.http_oauth_enabled => state
+            .router
+            .catalog()
+            .account_speeds(cfg, &a.id, &[m.model.as_str()], state.router.now())
+            .map_or(TargetSpeeds::Unknown, |(tiers, default)| {
+                TargetSpeeds::Known(tiers.into_iter().map(|t| t.speed).collect(), default)
+            }),
+        SubscriptionProvider::ClaudeCode if a.http_oauth_enabled => {
+            if crate::speed::anthropic_fast_mode(&m.model) {
+                standard_fast()
+            } else {
+                TargetSpeeds::Unknown
+            }
+        }
+        // A harness carries no speed.
+        _ => TargetSpeeds::StandardOnly,
+    }
+}
+
+/// What an enabled API provider of a route runs.
+fn api_speeds(p: &pill_router_core::config::ApiProviderConfig, model: &str) -> TargetSpeeds {
+    match p.dialect {
+        ApiDialect::AnthropicMessages
+            if crate::speed::anthropic_fast_mode(p.upstream_model(model)) =>
+        {
+            TargetSpeeds::Known(
+                vec!["standard".to_string(), "fast".to_string()],
+                Some("standard".to_string()),
+            )
+        }
+        ApiDialect::GeminiNative => TargetSpeeds::StandardOnly,
+        _ => TargetSpeeds::Unknown,
+    }
+}
+
+/// Speed metadata for a listed route, first found of:
+/// 1. explicit `[[models]]` `speeds` / `default_speed`;
+/// 2. the tiers every target that could serve the route runs: the Codex
+///    catalog rows of its usable Codex HTTP OAuth accounts, and standard
+///    plus fast for Claude Code HTTP OAuth accounts and Anthropic API
+///    providers on a fast mode model
+///    ([`anthropic_fast_mode`](crate::speed::anthropic_fast_mode)),
+///    intersected. Targets nothing is known about (OpenAI API providers, a
+///    Codex account with no listing) do not narrow it. Targets that cannot
+///    carry a speed (harness accounts, Gemini) narrow it to standard, but
+///    alone they say nothing: with no known target the speeds are unknown.
+///
+/// An explicit `default_speed` applies when listed; else the first known
+/// target's default that survives the intersection, else `standard` when
+/// listed.
+fn route_speeds(
+    state: &ProxyState,
+    usable: &UsableAccounts<'_>,
+    cfg: &RouterConfig,
+    m: &ModelRoute,
+    sub_refused: bool,
+) -> (Vec<String>, Option<String>) {
+    let in_order = |set: &BTreeSet<String>| -> Vec<String> {
+        pill_router_core::catalog::CANONICAL_SPEEDS
+            .iter()
+            .filter(|c| set.contains(**c))
+            .map(|c| c.to_string())
+            .collect()
+    };
+    if !m.speeds.is_empty() {
+        let set: BTreeSet<String> = m.speeds.iter().cloned().collect();
+        let speeds = in_order(&set);
+        let default_speed = m.default_speed.clone().filter(|d| speeds.contains(d));
+        return (speeds, default_speed);
+    }
+    let mut targets: Vec<TargetSpeeds> = Vec::new();
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    for t in &m.tiers {
+        match &t.target {
+            TierTarget::SubscriptionPool {
+                provider, accounts, ..
+            } if !sub_refused => {
+                for a in tier_accounts(cfg, *provider, accounts) {
+                    if usable.check(a) && seen.insert(a.id.as_str()) {
+                        targets.push(account_speeds(state, cfg, m, a));
+                    }
+                }
+            }
+            TierTarget::SubscriptionPool { .. } => {}
+            TierTarget::ApiProviderPool { providers } => {
+                for p in providers.iter().filter_map(|id| cfg.api_provider(id)) {
+                    if p.enabled {
+                        targets.push(api_speeds(p, &m.model));
+                    }
+                }
+            }
+        }
+    }
+    let mut set: Option<BTreeSet<String>> = None;
+    let mut defaults: Vec<String> = Vec::new();
+    let mut standard_only = false;
+    for t in targets {
+        match t {
+            TargetSpeeds::Known(tiers, default) => {
+                let tiers: BTreeSet<String> = tiers.into_iter().collect();
+                set = Some(match set {
+                    Some(s) => s.intersection(&tiers).cloned().collect(),
+                    None => tiers,
+                });
+                defaults.extend(default);
+            }
+            TargetSpeeds::StandardOnly => standard_only = true,
+            TargetSpeeds::Unknown => {}
+        }
+    }
+    let Some(mut set) = set else {
+        return (Vec::new(), None);
+    };
+    if standard_only {
+        set.retain(|s| s == "standard");
+    }
+    let speeds = in_order(&set);
+    let default_speed = m
+        .default_speed
+        .clone()
+        .filter(|d| speeds.contains(d))
+        .or_else(|| defaults.into_iter().find(|d| speeds.contains(d)))
+        .or_else(|| {
+            speeds
+                .iter()
+                .any(|s| s == "standard")
+                .then(|| "standard".to_string())
+        });
+    (speeds, default_speed)
+}
+
 /// Whether `caller` is limited to specific models.
 fn restricted(caller: Option<&CallerIdentity>) -> bool {
     caller.is_some_and(|c| !c.allowed_models.is_empty())
@@ -608,6 +774,11 @@ pub fn capabilities(state: &ProxyState, caller: Option<&CallerIdentity>) -> Capa
         let report = route_test_summary(state, &cfg, &m.model);
         let (http_tools_supported, wires, recommended_harnesses) = classify(m, &facts);
         let (efforts, default_effort) = route_efforts_at(state, &cfg, m, config_rev);
+        let (speeds, default_speed) = if m.image_generation {
+            (Vec::new(), None)
+        } else {
+            route_speeds(state, &usable, &cfg, m, sub_refused)
+        };
         let input =
             (!m.image_generation).then(|| input_capabilities(state, &usable, &cfg, m, sub_refused));
         models.push(ModelCapabilities {
@@ -620,6 +791,8 @@ pub fn capabilities(state: &ProxyState, caller: Option<&CallerIdentity>) -> Capa
             recommended_harnesses,
             efforts,
             default_effort,
+            speeds,
+            default_speed,
             input,
         });
     }
@@ -926,6 +1099,176 @@ target = { kind = "api_provider_pool", providers = ["paid"] }
             .unwrap();
         assert_eq!(pinned["efforts"], serde_json::json!(["low", "high"]));
         assert_eq!(pinned["default_effort"], "low");
+    }
+
+    #[test]
+    fn speeds_come_from_explicit_routes_then_what_every_target_runs() {
+        use pill_router_core::catalog::{
+            DiscoveredModel, DiscoveredSourceKind, SPEED_WIRE_DEFAULT, SpeedTier,
+        };
+        let toml = r#"
+[[accounts]]
+id = "cx1"
+provider = "codex"
+http_oauth_enabled = true
+
+[[accounts]]
+id = "cx2"
+provider = "codex"
+http_oauth_enabled = true
+
+[[accounts]]
+id = "cx-acp"
+provider = "codex"
+
+[[accounts]]
+id = "cc"
+provider = "claude_code"
+http_oauth_enabled = true
+
+[[api_providers]]
+id = "oai"
+dialect = "openai_responses"
+base_url = "http://127.0.0.1:9/v1"
+
+[[api_providers]]
+id = "gem"
+dialect = "gemini_native"
+base_url = "http://127.0.0.1:9"
+
+[[models]]
+model = "gpt-pinned"
+speeds = ["fast", "standard"]
+default_speed = "standard"
+[[models.tiers]]
+target = { kind = "subscription_pool", provider = "codex", accounts = ["cx1"] }
+
+[[models]]
+model = "gpt-std-only"
+speeds = ["standard"]
+[[models.tiers]]
+target = { kind = "subscription_pool", provider = "codex", accounts = ["cx1"] }
+
+[[models]]
+model = "gpt-pool"
+[[models.tiers]]
+target = { kind = "subscription_pool", provider = "codex", accounts = ["cx1", "cx2"] }
+[[models.tiers]]
+target = { kind = "api_provider_pool", providers = ["oai"] }
+
+[[models]]
+model = "gpt-one"
+[[models.tiers]]
+target = { kind = "subscription_pool", provider = "codex", accounts = ["cx1", "cx2"] }
+
+[[models]]
+model = "gpt-mixed"
+[[models.tiers]]
+target = { kind = "subscription_pool", provider = "codex", accounts = ["cx1", "cx-acp"] }
+
+[[models]]
+model = "gpt-unlisted"
+[[models.tiers]]
+target = { kind = "subscription_pool", provider = "codex", accounts = ["cx1"] }
+
+[[models]]
+model = "gpt-acp"
+[[models.tiers]]
+target = { kind = "subscription_pool", provider = "codex", accounts = ["cx-acp"] }
+
+[[models]]
+model = "claude-opus-5-5"
+[[models.tiers]]
+target = { kind = "subscription_pool", provider = "claude_code", accounts = ["cc"] }
+
+[[models]]
+model = "claude-other"
+[[models.tiers]]
+target = { kind = "subscription_pool", provider = "claude_code", accounts = ["cc"] }
+
+[[models]]
+model = "gemini-x"
+[[models.tiers]]
+target = { kind = "api_provider_pool", providers = ["gem"] }
+"#;
+        let s = state(toml);
+        let now = s.router.now();
+        let row =
+            |src: &str, id: &str, tiers: &[(&str, &str)], def: Option<&str>| DiscoveredModel {
+                source_kind: DiscoveredSourceKind::Subscription,
+                source_id: src.into(),
+                origin: Default::default(),
+                model_id: id.into(),
+                display_name: None,
+                image_generation: false,
+                efforts: Vec::new(),
+                default_effort: None,
+                speeds: tiers.iter().map(|(s, w)| SpeedTier::new(*s, *w)).collect(),
+                default_speed: def.map(str::to_string),
+                first_seen_at: now,
+                last_seen_at: now,
+            };
+        let all = [
+            ("standard", SPEED_WIRE_DEFAULT),
+            ("fast", "priority"),
+            ("ultrafast", "ultrafast"),
+        ];
+        let fast = [("standard", SPEED_WIRE_DEFAULT), ("fast", "priority")];
+        s.router.catalog().upsert_models([
+            // Explicit speeds win over anything discovered.
+            row("cx1", "gpt-pinned", &all, Some("fast")),
+            row("cx1", "gpt-std-only", &all, None),
+            // Two accounts: only what both run, with the first default.
+            row("cx1", "gpt-pool", &all, Some("ultrafast")),
+            row("cx2", "gpt-pool", &fast, Some("fast")),
+            // One account with no listing does not narrow it.
+            row("cx1", "gpt-one", &all, Some("fast")),
+            row("cx2", "gpt-one", &[], None),
+            // A harness account narrows to standard.
+            row("cx1", "gpt-mixed", &all, Some("fast")),
+            row("cx-acp", "gpt-acp", &all, Some("fast")),
+        ]);
+        let c = capabilities(&s, None);
+        let m = |id: &str| {
+            let m = model(&c, id);
+            (m.speeds.clone(), m.default_speed.clone())
+        };
+        let v = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let d = |x: &str| Some(x.to_string());
+        assert_eq!(m("gpt-pinned"), (v(&["standard", "fast"]), d("standard")));
+        assert_eq!(m("gpt-std-only"), (v(&["standard"]), None));
+        assert_eq!(m("gpt-pool"), (v(&["standard", "fast"]), d("fast")));
+        assert_eq!(
+            m("gpt-one"),
+            (v(&["standard", "fast", "ultrafast"]), d("fast"))
+        );
+        assert_eq!(m("gpt-mixed"), (v(&["standard"]), d("standard")));
+        // Nothing known: omitted. A harness alone says nothing either.
+        assert_eq!(m("gpt-unlisted"), (Vec::new(), None));
+        assert_eq!(m("gpt-acp"), (Vec::new(), None));
+        assert_eq!(m("gemini-x"), (Vec::new(), None));
+        // Anthropic fast mode models over HTTP OAuth.
+        assert_eq!(
+            m("claude-opus-5-5"),
+            (v(&["standard", "fast"]), d("standard"))
+        );
+        assert_eq!(m("claude-other"), (Vec::new(), None));
+        let j = serde_json::to_value(&c).unwrap();
+        let find = |id: &str| {
+            j["models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|x| x["id"] == id)
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(
+            find("gpt-std-only")["speeds"],
+            serde_json::json!(["standard"])
+        );
+        let unknown = find("gpt-unlisted");
+        assert!(unknown.get("speeds").is_none() && unknown.get("default_speed").is_none());
     }
 
     #[test]
