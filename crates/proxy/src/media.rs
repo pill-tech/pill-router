@@ -169,8 +169,9 @@ pub fn responses_only_ok(cfg: &RouterConfig, key: &str, media: &MediaShape) -> b
 /// but one on the OpenAI Responses wire that would send the item on
 /// without the reasoning it points at. That is a Responses API provider
 /// whose rewrite rebuilds the body (`inline_remote_images`, not
-/// [`passes_through`]: the parse keeps the reasoning as text, so the
-/// rebuild sends it with no stored state), and a Codex HTTP OAuth account
+/// [`passes_through`]: the parse keeps only the reasoning's text, which
+/// the Responses build drops as unsigned thinking, so the upstream gets
+/// the turn without its reasoning), and a Codex HTTP OAuth account
 /// (it passes the body through, but the router sends it `store: false`,
 /// so nothing is stored there for the `id` to point at). A passthrough
 /// Responses API provider gets the item verbatim; any other wire (an
@@ -273,6 +274,26 @@ fn named_kind(missing: MediaSet) -> &'static str {
         .map_or("media", |m| m.as_str())
 }
 
+/// What the 400 calls input items with no canonical form
+/// ([`MediaShape::wire_items`]).
+pub(crate) const WIRE_ITEMS_NOUN: &str = "Responses-only input items";
+
+/// Whether some target of `keys` refuses the request's reasoning item by
+/// `id` ([`MediaShape::reasoning_ids`], per [`reasoning_ids_ok`]): only
+/// then do the 400 and the 503 name it as the conversation state it points
+/// at. Where every target takes it, it is not what stops the request.
+pub(crate) fn reasoning_ids_refused(
+    cfg: &RouterConfig,
+    client: ApiDialect,
+    keys: impl IntoIterator<Item = impl AsRef<str>>,
+    media: &MediaShape,
+) -> bool {
+    media.reasoning_ids
+        && keys
+            .into_iter()
+            .any(|k| !reasoning_ids_ok(cfg, client, k.as_ref(), media))
+}
+
 /// What the 400 says is missing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Uncarried {
@@ -280,6 +301,9 @@ pub(crate) enum Uncarried {
     Kinds(MediaSet),
     /// The kinds are taken, but no target may get the request's file ids.
     FileRefs,
+    /// The kinds are taken, but no target passes the request's input items
+    /// with no canonical form through ([`MediaShape::wire_items`]).
+    WireItems,
     /// No target keeps the stored prompt and/or conversation state
     /// ([`responses_only_ok`]; named by
     /// [`MediaShape::responses_only_noun`]), or the request has no media
@@ -292,6 +316,7 @@ impl Uncarried {
         match self {
             Uncarried::Kinds(k) => format!("{} input", k.names().join(", ")),
             Uncarried::FileRefs => "file references".into(),
+            Uncarried::WireItems => WIRE_ITEMS_NOUN.into(),
             Uncarried::ResponsesOnly(what) => (*what).into(),
         }
     }
@@ -309,6 +334,7 @@ pub(crate) fn unsupported_modality_response(
     let what = match missing {
         Uncarried::Kinds(k) => format!("{} input", named_kind(k)),
         Uncarried::FileRefs => "file references".into(),
+        Uncarried::WireItems => WIRE_ITEMS_NOUN.into(),
         Uncarried::ResponsesOnly(what) => what.into(),
     };
     json_response(
@@ -331,8 +357,10 @@ pub(crate) fn unsupported_modality_response(
 /// stored prompt or conversation state (whose keeper is out of service). A
 /// stored prompt or conversation state no target keeps
 /// ([`responses_only_ok`]; a reasoning item by `id` counts as
-/// conversation state, kept per [`reasoning_ids_ok`]) is named before any
-/// kind, and so are they with no media kind at all.
+/// conversation state when some target refuses it,
+/// [`reasoning_ids_refused`]) is named before any kind, and so are they
+/// with no media kind at all. Input items with no canonical form
+/// ([`MediaShape::wire_items`]) are named where an opaque part is.
 pub(crate) fn uncarried(
     cfg: &RouterConfig,
     caps: Option<&PromptCapsBoard>,
@@ -343,9 +371,10 @@ pub(crate) fn uncarried(
 ) -> Uncarried {
     let keys: Vec<_> = keys.into_iter().collect();
     // A reasoning item by `id` is named as the conversation state it
-    // points at, kept by a target per [`reasoning_ids_ok`].
+    // points at only when some target refuses it ([`reasoning_ids_ok`]);
+    // else it is not what the route cannot take.
     let named = MediaShape {
-        state: media.state || media.reasoning_ids,
+        state: media.state || reasoning_ids_refused(cfg, client, &keys, media),
         ..*media
     };
     let keeps =
@@ -390,6 +419,9 @@ pub(crate) fn uncarried(
         let structural = media.nested.non_image();
         if !structural.is_empty() {
             return Uncarried::Kinds(structural);
+        }
+        if media.wire_items {
+            return Uncarried::WireItems;
         }
         if media.opaque {
             return Uncarried::Kinds(MediaSet::EMPTY.with(pill_router_core::Modality::File));
@@ -767,8 +799,9 @@ target = { kind = "api_provider_pool", providers = ["anth", "anth-inline", "chat
     }
 
     /// A stored-state input item (`item_reference`, the type-less `{id}`
-    /// item, an `image_generation_call` by `id`) has no canonical form: only a Responses API provider in byte
-    /// passthrough keeps it. Not one whose rewrite rebuilds the body
+    /// item, an `image_generation_call` by `id` with no `result`) has no
+    /// canonical form: only a Responses API provider in byte passthrough
+    /// keeps it. Not one whose rewrite rebuilds the body
     /// (`inline_remote_images`), not Codex HTTP OAuth (it passes the body
     /// through but stores nothing), no translation and no harness.
     #[test]

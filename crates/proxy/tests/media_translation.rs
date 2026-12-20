@@ -1593,9 +1593,9 @@ fn input_with_item(item: &Value, pdf: bool) -> Value {
 }
 
 /// A stored-state input item ([`state_items`]) has no canonical form:
-/// only a Responses provider in byte passthrough keeps it. One whose rewrite rebuilds the body (`inline_remote_images`, first
-/// in the tier) is skipped with no call; the passthrough one gets the item
-/// as sent.
+/// only a Responses provider in byte passthrough keeps it. One whose
+/// rewrite rebuilds the body (`inline_remote_images`, first in the tier)
+/// is skipped with no call; the passthrough one gets the item as sent.
 #[tokio::test]
 async fn stored_state_items_reach_a_passthrough_responses_provider_only() {
     let (inline_url, inline) = mock(responses_reply(), 0).await;
@@ -1933,15 +1933,42 @@ async fn reasoning_by_id_passes_through_a_responses_provider_verbatim() {
 /// Responses provider (`inline_remote_images`) and, with `anth`, an
 /// Anthropic provider at `anth_url`. The Codex account is signed in.
 async fn codex_inline_route(codex_base: &str, inline_url: &str, anth_url: Option<&str>) -> Harness {
+    codex_route(codex_base, Some(inline_url), anth_url).await
+}
+
+/// [`codex_inline_route`], with the rebuilding Responses provider only
+/// when `inline_url` is given; with neither it nor `anth_url`, a route of
+/// Codex HTTP OAuth alone.
+async fn codex_route(
+    codex_base: &str,
+    inline_url: Option<&str>,
+    anth_url: Option<&str>,
+) -> Harness {
     let anth = anth_url.map_or(String::new(), |u| {
         format!(
             "\n[[api_providers]]\nid = \"anth\"\ndialect = \"anthropic_messages\"\nbase_url = \"{u}\"\n"
         )
     });
-    let providers = if anth_url.is_some() {
-        "\"inline\", \"anth\""
+    let inline = inline_url.map_or(String::new(), |u| {
+        format!(
+            "\n[[api_providers]]\nid = \"inline\"\ndialect = \"openai_responses\"\nbase_url = \"{u}\"\n[api_providers.transforms]\ninline_remote_images = true\n"
+        )
+    });
+    let providers = [
+        inline_url.map(|_| "\"inline\""),
+        anth_url.map(|_| "\"anth\""),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(", ");
+    let api_tier = if providers.is_empty() {
+        String::new()
     } else {
-        "\"inline\""
+        format!(
+            "[[models.tiers]]\nstrategy = \"strict_priority\"\n\
+             target = {{ kind = \"api_provider_pool\", providers = [{providers}] }}\n"
+        )
     };
     let toml = format!(
         r#"
@@ -1955,23 +1982,13 @@ openai_base_url = "{codex_base}"
 id = "cx"
 provider = "codex"
 http_oauth_enabled = true
-
-[[api_providers]]
-id = "inline"
-dialect = "openai_responses"
-base_url = "{inline_url}"
-[api_providers.transforms]
-inline_remote_images = true
-{anth}
+{inline}{anth}
 [[models]]
 model = "{MODEL}"
 {ALL_ROUTE}
 [[models.tiers]]
 target = {{ kind = "subscription_pool", provider = "codex" }}
-[[models.tiers]]
-strategy = "strict_priority"
-target = {{ kind = "api_provider_pool", providers = [{providers}] }}
-"#
+{api_tier}"#
     );
     let h = Harness::new(&toml);
     h.db.upsert_account("cx", SubscriptionProvider::Codex, "", "active")
@@ -2065,4 +2082,399 @@ async fn reasoning_by_id_with_no_target_to_take_it_is_a_400() {
             "{r:?}"
         );
     }
+}
+
+// ------------------------------------------- rebuild fidelity (mm-w2 #2232)
+
+/// A same-origin Responses rebuild (`inline_remote_images`) sends the
+/// client's `reasoning` whole and its `include` first, as passthrough
+/// would; before, only `reasoning.effort` survived and the builder's
+/// `include` replaced the client's.
+#[tokio::test]
+async fn a_responses_rebuild_keeps_the_clients_include_and_reasoning() {
+    let (resp_url, resp) = mock(responses_reply(), 0).await;
+    let h = api_route(&[(
+        "resp",
+        "openai_responses",
+        &resp_url,
+        "[api_providers.transforms]\ninline_remote_images = true",
+    )]);
+    let sent = json!({"model": MODEL, "input": responses_input(true),
+        "include": ["file_search_call.results"],
+        "reasoning": {"effort": "high", "summary": "detailed"}});
+    let (st, _, b) = h.post("/v1/responses", sent).await;
+    assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+    let up = resp.last_body();
+    assert_eq!(
+        up["reasoning"],
+        json!({"effort": "high", "summary": "detailed"}),
+        "{up}"
+    );
+    assert_eq!(
+        up["include"],
+        json!(["file_search_call.results", "reasoning.encrypted_content"]),
+        "{up}"
+    );
+    assert!(up.to_string().contains(PDF_B64), "{up}");
+    assert_eq!(resp.count(), 1);
+}
+
+/// A Codex CLI history turn: an apply_patch `custom_tool_call` and its
+/// output, then a user turn (with a PDF when `pdf`).
+fn custom_tool_input(pdf: bool) -> Value {
+    let mut input = responses_input(pdf);
+    let items = input.as_array_mut().unwrap();
+    items.insert(
+        0,
+        json!({"type": "custom_tool_call", "call_id": "ctc_1", "name": "apply_patch",
+            "input": "*** Begin Patch\n*** End Patch"}),
+    );
+    items.insert(
+        1,
+        json!({"type": "custom_tool_call_output", "call_id": "ctc_1", "output": "Done!"}),
+    );
+    input
+}
+
+/// Input items with no canonical form on a route with no passthrough
+/// Responses target (a harness and a chat provider): a 400 naming them,
+/// streamed or not, with no upstream call. Never sent without them.
+#[tokio::test]
+async fn uncanonical_items_on_a_chat_only_route_are_a_400_never_a_drop() {
+    let (chat_url, chat) = mock(chat_reply(), 0).await;
+    let e = env(ALL_ROUTE, &[("chat", "openai_chat", &chat_url, "")], "");
+    for stream in [false, true] {
+        for pdf in [false, true] {
+            let sent = json!({"model": MODEL, "stream": stream, "input": custom_tool_input(pdf)});
+            let (st, _, b) = e.h.post("/v1/responses", sent).await;
+            assert_unsupported(st, &body_json(&b), "Responses-only input items");
+        }
+    }
+    assert_eq!(chat.count(), 0);
+    assert_eq!(e.backend.calls("acp"), 0);
+    assert_no_side_effects(&e);
+    let rows = errors(&e.h);
+    assert_eq!(rows.len(), 4, "{rows:?}");
+    for r in &rows {
+        assert_eq!(r.kind, "unsupported_input_modality", "{r:?}");
+        assert_eq!(r.target, None, "{r:?}");
+        assert_eq!(
+            r.message, "no target of this route can take Responses-only input items",
+            "{r:?}"
+        );
+    }
+}
+
+/// The same items on a route with a rebuilding Responses provider first,
+/// then a passthrough one: the rebuild is skipped with no call, and the
+/// passthrough provider gets the items verbatim.
+#[tokio::test]
+async fn uncanonical_items_reach_a_passthrough_responses_provider_verbatim() {
+    let (inline_url, inline) = mock(responses_reply(), 0).await;
+    let (resp_url, resp) = mock(responses_reply(), 0).await;
+    let (chat_url, chat) = mock(chat_reply(), 0).await;
+    let e = env(
+        ALL_ROUTE,
+        &[
+            ("chat", "openai_chat", &chat_url, ""),
+            (
+                "inline",
+                "openai_responses",
+                &inline_url,
+                "[api_providers.transforms]\ninline_remote_images = true",
+            ),
+            ("resp", "openai_responses", &resp_url, ""),
+        ],
+        "",
+    );
+    for (n, pdf) in [false, true].into_iter().enumerate() {
+        let sent = json!({"model": MODEL, "input": custom_tool_input(pdf)});
+        let (st, _, b) = e.h.post("/v1/responses", sent.clone()).await;
+        assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        assert_eq!(resp.count(), n + 1);
+        assert_eq!(resp.last_body()["input"], sent["input"], "pdf={pdf}");
+    }
+    assert_eq!(inline.count(), 0);
+    assert_eq!(chat.count(), 0);
+    assert_eq!(e.backend.calls("acp"), 0);
+    assert_no_side_effects(&e);
+}
+
+/// Input items with no canonical form whose only keeper is locked for now:
+/// a 503 that calls them media (as an opaque part).
+#[tokio::test]
+async fn uncanonical_items_whose_keeper_is_locked_are_a_media_503() {
+    let (chat_url, chat) = mock(chat_reply(), 0).await;
+    let (resp_url, resp) = mock(responses_reply(), 0).await;
+    let e = env(
+        ALL_ROUTE,
+        &[
+            ("chat", "openai_chat", &chat_url, ""),
+            ("resp", "openai_responses", &resp_url, ""),
+        ],
+        "",
+    );
+    let now = e.h.router.now();
+    e.h.router.locks().observe_rejection(
+        "api:resp",
+        pill_router_core::routing::LockKind::Transient,
+        now,
+        now + chrono::Duration::seconds(30),
+        "test lock",
+    );
+    let sent = json!({"model": MODEL, "input": custom_tool_input(false)});
+    let (st, _, b) = e.h.post("/v1/responses", sent).await;
+    let body = body_json(&b);
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(
+        body["error"]["message"],
+        format!(
+            "no capacity for `{MODEL}` with this request's media: every target that can \
+             take it is exhausted or locked for now"
+        ),
+        "{body}"
+    );
+    assert_eq!(chat.count(), 0);
+    assert_eq!(resp.count(), 0);
+    assert_eq!(e.backend.calls("acp"), 0);
+}
+
+/// The router's own image output, resent: an `image_generation_call` with
+/// its `result`.
+fn router_image_turn() -> Value {
+    json!([
+        {"role": "user", "content": [{"type": "input_text", "text": "draw a cat"}]},
+        {"type": "image_generation_call", "id": "ig_1", "status": "completed",
+         "output_format": "png", "result": "iVBORw0KGgoAAAANSUhEUgAAAAE="},
+        {"role": "user", "content": [{"type": "input_text", "text": "make it blue"}]}
+    ])
+}
+
+/// A replayed router image turn is image media: an Anthropic route gets
+/// the image as user input (a text-only provider before it is skipped,
+/// never sent the turn without it); a Gemini route gets it as inline data;
+/// a rebuilding Responses provider gets an `input_image` in a user
+/// message. On a text-only route alone: a 400 naming image input.
+#[tokio::test]
+async fn a_replayed_router_image_is_user_image_input() {
+    let text_only = "[api_providers.input_modalities]\n\"*\" = [\"text\"]";
+    let (chat_url, chat) = mock(chat_reply(), 0).await;
+    let (anth_url, anth) = mock(anthropic_reply(), 0).await;
+    let h = api_route(&[
+        ("textonly", "openai_chat", &chat_url, text_only),
+        ("anth", "anthropic_messages", &anth_url, ""),
+    ]);
+    let sent = json!({"model": MODEL, "max_output_tokens": 64, "input": router_image_turn()});
+    let (st, _, b) = h.post("/v1/responses", sent.clone()).await;
+    assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+    assert_eq!(chat.count(), 0);
+    let up = anth.last_body();
+    let msgs = up["messages"].as_array().unwrap();
+    assert_eq!(msgs.len(), 1, "{up}");
+    assert_eq!(msgs[0]["role"], "user", "{up}");
+    let blocks = &msgs[0]["content"];
+    assert_eq!(blocks[1]["type"], "image", "{up}");
+    assert_eq!(blocks[1]["source"]["media_type"], "image/png", "{up}");
+    assert_eq!(
+        blocks[1]["source"]["data"], "iVBORw0KGgoAAAANSUhEUgAAAAE=",
+        "{up}"
+    );
+
+    let (gem_url, gem) = mock(gemini_reply(), 0).await;
+    let h = api_route(&[("gem", "gemini_native", &gem_url, "")]);
+    let (st, _, b) = h.post("/v1/responses", sent.clone()).await;
+    assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+    let up = gem.last_body();
+    assert_eq!(up["contents"][0]["role"], "user", "{up}");
+    assert!(
+        up.to_string().contains("iVBORw0KGgoAAAANSUhEUgAAAAE="),
+        "{up}"
+    );
+
+    let (inline_url, inline) = mock(responses_reply(), 0).await;
+    let h = api_route(&[(
+        "inline",
+        "openai_responses",
+        &inline_url,
+        "[api_providers.transforms]\ninline_remote_images = true",
+    )]);
+    let (st, _, b) = h.post("/v1/responses", sent.clone()).await;
+    assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+    let up = inline.last_body();
+    let user = up["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["role"] == "user" && i.to_string().contains("input_image"))
+        .cloned()
+        .unwrap_or_else(|| panic!("no user input_image: {up}"));
+    assert!(
+        user.to_string()
+            .contains("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAE="),
+        "{up}"
+    );
+
+    let h = api_route(&[("textonly", "openai_chat", &chat_url, text_only)]);
+    let (st, _, b) = h.post("/v1/responses", sent).await;
+    assert_unsupported(st, &body_json(&b), "image input");
+    assert_eq!(chat.count(), 0);
+}
+
+/// A reasoning-only replay on a route whose one provider is disabled: the
+/// reasoning item is not what stops it (Anthropic takes it), so the
+/// answer is the one a text-only request gets, never the media 400. Fails
+/// without the guard in `media_unservable`.
+#[tokio::test]
+async fn reasoning_only_on_a_disabled_route_answers_as_text() {
+    let (anth_url, anth) = mock(anthropic_reply(), 0).await;
+    let h = api_route(&[("anth", "anthropic_messages", &anth_url, "enabled = false")]);
+    let plain = json!({"model": MODEL, "input": responses_input(false)});
+    let (plain_st, _, plain_b) = h.post("/v1/responses", plain).await;
+    let sent = json!({"model": MODEL, "input": input_with_item(&router_reasoning(), false)});
+    let (st, _, b) = h.post("/v1/responses", sent).await;
+    let (plain_body, body) = (body_json(&plain_b), body_json(&b));
+    assert_ne!(
+        body["error"]["code"], "unsupported_input_modality",
+        "{body}"
+    );
+    assert_eq!(st, plain_st, "{body} vs {plain_body}");
+    assert_eq!(body["error"], plain_body["error"], "{body} vs {plain_body}");
+    let rows = errors(&h);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows[0].kind, rows[1].kind, "{rows:?}");
+    assert_eq!(rows[0].message, rows[1].message, "{rows:?}");
+    assert_eq!(anth.count(), 0);
+}
+
+/// A reasoning-only replay on `[Codex HTTP OAuth, Anthropic locked]`:
+/// Codex refuses the item and Anthropic, which takes it, is locked for
+/// now, so a 503 naming conversation state.
+#[tokio::test]
+async fn reasoning_only_whose_taker_is_locked_is_a_conversation_state_503() {
+    let (codex_base, codex) = codex_mock().await;
+    let (anth_url, anth) = mock(anthropic_reply(), 0).await;
+    let h = codex_route(&codex_base, None, Some(&anth_url)).await;
+    let now = h.router.now();
+    h.router.locks().observe_rejection(
+        "api:anth",
+        pill_router_core::routing::LockKind::Transient,
+        now,
+        now + chrono::Duration::seconds(30),
+        "test lock",
+    );
+    let sent = json!({"model": MODEL, "input": input_with_item(&router_reasoning(), false)});
+    let (st, _, b) = h.post("/v1/responses", sent).await;
+    let body = body_json(&b);
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(
+        body["error"]["message"],
+        format!(
+            "no capacity for `{MODEL}` with this request's conversation state: every target \
+             that can take it is exhausted or locked for now"
+        ),
+        "{body}"
+    );
+    let rows = errors(&h);
+    let row = rows.iter().find(|r| r.kind == "no_capacity").expect("row");
+    assert_eq!(
+        row.message,
+        "every target that can take this request's conversation state is temporarily unavailable"
+    );
+    assert_eq!(codex.count(), 0);
+    assert_eq!(anth.count(), 0);
+}
+
+/// A PDF with a reasoning item by `id` on a route whose passthrough
+/// Responses provider takes both (M1): locked, the 503 says `media`, not
+/// conversation state; disabled, the 400 names `pdf input`. No target
+/// refuses the reasoning item, so it is never what is named.
+#[tokio::test]
+async fn reasoning_by_id_no_target_refuses_is_never_named() {
+    let (resp_url, resp) = mock(responses_reply(), 0).await;
+    let sent = json!({"model": MODEL, "input": input_with_item(&router_reasoning(), true)});
+    let e = env(
+        ALL_ROUTE,
+        &[("resp", "openai_responses", &resp_url, "")],
+        "",
+    );
+    let now = e.h.router.now();
+    e.h.router.locks().observe_rejection(
+        "api:resp",
+        pill_router_core::routing::LockKind::Transient,
+        now,
+        now + chrono::Duration::seconds(30),
+        "test lock",
+    );
+    let (st, _, b) = e.h.post("/v1/responses", sent.clone()).await;
+    let body = body_json(&b);
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(
+        body["error"]["message"],
+        format!(
+            "no capacity for `{MODEL}` with this request's media: every target that can \
+             take it is exhausted or locked for now"
+        ),
+        "{body}"
+    );
+    let rows = errors(&e.h);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(
+        rows[0].message,
+        "every target that can take this request's media is temporarily unavailable"
+    );
+
+    let e = env(
+        ALL_ROUTE,
+        &[("resp", "openai_responses", &resp_url, "enabled = false")],
+        "",
+    );
+    let (st, _, b) = e.h.post("/v1/responses", sent).await;
+    assert_unsupported(st, &body_json(&b), "pdf input");
+    let rows = errors(&e.h);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(
+        rows[0].message,
+        "no target of this route can take pdf input"
+    );
+    assert_eq!(resp.count(), 0);
+    assert_eq!(e.backend.calls("acp"), 0);
+}
+
+/// Codex CLI's history after it switches to a model with no image input:
+/// the generated image blanked (`result: ""`), its `ig_` id kept.
+fn blanked_image_turn() -> Value {
+    json!([
+        {"role": "user", "content": [{"type": "input_text", "text": "draw a cat"}]},
+        {"type": "image_generation_call", "id": "ig_1", "status": "completed", "result": ""},
+        {"role": "user", "content": [{"type": "input_text", "text": "now describe it"}]}
+    ])
+}
+
+/// A blanked generated image (`result: ""` with its `id`) is not stored
+/// state: a route of Codex HTTP OAuth alone serves it, the item as sent.
+/// Before, it counted as conversation state and Codex was refused (400).
+#[tokio::test]
+async fn a_blanked_generated_image_reaches_codex_oauth_verbatim() {
+    let (codex_base, codex) = codex_mock().await;
+    let h = codex_route(&codex_base, None, None).await;
+    let sent = json!({"model": MODEL, "input": blanked_image_turn()});
+    let (st, _, b) = h.post("/v1/responses", sent.clone()).await;
+    assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+    assert_eq!(codex.count(), 1);
+    assert_eq!(codex.last_body()["input"], sent["input"]);
+}
+
+/// The same blanked image on a route with no passthrough Responses target
+/// (a harness and a chat provider): it has no canonical form, so a 400
+/// naming Responses-only input items with no upstream call, never a drop.
+#[tokio::test]
+async fn a_blanked_generated_image_on_a_chat_only_route_is_a_400() {
+    let (chat_url, chat) = mock(chat_reply(), 0).await;
+    let e = env(ALL_ROUTE, &[("chat", "openai_chat", &chat_url, "")], "");
+    let sent = json!({"model": MODEL, "input": blanked_image_turn()});
+    let (st, _, b) = e.h.post("/v1/responses", sent).await;
+    assert_unsupported(st, &body_json(&b), "Responses-only input items");
+    assert_eq!(chat.count(), 0);
+    assert_eq!(e.backend.calls("acp"), 0);
+    assert_no_side_effects(&e);
 }

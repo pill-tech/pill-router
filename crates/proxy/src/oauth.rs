@@ -233,10 +233,12 @@ pub fn normalize_oauth_body(provider: SubscriptionProvider, route: CodexRoute, b
 ///   only its `text` string (other keys are never stringified into the
 ///   prompt); missing, `null`, booleans and numbers become `""`.
 /// - `max_output_tokens`, `max_tokens` and `max_completion_tokens` are removed.
-/// - When `reasoning` is set (not `null`), `include` gains
-///   `reasoning.encrypted_content`: with `store: false` the reasoning items
-///   can only be replayed on the next turn from their encrypted content. A
-///   non-array `include` is replaced; an array keeps its entries.
+/// - `include` always gains `reasoning.encrypted_content`, whatever
+///   `reasoning` is (a Codex model reasons by default even when the body
+///   sets no effort): with `store: false` the reasoning items can only be
+///   replayed on the next turn from their encrypted content. A missing or
+///   non-array `include` is replaced; an array keeps its entries (no
+///   duplicate).
 /// - A plain-string `input` (allowed by the public Responses API, refused by
 ///   Codex with `Input must be a list`) becomes a single user message:
 ///   `[{"type":"message","role":"user","content":[{"type":"input_text","text":s}]}]`.
@@ -276,17 +278,15 @@ pub fn normalize_codex_responses_body(body: &mut Value) {
     for k in CODEX_UNSUPPORTED_LIMIT_FIELDS {
         o.remove(*k);
     }
-    if o.get("reasoning").is_some_and(|v| !v.is_null()) {
-        let encrypted = Value::String(REASONING_ENCRYPTED_CONTENT.into());
-        match o.get_mut("include").and_then(Value::as_array_mut) {
-            Some(include) => {
-                if !include.contains(&encrypted) {
-                    include.push(encrypted);
-                }
+    let encrypted = Value::String(REASONING_ENCRYPTED_CONTENT.into());
+    match o.get_mut("include").and_then(Value::as_array_mut) {
+        Some(include) => {
+            if !include.contains(&encrypted) {
+                include.push(encrypted);
             }
-            None => {
-                o.insert("include".into(), Value::Array(vec![encrypted]));
-            }
+        }
+        None => {
+            o.insert("include".into(), Value::Array(vec![encrypted]));
         }
     }
 }
@@ -1241,9 +1241,24 @@ mod tests {
     }
 
     #[test]
-    fn codex_include_is_untouched_without_reasoning() {
+    fn codex_include_gains_encrypted_content_without_reasoning() {
+        // Flipped (R2 N2): `include` used to be left untouched when the
+        // body set no `reasoning`; Codex still reasons then, and under
+        // `store: false` that reasoning is replayable only from its
+        // encrypted content, so the entry is always asked for.
         for reasoning in [None, Some(json!(null))] {
-            for include in [None, Some(json!(["foo"])), Some(json!("x"))] {
+            for (include, want) in [
+                (None, json!(["reasoning.encrypted_content"])),
+                (Some(json!("x")), json!(["reasoning.encrypted_content"])),
+                (
+                    Some(json!(["foo"])),
+                    json!(["foo", "reasoning.encrypted_content"]),
+                ),
+                (
+                    Some(json!(["reasoning.encrypted_content", "foo"])),
+                    json!(["reasoning.encrypted_content", "foo"]),
+                ),
+            ] {
                 let mut b = json!({"model": "m", "input": "x"});
                 if let Some(r) = reasoning.clone() {
                     b["reasoning"] = r;
@@ -1253,10 +1268,10 @@ mod tests {
                 }
                 normalize_codex_responses_body(&mut b);
                 assert_eq!(
-                    b.get("include"),
-                    include.as_ref(),
+                    b["include"], want,
                     "reasoning {reasoning:?} include {include:?}"
                 );
+                assert_eq!(b.get("reasoning"), reasoning.as_ref());
             }
         }
     }

@@ -14,6 +14,11 @@ use crate::canonical::{
 };
 use crate::sse::{SseFrame, SseParser, frame};
 
+/// Fields the parse maps to canonical ones; every other field travels in
+/// `extra` back to a same-origin build only. `reasoning` is not one: its
+/// `effort` is read into `thinking`, but the client's object travels whole
+/// too, so a same-origin build sends it as passthrough would
+/// ([`super::build_request`]).
 const KNOWN: &[&str] = &[
     "model",
     "instructions",
@@ -23,7 +28,6 @@ const KNOWN: &[&str] = &[
     "stream",
     "tools",
     "tool_choice",
-    "reasoning",
 ];
 
 fn push_part(messages: &mut Vec<CanonMessage>, role: Role, part: ContentPart) {
@@ -50,6 +54,17 @@ pub fn parse_request(body: &Value) -> Result<CanonicalRequest, String> {
         system.push(i.to_string());
     }
     let mut messages: Vec<CanonMessage> = Vec::new();
+    // Images of `image_generation_call` items, held until the next
+    // `message` item (or the end): the tool calls of one turn stay one
+    // assistant turn, and their results lead the user turn after it
+    // (Anthropic and Chat want every `tool_use` answered in the next
+    // message, `tool_result` blocks first).
+    let mut held_images: Vec<ContentPart> = Vec::new();
+    let flush_images = |messages: &mut Vec<CanonMessage>, held: &mut Vec<ContentPart>| {
+        for part in held.drain(..) {
+            push_part(messages, Role::User, part);
+        }
+    };
     match obj.get("input") {
         Some(Value::String(s)) => push_part(
             &mut messages,
@@ -62,6 +77,13 @@ pub fn parse_request(body: &Value) -> Result<CanonicalRequest, String> {
                     .get("type")
                     .and_then(Value::as_str)
                     .unwrap_or("message");
+                if ty == "image_generation_call" {
+                    held_images.extend(super::media_wire::parse_image_generation_call(item));
+                    continue;
+                }
+                if ty == "message" {
+                    flush_images(&mut messages, &mut held_images);
+                }
                 match ty {
                     "reasoning" => {
                         let text = item
@@ -190,6 +212,7 @@ pub fn parse_request(body: &Value) -> Result<CanonicalRequest, String> {
                     }
                 }
             }
+            flush_images(&mut messages, &mut held_images);
         }
         _ => {}
     }
