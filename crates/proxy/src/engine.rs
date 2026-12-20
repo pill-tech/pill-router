@@ -6263,8 +6263,7 @@ fn log_affinity(plan: &RoutePlan, session: Option<&SessionKey>) {
     let Some(s) = session else { return };
     let source = s.source;
     let field = s.field.as_str();
-    let hash = session_hash(&s.value);
-    let session = &hash[..12];
+    let session = session_tag(Some(s));
     let model = plan.model.as_str();
     match &plan.affinity {
         AffinityDecision::ColdRotation {
@@ -6275,7 +6274,7 @@ fn log_affinity(plan: &RoutePlan, session: Option<&SessionKey>) {
             model,
             session_source = ?source,
             session_field = field,
-            session,
+            session = %session,
             from = %from,
             to = %to,
             idle_secs,
@@ -6285,7 +6284,7 @@ fn log_affinity(plan: &RoutePlan, session: Option<&SessionKey>) {
             model,
             session_source = ?source,
             session_field = field,
-            session,
+            session = %session,
             from = %from,
             reason = %reason,
             "session affinity: sticky target cannot serve; failing over"
@@ -6294,7 +6293,7 @@ fn log_affinity(plan: &RoutePlan, session: Option<&SessionKey>) {
             model,
             session_source = ?source,
             session_field = field,
-            session,
+            session = %session,
             target = %target,
             wait_ms,
             "session affinity: waiting out a short lock to keep the prompt cache"

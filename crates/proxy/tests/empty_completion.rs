@@ -425,7 +425,16 @@ async fn the_harness_empty_completion_warning_names_a_session_hash() {
     let (cap, _guard) = LogCapture::start();
     let (api, _) = api_mock().await;
     let h = acp_harness(&api, AcpBackend::with_empty(&["a"]));
-    let (st, _, body) = chat(&h).await;
+    let ua = "opencode/1.0.0 (linux; x64) bun/1.2";
+    let (st, _, body) = h
+        .post_with(
+            "/v1/chat/completions",
+            json!({"model": OPUS, "stream": true,
+                   "messages": [{"role": "user", "content": "hi"}]}),
+            &[("x-session-id", "acp-1"), ("user-agent", ua)],
+        )
+        .await;
+    let body = String::from_utf8_lossy(&body);
     assert_eq!(st, 200, "{body}");
     let logs = cap.text();
     let warn = logs
@@ -436,8 +445,12 @@ async fn the_harness_empty_completion_warning_names_a_session_hash() {
         warn.contains(&format!("session={}", &session_hash("acp-1")[..12])),
         "{warn}"
     );
-    assert!(warn.contains("client_product=\"-\""), "{warn}");
-    assert!(!warn.contains("acp-1"), "{warn}");
+    assert!(warn.contains("client_product=\"opencode/1.0.0\""), "{warn}");
+    // neither the raw session key nor the rest of the User-Agent, anywhere
+    assert!(!logs.contains("acp-1"), "{logs}");
+    for rest in [ua, "(linux; x64)", "bun/1.2"] {
+        assert!(!logs.contains(rest), "{rest} in {logs}");
+    }
 }
 
 #[tokio::test]

@@ -815,6 +815,7 @@ async fn remote_media_for_a_harness_with_unknown_caps_are_fetched_once() {
         assert_no_side_effects(&e);
     }
 }
+
 #[tokio::test]
 async fn a_presigned_media_url_never_leaks_and_a_mismatch_is_refused() {
     let (cap, _guard) = LogCapture::start();
