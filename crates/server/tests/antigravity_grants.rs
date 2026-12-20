@@ -2974,6 +2974,26 @@ async fn removing_a_source_forgets_its_discoveries() {
 }
 
 #[tokio::test]
+async fn removing_an_account_forgets_its_prompt_caps() {
+    use pill_router_core::modality::PromptCaps;
+    let h = harness(&["ag-a", "ag-b"]).await;
+    let board = h.s.pool.prompt_caps().clone();
+    let caps = PromptCaps {
+        image: true,
+        audio: true,
+        embedded_context: false,
+    };
+    board.set("ag-a", caps);
+    board.set("ag-b", caps);
+    h.s.control
+        .account_remove(json!({"account_id": "ag-a"}))
+        .await
+        .unwrap();
+    assert_eq!(board.get("ag-a"), None, "a removed account keeps no caps");
+    assert_eq!(board.get("ag-b"), Some(caps), "other accounts keep theirs");
+}
+
+#[tokio::test]
 async fn deleting_an_api_provider_reports_the_wildcard_rules_it_left() {
     use pill_router_core::config::WildcardRoute;
     use pill_router_core::routing::{RouteTier, RoutingStrategy, TierTarget};

@@ -23,9 +23,10 @@ pub const PRIVATE_HEADER: &str = "x-pill-private";
 /// a [`CallerIdentity`] request extension.
 ///
 /// Request bodies up to `server.max_body_bytes` (default 64 MiB) are accepted
-/// on these routes (axum's 2 MiB default would reject large multimodal turns).
+/// on these routes (axum's 2 MiB default would reject large multimodal turns):
+/// [`ProxyState::body_limit`], fixed when the state was built.
 pub fn router(state: ProxyState) -> Router {
-    let limit = state.config.current().server.max_body_bytes;
+    let limit = state.body_limit;
     Router::new()
         .route("/v1/messages", post(messages))
         .route("/v1/chat/completions", post(chat))
@@ -40,7 +41,8 @@ pub fn router(state: ProxyState) -> Router {
 }
 
 /// The body, or the client's error for one that could not be read: over
-/// `server.max_body_bytes`, the same dialect-shaped JSON 413
+/// the enforced body limit ([`ProxyState::body_limit`], not the live
+/// `server.max_body_bytes`), the same dialect-shaped JSON 413
 /// (`input_too_large`) as too much inline media, never the framework's
 /// bare text.
 fn read_body(
@@ -50,7 +52,7 @@ fn read_body(
 ) -> Result<Bytes, Response> {
     body.map_err(|e| {
         if e.status() == StatusCode::PAYLOAD_TOO_LARGE {
-            let limit = state.config.current().server.max_body_bytes as u64;
+            let limit = state.body_limit as u64;
             crate::media::too_large_response(client, limit, "request body")
         } else {
             error_response(

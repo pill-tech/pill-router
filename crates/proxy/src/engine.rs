@@ -532,9 +532,11 @@ fn unknown_model_response(
 
 /// The client 400 when no target of the route could ever take the
 /// request's media: none of the plan-skipped targets (`skipped`, except
-/// those in `remaining`, the planned chain, and any disabled or refusing
-/// the model) can ([`media::can_carry`]). `None` when the request has no
-/// media, or such a target exists (out of service only for now).
+/// those in `remaining`, the planned chain, and any that never comes back
+/// by waiting: disabled, refusing the model, unknown, or an API provider a
+/// $0 spend cap pauses, as in [`tool_capable_skips`]) can
+/// ([`media::can_carry`]). `None` when the request has no media, or such a
+/// target exists (out of service only for now).
 #[allow(clippy::too_many_arguments)]
 fn media_unservable(
     state: &ProxyState,
@@ -553,7 +555,12 @@ fn media_unservable(
     let capable = skipped.iter().any(|(k, why)| {
         !remaining.contains(k)
             && why != DISABLED
+            && why != UNKNOWN_TARGET
             && !why.starts_with(MODEL_UNSUPPORTED)
+            && !k
+                .strip_prefix("api:")
+                .and_then(|id| cfg.api_provider(id))
+                .is_some_and(paused_by_cap)
             && media::can_carry(cfg, model, client, k, media_kinds)
     });
     if capable {
@@ -3073,9 +3080,6 @@ struct Engine<'a> {
     search_tally: SearchTally,
     /// The request's media kinds ([`dialect::scan_media`]; none for web search).
     media: MediaSet,
-    /// The session's sticky target was skipped for this request's media:
-    /// whoever serves it, the binding stays (no affinity effect).
-    sticky_media_skipped: bool,
 }
 
 impl<'a> Engine<'a> {
@@ -3135,11 +3139,27 @@ impl<'a> Engine<'a> {
         self.sticky_fail.get_or_insert(reason);
     }
 
-    /// The sticky target was skipped for this request's media: a
-    /// diagnostics label, and the session keeps its binding.
+    /// The sticky target was skipped for this request's media: only a
+    /// diagnostics label. The target that serves binds the session as
+    /// usual (later turns resend the media, so the skipped one could never
+    /// serve them), with no route-switch event of its own.
     fn note_sticky_media_skip(&mut self) {
         self.note_sticky_fail(RouteSwitchReason::FailoverMediaUnsupported);
-        self.sticky_media_skipped = true;
+    }
+
+    /// The plan-time skip of target `key`, which cannot take this request's
+    /// media ([`media::can_carry`]): a debug line, never a lock or error row.
+    fn plan_media_skip(&mut self, key: &str, is_sticky: bool) {
+        tracing::debug!(
+            to = %key,
+            model = %self.plan.model,
+            media = ?self.media.media().names(),
+            reason = media::MEDIA_UNSUPPORTED,
+            "skipping a target that cannot take the request's media"
+        );
+        if is_sticky {
+            self.note_sticky_media_skip();
+        }
     }
 
     /// Whether the body holds media a translation or a harness would drop
@@ -3668,14 +3688,11 @@ impl<'a> Engine<'a> {
 
     /// A target's reply is going to the client: record its latency and bind
     /// the session to it. A web search never moves the session: it may be
-    /// served by a target the conversation does not use. Nor does a turn
-    /// served elsewhere only because the sticky target could not take its
-    /// media.
+    /// served by a target the conversation does not use.
     fn note_committed(&self, t: &Target<'_>, ttft_ms: f64) {
         self.state.router.record_latency(&t.key, ttft_ms);
         if let Some(s) = &self.ctx.session
             && !self.is_search()
-            && !self.sticky_media_skipped
         {
             self.state.router.bind(&self.plan.model, s, &t.key);
         }
@@ -5099,12 +5116,18 @@ impl<'a> Engine<'a> {
                     let terse = status == Some(StatusCode::TOO_MANY_REQUESTS)
                         && is_anthropic_terse_oauth_429(acct.provider, &headers, &text);
                     // A request shape no harness can take over (client-side
-                    // `tools`, compaction, or a body that does not parse to
-                    // the neutral form), which every Claude Code HTTP OAuth
-                    // account refuses alike: never lock (or count a strike
-                    // against) a healthy account for it, and stop the fanout
-                    // across its siblings.
-                    if terse && (client_tools || compact || !self.has_valid_canonical()) {
+                    // `tools`, compaction, a body that does not parse to the
+                    // neutral form, or non-image media a harness would
+                    // drop), which every Claude Code HTTP OAuth account
+                    // refuses alike: never lock (or count a strike against)
+                    // a healthy account for it, and stop the fanout across
+                    // its siblings.
+                    if terse
+                        && (client_tools
+                            || compact
+                            || !self.has_valid_canonical()
+                            || self.has_untranslatable_media())
+                    {
                         return self.oauth_transport_refused(acct, &target, client_tools, compact);
                     }
                     if terse && harness_ok && !harness_declined {
@@ -5923,7 +5946,7 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
     } else {
         dialect::scan_media(client, &ctx.body)
     };
-    let inline_cap = media::inline_max_bytes(&cfg);
+    let inline_cap = media::inline_max_bytes(state.body_limit);
     if scan.inline_bytes > inline_cap {
         record_error(
             state,
@@ -6064,7 +6087,6 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
         config_rev,
         search_tally: SearchTally::default(),
         media: media_kinds,
-        sticky_media_skipped: false,
     };
     let mut last = String::from("no eligible target");
     // Harness targets cannot run client-side tool schemas: such requests skip
@@ -6155,9 +6177,7 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
                     let is_sticky = sticky.as_deref() == Some(key.as_str());
                     if !media::can_carry(&cfg, &plan.model, client, &key, media_kinds) {
                         media_skips += 1;
-                        if is_sticky {
-                            engine.note_sticky_media_skip();
-                        }
+                        engine.plan_media_skip(&key, is_sticky);
                         continue;
                     }
                     let via_oauth = crate::oauth::http_oauth_allowed(acct).is_ok();
@@ -6433,9 +6453,7 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
                     let is_sticky = sticky.as_deref() == Some(api_key(&id).as_str());
                     if !media::can_carry(&cfg, &plan.model, client, &api_key(&id), media_kinds) {
                         media_skips += 1;
-                        if is_sticky {
-                            engine.note_sticky_media_skip();
-                        }
+                        engine.plan_media_skip(&api_key(&id), is_sticky);
                         continue;
                     }
                     let estimate = estimate_cost_usd(&p.pricing, &ctx.body, ctx.body_len);
@@ -6649,14 +6667,18 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
     // provider's HTTP OAuth account) was skipped by the plan as out of
     // service. An API provider a $0 spend cap pauses is no such target even
     // when the plan skipped it as locked: like a disabled one, no wait
-    // brings it back ([`can_run_client_tools`] leaves it out). A retry would
-    // only be refused again: a non-retryable 400. The refusal itself is
+    // brings it back ([`can_run_client_tools`] leaves it out), nor is one
+    // that cannot take the request's media ([`media::can_carry`]). A retry
+    // would only be refused again: a non-retryable 400. The refusal itself is
     // already recorded, so nothing more is.
     if claude_oauth_transport_refused
         && !other_retryable
         && !tool_capable_skips(&cfg, &skipped, &chain)
             .iter()
-            .any(|(key, _)| !is_claude_code_account(&cfg, key))
+            .any(|(key, _)| {
+                !is_claude_code_account(&cfg, key)
+                    && media::can_carry(&cfg, &plan.model, client, key, media_kinds)
+            })
     {
         return oauth_transport_refused_response(client, &ctx.model, client_tools);
     }

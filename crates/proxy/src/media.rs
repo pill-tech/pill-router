@@ -5,9 +5,9 @@
 //! request: what it is verified to take ([`pill_router_core::modality::verified`],
 //! deny by default) and what can reach it intact from the client's wire
 //! ([`carriable`]). A target that cannot is skipped (`media_unsupported`)
-//! with no lock, breaker, error row, health or affinity effect; when every
-//! candidate is skipped so, the client gets a 400
-//! `unsupported_input_modality`. Never a silent drop.
+//! with no lock, breaker, error row or health effect (the target that serves
+//! binds the session as usual); when every candidate is skipped so, the
+//! client gets a 400 `unsupported_input_modality`. Never a silent drop.
 
 use axum::http::StatusCode;
 use axum::response::Response;
@@ -26,10 +26,13 @@ pub const UNSUPPORTED_INPUT_MODALITY: &str = "unsupported_input_modality";
 /// Error `code` of the 413 for too much inline media (or too large a body).
 pub const INPUT_TOO_LARGE: &str = "input_too_large";
 
-/// Most inline media a request may carry: `server.max_body_bytes * 3 / 4`
-/// raw bytes (what fits in the body once base64-encoded).
-pub fn inline_max_bytes(cfg: &RouterConfig) -> u64 {
-    (cfg.server.max_body_bytes as u64).saturating_mul(3) / 4
+/// Most inline media a request may carry: three quarters of the data
+/// plane's body limit, `body_limit` (what fits in the body once
+/// base64-encoded). Pass [`crate::ProxyState::body_limit`], the limit the
+/// data plane enforces, never the live `server.max_body_bytes`: a reload
+/// does not change the enforced limit, so neither does this cap.
+pub fn inline_max_bytes(body_limit: usize) -> u64 {
+    (body_limit as u64).saturating_mul(3) / 4
 }
 
 /// Whether target `key` gets a `client`-dialect body verbatim (same-dialect
@@ -90,19 +93,26 @@ pub fn can_carry(
     need.is_empty() || need.is_subset_of(effective(cfg, model, client, key))
 }
 
+/// The media kind the 400 names, of those [`uncarried`] found: a non-image
+/// kind first (an image is rarely what a route lacks), else the first.
+fn named_kind(missing: MediaSet) -> &'static str {
+    missing
+        .non_image()
+        .iter()
+        .chain(missing.media().iter())
+        .next()
+        .map_or("media", |m| m.as_str())
+}
+
 /// The client 400 when no target of the route can take the request's
-/// media. Names the model the client asked for and the first media kind
-/// nothing takes, never a target.
+/// media. Names the model the client asked for and one media kind
+/// ([`named_kind`] of [`uncarried`]), never a target.
 pub(crate) fn unsupported_modality_response(
     client: ApiDialect,
     requested: &str,
     missing: MediaSet,
 ) -> Response {
-    let kind = missing
-        .media()
-        .iter()
-        .next()
-        .map_or("media", |m| m.as_str());
+    let kind = named_kind(missing);
     json_response(
         StatusCode::BAD_REQUEST,
         dialect::error_body_with_code(
@@ -115,6 +125,8 @@ pub(crate) fn unsupported_modality_response(
 }
 
 /// The media kinds of `media` none of `keys` can take, for the 400 text.
+/// When each kind is taken somewhere but no single target takes them all,
+/// the kinds some target lacks: each is really missing where it is asked.
 pub(crate) fn uncarried(
     cfg: &RouterConfig,
     model: &str,
@@ -122,15 +134,21 @@ pub(crate) fn uncarried(
     keys: impl IntoIterator<Item = impl AsRef<str>>,
     media: MediaSet,
 ) -> MediaSet {
+    let need = media.media();
     let mut taken = ModalitySet::EMPTY;
+    let mut lacked = ModalitySet::EMPTY;
     for k in keys {
-        taken = taken.union(effective(cfg, model, client, k.as_ref()));
+        let e = effective(cfg, model, client, k.as_ref());
+        taken = taken.union(e);
+        lacked = lacked.union(need.minus(e));
     }
-    let missing = media.media().minus(taken);
-    if missing.is_empty() {
-        media.media()
-    } else {
+    let missing = need.minus(taken);
+    if !missing.is_empty() {
         missing
+    } else if !lacked.is_empty() {
+        lacked
+    } else {
+        need
     }
 }
 
@@ -257,9 +275,67 @@ target = { kind = "api_provider_pool", providers = ["anth", "anth-inline", "chat
 
     #[test]
     fn inline_cap_is_three_quarters_of_the_body_limit() {
-        let mut cfg = RouterConfig::default();
-        assert_eq!(inline_max_bytes(&cfg), 48 * 1024 * 1024);
-        cfg.server.max_body_bytes = 4096;
-        assert_eq!(inline_max_bytes(&cfg), 3072);
+        let cfg = RouterConfig::default();
+        assert_eq!(
+            inline_max_bytes(cfg.server.max_body_bytes),
+            48 * 1024 * 1024
+        );
+        assert_eq!(inline_max_bytes(4096), 3072);
+    }
+
+    #[test]
+    fn the_400_names_a_kind_some_target_lacks_preferring_non_image() {
+        // No route list (text and images for everyone); `anth` verified
+        // for PDFs but not images on `m`.
+        let cfg = RouterConfig::parse(
+            r#"
+[[api_providers]]
+id = "anth"
+dialect = "anthropic_messages"
+base_url = "http://127.0.0.1:9"
+input_modalities = { "m" = ["text", "pdf"] }
+
+[[api_providers]]
+id = "chat"
+dialect = "openai_chat"
+base_url = "http://127.0.0.1:9"
+
+[[models]]
+model = "m"
+[[models.tiers]]
+target = { kind = "api_provider_pool", providers = ["anth", "chat"] }
+"#,
+        )
+        .unwrap();
+        let a = ApiDialect::AnthropicMessages;
+        let both = MediaSet::EMPTY.with(Modality::Image).with(Modality::Pdf);
+        // Each kind is taken somewhere, never both by one target.
+        assert!(can_carry(
+            &cfg,
+            "m",
+            a,
+            "api:anth",
+            MediaSet::EMPTY.with(Modality::Pdf)
+        ));
+        assert!(can_carry(
+            &cfg,
+            "m",
+            a,
+            "api:chat",
+            MediaSet::EMPTY.with(Modality::Image)
+        ));
+        assert!(!can_carry(&cfg, "m", a, "api:anth", both));
+        assert!(!can_carry(&cfg, "m", a, "api:chat", both));
+        let missing = uncarried(&cfg, "m", a, ["api:anth", "api:chat"], both);
+        assert_eq!(missing.names(), vec!["image", "pdf"]);
+        assert_eq!(named_kind(missing), "pdf", "a non-image kind first");
+        // Only images lacking: they are named.
+        assert_eq!(named_kind(MediaSet::EMPTY.with(Modality::Image)), "image");
+        // A kind nothing takes is named over one that is merely split.
+        let audio = both.with(Modality::Audio);
+        assert_eq!(
+            uncarried(&cfg, "m", a, ["api:anth", "api:chat"], audio).names(),
+            vec!["audio"]
+        );
     }
 }

@@ -76,7 +76,8 @@ pub enum RouteSwitchReason {
     FailoverAttemptError,
     FailoverTransportFallback,
     FailoverRemoved,
-    /// The sticky target cannot take the request's media (the binding stays).
+    /// The sticky target cannot take the request's media (the target that
+    /// serves binds the session as usual).
     FailoverMediaUnsupported,
 }
 

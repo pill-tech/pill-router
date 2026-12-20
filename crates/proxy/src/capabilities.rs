@@ -97,7 +97,8 @@ pub struct InputCapabilities {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct InputLimits {
     /// Most inline media (raw bytes, after base64 decoding) one request may
-    /// carry: `server.max_body_bytes * 3 / 4`.
+    /// carry: three quarters of the enforced body limit
+    /// ([`ProxyState::body_limit`]: `server.max_body_bytes` at startup).
     pub inline_max_bytes: u64,
 }
 
@@ -241,7 +242,7 @@ fn input_capabilities(
     InputCapabilities {
         modalities,
         limits: InputLimits {
-            inline_max_bytes: crate::media::inline_max_bytes(cfg),
+            inline_max_bytes: crate::media::inline_max_bytes(state.body_limit),
         },
         mime,
         tiers,
@@ -1486,6 +1487,17 @@ target = { kind = "api_provider_pool", providers = ["gem"] }
         // Image generation routes have no input block.
         let v = serde_json::to_value(model(&c, "gemini-image")).unwrap();
         assert!(v.get("input").is_none(), "{v}");
+        // A reload never changes the enforced body limit, so the advertised
+        // cap stays what is enforced.
+        s.config
+            .update(|c| {
+                c.server.max_body_bytes = 4096;
+                Ok(())
+            })
+            .unwrap();
+        let c = capabilities(&s, None);
+        let input = model(&c, "claude-doc").input.clone().unwrap();
+        assert_eq!(input.limits.inline_max_bytes, 48 * 1024 * 1024);
     }
 
     #[test]

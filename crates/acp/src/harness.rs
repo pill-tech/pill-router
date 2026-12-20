@@ -2265,8 +2265,12 @@ impl HarnessManager {
     }
 
     /// Stop one account's harness (e.g. after removal or sign-out), and
-    /// everything it started.
+    /// everything it started. The prompt capabilities it advertised go too:
+    /// the next harness started for the account reports its own.
     pub async fn stop(&self, account_id: &str) {
+        if let Some(board) = &self.prompt_caps {
+            board.remove(account_id);
+        }
         let mut children: Vec<Arc<AcpChild>> = self
             .children
             .lock()

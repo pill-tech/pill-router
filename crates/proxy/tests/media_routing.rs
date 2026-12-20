@@ -2,10 +2,11 @@
 //! video, files) reaches only targets verified to take it (config, deny by
 //! default) that get it intact from the client's wire (same-dialect
 //! passthrough). Every other target is skipped as `media_unsupported` with
-//! no lock, breaker, error row, health or affinity effect; when every
-//! candidate is skipped so, the client gets a 400
-//! `unsupported_input_modality`. Never a silent drop. Too much inline media
-//! (or too large a body) is a dialect-shaped JSON 413 `input_too_large`.
+//! no lock, breaker, error row or health effect (the target that serves
+//! binds the session as usual); when every candidate is skipped so, the
+//! client gets a 400 `unsupported_input_modality`. Never a silent drop. Too
+//! much inline media (or too large a body) is a dialect-shaped JSON 413
+//! `input_too_large`.
 
 mod common;
 
@@ -123,6 +124,33 @@ async fn chat_mock() -> (String, Recorder) {
                             "choices": [{"index": 0, "finish_reason": "stop",
                                 "message": {"role": "assistant", "content": "chat"}}],
                             "usage": {"prompt_tokens": 3, "completion_tokens": 2}
+                        }),
+                    )
+                }
+            }
+        }),
+    );
+    (spawn(app).await, rec)
+}
+
+/// A mock OpenAI Responses `/responses`.
+async fn responses_mock() -> (String, Recorder) {
+    let rec = Recorder::default();
+    let app = Router::new().route(
+        "/responses",
+        post({
+            let rec = rec.clone();
+            move |h: HeaderMap, b: Bytes| {
+                let rec = rec.clone();
+                async move {
+                    rec.record(&h, &b);
+                    json_resp(
+                        200,
+                        json!({
+                            "id": "resp_ok", "object": "response", "status": "completed",
+                            "output": [{"type": "message", "role": "assistant",
+                                "content": [{"type": "output_text", "text": "responses"}]}],
+                            "usage": {"input_tokens": 3, "output_tokens": 2}
                         }),
                     )
                 }
@@ -316,6 +344,78 @@ async fn every_candidate_skipped_for_media_is_a_400_on_every_wire() {
     assert_no_side_effects(&e);
 }
 
+/// Text, images and files verified on the route.
+const FILE_ROUTE: &str = r#"input_modalities = ["text", "image", "file"]"#;
+
+#[tokio::test]
+async fn an_image_typed_chat_file_never_reaches_a_translation_or_the_harness() {
+    let (anth_url, anth) = anthropic_mock(false).await;
+    let (chat_url, chat) = chat_mock().await;
+    // The Anthropic provider comes first: a translation keeps only
+    // `image_url` parts and would drop the whole `file` part.
+    let e = env(
+        FILE_ROUTE,
+        &[
+            ("anth", "anthropic_messages", &anth_url, ""),
+            ("chat", "openai_chat", &chat_url, ""),
+        ],
+        "",
+    );
+    let sent = json!({"model": MODEL, "messages": [{"role": "user", "content": [
+        {"type": "file", "file": {"file_data": "data:image/png;base64,iVBORw0KGgo=", "filename": "x.png"}},
+        {"type": "text", "text": "what is this"}
+    ]}]});
+    let (st, _, b) = e.h.post("/v1/chat/completions", sent.clone()).await;
+    assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+    assert_eq!(anth.count(), 0, "never sent a translated body");
+    assert_eq!(e.backend.calls("acp"), 0, "the harness never saw it");
+    assert_eq!(chat.count(), 1);
+    assert_eq!(chat.last_body()["messages"], sent["messages"], "verbatim");
+    assert_no_side_effects(&e);
+
+    // With no same-dialect target left, a 400 naming `file`: never a drop.
+    let e = env(
+        FILE_ROUTE,
+        &[("anth", "anthropic_messages", &anth_url, "")],
+        "",
+    );
+    let (st, _, b) = e.h.post("/v1/chat/completions", sent).await;
+    assert_unsupported_modality(st, &body_json(&b), "file");
+    assert_eq!(anth.count(), 0);
+    assert_eq!(e.backend.calls("acp"), 0);
+}
+
+#[tokio::test]
+async fn an_image_typed_responses_input_file_never_reaches_a_translation_or_the_harness() {
+    let (chat_url, chat) = chat_mock().await;
+    let (resp_url, resp) = responses_mock().await;
+    let e = env(
+        FILE_ROUTE,
+        &[
+            ("chat", "openai_chat", &chat_url, ""),
+            ("resp", "openai_responses", &resp_url, ""),
+        ],
+        "",
+    );
+    let sent = json!({"model": MODEL, "input": [{"role": "user", "content": [
+        {"type": "input_file", "filename": "x.png", "file_data": "iVBORw0KGgo="},
+        {"type": "input_text", "text": "what is this"}
+    ]}]});
+    let (st, _, b) = e.h.post("/v1/responses", sent.clone()).await;
+    assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+    assert_eq!(chat.count(), 0, "never sent a translated body");
+    assert_eq!(e.backend.calls("acp"), 0, "the harness never saw it");
+    assert_eq!(resp.count(), 1);
+    assert_eq!(resp.last_body()["input"], sent["input"], "verbatim");
+    assert_no_side_effects(&e);
+
+    let e = env(FILE_ROUTE, &[("chat", "openai_chat", &chat_url, "")], "");
+    let (st, _, b) = e.h.post("/v1/responses", sent).await;
+    assert_unsupported_modality(st, &body_json(&b), "file");
+    assert_eq!(chat.count(), 0);
+    assert_eq!(e.backend.calls("acp"), 0);
+}
+
 #[tokio::test]
 async fn images_keep_their_legacy_behaviour_unless_the_config_leaves_them_out() {
     let image = json!({"model": MODEL, "max_tokens": 16, "messages": [{"role": "user", "content": [
@@ -338,8 +438,26 @@ async fn images_keep_their_legacy_behaviour_unless_the_config_leaves_them_out() 
     assert_eq!(st, StatusCode::OK);
 }
 
+fn switch_reason(h: &HeaderMap) -> &str {
+    h.get("x-pill-router-route-switch-reason")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+}
+
+/// A later turn of the PDF conversation: the client resends the whole
+/// transcript, document included.
+fn pdf_follow_up(turns: usize) -> Value {
+    let mut body = pdf_message();
+    let msgs = body["messages"].as_array_mut().unwrap();
+    for i in 0..turns {
+        msgs.push(json!({"role": "assistant", "content": [{"type": "text", "text": "api"}]}));
+        msgs.push(json!({"role": "user", "content": format!("and page {}?", i + 2)}));
+    }
+    body
+}
+
 #[tokio::test]
-async fn warm_affinity_never_overrides_a_media_skip_and_the_binding_stays() {
+async fn warm_affinity_never_overrides_a_media_skip_and_the_serving_target_binds() {
     let (url, rec) = anthropic_mock(false).await;
     let e = env(PDF_ROUTE, &[("anth", "anthropic_messages", &url, "")], "");
     let session = [(SESSION_HEADER, "sess-media-1")];
@@ -350,9 +468,10 @@ async fn warm_affinity_never_overrides_a_media_skip_and_the_binding_stays() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(e.backend.calls("acp"), 1);
     // The PDF turn skips the warm sticky account (no wait, no lock) and is
-    // served by the API provider.
-    let (st, _, b) = e.h.post_with("/v1/messages", pdf_message(), &session).await;
+    // served by the API provider, which the session now binds to.
+    let (st, hd, b) = e.h.post_with("/v1/messages", pdf_message(), &session).await;
     assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+    assert_eq!(switch_reason(&hd), "failover_media_unsupported");
     assert_eq!(
         e.backend.calls("acp"),
         1,
@@ -360,13 +479,18 @@ async fn warm_affinity_never_overrides_a_media_skip_and_the_binding_stays() {
     );
     assert_eq!(rec.count(), 1);
     assert_no_side_effects(&e);
-    // The binding stayed: the next text turn is back on the harness.
-    let (st, _, _) =
-        e.h.post_with("/v1/messages", text_message(), &session)
-            .await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(e.backend.calls("acp"), 2);
-    assert_eq!(rec.count(), 1);
+    // The next turns still carry the document: they stay on the target that
+    // can take it, a sticky hit with no media skip.
+    for turns in 1..=2 {
+        let sent = pdf_follow_up(turns);
+        let (st, hd, b) = e.h.post_with("/v1/messages", sent.clone(), &session).await;
+        assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        assert_eq!(switch_reason(&hd), "sticky_hit", "turn {turns}");
+        assert_eq!(rec.count(), 1 + turns);
+        assert_eq!(rec.last_body()["messages"], sent["messages"]);
+    }
+    assert_eq!(e.backend.calls("acp"), 1);
+    assert_no_side_effects(&e);
 }
 
 #[tokio::test]
@@ -477,36 +601,78 @@ async fn a_plan_with_only_media_incapable_targets_is_a_400_not_a_503() {
     assert_unsupported_modality(st, &body_json(&b), "pdf");
 }
 
-#[tokio::test]
-async fn too_much_inline_media_is_a_413_naming_the_limit() {
-    let (url, rec) = anthropic_mock(false).await;
-    let e = env(PDF_ROUTE, &[("anth", "anthropic_messages", &url, "")], "");
-    // A reload lowered the body limit: the data plane keeps the one it
-    // started with, the inline cap follows the live config (3 KiB here).
+/// A 2 MiB data-plane body limit (inline media cap: 1.5 MiB).
+const SMALL_LIMIT: &str = "[server]\nmax_body_bytes = 2097152\n";
+
+/// Raise the live body limit, as a reload would: the data plane keeps the
+/// limit it started with.
+fn reload_body_limit(e: &Env) {
     e.h.state
         .config
         .update(|c| {
-            c.server.max_body_bytes = 4096;
+            c.server.max_body_bytes = 64 * 1024 * 1024;
             Ok(())
         })
         .unwrap();
-    let big = "A".repeat(8 * 1024);
-    let mut sent = pdf_message();
-    sent["messages"][0]["content"][0]["source"]["data"] = json!(big);
-    let (st, _, b) = e.h.post("/v1/messages", sent).await;
+}
+
+#[tokio::test]
+async fn a_cap_paused_only_capable_target_is_a_400_not_a_503() {
+    let (url, rec) = anthropic_mock(false).await;
+    for cap in ["daily_cap_usd = 0.0", "monthly_cap_usd = 0.0"] {
+        let e = env(PDF_ROUTE, &[("anth", "anthropic_messages", &url, cap)], "");
+        // Locked as well, so the plan passes it over: no wait brings a
+        // provider a $0 cap pauses back, so it never makes the answer a 503.
+        lock(&e, "api:anth", 30);
+        let (st, hd, b) = e.h.post("/v1/messages", pdf_message()).await;
+        assert_unsupported_modality(st, &body_json(&b), "pdf");
+        assert!(hd.get(header::RETRY_AFTER).is_none(), "{cap}: {hd:?}");
+        assert_eq!(e.backend.calls("acp"), 0);
+    }
+    assert_eq!(rec.count(), 0);
+}
+
+#[tokio::test]
+async fn too_much_inline_media_is_a_413_naming_the_enforced_limit() {
+    let (url, rec) = chat_mock().await;
+    let e = env(PDF_ROUTE, &[("chat", "openai_chat", &url, "")], SMALL_LIMIT);
+    reload_body_limit(&e);
+    // A data URL without base64 counts its payload as is: 1.75 MiB of
+    // inline media in a body under the 2 MiB limit.
+    let payload = "A".repeat(1_835_008);
+    let sent = json!({"model": MODEL, "messages": [{"role": "user", "content": [
+        {"type": "file", "file": {"file_data": format!("data:application/pdf,{payload}")}}
+    ]}]});
+    let (st, _, b) = e.h.post("/v1/chat/completions", sent).await;
     let body = body_json(&b);
     assert_eq!(st, StatusCode::PAYLOAD_TOO_LARGE, "{body}");
-    assert_eq!(body["type"], "error");
-    assert_eq!(body["error"]["type"], "request_too_large");
+    assert_eq!(body["error"]["type"], "invalid_request_error");
     assert_eq!(body["error"]["code"], "input_too_large");
-    assert!(
-        body["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("MiB limit"),
+    // The cap is 3/4 of the limit the data plane enforces, not of the
+    // reloaded one (which would have let it through).
+    assert_eq!(
+        body["error"]["message"], "inline media exceeds the 1.5 MiB limit",
         "{body}"
     );
     assert_eq!(rec.count(), 0);
+    assert_eq!(e.backend.calls("acp"), 0);
+}
+
+#[tokio::test]
+async fn the_body_limit_413_names_the_enforced_limit_after_a_reload() {
+    let e = env("", &[], SMALL_LIMIT);
+    reload_body_limit(&e);
+    let pad = "x".repeat(3 * 1024 * 1024);
+    let msg = json!({"model": MODEL, "max_tokens": 8,
+                     "messages": [{"role": "user", "content": pad}]});
+    let (st, _, b) = e.h.post("/v1/messages", msg).await;
+    let body = body_json(&b);
+    assert_eq!(st, StatusCode::PAYLOAD_TOO_LARGE, "{body}");
+    assert_eq!(body["error"]["code"], "input_too_large");
+    assert_eq!(
+        body["error"]["message"], "request body exceeds the 2 MiB limit",
+        "{body}"
+    );
     assert_eq!(e.backend.calls("acp"), 0);
 }
 

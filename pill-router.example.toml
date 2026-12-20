@@ -190,9 +190,13 @@ aliases = ["opus"]
 # Input every target of this route is verified to take, beyond text (default:
 # text and images). PDF, audio, video and other files are refused unless listed,
 # and even then reach only targets that get the request on their own API
-# (same-dialect passthrough). A target's own table overrides it, keyed by model glob:
-#   [api_providers.input_modalities]            "claude-*" = ["text", "image", "pdf"]
-#   [subscriptions.claude_code.input_modalities] "claude-*" = ["text", "image", "pdf"]
+# (same-dialect passthrough). A target's own table overrides it, keyed by model
+# glob (the first under an [[api_providers]] entry; `file` also lets Anthropic
+# text and content documents through):
+#   [api_providers.input_modalities]
+#   "claude-*" = ["text", "image", "pdf"]
+#   [subscriptions.claude_code.input_modalities]
+#   "claude-*" = ["text", "image", "pdf", "file"]
 # input_modalities = ["text", "image", "pdf"]
 
 [[models.tiers]]

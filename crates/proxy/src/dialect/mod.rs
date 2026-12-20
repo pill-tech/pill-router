@@ -357,6 +357,19 @@ fn file_kind(
         .unwrap_or(Modality::File)
 }
 
+/// The media kind of a chat `file` / Responses `input_file` container:
+/// [`file_kind`], except that an image-typed one stays `file`. No
+/// translation or harness keeps a file container (only `image_url` /
+/// `input_image` parts), so it is never translatable media: it reaches only
+/// a same-dialect passthrough target verified for `file`.
+fn file_container_kind(data: Option<&str>, names: &[Option<&str>]) -> pill_router_core::Modality {
+    use pill_router_core::Modality;
+    match file_kind(None, data, names) {
+        Modality::Image => Modality::File,
+        k => k,
+    }
+}
+
 fn str_at<'v>(v: &'v Value, key: &str) -> Option<&'v str> {
     v.get(key).and_then(Value::as_str)
 }
@@ -411,7 +424,7 @@ fn scan_chat_part(part: &Value, s: &mut MediaScan) {
         Some("file") => {
             let f = part.get("file").unwrap_or(&Value::Null);
             let data = str_at(f, "file_data");
-            s.add(file_kind(None, data, &[str_at(f, "filename")]), data);
+            s.add(file_container_kind(data, &[str_at(f, "filename")]), data);
         }
         _ => {}
     }
@@ -436,11 +449,8 @@ fn scan_responses_part(part: &Value, s: &mut MediaScan) {
         ),
         Some("input_file") => {
             let data = str_at(part, "file_data");
-            let kind = file_kind(
-                None,
-                data,
-                &[str_at(part, "filename"), str_at(part, "file_url")],
-            );
+            let kind =
+                file_container_kind(data, &[str_at(part, "filename"), str_at(part, "file_url")]);
             s.add(kind, data);
         }
         _ => {}
@@ -1170,6 +1180,16 @@ mod tests {
             file(json!({"file_data": "data:audio/mpeg;base64,SUQz"})),
             vec!["audio"]
         );
+        // An image-typed file container is still a file: no translation or
+        // harness keeps it, unlike an `image_url` part.
+        assert_eq!(
+            file(json!({"file_data": "data:image/png;base64,iVBORw0KGgo="})),
+            vec!["file"]
+        );
+        assert_eq!(
+            file(json!({"file_id": "f1", "filename": "x.png"})),
+            vec!["file"]
+        );
         // Text only: no media.
         assert!(
             kinds(
@@ -1205,6 +1225,22 @@ mod tests {
             ),
             vec!["file"]
         );
+        // An image-typed file container (by file name, URL or data URL) is
+        // still a file, unlike an `input_image` part.
+        for part in [
+            json!({"type": "input_file", "file_id": "f", "filename": "x.png"}),
+            json!({"type": "input_file", "file_url": "https://x.invalid/a.JPG"}),
+            json!({"type": "input_file", "file_data": "data:image/png;base64,iVBORw0KGgo="}),
+        ] {
+            assert_eq!(
+                kinds(
+                    ApiDialect::OpenaiResponses,
+                    json!({"input": [{"role": "user", "content": [part.clone()]}]})
+                ),
+                vec!["file"],
+                "{part}"
+            );
+        }
     }
 
     #[test]

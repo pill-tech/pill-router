@@ -517,7 +517,8 @@ pub fn bootstrap(
 
 /// Compose the full HTTP surface with the three independent auth gates.
 pub fn build_router(s: &Services) -> Router {
-    let max_body = s.config.current().server.max_body_bytes;
+    // The limit the data plane's 413 text and inline media cap read too.
+    let max_body = s.proxy.body_limit;
     let feedback_log = crate::grants::FeedbackLog::shared();
     let grants = crate::grants::router(crate::grants::GrantState {
         config: s.config.clone(),
