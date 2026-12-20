@@ -62,7 +62,7 @@ impl ClientFamily {
 /// given. An app embedding the Codex app-server sets its own `clientInfo.name`,
 /// which Codex then sends as `originator` and the User-Agent prefix, so those
 /// alone miss it; these `x-codex-*` headers are still there (Codex 0.178).
-/// Only their presence is read, never their values.
+/// Only whether one is present (non-blank) is checked; no value is kept.
 pub const CODEX_HEADERS: [&str; 3] = [
     "x-codex-turn-metadata",
     "x-codex-window-id",
