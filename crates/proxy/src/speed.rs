@@ -303,6 +303,7 @@ pub fn names_speed(error_text: &str) -> bool {
     [
         "service_tier",
         "service tier",
+        "servicetier",
         "speed",
         "fast mode",
         "fast-mode",
@@ -554,6 +555,14 @@ mod tests {
             r#"{"error":{"message":"Unsupported service_tier: priority"}}"#
         ));
         assert!(names_speed("fast mode is not available for this model"));
+        // camelCase field names, as a strict deserializer words them.
+        assert!(names_speed("unknown field `serviceTier`"));
+        assert!(names_speed("Invalid value for serviceTier: flex"));
+        assert!(refuses_speed(
+            ErrorKind::Invalid,
+            Some(StatusCode::BAD_REQUEST),
+            "unknown field `serviceTier`"
+        ));
         assert!(!names_speed(
             r#"{"error":{"message":"max_tokens too large"}}"#
         ));
