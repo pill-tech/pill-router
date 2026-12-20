@@ -148,9 +148,9 @@ pub const HARNESS_MODEL_REJECT_LOCK_SECS: i64 = 300;
 /// [`HARNESS_MODEL_EXCLUDED_SECS`]. Such a refusal holds until the account's
 /// sign-in or plan changes, so a short lock only makes every request walk
 /// the pool again. Lifted early by a success on the pair, the account
-/// listing the model ([`ModelPoolRouter::lift_listed_exclusions`]), a fresh
-/// sign-in or plan change ([`ModelPoolRouter::lift_exclusions`]), or a
-/// manual clear.
+/// listing the model ([`ModelPoolRouter::lift_listed_exclusions`]), a plan
+/// change ([`ModelPoolRouter::lift_exclusions`]), a fresh sign-in
+/// ([`ModelPoolRouter::clear_account_model_locks`]), or a manual clear.
 pub const HARNESS_MODEL_EXCLUDED: &str = "model not available for this account";
 
 /// How long a learned model exclusion keeps the (account, model) pair off.
@@ -744,8 +744,10 @@ impl ModelPoolRouter {
     }
 
     /// Lift every learned model exclusion ([`HARNESS_MODEL_EXCLUDED`]) on
-    /// `account_id`: its sign-in or plan changed, so what it refused may
-    /// serve now. Other locks are never touched. Returns how many it lifted.
+    /// `account_id`: its plan changed, so what it refused may serve now (a
+    /// re-sign-in clears every model lock through
+    /// [`Self::clear_account_model_locks`]). Other locks are never touched.
+    /// Returns how many it lifted.
     pub fn lift_exclusions(&self, account_id: &str) -> usize {
         let prefix = format!("{}:", account_key(account_id));
         let mut lifted = 0;
