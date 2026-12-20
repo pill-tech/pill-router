@@ -18,6 +18,7 @@ use pill_router_core::{ManualClock, RouterConfig};
 use pill_router_proxy::BreakerState;
 use pill_router_proxy::state::EFFORT_CLAMP_MEMO_TTL_SECS;
 use serde_json::{Value, json};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 const MODEL: &str = "reasoner-1";
@@ -61,6 +62,8 @@ struct Efforts {
     lists: Arc<Mutex<(Vec<&'static str>, Vec<&'static str>)>>,
     fault: Arc<Mutex<Option<(u16, Value)>>>,
     effort_fault: Arc<Mutex<EffortFault>>,
+    /// While set, a body with a `service_tier` gets a 400 naming it.
+    refuse_tier: Arc<AtomicBool>,
 }
 
 impl Efforts {
@@ -69,6 +72,7 @@ impl Efforts {
             lists: Arc::new(Mutex::new((accepted.to_vec(), listed.to_vec()))),
             fault: Arc::default(),
             effort_fault: Arc::default(),
+            refuse_tier: Arc::default(),
         }
     }
 
@@ -100,6 +104,16 @@ async fn upstream(rec: &Recorder, efforts: &Efforts) -> String {
                 let body: Value = serde_json::from_slice(&b).unwrap_or(Value::Null);
                 if let Some((status, fault)) = efforts.fault.lock().unwrap().clone() {
                     return json_resp(status, fault);
+                }
+                if efforts.refuse_tier.load(Ordering::SeqCst) && body.get("service_tier").is_some()
+                {
+                    return json_resp(
+                        400,
+                        json!({"error": {
+                            "message": "Unsupported value for service_tier on this model.",
+                            "type": "invalid_request_error"
+                        }}),
+                    );
                 }
                 if let Some((effort, status, fault)) = efforts.effort_fault.lock().unwrap().clone()
                     && body["reasoning_effort"].as_str() == Some(effort)
@@ -328,6 +342,42 @@ async fn a_stale_clamp_is_forgotten_and_the_request_recovers() {
     assert_eq!(
         efforts(&rec),
         vec!["medium", "high", "high", "medium", "medium"]
+    );
+}
+
+#[tokio::test]
+async fn a_refused_speed_tier_keeps_the_clamp() {
+    let rec = Recorder::default();
+    let up = Efforts::new(ALL_BUT_MEDIUM, ALL_BUT_MEDIUM);
+    let base = upstream(&rec, &up).await;
+    let h = harness(&base);
+
+    assert_eq!(chat(&h, "medium").await, StatusCode::OK);
+    assert_eq!(h.state.effort_clamp_memo.len(), 1);
+    // The clamped send is refused for its tier alone: the speed retry keeps
+    // the clamped effort, and the clamp stays learnt.
+    up.refuse_tier.store(true, Ordering::SeqCst);
+    let mut req = request("medium");
+    req["service_tier"] = json!("priority");
+    let (st, hd, body) = h.post("/v1/chat/completions", req).await;
+    assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(efforts(&rec), vec!["medium", "high", "high", "high"]);
+    let bodies = rec.bodies.lock().clone();
+    assert_eq!(bodies[2]["service_tier"], "priority");
+    assert!(bodies[3].get("service_tier").is_none());
+    assert_eq!(
+        hd.get("x-pill-router-speed").and_then(|v| v.to_str().ok()),
+        Some("standard")
+    );
+    assert_eq!(h.state.effort_clamp_memo.len(), 1);
+    assert_eq!(clamp_events(&h), 1);
+    assert_unpoisoned(&h);
+    // The next request still goes out clamped straight away.
+    up.refuse_tier.store(false, Ordering::SeqCst);
+    assert_eq!(chat(&h, "medium").await, StatusCode::OK);
+    assert_eq!(
+        efforts(&rec),
+        vec!["medium", "high", "high", "high", "high"]
     );
 }
 

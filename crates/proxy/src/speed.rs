@@ -28,7 +28,9 @@
 //! The router never picks a speed of its own: with no speed requested, no
 //! speed field is added or changed. Only an OpenAI API provider is ever
 //! sent a requested standard (as `default`); every other upstream gets no
-//! field for it.
+//! field for it. A 400 naming `service_tier` to that router-sent `default`
+//! gets one retry without the field ([`names_service_tier`]): the reply
+//! still ran at standard.
 
 use crate::canonical::ErrorKind;
 use axum::http::StatusCode;
@@ -47,6 +49,9 @@ pub const SPEED_DOWNGRADED: &str = "speed_downgraded";
 pub const ANTHROPIC_FAST_MODE_BETA: &str = "fast-mode-2026-02-01";
 /// The canonical standard speed.
 pub const STANDARD: &str = "standard";
+/// The OpenAI `service_tier` a requested standard is sent as, to OpenAI API
+/// providers only.
+pub const OPENAI_STANDARD_TIER: &str = "default";
 
 /// Anthropic models with fast mode generally available (Claude API, 2026-12):
 /// these ids and their dated snapshots (`<id>-<digits>`).
@@ -227,7 +232,7 @@ pub fn pick_for(requested: &'static str, client: ApiDialect, up: &Upstream<'_>) 
         {
             SpeedPick {
                 used: STANDARD,
-                wire: Some("default".into()),
+                wire: Some(OPENAI_STANDARD_TIER.into()),
             }
         }
         _ => p,
@@ -249,6 +254,11 @@ pub fn set_speed_field(body: &mut Value, dialect: ApiDialect, wire: Option<&str>
             o.remove(field);
         }
     }
+}
+
+/// Whether `body` carries `dialect`'s speed field (whatever its value).
+pub fn carries_speed_field(body: &Value, dialect: ApiDialect) -> bool {
+    speed_field(dialect).is_some_and(|f| body.get(f).is_some())
 }
 
 /// Whether an attempt on `dialect` sending `wire` needs the Anthropic fast
@@ -303,6 +313,14 @@ pub fn names_speed(error_text: &str) -> bool {
     ]
     .iter()
     .any(|k| t.contains(k))
+}
+
+/// Whether an upstream error text names OpenAI's `service_tier`: the only
+/// 400 that gets the router's own `service_tier: "default"` dropped (one
+/// retry without the field; the reply still ran at standard).
+pub fn names_service_tier(error_text: &str) -> bool {
+    let t = error_text.to_ascii_lowercase();
+    t.contains("service_tier") || t.contains("service tier") || t.contains("servicetier")
 }
 
 /// Whether an upstream refusal of an attempt that sent a speed gets the one
@@ -557,6 +575,25 @@ mod tests {
             "speed"
         ));
         assert!(!refuses_speed(ErrorKind::Invalid, None, "speed"));
+        assert!(names_service_tier(
+            r#"{"error":{"message":"Unrecognized request argument supplied: service_tier"}}"#
+        ));
+        assert!(names_service_tier("Invalid service tier 'default'"));
+        assert!(names_service_tier("unknown field `serviceTier`"));
+        assert!(!names_service_tier("fast mode is not available"));
+        assert!(carries_speed_field(
+            &json!({"service_tier": "default"}),
+            ApiDialect::OpenaiChat
+        ));
+        assert!(!carries_speed_field(
+            &json!({"speed": "fast"}),
+            ApiDialect::OpenaiChat
+        ));
+        assert!(carries_speed_field(
+            &json!({"speed": "fast"}),
+            ApiDialect::AnthropicMessages
+        ));
+        assert!(!carries_speed_field(&json!({}), ApiDialect::GeminiNative));
         assert_eq!(speed_of_service_tier("PRIORITY"), Some("fast"));
         assert_eq!(speed_of_service_tier("auto"), None);
         assert_eq!(rank("fast"), Some(2));

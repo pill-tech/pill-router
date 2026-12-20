@@ -191,6 +191,10 @@ aliases = ["opus"]
 # Reasoning efforts shown in /v1/capabilities (default: what providers report).
 # efforts = ["low", "medium", "high", "max"]
 # default_effort = "high"
+# Speed tiers shown in /v1/capabilities (default: what the route's targets run).
+# Listing "fast" also lets a speed asked on another API reach Anthropic fast mode.
+# speeds = ["standard", "fast"]
+# default_speed = "standard"
 # Input every target of this route is verified to take, beyond text (default:
 # text and images). PDF, audio, video and other files are refused unless listed,
 # and even then reach only targets whose API can hold them: on their own API

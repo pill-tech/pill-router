@@ -4292,6 +4292,24 @@ impl<'a> Engine<'a> {
         }
     }
 
+    /// How an upstream error status of an attempt on `t` is classified, with
+    /// every model name the client controls in it masked out of the text.
+    fn status_kind(
+        &self,
+        t: &Target<'_>,
+        status: StatusCode,
+        headers: &HeaderMap,
+        text: &str,
+        retry_statuses: &[u16],
+    ) -> ErrorKind {
+        let ids = [
+            self.ctx.model.as_str(),
+            self.plan.model.as_str(),
+            t.upstream_model.as_str(),
+        ];
+        classify_status(status, headers, text, retry_statuses, &ids)
+    }
+
     /// Shared tail of an HTTP attempt once headers are back.
     #[allow(clippy::too_many_arguments)]
     async fn finish_http(
@@ -4313,12 +4331,7 @@ impl<'a> Engine<'a> {
         match sent {
             Sent::Network(e) => Err((ErrorKind::Transient, None, HeaderMap::new(), e)),
             Sent::Status(status, headers, text) => {
-                let ids = [
-                    self.ctx.model.as_str(),
-                    self.plan.model.as_str(),
-                    t.upstream_model.as_str(),
-                ];
-                let kind = classify_status(status, &headers, &text, retry_statuses, &ids);
+                let kind = self.status_kind(t, status, &headers, &text, retry_statuses);
                 Err((kind, Some(status), headers, text))
             }
             Sent::Ok(resp) => {
@@ -4525,6 +4538,16 @@ impl<'a> Engine<'a> {
             && speed_sent.is_some_and(|s| s != speed::STANDARD)
             && (p.dialect == ApiDialect::AnthropicMessages
                 || p.transforms.enforce_service_tier.is_none());
+        // The router's own `default` for a requested standard (OpenAI API
+        // providers only, never an enforced tier): a provider that refuses
+        // `service_tier`, or that value, gets one retry without the field.
+        // It still runs at standard, so no `speed_downgraded`.
+        let speed_default_droppable = speed_pick
+            .as_ref()
+            .is_some_and(|sp| sp.wire.as_deref() == Some(speed::OPENAI_STANDARD_TIER))
+            && p.transforms.enforce_service_tier.is_none()
+            && body.get("service_tier").and_then(Value::as_str)
+                == Some(speed::OPENAI_STANDARD_TIER);
         // Anthropic fast mode rides on its beta.
         let beta: Option<String> = if speed_sent.is_some()
             && speed::needs_fast_beta(p.dialect, body.get("speed").and_then(Value::as_str))
@@ -4608,6 +4631,9 @@ impl<'a> Engine<'a> {
             // A speed tier the upstream rejects gets one try on the same
             // key at standard.
             let mut may_downgrade_speed = speed_downgradable;
+            // The router's own `default` the upstream refuses gets one try
+            // on the same key without it.
+            let mut may_drop_default_tier = speed_default_droppable;
             // A reactive clamp being retried.
             let mut pending_clamp: Option<PendingEffortClamp> = None;
             let (result, sent_at) = loop {
@@ -4674,6 +4700,11 @@ impl<'a> Engine<'a> {
                         status,
                         Some(StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY)
                     )
+                    // A refused speed tier says nothing about the clamp: the
+                    // speed retry below keeps it.
+                    && !(speed::carries_speed_field(&attempt_body, p.dialect)
+                        && speed::names_speed(text)
+                        && !names_reasoning_effort(text, &extract_error_message(text)))
                 {
                     proactive_live = false;
                     self.state
@@ -4791,6 +4822,29 @@ impl<'a> Engine<'a> {
                     // router added: the client's own betas only.
                     key_beta = self.ctx.anthropic_beta.clone();
                     headers = auth_headers(p, key.as_deref(), key_beta.as_deref());
+                    self.note_outbound_json(
+                        TransportKind::Api,
+                        p.dialect,
+                        &target.upstream_model,
+                        key_beta.as_deref(),
+                        &attempt_body,
+                    );
+                    continue;
+                }
+                if let Err((ErrorKind::Invalid, Some(StatusCode::BAD_REQUEST), _, text)) = &result
+                    && may_drop_default_tier
+                    && speed::names_service_tier(text)
+                {
+                    may_drop_default_tier = false;
+                    tracing::info!(
+                        provider = %p.id,
+                        model = %target.upstream_model,
+                        "upstream refused service_tier \"default\"; retrying this key once without it"
+                    );
+                    let mut retry = Value::clone(&attempt_body);
+                    speed::set_speed_field(&mut retry, p.dialect, None);
+                    attempt_body = Cow::Owned(retry);
+                    payload = attempt_body.to_string().into_bytes();
                     self.note_outbound_json(
                         TransportKind::Api,
                         p.dialect,
@@ -5180,10 +5234,17 @@ impl<'a> Engine<'a> {
             // account). Not a web search's: nobody has shown they report the
             // account's general windows.
             // A 429 to an attempt that sent a speed is about that speed's
-            // own limit (retried once at standard below): its quota headers
-            // say nothing about the account at standard.
+            // own limit when it is retried once at standard below: its quota
+            // headers then say nothing about the account at standard. One
+            // that is not retried (a credit 429) keeps its headers.
             let speed_429 = may_downgrade_speed
-                && matches!(&sent, Sent::Status(st, _, _) if *st == StatusCode::TOO_MANY_REQUESTS);
+                && matches!(&sent, Sent::Status(st, h, text)
+                if *st == StatusCode::TOO_MANY_REQUESTS
+                    && speed::refuses_speed(
+                        self.status_kind(&target, *st, h, text, &[]),
+                        Some(*st),
+                        text,
+                    ));
             let hdrs = match &sent {
                 _ if search || speed_429 => None,
                 Sent::Ok(r) => Some(r.headers().clone()),

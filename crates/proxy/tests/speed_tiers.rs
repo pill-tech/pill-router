@@ -1,9 +1,10 @@
 //! Speed tiers on the data plane: a requested speed reaches each upstream in
 //! its own field (OpenAI `service_tier`, Anthropic `speed` plus the fast mode
 //! beta, a Codex account's own catalog tier), a requested standard is sent
-//! only to OpenAI API providers (as `default`), a 400 about the tier or a
-//! 429 to it is retried once at standard on the same target (without the
-//! router's fast mode beta), and every reply to a request that asked for a
+//! only to OpenAI API providers (as `default`, dropped once on a 400 naming
+//! `service_tier`), a 400 about the tier or a non-credit 429 to it is
+//! retried once at standard on the same target (without the router's fast
+//! mode beta), and every reply to a request that asked for a
 //! speed says which one it ran at (`x-pill-router-speed`, plus
 //! `speed_downgraded` when it ran slower).
 
@@ -18,12 +19,13 @@ use common::*;
 use pill_router_core::catalog::{
     DiscoveredModel, DiscoveredSourceKind, SPEED_WIRE_DEFAULT, SpeedTier,
 };
+use pill_router_core::quota::{BucketKey, BucketKind};
 use pill_router_core::{CoreResult, CredentialRefresher, OAuthCredential, SubscriptionProvider};
 use pill_router_proxy::BreakerState;
 use pill_router_proxy::speed::{ANTHROPIC_FAST_MODE_BETA, HEADER_SPEED, SPEED_DOWNGRADED};
 use serde_json::{Value, json};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
 const GPT: &str = "gpt-x";
 const CLAUDE: &str = "claude-opus-5-5";
@@ -36,6 +38,8 @@ const LISTED_CLAUDE: &str = "claude-sonnet-5";
 const SEAT_CLAUDE: &str = "claude-fable-5-2";
 /// An OpenAI chat model on a provider enforcing `service_tier`.
 const ENFORCED: &str = "gpt-enforced";
+/// A model on an OpenAI Responses API provider.
+const RESP: &str = "gpt-resp";
 const REASON: &str = "x-pill-router-route-switch-reason";
 
 fn completion() -> Value {
@@ -75,17 +79,24 @@ enum Mode {
     Limit = 2,
     /// A 429 to every body, speed or not.
     LimitAll = 3,
+    /// A 400 naming the field to any body carrying `service_tier` (even
+    /// `default`) or `speed`: a provider that takes no tier at all.
+    RejectAnyTier = 4,
+    /// A credit 429 (with unified headers reporting 42% of the five-hour
+    /// window used).
+    Credit = 5,
 }
 
 /// One mock for every upstream (`mode` decides how speeds fare). While
-/// `unauth_once` is set, the next request gets a 401 and clears it.
+/// `unauth_at` is `n > 0`, the `n`th next request gets a 401.
 struct Mock {
     base: String,
     chat: Recorder,
     messages: Recorder,
     codex: Recorder,
+    responses: Recorder,
     mode: Arc<AtomicU8>,
-    unauth_once: Arc<AtomicBool>,
+    unauth_at: Arc<AtomicUsize>,
 }
 
 impl Mock {
@@ -99,6 +110,37 @@ fn speed_400(field: &str) -> Value {
         "message": format!("Unsupported value for {field} on this model."),
         "type": "invalid_request_error"
     }})
+}
+
+fn credit_429() -> axum::response::Response {
+    let reset = (chrono::Utc::now() + chrono::Duration::hours(3)).timestamp();
+    let mut r = json_resp(
+        429,
+        json!({"type": "error", "error": {"type": "rate_limit_error", "message": "Your credit balance is too low"}}),
+    );
+    for (k, v) in [
+        ("anthropic-ratelimit-unified-status", "allowed".to_string()),
+        ("anthropic-ratelimit-unified-5h-utilization", "0.42".into()),
+        ("anthropic-ratelimit-unified-5h-reset", reset.to_string()),
+    ] {
+        r.headers_mut().insert(k, v.parse().unwrap());
+    }
+    r
+}
+
+fn responses_reply(v: &Value) -> axum::response::Response {
+    if v["stream"] == true {
+        return sse(codex_sse());
+    }
+    json_resp(
+        200,
+        json!({
+            "id": "resp_ok", "object": "response", "status": "completed", "model": RESP,
+            "output": [{"type": "message", "role": "assistant",
+                "content": [{"type": "output_text", "text": "ok"}]}],
+            "usage": {"input_tokens": 3, "output_tokens": 1}
+        }),
+    )
 }
 
 fn limited_429() -> axum::response::Response {
@@ -134,34 +176,43 @@ fn speed_field(v: &Value) -> Option<&'static str> {
 }
 
 async fn mock() -> Mock {
-    let (chat, messages, codex) = (
+    let (chat, messages, codex, responses) = (
+        Recorder::default(),
         Recorder::default(),
         Recorder::default(),
         Recorder::default(),
     );
     let mode = Arc::new(AtomicU8::new(Mode::Serve as u8));
-    let unauth_once = Arc::new(AtomicBool::new(false));
-    let route = |rec: Recorder, reply: fn() -> axum::response::Response| {
+    let unauth_at = Arc::new(AtomicUsize::new(0));
+    let route = |rec: Recorder, reply: fn(&Value) -> axum::response::Response| {
         let mode = mode.clone();
-        let unauth_once = unauth_once.clone();
+        let unauth_at = unauth_at.clone();
         post(move |h: HeaderMap, b: Bytes| {
             let rec = rec.clone();
             let mode = mode.clone();
-            let unauth_once = unauth_once.clone();
+            let unauth_at = unauth_at.clone();
             async move {
                 rec.record(&h, &b);
-                if unauth_once.swap(false, Ordering::SeqCst) {
-                    return json_resp(
-                        401,
-                        json!({"type": "error", "error": {"type": "authentication_error", "message": "token expired"}}),
-                    );
+                let n = unauth_at.load(Ordering::SeqCst);
+                if n > 0 {
+                    unauth_at.store(n - 1, Ordering::SeqCst);
+                    if n == 1 {
+                        return json_resp(
+                            401,
+                            json!({"type": "error", "error": {"type": "authentication_error", "message": "token expired"}}),
+                        );
+                    }
                 }
                 let v: Value = serde_json::from_slice(&b).unwrap_or(Value::Null);
                 let field = speed_field(&v);
-                match (mode.load(Ordering::SeqCst), field) {
-                    (1, Some(f)) => json_resp(400, speed_400(f)),
-                    (2, Some(_)) | (3, _) => limited_429(),
-                    _ => reply(),
+                let any_tier = ["service_tier", "speed"]
+                    .into_iter()
+                    .find(|f| v.get(f).is_some());
+                match (mode.load(Ordering::SeqCst), field, any_tier) {
+                    (1, Some(f), _) | (4, _, Some(f)) => json_resp(400, speed_400(f)),
+                    (2, Some(_), _) | (3, _, _) => limited_429(),
+                    (5, Some(_), _) => credit_429(),
+                    _ => reply(&v),
                 }
             }
         })
@@ -169,23 +220,25 @@ async fn mock() -> Mock {
     let app = Router::new()
         .route(
             "/v1/chat/completions",
-            route(chat.clone(), || json_resp(200, completion())),
+            route(chat.clone(), |_| json_resp(200, completion())),
         )
         .route(
             "/v1/messages",
-            route(messages.clone(), || sse(anthropic_text_sse("ok"))),
+            route(messages.clone(), |_| sse(anthropic_text_sse("ok"))),
         )
         .route(
             "/backend-api/codex/responses",
-            route(codex.clone(), || sse(codex_sse())),
-        );
+            route(codex.clone(), |_| sse(codex_sse())),
+        )
+        .route("/v1/responses", route(responses.clone(), responses_reply));
     Mock {
         base: spawn(app).await,
         chat,
         messages,
         codex,
+        responses,
         mode,
-        unauth_once,
+        unauth_at,
     }
 }
 
@@ -246,6 +299,13 @@ fn harness(m: &Mock) -> Harness {
         failure_threshold = 1
         cooldown_secs = 30
         [[api_providers]]
+        id = "or"
+        dialect = "openai_responses"
+        base_url = "{base}/v1"
+        [api_providers.breaker]
+        failure_threshold = 1
+        cooldown_secs = 30
+        [[api_providers]]
         id = "oe"
         dialect = "openai_chat"
         base_url = "{base}/v1"
@@ -257,6 +317,10 @@ fn harness(m: &Mock) -> Harness {
         base_url = "{base}/v1"
         [api_providers.transforms]
         enforce_service_tier = "default"
+        [[models]]
+        model = "{RESP}"
+        [[models.tiers]]
+        target = {{ kind = "api_provider_pool", providers = ["or"] }}
         [[models]]
         model = "{ENFORCED}"
         [[models.tiers]]
@@ -297,6 +361,7 @@ fn harness(m: &Mock) -> Harness {
     h.add_key("an", "sk-test-key-0002");
     h.add_key("oe", "sk-test-key-0003");
     h.add_key("od", "sk-test-key-0004");
+    h.add_key("or", "sk-test-key-0005");
     h.db.upsert_account("cx", SubscriptionProvider::Codex, "", "active")
         .unwrap();
     let cred = OAuthCredential {
@@ -832,9 +897,34 @@ async fn a_claude_code_seat_gets_fast_mode_once_across_a_sign_in_and_a_downgrade
     assert_eq!(fast_betas(&up), 1, "{up:?}");
     assert_eq!(header(&hd, HEADER_SPEED), Some("fast"));
 
+    // A 401 to the router's own fast mode beta (the client sent none): the
+    // re-sign-in adds it again, once.
+    m.unauth_at.store(1, Ordering::SeqCst);
+    let before = m.messages.count();
+    let (st, hd, body) = h
+        .post(
+            "/v1/chat/completions",
+            chat_req(SEAT_CLAUDE, Some("priority")),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(refresher.forced.load(Ordering::SeqCst), 1);
+    assert_eq!(m.messages.count(), before + 2);
+    let heads = m.messages.headers.lock().clone();
+    assert_eq!(
+        header(&heads[before + 1], "authorization"),
+        Some("Bearer at-oauth-test-0003")
+    );
+    for hd in &heads[before..] {
+        assert_eq!(fast_betas(hd), 1, "{hd:?}");
+        assert!(beta_of(hd).contains("oauth-2025-04-20"), "{hd:?}");
+    }
+    assert_eq!(m.messages.last_body()["speed"], "fast");
+    assert_eq!(header(&hd, HEADER_SPEED), Some("fast"));
+
     // The client's own fast mode beta, then a 401: the re-sign-in keeps the
     // beta, still once.
-    m.unauth_once.store(true, Ordering::SeqCst);
+    m.unauth_at.store(1, Ordering::SeqCst);
     let before = m.messages.count();
     let (st, hd, body) = h
         .post_with(
@@ -844,7 +934,7 @@ async fn a_claude_code_seat_gets_fast_mode_once_across_a_sign_in_and_a_downgrade
         )
         .await;
     assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
-    assert_eq!(refresher.forced.load(Ordering::SeqCst), 1);
+    assert_eq!(refresher.forced.load(Ordering::SeqCst), 2);
     assert_eq!(m.messages.count(), before + 2);
     let heads = m.messages.headers.lock().clone();
     assert_eq!(
@@ -873,6 +963,35 @@ async fn a_claude_code_seat_gets_fast_mode_once_across_a_sign_in_and_a_downgrade
     assert!(m.messages.last_body().get("speed").is_none());
     assert_eq!(fast_betas(&last), 0, "{last:?}");
     assert!(beta_of(&last).contains("oauth-2025-04-20"), "{last:?}");
+    assert_eq!(header(&hd, HEADER_SPEED), Some("standard"));
+    assert_eq!(header(&hd, REASON), Some(SPEED_DOWNGRADED));
+
+    // Refused, then a 401 to the standard retry: the re-sign-in does not
+    // bring the router's beta back.
+    m.unauth_at.store(2, Ordering::SeqCst);
+    let before = m.messages.count();
+    let (st, hd, body) = h
+        .post(
+            "/v1/chat/completions",
+            chat_req(SEAT_CLAUDE, Some("priority")),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(refresher.forced.load(Ordering::SeqCst), 3);
+    assert_eq!(m.messages.count(), before + 3);
+    let heads = m.messages.headers.lock().clone();
+    let bodies = m.messages.bodies.lock().clone();
+    assert_eq!(fast_betas(&heads[before]), 1);
+    assert_eq!(bodies[before]["speed"], "fast");
+    for i in [before + 1, before + 2] {
+        assert_eq!(fast_betas(&heads[i]), 0, "{:?}", heads[i]);
+        assert!(bodies[i].get("speed").is_none(), "{}", bodies[i]);
+    }
+    assert_eq!(
+        header(&heads[before + 2], "authorization"),
+        Some("Bearer at-oauth-test-0003")
+    );
+    assert!(beta_of(&heads[before + 2]).contains("oauth-2025-04-20"));
     assert_eq!(header(&hd, HEADER_SPEED), Some("standard"));
     assert_eq!(header(&hd, REASON), Some(SPEED_DOWNGRADED));
 
@@ -905,4 +1024,130 @@ async fn a_claude_code_seat_gets_fast_mode_once_across_a_sign_in_and_a_downgrade
         .post("/v1/chat/completions", chat_req(SEAT_CLAUDE, None))
         .await;
     assert_eq!(st, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_refused_router_default_is_dropped_once_and_still_standard() {
+    let m = mock().await;
+    let h = harness(&m);
+    m.set(Mode::RejectAnyTier);
+    // An Anthropic client's standard and a Responses client's `default`, on
+    // a chat provider that takes no `service_tier` at all.
+    let anthropic = (
+        "/v1/messages",
+        json!({
+            "model": GPT, "max_tokens": 5, "speed": "standard",
+            "messages": [{"role": "user", "content": "hi"}]
+        }),
+    );
+    let responses = (
+        "/v1/responses",
+        json!({"model": GPT, "input": "hi", "service_tier": "default"}),
+    );
+    for (path, req) in [anthropic, responses] {
+        let before = m.chat.count();
+        let (st, hd, body) = h.post(path, req).await;
+        assert_eq!(
+            st,
+            StatusCode::OK,
+            "{path}: {}",
+            String::from_utf8_lossy(&body)
+        );
+        assert_eq!(m.chat.count(), before + 2, "{path}");
+        let bodies = m.chat.bodies.lock().clone();
+        assert_eq!(bodies[before]["service_tier"], "default", "{path}");
+        assert!(bodies[before + 1].get("service_tier").is_none(), "{path}");
+        assert_eq!(header(&hd, HEADER_SPEED), Some("standard"), "{path}");
+        assert_ne!(header(&hd, REASON), Some(SPEED_DOWNGRADED), "{path}");
+    }
+    // The refusal counted as no failure.
+    assert_eq!(h.state.pool.breaker_state("oa", GPT), BreakerState::Closed);
+    assert!(!api_locked(&h, "oa", GPT));
+
+    // An enforced `default` is the operator's: never dropped.
+    let before = m.chat.count();
+    let (st, hd, _) = h
+        .post(
+            "/v1/chat/completions",
+            chat_req(&format!("{ENFORCED}-default"), Some("default")),
+        )
+        .await;
+    assert_ne!(st, StatusCode::OK);
+    assert_eq!(m.chat.count(), before + 1);
+    assert!(hd.get(HEADER_SPEED).is_none());
+}
+
+#[tokio::test]
+async fn a_credit_429_to_a_fast_seat_attempt_keeps_its_quota_headers() {
+    let m = mock().await;
+    let h = harness(&m);
+    m.set(Mode::Credit);
+    let before = m.messages.count();
+    let (st, hd, _) = h
+        .post(
+            "/v1/chat/completions",
+            chat_req(SEAT_CLAUDE, Some("priority")),
+        )
+        .await;
+    assert_ne!(st, StatusCode::OK);
+    // Not a speed refusal: no standard retry, and its headers count.
+    assert_eq!(m.messages.count(), before + 1);
+    assert_eq!(m.messages.last_body()["speed"], "fast");
+    assert!(hd.get(HEADER_SPEED).is_none());
+    let q = h.router.quotas().get("cc").expect("headers applied");
+    let b = q
+        .bucket(&BucketKey::new(BucketKind::FiveHour))
+        .expect("five-hour window");
+    assert!((b.used_pct - 42.0).abs() < 1e-6, "{}", b.used_pct);
+}
+
+#[tokio::test]
+async fn a_responses_api_provider_gets_each_speed_in_service_tier() {
+    let m = mock().await;
+    let h = harness(&m);
+    // A chat client's priority and an Anthropic client's fast, translated.
+    let (st, hd, body) = h
+        .post("/v1/chat/completions", chat_req(RESP, Some("priority")))
+        .await;
+    assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(m.responses.last_body()["service_tier"], "priority");
+    assert_eq!(header(&hd, HEADER_SPEED), Some("fast"));
+    let (st, hd, body) = h
+        .post("/v1/messages", messages_req(RESP, Some("fast"), false))
+        .await;
+    assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(m.responses.last_body()["service_tier"], "priority");
+    assert!(m.responses.last_body().get("speed").is_none());
+    assert_eq!(header(&hd, HEADER_SPEED), Some("fast"));
+    // Its own wire's flex goes through; standard is sent as `default`.
+    for (asked, sent, used) in [
+        ("flex", "flex", "flex"),
+        ("standard", "default", "standard"),
+    ] {
+        let (st, hd, body) = h
+            .post(
+                "/v1/responses",
+                json!({"model": RESP, "input": "hi", "service_tier": asked}),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        assert_eq!(m.responses.last_body()["service_tier"], sent, "{asked}");
+        assert_eq!(header(&hd, HEADER_SPEED), Some(used), "{asked}");
+    }
+    // Refused: one retry without the field, reported as a downgrade.
+    m.set(Mode::Reject);
+    let before = m.responses.count();
+    let (st, hd, body) = h
+        .post(
+            "/v1/responses",
+            json!({"model": RESP, "input": "hi", "service_tier": "priority"}),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(m.responses.count(), before + 2);
+    assert!(m.responses.last_body().get("service_tier").is_none());
+    assert_eq!(header(&hd, HEADER_SPEED), Some("standard"));
+    assert_eq!(header(&hd, REASON), Some(SPEED_DOWNGRADED));
+    assert_eq!(h.state.pool.breaker_state("or", RESP), BreakerState::Closed);
+    assert!(!api_locked(&h, "or", RESP));
 }

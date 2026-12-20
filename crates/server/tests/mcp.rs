@@ -411,6 +411,27 @@ async fn every_control_tool_works_and_never_leaks_secrets() {
     assert!(v.get("default_speed").is_none(), "{v}");
     let cleared = h.services.config.current().route("fast").unwrap().clone();
     assert!(cleared.speeds.is_empty() && cleared.default_speed.is_none());
+    // `[]` clears a list (and the default it held) the same way.
+    let (t, (err, v)) = call(
+        "model_route_set",
+        json!({"model": "fast", "aliases": ["f"], "tiers": tiers,
+               "speeds": ["standard", "fast"], "default_speed": "fast"}),
+    )
+    .await;
+    transcript += &t;
+    assert!(!err, "{t}");
+    assert_eq!(v["speeds"], json!(["standard", "fast"]));
+    let (t, (err, v)) = call(
+        "model_route_set",
+        json!({"model": "fast", "aliases": ["f"], "tiers": tiers, "speeds": []}),
+    )
+    .await;
+    transcript += &t;
+    assert!(!err, "{t}");
+    assert!(v.get("speeds").is_none(), "{v}");
+    assert!(v.get("default_speed").is_none(), "{v}");
+    let cleared = h.services.config.current().route("fast").unwrap().clone();
+    assert!(cleared.speeds.is_empty() && cleared.default_speed.is_none());
 
     let (t, (err, v)) = call(
         "api_provider_upsert",
