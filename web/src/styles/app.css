@@ -3176,6 +3176,12 @@ pre.snippet {
   min-width: 0;
   overflow-wrap: anywhere;
 }
+.drw-kv dd.drw-ml {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+}
 .spark {
   display: block;
   width: 160px;

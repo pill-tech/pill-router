@@ -2,7 +2,21 @@ import { useRef, useState } from "react"
 import { Drawer, DrawerBackdrop, DrawerClose, DrawerContent, DrawerDescription, DrawerTitle } from "@ui-sdk/react/drawer"
 import { Toggle } from "@ui-sdk/react/toggle"
 import { ApiError, del, errorMessage, patch, post } from "../api/client"
-import type { Account, AccountCapacity, AccountHealth, HealthProbe, PlanDetails, ProbeResult, QuotaBucket, RoutingPriority, UsageResponse, UsageSeries, UsageTotals } from "../api/types"
+import type {
+  Account,
+  AccountCapacity,
+  AccountHealth,
+  HealthProbe,
+  ModelLockClear,
+  ModelQuotaLock,
+  PlanDetails,
+  ProbeResult,
+  QuotaBucket,
+  RoutingPriority,
+  UsageResponse,
+  UsageSeries,
+  UsageTotals,
+} from "../api/types"
 import { PLAN_NOT_INCLUDED, PRIORITY_WORD, healthCap, isExcluded, isResting, isStale, servesNothing, shortFill, weekFill, type BarFill } from "../lib/capacity"
 import {
   HEALTH_STATE_WORD,
@@ -281,6 +295,45 @@ function HealthSection({ account, now }: { account: Account; now: number }) {
   )
 }
 
+/** One locked model of the account; a lock that only lifts on its own schedule can be cleared by hand. */
+function ModelLockRow({ account, lock, now }: { account: Account; lock: ModelQuotaLock; now: number }) {
+  const [busy, setBusy] = useState(false)
+  // Set at once on a click, before the button re-renders disabled: a second click never sends a second clear.
+  const inFlight = useRef(false)
+  const name = account.label || account.id
+  const clear = async () => {
+    if (inFlight.current) return
+    inFlight.current = true
+    setBusy(true)
+    try {
+      const r = await run(() => post<ModelLockClear>(`/api/accounts/${encodeURIComponent(account.id)}/model-locks/clear`, { model: lock.model }))
+      if (r?.cleared) notifyOk(`${name} can try ${lock.model} again`)
+      if (r) invalidate()
+    } finally {
+      inFlight.current = false
+      setBusy(false)
+    }
+  }
+  return (
+    <div>
+      <dt>Model locked</dt>
+      <dd className="drw-ml">
+        <span>
+          <span className="mono" translate="no">
+            {lock.model}
+          </span>{" "}
+          <span className="num mu">for {until(lock.until, now)}</span>
+        </span>
+        {lock.kind === "hard" ? (
+          <Button className="btn btn-sm" aria-label={`Clear the lock on ${lock.model} for ${name}`} disabled={busy} onClick={() => void clear()}>
+            Clear
+          </Button>
+        ) : null}
+      </dd>
+    </div>
+  )
+}
+
 function Sparkline({ values, label }: { values: number[]; label: string }) {
   const max = Math.max(...values, 0)
   if (values.length < 2 || max <= 0) return null
@@ -433,15 +486,7 @@ export function AccountDrawer({
                 </div>
               ) : null}
               {(a.model_locks ?? []).map((l) => (
-                <div key={`ml-${l.model}`}>
-                  <dt>Model locked</dt>
-                  <dd>
-                    <span className="mono" translate="no">
-                      {l.model}
-                    </span>{" "}
-                    <span className="num mu">for {until(l.until, now)}</span>
-                  </dd>
-                </div>
+                <ModelLockRow key={`ml-${l.model}`} account={a} lock={l} now={now} />
               ))}
               {a.last_error ? (
                 <div>

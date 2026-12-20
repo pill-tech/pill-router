@@ -37,6 +37,13 @@ export interface ModelQuotaLock extends QuotaLock {
   model: string
 }
 
+/** `POST /api/accounts/{id}/model-locks/clear`: whether a lock was cleared, and the account as it now stands. */
+export interface ModelLockClear {
+  cleared: boolean
+  model: string
+  account: Account
+}
+
 export type GrantScope = { type: "all_models" } | { type: "scoped"; value: string }
 
 export interface AccountGrant {
