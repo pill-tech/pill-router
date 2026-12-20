@@ -4,8 +4,10 @@ use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
+use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::net::SocketAddr;
+use std::sync::Arc;
 use tower::ServiceExt;
 
 use pill_router::app::{Services, bootstrap, build_router};
@@ -56,6 +58,75 @@ pub async fn mock_openai_upstream() -> SocketAddr {
         axum::serve(listener, app).await.unwrap();
     });
     addr
+}
+
+/// Mock Anthropic OAuth endpoints (token, usage, profile) for sign-in and
+/// plan polling. `tier` is the profile's rate-limit tier; `None` makes the
+/// profile endpoint fail.
+pub async fn mock_anthropic(tier: Arc<Mutex<Option<String>>>) -> String {
+    let app = axum::Router::new()
+        .route(
+            "/oauth/token",
+            axum::routing::post(|| async {
+                axum::Json(json!({
+                    "access_token": "at-signin-test",
+                    "refresh_token": "rt-signin-test",
+                    "expires_in": 3600
+                }))
+            }),
+        )
+        .route(
+            "/api/oauth/usage",
+            axum::routing::get(|| async {
+                axum::Json(json!({
+                    "five_hour": {"utilization": 5, "resets_at": "2030-01-01T05:00:00Z"},
+                    "seven_day": {"utilization": 20, "resets_at": "2030-01-07T00:00:00Z"}
+                }))
+            }),
+        )
+        .route(
+            "/api/oauth/profile",
+            axum::routing::get(move || {
+                let tier = tier.lock().clone();
+                async move {
+                    match tier {
+                        Some(t) => (
+                            axum::http::StatusCode::OK,
+                            axum::Json(json!({"organization": {"rate_limit_tier": t}})),
+                        ),
+                        None => (
+                            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                            axum::Json(json!({"error": "unavailable"})),
+                        ),
+                    }
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    format!("http://{addr}")
+}
+
+/// Point the Claude Code sign-in and plan polling at a fresh
+/// [`mock_anthropic`]; returns its profile tier switch.
+pub async fn with_mock(h: &Harness) -> Arc<Mutex<Option<String>>> {
+    let tier = Arc::new(Mutex::new(Some("default_claude_max_5x".to_string())));
+    let base = mock_anthropic(tier.clone()).await;
+    h.services
+        .config
+        .update(|c| {
+            c.pollers.anthropic_base_url = base.clone();
+            c.signin.claude_code = Some(pill_router_core::config::SigninProviderConfig {
+                token_url: Some(format!("{base}/oauth/token")),
+                ..Default::default()
+            });
+            Ok(())
+        })
+        .unwrap();
+    tier
 }
 
 pub async fn harness() -> Harness {

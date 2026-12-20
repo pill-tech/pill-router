@@ -1506,10 +1506,10 @@ impl SigninManager {
                 // The fresh credential lifts the sign-in block and any quota lock.
                 self.pool.quotas().set_flags(account_id, Some(false), None);
                 self.pool.locks().clear(&account_key(account_id));
-                // A new plan may include models the old one refused.
-                self.pool
-                    .locks()
-                    .clear_prefix(&format!("{}:", account_key(account_id)));
+                // A new plan may include models the old one refused, and a
+                // wildcard name cached as unknown while it refused them is
+                // asked again.
+                self.pool.clear_account_model_locks(account_id);
                 account
             }
             None => {

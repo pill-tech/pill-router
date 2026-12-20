@@ -354,8 +354,9 @@ impl QuotaLockTable {
     /// Clear every lock and streak whose key starts with `prefix`, such as
     /// all of one account's per-model locks (`acct:{id}:`). Observers see a
     /// [`LockChange::Cleared`] per lock removed, then one
-    /// [`LockChange::PrefixCleared`].
-    pub fn clear_prefix(&self, prefix: &str) {
+    /// [`LockChange::PrefixCleared`]. Returns the keys of the locks removed,
+    /// sorted.
+    pub fn clear_prefix(&self, prefix: &str) -> Vec<String> {
         let mut removed = Vec::new();
         self.locks.write().retain(|k, l| {
             let keep = !k.starts_with(prefix);
@@ -372,6 +373,8 @@ impl QuotaLockTable {
             .collect();
         changes.push(LockChange::PrefixCleared { prefix });
         self.notify(&changes);
+        drop(changes);
+        removed.into_iter().map(|(k, _)| k).collect()
     }
 }
 

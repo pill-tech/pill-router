@@ -1299,6 +1299,10 @@ async fn chat_surfaces_refuse_a_fully_excluded_pool_at_plan_time() {
             ),
             ("/v1/responses", json!({"model": model, "input": "hi"})),
             (
+                "/v1/responses/compact",
+                json!({"model": model, "input": "hi"}),
+            ),
+            (
                 "/v1/messages",
                 json!({"model": model, "max_tokens": 64,
                        "messages": [{"role": "user", "content": "hi"}]}),
@@ -1390,4 +1394,126 @@ async fn chat_surfaces_refuse_a_fully_excluded_pool_at_plan_time() {
         "a harness session was opened"
     );
     assert!(pool.locks().get("acct:cc-1", pool.now()).is_none());
+}
+
+/// Exclude `model` on cc-1 (the only Claude Code account) and see the
+/// wildcard answer the cached 404 at plan time.
+async fn exclude_into_a_cached_404(h: &Harness, model: &str) {
+    use pill_router_core::routing::{HarnessRejection, LockKind};
+    let pool = &h.services.pool;
+    let (for_, excluded) = HarnessRejection::Excluded.lock();
+    pool.observe_rejection(
+        &format!("acct:cc-1:{model}"),
+        LockKind::Hard,
+        Some(for_),
+        None,
+        excluded,
+    );
+    let r = chat(h, model).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.text);
+    assert!(pool.catalog().is_negative(model, pool.now()));
+}
+
+/// A plan change lifts the account's exclusions and, with them, the cached
+/// 404 of the wildcard name they refused: the next request is served, well
+/// inside the negative cache's lifetime.
+#[tokio::test]
+async fn a_plan_change_lifts_the_cached_404_of_an_excluded_wildcard() {
+    let h = acp_harness().await;
+    add_harness_wildcard(&h, "lift-*");
+    let pool = h.services.pool.clone();
+    let model = "lift-wild-plan";
+    exclude_into_a_cached_404(&h, model).await;
+
+    let _watch = pill_router::lifecycle::spawn_plan_change_watch(&h.services.config, pool.clone());
+    h.services
+        .config
+        .update(|c| {
+            c.accounts
+                .iter_mut()
+                .find(|a| a.id == "cc-1")
+                .unwrap()
+                .plan_tier = "max_5x".into();
+            Ok(())
+        })
+        .unwrap();
+    // The watcher works in the background: wait (bounded) for the lift,
+    // never for a fixed time.
+    let key = format!("acct:cc-1:{model}");
+    let mut lifted = false;
+    for _ in 0..500 {
+        if pool.locks().get(&key, pool.now()).is_none() {
+            lifted = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(lifted, "the plan change never lifted the exclusion");
+    assert!(!pool.catalog().is_negative(model, pool.now()));
+
+    let r = chat(&h, model).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+}
+
+/// A re-sign-in clears the account's model locks and the cached 404 of the
+/// wildcard name an exclusion refused: the next request is served.
+#[tokio::test]
+async fn a_resignin_lifts_the_cached_404_of_an_excluded_wildcard() {
+    let h = acp_harness().await;
+    add_harness_wildcard(&h, "lift-*");
+    let tier = with_mock(&h).await;
+    // The plan stays as it was: only the sign-in lifts.
+    *tier.lock() = Some("default_claude_max_20x".into());
+    let pool = &h.services.pool;
+    let model = "lift-wild-signin";
+    exclude_into_a_cached_404(&h, model).await;
+
+    let start = send(
+        &h.app,
+        json_req(
+            "POST",
+            "/api/accounts/signin/start",
+            json!({"provider": "claude_code", "account_id": "cc-1", "label": ""}),
+            &[],
+        ),
+    )
+    .await;
+    assert_eq!(start.status, StatusCode::OK, "{}", start.text);
+    let state = start.body["auth_url"]
+        .as_str()
+        .unwrap()
+        .split(['?', '&'])
+        .find_map(|kv| kv.strip_prefix("state="))
+        .unwrap()
+        .to_string();
+    let done = send(
+        &h.app,
+        json_req(
+            "POST",
+            "/api/accounts/signin/complete",
+            json!({"flow_id": start.body["flow_id"], "input": format!("code1#{state}")}),
+            &[],
+        ),
+    )
+    .await;
+    assert_eq!(done.status, StatusCode::OK, "{}", done.text);
+    assert_eq!(done.body["result"]["account_id"], "cc-1", "{}", done.text);
+    assert_eq!(
+        h.services
+            .config
+            .current()
+            .account("cc-1")
+            .unwrap()
+            .plan_tier,
+        "max_20x"
+    );
+    assert!(
+        pool.locks()
+            .get(&format!("acct:cc-1:{model}"), pool.now())
+            .is_none()
+    );
+    assert!(!pool.catalog().is_negative(model, pool.now()));
+
+    let r = chat(&h, model).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
 }

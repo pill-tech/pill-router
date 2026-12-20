@@ -736,6 +736,7 @@ impl ModelPoolRouter {
                     model = %canonical,
                     "account lists the model again; lifting its exclusion"
                 );
+                self.evict_lifted(canonical);
                 lifted += 1;
             }
         }
@@ -756,10 +757,34 @@ impl ModelPoolRouter {
                 .locks
                 .clear_if(&key, |l| l.reason == HARNESS_MODEL_EXCLUDED)
             {
+                self.evict_lifted(&key[prefix.len()..]);
                 lifted += 1;
             }
         }
         lifted
+    }
+
+    /// Clear every per-model lock on `account_id` (`acct:{id}:*`), whatever
+    /// its reason: a fresh sign-in, so every model the old credential
+    /// refused gets a fresh look. The account-wide lock is left alone.
+    /// Returns how many it cleared.
+    pub fn clear_account_model_locks(&self, account_id: &str) -> usize {
+        let prefix = format!("{}:", account_key(account_id));
+        let cleared = self.locks.clear_prefix(&prefix);
+        for key in &cleared {
+            self.evict_lifted(&key[prefix.len()..]);
+        }
+        cleared.len()
+    }
+
+    /// Drop `model` from the negative cache once a lock refusing it on an
+    /// account is lifted: a wildcard miss cached while the pair was refused
+    /// would otherwise keep answering 404 until it ran out, though the
+    /// account may serve the name now.
+    fn evict_lifted(&self, model: &str) {
+        if self.catalog.evict_negative(model) {
+            tracing::debug!(model = %model, "lock lifted; dropping the cached unknown model");
+        }
     }
 
     /// Lift the learned model exclusions of every account whose plan tier
@@ -3031,6 +3056,9 @@ mod tests {
         lock(&account_model_key("a", "short"), HARNESS_MODEL_REJECTED);
         lock(&account_model_key("b", "flash-alias"), excluded);
         let listed_at = r.now();
+        for name in ["flash-alias", "gemini-pro-x", "other", "short"] {
+            r.catalog().record_negative(name, r.now(), 600);
+        }
         clock.advance(Duration::seconds(5));
         // Refused again after the listing was asked for: newer evidence.
         lock(&account_model_key("a", "late"), excluded);
@@ -3060,6 +3088,12 @@ mod tests {
         assert!(held(&account_model_key("a", "late")));
         // Another account's exclusion of the same model is its own.
         assert!(held(&account_model_key("b", "flash-alias")));
+        // A lifted name leaves the negative cache; a kept one stays in it.
+        let negative = |m: &str| r.catalog().is_negative(m, r.now());
+        assert!(!negative("flash-alias"));
+        assert!(!negative("gemini-pro-x"));
+        assert!(negative("other"));
+        assert!(negative("short"));
         // Nothing excluded: nothing to do.
         assert_eq!(r.lift_listed_exclusions(&c, "a", ["nope"], r.now()), 0);
     }
@@ -3126,6 +3160,9 @@ mod tests {
         lock(&account_model_key("a", "m3"), HARNESS_MODEL_REJECTED);
         lock(&account_model_key("ab", "m1"), excluded);
         lock("acct:a", "weekly spent");
+        for name in ["m1", "m2", "m3"] {
+            r.catalog().record_negative(name, r.now(), 600);
+        }
         assert_eq!(r.lift_exclusions("a"), 2);
         let held = |key: &str| r.locks().get(key, r.now()).is_some();
         assert!(!held(&account_model_key("a", "m1")));
@@ -3133,7 +3170,41 @@ mod tests {
         assert!(held(&account_model_key("a", "m3")));
         assert!(held(&account_model_key("ab", "m1")));
         assert!(held("acct:a"));
+        // The lifted names leave the negative cache; the kept lock's stays.
+        let negative = |m: &str| r.catalog().is_negative(m, r.now());
+        assert!(!negative("m1"));
+        assert!(!negative("m2"));
+        assert!(negative("m3"));
         assert_eq!(r.lift_exclusions("a"), 0);
+    }
+
+    #[test]
+    fn clearing_an_accounts_model_locks_evicts_their_names_only() {
+        let (r, _) = router();
+        let (for_, excluded) = HarnessRejection::Excluded.lock();
+        let lock = |key: &str, reason: &str| {
+            r.observe_rejection(key, LockKind::Hard, Some(for_), None, reason)
+        };
+        lock(&account_model_key("a", "m1"), excluded);
+        lock(&account_model_key("a", "m2"), HARNESS_MODEL_REJECTED);
+        lock(&account_model_key("ab", "m3"), excluded);
+        lock("acct:a", "weekly spent");
+        for name in ["m1", "m2", "m3", "m4"] {
+            r.catalog().record_negative(name, r.now(), 600);
+        }
+        assert_eq!(r.clear_account_model_locks("a"), 2);
+        let held = |key: &str| r.locks().get(key, r.now()).is_some();
+        assert!(!held(&account_model_key("a", "m1")));
+        assert!(!held(&account_model_key("a", "m2")));
+        assert!(held(&account_model_key("ab", "m3")));
+        assert!(held("acct:a"));
+        let negative = |m: &str| r.catalog().is_negative(m, r.now());
+        assert!(!negative("m1"));
+        assert!(!negative("m2"));
+        // Another account's lock, or no lock at all: cached as before.
+        assert!(negative("m3"));
+        assert!(negative("m4"));
+        assert_eq!(r.clear_account_model_locks("a"), 0);
     }
 
     #[test]
