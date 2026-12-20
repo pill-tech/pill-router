@@ -618,23 +618,34 @@ async fn probes_never_hold_other_refreshes_and_background_passes_probe_hourly() 
 async fn a_failed_probe_is_retried_on_the_next_background_pass() {
     let e = ag_env(&["ag1"]);
     store(&e, "ag1");
-    // The probe server starts and logs `initialize` well within the 3 s
-    // budget, then holds `session/new` past it.
-    let methods = use_agy_probe(&e, HELIUM_LOG, &["--mock-ag-delay-ms", "10000"]);
+    // The probe server holds `session/new` until a release that never comes,
+    // so the first pass times out at its 3 s budget however fast or slow
+    // the server starts. Its evidence is the pass's own (the timeout and the
+    // failure count), not how far the server got before the budget ran
+    // out: a slow start may not have reached `initialize` yet.
+    let hold = hold_file(&e).display().to_string();
+    let methods = use_agy_probe(&e, HELIUM_LOG, &["--mock-ag-hold", &hold]);
     let sync = catalog_sync_with(&e, probe_only_poller(&e));
     sync.set_acp_source_timeout(std::time::Duration::from_secs(3));
     let s = sync.refresh_background().await;
+    assert!(s.refreshed_sources.is_empty(), "{s:?}");
     assert_eq!(s.errors.len(), 1, "{s:?}");
+    assert_eq!(s.errors[0].source_id, "ag1");
+    assert_eq!(
+        s.errors[0].message,
+        "the Antigravity server did not answer in time"
+    );
+    assert_eq!(sync.probe_failures("ag1"), 1);
     let spawned = || {
         methods_of(&methods)
             .iter()
             .filter(|m| *m == "initialize")
             .count()
     };
-    assert_eq!(spawned(), 1);
-    // A prompt server now (the methods log starts over).
+    // A prompt server now (the methods log starts over), with the
+    // production budget: it only bounds a probe that never answers.
     use_agy_probe(&e, HELIUM_LOG, &[]);
-    sync.set_acp_source_timeout(std::time::Duration::from_secs(20));
+    sync.set_acp_source_timeout(pill_router_acp::catalog_sync::ACP_SOURCE_TIMEOUT);
     let s = sync.refresh_background().await;
     assert!(s.errors.is_empty(), "{s:?}");
     assert_eq!(s.refreshed_sources.len(), 1, "{s:?}");
