@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use futures::stream::BoxStream;
 use pill_router_core::AccountConfig;
-use pill_router_core::routing::SessionKey;
+use pill_router_core::routing::{HarnessRejection, SessionKey};
 use thiserror::Error;
 
 use crate::canonical::{CanonicalRequest, ErrorKind, StreamEvent};
@@ -22,7 +22,16 @@ pub struct ExecContext {
     /// Model name the client asked for (canonical name or alias): the only
     /// model name client-facing messages and synthesized fields may carry.
     pub requested_model: String,
+    /// The canonical speed the client asked for
+    /// ([`requested_speed`](crate::speed::requested_speed)); `None`: none.
+    pub speed: Option<&'static str>,
+    /// Where the backend reports the speed the attempt runs at, once its
+    /// harness session is set up (left empty: standard).
+    pub speed_used: SpeedSlot,
 }
+
+/// The speed an attempt runs at, as its backend reports it.
+pub type SpeedSlot = std::sync::Arc<std::sync::OnceLock<&'static str>>;
 
 #[derive(Debug, Clone, Error, PartialEq)]
 pub enum ExecError {
@@ -47,9 +56,10 @@ pub enum ExecError {
     /// unknown). Scoped to the (account, model) pair: the proxy locks only
     /// that pair, fails over, and answers a client error when every target
     /// refused. The message is client-safe (it names only the model the
-    /// client asked for).
+    /// client asked for); the [`HarnessRejection`], read from the harness's
+    /// own words, says how long the pair is locked.
     #[error("model unsupported on this target: {0}")]
-    ModelUnsupported(String),
+    ModelUnsupported(String, HarnessRejection),
     /// The target is healthy but has no free slot right now (e.g. a harness
     /// account at its concurrent session limit): move on to the next target
     /// at once, without locking or penalising this one.
@@ -83,7 +93,7 @@ impl ExecError {
             ExecError::Fatal(_) | ExecError::Unsupported(_) | ExecError::MediaUnsupported(_) => {
                 ErrorKind::Other
             }
-            ExecError::Client(_) | ExecError::ModelUnsupported(_) => ErrorKind::Invalid,
+            ExecError::Client(_) | ExecError::ModelUnsupported(..) => ErrorKind::Invalid,
         }
     }
 }

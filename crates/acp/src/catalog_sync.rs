@@ -570,11 +570,14 @@ impl CatalogSync {
         let timeout = *self.source_timeout.lock();
         futures::stream::iter(sources)
             .map(|src| async move {
+                // Taken before the list is asked for: an exclusion the
+                // account earns while it is answering is newer evidence.
+                let asked_at = self.pool.now();
                 let listed = match tokio::time::timeout(timeout, self.list(cfg, &src)).await {
                     Ok(r) => r,
                     Err(_) => Err(format!("timed out after {}s", timeout.as_secs())),
                 };
-                let outcome = listed.and_then(|models| self.store_http(&src, models));
+                let outcome = listed.and_then(|models| self.store_http(&src, models, asked_at));
                 (src.kind(), src.id().to_string(), outcome)
             })
             .buffer_unordered(SYNC_CONCURRENCY)
@@ -584,16 +587,43 @@ impl CatalogSync {
 
     /// Store one HTTP source's list: it replaces the source's poll rows.
     /// Invalid ids are dropped before anything is replaced: a list with no
-    /// usable id (empty, or all garbage) keeps every row.
-    fn store_http(&self, src: &Source, models: Vec<DiscoveredEntry>) -> Stored {
+    /// usable id (empty, or all garbage) keeps every row. A subscription
+    /// account's stored list (Codex, Claude Code) lifts its learned
+    /// exclusions of the models it lists, installed at or before `asked_at`
+    /// ([`ModelPoolRouter::lift_listed_exclusions`]).
+    fn store_http(
+        &self,
+        src: &Source,
+        models: Vec<DiscoveredEntry>,
+        asked_at: DateTime<Utc>,
+    ) -> Stored {
         let now = self.pool.now();
+        let listed: Vec<String> = match src {
+            Source::Account(_) => models
+                .iter()
+                .map(|e| e.model_id.clone())
+                .filter(|id| pill_router_core::catalog::discovered_model_id_ok(id))
+                .collect(),
+            Source::Api(_) => Vec::new(),
+        };
         match self
             .pool
             .catalog()
             .replace_discovery(&self.db, src.kind(), src.id(), models, now)
         {
             Ok(0) => Err("listed no usable models".to_string()),
-            Ok(n) => Ok(n),
+            Ok(n) => {
+                if let Source::Account(a) = src {
+                    let cfg = self.config.current();
+                    self.pool.lift_listed_exclusions(
+                        &cfg,
+                        &a.id,
+                        listed.iter().map(String::as_str),
+                        asked_at,
+                    );
+                }
+                Ok(n)
+            }
             Err(e) => {
                 tracing::warn!(source = %src.id(), error = %e, "could not store discovered models");
                 Err("could not store the model list".to_string())
@@ -643,6 +673,8 @@ impl CatalogSync {
         let timeout = *self.acp_source_timeout.lock();
         futures::stream::iter(accounts)
             .map(|a| async move {
+                // A model exclusion this listing lifts must be older than it.
+                let asked_at = self.pool.now();
                 let listed: AcpListed =
                     match tokio::time::timeout(timeout, self.list_acp_account(&a)).await {
                         Ok(r) => r,
@@ -650,7 +682,9 @@ impl CatalogSync {
                     };
                 let outcome = match listed {
                     Ok(None) => None,
-                    Ok(Some(listed)) => Some(self.store_listed(&a, listed, self.pool.now())),
+                    Ok(Some(listed)) => {
+                        Some(self.store_listed(&a, listed, self.pool.now(), asked_at))
+                    }
                     Err(e) => Some(Err(e)),
                 };
                 match &outcome {
@@ -675,8 +709,16 @@ impl CatalogSync {
     /// Store what a probe listed for `a`: the server's own list replaces the
     /// account's poll rows (only when it gave one); the offered models are
     /// added or refreshed as passive rows, never removing anything. The
-    /// number of distinct usable ids it listed.
-    fn store_listed(&self, a: &AccountConfig, listed: ListedModels, now: DateTime<Utc>) -> Stored {
+    /// number of distinct usable ids it listed. Once stored, the account's
+    /// learned exclusions of listed models that predate `asked_at` (when
+    /// the probe started) are lifted.
+    fn store_listed(
+        &self,
+        a: &AccountConfig,
+        listed: ListedModels,
+        now: DateTime<Utc>,
+        asked_at: DateTime<Utc>,
+    ) -> Stored {
         let catalog = self.pool.catalog();
         let kind = DiscoveredSourceKind::Subscription;
         let ids: std::collections::BTreeSet<String> = listed
@@ -702,6 +744,9 @@ impl CatalogSync {
         if ids.is_empty() {
             return Err("listed no usable models".to_string());
         }
+        let cfg = self.config.current();
+        self.pool
+            .lift_listed_exclusions(&cfg, &a.id, ids.iter().map(String::as_str), asked_at);
         Ok(ids.len())
     }
 
@@ -1243,7 +1288,8 @@ fn note_unknown_speed(token: &str) -> bool {
 
 /// A Codex model's speed tiers and default speed, from `service_tiers[]`
 /// (`{id}`: the id is the wire value), the deprecated
-/// `additional_speed_tiers[]` (names: `fast` is sent as `priority`) and
+/// `additional_speed_tiers[]` (names: `fast` is sent as `priority`;
+/// `ultrafast` only counts from `service_tiers`) and
 /// `default_service_tier`. Any listed tier also means `standard` is offered
 /// (stored with the [`SPEED_WIRE_DEFAULT`] sentinel, never sent: a standard
 /// request omits `service_tier`), and with no catalog default the model
@@ -1282,6 +1328,10 @@ fn codex_speeds(m: &Value) -> (Vec<SpeedTier>, Option<String>) {
         match name.as_str() {
             "fast" => tiers.push(SpeedTier::new("fast", "priority")),
             "flex" => tiers.push(SpeedTier::new("flex", "flex")),
+            // Codex lists `ultrafast` in both fields, and only sends a tier
+            // `service_tiers` lists (`ModelInfo::supports_service_tier`):
+            // that entry decides, so the deprecated name adds nothing.
+            "ultrafast" => {}
             _ => {
                 note_unknown_speed(&name);
             }
@@ -1811,6 +1861,32 @@ mod tests {
             );
             assert_eq!(e.default_speed, None, "{}", e.model_id);
         }
+    }
+
+    #[test]
+    fn codex_ultrafast_comes_from_service_tiers_never_the_deprecated_field() {
+        // As Codex lists it (gpt-6-astra): both fields name ultrafast.
+        let m = parse_codex_models(&json!({"models": [
+            {"slug": "gpt-9-uf", "additional_speed_tiers": ["fast", "ultrafast"],
+             "service_tiers": [{"id": "priority"}, {"id": "ultrafast"}]},
+            // Only the deprecated field: Codex would never send it.
+            {"slug": "gpt-9-uf-legacy", "additional_speed_tiers": ["fast", "ultrafast"]}
+        ]}));
+        let t = SpeedTier::new;
+        assert_eq!(
+            m[0].speeds,
+            [
+                t("standard", "default"),
+                t("fast", "priority"),
+                t("ultrafast", "ultrafast")
+            ]
+        );
+        assert_eq!(
+            m[1].speeds,
+            [t("standard", "default"), t("fast", "priority")]
+        );
+        // Known, so never logged as an unknown tier.
+        assert!(note_unknown_speed("ultrafast"));
     }
 
     #[test]

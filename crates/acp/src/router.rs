@@ -34,9 +34,9 @@ use pill_router_core::modality::PromptCaps;
 use pill_router_core::pricing::{reference_pricing, token_cost_usd};
 use pill_router_core::quota::{AccountQuota, BucketKind, SCOPED_FALLBACK_GENERAL_FULL_PCT};
 use pill_router_core::routing::{
-    Candidate, HARNESS_MODEL_REJECT_LOCK_SECS, HARNESS_MODEL_REJECTED, LockKind, ModelPoolRouter,
-    PlannedTierKind, RouteError, SessionGuard, SessionKey, SessionKeySource,
-    TRANSIENT_ESCALATION_THRESHOLD, account_key, account_model_key, skip_is_harness_rejection,
+    Candidate, HarnessRejection, LockKind, ModelPoolRouter, PlannedTierKind, RouteError,
+    SessionGuard, SessionKey, SessionKeySource, TRANSIENT_ESCALATION_THRESHOLD, account_key,
+    account_model_key, skip_is_harness_rejection,
 };
 use pill_router_core::usage::{ErrorEvent, ErrorProvenance, UsageRecord};
 use pill_router_core::usage_study::{
@@ -400,9 +400,11 @@ enum Failure {
     },
     /// The account is at its concurrent session limit (not its fault).
     AtCapacity,
-    /// The harness rejected the model itself (client-safe message). Kept
-    /// only while every failure so far was one: see [`note_model_rejected`].
-    ModelUnsupported(String),
+    /// The harness rejected the model itself (client-safe message), and
+    /// what the rejections said (an exclusion only while every one was).
+    /// Kept only while every failure so far was one: see
+    /// [`note_model_rejected`].
+    ModelUnsupported(String, HarnessRejection),
     Other(String),
 }
 
@@ -410,12 +412,19 @@ enum Failure {
 /// failure already seen wins (the model may still be servable once that
 /// clears), so the session reports `ModelUnsupported` only when every
 /// candidate that failed rejected the model.
-fn note_model_rejected(session: &RoutedSession, client_message: String) {
+fn note_model_rejected(
+    session: &RoutedSession,
+    client_message: String,
+    rejection: HarnessRejection,
+) {
     session.harness_rejections.fetch_add(1, Ordering::SeqCst);
     let mut last = session.last_error.lock();
-    if matches!(*last, None | Some(Failure::ModelUnsupported(_))) {
-        *last = Some(Failure::ModelUnsupported(client_message));
-    }
+    let rejection = match &*last {
+        None => rejection,
+        Some(Failure::ModelUnsupported(_, seen)) => seen.and(rejection),
+        Some(_) => return,
+    };
+    *last = Some(Failure::ModelUnsupported(client_message, rejection));
 }
 
 /// Whether a failed model selection is the harness's own answer, as opposed
@@ -659,6 +668,12 @@ struct RoutedSession {
     /// No interactive client (HTTP `/v1/*` bridge): agent->client requests are
     /// answered (cancelled) immediately so a prompt can never hang.
     headless: bool,
+    /// The canonical speed asked for, set on each `codex-acp` harness
+    /// session through its `speed` config option (see [`crate::speed`]);
+    /// other harnesses run at standard.
+    speed: Option<&'static str>,
+    /// The speed the current harness session runs at (when one was asked).
+    speed_used: Mutex<Option<&'static str>>,
     /// Completed turns (user text, assistant text) for failover replay.
     history: Mutex<Vec<(String, String)>>,
     /// Assistant text streamed during the current turn.
@@ -819,7 +834,15 @@ impl AcpRouter {
     /// rows: added or refreshed, never removed (a session may offer only
     /// part of what the account can use), and kept apart from the rows a
     /// poll lists, whose metadata wins (see `pill_router_core::catalog`).
-    pub fn capture_session_models(&self, account: &AccountConfig, created: &Value) {
+    /// A recorded offer also lifts the account's learned exclusions of the
+    /// models it offers that predate `asked_at` (when `session/new` was
+    /// sent; see [`ModelPoolRouter::lift_listed_exclusions`]).
+    pub fn capture_session_models(
+        &self,
+        account: &AccountConfig,
+        created: &Value,
+        asked_at: DateTime<Utc>,
+    ) {
         use std::hash::{Hash, Hasher};
         if !self.config.current().catalog.enabled {
             return;
@@ -844,6 +867,7 @@ impl AcpRouter {
             }
             seen.insert(account.id.clone(), (now, digest));
         }
+        let ids: Vec<String> = models.iter().map(|m| m.model_id.clone()).collect();
         if let Err(e) = self.pool.catalog().upsert_discovery(
             &self.db,
             pill_router_core::catalog::DiscoveredSourceKind::Subscription,
@@ -852,7 +876,15 @@ impl AcpRouter {
             self.pool.now(),
         ) {
             tracing::warn!(account = %account.id, error = %e, "could not record the models a harness offered");
+            return;
         }
+        let cfg = self.config.current();
+        self.pool.lift_listed_exclusions(
+            &cfg,
+            &account.id,
+            ids.iter().map(String::as_str),
+            asked_at,
+        );
     }
 
     /// Test hook: how long each event left after a one-shot prompt ends may
@@ -1077,6 +1109,7 @@ impl AcpRouter {
                             owner_conn: ctx.conn_id.clone(),
                             owner_key: ctx.caller.api_key_id.clone(),
                             headless: false,
+                            speed: None,
                         },
                     )
                     .await
@@ -1342,7 +1375,19 @@ impl AcpRouter {
             .plan(&cfg, &model, opts.session_key.as_ref())
             .map_err(|e| match e {
                 RouteError::UnknownModel(m) => AcpError::UnknownModel(m),
-                RouteError::NoCapacity { .. } => AcpError::NoCapacity(model.clone()),
+                // Every target's harness already refused the model (or is
+                // disabled): the same client error as the refusal itself,
+                // never a retryable "no capacity" that lasts as long as an
+                // exclusion.
+                RouteError::NoCapacity { skipped, .. } => {
+                    match HarnessRejection::of_skips(&skipped) {
+                        Some(rejection) => AcpError::ModelUnsupported(
+                            format!("harness rejected model `{model}`"),
+                            rejection,
+                        ),
+                        None => AcpError::NoCapacity(model.clone()),
+                    }
+                }
             })?;
         let mut candidates = VecDeque::new();
         for tier in &plan.tiers {
@@ -1427,6 +1472,8 @@ impl AcpRouter {
             owner_conn: Mutex::new(opts.owner_conn),
             owner_key: opts.owner_key,
             headless: opts.headless,
+            speed: opts.speed,
+            speed_used: Mutex::new(None),
             history: Mutex::new(Vec::new()),
             turn_text: Mutex::new(String::new()),
             _scratch: opts.scratch,
@@ -1440,7 +1487,7 @@ impl AcpRouter {
                     // skipped or failed otherwise): nobody here serves it,
                     // so repeats fail fast without a harness.
                     if let Some(ttl) = negative_cache.filter(|_| {
-                        matches!(e, AcpError::ModelUnsupported(_))
+                        matches!(e, AcpError::ModelUnsupported(..))
                             && session.harness_rejections.load(Ordering::SeqCst) >= planned
                     }) {
                         self.pool
@@ -1904,10 +1951,10 @@ impl AcpRouter {
                 resets_at,
             },
             Some(Failure::AtCapacity) => AcpError::AtCapacity(session.requested_model.clone()),
-            Some(Failure::ModelUnsupported(e)) => AcpError::ModelUnsupported(format!(
-                "no harness could serve `{}` ({e})",
-                session.requested_model
-            )),
+            Some(Failure::ModelUnsupported(e, rejection)) => AcpError::ModelUnsupported(
+                format!("no harness could serve `{}` ({e})", session.requested_model),
+                rejection,
+            ),
             Some(Failure::Other(e)) => AcpError::Unavailable(format!(
                 "no harness could serve `{}` ({e})",
                 session.requested_model
@@ -2078,10 +2125,11 @@ impl AcpRouter {
                         self.pool.locks().get(&pair, now)
                     };
                     if let Some(l) = pair_lock.filter(|l| l.kind == LockKind::Hard) {
-                        if l.reason == HARNESS_MODEL_REJECTED {
+                        if let Some(rejection) = HarnessRejection::of_reason(&l.reason) {
                             note_model_rejected(
                                 session,
                                 format!("harness rejected model `{}`", session.requested_model),
+                                rejection,
                             );
                         }
                         continue;
@@ -2197,6 +2245,9 @@ impl AcpRouter {
                 cancel_first: false,
                 permit: Some(permit),
             };
+            // When the harness was asked: a model exclusion its offer would
+            // lift must be older than the offer.
+            let asked_at = self.pool.now();
             let created = tokio::time::timeout(
                 SESSION_NEW_TIMEOUT,
                 child.request(
@@ -2227,7 +2278,7 @@ impl AcpRouter {
                 Ok(v) => match v.get("sessionId").and_then(Value::as_str) {
                     Some(s) => {
                         lease.child_sid = Some(s.to_string());
-                        self.capture_session_models(&account, &v);
+                        self.capture_session_models(&account, &v, asked_at);
                         (s.to_string(), v.clone())
                     }
                     None => {
@@ -2274,6 +2325,10 @@ impl AcpRouter {
                     hm => hm,
                 },
             };
+            // Whether `created`'s config options are the routed model's: a
+            // legacy `session/set_model` answers without them, so the
+            // options read at `session/new` may be another model's.
+            let mut options_current = true;
             // Select the configured harness model; a harness that cannot
             // serve it fails over instead of silently using its default.
             if let Some(hm) = harness_model.clone() {
@@ -2318,6 +2373,7 @@ impl AcpRouter {
                                     && (e.code == codes::INVALID_PARAMS
                                         || e.code == codes::METHOD_NOT_FOUND) =>
                             {
+                                options_current = false;
                                 set_model().await.map(drop)
                             }
                             Err(e) => {
@@ -2327,7 +2383,10 @@ impl AcpRouter {
                         }
                     }
                     ModelSelect::SetModel { fallback_config_id } => match set_model().await {
-                        Ok(_) => Ok(()),
+                        Ok(_) => {
+                            options_current = false;
+                            Ok(())
+                        }
                         // No `session/set_model` (e.g. claude-agent-acp): try
                         // the advertised model option once with the same id.
                         Err(e) if limit(&e).is_none() && e.code == codes::METHOD_NOT_FOUND => {
@@ -2351,6 +2410,10 @@ impl AcpRouter {
                 if let Err(mut e) = set {
                     // Classified before `hm` is spliced into the message below.
                     let kind = limit(&e);
+                    // What the refusal says about this account and model:
+                    // read from the harness's own words, before they are
+                    // rewritten for the record and the client.
+                    let rejection = HarnessRejection::classify(&e.message);
                     // The operator record names the harness model; the client
                     // only ever sees the model it asked for.
                     let mut client = None;
@@ -2385,12 +2448,16 @@ impl AcpRouter {
                             &e.message,
                         );
                         if !session.pinned {
+                            // An account that cannot use the model at all
+                            // (a learned exclusion) is kept off it for a
+                            // day; any other refusal for a few minutes.
+                            let (lock_for, reason) = rejection.lock();
                             self.pool.observe_rejection(
                                 &account_model_key(&account.id, &session.model),
                                 LockKind::Hard,
-                                Some(chrono::Duration::seconds(HARNESS_MODEL_REJECT_LOCK_SECS)),
+                                Some(lock_for),
                                 None,
-                                HARNESS_MODEL_REJECTED,
+                                reason,
                             );
                         }
                         note_model_rejected(
@@ -2398,6 +2465,7 @@ impl AcpRouter {
                             client.unwrap_or_else(|| {
                                 format!("harness rejected model `{}`", session.requested_model)
                             }),
+                            rejection,
                         );
                     } else {
                         self.note_failure(session, &account.id, "set_model", &e, kind, client);
@@ -2421,6 +2489,56 @@ impl AcpRouter {
                 let _ = child
                     .request(method, params, Some(Duration::from_secs(10)))
                     .await;
+            }
+            // Speed is set only on codex-acp, whose set reply is the speed
+            // the turn runs at. claude-agent-acp's reply is not (a refused
+            // fast mode keeps the option on until the next init, with a
+            // notice), so Claude Code harness accounts run and report
+            // standard; Claude Code ACP speed is a separate follow-up (and
+            // would also need S2's `anthropic_fast_allowed` gate for speeds
+            // mapped from another wire).
+            let speed_capable = account.provider == SubscriptionProvider::Codex;
+            // What the harness offers as a speed here, for
+            // `/v1/capabilities`: only from options known to be the routed
+            // model's (none recorded otherwise, so it counts as standard).
+            self.pool.harness_speeds().record(
+                &account.id,
+                &session.model,
+                crate::speed::offer(&created).filter(|_| speed_capable && options_current),
+            );
+            if let Some(requested) = session.speed {
+                let used = if speed_capable {
+                    match apply_speed(&child, &child_sid, &created, options_current, requested)
+                        .await
+                    {
+                        Ok(used) => used,
+                        // No answer (timeout, lost harness): the set may
+                        // still land, so the session's speed is unknown.
+                        Err(e) => {
+                            self.note_failure(
+                                session,
+                                &account.id,
+                                "set_speed",
+                                &e,
+                                None,
+                                Some("harness failed to set the requested speed".into()),
+                            );
+                            continue;
+                        }
+                    }
+                } else {
+                    crate::speed::STANDARD
+                };
+                if used != requested {
+                    tracing::info!(
+                        model = %session.model,
+                        account = %account.id,
+                        requested,
+                        used,
+                        "harness session runs at another speed than requested"
+                    );
+                }
+                *session.speed_used.lock() = Some(used);
             }
             let rx = child.subscribe(&child_sid);
             let gate = Arc::new(Gate {
@@ -2798,6 +2916,7 @@ impl AcpRouter {
                     owner_conn: format!("bridge-{}", uuid::Uuid::new_v4().simple()),
                     owner_key: None,
                     headless: true,
+                    speed: None,
                 },
             )
             .await?;
@@ -2838,10 +2957,28 @@ impl AcpRouter {
         requested_model: &str,
         prompt: Vec<Value>,
     ) -> AcpResult<mpsc::Receiver<PromptEvent>> {
+        self.run_prompt_on_account_at_speed(account_id, model, requested_model, None, prompt)
+            .await
+            .map(|(rx, _)| rx)
+    }
+
+    /// [`AcpRouter::run_prompt_on_account_for_client`] at the canonical
+    /// `speed` the caller asked for, set on the harness session through its
+    /// `speed` config option (see [`crate::speed`]). Also returns the speed
+    /// that session runs at (`None` when no speed was asked for).
+    pub async fn run_prompt_on_account_at_speed(
+        self: &Arc<Self>,
+        account_id: &str,
+        model: &str,
+        requested_model: &str,
+        speed: Option<&'static str>,
+        prompt: Vec<Value>,
+    ) -> AcpResult<(mpsc::Receiver<PromptEvent>, Option<&'static str>)> {
         let (session, sink_rx) = self
-            .open_pinned_session(account_id, model, requested_model)
+            .open_pinned_session(account_id, model, requested_model, speed)
             .await?;
-        Ok(self.stream_session(session, sink_rx, prompt))
+        let used = *session.speed_used.lock();
+        Ok((self.stream_session(session, sink_rx, prompt), used))
     }
 
     /// [`AcpRouter::run_prompt_on_account_for_client`] for a prompt that
@@ -2857,9 +2994,26 @@ impl AcpRouter {
         requested_model: &str,
         build: impl FnOnce(PromptCaps) -> Result<Vec<Value>, E>,
     ) -> AcpResult<Result<mpsc::Receiver<PromptEvent>, E>> {
+        Ok(self
+            .run_built_prompt_on_account_at_speed(account_id, model, requested_model, None, build)
+            .await?
+            .map(|(rx, _)| rx))
+    }
+
+    /// [`AcpRouter::run_built_prompt_on_account_for_client`] at a requested
+    /// speed, as [`AcpRouter::run_prompt_on_account_at_speed`].
+    pub async fn run_built_prompt_on_account_at_speed<E>(
+        self: &Arc<Self>,
+        account_id: &str,
+        model: &str,
+        requested_model: &str,
+        speed: Option<&'static str>,
+        build: impl FnOnce(PromptCaps) -> Result<Vec<Value>, E>,
+    ) -> AcpResult<Result<(mpsc::Receiver<PromptEvent>, Option<&'static str>), E>> {
         let (session, sink_rx) = self
-            .open_pinned_session(account_id, model, requested_model)
+            .open_pinned_session(account_id, model, requested_model, speed)
             .await?;
+        let used = *session.speed_used.lock();
         // The session is registered now: nothing below may yield until it
         // is streaming or closed, or a request dropped there would hold its
         // slot and harness session until `prune_idle`. Its binding is
@@ -2876,7 +3030,7 @@ impl AcpRouter {
             })
             .unwrap_or_default();
         match build(caps) {
-            Ok(prompt) => Ok(Ok(self.stream_session(session, sink_rx, prompt))),
+            Ok(prompt) => Ok(Ok((self.stream_session(session, sink_rx, prompt), used))),
             Err(e) => {
                 // Release the harness session, its concurrency slot and
                 // registry entry, as a finished turn does.
@@ -2897,6 +3051,7 @@ impl AcpRouter {
         account_id: &str,
         model: &str,
         requested_model: &str,
+        speed: Option<&'static str>,
     ) -> AcpResult<(Arc<RoutedSession>, mpsc::UnboundedReceiver<Value>)> {
         let cfg = self.config.current();
         let account = cfg
@@ -2928,6 +3083,7 @@ impl AcpRouter {
                     owner_conn: format!("bridge-{}", uuid::Uuid::new_v4().simple()),
                     owner_key: None,
                     headless: true,
+                    speed,
                 },
                 VecDeque::from([cand]),
                 true,
@@ -3069,6 +3225,50 @@ impl AcpRouter {
     }
 }
 
+/// Run a new harness session at `requested` through its `speed` config
+/// option ([`crate::speed::select`]), returning the speed it runs at. A set
+/// the harness answers with an error leaves the session at the speed it
+/// started with (standard when that is unknown, or when `options_current`
+/// is false and `created`'s options may be another model's); a set it never
+/// answered (timeout, lost harness) is the error, as the speed is then
+/// unknown.
+async fn apply_speed(
+    child: &AcpChild,
+    child_sid: &str,
+    created: &Value,
+    options_current: bool,
+    requested: &'static str,
+) -> Result<&'static str, RpcError> {
+    match crate::speed::select(created, requested, options_current) {
+        crate::speed::SpeedSelect::Keep(s) => Ok(s),
+        crate::speed::SpeedSelect::Set {
+            config_id,
+            value,
+            boolean,
+            speed,
+        } => match child
+            .request(
+                methods::SESSION_SET_CONFIG_OPTION,
+                crate::speed::set_params(child_sid, &config_id, &value, boolean),
+                Some(Duration::from_secs(10)),
+            )
+            .await
+        {
+            Ok(v) => Ok(crate::speed::after_set(&v, speed)),
+            Err(e) if is_harness_answer(&e, child) => {
+                tracing::info!(
+                    code = e.code,
+                    "harness refused its speed option; the session keeps its own speed"
+                );
+                Ok(crate::speed::current_speed(created)
+                    .filter(|_| options_current)
+                    .unwrap_or(crate::speed::STANDARD))
+            }
+            Err(e) => Err(e),
+        },
+    }
+}
+
 /// Options for opening a routed session.
 struct SessionOpts {
     cwd: String,
@@ -3079,6 +3279,9 @@ struct SessionOpts {
     owner_conn: String,
     owner_key: Option<String>,
     headless: bool,
+    /// The canonical speed the caller asked for (`None`: none; the
+    /// harness's speed option is then left alone).
+    speed: Option<&'static str>,
 }
 
 /// The error a pinned session gets when its account needs verification: a

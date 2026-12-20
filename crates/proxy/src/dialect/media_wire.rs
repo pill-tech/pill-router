@@ -893,6 +893,7 @@ mod tests {
                 file_ids: openai,
                 inline_bytes: 9,
                 template: true,
+                state: false,
             }
         );
         assert!(got.passthrough_only() && !got.is_empty());
@@ -970,6 +971,43 @@ mod tests {
         // `prompt` means nothing on another client wire.
         let chat_prompt = json!({"model": "m", "messages": [], "prompt": {"id": "pmpt_x"}});
         assert!(!scan_media(C, &chat_prompt).template);
+    }
+
+    #[test]
+    fn responses_conversation_state_is_scanned() {
+        use crate::dialect::scan_media;
+        use ApiDialect::{OpenaiChat as C, OpenaiResponses as R};
+        for (field, value) in [
+            ("previous_response_id", json!("resp_x")),
+            ("conversation", json!("conv_x")),
+            ("conversation", json!({"id": "conv_x"})),
+        ] {
+            let mut body = json!({"model": "m", "input": "q"});
+            body[field] = value;
+            let got = scan_media(R, &body);
+            assert!(got.state && !got.template && !got.is_empty(), "{body}");
+            assert!(got.responses_only() && !got.passthrough_only(), "{body}");
+            assert!(got.kinds.media().is_empty(), "{body}");
+            // A null one refers to nothing.
+            body[field] = Value::Null;
+            let got = scan_media(R, &body);
+            assert!(!got.state && got.is_empty(), "{body}");
+            // The fields mean nothing on another client wire.
+            let mut chat = json!({"model": "m", "messages": []});
+            chat[field] = json!("resp_x");
+            assert!(!scan_media(C, &chat).state, "{chat}");
+        }
+        // With a stored prompt and media, every mark is kept.
+        let got = scan_media(
+            R,
+            &json!({"model": "m", "previous_response_id": "resp_x",
+                "prompt": {"id": "pmpt_x"},
+                "input": [{"role": "user", "content": [
+                    {"type": "input_file", "file_data": format!("data:application/pdf;base64,{PDF}"),
+                     "filename": "a.pdf"}]}]}),
+        );
+        assert!(got.state && got.template, "{got:?}");
+        assert!(got.kinds.contains(Modality::Pdf), "{got:?}");
     }
 
     #[test]
@@ -1905,6 +1943,57 @@ target = { kind = "subscription_pool", provider = "antigravity" }
                     // A harness has no form for it: never planned (the
                     // engine's safety net skips it too).
                     MediaWire::Acp(_) => assert!(!planned, "{at}"),
+                }
+            }
+        }
+
+        // Responses conversation state (`previous_response_id`,
+        // `conversation`), text only or with a PDF: only a Responses API
+        // provider is planned (never Codex HTTP OAuth, which stores
+        // nothing, nor any other subscription or harness), and it gets the
+        // field as sent. Every other wire is unplanned, and an API build
+        // for one is refused, never sent without the state.
+        let pdf_part = json!({"type": "input_file", "file_data": du, "filename": "a.pdf"});
+        let text_part = json!({"type": "input_text", "text": "q"});
+        let contents = [json!([text_part.clone()]), json!([text_part, pdf_part])];
+        for (field, value) in [
+            ("previous_response_id", json!("resp_x")),
+            ("conversation", json!("conv_x")),
+            ("conversation", json!({"id": "conv_x"})),
+        ] {
+            for content in &contents {
+                let mut body =
+                    json!({"model": "m", "input": [{"role": "user", "content": content}]});
+                body[field] = value.clone();
+                let r = ApiDialect::OpenaiResponses;
+                let shape = scan_media(r, &body);
+                assert!(shape.state && !shape.passthrough_only(), "{body}");
+                let req = parse_request(r, &body).unwrap();
+                for (key, wire) in &bench.targets {
+                    let at = format!("{field} → {key} {content}");
+                    let planned = can_carry(&bench.cfg, Some(&bench.board), "m", r, key, &shape);
+                    let expected = matches!(*key, "api:resp" | "api:resp-inline");
+                    assert_eq!(planned, expected, "{at}");
+                    match wire {
+                        MediaWire::Api(d) => match build_request(*d, &req, "m") {
+                            Ok(v) => {
+                                assert_eq!(*d, r, "{at}");
+                                assert_eq!(v[field], body[field], "{at}");
+                                // Its media is kept too.
+                                assert_eq!(
+                                    v.to_string().contains(PDF),
+                                    content.to_string().contains(PDF),
+                                    "{at}"
+                                );
+                            }
+                            Err(BuildError::Invalid(m)) => {
+                                assert_ne!(*d, r, "{at}");
+                                assert!(m.contains("conversation state"), "{at}: {m}");
+                            }
+                            Err(e) => panic!("{at}: {e:?}"),
+                        },
+                        MediaWire::Acp(_) => assert!(!planned, "{at}"),
+                    }
                 }
             }
         }

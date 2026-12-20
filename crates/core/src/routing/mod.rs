@@ -15,10 +15,12 @@ pub use lock::{
 pub use org::{META_ORG_REF, OrgBoard};
 pub use priority::{PriorityBoard, RoutingPriority};
 pub use router::{
-    AffinityDecision, BROKEN, Candidate, HARNESS_MODEL_REJECT_LOCK_SECS, HARNESS_MODEL_REJECTED,
-    MODEL_UNSUPPORTED, ModelPoolRouter, PlannedTier, PlannedTierKind, RESTING, RetryAt, RetryFloor,
-    RouteError, RoutePlan, SessionGuard, UNKNOWN_TARGET, account_key, account_model_key, api_key,
-    api_model_key, skip_is_harness_rejection,
+    ACCOUNT_REFUSAL_WORDINGS, AffinityDecision, BROKEN, Candidate, HARNESS_MODEL_EXCLUDED,
+    HARNESS_MODEL_EXCLUDED_SECS, HARNESS_MODEL_REJECT_LOCK_SECS, HARNESS_MODEL_REJECTED,
+    HarnessRejection, MODEL_UNSUPPORTED, ModelPoolRouter, PlannedTier, PlannedTierKind, RESTING,
+    RetryAt, RetryFloor, RouteError, RoutePlan, SessionGuard, UNKNOWN_TARGET, account_key,
+    account_model_key, api_key, api_model_key, is_harness_rejection_reason,
+    skip_is_harness_rejection,
 };
 pub use session::{
     AffinityChange, AffinityTable, BindingInfo, SESSION_BODY_FIELDS, SESSION_HEADERS, SessionKey,
@@ -124,7 +126,9 @@ pub struct ModelRoute {
     pub speeds: Vec<String>,
     /// The speed the upstream's own client defaults to, reported by
     /// `/v1/capabilities`. The router never applies it: a request naming no
-    /// speed runs at standard. Must be one of `speeds` when both are set.
+    /// speed is sent no speed (an HTTP upstream runs its own default, a
+    /// harness session as the harness starts it). Must be one of `speeds`
+    /// when both are set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_speed: Option<String>,
     /// Input modalities every target of this route is verified to take

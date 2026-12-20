@@ -144,15 +144,20 @@ pub fn file_ids_ok(cfg: &RouterConfig, key: &str, file_ids: FileProviderSet) -> 
         .is_some_and(|p| p.file_ids && file_ids.only(FileProvider::of_dialect(p.dialect)))
 }
 
-/// Whether target `key` keeps the request's stored prompt
-/// ([`MediaShape::template`]): only an API provider on the Responses wire
-/// does (it gets the `prompt` field as sent). A `pmpt_` id belongs to the
-/// Platform project that made it, so a subscription never does (like file
-/// ids, ruling W2-R4; Codex HTTP OAuth relays its 400 with no failover),
-/// and no other wire has a form for it. Every such target is skipped
-/// rather than sent the request without its template.
-pub fn template_ok(cfg: &RouterConfig, key: &str, media: &MediaShape) -> bool {
-    !media.template
+/// Whether target `key` keeps the request's Responses-only fields
+/// ([`MediaShape::responses_only`]): its stored prompt
+/// ([`MediaShape::template`]) and its conversation state
+/// ([`MediaShape::state`], `previous_response_id` / `conversation`). Only
+/// an API provider on the Responses wire does (it gets the fields as
+/// sent). A `pmpt_` id belongs to the Platform project that made it, so a
+/// subscription never does (like file ids, ruling W2-R4; Codex HTTP OAuth
+/// relays its 400 with no failover). Neither does it keep state: the
+/// router sends Codex `store: false` (Codex takes nothing else), so no
+/// response or conversation is ever stored there to point at. No other
+/// wire has a form for either field. Every such target is skipped rather
+/// than sent the request without them.
+pub fn responses_only_ok(cfg: &RouterConfig, key: &str, media: &MediaShape) -> bool {
+    !media.responses_only()
         || key
             .strip_prefix("api:")
             .and_then(|id| cfg.api_provider(id))
@@ -162,9 +167,10 @@ pub fn template_ok(cfg: &RouterConfig, key: &str, media: &MediaShape) -> bool {
 /// Whether target `key` can take every media part of `media`: its kinds
 /// are all in [`effective`]; nested or opaque parts only through
 /// same-dialect passthrough (ruling W2-R2); file ids only per
-/// [`file_ids_ok`]; a stored prompt only per [`template_ok`]. Plan-time
-/// skips, `may_serve`, the `Retry-After` logic, the 400 and the
-/// capabilities all read this one rule.
+/// [`file_ids_ok`]; a stored prompt or conversation state only per
+/// [`responses_only_ok`]. Plan-time skips, `may_serve`, the
+/// `Retry-After` logic, the 400 and the capabilities all read this one
+/// rule.
 pub fn can_carry(
     cfg: &RouterConfig,
     caps: Option<&PromptCapsBoard>,
@@ -182,7 +188,7 @@ pub fn can_carry(
         .is_subset_of(effective(cfg, caps, model, client, key))
         && (!media.passthrough_only() || passes_through(cfg, client, key))
         && file_ids_ok(cfg, key, media.file_ids)
-        && template_ok(cfg, key, media)
+        && responses_only_ok(cfg, key, media)
 }
 
 /// Whether an HTTP OAuth account's ACP harness could take the request's
@@ -209,7 +215,7 @@ pub(crate) fn harness_can_take(
     let wire = ModalitySet::LEGACY
         .union(caps_of(caps, &acct.id).map_or(ModalitySet::EMPTY, |c| c.prompt_media()));
     media.file_ids.is_empty()
-        && !media.template
+        && !media.responses_only()
         && !media.passthrough_only()
         && media.kinds.media().is_subset_of(v.intersect(wire))
 }
@@ -232,9 +238,11 @@ pub(crate) enum Uncarried {
     Kinds(MediaSet),
     /// The kinds are taken, but no target may get the request's file ids.
     FileRefs,
-    /// No target keeps the stored prompt ([`template_ok`]), or the request
-    /// has no media kind besides it.
-    Template,
+    /// No target keeps the stored prompt and/or conversation state
+    /// ([`responses_only_ok`]; named by
+    /// [`MediaShape::responses_only_noun`]), or the request has no media
+    /// kind besides them.
+    ResponsesOnly(&'static str),
 }
 
 impl Uncarried {
@@ -242,7 +250,7 @@ impl Uncarried {
         match self {
             Uncarried::Kinds(k) => format!("{} input", k.names().join(", ")),
             Uncarried::FileRefs => "file references".into(),
-            Uncarried::Template => "a stored prompt".into(),
+            Uncarried::ResponsesOnly(what) => (*what).into(),
         }
     }
 }
@@ -259,7 +267,7 @@ pub(crate) fn unsupported_modality_response(
     let what = match missing {
         Uncarried::Kinds(k) => format!("{} input", named_kind(k)),
         Uncarried::FileRefs => "file references".into(),
-        Uncarried::Template => "a stored prompt".into(),
+        Uncarried::ResponsesOnly(what) => what.into(),
     };
     json_response(
         StatusCode::BAD_REQUEST,
@@ -278,8 +286,8 @@ pub(crate) fn unsupported_modality_response(
 /// where it is asked). When some target takes every kind, the request's
 /// structure is what no target can take: its file references, else its
 /// nested or opaque parts (passthrough only), named by kind. A stored
-/// prompt no target keeps ([`template_ok`]) is named before any kind, and
-/// so is a stored prompt with no media kind at all.
+/// prompt or conversation state no target keeps ([`responses_only_ok`]) is
+/// named before any kind, and so are they with no media kind at all.
 pub(crate) fn uncarried(
     cfg: &RouterConfig,
     caps: Option<&PromptCapsBoard>,
@@ -289,15 +297,22 @@ pub(crate) fn uncarried(
     media: &MediaShape,
 ) -> Uncarried {
     let keys: Vec<_> = keys.into_iter().collect();
-    if media.template && !keys.iter().any(|k| template_ok(cfg, k.as_ref(), media)) {
-        return Uncarried::Template;
+    let responses_only = media.responses_only_noun().map(Uncarried::ResponsesOnly);
+    if let Some(r) = responses_only
+        && !keys
+            .iter()
+            .any(|k| responses_only_ok(cfg, k.as_ref(), media))
+    {
+        return r;
     }
     let need = media.kinds.media();
-    // A template with no media kind: the template is all no target can
-    // take (a Responses API provider that keeps it may be disabled or
-    // paused), never an empty kind list.
-    if need.is_empty() && media.template {
-        return Uncarried::Template;
+    // Responses-only fields with no media kind: they are all no target
+    // can take (a Responses API provider that keeps them may be disabled
+    // or paused), never an empty kind list.
+    if let Some(r) = responses_only
+        && need.is_empty()
+    {
+        return r;
     }
     let mut taken = ModalitySet::EMPTY;
     let mut lacked = ModalitySet::EMPTY;
@@ -308,7 +323,7 @@ pub(crate) fn uncarried(
         let e = effective(cfg, caps, model, client, k);
         taken = taken.union(e);
         lacked = lacked.union(need.minus(e));
-        if need.is_subset_of(e) && template_ok(cfg, k, media) {
+        if need.is_subset_of(e) && responses_only_ok(cfg, k, media) {
             all_kinds = true;
             pinned |= file_ids_ok(cfg, k, media.file_ids);
         }
@@ -527,7 +542,7 @@ target = { kind = "api_provider_pool", providers = ["anth", "anth-inline", "chat
         };
         assert!(!t.is_empty());
         assert!(can_carry(&cfg, None, "m", r, "api:resp", &t));
-        assert!(template_ok(&cfg, "api:resp-lite", &t));
+        assert!(responses_only_ok(&cfg, "api:resp-lite", &t));
         // Codex HTTP OAuth speaks Responses, but a subscription never gets
         // a stored prompt (its id belongs to a Platform project).
         for key in [
@@ -541,37 +556,44 @@ target = { kind = "api_provider_pool", providers = ["anth", "anth-inline", "chat
             "api:nope",
         ] {
             assert!(!can_carry(&cfg, None, "m", r, key, &t), "{key}");
-            assert!(!template_ok(&cfg, key, &t), "{key}");
+            assert!(!responses_only_ok(&cfg, key, &t), "{key}");
         }
         // Without a template every target passes the rule.
-        assert!(template_ok(&cfg, "acct:cx-oauth", &MediaShape::default()));
+        assert!(responses_only_ok(
+            &cfg,
+            "acct:cx-oauth",
+            &MediaShape::default()
+        ));
         let cc = cfg.account("cc-oauth").unwrap();
         assert!(!harness_can_take(&cfg, None, "m", cc, &t));
         // No Responses API provider: the 400 names the stored prompt.
         assert_eq!(
             uncarried(&cfg, None, "m", r, ["api:chat", "acct:cx-oauth"], &t),
-            Uncarried::Template
+            Uncarried::ResponsesOnly("a stored prompt")
         );
-        assert_eq!(Uncarried::Template.describe(), "a stored prompt");
+        assert_eq!(
+            Uncarried::ResponsesOnly("a stored prompt").describe(),
+            "a stored prompt"
+        );
         // A Responses API provider keeps the template but can never serve
         // now (disabled, or paused by a $0 cap: still in the keys): a
         // template with no media kind names the template, never an empty
         // kind list. So does one whose contents are unknown (opaque).
         assert_eq!(
             uncarried(&cfg, None, "m", r, ["api:resp", "api:chat"], &t),
-            Uncarried::Template
+            Uncarried::ResponsesOnly("a stored prompt")
         );
         let opaque = MediaShape { opaque: true, ..t };
         assert_eq!(
             uncarried(&cfg, None, "m", r, ["api:resp"], &opaque),
-            Uncarried::Template
+            Uncarried::ResponsesOnly("a stored prompt")
         );
         // No keys at all (an empty tier): a template is named, and media
         // without one names its kinds.
         let none = std::iter::empty::<&str>;
         assert_eq!(
             uncarried(&cfg, None, "m", r, none(), &t),
-            Uncarried::Template
+            Uncarried::ResponsesOnly("a stored prompt")
         );
         let image = ModalitySet::of(&[Modality::Image]);
         assert_eq!(
@@ -607,6 +629,75 @@ target = { kind = "api_provider_pool", providers = ["anth", "anth-inline", "chat
             ),
             Uncarried::FileRefs
         );
+    }
+
+    #[test]
+    fn conversation_state_is_kept_by_a_responses_api_provider_only() {
+        let cfg = RouterConfig::parse(CFG).unwrap();
+        let r = ApiDialect::OpenaiResponses;
+        let st = MediaShape {
+            state: true,
+            ..MediaShape::default()
+        };
+        // State alone engages the media rules (a text-only request).
+        assert!(!st.is_empty() && st.responses_only());
+        assert!(can_carry(&cfg, None, "m", r, "api:resp", &st));
+        assert!(can_carry(&cfg, None, "m", r, "api:resp-lite", &st));
+        // Codex HTTP OAuth speaks Responses but stores nothing (the router
+        // sends it `store: false`): no subscription, no other wire, no
+        // harness keeps conversation state.
+        for key in [
+            "acct:cx-oauth",
+            "api:chat",
+            "api:anth",
+            "api:anth-inline",
+            "acct:cc-oauth",
+            "acct:cc-acp",
+            "acct:ag",
+            "api:nope",
+        ] {
+            assert!(!can_carry(&cfg, None, "m", r, key, &st), "{key}");
+            assert!(!responses_only_ok(&cfg, key, &st), "{key}");
+        }
+        let cc = cfg.account("cc-oauth").unwrap();
+        assert!(!harness_can_take(&cfg, None, "m", cc, &st));
+        // The 400 names the state, alone or with a stored prompt, before
+        // any kind; and with no media kind even where a Responses provider
+        // keeps it (it may be disabled or paused).
+        let state = Uncarried::ResponsesOnly("conversation state");
+        assert_eq!(st.responses_only_noun(), Some("conversation state"));
+        assert_eq!(
+            uncarried(&cfg, None, "m", r, ["api:chat", "acct:cx-oauth"], &st),
+            state
+        );
+        assert_eq!(uncarried(&cfg, None, "m", r, ["api:resp"], &st), state);
+        assert_eq!(state.describe(), "conversation state");
+        let both = MediaShape {
+            template: true,
+            ..st
+        };
+        assert_eq!(
+            uncarried(&cfg, None, "m", r, ["api:chat"], &both),
+            Uncarried::ResponsesOnly("a stored prompt and conversation state")
+        );
+        // With a Responses provider that keeps it, the 400 names the kind
+        // it lacks, even where a target that would drop the state takes
+        // the PDF.
+        let pdf = ModalitySet::of(&[Modality::Pdf]);
+        let sp = MediaShape { kinds: pdf, ..st };
+        assert_eq!(
+            uncarried(&cfg, None, "m", r, ["api:chat", "api:resp-lite"], &sp),
+            Uncarried::Kinds(pdf)
+        );
+        assert!(!can_carry(&cfg, None, "m", r, "api:chat", &sp));
+        assert!(can_carry(&cfg, None, "m", r, "api:resp", &sp));
+        // Without state (or a prompt) every target passes the rule.
+        assert_eq!(MediaShape::default().responses_only_noun(), None);
+        assert!(responses_only_ok(
+            &cfg,
+            "acct:cx-oauth",
+            &MediaShape::default()
+        ));
     }
 
     #[test]

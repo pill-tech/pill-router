@@ -85,8 +85,13 @@
 //! and `mock-session-models` (a JSON object) verbatim as its `models`;
 //! `session/set_config_option` appends `<configId>=<value>` lines to
 //! `mock-set-config-option`, switches the session's model when the option is
-//! the model option (`category`/`id` `model`), and rejects values starting
-//! with `bad-`. On the model option, `mock-set-config-option-error` (a JSON-RPC
+//! the model option (`category`/`id` `model`), answers any other option
+//! with its `currentValue` set to the value, and rejects values starting
+//! with `bad-` (on a `speed` category option, also every value while
+//! `mock-speed-refuse` exists; `mock-speed-ignore` answers without changing
+//! it, `mock-speed-exit` exits without answering, and `mock-speed-answer`
+//! (JSON array) is the answer's `configOptions`, as the routed model's).
+//! On the model option, `mock-set-config-option-error` (a JSON-RPC
 //! error code) makes it fail with that code instead, and
 //! `mock-config-options-after-model` (JSON array) is returned as the
 //! result's `configOptions` in place of `mock-config-options`. Every request
@@ -885,12 +890,23 @@ fn main() {
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string();
-                let value = params
-                    .get("value")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                if value.starts_with("bad-") {
+                let raw_value = params.get("value").cloned().unwrap_or(Value::Null);
+                let value = match &raw_value {
+                    Value::Bool(b) => b.to_string(),
+                    v => v.as_str().unwrap_or("").to_string(),
+                };
+                let is_speed = config_options()
+                    .and_then(|o| o.as_array().cloned())
+                    .into_iter()
+                    .flatten()
+                    .any(|o| {
+                        o.get("id").and_then(Value::as_str) == Some(config_id.as_str())
+                            && o.get("category").and_then(Value::as_str) == Some("speed")
+                    });
+                if is_speed && flag_file("mock-speed-exit") {
+                    std::process::exit(1);
+                }
+                if value.starts_with("bad-") || (is_speed && flag_file("mock-speed-refuse")) {
                     send(
                         &mut out,
                         json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32602, "message": format!("invalid value: {value}")}}),
@@ -943,7 +959,35 @@ fn main() {
                 if is_model && let Some(s) = sessions.get_mut(&sid) {
                     s.0 = Some(value);
                 }
-                let opts = after.or_else(config_options).unwrap_or(json!([]));
+                // `mock-speed-answer`: a speed set answers with these
+                // options verbatim (the routed model's, e.g. one that does
+                // not offer the speed asked for).
+                let speed_answer = is_speed
+                    .then(|| {
+                        std::fs::read_to_string(home().join("mock-speed-answer"))
+                            .ok()
+                            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+                            .filter(Value::is_array)
+                    })
+                    .flatten();
+                let answered = speed_answer.is_some();
+                let mut opts = speed_answer
+                    .or(after)
+                    .or_else(config_options)
+                    .unwrap_or(json!([]));
+                // Any other option takes the value it was set to (unless
+                // `mock-speed-ignore` keeps a speed option as it was).
+                if !is_model
+                    && !answered
+                    && !(is_speed && flag_file("mock-speed-ignore"))
+                    && let Some(o) = opts.as_array_mut().and_then(|a| {
+                        a.iter_mut().find(|o| {
+                            o.get("id").and_then(Value::as_str) == Some(config_id.as_str())
+                        })
+                    })
+                {
+                    o["currentValue"] = raw_value;
+                }
                 send(
                     &mut out,
                     json!({"jsonrpc": "2.0", "id": id, "result": {"configOptions": opts}}),
