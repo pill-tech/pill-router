@@ -5789,6 +5789,20 @@ impl<'a> Engine<'a> {
                     {
                         return self.oauth_transport_refused(acct, &target, client_tools, compact);
                     }
+                    // Past the request deadline the harness is not tried
+                    // (nothing may start then), and the 429 still refused
+                    // only the transport: no fallback row, and no lock on
+                    // the healthy account through `reject`. The loop answers
+                    // the deadline's 504.
+                    if terse && harness_ok && !harness_declined && self.deadline_passed() {
+                        tracing::debug!(
+                            account = %acct.id,
+                            model = %self.plan.model,
+                            "terse 429 on Anthropic HTTP OAuth after the request deadline; no harness fallback, no lock"
+                        );
+                        self.note_attempt_fail(RouteSwitchReason::FailoverAttemptError);
+                        return Outcome::Next(text);
+                    }
                     if terse && harness_ok && !harness_declined {
                         tracing::warn!(
                             account = %acct.id,
@@ -10270,5 +10284,32 @@ mod tests {
         assert!(wait_out_lock(&state, "acct:b", &mut budget, deadline).await);
         assert!(budget < 8_000);
         assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    /// P2-2 / m1: `send` with a deadline already past answers the headers
+    /// timeout before it builds (let alone sends) anything. The request
+    /// here fails as soon as it is polled (an invalid header name), so a
+    /// `send` that still polled it once under `timeout_at` would answer
+    /// reqwest's builder error instead; with time left, it does.
+    #[tokio::test]
+    async fn send_past_its_deadline_builds_and_sends_nothing() {
+        use std::time::Duration;
+        let state = lock_test_state();
+        let headers = vec![("in valid".to_owned(), "x".to_owned())];
+        let url = "http://127.0.0.1:9/v1/messages";
+
+        let past = tokio::time::Instant::now();
+        match send(&state, url, &headers, b"{}".to_vec(), past).await {
+            Sent::Network(m) => assert_eq!(m, TIMEOUT_HEADERS),
+            Sent::Ok(_) | Sent::Status(..) => panic!("nothing may be sent"),
+        }
+
+        // The same request with time left is polled and fails at once on
+        // its own: the guard above is what kept it from being polled.
+        let later = tokio::time::Instant::now() + Duration::from_secs(5);
+        match send(&state, url, &headers, b"{}".to_vec(), later).await {
+            Sent::Network(m) => assert_ne!(m, TIMEOUT_HEADERS, "{m}"),
+            Sent::Ok(_) | Sent::Status(..) => panic!("the builder must fail"),
+        }
     }
 }

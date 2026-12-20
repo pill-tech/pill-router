@@ -461,7 +461,9 @@ async fn a_slow_media_prefetch_is_cut_at_the_deadline() {
 
 /// P2-2: a key's 401 whose body runs to the 2 s deadline is handled after
 /// it; the next key's send is never made (one upstream hit in all), and the
-/// client gets the 504.
+/// client gets the 504. Its row carries the next key's guarded send (the
+/// headers timeout), so the loop did reach that key rather than stop at
+/// the 401.
 #[tokio::test]
 async fn no_next_key_is_sent_once_the_deadline_has_passed() {
     let rec = Recorder::default();
@@ -488,6 +490,13 @@ async fn no_next_key_is_sent_once_the_deadline_has_passed() {
     // Give a send that slipped out a moment to land before counting.
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(rec.count(), 1, "the second key is never sent");
+    let r = rows(&h, "first_output_timeout");
+    assert_eq!(r.len(), 1, "{r:?}");
+    assert_eq!(
+        r[0].message, "timed out waiting for upstream response headers",
+        "{:?}",
+        r[0]
+    );
 }
 
 /// M1: a 503 whose headers came in time but whose body ran to the 2 s
@@ -588,4 +597,120 @@ async fn a_huge_deadline_is_off_not_a_panic() {
     .unwrap();
     assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
     assert!(String::from_utf8_lossy(&body).contains("fine"));
+}
+
+/// A harness backend that counts its turns and answers each with text.
+#[derive(Clone, Default)]
+struct CountingHarness {
+    calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl pill_router_proxy::SubscriptionBackend for CountingHarness {
+    async fn execute(
+        &self,
+        _account: &pill_router_core::AccountConfig,
+        _req: &pill_router_proxy::CanonicalRequest,
+        _ctx: &pill_router_proxy::ExecContext,
+    ) -> Result<pill_router_proxy::CanonicalStream, pill_router_proxy::ExecError> {
+        use pill_router_proxy::StreamEvent;
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let evs: Vec<Result<StreamEvent, pill_router_proxy::ExecError>> = vec![
+            Ok(StreamEvent::MessageStart {
+                id: None,
+                model: None,
+            }),
+            Ok(StreamEvent::TextDelta {
+                text: "via acp".into(),
+            }),
+            Ok(StreamEvent::Stop {
+                reason: "end_turn".into(),
+            }),
+        ];
+        Ok(futures::stream::iter(evs).boxed())
+    }
+}
+
+/// m3: Anthropic's terse OAuth 429 whose body runs to the 2 s deadline is
+/// handled after it. The harness is not tried, no
+/// `oauth_terse_429_fallback` row is written and the healthy account is not
+/// locked; the client gets the deadline's 504 with the 429 as its detail.
+#[tokio::test]
+async fn a_terse_429_after_the_deadline_takes_no_harness_fallback_and_no_lock() {
+    use pill_router_core::{OAuthCredential, SubscriptionProvider};
+    let rec = Recorder::default();
+    let base = spawn(Router::new().route(
+        "/v1/messages",
+        post({
+            let r = rec.clone();
+            move |h: HeaderMap, b: Bytes| async move {
+                r.record(&h, &b);
+                stalled_error(
+                    429,
+                    r#"{"type":"error","error":{"type":"rate_limit_error","message":"Error"}}"#,
+                )
+            }
+        }),
+    ))
+    .await;
+    let toml = format!(
+        r#"
+        [server]
+        first_output_deadline_secs = 2
+        [pollers]
+        anthropic_base_url = "{base}"
+        [[accounts]]
+        id = "a"
+        provider = "claude_code"
+        http_oauth_enabled = true
+        [[models]]
+        model = "{MODEL}"
+        [[models.tiers]]
+        target = {{ kind = "subscription_pool", provider = "claude_code" }}
+        "#
+    );
+    let backend = CountingHarness::default();
+    let h = Harness::with(
+        &toml,
+        HarnessOpts {
+            backend: Some(std::sync::Arc::new(backend.clone())),
+            ..Default::default()
+        },
+    );
+    h.db.upsert_account("a", SubscriptionProvider::ClaudeCode, "", "active")
+        .unwrap();
+    let cred = OAuthCredential {
+        access_token: "at-deadline-acct-a-0001".into(),
+        ..Default::default()
+    };
+    h.db.set_account_credential(&h.vault, "a", &cred.to_secret(), None)
+        .unwrap();
+
+    let (status, headers, v, took) = post_bounded(&h, "/v1/messages", messages(true)).await;
+    assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{v}");
+    assert!(took >= Duration::from_millis(1900), "{took:?}");
+    assert!(took < Duration::from_secs(5), "{took:?}");
+    assert_deadline_headers(&headers);
+    assert_eq!(v["error"]["message"], deadline_message(2), "{v}");
+    assert_eq!(rec.count(), 1, "one HTTP OAuth send");
+    assert_eq!(
+        backend.calls.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "no harness turn after the deadline"
+    );
+    assert!(rows(&h, "oauth_terse_429_fallback").is_empty());
+    let all = h.db.recent_errors(100).unwrap();
+    assert_eq!(all.len(), 1, "only the deadline's row: {all:?}");
+    assert_eq!(all[0].kind, "first_output_timeout", "{all:?}");
+    assert!(all[0].message.contains("rate_limit_error"), "{:?}", all[0]);
+    let now = h.router.now();
+    for key in ["acct:a".to_owned(), format!("acct:a:{MODEL}")] {
+        assert!(h.router.locks().get(&key, now).is_none(), "{key} locked");
+    }
+    assert!(
+        !h.state
+            .terse_oauth_memo
+            .is_active("a", MODEL, h.router.now()),
+        "no harness serve, so no memo"
+    );
 }
