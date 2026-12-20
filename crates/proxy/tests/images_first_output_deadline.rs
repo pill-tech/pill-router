@@ -379,3 +379,92 @@ async fn the_no_image_cap_keeps_its_422_past_the_deadline() {
     assert_eq!((ra.count(), rb.count()), (1, 1));
     assert!(rows(&h, "first_output_timeout").is_empty());
 }
+
+/// A harness whose image turns answer in text only (no image): turn `n`
+/// (from 0) first waits `delays[n]` (none past the list).
+struct ImagelessHarness {
+    turns: Arc<AtomicUsize>,
+    delays: Vec<Duration>,
+}
+
+impl ImagelessHarness {
+    async fn turn(&self) -> CanonicalStream {
+        let n = self.turns.fetch_add(1, Ordering::SeqCst);
+        if let Some(d) = self.delays.get(n) {
+            tokio::time::sleep(*d).await;
+        }
+        futures::stream::iter(vec![
+            Ok(StreamEvent::TextDelta {
+                text: "no picture".into(),
+            }),
+            Ok(StreamEvent::Stop {
+                reason: "end_turn".into(),
+            }),
+        ])
+        .boxed()
+    }
+}
+
+#[async_trait]
+impl SubscriptionBackend for ImagelessHarness {
+    async fn execute(
+        &self,
+        _account: &AccountConfig,
+        _req: &CanonicalRequest,
+        _ctx: &ExecContext,
+    ) -> Result<CanonicalStream, ExecError> {
+        Ok(self.turn().await)
+    }
+
+    async fn execute_images(
+        &self,
+        _account: &AccountConfig,
+        _req: &CanonicalRequest,
+        _ctx: &ExecContext,
+    ) -> Result<CanonicalStream, ExecError> {
+        Ok(self.turn().await)
+    }
+}
+
+/// T7 for harness turns: the first image-less turn answers at once, the
+/// second starts before the 1 s deadline and answers image-less after it.
+/// That reaches the cap, so the client gets the 422 `no_image_generated`,
+/// never the 504.
+#[tokio::test]
+async fn the_harness_no_image_cap_keeps_its_422_past_the_deadline() {
+    let backend = Arc::new(ImagelessHarness {
+        turns: Arc::default(),
+        delays: vec![Duration::ZERO, Duration::from_millis(1500)],
+    });
+    let turns = backend.turns.clone();
+    let h = Harness::with(
+        &format!(
+            r#"
+            [server]
+            first_output_deadline_secs = 1
+            [[accounts]]
+            id = "ag-1"
+            provider = "antigravity"
+            [[accounts]]
+            id = "ag-2"
+            provider = "antigravity"
+            [[models]]
+            model = "{MODEL}"
+            image_generation = true
+            [[models.tiers]]
+            target = {{ kind = "subscription_pool", provider = "antigravity" }}
+            "#
+        ),
+        HarnessOpts {
+            backend: Some(backend),
+            ..Default::default()
+        },
+    );
+
+    let (status, _, v, took) = generate(&h).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+    assert_eq!(v["error"]["code"], "no_image_generated", "{v}");
+    assert!(took >= Duration::from_millis(1400), "{took:?}");
+    assert_eq!(turns.load(Ordering::SeqCst), 2);
+    assert!(rows(&h, "first_output_timeout").is_empty());
+}

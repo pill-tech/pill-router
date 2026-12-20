@@ -1282,7 +1282,9 @@ pub async fn handle_images(
     let mut retry = RetryFloor::default();
     // Attempts started and the last target tried, for the deadline's log line.
     let (mut tries, mut last_target) = (0usize, None::<String>);
-    // The image-less cap ended the loop: a definitive 422, never the 504.
+    // The image-less cap (`MAX_NO_IMAGE_RESULTS`) ended the loop: today's
+    // answer stands past the deadline (the `422`, or the retryable `503` when
+    // an earlier attempt failed retryably), never the 504.
     let mut capped = false;
     'tiers: for (tier_pos, tier) in plan.tiers.iter().enumerate() {
         match &tier.kind {
@@ -1587,8 +1589,11 @@ pub async fn handle_images(
     }
     // The request deadline passed with no image served: the router's own
     // retryable 504, as on the chat routes, never the answer of whatever ran
-    // out of time. The image-less cap is a definitive answer and keeps its
-    // 422; a policy refusal, a client error and a 200 answered in the loop.
+    // out of time. Below the image-less cap, an image-less answer that ends
+    // the loop past the deadline gets the 504 too (as chat's below-cap empty
+    // completion does). Only the cap keeps today's answer (the `422`, or the
+    // `503` after a retryable failure); a policy refusal, a client error and
+    // a 200 answered in the loop.
     if !capped && deadline_passed(request_deadline) {
         return first_output_timeout_response(
             state,
