@@ -71,6 +71,17 @@ a $0 spend cap counts as unavailable for good, like a disabled one. A real quota
 still locks the account and fails over. If no harness is set up, or the harness also fails, the
 usual lock and failover apply.
 
+**When no account can serve.** The router's own `503` (`overloaded_error`) says whether to retry:
+
+| Pool state | Status | Headers | Message |
+| --- | --- | --- | --- |
+| First account back within 5 minutes | `503` | `Retry-After`, `retry-after-ms` | unchanged |
+| Dry pool: every account back only at a known time over 5 minutes away | `503` | `x-should-retry: false`, no `Retry-After` | names the time, e.g. ``no capacity for `<model>` until 2026-12-20T21:00:16Z`` |
+| Any account may be back at any moment (no known reset) | `503` | none | unchanged |
+
+Clients built on the Anthropic or OpenAI SDKs (Claude Code among them) stop on
+`x-should-retry: false` and show the message instead of retrying silently until the reset.
+
 | Client | Models | MCP |
 | --- | --- | --- |
 | [Claude Code](#claude-code-models) | `ANTHROPIC_BASE_URL` | `claude mcp add` |

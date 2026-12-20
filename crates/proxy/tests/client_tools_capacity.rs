@@ -247,12 +247,38 @@ fn exhaust_five_hour(h: &Harness, id: &str) {
     h.router.quotas().upsert(q);
 }
 
+/// `body` without the ` until <RFC 3339 UTC time>` a dry pool's 503 names
+/// (the first target that can serve again is over 300 s away), so one
+/// wording check covers both answers.
+fn without_until(body: &str) -> String {
+    const STAMP: usize = "2026-12-20T21:00:16Z".len();
+    let mut out = String::with_capacity(body.len());
+    let mut rest = body;
+    while let Some(i) = rest.find(" until ") {
+        let after = &rest[i + " until ".len()..];
+        let stamp = after
+            .get(..STAMP)
+            .filter(|t| chrono::DateTime::parse_from_rfc3339(t).is_ok() && t.ends_with('Z'));
+        out.push_str(&rest[..i]);
+        match stamp {
+            Some(_) => rest = &after[STAMP..],
+            None => {
+                out.push_str(" until ");
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// A retryable 503 for client tools while the tool-capable targets are out:
 /// the ledger records a local `no_capacity` naming `target` (and
 /// `ledger_reason`), while the client text names only the requested model,
 /// never the target, its id or why it is out.
 fn assert_retryable_503(h: &Harness, st: u16, body: &str, target: &str, ledger_reason: &str) {
     assert_eq!(st, 503, "{body}");
+    let body = &without_until(body);
     assert!(
         body.contains(&format!(
             "no capacity for `{MODEL}` with client-side `tools`: every target that can run \
@@ -333,6 +359,28 @@ fn retry_hint(hd: &HeaderMap) -> Option<(u64, u64)> {
         (Some(s), Some(ms)) => Some((s, ms)),
         (None, None) => None,
         other => panic!("both or neither: {other:?}"),
+    }
+}
+
+/// A retryable capacity `503` whose only retry time is a reached daily
+/// cap's rollover at the next UTC midnight: the usual hint when that is at
+/// most 300 s away, else a dry pool told not to retry (`x-should-retry:
+/// false`, no hint) that names the rollover. Within a few seconds of the
+/// boundary either answer passes.
+fn assert_waits_for_the_daily_rollover(h: &Harness, hd: &HeaderMap, body: &str, label: &str) {
+    let now = h.router.now();
+    let midnight = pill_router_proxy::pool::start_of_day(now) + Duration::days(1);
+    let wait = (midnight - now).num_seconds();
+    let dry = hd.get("x-should-retry").map(|v| v.to_str().unwrap()) == Some("false");
+    if wait > 305 || (wait > 295 && dry) {
+        assert!(dry, "{label}: {hd:?}");
+        assert_eq!(retry_hint(hd), None, "{label}");
+        let at = midnight.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        assert!(body.contains(&format!(" until {at}")), "{label}: {body}");
+    } else {
+        assert!(!dry, "{label}: {hd:?}");
+        assert!(retry_hint(hd).is_some(), "{label}: {hd:?}");
+        assert!(!body.contains(" until "), "{label}: {body}");
     }
 }
 
@@ -717,6 +765,7 @@ async fn post_messages(h: &Harness, req: Value) -> (u16, HeaderMap, String) {
 
 fn assert_plan_time_503(st: u16, body: &str) {
     assert_eq!(st, 503, "{body}");
+    let body = &without_until(body);
     assert!(
         body.contains(&format!(
             "no capacity for `{MODEL}`: every tier is exhausted or ineligible"
@@ -1148,11 +1197,8 @@ async fn after_a_claude_oauth_shape_refusal_a_paused_api_is_no_retry() {
     let (st, hd, body) = post_messages(&h, tools_request(MODEL)).await;
     assert_all_failed_503(st, &body);
     assert!(hd.get("x-pill-router-error").is_none(), "{body}");
-    assert_ne!(
-        hd.get("x-should-retry").map(|v| v.to_str().unwrap()),
-        Some("false"),
-        "{body}"
-    );
+    // Retryable (no 400), until the cap rolls over at the next UTC day.
+    assert_waits_for_the_daily_rollover(&h, &hd, &body, "reached cap");
     assert_eq!(rec.count(), 1);
 }
 
@@ -1282,11 +1328,7 @@ async fn acp_only_accounts_beside_a_reached_nonzero_cap_stay_a_retryable_503() {
     assert_all_failed_503(st, &body);
     assert!(!body.contains("not supported"), "{body}");
     assert!(hd.get("x-pill-router-error").is_none(), "{body}");
-    assert_ne!(
-        hd.get("x-should-retry").map(|v| v.to_str().unwrap()),
-        Some("false"),
-        "{body}"
-    );
+    assert_waits_for_the_daily_rollover(&h, &hd, &body, "reached cap");
     assert!(errors_of_kind(&h, "client_tools_unsupported").is_empty());
     assert_eq!(rec.count(), 0);
 }
