@@ -172,8 +172,9 @@ enum Keyfile {
     Dangling,
     /// Present, `0600` (unix) and decodes to a 32-byte key.
     Valid,
-    /// Present but the router would refuse it (mode or encoding). Carries
-    /// the path and why, never the contents.
+    /// Present but the router would refuse it (not UTF-8 text, a
+    /// directory, mode or encoding). Carries the path and why, never the
+    /// contents.
     Invalid(String),
     /// Could not be looked at or read (e.g. permission denied). Carries the
     /// path and the error kind.
@@ -187,42 +188,53 @@ fn unreadable(path: &Path, e: &std::io::Error) -> Keyfile {
 /// Read and decode the keyfile at `path` with no create path: a file that
 /// is gone by the time it is read (e.g. a starting router just moved it)
 /// is `Missing`, never replaced. Mirrors the router's checks on an
-/// existing keyfile (`0600`, 32 bytes as base64 or hex).
+/// existing keyfile (UTF-8 text, `0600`, 32 bytes as base64 or hex). The
+/// file is opened once, so its mode is that of the file read.
 fn probe_keyfile(path: &Path) -> Keyfile {
-    match std::fs::symlink_metadata(path) {
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Keyfile::Missing,
-        Err(e) => return unreadable(path, &e),
-    }
-    let text = match std::fs::read_to_string(path) {
-        Ok(text) => zeroize::Zeroizing::new(text),
-        // The entry itself is there (or was): a dangling symlink, or a file
-        // that went away between the two looks.
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+    use std::io::{ErrorKind, Read};
+    // What the router's `read_to_string` refuses for the content, whoever
+    // runs it: a fail, not "could not read".
+    let refused =
+        |e: &std::io::Error| Keyfile::Invalid(format!("keyfile {}: {}", path.display(), e.kind()));
+    let mut file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        // A dangling symlink, or no entry at all.
+        Err(e) if e.kind() == ErrorKind::NotFound => {
             return match std::fs::symlink_metadata(path) {
                 Ok(_) => Keyfile::Dangling,
                 Err(_) => Keyfile::Missing,
             };
         }
+        Err(e) if e.kind() == ErrorKind::IsADirectory => return refused(&e),
         Err(e) => return unreadable(path, &e),
+    };
+    let meta = match file.metadata() {
+        Ok(m) => m,
+        Err(e) => return unreadable(path, &e),
+    };
+    // Sized up front so the buffer is not regrown (and copied) while read.
+    let cap = usize::try_from(meta.len()).unwrap_or(0).min(64 * 1024) + 1;
+    let mut bytes = zeroize::Zeroizing::new(Vec::with_capacity(cap));
+    match file.read_to_end(&mut bytes) {
+        Ok(_) => {}
+        Err(e) if e.kind() == ErrorKind::IsADirectory => return refused(&e),
+        Err(e) => return unreadable(path, &e),
+    }
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return Keyfile::Invalid(format!("keyfile {}: not UTF-8 text", path.display()));
     };
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        match std::fs::metadata(path) {
-            Ok(m) => {
-                let mode = m.permissions().mode() & 0o777;
-                if mode & 0o077 != 0 {
-                    return Keyfile::Invalid(format!(
-                        "keyfile {} must be 0600 (found {mode:o})",
-                        path.display()
-                    ));
-                }
-            }
-            Err(e) => return unreadable(path, &e),
+        let mode = meta.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            return Keyfile::Invalid(format!(
+                "keyfile {} must be 0600 (found {mode:o})",
+                path.display()
+            ));
         }
     }
-    match MasterKey::decode(&text).map(zeroize::Zeroizing::new) {
+    match MasterKey::decode(text).map(zeroize::Zeroizing::new) {
         Ok(_) => Keyfile::Valid,
         Err(e) => Keyfile::Invalid(format!("keyfile {}: {e}", path.display())),
     }
@@ -842,6 +854,71 @@ target = {{ kind = \"subscription_pool\", provider = \"antigravity\", accounts =
         );
         assert!(!c.detail.contains("not-a-key-value"), "{}", c.detail);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "not-a-key-value\n");
+
+        // Not UTF-8 text (e.g. a raw 32-byte key): the router cannot read
+        // it at all, so it fails here too rather than "could not read".
+        std::fs::write(&path, [0xff; 32]).unwrap();
+        let c = vault_check(dir.path(), None, None);
+        assert!(!c.ok, "{c:?}");
+        assert_eq!(
+            c.detail,
+            format!("keyfile {}: not UTF-8 text", path.display())
+        );
+        assert!(MasterKey::load(&dir.path().join("private"), None, None).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), [0xff; 32]);
+
+        // A directory where the keyfile goes: refused the same way.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let c = vault_check(dir.path(), None, None);
+        assert!(!c.ok, "{c:?}");
+        assert_eq!(
+            c.detail,
+            format!("keyfile {}: is a directory", path.display())
+        );
+        assert!(MasterKey::load(&dir.path().join("private"), None, None).is_err());
+        assert!(path.is_dir());
+    }
+
+    /// `run` asks the OS keychain when `[vault] use_keychain` is on, as
+    /// `MasterKey::load_default` does: off macOS that is a router that
+    /// cannot start, so it fails.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn run_asks_the_keychain_when_the_config_turns_it_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("c.toml");
+        let data_dir = dir.path().join("data").display().to_string();
+        std::fs::write(
+            &cfg_path,
+            format!("[server]\ndata_dir = {data_dir:?}\n[vault]\nuse_keychain = true\n"),
+        )
+        .unwrap();
+        let vault = |checks: Vec<Check>| {
+            checks
+                .into_iter()
+                .find(|c| c.name == "vault_key")
+                .expect("a vault_key check")
+        };
+        // Only when the env var does not decide it first.
+        if std::env::var(pill_router_core::vault::MASTER_KEY_ENV)
+            .is_ok_and(|v| !v.trim().is_empty())
+        {
+            eprintln!("skipped: PILL_ROUTER_MASTER_KEY is set");
+            return;
+        }
+        let c = vault(run(Some(&cfg_path)));
+        assert!(!c.ok, "{c:?}");
+        assert!(
+            c.detail.starts_with("OS keychain: ") && c.detail.ends_with("only supported on macOS"),
+            "{}",
+            c.detail
+        );
+
+        std::fs::write(&cfg_path, format!("[server]\ndata_dir = {data_dir:?}\n")).unwrap();
+        let c = vault(run(Some(&cfg_path)));
+        assert!(c.ok && !c.warn, "{c:?}");
+        assert_eq!(c.detail, "keyfile will be generated (0600) on first start");
     }
 
     /// A dangling `private/master.key` symlink is a warning, not "missing"
