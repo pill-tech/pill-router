@@ -2630,8 +2630,10 @@ async fn the_no_image_cap_spans_tiers() {
     );
     assert!(hd.get("retry-after").is_none(), "{hd:?}");
     assert_eq!((gem.count(), or.count(), third.count()), (1, 1, 0));
+    let cfg = h.state.config.current();
     for p in ["gem", "openrouter"] {
-        assert!(breaker_closed(&h, p, MODEL), "{p}");
+        let model = cfg.api_provider(p).unwrap().upstream_model(MODEL);
+        assert!(breaker_closed(&h, p, model), "{p}");
     }
 }
 
@@ -2663,4 +2665,182 @@ async fn a_cancelled_harness_turn_is_a_failure_not_a_no_image() {
     let h = subscription_only(vec![("ag-1", Mode::TextOnly), ("ag-2", Mode::Cancelled)]);
     let (s, out) = generate(&h).await;
     assert_eq!(s, 503, "{out}");
+}
+
+/// The 2xx error envelope OpenRouter sends when its provider failed.
+fn openrouter_envelope() -> Value {
+    json!({"error": {"code": 502, "message": "Provider returned error"}})
+}
+
+/// `cfg` (one `[[api_providers]]` block before `[[models]]`) with that
+/// provider's breaker opening on its first failure.
+fn single_breaker_after_one_failure(cfg: &str) -> String {
+    let out = cfg.replacen(
+        "\n        [[models]]",
+        "\n        [api_providers.breaker]\n        failure_threshold = 1\n        [[models]]",
+        1,
+    );
+    assert!(out.contains("failure_threshold = 1"), "{out}");
+    out
+}
+
+#[tokio::test]
+async fn a_2xx_error_envelope_is_an_upstream_failure_not_no_image() {
+    let rec = Recorder::default();
+    let base = spawn(images_upstream(rec.clone(), openrouter_envelope())).await;
+    let h = Harness::new(&single_breaker_after_one_failure(&openrouter_cfg(&base)));
+    let (s, _, body) = h
+        .post(
+            "/v1/images/generations",
+            json!({"model": MODEL, "prompt": "a cat"}),
+        )
+        .await;
+    let text = String::from_utf8_lossy(&body);
+    assert_eq!(s, 503, "{text}");
+    assert_ne!(error_of(&body)["code"], "no_image_generated", "{text}");
+    assert!(text.contains("Provider returned error"), "{text}");
+    assert_eq!(rec.count(), 1);
+    let errors = h.db.recent_errors(10).unwrap();
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.target.as_deref() == Some("api:openrouter")
+                && e.message == "Provider returned error"),
+        "{errors:?}"
+    );
+    assert!(
+        !errors.iter().any(|e| e.message.contains("no image")),
+        "{errors:?}"
+    );
+    // A failure, so the breaker opens (threshold 1).
+    assert!(!breaker_closed(
+        &h,
+        "openrouter",
+        &format!("google/{MODEL}")
+    ));
+}
+
+#[tokio::test]
+async fn a_2xx_error_envelope_takes_no_no_image_cap_slot() {
+    let stop = json!({"candidates": [{
+        "content": {"role": "model", "parts": [{"text": "A cat, described."}]},
+        "finishReason": "STOP"
+    }]});
+    // Gemini answers without an image (one cap slot), OpenRouter with an
+    // error envelope (none): the third tier is still asked and serves.
+    let (gem, or, third) = (
+        Recorder::default(),
+        Recorder::default(),
+        Recorder::default(),
+    );
+    let gem_base = spawn(strict_gemini_with(
+        gem.clone(),
+        Arc::default(),
+        stop.clone(),
+    ))
+    .await;
+    let or_base = spawn(images_upstream(or.clone(), openrouter_envelope())).await;
+    let ok = json!({"created": 1, "data": [{"b64_json": "VEhJUkQ="}]});
+    let third_base = spawn(images_upstream(third.clone(), ok.clone())).await;
+    let h = Harness::new(&three_tier_cfg(&gem_base, &or_base, &third_base));
+    let (s, _, body) = h
+        .post(
+            "/v1/images/generations",
+            json!({"model": MODEL, "prompt": "a cat"}),
+        )
+        .await;
+    assert_eq!(s, 200, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(body_json(&body), ok);
+    assert_eq!((gem.count(), or.count(), third.count()), (1, 1, 1));
+
+    // With no third tier, the failure after a no-image answer is transient:
+    // the retryable 503, not the 422.
+    let (gem, or) = (Recorder::default(), Recorder::default());
+    let gem_base = spawn(strict_gemini_with(gem.clone(), Arc::default(), stop)).await;
+    let or_base = spawn(images_upstream(or.clone(), openrouter_envelope())).await;
+    let h = Harness::new(&gemini_then_openrouter_cfg(&gem_base, &or_base));
+    let (s, _, body) = h
+        .post(
+            "/v1/images/generations",
+            json!({"model": MODEL, "prompt": "a cat"}),
+        )
+        .await;
+    let text = String::from_utf8_lossy(&body);
+    assert_eq!(s, 503, "{text}");
+    assert_ne!(error_of(&body)["code"], "no_image_generated", "{text}");
+    assert!(text.contains("Provider returned error"), "{text}");
+    assert_eq!((gem.count(), or.count()), (1, 1));
+}
+
+#[tokio::test]
+async fn a_gemini_2xx_error_is_an_upstream_failure() {
+    let reply = json!({"error": {
+        "code": 500,
+        "status": "INTERNAL",
+        "message": "An internal error has occurred."
+    }});
+    let (h, gem, or, base) = gemini_reply_case_with(reply, "failure_threshold = 1").await;
+    let (s, _, body) = h
+        .post(
+            "/v1/images/generations",
+            json!({"model": MODEL, "prompt": "a cat"}),
+        )
+        .await;
+    assert_eq!(s, 200, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(body_json(&body)["data"][0]["b64_json"], "T1I=");
+    assert_eq!((gem.count(), or.count()), (1, 1));
+    let errors = h.db.recent_errors(10).unwrap();
+    assert!(
+        errors.iter().any(|e| e.target.as_deref() == Some("api:gem")
+            && e.message == "INTERNAL: An internal error has occurred."),
+        "{errors:?}"
+    );
+    assert!(
+        !errors.iter().any(|e| e.message.contains("no image")),
+        "{errors:?}"
+    );
+    let model = h
+        .state
+        .config
+        .current()
+        .api_provider("gem")
+        .unwrap()
+        .upstream_model(MODEL)
+        .to_string();
+    assert!(!breaker_closed(&h, "gem", &model));
+    assert_redacted(&h, &body, &base, "a cat");
+}
+
+#[tokio::test]
+async fn a_2xx_content_policy_envelope_is_the_refusal_400() {
+    let rec = Recorder::default();
+    let envelope = json!({"error": {
+        "message": "Your request was rejected by the safety system.",
+        "type": "invalid_request_error",
+        "code": "content_policy_violation"
+    }});
+    let (rb, rc) = (Recorder::default(), Recorder::default());
+    let a = spawn(images_upstream(rec.clone(), envelope)).await;
+    let ok = json!({"created": 1, "data": [{"b64_json": "QQ=="}]});
+    let b = spawn(images_upstream(rb.clone(), ok.clone())).await;
+    let c = spawn(images_upstream(rc.clone(), ok)).await;
+    let h = Harness::new(&breaker_after_one_failure(&three_provider_cfg(&a, &b, &c)));
+    let (s, _, body) = h
+        .post(
+            "/v1/images/generations",
+            json!({"model": MODEL, "prompt": "a cat"}),
+        )
+        .await;
+    assert_eq!(s, 400, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(
+        error_of(&body),
+        json!({
+            "message": "Your request was rejected by the safety system.",
+            "type": "invalid_request_error",
+            "code": "content_policy_violation"
+        })
+    );
+    assert_eq!((rec.count(), rb.count(), rc.count()), (1, 0, 0));
+    // A refusal says nothing about the provider's health.
+    assert!(breaker_closed(&h, "pa", MODEL));
 }

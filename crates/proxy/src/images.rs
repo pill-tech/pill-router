@@ -110,6 +110,47 @@ fn upstream_client_error(text: &str) -> (String, Option<String>) {
     (msg.chars().take(UPSTREAM_MESSAGE_MAX_CHARS).collect(), code)
 }
 
+/// The OpenAI-shaped 400 for an upstream content-policy refusal.
+fn policy_refusal(msg: &str) -> Response {
+    err_code(
+        StatusCode::BAD_REQUEST,
+        "invalid_request_error",
+        CONTENT_POLICY_VIOLATION,
+        msg,
+    )
+}
+
+/// An error envelope inside a 2xx image body.
+enum EnvelopeError {
+    /// `error.code` is `content_policy_violation`: the 4xx refusal path.
+    Refusal(String),
+    /// Any other error: an upstream failure.
+    Failure(String),
+}
+
+/// The error a 2xx image body carries instead of images: a Gemini decode's
+/// `Error` event, or a non-null OpenAI-style `error`. Anything else
+/// (non-JSON, `data: []`) is an empty result, not an error.
+fn envelope_error(gemini: Option<&[StreamEvent]>, v: &Value, text: &str) -> Option<EnvelopeError> {
+    if let Some(events) = gemini {
+        return events.iter().find_map(|e| match e {
+            StreamEvent::Error { message, .. } => Some(EnvelopeError::Failure(
+                message.chars().take(UPSTREAM_MESSAGE_MAX_CHARS).collect(),
+            )),
+            _ => None,
+        });
+    }
+    if v.get("error").is_none_or(Value::is_null) {
+        return None;
+    }
+    let (msg, code) = upstream_client_error(text);
+    Some(if code.as_deref() == Some(CONTENT_POLICY_VIOLATION) {
+        EnvelopeError::Refusal(msg)
+    } else {
+        EnvelopeError::Failure(msg)
+    })
+}
+
 fn record(state: &ProxyState, model: &str, target: &str, images: u64, actual: f64, equiv: f64) {
     record_usage(state, model, target, Tokens::default(), actual, equiv);
     let _ = images;
@@ -822,12 +863,7 @@ async fn try_provider(
                     // envelope. A policy refusal keeps the OpenAI shape.
                     let (msg, code) = upstream_client_error(&text);
                     if code.as_deref() == Some(CONTENT_POLICY_VIOLATION) {
-                        return Attempt::Client(err_code(
-                            StatusCode::BAD_REQUEST,
-                            "invalid_request_error",
-                            CONTENT_POLICY_VIOLATION,
-                            &msg,
-                        ));
+                        return Attempt::Client(policy_refusal(&msg));
                     }
                     return Attempt::Client(err_code(
                         StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_REQUEST),
@@ -858,6 +894,21 @@ async fn try_provider(
             openai_images(&v, &default_mime)
         };
         if images.is_empty() {
+            // A 2xx that carries an error envelope is an upstream failure,
+            // never an empty result: breaker, error row, next provider.
+            match envelope_error(gemini_events.as_deref(), &v, &text) {
+                Some(EnvelopeError::Refusal(msg)) => {
+                    upstream_error(state, error_caller, model, &key, Some(status), &msg);
+                    credit.finish(state, p, &upstream_model, false);
+                    return Attempt::Client(policy_refusal(&msg));
+                }
+                Some(EnvelopeError::Failure(msg)) => {
+                    state.pool.record_failure(p, &upstream_model);
+                    upstream_error(state, error_caller, model, &key, Some(status), &msg);
+                    return Attempt::Next(msg, credit.left_early(state, p, &upstream_model));
+                }
+                None => {}
+            }
             // A refusal or an image-less answer says nothing about the
             // provider's health: no breaker, no lock.
             credit.finish(state, p, &upstream_model, false);
