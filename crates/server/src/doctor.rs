@@ -321,8 +321,12 @@ fn vault_check(
             }
             Ok(KeychainLookup::NotFound) if has_canary() => {
                 // With a keyfile there (typically `use_keychain` turned on
-                // for a keyfile install), that keyfile is the original key.
-                let fix = if stray.is_some() {
+                // for a keyfile install), that keyfile is most likely the
+                // original key. Only a regular file (followed through a
+                // link, nothing read) gets that hint: a directory or a
+                // dangling link there is no key to put back.
+                let regular = |p: &PathBuf| std::fs::metadata(p).is_ok_and(|m| m.is_file());
+                let fix = if stray.is_some_and(regular) {
                     "turn vault.use_keychain off, or put the unused keyfile's key in the keychain"
                 } else {
                     RESTORE_KEY
@@ -1114,7 +1118,8 @@ target = {{ kind = \"subscription_pool\", provider = \"antigravity\", accounts =
         assert_eq!(tree(dir.path()), before, "the doctor changed the data dir");
 
         // The usual way into it: `use_keychain` turned on for a keyfile
-        // install. The keyfile is the original key, so the fix names it.
+        // install. The keyfile is most likely the original key, so the fix
+        // names it.
         let path = router_keyfile(dir.path());
         let before_keyfile = tree(dir.path());
         let kc = FakeKeychain::new(Answer::NotFound);
@@ -1180,6 +1185,81 @@ target = {{ kind = \"subscription_pool\", provider = \"antigravity\", accounts =
                 .verify_canary(&private)
                 .is_err()
         );
+    }
+
+    /// Keychain mode, no keychain item, a canary: only a regular file at a
+    /// keyfile path gets the "put the unused keyfile's key in the keychain"
+    /// hint. A directory or a dangling link there is no key to put back, so
+    /// the fix stays "restore the original master key"; the entry is still
+    /// named as not used. Nothing is read, created or changed.
+    #[test]
+    fn vault_check_keychain_hint_needs_a_regular_keyfile() {
+        let dir = tempfile::tempdir().unwrap();
+        let private = dir.path().join("private");
+        std::fs::create_dir_all(&private).unwrap();
+        let sealed_with = MasterKey::load(&private, Some(test_key()), None).unwrap();
+        pill_router_core::vault::Vault::new(sealed_with)
+            .verify_canary(&private)
+            .unwrap();
+        let canary = private.join(CANARY_FILE);
+        assert!(canary.is_file());
+        let keyfile = private.join(MASTER_KEY_FILE);
+        let restore = |entry: &Path| {
+            format!(
+                "OS keychain has no key, and {} exists: a new key would not open this data directory; \
+                 restore the original master key · keyfile {} is not used",
+                canary.display(),
+                entry.display()
+            )
+        };
+        let assert_restore = |entry: &Path| {
+            let before = tree(dir.path());
+            // `FakeKeychain::create` panics if reached.
+            let kc = FakeKeychain::new(Answer::NotFound);
+            let c = vault_check(dir.path(), None, Some(&kc));
+            assert!(!c.ok, "{c:?}");
+            assert_eq!(status_label(&c), "FAIL");
+            assert_eq!(c.detail, restore(entry));
+            assert_eq!(kc.gets(), 1);
+            assert_eq!(tree(dir.path()), before, "the doctor changed the data dir");
+        };
+
+        // A directory at private/master.key.
+        std::fs::create_dir(&keyfile).unwrap();
+        assert_restore(&keyfile);
+        std::fs::remove_dir(&keyfile).unwrap();
+
+        // A directory at the legacy <data_dir>/master.key.
+        let legacy = dir.path().join(MASTER_KEY_FILE);
+        std::fs::create_dir(&legacy).unwrap();
+        assert_restore(&legacy);
+        std::fs::remove_dir(&legacy).unwrap();
+
+        #[cfg(unix)]
+        {
+            // A dangling symlink at private/master.key.
+            std::os::unix::fs::symlink(dir.path().join("gone.key"), &keyfile).unwrap();
+            assert_restore(&keyfile);
+            std::fs::remove_file(&keyfile).unwrap();
+
+            // A symlink to a regular file is a keyfile: the keychain hint.
+            let target = dir.path().join("elsewhere.key");
+            std::fs::write(&target, test_key()).unwrap();
+            std::os::unix::fs::symlink(&target, &keyfile).unwrap();
+            let kc = FakeKeychain::new(Answer::NotFound);
+            let c = vault_check(dir.path(), None, Some(&kc));
+            assert!(!c.ok, "{c:?}");
+            assert!(
+                c.detail.contains(
+                    "turn vault.use_keychain off, or put the unused keyfile's key in the keychain"
+                ),
+                "{c:?}"
+            );
+            assert!(!c.detail.contains(RESTORE_KEY), "{c:?}");
+            assert!(!c.detail.contains(&test_key()), "{c:?}");
+            std::fs::remove_file(&keyfile).unwrap();
+            std::fs::remove_file(&target).unwrap();
+        }
     }
 
     /// A path `open` did not find is `Dangling` only when it is a symlink:
