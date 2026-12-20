@@ -30,7 +30,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use crate::backend::{CanonicalStream, ExecContext, ExecError};
+use crate::backend::{CanonicalStream, ExecContext, ExecError, SpeedSlot};
 use crate::canonical::{
     CanonicalRequest, ContentPart, ErrorKind, StreamEvent, Usage, classify_credit_body,
     credit_affordable_tokens, extract_error_message, is_explicit_credit_error,
@@ -3134,6 +3134,10 @@ struct Engine<'a> {
     speed: Option<&'static str>,
     /// The speed the current attempt runs at (set when it maps the request).
     speed_used: Option<&'static str>,
+    /// A harness attempt's speed as its backend reports it, read again once
+    /// a non-streamed reply is collected (a harness may turn its speed down
+    /// while the turn runs, before anything reached the client).
+    speed_slot: Option<SpeedSlot>,
 }
 
 impl<'a> Engine<'a> {
@@ -3175,6 +3179,7 @@ impl<'a> Engine<'a> {
         self.passthrough_declined = false;
         self.api_key_id = None;
         self.speed_used = None;
+        self.speed_slot = None;
         *self.attempt_fail.lock() = None;
         self.headers_hard_locked.store(false, Ordering::Relaxed);
     }
@@ -3257,6 +3262,14 @@ impl<'a> Engine<'a> {
         let pick = speed::pick_for(requested, self.client(), &up);
         self.speed_used = Some(pick.used);
         Some(pick)
+    }
+
+    /// The speed a harness attempt's backend reports now, when it is slower
+    /// than `reported` (the speed read when the reply's first output came).
+    fn speed_lowered_since(&self, reported: Option<&'static str>) -> Option<&'static str> {
+        let was = reported?;
+        let now = self.speed_slot.as_ref()?.get()?;
+        speed::downgraded(was, now).then_some(now)
     }
 
     /// The route's explicit `speeds` (empty when it lists none).
@@ -3961,7 +3974,7 @@ impl<'a> Engine<'a> {
     ) -> Outcome {
         let state = self.state.clone();
         let drains = matches!(mode, Mode::Translate) && !self.ctx.client_stream;
-        let diag = self.commit_diag(t, matches!(mode, Mode::Passthrough), ttft_ms);
+        let mut diag = self.commit_diag(t, matches!(mode, Mode::Passthrough), ttft_ms);
         if !drains {
             self.note_committed(t, ttft_ms);
             self.record_committed_prefix();
@@ -4227,6 +4240,15 @@ impl<'a> Engine<'a> {
                         "non-streaming reply failed before reaching the client; failing over"
                     );
                     return Outcome::Next(msg);
+                }
+                // A harness that turned its speed down while the reply was
+                // collected (Claude Code refusing fast mode at the turn's
+                // result) ran slower than the speed read at the first output:
+                // nothing reached the client yet, so the reply says so.
+                if let Some(slower) = self.speed_lowered_since(diag.speed_used) {
+                    self.speed_used = Some(slower);
+                    diag.speed_used = Some(slower);
+                    tracker.diag.speed_used = Some(slower);
                 }
                 self.note_committed(t, ttft_ms);
                 self.record_committed_prefix();
@@ -5788,6 +5810,7 @@ impl<'a> Engine<'a> {
         {
             self.speed_used = Some(used);
         }
+        self.speed_slot = Some(ctx.speed_used.clone());
         Ok(match peeked {
             Peek::Committed {
                 buffered,
@@ -6554,6 +6577,7 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
             .then(|| speed::requested_speed(client, &ctx.body))
             .flatten(),
         speed_used: None,
+        speed_slot: None,
     };
     let mut last = String::from("no eligible target");
     // Harness targets cannot run client-side tool schemas: such requests skip

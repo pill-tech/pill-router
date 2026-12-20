@@ -1395,14 +1395,7 @@ impl AcpChild {
                 methods::INITIALIZE,
                 json!({
                     "protocolVersion": PROTOCOL_VERSION,
-                    // `session.notices`: a harness's user notices (e.g.
-                    // claude-agent-acp's "Fast mode turned off") arrive as
-                    // `notice` updates, never as reply text.
-                    "clientCapabilities": {
-                        "fs": {"readTextFile": true, "writeTextFile": true},
-                        "terminal": false,
-                        "session": {"notices": {}}
-                    }
+                    "clientCapabilities": client_capabilities(self.provider)
                 }),
                 Some(initialize_timeout(self.provider)),
             )
@@ -1426,6 +1419,26 @@ impl AcpChild {
         *self.agent_info.lock() = result;
         Ok(())
     }
+}
+
+/// The `clientCapabilities` the router declares to a `provider`'s harness.
+/// `session.notices` only to `claude-agent-acp` and `codex-acp` (both send
+/// their user notices, e.g. "Fast mode turned off" or a Codex warning, as
+/// `notice` updates once declared, never as reply text): Antigravity's and
+/// Muse's banners are read from assistant text (quota, verification), so
+/// they are never told to send notices instead.
+pub fn client_capabilities(provider: SubscriptionProvider) -> Value {
+    let mut caps = json!({
+        "fs": {"readTextFile": true, "writeTextFile": true},
+        "terminal": false
+    });
+    if matches!(
+        provider,
+        SubscriptionProvider::ClaudeCode | SubscriptionProvider::Codex
+    ) {
+        caps["session"] = json!({"notices": {}});
+    }
+    caps
 }
 
 /// Whether an `initialize` result advertises `session/close`
@@ -2304,6 +2317,28 @@ impl HarnessManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn notices_are_declared_only_to_claude_code_and_codex() {
+        for p in [
+            SubscriptionProvider::ClaudeCode,
+            SubscriptionProvider::Codex,
+        ] {
+            assert_eq!(
+                client_capabilities(p)["session"]["notices"],
+                json!({}),
+                "{p:?}"
+            );
+        }
+        for p in [
+            SubscriptionProvider::Antigravity,
+            SubscriptionProvider::Muse,
+        ] {
+            let caps = client_capabilities(p);
+            assert!(caps.get("session").is_none(), "{p:?}: {caps}");
+            assert_eq!(caps["terminal"], false);
+        }
+    }
 
     #[test]
     fn prompt_capabilities_are_read_from_initialize() {

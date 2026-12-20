@@ -294,3 +294,140 @@ async fn stdio_bridge_to_websocket() {
         .unwrap()
         .unwrap();
 }
+
+fn notices(notes: &[Value]) -> usize {
+    notes
+        .iter()
+        .filter(|n| n["params"]["update"]["sessionUpdate"] == "notice")
+        .count()
+}
+
+#[tokio::test]
+async fn websocket_clients_get_notices_only_when_they_declared_them() {
+    use tokio_tungstenite::tungstenite::Message as T;
+    let e = env("strict_priority");
+    for id in ["a1", "a2"] {
+        e.set_mode(id, "fast_mode_off");
+    }
+    let base = serve(http_router(e.router.clone())).await;
+    let url = format!("{}/acp/ws", base.replace("http://", "ws://"));
+    for declared in [true, false] {
+        let (mut ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+        let caps = if declared {
+            json!({"session": {"notices": {}}})
+        } else {
+            json!({})
+        };
+        ws.send(T::Text(
+            req(
+                1,
+                "initialize",
+                json!({"protocolVersion": 1, "clientCapabilities": caps}),
+            )
+            .into(),
+        ))
+        .await
+        .unwrap();
+        ws_wait(&mut ws, 1).await;
+        ws.send(T::Text(
+            req(2, "session/new", json!({"cwd": "/tmp", "mcpServers": []})).into(),
+        ))
+        .await
+        .unwrap();
+        let (_, r) = ws_wait(&mut ws, 2).await;
+        let sid = r["result"]["sessionId"].as_str().unwrap().to_string();
+        ws.send(T::Text(
+            req(
+                3,
+                "session/prompt",
+                json!({"sessionId": sid, "prompt": [{"type": "text", "text": "over ws"}]}),
+            )
+            .into(),
+        ))
+        .await
+        .unwrap();
+        let (notes, r) = ws_wait(&mut ws, 3).await;
+        assert_eq!(r["result"]["stopReason"], "end_turn");
+        assert_eq!(notices(&notes), usize::from(declared), "{notes:?}");
+        let t = texts(&notes);
+        assert_eq!(t[0], "echo: over ws");
+        assert!(t.iter().all(|x| !x.contains("Fast mode")), "{t:?}");
+        ws.close(None).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn http_acp_clients_never_get_notices() {
+    // Stateless requests share no connection: a declared `session.notices`
+    // holds for nothing after its own request.
+    let e = env("strict_priority");
+    for id in ["a1", "a2"] {
+        e.set_mode(id, "fast_mode_off");
+    }
+    let base = serve(http_router(e.router.clone())).await;
+    let http = reqwest::Client::new();
+    let post = |body: Value| {
+        let http = http.clone();
+        let url = format!("{base}/acp");
+        async move {
+            http.post(url)
+                .body(body.to_string())
+                .send()
+                .await
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap()
+        }
+    };
+    post(json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {"protocolVersion": 1, "clientCapabilities": {"session": {"notices": {}}}}}))
+    .await;
+    let r = post(json!({"jsonrpc": "2.0", "id": 2, "method": "session/new",
+        "params": {"cwd": "/tmp", "mcpServers": []}}))
+    .await;
+    let sid = r["result"]["sessionId"].as_str().unwrap().to_string();
+    let sse = http
+        .get(format!("{base}/acp/events/{sid}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sse.status(), 200);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+    tokio::spawn(async move {
+        let mut stream = sse.bytes_stream();
+        let mut buf = String::new();
+        while let Some(Ok(chunk)) = stream.next().await {
+            buf.push_str(&String::from_utf8_lossy(&chunk));
+            while let Some(pos) = buf.find("\n\n") {
+                let frame = buf[..pos].to_string();
+                buf.drain(..pos + 2);
+                for l in frame.lines() {
+                    if let Some(d) = l.strip_prefix("data:")
+                        && let Ok(v) = serde_json::from_str::<Value>(d.trim())
+                    {
+                        let _ = tx.send(v);
+                    }
+                }
+            }
+        }
+    });
+    let r = post(
+        json!({"jsonrpc": "2.0", "id": 3, "method": "session/prompt",
+        "params": {"sessionId": sid, "prompt": [{"type": "text", "text": "via http"}]}}),
+    )
+    .await;
+    assert_eq!(r["result"]["stopReason"], "end_turn");
+    // The notice comes first from the harness: by the second text, it
+    // would have been seen.
+    let mut got = Vec::new();
+    while texts(&got).len() < 2 {
+        let v = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        got.push(v);
+    }
+    assert_eq!(notices(&got), 0, "{got:?}");
+    assert_eq!(texts(&got)[0], "echo: via http");
+}

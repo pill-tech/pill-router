@@ -546,6 +546,16 @@ async fn antigravity_quota_banner_is_withheld_and_fails_over() {
     assert!(texts.iter().any(|t| t.ends_with("/a2")), "{texts:?}");
     assert_banner_lock(&e, "a1");
     assert_eq!(e.router.sessions()[0].account_id.as_deref(), Some("a2"));
+    // Antigravity is never told it may send notices: its banners stay
+    // assistant text, where they are recognized.
+    for id in ["a1", "a2"] {
+        let caps: Value = serde_json::from_str(
+            &std::fs::read_to_string(e.home(AG, id).join("mock-client-capabilities")).unwrap(),
+        )
+        .unwrap();
+        assert!(caps.get("session").is_none(), "{id}: {caps}");
+        assert_eq!(caps["fs"]["readTextFile"], true, "{id}: {caps}");
+    }
 }
 
 #[tokio::test]
@@ -3596,4 +3606,138 @@ async fn harness_notices_reach_only_clients_that_declared_them() {
         .unwrap();
         assert_eq!(harness_caps["session"]["notices"], json!({}));
     }
+}
+
+#[tokio::test]
+async fn codex_warnings_reach_only_clients_that_declared_notices() {
+    let mut cfg = pill_router_core::RouterConfig::parse(
+        r#"
+        [[accounts]]
+        id = "cx1"
+        provider = "codex"
+
+        [[models]]
+        model = "gpt-5.5"
+        [[models.tiers]]
+        target = { kind = "subscription_pool", provider = "codex", accounts = ["cx1"] }
+        "#,
+    )
+    .unwrap();
+    cfg.harness.binaries.insert(
+        SubscriptionProvider::Codex,
+        pill_router_core::config::HarnessBinary {
+            path: common::mock_bin(),
+            args: vec![],
+        },
+    );
+    let e = common::env_with(cfg);
+    e.store_credential("cx1", SubscriptionProvider::Codex, "access-cx1");
+    let home = e.home(SubscriptionProvider::Codex, "cx1");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join("mock-mode"), "codex_warning").unwrap();
+    for declared in [true, false] {
+        let mut c = Client::new(e.router.clone());
+        let caps = if declared {
+            json!({"session": {"notices": {}}})
+        } else {
+            json!({})
+        };
+        c.call(
+            "initialize",
+            json!({"protocolVersion": 1, "clientCapabilities": caps}),
+        )
+        .await
+        .unwrap();
+        let r = c
+            .call(
+                "session/new",
+                json!({"cwd": "/tmp", "mcpServers": [], "model": "gpt-5.5"}),
+            )
+            .await
+            .unwrap();
+        let sid = r["sessionId"].as_str().unwrap().to_string();
+        c.prompt(&sid, "hello").await.unwrap();
+        let msgs = c.drain();
+        let notices: Vec<&Value> = msgs
+            .iter()
+            .filter(|m| m["params"]["update"]["sessionUpdate"] == "notice")
+            .collect();
+        assert_eq!(notices.len(), usize::from(declared), "{msgs:?}");
+        if declared {
+            assert_eq!(
+                notices[0]["params"]["update"]["title"],
+                "Warning: model metadata not found"
+            );
+        }
+        // Declared to the harness either way: never reply text.
+        let texts = chunk_texts(&msgs);
+        assert_eq!(texts[0], "echo: hello", "{declared}");
+        assert!(texts.iter().all(|t| !t.contains("Warning")), "{texts:?}");
+    }
+    let caps: Value = serde_json::from_str(
+        &std::fs::read_to_string(home.join("mock-client-capabilities")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(caps["session"]["notices"], json!({}));
+}
+
+#[tokio::test]
+async fn a_notice_before_a_quota_error_still_fails_over() {
+    // A notice is no output: the limit that follows it before any output
+    // fails over silently, and the notice is never replayed.
+    let e = env("strict_priority");
+    e.set_mode("a1", "notice_then_quota");
+    let mut c = Client::new(e.router.clone());
+    c.call(
+        "initialize",
+        json!({"protocolVersion": 1, "clientCapabilities": {"session": {"notices": {}}}}),
+    )
+    .await
+    .unwrap();
+    let (sid, _) = c.new_session().await;
+    let r = c.prompt(&sid, "work").await.unwrap();
+    assert_eq!(r["stopReason"], "end_turn");
+    let msgs = c.drain();
+    let texts = chunk_texts(&msgs);
+    let home_a2 = e.home(SubscriptionProvider::ClaudeCode, "a2");
+    assert_eq!(
+        texts,
+        vec![
+            "echo: work".to_string(),
+            format!("home: {}", home_a2.display())
+        ]
+    );
+    // Shown live once, as it came; a2 was sent the prompt alone (its echo).
+    let notices = msgs
+        .iter()
+        .filter(|m| m["params"]["update"]["sessionUpdate"] == "notice")
+        .count();
+    assert_eq!(notices, 1, "{msgs:?}");
+    assert!(
+        e.pool.locks().get("acct:a1", e.pool.now()).is_some(),
+        "a1 locked"
+    );
+    assert_eq!(e.router.sessions()[0].account_id.as_deref(), Some("a2"));
+
+    // The HTTP bridge sees neither the notice nor any error.
+    let e = env("strict_priority");
+    e.set_mode("a1", "notice_then_quota");
+    let mut rx = e
+        .router
+        .run_prompt(
+            "claude-opus-5-5",
+            None,
+            vec![json!({"type": "text", "text": "hi"})],
+        )
+        .await
+        .unwrap();
+    let mut done = None;
+    while let Some(ev) = rx.recv().await {
+        match ev {
+            PromptEvent::Update(u) => assert_ne!(u["sessionUpdate"], "notice", "{u}"),
+            PromptEvent::Done { account_id, .. } => done = Some(account_id),
+            PromptEvent::Error { message, .. } => panic!("unexpected error: {message}"),
+        }
+    }
+    assert_eq!(done.as_deref(), Some("a2"));
 }

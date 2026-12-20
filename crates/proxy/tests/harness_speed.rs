@@ -254,7 +254,14 @@ impl SubscriptionBackend for TurnsDown {
 
 #[tokio::test]
 async fn a_speed_turned_down_before_output_is_reported() {
-    for (early, want, downgraded) in [(true, "standard", true), (false, "fast", false)] {
+    // Before the first text, streamed or not; after it, a streamed reply's
+    // headers are out already, while a non-streamed one is still collected.
+    for (early, stream, want, downgraded) in [
+        (true, false, "standard", true),
+        (true, true, "standard", true),
+        (false, true, "fast", false),
+        (false, false, "standard", true),
+    ] {
         let h = Harness::with(
             CONFIG,
             HarnessOpts {
@@ -262,13 +269,19 @@ async fn a_speed_turned_down_before_output_is_reported() {
                 ..Default::default()
             },
         );
-        let (st, hd, out) = h.post("/v1/chat/completions", chat(Some("priority"))).await;
+        let mut body = chat(Some("priority"));
+        body["stream"] = json!(stream);
+        let (st, hd, out) = h.post("/v1/chat/completions", body).await;
         assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&out));
-        assert_eq!(header(&hd, HEADER_SPEED), Some(want), "early={early}");
+        assert_eq!(
+            header(&hd, HEADER_SPEED),
+            Some(want),
+            "early={early} stream={stream}"
+        );
         assert_eq!(
             header(&hd, REASON) == Some(SPEED_DOWNGRADED),
             downgraded,
-            "early={early}"
+            "early={early} stream={stream}"
         );
     }
 }

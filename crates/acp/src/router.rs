@@ -45,9 +45,9 @@ use pill_router_core::usage_study::{
 use pill_router_core::{CallerIdentity, CallerPolicy, ConfigStore, Database, SubscriptionProvider};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::{Notify, mpsc};
@@ -256,6 +256,37 @@ pub struct ConnCtx {
     /// back from the connection they were sent to.
     pub conn_id: String,
     pub caller: CallerIdentity,
+    /// Whether this connection's client declared `session.notices` at its
+    /// last `initialize` (held by the connection: gone when it closes).
+    notices: NoticeOptIn,
+}
+
+/// A connection's `session.notices` opt-in. `None`: a connection that is
+/// never sent notices (stateless HTTP requests, whatever they declare).
+#[derive(Debug, Clone, Default)]
+struct NoticeOptIn(Option<Arc<AtomicBool>>);
+
+impl NoticeOptIn {
+    fn on_connection() -> Self {
+        Self(Some(Arc::new(AtomicBool::new(false))))
+    }
+
+    /// A handle a session keeps to its owner connection's opt-in: it stops
+    /// counting once that connection is gone.
+    fn handle(&self) -> Weak<AtomicBool> {
+        self.0.as_ref().map(Arc::downgrade).unwrap_or_default()
+    }
+}
+
+/// Two contexts are the same connection's when they share its opt-in.
+impl PartialEq for NoticeOptIn {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        }
+    }
 }
 
 impl ConnCtx {
@@ -264,6 +295,7 @@ impl ConnCtx {
         Self {
             conn_id: "local".into(),
             caller: CallerIdentity::default(),
+            notices: NoticeOptIn::on_connection(),
         }
     }
 
@@ -272,6 +304,7 @@ impl ConnCtx {
         Self {
             conn_id: format!("{prefix}-{}", uuid::Uuid::new_v4().simple()),
             caller,
+            notices: NoticeOptIn::on_connection(),
         }
     }
 
@@ -284,6 +317,7 @@ impl ConnCtx {
         Self {
             conn_id: format!("http:{who}"),
             caller,
+            notices: NoticeOptIn::default(),
         }
     }
 }
@@ -668,6 +702,8 @@ struct RoutedSession {
     last_error: Mutex<Option<Failure>>,
     /// Connection that receives this session's agent->client requests.
     owner_conn: Mutex<String>,
+    /// That connection's `session.notices` opt-in (dead once it closed).
+    owner_notices: Mutex<Weak<AtomicBool>>,
     /// Data-plane key that created the session (other keys cannot use it).
     owner_key: Option<String>,
     /// No interactive client (HTTP `/v1/*` bridge): agent->client requests are
@@ -687,6 +723,25 @@ struct RoutedSession {
 }
 
 impl RoutedSession {
+    /// `ctx`'s connection owns this session from now on (its agent->client
+    /// requests and notices go there).
+    fn set_owner(&self, ctx: &ConnCtx) {
+        *self.owner_conn.lock() = ctx.conn_id.clone();
+        *self.owner_notices.lock() = ctx.notices.handle();
+    }
+
+    /// Whether this session's client takes `notice` updates: an interactive
+    /// session whose owner connection is open and declared
+    /// `session.notices` at its last `initialize`.
+    fn takes_notices(&self) -> bool {
+        !self.headless
+            && self
+                .owner_notices
+                .lock()
+                .upgrade()
+                .is_some_and(|f| f.load(Ordering::SeqCst))
+    }
+
     fn emit(&self, v: Value) {
         let mut ob = self.outbox.lock();
         if let Some(sink) = &ob.sink {
@@ -805,10 +860,6 @@ pub struct AcpRouter {
     /// Serializes "was it already paused?" with the pause itself, so
     /// sessions hitting one account's limit together log one `quota_lock`.
     lock_notes: Mutex<()>,
-    /// Connections whose client declared `clientCapabilities.session.notices`
-    /// at its last `initialize`: only their sessions are sent the harness's
-    /// `notice` updates.
-    notice_conns: Mutex<HashSet<String>>,
 }
 
 impl AcpRouter {
@@ -833,7 +884,6 @@ impl AcpRouter {
             model_select_timeout: Mutex::new(SESSION_NEW_TIMEOUT),
             model_captures: Mutex::new(HashMap::new()),
             lock_notes: Mutex::new(()),
-            notice_conns: Mutex::new(HashSet::new()),
         })
     }
 
@@ -1089,7 +1139,7 @@ impl AcpRouter {
     ) -> Result<Value, RpcError> {
         match method {
             methods::INITIALIZE => {
-                self.note_client_notices(&ctx.conn_id, &params);
+                note_client_notices(ctx, &params);
                 Ok(self.initialize(&params))
             }
             methods::SESSION_NEW => {
@@ -1120,6 +1170,7 @@ impl AcpRouter {
                             session_key: None,
                             sink: sink.cloned(),
                             owner_conn: ctx.conn_id.clone(),
+                            owner_notices: ctx.notices.handle(),
                             owner_key: ctx.caller.api_key_id.clone(),
                             headless: false,
                             speed: None,
@@ -1160,7 +1211,7 @@ impl AcpRouter {
                         .is_some_and(|x| !x.is_closed());
                     if !attached {
                         session.attach(s.clone());
-                        *session.owner_conn.lock() = ctx.conn_id.clone();
+                        session.set_owner(ctx);
                     }
                 }
                 self.prompt_session(&session, prompt).await
@@ -1182,36 +1233,6 @@ impl AcpRouter {
             )),
             other => Err(RpcError::method_not_found(other)),
         }
-    }
-
-    /// Remember whether the client on `conn_id` takes `notice` updates
-    /// (ACP v1: `clientCapabilities.session.notices` is an object; omitted
-    /// or `null` means it does not).
-    fn note_client_notices(&self, conn_id: &str, params: &Value) {
-        let declared = params
-            .pointer("/clientCapabilities/session/notices")
-            .is_some_and(Value::is_object);
-        let mut g = self.notice_conns.lock();
-        if declared {
-            g.insert(conn_id.to_string());
-        } else {
-            g.remove(conn_id);
-        }
-    }
-
-    /// Forget what a closed connection declared (see
-    /// [`AcpRouter::note_client_notices`]).
-    pub fn forget_connection(&self, conn_id: &str) {
-        self.notice_conns.lock().remove(conn_id);
-    }
-
-    /// Whether the client that owns `session` takes `notice` updates.
-    fn client_takes_notices(&self, session: &RoutedSession) -> bool {
-        if session.headless {
-            return false;
-        }
-        let owner = session.owner_conn.lock().clone();
-        self.notice_conns.lock().contains(&owner)
     }
 
     fn initialize(&self, params: &Value) -> Value {
@@ -1282,7 +1303,7 @@ impl AcpRouter {
         match self.owned_session(session_id, ctx) {
             Some(s) => {
                 s.attach(sink);
-                *s.owner_conn.lock() = ctx.conn_id.clone();
+                s.set_owner(ctx);
                 true
             }
             None => false,
@@ -1513,6 +1534,7 @@ impl AcpRouter {
             last_used: Mutex::new(Instant::now()),
             last_error: Mutex::new(None),
             owner_conn: Mutex::new(opts.owner_conn),
+            owner_notices: Mutex::new(opts.owner_notices),
             owner_key: opts.owner_key,
             headless: opts.headless,
             speed: opts.speed,
@@ -2977,6 +2999,7 @@ impl AcpRouter {
                     session_key: key,
                     sink: Some(sink_tx),
                     owner_conn: format!("bridge-{}", uuid::Uuid::new_v4().simple()),
+                    owner_notices: Weak::new(),
                     owner_key: None,
                     headless: true,
                     speed: None,
@@ -3144,6 +3167,7 @@ impl AcpRouter {
                     session_key: None,
                     sink: Some(sink_tx),
                     owner_conn: format!("bridge-{}", uuid::Uuid::new_v4().simple()),
+                    owner_notices: Weak::new(),
                     owner_key: None,
                     headless: true,
                     speed,
@@ -3340,6 +3364,8 @@ struct SessionOpts {
     session_key: Option<SessionKey>,
     sink: Option<ClientSink>,
     owner_conn: String,
+    /// The owner connection's `session.notices` opt-in.
+    owner_notices: Weak<AtomicBool>,
     owner_key: Option<String>,
     headless: bool,
     /// The canonical speed the caller asked for (`None`: none; the
@@ -3400,17 +3426,26 @@ fn rebind_candidate(account: &AccountConfig) -> Candidate {
     }
 }
 
+/// Remember on `ctx`'s connection whether its client takes `notice` updates
+/// (ACP v1: `clientCapabilities.session.notices` is an object; omitted or
+/// `null` means it does not). Stateless HTTP connections never do.
+fn note_client_notices(ctx: &ConnCtx, params: &Value) {
+    if let Some(flag) = &ctx.notices.0 {
+        let declared = params
+            .pointer("/clientCapabilities/session/notices")
+            .is_some_and(Value::is_object);
+        flag.store(declared, Ordering::SeqCst);
+    }
+}
+
 /// Log a harness `notice` update: its severity and title, bounded (never
 /// its free-form description, which may quote an upstream error).
 fn log_notice(account_id: &str, model: &str, update: &Value) {
-    let field = |k: &str| -> String {
-        update
-            .get(k)
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .chars()
-            .take(200)
-            .collect()
+    let field = |k: &str| {
+        plain_line(
+            update.get(k).and_then(Value::as_str).unwrap_or_default(),
+            200,
+        )
     };
     tracing::info!(
         account = %account_id,
@@ -3421,21 +3456,51 @@ fn log_notice(account_id: &str, model: &str, update: &Value) {
     );
 }
 
+/// At most `max` characters of `text` as one plain line for a log: ANSI
+/// escape sequences dropped, other control characters (newlines included)
+/// turned into spaces.
+fn plain_line(text: &str, max: usize) -> String {
+    let mut out = String::new();
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if out.chars().count() >= max {
+            break;
+        }
+        if c == '\u{1b}' {
+            // CSI (`ESC [ ... final`): skip to its final byte; any other
+            // escape: skip the one character after ESC.
+            if chars.next_if_eq(&'[').is_some() {
+                for f in chars.by_ref() {
+                    if ('\u{40}'..='\u{7e}').contains(&f) {
+                        break;
+                    }
+                }
+            } else {
+                chars.next();
+            }
+            continue;
+        }
+        out.push(if c.is_control() { ' ' } else { c });
+    }
+    out
+}
+
 /// A `config_option_update` on a session whose speed the router set says it
 /// now runs at `reads`. Slower than the speed it was set to: the harness
 /// refused that speed (Claude Code turning fast mode off: no usage credits,
 /// out of credits), noted for the (account, route) for
-/// [`HARNESS_SPEED_REFUSAL_SECS`] so later requests skip it, and, before
-/// any output was committed, the session's speed becomes `reads`.
+/// [`HARNESS_SPEED_REFUSAL_SECS`] so later requests skip it. The reply's
+/// own speed is the bridge's to lower (its speed slot, read when the reply
+/// commits); the session's `speed_used` stays what the bind reported.
 fn note_speed_change(
     router: &Weak<AcpRouter>,
     sess: &RoutedSession,
     gate: &Gate,
     reads: &'static str,
-    committed: bool,
 ) {
-    let mut used = sess.speed_used.lock();
-    let Some(was) = *used else { return };
+    let Some(was) = *sess.speed_used.lock() else {
+        return;
+    };
     if !crate::speed::slower(reads, was) {
         return;
     }
@@ -3452,12 +3517,8 @@ fn note_speed_change(
         model = %sess.model,
         was,
         now = reads,
-        committed,
         "harness turned its speed down; not asked for again for a while"
     );
-    if !committed {
-        *used = Some(reads);
-    }
 }
 
 /// Relay harness events for one binding to the client session, enforcing the
@@ -3490,10 +3551,7 @@ async fn forward_events(
                         // sent on only to a client that declared notices.
                         drop(st);
                         log_notice(&gate.account_id, &sess.model, &update);
-                        if !router
-                            .upgrade()
-                            .is_some_and(|r| r.client_takes_notices(&sess))
-                        {
+                        if !sess.takes_notices() {
                             continue;
                         }
                         params["sessionId"] = json!(sess.id);
@@ -3503,9 +3561,8 @@ async fn forward_events(
                     if gate.speed_watch
                         && let Some(reads) = crate::speed::update_speed(&update)
                     {
-                        let committed = st.committed;
                         drop(st);
-                        note_speed_change(&router, &sess, &gate, reads, committed);
+                        note_speed_change(&router, &sess, &gate, reads);
                         st = gate.state.lock();
                     }
                     if st.active && harness_validation_banner(provider, &update).is_some() {
@@ -3587,6 +3644,47 @@ async fn forward_events(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_notice_opt_in_lives_and_dies_with_its_connection() {
+        let declare = json!({"clientCapabilities": {"session": {"notices": {}}}});
+        let undeclare = json!({"clientCapabilities": {"session": {"notices": null}}});
+        let alive = |h: &Weak<AtomicBool>| h.upgrade().is_some_and(|f| f.load(Ordering::SeqCst));
+        let ctx = ConnCtx::connection("ws", CallerIdentity::default());
+        let h = ctx.notices.handle();
+        assert!(!alive(&h));
+        note_client_notices(&ctx, &declare);
+        assert!(alive(&h));
+        note_client_notices(&ctx, &undeclare);
+        assert!(!alive(&h));
+        // An `initialize` that runs after the connection closed (its task
+        // still holds a clone) sets only that connection's own flag, which
+        // goes with the last clone: nothing outlives it.
+        let late = ctx.clone();
+        drop(ctx);
+        note_client_notices(&late, &declare);
+        assert!(alive(&h));
+        drop(late);
+        assert!(h.upgrade().is_none());
+        // Another connection never shares it.
+        let other = ConnCtx::connection("ws", CallerIdentity::default());
+        assert!(!alive(&other.notices.handle()));
+        // Stateless HTTP requests never take notices, whatever they declare.
+        let http = ConnCtx::http(CallerIdentity::default());
+        note_client_notices(&http, &declare);
+        assert!(http.notices.handle().upgrade().is_none());
+    }
+
+    #[test]
+    fn logged_notice_text_is_one_plain_line() {
+        assert_eq!(
+            plain_line("\u{1b}[31mFast\u{1b}[0m mode\nturned\toff\u{7}", 200),
+            "Fast mode turned off "
+        );
+        assert_eq!(plain_line("a\u{1b}]x", 200), "ax");
+        assert_eq!(plain_line(&"é".repeat(300), 200).chars().count(), 200);
+        assert_eq!(plain_line("", 200), "");
+    }
 
     #[test]
     fn headless_mode_follows_advertised_modes() {

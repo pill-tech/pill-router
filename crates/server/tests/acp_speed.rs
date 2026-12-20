@@ -341,7 +341,7 @@ async fn claude_code_harness_gets_standard_where_fast_mode_is_not_allowed() {
     assert_eq!(set_lines(&h, OPUS), vec!["fast=on".to_string()]);
 }
 
-/// The S4 repro: the set's reply says on, then the turn turns fast mode
+/// The set's reply says on, then the turn turns fast mode
 /// off (a "Fast mode turned off" notice, then a `config_option_update`)
 /// before any output.
 #[tokio::test]
@@ -376,17 +376,66 @@ async fn claude_code_turning_fast_mode_off_reads_standard_downgraded() {
 }
 
 #[tokio::test]
-async fn fast_mode_turned_off_after_output_keeps_the_reply_and_skips_the_next() {
+async fn fast_mode_turned_off_after_streamed_output_keeps_the_reply_and_skips_the_next() {
     let h = speed_harness().await;
     write(&h, OPUS, "mock-config-options", &claude_fast());
     write(&h, OPUS, "mock-mode", "fast_mode_off_after_output");
-    // Output came first: the reply already said fast.
-    let r = chat(&h, OPUS, json!("hi"), "priority").await;
+    // Streamed output came first: its headers already said fast.
+    let r = post(
+        &h,
+        "/v1/chat/completions",
+        json!({"model": OPUS, "service_tier": "priority", "stream": true,
+            "messages": [{"role": "user", "content": "hi"}]}),
+    )
+    .await;
     assert_ran_at(&r, "fast", false);
-    assert!(!reply_text(&r).contains("Fast mode"));
+    assert!(r.text.contains("echo: hi"), "{}", r.text);
+    assert!(!r.text.contains("Fast mode"), "{}", r.text);
     // The next request is not set fast.
     write(&h, OPUS, "mock-mode", "ok");
     let r = chat(&h, OPUS, json!("hi"), "priority").await;
     assert_ran_at(&r, "standard", true);
     assert_eq!(set_lines(&h, OPUS), vec!["fast=on".to_string()]);
+}
+
+/// A refusal the turn's result reports (after its output) on a non-streamed
+/// reply: nothing reached the client until the turn ended, so the reply
+/// says standard.
+#[tokio::test]
+async fn fast_mode_turned_off_at_the_result_of_a_non_streamed_reply_reads_standard() {
+    let h = speed_harness().await;
+    write(&h, OPUS, "mock-config-options", &claude_fast());
+    write(&h, OPUS, "mock-mode", "fast_mode_off_after_output");
+    for r in [
+        chat(&h, OPUS, json!("hi"), "priority").await,
+        messages(&h, OPUS, "fast").await,
+    ] {
+        assert_ran_at(&r, "standard", true);
+        assert!(!r.text.contains("Fast mode"), "{}", r.text);
+    }
+    // The first turned it off (noted): the second was not set fast.
+    assert_eq!(set_lines(&h, OPUS), vec!["fast=on".to_string()]);
+}
+
+/// `codex-acp` sends its warnings as `notice` updates once told the router
+/// takes them: an HTTP reply carries none.
+#[tokio::test]
+async fn codex_warnings_never_reach_an_http_reply() {
+    let h = speed_harness().await;
+    write(&h, GPT, "mock-mode", "codex_warning");
+    let r = post(
+        &h,
+        "/v1/chat/completions",
+        json!({"model": GPT, "messages": [{"role": "user", "content": "hi"}]}),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let text = reply_text(&r);
+    assert!(text.contains("echo: hi"), "{text}");
+    assert!(!text.contains("Warning"), "{text}");
+    let caps: Value = serde_json::from_str(
+        &std::fs::read_to_string(home(&h, GPT).join("mock-client-capabilities")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(caps["session"]["notices"], json!({}));
 }

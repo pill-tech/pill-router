@@ -49,6 +49,13 @@
 //!   with every `speed` option off (`false`, or `"off"`).
 //! - `fast_mode_off_after_output`: like `ok`, turning fast mode off the
 //!   same way after its output (a refusal a turn's result reports).
+//! - `codex_warning`: like `ok`, after first sending a warning the way
+//!   `codex-acp` does: a `notice` (title `Warning: model metadata not
+//!   found`) when the client declared notices, else the line as assistant
+//!   text.
+//! - `notice_then_quota`: sends the "Fast mode turned off" notice (as
+//!   `fast_mode_off` does, without the option update), then fails the
+//!   prompt with a usage-limit error before any output.
 //!
 //! The banners reset "in 3 days, 59 minutes" unless `$HOME/mock-banner-reset`
 //! names another duration (e.g. `45 minutes`). Usage-limit errors carry
@@ -286,6 +293,21 @@ fn fast_mode_off(out: &mut impl Write, sid: &str, notices: bool) {
         json!({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid,
             "update": {"sessionUpdate": "config_option_update", "configOptions": opts}}}),
     );
+}
+
+/// `codex-acp`'s warning: a `notice` when the client takes notices, else
+/// assistant text.
+fn codex_warning(out: &mut impl Write, sid: &str, notices: bool) {
+    const TITLE: &str = "Warning: model metadata not found";
+    if notices {
+        send(
+            out,
+            json!({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid,
+                "update": {"sessionUpdate": "notice", "severity": "warning", "title": TITLE}}}),
+        );
+    } else {
+        chunk(out, sid, TITLE);
+    }
 }
 
 /// The image (base64 PNG bytes) the `tool_image` mode's tool produces.
@@ -805,6 +827,21 @@ fn main() {
                         );
                     }
                     "quota" => quota_error(&mut out, &id),
+                    "notice_then_quota" => {
+                        let update = if client_notices {
+                            json!({"sessionUpdate": "notice", "severity": "warning",
+                                "title": "Fast mode turned off",
+                                "description": "Extra usage is turned off for this account."})
+                        } else {
+                            json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text",
+                                "text": "\n\n> **Fast mode turned off:** extra usage is turned off for this account.\n\n"}})
+                        };
+                        send(
+                            &mut out,
+                            json!({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": update}}),
+                        );
+                        quota_error(&mut out, &id);
+                    }
                     "quota_long" => quota_error_long(&mut out, &id),
                     "quota_text" => {
                         chunk(
@@ -862,6 +899,9 @@ fn main() {
                         let slow = m == "slow";
                         if m == "fast_mode_off" {
                             fast_mode_off(&mut out, &sid, client_notices);
+                        }
+                        if m == "codex_warning" {
+                            codex_warning(&mut out, &sid, client_notices);
                         }
                         let mut lines = vec![format!("echo: {text}"), format!("home: {home_s}")];
                         if text.contains("__echo_model__") {

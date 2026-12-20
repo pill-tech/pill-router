@@ -130,6 +130,9 @@ pub struct Client {
     pub router: Arc<AcpRouter>,
     pub tx: ClientSink,
     pub rx: mpsc::UnboundedReceiver<Value>,
+    /// One connection for every call (what it declared at `initialize`
+    /// holds for its later calls).
+    pub ctx: pill_router_acp::ConnCtx,
     next: i64,
 }
 
@@ -140,6 +143,7 @@ impl Client {
             router,
             tx,
             rx,
+            ctx: pill_router_acp::ConnCtx::local(),
             next: 1,
         }
     }
@@ -147,7 +151,11 @@ impl Client {
     pub async fn call(&mut self, method: &str, params: Value) -> Result<Value, RpcError> {
         self.next += 1;
         let msg = Message::request(RequestId::Num(self.next), method, params);
-        match self.router.handle(msg, Some(&self.tx)).await {
+        match self
+            .router
+            .handle_with(msg, Some(&self.tx), &self.ctx)
+            .await
+        {
             Some(Message::Response { result, .. }) => result,
             other => panic!("expected a response, got {other:?}"),
         }
