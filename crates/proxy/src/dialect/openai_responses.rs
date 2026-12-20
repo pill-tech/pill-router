@@ -309,9 +309,17 @@ pub fn build_request(
         }
         flush(&mut parts, &mut input);
     }
-    let mut out =
-        json!({"model": upstream_model, "input": input, "stream": req.stream, "store": false});
+    let mut out = json!({"model": upstream_model, "input": input, "stream": req.stream});
     let o = out.as_object_mut().expect("object");
+    // `store`: a Responses client's own (in `extra`, merged back by
+    // [`super::build_request`]) on a same-origin rebuild, so the body says
+    // what passthrough would: its value as sent, or no key when it sent
+    // none (a `previous_response_id` on the next turn must find this
+    // response stored when the client asked for that). A request from any
+    // other wire is never stored. Codex HTTP OAuth forces `false` itself.
+    if req.origin != Some(pill_router_core::ApiDialect::OpenaiResponses) {
+        o.insert("store".into(), json!(false));
+    }
     if let Some(s) = &req.system {
         o.insert("instructions".into(), json!(s));
     }

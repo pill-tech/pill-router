@@ -894,6 +894,7 @@ mod tests {
                 inline_bytes: 9,
                 template: true,
                 state: false,
+                state_items: false,
             }
         );
         assert!(got.passthrough_only() && !got.is_empty());
@@ -1008,6 +1009,78 @@ mod tests {
         );
         assert!(got.state && got.template, "{got:?}");
         assert!(got.kinds.contains(Modality::Pdf), "{got:?}");
+    }
+
+    /// Input items that point at stored state (`item_reference`, a
+    /// reasoning item by `id` only) have no canonical form: the scan marks
+    /// them conversation state and passthrough only. A reasoning item with
+    /// `encrypted_content` (Codex CLI's `store: false` shape) carries its
+    /// own state and is neither.
+    #[test]
+    fn responses_stored_state_items_are_scanned() {
+        use crate::dialect::scan_media;
+        use ApiDialect::{OpenaiChat as C, OpenaiResponses as R};
+        let user = json!({"role": "user", "content": [{"type": "input_text", "text": "q"}]});
+        for item in [
+            json!({"type": "item_reference", "id": "msg_x"}),
+            json!({"id": "msg_x"}),
+            json!({"type": "reasoning", "id": "rs_x", "summary": []}),
+            json!({"type": "reasoning", "id": "rs_x", "summary": [], "encrypted_content": null}),
+        ] {
+            let body = json!({"model": "m", "input": [item, user]});
+            let got = scan_media(R, &body);
+            assert!(got.state && got.state_items, "{body}");
+            assert!(got.responses_only() && got.passthrough_only(), "{body}");
+            assert!(!got.opaque && !got.template && !got.is_empty(), "{body}");
+            assert!(got.kinds.media().is_empty(), "{body}");
+            assert_eq!(got.responses_only_noun(), Some("conversation state"));
+            // Why: parsing drops it (no canonical form), so even a
+            // Responses rebuild would send the turn without it.
+            let req = parse_request(R, &body).unwrap();
+            let built = build_request(R, &req, "m").unwrap().to_string();
+            assert!(!built.contains("_x"), "{body}: {built}");
+            // It means nothing on another client wire.
+            let chat = json!({"model": "m", "messages": [item]});
+            assert!(!scan_media(C, &chat).state, "{chat}");
+        }
+        // Codex CLI traffic: reasoning replayed by its encrypted content
+        // (with or without an id), messages with ids, tool calls. No mark.
+        let codex = json!({"model": "m", "store": false, "input": [
+            {"type": "message", "id": "msg_1", "role": "user",
+             "content": [{"type": "input_text", "text": "q"}]},
+            {"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "gAAA"},
+            {"type": "reasoning", "summary": [{"type": "summary_text", "text": "t"}],
+             "encrypted_content": "gAAB"},
+            {"type": "function_call", "id": "fc_1", "call_id": "c1", "name": "f",
+             "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "c1", "output": "ok"},
+            {"id": "msg_2", "role": "assistant", "content": "a"}
+        ]});
+        let got = scan_media(R, &codex);
+        assert!(!got.state && !got.state_items, "{got:?}");
+        assert!(!got.passthrough_only() && got.is_empty(), "{got:?}");
+        // Nothing there: none.
+        for body in [
+            json!({"model": "m", "input": null}),
+            json!({"model": "m"}),
+            json!({"model": "m", "input": []}),
+            json!({"model": "m", "input": [null]}),
+            json!({"model": "m", "input": [{"type": "reasoning", "summary": []}]}),
+            json!({"model": "m", "input": [{"type": "item_reference", "id": "msg_x"}],
+                   "previous_response_id": null}),
+        ] {
+            let got = scan_media(R, &body);
+            let refs = body["input"][0]["type"] == "item_reference";
+            assert_eq!(got.state, refs, "{body}");
+            assert_eq!(got.state_items, refs, "{body}");
+        }
+        // With conversation state fields too: one state, both marks.
+        let got = scan_media(
+            R,
+            &json!({"model": "m", "previous_response_id": "resp_x",
+                "input": [{"type": "item_reference", "id": "msg_x"}]}),
+        );
+        assert!(got.state && got.state_items, "{got:?}");
     }
 
     #[test]
@@ -1997,6 +2070,39 @@ target = { kind = "subscription_pool", provider = "antigravity" }
                 }
             }
         }
+
+        // Input items that point at stored state (`item_reference`, a
+        // reasoning item by `id` only), text only or with a PDF: no
+        // canonical form holds them (a parse drops them, so every build
+        // would), so only the passthrough Responses API provider is
+        // planned. Not its rebuilding twin (`inline_remote_images`), not
+        // Codex HTTP OAuth (passthrough, but it stores nothing), no other
+        // wire and no harness.
+        let items = [
+            json!({"type": "item_reference", "id": "msg_x"}),
+            json!({"type": "reasoning", "id": "rs_x", "summary": []}),
+        ];
+        let mut served = 0;
+        for item in &items {
+            for content in &contents {
+                let body = json!({"model": "m", "input": [
+                    item, {"role": "user", "content": content}]});
+                let r = ApiDialect::OpenaiResponses;
+                let shape = scan_media(r, &body);
+                assert!(shape.state && shape.passthrough_only(), "{body}");
+                for (key, _) in &bench.targets {
+                    let at = format!("{item} → {key} {content}");
+                    let planned = can_carry(&bench.cfg, Some(&bench.board), "m", r, key, &shape);
+                    assert_eq!(planned, *key == "api:resp", "{at}");
+                    if planned {
+                        // The body as sent, verbatim.
+                        assert!(crate::media::passes_through(&bench.cfg, r, key), "{at}");
+                        served += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(served, items.len() * contents.len());
     }
 
     /// The ACP mapping as the harness backend applies it (each part through

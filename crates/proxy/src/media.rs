@@ -285,9 +285,11 @@ pub(crate) fn unsupported_modality_response(
 /// takes them all, the kinds some target lacks (each is really missing
 /// where it is asked). When some target takes every kind, the request's
 /// structure is what no target can take: its file references, else its
-/// nested or opaque parts (passthrough only), named by kind. A stored
-/// prompt or conversation state no target keeps ([`responses_only_ok`]) is
-/// named before any kind, and so are they with no media kind at all.
+/// nested or opaque parts (passthrough only), named by kind, else its
+/// stored prompt or conversation state (whose keeper is out of service). A
+/// stored prompt or conversation state no target keeps
+/// ([`responses_only_ok`]) is named before any kind, and so are they with
+/// no media kind at all.
 pub(crate) fn uncarried(
     cfg: &RouterConfig,
     caps: Option<&PromptCapsBoard>,
@@ -342,6 +344,15 @@ pub(crate) fn uncarried(
         }
         if media.opaque {
             return Uncarried::Kinds(MediaSet::EMPTY.with(pill_router_core::Modality::File));
+        }
+        // Every kind is taken by a target that would keep the
+        // Responses-only fields, yet none could serve: that keeper is out
+        // of service (disabled, or paused by a $0 cap; it stays in `keys`)
+        // or its rewrite cannot pass a stored-state input item through.
+        // The fields are what the route cannot take now, not the kinds
+        // (another target takes those).
+        if let Some(r) = responses_only {
+            return r;
         }
         return Uncarried::Kinds(need);
     }
@@ -416,6 +427,12 @@ base_url = "http://127.0.0.1:9"
 id = "resp"
 dialect = "openai_responses"
 base_url = "http://127.0.0.1:9"
+
+[[api_providers]]
+id = "resp-inline"
+dialect = "openai_responses"
+base_url = "http://127.0.0.1:9"
+transforms = { inline_remote_images = true }
 
 [[api_providers]]
 id = "resp-lite"
@@ -698,6 +715,109 @@ target = { kind = "api_provider_pool", providers = ["anth", "anth-inline", "chat
             "acct:cx-oauth",
             &MediaShape::default()
         ));
+    }
+
+    /// A stored-state input item (`item_reference`, reasoning by `id`)
+    /// has no canonical form: only a Responses API provider in byte
+    /// passthrough keeps it. Not one whose rewrite rebuilds the body
+    /// (`inline_remote_images`), not Codex HTTP OAuth (it passes the body
+    /// through but stores nothing), no translation and no harness.
+    #[test]
+    fn stored_state_items_reach_a_passthrough_responses_provider_only() {
+        let cfg = RouterConfig::parse(CFG).unwrap();
+        let r = ApiDialect::OpenaiResponses;
+        let si = MediaShape {
+            state: true,
+            state_items: true,
+            ..MediaShape::default()
+        };
+        assert!(!si.is_empty() && si.responses_only() && si.passthrough_only());
+        assert!(can_carry(&cfg, None, "m", r, "api:resp", &si));
+        assert!(passes_through(&cfg, r, "acct:cx-oauth"));
+        for key in [
+            "api:resp-inline",
+            "acct:cx-oauth",
+            "api:chat",
+            "api:anth",
+            "acct:cc-oauth",
+            "acct:cc-acp",
+            "acct:ag",
+        ] {
+            assert!(!can_carry(&cfg, None, "m", r, key, &si), "{key}");
+        }
+        let cc = cfg.account("cc-oauth").unwrap();
+        assert!(!harness_can_take(&cfg, None, "m", cc, &si));
+        // The 400 names the state: on a route with no Responses provider,
+        // and on one whose only Responses provider rebuilds the body, with
+        // or without a PDF another target takes.
+        let state = Uncarried::ResponsesOnly("conversation state");
+        assert_eq!(uncarried(&cfg, None, "m", r, ["api:chat"], &si), state);
+        assert_eq!(
+            uncarried(&cfg, None, "m", r, ["api:resp-inline", "api:chat"], &si),
+            state
+        );
+        let pdf = MediaShape {
+            kinds: ModalitySet::of(&[Modality::Pdf]),
+            ..si
+        };
+        assert_eq!(
+            uncarried(&cfg, None, "m", r, ["api:resp-inline", "api:chat"], &pdf),
+            state
+        );
+    }
+
+    /// Media with a Responses-only field whose only keeper is out of
+    /// service (disabled or paused, still in the keys): another target
+    /// takes the media, so the 400 names the field, never the media kind.
+    #[test]
+    fn a_pinned_field_whose_keeper_is_out_names_the_field_not_the_media() {
+        let cfg = RouterConfig::parse(CFG).unwrap();
+        let r = ApiDialect::OpenaiResponses;
+        let pdf = ModalitySet::of(&[Modality::Pdf]);
+        for (shape, noun) in [
+            (
+                MediaShape {
+                    kinds: pdf,
+                    state: true,
+                    ..MediaShape::default()
+                },
+                "conversation state",
+            ),
+            (
+                MediaShape {
+                    kinds: pdf,
+                    template: true,
+                    ..MediaShape::default()
+                },
+                "a stored prompt",
+            ),
+        ] {
+            assert_eq!(
+                uncarried(
+                    &cfg,
+                    None,
+                    "m",
+                    r,
+                    ["acct:cc-acp", "api:chat", "api:resp"],
+                    &shape
+                ),
+                Uncarried::ResponsesOnly(noun),
+                "{noun}"
+            );
+            // Without the field, the kind is what is missing.
+            let plain = MediaShape::of_kinds(pdf);
+            assert_eq!(
+                uncarried(
+                    &cfg,
+                    None,
+                    "m",
+                    r,
+                    ["acct:cc-acp", "api:chat", "api:resp"],
+                    &plain
+                ),
+                Uncarried::Kinds(pdf)
+            );
+        }
     }
 
     #[test]

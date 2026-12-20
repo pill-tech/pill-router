@@ -116,6 +116,22 @@ async fn mock(reply: Value, fail_first: usize) -> (String, Recorder) {
     (spawn(app).await, rec)
 }
 
+/// A mock upstream answering any POST with the SSE `body` (status 200).
+async fn mock_sse(body: String) -> (String, Recorder) {
+    let rec = Recorder::default();
+    let app = Router::new().fallback(post({
+        let rec = rec.clone();
+        move |h: HeaderMap, b: Bytes| {
+            let (rec, body) = (rec.clone(), body.clone());
+            async move {
+                rec.record(&h, &b);
+                sse(body)
+            }
+        }
+    }));
+    (spawn(app).await, rec)
+}
+
 fn anthropic_reply() -> Value {
     json!({
         "id": "msg_ok", "type": "message", "role": "assistant", "model": MODEL,
@@ -1232,15 +1248,150 @@ async fn conversation_state_on_a_chat_only_route_is_a_400_never_a_drop() {
     // One local row per 400, naming no target and the state.
     let rows = errors(&e.h);
     assert_eq!(rows.len(), sent_count, "{rows:?}");
-    for r in &rows[..sent_count - 1] {
+    for (i, r) in rows.iter().enumerate() {
         assert_eq!(r.kind, "unsupported_input_modality", "{r:?}");
         assert_eq!(r.status, Some(400), "{r:?}");
         assert_eq!(r.target, None, "{r:?}");
+        let what = if i + 1 == sent_count {
+            "a stored prompt and conversation state"
+        } else {
+            "conversation state"
+        };
         assert_eq!(
-            r.message, "no target of this route can take conversation state",
+            r.message,
+            format!("no target of this route can take {what}"),
             "{r:?}"
         );
     }
+}
+
+/// The streaming twin: `stream: true` changes nothing before commit. The
+/// client gets the same JSON 400 naming the state, and no upstream call.
+#[tokio::test]
+async fn streamed_conversation_state_on_a_chat_only_route_is_a_400_never_a_drop() {
+    let (chat_url, chat) = mock(chat_reply(), 0).await;
+    let e = env(ALL_ROUTE, &[("chat", "openai_chat", &chat_url, "")], "");
+    for (field, value) in state_refs() {
+        for pdf in [false, true] {
+            let mut sent = json!({"model": MODEL, "stream": true, "input": responses_input(pdf)});
+            sent[field] = value.clone();
+            let (st, _, b) = e.h.post("/v1/responses", sent).await;
+            assert_unsupported(st, &body_json(&b), "conversation state");
+        }
+    }
+    assert_eq!(chat.count(), 0);
+    assert_eq!(e.backend.calls("acp"), 0);
+    assert_no_side_effects(&e);
+    assert_eq!(errors(&e.h).len(), 6);
+}
+
+/// Conversation state whose only keeper can never serve now (disabled, or
+/// paused by a $0 cap) is a 400 naming the state; locked for now, a 503
+/// naming it. Never "media": the client sent none.
+#[tokio::test]
+async fn conversation_state_whose_keeper_is_out_of_service_names_the_state() {
+    let sent = json!({"model": MODEL, "input": responses_input(false),
+        "previous_response_id": "resp_prev"});
+    let (chat_url, chat) = mock(chat_reply(), 0).await;
+    let (resp_url, resp) = mock(responses_reply(), 0).await;
+    for more in ["enabled = false", "daily_cap_usd = 0.0"] {
+        let e = env(
+            ALL_ROUTE,
+            &[
+                ("chat", "openai_chat", &chat_url, ""),
+                ("resp", "openai_responses", &resp_url, more),
+            ],
+            "",
+        );
+        let (st, _, b) = e.h.post("/v1/responses", sent.clone()).await;
+        assert_unsupported(st, &body_json(&b), "conversation state");
+        assert_eq!(e.backend.calls("acp"), 0, "{more}");
+        assert_no_side_effects(&e);
+        let rows = errors(&e.h);
+        assert_eq!(rows.len(), 1, "{more}: {rows:?}");
+        assert_eq!(rows[0].kind, "unsupported_input_modality", "{more}");
+        assert_eq!(
+            rows[0].message, "no target of this route can take conversation state",
+            "{more}"
+        );
+    }
+    let e = env(
+        ALL_ROUTE,
+        &[
+            ("chat", "openai_chat", &chat_url, ""),
+            ("resp", "openai_responses", &resp_url, ""),
+        ],
+        "",
+    );
+    let now = e.h.router.now();
+    e.h.router.locks().observe_rejection(
+        "api:resp",
+        pill_router_core::routing::LockKind::Transient,
+        now,
+        now + chrono::Duration::seconds(30),
+        "test lock",
+    );
+    let (st, _, b) = e.h.post("/v1/responses", sent).await;
+    let body = body_json(&b);
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    let msg = body["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        msg.starts_with(&format!(
+            "no capacity for `{MODEL}` with this request's conversation state:"
+        )),
+        "{body}"
+    );
+    let rows = errors(&e.h);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].kind, "no_capacity");
+    assert_eq!(e.backend.calls("acp"), 0);
+    assert_eq!(chat.count(), 0);
+    assert_eq!(resp.count(), 0);
+}
+
+/// A PDF with a Responses-only field (conversation state, or a stored
+/// prompt) whose only keeper is out of service: the chat provider takes
+/// the PDF but would drop the field, so the 400 names the field, never
+/// `pdf input` (which a client would "fix" by dropping the PDF, only to
+/// be refused again).
+#[tokio::test]
+async fn media_with_a_pinned_field_whose_keeper_is_out_names_the_field() {
+    let (chat_url, chat) = mock(chat_reply(), 0).await;
+    let (resp_url, resp) = mock(responses_reply(), 0).await;
+    let mut state = json!({"model": MODEL, "input": responses_input(true)});
+    state["previous_response_id"] = json!("resp_prev");
+    let prompt = json!({"model": MODEL, "input": responses_input(true),
+        "prompt": {"id": "pmpt_abc", "variables": {"who": "reader"}}});
+    for more in ["enabled = false", "daily_cap_usd = 0.0"] {
+        let e = env(
+            ALL_ROUTE,
+            &[
+                ("chat", "openai_chat", &chat_url, ""),
+                ("resp", "openai_responses", &resp_url, more),
+            ],
+            "",
+        );
+        for (sent, what) in [
+            (state.clone(), "conversation state"),
+            (prompt.clone(), "a stored prompt"),
+        ] {
+            let (st, _, b) = e.h.post("/v1/responses", sent).await;
+            assert_unsupported(st, &body_json(&b), what);
+        }
+        assert_eq!(e.backend.calls("acp"), 0, "{more}");
+        assert_no_side_effects(&e);
+        let rows = errors(&e.h);
+        assert_eq!(rows.len(), 2, "{more}: {rows:?}");
+        for (r, what) in rows.iter().zip(["conversation state", "a stored prompt"]) {
+            assert_eq!(
+                r.message,
+                format!("no target of this route can take {what}"),
+                "{more}"
+            );
+        }
+    }
+    assert_eq!(chat.count(), 0);
+    assert_eq!(resp.count(), 0);
 }
 
 /// A null `previous_response_id` or `conversation` refers to nothing: the
@@ -1302,6 +1453,221 @@ async fn conversation_state_skips_other_wires_and_reaches_a_responses_target() {
         assert_no_side_effects(&e);
         assert!(errors(&e.h).is_empty(), "{more}: {:?}", errors(&e.h));
     }
+}
+
+/// The streaming twin of
+/// `conversation_state_skips_other_wires_and_reaches_a_responses_target`:
+/// the Responses target gets the state field as sent and the client gets
+/// its stream, through passthrough and a rebuild alike.
+#[tokio::test]
+async fn streamed_conversation_state_skips_other_wires_and_reaches_a_responses_target() {
+    for more in [
+        "",
+        "[api_providers.transforms]\ninline_remote_images = true",
+    ] {
+        let (chat_url, chat) = mock(chat_reply(), 0).await;
+        let (resp_url, resp) = mock_sse(codex_sse()).await;
+        let e = env(
+            ALL_ROUTE,
+            &[
+                ("chat", "openai_chat", &chat_url, ""),
+                ("resp", "openai_responses", &resp_url, more),
+            ],
+            "",
+        );
+        let mut served = 0;
+        for (field, value) in state_refs() {
+            for pdf in [false, true] {
+                let mut sent =
+                    json!({"model": MODEL, "stream": true, "input": responses_input(pdf)});
+                sent[field] = value.clone();
+                let (st, _, b) = e.h.post("/v1/responses", sent.clone()).await;
+                let at = format!("{more} {field} pdf={pdf}");
+                assert_eq!(st, StatusCode::OK, "{at}: {}", String::from_utf8_lossy(&b));
+                let fs = frames(&b);
+                assert!(
+                    fs.iter().any(|(_, v)| v["type"] == "response.completed"),
+                    "{at}: {fs:?}"
+                );
+                served += 1;
+                assert_eq!(resp.count(), served, "{at}");
+                let up = resp.last_body();
+                assert_eq!(up[field], sent[field], "{at}");
+                assert_eq!(up["stream"], json!(true), "{at}");
+                assert_eq!(up.to_string().contains(PDF_B64), pdf, "{at}");
+            }
+        }
+        assert_eq!(chat.count(), 0, "{more}");
+        assert_eq!(e.backend.calls("acp"), 0, "{more}");
+        assert_no_side_effects(&e);
+    }
+}
+
+/// Responses → Responses failover: the first Responses target fails once,
+/// the second serves, and both got the state field as sent. The chat
+/// provider and the harness, which would drop it, are never called.
+#[tokio::test]
+async fn conversation_state_fails_over_from_one_responses_target_to_another() {
+    let (chat_url, chat) = mock(chat_reply(), 0).await;
+    let (bad_url, bad) = mock(responses_reply(), 1).await;
+    let (good_url, good) = mock(responses_reply(), 0).await;
+    let e = env(
+        ALL_ROUTE,
+        &[
+            ("chat", "openai_chat", &chat_url, ""),
+            ("bad", "openai_responses", &bad_url, ""),
+            ("good", "openai_responses", &good_url, ""),
+        ],
+        "",
+    );
+    let sent = json!({"model": MODEL, "input": responses_input(true),
+        "previous_response_id": "resp_prev"});
+    let (st, _, b) = e.h.post("/v1/responses", sent).await;
+    assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+    assert_eq!(bad.count(), 1);
+    assert_eq!(good.count(), 1);
+    for rec in [&bad, &good] {
+        assert_eq!(rec.last_body()["previous_response_id"], "resp_prev");
+        assert!(rec.last_body().to_string().contains(PDF_B64));
+    }
+    assert_eq!(chat.count(), 0);
+    assert_eq!(e.backend.calls("acp"), 0);
+}
+
+/// A Responses-to-Responses rebuild (`inline_remote_images`) sends the
+/// client's `store` as passthrough would: `true` stays `true` (the next
+/// turn's `previous_response_id` finds this response), `false` stays
+/// `false`, and none stays none (the upstream's default). The state field
+/// is intact.
+#[tokio::test]
+async fn a_responses_rebuild_keeps_the_clients_store() {
+    let (resp_url, resp) = mock(responses_reply(), 0).await;
+    let e = env(
+        ALL_ROUTE,
+        &[(
+            "resp",
+            "openai_responses",
+            &resp_url,
+            "[api_providers.transforms]\ninline_remote_images = true",
+        )],
+        "",
+    );
+    for store in [Some(true), Some(false), None] {
+        let mut sent = json!({"model": MODEL, "input": responses_input(true),
+            "previous_response_id": "resp_prev"});
+        if let Some(s) = store {
+            sent["store"] = json!(s);
+        }
+        let (st, _, b) = e.h.post("/v1/responses", sent).await;
+        assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let up = resp.last_body();
+        assert_eq!(up.get("store").and_then(Value::as_bool), store, "{up}");
+        assert_eq!(up["previous_response_id"], "resp_prev", "{up}");
+        assert!(up.to_string().contains(PDF_B64), "{up}");
+    }
+    assert_eq!(resp.count(), 3);
+    assert_eq!(e.backend.calls("acp"), 0);
+    assert_no_side_effects(&e);
+}
+
+/// Input items that point at stored state, each as a client may send it.
+fn state_items() -> [Value; 2] {
+    [
+        json!({"type": "item_reference", "id": "msg_prev"}),
+        json!({"type": "reasoning", "id": "rs_prev", "summary": []}),
+    ]
+}
+
+/// `input`: a stored-state item, then a user turn (with a PDF when `pdf`).
+fn input_with_item(item: &Value, pdf: bool) -> Value {
+    let mut input = responses_input(pdf);
+    input.as_array_mut().unwrap().insert(0, item.clone());
+    input
+}
+
+/// A stored-state input item (`item_reference`, reasoning by `id`) has no
+/// canonical form: only a Responses provider in byte passthrough keeps
+/// it. One whose rewrite rebuilds the body (`inline_remote_images`, first
+/// in the tier) is skipped with no call; the passthrough one gets the item
+/// as sent.
+#[tokio::test]
+async fn stored_state_items_reach_a_passthrough_responses_provider_only() {
+    let (inline_url, inline) = mock(responses_reply(), 0).await;
+    let (resp_url, resp) = mock(responses_reply(), 0).await;
+    let (chat_url, chat) = mock(chat_reply(), 0).await;
+    let e = env(
+        ALL_ROUTE,
+        &[
+            ("chat", "openai_chat", &chat_url, ""),
+            (
+                "inline",
+                "openai_responses",
+                &inline_url,
+                "[api_providers.transforms]\ninline_remote_images = true",
+            ),
+            ("resp", "openai_responses", &resp_url, ""),
+        ],
+        "",
+    );
+    let mut served = 0;
+    for item in state_items() {
+        for pdf in [false, true] {
+            let sent = json!({"model": MODEL, "input": input_with_item(&item, pdf)});
+            let (st, _, b) = e.h.post("/v1/responses", sent.clone()).await;
+            let at = format!("{item} pdf={pdf}");
+            assert_eq!(st, StatusCode::OK, "{at}: {}", String::from_utf8_lossy(&b));
+            served += 1;
+            assert_eq!(resp.count(), served, "{at}");
+            assert_eq!(resp.last_body()["input"], sent["input"], "{at}");
+        }
+    }
+    assert_eq!(inline.count(), 0);
+    assert_eq!(chat.count(), 0);
+    assert_eq!(e.backend.calls("acp"), 0);
+    assert_no_side_effects(&e);
+}
+
+/// A stored-state input item on a route with no passthrough Responses
+/// provider (chat only, or only a rebuilding Responses provider) is a 400
+/// naming conversation state, with no upstream call: never sent without
+/// the item.
+#[tokio::test]
+async fn stored_state_items_without_a_passthrough_keeper_are_a_400() {
+    let (chat_url, chat) = mock(chat_reply(), 0).await;
+    let (inline_url, inline) = mock(responses_reply(), 0).await;
+    for with_inline in [false, true] {
+        let mut apis = vec![("chat", "openai_chat", chat_url.as_str(), "")];
+        if with_inline {
+            apis.push((
+                "inline",
+                "openai_responses",
+                inline_url.as_str(),
+                "[api_providers.transforms]\ninline_remote_images = true",
+            ));
+        }
+        let e = env(ALL_ROUTE, &apis, "");
+        let mut sent_count = 0;
+        for item in state_items() {
+            for pdf in [false, true] {
+                let sent = json!({"model": MODEL, "input": input_with_item(&item, pdf)});
+                let (st, _, b) = e.h.post("/v1/responses", sent).await;
+                assert_unsupported(st, &body_json(&b), "conversation state");
+                sent_count += 1;
+            }
+        }
+        assert_eq!(e.backend.calls("acp"), 0);
+        assert_no_side_effects(&e);
+        let rows = errors(&e.h);
+        assert_eq!(rows.len(), sent_count, "{rows:?}");
+        for r in &rows {
+            assert_eq!(
+                r.message, "no target of this route can take conversation state",
+                "{r:?}"
+            );
+        }
+    }
+    assert_eq!(chat.count(), 0);
+    assert_eq!(inline.count(), 0);
 }
 
 /// Codex HTTP OAuth speaks Responses but stores nothing (the router sends
@@ -1389,8 +1755,21 @@ target = {{ kind = "subscription_pool", provider = "codex" }}
                 assert_unsupported(st, &body, "conversation state");
             }
         }
+        // So is a stored-state input item: Codex passes the body through,
+        // but has nothing stored for it to point at.
+        for item in state_items() {
+            let sent = json!({"model": MODEL, "input": input_with_item(&item, true)});
+            let (st, _, b) = h.post("/v1/responses", sent.clone()).await;
+            let body = body_json(&b);
+            if with_api {
+                assert_eq!(st, StatusCode::OK, "{item}: {body}");
+                assert_eq!(resp.last_body()["input"], sent["input"], "{item}");
+            } else {
+                assert_unsupported(st, &body, "conversation state");
+            }
+        }
         assert_eq!(codex.count(), codex_before, "with_api={with_api}");
-        let served = if with_api { 3 } else { 0 };
+        let served = if with_api { 5 } else { 0 };
         assert_eq!(resp.count(), resp_before + served, "with_api={with_api}");
     }
 }

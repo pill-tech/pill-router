@@ -298,8 +298,15 @@ pub struct MediaShape {
     /// Responses conversation state (`previous_response_id` or
     /// `conversation`, non-null): kept, like a stored prompt, by a
     /// Responses API provider only ([`crate::media::responses_only_ok`]),
-    /// so the upstream never loses the earlier turns it points at.
+    /// so the upstream never loses the earlier turns it points at. Also set
+    /// by [`Self::state_items`].
     pub state: bool,
+    /// Responses input items that point at state the upstream stored
+    /// ([`is_state_item`]: an `item_reference`, or a `reasoning` item by
+    /// `id` with no `encrypted_content`). They have no canonical form, so
+    /// they reach a same-dialect passthrough Responses API provider only:
+    /// [`Self::passthrough_only`], and [`Self::state`] too.
+    pub state_items: bool,
 }
 
 /// The pre-W2 name of [`MediaShape`].
@@ -335,9 +342,10 @@ impl MediaShape {
     }
 
     /// Whether some part reaches a same-dialect passthrough target only
-    /// (nested non-image media, or an opaque part).
+    /// (nested non-image media, an opaque part, or a stored-state input
+    /// item, [`Self::state_items`]).
     pub fn passthrough_only(&self) -> bool {
-        self.opaque || !self.nested.non_image().is_empty()
+        self.opaque || self.state_items || !self.nested.non_image().is_empty()
     }
 
     /// A shape of just these media kinds (top level, nothing else).
@@ -364,7 +372,8 @@ pub fn media_kinds(client: ApiDialect, body: &Value) -> MediaSet {
 ///   message: nested; a stored prompt's `prompt.variables` values, or
 ///   arrays of them: nested and opaque, and the `prompt` itself marks the
 ///   shape a [`MediaShape::template`]; a `previous_response_id` or
-///   `conversation` marks it [`MediaShape::state`])
+///   `conversation` marks it [`MediaShape::state`], and so does an input
+///   item that points at stored state, [`MediaShape::state_items`])
 /// - anthropic: `image`, `document` (inside a `tool_result` or the
 ///   top-level `system`: nested)
 /// - gemini: `inlineData` / `fileData`, classified by MIME type
@@ -406,7 +415,7 @@ pub fn scan_media(client: ApiDialect, body: &Value) -> MediaShape {
                 s.template = true;
                 scan_prompt_variables(prompt, &mut s);
             }
-            s.state = has_state_ref(|k| body.get(k));
+            s.state = s.state_items || has_state_ref(|k| body.get(k));
         }
         ApiDialect::GeminiNative => {
             let contents = arr(body.get("contents")).chain(
@@ -602,6 +611,10 @@ fn scan_chat_part(part: &Value, s: &mut MediaShape, nested: bool) {
 }
 
 fn scan_responses_item(item: &Value, s: &mut MediaShape) {
+    if is_state_item(item) {
+        s.state_items = true;
+        return;
+    }
     // A bare part at the top level, a message's content (nested in a
     // `system` / `developer` message: the parser keeps only its text), or
     // a tool output's parts (nested).
@@ -647,6 +660,30 @@ fn has_state_ref<'a>(get: impl Fn(&str) -> Option<&'a Value>) -> bool {
     STATE_REF_FIELDS
         .iter()
         .any(|k| get(k).is_some_and(|v| !v.is_null()))
+}
+
+/// Whether Responses input item `item` points at state the upstream
+/// stored, which no canonical form holds (the parser drops it, so every
+/// translation and every rebuild would lose it):
+///
+/// - an `item_reference` (or an item with no `type`, `role` or `content`
+///   but an `id`: the API's type-less item reference);
+/// - a `reasoning` item with an `id` and no `encrypted_content` (null
+///   counts as none): its reasoning is the stored one. A reasoning item
+///   with `encrypted_content` (the `store: false` shape Codex CLI sends)
+///   carries its state and is not one.
+///
+/// The one test [`scan_media`] marks [`MediaShape::state_items`] by.
+pub(crate) fn is_state_item(item: &Value) -> bool {
+    let present = |k: &str| item.get(k).is_some_and(|v| !v.is_null());
+    match item.get("type").filter(|t| !t.is_null()) {
+        Some(t) => match t.as_str() {
+            Some("item_reference") => true,
+            Some("reasoning") => present("id") && !present("encrypted_content"),
+            _ => false,
+        },
+        None => present("id") && !present("role") && !present("content"),
+    }
 }
 
 /// Whether parsed request `req` refers to Responses conversation state
@@ -1054,6 +1091,44 @@ pub(crate) fn parse_args(s: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A same-origin Responses rebuild (a provider whose rewrite rebuilds
+    /// the body) sends the client's `store` as passthrough would: its value
+    /// as sent, or no key when it sent none. A request from another wire
+    /// is never stored, whatever its own `store` says.
+    #[test]
+    fn a_responses_rebuild_keeps_the_clients_store() {
+        let r = ApiDialect::OpenaiResponses;
+        for store in [Some(true), Some(false), None] {
+            let mut body = json!({"model": "m", "input": "q", "previous_response_id": "resp_x"});
+            if let Some(s) = store {
+                body["store"] = json!(s);
+            }
+            let req = parse_request(r, &body).unwrap();
+            let v = build_request(r, &req, "up").unwrap();
+            assert_eq!(v.get("store").and_then(Value::as_bool), store, "{body}");
+            assert_eq!(v["previous_response_id"], "resp_x", "{body}");
+            assert_eq!(v["model"], "up", "{body}");
+        }
+        // Another client wire (chat has a `store` of its own): `false`.
+        for store in [Some(true), None] {
+            let mut body = json!({"model": "m", "messages": [{"role": "user", "content": "q"}]});
+            if let Some(s) = store {
+                body["store"] = json!(s);
+            }
+            let req = parse_request(ApiDialect::OpenaiChat, &body).unwrap();
+            let v = build_request(r, &req, "up").unwrap();
+            assert_eq!(v["store"], json!(false), "{body}");
+        }
+        let body =
+            json!({"model": "m", "max_tokens": 9, "messages": [{"role": "user", "content": "q"}]});
+        let req = parse_request(ApiDialect::AnthropicMessages, &body).unwrap();
+        let v = build_request(r, &req, "up").unwrap();
+        assert_eq!(v["store"], json!(false), "{body}");
+        // A request with no origin (built in the router) is never stored.
+        let v = build_request(r, &CanonicalRequest::default(), "up").unwrap();
+        assert_eq!(v["store"], json!(false));
+    }
 
     #[test]
     fn effort_none_turns_budget_thinking_off_but_reaches_openai() {
