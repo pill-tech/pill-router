@@ -33,6 +33,10 @@
 //!   `plt=` token is `MOCKPLTSECRET`), then ends the turn normally.
 //! - `antigravity_validation_banner_after_output`: streams `partial answer`,
 //!   then the same verification chunk, then ends the turn normally.
+//! - `antigravity_tos_ban_banner`: says the account is disabled for a Terms
+//!   of Service violation the way Antigravity's ACP server does, as a single
+//!   "This service has been disabled in this account..." assistant message
+//!   chunk ending in a "Submit Appeal:" link, then ends the turn normally.
 //! - `tool_image`: an image tool's output: `tool_call` and `tool_call_update`
 //!   carrying one image (`TOOL_IMAGE`), the same image under a second
 //!   `toolCallId` and again as an assistant image chunk, then the text chunk
@@ -152,8 +156,8 @@ fn mode() -> String {
 const VALIDATION_BANNER: &str = "Verify your account to continue.\n\nVerify your account: https://accounts.google.com/v3/signin/continue?plt=MOCKPLTSECRET&continue=https://developers.google.com/gemini-code-assist/auth/auth_success_gemini";
 
 /// Antigravity's notice for an account disabled for a Terms of Service
-/// violation (the turn then ends normally).
-const TOS_BAN_BANNER: &str = "This service has been disabled in this account for violation of Terms of Service. Please submit an appeal to continue using this product.\n\nhttps://antigravity.google.com/appeal";
+/// violation, word for word (the turn then ends normally).
+const TOS_BAN_BANNER: &str = "This service has been disabled in this account for violation of Terms of Service. Please submit an appeal to continue using this product.\n\nSubmit Appeal: https://antigravity.google.com/appeal";
 
 /// Antigravity's quota banner, resetting after `mock-banner-reset` (if set).
 fn banner() -> String {

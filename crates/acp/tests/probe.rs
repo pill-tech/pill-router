@@ -846,22 +846,39 @@ fn ag_env(mode: &str) -> Env {
 async fn a_tos_ban_banner_fails_the_probe_as_tos_suspended() {
     // Google disabled the account: Antigravity says so as a plain assistant
     // chunk with an appeal link, then ends the turn normally.
+    // Two candidates the session offers, so a model rejection would move on
+    // to the second one (a second `session/prompt`).
     let e = ag_env("antigravity_tos_ban_banner");
+    let h = e.home(AG, "ag1");
+    let models = serde_json::json!({
+        "currentModelId": AG_MODEL,
+        "availableModels": [
+            {"modelId": AG_MODEL, "name": AG_MODEL},
+            {"modelId": "gemini-other", "name": "gemini-other"},
+        ],
+    });
+    std::fs::write(h.join("mock-session-models"), models.to_string()).unwrap();
     let acct = e.config.current().account("ag1").cloned().unwrap();
-    let r = probe_account(&e.harness, &acct, Some(AG_MODEL), TIMEOUT).await;
+    let r = probe_account_with(
+        &e.harness,
+        &acct,
+        &candidates(&[AG_MODEL, "gemini-other"]),
+        TIMEOUT,
+    )
+    .await;
     assert_failed(&r, ProbeErrorClass::TosSuspended);
     assert_eq!(
         r.error.as_deref(),
         Some(pill_router_acp::protocol::HARNESS_TOS_BAN_SUMMARY)
     );
-    assert_eq!(r.model.as_deref(), Some(AG_MODEL));
     // No other model is tried: the ban is about the account.
-    let methods =
-        std::fs::read_to_string(e.home(AG, "ag1").join("mock-methods.log")).unwrap_or_default();
+    let methods = std::fs::read_to_string(h.join("mock-methods.log")).unwrap_or_default();
     assert_eq!(
         methods.lines().filter(|m| *m == "session/prompt").count(),
-        1
+        1,
+        "{methods}"
     );
+    assert_eq!(r.model.as_deref(), Some(AG_MODEL));
 }
 
 #[tokio::test]

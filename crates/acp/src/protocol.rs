@@ -877,8 +877,9 @@ mod tests {
     }
 
     /// Antigravity's ban notice for an account Google disabled for a Terms
-    /// of Service violation (sent as one `agent_message_chunk`).
-    const TOS_BAN_BANNER: &str = "This service has been disabled in this account for violation of Terms of Service. Please submit an appeal to continue using this product.\n\nhttps://antigravity.google.com/appeal";
+    /// of Service violation, word for word as the live account sent it (one
+    /// `agent_message_chunk`).
+    const TOS_BAN_BANNER: &str = "This service has been disabled in this account for violation of Terms of Service. Please submit an appeal to continue using this product.\n\nSubmit Appeal: https://antigravity.google.com/appeal";
 
     #[test]
     fn antigravity_tos_ban_banner_is_detected() {
@@ -890,8 +891,10 @@ mod tests {
             Some(TOS_BAN_BANNER)
         );
         for variant in [
-            // As quoted from the live account, on one line.
-            "This service has been disabled in this account for violation of Terms of Service\u{2026} https://antigravity.google.com/appeal".to_string(),
+            // The bare appeal link, without the "Submit Appeal: " label.
+            TOS_BAN_BANNER.replace("Submit Appeal: ", ""),
+            // On one line, with no full stop after the title.
+            "This service has been disabled in this account for violation of Terms of Service https://antigravity.google.com/appeal".to_string(),
             // Case and surrounding whitespace do not matter.
             format!("\n  {}  \n", TOS_BAN_BANNER.to_uppercase()),
             TOS_BAN_BANNER.replace("\n\n", "\r\n   \r\n\t"),
