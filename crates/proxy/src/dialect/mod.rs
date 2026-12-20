@@ -139,11 +139,15 @@ pub fn build_request(
     req: &CanonicalRequest,
     upstream_model: &str,
 ) -> Result<Value, BuildError> {
-    // A Responses stored prompt (`prompt`) has no form on any other wire:
-    // the router never plans such a target ([`MediaShape::template`]), and
-    // a build for one is refused, never sent without the template.
-    if upstream != ApiDialect::OpenaiResponses && has_stored_prompt(req) {
-        return Err(BuildError::Invalid(STORED_PROMPT_RESPONSES_ONLY.into()));
+    // A Responses stored prompt (`prompt`) or conversation state
+    // (`previous_response_id`, `conversation`) has no form on any other
+    // wire: the router never plans such a target
+    // ([`MediaShape::responses_only`]), and a build for one is refused,
+    // never sent without it.
+    if upstream != ApiDialect::OpenaiResponses
+        && let Some(m) = responses_only_refusal(req)
+    {
+        return Err(BuildError::Invalid(m.into()));
     }
     let mut v = match upstream {
         ApiDialect::AnthropicMessages => anthropic::build_request(req, upstream_model)?,
@@ -288,9 +292,14 @@ pub struct MediaShape {
     /// Base64-decoded size of every inline media payload, images included.
     pub inline_bytes: u64,
     /// A Responses stored prompt (`prompt`, non-null): only a Responses API
-    /// provider keeps it ([`crate::media::template_ok`]), so no other
+    /// provider keeps it ([`crate::media::responses_only_ok`]), so no other
     /// target is planned and the template is never dropped.
     pub template: bool,
+    /// Responses conversation state (`previous_response_id` or
+    /// `conversation`, non-null): kept, like a stored prompt, by a
+    /// Responses API provider only ([`crate::media::responses_only_ok`]),
+    /// so the upstream never loses the earlier turns it points at.
+    pub state: bool,
 }
 
 /// The pre-W2 name of [`MediaShape`].
@@ -298,9 +307,31 @@ pub type MediaScan = MediaShape;
 
 impl MediaShape {
     /// Whether the request carries any media at all (a file id, an opaque
-    /// part or a stored prompt counts).
+    /// part, a stored prompt or conversation state counts).
     pub fn is_empty(&self) -> bool {
-        self.kinds.media().is_empty() && !self.opaque && self.file_ids.is_empty() && !self.template
+        self.kinds.media().is_empty()
+            && !self.opaque
+            && self.file_ids.is_empty()
+            && !self.responses_only()
+    }
+
+    /// Whether the request holds a field only the Responses wire has a
+    /// form for: a stored prompt ([`Self::template`]) or conversation
+    /// state ([`Self::state`]).
+    pub fn responses_only(&self) -> bool {
+        self.template || self.state
+    }
+
+    /// What the client is told no target keeps, when
+    /// [`Self::responses_only`]: `a stored prompt`, `conversation state`,
+    /// or both.
+    pub fn responses_only_noun(&self) -> Option<&'static str> {
+        match (self.template, self.state) {
+            (true, false) => Some("a stored prompt"),
+            (false, true) => Some("conversation state"),
+            (true, true) => Some("a stored prompt and conversation state"),
+            (false, false) => None,
+        }
     }
 
     /// Whether some part reaches a same-dialect passthrough target only
@@ -332,7 +363,8 @@ pub fn media_kinds(client: ApiDialect, body: &Value) -> MediaSet {
 ///   `function_call_output`'s `output` or a `system` / `developer`
 ///   message: nested; a stored prompt's `prompt.variables` values, or
 ///   arrays of them: nested and opaque, and the `prompt` itself marks the
-///   shape a [`MediaShape::template`])
+///   shape a [`MediaShape::template`]; a `previous_response_id` or
+///   `conversation` marks it [`MediaShape::state`])
 /// - anthropic: `image`, `document` (inside a `tool_result` or the
 ///   top-level `system`: nested)
 /// - gemini: `inlineData` / `fileData`, classified by MIME type
@@ -374,6 +406,7 @@ pub fn scan_media(client: ApiDialect, body: &Value) -> MediaShape {
                 s.template = true;
                 scan_prompt_variables(prompt, &mut s);
             }
+            s.state = has_state_ref(|k| body.get(k));
         }
         ApiDialect::GeminiNative => {
             let contents = arr(body.get("contents")).chain(
@@ -601,6 +634,47 @@ pub fn has_stored_prompt(req: &CanonicalRequest) -> bool {
 /// The refusal of a stored prompt off the Responses wire ([`has_stored_prompt`]).
 pub const STORED_PROMPT_RESPONSES_ONLY: &str =
     "a stored prompt (`prompt`) can only be sent on the OpenAI Responses wire";
+
+/// The Responses fields that point at conversation state the upstream
+/// stored: earlier turns it replays. No other wire has a form for them.
+pub const STATE_REF_FIELDS: [&str; 2] = ["previous_response_id", "conversation"];
+
+/// Whether a Responses body (its fields through `get`) refers to stored
+/// conversation state: a [`STATE_REF_FIELDS`] field that is present and
+/// not null (a null one refers to nothing, like a null `prompt`). The one
+/// test [`scan_media`] and [`has_state_refs`] share.
+fn has_state_ref<'a>(get: impl Fn(&str) -> Option<&'a Value>) -> bool {
+    STATE_REF_FIELDS
+        .iter()
+        .any(|k| get(k).is_some_and(|v| !v.is_null()))
+}
+
+/// Whether parsed request `req` refers to Responses conversation state
+/// ([`STATE_REF_FIELDS`]), which no wire but Responses has a form for: a
+/// build for another wire ([`build_request`]) or an ACP harness refuses it
+/// with [`STATE_REFS_RESPONSES_ONLY`] rather than drop it (the upstream
+/// would answer without the earlier turns).
+pub fn has_state_refs(req: &CanonicalRequest) -> bool {
+    req.origin == Some(ApiDialect::OpenaiResponses) && has_state_ref(|k| req.extra.get(k))
+}
+
+/// The refusal of conversation state off the Responses wire ([`has_state_refs`]).
+pub const STATE_REFS_RESPONSES_ONLY: &str = "conversation state (`previous_response_id`, \
+     `conversation`) can only be sent on the OpenAI Responses wire";
+
+/// Why parsed request `req` can only be sent on the Responses wire, if it
+/// can: its stored prompt ([`has_stored_prompt`]), else its conversation
+/// state ([`has_state_refs`]). Every build off that wire, and every ACP
+/// harness, refuses with this ([`BuildError::Invalid`]).
+pub fn responses_only_refusal(req: &CanonicalRequest) -> Option<&'static str> {
+    if has_stored_prompt(req) {
+        Some(STORED_PROMPT_RESPONSES_ONLY)
+    } else if has_state_refs(req) {
+        Some(STATE_REFS_RESPONSES_ONLY)
+    } else {
+        None
+    }
+}
 
 /// A stored prompt's `variables`: values may be `input_image` /
 /// `input_file` / `input_audio` parts, or arrays of them (one level), that
