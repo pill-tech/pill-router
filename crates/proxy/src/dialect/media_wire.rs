@@ -845,6 +845,41 @@ mod tests {
             FileProviderSet::default().with(FileProvider::Anthropic)
         );
         assert!(!got.opaque);
+
+        // A Responses stored prompt: the shape is a template, and its
+        // `input_file` / `input_image` variable values are nested (an image
+        // by file id stays opaque and pinned).
+        let got = scan_media(
+            R,
+            &json!({"model": "m", "input": "q", "prompt": {"id": "pmpt_x", "variables": {
+                "doc": resp_file,
+                "pic": {"type": "input_image", "file_id": "file-i"},
+                "who": "reader",
+            }}}),
+        );
+        let both = ModalitySet::of(&[Modality::Pdf, Modality::Image]);
+        assert_eq!(
+            got,
+            MediaShape {
+                kinds: both,
+                nested: both,
+                opaque: true,
+                file_ids: openai,
+                inline_bytes: 9,
+                template: true,
+            }
+        );
+        assert!(got.passthrough_only() && !got.is_empty());
+        // A stored prompt with no media still counts.
+        let got = scan_media(
+            R,
+            &json!({"model": "m", "input": "q", "prompt": {"id": "pmpt_x"}}),
+        );
+        assert!(got.template && !got.is_empty() && !got.passthrough_only());
+        assert!(got.kinds.media().is_empty());
+        // `prompt` means nothing on another client wire.
+        let chat_prompt = json!({"model": "m", "messages": [], "prompt": {"id": "pmpt_x"}});
+        assert!(!scan_media(C, &chat_prompt).template);
     }
 
     #[test]
@@ -1396,6 +1431,45 @@ target = { kind = "subscription_pool", provider = "antigravity" }
             checked > 600 && mapped > 50 && unmapped > 20 && unplanned > 100,
             "{checked} {mapped} {unmapped} {unplanned}"
         );
+
+        // A Responses stored prompt (with and without media variables):
+        // only the Responses wire is planned, and it gets the template
+        // whole; every other wire is unplanned, and an API build for one is
+        // refused, never sent without the template.
+        let du = format!("data:application/pdf;base64,{PDF}");
+        let input = json!([{"role": "user", "content": [{"type": "input_text", "text": "q"}]}]);
+        for vars in [
+            json!({"who": "reader"}),
+            json!({"doc": {"type": "input_file", "file_data": du, "filename": "a.pdf"}}),
+        ] {
+            let body = json!({"model": "m", "input": input,
+                "prompt": {"id": "pmpt_x", "version": "2", "variables": vars}});
+            let r = ApiDialect::OpenaiResponses;
+            let shape = scan_media(r, &body);
+            assert!(shape.template, "{body}");
+            let req = parse_request(r, &body).unwrap();
+            for (key, wire) in &targets {
+                let at = format!("prompt → {key} {vars}");
+                let planned = can_carry(&cfg, Some(&board), "m", r, key, &shape);
+                assert_eq!(planned, *key == "api:resp", "{at}");
+                match wire {
+                    MediaWire::Api(d) => match build_request(*d, &req, "m") {
+                        Ok(v) => {
+                            assert_eq!(*d, r, "{at}");
+                            assert_eq!(v["prompt"], body["prompt"], "{at}");
+                        }
+                        Err(BuildError::Invalid(m)) => {
+                            assert_ne!(*d, r, "{at}");
+                            assert!(m.contains("stored prompt"), "{at}: {m}");
+                        }
+                        Err(e) => panic!("{at}: {e:?}"),
+                    },
+                    // A harness has no form for it: never planned (the
+                    // engine's safety net skips it too).
+                    MediaWire::Acp(_) => assert!(!planned, "{at}"),
+                }
+            }
+        }
     }
 
     /// The ACP mapping as the harness backend applies it (each part through

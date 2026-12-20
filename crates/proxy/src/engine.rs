@@ -3202,10 +3202,12 @@ impl<'a> Engine<'a> {
     /// The safety net before a translation (or a harness) to target `key`:
     /// whether the request holds a part only same-dialect passthrough keeps
     /// (nested non-image media, an opaque part) or file ids `key` may not
-    /// get. The builder decides every other part ([`BodyError::MediaUnmapped`]).
+    /// get, or a stored prompt `key` cannot keep ([`media::template_ok`]).
+    /// The builder decides every other part ([`BodyError::MediaUnmapped`]).
     fn media_blocked(&self, key: &str, passthrough: bool) -> bool {
         (!passthrough && self.media.passthrough_only())
             || !media::file_ids_ok(self.cfg, key, self.media.file_ids)
+            || !media::template_ok(self.cfg, key, &self.media)
     }
 
     /// The safety-net skip (`media_unsupported`) of target `key`, which
