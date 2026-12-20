@@ -832,7 +832,8 @@ struct TokenWatch {
     /// is retired (and its token renewed) once that token nears expiry. A
     /// harness started with an already-expiring token (its renewal failed
     /// softly) is left alone, so a token endpoint outage cannot make every
-    /// turn kill and respawn it.
+    /// turn kill and respawn it. Judged by [`token_renewable`] against the
+    /// moment the pre-spawn renewal check started, never a later one.
     renewable: bool,
 }
 
@@ -1234,10 +1235,15 @@ impl AcpChild {
         self.process.lock().await.shutdown(TERMINATE_GRACE).await;
     }
 
-    /// Remember the access-token expiry the harness was started with.
-    fn watch_token(&self, expires_at: Option<chrono::DateTime<chrono::Utc>>) {
-        let skew = chrono::Duration::seconds(crate::credentials::REFRESH_SKEW_SECS);
-        let renewable = expires_at.is_some_and(|t| t > chrono::Utc::now() + skew);
+    /// Remember the access-token expiry the harness was started with;
+    /// `checked_at` is when its pre-spawn renewal check started (see
+    /// [`token_renewable`]).
+    fn watch_token(
+        &self,
+        expires_at: Option<chrono::DateTime<chrono::Utc>>,
+        checked_at: chrono::DateTime<chrono::Utc>,
+    ) {
+        let renewable = token_renewable(expires_at, checked_at);
         *self.token.lock() = TokenWatch {
             expires_at,
             renewable,
@@ -1992,6 +1998,9 @@ impl HarnessManager {
             c.terminate().await;
             tracing::info!(account = %account.id, "retired an idle Antigravity harness before its access token expires");
         }
+        // Taken before the renewal check: the harness's token is judged
+        // against it (see [`token_renewable`]), not after the spawn.
+        let checked_at = chrono::Utc::now();
         if account.provider == SubscriptionProvider::Antigravity {
             self.renew_expiring_antigravity_token(account).await?;
         }
@@ -2007,6 +2016,7 @@ impl HarnessManager {
         if account.provider == SubscriptionProvider::Antigravity {
             child.watch_token(
                 read_home_credential(account.provider, &home).and_then(|(c, _)| c.expires_at),
+                checked_at,
             );
         }
         if let Err(e) = child.initialize().await {
@@ -2297,9 +2307,66 @@ impl HarnessManager {
     }
 }
 
+/// Whether a harness started with an access token expiring at `expires_at`
+/// is retired once that token nears expiry ([`TokenWatch::renewable`]):
+/// the token was clear of the refresh skew at `checked_at`, when the
+/// pre-spawn renewal check started.
+///
+/// Judged at `checked_at`, not when the harness is watched: the renewal
+/// check (its own `now`, at or after `checked_at`) leaves a token clear of
+/// the skew alone, and home preparation and the spawn take time after it.
+/// Judged at the later moment, a token that crossed the skew in between
+/// was neither renewed nor watched, so its harness was never retired and
+/// its in-process refresh stalled once the token expired.
+///
+/// A renewed token is clear of it (it expires after `checked_at` plus its
+/// lifetime); an expired or expiring token whose renewal failed softly is
+/// not, unless it crossed the skew only after `checked_at` (waiting for the
+/// renewal lock): then the next turn retires the harness once more and its
+/// respawn, after that renewal fails too, is left alone.
+fn token_renewable(
+    expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    checked_at: chrono::DateTime<chrono::Utc>,
+) -> bool {
+    let skew = chrono::Duration::seconds(crate::credentials::REFRESH_SKEW_SECS);
+    expires_at.is_some_and(|t| t > checked_at + skew)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_token_clear_of_the_skew_when_checked_is_renewable_however_slow_the_spawn() {
+        let skew = crate::credentials::REFRESH_SKEW_SECS;
+        let now = chrono::Utc::now();
+        let secs = chrono::Duration::seconds;
+        // Checked 10 s ago, with 305 s left then: not renewed (clear of the
+        // skew), and renewable although it is within the skew by now.
+        let checked_at = now - secs(10);
+        assert!(token_renewable(Some(now + secs(295)), checked_at));
+        // A renewed token: clear of it by its lifetime.
+        assert!(token_renewable(Some(now + secs(3599)), checked_at));
+        assert!(token_renewable(Some(now + secs(skew + 2)), now));
+        // Expired, or within the skew when checked (its renewal failed
+        // softly): left alone.
+        assert!(!token_renewable(Some(now - secs(600)), now));
+        assert!(!token_renewable(Some(checked_at + secs(skew)), checked_at));
+        assert!(!token_renewable(
+            Some(checked_at + secs(skew - 1)),
+            checked_at
+        ));
+        // Clear of the skew when checked, crossing it only while the
+        // renewal waited for its lock (here 2 s later), then failing softly:
+        // renewable (one more retire on the next turn; that respawn is left
+        // alone), never a harness that can't be retired.
+        let renewal_check = checked_at + secs(2);
+        let crossed = checked_at + secs(skew + 1);
+        assert!(crossed <= renewal_check + secs(skew));
+        assert!(token_renewable(Some(crossed), checked_at));
+        // No expiry known: nothing to watch.
+        assert!(!token_renewable(None, now));
+    }
 
     #[test]
     fn prompt_capabilities_are_read_from_initialize() {

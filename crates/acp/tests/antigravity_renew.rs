@@ -620,19 +620,21 @@ async fn wait_until_expiring(e: &Env, id: &str) {
     }
 }
 
-/// Renewals answer with a token that enters the skew about two seconds later
-/// (for a turn that must outlast it; tests waiting for expiry use
-/// [`expiring_soon`]).
+/// Renewals answer with a token that enters the skew about two seconds later,
+/// for a turn that must outlast it. The harness spawned with it is watched
+/// whatever its spawn took: it is judged against the moment the renewal
+/// check started (see `watch_token` and `TokenWatch::renewable`). Tests
+/// that assert a harness is not yet expiring use [`expiring_soon`].
 fn short_lived(mock: &Mock, access: &str) {
     *mock.reply.lock() = (200, json!({"access_token": access, "expires_in": 302}));
 }
 
 /// How long a token renewed by [`expiring_soon`] stays clear of the refresh
-/// skew. A harness only counts as expiring if its token was clear of the
-/// skew when it spawned (see `AcpChild::token_expiring`), and that check
-/// runs after the renewal and the process spawn: a spawn slower than this
-/// margin would leave a harness that never expires, so it is generous next
-/// to a spawn under load. The tests waiting for expiry wait this long.
+/// skew: the tests using it assert a fresh harness is not yet expiring, is
+/// reused, or opens sessions before the token nears expiry, so all of that
+/// must fit in it, under load too. Whether the harness is retired once it
+/// nears expiry is decided at spawn (`watch_token`, `TokenWatch::renewable`
+/// in `harness.rs`). The tests waiting for expiry wait this long.
 const EXPIRY_MARGIN_SECS: i64 = 20;
 
 /// Renewals answer with a token that enters the skew
@@ -818,11 +820,7 @@ async fn harness_serving_a_request_is_never_retired() {
         )
         .await
     });
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while !child.has_in_flight() {
-        assert!(std::time::Instant::now() < deadline);
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
+    wait_until("the prompt in flight", || child.has_in_flight()).await;
 
     wait_until_expiring(&e, "ag1").await;
     assert!(child.token_expiring());
@@ -889,11 +887,7 @@ async fn router_keeps_a_shared_harness_while_another_turn_runs_on_it() {
     // s1's turn is in flight on the shared harness (still a valid token)...
     std::fs::write(&mode, "hang").unwrap();
     let t1 = tokio::spawn(async move { c1.prompt(&s1, "one").await });
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while !child.has_in_flight() {
-        assert!(std::time::Instant::now() < deadline);
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-    }
+    wait_until("s1's turn in flight", || child.has_in_flight()).await;
 
     // ...when the token nears expiry and s2's turn starts on the same harness.
     wait_until_expiring(&e, "a1").await;

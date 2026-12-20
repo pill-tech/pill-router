@@ -642,9 +642,10 @@ async fn a_failed_probe_is_retried_on_the_next_background_pass() {
             .filter(|m| *m == "initialize")
             .count()
     };
-    // A prompt server now (the methods log starts over).
+    // A prompt server now (the methods log starts over), with the
+    // production budget: it only bounds a probe that never answers.
     use_agy_probe(&e, HELIUM_LOG, &[]);
-    sync.set_acp_source_timeout(std::time::Duration::from_secs(20));
+    sync.set_acp_source_timeout(pill_router_acp::catalog_sync::ACP_SOURCE_TIMEOUT);
     let s = sync.refresh_background().await;
     assert!(s.errors.is_empty(), "{s:?}");
     assert_eq!(s.refreshed_sources.len(), 1, "{s:?}");
