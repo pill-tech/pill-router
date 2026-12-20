@@ -151,6 +151,10 @@ fn mode() -> String {
 /// Antigravity's account-verification banner (with a fake sign-in token).
 const VALIDATION_BANNER: &str = "Verify your account to continue.\n\nVerify your account: https://accounts.google.com/v3/signin/continue?plt=MOCKPLTSECRET&continue=https://developers.google.com/gemini-code-assist/auth/auth_success_gemini";
 
+/// Antigravity's notice for an account disabled for a Terms of Service
+/// violation (the turn then ends normally).
+const TOS_BAN_BANNER: &str = "This service has been disabled in this account for violation of Terms of Service. Please submit an appeal to continue using this product.\n\nhttps://antigravity.google.com/appeal";
+
 /// Antigravity's quota banner, resetting after `mock-banner-reset` (if set).
 fn banner() -> String {
     let reset = std::fs::read_to_string(home().join("mock-banner-reset"))
@@ -641,6 +645,13 @@ fn main() {
                     }
                     "antigravity_validation_banner" => {
                         chunk(&mut out, &sid, VALIDATION_BANNER);
+                        send(
+                            &mut out,
+                            json!({"jsonrpc": "2.0", "id": id, "result": {"stopReason": "end_turn"}}),
+                        );
+                    }
+                    "antigravity_tos_ban_banner" => {
+                        chunk(&mut out, &sid, TOS_BAN_BANNER);
                         send(
                             &mut out,
                             json!({"jsonrpc": "2.0", "id": id, "result": {"stopReason": "end_turn"}}),

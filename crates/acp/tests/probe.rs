@@ -806,3 +806,94 @@ async fn a_default_refused_at_session_new_is_reported_as_is() {
     let child = e.harness.current("a1").expect("harness stays warm");
     assert_eq!(child.active_sessions(), 0);
 }
+
+const AG: SubscriptionProvider = SubscriptionProvider::Antigravity;
+const AG_MODEL: &str = "gemini-test";
+
+/// One Antigravity account (`ag1`) behind [`AG_MODEL`], served by the mock
+/// harness in `mode`.
+fn ag_env(mode: &str) -> Env {
+    let mut cfg = pill_router_core::RouterConfig::parse(&format!(
+        r#"
+        [[accounts]]
+        id = "ag1"
+        provider = "antigravity"
+
+        [[models]]
+        model = "{AG_MODEL}"
+        [[models.tiers]]
+        strategy = "strict_priority"
+        target = {{ kind = "subscription_pool", provider = "antigravity", accounts = ["ag1"] }}
+        "#
+    ))
+    .unwrap();
+    cfg.harness.binaries.insert(
+        AG,
+        pill_router_core::config::HarnessBinary {
+            path: common::mock_bin(),
+            args: vec![],
+        },
+    );
+    let e = common::env_with(cfg);
+    e.store_credential("ag1", AG, "token-ag1");
+    let h = e.home(AG, "ag1");
+    std::fs::create_dir_all(&h).unwrap();
+    std::fs::write(h.join("mock-mode"), mode).unwrap();
+    e
+}
+
+#[tokio::test]
+async fn a_tos_ban_banner_fails_the_probe_as_tos_suspended() {
+    // Google disabled the account: Antigravity says so as a plain assistant
+    // chunk with an appeal link, then ends the turn normally.
+    let e = ag_env("antigravity_tos_ban_banner");
+    let acct = e.config.current().account("ag1").cloned().unwrap();
+    let r = probe_account(&e.harness, &acct, Some(AG_MODEL), TIMEOUT).await;
+    assert_failed(&r, ProbeErrorClass::TosSuspended);
+    assert_eq!(
+        r.error.as_deref(),
+        Some(pill_router_acp::protocol::HARNESS_TOS_BAN_SUMMARY)
+    );
+    assert_eq!(r.model.as_deref(), Some(AG_MODEL));
+    // No other model is tried: the ban is about the account.
+    let methods =
+        std::fs::read_to_string(e.home(AG, "ag1").join("mock-methods.log")).unwrap_or_default();
+    assert_eq!(
+        methods.lines().filter(|m| *m == "session/prompt").count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn a_tos_ban_probe_never_marks_the_account_as_serving() {
+    use pill_router_acp::health::{HarnessProber, HealthMonitor, TRIGGER_MANUAL};
+    use pill_router_core::account_health::HealthState;
+    let e = ag_env("antigravity_tos_ban_banner");
+    let monitor = std::sync::Arc::new(HealthMonitor::new(
+        e.config.clone(),
+        e.db.clone(),
+        e.pool.clone(),
+        std::sync::Arc::new(HarnessProber {
+            harness: e.harness.clone(),
+        }),
+    ));
+    let (r, rec) = monitor.probe_now("ag1", TRIGGER_MANUAL).await.unwrap();
+    assert!(!r.ok, "{r:?}");
+    assert_eq!(r.error_class, Some(ProbeErrorClass::TosSuspended));
+    assert_eq!(rec.last_success_at, None);
+    assert_eq!(rec.state, HealthState::Broken);
+    let stored = e.db.account_health("ag1").unwrap().unwrap();
+    assert_eq!(stored.last_success_at, None);
+    let last = stored.last_probe.expect("probe stored");
+    assert!(!last.ok);
+    assert_eq!(last.error_class, Some(ProbeErrorClass::TosSuspended));
+    let json = serde_json::to_value(&last).unwrap();
+    assert_eq!(json["error_class"], "tos_suspended");
+    assert_eq!(json["ok"], false);
+
+    // The same account answering normally passes and is stamped.
+    std::fs::write(e.home(AG, "ag1").join("mock-mode"), "ok").unwrap();
+    let (r, rec) = monitor.probe_now("ag1", TRIGGER_MANUAL).await.unwrap();
+    assert!(r.ok, "{r:?}");
+    assert!(rec.last_success_at.is_some());
+}
