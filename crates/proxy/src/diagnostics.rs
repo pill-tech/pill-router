@@ -76,10 +76,12 @@ pub enum RouteSwitchReason {
     FailoverAttemptError,
     FailoverTransportFallback,
     FailoverRemoved,
+    /// The sticky target cannot take the request's media (the binding stays).
+    FailoverMediaUnsupported,
 }
 
 impl RouteSwitchReason {
-    pub const ALL: [RouteSwitchReason; 12] = [
+    pub const ALL: [RouteSwitchReason; 13] = [
         Self::StickyHit,
         Self::StickyWaitHit,
         Self::NewBinding,
@@ -92,6 +94,7 @@ impl RouteSwitchReason {
         Self::FailoverAttemptError,
         Self::FailoverTransportFallback,
         Self::FailoverRemoved,
+        Self::FailoverMediaUnsupported,
     ];
 
     pub const fn as_str(&self) -> &'static str {
@@ -108,6 +111,7 @@ impl RouteSwitchReason {
             Self::FailoverAttemptError => "failover_attempt_error",
             Self::FailoverTransportFallback => "failover_transport_fallback",
             Self::FailoverRemoved => "failover_removed",
+            Self::FailoverMediaUnsupported => "failover_media_unsupported",
         }
     }
 }
@@ -1243,6 +1247,14 @@ mod tests {
                 Some(R::FailoverHardLock),
                 R::FailoverHardLock,
             ),
+            (
+                hit.clone(),
+                "acct:b",
+                false,
+                0,
+                Some(R::FailoverMediaUnsupported),
+                R::FailoverMediaUnsupported,
+            ),
             (hit, "acct:b", false, 0, None, R::FailoverAttemptError),
         ];
         let mut covered = std::collections::HashSet::new();
@@ -1253,7 +1265,7 @@ mod tests {
         }
         assert_eq!(covered.len(), R::ALL.len(), "every variant is reachable");
         let names: std::collections::HashSet<&str> = R::ALL.iter().map(R::as_str).collect();
-        assert_eq!(names.len(), 12);
+        assert_eq!(names.len(), 13);
         for n in names {
             assert!(
                 n.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'),

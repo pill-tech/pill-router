@@ -217,6 +217,265 @@ pub fn sse_error_frame(client: ApiDialect, message: &str) -> Bytes {
     Bytes::from(out)
 }
 
+// ---------------------------------------------------------------- media
+
+/// The media kinds a request carries (never `text`).
+pub type MediaSet = pill_router_core::ModalitySet;
+
+/// What [`scan_media`] found in a raw client body.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MediaScan {
+    /// Media kinds of the known media parts (images included).
+    pub kinds: MediaSet,
+    /// Base64-decoded size of every inline media payload, images included.
+    pub inline_bytes: u64,
+}
+
+/// The media kinds in a raw `client`-dialect body (see [`scan_media`]).
+pub fn media_kinds(client: ApiDialect, body: &Value) -> MediaSet {
+    scan_media(client, body).kinds
+}
+
+/// Scan a raw client body for its known media parts (the body as sent, so
+/// it covers same-dialect passthrough as well as translation):
+///
+/// - chat: `image_url`, `input_audio`, `file`, `video_url`
+/// - responses: `input_image`, `input_file`, `input_audio` (also inside a
+///   `function_call_output`'s `output`)
+/// - anthropic: `image`, `document` (also inside a `tool_result`)
+/// - gemini: `inlineData` / `fileData`, classified by MIME type
+///
+/// Files are classified by their MIME type, else their file name's
+/// extension, else as a plain `file`. Any other part (text, tool use,
+/// `search_result`, ...) is no media.
+pub fn scan_media(client: ApiDialect, body: &Value) -> MediaScan {
+    let mut s = MediaScan::default();
+    match client {
+        ApiDialect::AnthropicMessages => {
+            for m in arr(body.get("messages")) {
+                scan_anthropic(m.get("content"), &mut s, 0);
+            }
+        }
+        ApiDialect::OpenaiChat => {
+            for m in arr(body.get("messages")) {
+                for part in arr(m.get("content")) {
+                    scan_chat_part(part, &mut s);
+                }
+            }
+        }
+        ApiDialect::OpenaiResponses => {
+            for item in arr(body.get("input")) {
+                scan_responses_item(item, &mut s);
+            }
+        }
+        ApiDialect::GeminiNative => {
+            let contents = arr(body.get("contents")).chain(
+                body.get("systemInstruction")
+                    .or_else(|| body.get("system_instruction")),
+            );
+            for c in contents {
+                for part in arr(c.get("parts")) {
+                    scan_gemini_part(part, &mut s);
+                }
+            }
+        }
+    }
+    s
+}
+
+fn arr(v: Option<&Value>) -> impl Iterator<Item = &Value> {
+    v.and_then(Value::as_array).into_iter().flatten()
+}
+
+/// Nesting cap for `tool_result` content (a hostile body cannot recurse forever).
+const MAX_MEDIA_DEPTH: usize = 4;
+
+impl MediaScan {
+    fn add(&mut self, kind: pill_router_core::Modality, inline: Option<&str>) {
+        self.kinds.insert(kind);
+        if let Some(data) = inline {
+            self.inline_bytes = self.inline_bytes.saturating_add(inline_len(data));
+        }
+    }
+}
+
+/// `(mime, payload, base64)` of a `data:` URL.
+fn data_url(s: &str) -> Option<(&str, &str, bool)> {
+    let rest = s.strip_prefix("data:")?;
+    let (meta, payload) = rest.split_once(',')?;
+    let mut parts = meta.split(';');
+    let mime = parts.next().unwrap_or_default();
+    let b64 = parts.any(|p| p.trim().eq_ignore_ascii_case("base64"));
+    Some((mime, payload, b64))
+}
+
+/// Decoded size of base64 text (whitespace and padding ignored).
+fn b64_decoded_len(s: &str) -> u64 {
+    let n = s
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace() && *b != b'=')
+        .count() as u64;
+    n * 3 / 4
+}
+
+/// Decoded size of an inline payload: a `data:` URL or bare base64. A
+/// remote URL carries nothing inline.
+fn inline_len(data: &str) -> u64 {
+    if let Some((_, payload, b64)) = data_url(data) {
+        return if b64 {
+            b64_decoded_len(payload)
+        } else {
+            payload.len() as u64
+        };
+    }
+    if data.starts_with("http://") || data.starts_with("https://") {
+        return 0;
+    }
+    b64_decoded_len(data)
+}
+
+/// The media kind of a file part: the MIME type of its `data:` URL (or the
+/// given one), else its file name's (or URL's) extension, else `file`.
+fn file_kind(
+    mime: Option<&str>,
+    data: Option<&str>,
+    names: &[Option<&str>],
+) -> pill_router_core::Modality {
+    use pill_router_core::Modality;
+    let mime = mime.filter(|m| !m.trim().is_empty()).or_else(|| {
+        data.and_then(data_url)
+            .map(|(m, _, _)| m)
+            .filter(|m| !m.is_empty())
+    });
+    if let Some(m) = mime {
+        return Modality::from_mime(m);
+    }
+    names
+        .iter()
+        .flatten()
+        .find_map(|&n| Modality::from_filename(n.split(['?', '#']).next().unwrap_or(n)))
+        .unwrap_or(Modality::File)
+}
+
+fn str_at<'v>(v: &'v Value, key: &str) -> Option<&'v str> {
+    v.get(key).and_then(Value::as_str)
+}
+
+/// A URL given as a string or as `{"url": ...}`.
+fn url_of(v: Option<&Value>) -> Option<&str> {
+    v.and_then(|u| u.as_str().or_else(|| str_at(u, "url")))
+}
+
+fn mime_of(v: &Value) -> Option<&str> {
+    str_at(v, "mimeType").or_else(|| str_at(v, "mime_type"))
+}
+
+fn scan_anthropic(content: Option<&Value>, s: &mut MediaScan, depth: usize) {
+    use pill_router_core::Modality;
+    if depth > MAX_MEDIA_DEPTH {
+        return;
+    }
+    for block in arr(content) {
+        let src = block.get("source");
+        let b64 = src
+            .filter(|x| str_at(x, "type") == Some("base64"))
+            .and_then(|x| str_at(x, "data"));
+        match str_at(block, "type") {
+            Some("image") => s.add(Modality::Image, b64),
+            Some("document") => {
+                let kind = match src.and_then(|x| str_at(x, "type")) {
+                    Some("base64") => {
+                        file_kind(src.and_then(|x| str_at(x, "media_type")), None, &[])
+                    }
+                    // URL documents are PDFs.
+                    Some("url") => Modality::Pdf,
+                    _ => Modality::File,
+                };
+                s.add(kind, b64);
+            }
+            Some("tool_result") => scan_anthropic(block.get("content"), s, depth + 1),
+            _ => {}
+        }
+    }
+}
+
+fn scan_chat_part(part: &Value, s: &mut MediaScan) {
+    use pill_router_core::Modality;
+    match str_at(part, "type") {
+        Some("image_url") => s.add(Modality::Image, url_of(part.get("image_url"))),
+        Some("input_audio") => s.add(
+            Modality::Audio,
+            part.get("input_audio").and_then(|a| str_at(a, "data")),
+        ),
+        Some("video_url") => s.add(Modality::Video, url_of(part.get("video_url"))),
+        Some("file") => {
+            let f = part.get("file").unwrap_or(&Value::Null);
+            let data = str_at(f, "file_data");
+            s.add(file_kind(None, data, &[str_at(f, "filename")]), data);
+        }
+        _ => {}
+    }
+}
+
+fn scan_responses_item(item: &Value, s: &mut MediaScan) {
+    // A bare part at the top level, a message's content, or a tool
+    // output's parts.
+    scan_responses_part(item, s);
+    for part in arr(item.get("content")).chain(arr(item.get("output"))) {
+        scan_responses_part(part, s);
+    }
+}
+
+fn scan_responses_part(part: &Value, s: &mut MediaScan) {
+    use pill_router_core::Modality;
+    match str_at(part, "type") {
+        Some("input_image") => s.add(Modality::Image, url_of(part.get("image_url"))),
+        Some("input_audio") => s.add(
+            Modality::Audio,
+            part.get("input_audio").and_then(|a| str_at(a, "data")),
+        ),
+        Some("input_file") => {
+            let data = str_at(part, "file_data");
+            let kind = file_kind(
+                None,
+                data,
+                &[str_at(part, "filename"), str_at(part, "file_url")],
+            );
+            s.add(kind, data);
+        }
+        _ => {}
+    }
+}
+
+fn scan_gemini_part(part: &Value, s: &mut MediaScan) {
+    let mime = mime_of;
+    if let Some(d) = part.get("inlineData").or_else(|| part.get("inline_data")) {
+        s.add(
+            pill_router_core::Modality::from_mime(mime(d).unwrap_or_default()),
+            str_at(d, "data"),
+        );
+    }
+    if let Some(f) = part.get("fileData").or_else(|| part.get("file_data")) {
+        let kind = file_kind(
+            mime(f),
+            None,
+            &[str_at(f, "fileUri").or_else(|| str_at(f, "file_uri"))],
+        );
+        s.add(kind, None);
+    }
+}
+
+/// Client-dialect error body with a machine-readable `code` (for Anthropic
+/// clients too, beside the usual `type`).
+pub fn error_body_with_code(client: ApiDialect, kind: &str, code: &str, message: &str) -> Value {
+    match client {
+        ApiDialect::AnthropicMessages => {
+            json!({"type": "error", "error": {"type": kind, "code": code, "message": message}})
+        }
+        _ => json!({"error": {"message": message, "type": kind, "code": code}}),
+    }
+}
+
 /// One assembled output part.
 #[derive(Debug, Clone, PartialEq)]
 pub enum OutPart {
@@ -873,5 +1132,183 @@ mod tests {
         );
         assert_eq!(ok["status"], "completed");
         assert!(ok.get("incomplete_details").is_none(), "{ok}");
+    }
+
+    fn kinds(client: ApiDialect, body: Value) -> Vec<&'static str> {
+        media_kinds(client, &body).names()
+    }
+
+    #[test]
+    fn chat_media_parts_are_detected_and_classified() {
+        let body = json!({"messages": [
+            {"role": "system", "content": "be brief"},
+            {"role": "user", "content": [
+                {"type": "text", "text": "hi"},
+                {"type": "image_url", "image_url": {"url": "https://x.invalid/a.png"}},
+                {"type": "input_audio", "input_audio": {"data": "UklGRg==", "format": "wav"}},
+                {"type": "video_url", "video_url": {"url": "https://x.invalid/v.mp4"}},
+                {"type": "file", "file": {"file_data": "data:application/pdf;base64,JVBERg==", "filename": "x.bin"}}
+            ]}
+        ]});
+        assert_eq!(
+            kinds(ApiDialect::OpenaiChat, body),
+            vec!["image", "pdf", "audio", "video"]
+        );
+        // A file's kind: its data URL's MIME type, else its file name, else `file`.
+        let file = |f: Value| {
+            kinds(
+                ApiDialect::OpenaiChat,
+                json!({"messages": [{"role": "user", "content": [{"type": "file", "file": f}]}]}),
+            )
+        };
+        assert_eq!(
+            file(json!({"file_id": "f1", "filename": "a.pdf"})),
+            vec!["pdf"]
+        );
+        assert_eq!(file(json!({"file_id": "f1"})), vec!["file"]);
+        assert_eq!(
+            file(json!({"file_data": "data:audio/mpeg;base64,SUQz"})),
+            vec!["audio"]
+        );
+        // Text only: no media.
+        assert!(
+            kinds(
+                ApiDialect::OpenaiChat,
+                json!({"messages": [{"role": "user", "content": [{"type": "text", "text": "x"}]}]})
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn responses_media_parts_are_detected_and_classified() {
+        let body = json!({"input": [
+            {"role": "user", "content": [
+                {"type": "input_text", "text": "hi"},
+                {"type": "input_image", "image_url": "data:image/png;base64,iVBORw0KGgo="},
+                {"type": "input_file", "file_data": "data:application/pdf;base64,JVBERg==", "filename": "a.pdf"}
+            ]},
+            {"type": "function_call_output", "call_id": "c", "output": [
+                {"type": "input_audio", "input_audio": {"data": "UklGRg==", "format": "wav"}}
+            ]},
+            {"type": "input_file", "file_url": "https://x.invalid/clip.MOV?sig=1"}
+        ]});
+        assert_eq!(
+            kinds(ApiDialect::OpenaiResponses, body),
+            vec!["image", "pdf", "audio", "video"]
+        );
+        assert!(kinds(ApiDialect::OpenaiResponses, json!({"input": "just text"})).is_empty());
+        assert_eq!(
+            kinds(
+                ApiDialect::OpenaiResponses,
+                json!({"input": [{"role": "user", "content": [{"type": "input_file", "file_id": "f"}]}]})
+            ),
+            vec!["file"]
+        );
+    }
+
+    #[test]
+    fn anthropic_media_blocks_are_detected_and_classified() {
+        let body = json!({"system": [{"type": "text", "text": "s"}], "messages": [
+            {"role": "user", "content": [
+                {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": "JVBERg=="}},
+                {"type": "text", "text": "x", "cache_control": {"type": "ephemeral"}}
+            ]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "t", "content": [
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="}}
+                ]}
+            ]}
+        ]});
+        assert_eq!(
+            kinds(ApiDialect::AnthropicMessages, body),
+            vec!["image", "pdf"]
+        );
+        let doc = |src: Value| {
+            kinds(
+                ApiDialect::AnthropicMessages,
+                json!({"messages": [{"role": "user", "content": [{"type": "document", "source": src}]}]}),
+            )
+        };
+        assert_eq!(
+            doc(json!({"type": "url", "url": "https://x.invalid/a"})),
+            vec!["pdf"]
+        );
+        assert_eq!(
+            doc(json!({"type": "text", "media_type": "text/plain", "data": "hi"})),
+            vec!["file"]
+        );
+        assert_eq!(doc(json!({"type": "file", "file_id": "f"})), vec!["file"]);
+        // Non-media blocks keep today's behaviour: no media.
+        assert!(
+            kinds(
+                ApiDialect::AnthropicMessages,
+                json!({"messages": [{"role": "user", "content": [
+                    {"type": "search_result", "source": "s", "title": "t", "content": []},
+                    {"type": "redacted_thinking", "data": "x"}
+                ]}]})
+            )
+            .is_empty()
+        );
+        // String content: no media.
+        assert!(
+            kinds(
+                ApiDialect::AnthropicMessages,
+                json!({"messages": [{"role": "user", "content": "hi"}]})
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn gemini_parts_are_classified_by_mime() {
+        let body = json!({"contents": [{"role": "user", "parts": [
+            {"text": "hi"},
+            {"inlineData": {"mimeType": "image/jpeg", "data": "/9j/"}},
+            {"inlineData": {"mimeType": "application/pdf", "data": "JVBERg=="}},
+            {"inline_data": {"mime_type": "audio/ogg", "data": "T2dnUw=="}},
+            {"fileData": {"mimeType": "video/mp4", "fileUri": "gs://b/v"}},
+            {"fileData": {"mimeType": "text/csv", "fileUri": "gs://b/t"}}
+        ]}]});
+        assert_eq!(
+            kinds(ApiDialect::GeminiNative, body),
+            vec!["image", "pdf", "audio", "video", "file"]
+        );
+    }
+
+    #[test]
+    fn inline_bytes_count_decoded_base64_of_every_media_part() {
+        // 8 base64 chars = 6 bytes; 12 chars with `==` padding = 7 bytes.
+        let body = json!({"messages": [{"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAAAAAA"}},
+            {"type": "input_audio", "input_audio": {"data": "AAAAAAAAAA==", "format": "wav"}},
+            {"type": "image_url", "image_url": {"url": "https://x.invalid/remote.png"}}
+        ]}]});
+        let s = scan_media(ApiDialect::OpenaiChat, &body);
+        assert_eq!(s.inline_bytes, 6 + 7);
+        let anth = json!({"messages": [{"role": "user", "content": [
+            {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": "AAAA\nAAAA"}}
+        ]}]});
+        assert_eq!(
+            scan_media(ApiDialect::AnthropicMessages, &anth).inline_bytes,
+            6
+        );
+    }
+
+    #[test]
+    fn coded_error_bodies_keep_each_dialect_shape() {
+        let a = error_body_with_code(
+            ApiDialect::AnthropicMessages,
+            "invalid_request_error",
+            "c",
+            "m",
+        );
+        assert_eq!(a["type"], "error");
+        assert_eq!(a["error"]["type"], "invalid_request_error");
+        assert_eq!(a["error"]["code"], "c");
+        let o = error_body_with_code(ApiDialect::OpenaiChat, "invalid_request_error", "c", "m");
+        assert_eq!(o["error"]["type"], "invalid_request_error");
+        assert_eq!(o["error"]["code"], "c");
+        assert_eq!(o["error"]["message"], "m");
     }
 }

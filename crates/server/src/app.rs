@@ -335,12 +335,10 @@ pub fn bootstrap(
     // No redirects, no ambient proxy env: upstream calls go exactly where configured.
     let http = pill_router_proxy::build_http_client(Duration::from_secs(10));
 
-    let harness = Arc::new(HarnessManager::new(
-        config.clone(),
-        db.clone(),
-        vault.clone(),
-        data_dir.clone(),
-    ));
+    let harness = Arc::new(
+        HarnessManager::new(config.clone(), db.clone(), vault.clone(), data_dir.clone())
+            .with_prompt_caps(pool.prompt_caps().clone()),
+    );
     let acp = AcpRouter::new(config.clone(), pool.clone(), db.clone(), harness.clone());
     let pollers = PollerLoop::default_pollers(&config, &data_dir, http.clone(), &db, &vault);
     let poller = Arc::new(PollerLoop::new(

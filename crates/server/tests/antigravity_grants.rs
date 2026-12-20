@@ -1092,6 +1092,7 @@ async fn image_only_keys_get_no_grant() {
                 image_generation: true,
                 efforts: Vec::new(),
                 default_effort: None,
+                input_modalities: None,
                 tiers: vec![RouteTier {
                     name: None,
                     strategy: RoutingStrategy::default(),

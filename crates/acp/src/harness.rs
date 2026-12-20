@@ -1431,6 +1431,24 @@ pub fn supports_session_close(init: &Value) -> bool {
         .is_some_and(|v| !v.is_null())
 }
 
+/// What an `initialize` result advertises in
+/// `agentCapabilities.promptCapabilities` (`image`, `audio`,
+/// `embeddedContext`; each `false` when absent, as ACP defines). A hint
+/// only: it never enables routing.
+pub fn prompt_capabilities(init: &Value) -> pill_router_core::modality::PromptCaps {
+    let caps = init.pointer("/agentCapabilities/promptCapabilities");
+    let flag = |k: &str| {
+        caps.and_then(|c| c.get(k))
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    };
+    pill_router_core::modality::PromptCaps {
+        image: flag("image"),
+        audio: flag("audio"),
+        embedded_context: flag("embeddedContext"),
+    }
+}
+
 /// Whether `initialize` advertised the Antigravity personal OAuth method.
 fn offers_auth_method(provider: SubscriptionProvider, init: &Value) -> bool {
     provider == SubscriptionProvider::Antigravity
@@ -1780,6 +1798,9 @@ pub struct HarnessManager {
     draining: Mutex<Vec<(String, Arc<AcpChild>)>>,
     /// Per-account spawn/initialize lock: one slow harness never blocks others.
     init_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Where each account's harness `promptCapabilities` are recorded once
+    /// it initializes (see [`prompt_capabilities`]).
+    prompt_caps: Option<Arc<pill_router_core::modality::PromptCapsBoard>>,
 }
 
 impl HarnessManager {
@@ -1803,7 +1824,17 @@ impl HarnessManager {
             children: Mutex::new(HashMap::new()),
             draining: Mutex::new(Vec::new()),
             init_locks: Mutex::new(HashMap::new()),
+            prompt_caps: None,
         }
+    }
+
+    /// Record each account's harness `promptCapabilities` on `board`.
+    pub fn with_prompt_caps(
+        mut self,
+        board: Arc<pill_router_core::modality::PromptCapsBoard>,
+    ) -> Self {
+        self.prompt_caps = Some(board);
+        self
     }
 
     pub fn data_dir(&self) -> &Path {
@@ -1982,6 +2013,9 @@ impl HarnessManager {
             // A failed cold start leaves no process (or helper) behind.
             child.terminate().await;
             return Err(e);
+        }
+        if let Some(board) = &self.prompt_caps {
+            board.set(account.id.clone(), prompt_capabilities(&child.agent_info()));
         }
         self.children
             .lock()
@@ -2262,6 +2296,26 @@ impl HarnessManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prompt_capabilities_are_read_from_initialize() {
+        let init = json!({"protocolVersion": 1, "agentCapabilities": {
+            "promptCapabilities": {"image": true, "audio": false, "embeddedContext": true},
+            "sessionCapabilities": {"close": {}}
+        }});
+        let caps = prompt_capabilities(&init);
+        assert!(caps.image && !caps.audio && caps.embedded_context);
+        assert_eq!(caps.advertised().names(), vec!["image"]);
+        // Absent (or not a bool): false, as ACP defines.
+        let caps = prompt_capabilities(&json!({"agentCapabilities": {
+            "promptCapabilities": {"audio": "yes"}
+        }}));
+        assert_eq!(caps, pill_router_core::modality::PromptCaps::default());
+        assert_eq!(
+            prompt_capabilities(&Value::Null),
+            pill_router_core::modality::PromptCaps::default()
+        );
+    }
 
     #[test]
     fn claude_settings_deny_the_data_dir_and_keep_existing_settings() {

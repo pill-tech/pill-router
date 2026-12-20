@@ -324,7 +324,17 @@ async fn open_data_plane_answers_with_no_store() {
             "available": true,
             "http_tools_supported": true,
             "wires": ["anthropic", "openai_chat"],
-            "recommended_harnesses": ["claude-code", "opencode", "pi"]
+            "recommended_harnesses": ["claude-code", "opencode", "pi"],
+            "input": {
+                "modalities": ["text", "image"],
+                "limits": {"inline_max_bytes": 50331648},
+                "tiers": [
+                    {"kind": "subscription", "provider": "claude_code",
+                     "modalities": ["text", "image"], "source": "static"},
+                    {"kind": "api", "provider": "api:openai_chat", "dialect": "openai_chat",
+                     "modalities": ["text", "image"], "source": "static"}
+                ]
+            }
         })
     );
     let gpt = model(b, "gpt-test");
@@ -350,6 +360,7 @@ async fn open_data_plane_answers_with_no_store() {
     assert_eq!(img["http_tools_supported"], false);
     assert_eq!(img["wires"], json!([]));
     assert_eq!(img["recommended_harnesses"], json!([]));
+    assert!(img.get("input").is_none(), "{img}");
     assert_no_secrets(&r.text);
 }
 
@@ -784,18 +795,28 @@ async fn body_holds_no_secrets_or_account_identity() {
         ["active_accounts", "available", "models"]
     );
     for m in r.body["models"].as_array().unwrap() {
-        assert_eq!(
-            keys(m),
-            [
-                "aliases",
-                "available",
-                "http_tools_supported",
-                "id",
-                "image_generation",
-                "recommended_harnesses",
-                "wires"
-            ]
-        );
+        // Image generation routes take no chat input: no `input` block.
+        let mut want = vec![
+            "aliases",
+            "available",
+            "http_tools_supported",
+            "id",
+            "image_generation",
+        ];
+        if m["image_generation"] == false {
+            want.push("input");
+        }
+        want.extend(["recommended_harnesses", "wires"]);
+        assert_eq!(keys(m), want);
+        if let Some(input) = m.get("input") {
+            assert_eq!(keys(input), ["limits", "modalities", "tiers"]);
+            assert_eq!(keys(&input["limits"]), ["inline_max_bytes"]);
+            for t in input["tiers"].as_array().unwrap() {
+                let mut tk = keys(t);
+                tk.retain(|k| k != "dialect" && k != "advertised");
+                assert_eq!(tk, ["kind", "modalities", "provider", "source"]);
+            }
+        }
     }
 }
 

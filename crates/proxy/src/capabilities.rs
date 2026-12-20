@@ -11,13 +11,15 @@
 //! account ids, labels or emails, provider base URLs or headers.
 
 use pill_router_core::config::ApiAuthMode;
-use pill_router_core::routing::{ModelRoute, TierTarget};
+use pill_router_core::modality::{ModalitySource, TargetRef, verified};
+use pill_router_core::routing::{ModelRoute, TierTarget, account_key, api_key};
 use pill_router_core::{
-    AccountConfig, ApiDialect, CallerIdentity, ModelFamily, RouterConfig, SubscriptionProvider,
+    AccountConfig, ApiDialect, CallerIdentity, Modality, ModalitySet, ModelFamily, RouterConfig,
+    SubscriptionProvider,
 };
 use serde::Serialize;
 use std::cell::RefCell;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::report::{route_test_summary, visible_names};
 use crate::state::ProxyState;
@@ -74,6 +76,176 @@ pub struct ModelCapabilities {
     /// The effort used when a request names none (omitted when unknown).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_effort: Option<String>,
+    /// The input modalities this route takes (omitted for image generation
+    /// routes). Field names are a contract with Pill.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<InputCapabilities>,
+}
+
+/// `ModelCapabilities.input`: what a route takes, and from which tiers.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct InputCapabilities {
+    /// Union of the tiers' `modalities` (text always).
+    pub modalities: ModalitySet,
+    pub limits: InputLimits,
+    /// Accepted MIME types per modality, where known (omitted otherwise).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub mime: BTreeMap<&'static str, Vec<&'static str>>,
+    pub tiers: Vec<InputTier>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct InputLimits {
+    /// Most inline media (raw bytes, after base64 decoding) one request may
+    /// carry: `server.max_body_bytes * 3 / 4`.
+    pub inline_max_bytes: u64,
+}
+
+/// One tier of a route, for `input.tiers`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct InputTier {
+    /// `subscription` or `api`.
+    pub kind: &'static str,
+    /// The subscription provider (`claude_code`), or `api:<wire>` for the
+    /// route's API providers of one dialect (`api:anthropic`,
+    /// `api:openai_responses`, `api:openai_chat`, `api:gemini`): never a
+    /// provider id.
+    pub provider: String,
+    /// The API provider's wire dialect (API tiers only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dialect: Option<&'static str>,
+    /// What this tier takes from every client wire: verified (config) and
+    /// carried intact from each data-plane wire.
+    pub modalities: ModalitySet,
+    /// Where the verified set came from: `config`, `probe` or `static`.
+    pub source: ModalitySource,
+    /// What the tier's harnesses claim (`promptCapabilities`): a hint only,
+    /// never used for routing. Omitted until a harness has initialized.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub advertised: Option<ModalitySet>,
+}
+
+/// The client wires of the HTTP data plane, as dialects.
+const DATA_PLANE_DIALECTS: [ApiDialect; 3] = [
+    ApiDialect::AnthropicMessages,
+    ApiDialect::OpenaiResponses,
+    ApiDialect::OpenaiChat,
+];
+
+/// What the targets `keys` (any one of them) carry from every data-plane
+/// wire.
+fn carried_from_every_wire(cfg: &RouterConfig, keys: &[String]) -> ModalitySet {
+    DATA_PLANE_DIALECTS
+        .iter()
+        .map(|wire| {
+            keys.iter().fold(ModalitySet::EMPTY, |acc, k| {
+                acc.union(crate::media::carriable(cfg, *wire, k))
+            })
+        })
+        .fold(Modality::ALL.into_iter().collect(), ModalitySet::intersect)
+}
+
+/// The `input.tiers` name of the API providers speaking `d`.
+fn api_tier_name(d: ApiDialect) -> &'static str {
+    match d {
+        ApiDialect::AnthropicMessages => "api:anthropic",
+        ApiDialect::OpenaiResponses => "api:openai_responses",
+        ApiDialect::OpenaiChat => "api:openai_chat",
+        ApiDialect::GeminiNative => "api:gemini",
+    }
+}
+
+/// `ModelCapabilities.input` of route `m`: one tier per subscription
+/// provider with usable accounts (none when subscriptions are refused) and
+/// one per dialect of its enabled API providers, in route order. An API
+/// tier takes what any of its providers takes; its source is `config` when
+/// any of theirs is.
+fn input_capabilities(
+    state: &ProxyState,
+    usable: &UsableAccounts<'_>,
+    cfg: &RouterConfig,
+    m: &ModelRoute,
+    sub_refused: bool,
+) -> InputCapabilities {
+    let mut tiers: Vec<InputTier> = Vec::new();
+    let mut seen_subs: BTreeSet<SubscriptionProvider> = BTreeSet::new();
+    let mut seen_apis: BTreeSet<&str> = BTreeSet::new();
+    // Index in `tiers` of each dialect's API tier.
+    let mut api_tiers: HashMap<ApiDialect, usize> = HashMap::new();
+    for t in &m.tiers {
+        match &t.target {
+            TierTarget::SubscriptionPool { provider, .. } => {
+                if sub_refused || !seen_subs.insert(*provider) {
+                    continue;
+                }
+                let accounts = usable_tier_accounts(usable, cfg, m, *provider, |_| true);
+                if accounts.is_empty() {
+                    continue;
+                }
+                let keys: Vec<String> = accounts.iter().map(|a| account_key(&a.id)).collect();
+                let v = verified(cfg, TargetRef::Subscription(*provider), &m.model);
+                let board = state.router.prompt_caps();
+                let advertised = accounts
+                    .iter()
+                    .filter_map(|a| board.get(&a.id))
+                    .map(|c| c.advertised())
+                    .reduce(ModalitySet::union);
+                tiers.push(InputTier {
+                    kind: "subscription",
+                    provider: provider.as_str().to_string(),
+                    dialect: None,
+                    modalities: v.set.intersect(carried_from_every_wire(cfg, &keys)),
+                    source: v.source,
+                    advertised,
+                });
+            }
+            TierTarget::ApiProviderPool { providers } => {
+                for p in providers.iter().filter_map(|id| cfg.api_provider(id)) {
+                    if !p.enabled || !seen_apis.insert(p.id.as_str()) {
+                        continue;
+                    }
+                    let v = verified(cfg, TargetRef::Api(&p.id), &m.model);
+                    let keys = [api_key(&p.id)];
+                    let modalities = v.set.intersect(carried_from_every_wire(cfg, &keys));
+                    match api_tiers.get(&p.dialect) {
+                        Some(&i) => {
+                            let t = &mut tiers[i];
+                            t.modalities = t.modalities.union(modalities);
+                            if v.source == ModalitySource::Config {
+                                t.source = ModalitySource::Config;
+                            }
+                        }
+                        None => {
+                            api_tiers.insert(p.dialect, tiers.len());
+                            tiers.push(InputTier {
+                                kind: "api",
+                                provider: api_tier_name(p.dialect).to_string(),
+                                dialect: Some(p.dialect.as_str()),
+                                modalities,
+                                source: v.source,
+                                advertised: None,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let modalities = tiers
+        .iter()
+        .fold(ModalitySet::TEXT, |acc, t| acc.union(t.modalities));
+    let mut mime = BTreeMap::new();
+    if modalities.contains(Modality::Pdf) {
+        mime.insert(Modality::Pdf.as_str(), vec!["application/pdf"]);
+    }
+    InputCapabilities {
+        modalities,
+        limits: InputLimits {
+            inline_max_bytes: crate::media::inline_max_bytes(cfg),
+        },
+        mime,
+        tiers,
+    }
 }
 
 /// [`route_efforts_at`] under the configuration revision current now.
@@ -412,6 +584,8 @@ pub fn capabilities(state: &ProxyState, caller: Option<&CallerIdentity>) -> Capa
         let report = route_test_summary(state, &cfg, &m.model);
         let (http_tools_supported, wires, recommended_harnesses) = classify(m, &facts);
         let (efforts, default_effort) = route_efforts_at(state, &cfg, m, config_rev);
+        let input =
+            (!m.image_generation).then(|| input_capabilities(state, &usable, &cfg, m, sub_refused));
         models.push(ModelCapabilities {
             id,
             aliases,
@@ -422,6 +596,7 @@ pub fn capabilities(state: &ProxyState, caller: Option<&CallerIdentity>) -> Capa
             recommended_harnesses,
             efforts,
             default_effort,
+            input,
         });
     }
 
@@ -467,6 +642,7 @@ mod tests {
     use crate::state::ProxyDeps;
     use pill_router_core::routing::ModelPoolRouter;
     use pill_router_core::{ConfigStore, Database, MasterKey, Vault};
+    use serde_json::json;
     use std::sync::Arc;
 
     const BASE: &str = r#"
@@ -1232,5 +1408,114 @@ target = { kind = "api_provider_pool", providers = ["ladder-prov-off"] }
             .unwrap();
         assert!(efforts(&s).is_empty());
         assert_eq!(s.effort_clamp_memo.ladders_len(), 1);
+    }
+
+    const MEDIA: &str = r#"
+[[accounts]]
+id = "cc-oauth"
+provider = "claude_code"
+http_oauth_enabled = true
+
+[[accounts]]
+id = "cc-acp"
+provider = "claude_code"
+
+[[api_providers]]
+id = "anth"
+dialect = "anthropic_messages"
+base_url = "http://127.0.0.1:9"
+[api_providers.input_modalities]
+"claude-*" = ["text", "image", "pdf"]
+
+[[api_providers]]
+id = "gem"
+dialect = "gemini_native"
+base_url = "http://127.0.0.1:9"
+
+[[models]]
+model = "claude-doc"
+input_modalities = ["text", "image", "pdf", "audio"]
+[[models.tiers]]
+target = { kind = "subscription_pool", provider = "claude_code" }
+[[models.tiers]]
+target = { kind = "api_provider_pool", providers = ["anth", "gem"] }
+
+[[models]]
+model = "text-only"
+input_modalities = ["text"]
+[[models.tiers]]
+target = { kind = "api_provider_pool", providers = ["gem"] }
+
+[[models]]
+model = "gemini-image"
+image_generation = true
+[[models.tiers]]
+target = { kind = "api_provider_pool", providers = ["gem"] }
+"#;
+
+    #[test]
+    fn input_block_lists_tiers_and_what_every_wire_carries() {
+        let s = state(MEDIA);
+        let c = capabilities(&s, None);
+        let input = model(&c, "claude-doc").input.clone().expect("input");
+        assert_eq!(input.limits.inline_max_bytes, 48 * 1024 * 1024);
+        // PDF reaches the Claude tiers only from the Anthropic wire (same-
+        // dialect passthrough), so no tier advertises it in W1.
+        assert_eq!(input.modalities.names(), vec!["text", "image"]);
+        assert!(input.mime.is_empty());
+        let v = serde_json::to_value(&input).unwrap();
+        assert_eq!(
+            v,
+            json!({
+                "modalities": ["text", "image"],
+                "limits": {"inline_max_bytes": 50331648},
+                "tiers": [
+                    {"kind": "subscription", "provider": "claude_code",
+                     "modalities": ["text", "image"], "source": "config"},
+                    {"kind": "api", "provider": "api:anthropic", "dialect": "anthropic_messages",
+                     "modalities": ["text", "image"], "source": "config"},
+                    {"kind": "api", "provider": "api:gemini", "dialect": "gemini_native",
+                     "modalities": ["text", "image"], "source": "config"}
+                ]
+            })
+        );
+        // A route listing no `image` drops it; no list at all is `static`.
+        let t = model(&c, "text-only").input.clone().unwrap();
+        assert_eq!(t.modalities.names(), vec!["text"]);
+        assert_eq!(t.tiers[0].source, ModalitySource::Config);
+        // Image generation routes have no input block.
+        let v = serde_json::to_value(model(&c, "gemini-image")).unwrap();
+        assert!(v.get("input").is_none(), "{v}");
+    }
+
+    #[test]
+    fn input_tiers_carry_the_harness_hint_once_known() {
+        let s = state(BASE);
+        s.router.prompt_caps().set(
+            "cc-oauth",
+            pill_router_core::modality::PromptCaps {
+                image: true,
+                audio: false,
+                embedded_context: true,
+            },
+        );
+        let c = capabilities(&s, None);
+        let input = model(&c, "claude-opus-5-5").input.clone().unwrap();
+        assert_eq!(input.tiers.len(), 1);
+        let tier = serde_json::to_value(&input.tiers[0]).unwrap();
+        assert_eq!(
+            tier,
+            json!({"kind": "subscription", "provider": "claude_code",
+                   "modalities": ["text", "image"], "source": "static",
+                   "advertised": ["image"]})
+        );
+        // No harness has initialized for the Codex route: no hint.
+        let input = model(&c, "gpt-6-codex").input.clone().unwrap();
+        assert!(
+            serde_json::to_value(&input.tiers[0])
+                .unwrap()
+                .get("advertised")
+                .is_none()
+        );
     }
 }

@@ -187,6 +187,13 @@ aliases = ["opus"]
 # Reasoning efforts shown in /v1/capabilities (default: what providers report).
 # efforts = ["low", "medium", "high", "max"]
 # default_effort = "high"
+# Input every target of this route is verified to take, beyond text (default:
+# text and images). PDF, audio, video and other files are refused unless listed,
+# and even then reach only targets that get the request on their own API
+# (same-dialect passthrough). A target's own table overrides it, keyed by model glob:
+#   [api_providers.input_modalities]            "claude-*" = ["text", "image", "pdf"]
+#   [subscriptions.claude_code.input_modalities] "claude-*" = ["text", "image", "pdf"]
+# input_modalities = ["text", "image", "pdf"]
 
 [[models.tiers]]
 strategy = "soonest_7d_reset"

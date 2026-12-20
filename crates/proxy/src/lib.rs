@@ -25,6 +25,7 @@ pub mod dialect;
 pub mod engine;
 pub mod handlers;
 pub mod images;
+pub mod media;
 pub mod oauth;
 pub mod pool;
 pub mod prefetch;

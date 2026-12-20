@@ -112,6 +112,11 @@ pub struct ModelRoute {
     /// of `efforts` when both are set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_effort: Option<String>,
+    /// Input modalities every target of this route is verified to take
+    /// (text is implied). Unset: text and images only. A target's own
+    /// `input_modalities` override wins.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_modalities: Option<Vec<crate::modality::Modality>>,
     pub tiers: Vec<RouteTier>,
 }
 

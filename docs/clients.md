@@ -562,6 +562,11 @@ stays true through a cooldown. `wires` lists the HTTP APIs that accept client-si
 model, plus `antigravity_grant` when you can lease an Antigravity token for it.
 When the router knows them, `efforts` lists the reasoning efforts a model accepts (lowest first)
 and `default_effort` the provider's default; both are left out otherwise.
+`input` says what a model takes besides text: `modalities` (for example `["text", "image"]`), the
+largest inline media one request may carry (`limits.inline_max_bytes`), and the same per tier.
+PDF, audio and video are only accepted where the router's config says a target takes them; a
+request carrying one no target takes is refused with a 400 (`unsupported_input_modality`), never
+sent on with the file left out.
 
 ```bash
 curl http://127.0.0.1:8317/v1/capabilities -H 'Authorization: Bearer <api-key>'
