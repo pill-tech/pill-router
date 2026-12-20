@@ -42,6 +42,19 @@ pub struct RouterConfig {
     /// (`[health]`).
     #[serde(skip_serializing_if = "crate::account_health::HealthConfig::is_default")]
     pub health: crate::account_health::HealthConfig,
+    /// Per subscription provider settings (`[subscriptions.<provider>]`).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub subscriptions: BTreeMap<SubscriptionProvider, SubscriptionSettings>,
+}
+
+/// `[subscriptions.<provider>]`: settings shared by one provider's accounts.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(default)]
+pub struct SubscriptionSettings {
+    /// Verified input modalities of this provider's accounts, keyed by
+    /// model glob (overrides the route's `input_modalities`).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub input_modalities: crate::modality::ModalityOverrides,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -742,6 +755,10 @@ pub struct ApiProviderConfig {
         skip_serializing_if = "ApiProviderDiscoveryConfig::is_default"
     )]
     pub discovery: ApiProviderDiscoveryConfig,
+    /// Verified input modalities on this provider, keyed by model glob
+    /// (overrides the route's `input_modalities`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub input_modalities: crate::modality::ModalityOverrides,
 }
 
 impl ApiProviderConfig {
@@ -1129,8 +1146,34 @@ impl RouterConfig {
             validate_route_efforts(m)?;
         }
         self.validate_catalog()?;
+        for p in &self.api_providers {
+            validate_modality_globs(&format!("api provider `{}`", p.id), &p.input_modalities)?;
+        }
+        for (provider, s) in &self.subscriptions {
+            validate_modality_globs(&format!("subscriptions.{provider}"), &s.input_modalities)?;
+        }
         Ok(())
     }
+}
+
+/// The model-glob keys of an `input_modalities` table: non-empty, no
+/// leading or trailing whitespace, at most [`crate::catalog::MAX_PATTERN_LEN`]
+/// bytes. The modality names themselves are checked when parsed.
+fn validate_modality_globs(what: &str, map: &crate::modality::ModalityOverrides) -> CoreResult<()> {
+    for g in map.keys() {
+        if g.is_empty() || g.trim() != g {
+            return Err(CoreError::Config(format!(
+                "{what} input_modalities keys must be non-empty model globs with no leading or trailing whitespace"
+            )));
+        }
+        if g.len() > crate::catalog::MAX_PATTERN_LEN {
+            return Err(CoreError::Config(format!(
+                "{what} input_modalities glob is longer than {} bytes",
+                crate::catalog::MAX_PATTERN_LEN
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// A route's explicit `efforts` / `default_effort`: each a 1-32 byte

@@ -472,6 +472,12 @@ impl EffortClampMemo {
 /// Everything the data plane needs. Construct with [`ProxyDeps`].
 pub struct ProxyInner {
     pub config: ConfigStore,
+    /// The data plane's request body limit: `server.max_body_bytes` as the
+    /// config read when the state was built. It is what the data plane's
+    /// `DefaultBodyLimit` enforces (fixed until a restart, whatever a reload
+    /// sets), and the one source for the 413 text and the inline media cap
+    /// ([`crate::media::inline_max_bytes`]).
+    pub body_limit: usize,
     pub router: Arc<ModelPoolRouter>,
     pub db: Database,
     pub vault: Arc<Vault>,
@@ -577,7 +583,9 @@ impl ProxyState {
             d.vault.clone(),
             d.clock.clone(),
         ));
+        let body_limit = d.config.current().server.max_body_bytes;
         Self(Arc::new(ProxyInner {
+            body_limit,
             config: d.config,
             router: d.router,
             db: d.db,

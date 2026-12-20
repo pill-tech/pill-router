@@ -453,7 +453,17 @@ async fn listings_show_explicit_and_discovered_never_wildcards_or_ids() {
     let (st, caps, caps_text) = get_as(&h, "/v1/capabilities", None).await;
     assert_eq!(st, 200, "{caps_text}");
     assert_eq!(ids(&caps, "models"), ids(&models, "data"));
-    for body in [&text, &caps_text] {
+    // `input.tiers` names API tiers by wire (`api:openai_chat`), never by
+    // provider id: only those fixed names may carry the prefix.
+    let caps_scrubbed = [
+        "\"api:anthropic\"",
+        "\"api:openai_responses\"",
+        "\"api:openai_chat\"",
+        "\"api:gemini\"",
+    ]
+    .iter()
+    .fold(caps_text.clone(), |t, w| t.replace(w, "\"\""));
+    for body in [&text, &caps_scrubbed] {
         for s in [
             "gpt-wild",
             "gpt-*",

@@ -2016,12 +2016,32 @@ fn claude_oauth_pool_harness(
     ids: &[&str],
     api_base: Option<&str>,
 ) -> Harness {
+    claude_oauth_pool_harness_with(anthropic_base, ids, api_base, false)
+}
+
+/// [`claude_oauth_pool_harness`], with PDFs verified for `claude-*` on
+/// Claude Code accounts and on the API provider when `verify_pdf`.
+fn claude_oauth_pool_harness_with(
+    anthropic_base: &str,
+    ids: &[&str],
+    api_base: Option<&str>,
+    verify_pdf: bool,
+) -> Harness {
     let mut toml = format!(
         r#"
         [pollers]
         anthropic_base_url = "{anthropic_base}"
         "#
     );
+    let pdf = r#"{ "claude-*" = ["text", "image", "pdf"] }"#;
+    if verify_pdf {
+        toml.push_str(&format!(
+            r#"
+        [subscriptions.claude_code]
+        input_modalities = {pdf}
+        "#
+        ));
+    }
     for id in ids {
         toml.push_str(&format!(
             r#"
@@ -2041,6 +2061,9 @@ fn claude_oauth_pool_harness(
         base_url = "{api}"
         "#
         ));
+        if verify_pdf {
+            toml.push_str(&format!("        input_modalities = {pdf}\n"));
+        }
     }
     toml.push_str(
         r#"
@@ -2183,6 +2206,62 @@ async fn terse_oauth_429_with_client_tools_fails_over_to_api_provider_without_lo
     let errs = errors(&h);
     assert_eq!(errs.len(), 1, "{errs:?}");
     assert_eq!(errs[0].kind, "oauth_terse_429_unfallbackable");
+}
+
+/// A terse 429 for requests carrying a `document` block, a normal reply otherwise.
+fn refuse_documents(_: &str, body: &serde_json::Value, _: usize) -> Response {
+    let has_doc = body["messages"].as_array().into_iter().flatten().any(|m| {
+        m["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|b| b["type"] == "document")
+    });
+    if has_doc {
+        json_resp(429, terse_429_body())
+    } else {
+        json_resp(200, oauth_ok_body())
+    }
+}
+
+fn haiku_pdf_request() -> serde_json::Value {
+    json!({
+        "model": "claude-haiku-5-5",
+        "max_tokens": 16,
+        "messages": [{"role": "user", "content": [
+            {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": "JVBERi0xLjQK"}},
+            {"type": "text", "text": "summarize"}
+        ]}]
+    })
+}
+
+#[tokio::test]
+async fn terse_oauth_429_on_a_media_request_does_not_lock_or_fanout_and_fails_over_to_api() {
+    let (anthropic, hits) = anthropic_pool_mock(refuse_documents).await;
+    let (api, api_rec) = anthropic_api_mock().await;
+    let h = claude_oauth_pool_harness_with(&anthropic, &["cc1", "cc2"], Some(&api), true);
+    let sent = haiku_pdf_request();
+    // The harness would drop the PDF, so it never takes the turn: the API
+    // provider serves it, with the document intact.
+    assert_eq!(reply_text(&h, sent.clone()).await, "via api");
+    assert_eq!(api_rec.count(), 1);
+    assert_eq!(api_rec.last_body()["messages"], sent["messages"]);
+    // `cc2` is skipped without a request.
+    assert_eq!(*hits.lock().unwrap(), ["cc1"]);
+    // No account locked, and no transient strike toward escalation.
+    for key in ["acct:cc1", "acct:cc2"] {
+        assert_eq!(lock_kind(&h, key), None, "{key}");
+        assert_eq!(transient_streak(&h, key), 0, "{key}");
+    }
+    // One visible, unlocked refusal, nothing else.
+    let errs = errors(&h);
+    assert_eq!(errs.len(), 1, "{errs:?}");
+    assert_eq!(errs[0].kind, "oauth_terse_429_unfallbackable");
+    assert_eq!(errs[0].target.as_deref(), Some("acct:cc1"));
+
+    // Text traffic still reaches the Claude Code accounts.
+    assert_eq!(reply_text(&h, haiku_request(false)).await, "via oauth");
+    assert_eq!(*hits.lock().unwrap(), ["cc1", "cc1"]);
 }
 
 #[tokio::test]

@@ -445,6 +445,9 @@ impl ControlPlane {
             wiped
         };
         self.router.quotas().remove(&id);
+        // The prompt capabilities its harness advertised: an account
+        // re-added under this id reports its own once its harness starts.
+        self.router.prompt_caps().remove(&id);
         self.router.locks().clear(&account_key(&id));
         // Its per-model locks too, so a later account with this id starts clean.
         self.router
@@ -651,12 +654,15 @@ impl ControlPlane {
                     }
                 }),
             };
+            // Not edited here: kept from the route being replaced.
+            let input_modalities = existing.and_then(|m| m.input_modalities.clone());
             let route = ModelRoute {
                 model: model.clone(),
                 aliases,
                 image_generation,
                 efforts,
                 default_effort,
+                input_modalities,
                 tiers,
             };
             match c.models.iter_mut().find(|m| m.model == route.model) {
@@ -848,6 +854,7 @@ impl ControlPlane {
                     enabled: true,
                     timeout_secs: 600,
                     discovery: ApiProviderDiscoveryConfig::default(),
+                    input_modalities: BTreeMap::new(),
                 },
             };
             p.dialect = u.dialect;

@@ -402,6 +402,7 @@ pub struct ModelPoolRouter {
     priorities: Arc<PriorityBoard>,
     orgs: Arc<OrgBoard>,
     health: Arc<HealthBoard>,
+    prompt_caps: Arc<crate::modality::PromptCapsBoard>,
 }
 
 impl ModelPoolRouter {
@@ -419,7 +420,14 @@ impl ModelPoolRouter {
             priorities: Arc::new(PriorityBoard::new()),
             orgs: Arc::new(OrgBoard::new()),
             health: Arc::new(HealthBoard::new()),
+            prompt_caps: Arc::new(crate::modality::PromptCapsBoard::new()),
         }
+    }
+
+    /// What each account's ACP harness advertised in `promptCapabilities`
+    /// (a hint only; see [`crate::modality::PromptCaps`]).
+    pub fn prompt_caps(&self) -> &Arc<crate::modality::PromptCapsBoard> {
+        &self.prompt_caps
     }
 
     /// Live account health (broken accounts excluded, unverified and suspect

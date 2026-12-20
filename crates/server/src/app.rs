@@ -335,12 +335,10 @@ pub fn bootstrap(
     // No redirects, no ambient proxy env: upstream calls go exactly where configured.
     let http = pill_router_proxy::build_http_client(Duration::from_secs(10));
 
-    let harness = Arc::new(HarnessManager::new(
-        config.clone(),
-        db.clone(),
-        vault.clone(),
-        data_dir.clone(),
-    ));
+    let harness = Arc::new(
+        HarnessManager::new(config.clone(), db.clone(), vault.clone(), data_dir.clone())
+            .with_prompt_caps(pool.prompt_caps().clone()),
+    );
     let acp = AcpRouter::new(config.clone(), pool.clone(), db.clone(), harness.clone());
     let pollers = PollerLoop::default_pollers(&config, &data_dir, http.clone(), &db, &vault);
     let poller = Arc::new(PollerLoop::new(
@@ -519,7 +517,8 @@ pub fn bootstrap(
 
 /// Compose the full HTTP surface with the three independent auth gates.
 pub fn build_router(s: &Services) -> Router {
-    let max_body = s.config.current().server.max_body_bytes;
+    // The limit the data plane's 413 text and inline media cap read too.
+    let max_body = s.proxy.body_limit;
     let feedback_log = crate::grants::FeedbackLog::shared();
     let grants = crate::grants::router(crate::grants::GrantState {
         config: s.config.clone(),

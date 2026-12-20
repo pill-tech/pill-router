@@ -808,6 +808,7 @@ impl ModelCatalog {
                 image_generation: false,
                 efforts: Vec::new(),
                 default_effort: None,
+                input_modalities: None,
                 tiers: vec![subscription_tier(b.provider, model)],
             },
             source: RouteSource::Wildcard {
@@ -1181,6 +1182,7 @@ fn custom_wildcard_route(w: &WildcardRoute, model: &str) -> ResolvedRoute {
             image_generation: w.image_generation,
             efforts: Vec::new(),
             default_effort: None,
+            input_modalities: None,
             tiers,
         },
         source: RouteSource::Wildcard {
@@ -1252,6 +1254,7 @@ fn discovered_route(
                 image_generation: sub_image,
                 efforts: Vec::new(),
                 default_effort: None,
+                input_modalities: None,
                 tiers,
             },
             source: RouteSource::Discovered {
@@ -1287,6 +1290,7 @@ fn discovered_route(
             image_generation,
             efforts: Vec::new(),
             default_effort: None,
+            input_modalities: None,
             tiers: vec![RouteTier {
                 name: None,
                 strategy: RoutingStrategy::OptimalDefault,

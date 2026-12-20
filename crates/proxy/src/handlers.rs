@@ -2,12 +2,13 @@
 
 use axum::Router;
 use axum::body::Bytes;
+use axum::extract::rejection::BytesRejection;
 use axum::extract::{Extension, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use pill_router_core::routing::extract_session_key;
-use pill_router_core::{CallerIdentity, ErrorCaller};
+use pill_router_core::{ApiDialect, CallerIdentity, ErrorCaller};
 use serde_json::Value;
 
 use crate::dialect;
@@ -22,9 +23,10 @@ pub const PRIVATE_HEADER: &str = "x-pill-private";
 /// a [`CallerIdentity`] request extension.
 ///
 /// Request bodies up to `server.max_body_bytes` (default 64 MiB) are accepted
-/// on these routes (axum's 2 MiB default would reject large multimodal turns).
+/// on these routes (axum's 2 MiB default would reject large multimodal turns):
+/// [`ProxyState::body_limit`], fixed when the state was built.
 pub fn router(state: ProxyState) -> Router {
-    let limit = state.config.current().server.max_body_bytes;
+    let limit = state.body_limit;
     Router::new()
         .route("/v1/messages", post(messages))
         .route("/v1/chat/completions", post(chat))
@@ -36,6 +38,31 @@ pub fn router(state: ProxyState) -> Router {
         .route("/v1/capabilities", get(capabilities))
         .layer(axum::extract::DefaultBodyLimit::max(limit))
         .with_state(state)
+}
+
+/// The body, or the client's error for one that could not be read: over
+/// the enforced body limit ([`ProxyState::body_limit`], not the live
+/// `server.max_body_bytes`), the same dialect-shaped JSON 413
+/// (`input_too_large`) as too much inline media, never the framework's
+/// bare text.
+fn read_body(
+    state: &ProxyState,
+    client: ApiDialect,
+    body: Result<Bytes, BytesRejection>,
+) -> Result<Bytes, Response> {
+    body.map_err(|e| {
+        if e.status() == StatusCode::PAYLOAD_TOO_LARGE {
+            let limit = state.body_limit as u64;
+            crate::media::too_large_response(client, limit, "request body")
+        } else {
+            error_response(
+                client,
+                e.status(),
+                "invalid_request_error",
+                &format!("could not read the request body: {}", e.body_text()),
+            )
+        }
+    })
 }
 
 fn is_private(headers: &HeaderMap, caller: &Option<CallerIdentity>) -> bool {
@@ -52,9 +79,13 @@ async fn dispatch(
     endpoint: Endpoint,
     headers: HeaderMap,
     caller: Option<CallerIdentity>,
-    body: Bytes,
+    body: Result<Bytes, BytesRejection>,
 ) -> Response {
     let client = endpoint.client_dialect();
+    let body = match read_body(&state, client, body) {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
     let value: Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
         Err(e) => {
@@ -118,7 +149,7 @@ async fn messages(
     State(s): State<ProxyState>,
     h: HeaderMap,
     c: Option<Extension<CallerIdentity>>,
-    b: Bytes,
+    b: Result<Bytes, BytesRejection>,
 ) -> Response {
     dispatch(s, Endpoint::Messages, h, c.map(|e| e.0), b).await
 }
@@ -127,7 +158,7 @@ async fn chat(
     State(s): State<ProxyState>,
     h: HeaderMap,
     c: Option<Extension<CallerIdentity>>,
-    b: Bytes,
+    b: Result<Bytes, BytesRejection>,
 ) -> Response {
     dispatch(s, Endpoint::ChatCompletions, h, c.map(|e| e.0), b).await
 }
@@ -136,7 +167,7 @@ async fn responses(
     State(s): State<ProxyState>,
     h: HeaderMap,
     c: Option<Extension<CallerIdentity>>,
-    b: Bytes,
+    b: Result<Bytes, BytesRejection>,
 ) -> Response {
     dispatch(s, Endpoint::Responses, h, c.map(|e| e.0), b).await
 }
@@ -145,7 +176,7 @@ async fn compact(
     State(s): State<ProxyState>,
     h: HeaderMap,
     c: Option<Extension<CallerIdentity>>,
-    b: Bytes,
+    b: Result<Bytes, BytesRejection>,
 ) -> Response {
     dispatch(s, Endpoint::Compact, h, c.map(|e| e.0), b).await
 }
@@ -156,7 +187,7 @@ async fn search(
     State(s): State<ProxyState>,
     h: HeaderMap,
     c: Option<Extension<CallerIdentity>>,
-    b: Bytes,
+    b: Result<Bytes, BytesRejection>,
 ) -> Response {
     dispatch(s, Endpoint::Search, h, c.map(|e| e.0), b).await
 }
@@ -165,9 +196,13 @@ async fn images(
     State(s): State<ProxyState>,
     h: HeaderMap,
     c: Option<Extension<CallerIdentity>>,
-    b: Bytes,
+    b: Result<Bytes, BytesRejection>,
 ) -> Response {
     let caller = c.map(|e| e.0);
+    let b = match read_body(&s, ApiDialect::OpenaiChat, b) {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
     let value: Value = match serde_json::from_slice(&b) {
         Ok(v) => v,
         Err(e) => {
