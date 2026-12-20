@@ -31,7 +31,7 @@ import { Icon } from "../components/Icon"
 import { BlockError, Button, Confirm, CopyButton, Empty, Loading, Pick, ReloadNotice, Seg, Stamp, SwitchRow, notifyOk } from "../components/ui"
 import { capacityFor, deriveProviderCapacity, inProviderLane, laneAccounts, lanesOf, providerDomId, providerKey, providerLabel, runwayFor, withHealth, type Lane } from "../lib/capacity"
 import { refreshCatalog, splitList } from "../lib/catalog"
-import { compileGlob, patternProblem } from "../lib/providerModels"
+import { compileGlob, globText, patternProblem } from "../lib/providerModels"
 import { HEALTH_REASON_WORD, PROVIDERS, capParts, capSkip, dialectName, pausedTitle, plural, providerName, statusLabel, usd, when } from "../lib/format"
 import { domainKey, drainedDomains, type DomainDrain } from "../lib/health"
 import { invalidate, useNow, useResource } from "../lib/resource"
@@ -950,9 +950,10 @@ export function includeStatus(include: readonly string[], exclude: readonly stri
   const inc = include.map(compileGlob)
   const exc = exclude.map(compileGlob)
   return (_: ApiProvider, id: string): string | null => {
-    if (exc.some((m) => m(id))) return "Excluded"
-    if (inc.some((m) => m(id))) return "Included"
-    return patternProblem(id)
+    const t = globText(id)
+    if (exc.some((m) => m(t))) return "Excluded"
+    if (inc.some((m) => m(t))) return "Included"
+    return patternProblem(id, t)
   }
 }
 

@@ -241,6 +241,30 @@ describe("discovered routes", () => {
     }
     expect(calls.some((c) => c.method === "PUT")).toBe(false)
   })
+
+  test("New route refuses an alias a client can already call, naming it", async () => {
+    calls = stubFetchWithDemo()
+    const user = userEvent.setup()
+    render(<Routes />)
+    await tiersOf("claude-opus-5-5")
+    await user.click(screen.getByRole("button", { name: "New route" }))
+    const dlg = await screen.findByRole("dialog")
+    await user.type(within(dlg).getByLabelText("Model name"), "kimi-k3")
+    const aliases = within(dlg).getByLabelText("Aliases")
+    await user.type(aliases, "kimi, opus, claude-opus-5-5")
+    await user.click(within(dlg).getByRole("button", { name: "Create" }))
+    expect(await within(dlg).findByRole("alert")).toHaveTextContent("Already routed: opus, claude-opus-5-5")
+    expect(calls.some((c) => c.method === "PUT")).toBe(false)
+    // Editing the aliases clears it; free ones create the route.
+    await user.clear(aliases)
+    expect(within(dlg).queryByRole("alert")).toBeNull()
+    await user.type(aliases, "kimi")
+    await user.click(within(dlg).getByRole("button", { name: "Create" }))
+    await waitFor(() => expect(toastMock).toHaveBeenCalledWith("Route created", undefined))
+    const put = calls.find((c) => c.method === "PUT")!
+    expect(put.url).toBe("/api/models/kimi-k3")
+    await demoFetch("DELETE", "/api/models/kimi-k3")
+  })
 })
 
 describe("efforts", () => {

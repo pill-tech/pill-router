@@ -4072,6 +4072,22 @@ pre.snippet {
     align-items: stretch;
   }
 }
+/* Small, short phones (a 4-inch phone on its side, a small phone with its keyboard up): the sheet scrolls and the
+   list gives up height, so Add and Cancel are always reachable. */
+@media (max-width: 640px) and (max-height: 520px) {
+  [data-slot="dialog-content"].am,
+  [data-slot="dialog-content"].am:has(input:focus, textarea:focus, select:focus) {
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+  .am-list {
+    flex: none;
+    min-height: 96px;
+    height: max(96px, calc(100vh - 360px)); /* taste-skill-ignore: fallback before dvh */
+    height: max(96px, calc(100dvh - 360px));
+    max-height: 240px;
+  }
+}
 /* Short, wide screens (a phone on its side, a laptop zoomed in): the whole dialog scrolls and the list keeps a
    bounded height, so Add and Cancel are always reachable. A portrait phone with its keyboard up keeps the full sheet. */
 @media (max-height: 560px) and (min-width: 641px) {

@@ -380,6 +380,14 @@ export function routedNames(models: readonly ModelListEntry[]): string[] {
   return models.flatMap((m) => [m.model, ...(m.aliases ?? [])])
 }
 
+/**
+ * The aliases a client can already call (a route's name or another route's alias), each once. The router keeps the
+ * existing route for them, so as a new route's aliases they would do nothing.
+ */
+export function routedAliases(aliases: readonly string[], routed: ReadonlySet<string>): string[] {
+  return [...new Set(aliases.filter((a) => routed.has(a)))]
+}
+
 /** A model already routed here: by any routed name, or as some route's upstream model at this custom API. */
 export function routeTaken(names: readonly string[]) {
   const routed = new Set(names)
@@ -460,6 +468,7 @@ function NewRoute({
 }) {
   const [name, setName] = useState("")
   const [aliases, setAliases] = useState("")
+  const [aliasError, setAliasError] = useState<string | null>(null)
   const [first, setFirst] = useState<string>("claude_code")
   const [chosen, setChosen] = useState<string[]>([])
   // Once the person picks or unpicks an API, the dialog stops choosing for them.
@@ -478,6 +487,7 @@ function NewRoute({
     const known = s?.provider && providers.some((p) => p.id === s.provider) ? s.provider : null
     setName("")
     setAliases("")
+    setAliasError(null)
     setFirst(s ? "api" : "claude_code")
     setChosen(known ? [known] : [])
     setChosenTouched(!!known)
@@ -568,11 +578,26 @@ function NewRoute({
               onChange={(id, v) => setUpstream((u) => ({ ...u, [id]: v }))}
             />
           ) : null}
-          <Field>
+          <Field invalid={!!aliasError}>
             <FieldLabel>Aliases</FieldLabel>
-            <Input className="mono" value={aliases} onValueChange={(v) => setAliases(v)} placeholder="opus, opus-latest…" autoComplete="off" spellCheck={false} />
+            <Input
+              className="mono"
+              value={aliases}
+              onValueChange={(v) => {
+                setAliases(v)
+                setAliasError(null)
+              }}
+              placeholder="opus, opus-latest…"
+              autoComplete="off"
+              spellCheck={false}
+            />
             <FieldDescription>Comma separated</FieldDescription>
           </Field>
+          {aliasError ? (
+            <p className="inline-err" role="alert">
+              {aliasError}
+            </p>
+          ) : null}
           {error ? (
             <p className="inline-err" role="alert">
               {error}
@@ -591,6 +616,11 @@ function NewRoute({
                 }
                 if (routed.has(clean)) {
                   setError("That name is already routed")
+                  return
+                }
+                const takenAliases = routedAliases(splitList(aliases), routed)
+                if (takenAliases.length) {
+                  setAliasError(`Already routed: ${takenAliases.join(", ")}`)
                   return
                 }
                 const tier = newTier(first as TierKind)
