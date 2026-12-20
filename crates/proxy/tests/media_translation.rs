@@ -26,7 +26,7 @@ use pill_router_proxy::{
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 const MODEL: &str = "claude-media-5";
 const SESSION_HEADER: &str = "x-claude-code-session-id";
@@ -35,9 +35,12 @@ const WAV_B64: &str = "UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YQAAA
 const MP4_B64: &str = "AAAAGGZ0eXBpc29tAAACAGlzb21pc28y";
 
 /// A harness backend that answers every turn with text and keeps what it got.
+/// With `decline_media`, a turn holding a media part is a media skip (a
+/// harness that started and advertised no capability for it).
 #[derive(Default)]
 struct Harnesses {
     requests: Mutex<Vec<(String, CanonicalRequest)>>,
+    decline_media: AtomicBool,
 }
 
 impl Harnesses {
@@ -59,6 +62,19 @@ impl SubscriptionBackend for Harnesses {
         _ctx: &ExecContext,
     ) -> Result<CanonicalStream, ExecError> {
         self.requests.lock().push((account.id.clone(), req.clone()));
+        if self.decline_media.load(Ordering::SeqCst) {
+            let kind = req
+                .messages
+                .iter()
+                .flat_map(|m| &m.content)
+                .find_map(|p| match p {
+                    ContentPart::Media { kind, .. } => Some(*kind),
+                    _ => None,
+                });
+            if let Some(kind) = kind {
+                return Err(ExecError::MediaUnsupported(kind.as_str().into()));
+            }
+        }
         Ok(futures::stream::iter(vec![
             Ok(StreamEvent::MessageStart {
                 id: None,
@@ -546,22 +562,38 @@ async fn a_harness_gets_media_its_caps_allow_and_is_skipped_otherwise() {
     assert_no_side_effects(&e);
 }
 
+/// A harness whose caps are unknown (not started yet) is not skipped for
+/// media: the backend starts it and builds the prompt from what it
+/// advertises, and its media skip (no lock) passes the request on.
 #[tokio::test]
-async fn a_harness_with_unknown_caps_is_skipped_for_media() {
-    let (url, rec) = mock(anthropic_reply(), 0).await;
-    let e = env(
-        ALL_ROUTE,
-        &[("anth", "anthropic_messages", &url, "")],
-        ACP_PDF_AUDIO,
-    );
+async fn a_harness_with_unknown_caps_gets_the_media_for_its_backend_to_decide() {
     let pdf = json!({"model": MODEL, "max_tokens": 64, "messages": [{"role": "user", "content": [
         {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": PDF_B64}}
     ]}]});
-    let (st, _, b) = e.h.post("/v1/messages", pdf).await;
-    assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
-    assert_eq!(e.backend.calls("acp"), 0);
-    assert_eq!(rec.count(), 1);
-    assert_no_side_effects(&e);
+    for decline in [false, true] {
+        let (url, rec) = mock(anthropic_reply(), 0).await;
+        let e = env(
+            ALL_ROUTE,
+            &[("anth", "anthropic_messages", &url, "")],
+            ACP_PDF_AUDIO,
+        );
+        e.backend.decline_media.store(decline, Ordering::SeqCst);
+        let (st, _, b) = e.h.post("/v1/messages", pdf.clone()).await;
+        assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        assert_eq!(e.backend.calls("acp"), 1, "decline={decline}");
+        let got = e.backend.requests.lock()[0].1.clone();
+        assert!(
+            got.messages[0].content.iter().any(|p| matches!(
+                p,
+                ContentPart::Media { kind: MediaKind::Pdf, source: MediaSource::Base64 { data, .. }, .. }
+                    if data == PDF_B64
+            )),
+            "{got:?}"
+        );
+        // Served by the harness, else (its media skip) by the API provider.
+        assert_eq!(rec.count(), usize::from(decline), "decline={decline}");
+        assert_no_side_effects(&e);
+    }
 }
 
 fn switch_reason(h: &HeaderMap) -> &str {

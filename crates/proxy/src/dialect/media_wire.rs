@@ -51,6 +51,16 @@ pub fn base64_kinds(dialect: ApiDialect) -> ModalitySet {
     }
 }
 
+/// The capabilities a harness is taken to have while none are known (it has
+/// not started yet): every block, as [`acp_kinds`] allows at plan time.
+/// Only for the checks and fetches before the backend runs: the backend
+/// starts the harness and builds the prompt from what it advertises.
+pub const ACP_CAPS_UNKNOWN: PromptCaps = PromptCaps {
+    image: true,
+    audio: true,
+    embedded_context: true,
+};
+
 /// The media kinds an ACP prompt can carry to a harness that advertised
 /// `caps`; unknown caps (no harness initialized yet) allow every kind at
 /// plan time, and the prompt-time build decides.

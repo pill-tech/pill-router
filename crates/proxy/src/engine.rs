@@ -5414,17 +5414,19 @@ impl<'a> Engine<'a> {
             }
         };
         // Remote media reach a harness as inline blobs only (ruling W2-R1:
-        // never a link it may ignore); images keep their links. With no
-        // known caps a media part is unmapped anyway, so nothing is fetched.
-        let caps = self.caps().and_then(|b| b.get(&acct.id));
+        // never a link it may ignore); images keep their links. A harness
+        // not started yet has no known caps: it is checked as taking every
+        // block, and the backend starts it and builds the prompt from what
+        // it advertises (a media skip when that cannot carry a part).
         if req.messages.iter().any(|m| {
             m.content
                 .iter()
                 .any(|p| matches!(p, ContentPart::Media { .. }))
         }) {
-            let Some(caps) = caps else {
-                return Ok(self.media_skip(&key));
-            };
+            let caps = self
+                .caps()
+                .and_then(|b| b.get(&acct.id))
+                .unwrap_or(dialect::media_wire::ACP_CAPS_UNKNOWN);
             let wire = dialect::media_wire::MediaWire::Acp(caps);
             if dialect::media_wire::precheck(wire, &req).is_err() {
                 return Ok(self.media_skip(&key));
