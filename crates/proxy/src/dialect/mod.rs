@@ -112,6 +112,10 @@ pub enum BuildError {
     /// The wire cannot hold a media part of `kind`: the target is skipped
     /// (`media_unsupported`), never sent the request without it.
     MediaUnmapped { kind: MediaKind },
+    /// The request carries a Responses `prompt` template, which only the
+    /// Responses wire keeps: the target is skipped
+    /// (`prompt_template_unsupported`), never sent the request without it.
+    PromptTemplate,
 }
 
 impl std::fmt::Display for BuildError {
@@ -120,6 +124,9 @@ impl std::fmt::Display for BuildError {
             BuildError::Invalid(m) => f.write_str(m),
             BuildError::MediaUnmapped { kind } => {
                 write!(f, "{} input cannot be sent on this wire", kind.as_str())
+            }
+            BuildError::PromptTemplate => {
+                f.write_str("a prompt template cannot be sent on this wire")
             }
         }
     }
@@ -132,13 +139,17 @@ impl From<String> for BuildError {
 }
 
 /// Serialize a request for an upstream dialect with the given upstream model id.
-/// A media part the wire cannot hold is [`BuildError::MediaUnmapped`]:
-/// never dropped.
+/// A media part the wire cannot hold is [`BuildError::MediaUnmapped`], a
+/// prompt template on another wire [`BuildError::PromptTemplate`]: never
+/// dropped.
 pub fn build_request(
     upstream: ApiDialect,
     req: &CanonicalRequest,
     upstream_model: &str,
 ) -> Result<Value, BuildError> {
+    if req.prompt_template() && req.origin != Some(upstream) {
+        return Err(BuildError::PromptTemplate);
+    }
     let mut v = match upstream {
         ApiDialect::AnthropicMessages => anthropic::build_request(req, upstream_model)?,
         ApiDialect::OpenaiChat => openai_chat::build_request(req, upstream_model)?,
@@ -281,16 +292,20 @@ pub struct MediaShape {
     pub file_ids: FileProviderSet,
     /// Base64-decoded size of every inline media payload, images included.
     pub inline_bytes: u64,
+    /// The request carries a Responses `prompt` template ([`has_prompt_template`]):
+    /// an unknown field to the parser, kept only on the client's own wire
+    /// ([`crate::media::keeps_template`]), so every other target is skipped.
+    pub template: bool,
 }
 
 /// The pre-W2 name of [`MediaShape`].
 pub type MediaScan = MediaShape;
 
 impl MediaShape {
-    /// Whether the request carries any media at all (a file id or an
-    /// opaque part counts).
+    /// Whether the request carries any media at all (a file id, an opaque
+    /// part or a prompt template counts): nothing limits its targets.
     pub fn is_empty(&self) -> bool {
-        self.kinds.media().is_empty() && !self.opaque && self.file_ids.is_empty()
+        self.kinds.media().is_empty() && !self.opaque && self.file_ids.is_empty() && !self.template
     }
 
     /// Whether some part reaches a same-dialect passthrough target only
@@ -319,8 +334,9 @@ pub fn media_kinds(client: ApiDialect, body: &Value) -> MediaSet {
 /// - chat: `image_url`, `input_audio`, `file`, `video_url` (a `tool`,
 ///   `system` or `developer` message's parts are nested)
 /// - responses: `input_image`, `input_file`, `input_audio` (inside a
-///   `function_call_output`'s `output` or a `system` / `developer`
-///   message: nested)
+///   `function_call_output`'s `output`, a `system` / `developer` message
+///   or a `prompt` template's `variables`: nested); a `prompt` template
+///   itself sets `template`
 /// - anthropic: `image`, `document` (inside a `tool_result` or the
 ///   top-level `system`: nested)
 ///
@@ -358,6 +374,16 @@ pub fn scan_media(client: ApiDialect, body: &Value) -> MediaShape {
             for item in arr(body.get("input")) {
                 scan_responses_item(item, &mut s);
             }
+            // A template's variables are substituted upstream: no parser
+            // reads them, so their media are nested (passthrough only).
+            s.template = has_prompt_template(client, body);
+            let vars = body
+                .get("prompt")
+                .and_then(|p| p.get("variables"))
+                .and_then(Value::as_object);
+            for v in vars.into_iter().flat_map(|m| m.values()) {
+                scan_responses_part(v, &mut s, true);
+            }
         }
         ApiDialect::GeminiNative => {
             let contents = arr(body.get("contents")).chain(
@@ -372,6 +398,13 @@ pub fn scan_media(client: ApiDialect, body: &Value) -> MediaShape {
         }
     }
     s
+}
+
+/// Whether a raw `client`-dialect body carries a Responses `prompt`
+/// template (a stored prompt by id, with its `variables`): a non-null
+/// `prompt` on a Responses request. No other client wire has one.
+pub fn has_prompt_template(client: ApiDialect, body: &Value) -> bool {
+    client == ApiDialect::OpenaiResponses && body.get("prompt").is_some_and(|p| !p.is_null())
 }
 
 fn arr(v: Option<&Value>) -> impl Iterator<Item = &Value> {

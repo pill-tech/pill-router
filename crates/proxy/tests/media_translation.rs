@@ -494,6 +494,88 @@ async fn system_and_developer_media_never_reach_a_translation() {
     assert_no_side_effects(&e);
 }
 
+/// Item N2: a Responses `prompt` template (with media among its
+/// `variables`) travels as an unknown field, so only a target on the
+/// Responses wire keeps it. A translation and a harness are skipped
+/// (`prompt_template_unsupported`: no lock, no row naming them); with no
+/// Responses target left the client gets a 400. Never a silent drop.
+#[tokio::test]
+async fn a_prompt_template_skips_a_translation_and_with_none_left_is_a_400() {
+    let (chat_url, chat) = mock(chat_reply(), 0).await;
+    let (resp_url, resp) = mock(responses_reply(), 0).await;
+    let du = format!("data:application/pdf;base64,{PDF_B64}");
+    let sent = json!({"model": MODEL,
+        "prompt": {"id": "pmpt_abc", "version": "3", "variables": {
+            "customer": "Ada",
+            "contract": {"type": "input_file", "file_data": du, "filename": "c.pdf"}
+        }},
+        "input": [{"role": "user", "content": "summarize"}]});
+    // Chat first, then Responses: chat and the harness are skipped.
+    let e = env(
+        ALL_ROUTE,
+        &[
+            ("chat", "openai_chat", &chat_url, ""),
+            ("resp", "openai_responses", &resp_url, ""),
+        ],
+        "",
+    );
+    let (st, _, b) = e.h.post("/v1/responses", sent.clone()).await;
+    assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+    assert_eq!(chat.count(), 0, "a translation would drop the template");
+    assert_eq!(
+        e.backend.calls("acp"),
+        0,
+        "a harness would drop the template"
+    );
+    assert_eq!(resp.count(), 1);
+    assert_eq!(resp.last_body()["prompt"], sent["prompt"], "verbatim");
+    assert_eq!(resp.last_body()["input"], sent["input"]);
+    assert_no_side_effects(&e);
+    // A text-only template too: the variables need no media to matter.
+    let text_only = json!({"model": MODEL,
+        "prompt": {"id": "pmpt_abc", "variables": {"customer": "Ada"}},
+        "input": "hello"});
+    let (st, _, b) = e.h.post("/v1/responses", text_only.clone()).await;
+    assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+    assert_eq!(chat.count(), 0);
+    assert_eq!(resp.count(), 2);
+    assert_eq!(resp.last_body()["prompt"], text_only["prompt"]);
+    assert_no_side_effects(&e);
+
+    // Chat only: nothing keeps the template, so a 400 (never a drop).
+    let e = env(ALL_ROUTE, &[("chat", "openai_chat", &chat_url, "")], "");
+    for body in [&sent, &text_only] {
+        let (st, _, b) = e.h.post("/v1/responses", body.clone()).await;
+        let body = body_json(&b);
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(
+            body["error"]["code"], "prompt_template_unsupported",
+            "{body}"
+        );
+        assert_eq!(
+            body["error"]["message"],
+            format!("model {MODEL} cannot take a prompt template on this route"),
+            "{body}"
+        );
+    }
+    assert_eq!(chat.count(), 0);
+    assert_eq!(e.backend.calls("acp"), 0);
+    assert_no_side_effects(&e);
+    let rows = errors(&e.h);
+    assert!(
+        rows.iter()
+            .any(|r| r.kind == "prompt_template_unsupported" && r.status == Some(400)),
+        "{rows:?}"
+    );
+    // The same body without `prompt` is served as usual (the harness
+    // tier first).
+    let mut plain = sent.clone();
+    plain.as_object_mut().unwrap().remove("prompt");
+    let (st, _, b) = e.h.post("/v1/responses", plain).await;
+    assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+    assert_eq!(e.backend.calls("acp"), 1);
+}
+
 const ACP_PDF_AUDIO: &str = r#"
 [subscriptions.claude_code.acp_input_modalities]
 "*" = ["image", "pdf", "audio"]

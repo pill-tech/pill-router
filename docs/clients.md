@@ -566,7 +566,10 @@ and `default_effort` the provider's default; both are left out otherwise.
 largest inline media one request may carry (`limits.inline_max_bytes`), and the same per tier.
 PDF, audio and video are only accepted where the router's config says a target takes them; a
 request carrying one no target takes is refused with a 400 (`unsupported_input_modality`), never
-sent on with the file left out. For example, Claude Code sends PDFs (and text documents) as
+sent on with the file left out. A Responses request with a stored `prompt` template is likewise
+served only on the Responses wire (an OpenAI Responses API provider or a Codex account signed in
+over HTTP); with none on the route it gets a 400 (`prompt_template_unsupported`) instead of being
+translated without its template. For example, Claude Code sends PDFs (and text documents) as
 Anthropic `document` blocks, which reach Claude Code HTTP OAuth accounts only once the router's
 config lists them:
 

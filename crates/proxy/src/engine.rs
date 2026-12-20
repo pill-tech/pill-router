@@ -336,6 +336,9 @@ pub(crate) enum BodyError {
     /// The target's wire cannot hold a media part of this kind: a
     /// `media_unsupported` skip, never a drop.
     MediaUnmapped(crate::canonical::MediaKind),
+    /// The target's wire would drop the request's Responses `prompt`
+    /// template: a `prompt_template_unsupported` skip, never a drop.
+    PromptTemplate,
     /// The media fetched take the request over its inline cap (bytes): 413.
     TooLarge(u64),
 }
@@ -351,6 +354,7 @@ impl From<dialect::BuildError> for BodyError {
         match e {
             dialect::BuildError::Invalid(m) => BodyError::Invalid(m),
             dialect::BuildError::MediaUnmapped { kind } => BodyError::MediaUnmapped(kind),
+            dialect::BuildError::PromptTemplate => BodyError::PromptTemplate,
         }
     }
 }
@@ -610,7 +614,7 @@ fn media_unservable(
         model,
         None,
         Some(400),
-        media::UNSUPPORTED_INPUT_MODALITY,
+        missing.code(),
         &format!("no target of this route can take {}", missing.describe()),
     );
     Some(media::unsupported_modality_response(
@@ -1636,10 +1640,10 @@ enum Outcome {
     /// The string is a short fixed reason, never upstream text.
     OAuthTransportRefused(String),
     /// The target would get the request through a translation or a harness
-    /// that cannot carry its non-image media (the translate-time safety
-    /// net behind the plan-time media filter): a `media_unsupported` skip
-    /// with no lock, breaker, error row or health effect. Never a silent
-    /// drop.
+    /// that cannot carry its non-image media or its prompt template (the
+    /// translate-time safety net behind the plan-time media filter): a
+    /// `media_unsupported` (or `prompt_template_unsupported`) skip with no
+    /// lock, breaker, error row or health effect. Never a silent drop.
     MediaUnsupported,
 }
 
@@ -3180,13 +3184,14 @@ impl<'a> Engine<'a> {
     }
 
     /// The plan-time skip of target `key`, which cannot take this request's
-    /// media ([`media::can_carry`]): a debug line, never a lock or error row.
+    /// media or prompt template ([`media::can_carry`]): a debug line, never
+    /// a lock or error row.
     fn plan_media_skip(&mut self, key: &str, is_sticky: bool) {
         tracing::debug!(
             to = %key,
             model = %self.plan.model,
             media = ?self.media.kinds.media().names(),
-            reason = media::MEDIA_UNSUPPORTED,
+            reason = media::skip_reason(self.cfg, self.client(), key, &self.media),
             "skipping a target that cannot take the request's media"
         );
         if is_sticky {
@@ -3199,24 +3204,36 @@ impl<'a> Engine<'a> {
         Some(self.state.router.prompt_caps().as_ref())
     }
 
-    /// The safety net before a translation (or a harness) to target `key`:
-    /// whether the request holds a part only same-dialect passthrough keeps
-    /// (nested non-image media, an opaque part) or file ids `key` may not
-    /// get. The builder decides every other part ([`BodyError::MediaUnmapped`]).
-    fn media_blocked(&self, key: &str, passthrough: bool) -> bool {
-        (!passthrough && self.media.passthrough_only())
-            || !media::file_ids_ok(self.cfg, key, self.media.file_ids)
+    /// The safety net before a translation (or a harness) to target `key`,
+    /// sent on `wire` (`None`: an ACP harness): why it may not get the
+    /// request, if it holds a part only same-dialect passthrough keeps
+    /// (nested non-image media, an opaque part), file ids `key` may not
+    /// get, or a prompt template `wire` would drop. The builder decides
+    /// every other part ([`BodyError::MediaUnmapped`]).
+    fn media_blocked(
+        &self,
+        key: &str,
+        wire: Option<ApiDialect>,
+        passthrough: bool,
+    ) -> Option<&'static str> {
+        if self.media.template && wire != Some(self.client()) {
+            return Some(media::PROMPT_TEMPLATE_UNSUPPORTED);
+        }
+        ((!passthrough && self.media.passthrough_only())
+            || !media::file_ids_ok(self.cfg, key, self.media.file_ids))
+        .then_some(media::MEDIA_UNSUPPORTED)
     }
 
-    /// The safety-net skip (`media_unsupported`) of target `key`, which
-    /// would get this request's media through a translation or a harness
-    /// that cannot hold it: never a silent drop, never a lock or error row.
-    fn media_skip(&self, key: &str) -> Outcome {
+    /// The safety-net skip (`media_unsupported`, or `reason`) of target
+    /// `key`, which would get this request's media or prompt template
+    /// through a translation or a harness that cannot hold it: never a
+    /// silent drop, never a lock or error row.
+    fn media_skip(&self, key: &str, reason: &'static str) -> Outcome {
         tracing::debug!(
             to = %key,
             model = %self.plan.model,
             media = ?self.media.kinds.media().names(),
-            reason = media::MEDIA_UNSUPPORTED,
+            reason,
             "skipping a target that would drop the request's media"
         );
         Outcome::MediaUnsupported
@@ -3227,7 +3244,8 @@ impl<'a> Engine<'a> {
     /// when `record` names the target).
     fn body_error(&self, key: &str, e: BodyError, record: bool) -> Outcome {
         match e {
-            BodyError::MediaUnmapped(_) => self.media_skip(key),
+            BodyError::MediaUnmapped(_) => self.media_skip(key, media::MEDIA_UNSUPPORTED),
+            BodyError::PromptTemplate => self.media_skip(key, media::PROMPT_TEMPLATE_UNSUPPORTED),
             BodyError::TooLarge(limit) => {
                 record_error(
                     self.state,
@@ -4431,8 +4449,8 @@ impl<'a> Engine<'a> {
         let search = self.ctx.endpoint == Endpoint::Search;
         let inline_images = p.transforms.inline_remote_images && !search;
         let passthrough = p.dialect == self.client() && !inline_images;
-        if self.media_blocked(&target.key, passthrough) {
-            return self.media_skip(&target.key);
+        if let Some(why) = self.media_blocked(&target.key, Some(p.dialect), passthrough) {
+            return self.media_skip(&target.key, why);
         }
         let (mut body, defaulted) = match self
             .upstream_body(
@@ -4892,8 +4910,8 @@ impl<'a> Engine<'a> {
         // credential: file ids (never a subscription's), a passthrough-only
         // part on a translation, or a part its wire's builder cannot map.
         let own_wire = oauth_dialect(acct.provider) == Some(self.client());
-        if self.media_blocked(&key, own_wire) {
-            return self.media_skip(&key);
+        if let Some(why) = self.media_blocked(&key, oauth_dialect(acct.provider), own_wire) {
+            return self.media_skip(&key, why);
         }
         if !own_wire
             && !self.media.is_empty()
@@ -4901,7 +4919,7 @@ impl<'a> Engine<'a> {
             && let Ok(c) = self.canonical_ref()
             && dialect::media_wire::precheck(dialect::media_wire::MediaWire::Api(d), c).is_err()
         {
-            return self.media_skip(&key);
+            return self.media_skip(&key, media::MEDIA_UNSUPPORTED);
         }
         // Only a request the harness can serve may take any terse-429 path
         // (the body must also parse to the neutral form, checked last):
@@ -4982,8 +5000,8 @@ impl<'a> Engine<'a> {
             account: Some(acct),
         };
         let passthrough = ot.dialect == self.client();
-        if self.media_blocked(&key, passthrough) {
-            return self.media_skip(&key);
+        if let Some(why) = self.media_blocked(&key, Some(ot.dialect), passthrough) {
+            return self.media_skip(&key, why);
         }
         let (mut body, _) = match self
             .upstream_body(
@@ -5368,8 +5386,8 @@ impl<'a> Engine<'a> {
         // A harness never takes file ids or a passthrough-only part; the
         // prompt build decides every other part (by the caps the harness
         // advertised).
-        if self.media_blocked(&key, false) {
-            return Ok(self.media_skip(&key));
+        if let Some(why) = self.media_blocked(&key, None, false) {
+            return Ok(self.media_skip(&key, why));
         }
         // Search skips before anything is recorded; compaction keeps its old
         // order (the `no_backend` row first).
@@ -5423,11 +5441,11 @@ impl<'a> Engine<'a> {
                 .any(|p| matches!(p, ContentPart::Media { .. }))
         }) {
             let Some(caps) = caps else {
-                return Ok(self.media_skip(&key));
+                return Ok(self.media_skip(&key, media::MEDIA_UNSUPPORTED));
             };
             let wire = dialect::media_wire::MediaWire::Acp(caps);
             if dialect::media_wire::precheck(wire, &req).is_err() {
-                return Ok(self.media_skip(&key));
+                return Ok(self.media_skip(&key, media::MEDIA_UNSUPPORTED));
             }
             if let Err(e) = self.prefetch_media(&mut req, wire, false).await {
                 return Ok(self.body_error(&key, e, false));
@@ -5607,7 +5625,9 @@ impl<'a> Engine<'a> {
             ExecError::Unsupported(m) => return Err(m.clone()),
             // The harness's prompt cannot hold a media part: a skip like
             // the plan's, never a lock or error row.
-            ExecError::MediaUnsupported(_) => return Ok(self.media_skip(&target.key)),
+            ExecError::MediaUnsupported(_) => {
+                return Ok(self.media_skip(&target.key, media::MEDIA_UNSUPPORTED));
+            }
             // The harness rejected the model: lock only the (account, model)
             // pair, like a plan refusal, and move on. The client gets a 400
             // (a 404 for a wildcard every harness rejected) only when no

@@ -27,6 +27,10 @@ pub const MEDIA_UNSUPPORTED: &str = "media_unsupported";
 /// Error `code` of the 400 when no target can take the request's media.
 pub const UNSUPPORTED_INPUT_MODALITY: &str = "unsupported_input_modality";
 
+/// Skip reason of a target whose wire would drop the request's Responses
+/// `prompt` template, and error `code` of the 400 when no target keeps it.
+pub const PROMPT_TEMPLATE_UNSUPPORTED: &str = "prompt_template_unsupported";
+
 /// Error `code` of the 413 for too much inline media (or too large a body).
 pub const INPUT_TOO_LARGE: &str = "input_too_large";
 
@@ -55,14 +59,26 @@ pub(crate) fn account_transport(a: &AccountConfig) -> SubTransport {
 /// OAuth account whose wire is the client's (Claude Code: Anthropic
 /// Messages; Codex: OpenAI Responses). ACP harnesses never do.
 pub(crate) fn passes_through(cfg: &RouterConfig, client: ApiDialect, key: &str) -> bool {
+    keeps_template(cfg, client, key)
+        && !key
+            .strip_prefix("api:")
+            .and_then(|id| cfg.api_provider(id))
+            .is_some_and(|p| p.transforms.inline_remote_images)
+}
+
+/// Whether target `key`'s wire is the client's own: an API provider of the
+/// client's dialect or an HTTP OAuth account whose wire is the client's.
+/// Only such a target gets the request's unknown fields (a Responses
+/// `prompt` template among them, see [`MediaShape::template`]); a
+/// translation or an ACP harness never does.
+pub fn keeps_template(cfg: &RouterConfig, client: ApiDialect, key: &str) -> bool {
     if let Some(id) = key.strip_prefix("acct:") {
         cfg.account(id).is_some_and(|a| {
             crate::oauth::http_oauth_allowed(a).is_ok()
                 && crate::oauth::oauth_dialect(a.provider) == Some(client)
         })
     } else if let Some(id) = key.strip_prefix("api:") {
-        cfg.api_provider(id)
-            .is_some_and(|p| p.dialect == client && !p.transforms.inline_remote_images)
+        cfg.api_provider(id).is_some_and(|p| p.dialect == client)
     } else {
         false
     }
@@ -147,8 +163,9 @@ pub fn file_ids_ok(cfg: &RouterConfig, key: &str, file_ids: FileProviderSet) -> 
 /// Whether target `key` can take every media part of `media`: its kinds
 /// are all in [`effective`]; nested or opaque parts only through
 /// same-dialect passthrough (ruling W2-R2); file ids only per
-/// [`file_ids_ok`]. Plan-time skips, `may_serve`, the `Retry-After` logic,
-/// the 400 and the capabilities all read this one rule.
+/// [`file_ids_ok`]; a prompt template only on the client's own wire
+/// ([`keeps_template`]). Plan-time skips, `may_serve`, the `Retry-After`
+/// logic, the 400 and the capabilities all read this one rule.
 pub fn can_carry(
     cfg: &RouterConfig,
     caps: Option<&PromptCapsBoard>,
@@ -166,11 +183,28 @@ pub fn can_carry(
         .is_subset_of(effective(cfg, caps, model, client, key))
         && (!media.passthrough_only() || passes_through(cfg, client, key))
         && file_ids_ok(cfg, key, media.file_ids)
+        && (!media.template || keeps_template(cfg, client, key))
+}
+
+/// Why target `key` cannot take `media` (one that [`can_carry`] refuses),
+/// as its skip reason: [`PROMPT_TEMPLATE_UNSUPPORTED`] when its wire would
+/// drop the prompt template, else [`MEDIA_UNSUPPORTED`].
+pub fn skip_reason(
+    cfg: &RouterConfig,
+    client: ApiDialect,
+    key: &str,
+    media: &MediaShape,
+) -> &'static str {
+    if media.template && !keeps_template(cfg, client, key) {
+        PROMPT_TEMPLATE_UNSUPPORTED
+    } else {
+        MEDIA_UNSUPPORTED
+    }
 }
 
 /// Whether an HTTP OAuth account's ACP harness could take the request's
 /// media (the Claude Code terse-429 fallback): no file ids, no
-/// passthrough-only part, and every kind verified for the harness
+/// passthrough-only part, no prompt template, and every kind verified for the harness
 /// transport and allowed by the capabilities it advertised (unknown caps:
 /// none beyond text and images).
 pub(crate) fn harness_can_take(
@@ -193,6 +227,7 @@ pub(crate) fn harness_can_take(
         .union(caps_of(caps, &acct.id).map_or(ModalitySet::EMPTY, |c| c.prompt_media()));
     media.file_ids.is_empty()
         && !media.passthrough_only()
+        && !media.template
         && media.kinds.media().is_subset_of(v.intersect(wire))
 }
 
@@ -214,6 +249,8 @@ pub(crate) enum Uncarried {
     Kinds(MediaSet),
     /// The kinds are taken, but no target may get the request's file ids.
     FileRefs,
+    /// No target's wire keeps the request's Responses `prompt` template.
+    PromptTemplate,
 }
 
 impl Uncarried {
@@ -221,14 +258,23 @@ impl Uncarried {
         match self {
             Uncarried::Kinds(k) => format!("{} input", k.names().join(", ")),
             Uncarried::FileRefs => "file references".into(),
+            Uncarried::PromptTemplate => "a prompt template".into(),
+        }
+    }
+
+    /// The 400's error `code`.
+    pub(crate) fn code(&self) -> &'static str {
+        match self {
+            Uncarried::PromptTemplate => PROMPT_TEMPLATE_UNSUPPORTED,
+            _ => UNSUPPORTED_INPUT_MODALITY,
         }
     }
 }
 
 /// The client 400 when no target of the route can take the request's
 /// media. Names the model the client asked for and one media kind
-/// ([`named_kind`] of [`uncarried`]) or the file references, never a
-/// target.
+/// ([`named_kind`] of [`uncarried`]), the file references or the prompt
+/// template, never a target.
 pub(crate) fn unsupported_modality_response(
     client: ApiDialect,
     requested: &str,
@@ -236,20 +282,22 @@ pub(crate) fn unsupported_modality_response(
 ) -> Response {
     let what = match missing {
         Uncarried::Kinds(k) => format!("{} input", named_kind(k)),
-        Uncarried::FileRefs => "file references".into(),
+        Uncarried::FileRefs | Uncarried::PromptTemplate => missing.describe(),
     };
     json_response(
         StatusCode::BAD_REQUEST,
         dialect::error_body_with_code(
             client,
             "invalid_request_error",
-            UNSUPPORTED_INPUT_MODALITY,
+            missing.code(),
             &format!("model {requested} cannot take {what} on this route"),
         ),
     )
 }
 
-/// What of `media` none of `keys` can take, for the 400 text: the kinds no
+/// What of `media` none of `keys` can take, for the 400 text: the prompt
+/// template when no target's wire keeps it (or it is all the request
+/// holds); else, among the targets that keep it, the kinds no
 /// target takes; when each kind is taken somewhere but no single target
 /// takes them all, the kinds some target lacks (each is really missing
 /// where it is asked). When some target takes every kind, the request's
@@ -268,8 +316,13 @@ pub(crate) fn uncarried(
     let mut lacked = ModalitySet::EMPTY;
     let mut all_kinds = false;
     let mut pinned = false;
+    let mut kept = false;
     for k in keys {
         let k = k.as_ref();
+        if media.template && !keeps_template(cfg, client, k) {
+            continue;
+        }
+        kept = true;
         let e = effective(cfg, caps, model, client, k);
         taken = taken.union(e);
         lacked = lacked.union(need.minus(e));
@@ -277,6 +330,9 @@ pub(crate) fn uncarried(
             all_kinds = true;
             pinned |= file_ids_ok(cfg, k, media.file_ids);
         }
+    }
+    if media.template && (!kept || need.is_empty()) {
+        return Uncarried::PromptTemplate;
     }
     let missing = need.minus(taken);
     if !missing.is_empty() {
@@ -633,6 +689,83 @@ target = { kind = "subscription_pool", provider = "claude_code" }
             48 * 1024 * 1024
         );
         assert_eq!(inline_max_bytes(4096), 3072);
+    }
+
+    /// A Responses `prompt` template reaches only a target on the client's
+    /// own wire (it travels as an unknown field): a Responses API provider
+    /// (a re-encoding one too) or a Codex HTTP OAuth account; never a
+    /// translation or an ACP harness. With none left, the 400 names it.
+    #[test]
+    fn a_prompt_template_reaches_only_the_clients_own_wire() {
+        let cfg = RouterConfig::parse(&format!(
+            "{CFG}{}",
+            r#"
+[[api_providers]]
+id = "resp"
+dialect = "openai_responses"
+base_url = "http://127.0.0.1:9"
+
+[[api_providers]]
+id = "resp-inline"
+dialect = "openai_responses"
+base_url = "http://127.0.0.1:9"
+transforms = { inline_remote_images = true }
+"#
+        ))
+        .unwrap();
+        let r = ApiDialect::OpenaiResponses;
+        let template = MediaShape {
+            template: true,
+            ..MediaShape::default()
+        };
+        assert!(!template.is_empty() && !template.passthrough_only());
+        for key in ["api:resp", "api:resp-inline", "acct:cx-oauth"] {
+            assert!(keeps_template(&cfg, r, key), "{key}");
+            assert!(can_carry(&cfg, None, "m", r, key, &template), "{key}");
+        }
+        assert!(!passes_through(&cfg, r, "api:resp-inline"));
+        for key in [
+            "api:chat",
+            "api:anth",
+            "acct:cc-oauth",
+            "acct:cc-acp",
+            "acct:ag",
+            "unknown",
+        ] {
+            assert!(!keeps_template(&cfg, r, key), "{key}");
+            assert!(!can_carry(&cfg, None, "m", r, key, &template), "{key}");
+            assert_eq!(
+                skip_reason(&cfg, r, key, &template),
+                PROMPT_TEMPLATE_UNSUPPORTED
+            );
+        }
+        // A media skip on the template's own wire stays a media skip.
+        let mut audio = template;
+        audio.kinds = ModalitySet::of(&[Modality::Audio]);
+        assert!(!can_carry(&cfg, None, "m", r, "api:resp", &audio));
+        assert_eq!(skip_reason(&cfg, r, "api:resp", &audio), MEDIA_UNSUPPORTED);
+        // No harness fallback ever takes it.
+        let cc = cfg.account("cc-oauth").unwrap();
+        assert!(!harness_can_take(&cfg, None, "m", cc, &template));
+        // The 400: the template when no target keeps it (or it is all the
+        // request holds), else what the targets that keep it lack.
+        let u = uncarried(&cfg, None, "m", r, ["api:chat", "acct:ag"], &template);
+        assert_eq!(u, Uncarried::PromptTemplate);
+        assert_eq!(u.code(), PROMPT_TEMPLATE_UNSUPPORTED);
+        assert_eq!(u.describe(), "a prompt template");
+        assert_eq!(
+            uncarried(&cfg, None, "m", r, ["api:resp"], &template),
+            Uncarried::PromptTemplate
+        );
+        assert_eq!(
+            uncarried(&cfg, None, "m", r, ["api:resp", "api:chat"], &audio),
+            Uncarried::Kinds(ModalitySet::of(&[Modality::Audio]))
+        );
+        assert_eq!(
+            Uncarried::FileRefs.code(),
+            UNSUPPORTED_INPUT_MODALITY,
+            "media keep their code"
+        );
     }
 
     #[test]

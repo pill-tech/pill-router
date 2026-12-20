@@ -839,6 +839,69 @@ mod tests {
             FileProviderSet::default().with(FileProvider::Anthropic)
         );
         assert!(!got.opaque);
+
+        // Responses `prompt.variables`: substituted upstream, never parsed,
+        // so their media are nested (passthrough only, file ids pinned),
+        // and the template itself is noted.
+        let templated = |vars: Value| {
+            json!({"model": "m", "prompt": {"id": "pmpt_1", "version": "2", "variables": vars},
+                   "input": [{"role": "user", "content": "q"}]})
+        };
+        let got = scan_media(R, &templated(json!({"doc": resp_file, "who": "Ada"})));
+        assert_eq!(
+            got,
+            MediaShape {
+                template: true,
+                ..nested
+            }
+        );
+        assert!(got.passthrough_only());
+        let image = ModalitySet::of(&[Modality::Image]);
+        let got = scan_media(
+            R,
+            &templated(json!({"pic": {"type": "input_image",
+                "image_url": "data:image/png;base64,iVBORw0KGgo="}})),
+        );
+        assert_eq!((got.kinds, got.nested, got.template), (image, image, true));
+        assert!(got.inline_bytes > 0);
+        // By file id: pinned to its provider (an image is opaque too).
+        let got = scan_media(
+            R,
+            &templated(
+                json!({"doc": {"type": "input_file", "file_id": "file-v", "filename": "a.pdf"}}),
+            ),
+        );
+        assert_eq!((got.file_ids, got.kinds, got.nested), (openai, pdf, pdf));
+        let got = scan_media(
+            R,
+            &templated(json!({"pic": {"type": "input_image", "file_id": "file-i"}})),
+        );
+        assert!(got.opaque && got.template);
+        assert_eq!(got.file_ids, openai);
+        // Text-only variables and a bare template: no media, still a template.
+        let got = scan_media(
+            R,
+            &templated(json!({"who": {"type": "input_text", "text": "Ada"}})),
+        );
+        assert_eq!(
+            got,
+            MediaShape {
+                template: true,
+                ..MediaShape::default()
+            }
+        );
+        assert!(!got.is_empty());
+        let got = scan_media(R, &json!({"model": "m", "prompt": {"id": "pmpt_1"}}));
+        assert!(got.template && !got.is_empty());
+        // A null `prompt`, or a `prompt` on another wire, is no template.
+        assert!(!scan_media(R, &json!({"model": "m", "prompt": null, "input": "q"})).template);
+        assert!(
+            !scan_media(
+                C,
+                &json!({"model": "m", "prompt": {"id": "p"}, "messages": []})
+            )
+            .template
+        );
     }
 
     #[test]
@@ -1390,6 +1453,48 @@ target = { kind = "subscription_pool", provider = "antigravity" }
             checked > 600 && mapped > 50 && unmapped > 20 && unplanned > 100,
             "{checked} {mapped} {unmapped} {unplanned}"
         );
+
+        // A Responses `prompt` template (text or media variables) travels
+        // as an unknown field: every planned target gets it in its built
+        // body (the Responses wire), or the build refuses
+        // (`PromptTemplate`); a translation or a harness is never planned.
+        let du = format!("data:application/pdf;base64,{PDF}");
+        for vars in [
+            json!({"who": "Ada"}),
+            json!({"doc": {"type": "input_file", "file_data": du, "filename": "a.pdf"}}),
+            json!({"pic": {"type": "input_image", "image_url": "https://x.test/a.png"}}),
+        ] {
+            let body = json!({"model": "m", "prompt": {"id": "pmpt_keep", "variables": vars},
+                              "input": [{"role": "user", "content": "q"}]});
+            let client = ApiDialect::OpenaiResponses;
+            let shape = scan_media(client, &body);
+            assert!(shape.template, "{body}");
+            let req = parse_request(client, &body).unwrap();
+            assert!(req.prompt_template());
+            let mut kept = 0;
+            for (key, wire) in &targets {
+                let at = format!("prompt {vars} → {key}");
+                let planned = can_carry(&cfg, Some(&board), "m", client, key, &shape);
+                match wire {
+                    MediaWire::Api(d) if *d == client => {
+                        assert!(planned, "{at}");
+                        let v = build_request(*d, &req, "m").unwrap();
+                        assert_eq!(v["prompt"], body["prompt"], "{at}");
+                        kept += 1;
+                    }
+                    MediaWire::Api(d) => {
+                        assert!(!planned, "planned a translation: {at}");
+                        assert_eq!(
+                            build_request(*d, &req, "m"),
+                            Err(BuildError::PromptTemplate),
+                            "{at}"
+                        );
+                    }
+                    MediaWire::Acp(_) => assert!(!planned, "planned a harness: {at}"),
+                }
+            }
+            assert_eq!(kept, 1);
+        }
     }
 
     /// The ACP mapping as the harness backend applies it (each part through

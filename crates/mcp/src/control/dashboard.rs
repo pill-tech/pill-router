@@ -71,6 +71,9 @@ pub fn plain_skip_reason(code: &str) -> &'static str {
         "NO_KEYS" => "No API key",
         "MODEL_UNSUPPORTED" | "PLAN_NOT_INCLUDED" => "Model not on this plan",
         "UNKNOWN" => "Not configured",
+        // A request-shape skip: the target's wire would drop the request's
+        // OpenAI Responses `prompt` template.
+        "PROMPT_TEMPLATE_UNSUPPORTED" => "Can't take prompt templates",
         "EXHAUSTED" => {
             if rest.starts_with("FIVE_HOUR") || rest.starts_with("FAMILY_FIVE_HOUR") {
                 "5h window full"
@@ -1219,6 +1222,10 @@ mod tests {
             ("INELIGIBLE:gemini", "Not eligible (Gemini)"),
             ("INELIGIBLE:gemini_argon", "Not eligible (Gemini)"),
             ("PLAN_BLOCKED", "Unavailable"),
+            (
+                pill_router_proxy::media::PROMPT_TEMPLATE_UNSUPPORTED,
+                "Can't take prompt templates",
+            ),
         ] {
             assert_eq!(plain_skip_reason(code), want, "{code}");
         }

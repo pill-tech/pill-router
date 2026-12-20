@@ -515,6 +515,14 @@ pub struct CanonicalRequest {
 }
 
 impl CanonicalRequest {
+    /// Whether the request carries a Responses `prompt` template (see
+    /// [`crate::dialect::has_prompt_template`]): kept in `extra`, so only
+    /// the Responses wire may take it.
+    pub fn prompt_template(&self) -> bool {
+        self.origin == Some(ApiDialect::OpenaiResponses)
+            && self.extra.get("prompt").is_some_and(|p| !p.is_null())
+    }
+
     /// Concatenated user-visible text, used when a target only takes a prompt.
     pub fn prompt_text(&self) -> String {
         let mut out = String::new();

@@ -46,8 +46,13 @@ impl AcpBackend {
 /// `audio`) or a `resource` blob (when it advertised `embeddedContext`),
 /// never a `resource_link` it may ignore; any other is
 /// [`BuildError::MediaUnmapped`] (the proxy skips the target), never
-/// dropped. Remote media must have been fetched to inline bytes first.
+/// dropped. Remote media must have been fetched to inline bytes first. A
+/// Responses `prompt` template has no prompt form at all:
+/// [`BuildError::PromptTemplate`].
 pub fn to_acp_prompt(req: &CanonicalRequest, caps: PromptCaps) -> Result<Vec<Value>, BuildError> {
+    if req.prompt_template() {
+        return Err(BuildError::PromptTemplate);
+    }
     let mut blocks = Vec::new();
     let mut text = String::new();
     if let Some(s) = req.system.as_deref().filter(|s| !s.trim().is_empty()) {
@@ -367,6 +372,7 @@ impl AcpBackend {
             .unwrap_or_default();
         let prompt = to_acp_prompt(req, caps).map_err(|e| match e {
             BuildError::MediaUnmapped { kind } => ExecError::MediaUnsupported(kind.as_str().into()),
+            BuildError::PromptTemplate => ExecError::MediaUnsupported("prompt template".into()),
             BuildError::Invalid(m) => ExecError::Client(m),
         })?;
         let rx = self
@@ -1006,6 +1012,26 @@ mod tests {
                 "{kind:?} {caps:?}"
             );
         }
+    }
+
+    /// A Responses `prompt` template has no prompt form: refused, never
+    /// dropped (the proxy skips the harness before it gets here).
+    #[test]
+    fn a_prompt_template_is_refused_never_dropped() {
+        let mut req = media_req(MediaKind::Pdf, b64("application/pdf", "JVBERi0="));
+        req.messages[0].content.truncate(1);
+        req.origin = Some(pill_router_core::ApiDialect::OpenaiResponses);
+        req.extra
+            .insert("prompt".into(), serde_json::json!({"id": "pmpt_1"}));
+        let all = PromptCaps {
+            image: true,
+            audio: true,
+            embedded_context: true,
+        };
+        assert_eq!(to_acp_prompt(&req, all), Err(BuildError::PromptTemplate));
+        // A null `prompt` is no template.
+        req.extra.insert("prompt".into(), Value::Null);
+        assert!(to_acp_prompt(&req, all).is_ok());
     }
 
     /// `execute` turns an unmapped part into `MediaUnsupported` (a skip with
