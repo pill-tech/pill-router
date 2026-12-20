@@ -3974,7 +3974,8 @@ pre.snippet {
   background: transparent;
 }
 .am-list:focus-visible .am-opt[data-active] {
-  box-shadow: inset 0 0 0 2px var(--sig);
+  outline: 2px solid var(--tx);
+  outline-offset: -2px;
 }
 .am-box {
   flex: none;

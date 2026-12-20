@@ -15,14 +15,17 @@ vi.mock("@ui-sdk/react/toast", async (orig) => ({ ...(await orig<object>()), toa
 
 const JARGON = /\b(ACP|SSE|SQLite|TOML|PKCE|CSRF|SSRF|mutex)\b/
 
-let calls: Call[]
+let calls: Call[] = []
 beforeEach(() => {
   vi.clearAllMocks()
   window.history.replaceState(null, "", "/routes")
 })
-afterEach(() => {
+afterEach(async () => {
   vi.unstubAllGlobals()
   window.history.replaceState(null, "", "/")
+  // Routes a test created leave the shared demo, so the next test starts from the same routes.
+  for (const c of calls) if (c.method === "PUT" && c.url.startsWith("/api/models/")) await demoFetch("DELETE", c.url).catch(() => {})
+  calls = []
 })
 
 const prov = (id: string, name = id, aliases: Record<string, string> = {}): ApiProvider => ({ id, name, model_aliases: aliases, enabled: true }) as unknown as ApiProvider
@@ -225,8 +228,6 @@ describe("Add models dialog", () => {
     expect(puts().map((c) => c.url)).toEqual(["/api/models/deepseek%2Fdeepseek-v4.1-pro", "/api/models/qwen%2Fqwen-4-coder"])
     expect(puts()[0]!.body).toMatchObject({ efforts: ["low", "medium", "high"], default_effort: "medium", provider_upstream_models: { openrouter: "deepseek/deepseek-v4.1-pro" } })
     await waitFor(() => expect(screen.queryByRole("dialog", { name: "Add models" })).toBeNull())
-    await demoFetch("DELETE", "/api/models/deepseek%2Fdeepseek-v4.1-pro")
-    await demoFetch("DELETE", "/api/models/qwen%2Fqwen-4-coder")
   })
 
   test("keyboard: down into the list, arrows move, Space picks, up out to the search, Enter adds", async () => {
@@ -252,9 +253,9 @@ describe("Add models dialog", () => {
     expect(document.activeElement).toBe(search)
     await user.click(list)
     await user.keyboard("{Enter}")
-    await waitFor(() => expect(puts()).toHaveLength(1))
-    expect(toastMock).toHaveBeenCalledWith("Route created", undefined)
-    await demoFetch("DELETE", puts()[0]!.url)
+    await waitFor(() => expect(toastMock).toHaveBeenCalledWith("Route created", undefined))
+    expect(puts().map((c) => c.url)).toEqual(["/api/models/deepseek%2Fdeepseek-v4.1-pro"])
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Add models" })).toBeNull())
   })
 
   test("Escape closes it without adding anything", async () => {
@@ -290,7 +291,6 @@ describe("Add models dialog", () => {
     await user.type(search, "v4.1 pro")
     expect(option(dlg, /deepseek\/deepseek-v4\.1-pro/)).toHaveAttribute("aria-disabled", "true")
     expect(screen.getByRole("dialog", { name: "Add models" })).toBe(dlg)
-    await demoFetch("DELETE", "/api/models/deepseek%2Fdeepseek-v4.1-pro")
   })
 
   test("one API failing never blocks the others; each refreshes on its own", async () => {
@@ -303,7 +303,7 @@ describe("Add models dialog", () => {
     expect(await within(dlg).findByText("OpenRouter: Its key was rejected.", undefined, { timeout: 5000 })).toBeInTheDocument()
     expect(await within(dlg).findByText("OpenAI API can't list its models here.")).toBeInTheDocument()
     const list = await listbox(dlg)
-    expect(within(list).getByRole("option", { name: /claude-haiku-5/ })).toBeInTheDocument()
+    expect(within(list).getByRole("option", { name: /^claude-haiku-5 / })).toBeInTheDocument()
     expect(dlg.textContent).not.toMatch(JARGON)
     await user.click(within(dlg).getByRole("button", { name: "Refresh models from OpenRouter" }))
     await waitFor(() => expect(modelLists().map((c) => c.url)).toContain("/api/providers/openrouter/models?refresh=1"))
