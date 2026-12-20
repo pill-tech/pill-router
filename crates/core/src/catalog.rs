@@ -451,9 +451,12 @@ pub const HARNESS_SPEED_REFUSAL_SECS: i64 = 30 * 60;
 #[derive(Debug, Default)]
 pub struct HarnessSpeedBoard {
     map: RwLock<HashMap<(String, String), HarnessSpeeds>>,
-    /// (account, route) -> (slowest speed refused, until when).
-    refusals: RwLock<HashMap<(String, String), (String, DateTime<Utc>)>>,
+    refusals: RwLock<HashMap<(String, String), SpeedRefusal>>,
 }
+
+/// A harness's noted refusal for one (account, route): the slowest speed
+/// it refused, and until when the note holds.
+type SpeedRefusal = (String, DateTime<Utc>);
 
 impl HarnessSpeedBoard {
     pub fn new() -> Self {
