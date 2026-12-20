@@ -47,11 +47,13 @@ describe("Routes: an explicit route whose tier asks for a model no account offer
     const tiers = await screen.findByRole("list", { name: "Tiers for claude-opus-5-5" }, { timeout: 5000 })
     const steps = within(tiers).getAllByRole("listitem")
     expect(steps).toHaveLength(route.tiers.length)
+    const [first, second] = steps as [HTMLElement, HTMLElement]
     const notes = within(tiers).getAllByRole("note")
     expect(notes).toHaveLength(1)
-    expect(steps[1]).toContainElement(notes[0])
-    expect(notes[0]).toHaveTextContent("gemini-9-flash-high")
-    expect(within(steps[0]).queryByRole("note")).toBeNull()
+    const note = notes[0] as HTMLElement
+    expect(second).toContainElement(note)
+    expect(note).toHaveTextContent("gemini-9-flash-high")
+    expect(within(first).queryByRole("note")).toBeNull()
     // Still editable like any other route.
     expect(screen.getByRole("button", { name: "Edit" })).toBeInTheDocument()
   })
