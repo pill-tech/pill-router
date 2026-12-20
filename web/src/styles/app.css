@@ -1638,6 +1638,23 @@ textarea.input {
   overflow-wrap: anywhere;
 }
 
+/* A tier's model no account offers: an ink dot (a warning, never Signal), flush with the tier title. */
+.tier-warn {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+  margin-top: 6px;
+  font-size: 13px;
+  line-height: 18px;
+  color: var(--mu);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.tier-warn .mono {
+  color: var(--tx);
+}
+
 /* Quiet facts under the model picker: start-aligned with it, wrapping on phones. */
 .route-meta {
   display: flex;

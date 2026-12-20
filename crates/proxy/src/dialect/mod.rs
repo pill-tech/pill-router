@@ -139,6 +139,12 @@ pub fn build_request(
     req: &CanonicalRequest,
     upstream_model: &str,
 ) -> Result<Value, BuildError> {
+    // A Responses stored prompt (`prompt`) has no form on any other wire:
+    // the router never plans such a target ([`MediaShape::template`]), and
+    // a build for one is refused, never sent without the template.
+    if upstream != ApiDialect::OpenaiResponses && has_stored_prompt(req) {
+        return Err(BuildError::Invalid(STORED_PROMPT_RESPONSES_ONLY.into()));
+    }
     let mut v = match upstream {
         ApiDialect::AnthropicMessages => anthropic::build_request(req, upstream_model)?,
         ApiDialect::OpenaiChat => openai_chat::build_request(req, upstream_model)?,
@@ -281,16 +287,20 @@ pub struct MediaShape {
     pub file_ids: FileProviderSet,
     /// Base64-decoded size of every inline media payload, images included.
     pub inline_bytes: u64,
+    /// A Responses stored prompt (`prompt`, non-null): only a Responses API
+    /// provider keeps it ([`crate::media::template_ok`]), so no other
+    /// target is planned and the template is never dropped.
+    pub template: bool,
 }
 
 /// The pre-W2 name of [`MediaShape`].
 pub type MediaScan = MediaShape;
 
 impl MediaShape {
-    /// Whether the request carries any media at all (a file id or an
-    /// opaque part counts).
+    /// Whether the request carries any media at all (a file id, an opaque
+    /// part or a stored prompt counts).
     pub fn is_empty(&self) -> bool {
-        self.kinds.media().is_empty() && !self.opaque && self.file_ids.is_empty()
+        self.kinds.media().is_empty() && !self.opaque && self.file_ids.is_empty() && !self.template
     }
 
     /// Whether some part reaches a same-dialect passthrough target only
@@ -320,14 +330,16 @@ pub fn media_kinds(client: ApiDialect, body: &Value) -> MediaSet {
 ///   `system` or `developer` message's parts are nested)
 /// - responses: `input_image`, `input_file`, `input_audio` (inside a
 ///   `function_call_output`'s `output` or a `system` / `developer`
-///   message: nested)
+///   message: nested; a stored prompt's `prompt.variables` values, or
+///   arrays of them: nested and opaque, and the `prompt` itself marks the
+///   shape a [`MediaShape::template`])
 /// - anthropic: `image`, `document` (inside a `tool_result` or the
 ///   top-level `system`: nested)
+/// - gemini: `inlineData` / `fileData`, classified by MIME type
 ///
 /// Nested parts are those the parsers flatten to text (tool results and
 /// system content), so a translation would lose them: passthrough only
 /// (ruling W2-R2).
-/// - gemini: `inlineData` / `fileData`, classified by MIME type
 ///
 /// Files are classified by their MIME type, else their file name's
 /// extension, else as a plain `file`; a file container (chat `file`,
@@ -357,6 +369,10 @@ pub fn scan_media(client: ApiDialect, body: &Value) -> MediaShape {
         ApiDialect::OpenaiResponses => {
             for item in arr(body.get("input")) {
                 scan_responses_item(item, &mut s);
+            }
+            if let Some(prompt) = stored_prompt(body.get("prompt")) {
+                s.template = true;
+                scan_prompt_variables(prompt, &mut s);
             }
         }
         ApiDialect::GeminiNative => {
@@ -563,6 +579,57 @@ fn scan_responses_item(item: &Value, s: &mut MediaShape) {
     }
     for part in arr(item.get("output")) {
         scan_responses_part(part, s, true);
+    }
+}
+
+/// A Responses request's stored prompt: its `prompt` field unless absent
+/// or null (a null one is no template, and is dropped like any null). The
+/// one test [`scan_media`], [`build_request`] and the ACP harness share.
+pub(crate) fn stored_prompt(prompt: Option<&Value>) -> Option<&Value> {
+    prompt.filter(|p| !p.is_null())
+}
+
+/// Whether parsed request `req` holds a Responses stored prompt
+/// ([`stored_prompt`]), which no wire but Responses has a form for: a
+/// build for another wire ([`build_request`]) or an ACP harness refuses it
+/// with [`STORED_PROMPT_RESPONSES_ONLY`] rather than drop it.
+pub fn has_stored_prompt(req: &CanonicalRequest) -> bool {
+    req.origin == Some(ApiDialect::OpenaiResponses)
+        && stored_prompt(req.extra.get("prompt")).is_some()
+}
+
+/// The refusal of a stored prompt off the Responses wire ([`has_stored_prompt`]).
+pub const STORED_PROMPT_RESPONSES_ONLY: &str =
+    "a stored prompt (`prompt`) can only be sent on the OpenAI Responses wire";
+
+/// A stored prompt's `variables`: values may be `input_image` /
+/// `input_file` / `input_audio` parts, or arrays of them (one level), that
+/// only the upstream's template places. They are counted (kinds, inline
+/// bytes, file ids) as nested parts, and have no canonical form, so any
+/// one makes the shape opaque (passthrough only). A `prompt` or
+/// `variables` that is not an object is opaque too: its contents are
+/// unknown.
+fn scan_prompt_variables(prompt: &Value, s: &mut MediaShape) {
+    let vars = match prompt.as_object().map(|p| p.get("variables")) {
+        Some(None | Some(Value::Null)) => return,
+        Some(Some(Value::Object(vars))) => vars,
+        _ => {
+            s.opaque = true;
+            return;
+        }
+    };
+    let parts = vars.values().flat_map(|v| match v {
+        Value::Array(a) => a.iter(),
+        v => std::slice::from_ref(v).iter(),
+    });
+    for part in parts {
+        if matches!(
+            str_at(part, "type"),
+            Some("input_image" | "input_file" | "input_audio")
+        ) {
+            s.opaque = true;
+            scan_responses_part(part, s, true);
+        }
     }
 }
 

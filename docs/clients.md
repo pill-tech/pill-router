@@ -562,6 +562,17 @@ stays true through a cooldown. `wires` lists the HTTP APIs that accept client-si
 model, plus `antigravity_grant` when you can lease an Antigravity token for it.
 When the router knows them, `efforts` lists the reasoning efforts a model accepts (lowest first)
 and `default_effort` the provider's default; both are left out otherwise.
+`speeds` lists the speed tiers a model runs at (slowest first: `flex`, `standard`, `fast`,
+`ultrafast`), and `default_speed` is the default of the upstream's own client. The router never
+applies it: a request that names no speed runs at standard. Both are left out when the router
+knows nothing about the model's speeds.
+To ask for a speed, use your API's own field: OpenAI chat and Responses `service_tier`
+(`priority` or `fast`, `flex`, `default` or `standard`, `ultrafast`) or Anthropic `speed`
+(`"fast"`). The router maps the speed onto whichever upstream serves the request. Where that
+upstream can't run it, the request runs at standard instead of failing. Every successful reply
+to a request that asked for a speed carries `x-pill-router-speed` with the speed it ran at.
+When that is slower than requested, it also carries
+`x-pill-router-route-switch-reason: speed_downgraded`.
 `input` says what a model takes besides text: `modalities` (for example `["text", "image"]`), the
 largest inline media one request may carry (`limits.inline_max_bytes`), and the same per tier.
 PDF, audio and video are only accepted where the router's config says a target takes them; a

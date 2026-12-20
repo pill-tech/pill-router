@@ -16,6 +16,7 @@ use pill_router_core::events::{
     summary_priority_changed,
 };
 use pill_router_core::grants::ConsumeMode;
+use pill_router_core::harness_offer::{UnlistedHarnessModel, unlisted_harness_models};
 use pill_router_core::routing::{ModelRoute, RouteTier, RoutingPriority, account_key};
 use pill_router_core::usage::{ERROR_ROLLUP_MAX_HOURS, UsageTotals};
 use pill_router_core::{ApiDialect, CoreError, SecretString, SubscriptionProvider};
@@ -573,6 +574,17 @@ impl ControlPlane {
             .ok_or_else(|| ControlError::NotFound(format!("model `{model}`")))?;
         let mut v = serde_json::to_value(&resolved.route)?;
         v["source"] = serde_json::to_value(&resolved.source)?;
+        if matches!(resolved.source, RouteSource::Explicit) {
+            // Warn only: an explicit route is operator intent and keeps
+            // routing as configured.
+            let rows = self.router.catalog().discovered();
+            let unlisted: Vec<UnlistedHarnessModel> =
+                unlisted_harness_models(&cfg, &rows, self.clock.now())
+                    .into_iter()
+                    .filter(|u| u.model == resolved.route.model)
+                    .collect();
+            v["unlisted_harness_models"] = serde_json::to_value(unlisted)?;
+        }
         Ok(v)
     }
 
@@ -594,6 +606,17 @@ impl ControlPlane {
             None => None,
             Some(Value::Null) => Some(None),
             Some(_) => Some(opt_arg(&args, "default_effort")?),
+        };
+        // Speed overrides, the same way: absent keeps, `null`/`[]` clears.
+        let speeds: Option<Vec<String>> = match args.get("speeds") {
+            None => None,
+            Some(Value::Null) => Some(Vec::new()),
+            Some(_) => opt_arg(&args, "speeds")?,
+        };
+        let default_speed: Option<Option<String>> = match args.get("default_speed") {
+            None => None,
+            Some(Value::Null) => Some(None),
+            Some(_) => Some(opt_arg(&args, "default_speed")?),
         };
         // Per API provider, the upstream model this route's name maps to
         // (`model_aliases[model]`), set in the same write as the route.
@@ -654,6 +677,20 @@ impl ControlPlane {
                     }
                 }),
             };
+            let speeds_given = speeds.is_some();
+            let speeds = speeds
+                .or_else(|| existing.map(|m| m.speeds.clone()))
+                .unwrap_or_default();
+            let default_speed = match default_speed {
+                Some(d) => d,
+                None => existing.and_then(|m| m.default_speed.clone()).filter(|d| {
+                    if speeds_given {
+                        speeds.contains(d)
+                    } else {
+                        speeds.is_empty() || speeds.contains(d)
+                    }
+                }),
+            };
             // Not edited here: kept from the route being replaced.
             let input_modalities = existing.and_then(|m| m.input_modalities.clone());
             let route = ModelRoute {
@@ -662,6 +699,8 @@ impl ControlPlane {
                 image_generation,
                 efforts,
                 default_effort,
+                speeds,
+                default_speed,
                 input_modalities,
                 tiers,
             };

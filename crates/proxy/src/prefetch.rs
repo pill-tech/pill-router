@@ -815,11 +815,23 @@ mod tests {
             Ok(1)
         );
         assert_eq!(memo.attempt_bytes(), 90);
-        // ... and then a further fetch over the cap is a size error.
+        // A fresh attempt that inlines both counts the reused video once:
+        // 20 inline + 90 leaves room under a 200-byte cap, so the PDF fetch
+        // is tried (and refused for its address, not its size) ...
+        memo.begin_attempt();
+        let r = f
+            .inline_media(&mut req(), &mut memo, |_| true, 200, 20)
+            .await;
+        assert!(matches!(r, Err(PrefetchError::PrivateAddress(_))), "{r:?}");
+        assert_eq!(memo.attempt_bytes(), 90);
+        // ... while under a 100-byte cap the same 110 bytes leave no room
+        // for the PDF: a size error, before any fetch.
+        memo.begin_attempt();
         let r = f
             .inline_media(&mut req(), &mut memo, |_| true, 100, 20)
             .await;
         assert!(r.as_ref().is_err_and(PrefetchError::is_too_large), "{r:?}");
+        assert_eq!(memo.attempt_bytes(), 90);
     }
 
     fn one_image(url: &str) -> CanonicalRequest {

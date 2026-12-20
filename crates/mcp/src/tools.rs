@@ -240,7 +240,7 @@ pub const TOOLS: &[ToolDef] = &[
     },
     ToolDef {
         name: "model_route_set",
-        description: "Create or replace a canonical model route (ordered tiers and per-tier strategy). Omitted `efforts` / `default_effort` keep the route's current values; `null` or `[]` clears them. Optional `provider_upstream_models` sets, in the same write, the upstream model each named API provider sends for this route (`null`, blank or the route's own name removes the mapping); providers left out keep theirs.",
+        description: "Create or replace a canonical model route (ordered tiers and per-tier strategy). Omitted `efforts` / `default_effort` and `speeds` / `default_speed` keep the route's current values; `null` or `[]` clears them. `speeds` are canonical speed tiers (`flex`, `standard`, `fast`, `ultrafast`); `[\"standard\"]` marks a route known to run at standard only. Optional `provider_upstream_models` sets, in the same write, the upstream model each named API provider sends for this route (`null`, blank or the route's own name removes the mapping); providers left out keep theirs.",
         admin: true,
         schema: || {
             json!({"type": "object", "required": ["model", "tiers"], "properties": {
@@ -249,6 +249,8 @@ pub const TOOLS: &[ToolDef] = &[
                 "image_generation": {"type": "boolean"},
                 "efforts": {"type": ["array", "null"], "items": {"type": "string", "pattern": "^[a-z0-9_-]{1,32}$"}},
                 "default_effort": {"type": ["string", "null"], "pattern": "^[a-z0-9_-]{1,32}$"},
+                "speeds": {"type": ["array", "null"], "items": {"type": "string", "enum": ["flex", "standard", "fast", "ultrafast"]}},
+                "default_speed": {"type": ["string", "null"], "enum": ["flex", "standard", "fast", "ultrafast", null]},
                 "provider_upstream_models": {"type": "object", "additionalProperties": {"type": ["string", "null"]}},
                 "tiers": {"type": "array", "minItems": 1, "items": tier_schema()}
             }})

@@ -55,7 +55,8 @@ use futures::future::BoxFuture;
 use pill_router_core::AccountConfig;
 use pill_router_core::SubscriptionProvider;
 use pill_router_core::account_health::{ProbeErrorClass, ProbeResult, classify_probe_error_for};
-use pill_router_core::catalog::{CANONICAL_EFFORTS, discovered_model_id_ok, effort_base};
+pub use pill_router_core::catalog::model_base;
+use pill_router_core::catalog::{discovered_model_id_ok, lists_model};
 use serde_json::{Value, json};
 
 use crate::error::AcpError;
@@ -99,18 +100,6 @@ pub fn probe_rank(provider: SubscriptionProvider, model: &str) -> usize {
         .iter()
         .position(|p| m.contains(p))
         .unwrap_or(prefs.len())
-}
-
-/// `model`'s base model, lowercase: without an effort as a `/<effort>`
-/// suffix (one entry per effort) or a `-<effort>` suffix (the Antigravity
-/// variant form, see [`effort_base`]).
-pub fn model_base(model: &str) -> String {
-    let id = model.trim().to_ascii_lowercase();
-    let id = match id.rsplit_once('/') {
-        Some((m, e)) if !m.is_empty() && CANONICAL_EFFORTS.contains(&e) => m,
-        _ => id.as_str(),
-    };
-    effort_base(id).to_string()
 }
 
 /// `models` in order, the first of each base model ([`model_base`]) ahead
@@ -280,18 +269,13 @@ pub fn current_model(created: &Value) -> Option<String> {
         .or_else(|| named(created.pointer("/models/currentModelId")))
 }
 
-/// Whether `advertised` offers `model`: the same id (ignoring case), also
-/// when either side carries an effort, as a `/<effort>` suffix (one entry
-/// per effort) or a `-<effort>` suffix (the Antigravity variant form, see
-/// [`effort_base`]): a session listing the bare `gemini-4-neon` (effort set
-/// apart) offers `gemini-4-neon-low`.
+/// Whether `advertised` offers `model` (the shared rule, see
+/// [`lists_model`]): the same id (ignoring case), also when either side
+/// carries an effort, as a `/<effort>` suffix (one entry per effort) or a
+/// `-<effort>` suffix (the Antigravity variant form): a session listing
+/// the bare `gemini-4-neon` (effort set apart) offers `gemini-4-neon-low`.
 pub fn offers(advertised: &[String], model: &str) -> bool {
-    let base = model_base(model);
-    let model = model.trim();
-    advertised.iter().any(|a| {
-        let a = a.trim();
-        a.eq_ignore_ascii_case(model) || model_base(a) == base
-    })
+    lists_model(advertised.iter().map(String::as_str), model)
 }
 
 /// Whether a failed step's error says the model is not available, so the

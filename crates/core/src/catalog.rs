@@ -317,6 +317,33 @@ pub fn effort_base(model: &str) -> &str {
         .unwrap_or(model)
 }
 
+/// `model`'s base model, lowercase: without an effort as a `/<effort>`
+/// suffix (one entry per effort, one of [`CANONICAL_EFFORTS`]) or a
+/// `-<effort>` suffix (the Antigravity variant form, see [`effort_base`]).
+pub fn model_base(model: &str) -> String {
+    let id = model.trim().to_ascii_lowercase();
+    let id = match id.rsplit_once('/') {
+        Some((m, e)) if !m.is_empty() && CANONICAL_EFFORTS.contains(&e) => m,
+        _ => id.as_str(),
+    };
+    effort_base(id).to_string()
+}
+
+/// Whether a model list (`listed`) offers `model`: the same id (ignoring
+/// case and surrounding blanks), or the same [`model_base`], so either side
+/// may carry an effort as a `/<effort>` or `-<effort>` suffix: a list
+/// naming the bare `gemini-4-neon` offers `gemini-4-neon-low`, and one
+/// naming `gpt-x` (efforts folded apart) offers `gpt-x/high`. Aliases a
+/// harness accepts without listing them are not resolved.
+pub fn lists_model<'a>(listed: impl IntoIterator<Item = &'a str>, model: &str) -> bool {
+    let base = model_base(model);
+    let model = model.trim();
+    listed.into_iter().any(|a| {
+        let a = a.trim();
+        a.eq_ignore_ascii_case(model) || model_base(a) == base
+    })
+}
+
 /// Canonical speed (service tier) order, slowest first. A provider's own
 /// tier names map onto these; anything else is dropped.
 pub const CANONICAL_SPEEDS: [&str; 4] = ["flex", "standard", "fast", "ultrafast"];
@@ -907,6 +934,8 @@ impl ModelCatalog {
                 image_generation: false,
                 efforts: Vec::new(),
                 default_effort: None,
+                speeds: Vec::new(),
+                default_speed: None,
                 input_modalities: None,
                 tiers: vec![subscription_tier(b.provider, model)],
             },
@@ -1120,6 +1149,36 @@ impl ModelCatalog {
         (efforts, default_effort)
     }
 
+    /// The speed tiers subscription account `account_id` advertises for a
+    /// model listed under any of `ids` (the route id, as the account is sent
+    /// it): the first fresh row of that account, in `ids` order, that lists
+    /// speeds, with its default. `None` when the catalog is off
+    /// or no fresh row of the account lists any (unknown, never "standard
+    /// only").
+    pub fn account_speeds(
+        &self,
+        cfg: &RouterConfig,
+        account_id: &str,
+        ids: &[&str],
+        now: DateTime<Utc>,
+    ) -> Option<(Vec<SpeedTier>, Option<String>)> {
+        if !cfg.catalog.enabled {
+            return None;
+        }
+        let cutoff = stale_cutoff(cfg, now);
+        let g = self.discovered.read();
+        ids.iter()
+            .filter(|id| !id.is_empty())
+            .filter_map(|id| g.get(*id))
+            .flat_map(|rows| merged_rows(rows, cutoff))
+            .find(|r| {
+                r.source_kind == DiscoveredSourceKind::Subscription
+                    && r.source_id == account_id
+                    && !r.speeds.is_empty()
+            })
+            .map(|r| (r.speeds, r.default_speed))
+    }
+
     /// How many distinct models are discovered (any freshness).
     pub fn discovered_model_count(&self) -> usize {
         self.discovered.read().len()
@@ -1286,6 +1345,8 @@ fn custom_wildcard_route(w: &WildcardRoute, model: &str) -> ResolvedRoute {
             image_generation: w.image_generation,
             efforts: Vec::new(),
             default_effort: None,
+            speeds: Vec::new(),
+            default_speed: None,
             input_modalities: None,
             tiers,
         },
@@ -1358,6 +1419,8 @@ fn discovered_route(
                 image_generation: sub_image,
                 efforts: Vec::new(),
                 default_effort: None,
+                speeds: Vec::new(),
+                default_speed: None,
                 input_modalities: None,
                 tiers,
             },
@@ -1394,6 +1457,8 @@ fn discovered_route(
             image_generation,
             efforts: Vec::new(),
             default_effort: None,
+            speeds: Vec::new(),
+            default_speed: None,
             input_modalities: None,
             tiers: vec![RouteTier {
                 name: None,
@@ -1422,6 +1487,19 @@ mod tests {
         assert_eq!(effort_base("gemini-4-neon"), "gemini-4-neon");
         assert_eq!(effort_base("high"), "high");
         assert_eq!(effort_base("gemini-4-neonhigh"), "gemini-4-neonhigh");
+    }
+
+    #[test]
+    fn model_base_drops_either_effort_form_and_case() {
+        assert_eq!(model_base(" GPT-X/High "), "gpt-x");
+        assert_eq!(model_base("gemini-4-neon-xhigh"), "gemini-4-neon");
+        assert_eq!(model_base("gpt-x/persistent"), "gpt-x");
+        assert_eq!(model_base("org/model"), "org/model");
+        assert_eq!(model_base("/high"), "/high");
+        assert!(lists_model(["gpt-x"], "gpt-x/high"));
+        assert!(lists_model(["gemini-4-neon-low"], "Gemini-4-Neon"));
+        assert!(!lists_model(["gemini-4-neon"], "gemini-4-neonhigh"));
+        assert!(!lists_model(std::iter::empty(), "gpt-x"));
     }
 
     fn t0() -> DateTime<Utc> {

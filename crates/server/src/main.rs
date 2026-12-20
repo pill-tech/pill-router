@@ -216,12 +216,7 @@ async fn main() -> anyhow::Result<()> {
                 println!("{}", serde_json::to_string_pretty(&checks)?);
             } else {
                 for c in &checks {
-                    println!(
-                        "{} {:<22} {}",
-                        if c.ok { "ok  " } else { "FAIL" },
-                        c.name,
-                        c.detail
-                    );
+                    println!("{} {:<22} {}", doctor::status_label(c), c.name, c.detail);
                 }
             }
             if checks.iter().all(|c| c.ok) {

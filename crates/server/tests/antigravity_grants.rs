@@ -1092,6 +1092,8 @@ async fn image_only_keys_get_no_grant() {
                 image_generation: true,
                 efforts: Vec::new(),
                 default_effort: None,
+                speeds: Vec::new(),
+                default_speed: None,
                 input_modalities: None,
                 tiers: vec![RouteTier {
                     name: None,
@@ -2921,6 +2923,84 @@ async fn operator_catalog_views_name_sources_and_wildcards() {
             .await
             .unwrap();
     assert_eq!(r["source"]["kind"], "explicit");
+}
+
+#[tokio::test]
+async fn an_explicit_route_names_a_harness_model_no_member_lists_without_changing_it() {
+    let h = harness_with(
+        &["ag-a", "ag-b"],
+        r#"
+[[models]]
+model = "flash-high"
+[[models.tiers]]
+target = { kind = "subscription_pool", provider = "antigravity", harness_model = "gemini-9-flash-high" }
+"#,
+    )
+    .await;
+    let get = |model: &'static str| {
+        let c = h.s.control.clone();
+        async move { c.model_route_get(json!({"model": model})).await.unwrap() }
+    };
+    // No fresh lists yet: nothing can be concluded, so nothing is said.
+    assert_eq!(
+        get("flash-high").await["unlisted_harness_models"],
+        json!([])
+    );
+
+    let now = h.s.pool.now();
+    let at = |account: &str, model: &str| {
+        let mut r = discovered_on(account, model);
+        r.first_seen_at = now;
+        r.last_seen_at = now;
+        r
+    };
+    h.s.pool
+        .catalog()
+        .upsert_models([at("ag-a", "gemini-9-pro")]);
+    let r = get("flash-high").await;
+    assert_eq!(
+        r["unlisted_harness_models"],
+        json!([{
+            "model": "flash-high",
+            "tier": 0,
+            "provider": "antigravity",
+            "harness_model": "gemini-9-flash-high",
+            "checked": 1,
+            "members": 2,
+        }])
+    );
+    // Warn only: the route keeps its tier and still plans.
+    assert_eq!(
+        r["tiers"][0]["target"]["harness_model"],
+        "gemini-9-flash-high"
+    );
+    let v = h.s.control.models_list().await.unwrap();
+    assert!(
+        v["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["model"] == "flash-high" && m["source"] == "explicit"),
+        "{v}"
+    );
+    // The other explicit route has no harness model to check.
+    assert_eq!(get(MODEL).await["unlisted_harness_models"], json!([]));
+
+    // One member listing it clears the warning.
+    h.s.pool
+        .catalog()
+        .upsert_models([at("ag-b", "gemini-9-flash-high")]);
+    assert_eq!(
+        get("flash-high").await["unlisted_harness_models"],
+        json!([])
+    );
+    // Discovered routes carry no such field.
+    assert!(
+        get("gemini-9-pro")
+            .await
+            .get("unlisted_harness_models")
+            .is_none()
+    );
 }
 
 #[tokio::test]

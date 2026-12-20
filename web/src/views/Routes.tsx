@@ -18,6 +18,7 @@ import type {
   RouteTestReport,
   RouteTier,
   Strategy,
+  UnlistedHarnessModel,
 } from "../api/types"
 import { Icon } from "../components/Icon"
 import { ModelPicker } from "../components/ModelPicker"
@@ -32,6 +33,7 @@ import {
   clamp,
   isLive,
   pct,
+  plural,
   providerName,
   skipReason,
   statusLabel,
@@ -139,6 +141,24 @@ export function TierMembers({ tier, model, accounts, providers }: { tier: RouteT
         )
       })}
     </>
+  )
+}
+
+/** A tier asking its accounts for a model none of them offers. A warning only: the route still routes as set. */
+export function UnlistedNote({ unlisted }: { unlisted: UnlistedHarnessModel }) {
+  return (
+    <div className="tier-warn" role="note">
+      <span className="tag tag-line">
+        <span className="dot" aria-hidden="true" />
+        Not offered
+      </span>
+      <span className="mono" translate="no">
+        {unlisted.harness_model}
+      </span>
+      <span>
+        {unlisted.checked} of {plural(unlisted.members, "account")} checked
+      </span>
+    </div>
   )
 }
 
@@ -1014,10 +1034,17 @@ export function Routes() {
                           onRemove={() => setDraft(tiers.filter((_, j) => j !== i))}
                         />
                       ) : (
-                        <div className="hd">
-                          <b>{tierTitle(t)}</b>
-                          <span className="mu">{strategyName[t.strategy]}</span>
-                        </div>
+                        <>
+                          <div className="hd">
+                            <b>{tierTitle(t)}</b>
+                            <span className="mu">{strategyName[t.strategy]}</span>
+                          </div>
+                          {(route.unlisted_harness_models ?? [])
+                            .filter((u) => u.tier === i)
+                            .map((u) => (
+                              <UnlistedNote key={u.harness_model} unlisted={u} />
+                            ))}
+                        </>
                       )}
                       <div className="mrows">
                         <TierMembers tier={t} model={route.model} accounts={accts} providers={provs} />
