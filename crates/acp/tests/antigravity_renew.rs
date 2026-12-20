@@ -870,6 +870,44 @@ async fn router_renews_between_turns_and_replays_history() {
 }
 
 #[tokio::test]
+async fn soft_renewal_failure_keeps_the_harness_across_turns() {
+    // Expired, and still valid but inside the refresh skew: either way the
+    // token endpoint's outage leaves the harness on the old token, and later
+    // turns reuse it instead of retiring and respawning it every turn.
+    for (access, expires_in) in [("expired-at", -600), ("expiring-at", 120)] {
+        let (base, mock) = token_mock().await;
+        *mock.reply.lock() = (503, json!({"error": "backend_error"}));
+        let e = ag_pool_env(&base, &["a1"]);
+        store_for(&e, "a1", access, expiring_in(expires_in));
+
+        let mut c = Client::new(e.router.clone());
+        let (sid, _) = c.new_session().await;
+        c.prompt(&sid, "first question").await.unwrap();
+        assert_eq!(chunk_texts(&c.drain())[0], "echo: first question");
+        assert_eq!(mock.posts.lock().len(), 1, "{access}: one renewal attempt");
+        assert_eq!(auth_token_of(&e, "a1"), access);
+        let first = e.harness.current("a1").expect("a live harness");
+        assert!(!first.token_expiring(), "{access}");
+
+        // Later turns, in the same session and a new one, run on it.
+        c.prompt(&sid, "second question").await.unwrap();
+        assert_eq!(chunk_texts(&c.drain())[0], "echo: second question");
+        let mut c2 = Client::new(e.router.clone());
+        let (sid2, _) = c2.new_session().await;
+        c2.prompt(&sid2, "third question").await.unwrap();
+        assert_eq!(chunk_texts(&c2.drain())[0], "echo: third question");
+
+        let now = e.harness.current("a1").expect("a live harness");
+        assert!(Arc::ptr_eq(&first, &now), "{access}: respawned");
+        assert!(first.is_alive());
+        assert!(!first.was_retired());
+        assert_eq!(spawns(&e, "a1"), 1, "{access}");
+        assert_eq!(mock.posts.lock().len(), 1, "{access}: renewed again");
+        assert_eq!(e.db.get_account("a1").unwrap().unwrap().status, "active");
+    }
+}
+
+#[tokio::test]
 async fn router_keeps_a_shared_harness_while_another_turn_runs_on_it() {
     let (base, mock) = token_mock().await;
     let e = ag_pool_env(&base, &["a1"]);
@@ -3533,11 +3571,7 @@ async fn pinned_rebind_after_token_expiry_reuses_its_own_slot_at_the_cap() {
             events
         })
     };
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while mock.posts.lock().is_empty() {
-        assert!(std::time::Instant::now() < deadline, "no renewal at spawn");
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
+    wait_until("the renewal at spawn", || !mock.posts.lock().is_empty()).await;
     long_lived(&mock, "fresh-at-2");
 
     // The expiring harness is retired before the turn and the pinned session
@@ -3556,11 +3590,10 @@ async fn pinned_rebind_after_token_expiry_reuses_its_own_slot_at_the_cap() {
     assert_eq!(spawns(&e, "a1"), 2);
     assert_eq!(mock.posts.lock().len(), 2);
     assert_eq!(auth_token_of(&e, "a1"), "fresh-at-2");
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while e.router.sessions_in_use("a1") != 0 {
-        assert!(std::time::Instant::now() < deadline, "slot never released");
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
+    wait_until("the session slot released", || {
+        e.router.sessions_in_use("a1") == 0
+    })
+    .await;
     assert!(
         !e.db
             .recent_errors(50)
