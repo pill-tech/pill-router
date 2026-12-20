@@ -124,7 +124,9 @@ pub struct ModelRoute {
     pub speeds: Vec<String>,
     /// The speed the upstream's own client defaults to, reported by
     /// `/v1/capabilities`. The router never applies it: a request naming no
-    /// speed runs at standard. Must be one of `speeds` when both are set.
+    /// speed is sent no speed (an HTTP upstream runs its own default, a
+    /// harness session as the harness starts it). Must be one of `speeds`
+    /// when both are set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_speed: Option<String>,
     /// Input modalities every target of this route is verified to take

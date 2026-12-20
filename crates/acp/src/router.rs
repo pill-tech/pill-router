@@ -659,8 +659,9 @@ struct RoutedSession {
     /// No interactive client (HTTP `/v1/*` bridge): agent->client requests are
     /// answered (cancelled) immediately so a prompt can never hang.
     headless: bool,
-    /// The canonical speed asked for, set on each harness session through
-    /// its `speed` config option (see [`crate::speed`]).
+    /// The canonical speed asked for, set on each `codex-acp` harness
+    /// session through its `speed` config option (see [`crate::speed`]);
+    /// other harnesses run at standard.
     speed: Option<&'static str>,
     /// The speed the current harness session runs at (when one was asked).
     speed_used: Mutex<Option<&'static str>>,
@@ -2282,6 +2283,10 @@ impl AcpRouter {
                     hm => hm,
                 },
             };
+            // Whether `created`'s config options are the routed model's: a
+            // legacy `session/set_model` answers without them, so the
+            // options read at `session/new` may be another model's.
+            let mut options_current = true;
             // Select the configured harness model; a harness that cannot
             // serve it fails over instead of silently using its default.
             if let Some(hm) = harness_model.clone() {
@@ -2326,6 +2331,7 @@ impl AcpRouter {
                                     && (e.code == codes::INVALID_PARAMS
                                         || e.code == codes::METHOD_NOT_FOUND) =>
                             {
+                                options_current = false;
                                 set_model().await.map(drop)
                             }
                             Err(e) => {
@@ -2335,7 +2341,10 @@ impl AcpRouter {
                         }
                     }
                     ModelSelect::SetModel { fallback_config_id } => match set_model().await {
-                        Ok(_) => Ok(()),
+                        Ok(_) => {
+                            options_current = false;
+                            Ok(())
+                        }
                         // No `session/set_model` (e.g. claude-agent-acp): try
                         // the advertised model option once with the same id.
                         Err(e) if limit(&e).is_none() && e.code == codes::METHOD_NOT_FOUND => {
@@ -2430,15 +2439,43 @@ impl AcpRouter {
                     .request(method, params, Some(Duration::from_secs(10)))
                     .await;
             }
-            // What the harness offers as a speed here (for
-            // `/v1/capabilities`), and the requested speed set through it.
+            // Speed is set only on codex-acp, whose set reply is the speed
+            // the turn runs at. claude-agent-acp's reply is not (a refused
+            // fast mode keeps the option on until the next init, with a
+            // notice), so Claude Code harness accounts run and report
+            // standard; Claude Code ACP speed is a separate follow-up (and
+            // would also need S2's `anthropic_fast_allowed` gate for speeds
+            // mapped from another wire).
+            let speed_capable = account.provider == SubscriptionProvider::Codex;
+            // What the harness offers as a speed here, for
+            // `/v1/capabilities`: only from options known to be the routed
+            // model's (none recorded otherwise, so it counts as standard).
             self.pool.harness_speeds().record(
                 &account.id,
                 &session.model,
-                crate::speed::offer(&created),
+                crate::speed::offer(&created).filter(|_| speed_capable && options_current),
             );
             if let Some(requested) = session.speed {
-                let used = apply_speed(&child, &child_sid, &created, requested).await;
+                let used = if speed_capable {
+                    match apply_speed(&child, &child_sid, &created, requested).await {
+                        Ok(used) => used,
+                        // No answer (timeout, lost harness): the set may
+                        // still land, so the session's speed is unknown.
+                        Err(e) => {
+                            self.note_failure(
+                                session,
+                                &account.id,
+                                "set_speed",
+                                &e,
+                                None,
+                                Some("harness failed to set the requested speed".into()),
+                            );
+                            continue;
+                        }
+                    }
+                } else {
+                    crate::speed::STANDARD
+                };
                 if used != requested {
                     tracing::info!(
                         model = %session.model,
@@ -3136,17 +3173,18 @@ impl AcpRouter {
 }
 
 /// Run a new harness session at `requested` through its `speed` config
-/// option ([`crate::speed::select`]), returning the speed it runs at. A
-/// refused or unanswered set leaves the session at the speed it started
-/// with (standard when that is unknown).
+/// option ([`crate::speed::select`]), returning the speed it runs at. A set
+/// the harness answers with an error leaves the session at the speed it
+/// started with (standard when that is unknown); a set it never answered
+/// (timeout, lost harness) is the error, as the speed is then unknown.
 async fn apply_speed(
     child: &AcpChild,
     child_sid: &str,
     created: &Value,
     requested: &'static str,
-) -> &'static str {
+) -> Result<&'static str, RpcError> {
     match crate::speed::select(created, requested) {
-        crate::speed::SpeedSelect::Keep(s) => s,
+        crate::speed::SpeedSelect::Keep(s) => Ok(s),
         crate::speed::SpeedSelect::Set {
             config_id,
             value,
@@ -3160,14 +3198,15 @@ async fn apply_speed(
             )
             .await
         {
-            Ok(v) => crate::speed::after_set(&v, speed),
-            Err(e) => {
+            Ok(v) => Ok(crate::speed::after_set(&v, speed)),
+            Err(e) if is_harness_answer(&e, child) => {
                 tracing::info!(
                     code = e.code,
                     "harness refused its speed option; the session keeps its own speed"
                 );
-                crate::speed::current_speed(created).unwrap_or(crate::speed::STANDARD)
+                Ok(crate::speed::current_speed(created).unwrap_or(crate::speed::STANDARD))
             }
+            Err(e) => Err(e),
         },
     }
 }

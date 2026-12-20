@@ -1,11 +1,13 @@
 //! Speed on harness sessions, through the ACP `speed` session config
 //! option category (ACP "Session Config Options": a `boolean` option where
 //! `true` is the faster setting, or a `select` listing speeds slowest
-//! first). `codex-acp` (2.8.0 and later) offers it as the `fast-mode`
-//! select (`off`, `fast`, `ultrafast`, each listed only when the model and
-//! plan offer it); `claude-agent-acp` (0.109.0 and later) as `fast`, an
-//! `off`/`on` select for clients without boolean options (this router) and
-//! only for models with fast mode.
+//! first). `codex-acp` offers it as `fast-mode`: from 2.8.0 a boolean (sent
+//! to a client without boolean options, as this router, as an `off`/`on`
+//! select), and from 2.16.0 an `off`/`fast`/`ultrafast` select (each value
+//! listed only when the model and plan offer it). The router sets it on
+//! `codex-acp` sessions only (see the bind in [`crate::router`]):
+//! `claude-agent-acp`'s `fast` option (0.109.0 and later) answers a set
+//! with the value asked for even when Claude Code then runs at standard.
 //!
 //! A requested canonical speed the option does not offer runs at standard;
 //! a session without the option runs as the harness starts it, reported as

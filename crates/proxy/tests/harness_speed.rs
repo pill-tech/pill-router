@@ -3,7 +3,8 @@
 //! own speed option and reports the speed the session runs at. The reply
 //! says that speed (`x-pill-router-speed`), with `speed_downgraded` when
 //! the harness could not run the one asked for, exactly as on the HTTP
-//! paths.
+//! paths. (Only codex-acp sessions are set a speed; the backend here
+//! stands in for one. The real wiring is `crates/server/tests/acp_speed.rs`.)
 
 mod common;
 
@@ -20,18 +21,18 @@ use pill_router_proxy::{
 use serde_json::{Value, json};
 use std::sync::Arc;
 
-const MODEL: &str = "claude-opus-5-5";
+const MODEL: &str = "gpt-5.5";
 const REASON: &str = "x-pill-router-route-switch-reason";
 
 const CONFIG: &str = r#"
     [[accounts]]
-    id = "cc"
-    provider = "claude_code"
+    id = "cx"
+    provider = "codex"
 
     [[models]]
-    model = "claude-opus-5-5"
+    model = "gpt-5.5"
     [[models.tiers]]
-    target = { kind = "subscription_pool", provider = "claude_code", accounts = ["cc"] }
+    target = { kind = "subscription_pool", provider = "codex", accounts = ["cx"] }
 "#;
 
 /// A harness backend whose session speed option offers `offers` (standard

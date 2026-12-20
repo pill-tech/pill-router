@@ -423,15 +423,18 @@ fn account_speeds(
                 TargetSpeeds::Unknown
             }
         }
-        // A harness: the speeds its session speed option offered for this
-        // route (forwarding works there); standard until one has shown it.
-        _ => state
+        // A codex-acp harness: the speeds its session speed option offered
+        // for this route (forwarding works there); standard until one has
+        // shown it.
+        SubscriptionProvider::Codex => state
             .router
             .harness_speeds()
             .get(&a.id, &m.model)
             .map_or(TargetSpeeds::StandardOnly, |h| {
                 TargetSpeeds::Known(h.speeds, h.default_speed)
             }),
+        // Other harnesses are never set a speed: they run at standard.
+        _ => TargetSpeeds::StandardOnly,
     }
 }
 
@@ -458,14 +461,14 @@ fn api_speeds(p: &pill_router_core::config::ApiProviderConfig, model: &str) -> T
 ///    plus fast for Claude Code HTTP OAuth accounts and Anthropic API
 ///    providers on a fast mode model
 ///    ([`anthropic_fast_mode`](crate::speed::anthropic_fast_mode)),
-///    intersected; a harness account counts with the speeds its harness's
-///    session speed option offered for the route (see
+///    intersected; a Codex harness account counts with the speeds its
+///    harness's session speed option offered for the route (see
 ///    [`HarnessSpeedBoard`](pill_router_core::catalog::HarnessSpeedBoard)).
 ///    Targets nothing is known about (OpenAI API providers, a Codex account
 ///    with no listing) do not narrow it. Targets that cannot carry a speed
-///    (Gemini, a harness that has shown no speed option) narrow it to
-///    standard; when they are the only targets known, the route is
-///    `["standard"]`. With no known target at all the speeds are unknown.
+///    (Gemini, other harnesses, a Codex harness that has shown no speed
+///    option) narrow it to standard; when they are the only targets known,
+///    the route is `["standard"]`. With no known target at all the speeds are unknown.
 ///
 /// An explicit `default_speed` applies when listed; else the first known
 /// target's default that survives the intersection, else `standard` when
@@ -1142,6 +1145,10 @@ id = "cc"
 provider = "claude_code"
 http_oauth_enabled = true
 
+[[accounts]]
+id = "cc-acp"
+provider = "claude_code"
+
 [[api_providers]]
 id = "oai"
 dialect = "openai_responses"
@@ -1201,6 +1208,11 @@ target = { kind = "subscription_pool", provider = "claude_code", accounts = ["cc
 model = "claude-other"
 [[models.tiers]]
 target = { kind = "subscription_pool", provider = "claude_code", accounts = ["cc"] }
+
+[[models]]
+model = "claude-acp"
+[[models.tiers]]
+target = { kind = "subscription_pool", provider = "claude_code", accounts = ["cc-acp"] }
 
 [[models]]
 model = "gemini-x"
@@ -1270,6 +1282,8 @@ target = { kind = "api_provider_pool", providers = ["gem"] }
             (v(&["standard", "fast"]), d("standard"))
         );
         assert_eq!(m("claude-other"), (Vec::new(), None));
+        // A Claude Code harness account is never set a speed.
+        assert_eq!(m("claude-acp"), (v(&["standard"]), d("standard")));
         let j = serde_json::to_value(&c).unwrap();
         let find = |id: &str| {
             j["models"]
@@ -1311,6 +1325,13 @@ target = { kind = "api_provider_pool", providers = ["gem"] }
             "claude-other",
             Some(offer(&["standard", "fast"], "standard")),
         );
+        // Only codex-acp is set a speed: an entry for a Claude Code harness
+        // account (never recorded by the bind) still counts as standard.
+        board.record(
+            "cc-acp",
+            "claude-acp",
+            Some(offer(&["standard", "fast"], "standard")),
+        );
         let c = capabilities(&s, None);
         let m = |id: &str| {
             let m = model(&c, id);
@@ -1324,6 +1345,7 @@ target = { kind = "api_provider_pool", providers = ["gem"] }
         assert_eq!(m("gpt-mixed"), (v(&["standard", "fast"]), d("fast")));
         // `cc` serves `claude-other` over HTTP OAuth, never a harness.
         assert_eq!(m("claude-other"), (Vec::new(), None));
+        assert_eq!(m("claude-acp"), (v(&["standard"]), d("standard")));
         // Only standard offered, or the option gone: back to standard.
         board.record("cx-acp", "gpt-acp", Some(offer(&["standard"], "standard")));
         board.record("cx-acp", "gpt-mixed", None);

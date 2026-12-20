@@ -89,7 +89,7 @@
 //! with its `currentValue` set to the value, and rejects values starting
 //! with `bad-` (on a `speed` category option, also every value while
 //! `mock-speed-refuse` exists; `mock-speed-ignore` answers without changing
-//! it). On the model option, `mock-set-config-option-error` (a JSON-RPC
+//! it, and `mock-speed-exit` exits without answering). On the model option, `mock-set-config-option-error` (a JSON-RPC
 //! error code) makes it fail with that code instead, and
 //! `mock-config-options-after-model` (JSON array) is returned as the
 //! result's `configOptions` in place of `mock-config-options`. Every request
@@ -901,6 +901,9 @@ fn main() {
                         o.get("id").and_then(Value::as_str) == Some(config_id.as_str())
                             && o.get("category").and_then(Value::as_str) == Some("speed")
                     });
+                if is_speed && flag_file("mock-speed-exit") {
+                    std::process::exit(1);
+                }
                 if value.starts_with("bad-") || (is_speed && flag_file("mock-speed-refuse")) {
                     send(
                         &mut out,

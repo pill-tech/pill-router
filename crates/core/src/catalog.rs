@@ -434,7 +434,9 @@ pub struct HarnessSpeeds {
 /// What each account's ACP harness offers as a session speed option, per
 /// route model. Recorded at every harness session bind (in memory only):
 /// a route is listed with harness speeds only once a session has shown
-/// the option, and a session without it removes the entry.
+/// the option, and a session without it removes the entry. Only `codex-acp`
+/// sessions record an offer (other harnesses are never set a speed), and
+/// only from options read for the routed model.
 #[derive(Debug, Default)]
 pub struct HarnessSpeedBoard {
     map: RwLock<HashMap<(String, String), HarnessSpeeds>>,
