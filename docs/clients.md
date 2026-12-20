@@ -564,8 +564,9 @@ When the router knows them, `efforts` lists the reasoning efforts a model accept
 and `default_effort` the provider's default; both are left out otherwise.
 `speeds` lists the speed tiers a model runs at (slowest first: `flex`, `standard`, `fast`,
 `ultrafast`), and `default_speed` is the default of the upstream's own client. The router never
-applies it: a request that names no speed runs at standard. Both are left out when the router
-knows nothing about the model's speeds.
+applies it: a request that names no speed is sent no speed, so it runs at the upstream's own
+default (a harness session runs at whatever speed the harness starts with). Both are left out
+when the router knows nothing about the model's speeds.
 To ask for a speed, use your API's own field: OpenAI chat and Responses `service_tier`
 (`priority` or `fast`, `flex`, `default` or `standard`, `ultrafast`) or Anthropic `speed`
 (`"fast"` or `"standard"`; `"flex"` and `"ultrafast"` too). The router maps the speed onto
