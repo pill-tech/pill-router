@@ -112,6 +112,7 @@ impl ControlPlane {
             "account_probe" => self.account_probe(args).await,
             "account_toggle" => self.account_toggle(args).await,
             "account_remove" => self.account_remove(args).await,
+            "account_model_lock_clear" => self.account_model_lock_clear(args).await,
             "quotas_summary" => self.quotas_summary().await,
             "quotas_forecast" => self.quotas_forecast(args).await,
             "resets_plan" => self.resets_plan().await,

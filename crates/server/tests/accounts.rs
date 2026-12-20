@@ -1035,6 +1035,197 @@ async fn listed_accounts_show_their_own_per_model_locks() {
     );
 }
 
+fn clear_model_lock(id: &str, body: Value) -> axum::http::Request<axum::body::Body> {
+    json_req(
+        "POST",
+        &format!("/api/accounts/{id}/model-locks/clear"),
+        body,
+        &[],
+    )
+}
+
+fn locked_models(account: &Value) -> Vec<String> {
+    account["model_locks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| l["model"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[tokio::test]
+async fn clearing_a_model_lock_lifts_only_that_pair_and_logs_once() {
+    use chrono::Duration;
+    use pill_router_core::events::{ActivityEventKind, ActivityQuery};
+    use pill_router_core::routing::{
+        HARNESS_MODEL_EXCLUDED, LockKind, account_key, account_model_key,
+    };
+    let h = harness().await;
+    add_account(&h, "cc-1b", "claude_code", "Prefix twin");
+    let locks = h.services.pool.locks();
+    let now = h.services.pool.now();
+    let plan = "plan does not include this model (model_not_supported)";
+    let hard = |key: &str, reason: &str| {
+        locks.observe_rejection(key, LockKind::Hard, now, now + Duration::hours(24), reason);
+    };
+    hard(
+        &account_model_key("cc-1", "model-x"),
+        HARNESS_MODEL_EXCLUDED,
+    );
+    hard(&account_model_key("cc-1", "model-y"), plan);
+    hard(
+        &account_model_key("cc-1b", "model-x"),
+        HARNESS_MODEL_EXCLUDED,
+    );
+    hard(&account_key("cc-1"), "EXHAUSTED:seven_day");
+    locks.observe_rejection(
+        &account_model_key("cc-1", "model-t"),
+        LockKind::Transient,
+        now,
+        now + Duration::minutes(5),
+        "529",
+    );
+    let catalog = h.services.pool.catalog();
+    catalog.record_negative("model-x", now, 300);
+    let control_events = || {
+        h.services
+            .db
+            .query_activity_events(&ActivityQuery {
+                kind: Some(ActivityEventKind::AccountControl),
+                ..Default::default()
+            })
+            .unwrap()
+            .events
+    };
+
+    // The learned exclusion on (cc-1, model-x) goes; nothing else does.
+    let r = send(
+        &h.app,
+        clear_model_lock("cc-1", json!({"model": " model-x "})),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.text);
+    assert_eq!(r.body["cleared"], true);
+    assert_eq!(r.body["model"], "model-x");
+    assert_eq!(locked_models(&r.body["account"]), ["model-t", "model-y"]);
+    assert_eq!(r.body["account"]["lock"]["reason"], "EXHAUSTED:seven_day");
+    assert_eq!(locked_models(&listed(&h, "cc-1b").await), ["model-x"]);
+    assert!(!catalog.is_negative("model-x", now));
+    let ev = control_events();
+    assert_eq!(ev.len(), 1);
+    assert_eq!(
+        ev[0].summary,
+        format!("{} can try model-x again", label_of(&h, "cc-1"))
+    );
+    assert_eq!(ev[0].account_id.as_deref(), Some("cc-1"));
+    let detail = ev[0].detail.as_ref().unwrap();
+    assert_eq!(detail["change"], "model_lock_cleared");
+    assert_eq!(detail["model"], "model-x");
+    assert_eq!(detail["reason"], HARNESS_MODEL_EXCLUDED);
+
+    // Nothing left on the pair: a no-op, no event. A transient lock is
+    // never cleared by hand.
+    for model in ["model-x", "model-t", "never-locked"] {
+        let r = send(&h.app, clear_model_lock("cc-1", json!({"model": model}))).await;
+        assert_eq!(r.status, 200, "{model}: {}", r.text);
+        assert_eq!(r.body["cleared"], false, "{model}");
+    }
+    assert_eq!(control_events().len(), 1);
+    assert_eq!(
+        locked_models(&listed(&h, "cc-1").await),
+        ["model-t", "model-y"]
+    );
+
+    // Refusals change nothing.
+    let r = send(
+        &h.app,
+        clear_model_lock("nope", json!({"model": "model-y"})),
+    )
+    .await;
+    assert_eq!(r.status, 404, "{}", r.text);
+    for body in [
+        json!({}),
+        json!({"model": "  "}),
+        json!({"model": "a\u{7}b"}),
+    ] {
+        let r = send(&h.app, clear_model_lock("cc-1", body.clone())).await;
+        assert_eq!(r.status, 400, "{body}: {}", r.text);
+    }
+    let long = "m".repeat(257);
+    let r = send(&h.app, clear_model_lock("cc-1", json!({"model": long}))).await;
+    assert_eq!(r.status, 400, "{}", r.text);
+    assert_eq!(
+        locked_models(&listed(&h, "cc-1").await),
+        ["model-t", "model-y"]
+    );
+
+    // MCP `account_model_lock_clear` does the same.
+    let r = mcp(
+        &h.app,
+        "tools/call",
+        json!({"name": "account_model_lock_clear",
+               "arguments": {"account_id": "cc-1", "model": "model-y"}}),
+        None,
+    )
+    .await;
+    assert_eq!(r.body["result"]["isError"], false, "{}", r.text);
+    let out = &r.body["result"]["structuredContent"];
+    assert_eq!(out["cleared"], true);
+    assert_eq!(locked_models(&out["account"]), ["model-t"]);
+    assert_eq!(control_events().len(), 2);
+    assert!(
+        h.services
+            .pool
+            .locks()
+            .get(&account_key("cc-1"), now)
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn clearing_an_ended_model_lock_clears_nothing() {
+    use chrono::Duration;
+    use pill_router_core::events::{ActivityEventKind, ActivityQuery};
+    use pill_router_core::routing::{HARNESS_MODEL_EXCLUDED, LockKind, account_model_key};
+    let h = harness().await;
+    let locks = h.services.pool.locks();
+    let now = h.services.pool.now();
+    // A hard lock whose `until` has passed: nothing sweeps it, so it is
+    // still in the table, but it no longer refuses the pair.
+    let key = account_model_key("cc-1", "model-x");
+    locks.observe_rejection(
+        &key,
+        LockKind::Hard,
+        now - Duration::hours(25),
+        now - Duration::hours(1),
+        HARNESS_MODEL_EXCLUDED,
+    );
+    assert!(locks.get(&key, now).is_none());
+    let catalog = h.services.pool.catalog();
+    catalog.record_negative("model-x", now, 300);
+
+    let r = send(
+        &h.app,
+        clear_model_lock("cc-1", json!({"model": "model-x"})),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.text);
+    assert_eq!(r.body["cleared"], false);
+    assert_eq!(locked_models(&r.body["account"]), Vec::<String>::new());
+    // No false event, and the cached miss stays.
+    let events = h
+        .services
+        .db
+        .query_activity_events(&ActivityQuery {
+            kind: Some(ActivityEventKind::AccountControl),
+            ..Default::default()
+        })
+        .unwrap()
+        .events;
+    assert_eq!(events.len(), 0);
+    assert!(catalog.is_negative("model-x", now));
+}
+
 #[tokio::test]
 async fn listed_accounts_show_email_and_pending_plan_but_the_data_plane_never_does() {
     use pill_router_acp::account_identity::{

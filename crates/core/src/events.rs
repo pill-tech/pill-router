@@ -555,6 +555,12 @@ pub fn summary_priority_changed(label: &str, priority: RoutingPriority) -> Strin
     }
 }
 
+/// An operator cleared the lock on one model of an account, so the router
+/// tries that pair again.
+pub fn summary_model_lock_cleared(label: &str, model: &str) -> String {
+    format!("{} can try {} again", trimmed(label), model.trim())
+}
+
 /// An operator turned an account on or off.
 pub fn summary_enabled_changed(label: &str, enabled: bool) -> String {
     if enabled {

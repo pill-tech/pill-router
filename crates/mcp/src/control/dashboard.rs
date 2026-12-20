@@ -16,7 +16,9 @@ use pill_router_core::quota::{
     ANTIGRAVITY_CLAUDE_GPT, ANTIGRAVITY_GEMINI, AccountQuota, PLAN_NOT_INCLUDED,
     antigravity_lane_of, is_workspace_plan_tier,
 };
-use pill_router_core::routing::{LockKind, PlannedTierKind, RetryAt, TierTarget, account_key};
+use pill_router_core::routing::{
+    HarnessRejection, LockKind, PlannedTierKind, RetryAt, TierTarget, account_key,
+};
 use pill_router_core::usage::{UsageRollup, UsageTotals, floor_hour};
 use pill_router_planner::{
     AccountCapacity, AccountState, ApiProviderSpend, Calibration, FamilyShares, ForecastOptions,
@@ -153,6 +155,15 @@ fn totals_json(t: &UsageTotals) -> Value {
     })
 }
 
+/// Whether a model lock `reason` keeps the account off the model until its
+/// plan or sign-in changes: a plan refusal ([`is_plan_exclusion_reason`]) or
+/// a learned model exclusion ([`HarnessRejection::Excluded`]). A short
+/// harness rejection or a limit is not one.
+pub(crate) fn is_model_exclusion_lock(reason: &str) -> bool {
+    is_plan_exclusion_reason(reason)
+        || HarnessRejection::of_reason(reason) == Some(HarnessRejection::Excluded)
+}
+
 impl ControlPlane {
     /// Account-wide locks active now (account id -> end).
     pub(crate) fn active_account_locks(&self) -> BTreeMap<String, DateTime<Utc>> {
@@ -213,8 +224,10 @@ impl ControlPlane {
     /// Hard locks on single models active now (account id -> canonical model
     /// -> lock), for the planner: an account locked on every model its
     /// provider is asked for serves none of that demand. A lock from a plan
-    /// that does not include the model is marked as such: the router re-arms
-    /// it on every try, so it never ends on its own.
+    /// that does not include the model, or a learned model exclusion (the
+    /// harness said this account cannot use it as signed in), is marked as
+    /// such ([`is_model_exclusion_lock`]): neither ends on its own, so the
+    /// planner never waits it out like an ordinary lock.
     pub(crate) fn hard_model_locks(&self) -> BTreeMap<String, BTreeMap<String, ModelLock>> {
         let cfg = self.config.current();
         let now = self.clock.now();
@@ -233,7 +246,7 @@ impl ControlPlane {
                         (!model.is_empty()).then(|| {
                             let lock = ModelLock {
                                 until: l.until,
-                                plan_excluded: is_plan_exclusion_reason(&l.reason),
+                                plan_excluded: is_model_exclusion_lock(&l.reason),
                             };
                             (model, lock)
                         })
@@ -998,6 +1011,27 @@ fn pooled_share(members: &[RouteMember<'_>], remaining: &HashMap<String, f64>) -
 mod tests {
     use super::*;
     use pill_router_planner::FamilyCapacity;
+
+    #[test]
+    fn model_exclusion_locks_are_plan_exclusions_for_the_planner() {
+        use pill_router_core::routing::{HARNESS_MODEL_EXCLUDED, HARNESS_MODEL_REJECTED};
+        use pill_router_proxy::canonical::{
+            MODEL_NOT_IN_ACCESSIBLE_CATALOG, plan_exclusion_reason,
+        };
+        assert!(is_model_exclusion_lock(HARNESS_MODEL_EXCLUDED));
+        assert!(is_model_exclusion_lock(&plan_exclusion_reason(
+            MODEL_NOT_IN_ACCESSIBLE_CATALOG
+        )));
+        // A short harness rejection, a limit or a missing model still ends.
+        for other in [
+            HARNESS_MODEL_REJECTED,
+            "EXHAUSTED:seven_day",
+            "upstream does not serve this model (model_not_found)",
+            "",
+        ] {
+            assert!(!is_model_exclusion_lock(other), "{other}");
+        }
+    }
 
     fn member(id: &str, provider: &str, quota_known: bool, state: &str) -> AccountCapacity {
         serde_json::from_value(json!({

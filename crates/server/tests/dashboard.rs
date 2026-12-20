@@ -1253,8 +1253,10 @@ async fn planner_input_holds_only_hard_locks_and_judges_fallback_per_provider() 
 }
 
 #[tokio::test]
-async fn planner_input_holds_hard_model_locks_and_marks_plan_exclusions() {
-    use pill_router_core::routing::{LockKind, account_key, account_model_key};
+async fn planner_input_holds_hard_model_locks_and_marks_plan_and_learned_exclusions() {
+    use pill_router_core::routing::{
+        HARNESS_MODEL_EXCLUDED, HARNESS_MODEL_REJECTED, LockKind, account_key, account_model_key,
+    };
     use pill_router_planner::ModelLock;
     use pill_router_proxy::canonical::{MODEL_NOT_IN_ACCESSIBLE_CATALOG, plan_exclusion_reason};
     use std::collections::BTreeMap;
@@ -1277,6 +1279,22 @@ async fn planner_input_holds_hard_model_locks_and_marks_plan_exclusions() {
         now,
         now + Duration::hours(3),
         "upstream does not serve this model (model_not_found)",
+    );
+    // The harness said this account cannot use one model as signed in (a
+    // learned exclusion), and briefly refused another.
+    locks.observe_rejection(
+        &account_model_key("cc-1", "model-d"),
+        LockKind::Hard,
+        now,
+        now + Duration::hours(24),
+        HARNESS_MODEL_EXCLUDED,
+    );
+    locks.observe_rejection(
+        &account_model_key("cc-1", "model-e"),
+        LockKind::Hard,
+        now,
+        now + Duration::minutes(5),
+        HARNESS_MODEL_REJECTED,
     );
     locks.observe_rejection(
         &account_model_key("cc-1", "model-c"),
@@ -1310,6 +1328,20 @@ async fn planner_input_holds_hard_model_locks_and_marks_plan_exclusions() {
                     "model-b".to_string(),
                     ModelLock {
                         until: now + Duration::hours(3),
+                        plan_excluded: false,
+                    },
+                ),
+                (
+                    "model-d".to_string(),
+                    ModelLock {
+                        until: now + Duration::hours(24),
+                        plan_excluded: true,
+                    },
+                ),
+                (
+                    "model-e".to_string(),
+                    ModelLock {
+                        until: now + Duration::minutes(5),
                         plan_excluded: false,
                     },
                 ),

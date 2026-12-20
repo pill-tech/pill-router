@@ -96,6 +96,10 @@ pub fn protected_routes(state: AdminState) -> axum::Router {
             post(account_health).get(account_health_get),
         )
         .route("/api/accounts/{id}/probe", post(account_probe))
+        .route(
+            "/api/accounts/{id}/model-locks/clear",
+            post(account_model_lock_clear),
+        )
         .route("/api/providers", get(providers).post(provider_create))
         .route(
             "/api/providers/{id}",
@@ -339,6 +343,22 @@ async fn account_probe(
     };
     body["account_id"] = json!(id);
     respond(s.control.account_probe(body).await)
+}
+
+/// Clear the lock on one model of the account (POST only, so the portal's
+/// CSRF guard applies). JSON body `{"model"}`, the name `model_locks[].model`
+/// shows; answers `{cleared, model, account}`.
+async fn account_model_lock_clear(
+    State(s): State<AdminState>,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    let mut body = match object_body(body) {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    body["account_id"] = json!(id);
+    respond(s.control.account_model_lock_clear(body).await)
 }
 
 /// A live health check changes state (it probes the provider), so it is
