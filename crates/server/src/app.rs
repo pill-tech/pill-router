@@ -1225,7 +1225,7 @@ mod tests {
         locks.clear(&account_key("c"));
         locks.clear_prefix(&format!("{}:", account_key("c")));
         assert!(before.clear_hard_lock(&account_key("d"), at));
-        // A sign-in or plan change lifts an exclusion.
+        // A plan change lifts an exclusion.
         assert_eq!(before.lift_exclusions("d"), 1);
         // (c) A transient lock still running at the restart.
         locks.observe_rejection(
