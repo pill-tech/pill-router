@@ -416,13 +416,7 @@ async fn a_rejected_tier_is_retried_once_at_standard_without_poisoning() {
     assert_eq!(header(&hd, REASON), Some(SPEED_DOWNGRADED));
     // One failure would open this breaker: the refused tier counted as none.
     assert_eq!(h.state.pool.breaker_state("oa", GPT), BreakerState::Closed);
-    let now = h.router.now();
-    assert!(
-        h.router
-            .locks()
-            .get(&format!("api:oa:{GPT}"), now)
-            .is_none()
-    );
+    assert!(!api_locked(&h, "oa", GPT));
 
     // A requested standard (sent as `default`) is never downgraded.
     let before = m.chat.count();
@@ -757,6 +751,15 @@ async fn an_enforced_tier_wins_and_is_never_retried_away() {
     );
 }
 
+/// Whether provider `p` is locked for `model`: a hard lock sits on the
+/// provider (`api:<p>`), a transient one on its model (`api:<p>:<model>`).
+fn api_locked(h: &Harness, p: &str, model: &str) -> bool {
+    let now = h.router.now();
+    let locks = h.router.locks();
+    locks.get(&format!("api:{p}"), now).is_some()
+        || locks.get(&format!("api:{p}:{model}"), now).is_some()
+}
+
 #[tokio::test]
 async fn a_rate_limited_speed_is_retried_once_at_standard_without_locking() {
     let m = mock().await;
@@ -773,14 +776,8 @@ async fn a_rate_limited_speed_is_retried_once_at_standard_without_locking() {
     assert!(bodies[1].get("service_tier").is_none());
     assert_eq!(header(&hd, HEADER_SPEED), Some("standard"));
     assert_eq!(header(&hd, REASON), Some(SPEED_DOWNGRADED));
-    let now = h.router.now();
     assert_eq!(h.state.pool.breaker_state("oa", GPT), BreakerState::Closed);
-    assert!(
-        h.router
-            .locks()
-            .get(&format!("api:oa:{GPT}"), now)
-            .is_none()
-    );
+    assert!(!api_locked(&h, "oa", GPT));
 
     // Anthropic: the retry drops `speed` and the beta the router added.
     let (st, hd, _) = h
@@ -797,12 +794,7 @@ async fn a_rate_limited_speed_is_retried_once_at_standard_without_locking() {
         h.state.pool.breaker_state("an", CLAUDE),
         BreakerState::Closed
     );
-    assert!(
-        h.router
-            .locks()
-            .get(&format!("api:an:{CLAUDE}"), now)
-            .is_none()
-    );
+    assert!(!api_locked(&h, "an", CLAUDE));
 
     // Standard is limited too: one retry, then the usual rejection.
     m.set(Mode::LimitAll);
@@ -813,13 +805,8 @@ async fn a_rate_limited_speed_is_retried_once_at_standard_without_locking() {
     assert_ne!(st, StatusCode::OK);
     assert_eq!(m.chat.count(), before + 2);
     assert!(hd.get(HEADER_SPEED).is_none());
-    let now = h.router.now();
     assert!(
-        h.state.pool.breaker_state("oa", GPT) == BreakerState::Open
-            || h.router
-                .locks()
-                .get(&format!("api:oa:{GPT}"), now)
-                .is_some(),
+        api_locked(&h, "oa", GPT),
         "the standard 429 is rejected as usual"
     );
 }
