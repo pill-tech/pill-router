@@ -883,7 +883,11 @@ async fn soft_renewal_failure_keeps_the_harness_across_turns() {
         let mut c = Client::new(e.router.clone());
         let (sid, _) = c.new_session().await;
         c.prompt(&sid, "first question").await.unwrap();
-        assert_eq!(chunk_texts(&c.drain())[0], "echo: first question");
+        assert_eq!(
+            chunk_texts(&c.drain())[0],
+            "echo: first question",
+            "{access}"
+        );
         assert_eq!(mock.posts.lock().len(), 1, "{access}: one renewal attempt");
         assert_eq!(auth_token_of(&e, "a1"), access);
         let first = e.harness.current("a1").expect("a live harness");
@@ -891,19 +895,116 @@ async fn soft_renewal_failure_keeps_the_harness_across_turns() {
 
         // Later turns, in the same session and a new one, run on it.
         c.prompt(&sid, "second question").await.unwrap();
-        assert_eq!(chunk_texts(&c.drain())[0], "echo: second question");
+        assert_eq!(
+            chunk_texts(&c.drain())[0],
+            "echo: second question",
+            "{access}"
+        );
         let mut c2 = Client::new(e.router.clone());
         let (sid2, _) = c2.new_session().await;
         c2.prompt(&sid2, "third question").await.unwrap();
-        assert_eq!(chunk_texts(&c2.drain())[0], "echo: third question");
+        assert_eq!(
+            chunk_texts(&c2.drain())[0],
+            "echo: third question",
+            "{access}"
+        );
 
         let now = e.harness.current("a1").expect("a live harness");
         assert!(Arc::ptr_eq(&first, &now), "{access}: respawned");
-        assert!(first.is_alive());
-        assert!(!first.was_retired());
+        assert!(first.is_alive(), "{access}");
+        assert!(!first.was_retired(), "{access}");
         assert_eq!(spawns(&e, "a1"), 1, "{access}");
         assert_eq!(mock.posts.lock().len(), 1, "{access}: renewed again");
-        assert_eq!(e.db.get_account("a1").unwrap().unwrap().status, "active");
+        assert_eq!(
+            e.db.get_account("a1").unwrap().unwrap().status,
+            "active",
+            "{access}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn harness_left_on_an_old_token_is_retired_once_a_later_renewal_lands() {
+    // Expired, and still valid but inside the refresh skew: the token
+    // endpoint's outage leaves the harness on the old token. Once the outage
+    // clears and a renewal elsewhere (here the one the quota poller runs)
+    // lands a fresh token, the next idle turn retires that harness and
+    // respawns it once on the fresh token.
+    for (access, expires_in) in [("expired-at", -600), ("expiring-at", 120)] {
+        let (base, mock) = token_mock().await;
+        *mock.reply.lock() = (503, json!({"error": "backend_error"}));
+        let e = ag_pool_env(&base, &["a1"]);
+        store_for(&e, "a1", access, expiring_in(expires_in));
+
+        let mut c = Client::new(e.router.clone());
+        let (sid, _) = c.new_session().await;
+        c.prompt(&sid, "first question").await.unwrap();
+        assert_eq!(
+            chunk_texts(&c.drain())[0],
+            "echo: first question",
+            "{access}"
+        );
+        assert_eq!(auth_token_of(&e, "a1"), access);
+        let first = e.harness.current("a1").expect("a live harness");
+        assert!(!first.token_expiring(), "{access}");
+
+        // The outage clears; the poller's renewal stores a fresh token.
+        long_lived(&mock, "fresh-at");
+        let renewed = pill_router_acp::harness::renew_expiring_antigravity_token(
+            &e.config,
+            &e.db,
+            &e.vault,
+            &reqwest::Client::new(),
+            &e.data_dir(),
+            "a1",
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(renewed.access_token.expose(), "fresh-at", "{access}");
+        assert_eq!(mock.posts.lock().len(), 2, "{access}");
+        // The harness still runs on the old token, and now counts as expiring.
+        assert_eq!(auth_token_of(&e, "a1"), access);
+        assert!(first.token_expiring(), "{access}");
+
+        // The next turn retires it and replays the history on a new harness.
+        c.prompt(&sid, "second question").await.unwrap();
+        let texts = chunk_texts(&c.drain());
+        let echo = &texts[0];
+        assert!(echo.contains("User: first question"), "{access}: {echo}");
+        assert!(echo.ends_with("second question"), "{access}: {echo}");
+        assert_eq!(spawns(&e, "a1"), 2, "{access}");
+        assert_eq!(auth_token_of(&e, "a1"), "fresh-at", "{access}");
+        assert!(first.was_retired(), "{access}");
+        assert!(!first.is_alive(), "{access}");
+        let second = e.harness.current("a1").expect("a live harness");
+        assert!(!Arc::ptr_eq(&first, &second), "{access}");
+        assert!(!second.token_expiring(), "{access}");
+
+        // Later turns, in the same session and a new one, stay on it.
+        c.prompt(&sid, "third question").await.unwrap();
+        assert_eq!(
+            chunk_texts(&c.drain())[0],
+            "echo: third question",
+            "{access}"
+        );
+        let mut c2 = Client::new(e.router.clone());
+        let (sid2, _) = c2.new_session().await;
+        c2.prompt(&sid2, "fourth question").await.unwrap();
+        assert_eq!(
+            chunk_texts(&c2.drain())[0],
+            "echo: fourth question",
+            "{access}"
+        );
+        let now = e.harness.current("a1").expect("a live harness");
+        assert!(Arc::ptr_eq(&second, &now), "{access}: respawned again");
+        assert_eq!(spawns(&e, "a1"), 2, "{access}");
+        assert_eq!(mock.posts.lock().len(), 2, "{access}: renewed again");
+        assert_eq!(
+            e.db.get_account("a1").unwrap().unwrap().status,
+            "active",
+            "{access}"
+        );
     }
 }
 
