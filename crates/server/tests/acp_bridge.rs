@@ -1264,3 +1264,130 @@ async fn images_refuse_a_fully_excluded_pool_at_plan_time() {
     );
     assert!(pool.locks().get("acct:cc-1", pool.now()).is_none());
 }
+
+/// The chat surfaces refuse a fully excluded pool at plan time as images
+/// do: a wildcard every harness already rejected is negative-cached and
+/// answers 404 (the repeat too), an explicit route answers 400 and is never
+/// cached, and a web search never touches the cache. No harness session is
+/// opened for any of them.
+#[tokio::test]
+async fn chat_surfaces_refuse_a_fully_excluded_pool_at_plan_time() {
+    use pill_router_core::routing::{HarnessRejection, LockKind};
+    let h = acp_harness().await;
+    add_harness_wildcard(&h, "chat-wild-*");
+    h.services
+        .config
+        .update(|c| {
+            let mut r = c
+                .models
+                .iter()
+                .find(|m| m.model == "claude-opus-5-5")
+                .unwrap()
+                .clone();
+            r.model = "chat-explicit".into();
+            r.aliases.clear();
+            c.models.push(r);
+            Ok(())
+        })
+        .unwrap();
+    let pool = &h.services.pool;
+    let surfaces = |model: &str| {
+        vec![
+            (
+                "/v1/chat/completions",
+                json!({"model": model, "messages": [{"role": "user", "content": "hi"}]}),
+            ),
+            ("/v1/responses", json!({"model": model, "input": "hi"})),
+            (
+                "/v1/messages",
+                json!({"model": model, "max_tokens": 64,
+                       "messages": [{"role": "user", "content": "hi"}]}),
+            ),
+        ]
+    };
+    let wild = |path: &str| {
+        format!(
+            "chat-wild-{}",
+            path.trim_start_matches("/v1/").replace('/', "-")
+        )
+    };
+    let mut models: Vec<String> = surfaces("x").iter().map(|(p, _)| wild(*p)).collect();
+    models.push("chat-explicit".into());
+    models.push("chat-wild-search".into());
+    let (for_, excluded) = HarnessRejection::Excluded.lock();
+    for model in &models {
+        pool.observe_rejection(
+            &format!("acct:cc-1:{model}"),
+            LockKind::Hard,
+            Some(for_),
+            None,
+            excluded,
+        );
+    }
+    let app = &h.app;
+    let post = |path: &'static str, body: serde_json::Value| async move {
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            send(app, json_req("POST", path, body, &[])),
+        )
+        .await
+        .expect("request must not hang")
+    };
+    let sessions = sessions_opened(&h);
+
+    // A web search keeps the 400 and leaves the cache alone.
+    let r = post(
+        "/v1/alpha/search",
+        json!({"model": "chat-wild-search", "input": [{"type": "message", "role": "user",
+               "content": [{"type": "input_text", "text": "find this"}]}]}),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "search: {}", r.text);
+    assert!(!pool.catalog().is_negative("chat-wild-search", pool.now()));
+
+    for (path, body) in surfaces("chat-explicit") {
+        let r = post(path, body).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{path}: {}", r.text);
+        assert!(r.text.contains("chat-explicit"), "{path}: {}", r.text);
+        assert_no_secrets(&r.text);
+        assert!(
+            !pool.catalog().is_negative("chat-explicit", pool.now()),
+            "{path}: explicit route cached"
+        );
+    }
+
+    for (path, _) in surfaces("x") {
+        let model = wild(path);
+        let body = surfaces(&model)
+            .into_iter()
+            .find(|(p, _)| *p == path)
+            .unwrap()
+            .1;
+        let r = post(path, body.clone()).await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND, "{path}: {}", r.text);
+        assert!(
+            r.text.contains(&format!("unknown model `{model}`")),
+            "{path}: {}",
+            r.text
+        );
+        assert!(
+            pool.catalog().is_negative(&model, pool.now()),
+            "{path}: not negative-cached"
+        );
+        // The repeat is the cached 404.
+        let again = post(path, body).await;
+        assert_eq!(
+            again.status,
+            StatusCode::NOT_FOUND,
+            "{path}: {}",
+            again.text
+        );
+    }
+
+    assert_eq!(
+        sessions_opened(&h),
+        sessions,
+        "a harness session was opened"
+    );
+    assert!(pool.locks().get("acct:cc-1", pool.now()).is_none());
+}

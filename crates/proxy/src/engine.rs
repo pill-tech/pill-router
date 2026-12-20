@@ -6427,6 +6427,24 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
             },
         ) => {
             if let Some(reason) = model_unsupported_everywhere(skipped, &[], &HashMap::new()) {
+                // A wildcard name every harness already rejected (or
+                // excluded), the rest disabled: nobody here serves it.
+                // Negative-cached and a 404, as after an attempt and as on
+                // images. A web search never touches the cache.
+                if !search
+                    && harness_rejected_everywhere(skipped, &[], &HashMap::new())
+                    && state
+                        .router
+                        .resolve_route(&cfg, route_model)
+                        .is_some_and(|r| r.source.is_wildcard())
+                {
+                    state.router.catalog().record_negative(
+                        route_model,
+                        state.router.now(),
+                        cfg.catalog.negative_cache_ttl_secs,
+                    );
+                    return unknown_model_response(state, caller, client, &ctx.model);
+                }
                 // Every account's plan recently refused this model (and
                 // nothing else is enabled): the same 400 as the refusal
                 // itself, never a retryable 503.
