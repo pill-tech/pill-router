@@ -82,12 +82,14 @@ pub struct ServerConfig {
     pub max_body_bytes: usize,
     /// Request-wide cap, in seconds, on the time to first output across
     /// every failover attempt of one routed `/v1` request: messages, chat
-    /// completions, responses, compact and search (default 540).
-    /// `/v1/images/generations` runs its own loop outside it. It clamps
+    /// completions, responses, compact and search (default 540). It clamps
     /// each attempt's own first-progress budget and every wait before an
     /// attempt (media prefetch included); once it passes with nothing sent,
-    /// the router stops failing over and answers a retryable `504`. `0`
-    /// turns it off, as does a value too large to represent.
+    /// the router stops failing over and answers a retryable `504`.
+    /// `/v1/images/generations` is covered too: past it, no further
+    /// provider, key or harness turn starts, but a generation already in
+    /// flight is never cut and runs to its own timeout. `0` turns it off, as
+    /// does a value too large to represent.
     pub first_output_deadline_secs: u64,
 }
 

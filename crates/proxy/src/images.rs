@@ -18,8 +18,9 @@ use crate::canonical::{
 };
 use crate::dialect;
 use crate::engine::{
-    DEFAULT_TRANSIENT_LOCK_SECS, RequestShape, auth_headers, json_response, local_retry_after,
-    model_unsupported_everywhere, reference_pricing, retry_hint, skipped_floor,
+    DEFAULT_TRANSIENT_LOCK_SECS, RequestShape, auth_headers, deadline_passed,
+    first_output_timeout_response, json_response, local_retry_after, model_unsupported_everywhere,
+    reference_pricing, retry_hint, skipped_floor,
 };
 use crate::state::{AccountLock, ProxyState};
 
@@ -731,6 +732,9 @@ fn gemini_image_url(base: &str, upstream_model: &str) -> String {
 }
 
 /// One provider: rotate keys on 401/403, fail over on 429/5xx/network/empty.
+/// No next key once the request deadline (`request_deadline`) has passed;
+/// a key already sent runs to its own `timeout_secs`.
+#[allow(clippy::too_many_arguments)]
 async fn try_provider(
     state: &ProxyState,
     error_caller: ErrorCaller,
@@ -739,6 +743,7 @@ async fn try_provider(
     body: &Value,
     prompt: &str,
     gemini_parts: &[Value],
+    request_deadline: Option<tokio::time::Instant>,
 ) -> Attempt {
     let key = api_key(&p.id);
     let upstream_model = p.upstream_model(model).to_string();
@@ -771,7 +776,19 @@ async fn try_provider(
     let timeout = std::time::Duration::from_secs(p.timeout_secs.max(1));
     let mut last = String::new();
     let mut credit = crate::engine::KeyCredit::default();
-    for secret in secrets {
+    for (i, secret) in secrets.into_iter().enumerate() {
+        // Past the request deadline, no next key: nothing is sent, so the
+        // provider takes no failure, row, lock or breaker for it, and what
+        // earlier keys said about credit is kept. The first key always goes
+        // (the caller checked the deadline before admitting the provider).
+        if i > 0 && deadline_passed(request_deadline) {
+            let msg = if last.is_empty() {
+                "request deadline passed".to_string()
+            } else {
+                last
+            };
+            return Attempt::Next(msg, credit.left_early(state, p, &upstream_model));
+        }
         // Dialect auth + custom headers, deduplicated case-insensitively.
         let headers = auth_headers(p, secret.as_deref(), None);
         let mut rb = state.http.post(&url).timeout(timeout).json(&req_body);
@@ -1124,6 +1141,8 @@ pub async fn handle_images(
     private: bool,
     error_caller: ErrorCaller,
 ) -> Response {
+    // The request-wide first-output deadline counts from here.
+    let entered = tokio::time::Instant::now();
     let _guard = state.inflight.enter();
     let Some(model) = body
         .get("model")
@@ -1174,6 +1193,8 @@ pub async fn handle_images(
         );
     }
     let cfg: std::sync::Arc<RouterConfig> = state.config.current();
+    let deadline_secs = cfg.server.first_output_deadline_secs;
+    let request_deadline = crate::engine::request_deadline(entered, deadline_secs);
     // Resolved like the chat routes (explicit, discovered, then wildcard),
     // only after the caller's allowlist has admitted the requested name.
     let source = match state.router.resolve_route(&cfg, &model) {
@@ -1259,10 +1280,18 @@ pub async fn handle_images(
     // When a target this request tried can serve again (the final 503's
     // `Retry-After`): never later than one really can.
     let mut retry = RetryFloor::default();
+    // Attempts started and the last target tried, for the deadline's log line.
+    let (mut tries, mut last_target) = (0usize, None::<String>);
+    // The image-less cap ended the loop: a definitive 422, never the 504.
+    let mut capped = false;
     'tiers: for (tier_pos, tier) in plan.tiers.iter().enumerate() {
         match &tier.kind {
             PlannedTierKind::Api { providers } => {
                 for id in state.pool.order(providers, tier.strategy, &cfg) {
+                    // Past the request deadline, no further provider starts.
+                    if deadline_passed(request_deadline) {
+                        break 'tiers;
+                    }
                     let Some(p) = cfg.api_provider(&id) else {
                         continue;
                     };
@@ -1312,8 +1341,19 @@ pub async fn handle_images(
                             continue;
                         }
                     };
-                    match try_provider(state, error_caller, p, &plan.model, &body, &prompt, parts)
-                        .await
+                    tries += 1;
+                    last_target = Some(api_key(&p.id));
+                    match try_provider(
+                        state,
+                        error_caller,
+                        p,
+                        &plan.model,
+                        &body,
+                        &prompt,
+                        parts,
+                        request_deadline,
+                    )
+                    .await
                     {
                         Attempt::Done(images, v) => {
                             if crate::engine::spills_behind_subscription(
@@ -1379,6 +1419,7 @@ pub async fn handle_images(
                                 &no_image_message(&empty.reason),
                             );
                             if last.no_image(empty.reason) {
+                                capped = true;
                                 break 'tiers;
                             }
                         }
@@ -1393,6 +1434,10 @@ pub async fn handle_images(
                     continue;
                 };
                 for cand in candidates {
+                    // Past the request deadline, no further harness turn.
+                    if deadline_passed(request_deadline) {
+                        break 'tiers;
+                    }
                     let Some(acct) = cfg.account(&cand.account_id) else {
                         last.skip("account is no longer configured".into());
                         continue;
@@ -1428,6 +1473,8 @@ pub async fn handle_images(
                         speed: None,
                         speed_used: Default::default(),
                     };
+                    tries += 1;
+                    last_target = Some(key.clone());
                     let mut stream = match backend.execute_images(acct, &req, &ctx).await {
                         Ok(s) => s,
                         Err(e) => {
@@ -1520,6 +1567,7 @@ pub async fn handle_images(
                         let msg = no_image_message(&reason);
                         upstream_error(state, error_caller, &plan.model, &key, None, &msg);
                         if last.no_image(reason) {
+                            capped = true;
                             break 'tiers;
                         }
                         continue;
@@ -1536,6 +1584,24 @@ pub async fn handle_images(
                 }
             }
         }
+    }
+    // The request deadline passed with no image served: the router's own
+    // retryable 504, as on the chat routes, never the answer of whatever ran
+    // out of time. The image-less cap is a definitive answer and keeps its
+    // 422; a policy refusal, a client error and a 200 answered in the loop.
+    if !capped && deadline_passed(request_deadline) {
+        return first_output_timeout_response(
+            state,
+            error_caller,
+            ApiDialect::OpenaiChat,
+            &model,
+            &plan.model,
+            deadline_secs,
+            entered.elapsed(),
+            tries,
+            last_target.as_deref(),
+            &last.msg,
+        );
     }
     // Every harness rejected the model itself: a client error, never a
     // retryable 503. A wildcard name nobody serves is negative-cached. Like
