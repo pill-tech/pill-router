@@ -970,3 +970,62 @@ async fn fetched_media_over_the_inline_cap_are_a_413() {
     assert_eq!(body["error"]["code"], "input_too_large", "{body}");
     assert_eq!(rec.count(), 0);
 }
+
+/// A Responses request with a stored prompt (`prompt`, here with an
+/// `input_file` variable) on a route with no Responses target: the chat
+/// provider and the harness are skipped, and the client gets the 400. The
+/// template is never dropped.
+#[tokio::test]
+async fn a_stored_prompt_on_a_chat_only_route_is_a_400_never_a_drop() {
+    let (chat_url, chat) = mock(chat_reply(), 0).await;
+    let e = env(ALL_ROUTE, &[("chat", "openai_chat", &chat_url, "")], "");
+    for vars in [
+        json!({"who": "reader"}),
+        json!({"doc": {"type": "input_file", "filename": "a.pdf",
+            "file_data": format!("data:application/pdf;base64,{PDF_B64}")}}),
+    ] {
+        let sent = json!({"model": MODEL, "input": "summarize",
+            "prompt": {"id": "pmpt_abc", "variables": vars}});
+        let (st, _, b) = e.h.post("/v1/responses", sent).await;
+        assert_unsupported(st, &body_json(&b), "a stored prompt");
+    }
+    assert_eq!(chat.count(), 0);
+    assert_eq!(e.backend.calls("acp"), 0);
+    assert_no_side_effects(&e);
+}
+
+/// With a Responses target behind the chat one, the chat target is skipped
+/// and the Responses target gets the template whole, through same-dialect
+/// passthrough and through a Responses-to-Responses rebuild alike.
+#[tokio::test]
+async fn a_stored_prompt_skips_other_wires_and_reaches_a_responses_target() {
+    let sent = json!({"model": MODEL, "input": "summarize",
+        "prompt": {"id": "pmpt_abc", "version": "3", "variables": {"who": "reader"}}});
+    for more in [
+        "",
+        "[api_providers.transforms]\ninline_remote_images = true",
+    ] {
+        let (chat_url, chat) = mock(chat_reply(), 0).await;
+        let (resp_url, resp) = mock(responses_reply(), 0).await;
+        let e = env(
+            ALL_ROUTE,
+            &[
+                ("chat", "openai_chat", &chat_url, ""),
+                ("resp", "openai_responses", &resp_url, more),
+            ],
+            "",
+        );
+        let (st, _, b) = e.h.post("/v1/responses", sent.clone()).await;
+        assert_eq!(
+            st,
+            StatusCode::OK,
+            "{more}: {}",
+            String::from_utf8_lossy(&b)
+        );
+        assert_eq!(chat.count(), 0, "{more}");
+        assert_eq!(e.backend.calls("acp"), 0, "{more}");
+        assert_eq!(resp.count(), 1, "{more}");
+        assert_eq!(resp.last_body()["prompt"], sent["prompt"], "{more}");
+        assert_no_side_effects(&e);
+    }
+}

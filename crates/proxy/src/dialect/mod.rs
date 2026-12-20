@@ -139,6 +139,17 @@ pub fn build_request(
     req: &CanonicalRequest,
     upstream_model: &str,
 ) -> Result<Value, BuildError> {
+    // A Responses stored prompt (`prompt`) has no form on any other wire:
+    // the router never plans such a target ([`MediaShape::template`]), and
+    // a build for one is refused, never sent without the template.
+    if req.origin == Some(ApiDialect::OpenaiResponses)
+        && upstream != ApiDialect::OpenaiResponses
+        && req.extra.contains_key("prompt")
+    {
+        return Err(BuildError::Invalid(
+            "a stored prompt (`prompt`) can only be sent on the OpenAI Responses wire".into(),
+        ));
+    }
     let mut v = match upstream {
         ApiDialect::AnthropicMessages => anthropic::build_request(req, upstream_model)?,
         ApiDialect::OpenaiChat => openai_chat::build_request(req, upstream_model)?,
@@ -281,16 +292,20 @@ pub struct MediaShape {
     pub file_ids: FileProviderSet,
     /// Base64-decoded size of every inline media payload, images included.
     pub inline_bytes: u64,
+    /// A Responses stored prompt (`prompt`): only a target on the Responses
+    /// wire keeps it ([`crate::media::template_ok`]), so no other is
+    /// planned and the template is never dropped.
+    pub template: bool,
 }
 
 /// The pre-W2 name of [`MediaShape`].
 pub type MediaScan = MediaShape;
 
 impl MediaShape {
-    /// Whether the request carries any media at all (a file id or an
-    /// opaque part counts).
+    /// Whether the request carries any media at all (a file id, an opaque
+    /// part or a stored prompt counts).
     pub fn is_empty(&self) -> bool {
-        self.kinds.media().is_empty() && !self.opaque && self.file_ids.is_empty()
+        self.kinds.media().is_empty() && !self.opaque && self.file_ids.is_empty() && !self.template
     }
 
     /// Whether some part reaches a same-dialect passthrough target only
@@ -320,7 +335,8 @@ pub fn media_kinds(client: ApiDialect, body: &Value) -> MediaSet {
 ///   `system` or `developer` message's parts are nested)
 /// - responses: `input_image`, `input_file`, `input_audio` (inside a
 ///   `function_call_output`'s `output` or a `system` / `developer`
-///   message: nested)
+///   message: nested; a stored prompt's `prompt.variables` values: nested,
+///   and the `prompt` itself marks the shape a [`MediaShape::template`])
 /// - anthropic: `image`, `document` (inside a `tool_result` or the
 ///   top-level `system`: nested)
 /// - gemini: `inlineData` / `fileData`, classified by MIME type
@@ -357,6 +373,15 @@ pub fn scan_media(client: ApiDialect, body: &Value) -> MediaShape {
         ApiDialect::OpenaiResponses => {
             for item in arr(body.get("input")) {
                 scan_responses_item(item, &mut s);
+            }
+            if let Some(prompt) = body.get("prompt").filter(|p| !p.is_null()) {
+                s.template = true;
+                // Variable values may be `input_image` / `input_file` parts:
+                // nested (only the upstream's template places them).
+                let vars = prompt.get("variables").and_then(Value::as_object);
+                for v in vars.into_iter().flat_map(|m| m.values()) {
+                    scan_responses_part(v, &mut s, true);
+                }
             }
         }
         ApiDialect::GeminiNative => {
