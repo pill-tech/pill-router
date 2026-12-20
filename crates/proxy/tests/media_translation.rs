@@ -754,6 +754,52 @@ async fn remote_media_are_fetched_once_across_failover_attempts() {
     }
 }
 
+/// Remote media for a harness with unknown caps are fetched before the
+/// backend runs (it takes media inline only) and reach it as `Base64`; on
+/// its media skip the API provider gets the same fetched bytes in its own
+/// wire's form (a chat data URL), with no second fetch.
+#[tokio::test]
+async fn remote_media_for_a_harness_with_unknown_caps_are_fetched_once() {
+    use base64::Engine;
+    let fetched = base64::engine::general_purpose::STANDARD.encode(b"%PDF-1.4 fetched");
+    for decline in [false, true] {
+        let (files, gets) = file_server().await;
+        let (url, rec) = mock(chat_reply(), 0).await;
+        let e = env(
+            ALL_ROUTE,
+            &[("chat", "openai_chat", &url, "")],
+            ACP_PDF_AUDIO,
+        );
+        e.backend.decline_media.store(decline, Ordering::SeqCst);
+        let (st, _, b) =
+            e.h.post(
+                "/v1/responses",
+                responses_pdf_url(&format!("{files}/doc.pdf")),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        assert_eq!(gets.load(Ordering::SeqCst), 1, "decline={decline}");
+        assert_eq!(e.backend.calls("acp"), 1, "decline={decline}");
+        let got = e.backend.requests.lock()[0].1.clone();
+        assert!(
+            got.messages[0].content.iter().any(|p| matches!(
+                p,
+                ContentPart::Media { kind: MediaKind::Pdf, source: MediaSource::Base64 { data, .. }, .. }
+                    if *data == fetched
+            )),
+            "{got:?}"
+        );
+        assert_eq!(rec.count(), usize::from(decline), "decline={decline}");
+        if decline {
+            assert_eq!(
+                rec.last_body()["messages"][0]["content"][0]["file"]["file_data"],
+                format!("data:application/pdf;base64,{fetched}")
+            );
+        }
+        assert_no_side_effects(&e);
+    }
+}
+
 /// Everything logged on this thread while the guard lives (all levels).
 ///
 /// One global subscriber writes each event to its own thread's capture, if

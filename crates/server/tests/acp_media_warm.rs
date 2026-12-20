@@ -79,6 +79,23 @@ fn calls(h: &Harness, method: &str) -> usize {
         .count()
 }
 
+/// How many harness sessions of `cc-1` were closed (`session/close`).
+fn closed_sessions(h: &Harness) -> usize {
+    std::fs::read_to_string(home(h).join("mock-closed-sessions"))
+        .unwrap_or_default()
+        .lines()
+        .count()
+}
+
+/// Waits (at most 10 s) until `cond` holds.
+async fn eventually(what: &str, mut cond: impl FnMut() -> bool) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !cond() {
+        assert!(tokio::time::Instant::now() < deadline, "timed out: {what}");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
 async fn chat(h: &Harness, content: Value) -> Resp {
     tokio::time::timeout(
         Duration::from_secs(30),
@@ -139,6 +156,7 @@ async fn a_cold_audio_harness_serves_audio_on_the_first_request() {
 #[tokio::test]
 async fn a_cold_embedded_context_harness_serves_a_pdf_on_the_first_request() {
     let h = media_harness(json!({"image": true, "embeddedContext": true})).await;
+    assert_eq!(calls(&h, "initialize"), 0, "the harness starts cold");
     let r = chat(
         &h,
         json!([
@@ -164,12 +182,30 @@ async fn a_cold_embedded_context_harness_serves_a_pdf_on_the_first_request() {
 #[tokio::test]
 async fn a_warmed_harness_without_the_capability_skips_then_400s() {
     let h = media_harness(json!({"image": true})).await;
+    // One session slot: a slot the skip kept would refuse the text turn.
+    h.services
+        .config
+        .update(|c| {
+            c.acp.max_concurrent_sessions_per_account = 1;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(calls(&h, "initialize"), 0, "the harness starts cold");
     // Cold: the harness starts, advertises no `audio`, and the prompt is
-    // never sent.
+    // never sent. The one session it opened is closed and its slot freed.
     let r = chat(&h, audio_message()).await;
     assert_unsupported_audio(&r);
     assert_eq!(calls(&h, "initialize"), 1);
+    assert_eq!(calls(&h, "session/new"), 1);
     assert_eq!(calls(&h, "session/prompt"), 0);
+    eventually("the skipped session is closed in the harness", || {
+        closed_sessions(&h) == 1
+    })
+    .await;
+    eventually("the skipped session frees its slot", || {
+        h.services.acp.sessions_in_use("cc-1") == 0
+    })
+    .await;
     // Warm: its capabilities are known, so the same request is refused
     // without any harness work.
     let new_sessions = calls(&h, "session/new");

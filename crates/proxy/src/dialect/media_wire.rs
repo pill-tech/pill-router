@@ -67,11 +67,7 @@ pub const ACP_CAPS_UNKNOWN: PromptCaps = PromptCaps {
 pub fn acp_kinds(caps: Option<PromptCaps>) -> ModalitySet {
     match caps {
         Some(c) => c.prompt_media(),
-        None => ModalitySet::EMPTY
-            .with(Modality::Pdf)
-            .with(Modality::Audio)
-            .with(Modality::Video)
-            .with(Modality::File),
+        None => ACP_CAPS_UNKNOWN.prompt_media(),
     }
 }
 

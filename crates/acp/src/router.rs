@@ -2860,21 +2860,30 @@ impl AcpRouter {
         let (session, sink_rx) = self
             .open_pinned_session(account_id, model, requested_model)
             .await?;
-        let caps = {
-            let binding = session.binding.lock().await;
-            binding
-                .as_ref()
-                .map(|b| prompt_capabilities(&b.child.agent_info()))
-                .unwrap_or_default()
-        };
+        // The session is registered now: nothing below may yield until it
+        // is streaming or closed, or a request dropped there would hold its
+        // slot and harness session until `prune_idle`. Its binding is
+        // unshared (the id has not left this function), so `try_lock`
+        // succeeds; if it ever did not, no caps are known and media parts
+        // are skipped, never dropped.
+        let caps = session
+            .binding
+            .try_lock()
+            .ok()
+            .and_then(|b| {
+                b.as_ref()
+                    .map(|b| prompt_capabilities(&b.child.agent_info()))
+            })
+            .unwrap_or_default();
         match build(caps) {
             Ok(prompt) => Ok(Ok(self.stream_session(session, sink_rx, prompt))),
             Err(e) => {
                 // Release the harness session, its concurrency slot and
                 // registry entry, as a finished turn does.
-                let binding = session.binding.lock().await.take();
+                let binding = session.binding.try_lock().ok().and_then(|mut b| b.take());
                 drop(binding);
                 self.close_session(&session.id);
+                drop(session);
                 Ok(Err(e))
             }
         }
