@@ -1243,7 +1243,8 @@ fn note_unknown_speed(token: &str) -> bool {
 
 /// A Codex model's speed tiers and default speed, from `service_tiers[]`
 /// (`{id}`: the id is the wire value), the deprecated
-/// `additional_speed_tiers[]` (names: `fast` is sent as `priority`) and
+/// `additional_speed_tiers[]` (names: `fast` is sent as `priority`;
+/// `ultrafast` only counts from `service_tiers`) and
 /// `default_service_tier`. Any listed tier also means `standard` is offered
 /// (stored with the [`SPEED_WIRE_DEFAULT`] sentinel, never sent: a standard
 /// request omits `service_tier`), and with no catalog default the model
@@ -1282,6 +1283,10 @@ fn codex_speeds(m: &Value) -> (Vec<SpeedTier>, Option<String>) {
         match name.as_str() {
             "fast" => tiers.push(SpeedTier::new("fast", "priority")),
             "flex" => tiers.push(SpeedTier::new("flex", "flex")),
+            // Codex lists `ultrafast` in both fields, and only sends a tier
+            // `service_tiers` lists (`ModelInfo::supports_service_tier`):
+            // that entry decides, so the deprecated name adds nothing.
+            "ultrafast" => {}
             _ => {
                 note_unknown_speed(&name);
             }
@@ -1811,6 +1816,32 @@ mod tests {
             );
             assert_eq!(e.default_speed, None, "{}", e.model_id);
         }
+    }
+
+    #[test]
+    fn codex_ultrafast_comes_from_service_tiers_never_the_deprecated_field() {
+        // As Codex lists it (gpt-6-astra): both fields name ultrafast.
+        let m = parse_codex_models(&json!({"models": [
+            {"slug": "gpt-9-uf", "additional_speed_tiers": ["fast", "ultrafast"],
+             "service_tiers": [{"id": "priority"}, {"id": "ultrafast"}]},
+            // Only the deprecated field: Codex would never send it.
+            {"slug": "gpt-9-uf-legacy", "additional_speed_tiers": ["fast", "ultrafast"]}
+        ]}));
+        let t = SpeedTier::new;
+        assert_eq!(
+            m[0].speeds,
+            [
+                t("standard", "default"),
+                t("fast", "priority"),
+                t("ultrafast", "ultrafast")
+            ]
+        );
+        assert_eq!(
+            m[1].speeds,
+            [t("standard", "default"), t("fast", "priority")]
+        );
+        // Known, so never logged as an unknown tier.
+        assert!(note_unknown_speed("ultrafast"));
     }
 
     #[test]
