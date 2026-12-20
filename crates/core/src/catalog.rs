@@ -169,6 +169,14 @@ pub struct DiscoveredModel {
     /// The source's default effort; always one of `efforts` when both are set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_effort: Option<String>,
+    /// Speed tiers the source advertises for this model, normalized by
+    /// [`normalize_speeds`] (empty: unknown, never "standard only").
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub speeds: Vec<SpeedTier>,
+    /// The tier the source applies when none is asked for (a canonical
+    /// speed); always one of `speeds` when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_speed: Option<String>,
     pub first_seen_at: DateTime<Utc>,
     pub last_seen_at: DateTime<Utc>,
 }
@@ -181,6 +189,11 @@ pub struct DiscoveredEntry {
     pub image_generation: bool,
     pub efforts: Vec<String>,
     pub default_effort: Option<String>,
+    /// Speed tiers (see [`DiscoveredModel::speeds`]); empty: unknown.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub speeds: Vec<SpeedTier>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_speed: Option<String>,
 }
 
 impl DiscoveredEntry {
@@ -191,8 +204,8 @@ impl DiscoveredEntry {
         }
     }
 
-    /// The stored (poll) row for `source_id`, with efforts normalized and
-    /// the display name cleaned by [`clean_display_name`].
+    /// The stored (poll) row for `source_id`, with efforts and speeds
+    /// normalized and the display name cleaned by [`clean_display_name`].
     pub fn into_row(
         self,
         kind: DiscoveredSourceKind,
@@ -201,6 +214,8 @@ impl DiscoveredEntry {
     ) -> DiscoveredModel {
         let (efforts, default_effort) =
             normalize_effort_pair(self.efforts, self.default_effort.as_deref());
+        let (speeds, default_speed) =
+            normalize_speed_pair(self.speeds, self.default_speed.as_deref());
         DiscoveredModel {
             source_kind: kind,
             source_id: source_id.to_string(),
@@ -210,6 +225,8 @@ impl DiscoveredEntry {
             image_generation: self.image_generation,
             efforts,
             default_effort,
+            speeds,
+            default_speed,
             first_seen_at: now,
             last_seen_at: now,
         }
@@ -298,6 +315,83 @@ pub fn effort_base(model: &str) -> &str {
                 .filter(|m| !m.is_empty())
         })
         .unwrap_or(model)
+}
+
+/// Canonical speed (service tier) order, slowest first. A provider's own
+/// tier names map onto these; anything else is dropped.
+pub const CANONICAL_SPEEDS: [&str; 4] = ["flex", "standard", "fast", "ultrafast"];
+
+/// The stored [`SpeedTier::wire`] sentinel for a source's standard tier:
+/// standard is what the upstream applies when no tier is asked for, so
+/// this value is never sent (see [`SpeedTier::request_value`]).
+pub const SPEED_WIRE_DEFAULT: &str = "default";
+
+/// One speed tier a source offers for a model: the canonical
+/// [`CANONICAL_SPEEDS`] name and the stored value for it.
+///
+/// `wire` is the upstream's own request value for the tier (Codex sends
+/// `priority` for `fast`, for one), except [`SPEED_WIRE_DEFAULT`], the
+/// sentinel for standard, which is never sent: a request for that tier
+/// omits the tier field (`service_tier`) altogether. Read the value to send
+/// through [`Self::request_value`], never from `wire` directly.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SpeedTier {
+    pub speed: String,
+    pub wire: String,
+}
+
+impl SpeedTier {
+    pub fn new(speed: impl Into<String>, wire: impl Into<String>) -> Self {
+        Self {
+            speed: speed.into(),
+            wire: wire.into(),
+        }
+    }
+
+    /// The value to send upstream for this tier: `None` for the
+    /// [`SPEED_WIRE_DEFAULT`] sentinel (omit the tier field from the
+    /// request), else `Some(wire)`.
+    pub fn request_value(&self) -> Option<&str> {
+        (self.wire != SPEED_WIRE_DEFAULT).then_some(self.wire.as_str())
+    }
+}
+
+fn speed_rank(t: &str) -> Option<usize> {
+    CANONICAL_SPEEDS.iter().position(|c| *c == t)
+}
+
+/// Lowercase and trim each tier, drop those whose speed is not canonical
+/// or whose wire value fails [`effort_token_ok`], keep the first tier of
+/// each speed, and sort slowest to fastest.
+pub fn normalize_speeds(raw: impl IntoIterator<Item = SpeedTier>) -> Vec<SpeedTier> {
+    let mut out: Vec<SpeedTier> = Vec::new();
+    for t in raw {
+        let speed = t.speed.trim().to_ascii_lowercase();
+        let wire = t.wire.trim().to_ascii_lowercase();
+        if speed_rank(&speed).is_none()
+            || !effort_token_ok(&wire)
+            || out.iter().any(|o| o.speed == speed)
+        {
+            continue;
+        }
+        out.push(SpeedTier { speed, wire });
+    }
+    out.sort_by_key(|t| speed_rank(&t.speed));
+    out
+}
+
+/// Normalized `(speeds, default_speed)`: the default is lowercased and
+/// trimmed, and kept only when it names one of `speeds` (with no speeds
+/// known there is no default either).
+pub fn normalize_speed_pair(
+    speeds: impl IntoIterator<Item = SpeedTier>,
+    default_speed: Option<&str>,
+) -> (Vec<SpeedTier>, Option<String>) {
+    let speeds = normalize_speeds(speeds);
+    let default_speed = default_speed
+        .map(|d| d.trim().to_ascii_lowercase())
+        .filter(|d| speeds.iter().any(|t| t.speed == *d));
+    (speeds, default_speed)
 }
 
 /// Longest effort name accepted.
@@ -589,7 +683,8 @@ impl ModelCatalog {
     }
 
     /// [`Self::upsert_models`]; with `keep_efforts`, a row bringing no
-    /// efforts keeps the existing row's efforts and default.
+    /// efforts keeps the existing row's efforts and default, and one
+    /// bringing no speeds keeps its speeds and default speed.
     fn upsert_models_with(
         &self,
         models: impl IntoIterator<Item = DiscoveredModel>,
@@ -609,6 +704,10 @@ impl ModelCatalog {
                     if keep_efforts && m.efforts.is_empty() {
                         m.efforts = old.efforts.clone();
                         m.default_effort = old.default_effort.clone();
+                    }
+                    if keep_efforts && m.speeds.is_empty() {
+                        m.speeds = old.speeds.clone();
+                        m.default_speed = old.default_speed.clone();
                     }
                 }
                 ids.insert(m.model_id.clone());
@@ -1051,7 +1150,8 @@ fn entry_rows(
 
 /// One model's fresh rows, one per source. Where a source has both a poll
 /// row and a passive row, the poll row wins: the passive row only fills
-/// what the poll left empty (efforts with their default, a display name),
+/// what the poll left empty (efforts with their default, speeds with
+/// theirs, a display name),
 /// and keeps the source fresh while the poll row has gone stale.
 fn merged_rows(
     rows: &BTreeMap<SourceKey, DiscoveredModel>,
@@ -1066,6 +1166,10 @@ fn merged_rows(
                 if m.efforts.is_empty() && !r.efforts.is_empty() {
                     m.efforts = r.efforts.clone();
                     m.default_effort = r.default_effort.clone();
+                }
+                if m.speeds.is_empty() && !r.speeds.is_empty() {
+                    m.speeds = r.speeds.clone();
+                    m.default_speed = r.default_speed.clone();
                 }
                 if m.display_name.is_none() {
                     m.display_name = r.display_name.clone();
@@ -1390,6 +1494,8 @@ mod tests {
             image_generation: false,
             efforts: Vec::new(),
             default_effort: None,
+            speeds: Vec::new(),
+            default_speed: None,
             first_seen_at: at,
             last_seen_at: at,
         }
@@ -1889,6 +1995,111 @@ mod tests {
     }
 
     #[test]
+    fn speeds_normalize_to_canonical_order_keeping_wire_values() {
+        let t = SpeedTier::new;
+        let raw = vec![
+            t(" Fast ", " Priority "),
+            t("standard", "default"),
+            t("warp", "warp"),
+            t("fast", "fast"),
+            t("flex", "bad wire!"),
+            t("flex", "flex"),
+            t("ultrafast", ""),
+            t("", "x"),
+        ];
+        assert_eq!(
+            normalize_speeds(raw.clone()),
+            vec![
+                t("flex", "flex"),
+                t("standard", "default"),
+                t("fast", "priority"),
+            ],
+            "non-canonical speeds and bad wire values dropped; the first tier of a speed wins"
+        );
+        assert_eq!(
+            CANONICAL_SPEEDS,
+            ["flex", "standard", "fast", "ultrafast"],
+            "slowest first"
+        );
+        let (speeds, def) = normalize_speed_pair(raw.clone(), Some(" FAST "));
+        assert_eq!(speeds.len(), 3);
+        assert_eq!(def.as_deref(), Some("fast"));
+        assert_eq!(normalize_speed_pair(raw, Some("ultrafast")).1, None);
+        assert_eq!(
+            normalize_speed_pair(Vec::new(), Some("standard")),
+            (Vec::new(), None),
+            "with no speeds known there is no default (unknown, not standard)"
+        );
+        let row = DiscoveredEntry {
+            speeds: vec![t("fast", "priority"), t("standard", "default")],
+            default_speed: Some("Standard".into()),
+            ..DiscoveredEntry::new("gpt-9")
+        }
+        .into_row(DiscoveredSourceKind::Subscription, "cx-1", t0());
+        assert_eq!(
+            row.speeds,
+            vec![t("standard", "default"), t("fast", "priority")]
+        );
+        assert_eq!(row.default_speed.as_deref(), Some("standard"));
+    }
+
+    #[test]
+    fn speed_request_value_omits_the_default_sentinel() {
+        assert_eq!(SPEED_WIRE_DEFAULT, "default");
+        assert_eq!(
+            SpeedTier::new("standard", SPEED_WIRE_DEFAULT).request_value(),
+            None,
+            "standard is never sent: the request omits service_tier"
+        );
+        assert_eq!(
+            SpeedTier::new("fast", "priority").request_value(),
+            Some("priority")
+        );
+        assert_eq!(SpeedTier::new("flex", "flex").request_value(), Some("flex"));
+    }
+
+    #[test]
+    fn a_passive_row_never_clears_polled_speeds() {
+        let cat = ModelCatalog::new();
+        let polled = DiscoveredEntry {
+            speeds: vec![
+                SpeedTier::new("standard", "default"),
+                SpeedTier::new("fast", "priority"),
+            ],
+            default_speed: Some("standard".into()),
+            ..DiscoveredEntry::new("gpt-9")
+        }
+        .into_row(DiscoveredSourceKind::Subscription, "cx-1", t0());
+        cat.upsert_models([polled.clone()]);
+        // A refresh of the same row bringing no speeds keeps them.
+        cat.upsert_models_with(
+            [DiscoveredModel {
+                speeds: Vec::new(),
+                default_speed: None,
+                ..polled.clone()
+            }],
+            true,
+        );
+        let g = cat.discovered.read();
+        let rows: Vec<&DiscoveredModel> = g["gpt-9"].values().collect();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].speeds, polled.speeds);
+        assert_eq!(rows[0].default_speed.as_deref(), Some("standard"));
+        drop(g);
+        // A passive row of the same source (passive rows never list speeds)
+        // leaves the poll's speeds on the merged row.
+        cat.upsert_models([DiscoveredModel {
+            origin: DiscoveredOrigin::Passive,
+            speeds: Vec::new(),
+            default_speed: None,
+            ..polled.clone()
+        }]);
+        let merged = merged_rows(&cat.discovered.read()["gpt-9"], t0() - Duration::seconds(1));
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].speeds, polled.speeds);
+    }
+
+    #[test]
     fn efforts_normalize_to_canonical_order_then_ascii() {
         let raw = [
             " High ",
@@ -2018,6 +2229,8 @@ mod tests {
         DiscoveredModel {
             efforts: efforts.iter().map(|e| e.to_string()).collect(),
             default_effort: def.map(str::to_string),
+            speeds: Vec::new(),
+            default_speed: None,
             ..row(kind, src, model, t0())
         }
     }
@@ -2078,6 +2291,8 @@ mod tests {
                     DiscoveredEntry {
                         efforts: vec!["HIGH".into(), "low".into()],
                         default_effort: Some("Low".into()),
+                        speeds: Vec::new(),
+                        default_speed: None,
                         ..entry("gpt-a")
                     },
                     entry("gpt-c"),
@@ -2178,6 +2393,8 @@ mod tests {
                     display_name: Some("GPT-9 Codex".into()),
                     efforts: ["low", "medium", "high", "xhigh"].map(String::from).into(),
                     default_effort: Some("medium".into()),
+                    speeds: Vec::new(),
+                    default_speed: None,
                     ..DiscoveredEntry::default()
                 }],
                 t0(),

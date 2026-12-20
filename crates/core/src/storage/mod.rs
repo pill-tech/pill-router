@@ -204,7 +204,7 @@ mod tests {
             assert_eq!(v, 3);
         }
         let db = Database::init(Connection::open(&path).unwrap(), None, None).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 10);
+        assert_eq!(db.schema_version().unwrap(), 11);
         assert!(db.list_discovered_models().unwrap().is_empty());
         let kept: i64 = db
             .with(|c| c.query_row("SELECT COUNT(*) FROM session_affinity", [], |r| r.get(0)))
@@ -227,7 +227,7 @@ mod tests {
             .unwrap();
         }
         let db = Database::init(Connection::open(&path).unwrap(), None, None).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 10);
+        assert_eq!(db.schema_version().unwrap(), 11);
         let rows = db.list_discovered_models().unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].model_id, "gpt-9");
@@ -280,7 +280,7 @@ mod tests {
             assert_eq!(missing, 0);
         }
         let db = Database::init(Connection::open(&path).unwrap(), None, None).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 10);
+        assert_eq!(db.schema_version().unwrap(), 11);
         let kept: i64 = db
             .with(|c| c.query_row("SELECT COUNT(*) FROM session_affinity", [], |r| r.get(0)))
             .unwrap();
@@ -332,7 +332,7 @@ mod tests {
             assert_eq!(has_client, 0);
         }
         let db = Database::init(Connection::open(&path).unwrap(), None, None).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 10);
+        assert_eq!(db.schema_version().unwrap(), 11);
         // Old rows stay readable, with no caller.
         let old = db.recent_errors(10).unwrap();
         assert_eq!(old.len(), 2);
@@ -361,7 +361,7 @@ mod tests {
         // Reopening applies nothing twice.
         drop(db);
         let db = Database::init(Connection::open(&path).unwrap(), None, None).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 10);
+        assert_eq!(db.schema_version().unwrap(), 11);
         assert_eq!(db.recent_errors(10).unwrap().len(), 3);
     }
 
@@ -390,7 +390,7 @@ mod tests {
             }
         }
         let db = Database::init(Connection::open(&path).unwrap(), None, None).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 10);
+        assert_eq!(db.schema_version().unwrap(), 11);
         // Oldest first: every row kept, only the Debug spelling rewritten.
         let mut rows = db.recent_errors(10).unwrap();
         rows.reverse();
@@ -414,8 +414,50 @@ mod tests {
         // Reopening applies nothing twice.
         drop(db);
         let db = Database::init(Connection::open(&path).unwrap(), None, None).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 10);
+        assert_eq!(db.schema_version().unwrap(), 11);
         assert_eq!(db.recent_errors(10).unwrap().len(), 5);
+    }
+
+    #[test]
+    fn v10_database_migrates_to_v11_with_unknown_speeds() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v10.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            migrations::migrate_to(&conn, 10).unwrap();
+            conn.execute(
+                "INSERT INTO discovered_models(source_kind, source_id, origin, model_id, display_name, image_generation, first_seen_at, last_seen_at, efforts_json, default_effort) VALUES ('subscription','cx-1','poll','gpt-9',NULL,0,'2026-12-01T00:00:00.000000Z','2026-12-01T00:00:00.000000Z','[\"low\",\"high\"]','high')",
+                [],
+            )
+            .unwrap();
+        }
+        let db = Database::init(Connection::open(&path).unwrap(), None, None).unwrap();
+        assert_eq!(db.schema_version().unwrap(), 11);
+        let rows = db.list_discovered_models().unwrap();
+        assert_eq!(rows.len(), 1);
+        // The old row keeps its efforts; its speeds read as unknown.
+        assert_eq!(rows[0].efforts, vec!["low", "high"]);
+        assert!(rows[0].speeds.is_empty());
+        assert_eq!(rows[0].default_speed, None);
+        // Speed data round-trips; unreadable speed data reads as none.
+        let mut row = rows[0].clone();
+        row.speeds = vec![
+            crate::catalog::SpeedTier::new("standard", "default"),
+            crate::catalog::SpeedTier::new("fast", "priority"),
+        ];
+        row.default_speed = Some("fast".into());
+        db.upsert_discovered_models(std::slice::from_ref(&row))
+            .unwrap();
+        assert_eq!(db.list_discovered_models().unwrap(), vec![row.clone()]);
+        db.with(|c| {
+            c.execute_batch(
+                "UPDATE discovered_models SET speeds_json='not json', default_speed='Fast'",
+            )
+        })
+        .unwrap();
+        let got = db.list_discovered_models().unwrap();
+        assert!(got[0].speeds.is_empty());
+        assert_eq!(got[0].default_speed, None, "no default without speeds");
     }
 
     #[test]

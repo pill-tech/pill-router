@@ -9,7 +9,7 @@ use axum::routing::get;
 use chrono::Duration;
 use parking_lot::Mutex;
 use pill_router_acp::{CatalogSync, PollerLoop, PollerRegistry, RefreshScope};
-use pill_router_core::catalog::{DiscoveredEntry, DiscoveredSourceKind as Kind};
+use pill_router_core::catalog::{DiscoveredEntry, DiscoveredSourceKind as Kind, SpeedTier};
 use pill_router_core::routing::ModelPoolRouter;
 use pill_router_core::{
     ConfigStore, Database, MasterKey, OAuthCredential, RouterConfig, SubscriptionProvider, Vault,
@@ -78,7 +78,10 @@ async fn subscription_mock(seen: Arc<Seen>) -> String {
                         Json(json!({"models": [
                             {"slug": "gpt-9-codex", "display_name": "GPT-9 Codex",
                              "supported_reasoning_levels": [{"effort": "low"}, {"effort": "high"}, {"effort": "medium"}],
-                             "default_reasoning_level": "medium"},
+                             "default_reasoning_level": "medium",
+                             "additional_speed_tiers": ["fast"],
+                             "service_tiers": [{"id": "priority", "name": "Fast", "description": "1.5x speed"}],
+                             "default_service_tier": "priority"},
                             {"slug": "gpt-hidden", "visibility": "hide"}
                         ]})),
                     )
@@ -412,8 +415,8 @@ async fn refresh_lists_every_source_and_never_wipes_on_failure() {
     // The Codex list is asked as the current Codex CLI, so it shows every
     // model that CLI would.
     for (k, v) in [
-        ("codex-client-version", "0.176.0"),
-        ("codex-user-agent", "codex_cli_rs/0.176.0"),
+        ("codex-client-version", "0.179.0"),
+        ("codex-user-agent", "codex_cli_rs/0.179.0"),
         ("codex-openai-beta", "codex-1"),
         ("codex-originator", "codex_cli_rs"),
         ("codex-accept", "application/json"),
@@ -443,6 +446,15 @@ async fn refresh_lists_every_source_and_never_wipes_on_failure() {
     assert_eq!(codex.efforts, vec!["low", "medium", "high"]);
     assert_eq!(codex.default_effort.as_deref(), Some("medium"));
     assert_eq!(codex.display_name.as_deref(), Some("GPT-9 Codex"));
+    // Speed tiers survive storage with the upstream's own wire values.
+    assert_eq!(
+        codex.speeds,
+        vec![
+            SpeedTier::new("standard", "default"),
+            SpeedTier::new("fast", "priority"),
+        ]
+    );
+    assert_eq!(codex.default_speed.as_deref(), Some("fast"));
     assert!(e.pool.resolve_listed_route(&cfg, "gpt-9-codex").is_some());
     assert!(
         e.pool
@@ -496,7 +508,7 @@ async fn codex_client_version_override_reaches_the_query_and_user_agent() {
     assert!(
         !headers
             .iter()
-            .any(|(k, v)| k == "codex-client-version" && v == "0.176.0"),
+            .any(|(k, v)| k == "codex-client-version" && v == "0.179.0"),
         "{headers:?}"
     );
 }

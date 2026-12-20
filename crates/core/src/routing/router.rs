@@ -2788,6 +2788,8 @@ mod tests {
             image_generation: false,
             efforts: Vec::new(),
             default_effort: None,
+            speeds: Vec::new(),
+            default_speed: None,
             first_seen_at: r.now(),
             last_seen_at: r.now(),
         }]);

@@ -8,7 +8,8 @@
 //!   with the account's OAuth token, asked as the Codex CLI of
 //!   [`codex_client_version`] (the list hides models newer than the client;
 //!   efforts from `supported_reasoning_levels` and `default_reasoning_level`;
-//!   entries with `visibility: "hide"` skipped).
+//!   speed tiers from `service_tiers`, `additional_speed_tiers` and
+//!   `default_service_tier`; entries with `visibility: "hide"` skipped).
 //! - **Claude Code** accounts: `GET {pollers.anthropic_base_url}/v1/models`
 //!   with the account's OAuth token.
 //! - **API providers** with `discovery.enabled = true` only: the provider's
@@ -77,7 +78,8 @@ use chrono::{DateTime, Utc};
 use futures::StreamExt;
 use parking_lot::Mutex;
 use pill_router_core::catalog::{
-    DiscoveredEntry, DiscoveredSourceKind, normalize_effort_pair, stale_cutoff,
+    DiscoveredEntry, DiscoveredSourceKind, SPEED_WIRE_DEFAULT, SpeedTier, normalize_effort_pair,
+    normalize_speed_pair, stale_cutoff,
 };
 use pill_router_core::config::{
     ANTHROPIC_API_VERSION, AccountConfig, ApiProviderConfig, PollerConfig, api_auth_headers,
@@ -116,7 +118,7 @@ pub const ACP_BACKGROUND_PROBE_EVERY: Duration = Duration::from_secs(3600);
 pub const MAX_LIST_BODY_BYTES: usize = 8 * 1024 * 1024;
 /// Codex CLI version reported to the Codex model list by default. The list
 /// only returns models whose minimum client version is at most this one.
-pub const CODEX_CLIENT_VERSION: &str = "0.176.0";
+pub const CODEX_CLIENT_VERSION: &str = "0.179.0";
 /// Least wait between background passes, whatever the config says.
 pub const MIN_POLL_INTERVAL: Duration = Duration::from_secs(30);
 /// Connect timeout of the discovery client.
@@ -1190,13 +1192,126 @@ fn entry(
         image_generation,
         efforts,
         default_effort,
+        speeds: Vec::new(),
+        default_speed: None,
     }
+}
+
+/// The canonical speed a Codex service tier id means, as the Codex CLI
+/// maps them (`ServiceTier::from_request_value`): `priority` (or `fast`)
+/// is fast and `flex` is flex; a listed `default` means standard. A
+/// canonical speed name stands for itself.
+fn codex_speed_of(id: &str) -> Option<&'static str> {
+    match id {
+        "priority" | "fast" => Some("fast"),
+        "flex" => Some("flex"),
+        "default" | "standard" => Some("standard"),
+        "ultrafast" => Some("ultrafast"),
+        _ => None,
+    }
+}
+
+/// Most distinct unknown speed tokens logged (past it, none are).
+const MAX_LOGGED_UNKNOWN_SPEEDS: usize = 64;
+
+/// Unknown speed tokens already logged, so each is logged once.
+static LOGGED_UNKNOWN_SPEEDS: std::sync::Mutex<std::collections::BTreeSet<String>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// Log an unknown speed token the first time it is seen (a token that is
+/// not a short `[a-z0-9_-]` name is logged as `<unreadable>`, never
+/// verbatim). Returns whether this call logged it.
+fn note_unknown_speed(token: &str) -> bool {
+    let shown = if pill_router_core::catalog::effort_token_ok(token) {
+        token
+    } else {
+        "<unreadable>"
+    };
+    let mut seen = LOGGED_UNKNOWN_SPEEDS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if seen.contains(shown) || seen.len() >= MAX_LOGGED_UNKNOWN_SPEEDS {
+        return false;
+    }
+    seen.insert(shown.to_string());
+    tracing::warn!(
+        token = shown,
+        "codex model list names an unknown speed tier; ignored"
+    );
+    true
+}
+
+/// A Codex model's speed tiers and default speed, from `service_tiers[]`
+/// (`{id}`: the id is the wire value), the deprecated
+/// `additional_speed_tiers[]` (names: `fast` is sent as `priority`) and
+/// `default_service_tier`. Any listed tier also means `standard` is offered
+/// (stored with the [`SPEED_WIRE_DEFAULT`] sentinel, never sent: a standard
+/// request omits `service_tier`), and with no catalog default the model
+/// runs at `standard`. Nothing listed: no speeds and no default (unknown). Unknown
+/// tokens are dropped and logged once.
+fn codex_speeds(m: &Value) -> (Vec<SpeedTier>, Option<String>) {
+    let mut tiers: Vec<SpeedTier> = Vec::new();
+    for t in m
+        .get("service_tiers")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let Some(id) = (match t {
+            Value::String(s) => Some(s.trim().to_ascii_lowercase()),
+            Value::Object(_) => str_of(t, &["id"]).map(|s| s.to_ascii_lowercase()),
+            _ => None,
+        }) else {
+            continue;
+        };
+        match codex_speed_of(&id) {
+            Some(speed) => tiers.push(SpeedTier::new(speed, id)),
+            None => {
+                note_unknown_speed(&id);
+            }
+        }
+    }
+    for name in m
+        .get("additional_speed_tiers")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+    {
+        let name = name.trim().to_ascii_lowercase();
+        match name.as_str() {
+            "fast" => tiers.push(SpeedTier::new("fast", "priority")),
+            "flex" => tiers.push(SpeedTier::new("flex", "flex")),
+            _ => {
+                note_unknown_speed(&name);
+            }
+        }
+    }
+    if tiers.is_empty() {
+        return (Vec::new(), None);
+    }
+    tiers.push(SpeedTier::new("standard", SPEED_WIRE_DEFAULT));
+    let default_speed = match str_of(m, &["default_service_tier"]) {
+        Some(d) => {
+            let d = d.to_ascii_lowercase();
+            match codex_speed_of(&d) {
+                Some(speed) => Some(speed.to_string()),
+                None => {
+                    note_unknown_speed(&d);
+                    None
+                }
+            }
+        }
+        None => Some("standard".to_string()),
+    };
+    normalize_speed_pair(tiers, default_speed.as_deref())
 }
 
 /// Parse the Codex model list (`models[]` or `data[]`): `slug` / `id`,
 /// `display_name`, `supported_reasoning_levels` -> efforts,
-/// `default_reasoning_level` -> default effort. Entries marked
-/// `visibility: "hide"` are not selectable and are skipped.
+/// `default_reasoning_level` -> default effort, and speed tiers (see
+/// [`codex_speeds`]). Entries marked `visibility: "hide"` are not
+/// selectable and are skipped.
 pub fn parse_codex_models(v: &Value) -> Vec<DiscoveredEntry> {
     items(v, &["models", "data"])
         .into_iter()
@@ -1207,20 +1322,25 @@ pub fn parse_codex_models(v: &Value) -> Vec<DiscoveredEntry> {
         })
         .filter_map(|m| {
             let id = str_of(m, &["slug", "id", "model"])?;
-            Some(entry(
-                id,
-                str_of(m, &["display_name", "displayName", "name"]),
-                false,
-                efforts_of(first(
-                    m,
-                    &[
-                        "supported_reasoning_levels",
-                        "supported_reasoning_efforts",
-                        "reasoning_efforts",
-                    ],
-                )),
-                str_of(m, &["default_reasoning_level", "default_reasoning_effort"]),
-            ))
+            let (speeds, default_speed) = codex_speeds(m);
+            Some(DiscoveredEntry {
+                speeds,
+                default_speed,
+                ..entry(
+                    id,
+                    str_of(m, &["display_name", "displayName", "name"]),
+                    false,
+                    efforts_of(first(
+                        m,
+                        &[
+                            "supported_reasoning_levels",
+                            "supported_reasoning_efforts",
+                            "reasoning_efforts",
+                        ],
+                    )),
+                    str_of(m, &["default_reasoning_level", "default_reasoning_effort"]),
+                )
+            })
         })
         .collect()
 }
@@ -1395,6 +1515,8 @@ pub fn parse_session_models(created: &Value) -> Vec<DiscoveredEntry> {
                 efforts: effort.into_iter().collect(),
                 model_id: model,
                 default_effort: None,
+                speeds: Vec::new(),
+                default_speed: None,
             }),
         }
     }
@@ -1492,7 +1614,7 @@ mod tests {
     #[test]
     fn codex_client_version_defaults_and_overrides() {
         let mut cfg = PollerConfig::default();
-        assert_eq!(CODEX_CLIENT_VERSION, "0.176.0");
+        assert_eq!(CODEX_CLIENT_VERSION, "0.179.0");
         assert_eq!(codex_client_version(&cfg), CODEX_CLIENT_VERSION);
         cfg.codex_client_version = Some("  ".into());
         assert_eq!(codex_client_version(&cfg), CODEX_CLIENT_VERSION);
@@ -1621,6 +1743,130 @@ mod tests {
         // `data[]` works too.
         let d = parse_codex_models(&json!({"data": [{"id": "o9"}]}));
         assert_eq!(d[0].model_id, "o9");
+    }
+
+    /// Four models from the catalog the Codex CLI 0.179.0 bundles
+    /// (`codex-rs/models-manager/models.json` in openai/codex, Apache-2.0),
+    /// the same `ModelInfo` shape `/backend-api/codex/models` returns, cut
+    /// to the fields discovery reads. No account data.
+    const CODEX_0_179_MODELS: &str = include_str!("../tests/fixtures/codex_models_0.179.0.json");
+
+    #[test]
+    fn codex_0_179_catalog_parses_speed_tiers_and_persistent() {
+        let v: Value = serde_json::from_str(CODEX_0_179_MODELS).unwrap();
+        let m = parse_codex_models(&v);
+        let ids: Vec<&str> = m.iter().map(|e| e.model_id.as_str()).collect();
+        assert_eq!(
+            ids,
+            ["gpt-6.3-astra", "gpt-6-sol", "gpt-5.5"],
+            "hidden entries skipped"
+        );
+        let fast_tiers = vec![
+            SpeedTier::new("standard", "default"),
+            SpeedTier::new("fast", "priority"),
+        ];
+        // `persistent` comes through from `supported_reasoning_levels`.
+        assert_eq!(
+            m[0].efforts,
+            [
+                "low",
+                "medium",
+                "high",
+                "xhigh",
+                "max",
+                "ultra",
+                "persistent"
+            ]
+        );
+        assert_eq!(m[0].default_effort.as_deref(), Some("low"));
+        assert_eq!(m[0].speeds, fast_tiers);
+        assert_eq!(
+            m[0].default_speed.as_deref(),
+            Some("standard"),
+            "no catalog default: the model runs at standard"
+        );
+        // `default_service_tier: "priority"`: the model runs fast unless
+        // asked otherwise.
+        assert_eq!(m[1].speeds, fast_tiers);
+        assert_eq!(m[1].default_speed.as_deref(), Some("fast"));
+        assert!(!m[1].efforts.contains(&"persistent".to_string()));
+        assert_eq!(m[2].efforts, ["low", "medium", "high", "xhigh"]);
+        assert_eq!(m[2].speeds, fast_tiers);
+    }
+
+    #[test]
+    fn codex_models_listing_no_tiers_have_unknown_speeds() {
+        let m = parse_codex_models(&json!({"models": [
+            {"slug": "gpt-9-plain", "supported_reasoning_levels": [{"effort": "low"}]},
+            {"slug": "gpt-9-empty", "service_tiers": [], "additional_speed_tiers": [],
+             "default_service_tier": "priority"},
+            {"slug": "gpt-9-null", "service_tiers": null, "additional_speed_tiers": null}
+        ]}));
+        assert_eq!(m.len(), 3);
+        for e in &m {
+            assert!(
+                e.speeds.is_empty(),
+                "{}: unknown, never standard only",
+                e.model_id
+            );
+            assert_eq!(e.default_speed, None, "{}", e.model_id);
+        }
+    }
+
+    #[test]
+    fn codex_speed_tiers_map_both_fields_and_drop_unknown_tokens() {
+        let m = parse_codex_models(&json!({"models": [
+            // Only the deprecated field: `fast` is sent as `priority`.
+            {"slug": "gpt-9-legacy", "additional_speed_tiers": ["fast"]},
+            // A tier id is the wire value as given; `default` is standard.
+            {"slug": "gpt-9-ids", "service_tiers": [{"id": "Flex"}, {"id": "fast"}, "priority"],
+             "default_service_tier": "default"},
+            // Unknown tokens are dropped, not an error; the rest stay.
+            {"slug": "gpt-9-odd", "service_tiers": [{"id": "s1-test-warp"}, {"id": "flex"}, {"name": "no id"}, 7],
+             "additional_speed_tiers": ["s1-test-hyper", "fast"],
+             "default_service_tier": "s1-test-turbo"},
+            // Only unknown tokens: still unknown, never standard only.
+            {"slug": "gpt-9-only-odd", "service_tiers": [{"id": "s1-test-warp"}],
+             "additional_speed_tiers": ["Bad Token!"]}
+        ]}));
+        let t = SpeedTier::new;
+        assert_eq!(m.len(), 4);
+        assert_eq!(
+            m[0].speeds,
+            [t("standard", "default"), t("fast", "priority")]
+        );
+        assert_eq!(m[0].default_speed.as_deref(), Some("standard"));
+        assert_eq!(
+            m[1].speeds,
+            [
+                t("flex", "flex"),
+                t("standard", "default"),
+                t("fast", "fast")
+            ],
+            "the first tier of a speed keeps its wire value"
+        );
+        assert_eq!(m[1].default_speed.as_deref(), Some("standard"));
+        assert_eq!(
+            m[2].speeds,
+            [
+                t("flex", "flex"),
+                t("standard", "default"),
+                t("fast", "priority")
+            ]
+        );
+        assert_eq!(m[2].default_speed, None, "an unknown default is dropped");
+        assert!(m[3].speeds.is_empty());
+        assert_eq!(m[3].default_speed, None);
+        // Each unknown token was logged by the parse and is not logged again.
+        for tok in ["s1-test-warp", "s1-test-hyper", "s1-test-turbo"] {
+            assert!(!note_unknown_speed(tok), "{tok} logged once");
+        }
+        assert!(
+            !note_unknown_speed("Another Bad Token"),
+            "unreadable tokens share one entry"
+        );
+        assert!(note_unknown_speed("s1-test-fresh"));
+        assert!(!note_unknown_speed("s1-test-fresh"));
     }
 
     #[test]
