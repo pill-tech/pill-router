@@ -111,6 +111,42 @@ impl Timeouts {
     }
 }
 
+/// Shortest first-progress wait the request deadline may cut short and still
+/// blame the target (lock, strike, breaker failure), as for its own timeout.
+/// A target that only got the request's leftover seconds is not at fault.
+pub const DEADLINE_STRIKE_FLOOR_SECS: u64 = 60;
+
+/// When one attempt's first-progress wait ends: `now + budget`, cut to the
+/// request-wide deadline when that comes first (`clamped`). Without a
+/// request deadline (`server.first_output_deadline_secs = 0`) the attempt
+/// keeps its own budget.
+pub(crate) fn clamp_deadline(
+    now: tokio::time::Instant,
+    budget: std::time::Duration,
+    request_deadline: Option<tokio::time::Instant>,
+) -> (tokio::time::Instant, bool) {
+    let own = now + budget;
+    match request_deadline {
+        Some(d) if d < own => (d, true),
+        _ => (own, false),
+    }
+}
+
+/// Whether a first-progress timeout the request deadline cut short still
+/// counts against the target: only once it waited at least
+/// [`DEADLINE_STRIKE_FLOOR_SECS`].
+pub(crate) fn deadline_timeout_penalizes(waited: std::time::Duration) -> bool {
+    waited >= std::time::Duration::from_secs(DEADLINE_STRIKE_FLOOR_SECS)
+}
+
+/// The current attempt's first-progress wait (see [`Engine::attempt_deadline`]).
+#[derive(Debug, Clone, Copy)]
+struct AttemptClock {
+    started: tokio::time::Instant,
+    /// The request deadline cut this wait's own budget.
+    clamped: bool,
+}
+
 /// Data-plane endpoint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Endpoint {
@@ -338,6 +374,9 @@ pub(crate) enum BodyError {
     MediaUnmapped(crate::canonical::MediaKind),
     /// The media fetched take the request over its inline cap (bytes): 413.
     TooLarge(u64),
+    /// The request deadline passed while remote media were being fetched:
+    /// no fault of the target's or the client's (the loop answers the 504).
+    DeadlinePassed,
 }
 
 impl From<String> for BodyError {
@@ -1406,7 +1445,7 @@ async fn peek(
             Err(_) => {
                 return Peek::Failed {
                     kind: ErrorKind::Transient,
-                    message: "timed out waiting for upstream progress".into(),
+                    message: TIMEOUT_PROGRESS.into(),
                 };
             }
         };
@@ -1716,6 +1755,33 @@ impl Target<'_> {
     }
 }
 
+/// A send whose first-progress deadline passed before response headers came
+/// (or before it was sent at all: see [`send`]).
+const TIMEOUT_HEADERS: &str = "timed out waiting for upstream response headers";
+/// A peek whose first-progress deadline passed before any output.
+const TIMEOUT_PROGRESS: &str = "timed out waiting for upstream progress";
+/// A 2xx whose first-progress deadline passed before its body could be sniffed.
+const TIMEOUT_BODY: &str = "timed out waiting for the upstream body";
+/// A harness session that did not start before its first-progress deadline.
+const TIMEOUT_HARNESS_START: &str = "timed out starting the harness session";
+/// The request deadline passed while remote media were being fetched.
+const TIMEOUT_MEDIA_PREFETCH: &str = "timed out fetching remote media";
+
+/// Whether an attempt failed because its first-progress wait ran out: no
+/// status, and one of the router's own timeout texts. Any other failure
+/// (a status, an upstream error event, a broken connection) is the
+/// target's answer, even when it is handled after the request deadline.
+fn is_wait_timeout(status: Option<StatusCode>, msg: &str) -> bool {
+    status.is_none()
+        && [
+            TIMEOUT_HEADERS,
+            TIMEOUT_PROGRESS,
+            TIMEOUT_BODY,
+            TIMEOUT_HARNESS_START,
+        ]
+        .contains(&msg)
+}
+
 /// Result of a single HTTP send.
 enum Sent {
     Ok(reqwest::Response),
@@ -1730,6 +1796,13 @@ async fn send(
     body: Vec<u8>,
     deadline: tokio::time::Instant,
 ) -> Sent {
+    // A deadline already past (a one-shot retry, the next API key or the
+    // resend after a 401 refresh that ran past the request deadline) sends
+    // nothing: `timeout_at` polls its future once before it checks the
+    // clock, and that poll may already write the request upstream.
+    if tokio::time::Instant::now() >= deadline {
+        return Sent::Network(TIMEOUT_HEADERS.into());
+    }
     let mut rb = state
         .http
         .post(url)
@@ -1739,7 +1812,7 @@ async fn send(
     }
     let fut = rb.body(body).send();
     let resp = match tokio::time::timeout_at(deadline, fut).await {
-        Err(_) => return Sent::Network("timed out waiting for upstream response headers".into()),
+        Err(_) => return Sent::Network(TIMEOUT_HEADERS.into()),
         Ok(Err(e)) => return Sent::Network(e.without_url().to_string()),
         Ok(Ok(r)) => r,
     };
@@ -3160,9 +3233,46 @@ struct Engine<'a> {
     /// a non-streamed reply is collected (a harness may turn its speed down
     /// while the turn runs, before anything reached the client).
     speed_slot: Option<SpeedSlot>,
+    /// When this request's time to first output runs out
+    /// (`server.first_output_deadline_secs` after `route_request` began);
+    /// `None` when that is off.
+    request_deadline: Option<tokio::time::Instant>,
+    /// The current attempt's latest first-progress wait.
+    attempt_clock: parking_lot::Mutex<Option<AttemptClock>>,
 }
 
 impl<'a> Engine<'a> {
+    /// When a first-progress wait of `budget` starting now ends: cut to the
+    /// request deadline when that comes first (`clamped`). Every
+    /// first-progress deadline goes through here, so a timeout of this wait
+    /// can tell the request deadline apart from the target's own budget.
+    fn attempt_deadline(&self, budget: std::time::Duration) -> (tokio::time::Instant, bool) {
+        let now = tokio::time::Instant::now();
+        let (deadline, clamped) = clamp_deadline(now, budget, self.request_deadline);
+        *self.attempt_clock.lock() = Some(AttemptClock {
+            started: now,
+            clamped,
+        });
+        (deadline, clamped)
+    }
+
+    /// Whether the request deadline has passed.
+    fn deadline_passed(&self) -> bool {
+        self.request_deadline
+            .is_some_and(|d| tokio::time::Instant::now() >= d)
+    }
+
+    /// For a transient failure of the current attempt: `Some(penalize)` when
+    /// it is the request deadline cutting the attempt's wait short (that
+    /// wait was clamped and the deadline has passed), `penalize` saying
+    /// whether the target still takes the blame
+    /// ([`deadline_timeout_penalizes`]); `None` for any other failure.
+    fn deadline_cut(&self) -> Option<bool> {
+        let clock = (*self.attempt_clock.lock())?;
+        (clock.clamped && self.deadline_passed())
+            .then(|| deadline_timeout_penalizes(clock.started.elapsed()))
+    }
+
     /// The request in neutral form, parsed once and borrowed.
     fn canonical_ref(&mut self) -> Result<&CanonicalRequest, &str> {
         let ctx = self.ctx;
@@ -3203,6 +3313,7 @@ impl<'a> Engine<'a> {
         self.speed_used = None;
         self.speed_slot = None;
         *self.attempt_fail.lock() = None;
+        *self.attempt_clock.lock() = None;
         self.headers_hard_locked.store(false, Ordering::Relaxed);
     }
 
@@ -3365,6 +3476,16 @@ impl<'a> Engine<'a> {
     fn body_error(&self, key: &str, e: BodyError, record: bool) -> Outcome {
         match e {
             BodyError::MediaUnmapped(_) => self.media_skip(key),
+            // No row, lock, strike or breaker failure: the admission is
+            // released untouched, and the loop sees the deadline has passed.
+            BodyError::DeadlinePassed => {
+                tracing::debug!(
+                    to = %key,
+                    model = %self.plan.model,
+                    "request deadline passed during media prefetch"
+                );
+                Outcome::Next(TIMEOUT_MEDIA_PREFETCH.into())
+            }
             BodyError::TooLarge(limit) => {
                 record_error(
                     self.state,
@@ -3411,7 +3532,26 @@ impl<'a> Engine<'a> {
     /// much media a 413: the body's inline media plus what this attempt
     /// inlined (fetched now or reused, never a part it sends as a URL) over
     /// the inline cap, an images-only prefetch included.
+    ///
+    /// Runs under the request deadline when one is set: past it, the fetches
+    /// still in flight are dropped ([`BodyError::DeadlinePassed`]); parts
+    /// already fetched stay in the memo.
     async fn prefetch_media(
+        &mut self,
+        c: &mut CanonicalRequest,
+        wire: dialect::media_wire::MediaWire,
+        images: bool,
+    ) -> Result<(), BodyError> {
+        let Some(deadline) = self.request_deadline else {
+            return self.fetch_media(c, wire, images).await;
+        };
+        tokio::time::timeout_at(deadline, self.fetch_media(c, wire, images))
+            .await
+            .unwrap_or(Err(BodyError::DeadlinePassed))
+    }
+
+    /// [`Self::prefetch_media`] without the request deadline.
+    async fn fetch_media(
         &mut self,
         c: &mut CanonicalRequest,
         wire: dialect::media_wire::MediaWire,
@@ -3763,6 +3903,26 @@ impl<'a> Engine<'a> {
         retry: Option<ChronoDuration>,
         msg: &str,
     ) {
+        // The request deadline cut this attempt's wait short (it timed
+        // out: [`is_wait_timeout`]) before the target had
+        // [`DEADLINE_STRIKE_FLOOR_SECS`] to answer: not its fault. No error
+        // row (the request's own `first_output_timeout` carries the text),
+        // lock, strike or breaker failure; an undecided half-open probe is
+        // released untouched with the admission. A status or error event
+        // that came in time is penalized as always, even when it is
+        // handled after the deadline.
+        if kind == ErrorKind::Transient
+            && is_wait_timeout(status, msg)
+            && self.deadline_cut() == Some(false)
+        {
+            tracing::debug!(
+                target = %t.key,
+                model = %self.plan.model,
+                "request deadline cut a short first-progress wait; target not penalized"
+            );
+            self.note_attempt_fail(RouteSwitchReason::FailoverAttemptError);
+            return;
+        }
         self.record_rejection(t, kind, status, msg);
         self.note_failed_attempt(kind, status);
         self.note_attempt_fail(attempt_fail_reason(kind, status));
@@ -3877,6 +4037,15 @@ impl<'a> Engine<'a> {
         headers: &HeaderMap,
         text: &str,
     ) -> Outcome {
+        // As in [`Self::reject`]: a short wait the request deadline cut is
+        // no failure of the target's (no row, no search lock).
+        if kind == ErrorKind::Transient
+            && is_wait_timeout(status, text)
+            && self.deadline_cut() == Some(false)
+        {
+            self.search_tally.last_retry = Some(RetryAt::Unknown);
+            return Outcome::Next(text.to_string());
+        }
         let f = SearchFailure::classify(
             kind,
             status,
@@ -4319,7 +4488,7 @@ impl<'a> Engine<'a> {
     ) -> Result<(Source, BodyKind), String> {
         let stream = resp.bytes_stream().boxed();
         let (kind, body) = match tokio::time::timeout_at(deadline, sniff_body(stream)).await {
-            Err(_) => return Err("timed out waiting for the upstream body".into()),
+            Err(_) => return Err(TIMEOUT_BODY.into()),
             Ok(r) => r.map_err(|e| format!("upstream body error: {e}"))?,
         };
         let idle = timeouts.idle;
@@ -4731,7 +4900,8 @@ impl<'a> Engine<'a> {
                 let guard = self.state.pool.start(&p.id);
                 let sent_at = self.state.router.now();
                 let started = Instant::now();
-                let deadline = tokio::time::Instant::now() + timeouts.first_progress;
+                // Cut to the request deadline, whichever comes first.
+                let (deadline, _) = self.attempt_deadline(timeouts.first_progress);
                 let sent = send(
                     self.state,
                     &url,
@@ -5312,7 +5482,9 @@ impl<'a> Engine<'a> {
             self.headers_hard_locked.store(false, Ordering::Relaxed);
             let sent_at = self.state.router.now();
             let started = Instant::now();
-            let deadline = tokio::time::Instant::now() + timeouts.first_progress;
+            // Cut to the request deadline, whichever comes first (each
+            // refresh, speed or effort retry below waits afresh within it).
+            let (deadline, _) = self.attempt_deadline(timeouts.first_progress);
             let sent = send(
                 self.state,
                 &ot.url,
@@ -5807,7 +5979,9 @@ impl<'a> Engine<'a> {
                 .unwrap_or(BACKEND_FIRST_PROGRESS_SECS)
                 .max(1),
         );
-        let deadline = tokio::time::Instant::now() + first_progress;
+        // Cut to the request deadline, whichever comes first: it bounds
+        // both starting the session and the peek for its first output.
+        let (deadline, _) = self.attempt_deadline(first_progress);
         // Keep the typed backend error (lock kind, reset time) of a stream
         // that fails before committing; the peek only sees its text.
         let first_err: std::sync::Arc<std::sync::Mutex<Option<ExecError>>> = Default::default();
@@ -5824,7 +5998,7 @@ impl<'a> Engine<'a> {
                     .boxed(),
                 Ok(Err(e)) => return self.backend_error(&target, sent_at, e),
                 Err(_) => {
-                    let msg = "timed out starting the harness session";
+                    let msg = TIMEOUT_HARNESS_START;
                     let t = self.harness_failure_target(&target);
                     self.reject(&t, sent_at, ErrorKind::Transient, None, None, msg);
                     return Ok(Outcome::Next(msg.into()));
@@ -6112,10 +6286,16 @@ fn log_affinity(plan: &RoutePlan, session: Option<&SessionKey>) {
 }
 
 /// Wait out a transient lock on `key` within `budget_ms` (reduced by the time
-/// waited). Returns `false` when the target should be skipped: it is
-/// hard-locked, or its lock (perhaps extended or escalated while waiting)
-/// would outlast the budget.
-async fn wait_out_lock(state: &ProxyState, key: &str, budget_ms: &mut u64) -> bool {
+/// waited), never past the request deadline `deadline`. Returns `false` when
+/// the target should be skipped: it is hard-locked, or its lock (perhaps
+/// extended or escalated while waiting) would outlast the budget or the
+/// request deadline.
+async fn wait_out_lock(
+    state: &ProxyState,
+    key: &str,
+    budget_ms: &mut u64,
+    deadline: Option<tokio::time::Instant>,
+) -> bool {
     loop {
         let now = state.router.now();
         let Some(lock) = state.router.locks().get(key, now) else {
@@ -6128,12 +6308,24 @@ async fn wait_out_lock(state: &ProxyState, key: &str, budget_ms: &mut u64) -> bo
         if ms == 0 {
             return true;
         }
-        if ms > *budget_ms {
+        if !lock_wait_fits(ms, *budget_ms, deadline, tokio::time::Instant::now()) {
             return false;
         }
         tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
         *budget_ms -= ms;
     }
+}
+
+/// Whether a lock wait of `ms` fits both the sticky wait budget and the time
+/// left before the request deadline (none: no deadline).
+fn lock_wait_fits(
+    ms: u64,
+    budget_ms: u64,
+    deadline: Option<tokio::time::Instant>,
+    now: tokio::time::Instant,
+) -> bool {
+    let wake = now + std::time::Duration::from_millis(ms);
+    ms <= budget_ms && deadline.is_none_or(|d| wake < d)
 }
 
 /// Whether a failed subscription attempt failed for the account's own
@@ -6488,6 +6680,8 @@ pub async fn handle(state: &ProxyState, ctx: RequestCtx) -> Response {
 }
 
 async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
+    // The request-wide first-output deadline counts from here.
+    let entered = tokio::time::Instant::now();
     let caller = ctx.error_caller;
     let guard = state.inflight.enter();
     let search = ctx.endpoint == Endpoint::Search;
@@ -6497,6 +6691,11 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
     // newer revision.
     let config_rev = state.config.revision();
     let cfg = state.config.current();
+    let deadline_secs = cfg.server.first_output_deadline_secs;
+    // A deadline too far out to represent is no deadline (off), never a panic.
+    let request_deadline = (deadline_secs > 0)
+        .then(|| entered.checked_add(std::time::Duration::from_secs(deadline_secs)))
+        .flatten();
     if let Some(c) = &ctx.caller
         && !c.allows(&ctx.model)
     {
@@ -6702,8 +6901,12 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
             .flatten(),
         speed_used: None,
         speed_slot: None,
+        request_deadline,
+        attempt_clock: parking_lot::Mutex::new(None),
     };
     let mut last = String::from("no eligible target");
+    // Attempts made and the last target tried, for the deadline's log line.
+    let (mut tries, mut last_target) = (0usize, None::<String>);
     // Harness targets cannot run client-side tool schemas: such requests skip
     // them (no lock) and answer 400 only when nothing else could serve them.
     // A web search body is no conversation turn: never read as one.
@@ -6784,6 +6987,10 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
         match &tier.kind {
             PlannedTierKind::Subscription { candidates, .. } => {
                 for cand in candidates {
+                    // The request deadline passed: no further target is tried.
+                    if engine.deadline_passed() {
+                        break 'tiers;
+                    }
                     let Some(acct) = cfg.account(&cand.account_id) else {
                         continue;
                     };
@@ -6822,7 +7029,13 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
                     // WaitThenUse: wait out the short lock, but skip the target
                     // when it turned hard or grew past the budget meanwhile.
                     if cand.wait_ms.is_some() {
-                        let waited = wait_out_lock(state, &key, &mut wait_budget_ms).await;
+                        let waited = wait_out_lock(
+                            state,
+                            &key,
+                            &mut wait_budget_ms,
+                            engine.request_deadline,
+                        )
+                        .await;
                         engine.waited_ms = wait_budget_start.saturating_sub(wait_budget_ms);
                         if !waited {
                             if is_sticky {
@@ -6894,9 +7107,15 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
                     attempted += 1;
                     let mut retried = false;
                     loop {
+                        // Not even a sticky retry once the deadline passed.
+                        if engine.deadline_passed() {
+                            break 'tiers;
+                        }
                         let attempt_at = state.router.now();
                         engine.transient_failure.store(false, Ordering::Relaxed);
                         engine.begin_attempt();
+                        tries += 1;
+                        last_target = Some(key.clone());
                         let outcome = if via_oauth {
                             engine.attempt_oauth(acct, client_tools).await
                         } else {
@@ -7018,7 +7237,13 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
                                 l.kind == LockKind::Transient && l.rejected_at >= attempt_at
                             });
                         if blip {
-                            let waited = wait_out_lock(state, &key, &mut wait_budget_ms).await;
+                            let waited = wait_out_lock(
+                                state,
+                                &key,
+                                &mut wait_budget_ms,
+                                engine.request_deadline,
+                            )
+                            .await;
                             engine.waited_ms = wait_budget_start.saturating_sub(wait_budget_ms);
                             if waited {
                                 retried = true;
@@ -7061,6 +7286,10 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
             }
             PlannedTierKind::Api { providers } => {
                 for id in state.pool.order(providers, tier.strategy, &cfg) {
+                    // The request deadline passed: no further target is tried.
+                    if engine.deadline_passed() {
+                        break 'tiers;
+                    }
                     let Some(p) = cfg.api_provider(&id) else {
                         continue;
                     };
@@ -7113,6 +7342,8 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
                     };
                     attempted += 1;
                     engine.begin_attempt();
+                    tries += 1;
+                    last_target = Some(api_key(&id));
                     let outcome = engine.attempt_api(p, admission).await;
                     if is_sticky && !matches!(outcome, Outcome::Done(_) | Outcome::Client(_)) {
                         let fallback = if matches!(outcome, Outcome::MediaUnsupported) {
@@ -7207,6 +7438,22 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
                 }
             }
         }
+    }
+    // The request deadline passed with nothing sent: the router's own
+    // retryable 504, never the answer of whatever ran out of time.
+    if engine.deadline_passed() {
+        return first_output_timeout_response(
+            state,
+            caller,
+            client,
+            &ctx.model,
+            &plan.model,
+            deadline_secs,
+            entered.elapsed(),
+            tries,
+            last_target.as_deref(),
+            &last,
+        );
     }
     let skipped: Vec<(String, String)> = plan
         .tiers
@@ -7540,6 +7787,54 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
         ),
         None => format!("every target failed; last error: {last}"),
     })
+}
+
+/// Error ledger kind of the request-wide first-output deadline's `504`.
+pub const FIRST_OUTPUT_TIMEOUT: &str = "first_output_timeout";
+
+/// The request-wide first-output deadline passed with nothing sent: a
+/// retryable `504` in the client's dialect. The message names only the
+/// model the client asked for, never an account, provider or upstream text;
+/// no `Retry-After` (another target may serve now) and no
+/// `x-should-retry: false` (SDKs retry a 504). The ledger row keeps the last
+/// attempt's text.
+#[allow(clippy::too_many_arguments)]
+fn first_output_timeout_response(
+    state: &ProxyState,
+    caller: ErrorCaller,
+    client: ApiDialect,
+    client_model: &str,
+    route_model: &str,
+    deadline_secs: u64,
+    elapsed: std::time::Duration,
+    attempts: usize,
+    last_target: Option<&str>,
+    last: &str,
+) -> Response {
+    tracing::warn!(
+        model = %route_model,
+        elapsed_ms = elapsed.as_millis() as u64,
+        attempts,
+        last_target = last_target.unwrap_or("-"),
+        deadline_secs,
+        "no first output before the request deadline; answering 504"
+    );
+    record_error(
+        state,
+        caller,
+        ErrorProvenance::Upstream,
+        route_model,
+        None,
+        Some(504),
+        FIRST_OUTPUT_TIMEOUT,
+        last,
+    );
+    error_response(
+        client,
+        StatusCode::GATEWAY_TIMEOUT,
+        "timeout_error",
+        &format!("no output for `{client_model}` within {deadline_secs}s; retry"),
+    )
 }
 
 /// The retry time of the every-target-failed 503. A target that may serve
@@ -9778,5 +10073,156 @@ mod tests {
         for d in [ApiDialect::AnthropicMessages, ApiDialect::GeminiNative] {
             assert!(effort_retry_body(&body, d, EFFORT_400).is_none(), "{d:?}");
         }
+    }
+
+    // ------------------------------------------------ first-output deadline
+
+    /// T1: the attempt deadline is the earlier of its own budget and the
+    /// request deadline, `clamped` only when the request deadline decides;
+    /// no request deadline (`0` = off) keeps the attempt's own budget.
+    #[test]
+    fn attempt_deadline_is_the_min_and_says_when_clamped() {
+        use std::time::Duration;
+        let now = tokio::time::Instant::now();
+        let budget = Duration::from_secs(600);
+        assert_eq!(
+            clamp_deadline(now, budget, Some(now + Duration::from_secs(540))),
+            (now + Duration::from_secs(540), true)
+        );
+        assert_eq!(
+            clamp_deadline(
+                now,
+                Duration::from_secs(1),
+                Some(now + Duration::from_secs(5))
+            ),
+            (now + Duration::from_secs(1), false)
+        );
+        // A tie is the attempt's own budget: not clamped.
+        assert_eq!(
+            clamp_deadline(now, budget, Some(now + budget)),
+            (now + budget, false)
+        );
+        // Already past: clamped to the past deadline (the wait ends at once).
+        let past = now.checked_sub(Duration::from_secs(1)).unwrap_or(now);
+        assert_eq!(clamp_deadline(now, budget, Some(past)), (past, true));
+        assert_eq!(clamp_deadline(now, budget, None), (now + budget, false));
+    }
+
+    /// T8: a clamped timeout counts against the target only once its wait
+    /// reached the strike floor.
+    #[test]
+    fn deadline_timeout_penalizes_only_from_the_strike_floor() {
+        use std::time::Duration;
+        assert_eq!(DEADLINE_STRIKE_FLOOR_SECS, 60);
+        assert!(!deadline_timeout_penalizes(Duration::ZERO));
+        assert!(!deadline_timeout_penalizes(Duration::from_millis(59_999)));
+        assert!(deadline_timeout_penalizes(Duration::from_secs(60)));
+        assert!(deadline_timeout_penalizes(Duration::from_secs(540)));
+    }
+
+    /// M1: only the router's own first-progress timeouts can go unpenalized
+    /// under the request deadline; a status or any other failure text never.
+    #[test]
+    fn only_a_wait_timeout_counts_as_the_deadline_cutting_in() {
+        for t in [
+            TIMEOUT_HEADERS,
+            TIMEOUT_PROGRESS,
+            TIMEOUT_BODY,
+            TIMEOUT_HARNESS_START,
+        ] {
+            assert!(is_wait_timeout(None, t), "{t}");
+            assert!(
+                !is_wait_timeout(Some(StatusCode::GATEWAY_TIMEOUT), t),
+                "{t}"
+            );
+        }
+        assert!(!is_wait_timeout(
+            Some(StatusCode::SERVICE_UNAVAILABLE),
+            "overloaded"
+        ));
+        assert!(!is_wait_timeout(None, "overloaded"));
+        assert!(!is_wait_timeout(None, "error sending request"));
+    }
+
+    /// T9 (pure part): a lock wait fits only within both the sticky wait
+    /// budget and the time left before the request deadline.
+    #[test]
+    fn lock_wait_fits_the_budget_and_the_request_deadline() {
+        use std::time::Duration;
+        let now = tokio::time::Instant::now();
+        assert!(lock_wait_fits(5_000, 8_000, None, now));
+        assert!(!lock_wait_fits(9_000, 8_000, None, now));
+        assert!(lock_wait_fits(
+            5_000,
+            8_000,
+            Some(now + Duration::from_secs(6)),
+            now
+        ));
+        assert!(!lock_wait_fits(
+            5_000,
+            8_000,
+            Some(now + Duration::from_secs(5)),
+            now
+        ));
+        assert!(!lock_wait_fits(
+            5_000,
+            8_000,
+            Some(now + Duration::from_secs(1)),
+            now
+        ));
+    }
+
+    fn lock_test_state() -> ProxyState {
+        let cfg = RouterConfig::default();
+        let clock = pill_router_core::system_clock();
+        let router = std::sync::Arc::new(pill_router_core::routing::ModelPoolRouter::new(
+            clock.clone(),
+        ));
+        ProxyState::new(crate::state::ProxyDeps::new(
+            pill_router_core::ConfigStore::new(cfg, None).unwrap(),
+            router,
+            pill_router_core::Database::open_in_memory().unwrap(),
+            std::sync::Arc::new(pill_router_core::Vault::new(
+                pill_router_core::MasterKey::generate(),
+            )),
+            clock,
+        ))
+    }
+
+    /// T9: `wait_out_lock` never sleeps past the request deadline: a lock
+    /// that outlasts it is skipped at once, even within the wait budget,
+    /// while one that ends first is still waited out.
+    #[tokio::test]
+    async fn wait_out_lock_never_sleeps_past_the_request_deadline() {
+        use std::time::Duration;
+        let state = lock_test_state();
+        state.router.observe_rejection(
+            "acct:a",
+            LockKind::Transient,
+            Some(ChronoDuration::seconds(3)),
+            None,
+            "blip",
+        );
+        let started = tokio::time::Instant::now();
+        let mut budget = 8_000;
+        let deadline = Some(started + Duration::from_millis(500));
+        assert!(!wait_out_lock(&state, "acct:a", &mut budget, deadline).await);
+        assert!(started.elapsed() < Duration::from_millis(400));
+        assert_eq!(budget, 8_000, "nothing was waited");
+
+        // A short lock that ends before the deadline is waited out.
+        state.router.observe_rejection(
+            "acct:b",
+            LockKind::Transient,
+            Some(ChronoDuration::milliseconds(200)),
+            None,
+            "blip",
+        );
+        let started = tokio::time::Instant::now();
+        let mut budget = 8_000;
+        let deadline = Some(started + Duration::from_secs(10));
+        assert!(wait_out_lock(&state, "acct:b", &mut budget, deadline).await);
+        assert!(budget < 8_000);
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 }
