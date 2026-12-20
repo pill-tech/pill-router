@@ -141,16 +141,6 @@ fn stored_model_lists(data_dir: &Path) -> StoredLists {
     }
 }
 
-/// Whether `path` exists. `NotFound` is "no"; any other failure (for
-/// example, permission denied) is an error, never a silent "no".
-fn present(path: &Path) -> std::io::Result<bool> {
-    match std::fs::metadata(path) {
-        Ok(_) => Ok(true),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(e),
-    }
-}
-
 /// The single-writer lock: free, held by a running router (fine), or not
 /// usable at all (worth a look: the router would fail the same way).
 fn lock_check(data_dir: &Path) -> Check {
@@ -164,7 +154,7 @@ fn lock_check(data_dir: &Path) -> Check {
         Err(e) => warning(
             NAME,
             format!(
-                "could not open the lockfile {}: {}",
+                "could not use the lockfile {}: {}",
                 data_dir.join(LOCK_FILE).display(),
                 error_kind(&e)
             ),
@@ -186,7 +176,9 @@ fn vault_check(cfg: &RouterConfig, data_dir: &Path, env_key: Option<String>) -> 
     // Pre-layout location second; moved into `private/` on next start.
     let mut keyfile = None;
     for candidate in [layout.master_key_path(), data_dir.join("master.key")] {
-        match present(&candidate) {
+        // `NotFound` is "no"; any other failure (e.g. permission denied) is
+        // an error, never a silent "no".
+        match candidate.try_exists() {
             Ok(true) => {
                 keyfile = Some(candidate);
                 break;
@@ -551,7 +543,7 @@ target = {{ kind = \"subscription_pool\", provider = \"antigravity\", accounts =
         let c = vault_check(&cfg, dir.path(), Some("not a key".into()));
         assert!(!c.ok, "{c:?}");
 
-        // A keyfile in `private/` wins over the keychain.
+        cfg.vault.use_keychain = false;
         drop(Database::open(dir.path()).unwrap());
         let key = MasterKey::load(&dir.path().join("private"), None, None).unwrap();
         let c = vault_check(&cfg, dir.path(), None);
@@ -643,7 +635,7 @@ target = {{ kind = \"subscription_pool\", provider = \"antigravity\", accounts =
         assert_eq!(
             c.detail,
             format!(
-                "could not open the lockfile {}: permission denied",
+                "could not use the lockfile {}: permission denied",
                 lockfile.display()
             )
         );
