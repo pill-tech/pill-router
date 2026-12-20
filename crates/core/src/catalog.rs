@@ -907,6 +907,8 @@ impl ModelCatalog {
                 image_generation: false,
                 efforts: Vec::new(),
                 default_effort: None,
+                speeds: Vec::new(),
+                default_speed: None,
                 input_modalities: None,
                 tiers: vec![subscription_tier(b.provider, model)],
             },
@@ -1120,6 +1122,36 @@ impl ModelCatalog {
         (efforts, default_effort)
     }
 
+    /// The speed tiers subscription account `account_id` advertises for a
+    /// model listed under any of `ids` (the route id, as the account is sent
+    /// it): the first fresh row of that account, in `ids` order, that lists
+    /// speeds, with its default. `None` when the catalog is off
+    /// or no fresh row of the account lists any (unknown, never "standard
+    /// only").
+    pub fn account_speeds(
+        &self,
+        cfg: &RouterConfig,
+        account_id: &str,
+        ids: &[&str],
+        now: DateTime<Utc>,
+    ) -> Option<(Vec<SpeedTier>, Option<String>)> {
+        if !cfg.catalog.enabled {
+            return None;
+        }
+        let cutoff = stale_cutoff(cfg, now);
+        let g = self.discovered.read();
+        ids.iter()
+            .filter(|id| !id.is_empty())
+            .filter_map(|id| g.get(*id))
+            .flat_map(|rows| merged_rows(rows, cutoff))
+            .find(|r| {
+                r.source_kind == DiscoveredSourceKind::Subscription
+                    && r.source_id == account_id
+                    && !r.speeds.is_empty()
+            })
+            .map(|r| (r.speeds, r.default_speed))
+    }
+
     /// How many distinct models are discovered (any freshness).
     pub fn discovered_model_count(&self) -> usize {
         self.discovered.read().len()
@@ -1286,6 +1318,8 @@ fn custom_wildcard_route(w: &WildcardRoute, model: &str) -> ResolvedRoute {
             image_generation: w.image_generation,
             efforts: Vec::new(),
             default_effort: None,
+            speeds: Vec::new(),
+            default_speed: None,
             input_modalities: None,
             tiers,
         },
@@ -1358,6 +1392,8 @@ fn discovered_route(
                 image_generation: sub_image,
                 efforts: Vec::new(),
                 default_effort: None,
+                speeds: Vec::new(),
+                default_speed: None,
                 input_modalities: None,
                 tiers,
             },
@@ -1394,6 +1430,8 @@ fn discovered_route(
             image_generation,
             efforts: Vec::new(),
             default_effort: None,
+            speeds: Vec::new(),
+            default_speed: None,
             input_modalities: None,
             tiers: vec![RouteTier {
                 name: None,

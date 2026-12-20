@@ -359,6 +359,59 @@ async fn every_control_tool_works_and_never_leaks_secrets() {
     let cleared = h.services.config.current().route("fast").unwrap().clone();
     assert!(cleared.efforts.is_empty() && cleared.default_effort.is_none());
 
+    // Speed overrides work the same way: absent keeps, a new list drops a
+    // stale default, `null` / `[]` clears; non-canonical names are refused.
+    let (t, (err, v)) = call(
+        "model_route_set",
+        json!({"model": "fast", "aliases": ["f"], "tiers": tiers,
+               "speeds": ["standard", "fast"], "default_speed": "fast"}),
+    )
+    .await;
+    transcript += &t;
+    assert!(!err, "{t}");
+    assert_eq!(v["speeds"], json!(["standard", "fast"]));
+    assert_eq!(v["default_speed"], "fast");
+    let (t, (err, v)) = call(
+        "model_route_set",
+        json!({"model": "fast", "aliases": ["f"], "tiers": tiers, "image_generation": false}),
+    )
+    .await;
+    transcript += &t;
+    assert!(!err, "{t}");
+    assert_eq!(v["speeds"], json!(["standard", "fast"]), "{v}");
+    assert_eq!(v["default_speed"], "fast", "{v}");
+    let kept = h.services.config.current().route("fast").unwrap().clone();
+    assert_eq!(kept.speeds, vec!["standard", "fast"]);
+    assert_eq!(kept.default_speed.as_deref(), Some("fast"));
+    let (t, (err, v)) = call(
+        "model_route_set",
+        json!({"model": "fast", "aliases": ["f"], "tiers": tiers, "speeds": ["standard"]}),
+    )
+    .await;
+    transcript += &t;
+    assert!(!err, "{t}");
+    assert_eq!(v["speeds"], json!(["standard"]));
+    assert!(v.get("default_speed").is_none(), "{v}");
+    let (t, (err, _)) = call(
+        "model_route_set",
+        json!({"model": "fast", "aliases": ["f"], "tiers": tiers, "speeds": ["priority"]}),
+    )
+    .await;
+    transcript += &t;
+    assert!(err, "{t}");
+    let (t, (err, v)) = call(
+        "model_route_set",
+        json!({"model": "fast", "aliases": ["f"], "tiers": tiers,
+               "speeds": null, "default_speed": null}),
+    )
+    .await;
+    transcript += &t;
+    assert!(!err, "{t}");
+    assert!(v.get("speeds").is_none(), "{v}");
+    assert!(v.get("default_speed").is_none(), "{v}");
+    let cleared = h.services.config.current().route("fast").unwrap().clone();
+    assert!(cleared.speeds.is_empty() && cleared.default_speed.is_none());
+
     let (t, (err, v)) = call(
         "api_provider_upsert",
         json!({"id": "second", "dialect": "anthropic_messages", "base_url": "https://example.invalid",

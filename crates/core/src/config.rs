@@ -671,6 +671,13 @@ pub struct ParamTransforms {
     /// Strip thinking/reasoning request fields the upstream rejects (Gemini compat layers).
     pub strip_thinking_fields: bool,
     /// Force `service_tier` to this value (e.g. `default`) on every request.
+    /// On OpenAI chat/Responses providers it wins over a requested speed:
+    /// `x-pill-router-speed` reports the enforced tier (with
+    /// `speed_downgraded` when that is slower than the one asked for), and a
+    /// 400 or 429 about it is never retried without it. On Anthropic
+    /// providers it sets Anthropic's own `service_tier` (capacity), not
+    /// `speed`: a requested fast still maps to `speed` there. Ignored for
+    /// Gemini.
     pub enforce_service_tier: Option<String>,
     /// Upstream cannot fetch remote image URLs; inline them as base64 first.
     pub inline_remote_images: bool,
@@ -1160,6 +1167,7 @@ impl RouterConfig {
             }
             self.validate_tiers(&format!("model `{}`", m.model), &m.tiers)?;
             validate_route_efforts(m)?;
+            validate_route_speeds(m)?;
         }
         self.validate_catalog()?;
         for p in &self.api_providers {
@@ -1233,6 +1241,44 @@ fn validate_route_efforts(m: &ModelRoute) -> CoreResult<()> {
         if !m.efforts.is_empty() && !m.efforts.contains(d) {
             return Err(CoreError::Config(format!(
                 "model `{}` default_effort `{d}` is not one of its efforts",
+                m.model
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// A route's explicit `speeds` / `default_speed`: each one of
+/// [`CANONICAL_SPEEDS`](crate::catalog::CANONICAL_SPEEDS), no duplicates,
+/// and a default that is one of `speeds` when both are set.
+fn validate_route_speeds(m: &ModelRoute) -> CoreResult<()> {
+    let canonical = |s: &str| crate::catalog::CANONICAL_SPEEDS.contains(&s);
+    let names = crate::catalog::CANONICAL_SPEEDS.join(", ");
+    let mut seen = BTreeSet::new();
+    for s in &m.speeds {
+        if !canonical(s) {
+            return Err(CoreError::Config(format!(
+                "model `{}` speed `{s}` must be one of {names}",
+                m.model
+            )));
+        }
+        if !seen.insert(s.as_str()) {
+            return Err(CoreError::Config(format!(
+                "model `{}` lists speed `{s}` twice",
+                m.model
+            )));
+        }
+    }
+    if let Some(d) = &m.default_speed {
+        if !canonical(d) {
+            return Err(CoreError::Config(format!(
+                "model `{}` default_speed `{d}` must be one of {names}",
+                m.model
+            )));
+        }
+        if !m.speeds.is_empty() && !m.speeds.contains(d) {
+            return Err(CoreError::Config(format!(
+                "model `{}` default_speed `{d}` is not one of its speeds",
                 m.model
             )));
         }
@@ -2074,6 +2120,56 @@ mod tests {
                 .unwrap_err()
                 .to_string();
             assert!(err.contains("discovery.models_path"), "{bad:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn route_speeds_are_validated_and_round_trip() {
+        let with = |speeds: &str, default: &str| {
+            format!(
+                r#"
+                [[accounts]]
+                id = "cx"
+                provider = "codex"
+                [[models]]
+                model = "gpt-9"
+                {speeds}
+                {default}
+                [[models.tiers]]
+                target = {{ kind = "subscription_pool", provider = "codex" }}
+                "#
+            )
+        };
+        let ok = RouterConfig::parse(&with(
+            r#"speeds = ["standard", "fast"]"#,
+            r#"default_speed = "standard""#,
+        ))
+        .unwrap();
+        assert_eq!(ok.models[0].speeds, vec!["standard", "fast"]);
+        assert_eq!(ok.models[0].default_speed.as_deref(), Some("standard"));
+        let back = RouterConfig::parse(&ok.to_toml().unwrap()).unwrap();
+        assert_eq!(back.models[0], ok.models[0]);
+        let plain = RouterConfig::parse(&with("", "")).unwrap();
+        let text = plain.to_toml().unwrap();
+        assert!(!text.contains("speed"), "{text}");
+        // Standard only, and a lone default, are both allowed.
+        RouterConfig::parse(&with(r#"speeds = ["standard"]"#, "")).unwrap();
+        RouterConfig::parse(&with("", r#"default_speed = "fast""#)).unwrap();
+        for (speeds, default, want) in [
+            (r#"speeds = ["priority"]"#, "", "speed `priority`"),
+            (r#"speeds = ["Fast"]"#, "", "speed `Fast`"),
+            (r#"speeds = ["fast", "fast"]"#, "", "twice"),
+            (
+                r#"speeds = ["standard"]"#,
+                r#"default_speed = "fast""#,
+                "not one of its speeds",
+            ),
+            ("", r#"default_speed = "turbo""#, "default_speed `turbo`"),
+        ] {
+            let err = RouterConfig::parse(&with(speeds, default))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(want), "{speeds} {default}: {err}");
         }
     }
 

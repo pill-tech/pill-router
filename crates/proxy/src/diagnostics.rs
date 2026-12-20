@@ -9,9 +9,12 @@
 //! API key or session value ever appears in a header, the log line or the
 //! in-memory tracker.
 //!
-//! `x-pill-private` replies carry no `x-pill-router-*` header at all: no
-//! prefix digest is computed, no tracker entry is read or written, and no
-//! ring entry or correlation log line is recorded.
+//! `x-pill-private` replies carry none of these cache headers: no prefix
+//! digest is computed, no tracker entry is read or written, and no ring
+//! entry or correlation log line is recorded. The speed headers are the one
+//! exception (see [`CommitDiag::apply_headers`]): they say nothing about the
+//! prompt or the session, and a caller needs them to bill a reply at the
+//! speed it actually ran at.
 
 use axum::http::{HeaderMap, HeaderName, HeaderValue};
 use lru::LruCache;
@@ -771,24 +774,54 @@ pub struct CommitDiag {
     pub session_source: Option<&'static str>,
     pub ttft_ms: u64,
     pub wait_ms: u64,
+    /// The canonical speed the client asked for, if any.
+    pub speed_requested: Option<&'static str>,
+    /// The speed the reply ran at (set whenever one was requested).
+    pub speed_used: Option<&'static str>,
 }
 
 impl CommitDiag {
-    /// Set the `x-pill-router-*` headers. A private request gets none.
+    /// The reply ran slower than the speed requested
+    /// ([`downgraded`](crate::speed::downgraded)).
+    pub fn speed_downgraded(&self) -> bool {
+        self.speed_requested.is_some_and(|r| {
+            self.speed_used
+                .is_some_and(|u| crate::speed::downgraded(r, u))
+        })
+    }
+
+    /// Set the `x-pill-router-*` headers. A private request gets only the
+    /// speed ones: [`HEADER_SPEED`](crate::speed::HEADER_SPEED) whenever a
+    /// speed was requested, and a route switch reason of
+    /// [`SPEED_DOWNGRADED`](crate::speed::SPEED_DOWNGRADED) when the reply
+    /// ran slower (it replaces the usual reason). A private reply never
+    /// carries a cache reason.
     pub fn apply_headers(&self, headers: &mut HeaderMap) {
-        if self.private {
-            return;
-        }
         let mut set = |name: &'static str, value: &str| {
             if let Ok(v) = HeaderValue::from_str(value) {
                 headers.insert(HeaderName::from_static(name), v);
             }
         };
+        if self.speed_requested.is_some() {
+            set(
+                crate::speed::HEADER_SPEED,
+                self.speed_used.unwrap_or(crate::speed::STANDARD),
+            );
+        }
+        let downgraded = self.speed_downgraded();
+        if downgraded {
+            set(HEADER_ROUTE_SWITCH_REASON, crate::speed::SPEED_DOWNGRADED);
+        }
+        if self.private {
+            return;
+        }
         set(HEADER_CACHE_COHORT, &self.cache_cohort);
-        set(
-            HEADER_ROUTE_SWITCH_REASON,
-            self.route_switch_reason.as_str(),
-        );
+        if !downgraded {
+            set(
+                HEADER_ROUTE_SWITCH_REASON,
+                self.route_switch_reason.as_str(),
+            );
+        }
         set(HEADER_TRANSPORT, self.transport.as_str());
         if let Some(p) = &self.prefix_hash {
             set(HEADER_PREFIX_HASH, p);
@@ -1334,6 +1367,8 @@ mod tests {
             session_source: Some("header"),
             ttft_ms: 1,
             wait_ms: 0,
+            speed_requested: None,
+            speed_used: None,
         };
         let mut h = HeaderMap::new();
         d.apply_headers(&mut h);
@@ -1353,5 +1388,90 @@ mod tests {
         assert_eq!(h[HEADER_ROUTE_SWITCH_REASON], "sticky_hit");
         assert_eq!(h[HEADER_TRANSPORT], "http_oauth");
         assert_eq!(h[HEADER_PREV_PREFIX_MATCH], "hit");
+    }
+
+    #[test]
+    fn speed_headers_report_the_speed_used_even_when_private() {
+        use crate::speed::{HEADER_SPEED, SPEED_DOWNGRADED};
+        let base = CommitDiag {
+            private: false,
+            cache_cohort: "c1_0011223344556677".into(),
+            org_cohort: None,
+            route_switch_reason: RouteSwitchReason::NewBinding,
+            transport: TransportKind::Api,
+            mode: "translated",
+            prefix_hash: None,
+            breakpoint_hashes: None,
+            prev_prefix_match: None,
+            sanitizer_modified: false,
+            session_source: None,
+            ttft_ms: 1,
+            wait_ms: 0,
+            speed_requested: None,
+            speed_used: None,
+        };
+        let headers = |d: &CommitDiag| {
+            let mut h = HeaderMap::new();
+            d.apply_headers(&mut h);
+            h
+        };
+        // No speed asked for: no speed header, the usual reason.
+        let h = headers(&base);
+        assert!(h.get(HEADER_SPEED).is_none());
+        assert_eq!(h[HEADER_ROUTE_SWITCH_REASON], "new_binding");
+        // Served as asked.
+        let kept = CommitDiag {
+            speed_requested: Some("fast"),
+            speed_used: Some("fast"),
+            ..base.clone()
+        };
+        assert!(!kept.speed_downgraded());
+        let h = headers(&kept);
+        assert_eq!(h[HEADER_SPEED], "fast");
+        assert_eq!(h[HEADER_ROUTE_SWITCH_REASON], "new_binding");
+        // Ran at standard: the reason says so.
+        let down = CommitDiag {
+            speed_requested: Some("fast"),
+            speed_used: Some("standard"),
+            ..base.clone()
+        };
+        assert!(down.speed_downgraded());
+        let h = headers(&down);
+        assert_eq!(h[HEADER_SPEED], "standard");
+        assert_eq!(h[HEADER_ROUTE_SWITCH_REASON], SPEED_DOWNGRADED);
+        assert_eq!(h[HEADER_CACHE_COHORT], "c1_0011223344556677");
+        // Private: the speed headers only.
+        let h = headers(&CommitDiag {
+            private: true,
+            ..down.clone()
+        });
+        assert_eq!(h.len(), 2, "{h:?}");
+        assert_eq!(h[HEADER_SPEED], "standard");
+        assert_eq!(h[HEADER_ROUTE_SWITCH_REASON], SPEED_DOWNGRADED);
+        let h = headers(&CommitDiag {
+            private: true,
+            ..kept
+        });
+        assert_eq!(h.len(), 1, "{h:?}");
+        assert_eq!(h[HEADER_SPEED], "fast");
+        // Faster or sideways is no downgrade: the cache reason stays, and a
+        // private reply gets the speed header alone (never a cache reason).
+        for (requested, used) in [("standard", "fast"), ("flex", "standard")] {
+            let moved = CommitDiag {
+                speed_requested: Some(requested),
+                speed_used: Some(used),
+                ..base.clone()
+            };
+            assert!(!moved.speed_downgraded());
+            let h = headers(&moved);
+            assert_eq!(h[HEADER_SPEED], used);
+            assert_eq!(h[HEADER_ROUTE_SWITCH_REASON], "new_binding");
+            let h = headers(&CommitDiag {
+                private: true,
+                ..moved
+            });
+            assert_eq!(h.len(), 1, "{h:?}");
+            assert!(h.get(HEADER_ROUTE_SWITCH_REASON).is_none());
+        }
     }
 }
