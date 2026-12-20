@@ -562,6 +562,16 @@ fn unknown_model_response(
     )
 }
 
+/// What the media 503 calls the part of the request only some targets
+/// take: its media, its stored prompt ([`MediaShape::template`]), or both.
+fn media_noun(media: &MediaShape) -> &'static str {
+    match (media.template, media.kinds.media().is_empty()) {
+        (true, true) => "stored prompt",
+        (true, false) => "media and stored prompt",
+        (false, _) => "media",
+    }
+}
+
 /// The client 400 when no target of the route could ever take the
 /// request's media: none of the plan-skipped targets (`skipped`, except
 /// those in `remaining`, the planned chain, and any that never comes back
@@ -7079,6 +7089,7 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
         ) {
             return r;
         }
+        let what = media_noun(&media);
         record_error(
             state,
             caller,
@@ -7087,14 +7098,14 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
             None,
             Some(503),
             "no_capacity",
-            "every target that can take this request's media is temporarily unavailable",
+            &format!("every target that can take this request's {what} is temporarily unavailable"),
         );
         let mut resp = error_response(
             client,
             StatusCode::SERVICE_UNAVAILABLE,
             "overloaded_error",
             &format!(
-                "no capacity for `{}` with this request's media: every target that can take \
+                "no capacity for `{}` with this request's {what}: every target that can take \
                  it is exhausted or locked for now",
                 ctx.model
             ),

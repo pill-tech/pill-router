@@ -232,7 +232,8 @@ pub(crate) enum Uncarried {
     Kinds(MediaSet),
     /// The kinds are taken, but no target may get the request's file ids.
     FileRefs,
-    /// No target is on the Responses wire, which a stored prompt needs.
+    /// No target keeps the stored prompt ([`template_ok`]), or the request
+    /// has no media kind besides it.
     Template,
 }
 
@@ -277,7 +278,8 @@ pub(crate) fn unsupported_modality_response(
 /// where it is asked). When some target takes every kind, the request's
 /// structure is what no target can take: its file references, else its
 /// nested or opaque parts (passthrough only), named by kind. A stored
-/// prompt no target keeps ([`template_ok`]) is named before any kind.
+/// prompt no target keeps ([`template_ok`]) is named before any kind, and
+/// so is a stored prompt with no media kind at all.
 pub(crate) fn uncarried(
     cfg: &RouterConfig,
     caps: Option<&PromptCapsBoard>,
@@ -291,6 +293,12 @@ pub(crate) fn uncarried(
         return Uncarried::Template;
     }
     let need = media.kinds.media();
+    // A template with no media kind: the template is all no target can
+    // take (a Responses API provider that keeps it may be disabled or
+    // paused), never an empty kind list.
+    if need.is_empty() && media.template {
+        return Uncarried::Template;
+    }
     let mut taken = ModalitySet::EMPTY;
     let mut lacked = ModalitySet::EMPTY;
     let mut all_kinds = false;
@@ -545,6 +553,19 @@ target = { kind = "api_provider_pool", providers = ["anth", "anth-inline", "chat
             Uncarried::Template
         );
         assert_eq!(Uncarried::Template.describe(), "a stored prompt");
+        // A Responses API provider keeps the template but can never serve
+        // now (disabled, or paused by a $0 cap: still in the keys): a
+        // template with no media kind names the template, never an empty
+        // kind list. So does one whose contents are unknown (opaque).
+        assert_eq!(
+            uncarried(&cfg, None, "m", r, ["api:resp", "api:chat"], &t),
+            Uncarried::Template
+        );
+        let opaque = MediaShape { opaque: true, ..t };
+        assert_eq!(
+            uncarried(&cfg, None, "m", r, ["api:resp"], &opaque),
+            Uncarried::Template
+        );
         // No keys at all (an empty tier): a template is named, and media
         // without one names its kinds.
         let none = std::iter::empty::<&str>;

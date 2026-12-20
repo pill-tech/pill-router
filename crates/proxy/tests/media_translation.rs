@@ -1006,6 +1006,75 @@ async fn a_stored_prompt_on_a_chat_only_route_is_a_400_never_a_drop() {
     }
 }
 
+/// A stored prompt with no media whose only keeper, a Responses API
+/// provider, can never serve now (disabled, or paused by a $0 cap) is a
+/// 400 naming the stored prompt; locked for now, a 503 naming it. Never
+/// "media": the client sent none.
+#[tokio::test]
+async fn a_stored_prompt_whose_keeper_is_out_of_service_names_the_template() {
+    let sent = json!({"model": MODEL, "input": "summarize",
+        "prompt": {"id": "pmpt_abc", "variables": {"who": "reader"}}});
+    let (chat_url, chat) = mock(chat_reply(), 0).await;
+    let (resp_url, resp) = mock(responses_reply(), 0).await;
+    for more in ["enabled = false", "daily_cap_usd = 0.0"] {
+        let e = env(
+            ALL_ROUTE,
+            &[
+                ("chat", "openai_chat", &chat_url, ""),
+                ("resp", "openai_responses", &resp_url, more),
+            ],
+            "",
+        );
+        let (st, _, b) = e.h.post("/v1/responses", sent.clone()).await;
+        assert_unsupported(st, &body_json(&b), "a stored prompt");
+        assert_eq!(e.backend.calls("acp"), 0, "{more}");
+        assert_no_side_effects(&e);
+        let rows = errors(&e.h);
+        assert_eq!(rows.len(), 1, "{more}: {rows:?}");
+        assert_eq!(rows[0].kind, "unsupported_input_modality", "{more}");
+        assert_eq!(
+            rows[0].message, "no target of this route can take a stored prompt",
+            "{more}"
+        );
+    }
+    let e = env(
+        ALL_ROUTE,
+        &[
+            ("chat", "openai_chat", &chat_url, ""),
+            ("resp", "openai_responses", &resp_url, ""),
+        ],
+        "",
+    );
+    let now = e.h.router.now();
+    e.h.router.locks().observe_rejection(
+        "api:resp",
+        pill_router_core::routing::LockKind::Transient,
+        now,
+        now + chrono::Duration::seconds(30),
+        "test lock",
+    );
+    let (st, _, b) = e.h.post("/v1/responses", sent).await;
+    let body = body_json(&b);
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    let msg = body["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        msg.starts_with(&format!(
+            "no capacity for `{MODEL}` with this request's stored prompt:"
+        )),
+        "{body}"
+    );
+    let rows = errors(&e.h);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].kind, "no_capacity");
+    assert_eq!(
+        rows[0].message,
+        "every target that can take this request's stored prompt is temporarily unavailable"
+    );
+    assert_eq!(e.backend.calls("acp"), 0);
+    assert_eq!(chat.count(), 0);
+    assert_eq!(resp.count(), 0);
+}
+
 /// `"prompt": null` is no stored prompt: the request is translated as
 /// usual (the null dropped), never refused.
 #[tokio::test]
