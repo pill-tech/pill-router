@@ -418,8 +418,8 @@ async fn the_empty_completion_warning_names_a_session_hash_and_client_product() 
     }
 }
 
-/// A harness empty completion is logged the same way; a request with no
-/// User-Agent or `originator` names no client product.
+/// A harness empty completion is logged the same way: the session's hash
+/// and only the User-Agent's product token.
 #[tokio::test]
 async fn the_harness_empty_completion_warning_names_a_session_hash() {
     let (cap, _guard) = LogCapture::start();
@@ -622,13 +622,27 @@ async fn chat(h: &Harness) -> (u16, HeaderMap, String) {
     )
 }
 
+/// The harness fails over past an empty account without a lock. Its
+/// warning, for a request with no User-Agent or `originator` (as [`chat`]
+/// sends), still names the session hash and logs `client_product="-"`.
 #[tokio::test]
 async fn harness_empty_completion_fails_over_without_locking() {
+    let (cap, _guard) = LogCapture::start();
     let (api, api_rec) = api_mock().await;
     let backend = AcpBackend::with_empty(&["a"]);
     let h = acp_harness(&api, backend.clone());
     let (st, _, body) = chat(&h).await;
     assert_eq!(st, 200, "{body}");
+    let logs = cap.text();
+    let warn = logs
+        .lines()
+        .find(|l| l.contains("WARN") && l.contains("empty completion from harness"))
+        .unwrap_or_else(|| panic!("no warning in {logs}"));
+    assert!(
+        warn.contains(&format!("session={}", &session_hash("acp-1")[..12])),
+        "{warn}"
+    );
+    assert!(warn.contains("client_product=\"-\""), "{warn}");
     assert!(body.contains("via acp b"), "{body}");
     assert_eq!(backend.calls(), ["a", "b"]);
     assert_eq!(api_rec.count(), 0);
