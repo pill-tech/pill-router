@@ -22,6 +22,7 @@ pub mod process;
 pub mod protocol;
 pub mod router;
 pub mod signin;
+pub mod speed;
 pub mod transport;
 pub mod util;
 pub mod validation;

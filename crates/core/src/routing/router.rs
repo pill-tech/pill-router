@@ -534,6 +534,7 @@ pub struct ModelPoolRouter {
     orgs: Arc<OrgBoard>,
     health: Arc<HealthBoard>,
     prompt_caps: Arc<crate::modality::PromptCapsBoard>,
+    harness_speeds: Arc<crate::catalog::HarnessSpeedBoard>,
 }
 
 impl ModelPoolRouter {
@@ -552,7 +553,14 @@ impl ModelPoolRouter {
             orgs: Arc::new(OrgBoard::new()),
             health: Arc::new(HealthBoard::new()),
             prompt_caps: Arc::new(crate::modality::PromptCapsBoard::new()),
+            harness_speeds: Arc::new(crate::catalog::HarnessSpeedBoard::new()),
         }
+    }
+
+    /// The speed option each account's ACP harness offered per route
+    /// (see [`crate::catalog::HarnessSpeedBoard`]).
+    pub fn harness_speeds(&self) -> &Arc<crate::catalog::HarnessSpeedBoard> {
+        &self.harness_speeds
     }
 
     /// What each account's ACP harness advertised in `promptCapabilities`

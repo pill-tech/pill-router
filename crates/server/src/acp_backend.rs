@@ -47,13 +47,12 @@ impl AcpBackend {
 /// never a `resource_link` it may ignore; any other is
 /// [`BuildError::MediaUnmapped`] (the proxy skips the target), never
 /// dropped. Remote media must have been fetched to inline bytes first.
-/// A Responses stored prompt has no ACP form: [`BuildError::Invalid`],
-/// before any harness work (the router never plans a harness for one).
+/// A Responses stored prompt or conversation state has no ACP form:
+/// [`BuildError::Invalid`], before any harness work (the router never
+/// plans a harness for one).
 pub fn to_acp_prompt(req: &CanonicalRequest, caps: PromptCaps) -> Result<Vec<Value>, BuildError> {
-    if dialect::has_stored_prompt(req) {
-        return Err(BuildError::Invalid(
-            dialect::STORED_PROMPT_RESPONSES_ONLY.into(),
-        ));
+    if let Some(m) = dialect::responses_only_refusal(req) {
+        return Err(BuildError::Invalid(m.into()));
     }
     let mut blocks = Vec::new();
     let mut text = String::new();
@@ -401,13 +400,14 @@ impl AcpBackend {
         // cannot carry the part).
         let known = self.acp.pool().prompt_caps().get(&account.id);
         let built = to_acp_prompt(req, known.unwrap_or_default());
-        let rx = match built {
+        let (rx, speed_used) = match built {
             Err(BuildError::MediaUnmapped { .. }) if known.is_none() => self
                 .acp
-                .run_built_prompt_on_account_for_client(
+                .run_built_prompt_on_account_at_speed(
                     &account.id,
                     &ctx.model,
                     &ctx.requested_model,
+                    ctx.speed,
                     |caps| to_acp_prompt(req, caps),
                 )
                 .await
@@ -416,16 +416,21 @@ impl AcpBackend {
             built => {
                 let prompt = built.map_err(build_exec_error)?;
                 self.acp
-                    .run_prompt_on_account_for_client(
+                    .run_prompt_on_account_at_speed(
                         &account.id,
                         &ctx.model,
                         &ctx.requested_model,
+                        ctx.speed,
                         prompt,
                     )
                     .await
                     .map_err(acp_exec_error)?
             }
         };
+        // The speed the harness session runs at, for the reply's headers.
+        if let Some(used) = speed_used {
+            let _ = ctx.speed_used.set(used);
+        }
         let model = ctx.requested_model.clone();
         let head = futures::stream::once(async move {
             Ok(StreamEvent::MessageStart {
@@ -1088,6 +1093,8 @@ mod tests {
             sent_at: Utc::now(),
             model: "m".into(),
             requested_model: "m".into(),
+            speed: None,
+            speed_used: Default::default(),
         };
         // A stored prompt is refused before the cold harness starts (a
         // start would fail here with another error).
@@ -1109,6 +1116,33 @@ mod tests {
                 "{e:?}"
             ),
             Ok(_) => panic!("a harness that cannot start served a PDF"),
+        }
+        // Conversation state is refused the same way, never dropped (the
+        // harness would answer without the earlier turns); a null one is
+        // none.
+        template.extra.remove("prompt");
+        for (field, value) in [
+            ("previous_response_id", json!("resp_x")),
+            ("conversation", json!("conv_x")),
+            ("conversation", json!({"id": "conv_x"})),
+        ] {
+            template.extra.insert(field.into(), value);
+            match backend.execute(&account, &template, &ctx).await {
+                Err(ExecError::Client(m)) => {
+                    assert!(m.contains("conversation state"), "{field}: {m}")
+                }
+                Err(e) => panic!("{field} reached the harness: {e:?}"),
+                Ok(_) => panic!("a harness served {field}"),
+            }
+            template.extra.insert(field.into(), Value::Null);
+            match backend.execute(&account, &template, &ctx).await {
+                Err(e) => assert!(
+                    !matches!(e, ExecError::Client(_) | ExecError::MediaUnsupported(_)),
+                    "null {field}: {e:?}"
+                ),
+                Ok(_) => panic!("a harness that cannot start served a PDF"),
+            }
+            template.extra.remove(field);
         }
         let pdf = media_req(MediaKind::Pdf, b64("application/pdf", "JVBERi0="));
         match backend.execute(&account, &pdf, &ctx).await {
