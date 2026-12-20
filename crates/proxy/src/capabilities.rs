@@ -77,9 +77,11 @@ pub struct ModelCapabilities {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_effort: Option<String>,
     /// Speed tiers a request may ask for, slowest first (`flex`,
-    /// `standard`, `fast`, `ultrafast`): only those every target that could
-    /// serve it runs. `["standard"]`: known to run at standard only.
-    /// Omitted when unknown. Field names are a contract with Pill.
+    /// `standard`, `fast`, `ultrafast`): the route's explicit `speeds`, else
+    /// those every target known to the router runs (targets nothing is
+    /// known about do not narrow the list). `["standard"]`: known to run at
+    /// standard only. Omitted when unknown. Field names are a contract with
+    /// Pill.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub speeds: Vec<String>,
     /// The tier the upstream's own client picks when its user names none
@@ -451,8 +453,9 @@ fn api_speeds(p: &pill_router_core::config::ApiProviderConfig, model: &str) -> T
 ///    ([`anthropic_fast_mode`](crate::speed::anthropic_fast_mode)),
 ///    intersected. Targets nothing is known about (OpenAI API providers, a
 ///    Codex account with no listing) do not narrow it. Targets that cannot
-///    carry a speed (harness accounts, Gemini) narrow it to standard, but
-///    alone they say nothing: with no known target the speeds are unknown.
+///    carry a speed (harness accounts, Gemini) narrow it to standard; when
+///    they are the only targets known, the route is `["standard"]`. With no
+///    known target at all the speeds are unknown.
 ///
 /// An explicit `default_speed` applies when listed; else the first known
 /// target's default that survives the intersection, else `standard` when
@@ -517,8 +520,11 @@ fn route_speeds(
             TargetSpeeds::Unknown => {}
         }
     }
-    let Some(mut set) = set else {
-        return (Vec::new(), None);
+    let mut set = match set {
+        Some(set) => set,
+        // Only standard-only targets are known: the route runs at standard.
+        None if standard_only => BTreeSet::from(["standard".to_string()]),
+        None => return (Vec::new(), None),
     };
     if standard_only {
         set.retain(|s| s == "standard");
@@ -1243,10 +1249,11 @@ target = { kind = "api_provider_pool", providers = ["gem"] }
             (v(&["standard", "fast", "ultrafast"]), d("fast"))
         );
         assert_eq!(m("gpt-mixed"), (v(&["standard"]), d("standard")));
-        // Nothing known: omitted. A harness alone says nothing either.
+        // Nothing known: omitted. A route whose only known targets are
+        // harness accounts or Gemini runs at standard.
         assert_eq!(m("gpt-unlisted"), (Vec::new(), None));
-        assert_eq!(m("gpt-acp"), (Vec::new(), None));
-        assert_eq!(m("gemini-x"), (Vec::new(), None));
+        assert_eq!(m("gpt-acp"), (v(&["standard"]), d("standard")));
+        assert_eq!(m("gemini-x"), (v(&["standard"]), d("standard")));
         // Anthropic fast mode models over HTTP OAuth.
         assert_eq!(
             m("claude-opus-5-5"),

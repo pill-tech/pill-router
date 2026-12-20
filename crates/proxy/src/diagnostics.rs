@@ -781,17 +781,21 @@ pub struct CommitDiag {
 }
 
 impl CommitDiag {
-    /// The reply ran at another speed than the one requested.
+    /// The reply ran slower than the speed requested
+    /// ([`downgraded`](crate::speed::downgraded)).
     pub fn speed_downgraded(&self) -> bool {
-        self.speed_requested
-            .is_some_and(|r| self.speed_used.is_some_and(|u| u != r))
+        self.speed_requested.is_some_and(|r| {
+            self.speed_used
+                .is_some_and(|u| crate::speed::downgraded(r, u))
+        })
     }
 
     /// Set the `x-pill-router-*` headers. A private request gets only the
     /// speed ones: [`HEADER_SPEED`](crate::speed::HEADER_SPEED) whenever a
     /// speed was requested, and a route switch reason of
     /// [`SPEED_DOWNGRADED`](crate::speed::SPEED_DOWNGRADED) when the reply
-    /// ran at another speed (it replaces the usual reason).
+    /// ran slower (it replaces the usual reason). A private reply never
+    /// carries a cache reason.
     pub fn apply_headers(&self, headers: &mut HeaderMap) {
         let mut set = |name: &'static str, value: &str| {
             if let Ok(v) = HeaderValue::from_str(value) {
@@ -1450,5 +1454,24 @@ mod tests {
         });
         assert_eq!(h.len(), 1, "{h:?}");
         assert_eq!(h[HEADER_SPEED], "fast");
+        // Faster or sideways is no downgrade: the cache reason stays, and a
+        // private reply gets the speed header alone (never a cache reason).
+        for (requested, used) in [("standard", "fast"), ("flex", "standard")] {
+            let moved = CommitDiag {
+                speed_requested: Some(requested),
+                speed_used: Some(used),
+                ..base.clone()
+            };
+            assert!(!moved.speed_downgraded());
+            let h = headers(&moved);
+            assert_eq!(h[HEADER_SPEED], used);
+            assert_eq!(h[HEADER_ROUTE_SWITCH_REASON], "new_binding");
+            let h = headers(&CommitDiag {
+                private: true,
+                ..moved
+            });
+            assert_eq!(h.len(), 1, "{h:?}");
+            assert!(h.get(HEADER_ROUTE_SWITCH_REASON).is_none());
+        }
     }
 }

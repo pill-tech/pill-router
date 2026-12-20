@@ -116,11 +116,15 @@ pub struct ModelRoute {
     /// [`CANONICAL_SPEEDS`](crate::catalog::CANONICAL_SPEEDS)), overriding
     /// what providers advertise (`/v1/capabilities`). `["standard"]` says
     /// the route is known to run at standard only. Empty: use discovered
-    /// metadata.
+    /// metadata. On an Anthropic upstream it also decides whether a speed
+    /// mapped from another wire is sent as fast mode (listing `fast` allows
+    /// it; a list without it keeps such requests at standard); when empty,
+    /// the built-in fast mode model list decides.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub speeds: Vec<String>,
-    /// The speed used when a request names none, overriding what providers
-    /// advertise. Must be one of `speeds` when both are set.
+    /// The speed the upstream's own client defaults to, reported by
+    /// `/v1/capabilities`. The router never applies it: a request naming no
+    /// speed runs at standard. Must be one of `speeds` when both are set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_speed: Option<String>,
     /// Input modalities every target of this route is verified to take

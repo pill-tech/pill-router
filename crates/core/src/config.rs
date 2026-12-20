@@ -671,6 +671,13 @@ pub struct ParamTransforms {
     /// Strip thinking/reasoning request fields the upstream rejects (Gemini compat layers).
     pub strip_thinking_fields: bool,
     /// Force `service_tier` to this value (e.g. `default`) on every request.
+    /// On OpenAI chat/Responses providers it wins over a requested speed:
+    /// `x-pill-router-speed` reports the enforced tier (with
+    /// `speed_downgraded` when that is slower than the one asked for), and a
+    /// 400 or 429 about it is never retried without it. On Anthropic
+    /// providers it sets Anthropic's own `service_tier` (capacity), not
+    /// `speed`: a requested fast still maps to `speed` there. Ignored for
+    /// Gemini.
     pub enforce_service_tier: Option<String>,
     /// Upstream cannot fetch remote image URLs; inline them as base64 first.
     pub inline_remote_images: bool,

@@ -1123,9 +1123,9 @@ impl ModelCatalog {
     }
 
     /// The speed tiers subscription account `account_id` advertises for a
-    /// model listed under any of `ids` (its own id, then the harness id its
-    /// route selects): the first fresh row of that account, in `ids` order,
-    /// that lists speeds, with its default. `None` when the catalog is off
+    /// model listed under any of `ids` (the route id, as the account is sent
+    /// it): the first fresh row of that account, in `ids` order, that lists
+    /// speeds, with its default. `None` when the catalog is off
     /// or no fresh row of the account lists any (unknown, never "standard
     /// only").
     pub fn account_speeds(
