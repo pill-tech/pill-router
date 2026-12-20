@@ -832,7 +832,8 @@ struct TokenWatch {
     /// is retired (and its token renewed) once that token nears expiry. A
     /// harness started with an already-expiring token (its renewal failed
     /// softly) is left alone, so a token endpoint outage cannot make every
-    /// turn kill and respawn it. Judged by [`token_renewable`] against the
+    /// turn kill and respawn it, until a later renewal lands a newer token
+    /// (see [`token_verdict`]). Judged by [`token_renewable`] against the
     /// moment the pre-spawn renewal check started, never a later one.
     renewable: bool,
 }
@@ -1250,35 +1251,33 @@ impl AcpChild {
         };
     }
 
-    /// Whether this Antigravity harness's access token is expired or within
-    /// the refresh skew, so it should be retired before its next turn (its
-    /// in-process refresh would stall on `invalid_scope`). Always `false` for
-    /// other providers.
+    /// Whether this Antigravity harness should be retired before its next
+    /// turn for its access token (see [`token_verdict`]): the token is
+    /// expired or within the refresh skew (its in-process refresh would stall
+    /// on `invalid_scope`), or the harness was left on such a token by a
+    /// soft renewal failure and a later renewal has landed a fresh one.
+    /// Always `false` for other providers.
     ///
-    /// Cheap on the hot path: no I/O until the remembered expiry enters the
-    /// skew; only then the home `acp_token.json` is re-read, in case the
-    /// harness refreshed the token on disk itself.
+    /// Cheap on the hot path: no I/O while the remembered expiry is clear of
+    /// the skew; past it, one read of the home `acp_token.json`, where every
+    /// renewal and sign-in writes the new token next to the vault copy.
     pub fn token_expiring(&self) -> bool {
         if self.provider != SubscriptionProvider::Antigravity {
             return false;
         }
-        let deadline =
-            chrono::Utc::now() + chrono::Duration::seconds(crate::credentials::REFRESH_SKEW_SECS);
-        {
+        let (remembered, renewable) = {
             let w = self.token.lock();
-            match w.expires_at {
-                Some(t) if w.renewable && t <= deadline => {}
-                _ => return false,
-            }
-        }
+            (w.expires_at, w.renewable)
+        };
         let on_disk =
-            read_home_credential(self.provider, &self.home).and_then(|(c, _)| c.expires_at);
-        match on_disk {
-            Some(t) if t > deadline => {
+            || read_home_credential(self.provider, &self.home).and_then(|(c, _)| c.expires_at);
+        match token_verdict(remembered, renewable, chrono::Utc::now(), on_disk) {
+            TokenVerdict::Keep => false,
+            TokenVerdict::Refreshed(t) => {
                 self.token.lock().expires_at = Some(t);
                 false
             }
-            _ => true,
+            TokenVerdict::Retire => true,
         }
     }
 
@@ -2349,6 +2348,51 @@ fn token_renewable(
     expires_at.is_some_and(|t| t > checked_at + skew)
 }
 
+/// What [`AcpChild::token_expiring`] makes of a harness's watched token.
+#[derive(Debug, PartialEq, Eq)]
+enum TokenVerdict {
+    /// Keep the harness.
+    Keep,
+    /// Keep it: it refreshed its token on disk itself, to this expiry.
+    Refreshed(chrono::DateTime<chrono::Utc>),
+    /// Retire it (once idle) and respawn it on the current credential.
+    Retire,
+}
+
+/// The verdict on a harness started with a token expiring at `remembered`
+/// (`renewable` per [`token_renewable`]), at `now`. `on_disk` reads the
+/// expiry of the home credential; it is called only once `remembered` is
+/// within the refresh skew, so a harness on a valid token costs no I/O.
+///
+/// - A renewable harness is retired once its token nears expiry, unless the
+///   home credential holds a token clear of the skew (the harness refreshed
+///   it itself): that expiry is remembered instead.
+/// - A harness left on an expired or expiring token by a soft renewal
+///   failure is kept while renewal keeps failing (no newer token), so an
+///   outage cannot make every turn respawn it. Once the home credential
+///   holds a token that expires later than its own and clear of the skew
+///   (a renewal by the quota poller or another spawn, or a sign-in, landed),
+///   it is retired: the harness would stay on its dead token otherwise. Its
+///   respawn starts on that token and is renewable.
+/// - No expiry known: nothing to watch.
+fn token_verdict(
+    remembered: Option<chrono::DateTime<chrono::Utc>>,
+    renewable: bool,
+    now: chrono::DateTime<chrono::Utc>,
+    on_disk: impl FnOnce() -> Option<chrono::DateTime<chrono::Utc>>,
+) -> TokenVerdict {
+    let deadline = now + chrono::Duration::seconds(crate::credentials::REFRESH_SKEW_SECS);
+    let Some(remembered) = remembered.filter(|t| *t <= deadline) else {
+        return TokenVerdict::Keep;
+    };
+    match on_disk() {
+        Some(t) if renewable && t > deadline => TokenVerdict::Refreshed(t),
+        _ if renewable => TokenVerdict::Retire,
+        Some(t) if t > remembered && t > deadline => TokenVerdict::Retire,
+        _ => TokenVerdict::Keep,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2405,6 +2449,51 @@ mod tests {
         assert!(token_renewable(Some(crossed), checked_at));
         // No expiry known: nothing to watch.
         assert!(!token_renewable(None, now));
+    }
+
+    #[test]
+    fn a_harness_left_on_an_old_token_is_retired_only_once_a_newer_one_lands() {
+        use TokenVerdict::{Keep, Refreshed, Retire};
+        let skew = crate::credentials::REFRESH_SKEW_SECS;
+        let now = chrono::Utc::now();
+        let secs = chrono::Duration::seconds;
+        let no_io = || -> Option<chrono::DateTime<chrono::Utc>> { panic!("read the disk") };
+        let disk = |t: Option<chrono::DateTime<chrono::Utc>>| move || t;
+
+        // A remembered expiry clear of the skew, or none: kept, no I/O.
+        for renewable in [true, false] {
+            let clear = Some(now + secs(skew + 1));
+            assert_eq!(token_verdict(clear, renewable, now, no_io), Keep);
+            assert_eq!(token_verdict(None, renewable, now, no_io), Keep);
+        }
+
+        // Renewable, nearing expiry: retired unless the harness refreshed it.
+        let near = Some(now + secs(skew - 10));
+        assert_eq!(token_verdict(near, true, now, disk(near)), Retire);
+        assert_eq!(token_verdict(near, true, now, disk(None)), Retire);
+        let fresh = now + secs(3599);
+        assert_eq!(
+            token_verdict(near, true, now, disk(Some(fresh))),
+            Refreshed(fresh)
+        );
+
+        // Left on an expired or expiring token: kept while renewal keeps
+        // failing (the same token on disk, an unreadable one, or one no
+        // later than its own) ...
+        for old in [now - secs(600), now + secs(120)] {
+            let old = Some(old);
+            assert_eq!(token_verdict(old, false, now, disk(old)), Keep);
+            assert_eq!(token_verdict(old, false, now, disk(None)), Keep);
+            let older = old.map(|t| t - secs(60));
+            assert_eq!(token_verdict(old, false, now, disk(older)), Keep);
+            // ... or once a newer token lands still inside the skew ...
+            let short = Some(now + secs(skew));
+            assert_eq!(token_verdict(old, false, now, disk(short)), Keep);
+            // ... and retired once a newer one clear of it lands.
+            assert_eq!(token_verdict(old, false, now, disk(Some(fresh))), Retire);
+            let just_clear = Some(now + secs(skew + 1));
+            assert_eq!(token_verdict(old, false, now, disk(just_clear)), Retire);
+        }
     }
 
     #[test]

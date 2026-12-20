@@ -963,8 +963,9 @@ async fn harness_left_on_an_old_token_is_retired_once_a_later_renewal_lands() {
         .unwrap();
         assert_eq!(renewed.access_token.expose(), "fresh-at", "{access}");
         assert_eq!(mock.posts.lock().len(), 2, "{access}");
-        // The harness still runs on the old token.
+        // The harness still runs on the old token, and now counts as expiring.
         assert_eq!(auth_token_of(&e, "a1"), access);
+        assert!(first.token_expiring(), "{access}");
 
         // The next turn retires it and replays the history on a new harness.
         c.prompt(&sid, "second question").await.unwrap();
