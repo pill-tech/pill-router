@@ -54,19 +54,23 @@ export const CAPABILITIES: ReadonlyArray<{ value: Capability; label: string; has
 
 export const hasCapability = (m: ProviderModel, c: Capability) => CAPABILITIES.find((x) => x.value === c)!.has(m)
 
+const ENC = new TextEncoder()
+
 /** Longest pattern the router keeps in a discovery list, in bytes (`MAX_PATTERN_LEN`). */
 export const MAX_PATTERN_BYTES = 128
 
+/** An id as the glob matcher reads it: encode each id once and test it against every pattern. */
+export const globText = (text: string) => ENC.encode(text)
+
 /**
  * The router's discovery match for one pattern: `*`-only glob, ASCII case-insensitive (`glob_match` in the core
- * catalog), with a single backtrack point so it never blows up. The pattern is encoded once; call the result per id.
+ * catalog), with a single backtrack point so it never blows up. The pattern is encoded once; call the result per id,
+ * with the id from `globText`.
  */
-export function compileGlob(pattern: string): (text: string) => boolean {
+export function compileGlob(pattern: string): (t: Uint8Array) => boolean {
   const lower = (c: number) => (c >= 65 && c <= 90 ? c + 32 : c)
-  const enc = new TextEncoder()
-  const p = enc.encode(pattern)
-  return (text) => {
-    const t = enc.encode(text)
+  const p = ENC.encode(pattern)
+  return (t) => {
     let pi = 0
     let ti = 0
     let star: [number, number] | null = null
@@ -90,14 +94,14 @@ export function compileGlob(pattern: string): (text: string) => boolean {
   }
 }
 
-export const globMatch = (pattern: string, text: string) => compileGlob(pattern)(text)
+export const globMatch = (pattern: string, text: string) => compileGlob(pattern)(globText(text))
 
 /**
  * Why a model id can't go into a provider's Include list as typed (comma separated, each kept by the router as a
  * pattern), or null when it can.
  */
-export function patternProblem(id: string): string | null {
-  if (new TextEncoder().encode(id).length > MAX_PATTERN_BYTES) return "Too long"
+export function patternProblem(id: string, bytes: Uint8Array = globText(id)): string | null {
+  if (bytes.length > MAX_PATTERN_BYTES) return "Too long"
   if (id.includes(",") || id.trim() !== id) return "Can't include"
   return null
 }

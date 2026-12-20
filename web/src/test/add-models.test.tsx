@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs"
 import { render, screen, waitFor, within } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest"
@@ -20,11 +21,14 @@ import {
 } from "../components/AddModelsDialog"
 import { globMatch, patternProblem, type ModelLoad } from "../lib/providerModels"
 import { Accounts, appendPatterns, includeStatus } from "../views/Accounts"
-import { Routes, addRoutes, routeBatch, routeTaken, routedNames } from "../views/Routes"
+import { Routes, addRoutes, routeBatch, routeTaken, routedAliases, routedNames } from "../views/Routes"
 import { reply, stubFetchWithDemo, type Call } from "./fetch-demo"
 
 const toastMock = vi.hoisted(() => Object.assign(vi.fn(), { error: vi.fn(), warning: vi.fn(), info: vi.fn(), success: vi.fn() }))
 vi.mock("@ui-sdk/react/toast", async (orig) => ({ ...(await orig<object>()), toast: toastMock }))
+
+// Held in a variable so Vite leaves `new URL(…, import.meta.url)` alone (see brand-assets.test.tsx).
+const HERE = import.meta.url
 
 const JARGON = /\b(ACP|SSE|SQLite|TOML|PKCE|CSRF|SSRF|mutex)\b/
 
@@ -262,6 +266,24 @@ describe("batch bodies", () => {
     expect(patternProblem("x".repeat(129))).toBe("Too long")
     expect(patternProblem("é".repeat(65))).toBe("Too long")
     expect(patternProblem("a,b")).toBe("Can't include")
+  })
+
+  test("each row's id is encoded once, however many patterns it is matched against", () => {
+    const status = includeStatus(["a-*", "b-*", "*coder*"], ["*banana*", "*nano*"])
+    const encode = vi.spyOn(TextEncoder.prototype, "encode")
+    try {
+      expect(status(OR, "qwen/qwen-4-coder")).toBe("Included")
+      expect(status(OR, "deepseek/deepseek-v4.1-pro")).toBeNull()
+      expect(encode).toHaveBeenCalledTimes(2)
+    } finally {
+      encode.mockRestore()
+    }
+  })
+
+  test("a new route's aliases that a client can already call are named, each once", () => {
+    const routed = new Set(["claude-opus-5-5", "opus", "qwen/qwen-4-coder"])
+    expect(routedAliases(["opus", "fresh", "claude-opus-5-5", "qwen/qwen-4-coder", "opus"], routed)).toEqual(["opus", "claude-opus-5-5", "qwen/qwen-4-coder"])
+    expect(routedAliases(["fresh", "opus-latest"], routed)).toEqual([])
   })
 
   test("chosen ids append to Include once each, keeping its patterns", () => {
@@ -626,5 +648,39 @@ describe("Accounts: Choose models", () => {
     dlg = await screen.findByRole("dialog", { name: "Choose OpenRouter models" })
     expect(within(dlg).getByText("Every model is discovered now. Picking limits discovery to your picks.")).toBeInTheDocument()
     expect(calls.some((c) => c.method === "PUT")).toBe(false)
+  })
+})
+
+// ---------------------------------------------------------------- small, short phones
+
+describe("Add models on a small, short phone", () => {
+  /** The body of the first `@media <query>` block, comments stripped. */
+  const mediaBody = (query: string) => {
+    const css = new TextDecoder()
+      .decode(readFileSync(decodeURIComponent(new URL("../styles/app.css", HERE).pathname)))
+      .replace(/\/\*[\s\S]*?\*\//g, "")
+    const at = css.indexOf(`@media ${query} {`)
+    expect(at).toBeGreaterThanOrEqual(0)
+    let depth = 1
+    let i = css.indexOf("{", at) + 1
+    const open = i
+    for (; depth > 0 && i < css.length; i++) depth += css[i] === "{" ? 1 : css[i] === "}" ? -1 : 0
+    return { css, at, body: css.slice(open, i - 1) }
+  }
+
+  test("at ≤640 px wide and ≤520 px tall the sheet scrolls and the list gives up height, so Add and Cancel stay reachable", () => {
+    const { css, at, body } = mediaBody("(max-width: 640px) and (max-height: 520px)")
+    const sheet = body.match(/\[data-slot="dialog-content"\]\.am,\s*\[data-slot="dialog-content"\]\.am:has\([^)]*\)\s*\{([^}]*)\}/)![1]!
+    expect(sheet).toMatch(/overflow-y: auto;/)
+    // The full-height sheet stays: only its overflow changes.
+    expect(sheet).not.toMatch(/height/)
+    const list = body.match(/\.am-list \{([^}]*)\}/)![1]!
+    expect(list).toMatch(/flex: none;/)
+    expect(list).toMatch(/min-height: 96px;/)
+    expect(list).toMatch(/height: max\(96px, calc\(100dvh - 360px\)\);/)
+    expect(list).toMatch(/max-height: 240px;/)
+    // Same specificity as the ≤640 px sheet (overflow: hidden there), so it must come after it to win.
+    expect(at).toBeGreaterThan(mediaBody("(max-width: 640px)").at)
+    expect(css.slice(0, at).match(/\[data-slot="dialog-content"\]\.am \{[^}]*overflow: hidden;/)).not.toBeNull()
   })
 })
