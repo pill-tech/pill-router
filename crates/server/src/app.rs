@@ -34,7 +34,7 @@ use crate::acp_backend::AcpBackend;
 use crate::admin::{self, AdminState};
 use crate::auth::{AuthState, api_gate, mcp_gate, portal_gate};
 use crate::guard;
-use crate::lifecycle::{shutdown_signal, spawn_config_watcher};
+use crate::lifecycle::{shutdown_signal, spawn_config_watcher, spawn_plan_change_watch};
 use crate::ui;
 
 /// Every long-lived service, wired together.
@@ -686,6 +686,8 @@ pub async fn serve(
     // probes follow `[health] probe`.
     services.control.health.clone().spawn(stop_rx.clone());
     spawn_config_watcher(config.clone(), Duration::from_secs(2));
+    // A plan change lifts the account's learned model exclusions.
+    spawn_plan_change_watch(&config, services.pool.clone());
     {
         let pool = services.pool.clone();
         let acp = services.acp.clone();
@@ -864,7 +866,10 @@ impl Drop for ListenAddrFile {
 mod tests {
     use super::*;
     use pill_router_core::ManualClock;
-    use pill_router_core::routing::{AffinityDecision, SessionKey, SessionKeySource};
+    use pill_router_core::routing::{
+        AffinityDecision, HARNESS_MODEL_EXCLUDED, HARNESS_MODEL_EXCLUDED_SECS, HarnessRejection,
+        SessionKey, SessionKeySource,
+    };
 
     const CFG: &str = r#"
         [[accounts]]
@@ -1187,6 +1192,17 @@ mod tests {
             at + chrono::Duration::hours(3),
             "model spent",
         );
+        // A learned model exclusion (a day long, through the router as the
+        // lock sites install it) comes back too.
+        let (excluded_for, excluded) = HarnessRejection::Excluded.lock();
+        step();
+        before.observe_rejection(
+            &account_model_key("a", OPUS),
+            LockKind::Hard,
+            Some(excluded_for),
+            None,
+            excluded,
+        );
         // (b) Hard locks cleared before the restart, one per clear path.
         let at = step();
         for key in [
@@ -1197,11 +1213,20 @@ mod tests {
         ] {
             locks.observe_rejection(&key, LockKind::Hard, at, at + minutes(50), "spent");
         }
+        before.observe_rejection(
+            &account_model_key("d", "gemini-x"),
+            LockKind::Hard,
+            Some(excluded_for),
+            None,
+            excluded,
+        );
         let at = step();
         assert!(locks.observe_success(&account_key("b"), at));
         locks.clear(&account_key("c"));
         locks.clear_prefix(&format!("{}:", account_key("c")));
         assert!(before.clear_hard_lock(&account_key("d"), at));
+        // A sign-in or plan change lifts an exclusion.
+        assert_eq!(before.lift_exclusions("d"), 1);
         // (c) A transient lock still running at the restart.
         locks.observe_rejection(
             &account_model_key("d", OPUS),
@@ -1218,6 +1243,7 @@ mod tests {
             account_key("c"),
             account_model_key("c", OPUS),
             account_key("d"),
+            account_model_key("d", "gemini-x"),
         ] {
             assert!(
                 rows.contains(&(key.clone(), "unlock")),
@@ -1236,7 +1262,11 @@ mod tests {
             .collect();
         assert_eq!(
             hard.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(),
-            [account_key("a"), account_model_key("b", OPUS)]
+            [
+                account_key("a"),
+                account_model_key("a", OPUS),
+                account_model_key("b", OPUS)
+            ]
         );
         assert!(
             running
@@ -1254,6 +1284,15 @@ mod tests {
         assert_eq!(
             after.locks().get(&account_key("a"), now).unwrap().reason,
             "weekly spent again"
+        );
+        let exclusion = after
+            .locks()
+            .get(&account_model_key("a", OPUS), now)
+            .unwrap();
+        assert_eq!(exclusion.reason, HARNESS_MODEL_EXCLUDED);
+        assert_eq!(
+            exclusion.until - exclusion.rejected_at,
+            chrono::Duration::seconds(HARNESS_MODEL_EXCLUDED_SECS)
         );
         // Restoring wrote nothing.
         assert_eq!(lock_rows(&db, t0).len(), written);
