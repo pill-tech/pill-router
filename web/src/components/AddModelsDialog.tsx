@@ -513,7 +513,7 @@ function AddModelsBody({
                   {capabilitiesLabel(activeCaps)}
                   <Icon name="down" size="sm" />
                 </MenuTrigger>
-                <MenuContent className="am-menu" side="bottom" align="start" sideOffset={6} collisionPadding={8}>
+                <MenuContent className="am-menu" side="bottom" align="start" sideOffset={6} collisionPadding={8} finalFocus=".am .am-caps">
                   {CAPABILITIES.filter((c) => offered.includes(c.value)).map((c) => (
                     <MenuCheckboxItem
                       key={c.value}
@@ -577,10 +577,10 @@ function AddModelsBody({
       />
       {failed.length > 0 || error ? (
         <div className="am-failed" role="alert">
-          {error ? <p className="am-failed-head">{error}</p> : null}
+          {error ? <p className="inline-err am-failed-head">{error}</p> : null}
           {failed.length > 0 ? (
             <>
-              <p className="am-failed-head">Couldn't add {plural(failed.length, "model")}:</p>
+              <p className="inline-err am-failed-head">Couldn't add {plural(failed.length, "model")}:</p>
               <ul>
                 {failed.map((f) => (
                   <li key={f.model}>

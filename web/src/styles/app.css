@@ -4235,10 +4235,8 @@ pre.snippet {
   font-size: 13px;
   line-height: 18px;
 }
-.am-failed-head {
+.am .am-failed-head {
   margin: 0 0 4px;
-  color: var(--sigtx);
-  font-weight: 500;
 }
 .am-failed ul {
   display: grid;
