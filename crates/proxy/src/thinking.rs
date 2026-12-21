@@ -330,9 +330,9 @@ pub fn rejects_replayed_thinking(text: &str) -> bool {
 /// whose prefix no longer matches and keeps the rest (sent with
 /// [`THINKING_BINDING_BETA`]). A body without `thinking` gets
 /// `{type: "adaptive"}` for it only on a model that thinks by default.
-/// `None` for other dialects, a `disabled` or non-object `thinking`, a
-/// client that set its own `block_binding` (its choice stands), or a model
-/// that would have to start thinking for it.
+/// `None` for other dialects, a `disabled`, `between_tools` or non-object
+/// `thinking`, a client that set its own `block_binding` (its choice
+/// stands), or a model that would have to start thinking for it.
 pub fn drop_block_retry_body(
     body: &Value,
     dialect: ApiDialect,
@@ -346,8 +346,12 @@ pub fn drop_block_retry_body(
     match o.get_mut("thinking") {
         Some(t) => {
             let t = t.as_object_mut()?;
-            if t.get("type").and_then(Value::as_str) == Some("disabled")
-                || t.contains_key("block_binding")
+            // `block_binding` beside `disabled` or `between_tools` is a 400
+            // on every model.
+            if matches!(
+                t.get("type").and_then(Value::as_str),
+                Some("disabled" | "between_tools")
+            ) || t.contains_key("block_binding")
             {
                 return None;
             }
@@ -424,8 +428,10 @@ pub fn strip_replayed_thinking(
 /// The one recovery an attempt gets after an upstream `400` that refuses
 /// replayed thinking ([`rejects_replayed_thinking`]): first a resend with
 /// `drop_block` ([`drop_block_retry_body`], with [`THINKING_BINDING_BETA`]);
-/// if that resend is refused with a `400` too, one last resend with every
-/// thinking block removed ([`strip_replayed_thinking`], without the beta).
+/// if that resend is refused with a `400` too, one last resend of the body
+/// as it is then (any other retry's changes kept) without `block_binding`
+/// and with every thinking block removed ([`strip_replayed_thinking`];
+/// the beta goes too, unless the client sent it).
 /// Bodies a `drop_block` resend cannot be made from go straight to the
 /// strip; a body whose `thinking` has the client's own `block_binding` gets
 /// no recovery (the refusal is what it asked for).
@@ -433,8 +439,8 @@ pub fn strip_replayed_thinking(
 pub enum ReplayRetry {
     #[default]
     Ready,
-    /// The `drop_block` resend is out; the body before it, for the strip.
-    DropBlockSent(Value),
+    /// The `drop_block` resend is out.
+    DropBlockSent,
     Done,
 }
 
@@ -442,7 +448,8 @@ pub enum ReplayRetry {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ReplayResend {
     pub body: Value,
-    /// Send it with [`THINKING_BINDING_BETA`] (else without it).
+    /// Send it with [`THINKING_BINDING_BETA`] (else without it, unless the
+    /// client sent that beta itself).
     pub binding_beta: bool,
     /// The first resend for this refusal (record it once).
     pub first: bool,
@@ -457,7 +464,7 @@ impl ReplayRetry {
     /// Whether the body now out carries `block_binding` (its beta must stay
     /// on any header rebuilt meanwhile).
     pub fn binding_beta(&self) -> bool {
-        matches!(self, Self::DropBlockSent(_))
+        matches!(self, Self::DropBlockSent)
     }
 
     /// The resend after an upstream answer of `status` and `text` to
@@ -479,7 +486,7 @@ impl ReplayRetry {
             Self::Ready if client_binding(current) => None,
             Self::Ready if rejects_replayed_thinking(text) => {
                 if let Some(body) = drop_block_retry_body(current, dialect, upstream_model) {
-                    *self = Self::DropBlockSent(current.clone());
+                    *self = Self::DropBlockSent;
                     return Some(ReplayResend {
                         body,
                         binding_beta: true,
@@ -496,11 +503,17 @@ impl ReplayRetry {
                 *self = Self::Ready;
                 None
             }
-            Self::DropBlockSent(before) => {
-                strip_replayed_thinking(&before, dialect, upstream_model).map(|body| ReplayResend {
-                    body,
-                    binding_beta: false,
-                    first: false,
+            Self::DropBlockSent => {
+                let mut unbound = current.clone();
+                if let Some(t) = unbound.get_mut("thinking").and_then(Value::as_object_mut) {
+                    t.shift_remove("block_binding");
+                }
+                strip_replayed_thinking(&unbound, dialect, upstream_model).map(|body| {
+                    ReplayResend {
+                        body,
+                        binding_beta: false,
+                        first: false,
+                    }
                 })
             }
             Self::Done => None,
@@ -514,6 +527,18 @@ fn client_binding(body: &Value) -> bool {
     body.get("thinking")
         .and_then(|t| t.get("block_binding"))
         .is_some()
+}
+
+/// Whether `betas` (a comma-separated `anthropic-beta` value) holds `beta`.
+pub fn has_beta(betas: Option<&str>, beta: &str) -> bool {
+    betas.is_some_and(|b| b.split(',').any(|t| t.trim().eq_ignore_ascii_case(beta)))
+}
+
+/// Whether the `anthropic-beta` header of `headers` holds `beta`.
+pub fn header_has_beta(headers: &[(String, String)], beta: &str) -> bool {
+    headers
+        .iter()
+        .any(|(k, v)| k.eq_ignore_ascii_case("anthropic-beta") && has_beta(Some(v), beta))
 }
 
 /// `betas` without `beta`; `None` when nothing is left.
@@ -1343,6 +1368,9 @@ mod tests {
         let mut off = body.clone();
         off["thinking"] = json!({"type": "disabled"});
         assert!(drop_block_retry_body(&off, a, "claude-sonnet-5").is_none());
+        let mut between = body.clone();
+        between["thinking"] = json!({"type": "between_tools"});
+        assert!(drop_block_retry_body(&between, a, "claude-sonnet-5-5").is_none());
         let mut own = body.clone();
         own["thinking"]["block_binding"] = json!({"prefix_mismatch_behavior": "error"});
         assert!(drop_block_retry_body(&own, a, "claude-opus-5-6").is_none());
@@ -1433,6 +1461,10 @@ mod tests {
     #[test]
     fn betas_are_added_once_and_removed_cleanly() {
         let b = THINKING_BINDING_BETA;
+        assert!(has_beta(Some(&format!("x-1, {b}")), b));
+        assert!(!has_beta(Some("x-1"), b) && !has_beta(None, b));
+        assert!(header_has_beta(&[("anthropic-beta".into(), b.into())], b));
+        assert!(!header_has_beta(&[("x-other".into(), b.into())], b));
         assert_eq!(with_beta(None, b), b);
         assert_eq!(with_beta(Some(" "), b), b);
         assert_eq!(with_beta(Some("x-1"), b), format!("x-1,{b}"));

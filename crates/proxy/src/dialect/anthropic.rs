@@ -474,10 +474,9 @@ pub fn build_request(
             if anthropic_tool_turn_lacks_thinking(&messages) =>
         {
             match t {
-                // A model that thinks anyway still takes the effort alone.
-                Thinking::Adaptive {
-                    effort: Some(e), ..
-                } if thinks_by_default => Thinking::EffortOnly(e),
+                // A model that thinks anyway takes such a turn: its thinking
+                // (effort, `display`) is sent as asked.
+                Thinking::Adaptive { .. } if thinks_by_default => t,
                 _ => Thinking::Off,
             }
         }
@@ -701,7 +700,8 @@ fn resolve_thinking(t: Option<&Value>, mode: ThinkingMode) -> Thinking {
 ///   (Sonnet 5 takes it at any effort, Opus 5 and Haiku 5.5 at `high` or
 ///   lower);
 /// - `between_tools` is removed except on Sonnet 5.5 at `high` or lower;
-/// - `enabled` (a budget) becomes `adaptive` with every other key kept
+/// - `enabled` (a budget) becomes `adaptive` (except on Mythos Preview,
+///   which takes it) with every other key kept
 ///   (`display`, `block_binding`), the budget becoming an
 ///   `output_config.effort` when the client sent none;
 /// - `adaptive` loses any `budget_tokens`.
@@ -740,7 +740,8 @@ pub(crate) fn normalize_passthrough_thinking(body: &mut Value, upstream_model: &
             Some(a) => a.shift_remove("budget_tokens").is_some(),
             None => false,
         },
-        Some("enabled") => {
+        // Mythos Preview takes a budget as it is.
+        Some("enabled") if !(m.family == Some("mythos") && m.version.is_none()) => {
             if let Some(a) = t.as_object_mut() {
                 a.shift_remove("budget_tokens");
                 a.insert("type".into(), json!("adaptive"));
@@ -1032,9 +1033,9 @@ fn opaque_block_is_output(b: &Value) -> bool {
 #[derive(Default)]
 pub struct AnthropicDecoder {
     tools: HashMap<u64, String>,
-    /// Indexes of open `redacted_thinking` blocks: anything streamed into
-    /// one is the model still reasoning.
-    redacted: std::collections::HashSet<u64>,
+    /// Indexes of open `thinking` and `redacted_thinking` blocks: anything
+    /// streamed into one is the model still reasoning.
+    thinking: std::collections::HashSet<u64>,
 }
 
 impl Decoder for AnthropicDecoder {
@@ -1090,6 +1091,7 @@ impl Decoder for AnthropicDecoder {
                         }
                     }
                     Some("thinking") => {
+                        self.thinking.insert(idx);
                         let t = b
                             .get("thinking")
                             .and_then(Value::as_str)
@@ -1101,7 +1103,7 @@ impl Decoder for AnthropicDecoder {
                         }
                     }
                     Some("redacted_thinking") => {
-                        self.redacted.insert(idx);
+                        self.thinking.insert(idx);
                         if opaque_block_is_output(b) {
                             out.push(StreamEvent::Progress);
                         }
@@ -1114,14 +1116,14 @@ impl Decoder for AnthropicDecoder {
                 let idx = v.get("index").and_then(Value::as_u64).unwrap_or(0);
                 let d = v.get("delta").unwrap_or(&Value::Null);
                 // Claude 5.6 streams its reasoning summary only once the
-                // reasoning ends; meanwhile it sends empty `thinking_delta`
-                // keepalives about once a second, carrying
-                // `estimated_tokens`. Those (and anything inside a
-                // `redacted_thinking` block) are the model working: real
-                // progress, so a long think is never taken for a stall.
-                if d.get("estimated_tokens").is_some()
+                // reasoning ends; meanwhile it sends an empty `thinking_delta`
+                // about once a second (with `estimated_tokens` only under a
+                // beta). Any delta into an open thinking or redacted thinking
+                // block is the model working: real progress, so a long
+                // think is never taken for a stall.
+                if self.thinking.contains(&idx)
+                    || d.get("estimated_tokens").is_some()
                     || v.get("estimated_tokens").is_some()
-                    || self.redacted.contains(&idx)
                 {
                     out.push(StreamEvent::Progress);
                 }
@@ -1154,6 +1156,11 @@ impl Decoder for AnthropicDecoder {
                         out.push(StreamEvent::Progress)
                     }
                     _ => {}
+                }
+            }
+            "content_block_stop" => {
+                if let Some(idx) = v.get("index").and_then(Value::as_u64) {
+                    self.thinking.remove(&idx);
                 }
             }
             "message_delta" => {
@@ -1791,12 +1798,13 @@ mod writer_tests {
             json!({"type": "message_delta", "delta": {"stop_reason": "max_tokens"},
                 "usage": {"output_tokens": 32000}}),
         ]);
-        // Each chunk comes with its own progress marker.
+        // Each chunk comes with its own progress marker, as does the empty
+        // thinking delta (the model is reasoning).
         assert_eq!(
             evs.iter()
                 .filter(|e| matches!(e, StreamEvent::Progress))
                 .count(),
-            2
+            3
         );
         let s = out(
             &mut AnthropicWriter::for_producer("m", ModelFamily::Claude),
@@ -1888,35 +1896,38 @@ mod writer_tests {
         assert!(decode_stream(&[delta("")]).is_empty());
     }
 
-    /// Claude 5.6 thinks before any summary: meanwhile it sends empty
-    /// `thinking_delta` keepalives with `estimated_tokens`, which are
-    /// progress; an empty delta without one is not.
+    /// Claude 5.6 thinks before any summary: meanwhile it sends an empty
+    /// `thinking_delta` about once a second (`estimated_tokens` only under
+    /// a beta). Any delta into an open thinking block is progress; an empty
+    /// one outside any is not.
     #[test]
     fn thinking_keepalives_are_progress() {
         let start = json!({"type": "message_start", "message": {"id": "m"}});
         let block = json!({"type": "content_block_start", "index": 0,
                            "content_block": {"type": "thinking", "thinking": ""}});
-        let keepalive = json!({"type": "content_block_delta", "index": 0,
-            "delta": {"type": "thinking_delta", "thinking": "", "estimated_tokens": 1200}});
-        let evs = decode_stream(&[start.clone(), block.clone(), keepalive]);
-        assert!(evs.iter().any(StreamEvent::is_progress), "{evs:?}");
-        assert!(evs.contains(&StreamEvent::Progress), "{evs:?}");
-        // `estimated_tokens` of zero still says the model is working.
-        let zero = json!({"type": "content_block_delta", "index": 0,
-            "delta": {"type": "thinking_delta", "thinking": "", "estimated_tokens": 0}});
-        let evs = decode_stream(&[start.clone(), block.clone(), zero]);
-        assert!(evs.contains(&StreamEvent::Progress), "{evs:?}");
-        // An empty delta without it: no progress, as before.
         let bare = json!({"type": "content_block_delta", "index": 0,
             "delta": {"type": "thinking_delta", "thinking": ""}});
-        let evs = decode_stream(&[start.clone(), block, bare]);
+        let evs = decode_stream(&[start.clone(), block.clone(), bare.clone()]);
+        assert!(evs.contains(&StreamEvent::Progress), "{evs:?}");
+        // With the beta's `estimated_tokens` (any value) too.
+        for n in [0, 1200] {
+            let counted = json!({"type": "content_block_delta", "index": 0,
+                "delta": {"type": "thinking_delta", "thinking": "", "estimated_tokens": n}});
+            let evs = decode_stream(&[start.clone(), block.clone(), counted]);
+            assert!(evs.contains(&StreamEvent::Progress), "{evs:?}");
+        }
+        // No open thinking block (never started, or stopped): no progress.
+        let evs = decode_stream(&[start.clone(), bare.clone()]);
+        assert!(!evs.iter().any(StreamEvent::is_progress), "{evs:?}");
+        let stop = json!({"type": "content_block_stop", "index": 0});
+        let evs = decode_stream(&[start.clone(), block, stop, bare]);
         assert!(!evs.iter().any(StreamEvent::is_progress), "{evs:?}");
         // A `redacted_thinking` block carrying `estimated_tokens` parses, and
         // what streams into it is progress.
         let redacted = json!({"type": "content_block_start", "index": 1,
             "content_block": {"type": "redacted_thinking", "data": "", "estimated_tokens": 40}});
         let into = json!({"type": "content_block_delta", "index": 1,
-            "delta": {"type": "thinking_delta", "thinking": "", "estimated_tokens": 80}});
+            "delta": {"type": "thinking_delta", "thinking": ""}});
         let evs = decode_stream(&[start.clone(), redacted.clone()]);
         assert!(!evs.iter().any(StreamEvent::is_progress), "{evs:?}");
         let evs = decode_stream(&[start.clone(), redacted, into]);
@@ -2216,7 +2227,7 @@ mod max_tokens_tests {
                 !forbidden(&v) && v.get("thinking").is_none(),
                 "{model}: {v}"
             );
-            // A tool turn whose thinking was stripped: effort only.
+            // A tool turn whose thinking was stripped: adaptive and its effort.
             for t in [effort("high"), Some(json!({"budget_tokens": 9_000}))] {
                 let mut r = req(None, t.clone());
                 r.messages.push(CanonMessage {
@@ -2237,7 +2248,11 @@ mod max_tokens_tests {
                     }],
                 });
                 let v = build_request(&r, model);
-                assert!(v.get("thinking").is_none(), "{model} {t:?}: {v}");
+                assert_eq!(
+                    v["thinking"],
+                    json!({"type": "adaptive"}),
+                    "{model} {t:?}: {v}"
+                );
                 assert!(
                     v["output_config"]["effort"].is_string(),
                     "{model} {t:?}: {v}"
@@ -2360,6 +2375,12 @@ mod max_tokens_tests {
                 assert_eq!(run(model, ok.clone()), (false, ok), "{model}");
             }
         }
+        // Mythos Preview keeps a budget.
+        let budget = json!({"thinking": {"type": "enabled", "budget_tokens": 9_000}});
+        assert_eq!(
+            run("claude-mythos-preview", budget.clone()),
+            (false, budget)
+        );
         // Models that may have thinking off keep the client's thinking.
         for model in ["claude-opus-4-6", "claude-sonnet-4-5", "glm-5"] {
             for t in [
@@ -2629,12 +2650,22 @@ mod max_tokens_tests {
                 is_error: false,
             }],
         });
-        // Claude 5.x thinks anyway: no `thinking`, but `xhigh` stays, with
-        // the room an `xhigh` default gets.
+        // Claude 5.x thinks anyway: its thinking and `xhigh` stay, with the
+        // room an `xhigh` default gets.
         let v = build_request(&r, "claude-opus-5-5");
-        assert!(v.get("thinking").is_none(), "{v}");
+        assert_eq!(v["thinking"], json!({"type": "adaptive"}), "{v}");
         assert_eq!(v["output_config"], json!({"effort": "xhigh"}), "{v}");
         assert_eq!(v["max_tokens"], 64_000);
+        // ... and so does a `display` it asked for.
+        let mut shown = r.clone();
+        shown.thinking = Some(json!({"adaptive": true, "effort": "high", "display": "summarized"}));
+        let v = build_request(&shown, "claude-opus-5-6");
+        assert_eq!(
+            v["thinking"],
+            json!({"type": "adaptive", "display": "summarized"}),
+            "{v}"
+        );
+        assert_eq!(v["output_config"], json!({"effort": "high"}), "{v}");
         // Budget and 4.6/4.7 adaptive models send neither.
         for model in ["claude-sonnet-4-5", "claude-opus-4-7", "claude-opus-4-6"] {
             let v = build_request(&r, model);
@@ -2642,10 +2673,10 @@ mod max_tokens_tests {
             assert!(v.get("output_config").is_none(), "{model}: {v}");
             assert_eq!(v["max_tokens"], 32_000, "{model}");
         }
-        // Adaptive with no effort of its own drops to off on 5.x too.
+        // Adaptive with no effort of its own stays as asked on 5.x.
         r.thinking = Some(json!({"adaptive": true}));
         let v = build_request(&r, "claude-opus-5-5");
-        assert!(v.get("thinking").is_none(), "{v}");
+        assert_eq!(v["thinking"], json!({"type": "adaptive"}), "{v}");
         assert!(v.get("output_config").is_none(), "{v}");
         // A client cap is kept.
         let mut capped = r.clone();

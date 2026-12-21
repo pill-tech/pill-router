@@ -339,12 +339,14 @@ impl Keepalive {
 }
 
 /// Render an already-reduced response for `client`. An OpenAI-wire reply
-/// whose output cannot be used ([`output_unusable`]) carries no tool calls:
-/// they may not match their schema, and these wires have no stop reason
-/// that tells a client not to run them. (An Anthropic client gets the stop
-/// reason itself; a stream has sent them already.)
+/// that never matched its schema (Claude `schema_enforcement_failed`)
+/// carries no tool calls: they may not match theirs, and these wires have
+/// no stop reason that tells a client not to run them. (An Anthropic client
+/// gets the stop reason itself; a stream has sent them already; a reply cut
+/// off by its context window keeps them, as one cut off at `max_tokens`
+/// does.)
 pub fn assemble_parts(client: ApiDialect, model: &str, a: &Assembled) -> Value {
-    let unusable = a.stop.as_deref().is_some_and(output_unusable);
+    let unusable = a.stop.as_deref() == Some("schema_enforcement_failed");
     let without_calls = |a: &Assembled| {
         let mut a = a.clone();
         a.parts.retain(|p| !matches!(p, OutPart::ToolCall { .. }));
@@ -2281,7 +2283,8 @@ mod tests {
     /// wire documents on them: Anthropic keeps them, Chat Completions says
     /// `length`, Responses is `incomplete` for `max_output_tokens`, and a
     /// Gemini client (never a client wire here) gets the Chat Completions
-    /// form. A non-streamed OpenAI-wire reply drops its tool calls.
+    /// form. A non-streamed OpenAI-wire reply drops its tool calls on a
+    /// schema miss only.
     #[test]
     fn unusable_output_stops_read_as_truncated_on_every_wire() {
         for reason in ["schema_enforcement_failed", "model_context_window_exceeded"] {
@@ -2353,6 +2356,7 @@ mod tests {
 
     fn check_unusable_stop(r: &str) {
         assert_eq!(norm_stop(r), r);
+        let drops_calls = r == "schema_enforcement_failed";
         let events = |tool: bool| {
             let mut evs = vec![
                 StreamEvent::MessageStart {
@@ -2415,12 +2419,11 @@ mod tests {
             for client in [ApiDialect::OpenaiChat, ApiDialect::GeminiNative] {
                 let c = assemble(client, "m", &evs);
                 assert_eq!(c["choices"][0]["finish_reason"], "length", "{c}");
-                assert!(
-                    c["choices"][0]["message"]
-                        .get("tool_calls")
-                        .is_none_or(|t| t.as_array().is_some_and(Vec::is_empty) || t.is_null()),
-                    "{c}"
-                );
+                let calls = c["choices"][0]["message"]
+                    .get("tool_calls")
+                    .and_then(Value::as_array)
+                    .map_or(0, Vec::len);
+                assert_eq!(calls, usize::from(tool && !drops_calls), "{c}");
                 let frames = stream(client, &evs);
                 let reasons: Vec<&Value> = frames
                     .iter()
@@ -2436,14 +2439,13 @@ mod tests {
                 resp["incomplete_details"],
                 json!({"reason": "max_output_tokens"})
             );
-            assert!(
-                resp["output"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .all(|i| i["type"] != "function_call"),
-                "{resp}"
-            );
+            let calls = resp["output"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|i| i["type"] == "function_call")
+                .count();
+            assert_eq!(calls, usize::from(tool && !drops_calls), "{resp}");
             let frames = stream(ApiDialect::OpenaiResponses, &evs);
             let last = frames.last().expect("frames");
             assert_eq!(last["type"], "response.incomplete", "{last}");

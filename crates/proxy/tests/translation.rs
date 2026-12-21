@@ -721,8 +721,8 @@ async fn responses_client_max_output_tokens_is_kept_verbatim() {
 #[tokio::test]
 async fn cross_family_tool_loop_survives_thinking_signature_stripping() {
     // Claude target: the replayed tool-calling turn came from another family,
-    // so its thinking is stripped and extended thinking must be turned off.
-    // Claude 5.5 thinks anyway, so the client's effort still travels alone.
+    // so its thinking is stripped; extended thinking would be turned off, but
+    // Claude 5.5 thinks anyway, so its thinking and effort are sent as asked.
     let rec = Recorder::default();
     let reply = json!({"id": "msg_1", "type": "message", "content": [
         {"type": "text", "text": "done"}
@@ -746,7 +746,7 @@ async fn cross_family_tool_loop_survives_thinking_signature_stripping() {
         .await;
     assert_eq!(status, 200);
     let upb = rec.last_body();
-    assert!(upb.get("thinking").is_none(), "{upb}");
+    assert_eq!(upb["thinking"], json!({"type": "adaptive"}), "{upb}");
     assert_eq!(upb["output_config"], json!({"effort": "high"}), "{upb}");
     assert_eq!(upb["messages"][1]["content"][0]["type"], "tool_use");
 

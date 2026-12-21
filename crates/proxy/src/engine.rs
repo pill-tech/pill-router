@@ -5141,6 +5141,8 @@ impl<'a> Engine<'a> {
             } else {
                 thinking::ReplayRetry::default()
             };
+            // The router added the thinking binding beta (the client had not).
+            let mut binding_beta_added = false;
             self.thinking_recovered = false;
             let (result, sent_at) = loop {
                 let guard = self.state.pool.start(&p.id);
@@ -5321,14 +5323,21 @@ impl<'a> Engine<'a> {
                         self.note_thinking_replay_rejected(&target, *status);
                     }
                     self.thinking_recovered = true;
-                    key_beta = if resend.binding_beta {
-                        Some(thinking::with_beta(
+                    if resend.binding_beta {
+                        binding_beta_added = !thinking::has_beta(
                             key_beta.as_deref(),
                             thinking::THINKING_BINDING_BETA,
-                        ))
-                    } else {
-                        thinking::without_beta(key_beta.as_deref(), thinking::THINKING_BINDING_BETA)
-                    };
+                        );
+                        key_beta = Some(thinking::with_beta(
+                            key_beta.as_deref(),
+                            thinking::THINKING_BINDING_BETA,
+                        ));
+                    } else if std::mem::take(&mut binding_beta_added) {
+                        key_beta = thinking::without_beta(
+                            key_beta.as_deref(),
+                            thinking::THINKING_BINDING_BETA,
+                        );
+                    }
                     headers = auth_headers(p, key.as_deref(), key_beta.as_deref());
                     attempt_body = Cow::Owned(resend.body);
                     payload = attempt_body.to_string().into_bytes();
@@ -5795,6 +5804,9 @@ impl<'a> Engine<'a> {
         } else {
             thinking::ReplayRetry::default()
         };
+        // The router added the thinking binding beta (the account's headers
+        // and the client's had not).
+        let mut binding_beta_added = false;
         loop {
             let mut scoped_rejection: Option<String> = None;
             let mut unified: Option<UnifiedRateLimit> = None;
@@ -5960,8 +5972,10 @@ impl<'a> Engine<'a> {
                 }
                 self.thinking_recovered = true;
                 if resend.binding_beta {
+                    binding_beta_added =
+                        !thinking::header_has_beta(&ot.headers, thinking::THINKING_BINDING_BETA);
                     thinking::add_beta_header(&mut ot.headers, thinking::THINKING_BINDING_BETA);
-                } else {
+                } else if std::mem::take(&mut binding_beta_added) {
                     thinking::remove_beta_header(&mut ot.headers, thinking::THINKING_BINDING_BETA);
                 }
                 beta = outbound_beta(&ot);
@@ -10508,29 +10522,40 @@ mod tests {
 
     #[tokio::test]
     async fn omitted_thinking_with_only_a_signature_commits() {
-        let body = |sig: &str| {
-            anthropic_sse(&[
+        let body = |keepalive: bool, sig: &str| {
+            let mut frames = vec![
                 json!({"type": "message_start", "message": {"id": "msg_1", "model": "m",
                     "usage": {"input_tokens": 3}}}),
                 json!({"type": "content_block_start", "index": 0,
                     "content_block": {"type": "thinking", "thinking": ""}}),
-                json!({"type": "content_block_delta", "index": 0,
-                    "delta": {"type": "thinking_delta", "thinking": ""}}),
+            ];
+            if keepalive {
+                frames.push(json!({"type": "content_block_delta", "index": 0,
+                    "delta": {"type": "thinking_delta", "thinking": ""}}));
+            }
+            frames.extend([
                 json!({"type": "content_block_delta", "index": 0,
                     "delta": {"type": "signature_delta", "signature": sig}}),
                 json!({"type": "content_block_stop", "index": 0}),
                 json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"},
                     "usage": {"output_tokens": 0}}),
                 json!({"type": "message_stop"}),
-            ])
+            ]);
+            anthropic_sse(&frames)
         };
         // Stop reason and usage are set so only the signature can commit it.
         let sig = "S".repeat(140 * 1024);
         assert!(matches!(
-            peek_body(&body(&sig)).await,
+            peek_body(&body(false, &sig)).await,
             Peek::Committed { .. }
         ));
-        assert!(matches!(peek_body(&body("")).await, Peek::Empty(_)));
+        assert!(matches!(peek_body(&body(false, "")).await, Peek::Empty(_)));
+        // An empty thinking delta is the model reasoning (Claude 5.6 sends
+        // one about once a second while it thinks): it commits.
+        assert!(matches!(
+            peek_body(&body(true, "")).await,
+            Peek::Committed { .. }
+        ));
     }
 
     #[tokio::test]

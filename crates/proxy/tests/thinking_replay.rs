@@ -343,6 +343,42 @@ async fn a_refused_drop_block_falls_back_to_removing_thinking_once() {
 }
 
 #[tokio::test]
+async fn the_strip_keeps_the_binding_beta_a_client_sent_itself() {
+    let rec = Recorder::default();
+    let calls = Arc::new(AtomicUsize::new(0));
+    // The thinking refused, then the drop_block resend refused for something
+    // else, then the strip served.
+    let base = spawn(mock(rec.clone(), move |_, _| {
+        match calls.fetch_add(1, Ordering::SeqCst) {
+            0 => error_400(BOUND_400),
+            1 => error_400("tools.0: something else"),
+            _ => sse(anthropic_text_sse("ok")),
+        }
+    }))
+    .await;
+    let h = Harness::new(&one_provider_config("claude-opus-5-6", &base));
+    let client_betas = format!("client-beta-2026-01-01,{BINDING_BETA}");
+    let (status, _, _) = h
+        .post_with(
+            "/v1/messages",
+            follow_up("claude-opus-5-6", "plan", "sig-a"),
+            &[("anthropic-beta", client_betas.as_str())],
+        )
+        .await;
+    assert_eq!(status, 200);
+    let bodies = rec.bodies.lock().clone();
+    let sent_headers = rec.headers.lock().clone();
+    assert_eq!(bodies.len(), 3);
+    assert!(drop_block(&bodies[1]));
+    assert!(!has_thinking_block(&bodies[2]) && !drop_block(&bodies[2]));
+    for h in &sent_headers {
+        let b = beta(h);
+        assert_eq!(b.matches(BINDING_BETA).count(), 1, "{b}");
+        assert!(b.contains("client-beta-2026-01-01"), "{b}");
+    }
+}
+
+#[tokio::test]
 async fn the_recovery_is_bounded() {
     let rec = Recorder::default();
     let base = spawn(mock(rec.clone(), |_, _| error_400(BOUND_400))).await;
