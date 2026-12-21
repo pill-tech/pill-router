@@ -17,8 +17,8 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
@@ -824,7 +824,8 @@ impl Shared {
     }
 }
 
-/// Access-token expiry an Antigravity harness was started with.
+/// Access-token expiry an Antigravity harness was started with. Set once,
+/// before the harness is shared (see [`AcpChild::watch_token`]).
 #[derive(Clone, Copy, Debug, Default)]
 struct TokenWatch {
     expires_at: Option<chrono::DateTime<chrono::Utc>>,
@@ -908,7 +909,8 @@ pub struct AcpChild {
     agent_info: Mutex<Value>,
     /// Retired by the manager while idle (see [`HarnessManager::retire_if_idle`]).
     retired: AtomicBool,
-    token: Mutex<TokenWatch>,
+    /// Unset for other providers (nothing to watch).
+    token: OnceLock<TokenWatch>,
     lifecycle: Mutex<Lifecycle>,
     /// The harness answered `session/close` with "method not found".
     close_unsupported: AtomicBool,
@@ -1026,7 +1028,7 @@ impl AcpChild {
             next_id: AtomicI64::new(1),
             agent_info: Mutex::new(Value::Null),
             retired: AtomicBool::new(false),
-            token: Mutex::new(TokenWatch::default()),
+            token: OnceLock::new(),
             lifecycle: Mutex::new(Lifecycle {
                 active_sessions: 0,
                 sessions_opened: 0,
@@ -1065,6 +1067,13 @@ impl AcpChild {
     /// Whether the manager retired this harness while it was idle. A request
     /// that lost the race against the retirement fails with "harness is not
     /// running" before reaching the harness, so the caller may rebind.
+    ///
+    /// The router rebinds a session whose binding sees this to the same
+    /// account (see `AcpRouter::prompt_session`). A bound session only ever
+    /// sees a retire for the access token ([`AcpChild::token_expiring`]):
+    /// the retire of an unused harness
+    /// ([`AcpChild::try_retire_when_unused`]) needs zero open sessions, and
+    /// every binding holds one.
     pub fn was_retired(&self) -> bool {
         self.retired.load(Ordering::SeqCst)
     }
@@ -1239,17 +1248,18 @@ impl AcpChild {
 
     /// Remember the access-token expiry the harness was started with;
     /// `checked_at` is when its pre-spawn renewal check started (see
-    /// [`token_renewable`]).
+    /// [`token_renewable`]). Called once, right after the spawn and before
+    /// the harness is shared; a second call changes nothing.
     fn watch_token(
         &self,
         expires_at: Option<chrono::DateTime<chrono::Utc>>,
         checked_at: chrono::DateTime<chrono::Utc>,
     ) {
         let renewable = token_renewable(expires_at, checked_at);
-        *self.token.lock() = TokenWatch {
+        let _ = self.token.set(TokenWatch {
             expires_at,
             renewable,
-        };
+        });
     }
 
     /// Whether this Antigravity harness should be retired before its next
@@ -1267,7 +1277,7 @@ impl AcpChild {
         if self.provider != SubscriptionProvider::Antigravity {
             return false;
         }
-        let w = *self.token.lock();
+        let w = self.token.get().copied().unwrap_or_default();
         let on_disk =
             || read_home_credential(self.provider, &self.home).and_then(|(c, _)| c.expires_at);
         token_verdict(w.expires_at, w.renewable, chrono::Utc::now(), on_disk)
@@ -2368,8 +2378,8 @@ enum TokenVerdict {
 ///   outage cannot make every turn respawn it. Once the home credential
 ///   holds a token clear of the skew (so later than its own, which is
 ///   within it: a renewal by the quota poller or another spawn, or a
-///   sign-in, landed), it is retired: the harness would stay on its dead token otherwise. Its
-///   respawn starts on that token and is renewable.
+///   sign-in, landed), it is retired: the harness would stay on its dead
+///   token otherwise. Its respawn starts on that token and is renewable.
 /// - No expiry known: nothing to watch.
 fn token_verdict(
     remembered: Option<chrono::DateTime<chrono::Utc>>,

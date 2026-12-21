@@ -2037,8 +2037,8 @@ impl AcpRouter {
 
     /// Wait (at most [`PERMIT_WAIT`]) for a slot on one of the candidates
     /// that were full, once no other candidate is left. Candidates that
-    /// became disabled or locked meanwhile are dropped (checked at least
-    /// every [`PERMIT_RECHECK`]). `None` when no slot freed up in time
+    /// became disabled, flagged or locked meanwhile are dropped (checked at
+    /// least every [`PERMIT_RECHECK`]). `None` when no slot freed up in time
     /// (with a `session_limit` record), or when every candidate was dropped
     /// (not a capacity problem: nothing is recorded).
     async fn wait_for_full(
@@ -2055,6 +2055,7 @@ impl AcpRouter {
             let now = self.pool.now();
             deferred.retain(|c| {
                 cfg.account(&c.account_id).is_some_and(|a| self.routable(a))
+                    && !self.needs_signin(&c.account_id)
                     && !self.awaits_verification(session, &c.account_id)
                     && self
                         .pool
@@ -2088,12 +2089,14 @@ impl AcpRouter {
             if let Some((i, permit)) = found {
                 let cand = deferred.remove(i);
                 // Checked again after the wait: an account disabled, rested,
-                // removed or locked while its slot freed up is not bound.
+                // removed, flagged or locked while its slot freed up is not
+                // bound.
                 let cfg = self.config.current();
                 let now = self.pool.now();
                 let usable = cfg
                     .account(&cand.account_id)
                     .filter(|a| self.routable(a))
+                    .filter(|a| !self.needs_signin(&a.id))
                     .filter(|a| !self.awaits_verification(session, &a.id))
                     .filter(|_| {
                         self.pool
@@ -2142,6 +2145,15 @@ impl AcpRouter {
     /// Whether new work may go to `account`: enabled and not resting.
     fn routable(&self, account: &AccountConfig) -> bool {
         account.enabled && !self.pool.priorities().get(&account.id).is_rest()
+    }
+
+    /// Whether `account_id` is flagged `needs_signin` (its credential was
+    /// rejected): no session binds it until a sign-in clears the flag.
+    fn needs_signin(&self, account_id: &str) -> bool {
+        self.pool
+            .quotas()
+            .get(account_id)
+            .is_some_and(|q| q.needs_signin)
     }
 
     /// Bind the session to the next usable candidate account.
@@ -2215,6 +2227,24 @@ impl AcpRouter {
                     };
                     // Disabled or rested since the session was planned.
                     if !self.routable(&account) {
+                        continue;
+                    }
+                    // Its credential was rejected since then (e.g. a rejected
+                    // renewal on another session's respawn): binding it would
+                    // only send the rejected refresh token again. The planner
+                    // skips such accounts; a rebind of the binding's own
+                    // account (`rebind_same_account`) is not planned, so it
+                    // is checked here. A pinned session skips it too, like a
+                    // disabled or rested account: no turn clears the flag
+                    // (unlike account verification, which a pinned caller's
+                    // turn lifts), so its caller has nothing to try on it.
+                    // Its caller still learns why, as from a rejected
+                    // renewal; other sessions get the planner's no-capacity.
+                    if self.needs_signin(&account.id) {
+                        if session.pinned {
+                            *session.last_error.lock() =
+                                Some(Failure::Other("account needs sign-in".into()));
+                        }
                         continue;
                     }
                     // Flagged for account verification since then (e.g. by
@@ -2693,8 +2723,10 @@ impl AcpRouter {
         // A same-account rebind hands its concurrency slot to the new binding.
         let mut reused: Option<(String, SessionPermit)> = None;
         // A harness retired between turns (for its access token, by another
-        // session's `HarnessManager::child`) left its account usable: the
-        // same account is bound again, like the pre-turn retire below. The
+        // session: its `HarnessManager::child` on a new session, or its
+        // pre-turn `retire_if_idle` below) left its account usable: the same
+        // account is bound again, like the pre-turn retire below, unless it
+        // was flagged `needs_signin` since (see `bind_next_with_permit`). The
         // session's planned candidates may well be used up by now.
         if !moves_on && slot.as_ref().is_some_and(|b| b.child.was_retired()) {
             reused = self.rebind_same_account(session, &mut slot).await;
@@ -3436,7 +3468,7 @@ fn rebind_candidate(account: &AccountConfig) -> Candidate {
         wait_ms: None,
         remaining_pct: 100.0,
         hint_weight: 0.0,
-        reason: "harness retired before token expiry".into(),
+        reason: "harness retired; same account again".into(),
     }
 }
 
