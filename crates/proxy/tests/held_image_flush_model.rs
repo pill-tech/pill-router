@@ -250,6 +250,52 @@ fn gemini_valid(v: Value) -> Result<Value, String> {
     Ok(v)
 }
 
+/// G1 on Gemini body `v`, for any input (a well-formed tool turn or
+/// not): no content holds a `functionResponse` beside another part, and
+/// no two adjacent `user` contents both hold one, since the responses of
+/// a run of user messages go in one content. A model turn that adds no
+/// content (only unsigned thinking, say) must not split that run.
+fn gemini_g1(v: Value) -> Result<Value, String> {
+    let contents = v["contents"].as_array().cloned().unwrap_or_default();
+    let responses = |c: &Value| {
+        c["parts"].as_array().map_or(0, |p| {
+            p.iter()
+                .filter(|p| p.get("functionResponse").is_some())
+                .count()
+        })
+    };
+    for (i, c) in contents.iter().enumerate() {
+        let n = responses(c);
+        if n > 0 && c["parts"].as_array().map_or(0, Vec::len) != n {
+            return Err(format!("a functionResponse beside another part: {v}"));
+        }
+        if n > 0
+            && c["role"] == "user"
+            && contents
+                .get(i + 1)
+                .is_some_and(|d| d["role"] == "user" && responses(d) > 0)
+        {
+            return Err(format!("a tool answer split over two contents: {v}"));
+        }
+    }
+    Ok(v)
+}
+
+/// Whether chat body `v` holds no empty assistant message (no content and
+/// no tool calls), which would orphan the `tool` messages after it.
+fn chat_no_empty_assistant(v: Value) -> Result<Value, String> {
+    let empty = |m: &Value| {
+        m["role"] == "assistant"
+            && m["tool_calls"].as_array().is_none_or(Vec::is_empty)
+            && m["content"].as_str().is_none_or(str::is_empty)
+            && !m["content"].is_array()
+    };
+    if v["messages"].as_array().into_iter().flatten().any(empty) {
+        return Err(format!("an empty assistant message: {v}"));
+    }
+    Ok(v)
+}
+
 fn chat_ok(input: &[Value], store: &ThoughtSignatureStore) -> Result<Value, String> {
     chat_valid(built(
         input,
@@ -298,6 +344,10 @@ struct Counts {
     /// Of those, the ones whose build fails or lacks the image while the
     /// image-free one passes.
     lift_invalid: [usize; 3],
+    /// Image-free inputs whose Gemini build splits or mixes a tool answer
+    /// ([`gemini_g1`]), and whose chat build holds an empty assistant
+    /// message ([`chat_no_empty_assistant`]): every input, valid or not.
+    g1_invalid: [usize; 2],
     examples: Vec<String>,
 }
 
@@ -310,6 +360,9 @@ impl Counts {
             self.base_invalid[w] += o.base_invalid[w];
             self.invalid[w] += o.invalid[w];
             self.lift_invalid[w] += o.lift_invalid[w];
+        }
+        for w in 0..2 {
+            self.g1_invalid[w] += o.g1_invalid[w];
         }
         self.examples.extend(o.examples);
         self.examples.truncate(8);
@@ -331,6 +384,33 @@ fn sweep_from(first: Tok, alphabet: &[Tok], max_len: usize) -> Counts {
             let items: Vec<Value> = seq.iter().map(|&t| item(t)).collect();
             c.inputs += 1;
             let base: Vec<bool> = checks.iter().map(|f| f(&items, &store).is_ok()).collect();
+            // G1 on image-free input, whatever else is wrong with it.
+            let g1 = [
+                built(
+                    &items,
+                    ApiDialect::GeminiNative,
+                    ModelFamily::Gemini,
+                    "gemini-2.5-pro",
+                    &store,
+                )
+                .and_then(gemini_g1),
+                built(
+                    &items,
+                    ApiDialect::OpenaiChat,
+                    ModelFamily::Openai,
+                    "gpt-5",
+                    &store,
+                )
+                .and_then(chat_no_empty_assistant),
+            ];
+            for (w, r) in g1.into_iter().enumerate() {
+                if let Err(e) = r {
+                    c.g1_invalid[w] += 1;
+                    if c.examples.len() < 8 {
+                        c.examples.push(format!("{seq:?} image-free: {e}"));
+                    }
+                }
+            }
             for (w, ok) in base.iter().enumerate() {
                 if !ok {
                     c.base_invalid[w] += 1;
@@ -413,7 +493,7 @@ fn sweep(alphabet: &[Tok], max_len: usize) -> Counts {
     println!(
         "inputs {} (+{} with an image, +{} with a tool output's image) · \
          base invalid anthropic {} chat {} gemini {} · invalid anthropic {} chat {} gemini {} · \
-         lifted invalid anthropic {} chat {} gemini {}",
+         lifted invalid anthropic {} chat {} gemini {} · g1 invalid gemini {} chat {}",
         total.inputs,
         total.with_image,
         total.lifted,
@@ -426,6 +506,8 @@ fn sweep(alphabet: &[Tok], max_len: usize) -> Counts {
         total.lift_invalid[0],
         total.lift_invalid[1],
         total.lift_invalid[2],
+        total.g1_invalid[0],
+        total.g1_invalid[1],
     );
     total
 }
@@ -631,10 +713,14 @@ fn an_anthropic_tool_result_image_never_breaks_a_tool_turn() {
     assert_eq!(c.lift_invalid, [0, 0, 0], "{:#?}", c.examples);
 }
 
-/// The committed bound: up to five items plus the image.
+/// The committed bound: up to five items plus the image. G1 holds on
+/// every image-free input too (before, a model turn with no Gemini part,
+/// such as `Fc1 Fc2 Fco1 Reasoning Fco2`, split the tool answer).
 #[test]
 fn an_image_never_breaks_a_tool_turn_on_the_wire() {
     let c = sweep(COMMITTED, 5);
+    assert!(c.inputs > 0);
+    assert_eq!(c.g1_invalid, [0, 0], "{:#?}", c.examples);
     assert_eq!(c.invalid, [0, 0, 0], "{:#?}", c.examples);
     assert!(c.lifted > 0);
     assert_eq!(c.lift_invalid, [0, 0, 0], "{:#?}", c.examples);
@@ -647,9 +733,212 @@ fn an_image_never_breaks_a_tool_turn_on_the_wire() {
 #[ignore]
 fn an_image_never_breaks_a_tool_turn_on_the_wire_up_to_seven() {
     let c = sweep(ALPHABET, 7);
+    assert_eq!(c.g1_invalid, [0, 0], "{:#?}", c.examples);
     assert_eq!(c.invalid, [0, 0, 0], "{:#?}", c.examples);
     assert_eq!(c.lift_invalid, [0, 0, 0], "{:#?}", c.examples);
     let c = anthropic_sweep(A_ALPHABET, 7);
     assert!(c.lifted > 0);
     assert_eq!(c.lift_invalid, [0, 0, 0], "{:#?}", c.examples);
+}
+
+/// The function calls and responses of Gemini body `v`, by content:
+/// `model[fc,fc] user[fr,fr]` as `["model:fc,fc", "user:fr,fr"]` (other
+/// parts as `text`, `thought`, ...).
+fn gemini_shape(v: &Value) -> Vec<String> {
+    v["contents"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|c| {
+            let parts: Vec<&str> = c["parts"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|p| {
+                    if p.get("functionCall").is_some() {
+                        "fc"
+                    } else if p.get("functionResponse").is_some() {
+                        "fr"
+                    } else if p.get("thought").is_some() {
+                        "thought"
+                    } else {
+                        "text"
+                    }
+                })
+                .collect();
+            format!(
+                "{}:{}",
+                c["role"].as_str().unwrap_or_default(),
+                parts.join(",")
+            )
+        })
+        .collect()
+}
+
+/// F1: a model turn with no Gemini part between the results that answer
+/// one turn's calls (`[fc c1, fc c2, fco c1, reasoning, fco c2]`, the
+/// reasoning unsigned for Gemini) adds no content and splits no answer:
+/// Gemini gets `model[fc,fc] user[fr,fr]`, and chat gets no empty
+/// assistant message between the `tool` messages. Before, Gemini got
+/// `model[fc,fc] user[fr] user[fr]` (a 400) and chat an empty assistant
+/// message that orphaned the second `tool` message. The Responses client,
+/// with the reasoning and with an empty assistant message.
+#[test]
+fn an_empty_model_turn_never_splits_a_tool_answer_from_responses() {
+    let store = ThoughtSignatureStore::new(64, None);
+    for between in [Tok::Reasoning, Tok::AssistantEmpty] {
+        let seq = [Tok::User, Tok::Fc1, Tok::Fc2, Tok::Fco1, between, Tok::Fco2];
+        let items: Vec<Value> = seq.iter().map(|&t| item(t)).collect();
+        let g = gemini_ok(&items, &store).unwrap_or_else(|e| panic!("{seq:?}: {e}"));
+        assert_eq!(
+            gemini_shape(&g),
+            ["user:text", "model:fc,fc", "user:fr,fr"],
+            "{seq:?}: {g}"
+        );
+        chat_ok(&items, &store)
+            .and_then(chat_no_empty_assistant)
+            .unwrap_or_else(|e| panic!("{seq:?}: {e}"));
+        anthropic_ok(&items, &store).unwrap_or_else(|e| panic!("{seq:?}: {e}"));
+    }
+    // The committed alphabet's own sequence, with no leading user turn.
+    let items: Vec<Value> = [Tok::Fc1, Tok::Fc2, Tok::Fco1, Tok::Reasoning, Tok::Fco2]
+        .iter()
+        .map(|&t| item(t))
+        .collect();
+    let g = gemini_ok(&items, &store).unwrap();
+    assert_eq!(gemini_shape(&g), ["model:fc,fc", "user:fr,fr"], "{g}");
+    chat_ok(&items, &store).unwrap();
+}
+
+/// F1 for a chat client: an assistant message holding only
+/// `reasoning_content` between two `tool` messages.
+#[test]
+fn an_empty_model_turn_never_splits_a_tool_answer_from_chat() {
+    let call = |id: &str| json!({"id": id, "type": "function", "function": {"name": "f", "arguments": "{}"}});
+    let body = json!({"model": "m", "messages": [
+        {"role": "user", "content": "q"},
+        {"role": "assistant", "content": null, "tool_calls": [call("c1"), call("c2")]},
+        {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+        {"role": "assistant", "content": null, "reasoning_content": "thinking it over"},
+        {"role": "tool", "tool_call_id": "c2", "content": "ok"}]});
+    let req = parse_request(ApiDialect::OpenaiChat, &body).unwrap();
+    let g = build_request(ApiDialect::GeminiNative, &req, "gemini-2.5-pro")
+        .map_err(|e| e.to_string())
+        .and_then(gemini_valid)
+        .unwrap();
+    assert_eq!(
+        gemini_shape(&g),
+        ["user:text", "model:fc,fc", "user:fr,fr"],
+        "{g}"
+    );
+    build_request(ApiDialect::OpenaiChat, &req, "gpt-5")
+        .map_err(|e| e.to_string())
+        .and_then(chat_valid)
+        .and_then(chat_no_empty_assistant)
+        .unwrap();
+}
+
+/// F1 for an Anthropic client: an assistant message holding only an
+/// unsigned `thinking` block, or only a `redacted_thinking`, between the
+/// two `tool_result` messages.
+#[test]
+fn an_empty_model_turn_never_splits_a_tool_answer_from_anthropic() {
+    for between in [
+        json!([{"type": "thinking", "thinking": "thinking it over"}]),
+        json!([{"type": "redacted_thinking", "data": "EmwKAhgBEgyRedactedData"}]),
+    ] {
+        let body = json!({"model": "m", "max_tokens": 10, "messages": [
+            {"role": "user", "content": "q"},
+            {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "t1", "name": "f", "input": {}},
+                {"type": "tool_use", "id": "t2", "name": "f", "input": {}}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]},
+            {"role": "assistant", "content": between},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t2", "content": "ok"}]}]});
+        let [anth, chat, gem] = anthropic_client(body["messages"].as_array().unwrap().clone());
+        anth.unwrap_or_else(|e| panic!("{between}: {e}"));
+        let chat = chat.unwrap_or_else(|e| panic!("{between}: {e}"));
+        chat_no_empty_assistant(chat).unwrap();
+        let g = gem.unwrap_or_else(|e| panic!("{between}: {e}"));
+        assert_eq!(
+            gemini_shape(&g),
+            ["user:text", "model:fc,fc", "user:fr,fr"],
+            "{between}: {g}"
+        );
+    }
+}
+
+/// F1 on chat with an image: once the dropped reasoning turn no longer
+/// splits the user run, the run's results may come in two canonical user
+/// messages with a user message (the held image, text) between them. The
+/// chat writer sends the run's `tool` messages first, then its `user`
+/// messages (as the Gemini writer does), so the image never lands between
+/// two `tool` messages of one turn. The sweep's own failures
+/// (`[Fc1, Fco2, Reasoning, User, Fco1]` with the image after `Fc1`) and the
+/// matched-ids shape, with a generated image and a tool output's image.
+/// Anthropic refuses all three inputs with no image (the user text sits
+/// before the late result), and Gemini refuses the first; the other two
+/// are Gemini-valid (`user[fr,fr] user[u]`: the Gemini writer moves the
+/// run's text after its responses), image or not, and keep G1.
+#[test]
+fn a_held_image_never_splits_a_chat_tool_run_across_a_dropped_turn() {
+    let store = ThoughtSignatureStore::new(64, None);
+    // (input, where the generated image goes, whether Gemini takes it)
+    let cases: [(&[Tok], usize, bool); 3] = [
+        (
+            &[Tok::Fc1, Tok::Fco2, Tok::Reasoning, Tok::User, Tok::Fco1],
+            1,
+            false,
+        ),
+        (
+            &[
+                Tok::Fc1,
+                Tok::Fc2,
+                Tok::Fco1,
+                Tok::Reasoning,
+                Tok::User,
+                Tok::Fco2,
+            ],
+            3,
+            true,
+        ),
+        (
+            &[
+                Tok::Fc1,
+                Tok::Fc2,
+                Tok::Fco1,
+                Tok::ReasoningEnc,
+                Tok::User,
+                Tok::Fco2,
+            ],
+            3,
+            true,
+        ),
+    ];
+    for (seq, at, gemini) in cases {
+        let items: Vec<Value> = seq.iter().map(|&t| item(t)).collect();
+        let mut generated = items.clone();
+        generated.insert(at, igc());
+        let mut lifted = items.clone();
+        let fco = seq
+            .iter()
+            .position(|t| matches!(t, Tok::Fco1 | Tok::Fco2))
+            .unwrap();
+        lifted[fco]["output"] = output_with_image();
+        // Valid on chat without the image (Anthropic refuses the user
+        // text before the late result, image or not).
+        chat_ok(&items, &store).unwrap_or_else(|e| panic!("{seq:?}: {e}"));
+        assert!(anthropic_ok(&items, &store).is_err(), "{seq:?}");
+        assert_eq!(gemini_ok(&items, &store).is_ok(), gemini, "{seq:?}");
+        for (with, image) in [(&generated, "iVBORw0KGgo="), (&lifted, LIFTED)] {
+            let v = chat_ok(with, &store).unwrap_or_else(|e| panic!("{seq:?}: {e}"));
+            assert!(v.to_string().contains(image), "{seq:?}: {v}");
+            if gemini {
+                let g = gemini_ok(with, &store)
+                    .and_then(gemini_g1)
+                    .unwrap_or_else(|e| panic!("{seq:?}: {e}"));
+                assert!(g.to_string().contains(image), "{seq:?}: {g}");
+            }
+        }
+    }
 }

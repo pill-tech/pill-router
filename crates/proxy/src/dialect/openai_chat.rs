@@ -254,6 +254,11 @@ pub fn build_request(
     if let Some(s) = &req.system {
         messages.push(json!({"role": "system", "content": s}));
     }
+    // The run of consecutive user messages since the last assistant
+    // message sent: its `tool` messages and its `user` messages, placed by
+    // [`push_user_run`].
+    let mut tools: Vec<Value> = Vec::new();
+    let mut users: Vec<Value> = Vec::new();
     for m in &req.messages {
         match m.role {
             Role::User => {
@@ -275,7 +280,7 @@ pub fn build_request(
                         )?),
                         ContentPart::ToolResult {
                             tool_use_id, content, ..
-                        } => messages.push(json!({"role": "tool", "tool_call_id": tool_use_id, "content": content})),
+                        } => tools.push(json!({"role": "tool", "tool_call_id": tool_use_id, "content": content})),
                         _ => {}
                     }
                 }
@@ -285,7 +290,7 @@ pub fn build_request(
                     } else {
                         Value::Array(parts)
                     };
-                    messages.push(json!({"role": "user", "content": content}));
+                    users.push(json!({"role": "user", "content": content}));
                 }
             }
             Role::Assistant => {
@@ -307,6 +312,14 @@ pub fn build_request(
                         _ => {}
                     }
                 }
+                // An assistant turn with neither text nor calls (only
+                // thinking, which this wire cannot carry) adds no message:
+                // an empty assistant message between the `tool` messages
+                // answering one turn's calls would orphan the later ones.
+                if text.is_empty() && calls.is_empty() {
+                    continue;
+                }
+                push_user_run(&mut messages, &mut tools, &mut users);
                 let mut msg = json!({"role": "assistant", "content": text});
                 if !calls.is_empty() {
                     msg["tool_calls"] = Value::Array(calls);
@@ -315,6 +328,7 @@ pub fn build_request(
             }
         }
     }
+    push_user_run(&mut messages, &mut tools, &mut users);
     let mut out = json!({"model": upstream_model, "messages": messages, "stream": req.stream});
     let o = out.as_object_mut().expect("object");
     if req.stream {
@@ -348,6 +362,20 @@ pub fn build_request(
         o.insert("reasoning_effort".into(), json!(e));
     }
     Ok(out)
+}
+
+/// Push the run of consecutive canonical user messages since the last
+/// assistant message sent onto `messages`: every `tool` message of the run
+/// first, in source order, then every `user` message, in source order.
+/// Chat wants an assistant turn's `tool_calls` answered by the `tool`
+/// messages right after it, so a user message (a lifted tool-result image,
+/// text) must never go between them, even when the results that answer
+/// one turn come in several canonical messages (split by the client, or
+/// joined across an assistant turn this wire drops, such as one holding
+/// only thinking). The Gemini writer's run rule, on this wire.
+fn push_user_run(messages: &mut Vec<Value>, tools: &mut Vec<Value>, users: &mut Vec<Value>) {
+    messages.append(tools);
+    messages.append(users);
 }
 
 /// Split every assistant message carrying more than `max` `tool_calls` into

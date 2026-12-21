@@ -64,8 +64,9 @@ pub fn build_request(
         }
     }
     let mut contents = Vec::new();
-    // The parts of the consecutive user messages since the last model
-    // turn, one list per message ([`push_user_run`]).
+    // The parts of the user messages since the last model content sent
+    // (a model turn with no Gemini part sends none), one list per message
+    // ([`push_user_run`]).
     let mut run: Vec<Vec<Value>> = Vec::new();
     for m in &req.messages {
         let mut parts = Vec::new();
@@ -113,11 +114,14 @@ pub fn build_request(
         }
         match m.role {
             Role::User => run.push(parts),
+            // A model turn with no Gemini part (only unsigned thinking, say)
+            // ends no run: the user messages around it stay one run, so the
+            // `functionResponse` parts answering one model turn still go in
+            // one content (G1).
+            Role::Assistant if parts.is_empty() => {}
             Role::Assistant => {
                 push_user_run(&mut contents, std::mem::take(&mut run));
-                if !parts.is_empty() {
-                    contents.push(json!({"role": "model", "parts": parts}));
-                }
+                contents.push(json!({"role": "model", "parts": parts}));
             }
         }
     }
@@ -161,13 +165,13 @@ pub fn build_request(
     Ok(out)
 }
 
-/// Push the `user` contents of `run`, the parts of consecutive canonical
-/// user messages (one list per message), onto `contents`. Gemini answers a
-/// model turn's N `functionCall` parts with a content of exactly N
-/// `functionResponse` parts and nothing else: a sibling part (a lifted
-/// tool-result image, text, media) breaks the count, a 400
-/// INVALID_ARGUMENT, and so do responses split over two contents. So a
-/// run with any `functionResponse` becomes one `user` content of all its
+/// Push the `user` contents of `run`, the parts of the canonical user
+/// messages since the last model content sent (one list per message),
+/// onto `contents`. Gemini answers a model turn's N `functionCall` parts
+/// with a content of exactly N `functionResponse` parts and nothing else:
+/// a sibling part (a lifted tool-result image, text, media) breaks the
+/// count, a 400 INVALID_ARGUMENT, and so do responses split over two
+/// contents. So a run with any `functionResponse` becomes one `user` content of all its
 /// `functionResponse` parts, in order (G1), then one `user` content of
 /// every other part, in source order, when there is any (G2). A run with
 /// none keeps one content per message (Gemini takes consecutive same-role

@@ -223,11 +223,10 @@ pub(crate) fn reasoning_ids_ok(
         return true;
     }
     if client == ApiDialect::AnthropicMessages {
-        let anthropic = ApiDialect::AnthropicMessages;
         return !key
             .strip_prefix("api:")
             .and_then(|id| cfg.api_provider(id))
-            .is_some_and(|p| p.dialect == anthropic && !passes_through(cfg, client, key));
+            .is_some_and(|p| p.dialect == client && !passes_through(cfg, client, key));
     }
     let responses = ApiDialect::OpenaiResponses;
     if let Some(id) = key.strip_prefix("acct:") {
@@ -247,7 +246,8 @@ pub(crate) fn reasoning_ids_ok(
 /// are all in [`effective`]; nested or opaque parts only through
 /// same-dialect passthrough (ruling W2-R2); file ids only per
 /// [`file_ids_ok`]; a stored prompt or conversation state only per
-/// [`responses_only_ok`]; a reasoning item by `id` only per
+/// [`responses_only_ok`]; reasoning pinned by `id` (a Responses item by
+/// `id`, or an Anthropic `redacted_thinking`) only per
 /// [`reasoning_ids_ok`]; tool definitions with no canonical form
 /// ([`MediaShape::wire_tools`]) only on the client's wire ([`same_wire`]). Plan-time skips, `may_serve`, the `Retry-After`
 /// logic, the 400 and the capabilities all read this one rule.
@@ -278,9 +278,10 @@ pub fn can_carry(
 /// passthrough-only part, no tool definition with no canonical
 /// form ([`MediaShape::wire_tools`]), and every kind verified for the harness
 /// transport and allowed by the capabilities it advertised (unknown caps:
-/// none beyond text and images). A reasoning item by `id`
-/// ([`MediaShape::reasoning_ids`]) never stops it: the harness gets it as
-/// thinking, like any translation.
+/// none beyond text and images). Reasoning pinned by `id` (a Responses
+/// item by `id`, or an Anthropic `redacted_thinking`,
+/// [`MediaShape::reasoning_ids`]) never stops it: the harness gets it as
+/// thinking, or drops it (`redacted_thinking`), like any translation.
 pub(crate) fn harness_can_take(
     cfg: &RouterConfig,
     caps: Option<&PromptCapsBoard>,
@@ -381,8 +382,10 @@ pub(crate) fn wire_items_and_tools_noun(client: ApiDialect) -> &'static str {
     }
 }
 
-/// Whether some target of `keys` refuses the request's reasoning item by
-/// `id` ([`MediaShape::reasoning_ids`], per [`reasoning_ids_ok`]): only
+/// Whether some target of `keys` refuses the request's reasoning pinned
+/// by `id` (a Responses item by `id`, or an Anthropic
+/// `redacted_thinking`: [`MediaShape::reasoning_ids`], per
+/// [`reasoning_ids_ok`]): only
 /// then do the 400 and the 503 name it as the conversation state it points
 /// at. Where every target takes it, it is not what stops the request.
 pub(crate) fn reasoning_ids_refused(
@@ -473,8 +476,9 @@ pub(crate) fn unsupported_modality_response(
 /// [`MediaShape::system_images`], too), named by kind, else its
 /// stored prompt or conversation state (whose keeper is out of service). A
 /// stored prompt or conversation state no target keeps
-/// ([`responses_only_ok`]; a reasoning item by `id` counts as
-/// conversation state when some target refuses it,
+/// ([`responses_only_ok`]; reasoning pinned by `id`, a Responses item by
+/// `id` or an Anthropic `redacted_thinking`, counts as conversation state
+/// when some target refuses it,
 /// [`reasoning_ids_refused`]) is named before any kind, and so are they
 /// with no media kind at all. Content with no canonical form
 /// ([`MediaShape::wire_items`]) is named where an opaque part is, by the
@@ -495,8 +499,9 @@ pub(crate) fn uncarried(
     media: &MediaShape,
 ) -> Uncarried {
     let keys: Vec<_> = keys.into_iter().collect();
-    // A reasoning item by `id` is named as the conversation state it
-    // points at only when some target refuses it ([`reasoning_ids_ok`]);
+    // Reasoning pinned by `id` (a Responses item by `id`, or an Anthropic
+    // `redacted_thinking`) is named as the conversation state it points
+    // at only when some target refuses it ([`reasoning_ids_ok`]);
     // else it is not what the route cannot take.
     let named = MediaShape {
         state: media.state || reasoning_ids_refused(cfg, client, &keys, media),
