@@ -311,9 +311,27 @@ impl ControlPlane {
             ));
         }
         res?;
+        // Planning reads the config, health and status this writes: the
+        // shared pass starts afresh once the last write is done, failed or
+        // not.
+        let out = self.account_toggle_writes(&id, label.as_deref(), enabled, was_enabled);
         self.plan_cache.invalidate();
-        if let Some(l) = &label {
-            self.db.set_account_label(&id, l)?;
+        out?;
+        self.set_routing_priority(&id, priority)?;
+        self.account_view(&id)
+    }
+
+    /// The storage, latch, health and status writes of an account toggle,
+    /// after its config write.
+    fn account_toggle_writes(
+        &self,
+        id: &str,
+        label: Option<&str>,
+        enabled: Option<bool>,
+        was_enabled: Option<bool>,
+    ) -> Result<(), ControlError> {
+        if let Some(l) = label {
+            self.db.set_account_label(id, l)?;
         }
         if let Some(e) = enabled {
             if e && was_enabled == Some(false) {
@@ -323,31 +341,30 @@ impl ControlPlane {
                 let _ = pill_router_acp::validation::clear_validation_latch(
                     Some(&self.router),
                     &self.db,
-                    &id,
+                    id,
                 );
                 // A new health epoch: unverified, probed once.
-                if let Err(e) = self.health.start_epoch(&id, self.clock.now()) {
+                if let Err(e) = self.health.start_epoch(id, self.clock.now()) {
                     tracing::warn!(account = %id, error = %e, "could not start a health epoch");
                 }
                 // The next catalog pass probes it again, not waiting out
                 // its failed-probe backoff.
-                self.catalog_sync.clear_probe_backoff(&id);
+                self.catalog_sync.clear_probe_backoff(id);
             }
             if was_enabled != Some(e) {
                 // Only a real toggle rewrites the status: enabling an account
                 // already enabled keeps `validation_required`,
                 // `needs_signin` or `error` (and its reason) as they are.
                 let status = if e { "active" } else { "disabled" };
-                let _ = self.db.set_account_status(&id, status, None);
+                let _ = self.db.set_account_status(id, status, None);
                 self.record_account_control(
-                    &id,
-                    summary_enabled_changed(&self.account_label(&id), e),
+                    id,
+                    summary_enabled_changed(&self.account_label(id), e),
                     json!({"change": "enabled", "enabled": e}),
                 );
             }
         }
-        self.set_routing_priority(&id, priority)?;
-        self.account_view(&id)
+        Ok(())
     }
 
     /// Clear the hard lock on one (account, model) pair, such as a learned

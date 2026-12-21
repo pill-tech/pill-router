@@ -11,7 +11,9 @@ mod planning;
 
 pub use error::ControlError;
 pub use estimates::{ESTIMATES_CACHE_SECS, EstimatesCache};
-pub use plan_cache::{CachedPlan, PLAN_CACHE_SECS, PlanCache, PlanKey};
+pub use plan_cache::{
+    CachedPlan, PLAN_CACHE_MAX_SLOTS, PLAN_CACHE_SECS, PlanCache, PlanKey, PlanRevision,
+};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -197,7 +199,16 @@ impl ControlPlane {
         Ok(json!({ "result": result, "account": account }))
     }
 
+    /// Poll one account or all of them now. Whatever the polls read
+    /// (quota, grants, status) and whatever the planner hook spent, the
+    /// shared planner pass starts afresh after it.
     pub async fn account_health_check(&self, args: Value) -> Result<Value, ControlError> {
+        let out = self.account_health_check_inner(args).await;
+        self.plan_cache.invalidate();
+        out
+    }
+
+    async fn account_health_check_inner(&self, args: Value) -> Result<Value, ControlError> {
         let id: Option<String> = opt_arg(&args, "account_id")?;
         match id {
             Some(id) => {

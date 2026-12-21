@@ -5,11 +5,15 @@
 //! A full pass (calibrated input plus [`plan_run`]: a beam search over every
 //! banked grant) takes seconds on a large fleet, so it is reused for up to
 //! [`PLAN_CACHE_SECS`], keyed on what changes its result (view or planning
-//! input, days, horizon). Callers asking at the same time wait on one pass
-//! (single flight), which runs on the blocking pool, never on an async
-//! worker. A config change (its revision) or an operator write
-//! ([`PlanCache::invalidate`]) starts a new pass. What-if forecasts and the
-//! reset preview never read it.
+//! input, days, horizon; clamped as the planner clamps them, so values past
+//! the limits share one pass). Callers asking at the same time wait on one
+//! pass (single flight), which runs on the blocking pool, never on an async
+//! worker. A config change (its revision), a change to the stored grants or
+//! redemptions ([`pill_router_core::storage::Database::grants_revision`]:
+//! a poll's grant save, a spend tried or done) or an operator write
+//! ([`PlanCache::invalidate`]) starts a new pass. At most
+//! [`PLAN_CACHE_MAX_SLOTS`] passes are kept; stale ones go first, then the
+//! oldest. What-if forecasts and the reset preview never read it.
 
 use chrono::{DateTime, Duration, Utc};
 use futures::future::{BoxFuture, FutureExt, Shared};
@@ -18,13 +22,19 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Instant;
 
-use pill_router_planner::{PlanRun, PlannerInput, plan_run};
+use pill_router_planner::{MAX_HORIZON_HOURS, PlanRun, PlannerInput, plan_run};
 
 use super::planning::ms;
 use super::{ControlError, ControlPlane};
 
 /// How long a planner pass is reused, in seconds.
 pub const PLAN_CACHE_SECS: i64 = 30;
+
+/// Most passes kept at once (one per [`PlanKey`]).
+pub const PLAN_CACHE_MAX_SLOTS: usize = 8;
+
+/// Longest `horizon_days` override `planner_input` takes.
+const MAX_HORIZON_DAYS: u32 = 30;
 
 /// What a cached pass was planned from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -52,6 +62,17 @@ impl PlanKey {
         days: None,
         horizon_hours: None,
     };
+
+    /// The same pass under one key: `days` clamped to `1..=30` as
+    /// `planner_input` clamps it, `horizon_hours` to `1..=720` as the
+    /// planner does.
+    pub fn normalized(self) -> PlanKey {
+        PlanKey {
+            view: self.view,
+            days: self.days.map(|d| d.clamp(1, MAX_HORIZON_DAYS)),
+            horizon_hours: self.horizon_hours.map(|h| h.clamp(1, MAX_HORIZON_HOURS)),
+        }
+    }
 }
 
 /// A planner pass and the input it ran on.
@@ -63,17 +84,28 @@ pub struct CachedPlan {
 type PlanResult = Result<Arc<CachedPlan>, Arc<ControlError>>;
 type SharedPlan = Shared<BoxFuture<'static, PlanResult>>;
 
+/// What a pass was planned from beside its key: the config revision and
+/// the stored grants revision.
+pub type PlanRevision = (u64, u64);
+
 struct Slot {
-    epoch: u64,
-    revision: u64,
+    revision: PlanRevision,
     at: DateTime<Utc>,
     plan: SharedPlan,
 }
 
+impl Slot {
+    /// Planned from `revision` and started under [`PLAN_CACHE_SECS`]
+    /// before `now`.
+    fn fresh(&self, revision: PlanRevision, now: DateTime<Utc>) -> bool {
+        self.revision == revision
+            && now >= self.at
+            && now - self.at < Duration::seconds(PLAN_CACHE_SECS)
+    }
+}
+
 #[derive(Default)]
 struct Inner {
-    /// Bumped by every [`PlanCache::invalidate`].
-    epoch: u64,
     slots: HashMap<PlanKey, Slot>,
 }
 
@@ -104,9 +136,7 @@ impl PlanCache {
     /// Drop every pass: the next caller plans afresh. Callers already
     /// waiting on a pass still get it.
     pub fn invalidate(&self) {
-        let mut g = self.lock();
-        g.epoch += 1;
-        g.slots.clear();
+        self.lock().slots.clear();
     }
 
     /// Planner passes computed so far.
@@ -114,35 +144,44 @@ impl PlanCache {
         self.computes.load(Ordering::SeqCst)
     }
 
+    /// Passes kept now (at most [`PLAN_CACHE_MAX_SLOTS`]).
+    pub fn slots(&self) -> usize {
+        self.lock().slots.len()
+    }
+
     /// Hand the cache its control plane (once, after it is shared).
     pub fn set_owner(&self, owner: Weak<ControlPlane>) {
         let _ = self.owner.set(owner);
     }
 
-    /// The pass for `key`: a fresh one (same epoch and config revision,
+    /// The pass for `key` (normalized): a fresh one (same revisions,
     /// started under [`PLAN_CACHE_SECS`] ago) or a new one from `start`.
+    /// Starting one drops every pass that is no longer fresh, then the
+    /// oldest while [`PLAN_CACHE_MAX_SLOTS`] are kept.
     fn get_or_start(
         &self,
         key: PlanKey,
-        revision: u64,
+        revision: PlanRevision,
         now: DateTime<Utc>,
         start: impl FnOnce() -> BoxFuture<'static, PlanResult>,
     ) -> SharedPlan {
         let mut g = self.lock();
-        let epoch = g.epoch;
         if let Some(s) = g.slots.get(&key)
-            && s.epoch == epoch
-            && s.revision == revision
-            && now >= s.at
-            && now - s.at < Duration::seconds(PLAN_CACHE_SECS)
+            && s.fresh(revision, now)
         {
             return s.plan.clone();
+        }
+        g.slots.retain(|_, s| s.fresh(revision, now));
+        while g.slots.len() >= PLAN_CACHE_MAX_SLOTS {
+            let Some(oldest) = g.slots.iter().min_by_key(|(_, s)| s.at).map(|(k, _)| *k) else {
+                break;
+            };
+            g.slots.remove(&oldest);
         }
         let plan = start().shared();
         g.slots.insert(
             key,
             Slot {
-                epoch,
                 revision,
                 at: now,
                 plan: plan.clone(),
@@ -176,13 +215,14 @@ fn copy_err(e: &ControlError) -> ControlError {
 impl ControlPlane {
     /// The shared planner pass for `key` (see the module docs).
     pub async fn cached_plan(&self, key: PlanKey) -> Result<Arc<CachedPlan>, ControlError> {
+        let key = key.normalized();
         let Some(owner) = self.plan_cache.owner.get().and_then(Weak::upgrade) else {
             return self.compute_plan(key).map(Arc::new);
         };
         let wait = Instant::now();
         let plan = self.plan_cache.get_or_start(
             key,
-            self.config.revision(),
+            (self.config.revision(), self.db.grants_revision()),
             self.clock.now(),
             move || {
                 // Started now, not on first poll: a caller that goes away
@@ -240,5 +280,100 @@ impl ControlPlane {
             "planner pass computed"
         );
         Ok(CachedPlan { input, run })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    /// A pass that is never polled (only its slot matters here).
+    fn idle() -> BoxFuture<'static, PlanResult> {
+        async { Err(Arc::new(ControlError::Internal("idle".into()))) }.boxed()
+    }
+
+    fn forecast(days: u32, hours: usize) -> PlanKey {
+        PlanKey {
+            view: true,
+            days: Some(days),
+            horizon_hours: Some(hours),
+        }
+        .normalized()
+    }
+
+    fn t0() -> DateTime<Utc> {
+        "2026-12-21T20:00:00Z".parse().unwrap()
+    }
+
+    #[test]
+    fn crafted_days_and_hours_past_the_limits_share_one_pass() {
+        let cache = PlanCache::default();
+        let started = Cell::new(0);
+        for days in (30..400).chain([u32::MAX]) {
+            for hours in [720, 721, 5_000, usize::MAX] {
+                drop(cache.get_or_start(forecast(days, hours), (0, 0), t0(), || {
+                    started.set(started.get() + 1);
+                    idle()
+                }));
+            }
+        }
+        assert_eq!(started.get(), 1, "one pass for every clamped key");
+        assert_eq!(cache.slots(), 1);
+        assert_eq!(forecast(0, 0), forecast(1, 1));
+    }
+
+    #[test]
+    fn distinct_keys_never_grow_the_cache_past_its_cap() {
+        let cache = PlanCache::default();
+        let mut started = 0;
+        for days in 1..=30 {
+            for hours in [1, 24, 36, 168, 336, 720] {
+                drop(cache.get_or_start(forecast(days, hours), (0, 0), t0(), || {
+                    started += 1;
+                    idle()
+                }));
+                assert!(cache.slots() <= PLAN_CACHE_MAX_SLOTS);
+            }
+        }
+        assert_eq!(started, 30 * 6);
+        assert_eq!(cache.slots(), PLAN_CACHE_MAX_SLOTS);
+    }
+
+    #[test]
+    fn the_oldest_pass_goes_first_once_the_cache_is_full() {
+        let cache = PlanCache::default();
+        let at = |s: i64| t0() + Duration::seconds(s);
+        for d in 1..=PLAN_CACHE_MAX_SLOTS as u32 {
+            drop(cache.get_or_start(forecast(d, 24), (0, 0), at(i64::from(d)), idle));
+        }
+        drop(cache.get_or_start(forecast(20, 24), (0, 0), at(10), idle));
+        assert_eq!(cache.slots(), PLAN_CACHE_MAX_SLOTS);
+        let kept = |d: u32| cache.lock().slots.contains_key(&forecast(d, 24));
+        assert!(!kept(1), "the oldest went");
+        assert!((2..=PLAN_CACHE_MAX_SLOTS as u32).all(kept));
+        assert!(kept(20));
+    }
+
+    #[test]
+    fn stale_passes_go_when_a_new_one_starts() {
+        let cache = PlanCache::default();
+        drop(cache.get_or_start(PlanKey::VIEW, (0, 0), t0(), idle));
+        drop(cache.get_or_start(PlanKey::PLAN, (0, 0), t0(), idle));
+        // Past the reuse window: both are expired once another starts.
+        let later = t0() + Duration::seconds(PLAN_CACHE_SECS);
+        drop(cache.get_or_start(forecast(7, 168), (0, 0), later, idle));
+        assert_eq!(cache.slots(), 1, "expired passes dropped on insert");
+        // A new grants revision makes the kept one stale too.
+        let mut started = false;
+        drop(cache.get_or_start(forecast(7, 168), (0, 1), later, || {
+            started = true;
+            idle()
+        }));
+        assert!(started, "a new revision plans afresh");
+        drop(cache.get_or_start(PlanKey::VIEW, (0, 1), later, idle));
+        assert_eq!(cache.slots(), 2);
+        drop(cache.get_or_start(PlanKey::PLAN, (1, 1), later, idle));
+        assert_eq!(cache.slots(), 1, "a new config revision drops the rest");
     }
 }
