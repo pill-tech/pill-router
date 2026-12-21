@@ -4121,6 +4121,8 @@ pre.snippet {
   font-weight: 500;
   text-decoration: underline;
   text-underline-offset: 2px;
+  /* One fragment, so its touch box is one box. */
+  white-space: nowrap;
   cursor: pointer;
 }
 .am .am-retry:disabled {
@@ -4375,7 +4377,7 @@ pre.snippet {
 }
 /* Coarse pointers at dialog widths keep the look and get 44px hit boxes. The top block's own bottom padding (8px)
    holds the chips' 8px hit boxes, so nothing paints over the list and a press on a scrolled row's top edge reaches
-   the row. Only a note line adds height here (4px, to clear those hit boxes). */
+   the row. Only a note line adds height here (18px, for Try again's 44px box). */
 @media (pointer: coarse) and (min-width: 641px) {
   .am-head {
     gap: 12px;
@@ -4414,12 +4416,14 @@ pre.snippet {
   .am .am-foot .btn::after {
     inset: -6px 0;
   }
-  /* Clear of the chips' hit boxes above. */
+  /* Try again's 44px box, centred on its 18px line, needs 13px each side: 12px over the gap (22px) clears the chips'
+     8px boxes by 1px, and 6px under it (14px to the list) keeps it 1px above the list's top edge. */
   .am-note {
-    margin-top: 4px;
+    margin: 12px 0 6px;
   }
   .am .am-retry::after {
-    inset: -6px -4px;
+    inset: calc(50% - 22px) -4px auto;
+    height: 44px;
   }
   .am-mi {
     min-height: 44px;
@@ -4483,6 +4487,16 @@ pre.snippet {
   .am-mi {
     min-height: 44px;
     font-size: 14px;
+  }
+  /* Try again gets the same 44px box; a phone chip is its own box, so 4px over the gap (14px) clears it by 1px. */
+  .am-note {
+    margin: 4px 0 6px;
+  }
+  .am .am-retry::after {
+    content: "";
+    position: absolute;
+    inset: calc(50% - 22px) -4px auto;
+    height: 44px;
   }
   .am-list {
     --am-row: 56px;
@@ -4550,7 +4564,7 @@ pre.snippet {
   }
 }
 /* Short, wide screens (a phone on its side, a laptop zoomed in): the dialog is as tall as its content, up to the
-   screen, and the list is the one part that shrinks to fit (down to 96px), so Add shows without scrolling whatever
+   screen, and the list is the one part that shrinks to fit (down to 96px, 84px under a note), so Add shows without scrolling whatever
    the rest adds up to: a touch-height field, the 44px buttons the portal gives every width up to 768px, a note
    line. Tighter top and footer padding leave the list that room. Only past the list's floor (a failure block on
    the shortest screens) does the dialog itself scroll. A portrait phone with its keyboard up keeps the full sheet. */
@@ -4569,6 +4583,10 @@ pre.snippet {
   .am-list {
     flex: 0 1 280px;
     min-height: 96px;
+  }
+  /* A note's line and the room for Try again's touch box take up to 40px, so the list may give 12px of its floor. */
+  .am:has(.am-note) .am-list {
+    min-height: 84px;
   }
   .am-foot {
     padding-block: 10px;
