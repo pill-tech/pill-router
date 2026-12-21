@@ -5,7 +5,7 @@ use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 
 use super::{
-    Assembled, Decoder, OutPart, Writer, flatten_text, new_id, norm_stop, now_unix,
+    Assembled, Decoder, OutPart, Writer, flatten_text, new_id, norm_stop, now_unix, refusal_text,
     thinking_effort, tool_choice_from_openai, tool_choice_to_openai,
 };
 use crate::canonical::{
@@ -54,11 +54,16 @@ pub fn parse_request(body: &Value) -> Result<CanonicalRequest, String> {
         system.push(i.to_string());
     }
     let mut messages: Vec<CanonMessage> = Vec::new();
-    // Images of `image_generation_call` items, held until the next
-    // `message` item (or the end): the tool calls of one turn stay one
-    // assistant turn, and their results lead the user turn after it
-    // (Anthropic and Chat want every `tool_use` answered in the next
-    // message, `tool_result` blocks first).
+    // Images of `image_generation_call` items, held until their turn ends
+    // and placed after the tool results that answer it (Anthropic and Chat
+    // want every `tool_use` answered in the next message, `tool_result`
+    // blocks first). They flush at the end of `input`; before a user-role
+    // `message` (role `user` or none); and before any other item but a
+    // `function_call_output` or a `system` / `developer` message (it adds
+    // no turn), when the last parsed turn is not an assistant turn. So an
+    // image never lands between an assistant turn's tool calls and their
+    // results, whatever (a message, reasoning, another call) sits between
+    // them.
     let mut held_images: Vec<ContentPart> = Vec::new();
     let flush_images = |messages: &mut Vec<CanonMessage>, held: &mut Vec<ContentPart>| {
         for part in held.drain(..) {
@@ -81,7 +86,18 @@ pub fn parse_request(body: &Value) -> Result<CanonicalRequest, String> {
                     held_images.extend(super::media_wire::parse_image_generation_call(item));
                     continue;
                 }
-                if ty == "message" {
+                let user_message = ty == "message"
+                    && matches!(
+                        item.get("role").and_then(Value::as_str),
+                        None | Some("user")
+                    );
+                let turnless = ty == "message"
+                    && matches!(
+                        item.get("role").and_then(Value::as_str),
+                        Some("system" | "developer")
+                    );
+                let after_user = messages.last().is_none_or(|m| m.role == Role::User);
+                if user_message || (ty != "function_call_output" && !turnless && after_user) {
                     flush_images(&mut messages, &mut held_images);
                 }
                 match ty {
@@ -147,7 +163,7 @@ pub fn parse_request(body: &Value) -> Result<CanonicalRequest, String> {
                     "message" => {
                         let role = item.get("role").and_then(Value::as_str).unwrap_or("user");
                         if role == "system" || role == "developer" {
-                            system.push(flatten_text(item.get("content").unwrap_or(&Value::Null)));
+                            system.push(system_text(item.get("content").unwrap_or(&Value::Null)));
                             continue;
                         }
                         let r = if role == "assistant" {
@@ -174,6 +190,15 @@ pub fn parse_request(body: &Value) -> Result<CanonicalRequest, String> {
                                                         .into(),
                                                 },
                                             )
+                                        }
+                                        Some("refusal") => {
+                                            if let Some(text) = refusal_text(p) {
+                                                push_part(
+                                                    &mut messages,
+                                                    r,
+                                                    ContentPart::Text { text },
+                                                )
+                                            }
                                         }
                                         Some("input_image") => {
                                             let url = p
@@ -416,6 +441,26 @@ fn is_opaque_item(ty: &str) -> bool {
             ty,
             "message" | "reasoning" | "function_call" | "image_generation_call"
         )
+}
+
+/// The text of a `system` / `developer` message's `content`: as
+/// [`flatten_text`], with a `refusal` part's text kept too.
+fn system_text(content: &Value) -> String {
+    match content {
+        Value::Array(parts) => parts
+            .iter()
+            .filter_map(|p| match p.get("type").and_then(Value::as_str) {
+                Some("refusal") => refusal_text(p),
+                _ => p
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .or_else(|| p.as_str().map(str::to_string)),
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        other => flatten_text(other),
+    }
 }
 
 fn non_empty_str(v: &Value, key: &str) -> bool {

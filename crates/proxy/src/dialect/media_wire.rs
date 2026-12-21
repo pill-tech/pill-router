@@ -2556,4 +2556,299 @@ target = { kind = "subscription_pool", provider = "antigravity" }
         }
         Ok(Value::Array(blocks))
     }
+
+    /// The canonical turns of `req`, compactly: `User[q, img]`,
+    /// `Asst[tu c1, tr c1, thinking]`.
+    fn turns(req: &CanonicalRequest) -> Vec<String> {
+        use crate::canonical::Role;
+        req.messages
+            .iter()
+            .map(|m| {
+                let parts: Vec<String> = m
+                    .content
+                    .iter()
+                    .map(|p| match p {
+                        ContentPart::Text { text } => text.clone(),
+                        ContentPart::Image { .. } => "img".into(),
+                        ContentPart::Thinking { .. } => "thinking".into(),
+                        ContentPart::ToolUse { id, .. } => format!("tu {id}"),
+                        ContentPart::ToolResult { tool_use_id, .. } => format!("tr {tool_use_id}"),
+                        other => format!("{other:?}"),
+                    })
+                    .collect();
+                let role = if m.role == Role::User { "User" } else { "Asst" };
+                format!("{role}[{}]", parts.join(", "))
+            })
+            .collect()
+    }
+
+    /// A Responses `refusal` part (the router's own output, resent) parses
+    /// to assistant text, exactly as sent; an empty, whitespace or
+    /// non-string one to nothing. A same-origin rebuild sends it as
+    /// `output_text`. Before, the parse dropped it with no mark.
+    #[test]
+    fn responses_refusal_parts_parse_to_assistant_text() {
+        let r = ApiDialect::OpenaiResponses;
+        let body = json!({"model": "m", "input": [
+            {"role": "user", "content": "q"},
+            {"type": "message", "id": "msg_1", "role": "assistant", "status": "completed",
+             "content": [{"type": "output_text", "text": "a", "annotations": []},
+                         {"type": "refusal", "refusal": "No."}]}]});
+        let req = parse_request(r, &body).unwrap();
+        assert_eq!(turns(&req), ["User[q]", "Asst[a, No.]"]);
+        for refusal in [json!(""), json!("  "), json!(7), json!(null)] {
+            let body = json!({"model": "m", "input": [
+                {"role": "user", "content": "q"},
+                {"role": "assistant", "content": [
+                    {"type": "output_text", "text": "a"},
+                    {"type": "refusal", "refusal": refusal}]}]});
+            let req = parse_request(r, &body).unwrap();
+            assert_eq!(turns(&req), ["User[q]", "Asst[a]"], "{body}");
+        }
+        let body = json!({"model": "m", "input": [
+            {"role": "user", "content": "q"},
+            {"role": "assistant", "content": [{"type": "refusal"}]}]});
+        assert_eq!(turns(&parse_request(r, &body).unwrap()), ["User[q]"]);
+        // A same-origin rebuild: `output_text` with the same text.
+        let body = json!({"model": "m", "input": [
+            {"role": "user", "content": "q"},
+            {"type": "message", "role": "assistant",
+             "content": [{"type": "refusal", "refusal": "No."}]},
+            {"role": "user", "content": "why"}]});
+        let req = parse_request(r, &body).unwrap();
+        let built = build_request(r, &req, "m").unwrap();
+        let asst = &built["input"][1];
+        assert_eq!(asst["role"], "assistant", "{built}");
+        assert_eq!(
+            asst["content"],
+            json!([{"type": "output_text", "text": "No."}]),
+            "{built}"
+        );
+    }
+
+    /// A `refusal` part in a `system` / `developer` message joins the
+    /// system text, exactly as sent; an empty one carries nothing.
+    #[test]
+    fn responses_refusal_in_system_message_joins_system_text() {
+        let r = ApiDialect::OpenaiResponses;
+        for (refusal, want) in [
+            (json!("No."), "a\nNo."),
+            (json!(""), "a"),
+            (json!("  "), "a"),
+            (json!(null), "a"),
+        ] {
+            for role in ["developer", "system"] {
+                let body = json!({"model": "m", "input": [
+                    {"type": "message", "role": role, "content": [
+                        {"type": "input_text", "text": "a"},
+                        {"type": "refusal", "refusal": refusal}]},
+                    {"role": "user", "content": "q"}]});
+                let req = parse_request(r, &body).unwrap();
+                assert_eq!(req.system.as_deref(), Some(want), "{body}");
+            }
+        }
+    }
+
+    /// A Chat assistant's `refusal` (the field, after any content and
+    /// before tool calls, or a `refusal` content part, in place) parses to
+    /// assistant text; an empty one to nothing.
+    #[test]
+    fn chat_refusals_parse_to_assistant_text() {
+        let c = ApiDialect::OpenaiChat;
+        let user = json!({"role": "user", "content": "q"});
+        for (asst, want) in [
+            (
+                json!({"role": "assistant", "content": null, "refusal": "No."}),
+                "Asst[No.]",
+            ),
+            (
+                json!({"role": "assistant", "content": "a", "refusal": "No.",
+                       "tool_calls": [{"id": "c1", "type": "function",
+                                       "function": {"name": "f", "arguments": "{}"}}]}),
+                "Asst[a, No., tu c1]",
+            ),
+            (
+                json!({"role": "assistant", "content": [
+                    {"type": "text", "text": "a"},
+                    {"type": "refusal", "refusal": "No."},
+                    {"type": "text", "text": "b"}]}),
+                "Asst[a, No., b]",
+            ),
+            (
+                json!({"role": "assistant", "content": "a", "refusal": ""}),
+                "Asst[a]",
+            ),
+            (
+                json!({"role": "assistant", "content": [
+                    {"type": "text", "text": "a"}, {"type": "refusal", "refusal": " "}]}),
+                "Asst[a]",
+            ),
+        ] {
+            let body = json!({"model": "m", "messages": [user, asst]});
+            let req = parse_request(c, &body).unwrap();
+            assert_eq!(turns(&req), ["User[q]", want], "{body}");
+        }
+    }
+
+    /// Message content parts with no canonical form (a default-deny
+    /// allow-list: any type outside it, a non-string one, in a message of
+    /// any role) mark [`MediaShape::wire_items`]: passthrough only, never
+    /// state. `refusal`, every allow-listed type, a part with no type and
+    /// a string `content` mark nothing.
+    #[test]
+    fn responses_unknown_content_parts_are_passthrough_only() {
+        use crate::dialect::{is_uncanonical_part, scan_media};
+        let r = ApiDialect::OpenaiResponses;
+        let user = json!({"role": "user", "content": "q"});
+        for part in [
+            json!({"type": "future_part", "data": 1}),
+            json!({"type": "output_audio", "data": "AAAA", "transcript": "hi"}),
+            json!({"type": 7, "text": "x"}),
+        ] {
+            assert!(is_uncanonical_part(&part), "{part}");
+            for role in ["user", "assistant", "developer", "system"] {
+                for ty in [Some("message"), None] {
+                    let mut item = json!({"role": role,
+                        "content": [{"type": "input_text", "text": "a"}, part]});
+                    if let Some(t) = ty {
+                        item["type"] = json!(t);
+                    }
+                    let body = json!({"model": "m", "input": [user, item]});
+                    let got = scan_media(r, &body);
+                    assert!(got.wire_items && got.passthrough_only(), "{body}");
+                    assert!(!got.state && !got.state_items, "{body}");
+                    assert!(!got.responses_only() && !got.is_empty(), "{body}");
+                }
+            }
+        }
+        for part in [
+            json!({"type": "input_text", "text": "a"}),
+            json!({"type": "output_text", "text": "a"}),
+            json!({"type": "text", "text": "a"}),
+            json!({"type": "refusal", "refusal": "No."}),
+            json!({"type": "input_image", "image_url": "https://x/a.png"}),
+            json!({"type": "input_file", "file_data": format!("data:application/pdf;base64,{PDF}"),
+                   "filename": "a.pdf"}),
+            json!({"type": "input_audio", "input_audio": {"data": WAV, "format": "wav"}}),
+            json!({"text": "a"}),
+            json!({"type": null, "text": "a"}),
+        ] {
+            assert!(!is_uncanonical_part(&part), "{part}");
+            for role in ["user", "assistant", "developer"] {
+                let item = json!({"type": "message", "role": role, "content": [part]});
+                let body = json!({"model": "m", "input": [user, item]});
+                assert!(!scan_media(r, &body).wire_items, "{body}");
+            }
+        }
+        let body = json!({"model": "m", "input": [
+            user, {"role": "assistant", "content": "a"}]});
+        assert!(!scan_media(r, &body).wire_items, "{body}");
+        // A non-message item's `content` is not checked: a replayed
+        // `reasoning` item with `reasoning_text` content stays unmarked.
+        let body = json!({"model": "m", "input": [
+            user, {"type": "reasoning", "id": "rs_1", "summary": [],
+                   "encrypted_content": "gAAA",
+                   "content": [{"type": "reasoning_text", "text": "t"}]}]});
+        assert!(!scan_media(r, &body).wire_items, "{body}");
+    }
+
+    /// Held images (a resent `image_generation_call` with its `result`)
+    /// flush at the end of `input`, before a user-role message, and before
+    /// any other item but a `function_call_output` or a `system` /
+    /// `developer` message (no turn) when the last turn is not an
+    /// assistant's: never between a turn's tool calls and their results.
+    #[test]
+    fn held_images_flush_at_turn_boundaries_only() {
+        let r = ApiDialect::OpenaiResponses;
+        let q = json!({"role": "user", "content": "q"});
+        let fc = |id: &str| {
+            json!({"type": "function_call", "call_id": id, "name": "f",
+                                   "arguments": "{}"})
+        };
+        let fco = |id: &str| {
+            json!({"type": "function_call_output", "call_id": id,
+                                    "output": "ok"})
+        };
+        let igc = json!({"type": "image_generation_call", "id": "ig_1",
+                         "result": "iVBORw0KGgo="});
+        let msg = |role: &str, text: &str| {
+            json!({"type": "message", "role": role,
+            "content": [{"type": "output_text", "text": text}]})
+        };
+        let reasoning = json!({"type": "reasoning", "summary": [],
+                               "encrypted_content": "gAAA"});
+        for (input, want, system) in [
+            // A: an assistant message between the call and its output.
+            (
+                json!([q, fc("c1"), igc, msg("assistant", "done"), fco("c1")]),
+                vec!["User[q]", "Asst[tu c1, done]", "User[tr c1, img]"],
+                None,
+            ),
+            // B: a developer message there.
+            (
+                json!([q, fc("c1"), igc, msg("developer", "d"), fco("c1")]),
+                vec!["User[q]", "Asst[tu c1]", "User[tr c1, img]"],
+                Some("d"),
+            ),
+            // C: the image sits right after the results it followed.
+            (
+                json!([
+                    q,
+                    fc("c1"),
+                    igc,
+                    fco("c1"),
+                    reasoning,
+                    fc("c2"),
+                    fco("c2"),
+                    msg("assistant", "ok")
+                ]),
+                vec![
+                    "User[q]",
+                    "Asst[tu c1]",
+                    "User[tr c1, img]",
+                    "Asst[thinking, tu c2]",
+                    "User[tr c2]",
+                    "Asst[ok]",
+                ],
+                None,
+            ),
+            // D: after a user turn, before an assistant message.
+            (
+                json!([q, igc, msg("assistant", "x")]),
+                vec!["User[q, img]", "Asst[x]"],
+                None,
+            ),
+            // D: between parallel calls.
+            (
+                json!([fc("c1"), igc, fc("c2"), fco("c1"), fco("c2")]),
+                vec!["Asst[tu c1, tu c2]", "User[tr c1, tr c2, img]"],
+                None,
+            ),
+            // A developer message (no turn) between parallel outputs.
+            (
+                json!([
+                    fc("c1"),
+                    fc("c2"),
+                    igc,
+                    fco("c1"),
+                    msg("developer", "d"),
+                    fco("c2")
+                ]),
+                vec!["Asst[tu c1, tu c2]", "User[tr c1, tr c2, img]"],
+                Some("d"),
+            ),
+            // Before a user message, and at the end.
+            (
+                json!([q, igc, {"role": "user", "content": "more"}]),
+                vec!["User[q, img, more]"],
+                None,
+            ),
+            (json!([q, igc]), vec!["User[q, img]"], None),
+        ] {
+            let body = json!({"model": "m", "input": input});
+            let req = parse_request(r, &body).unwrap();
+            assert_eq!(turns(&req), want, "{body}");
+            assert_eq!(req.system.as_deref(), system, "{body}");
+        }
+    }
 }

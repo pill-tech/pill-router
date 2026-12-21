@@ -2072,7 +2072,7 @@ async fn reasoning_by_id_with_no_target_to_take_it_is_a_400() {
     }
 }
 
-// ------------------------------------------- rebuild fidelity (mm-w2 #2232)
+// ------------------------------------------------------------ rebuild fidelity
 
 /// A same-origin Responses rebuild (`inline_remote_images`) sends the
 /// client's `reasoning` whole and its `include` first, as passthrough
@@ -2462,6 +2462,91 @@ async fn a_blanked_generated_image_on_a_chat_only_route_is_a_400() {
     let sent = json!({"model": MODEL, "input": blanked_image_turn()});
     let (st, _, b) = e.h.post("/v1/responses", sent).await;
     assert_unsupported(st, &body_json(&b), "Responses-only input items");
+    assert_eq!(chat.count(), 0);
+    assert_eq!(e.backend.calls("acp"), 0);
+    assert_no_side_effects(&e);
+}
+
+// -------------------------------------------- refusals, unknown parts, images
+
+/// A Responses client resends the router's refusal turn on an Anthropic
+/// route: the refusal reaches the upstream as the assistant's text, as
+/// sent. Before, the parse dropped it with no mark.
+#[tokio::test]
+async fn a_resent_refusal_reaches_an_anthropic_route_as_assistant_text() {
+    let (anth_url, anth) = mock(anthropic_reply(), 0).await;
+    let h = api_route(&[("anth", "anthropic_messages", &anth_url, "")]);
+    let sent = json!({"model": MODEL, "max_output_tokens": 64, "input": [
+        {"role": "user", "content": [{"type": "input_text", "text": "q"}]},
+        {"type": "message", "id": "msg_1", "role": "assistant", "status": "completed",
+         "content": [{"type": "refusal", "refusal": "No."}]},
+        {"role": "user", "content": [{"type": "input_text", "text": "why"}]}]});
+    let (st, _, b) = h.post("/v1/responses", sent).await;
+    assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+    assert_eq!(anth.count(), 1);
+    let up = anth.last_body();
+    let msgs = up["messages"].as_array().unwrap();
+    assert_eq!(msgs.len(), 3, "{up}");
+    assert_eq!(msgs[1]["role"], "assistant", "{up}");
+    assert_eq!(
+        msgs[1]["content"],
+        json!([{"type": "text", "text": "No."}]),
+        "{up}"
+    );
+}
+
+/// A resent generated image between a tool call and its output, with the
+/// assistant's message in between: on an Anthropic route the user turn
+/// after `tool_use c1` starts with `tool_result c1`, then the image.
+/// Before, the image flushed at the message, between the call and its
+/// result.
+#[tokio::test]
+async fn a_held_image_follows_the_tool_results_on_an_anthropic_route() {
+    let (anth_url, anth) = mock(anthropic_reply(), 0).await;
+    let h = api_route(&[("anth", "anthropic_messages", &anth_url, "")]);
+    let sent = json!({"model": MODEL, "max_output_tokens": 64, "input": [
+        {"role": "user", "content": [{"type": "input_text", "text": "q"}]},
+        {"type": "function_call", "call_id": "c1", "name": "f", "arguments": "{}"},
+        {"type": "image_generation_call", "id": "ig_1", "status": "completed",
+         "result": "iVBORw0KGgoAAAANSUhEUgAAAAE="},
+        {"type": "message", "role": "assistant",
+         "content": [{"type": "output_text", "text": "done"}]},
+        {"type": "function_call_output", "call_id": "c1", "output": "ok"}]});
+    let (st, _, b) = h.post("/v1/responses", sent).await;
+    assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+    assert_eq!(anth.count(), 1);
+    let up = anth.last_body();
+    let msgs = up["messages"].as_array().unwrap();
+    let at = msgs
+        .iter()
+        .position(|m| {
+            m["content"]
+                .as_array()
+                .is_some_and(|c| c.iter().any(|b| b["type"] == "tool_use" && b["id"] == "c1"))
+        })
+        .expect("a tool_use c1");
+    let next = &msgs[at + 1];
+    assert_eq!(next["role"], "user", "{up}");
+    assert_eq!(next["content"][0]["type"], "tool_result", "{up}");
+    assert_eq!(next["content"][0]["tool_use_id"], "c1", "{up}");
+    assert_eq!(next["content"][1]["type"], "image", "{up}");
+}
+
+/// A message content part with no canonical form on a route with no
+/// passthrough Responses target (a harness and a chat provider): a 400
+/// naming Responses-only input items with no upstream call, never a drop.
+#[tokio::test]
+async fn an_unknown_content_part_on_a_chat_only_route_is_a_400() {
+    let (chat_url, chat) = mock(chat_reply(), 0).await;
+    let e = env(ALL_ROUTE, &[("chat", "openai_chat", &chat_url, "")], "");
+    for stream in [false, true] {
+        let sent = json!({"model": MODEL, "stream": stream, "input": [
+            {"role": "user", "content": [
+                {"type": "input_text", "text": "q"},
+                {"type": "future_part", "data": 1}]}]});
+        let (st, _, b) = e.h.post("/v1/responses", sent).await;
+        assert_unsupported(st, &body_json(&b), "Responses-only input items");
+    }
     assert_eq!(chat.count(), 0);
     assert_eq!(e.backend.calls("acp"), 0);
     assert_no_side_effects(&e);

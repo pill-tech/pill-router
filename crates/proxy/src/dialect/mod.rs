@@ -352,7 +352,9 @@ pub struct MediaShape {
     pub reasoning_ids: bool,
     /// Responses input items with no canonical form
     /// ([`is_uncanonical_item`]: `custom_tool_call`, `local_shell_call`,
-    /// `web_search_call`, `mcp_*`, `compaction`, any future type, ...).
+    /// `web_search_call`, `mcp_*`, `compaction`, any future type, ...),
+    /// and `message` content parts with none ([`is_uncanonical_part`]:
+    /// `output_audio`, any future type, ...), in a message of any role.
     /// The parser drops them, so every translation and every rebuild would
     /// lose them: they reach a passthrough target only
     /// ([`Self::passthrough_only`]). Not conversation state (no stored
@@ -684,7 +686,12 @@ fn scan_responses_item(item: &Value, s: &mut MediaShape) {
     // a tool output's parts (nested).
     scan_responses_part(item, s, false);
     let system = matches!(str_at(item, "role"), Some("system" | "developer"));
+    let message = matches!(
+        item.get("type").filter(|t| !t.is_null()).map(Value::as_str),
+        None | Some(Some("message"))
+    );
     for part in arr(item.get("content")) {
+        s.wire_items |= message && is_uncanonical_part(part);
         scan_responses_part(part, s, system);
     }
     for part in arr(item.get("output")) {
@@ -806,6 +813,34 @@ pub(crate) fn is_uncanonical_item(item: &Value) -> bool {
         }
         Some(_) => true,
     }
+}
+
+/// Whether part `part` of a Responses `message` item's `content` array has
+/// no canonical form: a default-deny allow-list, as [`is_uncanonical_item`].
+/// The part types with one are `input_text`, `output_text`, `text`,
+/// `refusal` (assistant text), `input_image`, `input_file` and
+/// `input_audio`; any other string `type` (`output_audio`, any future one)
+/// is one, and so is a non-string `type`. The parser drops it (a `system` /
+/// `developer` message keeps only its text), so it reaches a passthrough
+/// target only, in a message of any role. A part with no `type` (or a null
+/// one) is not: its handling is unchanged. The one test [`scan_media`]
+/// marks [`MediaShape::wire_items`] by for message content.
+pub(crate) fn is_uncanonical_part(part: &Value) -> bool {
+    let Some(t) = part.get("type").filter(|t| !t.is_null()) else {
+        return false;
+    };
+    !matches!(
+        t.as_str(),
+        Some(
+            "input_text"
+                | "output_text"
+                | "text"
+                | "refusal"
+                | "input_image"
+                | "input_file"
+                | "input_audio"
+        )
+    )
 }
 
 /// Whether Responses input item `item` is a `reasoning` item with an `id`
@@ -1106,6 +1141,21 @@ pub(crate) fn new_id(prefix: &str) -> String {
 
 pub(crate) fn now_unix() -> i64 {
     chrono::Utc::now().timestamp()
+}
+
+/// The text of a `refusal` content part (Responses, or a Chat assistant
+/// message's): its `refusal` as sent, or `None` when that is missing,
+/// empty, whitespace only or not a string (it carries nothing). The parse
+/// gives it a canonical form, text in its message's turn with no marker
+/// added (the router never puts its own words in model context):
+/// assistant text in an assistant message, as the Anthropic writer renders
+/// a refusal (a same-origin rebuild sends it as `output_text`), and system
+/// text in a `system` / `developer` message.
+pub(crate) fn refusal_text(part: &Value) -> Option<String> {
+    part.get("refusal")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string)
 }
 
 /// Text content of a tool result value (string or array of text blocks).

@@ -113,11 +113,21 @@ pub fn parse_request(body: &Value) -> Result<CanonicalRequest, String> {
                                         source: ImageSource::from_url(url),
                                     })
                                 }
+                                // A refusal part: its text, as sent.
+                                Some("refusal") => parts.extend(
+                                    super::refusal_text(it).map(|text| ContentPart::Text { text }),
+                                ),
                                 _ => parts.extend(super::media_wire::parse_chat_part(it)),
                             }
                         }
                     }
                     _ => {}
+                }
+                // An assistant's `refusal` (the router's own output shape,
+                // resent): assistant text after its content, before its
+                // tool calls, with no marker added.
+                if r == Role::Assistant {
+                    parts.extend(super::refusal_text(m).map(|text| ContentPart::Text { text }));
                 }
                 for tc in m
                     .get("tool_calls")
