@@ -8344,7 +8344,9 @@ fn cut_at(
 
 /// The names [`redact_names`] cuts in prose (two characters or more), by
 /// their first byte, ASCII case aside: at each position only the names
-/// that start with its byte are tried, in the order given (longest first).
+/// that start with its byte are tried, in the order given (longest first),
+/// and none inside a word, where every name that could match starts with a
+/// name character ([`whole_from`] needs a word start for those).
 struct ProseNames<'n> {
     by_first: Vec<Vec<&'n str>>,
 }
@@ -8361,6 +8363,11 @@ impl<'n> ProseNames<'n> {
     /// The length of the first name `rest` starts with whole
     /// ([`whole_from`]), if any.
     fn len_at(&self, rest: &str, word_start: bool) -> Option<usize> {
+        // A name `rest` starts with (ASCII case aside) starts with the same
+        // character, so inside a word it starts with a name character too.
+        if !word_start && rest.starts_with(name_char) {
+            return None;
+        }
         let first = *rest.as_bytes().first()?;
         self.by_first[usize::from(first.to_ascii_lowercase())]
             .iter()
@@ -10720,9 +10727,10 @@ mod tests {
     /// occurrence), with about 800 names configured, is redacted in well
     /// under the time a quadratic scan needs (seconds even optimized).
     ///
-    /// Where the 800 names add none that start with the body's bytes, 800
-    /// names cost about what 14 do: each position tries only the names that
-    /// start with its byte, and works out once whether a word starts there.
+    /// Where the 800 names add none that start with the body's word-start
+    /// bytes, 800 names cost about what 14 do: each position tries only the
+    /// names that start with its byte, none inside a word, and works out
+    /// once whether a word starts there.
     /// A scan that does either per name costs ~70× more with 800 (P2-1);
     /// the bound is a ratio of the fastest of 3 runs each, so a loaded
     /// machine slows both sides alike.
@@ -10736,8 +10744,10 @@ mod tests {
         let few_names = target_names(&few, "opus", "claude-opus-5-5");
         assert!(few_names.len() <= 16, "{few_names:?}");
         let body = |unit: &str| unit.repeat(64 * 1024 / unit.len());
-        // The names that start with these units' bytes are the same few in
-        // both configs.
+        let (mut costs, mut over) = (Vec::new(), false);
+        // The names tried at these units' positions are the same few in
+        // both configs: inside a word (`r`, `e`, `t` of `project`, which
+        // start 266 names each) none is tried.
         for unit in [
             ".",
             "a.",
@@ -10756,11 +10766,14 @@ mod tests {
                 })
             };
             let (few_took, many_took) = (cost(&few), cost(&many));
-            assert!(
-                many_took <= few_took * 8 + std::time::Duration::from_millis(50),
-                "{unit:?}: {many_took:?} with 800 names, {few_took:?} with 14"
-            );
+            let held = many_took <= few_took * 8 + std::time::Duration::from_millis(50);
+            costs.push(format!(
+                "{unit:?}: {many_took:?} with 800 names, {few_took:?} with 14{}",
+                if held { "" } else { " (over)" }
+            ));
+            over |= !held;
         }
+        assert!(!over, "{costs:#?}");
         // Over `a.a.a…`, each occurrence has `a.a.a` running past its end.
         let overlapping = format!("{}a", "a.".repeat(127));
         assert!(overlapping.len() <= MAX_KEPT_MODEL_LEN);
@@ -10816,17 +10829,18 @@ mod tests {
         assert_eq!(cap_error_text(&format!("{full}b")), full);
         for wide in ['é', '日', '😀'] {
             let width = wide.len_utf8();
-            // The character starts `back` bytes before the cap.
+            // A run of `wide` starts `back` bytes before the cap, so one of
+            // its characters ends at each of the 4 offsets `MAX - 3..=MAX`.
             for back in 0..4 {
                 let lead = MAX_ERROR_BODY - back;
-                let text = format!("{}{wide}tail", "a".repeat(lead));
+                let text = format!("{}{}", "a".repeat(lead), wide.to_string().repeat(4));
                 let capped = cap_error_text(&text);
-                let fits = lead + width <= MAX_ERROR_BODY;
-                let want = if fits { lead + width } else { lead };
+                // As many whole characters as fit, never part of one.
+                let want = lead + back / width * width;
                 assert_eq!(capped.len(), want, "{wide:?} {back} bytes back");
                 assert!(capped.len() <= MAX_ERROR_BODY, "{wide:?} {back}");
+                assert!(capped.len() + width > MAX_ERROR_BODY, "{wide:?} {back}");
                 assert!(text.starts_with(capped), "{wide:?} {back}");
-                assert_eq!(capped.ends_with(wide), fits, "{wide:?} {back}");
             }
         }
     }
