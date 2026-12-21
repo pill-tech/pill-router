@@ -110,6 +110,12 @@ pub fn parse_request(body: &Value) -> Result<CanonicalRequest, String> {
                     }
                     Some(Value::Array(items)) => {
                         for it in items {
+                            // A bare string, or a type-less part with a
+                            // string `text`: text, in place.
+                            if let Some(text) = super::untyped_text(it) {
+                                parts.push(ContentPart::Text { text: text.into() });
+                                continue;
+                            }
                             match it.get("type").and_then(Value::as_str) {
                                 Some("text") => parts.push(ContentPart::Text {
                                     text: it

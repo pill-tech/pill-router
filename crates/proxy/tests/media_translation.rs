@@ -3448,3 +3448,270 @@ async fn a_codex_view_image_turn_fails_over_to_an_anthropic_provider_with_its_im
         "{up}"
     );
 }
+
+// ------------- N3 follow-up: message-level parts (M1, M2), redacted_thinking (M3)
+
+/// A Claude Code session whose history holds server-side web search
+/// blocks (`server_tool_use`, `web_search_tool_result`) in an assistant
+/// turn: Anthropic-only content parts (M2).
+fn claude_code_web_search_history() -> Value {
+    json!({"model": MODEL, "max_tokens": 64, "messages": [
+        {"role": "user", "content": "what is new in rust?"},
+        {"role": "assistant", "content": [
+            {"type": "text", "text": "Searching."},
+            {"type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search",
+             "input": {"query": "rust release"}},
+            {"type": "web_search_tool_result", "tool_use_id": "srvtoolu_1", "content": [
+                {"type": "web_search_result", "url": "https://example.com/r", "title": "Rust",
+                 "encrypted_content": "EqgfCioIARgBIiQ3", "page_age": null}]},
+            {"type": "text", "text": "Rust shipped."}]},
+        {"role": "user", "content": "thanks, more?"}]})
+}
+
+/// A chat body whose user content holds a part with no canonical form
+/// (M1).
+fn chat_unknown_user_part() -> Value {
+    json!({"model": MODEL, "messages": [
+        {"role": "user", "content": [
+            {"type": "text", "text": "q"},
+            {"type": "future_part", "data": "x"}]}]})
+}
+
+/// U3 (M1, M2): a Claude Code-style body with `server_tool_use` and
+/// `web_search_tool_result` in its history, and a chat body with an
+/// unknown user part, reach a same-dialect passthrough target verbatim,
+/// past a translation target listed first; a route with none answers the
+/// 400 naming them by the client's wire, with an error row and no
+/// upstream call. Before, a translation dropped them with no mark.
+#[tokio::test]
+async fn message_level_parts_with_no_canonical_form_reach_passthrough_only() {
+    let anth_body = claude_code_web_search_history();
+    let chat_body = chat_unknown_user_part();
+    let (chat_url, chat) = mock(chat_reply(), 0).await;
+    let (resp_url, resp) = mock(responses_reply(), 0).await;
+    let (anth_url, anth) = mock(anthropic_reply(), 0).await;
+    let h = api_route(&[
+        ("chat", "openai_chat", &chat_url, ""),
+        ("resp", "openai_responses", &resp_url, ""),
+        ("anth", "anthropic_messages", &anth_url, ""),
+    ]);
+    let (st, _, b) = h.post("/v1/messages", anth_body.clone()).await;
+    assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+    assert_eq!(
+        anth.last_body()["messages"],
+        anth_body["messages"],
+        "verbatim"
+    );
+    assert_eq!((chat.count(), resp.count(), anth.count()), (0, 0, 1));
+    let h = api_route(&[
+        ("anth", "anthropic_messages", &anth_url, ""),
+        ("resp", "openai_responses", &resp_url, ""),
+        ("chat", "openai_chat", &chat_url, ""),
+    ]);
+    let (st, _, b) = h.post("/v1/chat/completions", chat_body.clone()).await;
+    assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+    assert_eq!(
+        chat.last_body()["messages"],
+        chat_body["messages"],
+        "verbatim"
+    );
+    assert_eq!((chat.count(), resp.count(), anth.count()), (1, 0, 1));
+
+    // No passthrough target (translations, a rebuild, a harness): the 400.
+    let (chat_url, chat) = mock(chat_reply(), 0).await;
+    let (anth_url, anth) = mock(anthropic_reply(), 0).await;
+    let e = env(
+        ALL_ROUTE,
+        &[
+            ("chat", "openai_chat", &chat_url, ""),
+            ("inline", "anthropic_messages", &anth_url, INLINE),
+        ],
+        "",
+    );
+    for stream in [false, true] {
+        let mut sent = anth_body.clone();
+        sent["stream"] = json!(stream);
+        let (st, _, b) = e.h.post("/v1/messages", sent).await;
+        assert_unsupported(st, &body_json(&b), "Anthropic-only content parts");
+    }
+    let (anth_url2, anth2) = mock(anthropic_reply(), 0).await;
+    let e2 = env(
+        ALL_ROUTE,
+        &[
+            ("anth", "anthropic_messages", &anth_url2, ""),
+            ("inline-chat", "openai_chat", &chat_url, INLINE),
+        ],
+        "",
+    );
+    let (st, _, b) = e2.h.post("/v1/chat/completions", chat_body).await;
+    assert_unsupported(st, &body_json(&b), "Chat-only content parts");
+    assert_eq!(anth.count() + chat.count() + anth2.count(), 0);
+    for e in [&e, &e2] {
+        assert_eq!(e.backend.calls("acp"), 0);
+        assert_no_side_effects(e);
+    }
+    assert!(
+        errors(&e.h)
+            .iter()
+            .any(|r| r.message == "no target of this route can take Anthropic-only content parts"),
+        "{:?}",
+        errors(&e.h)
+    );
+    assert!(
+        errors(&e2.h)
+            .iter()
+            .any(|r| r.message == "no target of this route can take Chat-only content parts"),
+        "{:?}",
+        errors(&e2.h)
+    );
+}
+
+/// An assistant turn holding a `redacted_thinking` block with `data`
+/// (M3), then a user turn.
+fn redacted_thinking_turn(data: Option<&str>) -> Value {
+    let mut block = json!({"type": "redacted_thinking"});
+    if let Some(d) = data {
+        block["data"] = json!(d);
+    }
+    json!({"model": MODEL, "max_tokens": 64, "messages": [
+        {"role": "user", "content": "q"},
+        {"role": "assistant", "content": [block, {"type": "text", "text": "a"}]},
+        {"role": "user", "content": "more"}]})
+}
+
+const REDACTED: &str = "EmwKAhgBEgyRedactedData";
+
+/// U4 (M3): a non-empty `redacted_thinking` is pinned like a reasoning
+/// item by `id`. An Anthropic API provider that rebuilds the body
+/// (`inline_remote_images`), warm for the session, is passed over
+/// (`failover_media_unsupported`), and a passthrough Anthropic provider
+/// gets the block verbatim; a chat provider is served (it drops the block
+/// as foreign reasoning). With the rebuild alone, the 400 names
+/// conversation state; an empty or missing `data` is not pinned. Before,
+/// the rebuild served the turn without the reasoning.
+#[tokio::test]
+async fn redacted_thinking_skips_an_anthropic_rebuild_only() {
+    let (inline_url, inline) = mock(anthropic_reply(), 0).await;
+    let (anth_url, anth) = mock(anthropic_reply(), 0).await;
+    let h = api_route(&[
+        ("inline", "anthropic_messages", &inline_url, INLINE),
+        ("anth", "anthropic_messages", &anth_url, ""),
+    ]);
+    let session = [(SESSION_HEADER, "sess-redacted-1")];
+    let text =
+        json!({"model": MODEL, "max_tokens": 16, "messages": [{"role": "user", "content": "q"}]});
+    let (st, _, _) = h.post_with("/v1/messages", text, &session).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(inline.count(), 1);
+    let sent = redacted_thinking_turn(Some(REDACTED));
+    let (st, hd, b) = h.post_with("/v1/messages", sent.clone(), &session).await;
+    assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+    assert_eq!(switch_reason(&hd), "failover_media_unsupported");
+    assert_eq!((inline.count(), anth.count()), (1, 1));
+    assert_eq!(anth.last_body()["messages"], sent["messages"], "verbatim");
+
+    // A chat provider takes it (and drops it as foreign reasoning).
+    let (inline_url, inline) = mock(anthropic_reply(), 0).await;
+    let (chat_url, chat) = mock(chat_reply(), 0).await;
+    let h = api_route(&[
+        ("inline", "anthropic_messages", &inline_url, INLINE),
+        ("chat", "openai_chat", &chat_url, ""),
+    ]);
+    let (st, _, b) = h.post("/v1/messages", sent.clone()).await;
+    assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+    assert_eq!((inline.count(), chat.count()), (0, 1));
+    assert!(!chat.last_body().to_string().contains(REDACTED));
+
+    // The rebuild alone: the 400 names conversation state, no call.
+    let (inline_url, inline) = mock(anthropic_reply(), 0).await;
+    let h = api_route(&[("inline", "anthropic_messages", &inline_url, INLINE)]);
+    let (st, _, b) = h.post("/v1/messages", sent).await;
+    assert_unsupported(st, &body_json(&b), "conversation state");
+    assert_eq!(inline.count(), 0);
+    let rows = errors(&h);
+    assert!(
+        rows.iter()
+            .any(|r| r.message == "no target of this route can take conversation state"),
+        "{rows:?}"
+    );
+    // An empty or missing `data` carries nothing: the rebuild serves it.
+    for data in [Some(""), None] {
+        let (st, _, b) = h.post("/v1/messages", redacted_thinking_turn(data)).await;
+        assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+    }
+    assert_eq!(inline.count(), 2);
+}
+
+/// U5 (M2): an Anthropic client whose history holds `server_tool_use` /
+/// `web_search_tool_result` fails over from a Claude Code HTTP OAuth
+/// account answering 5xx to a passthrough Anthropic API provider, past a
+/// chat and a Responses provider listed first, and the upstream body holds
+/// the blocks verbatim. Before, the failover reached the chat provider,
+/// which lost that history silently.
+#[tokio::test]
+async fn claude_code_server_tool_history_fails_over_to_a_passthrough_anthropic_provider() {
+    let (cc_url, cc) = mock(anthropic_reply(), usize::MAX).await;
+    let (chat_url, chat) = mock(chat_reply(), 0).await;
+    let (resp_url, resp) = mock(responses_reply(), 0).await;
+    let (anth_url, anth) = mock(anthropic_reply(), 0).await;
+    let toml = format!(
+        r#"
+[pollers]
+anthropic_base_url = "{cc_url}"
+
+[[accounts]]
+id = "cc"
+provider = "claude_code"
+http_oauth_enabled = true
+
+[[api_providers]]
+id = "chat"
+dialect = "openai_chat"
+base_url = "{chat_url}"
+
+[[api_providers]]
+id = "resp"
+dialect = "openai_responses"
+base_url = "{resp_url}"
+
+[[api_providers]]
+id = "anth"
+dialect = "anthropic_messages"
+base_url = "{anth_url}"
+
+[[models]]
+model = "{MODEL}"
+{ALL_ROUTE}
+[[models.tiers]]
+target = {{ kind = "subscription_pool", provider = "claude_code" }}
+[[models.tiers]]
+strategy = "strict_priority"
+target = {{ kind = "api_provider_pool", providers = ["chat", "resp", "anth"] }}
+"#
+    );
+    let h = Harness::new(&toml);
+    h.db.upsert_account("cc", SubscriptionProvider::ClaudeCode, "", "active")
+        .unwrap();
+    let cred = OAuthCredential {
+        access_token: "at-media-test-0003".into(),
+        ..Default::default()
+    };
+    h.db.set_account_credential(&h.vault, "cc", &cred.to_secret(), None)
+        .unwrap();
+    let sent = claude_code_web_search_history();
+    let (st, _, b) = h.post("/v1/messages", sent.clone()).await;
+    assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+    assert!(cc.count() >= 1, "Claude Code is tried first");
+    let cc_up = cc.last_body();
+    assert_eq!(
+        cc_up["messages"][1]["content"][1]["type"], "server_tool_use",
+        "{cc_up}"
+    );
+    assert_eq!((chat.count(), resp.count(), anth.count()), (0, 0, 1));
+    let up = anth.last_body();
+    assert_eq!(up["messages"], sent["messages"], "verbatim");
+    assert_eq!(
+        up["messages"][1]["content"][2]["type"],
+        "web_search_tool_result"
+    );
+}

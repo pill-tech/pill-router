@@ -184,22 +184,33 @@ pub fn responses_only_ok(cfg: &RouterConfig, key: &str, media: &MediaShape) -> b
             .is_some_and(|p| p.dialect == ApiDialect::OpenaiResponses)
 }
 
-/// Whether target `key` can take a `client`-dialect request holding a
-/// reasoning item by `id` ([`MediaShape::reasoning_ids`]): every target
-/// but one on the OpenAI Responses wire that would send the item on
-/// without the reasoning it points at. That is a Responses API provider
-/// whose rewrite rebuilds the body (`inline_remote_images`, not
-/// [`passes_through`]: the parse keeps only the reasoning's text, which
-/// the Responses build drops as unsigned thinking, so the upstream gets
-/// the turn without its reasoning), and a Codex HTTP OAuth account
-/// (it passes the body through, but the router sends it `store: false`,
-/// so nothing is stored there for the `id` to point at). A passthrough
-/// Responses API provider gets the item verbatim; any other wire (an
-/// Anthropic or Gemini API, Claude Code HTTP OAuth, chat, an ACP harness)
-/// gets it parsed to thinking, its signature restored by its text, else
-/// dropped as unsigned reasoning, as any foreign reasoning. Plan time
-/// ([`can_carry`]) and attempt time (the engine's safety net) both read
-/// this one rule; the Claude Code terse-429 harness fallback
+/// Whether target `key` can take a `client`-dialect request holding
+/// reasoning pinned by `id` ([`MediaShape::reasoning_ids`]).
+///
+/// - A Responses reasoning item by `id`: every target but one on the
+///   OpenAI Responses wire that would send the item on without the
+///   reasoning it points at. That is a Responses API provider whose
+///   rewrite rebuilds the body (`inline_remote_images`, not
+///   [`passes_through`]: the parse keeps only the reasoning's text, which
+///   the Responses build drops as unsigned thinking, so the upstream gets
+///   the turn without its reasoning), and a Codex HTTP OAuth account (it
+///   passes the body through, but the router sends it `store: false`, so
+///   nothing is stored there for the `id` to point at). A passthrough
+///   Responses API provider gets the item verbatim; any other wire (an
+///   Anthropic or Gemini API, Claude Code HTTP OAuth, chat, an ACP
+///   harness) gets it parsed to thinking, its signature restored by its
+///   text, else dropped as unsigned reasoning, as any foreign reasoning.
+/// - An Anthropic client's non-empty `redacted_thinking`: every target but
+///   an Anthropic API provider that rebuilds the body
+///   (`inline_remote_images`, not [`passes_through`]): the parse has no
+///   form for it, so a same-family rebuild would send the turn on without
+///   reasoning the upstream needs. Claude Code HTTP OAuth and a
+///   passthrough Anthropic API provider get it verbatim; every other
+///   family (an ACP harness too) drops it as any foreign reasoning, the
+///   family-bound rule.
+///
+/// Plan time ([`can_carry`]) and attempt time (the engine's safety net)
+/// both read this one rule; the Claude Code terse-429 harness fallback
 /// ([`harness_can_take`]) does not need it.
 pub(crate) fn reasoning_ids_ok(
     cfg: &RouterConfig,
@@ -209,6 +220,13 @@ pub(crate) fn reasoning_ids_ok(
 ) -> bool {
     if !media.reasoning_ids {
         return true;
+    }
+    if client == ApiDialect::AnthropicMessages {
+        let anthropic = ApiDialect::AnthropicMessages;
+        return !key
+            .strip_prefix("api:")
+            .and_then(|id| cfg.api_provider(id))
+            .is_some_and(|p| p.dialect == anthropic && !passes_through(cfg, client, key));
     }
     let responses = ApiDialect::OpenaiResponses;
     if let Some(id) = key.strip_prefix("acct:") {
@@ -1010,6 +1028,67 @@ target = { kind = "api_provider_pool", providers = ["anth", "anth-inline", "chat
         assert_eq!(
             uncarried(&cfg, None, "m", r, keys, &tp),
             Uncarried::ResponsesOnly("a stored prompt and conversation state")
+        );
+    }
+
+    /// M3: an Anthropic client's non-empty `redacted_thinking` (the same
+    /// [`MediaShape::reasoning_ids`] bit) is refused only by an Anthropic
+    /// API provider that rebuilds the body (`inline_remote_images`). Claude
+    /// Code HTTP OAuth and a passthrough Anthropic provider get it
+    /// verbatim; every other target (Codex HTTP OAuth and a rebuilding
+    /// Responses provider included: a translation, for this client) drops
+    /// it as foreign reasoning. With no other target, the 400 names
+    /// conversation state.
+    #[test]
+    fn redacted_thinking_is_refused_by_an_anthropic_rebuild_only() {
+        let cfg = RouterConfig::parse(CFG).unwrap();
+        let a = ApiDialect::AnthropicMessages;
+        let ri = MediaShape {
+            reasoning_ids: true,
+            ..MediaShape::default()
+        };
+        for key in [
+            "api:anth",
+            "api:chat",
+            "api:resp",
+            "api:resp-inline",
+            "acct:cc-oauth",
+            "acct:cc-acp",
+            "acct:cx-oauth",
+            "acct:ag",
+        ] {
+            assert!(reasoning_ids_ok(&cfg, a, key, &ri), "{key}");
+            assert!(can_carry(&cfg, None, "m", a, key, &ri), "{key}");
+        }
+        assert!(!reasoning_ids_ok(&cfg, a, "api:anth-inline", &ri));
+        assert!(!can_carry(&cfg, None, "m", a, "api:anth-inline", &ri));
+        assert!(reasoning_ids_ok(
+            &cfg,
+            a,
+            "api:anth-inline",
+            &MediaShape::default()
+        ));
+        assert!(!reasoning_ids_refused(
+            &cfg,
+            a,
+            ["api:anth", "api:anth-inline"],
+            &MediaShape::default()
+        ));
+        assert!(reasoning_ids_refused(
+            &cfg,
+            a,
+            ["api:anth", "api:anth-inline"],
+            &ri
+        ));
+        assert!(!reasoning_ids_refused(
+            &cfg,
+            a,
+            ["api:anth", "api:chat"],
+            &ri
+        ));
+        assert_eq!(
+            uncarried(&cfg, None, "m", a, ["api:anth-inline"], &ri),
+            Uncarried::ResponsesOnly("conversation state")
         );
     }
 

@@ -651,8 +651,8 @@ fn chat_and_anthropic_system_images_are_passthrough_only() {
 /// block, a `tool_reference`). A `tool_reference` in a `tool_result`
 /// is allowed (a translation drops it as redundant, since it carries
 /// the client's full `tools`; before, it was marked). Type-less parts,
-/// bare strings and string content are not; user content is out of
-/// scope.
+/// bare strings and string content are not. User and message content
+/// has the same rule since the N3 follow-up (`message_parts.rs`).
 #[test]
 fn unknown_flattened_parts_are_passthrough_only() {
     use ApiDialect::{AnthropicMessages as A, OpenaiChat as C};
@@ -703,8 +703,8 @@ fn unknown_flattened_parts_are_passthrough_only() {
             unmarked.push((C, chat_at(role, content)));
         }
     }
-    // Chat user content: out of scope.
-    unmarked.push((C, chat(json!({"type": "future_part"}))));
+    // Chat user content: the same default-deny rule (N3 follow-up, M1).
+    marked.push((C, chat(json!({"type": "future_part"}))));
     for part in [
         json!({"type": "search_result", "source": "s", "title": "t",
             "content": [{"type": "text", "text": "found"}]}),
@@ -736,8 +736,9 @@ fn unknown_flattened_parts_are_passthrough_only() {
         unmarked.push((A, anth_tool(content.clone())));
         unmarked.push((A, anth_system(content)));
     }
-    // Anthropic message-level blocks: out of scope.
-    unmarked.push((A, anthropic(json!({"type": "future_block"}))));
+    // Anthropic message-level blocks: the same default-deny rule (N3
+    // follow-up, M2).
+    marked.push((A, anthropic(json!({"type": "future_block"}))));
     for (wire, body) in marked {
         let got = scan_media(wire, &body);
         assert!(got.wire_items && got.passthrough_only(), "{body}");
