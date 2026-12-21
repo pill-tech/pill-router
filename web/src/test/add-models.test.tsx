@@ -961,18 +961,20 @@ describe("Accounts: Choose models", () => {
 // ---------------------------------------------------------------- small, short phones
 
 describe("Add models on a small, short phone", () => {
-  /** The body of the first `@media <query>` block, comments stripped. */
-  const mediaBody = (query: string) => {
+  /** The body of the first `@media <query>` block (holding `marker`, when given), comments stripped. */
+  const mediaBody = (query: string, marker = "") => {
     const css = new TextDecoder()
       .decode(readFileSync(decodeURIComponent(new URL("../styles/app.css", HERE).pathname)))
       .replace(/\/\*[\s\S]*?\*\//g, "")
-    const at = css.indexOf(`@media ${query} {`)
-    expect(at).toBeGreaterThanOrEqual(0)
-    let depth = 1
-    let i = css.indexOf("{", at) + 1
-    const open = i
-    for (; depth > 0 && i < css.length; i++) depth += css[i] === "{" ? 1 : css[i] === "}" ? -1 : 0
-    return { css, at, body: css.slice(open, i - 1) }
+    for (let at = css.indexOf(`@media ${query} {`); at >= 0; at = css.indexOf(`@media ${query} {`, at + 1)) {
+      let depth = 1
+      let i = css.indexOf("{", at) + 1
+      const open = i
+      for (; depth > 0 && i < css.length; i++) depth += css[i] === "{" ? 1 : css[i] === "}" ? -1 : 0
+      const body = css.slice(open, i - 1)
+      if (body.includes(marker)) return { css, at, body }
+    }
+    throw new Error(`no @media ${query} block holding ${marker}`)
   }
 
   test("at ≤640 px wide and ≤520 px tall the sheet scrolls and the list gives up height, so Add stays reachable", () => {
@@ -987,7 +989,7 @@ describe("Add models on a small, short phone", () => {
     expect(list).toMatch(/min-height: 96px;/)
     expect(list).toMatch(/height: max\(96px, calc\(100dvh - 300px\)\);/)
     // Same specificity as the ≤640 px sheet, so it must come after it to win.
-    expect(at).toBeGreaterThan(mediaBody("(max-width: 640px)").at)
+    expect(at).toBeGreaterThan(mediaBody("(max-width: 640px)", ".am-top").at)
     expect(css.slice(0, at).match(/\[data-slot="dialog-content"\]\.am \{[^}]*overflow-y: auto;/)).not.toBeNull()
   })
 
@@ -1012,7 +1014,7 @@ describe("Add models on a small, short phone", () => {
   })
 
   test("on phones every chip and menu trigger is itself a 44 px target", () => {
-    const { body } = mediaBody("(max-width: 640px)")
+    const { body } = mediaBody("(max-width: 640px)", ".am-chip")
     const chip = body.match(/\.am \.am-chip \{([^}]*)\}/)![1]!
     expect(chip).toMatch(/min-width: 44px;/)
     expect(chip).toMatch(/min-height: 44px;/)
