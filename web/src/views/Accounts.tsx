@@ -11,6 +11,7 @@ import type {
   AccountCapacity,
   ApiProvider,
   Dialect,
+  EstimatedPool,
   Provider,
   ProviderBody,
   SigninComplete,
@@ -29,7 +30,7 @@ import { AddModelsDialog } from "../components/AddModelsDialog"
 import { AccountList, ProviderHead, plansName, type RowAction } from "../components/Capacity"
 import { Icon } from "../components/Icon"
 import { BlockError, Button, Confirm, CopyButton, Empty, Loading, Pick, ReloadNotice, Seg, Stamp, SwitchRow, notifyOk } from "../components/ui"
-import { capacityFor, deriveProviderCapacity, inProviderLane, laneAccounts, lanesOf, providerDomId, providerKey, providerLabel, runwayFor, withHealth, type Lane } from "../lib/capacity"
+import { capacityFor, deriveProviderCapacity, inProviderLane, laneAccounts, lanesOf, poolOfSeat, providerDomId, providerKey, providerLabel, runwayFor, withHealth, type Lane } from "../lib/capacity"
 import { refreshCatalog, splitList } from "../lib/catalog"
 import { compileGlob, globText, patternProblem } from "../lib/providerModels"
 import { HEALTH_REASON_WORD, PROVIDERS, capParts, capSkip, dialectName, pausedTitle, plural, providerName, statusLabel, usd, when } from "../lib/format"
@@ -362,6 +363,7 @@ function SubscriptionGroup({
   now,
   onSignin,
   onOpen,
+  teamPools,
 }: {
   provider: Provider
   accounts: Account[]
@@ -369,6 +371,8 @@ function SubscriptionGroup({
   caps: AccountCapacity[]
   pool: ProviderCapacity
   now: number
+  /** Estimated Team pools, shown under the Gemini lane. */
+  teamPools?: readonly EstimatedPool[] | null
   onSignin: (a: Account) => void
   onOpen: (id: string) => void
 }) {
@@ -380,6 +384,8 @@ function SubscriptionGroup({
         cap={pool}
         accounts={caps}
         end={alert ? <span className="tag tag-crit">{alert}</span> : null}
+        pools={teamPools}
+        now={now}
       />
       <AccountList
         provider={provider}
@@ -1173,6 +1179,7 @@ export function Accounts() {
                       accounts={members}
                       caps={laneAccounts(mineCaps, lane)}
                       pool={pool}
+                      teamPools={snapshot?.estimates}
                       now={now}
                       onSignin={startSignin}
                       onOpen={setOpenId}
@@ -1214,7 +1221,7 @@ export function Accounts() {
         )}
       </section>
 
-      <AccountDrawer account={opened} cap={opened ? caps.get(opened.id) : undefined} now={now} onClose={() => setOpenId(null)} onSignin={startSignin} onRename={setRenaming} />
+      <AccountDrawer account={opened} cap={opened ? caps.get(opened.id) : undefined} pool={opened ? poolOfSeat(snapshot?.estimates, opened.id) : null} now={now} onClose={() => setOpenId(null)} onSignin={startSignin} onRename={setRenaming} />
       <SigninDialog seed={signin} readiness={signinProviders.data?.providers ?? []} onClose={() => setSignin(null)} />
       <RenameDialog account={renaming} onClose={() => setRenaming(null)} />
       <ProviderDialog

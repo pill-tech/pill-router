@@ -2929,6 +2929,50 @@ pre.snippet {
   font-weight: 600;
 }
 
+/* The quiet estimate tag: muted outline, never Signal. */
+.tag.est {
+  height: 18px;
+  padding: 0 6px;
+  font-size: 12px;
+  text-decoration: none;
+  cursor: default;
+}
+.phead-figs dd .est,
+.strip .v .est,
+.lead .est {
+  margin-inline-start: 6px;
+  vertical-align: middle;
+}
+
+/* Estimated Team pools: one row per Workspace domain, labelled tokens that wrap on a phone. */
+.tpools {
+  display: grid;
+  gap: 6px;
+  margin-top: 12px;
+}
+.tpool {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 16px;
+  font-size: 13px;
+}
+.tpool-d {
+  font-weight: 600;
+}
+.tpool-w {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.tpool-k {
+  font-size: 12px;
+  color: var(--mu);
+}
+.tpool-t {
+  color: var(--mu);
+}
+
 /* Flat account rows: who, twin bars, state, one action. */
 .arows {
   border-bottom: 1px solid var(--edge); /* taste-skill-ignore: the portal's ledger rule, same as .rows */
@@ -3318,6 +3362,10 @@ pre.snippet {
 .lanes .lane-lbl {
   fill: var(--mu);
   font: 500 12px var(--sans);
+}
+.lanes .lane-est {
+  fill: var(--mu);
+  font-weight: 400;
 }
 .lanes .ln-ready {
   fill: var(--fill);

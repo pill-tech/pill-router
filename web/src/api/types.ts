@@ -198,6 +198,8 @@ export interface Runway {
   horizon_days?: number
   /** The model lane this runway is for (`gemini` or `claude_gpt` on Antigravity); missing for single-lane providers. */
   group?: string | null
+  /** An estimated Workspace Team seat serves in this lane: the runway rests partly on estimates. Missing reads as false. */
+  estimated?: boolean
 }
 
 export type AccountAttention = { kind: "needs_signin" | "validation_required" | "locked"; account_id: string; provider: Provider }
@@ -254,6 +256,9 @@ export interface ModelPool {
   unmetered_accounts?: number
   /** False when every account behind the model was left out of the pooled share (unmetered, or not polled yet): the pooled share is no reading. */
   quota_known?: boolean
+  /** Estimated Workspace Team seats count in the pooled share at their estimate. Missing reads as false. */
+  quota_estimated?: boolean
+  estimated_accounts?: number
   api_fallback_providers: number
   ready_accounts?: number
   waiting_accounts?: number
@@ -324,7 +329,10 @@ export interface AccountCapacity {
   tier_weight: number
   calibrated: boolean
   calibration_source: CalibrationSource
+  /** Real quota only: an estimate never counts. */
   quota_known: boolean
+  /** Only estimated windows back its figures (a Workspace Team seat). Missing reads as false. */
+  quota_estimated?: boolean
   state: AccountState
   low: boolean
   /** Window bounding `usable_now_pct`: `five_hour`, `seven_day`, `spend_cap`, `lock`, or null. */
@@ -418,12 +426,45 @@ export interface ProviderCapacity {
   unmetered_accounts?: number
   /** False when no enabled account in the lane reports quota for it. Missing reads as true. */
   quota_known?: boolean
+  /** Enabled accounts whose figures here are estimated; counted in the figures, never as unmetered. Missing reads as 0. */
+  estimated_accounts?: number
+  /** Some estimated account contributes to the figures. Missing reads as false. */
+  quota_estimated?: boolean
+}
+
+/** One window of an estimated Workspace Team pool. */
+export interface EstimatedWindow {
+  budget_tokens: number
+  used_tokens: number
+  remaining_pct: number
+  started_at: Iso | null
+  resets_at: Iso | null
+  /** A running lock says the window is out: 0% left. */
+  limited: boolean
+  /** More used than the estimate, with no lock: 0% left. */
+  over_budget: boolean
+  exhausts_at: Iso | null
+  anchor: "lock" | "rolling"
+}
+
+/** One Workspace domain's estimated Team quota pool. */
+export interface EstimatedPool {
+  domain: string
+  profile: string
+  seats: string[]
+  active_seats: number
+  short: EstimatedWindow | null
+  week: EstimatedWindow | null
+  burn_tokens_per_hour: number
+  usd_per_mtok: number | null
 }
 
 export interface PoolCapacitySnapshot {
   generated_at: Iso
   providers: ProviderCapacity[]
   accounts: AccountCapacity[]
+  /** Estimated Workspace Team pools, when estimates are configured. */
+  estimates?: EstimatedPool[] | null
 }
 
 /** One target of a route preview: a subscription account or a paid API. */
@@ -552,6 +593,8 @@ export interface AccountSwimlane {
   events: SwimlaneEvent[]
   /** The model lane this swimlane is for: an Antigravity account appears once per lane it belongs to. */
   group?: string | null
+  /** Its windows here are estimated (a Workspace Team seat). */
+  estimated?: boolean
 }
 
 export interface ForecastUnlock {
@@ -633,6 +676,8 @@ export interface DetailedForecast {
   calibration: TierCalibration[]
   /** Present only when a what-if was asked for. */
   what_if?: ForecastWhatIf
+  /** Estimated Workspace Team quota backs some seat of this forecast. */
+  estimates_applied?: boolean
 }
 
 /** What a what-if changes. Runway hours are counted from now to the first hour subscriptions fall short (null: never). */

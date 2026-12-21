@@ -19,6 +19,7 @@ use pill_router_core::quota::{
     antigravity_lane_of, is_plan_not_included, is_workspace_plan_tier,
 };
 use pill_router_core::routing::RoutingPriority;
+use pill_router_core::team_estimate::EstimatedPool;
 
 use crate::calibration::{
     Calibration, CalibrationSource, WindowKind, nominal_tier_weight, tier_key,
@@ -111,8 +112,13 @@ pub struct AccountCapacity {
     /// The tier's weekly capacity was measured on real traffic.
     pub calibrated: bool,
     pub calibration_source: CalibrationSource,
-    /// Any live quota window is known for this account.
+    /// Any live quota window is known for this account (an estimate never
+    /// counts: see `quota_estimated`).
     pub quota_known: bool,
+    /// Only estimated windows back its figures (an estimated Workspace Team
+    /// seat): they are shown, marked as estimates.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub quota_estimated: bool,
     pub state: AccountState,
     pub low: bool,
     /// The window bounding `usable_now_pct` (`five_hour`, `seven_day`,
@@ -284,10 +290,26 @@ pub struct ProviderCapacity {
     /// nothing (never a real 0%).
     #[serde(default = "default_true")]
     pub quota_known: bool,
+    /// Enabled accounts whose figures here are estimated (Workspace Team
+    /// seats with estimated windows). They count in the usable, weekly and
+    /// unlock figures, never as unmetered.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub estimated_accounts: usize,
+    /// Some estimated account contributes to the figures.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub quota_estimated: bool,
 }
 
 fn default_true() -> bool {
     true
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -295,6 +317,9 @@ pub struct PoolCapacitySnapshot {
     pub generated_at: DateTime<Utc>,
     pub providers: Vec<ProviderCapacity>,
     pub accounts: Vec<AccountCapacity>,
+    /// Estimated Workspace Team domain pools, when estimates are on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimates: Option<Vec<EstimatedPool>>,
 }
 
 impl PoolCapacitySnapshot {
@@ -372,8 +397,19 @@ fn gate_state(gate: &Gate) -> Option<AccountState> {
 /// to capacity: no share is ever shown above an empty quota strip.
 fn quota_known(q: Option<&AccountQuota>) -> bool {
     // A family the plan excludes is no quota known: an unmetered Workspace
-    // plan reporting only that marker has nothing measured.
-    q.is_some_and(|q| q.buckets.iter().any(|b| !is_plan_not_included(b)))
+    // plan reporting only that marker has nothing measured. An estimate is
+    // never a measurement either.
+    q.is_some_and(|q| {
+        q.buckets
+            .iter()
+            .any(|b| !is_plan_not_included(b) && !b.estimated)
+    })
+}
+
+/// Whether only estimated windows back the account: no real quota known,
+/// and an estimated window to evaluate instead.
+fn quota_estimated(q: Option<&AccountQuota>) -> bool {
+    !quota_known(q) && q.is_some_and(|q| q.buckets.iter().any(|b| b.estimated))
 }
 
 fn evaluate_standard(q: Option<&AccountQuota>, gate: &Gate, now: DateTime<Utc>) -> Evaluated {
@@ -954,6 +990,7 @@ pub fn compute_capacity_with_demand(
         generated_at: now,
         providers,
         accounts,
+        estimates: input.estimates.as_ref().map(|e| e.pools.clone()),
     }
 }
 
@@ -1056,10 +1093,11 @@ fn account_capacity(
         .capacity(&tier_key(a.provider, &a.plan_tier), WindowKind::SevenDay)
         .source;
     let quota_known = quota_known(q);
+    let quota_estimated = quota_estimated(q);
     let usable = round1(e.usable.clamp(0.0, 100.0));
     let low = !held
         && e.state == AccountState::Ready
-        && quota_known
+        && (quota_known || quota_estimated)
         && usable > 0.0
         && usable <= LOW_USABLE_PCT;
     AccountCapacity {
@@ -1076,6 +1114,7 @@ fn account_capacity(
         calibrated: source == CalibrationSource::Measured,
         calibration_source: source,
         quota_known,
+        quota_estimated,
         state: e.state,
         low,
         binding: e.binding,
@@ -1396,7 +1435,7 @@ fn provider_capacity(
     // pool's usable and weekly figures instead of lending them its other
     // families' quota.
     let in_pool = |a: &AccountCapacity| {
-        (!metered_only || a.quota_known)
+        (!metered_only || a.quota_known || a.quota_estimated)
             && match shares {
                 Some(s) => !serves_no_demand(a, s),
                 None => true,
@@ -1424,7 +1463,7 @@ fn provider_capacity(
     };
     let next_unlock = enabled
         .iter()
-        .filter(|a| !metered_only || a.quota_known)
+        .filter(|a| !metered_only || a.quota_known || a.quota_estimated)
         .filter_map(|a| unlock_of(a).filter(|(t, _, _)| *t > now).map(|u| (u, *a)))
         .min_by(|((ta, ..), a), ((tb, ..), b)| ta.cmp(tb).then(a.account_id.cmp(&b.account_id)))
         .map(|((at, adds, kind), a)| NextUnlock {
@@ -1469,13 +1508,17 @@ fn provider_capacity(
         enabled
             .iter()
             .filter(|a| {
-                !a.quota_known && a.updated_at.is_some() && a.state != AccountState::NeedsSignin
+                !a.quota_known
+                    && !a.quota_estimated
+                    && a.updated_at.is_some()
+                    && a.state != AccountState::NeedsSignin
             })
             .count()
     } else {
         0
     };
     let quota_known = enabled.is_empty() || enabled.iter().any(|a| a.quota_known);
+    let estimated_accounts = enabled.iter().filter(|a| a.quota_estimated).count();
     ProviderCapacity {
         provider: p,
         total_weight,
@@ -1496,6 +1539,8 @@ fn provider_capacity(
         group: None,
         unmetered_accounts,
         quota_known,
+        estimated_accounts,
+        quota_estimated: estimated_accounts > 0,
     }
 }
 
@@ -1973,6 +2018,7 @@ mod tests {
             has_demand: true,
             horizon_days: 14.0,
             group: None,
+            estimated: false,
         }];
         let snap = compute_capacity(
             &i,

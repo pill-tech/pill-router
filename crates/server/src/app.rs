@@ -474,6 +474,7 @@ pub fn bootstrap(
         scheduler: std::sync::OnceLock::new(),
         priority_writes: std::sync::Mutex::new(()),
         health: health.clone(),
+        estimates_cache: Default::default(),
     });
     let source: Arc<dyn PlannerInputSource> = control.clone();
     let scheduler = Arc::new(AutoConsumeScheduler::with_calibration(

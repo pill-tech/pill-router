@@ -352,9 +352,14 @@ impl ControlPlane {
             &self.router.priorities().snapshot(),
             family_demand,
         );
-        // A quota folded in only for its sign-in flags was never polled.
+        // A quota folded in only for its sign-in flags was never polled, nor
+        // one holding nothing but estimated windows.
         for a in &mut snap.accounts {
-            if !input.quotas.iter().any(|q| q.account_id == a.account_id) {
+            let polled = input.quotas.iter().any(|q| {
+                q.account_id == a.account_id
+                    && !(input.is_estimated(&q.account_id) && q.buckets.iter().all(|b| b.estimated))
+            });
+            if !polled {
                 a.updated_at = None;
             }
         }
@@ -660,7 +665,7 @@ impl ControlPlane {
             .iter()
             .filter(|(a, _)| a.state == AccountState::Waiting5h && !a.routing_priority.is_rest())
             .count();
-        json!({
+        let mut out = json!({
             "pooled_remaining_pct": (share.pooled * 10.0).round() / 10.0,
             "unmetered_accounts": share.unmetered,
             "quota_known": share.quota_known,
@@ -668,7 +673,14 @@ impl ControlPlane {
             "waiting_accounts": waiting,
             "next_account_id": next,
             "next_account_label": next.as_deref().map(|id| account_label(cfg, id)),
-        })
+        });
+        // Only with estimated members, so a fleet without estimates reads
+        // exactly as before.
+        if share.estimated > 0 {
+            out["quota_estimated"] = json!(true);
+            out["estimated_accounts"] = json!(share.estimated);
+        }
+        out
     }
 
     /// `usage_series`: zero-filled hourly (up to 7 days) or daily buckets,
@@ -897,7 +909,7 @@ impl ControlPlane {
         group: Option<String>,
         what_if: ForecastOptions,
     ) -> Result<Value, ControlError> {
-        let mut input = self.calibrated_input(days)?;
+        let mut input = self.view_input(days)?;
         input.horizon_hours = Some(match horizon_hours {
             Some(h) => h.clamp(1, pill_router_planner::MAX_HORIZON_HOURS),
             None => input.config.horizon_days as usize * 24,
@@ -955,6 +967,9 @@ struct PoolShare {
     unmetered: usize,
     /// False only when every member was left out of `pooled`.
     quota_known: bool,
+    /// Members whose share is estimated (Workspace Team seats with
+    /// estimated windows), counted in `pooled` at their estimated share.
+    estimated: usize,
 }
 
 /// The tier-weighted share `members` can draw now (`remaining`, each
@@ -964,8 +979,9 @@ struct PoolShare {
 /// left out: it neither inflates a spent pool nor dilutes a full one, as in
 /// the capacity lanes.
 fn pooled_share(members: &[RouteMember<'_>], remaining: &HashMap<String, f64>) -> PoolShare {
-    let left_out =
-        |a: &AccountCapacity| a.provider == SubscriptionProvider::Antigravity && !a.quota_known;
+    let left_out = |a: &AccountCapacity| {
+        a.provider == SubscriptionProvider::Antigravity && !a.quota_known && !a.quota_estimated
+    };
     let metered: Vec<&AccountCapacity> = members
         .iter()
         .map(|(a, _)| *a)
@@ -980,19 +996,25 @@ fn pooled_share(members: &[RouteMember<'_>], remaining: &HashMap<String, f64>) -
                 && a.state != AccountState::NeedsSignin
         })
         .count();
-    let quota_known = members.is_empty() || !metered.is_empty();
+    let estimated = metered.iter().filter(|a| a.quota_estimated).count();
+    // Known means measured: an all-estimated pool says so with `estimated`.
+    let quota_known = members.is_empty() || metered.iter().any(|a| !a.quota_estimated);
     let weight: f64 = metered.iter().map(|a| a.tier_weight).sum();
     if weight <= 0.0 {
         return PoolShare {
             pooled: 0.0,
             unmetered,
             quota_known,
+            estimated,
         };
     }
     let pooled = metered
         .iter()
         .map(|a| {
+            // The router reads no quota for an estimated seat: its share is
+            // the estimate's.
             let usable = match remaining.get(&a.account_id) {
+                Some(_) if a.state == AccountState::Ready && a.quota_estimated => a.usable_now_pct,
                 Some(r) if a.state == AccountState::Ready => *r,
                 _ => 0.0,
             };
@@ -1004,6 +1026,7 @@ fn pooled_share(members: &[RouteMember<'_>], remaining: &HashMap<String, f64>) -
         pooled,
         unmetered,
         quota_known,
+        estimated,
     }
 }
 
@@ -1130,9 +1153,39 @@ mod tests {
             PoolShare {
                 pooled: 70.0,
                 unmetered: 0,
-                quota_known: true
+                quota_known: true,
+                estimated: 0
             }
         );
+    }
+
+    #[test]
+    fn pooled_share_counts_estimated_members_at_their_estimate() {
+        // Two spent Ultra accounts and two estimated Team seats at 60%: the
+        // seats pool at their estimate, never the router's made-up 100%.
+        let mut accounts = vec![
+            member("ultra-0", "antigravity", true, "week_spent"),
+            member("ultra-1", "antigravity", true, "week_spent"),
+        ];
+        let mut remaining = HashMap::new();
+        for i in 0..2 {
+            let id = format!("ws-{i}");
+            remaining.insert(id.clone(), 100.0);
+            let mut a = workspace(&id);
+            a.quota_estimated = true;
+            a.usable_now_pct = 60.0;
+            accounts.push(a);
+        }
+        let share = pooled_share(&on_lane(&accounts, ANTIGRAVITY_GEMINI), &remaining);
+        assert!((share.pooled - 30.0).abs() < 1e-9, "{share:?}");
+        assert_eq!(share.unmetered, 0);
+        assert_eq!(share.estimated, 2);
+        assert!(share.quota_known, "the Ultra accounts are measured");
+        // Estimated alone: figures, but nothing measured.
+        let share = pooled_share(&on_lane(&accounts[2..], ANTIGRAVITY_GEMINI), &remaining);
+        assert!((share.pooled - 60.0).abs() < 1e-9, "{share:?}");
+        assert!(!share.quota_known);
+        assert_eq!(share.estimated, 2);
     }
 
     #[test]
@@ -1185,7 +1238,8 @@ mod tests {
             PoolShare {
                 pooled: 0.0,
                 unmetered: 0,
-                quota_known: true
+                quota_known: true,
+                estimated: 0
             },
             "no capacity is a known reading, not a missing one"
         );

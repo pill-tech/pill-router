@@ -123,6 +123,24 @@ interval_secs = 300
 #                                    # (skipped when the session's model list offers another candidate but not it)
 # antigravity = "gemini-3-flash"
 
+# Estimated Workspace Team quota (display and forecast only): Google reports
+# no Gemini quota for Workspace Team (`ws-*`) seats, so their windows can be
+# estimated per Workspace domain pool from budgets you set. Routing, locks,
+# account health and auto-consume never read these estimates. Off unless the
+# section exists; the figures below are placeholders, not measurements.
+# [estimates.workspace_team]
+# enabled = true                     # default once the section exists
+# short_window_hours = 5             # 1..=24
+# weekly_lock_min_hours = 168        # a hard lock this long or longer is a weekly limit
+# usd_per_mtok = 0.0                 # tokens -> USD for the forecast; 0 derives it from priced use
+# [estimates.workspace_team.profiles.team-default]
+# short_window_tokens = 100_000_000  # per domain pool, per short window
+# weekly_tokens = 1_000_000_000      # per domain pool, per week (either may be left out)
+# [estimates.workspace_team.tiers]   # plan tier -> profile
+# "ws-gemini-teams-premium-tier" = "team-default"
+# [estimates.workspace_team.domains] # Workspace domain -> profile (wins over tiers)
+# "example.com" = "team-default"
+
 # Banked-reset auto-consume is ON by default.
 [reset_policy]
 auto_consume_enabled = true

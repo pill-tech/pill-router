@@ -1353,3 +1353,288 @@ async fn planner_input_holds_hard_model_locks_and_marks_plan_and_learned_exclusi
         BTreeMap::from([("ag-1".to_string(), until)])
     );
 }
+
+// ------------------------------------------------- estimated Team quota
+
+const WS_TIER: &str = "ws-gemini-teams-premium-tier";
+
+/// `[estimates.workspace_team]` with one profile for the Team Premium tier.
+fn estimates_on(c: &mut pill_router_core::RouterConfig, weekly_tokens: u64) {
+    use pill_router_core::config::{TeamEstimateProfile, WorkspaceTeamEstimates};
+    let mut w = WorkspaceTeamEstimates::default();
+    w.profiles.insert(
+        "standard".into(),
+        TeamEstimateProfile {
+            short_window_tokens: Some(10_000_000),
+            weekly_tokens: Some(weekly_tokens),
+        },
+    );
+    w.tiers.insert(WS_TIER.into(), "standard".into());
+    c.estimates.workspace_team = Some(w);
+}
+
+/// Make `ag-1` a signed-in Workspace Team seat of `example.com` with a
+/// Gemini route, its unmetered quota, and 2M grant-reported tokens an hour
+/// ago.
+fn workspace_seat(h: &Harness) {
+    use pill_router_core::usage_study::{LedgerKind, NewLedgerEntry, ReportedUsage, SOURCE_GRANT};
+    h.services
+        .config
+        .update(|c| {
+            c.accounts
+                .iter_mut()
+                .find(|a| a.id == "ag-1")
+                .unwrap()
+                .plan_tier = WS_TIER.into();
+            c.models.push(
+                serde_json::from_value(json!({
+                    "model": "gemini-3-flash",
+                    "tiers": [{"target": {"kind": "subscription_pool", "provider": "antigravity"}}]
+                }))
+                .unwrap(),
+            );
+            Ok(())
+        })
+        .unwrap();
+    let db = &h.services.db;
+    db.set_account_meta("ag-1", "workspace_domain", "example.com")
+        .unwrap();
+    let cred = pill_router_core::credentials::OAuthCredential {
+        access_token: OAUTH_ACCESS.into(),
+        refresh_token: Some(OAUTH_REFRESH.into()),
+        ..Default::default()
+    };
+    db.set_account_credential(&h.services.vault, "ag-1", &cred.to_secret(), None)
+        .unwrap();
+    let now = Utc::now();
+    let mut q = AccountQuota::new("ag-1", SubscriptionProvider::Antigravity, now);
+    q.upsert_bucket(pill_router_core::quota::plan_not_included_marker(
+        "claude_gpt",
+    ));
+    h.services.pool.quotas().upsert(q);
+    let mut e = NewLedgerEntry::new(
+        now - Duration::hours(1),
+        LedgerKind::Feedback,
+        SOURCE_GRANT,
+        "ag-1",
+    );
+    e.model = Some("gemini-3-flash".into());
+    e.usage = Some(ReportedUsage {
+        input: Some(2_000_000),
+        requests: Some(1),
+        ..ReportedUsage::default()
+    });
+    db.insert_ledger_entry(&e).unwrap();
+}
+
+fn hints(run: &pill_router_planner::SchedulerRun) -> Value {
+    serde_json::to_value(&run.plan.routing_hints).unwrap()
+}
+
+#[tokio::test]
+async fn estimates_never_reach_routing_auto_consume_or_the_quota_graph() {
+    let h = harness().await;
+    workspace_seat(&h);
+    let control = &h.services.control;
+    let off = control.planner_input(None).unwrap();
+    let off_run = h.services.scheduler.run_once(Utc::now()).await.unwrap();
+
+    h.services
+        .config
+        .update(|c| {
+            estimates_on(c, 10_000_000);
+            Ok(())
+        })
+        .unwrap();
+    // The views apply them...
+    let r = send(&h.app, get("/api/overview", &[])).await;
+    assert_eq!(r.status, 200, "{}", r.text);
+    let ws = find(&r.body["capacity"]["accounts"], "account_id", "ag-1");
+    assert_eq!(ws["quota_estimated"], true, "{ws}");
+    assert!(control.team_estimates(Utc::now()).unwrap().is_some());
+
+    // ...the planning auto-consume and routing hints read never does.
+    let on = control.planner_input(None).unwrap();
+    assert!(on.estimates.is_none());
+    assert_eq!(on.quotas, off.quotas);
+    assert_eq!(on.usage, off.usage);
+    assert_eq!(on.accounts, off.accounts);
+    assert!(
+        on.quotas
+            .iter()
+            .flat_map(|q| &q.buckets)
+            .all(|b| !b.estimated)
+    );
+    let on_run = h.services.scheduler.run_once(Utc::now()).await.unwrap();
+    assert_eq!(hints(&on_run), hints(&off_run));
+    assert_eq!(
+        serde_json::to_value(&on_run.plan.runway).unwrap(),
+        serde_json::to_value(&off_run.plan.runway).unwrap()
+    );
+    // Nor the live quota graph.
+    assert!(
+        h.services
+            .pool
+            .quotas()
+            .snapshot()
+            .iter()
+            .flat_map(|q| &q.buckets)
+            .all(|b| !b.estimated)
+    );
+    // `resets_plan` plans like auto-consume, without estimates.
+    let (err, plan, t) = tool(&h, "resets_plan", json!({})).await;
+    assert!(!err, "{t}");
+    assert!(!plan.to_string().contains("estimate"), "{plan}");
+}
+
+#[tokio::test]
+async fn overview_and_forecast_carry_estimated_team_quota() {
+    let h = harness().await;
+    workspace_seat(&h);
+    h.services
+        .config
+        .update(|c| {
+            estimates_on(c, 10_000_000);
+            Ok(())
+        })
+        .unwrap();
+    let r = send(&h.app, get("/api/overview", &[])).await;
+    assert_eq!(r.status, 200, "{}", r.text);
+    assert_no_secrets(&r.text);
+    let cap = &r.body["capacity"];
+    let pool = &cap["estimates"][0];
+    assert_eq!(pool["domain"], "example.com", "{cap}");
+    assert_eq!(pool["profile"], "standard");
+    assert_eq!(pool["seats"], json!(["ag-1"]));
+    assert_eq!(pool["active_seats"], 1);
+    assert_eq!(pool["week"]["used_tokens"], 2_000_000);
+    assert_eq!(pool["week"]["remaining_pct"], 80.0);
+    assert_eq!(pool["week"]["anchor"], "rolling");
+    assert_eq!(pool["short"]["remaining_pct"], 80.0);
+    let ws = find(&cap["accounts"], "account_id", "ag-1");
+    assert_eq!(
+        ws["quota_known"], false,
+        "an estimate is never a measurement"
+    );
+    assert_eq!(ws["quota_estimated"], true);
+    assert_eq!(ws["usable_now_pct"], 80.0);
+    let gem = cap["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["provider"] == "antigravity" && p["group"] == "gemini")
+        .unwrap();
+    assert_eq!(gem["quota_estimated"], true, "{gem}");
+    assert_eq!(gem["estimated_accounts"], 1);
+    assert_eq!(gem["unmetered_accounts"], 0);
+    assert_eq!(gem["usable_now_pct"], 80.0);
+    let model = find(&r.body["summary"]["models"], "model", "gemini-3-flash");
+    assert_eq!(model["quota_estimated"], true, "{model}");
+    assert_eq!(model["estimated_accounts"], 1);
+    assert_eq!(model["pooled_remaining_pct"], 80.0);
+    // MCP reads the same.
+    let (err, v, t) = tool(&h, "quotas_summary", json!({})).await;
+    assert!(!err, "{t}");
+    assert_eq!(v["capacity"]["estimates"][0]["domain"], "example.com");
+
+    let f = send(&h.app, get("/api/forecast?horizon_hours=24", &[])).await;
+    assert_eq!(f.status, 200, "{}", f.text);
+    assert_eq!(f.body["estimates_applied"], true, "{}", f.text);
+    let lanes = f.body["swimlanes"].as_array().unwrap();
+    assert!(
+        lanes
+            .iter()
+            .any(|l| l["account_id"] == "ag-1" && l["estimated"] == true),
+        "{lanes:?}"
+    );
+    assert!(
+        f.body["runway"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["provider"] == "antigravity" && r["estimated"] == true),
+        "{}",
+        f.body["runway"]
+    );
+}
+
+#[tokio::test]
+async fn without_estimates_nothing_new_is_said() {
+    let h = harness().await;
+    workspace_seat(&h);
+    let check = |text: &str| {
+        for key in [
+            "estimate",
+            "quota_estimated",
+            "estimated_accounts",
+            "estimates_applied",
+        ] {
+            assert!(!text.contains(key), "{key} in {text}");
+        }
+    };
+    for path in ["/api/overview", "/api/forecast?horizon_hours=24"] {
+        let r = send(&h.app, get(path, &[])).await;
+        assert_eq!(r.status, 200, "{}", r.text);
+        check(&r.text);
+    }
+    // A section turned off reads as absent.
+    h.services
+        .config
+        .update(|c| {
+            estimates_on(c, 10_000_000);
+            c.estimates.workspace_team.as_mut().unwrap().enabled = false;
+            Ok(())
+        })
+        .unwrap();
+    for path in ["/api/overview", "/api/forecast?horizon_hours=24"] {
+        let r = send(&h.app, get(path, &[])).await;
+        check(&r.text);
+    }
+    assert!(
+        h.services
+            .control
+            .team_estimates(Utc::now())
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn estimates_are_cached_until_the_config_changes() {
+    let h = harness().await;
+    workspace_seat(&h);
+    let control = &h.services.control;
+    h.services
+        .config
+        .update(|c| {
+            estimates_on(c, 10_000_000);
+            Ok(())
+        })
+        .unwrap();
+    let now = Utc::now();
+    let a = control.team_estimates(now).unwrap().unwrap();
+    let b = control
+        .team_estimates(now + Duration::seconds(10))
+        .unwrap()
+        .unwrap();
+    assert!(std::sync::Arc::ptr_eq(&a, &b), "reused inside the minute");
+    let c = control
+        .team_estimates(now + Duration::seconds(61))
+        .unwrap()
+        .unwrap();
+    assert!(!std::sync::Arc::ptr_eq(&a, &c), "recomputed after it");
+    // A reload recomputes at once.
+    h.services
+        .config
+        .update(|c| {
+            estimates_on(c, 20_000_000);
+            Ok(())
+        })
+        .unwrap();
+    let d = control
+        .team_estimates(now + Duration::seconds(62))
+        .unwrap()
+        .unwrap();
+    assert_eq!(d.pools[0].week.as_ref().unwrap().budget_tokens, 20_000_000);
+    assert_eq!(d.pools[0].week.as_ref().unwrap().remaining_pct, 90.0);
+}

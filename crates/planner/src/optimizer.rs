@@ -63,7 +63,8 @@ use pill_router_core::config::PlannerConfig;
 use pill_router_core::grants::{EffectiveConsume, GrantScope, ResetPolicyConfig};
 use pill_router_core::provider::SubscriptionProvider;
 use pill_router_core::quota::{
-    ANTIGRAVITY_CLAUDE_GPT, ANTIGRAVITY_GEMINI, ANTIGRAVITY_LANES, scoped_weekly_codename_family,
+    ANTIGRAVITY_CLAUDE_GPT, ANTIGRAVITY_GEMINI, ANTIGRAVITY_LANES, BucketKind,
+    scoped_weekly_codename_family,
 };
 use pill_router_core::routing::{RoutingHint, RoutingHintKind};
 
@@ -76,9 +77,9 @@ use crate::demand::{DemandProfile, quota_observed_rates_with_history};
 use crate::forecast::{antigravity_lane_streams, group_series};
 use crate::model_locks::{model_lockouts, plan_excluded_accounts, with_model_lockouts};
 use crate::simulator::{
-    DRY_FRAC, ProviderSeries, RedemptionEvent, Schedule, SimResult, WindowSel, World,
-    attach_grants, build_accounts_with_locks_and_priorities, clear_targets, giveback_five_usd,
-    giveback_weekly_usd, recoverable, recoverable_for_targets,
+    DRY_FRAC, ProviderSeries, RedemptionEvent, Schedule, SimAccount, SimResult, Window, WindowSel,
+    World, attach_grants, build_accounts_with_locks_and_priorities, clear_targets,
+    giveback_five_usd, giveback_weekly_usd, recoverable, recoverable_for_targets,
 };
 use crate::types::*;
 
@@ -976,6 +977,7 @@ pub fn build_world(input: &PlannerInput) -> (World, Calibration) {
         &with_model_lockouts(&input.active_locks, &lockouts),
         &input.routing_priorities,
     );
+    apply_estimated_windows(&mut accounts, input, now);
     let excluded = plan_excluded_accounts(&lockouts);
     for a in accounts.iter_mut().filter(|a| excluded.contains(&a.id)) {
         a.active = false;
@@ -1002,6 +1004,60 @@ pub fn build_world(input: &PlannerInput) -> (World, Calibration) {
         dry_spill_threshold_usd: input.config.fallback_threshold_usd.max(0.0),
     };
     (world, calibration)
+}
+
+/// Estimated Workspace Team seats ([`PlannerInput::apply_team_estimates`])
+/// serve their Gemini lane from the estimated windows: the short window
+/// lasts the estimate's `short_window_hours`, and the seat's USD caps are
+/// its share of the pool's priced budgets when priced (else calibration's).
+fn apply_estimated_windows(accounts: &mut [SimAccount], input: &PlannerInput, now: DateTime<Utc>) {
+    let Some(est) = input.estimates.as_ref() else {
+        return;
+    };
+    let short = est.short_window_hours.max(1);
+    for a in accounts.iter_mut().filter(|a| est.applied.contains(&a.id)) {
+        let (c5, c7) = input.estimated_caps(&a.id);
+        if let Some(c) = c5 {
+            a.cap_5h_usd = c;
+        }
+        if let Some(c) = c7 {
+            a.cap_7d_usd = c;
+        }
+        let (cap5, cap7) = (a.cap_5h_usd, a.cap_7d_usd);
+        let Some(q) = input.quotas.iter().find(|q| q.account_id == a.id) else {
+            continue;
+        };
+        for lane in &mut a.lanes {
+            let Some(scope) = lane.scope.as_deref() else {
+                continue;
+            };
+            let find = |kind: BucketKind| {
+                q.buckets.iter().find(|b| {
+                    b.estimated && b.key.kind == kind && b.key.scope.as_deref() == Some(scope)
+                })
+            };
+            let five =
+                find(BucketKind::FamilyFiveHour).map(|b| Window::from_bucket(b, cap5, now, short));
+            let week =
+                find(BucketKind::FamilySevenDay).map(|b| Window::from_bucket(b, cap7, now, 168));
+            if five.is_some() {
+                lane.five = five;
+            }
+            if week.is_some() {
+                lane.week = week;
+            }
+        }
+    }
+}
+
+/// Whether an estimated Workspace Team seat is active (serving) in `world`.
+pub(crate) fn estimated_seat_active(world: &World, input: &PlannerInput) -> bool {
+    input.estimates.as_ref().is_some_and(|e| {
+        world
+            .accounts
+            .iter()
+            .any(|a| a.active && e.applied.contains(&a.id))
+    })
 }
 
 /// What-if scoring: value of redeeming the given `(grant_id, hour offset)` pairs.
@@ -1535,6 +1591,7 @@ pub(crate) fn runway(
                 let mut r =
                     runway_summary_named(world, *p, &lane_display_name(*p, Some(lane)), &b, &w);
                 r.group = Some(lane.to_string());
+                r.estimated = lane == ANTIGRAVITY_GEMINI && estimated_seat_active(world, input);
                 out.push(r);
             }
             continue;
@@ -1637,6 +1694,7 @@ fn runway_summary_named(
         has_demand,
         horizon_days,
         group: None,
+        estimated: false,
     }
 }
 
