@@ -141,33 +141,40 @@ fn parse_blocks(blocks: &[Value], held: &mut Vec<ContentPart>) -> Vec<ContentPar
     content
 }
 
-/// Keys [`render_server_block`] removes at any depth: opaque provider state
-/// (`encrypted_content`, `encrypted_index`) and a cache breakpoint
+/// Whether [`render_server_block`] leaves key `k` out, at any depth:
+/// opaque provider state (every key starting with `encrypted_`, such as
+/// `encrypted_content` and `encrypted_index`) and a cache breakpoint
 /// (`cache_control`), none of them words a model reads.
-const UNRENDERED_KEYS: [&str; 3] = ["encrypted_content", "encrypted_index", "cache_control"];
+fn is_unrendered_key(k: &str) -> bool {
+    k.starts_with("encrypted_") || k == "cache_control"
+}
 
 /// The text a server-side web search block of a request's message content
 /// ([`super::is_web_search_block`]) is translated to: `\n`, the compact
-/// JSON of the block as the client sent it (key order kept) with every
-/// [`UNRENDERED_KEYS`] key removed at any depth, then `\n`. Nothing else:
-/// no label, marker or note, so the router puts none of its own words in
+/// JSON of the block as the client sent it (key order kept) without any
+/// [`is_unrendered_key`] key at any depth, then `\n`. Nothing else: no
+/// label, marker or note, so the router puts none of its own words in
 /// model context; every other key (the query, each result's `url`,
 /// `title` and `page_age`, an error result's `error_code`) is carried as
-/// sent. One function for both block types.
+/// sent. One function for both block types. The JSON is built from a
+/// filtered copy, so a left-out value is never copied.
 fn render_server_block(b: &Value) -> String {
-    fn strip(v: &mut Value) {
+    fn filtered(v: &Value) -> Value {
         match v {
-            Value::Object(o) => {
-                o.retain(|k, _| !UNRENDERED_KEYS.contains(&k.as_str()));
-                o.values_mut().for_each(strip);
-            }
-            Value::Array(a) => a.iter_mut().for_each(strip),
-            _ => {}
+            Value::Object(o) => Value::Object(
+                o.iter()
+                    .filter(|(k, _)| !is_unrendered_key(k))
+                    .map(|(k, v)| (k.clone(), filtered(v)))
+                    .collect(),
+            ),
+            Value::Array(a) => Value::Array(a.iter().map(filtered).collect()),
+            v => v.clone(),
         }
     }
-    let mut v = b.clone();
-    strip(&mut v);
-    format!("\n{}\n", serde_json::to_string(&v).unwrap_or_default())
+    format!(
+        "\n{}\n",
+        serde_json::to_string(&filtered(b)).unwrap_or_default()
+    )
 }
 
 /// The `image` blocks of a `tool_result`'s `content` array, as canonical

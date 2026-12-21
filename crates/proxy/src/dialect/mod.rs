@@ -403,10 +403,14 @@ pub struct MediaShape {
     /// - Anthropic: blocks of a message's content, of a `tool_result`'s
     ///   content or of the `system` with none
     ///   ([`is_uncanonical_anthropic_part`]: server tool, MCP, code
-    ///   execution and `compaction` blocks in a message,
-    ///   `container_upload`, `search_result`, a `tool_reference` outside a
-    ///   `tool_result`, any future type, ...), and a message `content` that
-    ///   is not a string, an array or null.
+    ///   execution and `compaction` blocks in a message, but for
+    ///   server-side web search, which is translated as text
+    ///   ([`is_web_search_block`]); `container_upload`, `search_result`, a
+    ///   `tool_reference` outside a `tool_result`, any future type, ...),
+    ///   a message `content` that is not a string, an array or null, and
+    ///   web search blocks in the request's last message when it is an
+    ///   `assistant` one (a paused server-tool loop, which only the API
+    ///   that issued it can resume).
     ///
     /// Every translation and every rebuild would lose them: they reach a
     /// passthrough target only ([`Self::passthrough_only`]), and the 400
@@ -547,11 +551,20 @@ pub fn scan_media(client: ApiDialect, body: &Value) -> MediaShape {
             let system = body.get("system");
             s.system_images |= arr(system).any(|b| str_at(b, "type") == Some("image"));
             scan_anthropic(system, &mut s, 1, AnthropicContent::System);
+            let last = arr(body.get("messages")).last();
             for m in arr(body.get("messages")) {
                 let content = m.get("content");
                 s.wire_items |= is_unreadable_content(content);
                 scan_anthropic(content, &mut s, 0, AnthropicContent::Message);
             }
+            // A paused server-tool loop: the last message is an assistant
+            // turn holding web search blocks (resent after `pause_turn`),
+            // which only the API that issued it can resume. Translated
+            // anywhere else ([`is_web_search_block`]).
+            s.wire_items |= last.is_some_and(|m| {
+                str_at(m, "role") == Some("assistant")
+                    && arr(m.get("content")).any(is_web_search_block)
+            });
         }
         ApiDialect::OpenaiChat => {
             for m in arr(body.get("messages")) {
@@ -1177,9 +1190,12 @@ pub(crate) fn is_uncanonical_anthropic_part(block: &Value, within: AnthropicCont
 /// `web_search_tool_result` (an error result, whose `content` is a
 /// `web_search_tool_result_error` object, included). In a message's
 /// `content` the request parse translates each as one text part in place,
-/// the block's own JSON with no words added (the Anthropic
-/// `render_server_block`), so it is not marked
-/// ([`is_uncanonical_anthropic_part`]). Every other server-tool block
+/// the block's own JSON (without any `encrypted_*` or `cache_control`
+/// key) with no words added (the Anthropic `render_server_block`), so it
+/// is not marked ([`is_uncanonical_anthropic_part`]); but in the
+/// request's last message, when it is an `assistant` one (a paused
+/// server-tool loop), [`scan_media`] marks it: only the API that issued
+/// the loop can resume it. Every other server-tool block
 /// (web fetch, whose results hold whole documents, MCP, code execution,
 /// tool search, `compaction`, a `server_tool_use` with any other or a
 /// non-string `name`) stays passthrough only. Only the request side: a

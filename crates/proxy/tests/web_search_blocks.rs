@@ -1,10 +1,11 @@
 //! Server-side web search in Anthropic message content (W1-W4): a
 //! `server_tool_use` named `web_search` and a `web_search_tool_result`
 //! (an error result included) are translated, each as one text part in
-//! place: `\n`, the block's own compact JSON with every
-//! `encrypted_content`, `encrypted_index` and `cache_control` key removed
-//! at any depth, then `\n`. Every other server-tool block stays
-//! passthrough only (M2). Dialect-level tests on the public API, so they
+//! place: `\n`, the block's own compact JSON with every key that starts
+//! with `encrypted_` and every `cache_control` key removed at any depth,
+//! then `\n`. Every other server-tool block stays passthrough only (M2),
+//! and so do web search blocks in a trailing assistant message (a paused
+//! server-tool loop). Dialect-level tests on the public API, so they
 //! run unchanged against the code before the change (where each fails).
 
 use pill_router_core::ApiDialect;
@@ -17,7 +18,14 @@ const C: ApiDialect = ApiDialect::OpenaiChat;
 const R: ApiDialect = ApiDialect::OpenaiResponses;
 const G: ApiDialect = ApiDialect::GeminiNative;
 
-const ENCRYPTED: [&str; 3] = ["EqgfCioIARgBIiQ3", "EqgfSecond", "Eo8BCioIAhgB"];
+const ENCRYPTED: [&str; 6] = [
+    "EqgfCioIARgBIiQ3",
+    "EqgfSecond",
+    "Eo8BCioIAhgB",
+    "EncNestedContent",
+    "EncNestedIndex",
+    "EncNestedFoo",
+];
 
 fn server_tool_use() -> Value {
     json!({"type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search",
@@ -37,10 +45,24 @@ fn search_error() -> Value {
            "content": {"type": "web_search_tool_result_error", "error_code": "max_uses_exceeded"}})
 }
 
+/// A web search result block with an encrypted key and a cache
+/// breakpoint at every level: `cache_control` on the block and on a
+/// result, and nested `encrypted_index` and `encrypted_foo` (the prefix
+/// rule) beside a key that is kept.
+fn nested_secrets() -> Value {
+    json!({"type": "web_search_tool_result", "tool_use_id": "srvtoolu_3",
+           "cache_control": {"type": "ephemeral"}, "content": [
+        {"type": "web_search_result", "url": "https://example.net/r3", "title": "Nested",
+         "encrypted_content": "EncNestedContent", "page_age": "1 day ago",
+         "cache_control": {"type": "ephemeral"},
+         "meta": {"encrypted_index": "EncNestedIndex", "kept": "yes",
+                  "deeper": [{"encrypted_foo": "EncNestedFoo", "also": "kept"}]}}]})
+}
+
 /// A Claude Code-style body with search history: an assistant turn
 /// `[thinking, server_tool_use, web_search_tool_result, text, tool_use]`,
 /// then a later user turn (`error` adds a second search whose result is
-/// an error).
+/// an error, and a result block with nested secrets, [`nested_secrets`]).
 fn history(error: bool) -> Value {
     let mut assistant = vec![
         json!({"type": "thinking", "thinking": "look it up", "signature": "sig"}),
@@ -51,6 +73,7 @@ fn history(error: bool) -> Value {
         assistant.push(json!({"type": "server_tool_use", "id": "srvtoolu_2",
                               "name": "web_search", "input": {"query": "rust 2.0"}}));
         assistant.push(search_error());
+        assistant.push(nested_secrets());
     }
     assistant.push(
         json!({"type": "text", "text": "Rust shipped.", "citations": [
@@ -67,18 +90,13 @@ fn history(error: bool) -> Value {
             {"type": "text", "text": "thanks, more?"}]}]})
 }
 
-/// `v` with every `encrypted_content`, `encrypted_index` and
+/// `v` with every key that starts with `encrypted_` and every
 /// `cache_control` key removed at any depth (the test's own copy).
 fn stripped(v: &Value) -> Value {
     match v {
         Value::Object(o) => Value::Object(
             o.iter()
-                .filter(|(k, _)| {
-                    !matches!(
-                        k.as_str(),
-                        "encrypted_content" | "encrypted_index" | "cache_control"
-                    )
-                })
+                .filter(|(k, _)| !(k.starts_with("encrypted_") || *k == "cache_control"))
                 .map(|(k, v)| (k.clone(), stripped(v)))
                 .collect(),
         ),
@@ -98,14 +116,17 @@ fn assert_marked(body: &Value, marked: bool) {
     assert!(!got.reasoning_ids && !got.state, "{body}");
 }
 
+/// `block` in an assistant turn, then a user turn (not a paused loop).
 fn in_assistant(block: Value) -> Value {
     json!({"model": "m", "max_tokens": 10, "messages": [
         {"role": "user", "content": "q"},
-        {"role": "assistant", "content": [{"type": "text", "text": "a"}, block]}]})
+        {"role": "assistant", "content": [{"type": "text", "text": "a"}, block]},
+        {"role": "user", "content": "more"}]})
 }
 
 /// X1 (W1, W4): server-side web search blocks in message content are not
-/// marked (in an assistant or a user message); every other server-tool
+/// marked (in an assistant turn a user turn follows, or a user message);
+/// every other server-tool
 /// block, and a `server_tool_use` with another or a non-string `name`,
 /// still marks `wire_items`, as does web search inside a `tool_result` or
 /// the `system` (flattened content: the rule is for message content).
@@ -145,9 +166,19 @@ fn web_search_blocks_are_unmarked_and_other_server_tools_stay_marked() {
     assert_marked(&in_system, true);
 }
 
+/// The text of part `i` of the parsed assistant turn (production output).
+fn part_text(parts: &[ContentPart], i: usize) -> &str {
+    match &parts[i] {
+        ContentPart::Text { text } => text.as_str(),
+        p => panic!("part {i}: {p:?}"),
+    }
+}
+
 /// X2 (W2): each web search block is one text part in place: `\n`, the
-/// client's block with the three keys removed at any depth as compact
-/// JSON, `\n`; nothing else. Before, the parse dropped both blocks.
+/// client's block without any `encrypted_*` or `cache_control` key at any
+/// depth as compact JSON, `\n`; nothing else. Before, the parse dropped
+/// both blocks; with a named key or the `encrypted_` prefix rule off the
+/// strip set, the nested-secrets block fails here.
 #[test]
 fn web_search_blocks_are_their_own_json_as_text_in_place() {
     let body = history(true);
@@ -157,25 +188,20 @@ fn web_search_blocks_are_their_own_json_as_text_in_place() {
         .iter()
         .find(|m| m.role == Role::Assistant)
         .unwrap();
+    let parts = &assistant.content;
     let sent = body["messages"][1]["content"].as_array().unwrap();
-    assert_eq!(
-        assistant.content.len(),
-        sent.len(),
-        "{:?}",
-        assistant.content
-    );
-    assert!(
-        matches!(&assistant.content[0], ContentPart::Thinking { text, .. } if text == "look it up")
-    );
-    for (i, block) in sent.iter().enumerate().take(5).skip(1) {
-        let ContentPart::Text { text } = &assistant.content[i] else {
-            panic!("part {i}: {:?}", assistant.content[i]);
-        };
+    assert_eq!(parts.len(), sent.len(), "{parts:?}");
+    assert!(matches!(&parts[0], ContentPart::Thinking { text, .. } if text == "look it up"));
+    // Parts 1..=5: server_tool_use, result, server_tool_use, error
+    // result, nested-secrets result.
+    for (i, block) in sent.iter().enumerate().take(6).skip(1) {
+        let text = part_text(parts, i);
         assert!(text.starts_with('\n') && text.ends_with('\n'), "{text:?}");
+        assert_eq!(text.matches('\n').count(), 2, "{text:?}");
         let back: Value = serde_json::from_str(text.trim()).unwrap();
         assert_eq!(back, stripped(block), "part {i}");
-        assert_eq!(text, &rendered(block), "part {i}: exact layout");
-        for key in ["encrypted_content", "encrypted_index", "cache_control"] {
+        assert_eq!(text, rendered(block), "part {i}: exact layout");
+        for key in ["encrypted_", "cache_control"] {
             assert!(!text.contains(key), "{text}");
         }
         for secret in ENCRYPTED {
@@ -184,21 +210,71 @@ fn web_search_blocks_are_their_own_json_as_text_in_place() {
     }
     // Key order is the client's, and nothing but the block is added.
     assert_eq!(
-        rendered(&server_tool_use()),
+        part_text(parts, 1),
         "\n{\"type\":\"server_tool_use\",\"id\":\"srvtoolu_1\",\"name\":\"web_search\",\
          \"input\":{\"query\":\"rust release\"}}\n"
     );
-    let results = stripped(&search_result());
+    let results: Value = serde_json::from_str(part_text(parts, 2).trim()).unwrap();
     for r in results["content"].as_array().unwrap() {
         let keys: Vec<&str> = r.as_object().unwrap().keys().map(String::as_str).collect();
         assert_eq!(keys, ["type", "url", "title", "page_age"]);
     }
+    let error: Value = serde_json::from_str(part_text(parts, 4).trim()).unwrap();
     assert_eq!(
-        stripped(&search_error())["content"]["error_code"],
-        "max_uses_exceeded"
+        error["content"],
+        json!({"type": "web_search_tool_result_error", "error_code": "max_uses_exceeded"})
     );
-    assert!(matches!(&assistant.content[5], ContentPart::Text { text } if text == "Rust shipped."));
-    assert!(matches!(&assistant.content[6], ContentPart::ToolUse { id, .. } if id == "toolu_1"));
+    // Every level of the nested-secrets block, as production renders it.
+    assert_eq!(
+        part_text(parts, 5),
+        "\n{\"type\":\"web_search_tool_result\",\"tool_use_id\":\"srvtoolu_3\",\
+         \"content\":[{\"type\":\"web_search_result\",\"url\":\"https://example.net/r3\",\
+         \"title\":\"Nested\",\"page_age\":\"1 day ago\",\"meta\":{\"kept\":\"yes\",\
+         \"deeper\":[{\"also\":\"kept\"}]}}]}\n"
+    );
+    assert!(matches!(&parts[6], ContentPart::Text { text } if text == "Rust shipped."));
+    assert!(matches!(&parts[7], ContentPart::ToolUse { id, .. } if id == "toolu_1"));
+}
+
+/// X7/X8 (scan): web search blocks in the request's last message, when it
+/// is an `assistant` one (a paused server-tool loop, resent after
+/// `pause_turn`), mark `wire_items`: passthrough only. The same blocks in
+/// an earlier assistant turn a user turn follows (X9), in a trailing user
+/// message, or a trailing assistant message with no web search block, do
+/// not. Before, the paused loop was translated.
+#[test]
+fn a_paused_server_search_turn_is_passthrough_only() {
+    let paused = |content: Value| {
+        json!({"model": "m", "max_tokens": 10, "messages": [
+            {"role": "user", "content": "q"},
+            {"role": "assistant", "content": content}]})
+    };
+    for content in [
+        json!([server_tool_use(), search_result()]),
+        json!([server_tool_use()]),
+        json!([{"type": "text", "text": "Searching."}, search_error()]),
+    ] {
+        assert_marked(&paused(content), true);
+    }
+    // X9: a user turn after it.
+    let mut resumed = paused(json!([server_tool_use(), search_result()]));
+    resumed["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"role": "user", "content": "more"}));
+    assert_marked(&resumed, false);
+    assert_marked(&history(true), false);
+    // A trailing assistant turn with no web search block, and web search
+    // in a trailing user message, are no paused loop.
+    let mut prefill = history(false);
+    prefill["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"role": "assistant", "content": [{"type": "text", "text": "Sure"}]}));
+    assert_marked(&prefill, false);
+    let user = json!({"model": "m", "max_tokens": 10, "messages": [
+        {"role": "user", "content": [server_tool_use(), search_result()]}]});
+    assert_marked(&user, false);
 }
 
 /// The text of `built`'s assistant turns on wire `d`, joined.
@@ -291,14 +367,14 @@ fn the_anthropic_rebuild_sends_web_search_as_text_blocks_in_place() {
     assert_eq!(
         types,
         [
-            "thinking", "text", "text", "text", "text", "text", "tool_use"
+            "thinking", "text", "text", "text", "text", "text", "text", "tool_use"
         ],
         "{built}"
     );
-    for (got, block) in blocks[1..5].iter().zip(&sent[1..5]) {
+    for (got, block) in blocks[1..6].iter().zip(&sent[1..6]) {
         assert_eq!(got["text"], rendered(block), "{built}");
     }
-    assert_eq!(blocks[5]["text"], "Rust shipped.");
+    assert_eq!(blocks[6]["text"], "Rust shipped.");
     let wire = built.to_string();
     for secret in ENCRYPTED {
         assert!(!wire.contains(secret), "{wire}");

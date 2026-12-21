@@ -3665,6 +3665,60 @@ async fn message_level_parts_with_no_canonical_form_reach_passthrough_only() {
     );
 }
 
+/// A paused server-tool loop: the last message is the assistant turn
+/// holding the web search blocks, as Claude Code resends it after
+/// `stop_reason: pause_turn`.
+fn paused_server_search() -> Value {
+    json!({"model": MODEL, "max_tokens": 64, "messages": [
+        {"role": "user", "content": "what is new in rust?"},
+        {"role": "assistant", "content": [
+            {"type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search",
+             "input": {"query": "rust release"}},
+            {"type": "web_search_tool_result", "tool_use_id": "srvtoolu_1", "content": [
+                {"type": "web_search_result", "url": "https://example.com/r", "title": "Rust",
+                 "encrypted_content": "EqgfCioIARgBIiQ3", "page_age": null}]}]}]})
+}
+
+/// X7, X8 (P2-1): a paused server-search turn is passthrough only, since
+/// only the API that issued the loop can resume it. On `[anth-inline
+/// (inline_remote_images), anth]` it reaches the passthrough provider
+/// verbatim and the rebuild is never sent a body; on a chat-only route it
+/// gets the 400 `Anthropic-only content parts` with no upstream call.
+/// (X9, the same blocks before a later user turn still translating, is
+/// X4 and X5 above.) Before, the rebuild and the chat target served it.
+#[tokio::test]
+async fn a_paused_server_search_turn_reaches_passthrough_only() {
+    let sent = paused_server_search();
+    // X7.
+    let (inline_url, inline) = mock(anthropic_reply(), 0).await;
+    let (anth_url, anth) = mock(anthropic_reply(), 0).await;
+    let h = api_route(&[
+        ("anth-inline", "anthropic_messages", &inline_url, INLINE),
+        ("anth", "anthropic_messages", &anth_url, ""),
+    ]);
+    let (st, _, b) = h.post("/v1/messages", sent.clone()).await;
+    assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+    assert_eq!((inline.count(), anth.count()), (0, 1));
+    assert_eq!(anth.last_body()["messages"], sent["messages"], "verbatim");
+    // X8.
+    let (chat_url, chat) = mock(chat_reply(), 0).await;
+    let h = api_route(&[("chat", "openai_chat", &chat_url, "")]);
+    for stream in [false, true] {
+        let mut body = sent.clone();
+        body["stream"] = json!(stream);
+        let (st, _, b) = h.post("/v1/messages", body).await;
+        assert_unsupported(st, &body_json(&b), "Anthropic-only content parts");
+    }
+    assert_eq!(chat.count(), 0);
+    assert!(
+        errors(&h)
+            .iter()
+            .any(|r| r.message == "no target of this route can take Anthropic-only content parts"),
+        "{:?}",
+        errors(&h)
+    );
+}
+
 /// An assistant turn holding a `redacted_thinking` block with `data`
 /// (M3), then a user turn.
 fn redacted_thinking_turn(data: Option<&str>) -> Value {
