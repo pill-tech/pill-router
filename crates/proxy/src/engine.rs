@@ -43,9 +43,9 @@ use crate::dialect::{self, Decoder, MediaShape, gemini};
 use crate::media;
 use crate::oauth::{
     CODEX_TURN_STATE_HEADER, CodexClientHeaders, CodexRoute, UnifiedRateLimit,
-    codex_client_headers, codex_session_headers, valid_turn_state,
-    infer_scoped_weekly_rejection, is_anthropic_terse_oauth_429, mark_scoped_weekly_exhausted,
-    normalize_oauth_body, oauth_dialect, oauth_target, parse_codex_headers, parse_unified_headers,
+    codex_client_headers, codex_session_headers, infer_scoped_weekly_rejection,
+    is_anthropic_terse_oauth_429, mark_scoped_weekly_exhausted, normalize_oauth_body,
+    oauth_dialect, oauth_target, parse_codex_headers, parse_unified_headers, valid_turn_state,
 };
 use crate::pool::{
     Admission, CREDIT_EXHAUSTED_BASE_COOLDOWN_SECS, CREDIT_EXHAUSTED_MAX_COOLDOWN_SECS,
@@ -5503,12 +5503,9 @@ impl<'a> Engine<'a> {
             // An explicit allow-list, never a passthrough of the client's
             // headers. The turn-state goes only to the account that issued it.
             if codex_turn {
-                t.headers.extend(codex_client_headers(
-                    &ctx.client_headers,
-                    &self.cfg.pollers,
-                ));
                 t.headers
-                    .extend(codex_session_headers(&ctx.client_headers));
+                    .extend(codex_client_headers(&ctx.client_headers, &self.cfg.pollers));
+                t.headers.extend(codex_session_headers(&ctx.client_headers));
                 if let Some(ts) = &ctx.client_headers.turn_state
                     && state
                         .turn_state_memo

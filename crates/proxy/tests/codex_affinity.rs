@@ -408,7 +408,14 @@ async fn a_chat_client_on_codex_never_sees_or_sends_turn_state() {
         assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
         assert!(resp.get(TURN).is_none(), "stream={stream}");
         let sent = up.rec.last_headers();
-        for k in [TURN, "session-id", "session_id", "x-codex-window-id", "thread-id", "x-foo"] {
+        for k in [
+            TURN,
+            "session-id",
+            "session_id",
+            "x-codex-window-id",
+            "thread-id",
+            "x-foo",
+        ] {
             assert!(sent.get(k).is_none(), "{k} (stream={stream})");
         }
     }
@@ -488,7 +495,10 @@ async fn oversized_or_invalid_values_are_dropped() {
     ];
     let (st, resp, _) = h.post_with("/v1/responses", responses_req(true), &hs).await;
     assert_eq!(st, StatusCode::OK);
-    assert!(resp.get(TURN).is_none(), "an oversized upstream token is dropped");
+    assert!(
+        resp.get(TURN).is_none(),
+        "an oversized upstream token is dropped"
+    );
     let sent = up.rec.last_headers();
     assert!(sent.get("session-id").is_none());
     assert!(sent.get("session_id").is_none());
@@ -511,7 +521,10 @@ async fn oversized_or_invalid_values_are_dropped() {
 fn codex_session_id_header_is_a_session_key() {
     let only = |n: &str| (n == "session_id").then(|| "thread-9".to_string());
     let k = extract_session_key(None, only, None).expect("session_id is a session header");
-    assert_eq!((k.value.as_str(), k.field.as_str()), ("thread-9", "session_id"));
+    assert_eq!(
+        (k.value.as_str(), k.field.as_str()),
+        ("thread-9", "session_id")
+    );
 }
 
 // Web search keeps its own identity headers only.
@@ -557,7 +570,13 @@ async fn web_search_forwards_no_session_or_turn_state() {
     assert!(resp.get(TURN).is_none());
     let sent = rec.last_headers();
     assert_eq!(header(&sent, "originator"), Some("codex_exec"));
-    for k in [TURN, "session-id", "session_id", "x-codex-window-id", "thread-id"] {
+    for k in [
+        TURN,
+        "session-id",
+        "session_id",
+        "x-codex-window-id",
+        "thread-id",
+    ] {
         assert!(sent.get(k).is_none(), "{k}");
     }
 }

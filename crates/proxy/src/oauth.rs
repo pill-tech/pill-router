@@ -117,7 +117,10 @@ impl std::fmt::Debug for CodexClientHeaders {
             .field("version", &self.version)
             .field("user_agent", &self.user_agent)
             .field("session", &self.session)
-            .field("turn_state", &self.turn_state.as_ref().map(|_| "<redacted>"))
+            .field(
+                "turn_state",
+                &self.turn_state.as_ref().map(|_| "<redacted>"),
+            )
             .finish()
     }
 }

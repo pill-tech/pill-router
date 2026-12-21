@@ -965,7 +965,11 @@ mod tests {
         assert!(!m.issued_by("tok-a", "a", t0() + ttl));
         assert!(m.is_empty());
         for i in 0..TURN_STATE_MEMO_MAX {
-            m.record(&format!("t{i}"), "a", t0() + ChronoDuration::milliseconds(i as i64));
+            m.record(
+                &format!("t{i}"),
+                "a",
+                t0() + ChronoDuration::milliseconds(i as i64),
+            );
         }
         let later = t0() + ChronoDuration::milliseconds(TURN_STATE_MEMO_MAX as i64);
         m.record("newest", "b", later);

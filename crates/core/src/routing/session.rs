@@ -543,7 +543,10 @@ mod tests {
             "session_id" => Some("under".to_string()),
             _ => None,
         };
-        assert_eq!(extract_session_key(None, both, None).unwrap().field, "session-id");
+        assert_eq!(
+            extract_session_key(None, both, None).unwrap().field,
+            "session-id"
+        );
         let thread = |n: &str| (n == "x-pill-thread-id").then(|| " thr-1 ".to_string());
         assert_eq!(
             extract_session_key(None, thread, None).unwrap().value,
