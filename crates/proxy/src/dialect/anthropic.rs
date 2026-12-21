@@ -103,14 +103,16 @@ fn parse_block(b: &Value) -> Option<ContentPart> {
 
 /// A message's blocks, with the images of each `tool_result` lifted to
 /// canonical user images (the tool result keeps its text, which may be
-/// empty; the router adds no words): held until the run of tool results
-/// ends and placed after it, in source order, before the message's next
-/// part (with parallel calls, N images follow N results, and that order is
-/// the only link from an image to its call). So `[tool_result(image),
-/// tool_result, text]` is `[result, result, image, text]`.
-fn parse_blocks(blocks: &[Value]) -> Vec<ContentPart> {
+/// empty; the router adds no words): held in `held` until the run of tool
+/// results ends and placed after it, in source order, before the next
+/// part that is not a `tool_result` (with parallel calls, N images follow
+/// N results, and that order is the only link from an image to its call).
+/// So `[tool_result(image), tool_result, text]` is `[result, result,
+/// image, text]`. A run may go on in the next user message, so the images
+/// still held at the end are left in `held` for [`parse_request`] to
+/// place.
+fn parse_blocks(blocks: &[Value], held: &mut Vec<ContentPart>) -> Vec<ContentPart> {
     let mut content = Vec::new();
-    let mut held = Vec::new();
     for b in blocks {
         match parse_block(b) {
             Some(p @ ContentPart::ToolResult { .. }) => {
@@ -118,13 +120,12 @@ fn parse_blocks(blocks: &[Value]) -> Vec<ContentPart> {
                 held.extend(tool_result_images(b));
             }
             Some(p) => {
-                content.append(&mut held);
+                content.append(held);
                 content.push(p);
             }
             None => {}
         }
     }
-    content.append(&mut held);
     content
 }
 
@@ -160,7 +161,21 @@ pub fn parse_request(body: &Value) -> Result<CanonicalRequest, String> {
         .get("system")
         .map(flatten_text)
         .filter(|s| !s.is_empty());
-    let mut messages = Vec::new();
+    let mut messages: Vec<CanonMessage> = Vec::new();
+    // Images lifted from `tool_result` blocks ([`parse_blocks`]), held
+    // across consecutive user messages: a client may split one turn's run
+    // of tool results over several (`[user: tool_result t1(image)] [user:
+    // tool_result t2]`), and an image placed inside the run would put a
+    // non-tool block between the results that answer one assistant turn,
+    // which Anthropic and chat refuse. They are placed before the first
+    // part that is not a `tool_result`, else at the end of the last user
+    // message before an assistant message, else at the end.
+    let mut held: Vec<ContentPart> = Vec::new();
+    let flush = |messages: &mut Vec<CanonMessage>, held: &mut Vec<ContentPart>| {
+        if let Some(last) = messages.last_mut() {
+            last.content.append(held);
+        }
+    };
     for m in obj
         .get("messages")
         .and_then(Value::as_array)
@@ -170,13 +185,25 @@ pub fn parse_request(body: &Value) -> Result<CanonicalRequest, String> {
             Some("assistant") => Role::Assistant,
             _ => Role::User,
         };
-        let content = match m.get("content") {
-            Some(Value::String(s)) => vec![ContentPart::Text { text: s.clone() }],
-            Some(Value::Array(blocks)) => parse_blocks(blocks),
+        if role == Role::Assistant {
+            flush(&mut messages, &mut held);
+        }
+        let mut content = match m.get("content") {
+            Some(Value::String(s)) => {
+                let mut c = std::mem::take(&mut held);
+                c.push(ContentPart::Text { text: s.clone() });
+                c
+            }
+            Some(Value::Array(blocks)) => parse_blocks(blocks, &mut held),
             _ => Vec::new(),
         };
+        if role == Role::Assistant {
+            // An assistant message holds no run a user message goes on.
+            content.append(&mut held);
+        }
         messages.push(CanonMessage { role, content });
     }
+    flush(&mut messages, &mut held);
     let tools = obj
         .get("tools")
         .and_then(Value::as_array)

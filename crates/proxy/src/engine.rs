@@ -625,9 +625,9 @@ fn unknown_model_response(
 /// conversation state ([`MediaShape::state`], or a reasoning item by `id`,
 /// [`MediaShape::reasoning_ids`], when some of `keys`, the route's
 /// targets, refuses it: [`media::reasoning_ids_refused`]), or several of
-/// them. Input items and tool definitions with no canonical form
-/// ([`MediaShape::wire_items`], [`MediaShape::wire_tools`]) count as
-/// media, as an opaque part does.
+/// them. Input items or content parts with no canonical form
+/// ([`MediaShape::wire_items`]) and tool definitions with none
+/// ([`MediaShape::wire_tools`]) count as media, as an opaque part does.
 fn media_noun(
     cfg: &RouterConfig,
     client: ApiDialect,

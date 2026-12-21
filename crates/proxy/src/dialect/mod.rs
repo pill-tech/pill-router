@@ -386,7 +386,7 @@ pub struct MediaShape {
     ///   with none ([`is_uncanonical_chat_part`]).
     /// - Anthropic: blocks of a `tool_result`'s content or of the `system`
     ///   with none ([`is_uncanonical_anthropic_part`]: `search_result`,
-    ///   `tool_reference`, any future type, ...).
+    ///   a `tool_reference` in the `system`, any future type, ...).
     ///
     /// Every translation and every rebuild would lose them: they reach a
     /// passthrough target only ([`Self::passthrough_only`]), and the 400
@@ -492,8 +492,9 @@ pub fn media_kinds(client: ApiDialect, body: &Value) -> MediaSet {
 ///   reasoning item by `id` marks it [`MediaShape::reasoning_ids`])
 /// - anthropic: `image`, `document` (inside a `tool_result` or the
 ///   top-level `system`: nested; an image in the latter marks
-///   [`MediaShape::system_images`], and a block type off
-///   [`is_uncanonical_anthropic_part`]'s allow-list in either marks
+///   [`MediaShape::system_images`], an image with no `source` in either
+///   marks [`MediaShape::opaque`], and a block type off
+///   [`is_uncanonical_anthropic_part`]'s allow-list for either marks
 ///   [`MediaShape::wire_items`])
 /// - gemini: `inlineData` / `fileData`, classified by MIME type
 ///
@@ -520,9 +521,9 @@ pub fn scan_media(client: ApiDialect, body: &Value) -> MediaShape {
             // The system text keeps no image: passthrough only.
             let system = body.get("system");
             s.system_images |= arr(system).any(|b| str_at(b, "type") == Some("image"));
-            scan_anthropic(system, &mut s, 1);
+            scan_anthropic(system, &mut s, 1, Flattened::System);
             for m in arr(body.get("messages")) {
-                scan_anthropic(m.get("content"), &mut s, 0);
+                scan_anthropic(m.get("content"), &mut s, 0, Flattened::ToolResult);
             }
         }
         ApiDialect::OpenaiChat => {
@@ -677,7 +678,11 @@ fn mime_of(v: &Value) -> Option<&str> {
     str_at(v, "mimeType").or_else(|| str_at(v, "mime_type"))
 }
 
-fn scan_anthropic(content: Option<&Value>, s: &mut MediaShape, depth: usize) {
+/// Scan Anthropic blocks: a message's content (`depth` 0), or content the
+/// parser flattens to text (nested: `depth` above 0), which is a
+/// `tool_result`'s content or the `system`, as `within` says (a message's
+/// `tool_result` blocks recurse as [`Flattened::ToolResult`]).
+fn scan_anthropic(content: Option<&Value>, s: &mut MediaShape, depth: usize, within: Flattened) {
     use pill_router_core::Modality;
     if depth > MAX_MEDIA_DEPTH {
         return;
@@ -685,7 +690,7 @@ fn scan_anthropic(content: Option<&Value>, s: &mut MediaShape, depth: usize) {
     let nested = depth > 0;
     for block in arr(content) {
         // A `tool_result`'s content and the `system` keep only their text.
-        s.wire_items |= nested && is_uncanonical_anthropic_part(block);
+        s.wire_items |= nested && is_uncanonical_anthropic_part(block, within);
         let src = block.get("source");
         let src_type = src.and_then(|x| str_at(x, "type"));
         let b64 = src
@@ -698,6 +703,9 @@ fn scan_anthropic(content: Option<&Value>, s: &mut MediaShape, depth: usize) {
                     s.opaque = true;
                     s.file_ids.insert(FileProvider::Anthropic);
                 }
+                // Nor has one with no source: the parser neither lifts
+                // nor keeps it.
+                s.opaque |= nested && src.is_none_or(Value::is_null);
                 s.add(Modality::Image, b64, nested)
             }
             Some("document") => {
@@ -720,7 +728,9 @@ fn scan_anthropic(content: Option<&Value>, s: &mut MediaShape, depth: usize) {
                 }
                 s.add(kind, b64, nested);
             }
-            Some("tool_result") => scan_anthropic(block.get("content"), s, depth + 1),
+            Some("tool_result") => {
+                scan_anthropic(block.get("content"), s, depth + 1, Flattened::ToolResult)
+            }
             _ => {}
         }
     }
@@ -1012,24 +1022,41 @@ pub(crate) fn is_uncanonical_chat_part(part: &Value) -> bool {
     )
 }
 
+/// Which Anthropic content the parser flattens to text a block is in
+/// ([`is_uncanonical_anthropic_part`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Flattened {
+    /// A `tool_result`'s `content`.
+    ToolResult,
+    /// The top-level `system`.
+    System,
+}
+
 /// Whether block `block` of an Anthropic `tool_result`'s `content` array
-/// or of the top-level `system` array has no canonical form: a
+/// or of the top-level `system` array (`within`) has no canonical form: a
 /// default-deny allow-list, as [`is_uncanonical_output_part`]. The parser
 /// keeps only the `text` of those blocks (a tool result's image is lifted,
 /// [`MediaShape::nested`]), so the block types not marked are `text`,
-/// `image` and `document` (known media keep their handling). Any other
-/// string `type` (`search_result`, whose words are not in a top-level
-/// `text`, `tool_reference`, a nested `tool_result`, any future one) is
-/// one, and so is a non-string `type`: passthrough only. A block with no
-/// `type` (or a null one), a bare string and a string `content` or
-/// `system` are not. The one test [`scan_media`] marks
-/// [`MediaShape::wire_items`] by for Anthropic. Unknown blocks of message
-/// content are out of its scope.
-pub(crate) fn is_uncanonical_anthropic_part(block: &Value) -> bool {
+/// `image` and `document` (known media keep their handling), and in a
+/// `tool_result`, `tool_reference` too: a translation drops it as
+/// redundant, since every translation carries the client's full `tools`,
+/// `defer_loading` ones included (the Anthropic tool parse filters none).
+/// Any other string `type` (`search_result`, whose words are not in a
+/// top-level `text`, a `tool_reference` in the `system`, a nested
+/// `tool_result`, any future one) is one, and so is a non-string `type`:
+/// passthrough only. A block with no `type` (or a null one), a bare
+/// string and a string `content` or `system` are not. The one test
+/// [`scan_media`] marks [`MediaShape::wire_items`] by for Anthropic.
+/// Unknown blocks of message content are out of its scope.
+pub(crate) fn is_uncanonical_anthropic_part(block: &Value, within: Flattened) -> bool {
     let Some(t) = block.get("type").filter(|t| !t.is_null()) else {
         return false;
     };
-    !matches!(t.as_str(), Some("text" | "image" | "document"))
+    match t.as_str() {
+        Some("text" | "image" | "document") => false,
+        Some("tool_reference") => within == Flattened::System,
+        _ => true,
+    }
 }
 
 /// What one element of a non-string Responses `instructions` is (an
@@ -1043,7 +1070,12 @@ pub(crate) enum Instruction<'v> {
     /// with a `text` (and no `role` or `content`).
     Part(&'v Value),
     /// A message item (`type: message`, or a type-less object with a
-    /// `role` or `content`): its `content` counts as parts.
+    /// `role` or `content`) that is all text ([`is_text_message`]): its
+    /// `content` counts as parts, every one a text part.
+    TextMessage(&'v Value),
+    /// Any other message item: its `content` counts as parts, and at least
+    /// one is not a text part ([`is_text_part`]: an image, an
+    /// `input_file`, an unknown part, a type-less part with no `text`, ...).
     Message(&'v Value),
     /// Anything else: a non-message item (`function_call`, ...), a part
     /// type off the allow-list, a non-string `type`, or a value that is
@@ -1074,13 +1106,59 @@ pub(crate) fn instruction_element(el: &Value) -> Instruction<'_> {
             Instruction::Other(el)
         };
     };
+    let message = || {
+        if is_text_message(el) {
+            Instruction::TextMessage(el)
+        } else {
+            Instruction::Message(el)
+        }
+    };
     match obj.get("type").filter(|t| !t.is_null()) {
-        Some(t) if t.as_str() == Some("message") => Instruction::Message(el),
+        Some(t) if t.as_str() == Some("message") => message(),
         Some(_) if !is_uncanonical_part(el) => Instruction::Part(el),
         Some(_) => Instruction::Other(el),
-        None if present(el, "role") || present(el, "content") => Instruction::Message(el),
+        None if present(el, "role") || present(el, "content") => message(),
         None if present(el, "text") => Instruction::Part(el),
         None => Instruction::Other(el),
+    }
+}
+
+/// Whether part `p` of a non-string `instructions` (an element, or a
+/// message item's content part) is text and nothing else (A4): a bare
+/// string, an `input_text`, `output_text`, `text` or `refusal` part, or a
+/// type-less (or null-type) part with a string `text`. Every other part
+/// (an image, an `input_file` or `input_audio`, an unknown part, a
+/// type-less part with no string `text`) is not, so the Codex HTTP OAuth
+/// normalize keeps it as sent rather than fold it into the text, where it
+/// would be lost.
+pub(crate) fn is_text_part(p: &Value) -> bool {
+    if p.is_string() {
+        return true;
+    }
+    if !p.is_object() {
+        return false;
+    }
+    match p.get("type").filter(|t| !t.is_null()) {
+        Some(t) => matches!(
+            t.as_str(),
+            Some("input_text" | "output_text" | "text" | "refusal")
+        ),
+        None => p.get("text").is_some_and(Value::is_string),
+    }
+}
+
+/// Whether message item `m` of a non-string `instructions` is all text:
+/// its `content` is a string, null or missing, or an array whose every
+/// part is a text part ([`is_text_part`]). Any other `content` (an object,
+/// a number, ...) is not. Classified once here
+/// ([`Instruction::TextMessage`]): the Codex HTTP OAuth normalize folds an
+/// all-text item into `instructions` only, and prepends any other as
+/// sent, never both.
+pub(crate) fn is_text_message(m: &Value) -> bool {
+    match m.get("content") {
+        None | Some(Value::Null | Value::String(_)) => true,
+        Some(Value::Array(parts)) => parts.iter().all(is_text_part),
+        Some(_) => false,
     }
 }
 
@@ -1105,7 +1183,7 @@ fn scan_instructions(instructions: Option<&Value>, s: &mut MediaShape) {
     for el in instruction_elements(instructions) {
         match instruction_element(el) {
             Instruction::Part(p) => part(p, s),
-            Instruction::Message(m) => {
+            Instruction::TextMessage(m) | Instruction::Message(m) => {
                 for p in arr(m.get("content")) {
                     part(p, s);
                 }

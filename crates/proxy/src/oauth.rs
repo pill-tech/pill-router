@@ -231,16 +231,17 @@ pub fn normalize_oauth_body(provider: SubscriptionProvider, route: CodexRoute, b
 ///   `null` become `""`; a number or bool is left as sent (the upstream
 ///   refuses it loudly; it is never replaced by `""`). An array, or an
 ///   object as a one-element array, is leading `developer` content
-///   ([`crate::dialect::instruction_element`]): `instructions` becomes its
-///   text, by the parser's own rule
-///   ([`crate::dialect::openai_responses::instructions_text`]: text parts,
-///   bare strings and message items' text; other keys of a part are never
-///   stringified into the prompt), and every element that is not a text
-///   part or a bare string (an image, an `input_file` or `input_audio`, an
-///   unknown part, a message item, any other item or value) is prepended
-///   to `input`, in source order, so nothing is dropped: each run of
-///   consecutive known content parts (images, `input_file`, `input_audio`)
-///   as one `developer` message, a message item, an unknown part or any
+///   ([`crate::dialect::instruction_element`]), each element either folded
+///   into the text or prepended, never both: `instructions` becomes the
+///   text of its text parts, bare strings and all-text message items
+///   ([`crate::dialect::openai_responses::codex_instructions_text`], the
+///   parser's rule; other keys of a part are never stringified into the
+///   prompt), and every other element (an image, an `input_file` or
+///   `input_audio`, an unknown part, a message item with any part that is
+///   not text, any other item or value) is prepended to `input`, in source
+///   order, so nothing is dropped: each run of consecutive known content
+///   parts (images, `input_file`, `input_audio`) as one `developer`
+///   message, a message item (its text with it), an unknown part or any
 ///   other item or value as sent (an upstream refusal is loud, never
 ///   silent).
 /// - `max_output_tokens`, `max_tokens` and `max_completion_tokens` are removed.
@@ -279,7 +280,7 @@ pub fn normalize_codex_responses_body(body: &mut Value) {
     let (text, leading) = match instructions {
         Some(Value::String(_) | Value::Number(_) | Value::Bool(_)) => (None, Vec::new()),
         Some(Value::Array(_) | Value::Object(_)) => (
-            Some(crate::dialect::openai_responses::instructions_text(
+            Some(crate::dialect::openai_responses::codex_instructions_text(
                 instructions,
             )),
             instructions_leading_items(instructions),
@@ -316,15 +317,17 @@ pub fn normalize_codex_responses_body(body: &mut Value) {
     }
 }
 
-/// The elements of an array or object `instructions` that its text does
+/// The elements of an array or object `instructions` that its text
+/// ([`crate::dialect::openai_responses::codex_instructions_text`]) does
 /// not hold, as `input` items to prepend, in source order: every element
-/// but a text part (`input_text`, `output_text`, `text`, `refusal`, a
-/// type-less part with a `text`) or a bare string. Each run of consecutive
-/// known media parts (`input_image`, `input_file`, `input_audio`;
-/// consecutive among these elements, so a text part between two does not
-/// split them) becomes one `developer` message; a message item or any
-/// other element ([`crate::dialect::Instruction::Other`]: an unknown part
-/// type, a non-message item, a scalar) is kept as sent.
+/// but a text part or a bare string ([`crate::dialect::is_text_part`]) or
+/// an all-text message item ([`crate::dialect::Instruction::TextMessage`]).
+/// Each run of consecutive other parts (`input_image`, `input_file`,
+/// `input_audio`, a type-less part with no string `text`; consecutive
+/// among these elements, so a text element between two does not split them)
+/// becomes one `developer` message; a message item with any part that is
+/// not text, or any other element ([`crate::dialect::Instruction::Other`]:
+/// an unknown part type, a non-message item, a scalar), is kept as sent.
 fn instructions_leading_items(instructions: Option<&Value>) -> Vec<Value> {
     use crate::dialect::Instruction;
     fn developer(parts: &mut Vec<Value>, out: &mut Vec<Value>) {
@@ -341,15 +344,11 @@ fn instructions_leading_items(instructions: Option<&Value>) -> Vec<Value> {
     for el in crate::dialect::instruction_elements(instructions) {
         match crate::dialect::instruction_element(el) {
             Instruction::Part(p) => {
-                let text = p.is_string()
-                    || matches!(
-                        p.get("type").filter(|t| !t.is_null()).map(Value::as_str),
-                        None | Some(Some("input_text" | "output_text" | "text" | "refusal"))
-                    );
-                if !text {
+                if !crate::dialect::is_text_part(p) {
                     parts.push(p.clone());
                 }
             }
+            Instruction::TextMessage(_) => {}
             Instruction::Message(v) | Instruction::Other(v) => {
                 developer(&mut parts, &mut out);
                 out.push(v.clone());

@@ -11,6 +11,14 @@
 //! user image held like a generated one, so it must reach both wires and
 //! never break a tool turn.
 //!
+//! An Anthropic client's turns are swept too ([`ATok`]): every sequence
+//! of tool uses, tool results, text and empty messages, sent with each
+//! block in a message of its own (split) and with consecutive same-role
+//! blocks in one message (unsplit), with each `tool_result` in turn
+//! holding an `image`. The parser lifts it after the run of results,
+//! which may go on over several user messages, so the build for either
+//! wire must keep it and never break a tool turn.
+//!
 //! - Anthropic: after merging consecutive same-role messages (the server
 //!   does), every assistant `tool_use` is answered by `tool_result` blocks
 //!   at the start of the next user message.
@@ -143,13 +151,17 @@ fn ids(blocks: &[Value], ty: &str, key: &str) -> Vec<String> {
 }
 
 fn anthropic_ok(input: &[Value], store: &ThoughtSignatureStore) -> Result<Value, String> {
-    let v = built(
+    anthropic_valid(built(
         input,
         ApiDialect::AnthropicMessages,
         ModelFamily::Claude,
         "claude-sonnet-4-5",
         store,
-    )?;
+    )?)
+}
+
+/// Whether Anthropic body `v` keeps the tool-call rule.
+fn anthropic_valid(v: Value) -> Result<Value, String> {
     // The server merges consecutive same-role messages.
     let mut merged: Vec<(String, Vec<Value>)> = Vec::new();
     for m in v["messages"].as_array().into_iter().flatten() {
@@ -186,13 +198,17 @@ fn anthropic_ok(input: &[Value], store: &ThoughtSignatureStore) -> Result<Value,
 }
 
 fn chat_ok(input: &[Value], store: &ThoughtSignatureStore) -> Result<Value, String> {
-    let v = built(
+    chat_valid(built(
         input,
         ApiDialect::OpenaiChat,
         ModelFamily::Openai,
         "gpt-5",
         store,
-    )?;
+    )?)
+}
+
+/// Whether chat body `v` keeps the tool-call rule.
+fn chat_valid(v: Value) -> Result<Value, String> {
     let msgs = v["messages"].as_array().cloned().unwrap_or_default();
     for (i, m) in msgs.iter().enumerate() {
         let calls = ids(
@@ -358,6 +374,203 @@ fn sweep(alphabet: &[Tok], max_len: usize) -> Counts {
     total
 }
 
+/// One block (or empty message) of an Anthropic client's turns.
+#[derive(Clone, Copy, Debug)]
+enum ATok {
+    /// An assistant `tool_use` with id `t1` / `t2`.
+    Tu1,
+    Tu2,
+    /// A user `tool_result` for `t1` / `t2`.
+    Tr1,
+    Tr2,
+    UText,
+    AText,
+    /// A user message with no blocks.
+    UEmpty,
+    /// A user message with string content (a text block when unsplit).
+    UString,
+}
+
+const A_ALPHABET: &[ATok] = &[
+    ATok::Tu1,
+    ATok::Tu2,
+    ATok::Tr1,
+    ATok::Tr2,
+    ATok::UText,
+    ATok::AText,
+    ATok::UEmpty,
+    ATok::UString,
+];
+
+/// The committed test's Anthropic alphabet: a user string message acts
+/// as a text block does.
+const A_COMMITTED: &[ATok] = &[
+    ATok::Tu1,
+    ATok::Tu2,
+    ATok::Tr1,
+    ATok::Tr2,
+    ATok::UText,
+    ATok::AText,
+    ATok::UEmpty,
+];
+
+/// The Anthropic messages for `seq`, each token in a message of its own
+/// (`split`) or consecutive same-role tokens in one, with the tool result
+/// at `image_at` holding text and an image.
+fn anthropic_messages(seq: &[ATok], split: bool, image_at: Option<usize>) -> Vec<Value> {
+    let mut msgs: Vec<(&str, Value)> = Vec::new();
+    for (i, &t) in seq.iter().enumerate() {
+        let result = |id: &str| {
+            let content = if image_at == Some(i) {
+                json!([{"type": "text", "text": "ok"}, {"type": "image",
+                    "source": {"type": "base64", "media_type": "image/png", "data": LIFTED}}])
+            } else {
+                json!("ok")
+            };
+            json!({"type": "tool_result", "tool_use_id": id, "content": content})
+        };
+        let (role, block) = match t {
+            ATok::Tu1 => (
+                "assistant",
+                Some(json!({"type": "tool_use", "id": "t1", "name": "f", "input": {}})),
+            ),
+            ATok::Tu2 => (
+                "assistant",
+                Some(json!({"type": "tool_use", "id": "t2", "name": "f", "input": {}})),
+            ),
+            ATok::Tr1 => ("user", Some(result("t1"))),
+            ATok::Tr2 => ("user", Some(result("t2"))),
+            ATok::UText | ATok::UString => ("user", Some(json!({"type": "text", "text": "u"}))),
+            ATok::AText => ("assistant", Some(json!({"type": "text", "text": "a"}))),
+            ATok::UEmpty => ("user", None),
+        };
+        if split && matches!(t, ATok::UString) {
+            msgs.push((role, json!("u")));
+            continue;
+        }
+        let blocks = Value::Array(block.into_iter().collect());
+        match msgs.last_mut() {
+            Some((r, Value::Array(b))) if !split && *r == role => {
+                b.extend(blocks.as_array().unwrap().iter().cloned())
+            }
+            _ => msgs.push((role, blocks)),
+        }
+    }
+    msgs.into_iter()
+        .map(|(role, content)| json!({"role": role, "content": content}))
+        .collect()
+}
+
+/// The Anthropic client's body built for each wire, checked.
+fn anthropic_client(messages: Vec<Value>) -> [Result<Value, String>; 2] {
+    let body = json!({"model": "m", "max_tokens": 10, "messages": messages});
+    let req = match parse_request(ApiDialect::AnthropicMessages, &body) {
+        Ok(r) => r,
+        Err(e) => return [Err(e.clone()), Err(e)],
+    };
+    let build = |wire, model| build_request(wire, &req, model).map_err(|e| e.to_string());
+    [
+        build(ApiDialect::AnthropicMessages, "claude-sonnet-4-5").and_then(anthropic_valid),
+        build(ApiDialect::OpenaiChat, "gpt-5").and_then(chat_valid),
+    ]
+}
+
+/// Every Anthropic sequence of 1..=`max_len` tokens starting with
+/// `first`, split and unsplit, with each tool result in turn holding an
+/// image (counted in [`Counts::lifted`] and [`Counts::lift_invalid`]).
+fn anthropic_sweep_from(first: ATok, alphabet: &[ATok], max_len: usize) -> Counts {
+    let mut c = Counts::default();
+    for len in 1..=max_len {
+        let mut digits = vec![0usize; len - 1];
+        loop {
+            let seq: Vec<ATok> = std::iter::once(first)
+                .chain(digits.iter().map(|&d| alphabet[d]))
+                .collect();
+            for split in [false, true] {
+                c.inputs += 1;
+                let base = anthropic_client(anthropic_messages(&seq, split, None));
+                for (w, r) in base.iter().enumerate() {
+                    if r.is_err() {
+                        c.base_invalid[w] += 1;
+                    }
+                }
+                for (pos, t) in seq.iter().enumerate() {
+                    if !matches!(t, ATok::Tr1 | ATok::Tr2) {
+                        continue;
+                    }
+                    c.lifted += 1;
+                    let with = anthropic_client(anthropic_messages(&seq, split, Some(pos)));
+                    for (w, r) in with.into_iter().enumerate() {
+                        if base[w].is_err() {
+                            continue;
+                        }
+                        let err = match r {
+                            Ok(v) if v.to_string().contains(LIFTED) => continue,
+                            Ok(v) => format!("the image was dropped: {v}"),
+                            Err(e) => e,
+                        };
+                        c.lift_invalid[w] += 1;
+                        if c.examples.len() < 8 {
+                            let how = if split { "split" } else { "unsplit" };
+                            c.examples
+                                .push(format!("{seq:?} {how}, image in result {pos}: {err}"));
+                        }
+                    }
+                }
+            }
+            let mut k = 0;
+            while k < digits.len() {
+                digits[k] += 1;
+                if digits[k] < alphabet.len() {
+                    break;
+                }
+                digits[k] = 0;
+                k += 1;
+            }
+            if k == digits.len() {
+                break;
+            }
+        }
+    }
+    c
+}
+
+fn anthropic_sweep(alphabet: &[ATok], max_len: usize) -> Counts {
+    let mut total = Counts::default();
+    let parts: Vec<Counts> = std::thread::scope(|s| {
+        let handles: Vec<_> = alphabet
+            .iter()
+            .map(|&first| s.spawn(move || anthropic_sweep_from(first, alphabet, max_len)))
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    for p in parts {
+        total.add(p);
+    }
+    println!(
+        "anthropic client: inputs {} (split and unsplit; +{} with a tool result's image) · \
+         base invalid anthropic {} chat {} · lifted invalid anthropic {} chat {}",
+        total.inputs,
+        total.lifted,
+        total.base_invalid[0],
+        total.base_invalid[1],
+        total.lift_invalid[0],
+        total.lift_invalid[1],
+    );
+    total
+}
+
+/// The Anthropic client's committed bound: up to five tokens, split and
+/// unsplit. Before, an image in a run split over two user messages was
+/// placed inside the run (`[user: TR t1, image] [user: TR t2]`), which
+/// both wires refuse.
+#[test]
+fn an_anthropic_tool_result_image_never_breaks_a_tool_turn() {
+    let c = anthropic_sweep(A_COMMITTED, 5);
+    assert!(c.lifted > 0);
+    assert_eq!(c.lift_invalid, [0, 0], "{:#?}", c.examples);
+}
+
 /// The committed bound: up to five items plus the image.
 #[test]
 fn an_image_never_breaks_a_tool_turn_on_the_wire() {
@@ -367,12 +580,16 @@ fn an_image_never_breaks_a_tool_turn_on_the_wire() {
     assert_eq!(c.lift_invalid, [0, 0], "{:#?}", c.examples);
 }
 
-/// The full sweep: the whole alphabet, up to seven items plus the image
-/// (slow: run with `--ignored` in release).
+/// The full sweep: the whole alphabet, up to seven items plus the image,
+/// then the whole Anthropic alphabet up to seven tokens, split and
+/// unsplit (slow: run with `--ignored` in release).
 #[test]
 #[ignore]
 fn an_image_never_breaks_a_tool_turn_on_the_wire_up_to_seven() {
     let c = sweep(ALPHABET, 7);
     assert_eq!(c.invalid, [0, 0], "{:#?}", c.examples);
+    assert_eq!(c.lift_invalid, [0, 0], "{:#?}", c.examples);
+    let c = anthropic_sweep(A_ALPHABET, 7);
+    assert!(c.lifted > 0);
     assert_eq!(c.lift_invalid, [0, 0], "{:#?}", c.examples);
 }

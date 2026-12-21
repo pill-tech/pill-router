@@ -87,10 +87,9 @@ pub fn parse_request(body: &Value) -> Result<CanonicalRequest, String> {
     // order (with parallel calls, N images follow N results, and that order
     // is the only link from an image to its call). An item that adds no
     // part (an empty message, a `system` / `developer` one, another image)
-    // never flushes. The held images
-    // flush at the end of `input`; before a user-role `message` (role
-    // `user` or none); and before any other item but a
-    // `function_call_output`, when the last placed turn is not an
+    // never flushes. The held images flush at the end of `input`; before a
+    // user-role `message` (role `user` or none); and before any other item
+    // but a `function_call_output`, when the last placed turn is not an
     // assistant turn, except a `reasoning` item whose next part-adding item
     // (past further `reasoning`) is a `function_call_output`: a writer may
     // drop that reasoning, joining the results around it into one turn. So
@@ -548,21 +547,42 @@ fn system_part_text(p: &Value) -> Option<String> {
 /// The text of a non-string Responses `instructions` (an array, or an
 /// object as a one-element array), read as leading `developer` content:
 /// each element's text by [`super::instruction_element`], joined by
-/// newlines. A bare string or a content part gives its text as a system
-/// message's part does ([`system_text`], `refusal` included); a message
-/// item gives its `content`'s system text; any other element gives none
-/// (it marks [`super::MediaShape::wire_items`]). The one rule the parser
-/// and the Codex HTTP OAuth normalize
-/// ([`crate::oauth::normalize_codex_responses_body`]) share.
+/// newlines, with an element that has none (an empty part, a message item
+/// with no text) left out, so no blank line enters the join. A bare
+/// string or a content part gives its text as a system message's part
+/// does ([`system_text`], `refusal` included); a message item, all text
+/// or not, gives its `content`'s system text, so every message's text is
+/// kept exactly once; any other element gives none (it marks
+/// [`super::MediaShape::wire_items`]). The Codex HTTP OAuth normalize
+/// reads the same elements with [`codex_instructions_text`].
 pub(crate) fn instructions_text(instructions: Option<&Value>) -> String {
+    instructions_text_of(instructions, false)
+}
+
+/// The text the Codex HTTP OAuth normalize
+/// ([`crate::oauth::normalize_codex_responses_body`]) folds into
+/// `instructions`: as [`instructions_text`], but only of the elements it
+/// does not prepend to `input` as sent, so no text is sent twice: text
+/// parts and bare strings ([`super::is_text_part`]) and all-text message
+/// items ([`super::Instruction::TextMessage`]). A message item with any
+/// other part ([`super::Instruction::Message`]) is prepended whole, its
+/// text with it.
+pub(crate) fn codex_instructions_text(instructions: Option<&Value>) -> String {
+    instructions_text_of(instructions, true)
+}
+
+fn instructions_text_of(instructions: Option<&Value>, codex: bool) -> String {
     use super::Instruction;
+    let content = |m: &Value| system_text(m.get("content").unwrap_or(&Value::Null));
     super::instruction_elements(instructions)
         .iter()
         .filter_map(|el| match super::instruction_element(el) {
-            Instruction::Part(p) => system_part_text(p),
-            Instruction::Message(m) => Some(system_text(m.get("content").unwrap_or(&Value::Null))),
-            Instruction::Other(_) => None,
+            Instruction::Part(p) if !codex || super::is_text_part(p) => system_part_text(p),
+            Instruction::TextMessage(m) => Some(content(m)),
+            Instruction::Message(m) if !codex => Some(content(m)),
+            Instruction::Part(_) | Instruction::Message(_) | Instruction::Other(_) => None,
         })
+        .filter(|t| !t.is_empty())
         .collect::<Vec<_>>()
         .join("\n")
 }

@@ -329,6 +329,119 @@ fn anthropic_tool_result_images_are_lifted_after_the_run() {
     assert_eq!(req.messages[0].content, [tool_result("t1", "")]);
 }
 
+/// P2-2: an Anthropic client may split one turn's run of tool results
+/// over consecutive user messages. The images lifted from them are held
+/// across those messages and placed after the whole run, so the chat
+/// build is `assistant(tool_calls), tool, tool, user[image_url]` and the
+/// Anthropic build's user blocks after the calls are `[tool_result,
+/// tool_result, image]`. An image held when a user message with string
+/// content comes goes before its text. Before, the image was placed
+/// inside the run (`[tool_result, image] [tool_result]`), which both
+/// wires refuse.
+#[test]
+fn anthropic_tool_result_images_held_across_split_user_messages() {
+    use ApiDialect::{AnthropicMessages as A, OpenaiChat as C};
+    let image = json!({"type": "image",
+        "source": {"type": "base64", "media_type": "image/png", "data": PNG}});
+    let calls = json!({"role": "assistant", "content": [
+        {"type": "tool_use", "id": "t1", "name": "f", "input": {}},
+        {"type": "tool_use", "id": "t2", "name": "f", "input": {}}]});
+    let body = json!({"model": "m", "max_tokens": 10, "messages": [
+        {"role": "user", "content": "look"},
+        calls,
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1",
+            "content": [{"type": "text", "text": "seen"}, image]}]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t2", "content": "ok"}]}]});
+    let req = parse_request(A, &body).unwrap();
+    assert_eq!(req.messages[2].content, [tool_result("t1", "seen")]);
+    assert_eq!(req.messages[3].content, [tool_result("t2", "ok"), png(PNG)]);
+    let built = build_request(C, &req, "m").unwrap();
+    let msgs = built["messages"].as_array().unwrap();
+    let roles: Vec<&str> = msgs.iter().map(|m| m["role"].as_str().unwrap()).collect();
+    assert_eq!(
+        roles,
+        ["user", "assistant", "tool", "tool", "user"],
+        "{built}"
+    );
+    assert_eq!(
+        msgs[1]["tool_calls"].as_array().unwrap().len(),
+        2,
+        "{built}"
+    );
+    assert_eq!(msgs[2]["tool_call_id"], "t1");
+    assert_eq!(msgs[3]["tool_call_id"], "t2");
+    assert_eq!(
+        msgs[4]["content"],
+        json!([{"type": "image_url", "image_url": {"url": png_url(PNG)}}]),
+        "{built}"
+    );
+    let built = build_request(A, &req, "m").unwrap();
+    let blocks: Vec<Value> = built["messages"].as_array().unwrap()[2..]
+        .iter()
+        .flat_map(|m| {
+            assert_eq!(m["role"], "user", "{built}");
+            m["content"].as_array().unwrap().clone()
+        })
+        .collect();
+    let types: Vec<&str> = blocks.iter().map(|b| b["type"].as_str().unwrap()).collect();
+    assert_eq!(types, ["tool_result", "tool_result", "image"], "{built}");
+    assert_eq!(blocks[2], image);
+    // A held image goes before the text of a string-content user message,
+    // and an assistant message places it at the end of the run.
+    let body = json!({"model": "m", "max_tokens": 10, "messages": [
+        calls,
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1",
+            "content": [image]}]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t2", "content": "ok"}]},
+        {"role": "user", "content": "next"},
+        calls,
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1",
+            "content": [image]}]},
+        {"role": "user", "content": []},
+        {"role": "assistant", "content": "done"}]});
+    let req = parse_request(A, &body).unwrap();
+    let content: Vec<&[ContentPart]> = req.messages.iter().map(|m| &m.content[..]).collect();
+    assert_eq!(
+        content[1..],
+        [
+            &[tool_result("t1", "")][..],
+            &[tool_result("t2", "ok")][..],
+            &[png(PNG), text("next")][..],
+            &content[4][..],
+            &[tool_result("t1", "")][..],
+            &[png(PNG)][..],
+            &[text("done")][..],
+        ]
+    );
+}
+
+/// Minor 3: an Anthropic `image` with no `source` (or a null one) in a
+/// `tool_result` or the `system` has no canonical form: the parser
+/// neither lifts nor keeps it, so it marks `MediaShape::opaque`
+/// (passthrough only). Before, it was allowed and unmarked in a tool
+/// result, so a translation dropped it with no mark.
+#[test]
+fn an_anthropic_image_with_no_source_is_opaque() {
+    use ApiDialect::AnthropicMessages as A;
+    for image in [
+        json!({"type": "image"}),
+        json!({"type": "image", "source": null}),
+    ] {
+        let tool = json!({"model": "m", "max_tokens": 10, "messages": [
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "f", "input": {}}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1",
+                "content": [{"type": "text", "text": "a"}, image]}]}]});
+        let system = json!({"model": "m", "max_tokens": 10,
+            "system": [{"type": "text", "text": "a"}, image],
+            "messages": [{"role": "user", "content": "q"}]});
+        for body in [tool, system] {
+            let got = scan_media(A, &body);
+            assert!(got.opaque && got.passthrough_only(), "{body}");
+            assert!(!got.wire_items, "{body}");
+        }
+    }
+}
+
 /// T4 (R2): a chat `system` / `developer` `image_url` and an Anthropic
 /// `system` `image` mark `MediaShape::system_images`: passthrough
 /// only, since the canonical system is text only. Still image media.
@@ -375,8 +488,11 @@ fn chat_and_anthropic_system_images_are_passthrough_only() {
 /// `developer` content (`refusal`, an unknown type, a non-string
 /// type), an Anthropic `tool_result` (`search_result`, whose words are
 /// not in a top-level `text`) and the Anthropic `system` (an unknown
-/// block). Type-less parts, bare strings and string content are not;
-/// user content is out of scope.
+/// block, a `tool_reference`). A `tool_reference` in a `tool_result`
+/// is allowed (a translation drops it as redundant, since it carries
+/// the client's full `tools`; before, it was marked). Type-less parts,
+/// bare strings and string content are not; user content is out of
+/// scope.
 #[test]
 fn unknown_flattened_parts_are_passthrough_only() {
     use ApiDialect::{AnthropicMessages as A, OpenaiChat as C};
@@ -432,15 +548,23 @@ fn unknown_flattened_parts_are_passthrough_only() {
     for part in [
         json!({"type": "search_result", "source": "s", "title": "t",
             "content": [{"type": "text", "text": "found"}]}),
-        json!({"type": "tool_reference", "tool_name": "x"}),
         json!({"type": "tool_result", "tool_use_id": "t0", "content": "inner"}),
         json!({"type": 7}),
     ] {
         marked.push((A, anth_tool(json!([{"type": "text", "text": "a"}, part]))));
     }
-    marked.push((
+    let tool_reference = json!({"type": "tool_reference", "tool_name": "x"});
+    for block in [json!({"type": "future_block"}), tool_reference.clone()] {
+        marked.push((
+            A,
+            anth_system(json!([{"type": "text", "text": "a"}, block])),
+        ));
+    }
+    // A `tool_reference` in a `tool_result`: a translation drops it as
+    // redundant (it carries the client's full `tools`).
+    unmarked.push((
         A,
-        anth_system(json!([{"type": "text", "text": "a"}, {"type": "future_block"}])),
+        anth_tool(json!([{"type": "text", "text": "a"}, tool_reference])),
     ));
     for content in [
         json!("plain"),
@@ -562,15 +686,15 @@ fn non_string_instructions_are_leading_developer_content() {
     }
 }
 
-/// T6 (R4, A1-A4): an array or object `instructions` becomes its full
-/// text by the parser's rule (a message item's text included; before,
-/// it was ""), and every element that is not a text part or a bare
-/// string is prepended to `input` in source order, so nothing is
-/// dropped: each run of consecutive non-text content parts as one
-/// `developer` message, a message item or any other item or value (an
-/// unknown part type included) as sent. The
-/// prepend follows the string-to-array conversion of `input`, and a
-/// missing or null `input` becomes the prepended items.
+/// T6 (R4, A1-A4): an array or object `instructions` becomes the text
+/// of its text parts, bare strings and all-text message items, by the
+/// parser's rule (before, it was ""), and every other element is
+/// prepended to `input` in source order, so nothing is dropped: each
+/// run of consecutive non-text content parts as one `developer`
+/// message, a message item with a part that is not text, or any other
+/// item or value (an unknown part type included), as sent. The prepend
+/// follows the string-to-array conversion of `input`, and a missing or
+/// null `input` becomes the prepended items.
 #[test]
 fn codex_structured_instructions_keep_their_non_text_elements() {
     let img = json!({"type": "input_image", "image_url": "data:image/png;base64,iVBORw0KGgo="});
@@ -623,7 +747,8 @@ fn codex_structured_instructions_keep_their_non_text_elements() {
             b["input"] = i.clone();
         }
         normalize_codex_responses_body(&mut b);
-        assert_eq!(b["instructions"], "A\nB\nM\nR", "{input:?}");
+        // `msg` has an image: prepended whole, its text not folded.
+        assert_eq!(b["instructions"], "A\nB\nR", "{input:?}");
         assert_eq!(b["input"], want_input, "{input:?}");
     }
     // An object is a one-element array.
@@ -634,8 +759,8 @@ fn codex_structured_instructions_keep_their_non_text_elements() {
     assert_eq!(b["input"][1], user);
     let mut b = json!({"model": "m", "input": "x", "instructions": msg});
     normalize_codex_responses_body(&mut b);
-    assert_eq!(b["instructions"], "M");
-    assert_eq!(b["input"][0], msg);
+    assert_eq!(b["instructions"], "");
+    assert_eq!(b["input"], json!([msg, user]));
     // Text only (parts, bare strings, a type-less part): nothing is
     // prepended.
     let mut b = json!({"model": "m", "input": "x", "instructions": [
@@ -644,6 +769,62 @@ fn codex_structured_instructions_keep_their_non_text_elements() {
     normalize_codex_responses_body(&mut b);
     assert_eq!(b["instructions"], "A\nB\nC\nD\nE");
     assert_eq!(b["input"], json!([user]));
+}
+
+/// T6 (R4, P2-1): each message item of a non-string `instructions` is
+/// classified once. The Codex normalize folds an all-text one (string,
+/// null or missing `content`, or only text parts: `input_text`,
+/// `output_text`, `text`, `refusal`, a type-less part with a `text`, a
+/// bare string) into `instructions` and does not prepend it; it prepends
+/// any other one as sent and does not fold its text. Either way each
+/// message's text is sent once. The parser keeps every message's text
+/// exactly once, and an element with no text adds no blank line. Before,
+/// every message item was both folded and prepended, and an empty one
+/// put a blank line in the join.
+#[test]
+fn codex_instructions_message_items_are_folded_or_prepended_never_both() {
+    use ApiDialect::OpenaiResponses as R;
+    let user = json!({"type": "message", "role": "user",
+        "content": [{"type": "input_text", "text": "x"}]});
+    let all_text = json!({"type": "message", "role": "developer", "content": [
+        {"type": "input_text", "text": "T1"}, {"type": "output_text", "text": "T2"},
+        {"type": "text", "text": "T3"}, {"type": "refusal", "refusal": "T4"},
+        {"text": "T5"}, "T6"]});
+    let string = json!({"role": "system", "content": "S"});
+    let empty = json!({"type": "message", "role": "developer", "content": []});
+    let null = json!({"type": "message", "role": "developer", "content": null});
+    let mixed = json!({"type": "message", "role": "developer", "content": [
+        {"type": "input_text", "text": "M"},
+        {"type": "input_image", "image_url": png_url(PNG)}]});
+    // A type-less part with no text is not text: the item is kept as
+    // sent, so neither its text nor the part is lost.
+    let textless = json!({"role": "developer", "content": [
+        {"type": "input_text", "text": "N"}, {"note": 1}]});
+    let instructions = json!([
+        all_text, "B", empty, mixed, string, null, textless,
+        {"type": "input_text", "text": ""}, "C"]);
+    let mut b = json!({"model": "m", "input": "x", "instructions": instructions});
+    normalize_codex_responses_body(&mut b);
+    assert_eq!(b["instructions"], "T1\nT2\nT3\nT4\nT5\nT6\nB\nS\nC");
+    assert_eq!(b["input"], json!([mixed, textless, user]));
+    // The parser keeps every message's text once, with no blank line.
+    let body = json!({"model": "m", "instructions": instructions,
+        "input": [{"role": "user", "content": "q"}]});
+    let req = parse_request(R, &body).unwrap();
+    assert_eq!(
+        req.system.as_deref(),
+        Some("T1\nT2\nT3\nT4\nT5\nT6\nB\nM\nS\nN\nC")
+    );
+    // One all-text item: folded, nothing prepended.
+    let mut b = json!({"model": "m", "input": "x", "instructions": all_text});
+    normalize_codex_responses_body(&mut b);
+    assert_eq!(b["instructions"], "T1\nT2\nT3\nT4\nT5\nT6");
+    assert_eq!(b["input"], json!([user]));
+    // One mixed item: prepended as sent, nothing folded.
+    let mut b = json!({"model": "m", "input": "x", "instructions": [mixed]});
+    normalize_codex_responses_body(&mut b);
+    assert_eq!(b["instructions"], "");
+    assert_eq!(b["input"], json!([mixed, user]));
 }
 
 /// A7: an image lifted from a tool result is a top-level canonical

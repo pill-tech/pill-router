@@ -3115,6 +3115,91 @@ async fn an_anthropic_rebuild_sends_a_tool_result_image_after_the_results() {
     );
 }
 
+/// P2-2 (A6): the same rebuild with the run of tool results split over
+/// two user messages: the image is held across them, so the user blocks
+/// after the calls are `[tool_result, tool_result, image]`. Before, the
+/// image went between the results, which the upstream refuses.
+#[tokio::test]
+async fn an_anthropic_rebuild_holds_a_tool_result_image_across_split_user_messages() {
+    let (url, rec) = mock(anthropic_reply(), 0).await;
+    let h = api_route(&[("inline", "anthropic_messages", &url, INLINE)]);
+    let image = json!({"type": "image",
+        "source": {"type": "base64", "media_type": "image/png", "data": PNG}});
+    let sent = json!({"model": MODEL, "max_tokens": 64, "messages": [
+        {"role": "user", "content": "look"},
+        {"role": "assistant", "content": [
+            {"type": "tool_use", "id": "t1", "name": "view", "input": {}},
+            {"type": "tool_use", "id": "t2", "name": "f", "input": {}}]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1",
+            "content": [image, {"type": "text", "text": "seen"}]}]},
+        {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "t2", "content": "ok"}]}]});
+    let (st, _, b) = h.post("/v1/messages", sent).await;
+    assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+    assert_eq!(rec.count(), 1);
+    let up = rec.last_body();
+    let msgs = up["messages"].as_array().unwrap();
+    assert_eq!(msgs[1]["role"], "assistant", "{up}");
+    let blocks: Vec<Value> = msgs[2..]
+        .iter()
+        .flat_map(|m| {
+            assert_eq!(m["role"], "user", "{up}");
+            m["content"].as_array().unwrap().clone()
+        })
+        .collect();
+    assert_eq!(
+        blocks,
+        [
+            json!({"type": "tool_result", "tool_use_id": "t1", "content": "seen", "is_error": false}),
+            json!({"type": "tool_result", "tool_use_id": "t2", "content": "ok", "is_error": false}),
+            image
+        ],
+        "{up}"
+    );
+}
+
+/// Minor 2 (A6): a chat API provider with `inline_remote_images` rebuilds
+/// the body too, so a `tool` message's image reaches it as a `user`
+/// message right after the `tool` messages, each keeping its text. Before,
+/// the rebuild dropped the image with no mark.
+#[tokio::test]
+async fn a_chat_rebuild_sends_a_tool_image_after_the_tool_messages() {
+    let (url, rec) = mock(chat_reply(), 0).await;
+    let h = api_route(&[("inline", "openai_chat", &url, INLINE)]);
+    let sent = json!({"model": MODEL, "messages": [
+        {"role": "user", "content": "look"},
+        {"role": "assistant", "content": null, "tool_calls": [
+            {"id": "t1", "type": "function", "function": {"name": "view", "arguments": "{}"}},
+            {"id": "t2", "type": "function", "function": {"name": "f", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "t1", "content": [
+            {"type": "text", "text": "seen"},
+            {"type": "image_url", "image_url": {"url": png_url()}}]},
+        {"role": "tool", "tool_call_id": "t2", "content": "ok"}]});
+    let (st, _, b) = h.post("/v1/chat/completions", sent).await;
+    assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+    assert_eq!(rec.count(), 1);
+    let up = rec.last_body();
+    let msgs = up["messages"].as_array().unwrap();
+    let n = msgs.len();
+    assert_eq!(msgs[n - 4]["role"], "assistant", "{up}");
+    assert_eq!(
+        msgs[n - 3],
+        json!({"role": "tool", "tool_call_id": "t1", "content": "seen"}),
+        "{up}"
+    );
+    assert_eq!(
+        msgs[n - 2],
+        json!({"role": "tool", "tool_call_id": "t2", "content": "ok"}),
+        "{up}"
+    );
+    assert_eq!(
+        msgs[n - 1],
+        json!({"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": png_url()}}]}),
+        "{up}"
+    );
+}
+
 /// T2 at the engine: a chat `tool` message's image reaches an Anthropic
 /// provider as an `image` block after the `tool_result`.
 #[tokio::test]
