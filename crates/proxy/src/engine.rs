@@ -10661,9 +10661,11 @@ mod tests {
             shown("Project Rising-fact-p41fc and PROJECT 1234567 differ"),
             "Project Rising-fact-p41fc and PROJECT [redacted] differ"
         );
+        // (A word of 32+ key-like characters is cut whole as a key
+        // first, so keep the path short.)
         assert_eq!(
-            shown("see projects/rising-fact-p41fc/locations/us"),
-            "see [redacted]/locations/us"
+            shown("denied in projects/rising-fact-p41fc/x."),
+            "denied in [redacted]/x."
         );
         // Prose stays: short numbers, plain words, other ids.
         for kept in [
