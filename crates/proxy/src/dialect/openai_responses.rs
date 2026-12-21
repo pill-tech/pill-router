@@ -15,9 +15,11 @@ use crate::canonical::{
 use crate::sse::{SseFrame, SseParser, frame};
 
 /// Fields the parse maps to canonical ones; every other field travels in
-/// `extra` back to a same-origin build only. `reasoning` is not one: its
-/// `effort` is read into `thinking`, but the client's object travels whole
-/// too, so a same-origin build sends it as passthrough would
+/// `extra` back to a same-origin build only. `reasoning`, `tools` and
+/// `tool_choice` are not among them: they are parsed (`reasoning`'s
+/// `effort` into `thinking`, function tools and the choice into their
+/// canonical forms), but the client's values travel whole too, so a
+/// same-origin build sends them as passthrough would
 /// ([`super::build_request`]).
 const KNOWN: &[&str] = &[
     "model",
@@ -26,8 +28,6 @@ const KNOWN: &[&str] = &[
     "max_output_tokens",
     "temperature",
     "stream",
-    "tools",
-    "tool_choice",
 ];
 
 fn push_part(messages: &mut Vec<CanonMessage>, role: Role, part: ContentPart) {

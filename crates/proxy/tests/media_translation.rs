@@ -2765,3 +2765,165 @@ async fn an_unknown_tool_output_part_never_reaches_a_translation() {
     assert_eq!(e.backend.calls("acp"), 0);
     assert_no_side_effects(&e);
 }
+
+// ------------------------------------------------- Responses tool definitions
+
+/// Codex CLI's request: its tools are `custom` ones, which have no
+/// canonical form.
+fn codex_tools_request(input: Value) -> Value {
+    json!({
+        "model": MODEL,
+        "instructions": "You are a coding agent.",
+        "input": input,
+        "tools": [
+            {"type": "custom", "name": "exec", "description": "Run a shell command."},
+            {"type": "custom", "name": "apply_patch", "description": "Apply a patch."}
+        ],
+        "tool_choice": "auto",
+        "parallel_tool_calls": false
+    })
+}
+
+/// (e1) Tool definitions with no canonical form on a route with no target
+/// on the Responses wire (a harness and a chat provider): a 400 naming
+/// them, streamed or not, with no upstream call. Never served without its
+/// tools (the parse keeps none of them).
+#[tokio::test]
+async fn uncanonical_tools_on_a_chat_only_route_are_a_400_never_a_drop() {
+    let (chat_url, chat) = mock(chat_reply(), 0).await;
+    let e = env(ALL_ROUTE, &[("chat", "openai_chat", &chat_url, "")], "");
+    for stream in [false, true] {
+        let mut sent = codex_tools_request(responses_input(false));
+        sent["stream"] = json!(stream);
+        let (st, _, b) = e.h.post("/v1/responses", sent).await;
+        assert_unsupported(st, &body_json(&b), "Responses-only tools");
+    }
+    // An `allowed_tools` choice over function tools alone: the same.
+    let sent = json!({"model": MODEL, "input": responses_input(false),
+        "tools": [{"type": "function", "name": "f", "parameters": {"type": "object"}}],
+        "tool_choice": {"type": "allowed_tools", "mode": "auto",
+            "tools": [{"type": "function", "name": "f"}]}});
+    let (st, _, b) = e.h.post("/v1/responses", sent).await;
+    assert_unsupported(st, &body_json(&b), "Responses-only tools");
+    assert_eq!(chat.count(), 0);
+    assert_eq!(e.backend.calls("acp"), 0);
+    assert_no_side_effects(&e);
+    let rows = errors(&e.h);
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    for r in &rows {
+        assert_eq!(r.kind, "unsupported_input_modality", "{r:?}");
+        assert_eq!(r.target, None, "{r:?}");
+        assert_eq!(
+            r.message, "no target of this route can take Responses-only tools",
+            "{r:?}"
+        );
+    }
+}
+
+/// (e2) On a route of an Anthropic provider, then a Responses one: the
+/// Anthropic provider is skipped (`media_unsupported`: no call, no lock)
+/// and the Responses provider gets the client's `tools` and `tool_choice`
+/// verbatim.
+#[tokio::test]
+async fn uncanonical_tools_skip_a_translation_and_reach_a_responses_provider() {
+    let (anth_url, anth) = mock(anthropic_reply(), 0).await;
+    let (resp_url, resp) = mock(responses_reply(), 0).await;
+    let h = api_route(&[
+        ("anth", "anthropic_messages", &anth_url, ""),
+        ("resp", "openai_responses", &resp_url, ""),
+    ]);
+    let sent = codex_tools_request(responses_input(true));
+    let (st, _, b) = h.post("/v1/responses", sent.clone()).await;
+    assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+    assert_eq!(anth.count(), 0);
+    assert_eq!(resp.count(), 1);
+    let up = resp.last_body();
+    assert_eq!(up["tools"], sent["tools"], "{up}");
+    assert_eq!(up["tool_choice"], sent["tool_choice"], "{up}");
+    let now = h.router.now();
+    assert!(h.router.locks().snapshot(now).is_empty());
+    let named: Vec<_> = errors(&h)
+        .into_iter()
+        .filter(|r| r.target.is_some())
+        .collect();
+    assert!(named.is_empty(), "{named:?}");
+}
+
+/// (e3) A Responses provider whose rewrite rebuilds the body
+/// (`inline_remote_images`) takes them: its upstream body has the remote
+/// image inlined and the client's `tools` (a function tool's `strict`, a
+/// `custom` and a hosted tool) and `tool_choice` verbatim.
+#[tokio::test]
+async fn a_responses_rebuild_inlines_images_and_keeps_the_clients_tools() {
+    let (files, gets) = file_server().await;
+    let (inline_url, inline) = mock(responses_reply(), 0).await;
+    let h = api_route(&[(
+        "inline",
+        "openai_responses",
+        &inline_url,
+        "[api_providers.transforms]\ninline_remote_images = true",
+    )]);
+    let tools = json!([
+        {"type": "function", "name": "f", "strict": true,
+         "parameters": {"type": "object", "properties": {}, "additionalProperties": false}},
+        {"type": "custom", "name": "apply_patch", "description": "Apply a patch."},
+        {"type": "web_search"}
+    ]);
+    let choice = json!({"type": "allowed_tools", "mode": "auto",
+        "tools": [{"type": "custom", "name": "apply_patch"}]});
+    let sent = json!({"model": MODEL, "tools": tools, "tool_choice": choice,
+        "input": [{"role": "user", "content": [
+            {"type": "input_image", "image_url": format!("{files}/big.png")},
+            {"type": "input_text", "text": "describe"}]}]});
+    let (st, _, b) = h.post("/v1/responses", sent).await;
+    assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+    assert_eq!(gets.load(Ordering::SeqCst), 1);
+    assert_eq!(inline.count(), 1);
+    let up = inline.last_body();
+    let image = up["input"][0]["content"][0]["image_url"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(image.starts_with("data:image/png;base64,"), "{up}");
+    assert_eq!(up["tools"], tools, "{up}");
+    assert_eq!(up["tool_choice"], choice, "{up}");
+}
+
+/// (e4) Input items and tool definitions with no canonical form on a
+/// route with no Responses target: one 400 naming both.
+#[tokio::test]
+async fn uncanonical_items_and_tools_on_a_chat_only_route_name_both() {
+    let (chat_url, chat) = mock(chat_reply(), 0).await;
+    let e = env(ALL_ROUTE, &[("chat", "openai_chat", &chat_url, "")], "");
+    let sent = codex_tools_request(custom_tool_input(false));
+    let (st, _, b) = e.h.post("/v1/responses", sent).await;
+    assert_unsupported(st, &body_json(&b), "Responses-only input items and tools");
+    assert_eq!(chat.count(), 0);
+    assert_eq!(e.backend.calls("acp"), 0);
+    assert_no_side_effects(&e);
+}
+
+/// (e5) An ACP harness first on the route: skipped (no call, no lock), never
+/// run as a plain prompt with no tools; the Responses provider after it
+/// serves the request with its tools.
+#[tokio::test]
+async fn uncanonical_tools_skip_a_harness() {
+    let (resp_url, resp) = mock(responses_reply(), 0).await;
+    let e = env(
+        ALL_ROUTE,
+        &[("resp", "openai_responses", &resp_url, "")],
+        "",
+    );
+    let sent = codex_tools_request(responses_input(false));
+    let (st, _, b) = e.h.post("/v1/responses", sent.clone()).await;
+    assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+    assert_eq!(e.backend.calls("acp"), 0);
+    assert_eq!(resp.count(), 1);
+    assert_eq!(resp.last_body()["tools"], sent["tools"]);
+    assert_no_side_effects(&e);
+    // Without them, the harness serves the same request (it is first).
+    let mut plain = sent;
+    plain.as_object_mut().unwrap().remove("tools");
+    let (st, _, b) = e.h.post("/v1/responses", plain).await;
+    assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+    assert_eq!(e.backend.calls("acp"), 1);
+}

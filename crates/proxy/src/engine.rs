@@ -625,8 +625,9 @@ fn unknown_model_response(
 /// conversation state ([`MediaShape::state`], or a reasoning item by `id`,
 /// [`MediaShape::reasoning_ids`], when some of `keys`, the route's
 /// targets, refuses it: [`media::reasoning_ids_refused`]), or several of
-/// them. Input items with no canonical form ([`MediaShape::wire_items`])
-/// count as media, as an opaque part does.
+/// them. Input items and tool definitions with no canonical form
+/// ([`MediaShape::wire_items`], [`MediaShape::wire_tools`]) count as
+/// media, as an opaque part does.
 fn media_noun(
     cfg: &RouterConfig,
     client: ApiDialect,
@@ -3371,6 +3372,7 @@ impl<'a> Engine<'a> {
             reasoning_ids = self.media.reasoning_ids,
             wire_items = self.media.wire_items,
             system_images = self.media.system_images,
+            wire_tools = self.media.wire_tools,
             reason = media::MEDIA_UNSUPPORTED,
             "skipping a target that cannot take the request's media"
         );
@@ -3463,10 +3465,14 @@ impl<'a> Engine<'a> {
     /// get, a stored prompt or conversation state `key` cannot keep
     /// ([`media::responses_only_ok`]), or a reasoning item by `id` `key`
     /// would send on without its stored reasoning
-    /// ([`media::reasoning_ids_ok`], the plan-time rule).
+    /// ([`media::reasoning_ids_ok`], the plan-time rule), or Responses tool
+    /// definitions with no canonical form ([`MediaShape::wire_tools`]) off
+    /// the client's wire (`same_wire`: the target's upstream wire is the
+    /// client's, a rebuild included; never a harness).
     /// The builder decides every other part ([`BodyError::MediaUnmapped`]).
-    fn media_blocked(&self, key: &str, passthrough: bool) -> bool {
+    fn media_blocked(&self, key: &str, passthrough: bool, same_wire: bool) -> bool {
         (!passthrough && self.media.passthrough_only())
+            || (!same_wire && self.media.wire_tools)
             || !media::file_ids_ok(self.cfg, key, self.media.file_ids)
             || !media::responses_only_ok(self.cfg, key, &self.media)
             || !media::reasoning_ids_ok(self.cfg, self.client(), key, &self.media)
@@ -3485,6 +3491,7 @@ impl<'a> Engine<'a> {
             reasoning_ids = self.media.reasoning_ids,
             wire_items = self.media.wire_items,
             system_images = self.media.system_images,
+            wire_tools = self.media.wire_tools,
             reason = media::MEDIA_UNSUPPORTED,
             "skipping a target that would drop the request's media"
         );
@@ -4790,7 +4797,7 @@ impl<'a> Engine<'a> {
         let search = self.ctx.endpoint == Endpoint::Search;
         let inline_images = p.transforms.inline_remote_images && !search;
         let passthrough = p.dialect == self.client() && !inline_images;
-        if self.media_blocked(&target.key, passthrough) {
+        if self.media_blocked(&target.key, passthrough, p.dialect == self.client()) {
             return self.media_skip(&target.key);
         }
         let (mut body, defaulted) = match self
@@ -5355,7 +5362,7 @@ impl<'a> Engine<'a> {
         // credential: file ids (never a subscription's), a passthrough-only
         // part on a translation, or a part its wire's builder cannot map.
         let own_wire = oauth_dialect(acct.provider) == Some(self.client());
-        if self.media_blocked(&key, own_wire) {
+        if self.media_blocked(&key, own_wire, own_wire) {
             return self.media_skip(&key);
         }
         if !own_wire
@@ -5445,7 +5452,7 @@ impl<'a> Engine<'a> {
             account: Some(acct),
         };
         let passthrough = ot.dialect == self.client();
-        if self.media_blocked(&key, passthrough) {
+        if self.media_blocked(&key, passthrough, passthrough) {
             return self.media_skip(&key);
         }
         let (mut body, _) = match self
@@ -5914,7 +5921,7 @@ impl<'a> Engine<'a> {
         // A harness never takes file ids or a passthrough-only part; the
         // prompt build decides every other part (by the caps the harness
         // advertised).
-        if self.media_blocked(&key, false) {
+        if self.media_blocked(&key, false, false) {
             return Ok(self.media_skip(&key));
         }
         // Search skips before anything is recorded; compaction keeps its old
