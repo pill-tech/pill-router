@@ -169,6 +169,20 @@ pub fn build_request(
         // canonical function tools only, which drops a `custom` or hosted
         // tool and each function's own keys such as `strict`, and re-maps
         // the choice).
+        //
+        // A same-origin chat or Responses build sends the client's
+        // `parallel_tool_calls` as sent, from `extra`, in its place there:
+        // the builder's own (written only for `false` with a tool,
+        // [`CanonicalRequest::one_call_per_turn`]) is removed first, order
+        // kept, so the body is the one it was before the builder wrote it.
+        // A same-origin Anthropic build's `disable_parallel_tool_use`
+        // rides in the client's `tool_choice`, sent as is below.
+        if matches!(
+            upstream,
+            ApiDialect::OpenaiChat | ApiDialect::OpenaiResponses
+        ) {
+            obj.shift_remove("parallel_tool_calls");
+        }
         if matches!(
             upstream,
             ApiDialect::AnthropicMessages | ApiDialect::OpenaiChat
@@ -2869,5 +2883,64 @@ mod tests {
         assert_eq!(o["error"]["type"], "invalid_request_error");
         assert_eq!(o["error"]["code"], "c");
         assert_eq!(o["error"]["message"], "m");
+    }
+
+    /// The parsers read one tool call per turn into
+    /// `CanonicalRequest::parallel_tool_calls`: chat and Responses a
+    /// boolean `parallel_tool_calls` as sent (anything else is `None`),
+    /// Anthropic the negation of a boolean
+    /// `tool_choice.disable_parallel_tool_use`, whose raw choice is kept
+    /// as sent.
+    #[test]
+    fn parsers_read_parallel_tool_calls() {
+        let base = |d: ApiDialect| match d {
+            ApiDialect::OpenaiResponses => json!({"model": "m", "input": "q"}),
+            ApiDialect::AnthropicMessages => {
+                json!({"model": "m", "max_tokens": 8, "messages": [{"role": "user", "content": "q"}]})
+            }
+            _ => json!({"model": "m", "messages": [{"role": "user", "content": "q"}]}),
+        };
+        for d in [ApiDialect::OpenaiChat, ApiDialect::OpenaiResponses] {
+            for (v, want) in [
+                (Some(json!(false)), Some(false)),
+                (Some(json!(true)), Some(true)),
+                (Some(json!("false")), None),
+                (Some(json!(null)), None),
+                (None, None),
+            ] {
+                let mut b = base(d);
+                if let Some(v) = v {
+                    b["parallel_tool_calls"] = v;
+                }
+                let req = parse_request(d, &b).unwrap();
+                assert_eq!(req.parallel_tool_calls, want, "{d:?} {b}");
+            }
+        }
+        let a = ApiDialect::AnthropicMessages;
+        for (choice, want) in [
+            (
+                Some(json!({"type": "any", "disable_parallel_tool_use": true})),
+                Some(false),
+            ),
+            (
+                Some(json!({"type": "auto", "disable_parallel_tool_use": false})),
+                Some(true),
+            ),
+            (
+                Some(json!({"type": "auto", "disable_parallel_tool_use": "yes"})),
+                None,
+            ),
+            (Some(json!({"type": "auto"})), None),
+            (Some(json!("auto")), None),
+            (None, None),
+        ] {
+            let mut b = base(a);
+            if let Some(c) = &choice {
+                b["tool_choice"] = c.clone();
+            }
+            let req = parse_request(a, &b).unwrap();
+            assert_eq!(req.parallel_tool_calls, want, "{b}");
+            assert_eq!(req.tool_choice, choice, "{b}");
+        }
     }
 }

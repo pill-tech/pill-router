@@ -528,6 +528,7 @@ mod tests {
             stream: true,
             tools: Vec::new(),
             tool_choice: None,
+            parallel_tool_calls: None,
             thinking: None,
             extra: Default::default(),
             origin: None,

@@ -361,8 +361,8 @@ pub fn normalize_oauth_body(provider: SubscriptionProvider, route: CodexRoute, b
 ///   conversion) become a missing or `null` `input`. Any other non-array
 ///   `input` is left as is.
 ///
-/// All other fields (`tools`, `reasoning`, ...) are untouched. A non-object
-/// body is left as is.
+/// All other fields (`tools`, `reasoning`, `parallel_tool_calls`, ...) are
+/// untouched. A non-object body is left as is.
 pub fn normalize_codex_responses_body(body: &mut Value) {
     let Some(o) = body.as_object_mut() else {
         return;
@@ -1294,6 +1294,7 @@ mod tests {
             "max_completion_tokens": 16,
             "reasoning": {"effort": "high", "summary": "auto"},
             "tools": [{"type": "function", "name": "f", "parameters": {}}],
+            "parallel_tool_calls": false,
             "temperature": 0.2
         });
         let input = b["input"].clone();
@@ -1308,6 +1309,8 @@ mod tests {
         assert_eq!(b["reasoning"], json!({"effort": "high", "summary": "auto"}));
         assert_eq!(b["include"], json!(["reasoning.encrypted_content"]));
         assert_eq!(b["tools"][0]["name"], "f");
+        // One tool call per turn: the Codex backend takes it.
+        assert_eq!(b["parallel_tool_calls"], json!(false));
         assert_eq!(b["temperature"], json!(0.2));
         assert_eq!(b["model"], "gpt-5.5-codex");
     }

@@ -309,6 +309,12 @@ pub fn parse_request(body: &Value) -> Result<CanonicalRequest, String> {
         stream: obj.get("stream").and_then(Value::as_bool).unwrap_or(false),
         tools,
         tool_choice: obj.get("tool_choice").cloned(),
+        // `disable_parallel_tool_use: true` asks for one call per turn.
+        parallel_tool_calls: obj
+            .get("tool_choice")
+            .and_then(|c| c.get("disable_parallel_tool_use"))
+            .and_then(Value::as_bool)
+            .map(|disable| !disable),
         thinking,
         extra,
         origin: None,
@@ -490,8 +496,8 @@ pub fn build_request(
             ),
         );
     }
-    if let Some(tc) = &req.tool_choice {
-        o.insert("tool_choice".into(), tc.clone());
+    if let Some(tc) = built_tool_choice(req) {
+        o.insert("tool_choice".into(), tc);
     }
     if let Some(t) = thinking {
         o.insert("thinking".into(), t);
@@ -509,6 +515,33 @@ pub fn build_request(
         o.insert("output_config".into(), Value::Object(oc));
     }
     Ok(out)
+}
+
+/// The `tool_choice` an Anthropic build sends: the canonical choice, with
+/// `disable_parallel_tool_use` set from
+/// [`CanonicalRequest::parallel_tool_calls`] alone, never from a key the
+/// choice itself carries (the parser copies an Anthropic client's choice
+/// whole). For one tool call per turn
+/// ([`CanonicalRequest::one_call_per_turn`]) the choice gains
+/// `disable_parallel_tool_use: true`, and no choice becomes
+/// `{"type": "auto", "disable_parallel_tool_use": true}`; but a `none`
+/// choice is sent bare, as Anthropic's `none` takes no such key. Otherwise
+/// any `disable_parallel_tool_use` is removed. A choice that is not an
+/// object is sent as is.
+fn built_tool_choice(req: &CanonicalRequest) -> Option<Value> {
+    let one = req.one_call_per_turn();
+    let mut tc = match &req.tool_choice {
+        Some(tc) => tc.clone(),
+        None if one => json!({"type": "auto"}),
+        None => return None,
+    };
+    if let Some(o) = tc.as_object_mut() {
+        o.shift_remove("disable_parallel_tool_use");
+        if one && o.get("type").and_then(Value::as_str) != Some("none") {
+            o.insert("disable_parallel_tool_use".into(), json!(true));
+        }
+    }
+    Some(tc)
 }
 
 /// How a model takes extended thinking.

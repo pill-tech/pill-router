@@ -4564,3 +4564,55 @@ async fn chat_function_tools_still_translate() {
         "{up}"
     );
 }
+
+// ------------------------------------------------- One tool call per turn
+
+/// An Anthropic client asking for one tool call per turn
+/// (`tool_choice.disable_parallel_tool_use: true`) on a route of a
+/// Responses provider: the translated body carries
+/// `parallel_tool_calls: false` beside the forced tool. Before, the flag
+/// was dropped, so the model could call several tools at once.
+#[tokio::test]
+async fn anthropic_one_call_per_turn_reaches_a_responses_provider() {
+    let (resp_url, resp) = mock(responses_reply(), 0).await;
+    let h = api_route(&[("resp", "openai_responses", &resp_url, "")]);
+    let sent = json!({"model": MODEL, "max_tokens": 64,
+        "messages": [{"role": "user", "content": "q"}],
+        "tools": [{"name": "f", "description": "d", "input_schema": {"type": "object"}}],
+        "tool_choice": {"type": "tool", "name": "f", "disable_parallel_tool_use": true}});
+    let (st, _, b) = h.post("/v1/messages", sent).await;
+    assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+    assert_eq!(resp.count(), 1);
+    let up = resp.last_body();
+    assert_eq!(up["parallel_tool_calls"], json!(false), "{up}");
+    assert_eq!(
+        up["tool_choice"],
+        json!({"type": "function", "name": "f"}),
+        "{up}"
+    );
+}
+
+/// A chat client sending `parallel_tool_calls: false` on a route of an
+/// Anthropic provider: the translated `tool_choice` carries
+/// `disable_parallel_tool_use: true` (an `auto` one, as the client sent no
+/// choice). Before, the setting sat in `extra` and never crossed.
+#[tokio::test]
+async fn chat_one_call_per_turn_reaches_an_anthropic_provider() {
+    let (anth_url, anth) = mock(anthropic_reply(), 0).await;
+    let h = api_route(&[("anth", "anthropic_messages", &anth_url, "")]);
+    let sent = json!({"model": MODEL,
+        "messages": [{"role": "user", "content": "q"}],
+        "tools": [{"type": "function", "function": {"name": "f", "description": "d",
+            "parameters": {"type": "object"}}}],
+        "parallel_tool_calls": false});
+    let (st, _, b) = h.post("/v1/chat/completions", sent).await;
+    assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+    assert_eq!(anth.count(), 1);
+    let up = anth.last_body();
+    assert_eq!(
+        up["tool_choice"],
+        json!({"type": "auto", "disable_parallel_tool_use": true}),
+        "{up}"
+    );
+    assert!(up.get("parallel_tool_calls").is_none(), "{up}");
+}

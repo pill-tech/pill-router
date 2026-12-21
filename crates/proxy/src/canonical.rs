@@ -506,6 +506,16 @@ pub struct CanonicalRequest {
     pub stream: bool,
     pub tools: Vec<CanonTool>,
     pub tool_choice: Option<Value>,
+    /// Whether the model may call several tools in one turn, as the client
+    /// asked: chat and Responses `parallel_tool_calls` (a boolean only), or
+    /// Anthropic `tool_choice.disable_parallel_tool_use` (`true` is
+    /// `Some(false)`). `None` when the client said nothing. Builders write
+    /// only `Some(false)` (at most one call per turn), and only when the
+    /// built request has a tool: several calls are already every wire's
+    /// default. This field is the single source a build reads, never a
+    /// `disable_parallel_tool_use` left inside `tool_choice`.
+    #[serde(default)]
+    pub parallel_tool_calls: Option<bool>,
     /// Reasoning/thinking configuration in the client's original shape.
     pub thinking: Option<Value>,
     /// Unknown top-level fields, forwarded only to the same dialect they came from.
@@ -515,6 +525,14 @@ pub struct CanonicalRequest {
 }
 
 impl CanonicalRequest {
+    /// Whether a build writes the one-call-per-turn setting: the client
+    /// asked for it ([`Self::parallel_tool_calls`] is `Some(false)`) and the
+    /// request has a tool to call. Chat, Responses and Anthropic refuse the
+    /// setting on a request with no tools.
+    pub fn one_call_per_turn(&self) -> bool {
+        self.parallel_tool_calls == Some(false) && !self.tools.is_empty()
+    }
+
     /// Concatenated user-visible text, used when a target only takes a prompt.
     pub fn prompt_text(&self) -> String {
         let mut out = String::new();
