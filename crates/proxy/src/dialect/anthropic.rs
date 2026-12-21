@@ -6,7 +6,7 @@ use std::collections::HashMap;
 
 use super::{
     Assembled, Decoder, OutPart, Writer, budget_to_effort, effort_is_none, effort_to_budget,
-    flatten_text, new_id, norm_stop, thinking_budget,
+    flatten_text, new_id, norm_stop, thinking_budget, tool_decl,
 };
 use crate::canonical::{
     CanonMessage, CanonTool, CanonicalRequest, ContentPart, ImageSource, Role, StreamEvent, Usage,
@@ -491,7 +491,7 @@ pub fn build_request(
             Value::Array(
                 req.tools
                     .iter()
-                    .map(|t| json!({"name": t.name, "description": t.description, "input_schema": t.input_schema}))
+                    .map(|t| Value::Object(tool_decl(t, "input_schema")))
                     .collect(),
             ),
         );

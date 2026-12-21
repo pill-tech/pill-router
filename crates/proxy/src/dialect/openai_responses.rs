@@ -6,7 +6,7 @@ use std::collections::HashMap;
 
 use super::{
     Assembled, Decoder, OutPart, Writer, flatten_text, new_id, norm_stop, now_unix, refusal_text,
-    thinking_effort, tool_choice_from_openai, tool_choice_to_openai,
+    thinking_effort, tool_choice_from_openai, tool_choice_to_openai, tool_decl,
 };
 use crate::canonical::{
     CanonMessage, CanonTool, CanonicalRequest, ContentPart, ImageSource, Role, StreamEvent, Usage,
@@ -458,7 +458,12 @@ pub fn build_request(
             Value::Array(
                 req.tools
                     .iter()
-                    .map(|t| json!({"type": "function", "name": t.name, "description": t.description, "parameters": t.input_schema}))
+                    .map(|t| {
+                        let mut o = Map::new();
+                        o.insert("type".into(), json!("function"));
+                        o.extend(tool_decl(t, "parameters"));
+                        Value::Object(o)
+                    })
                     .collect(),
             ),
         );

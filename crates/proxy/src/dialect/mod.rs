@@ -12,7 +12,8 @@ use pill_router_core::ApiDialect;
 use serde_json::{Value, json};
 
 use crate::canonical::{
-    CanonicalRequest, ErrorKind, FileProvider, FileProviderSet, MediaKind, StreamEvent, Usage,
+    CanonTool, CanonicalRequest, ErrorKind, FileProvider, FileProviderSet, MediaKind, StreamEvent,
+    Usage,
 };
 use crate::sse::SseFrame;
 
@@ -220,6 +221,22 @@ pub fn build_request(
         }
     }
     Ok(v)
+}
+
+/// A translated tool declaration's own keys, in order: `name`, then
+/// `description` only when the tool has one, then its schema under
+/// `schema_key` (`input_schema` on Anthropic, `parameters` elsewhere).
+/// A tool with no description carries no `description` key: a JSON
+/// `null` there is a 400 on Anthropic (`Input should be a valid
+/// string`), and MCP and many agent tools leave it out.
+pub(crate) fn tool_decl(t: &CanonTool, schema_key: &str) -> serde_json::Map<String, Value> {
+    let mut o = serde_json::Map::new();
+    o.insert("name".into(), json!(t.name));
+    if let Some(d) = &t.description {
+        o.insert("description".into(), json!(d));
+    }
+    o.insert(schema_key.into(), t.input_schema.clone());
+    o
 }
 
 /// A same-origin Anthropic `tools`: the client's value with each object

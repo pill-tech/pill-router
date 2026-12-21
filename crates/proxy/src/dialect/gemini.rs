@@ -3,7 +3,7 @@
 use serde_json::{Value, json};
 use std::collections::HashMap;
 
-use super::{Decoder, effort_is_none, norm_stop, thinking_budget};
+use super::{Decoder, effort_is_none, norm_stop, thinking_budget, tool_decl};
 use crate::canonical::{
     CanonicalRequest, ContentPart, ImageSource, Role, StreamEvent, Usage, classify_error_text,
 };
@@ -161,9 +161,9 @@ pub fn build_request(
     // `parallel_tool_calls: false` ([`CanonicalRequest::parallel_tool_calls`])
     // is dropped here, as every `tool_choice` is (no `toolConfig` is sent).
     if !req.tools.is_empty() {
-        out["tools"] = json!([{"functionDeclarations": req.tools.iter().map(|t| json!({
-            "name": t.name, "description": t.description, "parameters": t.input_schema
-        })).collect::<Vec<_>>()}]);
+        out["tools"] = json!([{"functionDeclarations": req.tools.iter()
+            .map(|t| Value::Object(tool_decl(t, "parameters")))
+            .collect::<Vec<_>>()}]);
     }
     Ok(out)
 }

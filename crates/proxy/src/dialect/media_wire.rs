@@ -3482,9 +3482,10 @@ target = { kind = "subscription_pool", provider = "antigravity" }
             "web_search_options": {}});
         let req = parse_request(c, &body).unwrap();
         let v = build_request(ApiDialect::OpenaiResponses, &req, "up").unwrap();
+        // The tool has no description: no `description` key, never null.
         assert_eq!(
             v["tools"],
-            json!([{"type": "function", "name": "f", "description": null,
+            json!([{"type": "function", "name": "f",
                 "parameters": {"type": "object", "properties": {}, "additionalProperties": false}}]),
             "{v}"
         );
