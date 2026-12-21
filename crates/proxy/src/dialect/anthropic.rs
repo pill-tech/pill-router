@@ -484,10 +484,9 @@ pub fn build_request(
             if anthropic_tool_turn_lacks_thinking(&messages) =>
         {
             match t {
-                // A model that thinks anyway still takes the effort alone.
-                Thinking::Adaptive {
-                    effort: Some(e), ..
-                } if thinks_by_default => Thinking::EffortOnly(e),
+                // A model that thinks anyway takes such a turn: its thinking
+                // (effort, `display`) is sent as asked.
+                Thinking::Adaptive { .. } if thinks_by_default => t,
                 _ => Thinking::Off,
             }
         }
@@ -703,15 +702,125 @@ fn resolve_thinking(t: Option<&Value>, mode: ThinkingMode) -> Thinking {
     }
 }
 
+/// Make a same-dialect (passthrough) Anthropic body's `thinking` one that a
+/// model which thinks by default (Claude 5.x, Fable, Mythos) accepts,
+/// changing only what that model rejects:
+/// - `disabled` is removed where it is rejected: Opus / Sonnet 5.5 and
+///   later, Fable and Mythos, and Opus 5 / Haiku 5.5 at `xhigh` or `max`
+///   (Sonnet 5 takes it at any effort, Opus 5 and Haiku 5.5 at `high` or
+///   lower);
+/// - `between_tools` is removed except on Sonnet 5.5 at `high` or lower;
+/// - `enabled` (a budget) becomes `adaptive` (except on Mythos Preview,
+///   which takes it) with every other key kept
+///   (`display`, `block_binding`), the budget becoming an
+///   `output_config.effort` when the client sent none;
+/// - `adaptive` loses any `budget_tokens`.
+///
+/// The effort is the client's `output_config.effort` (none: the model's
+/// default, never above `high`). Any other type, and other models' bodies,
+/// are left as is. Returns whether the body changed.
+pub(crate) fn normalize_passthrough_thinking(body: &mut Value, upstream_model: &str) -> bool {
+    if !matches!(
+        thinking_mode(upstream_model),
+        ThinkingMode::Adaptive {
+            thinks_by_default: true,
+            ..
+        }
+    ) {
+        return false;
+    }
+    let Some(m) = parse_claude_model(upstream_model) else {
+        return false;
+    };
+    let Some(o) = body.as_object_mut() else {
+        return false;
+    };
+    let deep = o
+        .get("output_config")
+        .and_then(|c| c.get("effort"))
+        .and_then(Value::as_str)
+        .is_some_and(|e| matches!(e.trim().to_ascii_lowercase().as_str(), "xhigh" | "max"));
+    let Some(t) = o.get_mut("thinking") else {
+        return false;
+    };
+    let budget = t.get("budget_tokens").and_then(Value::as_u64);
+    let ty = t.get("type").and_then(Value::as_str).map(str::to_string);
+    match ty.as_deref() {
+        Some("adaptive") => match t.as_object_mut() {
+            Some(a) => a.shift_remove("budget_tokens").is_some(),
+            None => false,
+        },
+        // Mythos Preview takes a budget as it is.
+        Some("enabled") if !(m.family == Some("mythos") && m.version.is_none()) => {
+            if let Some(a) = t.as_object_mut() {
+                a.shift_remove("budget_tokens");
+                a.insert("type".into(), json!("adaptive"));
+            }
+            let has_effort = o
+                .get("output_config")
+                .and_then(|c| c.get("effort"))
+                .is_some();
+            if !has_effort {
+                let effort = match budget_to_effort(budget.unwrap_or(4_096)) {
+                    "minimal" => "low",
+                    e => e,
+                };
+                match o.get_mut("output_config").and_then(Value::as_object_mut) {
+                    Some(oc) => {
+                        oc.insert("effort".into(), json!(effort));
+                    }
+                    None => {
+                        o.insert("output_config".into(), json!({"effort": effort}));
+                    }
+                }
+            }
+            true
+        }
+        Some("disabled") if rejects_disabled_thinking(&m, deep) => {
+            o.shift_remove("thinking");
+            true
+        }
+        Some("between_tools") if !accepts_between_tools(&m, deep) => {
+            o.shift_remove("thinking");
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Whether a model that thinks by default refuses `thinking: disabled` at
+/// a `deep` (`xhigh` / `max`) effort or not.
+fn rejects_disabled_thinking(m: &ClaudeModel, deep: bool) -> bool {
+    match (m.family, m.version) {
+        (Some("fable" | "mythos"), _) => true,
+        (_, Some((6.., _))) => true,
+        (Some("opus" | "sonnet"), Some((5, Some(minor)))) if minor >= 5 => true,
+        (Some("sonnet"), Some((5, _))) => false,
+        // Opus 5 and Haiku 5.5: only at the deepest efforts.
+        _ => deep,
+    }
+}
+
+/// Whether a model that thinks by default takes `thinking: between_tools`:
+/// Sonnet 5.5 at `high` or lower only.
+fn accepts_between_tools(m: &ClaudeModel, deep: bool) -> bool {
+    m.family == Some("sonnet") && m.version == Some((5, Some(5))) && !deep
+}
+
 /// Default `max_tokens` for an adaptive-thinking request: the model default,
 /// grown to fit the `xhigh` / `max` thinking it may do, up to the model's
-/// output limit.
+/// output limit. Models with a 128K output limit (Claude 5 and later) give
+/// `xhigh` 64K and `max` their whole limit, so the deepest efforts are not
+/// cut short by a default sized for 64K-output models.
 fn adaptive_default_max_tokens(effort: Option<&str>, upstream_model: &str) -> u64 {
     let (base, cap) = default_max_tokens_for_model(upstream_model);
+    let limit = |m: u64| cap.map_or(m, |c| m.min(c));
+    let wide = cap.is_some_and(|c| c >= 128_000);
     match effort {
+        Some("xhigh") if wide => limit(base.max(64_000)),
+        Some("max") if wide => limit(u64::MAX),
         Some(e @ ("xhigh" | "max")) => {
-            let m = base.max(effort_to_budget(e).saturating_add(THINKING_OUTPUT_HEADROOM));
-            cap.map_or(m, |c| m.min(c))
+            limit(base.max(effort_to_budget(e).saturating_add(THINKING_OUTPUT_HEADROOM)))
         }
         _ => base,
     }
@@ -784,9 +893,15 @@ fn default_max_tokens_for_model(upstream_model: &str) -> (u64, Option<u64>) {
         Some((3, Some(7))) => MODERN,
         Some((3, _)) => LEGACY,
         Some((4, None | Some(0) | Some(1))) if m.family == Some("opus") => OPUS_4_0,
+        Some((5.., _)) => CLAUDE_5_OUTPUT,
         Some(_) => MODERN,
     }
 }
+
+/// `(default max_tokens, output limit)` of Claude 5 and later (Opus, Sonnet,
+/// Haiku, Fable and versioned Mythos): the same default as Claude 4, with a
+/// 128K output limit.
+const CLAUDE_5_OUTPUT: (u64, Option<u64>) = (32_000, Some(128_000));
 
 /// Claude model families the id parser knows.
 const CLAUDE_FAMILIES: [&str; 6] = ["opus", "sonnet", "haiku", "instant", "fable", "mythos"];
@@ -928,6 +1043,9 @@ fn opaque_block_is_output(b: &Value) -> bool {
 #[derive(Default)]
 pub struct AnthropicDecoder {
     tools: HashMap<u64, String>,
+    /// Indexes of open `thinking` and `redacted_thinking` blocks: anything
+    /// streamed into one is the model still reasoning.
+    thinking: std::collections::HashSet<u64>,
 }
 
 impl Decoder for AnthropicDecoder {
@@ -983,6 +1101,7 @@ impl Decoder for AnthropicDecoder {
                         }
                     }
                     Some("thinking") => {
+                        self.thinking.insert(idx);
                         let t = b
                             .get("thinking")
                             .and_then(Value::as_str)
@@ -993,6 +1112,12 @@ impl Decoder for AnthropicDecoder {
                             });
                         }
                     }
+                    Some("redacted_thinking") => {
+                        self.thinking.insert(idx);
+                        if opaque_block_is_output(b) {
+                            out.push(StreamEvent::Progress);
+                        }
+                    }
                     _ if opaque_block_is_output(b) => out.push(StreamEvent::Progress),
                     _ => {}
                 }
@@ -1000,6 +1125,21 @@ impl Decoder for AnthropicDecoder {
             "content_block_delta" => {
                 let idx = v.get("index").and_then(Value::as_u64).unwrap_or(0);
                 let d = v.get("delta").unwrap_or(&Value::Null);
+                // Claude 5.6 streams its reasoning summary only once the
+                // reasoning ends; meanwhile it sends an empty `thinking_delta`
+                // about once a second (with `estimated_tokens` only under a
+                // beta). Any delta into an open thinking or redacted thinking
+                // block is the model working: real progress, so a long
+                // think is never taken for a stall. (A signature is judged
+                // on its own below: only a non-empty one is progress.)
+                let signature = d.get("type").and_then(Value::as_str) == Some("signature_delta");
+                if !signature
+                    && (self.thinking.contains(&idx)
+                        || d.get("estimated_tokens").is_some()
+                        || v.get("estimated_tokens").is_some())
+                {
+                    out.push(StreamEvent::Progress);
+                }
                 let s = |k: &str| {
                     d.get(k)
                         .and_then(Value::as_str)
@@ -1029,6 +1169,11 @@ impl Decoder for AnthropicDecoder {
                         out.push(StreamEvent::Progress)
                     }
                     _ => {}
+                }
+            }
+            "content_block_stop" => {
+                if let Some(idx) = v.get("index").and_then(Value::as_u64) {
+                    self.thinking.remove(&idx);
                 }
             }
             "message_delta" => {
@@ -1110,7 +1255,13 @@ pub fn decode_json(v: &Value) -> Vec<StreamEvent> {
 
 fn stop_out(r: &str) -> &str {
     match r {
-        "end_turn" | "tool_use" | "max_tokens" | "stop_sequence" | "refusal" => r,
+        "end_turn"
+        | "tool_use"
+        | "max_tokens"
+        | "stop_sequence"
+        | "refusal"
+        | "schema_enforcement_failed"
+        | "model_context_window_exceeded" => r,
         _ => "end_turn",
     }
 }
@@ -1660,12 +1811,13 @@ mod writer_tests {
             json!({"type": "message_delta", "delta": {"stop_reason": "max_tokens"},
                 "usage": {"output_tokens": 32000}}),
         ]);
-        // Each chunk comes with its own progress marker.
+        // Each chunk comes with its own progress marker, as does the empty
+        // thinking delta (the model is reasoning).
         assert_eq!(
             evs.iter()
                 .filter(|e| matches!(e, StreamEvent::Progress))
                 .count(),
-            2
+            3
         );
         let s = out(
             &mut AnthropicWriter::for_producer("m", ModelFamily::Claude),
@@ -1757,6 +1909,51 @@ mod writer_tests {
         assert!(decode_stream(&[delta("")]).is_empty());
     }
 
+    /// Claude 5.6 thinks before any summary: meanwhile it sends an empty
+    /// `thinking_delta` about once a second (`estimated_tokens` only under
+    /// a beta). Any delta into an open thinking block is progress; an empty
+    /// one outside any is not.
+    #[test]
+    fn thinking_keepalives_are_progress() {
+        let start = json!({"type": "message_start", "message": {"id": "m"}});
+        let block = json!({"type": "content_block_start", "index": 0,
+                           "content_block": {"type": "thinking", "thinking": ""}});
+        let bare = json!({"type": "content_block_delta", "index": 0,
+            "delta": {"type": "thinking_delta", "thinking": ""}});
+        let evs = decode_stream(&[start.clone(), block.clone(), bare.clone()]);
+        assert!(evs.contains(&StreamEvent::Progress), "{evs:?}");
+        // With the beta's `estimated_tokens` (any value) too.
+        for n in [0, 1200] {
+            let counted = json!({"type": "content_block_delta", "index": 0,
+                "delta": {"type": "thinking_delta", "thinking": "", "estimated_tokens": n}});
+            let evs = decode_stream(&[start.clone(), block.clone(), counted]);
+            assert!(evs.contains(&StreamEvent::Progress), "{evs:?}");
+        }
+        // No open thinking block (never started, or stopped): no progress.
+        let evs = decode_stream(&[start.clone(), bare.clone()]);
+        assert!(!evs.iter().any(StreamEvent::is_progress), "{evs:?}");
+        let stop = json!({"type": "content_block_stop", "index": 0});
+        let evs = decode_stream(&[start.clone(), block, stop, bare]);
+        assert!(!evs.iter().any(StreamEvent::is_progress), "{evs:?}");
+        // A `redacted_thinking` block carrying `estimated_tokens` parses, and
+        // what streams into it is progress.
+        let redacted = json!({"type": "content_block_start", "index": 1,
+            "content_block": {"type": "redacted_thinking", "data": "", "estimated_tokens": 40}});
+        let into = json!({"type": "content_block_delta", "index": 1,
+            "delta": {"type": "thinking_delta", "thinking": ""}});
+        let evs = decode_stream(&[start.clone(), redacted.clone()]);
+        assert!(!evs.iter().any(StreamEvent::is_progress), "{evs:?}");
+        let evs = decode_stream(&[start.clone(), redacted, into]);
+        assert!(evs.contains(&StreamEvent::Progress), "{evs:?}");
+        // The rest of the stream decodes as before.
+        let sig = json!({"type": "content_block_delta", "index": 0,
+            "delta": {"type": "signature_delta", "signature": "s"}});
+        let evs = decode_stream(&[start, sig]);
+        assert!(evs.contains(&StreamEvent::SignatureDelta {
+            signature: "s".into()
+        }));
+    }
+
     #[test]
     fn refusal_stop_is_progress_in_stream_and_json() {
         let evs = decode_stream(&[
@@ -1784,6 +1981,7 @@ mod max_tokens_tests {
         let c35 = (8_192, Some(8_192));
         let opus40 = (32_000, Some(32_000));
         let modern = (32_000, Some(64_000));
+        let claude5 = (32_000, Some(128_000));
         let unknown = (8_192, None);
         let cases = [
             ("claude-2", legacy),
@@ -1813,10 +2011,19 @@ mod max_tokens_tests {
             ("claude-opus-4-5", modern),
             ("claude-opus-4-6", modern),
             ("claude-opus-4-7", modern),
-            ("claude-opus-5-5", modern),
-            ("claude-sonnet-5-5", modern),
-            ("claude-fable-5-1", modern),
-            ("claude-mythos-5", modern),
+            ("claude-opus-5-5", claude5),
+            ("claude-sonnet-5-5", claude5),
+            ("claude-fable-5-1", claude5),
+            ("claude-mythos-5", claude5),
+            ("claude-opus-5-6", claude5),
+            ("claude-sonnet-5-6", claude5),
+            ("claude-opus-5", claude5),
+            ("claude-sonnet-5", claude5),
+            ("claude-haiku-5-5", claude5),
+            ("claude-fable-5-2", claude5),
+            ("anthropic/claude-opus-5.6", claude5),
+            ("us.anthropic.claude-sonnet-5-6-v1:0", claude5),
+            ("claude-opus-4-8", modern),
             ("claude-mythos-preview", modern),
             ("claude-fable", modern),
             ("anthropic/claude-opus-4-6", modern),
@@ -1944,6 +2151,264 @@ mod max_tokens_tests {
     }
 
     #[test]
+    fn claude_5_defaults_grow_to_the_128k_output_limit() {
+        for model in ["claude-opus-5-6", "claude-sonnet-5-6", "claude-opus-5-5"] {
+            // `none` on a model that thinks anyway is the low effort.
+            for (e, want_max, want_effort) in [
+                ("none", 32_000, "low"),
+                ("medium", 32_000, "medium"),
+                ("xhigh", 64_000, "xhigh"),
+                ("max", 128_000, "max"),
+            ] {
+                let v = build_request(&req(None, effort(e)), model);
+                assert_eq!(v["max_tokens"], want_max, "{model} {e}: {v}");
+                assert_eq!(v["output_config"]["effort"], want_effort, "{model} {e}");
+                assert!(
+                    v.pointer("/thinking/type").is_none_or(|t| t == "adaptive"),
+                    "{model} {e}: {v}"
+                );
+            }
+            // No thinking asked for: the base default.
+            assert_eq!(build_request(&req(None, None), model)["max_tokens"], 32_000);
+            // A client cap is kept, even above the limit.
+            let v = build_request(&req(Some(200_000), effort("max")), model);
+            assert_eq!(v["max_tokens"], 200_000, "{model}");
+        }
+        // Claude 4.8 stays on the 64K limit.
+        assert_eq!(
+            default_max_tokens_for_model("claude-opus-4-8"),
+            (32_000, Some(64_000))
+        );
+        for (e, want) in [("medium", 32_000), ("xhigh", 40_192), ("max", 40_192)] {
+            let v = build_request(&req(None, effort(e)), "claude-opus-4-8");
+            assert_eq!(v["max_tokens"], want, "4.8 {e}");
+        }
+        // Budget-thinking math is unchanged.
+        assert_eq!(
+            limits(
+                &req(None, Some(json!({"budget_tokens": 60_000}))),
+                "claude-sonnet-4-5"
+            ),
+            (json!(64_000), json!(60_000))
+        );
+    }
+
+    /// Claude 5.5 / 5.6 reject `thinking: disabled`, `between_tools` and
+    /// `budget_tokens`: no translated request ever carries one, whatever
+    /// the client asked for, and a tool turn that lost its thinking keeps
+    /// the effort alone.
+    #[test]
+    fn always_thinking_models_never_get_disabled_thinking_or_a_budget() {
+        let forbidden = |v: &Value| {
+            let t = v.to_string();
+            t.contains("disabled") || t.contains("budget_tokens") || t.contains("between_tools")
+        };
+        let asks = [
+            None,
+            effort("none"),
+            effort("low"),
+            effort("max"),
+            Some(json!({"budget_tokens": 9_000})),
+            Some(json!({"budget_tokens": 0})),
+            Some(json!({"adaptive": true})),
+            Some(json!({"budget_tokens": 9_000, "effort": "high"})),
+        ];
+        for model in ["claude-opus-5-6", "claude-sonnet-5-6"] {
+            for t in &asks {
+                let v = build_request(&req(None, t.clone()), model);
+                assert!(!forbidden(&v), "{model} {t:?}: {v}");
+                assert!(
+                    v.get("thinking").is_none() || v["thinking"]["type"] == "adaptive",
+                    "{model} {t:?}: {v}"
+                );
+            }
+            // `none` is the lowest effort, never thinking turned off.
+            let v = build_request(&req(None, effort("none")), model);
+            assert!(v.get("thinking").is_none(), "{v}");
+            assert_eq!(v["output_config"], json!({"effort": "low"}));
+            // An Anthropic client's `disabled` sends no thinking at all.
+            let mut r = super::super::parse_request(
+                ApiDialect::AnthropicMessages,
+                &json!({"model": model, "max_tokens": 100,
+                        "thinking": {"type": "disabled"},
+                        "messages": [{"role": "user", "content": "q"}]}),
+            )
+            .unwrap();
+            r.origin = Some(ApiDialect::AnthropicMessages);
+            let v = build_request(&r, model);
+            assert!(
+                !forbidden(&v) && v.get("thinking").is_none(),
+                "{model}: {v}"
+            );
+            // A tool turn whose thinking was stripped: adaptive and its effort.
+            for t in [effort("high"), Some(json!({"budget_tokens": 9_000}))] {
+                let mut r = req(None, t.clone());
+                r.messages.push(CanonMessage {
+                    role: Role::Assistant,
+                    content: vec![ContentPart::ToolUse {
+                        id: "t1".into(),
+                        name: "f".into(),
+                        input: json!({}),
+                        signature: None,
+                    }],
+                });
+                r.messages.push(CanonMessage {
+                    role: Role::User,
+                    content: vec![ContentPart::ToolResult {
+                        tool_use_id: "t1".into(),
+                        content: "ok".into(),
+                        is_error: false,
+                    }],
+                });
+                let v = build_request(&r, model);
+                assert_eq!(
+                    v["thinking"],
+                    json!({"type": "adaptive"}),
+                    "{model} {t:?}: {v}"
+                );
+                assert!(
+                    v["output_config"]["effort"].is_string(),
+                    "{model} {t:?}: {v}"
+                );
+                assert!(!forbidden(&v), "{model} {t:?}: {v}");
+            }
+        }
+    }
+
+    #[test]
+    fn passthrough_thinking_is_made_acceptable_to_always_thinking_models() {
+        let run = |model: &str, body: Value| {
+            let mut b = body;
+            let changed = normalize_passthrough_thinking(&mut b, model);
+            (changed, b)
+        };
+        let disabled = |effort: Option<&str>| {
+            let mut b = json!({"thinking": {"type": "disabled"}});
+            if let Some(e) = effort {
+                b["output_config"] = json!({"effort": e});
+            }
+            b
+        };
+        // `disabled`: removed only where the model refuses it, the client's
+        // effort kept.
+        for (model, effort, removed) in [
+            ("claude-opus-5-6", None, true),
+            ("claude-sonnet-5-6", Some("low"), true),
+            ("claude-opus-5-5", None, true),
+            ("claude-sonnet-5-5", Some("low"), true),
+            ("claude-fable-5-2", None, true),
+            ("claude-mythos-5", None, true),
+            ("claude-opus-5", Some("high"), false),
+            ("claude-opus-5", None, false),
+            ("claude-opus-5", Some("xhigh"), true),
+            ("claude-opus-5", Some("max"), true),
+            ("claude-haiku-5-5", Some("medium"), false),
+            ("claude-haiku-5-5", Some("max"), true),
+            ("claude-sonnet-5", Some("max"), false),
+            ("claude-sonnet-5", None, false),
+        ] {
+            let (c, b) = run(model, disabled(effort));
+            assert_eq!(c, removed, "{model} {effort:?}");
+            assert_eq!(
+                b.get("thinking").is_none(),
+                removed,
+                "{model} {effort:?}: {b}"
+            );
+            if let Some(e) = effort {
+                assert_eq!(b["output_config"]["effort"], e, "{model}");
+            }
+        }
+        // `between_tools`: Sonnet 5.5 at `high` or lower only.
+        let between = |effort: &str| json!({"thinking": {"type": "between_tools"}, "output_config": {"effort": effort}});
+        for (model, effort, kept) in [
+            ("claude-sonnet-5-5", "high", true),
+            ("claude-sonnet-5-5", "low", true),
+            ("claude-sonnet-5-5", "max", false),
+            ("claude-sonnet-5-6", "low", false),
+            ("claude-opus-5-6", "low", false),
+            ("claude-opus-5-5", "high", false),
+        ] {
+            let (c, b) = run(model, between(effort));
+            assert_eq!(c, !kept, "{model} {effort}");
+            assert_eq!(b.get("thinking").is_some(), kept, "{model} {effort}: {b}");
+            assert_eq!(b["output_config"]["effort"], effort);
+        }
+        for model in ["claude-opus-5-6", "claude-sonnet-5-6"] {
+            // A budget becomes adaptive thinking at the budget's effort,
+            // keeping `display` and `block_binding`.
+            let (c, b) = run(
+                model,
+                json!({"thinking": {"type": "enabled", "budget_tokens": 16_000,
+                       "display": "summarized",
+                       "block_binding": {"prefix_mismatch_behavior": "drop_block"}}}),
+            );
+            assert!(c);
+            assert_eq!(
+                b,
+                json!({"thinking": {"type": "adaptive", "display": "summarized",
+                        "block_binding": {"prefix_mismatch_behavior": "drop_block"}},
+                       "output_config": {"effort": "high"}}),
+                "{model}"
+            );
+            let (_, b) = run(
+                model,
+                json!({"thinking": {"type": "enabled", "budget_tokens": 1_024}}),
+            );
+            assert_eq!(b["output_config"], json!({"effort": "low"}));
+            // ... keeping an effort (and other keys) the client sent.
+            let (_, b) = run(
+                model,
+                json!({"thinking": {"type": "enabled", "budget_tokens": 16_000},
+                       "output_config": {"effort": "max", "format": {"type": "json_schema"}}}),
+            );
+            assert_eq!(
+                b,
+                json!({"thinking": {"type": "adaptive"},
+                       "output_config": {"effort": "max", "format": {"type": "json_schema"}}})
+            );
+            // An adaptive one loses a budget, nothing else.
+            let (c, b) = run(
+                model,
+                json!({"thinking": {"type": "adaptive", "budget_tokens": 5_000,
+                                    "display": "summarized"}}),
+            );
+            assert!(c);
+            assert_eq!(
+                b,
+                json!({"thinking": {"type": "adaptive", "display": "summarized"}})
+            );
+            // Already fine, or a type the router does not know: untouched.
+            for ok in [
+                json!({"thinking": {"type": "adaptive", "display": "omitted"},
+                       "output_config": {"effort": "high"}}),
+                json!({"thinking": {"type": "adaptive", "display": "titles"}}),
+                json!({"thinking": {"type": "future_type"}}),
+                json!({"max_tokens": 5}),
+            ] {
+                assert_eq!(run(model, ok.clone()), (false, ok), "{model}");
+            }
+        }
+        // Mythos Preview keeps a budget.
+        let budget = json!({"thinking": {"type": "enabled", "budget_tokens": 9_000}});
+        assert_eq!(
+            run("claude-mythos-preview", budget.clone()),
+            (false, budget)
+        );
+        // Models that may have thinking off keep the client's thinking.
+        for model in ["claude-opus-4-6", "claude-sonnet-4-5", "glm-5"] {
+            for t in [
+                json!({"type": "disabled"}),
+                json!({"type": "enabled", "budget_tokens": 9_000}),
+                json!({"type": "between_tools"}),
+            ] {
+                let mut b = json!({"thinking": t.clone()});
+                assert!(!normalize_passthrough_thinking(&mut b, model), "{model}");
+                assert_eq!(b, json!({"thinking": t}));
+            }
+        }
+    }
+
+    #[test]
     fn explicit_max_tokens_is_kept_with_its_budget() {
         for stream in [true, false] {
             let mut r = req(Some(1_000), effort("xhigh"));
@@ -2054,19 +2519,25 @@ mod max_tokens_tests {
             (" High ", "high"),
         ];
         for model in [
+            "claude-opus-5-6",
+            "claude-sonnet-5-6",
             "claude-opus-5-5",
             "claude-sonnet-5-5",
             "claude-opus-4-7",
+            "claude-opus-4-8",
             "claude-fable-5-1",
         ] {
+            // 128K-output models give `xhigh` 64K and `max` the whole limit.
+            let claude5 = model.contains("-5-");
             for (from, to) in cases {
                 let (m, t, oc) = adaptive(&req(None, effort(from)), model);
                 assert_eq!(t, ty, "{model} {from}");
                 assert_eq!(oc, json!({"effort": to}), "{model} {from}");
-                let want = if matches!(to, "xhigh" | "max") {
-                    40_192
-                } else {
-                    32_000
+                let want = match to {
+                    "xhigh" if claude5 => 64_000,
+                    "max" if claude5 => 128_000,
+                    "xhigh" | "max" => 40_192,
+                    _ => 32_000,
                 };
                 assert_eq!(m, json!(want), "{model} {from}");
             }
@@ -2192,12 +2663,22 @@ mod max_tokens_tests {
                 is_error: false,
             }],
         });
-        // Claude 5.x thinks anyway: no `thinking`, but `xhigh` stays, with
-        // the room an `xhigh` default gets.
+        // Claude 5.x thinks anyway: its thinking and `xhigh` stay, with the
+        // room an `xhigh` default gets.
         let v = build_request(&r, "claude-opus-5-5");
-        assert!(v.get("thinking").is_none(), "{v}");
+        assert_eq!(v["thinking"], json!({"type": "adaptive"}), "{v}");
         assert_eq!(v["output_config"], json!({"effort": "xhigh"}), "{v}");
-        assert_eq!(v["max_tokens"], 40_192);
+        assert_eq!(v["max_tokens"], 64_000);
+        // ... and so does a `display` it asked for.
+        let mut shown = r.clone();
+        shown.thinking = Some(json!({"adaptive": true, "effort": "high", "display": "summarized"}));
+        let v = build_request(&shown, "claude-opus-5-6");
+        assert_eq!(
+            v["thinking"],
+            json!({"type": "adaptive", "display": "summarized"}),
+            "{v}"
+        );
+        assert_eq!(v["output_config"], json!({"effort": "high"}), "{v}");
         // Budget and 4.6/4.7 adaptive models send neither.
         for model in ["claude-sonnet-4-5", "claude-opus-4-7", "claude-opus-4-6"] {
             let v = build_request(&r, model);
@@ -2205,10 +2686,10 @@ mod max_tokens_tests {
             assert!(v.get("output_config").is_none(), "{model}: {v}");
             assert_eq!(v["max_tokens"], 32_000, "{model}");
         }
-        // Adaptive with no effort of its own drops to off on 5.x too.
+        // Adaptive with no effort of its own stays as asked on 5.x.
         r.thinking = Some(json!({"adaptive": true}));
         let v = build_request(&r, "claude-opus-5-5");
-        assert!(v.get("thinking").is_none(), "{v}");
+        assert_eq!(v["thinking"], json!({"type": "adaptive"}), "{v}");
         assert!(v.get("output_config").is_none(), "{v}");
         // A client cap is kept.
         let mut capped = r.clone();
@@ -2275,11 +2756,12 @@ mod max_tokens_tests {
             assert_eq!(v["output_config"]["effort"], "low", "{model}: {v}");
             assert_eq!(v["max_tokens"], 32_000, "{model}");
         }
-        // An explicit effort on the same turn is kept the same way.
+        // An explicit effort on the same turn keeps its adaptive thinking
+        // (the model thinks anyway) and its effort.
         for e in ["low", "medium", "high"] {
             r.thinking = effort(e);
             let v = build_request(&r, "claude-opus-5-5");
-            assert!(v.get("thinking").is_none(), "{e}: {v}");
+            assert_eq!(v["thinking"], json!({"type": "adaptive"}), "{e}: {v}");
             assert_eq!(v["output_config"], json!({"effort": e}), "{v}");
         }
     }
@@ -2371,7 +2853,7 @@ mod max_tokens_tests {
             v["output_config"],
             json!({"effort": "max", "format": {"type": "json_schema"}})
         );
-        assert_eq!(v["max_tokens"], 40_192);
+        assert_eq!(v["max_tokens"], 128_000);
         // Without an effort, `format` still travels on its own.
         let mut r = parse(base(json!({
             "output_config": {"format": {"type": "json_schema"}}

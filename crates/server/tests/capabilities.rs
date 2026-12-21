@@ -331,6 +331,9 @@ async fn open_data_plane_answers_with_no_store() {
             // OpenAI chat API tier says nothing either way.
             "speeds": ["standard", "fast"],
             "default_speed": "standard",
+            // No account lists efforts: the built-in Claude 5.5 ladder.
+            "efforts": ["low", "medium", "high", "xhigh", "max"],
+            "default_effort": "medium",
             "input": {
                 "modalities": ["text", "image"],
                 "limits": {"inline_max_bytes": 50331648},
@@ -817,6 +820,11 @@ async fn body_holds_no_secrets_or_account_identity() {
             want.push("input");
         }
         want.extend(["recommended_harnesses", "tier_kinds", "wires"]);
+        // A known Claude model lists its built-in effort ladder and default.
+        if m.get("efforts").is_some() {
+            want.extend(["default_effort", "efforts"]);
+            want.sort();
+        }
         assert_eq!(keys(m), want);
         // Kinds only: never a provider or account name.
         for k in m["tier_kinds"].as_array().unwrap() {

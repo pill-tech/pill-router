@@ -1120,6 +1120,9 @@ pub fn assemble(a: &Assembled, model: &str) -> Value {
     // `incomplete_details.reason`, so the two always go together.
     let incomplete_reason = match a.stop.as_deref() {
         Some("max_tokens") => Some("max_output_tokens"),
+        // Output that cannot be used as is (see `output_unusable`): the
+        // closest documented reason, so clients treat it as cut off.
+        Some(r) if super::output_unusable(r) => Some("max_output_tokens"),
         // A policy refusal is how OpenAI reports a blocked answer.
         Some("refusal") => Some("content_filter"),
         _ => None,
@@ -1162,6 +1165,7 @@ pub struct ResponsesWriter {
     acc: Assembled,
     /// Forward `encrypted_content` only for OpenAI-produced reasoning.
     keep_signatures: bool,
+    keepalive: super::Keepalive,
 }
 
 impl ResponsesWriter {
@@ -1177,7 +1181,15 @@ impl ResponsesWriter {
             open_call: None,
             acc: Assembled::default(),
             keep_signatures: true,
+            keepalive: super::Keepalive::default(),
         }
+    }
+
+    /// Keepalive comments at most every `every` (tests shorten it).
+    #[cfg(test)]
+    pub(crate) fn with_keepalive_every(mut self, every: std::time::Duration) -> Self {
+        self.keepalive = super::Keepalive::every(every);
+        self
     }
 
     /// Writer for a response produced by `producer`.
@@ -1395,12 +1407,15 @@ impl Writer for ResponsesWriter {
                 ));
                 self.output_index += 1;
             }
-            StreamEvent::Usage { .. } | StreamEvent::Stop { .. } | StreamEvent::Progress => {}
+            StreamEvent::Usage { .. } | StreamEvent::Stop { .. } => {}
+            // Upstream still working (a silent think): keep the stream alive.
+            StreamEvent::Progress => self.keepalive.on_progress(&mut out),
             StreamEvent::Error { kind, message } => {
                 let code = super::in_band_error_type(*kind, "upstream_error");
                 out.push(self.ev("error", json!({"code": code, "message": message})));
             }
         }
+        self.keepalive.wrote(&out);
         out
     }
 

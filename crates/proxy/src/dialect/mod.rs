@@ -292,13 +292,89 @@ pub fn assembled_for_producer(
     a
 }
 
-/// Render an already-reduced response for `client`.
+/// How often a translated stream gets an SSE comment while the upstream only
+/// sends keepalives (a long silent think), so a client's read timeout does
+/// not fire.
+pub(crate) const KEEPALIVE_EVERY: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// The SSE comment a translated stream sends to stay alive: no event, so
+/// clients ignore it (never an empty data frame).
+pub(crate) const KEEPALIVE_COMMENT: &[u8] = b": keepalive\n\n";
+
+/// When a translated writer last wrote, for its keepalive comments.
+#[derive(Debug, Clone)]
+pub(crate) struct Keepalive {
+    last: std::time::Instant,
+    every: std::time::Duration,
+}
+
+impl Default for Keepalive {
+    fn default() -> Self {
+        Self::every(KEEPALIVE_EVERY)
+    }
+}
+
+impl Keepalive {
+    pub(crate) fn every(every: std::time::Duration) -> Self {
+        Self {
+            last: std::time::Instant::now(),
+            every,
+        }
+    }
+
+    /// After a write: bytes went out now.
+    pub(crate) fn wrote(&mut self, out: &[Bytes]) {
+        if !out.is_empty() {
+            self.last = std::time::Instant::now();
+        }
+    }
+
+    /// On upstream progress with nothing to write: a comment when the
+    /// stream has been quiet for the interval.
+    pub(crate) fn on_progress(&mut self, out: &mut Vec<Bytes>) {
+        if self.last.elapsed() >= self.every {
+            out.push(Bytes::from_static(KEEPALIVE_COMMENT));
+        }
+    }
+}
+
+/// Render an already-reduced response for `client`. An OpenAI-wire reply
+/// that never matched its schema (Claude `schema_enforcement_failed`)
+/// carries no tool calls: they may not match theirs, and these wires have
+/// no stop reason that tells a client not to run them. (An Anthropic client
+/// gets the stop reason itself; a stream has sent them already; a reply cut
+/// off by its context window keeps them, as one cut off at `max_tokens`
+/// does.)
 pub fn assemble_parts(client: ApiDialect, model: &str, a: &Assembled) -> Value {
+    let unusable = a.stop.as_deref() == Some("schema_enforcement_failed");
+    let without_calls = |a: &Assembled| {
+        let mut a = a.clone();
+        a.parts.retain(|p| !matches!(p, OutPart::ToolCall { .. }));
+        a
+    };
     match client {
         ApiDialect::AnthropicMessages => anthropic::assemble(a, model),
+        ApiDialect::OpenaiResponses if unusable => {
+            openai_responses::assemble(&without_calls(a), model)
+        }
         ApiDialect::OpenaiResponses => openai_responses::assemble(a, model),
+        ApiDialect::OpenaiChat | ApiDialect::GeminiNative if unusable => {
+            openai_chat::assemble(&without_calls(a), model)
+        }
         ApiDialect::OpenaiChat | ApiDialect::GeminiNative => openai_chat::assemble(a, model),
     }
+}
+
+/// Whether a (normalized) stop reason says the output cannot be used as is:
+/// Claude's `schema_enforcement_failed` ("the output never matched your
+/// schema: discard it and don't run its tool calls") and
+/// `model_context_window_exceeded` (cut off by the context window). OpenAI
+/// wires report both as truncated output.
+pub(crate) fn output_unusable(stop: &str) -> bool {
+    matches!(
+        stop,
+        "schema_enforcement_failed" | "model_context_window_exceeded"
+    )
 }
 
 /// Client-dialect error body.
@@ -2272,6 +2348,193 @@ pub(crate) fn parse_args(s: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Claude's `schema_enforcement_failed` and `model_context_window_exceeded`
+    /// stops pass `norm_stop` as is, and every client writer puts a value its
+    /// wire documents on them: Anthropic keeps them, Chat Completions says
+    /// `length`, Responses is `incomplete` for `max_output_tokens`, and a
+    /// Gemini client (never a client wire here) gets the Chat Completions
+    /// form. A non-streamed OpenAI-wire reply drops its tool calls on a
+    /// schema miss only.
+    #[test]
+    fn unusable_output_stops_read_as_truncated_on_every_wire() {
+        for reason in ["schema_enforcement_failed", "model_context_window_exceeded"] {
+            check_unusable_stop(reason);
+        }
+    }
+
+    /// A translated Chat / Responses stream gets an SSE comment (never a
+    /// data frame) when the upstream only sends keepalives for the keepalive
+    /// interval; with output flowing, none.
+    #[test]
+    fn translated_streams_send_keepalive_comments_during_a_silent_think() {
+        use std::time::Duration;
+        let think = [
+            StreamEvent::MessageStart {
+                id: Some("m1".into()),
+                model: None,
+            },
+            StreamEvent::Progress,
+            StreamEvent::Progress,
+            StreamEvent::Progress,
+            StreamEvent::SignatureDelta {
+                signature: "s".into(),
+            },
+            StreamEvent::TextDelta { text: "ok".into() },
+            StreamEvent::Stop {
+                reason: "end_turn".into(),
+            },
+        ];
+        let run = |mut w: Box<dyn Writer>| -> Vec<Bytes> {
+            let mut out: Vec<Bytes> = think.iter().flat_map(|e| w.write(e)).collect();
+            out.extend(w.finish());
+            out
+        };
+        let check = |bytes: &[Bytes], want_comments: bool| {
+            let text: String = bytes.iter().map(|b| String::from_utf8_lossy(b)).collect();
+            let comments = text.matches(": keepalive\n\n").count();
+            if want_comments {
+                assert_eq!(comments, 3, "{text}");
+            } else {
+                assert_eq!(comments, 0, "{text}");
+            }
+            // Every data line is whole JSON (or `[DONE]`); no comment inside one.
+            for line in text.lines().filter_map(|l| l.strip_prefix("data: ")) {
+                assert!(
+                    line == "[DONE]" || serde_json::from_str::<Value>(line).is_ok(),
+                    "{line}"
+                );
+            }
+            assert!(text.contains("ok"), "{text}");
+        };
+        let zero = Duration::ZERO;
+        check(
+            &run(Box::new(
+                openai_chat::ChatWriter::new("m").with_keepalive_every(zero),
+            )),
+            true,
+        );
+        check(
+            &run(Box::new(
+                openai_responses::ResponsesWriter::new("m").with_keepalive_every(zero),
+            )),
+            true,
+        );
+        // The default interval: a quick think sends none.
+        check(&run(writer_for(ApiDialect::OpenaiChat, "m")), false);
+        check(&run(writer_for(ApiDialect::OpenaiResponses, "m")), false);
+    }
+
+    fn check_unusable_stop(r: &str) {
+        assert_eq!(norm_stop(r), r);
+        let drops_calls = r == "schema_enforcement_failed";
+        let events = |tool: bool| {
+            let mut evs = vec![
+                StreamEvent::MessageStart {
+                    id: Some("m1".into()),
+                    model: None,
+                },
+                StreamEvent::TextDelta {
+                    text: "{\"a\":".into(),
+                },
+            ];
+            if tool {
+                evs.push(StreamEvent::ToolCallStart {
+                    id: "t1".into(),
+                    name: "f".into(),
+                });
+                evs.push(StreamEvent::ToolCallDelta {
+                    id: "t1".into(),
+                    arguments: "{".into(),
+                });
+            }
+            evs.push(StreamEvent::Stop { reason: r.into() });
+            evs
+        };
+        let stream = |client: ApiDialect, evs: &[StreamEvent]| -> Vec<Value> {
+            let mut w = writer_for(client, "m");
+            let mut bytes: Vec<Bytes> = evs.iter().flat_map(|e| w.write(e)).collect();
+            bytes.extend(w.finish());
+            bytes
+                .iter()
+                .flat_map(|b| {
+                    String::from_utf8_lossy(b)
+                        .lines()
+                        .filter_map(|l| l.strip_prefix("data: "))
+                        .filter_map(|d| serde_json::from_str::<Value>(d).ok())
+                        .collect::<Vec<_>>()
+                })
+                .collect()
+        };
+        for tool in [false, true] {
+            let evs = events(tool);
+            // Anthropic: its own documented value, tool calls as sent.
+            let a = assemble(ApiDialect::AnthropicMessages, "m", &evs);
+            assert_eq!(a["stop_reason"], r, "{a}");
+            let tool_uses = a["content"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|b| b["type"] == "tool_use")
+                .count();
+            assert_eq!(tool_uses, usize::from(tool), "{a}");
+            let frames = stream(ApiDialect::AnthropicMessages, &evs);
+            assert!(
+                frames
+                    .iter()
+                    .any(|f| f["type"] == "message_delta" && f["delta"]["stop_reason"] == r),
+                "{frames:?}"
+            );
+            // Chat Completions (and Gemini, which falls back to it): `length`,
+            // and no tool calls in a non-streamed reply.
+            for client in [ApiDialect::OpenaiChat, ApiDialect::GeminiNative] {
+                let c = assemble(client, "m", &evs);
+                assert_eq!(c["choices"][0]["finish_reason"], "length", "{c}");
+                let calls = c["choices"][0]["message"]
+                    .get("tool_calls")
+                    .and_then(Value::as_array)
+                    .map_or(0, Vec::len);
+                assert_eq!(calls, usize::from(tool && !drops_calls), "{c}");
+                let frames = stream(client, &evs);
+                let reasons: Vec<&Value> = frames
+                    .iter()
+                    .filter_map(|f| f.pointer("/choices/0/finish_reason"))
+                    .filter(|r| !r.is_null())
+                    .collect();
+                assert_eq!(reasons, vec![&json!("length")], "{frames:?}");
+            }
+            // Responses: incomplete for `max_output_tokens`, no function calls.
+            let resp = assemble(ApiDialect::OpenaiResponses, "m", &evs);
+            assert_eq!(resp["status"], "incomplete", "{resp}");
+            assert_eq!(
+                resp["incomplete_details"],
+                json!({"reason": "max_output_tokens"})
+            );
+            let calls = resp["output"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|i| i["type"] == "function_call")
+                .count();
+            assert_eq!(calls, usize::from(tool && !drops_calls), "{resp}");
+            let frames = stream(ApiDialect::OpenaiResponses, &evs);
+            let last = frames.last().expect("frames");
+            assert_eq!(last["type"], "response.incomplete", "{last}");
+            assert_eq!(
+                last["response"]["incomplete_details"]["reason"],
+                "max_output_tokens"
+            );
+        }
+        // Other stops keep their tool calls.
+        let mut evs = events(true);
+        evs.pop();
+        evs.push(StreamEvent::Stop {
+            reason: "tool_use".into(),
+        });
+        let c = assemble(ApiDialect::OpenaiChat, "m", &evs);
+        assert_eq!(c["choices"][0]["finish_reason"], "tool_calls", "{c}");
+        assert!(output_unusable(r) && !output_unusable("max_tokens"));
+    }
 
     /// A same-origin Responses rebuild (a provider whose rewrite rebuilds
     /// the body) sends the client's `store` as passthrough would: its value

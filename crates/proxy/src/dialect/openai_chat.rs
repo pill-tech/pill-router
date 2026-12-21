@@ -788,6 +788,12 @@ fn finish_reason(stop: Option<&str>, saw_tool: bool) -> &'static str {
         Some("max_tokens") => "length",
         Some("tool_use") => "tool_calls",
         Some("refusal") => "content_filter",
+        // Output that cannot be used as is: Claude's `schema_enforcement_failed`
+        // (never matched the schema: discard it, run none of its tool calls)
+        // and `model_context_window_exceeded` (cut off). `length` is the
+        // closest Chat Completions value that says so (SDK parse helpers
+        // refuse it), even after a tool call.
+        Some(r) if super::output_unusable(r) => "length",
         _ if saw_tool => "tool_calls",
         _ => "stop",
     }
@@ -812,6 +818,7 @@ pub struct ChatWriter {
     tool_index: HashMap<String, usize>,
     usage: Usage,
     stop: Option<String>,
+    keepalive: super::Keepalive,
 }
 
 impl ChatWriter {
@@ -824,7 +831,15 @@ impl ChatWriter {
             tool_index: HashMap::new(),
             usage: Usage::default(),
             stop: None,
+            keepalive: super::Keepalive::default(),
         }
+    }
+
+    /// Keepalive comments at most every `every` (tests shorten it).
+    #[cfg(test)]
+    pub(crate) fn with_keepalive_every(mut self, every: std::time::Duration) -> Self {
+        self.keepalive = super::Keepalive::every(every);
+        self
     }
 
     fn chunk(&self, delta: Value, finish: Option<&str>) -> Bytes {
@@ -860,8 +875,10 @@ impl Writer for ChatWriter {
                 self.ensure_started(&mut out);
                 out.push(self.chunk(json!({"refusal": text}), None));
             }
+            // Upstream still working (a silent think): keep the stream alive.
+            StreamEvent::Progress => self.keepalive.on_progress(&mut out),
             // Opaque Responses items have no Chat Completions form.
-            StreamEvent::Progress | StreamEvent::RawItem { .. } => {}
+            StreamEvent::RawItem { .. } => {}
             StreamEvent::SignatureDelta { .. }
             | StreamEvent::Usage { .. }
             | StreamEvent::Stop { .. } => {
@@ -905,6 +922,7 @@ impl Writer for ChatWriter {
                 ));
             }
         }
+        self.keepalive.wrote(&out);
         out
     }
 

@@ -61,7 +61,7 @@ pub const ANTHROPIC_OAUTH_BETA: &str = "oauth-2025-04-20";
 /// `user-agent` sent to Anthropic's OAuth endpoints. The usage endpoint only
 /// reports banked resets (`cedar_ember`) to the Claude CLI surface; any other
 /// agent gets `{"eligible": false, "ineligible_reason": "surface"}`.
-pub const ANTHROPIC_CLI_USER_AGENT: &str = "claude-cli/2.1.337 (external, cli)";
+pub const ANTHROPIC_CLI_USER_AGENT: &str = "claude-cli/2.1.354 (external, cli)";
 
 /// The `user-agent` for Anthropic's OAuth endpoints: the configured
 /// `pollers.anthropic_user_agent` when set and non-blank, else

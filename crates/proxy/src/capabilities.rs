@@ -379,7 +379,9 @@ pub fn route_efforts(
 /// 3. the effort ladders the route's enabled API providers named in a
 ///    recently verified clamp retry (see
 ///    [`EffortClampMemo`](crate::state::EffortClampMemo)), learned under
-///    `config_rev`, with no default.
+///    `config_rev`, with no default;
+/// 4. the built-in ladder of a known Claude model the route or its tiers
+///    name (see [`builtin_claude_efforts`]), with its default.
 ///
 /// An explicit `default_effort` applies to any of them when listed.
 pub fn route_efforts_at(
@@ -389,35 +391,43 @@ pub fn route_efforts_at(
     config_rev: u64,
 ) -> (Vec<String>, Option<String>) {
     let now = state.router.now();
+    let mut ids: Vec<&str> = vec![m.model.as_str()];
+    for t in &m.tiers {
+        match &t.target {
+            TierTarget::SubscriptionPool {
+                harness_model: Some(h),
+                ..
+            } => ids.push(h.as_str()),
+            TierTarget::SubscriptionPool { .. } => {}
+            TierTarget::ApiProviderPool { providers } => {
+                ids.extend(
+                    providers
+                        .iter()
+                        .filter_map(|id| cfg.api_provider(id))
+                        .map(|p| p.upstream_model(&m.model)),
+                );
+            }
+        }
+    }
     let (mut efforts, mut default_effort) = if !m.efforts.is_empty() {
         (
             pill_router_core::catalog::normalize_efforts(m.efforts.iter().cloned()),
             None,
         )
     } else {
-        let mut ids: Vec<&str> = vec![m.model.as_str()];
-        for t in &m.tiers {
-            match &t.target {
-                TierTarget::SubscriptionPool {
-                    harness_model: Some(h),
-                    ..
-                } => ids.push(h.as_str()),
-                TierTarget::SubscriptionPool { .. } => {}
-                TierTarget::ApiProviderPool { providers } => {
-                    ids.extend(
-                        providers
-                            .iter()
-                            .filter_map(|id| cfg.api_provider(id))
-                            .map(|p| p.upstream_model(&m.model)),
-                    );
-                }
-            }
-        }
         state.router.catalog().discovered_efforts(cfg, &ids, now)
     };
     if efforts.is_empty() {
         efforts = learned_efforts(state, cfg, m, now, config_rev);
         default_effort = None;
+    }
+    if efforts.is_empty()
+        && let Some((ladder, default)) = anthropic_wire_ids(cfg, m)
+            .iter()
+            .find_map(|id| builtin_claude_efforts(id))
+    {
+        efforts = ladder.iter().map(|e| e.to_string()).collect();
+        default_effort = Some(default.to_string());
     }
     if let Some(d) = &m.default_effort {
         default_effort = Some(d.clone());
@@ -430,6 +440,55 @@ pub fn route_efforts_at(
         default_effort = None;
     }
     (efforts, default_effort)
+}
+
+/// The model ids a route's Anthropic-wire tiers serve: a Claude Code
+/// subscription tier's harness model (else the route id), and an Anthropic
+/// Messages API provider's upstream model. Tiers on other wires say nothing
+/// about Claude efforts.
+fn anthropic_wire_ids<'a>(cfg: &'a RouterConfig, m: &'a ModelRoute) -> Vec<&'a str> {
+    let mut ids = Vec::new();
+    for t in &m.tiers {
+        match &t.target {
+            TierTarget::SubscriptionPool {
+                provider: SubscriptionProvider::ClaudeCode,
+                harness_model,
+                ..
+            } => ids.push(harness_model.as_deref().unwrap_or(m.model.as_str())),
+            TierTarget::SubscriptionPool { .. } => {}
+            TierTarget::ApiProviderPool { providers } => ids.extend(
+                providers
+                    .iter()
+                    .filter_map(|id| cfg.api_provider(id))
+                    .filter(|p| p.dialect == ApiDialect::AnthropicMessages)
+                    .map(|p| p.upstream_model(&m.model)),
+            ),
+        }
+    }
+    ids
+}
+
+/// The effort ladder and default effort of a known Claude model, for routes
+/// whose accounts report none (Claude subscription accounts list no
+/// efforts). Explicit, discovered and learned ladders always win.
+pub(crate) fn builtin_claude_efforts(
+    model: &str,
+) -> Option<(&'static [&'static str], &'static str)> {
+    const FULL: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+    // Claude 4.6 takes no `xhigh`.
+    const NO_XHIGH: &[&str] = &["low", "medium", "high", "max"];
+    let m = crate::dialect::anthropic::parse_claude_model(model)?;
+    match (m.family?, m.version?) {
+        ("opus", (5, Some(5 | 6))) | ("sonnet", (5, Some(6))) | ("haiku", (5, Some(5))) => {
+            Some((FULL, "medium"))
+        }
+        ("opus" | "sonnet", (5, None)) | ("sonnet", (5, Some(5))) | ("fable", (5, _)) => {
+            Some((FULL, "high"))
+        }
+        ("opus", (4, Some(7 | 8))) => Some((FULL, "high")),
+        ("opus" | "sonnet", (4, Some(6))) => Some((NO_XHIGH, "high")),
+        _ => None,
+    }
 }
 
 /// The union of the learned effort ladders of the route's enabled API
@@ -1202,6 +1261,161 @@ target = { kind = "api_provider_pool", providers = ["paid"] }
             .unwrap();
         assert_eq!(pinned["efforts"], serde_json::json!(["low", "high"]));
         assert_eq!(pinned["default_effort"], "low");
+    }
+
+    #[test]
+    fn claude_routes_without_listed_efforts_get_the_built_in_ladder() {
+        let toml = r#"
+[[accounts]]
+id = "cc"
+provider = "claude_code"
+
+[[models]]
+model = "claude-opus-5-6"
+[[models.tiers]]
+target = { kind = "subscription_pool", provider = "claude_code" }
+
+[[models]]
+model = "claude-sonnet-5-6"
+[[models.tiers]]
+target = { kind = "subscription_pool", provider = "claude_code" }
+
+[[models]]
+model = "claude-sonnet-5-5"
+[[models.tiers]]
+target = { kind = "subscription_pool", provider = "claude_code" }
+
+[[models]]
+model = "claude-opus-4-6"
+[[models.tiers]]
+target = { kind = "subscription_pool", provider = "claude_code" }
+
+[[models]]
+model = "claude-haiku-4-5"
+[[models.tiers]]
+target = { kind = "subscription_pool", provider = "claude_code" }
+
+[[models]]
+model = "opus-alias"
+[[models.tiers]]
+target = { kind = "subscription_pool", provider = "claude_code", harness_model = "claude-opus-5-6" }
+
+[[models]]
+model = "opus-short"
+[[models.tiers]]
+target = { kind = "subscription_pool", provider = "claude_code", harness_model = "opus" }
+
+[[models]]
+model = "opus-pinned"
+efforts = ["high", "low"]
+default_effort = "high"
+[[models.tiers]]
+target = { kind = "subscription_pool", provider = "claude_code", harness_model = "claude-opus-5-6" }
+
+[[models]]
+model = "sonnet-max"
+default_effort = "max"
+[[models.tiers]]
+target = { kind = "subscription_pool", provider = "claude_code", harness_model = "claude-sonnet-5-6" }
+
+[[api_providers]]
+id = "chat-wire"
+dialect = "openai_chat"
+base_url = "http://127.0.0.1:9/chat/v1"
+
+[[api_providers]]
+id = "anthropic-wire"
+dialect = "anthropic_messages"
+base_url = "http://127.0.0.1:9/anthropic"
+
+[[models]]
+model = "claude-opus-5-5"
+[[models.tiers]]
+target = { kind = "api_provider_pool", providers = ["chat-wire"] }
+
+[[models]]
+model = "claude-haiku-5-5"
+[[models.tiers]]
+target = { kind = "api_provider_pool", providers = ["anthropic-wire"] }
+"#;
+        let s = state(toml);
+        let c = capabilities(&s, None);
+        let m = |id: &str| model(&c, id).clone();
+        let full = vec!["low", "medium", "high", "xhigh", "max"];
+        for id in ["claude-opus-5-6", "claude-sonnet-5-6", "opus-alias"] {
+            assert_eq!(m(id).efforts, full, "{id}");
+            assert_eq!(m(id).default_effort.as_deref(), Some("medium"), "{id}");
+        }
+        assert_eq!(m("claude-sonnet-5-5").efforts, full);
+        assert_eq!(
+            m("claude-sonnet-5-5").default_effort.as_deref(),
+            Some("high")
+        );
+        assert_eq!(
+            m("claude-opus-4-6").efforts,
+            vec!["low", "medium", "high", "max"]
+        );
+        assert_eq!(m("claude-opus-4-6").default_effort.as_deref(), Some("high"));
+        // A Claude Code picker alias names no version: no built-in ladder
+        // (a full `claude-opus-5-6` harness model above gets one).
+        assert!(m("opus-short").efforts.is_empty());
+        assert_eq!(m("opus-short").default_effort, None);
+        // Only Anthropic-wire tiers count: a Claude id served over another
+        // wire gets no built-in ladder; an Anthropic API provider does.
+        assert!(m("claude-opus-5-5").efforts.is_empty());
+        assert_eq!(m("claude-opus-5-5").default_effort, None);
+        assert_eq!(m("claude-haiku-5-5").efforts, full);
+        assert_eq!(
+            m("claude-haiku-5-5").default_effort.as_deref(),
+            Some("medium")
+        );
+        // Models with no known ladder stay without one.
+        assert!(m("claude-haiku-4-5").efforts.is_empty());
+        assert_eq!(m("claude-haiku-4-5").default_effort, None);
+        // An explicit ladder wins over the built-in one.
+        assert_eq!(m("opus-pinned").efforts, vec!["low", "high"]);
+        assert_eq!(m("opus-pinned").default_effort.as_deref(), Some("high"));
+        // An explicit default applies to the built-in ladder.
+        assert_eq!(m("sonnet-max").efforts, full);
+        assert_eq!(m("sonnet-max").default_effort.as_deref(), Some("max"));
+        // The JSON carries both.
+        let v = serde_json::to_value(&c).unwrap();
+        let opus = v["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["id"] == "claude-opus-5-6")
+            .unwrap();
+        assert_eq!(opus["efforts"], json!(full));
+        assert_eq!(opus["default_effort"], "medium");
+    }
+
+    #[test]
+    fn built_in_claude_ladders_follow_the_model() {
+        let full: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+        let no_xhigh: &[&str] = &["low", "medium", "high", "max"];
+        for (id, want) in [
+            ("claude-opus-5-6", Some((full, "medium"))),
+            ("claude-opus-5-5", Some((full, "medium"))),
+            ("claude-sonnet-5-6", Some((full, "medium"))),
+            ("claude-haiku-5-5", Some((full, "medium"))),
+            ("anthropic/claude-opus-5.6", Some((full, "medium"))),
+            ("claude-sonnet-5-5", Some((full, "high"))),
+            ("claude-opus-5", Some((full, "high"))),
+            ("claude-sonnet-5", Some((full, "high"))),
+            ("claude-fable-5-2", Some((full, "high"))),
+            ("claude-fable-5", Some((full, "high"))),
+            ("claude-opus-4-7", Some((full, "high"))),
+            ("claude-opus-4-8", Some((full, "high"))),
+            ("claude-opus-4-6", Some((no_xhigh, "high"))),
+            ("claude-sonnet-4-6", Some((no_xhigh, "high"))),
+            ("claude-sonnet-4-5", None),
+            ("claude-haiku-4-5", None),
+            ("claude-mythos-preview", None),
+            ("gpt-6.1-terra", None),
+        ] {
+            assert_eq!(builtin_claude_efforts(id), want, "{id}");
+        }
     }
 
     #[test]

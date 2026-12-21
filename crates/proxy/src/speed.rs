@@ -349,6 +349,23 @@ mod tests {
     use super::*;
     use pill_router_core::catalog::SPEED_WIRE_DEFAULT;
 
+    /// Claude Opus 5.6 and Sonnet 5.6 have no fast mode: neither (nor a
+    /// dated snapshot) is listed, so neither gets `speed` or its beta by
+    /// default.
+    #[test]
+    fn claude_5_6_models_have_no_fast_mode() {
+        for m in [
+            "claude-opus-5-6",
+            "claude-sonnet-5-6",
+            "claude-opus-5-6-20261201",
+            "claude-sonnet-5-6-20261201",
+        ] {
+            assert!(!ANTHROPIC_FAST_MODE_MODELS.contains(&m), "{m}");
+            assert!(!anthropic_fast_mode(m), "{m}");
+            assert!(!anthropic_fast_allowed(&[], m), "{m}");
+        }
+    }
+
     #[test]
     fn requested_speed_reads_each_wire_field() {
         let chat = ApiDialect::OpenaiChat;

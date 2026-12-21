@@ -971,7 +971,7 @@ async fn a_router_chosen_cap_retries_once_at_the_tokens_credit_affords() {
     assert_eq!(
         efforts,
         vec![
-            (json!(40_192), json!("xhigh")),
+            (json!(64_000), json!("xhigh")),
             (json!(12_000), json!("high"))
         ]
     );

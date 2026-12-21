@@ -57,6 +57,7 @@ use crate::sniff::{BodyKind, sniff_body};
 use crate::speed;
 use crate::sse::SseParser;
 use crate::state::{AccountLock, ProxyState, RequestGuard};
+use crate::thinking;
 use crate::thinking::{
     SignatureCapture, producing_family, sanitize_passthrough_json, sanitize_signatures,
 };
@@ -3330,6 +3331,9 @@ struct Engine<'a> {
     diag_pending: Option<(PrefixLaneKey, PrefixDiag)>,
     /// The current attempt's body had a foreign signature removed or replaced.
     sanitizer_modified: bool,
+    /// The current attempt's reply comes from the recovery retry after the
+    /// upstream refused replayed thinking ([`thinking::THINKING_REPLAY_REJECTED`]).
+    thinking_recovered: bool,
     /// The current attempt is an HTTP OAuth account served through its
     /// harness instead (terse 429 or its memo).
     transport_fallback: bool,
@@ -3886,6 +3890,7 @@ impl<'a> Engine<'a> {
             speed_used: self
                 .speed
                 .map(|_| self.speed_used.unwrap_or(speed::STANDARD)),
+            thinking_replay_recovered: self.thinking_recovered,
         }
     }
 
@@ -3924,19 +3929,28 @@ impl<'a> Engine<'a> {
         inline_images: bool,
     ) -> Result<(Value, bool), BodyError> {
         self.strip_usage_chunk = false;
+        self.thinking_recovered = false;
         if passthrough {
             let mut b = self.ctx.body.clone();
             if let Some(o) = b.as_object_mut() {
                 o.insert("model".into(), json!(upstream_model));
             }
+            // A model that thinks by default rejects some thinking settings
+            // (`disabled`, budgets, `between_tools`, depending on the model
+            // and effort): first put the client's thinking in a form it
+            // takes, so the sanitizer below sees what is sent.
+            let normalized = dialect == ApiDialect::AnthropicMessages
+                && dialect::anthropic::normalize_passthrough_thinking(&mut b, upstream_model);
             // Same-dialect passthrough still never forwards a foreign signature.
             self.sanitizer_modified = sanitize_passthrough_json(
                 &mut b,
                 dialect,
                 producer,
+                upstream_model,
                 self.ctx.ns(),
                 &self.state.signatures,
-            ) > 0;
+            ) > 0
+                || normalized;
             if dialect == ApiDialect::OpenaiChat && self.ctx.client_stream {
                 self.strip_usage_chunk = ensure_stream_usage(&mut b);
             }
@@ -3969,6 +3983,29 @@ impl<'a> Engine<'a> {
         }
         let defaulted = c.max_tokens.is_none() && body.get("max_tokens").is_some_and(Value::is_u64);
         Ok((body, defaulted))
+    }
+
+    /// An upstream `400` refused replayed thinking because the conversation
+    /// before it changed; the attempt gets one recovery on the same target
+    /// ([`thinking::ReplayRetry`]). One ledger row of its own kind, with the
+    /// router's own words: the upstream text is not kept, so nothing of the
+    /// refused blocks is.
+    fn note_thinking_replay_rejected(&self, t: &Target<'_>, status: Option<StatusCode>) {
+        tracing::info!(
+            target = %t.key,
+            model = %t.upstream_model,
+            "upstream refused replayed thinking (conversation changed); retrying once with drop_block"
+        );
+        record_error(
+            self.state,
+            self.ctx.error_caller,
+            ErrorProvenance::Upstream,
+            &self.plan.model,
+            Some(&t.key),
+            status.map(|s| s.as_u16()),
+            thinking::THINKING_REPLAY_REJECTED,
+            "upstream refused replayed thinking (conversation changed); retried with drop_block, else without thinking",
+        );
     }
 
     /// Record an upstream rejection for `target` without locking it.
@@ -5097,6 +5134,16 @@ impl<'a> Engine<'a> {
             let mut may_drop_default_tier = speed_default_droppable;
             // A reactive clamp being retried.
             let mut pending_clamp: Option<PendingEffortClamp> = None;
+            // Replayed thinking the upstream refuses (its conversation prefix
+            // changed) gets one recovery on the same key.
+            let mut replay_retry = if search {
+                thinking::ReplayRetry::off()
+            } else {
+                thinking::ReplayRetry::default()
+            };
+            // The router added the thinking binding beta (the client had not).
+            let mut binding_beta_added = false;
+            self.thinking_recovered = false;
             let (result, sent_at) = loop {
                 let guard = self.state.pool.start(&p.id);
                 let sent_at = self.state.router.now();
@@ -5263,6 +5310,46 @@ impl<'a> Engine<'a> {
                     );
                     continue;
                 }
+                if let Err((_, status, _, text)) = &result
+                    && let Some(resend) = replay_retry.next(
+                        &attempt_body,
+                        status.map(|s| s.as_u16()),
+                        text,
+                        p.dialect,
+                        &target.upstream_model,
+                    )
+                {
+                    if resend.first {
+                        self.note_thinking_replay_rejected(&target, *status);
+                    }
+                    self.thinking_recovered = true;
+                    if resend.binding_beta {
+                        binding_beta_added = !thinking::has_beta(
+                            key_beta.as_deref(),
+                            thinking::THINKING_BINDING_BETA,
+                        );
+                        key_beta = Some(thinking::with_beta(
+                            key_beta.as_deref(),
+                            thinking::THINKING_BINDING_BETA,
+                        ));
+                    } else if std::mem::take(&mut binding_beta_added) {
+                        key_beta = thinking::without_beta(
+                            key_beta.as_deref(),
+                            thinking::THINKING_BINDING_BETA,
+                        );
+                    }
+                    headers = auth_headers(p, key.as_deref(), key_beta.as_deref());
+                    attempt_body = Cow::Owned(resend.body);
+                    payload = attempt_body.to_string().into_bytes();
+                    self.note_outbound_json(
+                        TransportKind::Api,
+                        p.dialect,
+                        &target.upstream_model,
+                        key_beta.as_deref(),
+                        &attempt_body,
+                    );
+                    continue;
+                }
                 if let Err((kind, status, _, text)) = &result
                     && may_downgrade_speed
                     && speed::refuses_speed(*kind, *status, text)
@@ -5281,8 +5368,15 @@ impl<'a> Engine<'a> {
                     attempt_body = Cow::Owned(retry);
                     payload = attempt_body.to_string().into_bytes();
                     // Without the speed, without the fast mode beta the
-                    // router added: the client's own betas only.
+                    // router added: the client's own betas only (and the
+                    // thinking binding beta while its body is out).
                     key_beta = self.ctx.anthropic_beta.clone();
+                    if replay_retry.binding_beta() {
+                        key_beta = Some(thinking::with_beta(
+                            key_beta.as_deref(),
+                            thinking::THINKING_BINDING_BETA,
+                        ));
+                    }
                     headers = auth_headers(p, key.as_deref(), key_beta.as_deref());
                     self.note_outbound_json(
                         TransportKind::Api,
@@ -5703,6 +5797,16 @@ impl<'a> Engine<'a> {
         let mut body_bytes = body.to_string().into_bytes();
         let timeouts = Timeouts::for_secs(600);
         let mut refreshed = false;
+        // Replayed thinking the upstream refuses (its conversation prefix
+        // changed) gets one recovery on this account.
+        let mut replay_retry = if search {
+            thinking::ReplayRetry::off()
+        } else {
+            thinking::ReplayRetry::default()
+        };
+        // The router added the thinking binding beta (the account's headers
+        // and the client's had not).
+        let mut binding_beta_added = false;
         loop {
             let mut scoped_rejection: Option<String> = None;
             let mut unified: Option<UnifiedRateLimit> = None;
@@ -5787,6 +5891,12 @@ impl<'a> Engine<'a> {
                                 if fast_beta {
                                     speed::add_fast_beta_header(&mut ot.headers);
                                 }
+                                if replay_retry.binding_beta() {
+                                    thinking::add_beta_header(
+                                        &mut ot.headers,
+                                        thinking::THINKING_BINDING_BETA,
+                                    );
+                                }
                                 continue;
                             }
                             Err(e) => return Outcome::Next(e.to_string()),
@@ -5834,8 +5944,43 @@ impl<'a> Engine<'a> {
                         Ok(t) => ot = t,
                         Err(e) => return Outcome::Next(e.to_string()),
                     }
+                    if replay_retry.binding_beta() {
+                        thinking::add_beta_header(&mut ot.headers, thinking::THINKING_BINDING_BETA);
+                    }
                     beta = outbound_beta(&ot);
                 }
+                self.note_outbound_json(
+                    TransportKind::HttpOauth,
+                    ot.dialect,
+                    &upstream_model,
+                    beta.as_deref(),
+                    &body,
+                );
+                continue;
+            }
+            if let Err((_, status, _, text)) = &result
+                && let Some(resend) = replay_retry.next(
+                    &body,
+                    status.map(|s| s.as_u16()),
+                    text,
+                    ot.dialect,
+                    &upstream_model,
+                )
+            {
+                if resend.first {
+                    self.note_thinking_replay_rejected(&target, *status);
+                }
+                self.thinking_recovered = true;
+                if resend.binding_beta {
+                    binding_beta_added =
+                        !thinking::header_has_beta(&ot.headers, thinking::THINKING_BINDING_BETA);
+                    thinking::add_beta_header(&mut ot.headers, thinking::THINKING_BINDING_BETA);
+                } else if std::mem::take(&mut binding_beta_added) {
+                    thinking::remove_beta_header(&mut ot.headers, thinking::THINKING_BINDING_BETA);
+                }
+                beta = outbound_beta(&ot);
+                body = resend.body;
+                body_bytes = body.to_string().into_bytes();
                 self.note_outbound_json(
                     TransportKind::HttpOauth,
                     ot.dialect,
@@ -7210,6 +7355,7 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
             .map(|s| session_hash(&s.value)),
         diag_pending: None,
         sanitizer_modified: false,
+        thinking_recovered: false,
         transport_fallback: false,
         passthrough_declined: false,
         api_key_id: None,
@@ -9197,6 +9343,45 @@ mod tests {
         assert_eq!(body, json!({"output_config": {"effort": "low"}}));
     }
 
+    /// Claude 5.5 / 5.6 reject `thinking: disabled`, `between_tools` and
+    /// `budget_tokens`: neither the thinking transform nor the smaller-cap
+    /// credit retry ever writes one for them.
+    #[test]
+    fn always_thinking_models_never_get_disabled_thinking_or_a_budget() {
+        let forbidden = |b: &Value| {
+            let t = b.to_string();
+            t.contains("disabled") || t.contains("budget_tokens") || t.contains("between_tools")
+        };
+        let strip = provider("anthropic_messages", json!({"strip_thinking_fields": true}));
+        for model in ["claude-opus-5-6", "claude-sonnet-5-6"] {
+            let adaptive = || {
+                json!({"max_tokens": 128_000, "thinking": {"type": "adaptive"},
+                       "output_config": {"effort": "max"}})
+            };
+            // The transform removes thinking and effort; it writes nothing.
+            let mut body = adaptive();
+            assert!(prepare_api_body(&mut body, &strip, model, true));
+            assert_eq!(body, json!({"max_tokens": 32_000}), "{model}");
+            assert!(!forbidden(&body), "{model}: {body}");
+            // Credit retries step the cap and effort down, nothing else.
+            for text in [
+                "This request requires more credits, or fewer max_tokens. You requested up to 128000 tokens, but can only afford 12000.",
+                "This request requires more credits, or fewer max_tokens. You requested up to 128000 tokens, but can only afford 3000.",
+                "insufficient credits",
+            ] {
+                let retry = credit_retry_body(&adaptive(), text).expect("smaller cap");
+                assert!(!forbidden(&retry), "{model} {text}: {retry}");
+                assert_eq!(retry["thinking"], json!({"type": "adaptive"}), "{model}");
+                assert!(retry["max_tokens"].as_u64().unwrap() < 128_000);
+            }
+            // An effort-only body (a turn whose thinking was stripped).
+            let effort_only = json!({"max_tokens": 64_000, "output_config": {"effort": "xhigh"}});
+            let retry = credit_retry_body(&effort_only, "insufficient credits").unwrap();
+            assert!(retry.get("thinking").is_none(), "{model}: {retry}");
+            assert!(!forbidden(&retry));
+        }
+    }
+
     #[test]
     fn a_defaulted_cap_loses_its_thinking_room_with_the_thinking() {
         let strip = provider("anthropic_messages", json!({"strip_thinking_fields": true}));
@@ -10337,29 +10522,40 @@ mod tests {
 
     #[tokio::test]
     async fn omitted_thinking_with_only_a_signature_commits() {
-        let body = |sig: &str| {
-            anthropic_sse(&[
+        let body = |keepalive: bool, sig: &str| {
+            let mut frames = vec![
                 json!({"type": "message_start", "message": {"id": "msg_1", "model": "m",
                     "usage": {"input_tokens": 3}}}),
                 json!({"type": "content_block_start", "index": 0,
                     "content_block": {"type": "thinking", "thinking": ""}}),
-                json!({"type": "content_block_delta", "index": 0,
-                    "delta": {"type": "thinking_delta", "thinking": ""}}),
+            ];
+            if keepalive {
+                frames.push(json!({"type": "content_block_delta", "index": 0,
+                    "delta": {"type": "thinking_delta", "thinking": ""}}));
+            }
+            frames.extend([
                 json!({"type": "content_block_delta", "index": 0,
                     "delta": {"type": "signature_delta", "signature": sig}}),
                 json!({"type": "content_block_stop", "index": 0}),
                 json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"},
                     "usage": {"output_tokens": 0}}),
                 json!({"type": "message_stop"}),
-            ])
+            ]);
+            anthropic_sse(&frames)
         };
         // Stop reason and usage are set so only the signature can commit it.
         let sig = "S".repeat(140 * 1024);
         assert!(matches!(
-            peek_body(&body(&sig)).await,
+            peek_body(&body(false, &sig)).await,
             Peek::Committed { .. }
         ));
-        assert!(matches!(peek_body(&body("")).await, Peek::Empty(_)));
+        assert!(matches!(peek_body(&body(false, "")).await, Peek::Empty(_)));
+        // An empty thinking delta is the model reasoning (Claude 5.6 sends
+        // one about once a second while it thinks): it commits.
+        assert!(matches!(
+            peek_body(&body(true, "")).await,
+            Peek::Committed { .. }
+        ));
     }
 
     #[tokio::test]
