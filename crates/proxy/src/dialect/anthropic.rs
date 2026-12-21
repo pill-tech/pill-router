@@ -1120,10 +1120,13 @@ impl Decoder for AnthropicDecoder {
                 // about once a second (with `estimated_tokens` only under a
                 // beta). Any delta into an open thinking or redacted thinking
                 // block is the model working: real progress, so a long
-                // think is never taken for a stall.
-                if self.thinking.contains(&idx)
-                    || d.get("estimated_tokens").is_some()
-                    || v.get("estimated_tokens").is_some()
+                // think is never taken for a stall. (A signature is judged
+                // on its own below: only a non-empty one is progress.)
+                let signature = d.get("type").and_then(Value::as_str) == Some("signature_delta");
+                if !signature
+                    && (self.thinking.contains(&idx)
+                        || d.get("estimated_tokens").is_some()
+                        || v.get("estimated_tokens").is_some())
                 {
                     out.push(StreamEvent::Progress);
                 }
@@ -2743,11 +2746,12 @@ mod max_tokens_tests {
             assert_eq!(v["output_config"]["effort"], "low", "{model}: {v}");
             assert_eq!(v["max_tokens"], 32_000, "{model}");
         }
-        // An explicit effort on the same turn is kept the same way.
+        // An explicit effort on the same turn keeps its adaptive thinking
+        // (the model thinks anyway) and its effort.
         for e in ["low", "medium", "high"] {
             r.thinking = effort(e);
             let v = build_request(&r, "claude-opus-5-5");
-            assert!(v.get("thinking").is_none(), "{e}: {v}");
+            assert_eq!(v["thinking"], json!({"type": "adaptive"}), "{e}: {v}");
             assert_eq!(v["output_config"], json!({"effort": e}), "{v}");
         }
     }

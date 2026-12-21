@@ -1062,8 +1062,9 @@ mod tests {
         let body =
             crate::dialect::build_request(ApiDialect::AnthropicMessages, &r, "claude-opus-5-5")
                 .unwrap();
-        assert!(body.get("thinking").is_none(), "{body}");
-        // Claude 5.5 thinks anyway: only the effort (4,096 → `low`) is kept.
+        // Claude 5.5 thinks anyway: its adaptive thinking stays, at the
+        // budget's effort (4,096 → `low`).
+        assert_eq!(body["thinking"], json!({"type": "adaptive"}), "{body}");
         assert_eq!(body["output_config"], json!({"effort": "low"}), "{body}");
         let budget =
             crate::dialect::build_request(ApiDialect::AnthropicMessages, &r, "claude-sonnet-4-5")
