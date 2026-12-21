@@ -403,10 +403,14 @@ pub struct MediaShape {
     /// - Anthropic: blocks of a message's content, of a `tool_result`'s
     ///   content or of the `system` with none
     ///   ([`is_uncanonical_anthropic_part`]: server tool, MCP, code
-    ///   execution and `compaction` blocks in a message,
-    ///   `container_upload`, `search_result`, a `tool_reference` outside a
-    ///   `tool_result`, any future type, ...), and a message `content` that
-    ///   is not a string, an array or null.
+    ///   execution and `compaction` blocks in a message, but for
+    ///   server-side web search, which is translated as text
+    ///   ([`is_web_search_block`]); `container_upload`, `search_result`, a
+    ///   `tool_reference` outside a `tool_result`, any future type, ...),
+    ///   a message `content` that is not a string, an array or null, and
+    ///   web search blocks in the request's last message when it is an
+    ///   `assistant` one (a paused server-tool loop, which only the API
+    ///   that issued it can resume).
     ///
     /// Every translation and every rebuild would lose them: they reach a
     /// passthrough target only ([`Self::passthrough_only`]), and the 400
@@ -547,11 +551,20 @@ pub fn scan_media(client: ApiDialect, body: &Value) -> MediaShape {
             let system = body.get("system");
             s.system_images |= arr(system).any(|b| str_at(b, "type") == Some("image"));
             scan_anthropic(system, &mut s, 1, AnthropicContent::System);
+            let last = arr(body.get("messages")).last();
             for m in arr(body.get("messages")) {
                 let content = m.get("content");
                 s.wire_items |= is_unreadable_content(content);
                 scan_anthropic(content, &mut s, 0, AnthropicContent::Message);
             }
+            // A paused server-tool loop: the last message is an assistant
+            // turn holding web search blocks (resent after `pause_turn`),
+            // which only the API that issued it can resume. Translated
+            // anywhere else ([`is_web_search_block`]).
+            s.wire_items |= last.is_some_and(|m| {
+                str_at(m, "role") == Some("assistant")
+                    && arr(m.get("content")).any(is_web_search_block)
+            });
         }
         ApiDialect::OpenaiChat => {
             for m in arr(body.get("messages")) {
@@ -1126,13 +1139,15 @@ pub(crate) enum AnthropicContent {
 /// [`is_uncanonical_output_part`].
 ///
 /// - In a message: `text`, `image`, `document`, `thinking`, `tool_use` and
-///   `tool_result` are translated, and `redacted_thinking` is reasoning,
-///   never marked here (a non-empty `data` marks
-///   [`MediaShape::reasoning_ids`] instead). Every other type is one:
-///   [`ANTHROPIC_OPAQUE_BLOCKS`] (server tool, web search and fetch, tool
-///   search, MCP, code execution, `compaction`: model output with no
-///   neutral form), `container_upload`, `search_result`,
-///   `tool_reference`, any future one.
+///   `tool_result` are translated, server-side web search
+///   ([`is_web_search_block`]) is translated as text, and
+///   `redacted_thinking` is reasoning, never marked here (a non-empty
+///   `data` marks [`MediaShape::reasoning_ids`] instead). Every other type
+///   is one: the rest of [`ANTHROPIC_OPAQUE_BLOCKS`] (a `server_tool_use`
+///   with any other or a non-string `name`, web fetch, tool search, MCP,
+///   code execution, `compaction`: model output with no neutral form),
+///   `container_upload`, `search_result`, `tool_reference`, any future
+///   one.
 /// - In a `tool_result` or the `system`, the parser keeps only the `text`
 ///   of the blocks (a tool result's image is lifted,
 ///   [`MediaShape::nested`]): `text`, `image` and `document` are not
@@ -1155,6 +1170,9 @@ pub(crate) fn is_uncanonical_anthropic_part(block: &Value, within: AnthropicCont
     let Some(t) = block.get("type").filter(|t| !t.is_null()) else {
         return false;
     };
+    if within == AnthropicContent::Message && is_web_search_block(block) {
+        return false;
+    }
     let translated = matches!(
         (t.as_str(), within),
         (Some("text" | "image" | "document"), _)
@@ -1167,9 +1185,34 @@ pub(crate) fn is_uncanonical_anthropic_part(block: &Value, within: AnthropicCont
     !translated
 }
 
+/// Whether Anthropic block `block` is server-side web search: a
+/// `server_tool_use` whose `name` is the string `"web_search"`, or a
+/// `web_search_tool_result` (an error result, whose `content` is a
+/// `web_search_tool_result_error` object, included). In a message's
+/// `content` the request parse translates each as one text part in place,
+/// the block's own JSON (without any `encrypted_*` or `cache_control`
+/// key) with no words added (the Anthropic `render_server_block`), so it
+/// is not marked ([`is_uncanonical_anthropic_part`]); but in the
+/// request's last message, when it is an `assistant` one (a paused
+/// server-tool loop), [`scan_media`] marks it: only the API that issued
+/// the loop can resume it. Every other server-tool block
+/// (web fetch, whose results hold whole documents, MCP, code execution,
+/// tool search, `compaction`, a `server_tool_use` with any other or a
+/// non-string `name`) stays passthrough only. Only the request side: a
+/// response's blocks are decoded as before.
+pub(crate) fn is_web_search_block(block: &Value) -> bool {
+    match str_at(block, "type") {
+        Some("server_tool_use") => str_at(block, "name") == Some("web_search"),
+        Some("web_search_tool_result") => true,
+        _ => false,
+    }
+}
+
 /// Server-side, MCP, code execution and compaction blocks: real model
 /// output with no neutral form. Passthrough forwards them as they are; in
-/// a request they are passthrough only ([`is_uncanonical_anthropic_part`]).
+/// a request they are passthrough only ([`is_uncanonical_anthropic_part`]),
+/// but for server-side web search, translated as text
+/// ([`is_web_search_block`]).
 pub(crate) const ANTHROPIC_OPAQUE_BLOCKS: [&str; 10] = [
     "server_tool_use",
     "web_search_tool_result",
