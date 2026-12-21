@@ -115,13 +115,29 @@ so a gateway may also re-read the listing).
 
 When every target failed, the `503` message (``every target failed; last error: …``, on chat and
 image endpoints, and the out-of-credit ``… Last error: …``) ends with the last error, with
-`[redacted]` in place of the configured account, provider and model names, email addresses,
-`acct:`/`api:` target keys, upstream ids (`org-`, `proj_`, `user_`, `req_` ids; Google project
-numbers and project ids after `project_number:`, `projects/`, `project=` and the word `project`),
-and local paths (`/home/`, `/Users/`, `/root/`, `/tmp/`, `/var/`, also after `file://`). The model
-you asked for is always left as you sent it. The out-of-credit `503` says "a provider" where it
-would name the one that ran out. Web search failures carry no upstream text. The error log keeps
-all of it whole.
+`[redacted]` in place of:
+
+- the configured account, provider and model names, and the hosts (and named paths) of the
+  configured base URLs;
+- email addresses and `acct:`/`api:` target keys;
+- upstream ids: `org-`, `proj_`, `user_` and `req_` followed by 16 or more letters and digits;
+  Google project numbers after `project_number:` or `projects/`; any digits after `project=`; 6 or
+  more digits after `project ` or `project #`; and a Google Cloud project id (6 to 30 lowercase
+  letters, digits and `-`, starting with a letter, with a digit or `-` in it) after `projects/`,
+  `project=`, `project ` or `project #`. The word `project` must stand alone (`myproject=123` is
+  kept), and a number or id is cut only where no letter, digit, `-` or `_` follows it;
+- local paths starting `/home/`, `/Users/`, `/root/`, `/tmp/`, `/var/`, `/private/` or `/Volumes/`
+  (also after `file://`).
+
+Prefixes match ASCII case aside. The model you asked for (2 characters to 256 bytes) is left as you
+sent it, unless a longer cut covers it (an email address or configured name that starts with it,
+such as `gpt-5.2@relay.example.org`, or a configured name that starts inside it and runs past it),
+a target key, email address or upstream id of the same length is cut there, or the out-of-credit
+`503`'s 240-character cut falls on it. A key, `Bearer` token or `key=` value that only holds the
+model is still cut whole. The out-of-credit `503` says "a provider" where it would name the one that
+ran out. Web search failures carry no upstream text. The error log keeps all of it whole, except an
+image request's tail that is only a skip reason (``provider `[redacted]` skipped: …``): no error-log
+row holds that one, so the router's operator log keeps it (credentials redacted, on one line).
 
 | Client | Models | MCP |
 | --- | --- | --- |

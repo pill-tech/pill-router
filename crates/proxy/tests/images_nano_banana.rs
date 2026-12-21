@@ -2857,7 +2857,7 @@ async fn the_every_target_failed_tail_names_no_image_target() {
     for id in PROVIDERS {
         let reply = json!({"error": {"message": format!(
             "{id} ({NAME}) failed {MODEL} as {UPSTREAM_MODEL} for ops@pixel.example.com \
-             in projects/rising-fact-p41fc"
+             in projects/example-proj-42x"
         )}});
         let base = spawn(images_upstream_status(Recorder::default(), 500, reply)).await;
         toml.push_str(&format!(
@@ -2906,7 +2906,7 @@ async fn the_every_target_failed_tail_names_no_image_target() {
         NAME,
         UPSTREAM_MODEL,
         "ops@pixel",
-        "rising-fact",
+        "example-proj",
         "127.0.0.1",
         "api:",
     ] {
@@ -2918,6 +2918,6 @@ async fn the_every_target_failed_tail_names_no_image_target() {
             .iter()
             .find(|r| r.message.contains(&format!("{id} ({NAME})")))
             .unwrap_or_else(|| panic!("{id}: {rows:?}"));
-        assert!(row.message.contains("rising-fact-p41fc"), "{row:?}");
+        assert!(row.message.contains("example-proj-42x"), "{row:?}");
     }
 }
