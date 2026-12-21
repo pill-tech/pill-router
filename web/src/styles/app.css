@@ -4317,10 +4317,13 @@ pre.snippet {
     margin: -8px -4px;
     padding: 8px 4px;
   }
-  /* The list follows and is positioned, so without this its top padding would take presses meant for the chips. */
+  /* The chips' hit boxes end inside the top block, so nothing paints over the list and a press on a row's top edge
+     reaches the row. 8 + 2 keeps the 10px gap. */
   .am-top {
-    position: relative;
-    z-index: 1;
+    padding-bottom: 8px;
+  }
+  .am-list {
+    padding-top: 2px;
   }
   .am .am-chip {
     min-width: 44px;
@@ -4442,6 +4445,13 @@ pre.snippet {
     height: max(96px, calc(100vh - 248px)); /* taste-skill-ignore: fallback before dvh */
     height: max(96px, calc(100dvh - 16px - env(safe-area-inset-top) - env(safe-area-inset-bottom) - 232px));
     max-height: 280px;
+  }
+}
+/* Coarse pointers' top block is 8px taller (the chips' hit boxes), so the list gives those 8px back. */
+@media (pointer: coarse) and (max-height: 560px) and (min-width: 641px) {
+  .am-list {
+    height: max(96px, calc(100vh - 256px)); /* taste-skill-ignore: fallback before dvh */
+    height: max(96px, calc(100dvh - 16px - env(safe-area-inset-top) - env(safe-area-inset-bottom) - 240px));
   }
 }
 @media (prefers-reduced-motion: reduce) {

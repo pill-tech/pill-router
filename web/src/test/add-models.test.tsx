@@ -1032,10 +1032,26 @@ describe("Add models on a small, short phone", () => {
     const filters = body.match(/\.am-filters \{([^}]*)\}/)![1]!
     expect(filters).toMatch(/padding: 8px 4px;/)
     expect(filters).toMatch(/margin: -8px -4px;/)
-    // The hit boxes reach into the list's top padding; the top block stacks above the (positioned) list there.
+    // The hit boxes end inside the top block's own bottom padding, so the top block never stacks over the list:
+    // a press on a scrolled row's top edge reaches the row, not the scroller's padding or a chip.
     const top = body.match(/\.am-top \{([^}]*)\}/)![1]!
-    expect(top).toMatch(/position: relative;/)
-    expect(top).toMatch(/z-index: 1;/)
+    expect(top).toMatch(/padding-bottom: 8px;/)
+    expect(top).not.toMatch(/z-index/)
+    expect(top).not.toMatch(/position/)
+    // 8 + 2 keeps the 10 px gap between the chips and the first row.
+    const list = body.match(/\.am-list \{([^}]*)\}/)![1]!
+    expect(list).toMatch(/padding-top: 2px;/)
+  })
+
+  test("coarse pointers on short, wide screens: the list gives back the top block's extra 8 px, so Add still shows", () => {
+    const { at, body } = mediaBody("(pointer: coarse) and (max-height: 560px) and (min-width: 641px)")
+    const list = body.match(/\.am-list \{([^}]*)\}/)![1]!
+    expect(list).toMatch(/height: max\(96px, calc\(100vh - 256px\)\);/)
+    expect(list).toMatch(/height: max\(96px, calc\(100dvh - 16px - env\(safe-area-inset-top\) - env\(safe-area-inset-bottom\) - 240px\)\);/)
+    // 240px holds the coarse top block (20 + 32 + 14 + 44 + 14 + 28 + 8) and the footer (1 + 14 + 40 + 18).
+    expect(20 + 32 + 14 + 44 + 14 + 28 + 8 + (1 + 14 + 40 + 18)).toBeLessThanOrEqual(240)
+    // Same specificity as the short, wide block, so it must come after it to win.
+    expect(at).toBeGreaterThan(mediaBody("(max-height: 560px) and (min-width: 641px)").at)
   })
 
   test("both menus scroll inside the room beside their trigger", () => {
