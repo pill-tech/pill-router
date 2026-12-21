@@ -307,6 +307,13 @@ pub fn build_request(
                         _ => {}
                     }
                 }
+                // An assistant turn with neither text nor calls (only
+                // thinking, which this wire cannot carry) adds no message:
+                // an empty assistant message between the `tool` messages
+                // answering one turn's calls would orphan the later ones.
+                if text.is_empty() && calls.is_empty() {
+                    continue;
+                }
                 let mut msg = json!({"role": "assistant", "content": text});
                 if !calls.is_empty() {
                     msg["tool_calls"] = Value::Array(calls);

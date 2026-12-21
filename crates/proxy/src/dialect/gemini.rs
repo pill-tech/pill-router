@@ -113,11 +113,14 @@ pub fn build_request(
         }
         match m.role {
             Role::User => run.push(parts),
+            // A model turn with no Gemini part (only unsigned thinking, say)
+            // ends no run: the user messages around it stay one run, so the
+            // `functionResponse` parts answering one model turn still go in
+            // one content (G1).
+            Role::Assistant if parts.is_empty() => {}
             Role::Assistant => {
                 push_user_run(&mut contents, std::mem::take(&mut run));
-                if !parts.is_empty() {
-                    contents.push(json!({"role": "model", "parts": parts}));
-                }
+                contents.push(json!({"role": "model", "parts": parts}));
             }
         }
     }

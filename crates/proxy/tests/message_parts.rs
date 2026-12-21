@@ -292,3 +292,167 @@ fn redacted_thinking_with_data_is_pinned_like_reasoning_by_id() {
         );
     }
 }
+
+// N3 review follow-ups (gate/n3-review-followups).
+
+const R: ApiDialect = ApiDialect::OpenaiResponses;
+
+/// A `refusal` part whose words are in its `text`, not its `refusal`.
+fn refusal_in_text() -> Value {
+    json!({"type": "refusal", "text": "I cannot help with that."})
+}
+
+/// F2a: a `refusal` part whose `refusal` carries nothing but whose `text`
+/// has words marks `wire_items` wherever a `refusal` part is translated:
+/// a Responses message of any role, a non-string `instructions` (a bare
+/// part, a message item's part) and a chat `user` / `assistant` message.
+/// Every parser reads a `refusal` part by its `refusal` alone, so before,
+/// those words were dropped with no mark.
+#[test]
+fn a_refusal_part_with_its_words_in_text_is_passthrough_only() {
+    let shapes = [
+        refusal_in_text(),
+        json!({"type": "refusal", "refusal": "", "text": "words"}),
+        json!({"type": "refusal", "refusal": "  ", "text": "words"}),
+        json!({"type": "refusal", "refusal": 7, "text": "words"}),
+    ];
+    for part in &shapes {
+        let mut bodies = vec![];
+        for role in ["system", "developer", "user", "assistant"] {
+            bodies.push((
+                R,
+                json!({"model": "m", "input": [
+                    {"type": "message", "role": "user", "content": "q"},
+                    {"type": "message", "role": role, "content": [part]}]}),
+            ));
+        }
+        bodies.push((
+            R,
+            json!({"model": "m", "input": "q", "instructions": [part]}),
+        ));
+        bodies.push((R, json!({"model": "m", "input": "q", "instructions": part})));
+        bodies.push((
+            R,
+            json!({"model": "m", "input": "q", "instructions": [
+                {"type": "message", "role": "developer", "content": [part]}]}),
+        ));
+        for role in ["user", "assistant"] {
+            bodies.push((C, chat_with(role, json!([part]))));
+        }
+        for (wire, body) in &bodies {
+            assert_wire_items(&scan_media(*wire, body), body);
+        }
+    }
+    // A readable `refusal`, or one that carries nothing at all, is not
+    // marked (its handling is unchanged).
+    for part in [
+        json!({"type": "refusal", "refusal": "No."}),
+        json!({"type": "refusal", "refusal": ""}),
+        json!({"type": "refusal", "refusal": "", "text": "   "}),
+        json!({"type": "refusal", "text": null}),
+    ] {
+        for body in [
+            json!({"model": "m", "input": [
+                {"type": "message", "role": "assistant", "content": [part]}]}),
+            json!({"model": "m", "input": "q", "instructions": [part]}),
+        ] {
+            assert!(!scan_media(R, &body).wire_items, "{body}");
+        }
+        let body = chat_with("assistant", json!([part]));
+        assert!(!scan_media(C, &body).wire_items, "{body}");
+    }
+}
+
+/// F2b: a message item of a non-string `instructions` that carries a
+/// `text` of its own marks `wire_items`: the system text reads a message
+/// item's `content` only, so before, that `text` was dropped with no
+/// mark. A blank or null `text` carries nothing and is not marked.
+#[test]
+fn an_instructions_message_item_with_its_own_text_is_passthrough_only() {
+    for item in [
+        json!({"role": "developer", "text": "Answer in French."}),
+        json!({"type": "message", "role": "developer", "content": "c", "text": "Answer in French."}),
+        json!({"type": "message", "role": "system", "content": [
+            {"type": "input_text", "text": "c"}], "text": "Answer in French."}),
+        json!({"type": "message", "role": "developer", "content": null, "text": {"x": 1}}),
+    ] {
+        for instructions in [json!([item.clone()]), item.clone()] {
+            let body = json!({"model": "m", "input": "q", "instructions": instructions});
+            assert_wire_items(&scan_media(R, &body), &body);
+        }
+    }
+    for item in [
+        json!({"type": "message", "role": "developer", "content": "c"}),
+        json!({"type": "message", "role": "developer", "content": "c", "text": null}),
+        json!({"type": "message", "role": "developer", "content": "c", "text": "  "}),
+    ] {
+        let body = json!({"model": "m", "input": "q", "instructions": [item]});
+        assert!(!scan_media(R, &body).wire_items, "{body}");
+        // The system text is unchanged: the message's `content`.
+        let req = parse_request(R, &body).unwrap();
+        assert_eq!(req.system.as_deref(), Some("c"), "{body}");
+    }
+}
+
+/// F6 (W2-R4): a message-level `container_upload` with a string `file_id`
+/// notes an Anthropic file id, so only a target that keeps the client's
+/// file ids takes it; it still marks `wire_items`. Before, the scan
+/// counted file ids for `image` / `document` `file` sources only.
+#[test]
+fn a_container_upload_file_id_is_pinned_like_any_file_id() {
+    use pill_router_proxy::canonical::FileProvider;
+    let body = anthropic_with(
+        "user",
+        json!([{"type": "text", "text": "run it"},
+            {"type": "container_upload", "file_id": "file_011CNha8iCJcU1wXNR6q4V8w"}]),
+    );
+    let got = scan_media(A, &body);
+    assert_wire_items(&got, &body);
+    assert!(got.file_ids.contains(FileProvider::Anthropic), "{body}");
+    assert!(got.file_ids.only(FileProvider::Anthropic), "{body}");
+    // No string `file_id`: nothing to pin (still passthrough only).
+    for block in [
+        json!({"type": "container_upload"}),
+        json!({"type": "container_upload", "file_id": 7}),
+    ] {
+        let body = anthropic_with("user", json!([block]));
+        let got = scan_media(A, &body);
+        assert_wire_items(&got, &body);
+        assert!(got.file_ids.is_empty(), "{body}");
+    }
+}
+
+/// F7: a chat message whose `role` is a string other than `system`,
+/// `developer`, `user`, `assistant` or `tool` (legacy `function`, an
+/// unknown or future role) marks `wire_items` (default-deny). The parse
+/// is unchanged (it still reads the message as `user`), and a missing or
+/// non-string `role` is not marked. Before, such a message was read as
+/// user with no mark.
+#[test]
+fn a_chat_message_with_an_unknown_role_is_passthrough_only() {
+    for role in ["function", "critic"] {
+        let body = json!({"model": "m", "messages": [
+            {"role": "user", "content": "q"},
+            {"role": role, "name": "lookup", "content": "42"}]});
+        assert_wire_items(&scan_media(C, &body), &body);
+        let req = parse_request(C, &body).unwrap();
+        assert_eq!(texts(&req, Role::User), ["q", "42"], "{body}");
+    }
+    for m in [
+        json!({"content": "42"}),
+        json!({"role": null, "content": "42"}),
+        json!({"role": 7, "content": "42"}),
+        json!({"role": "user", "content": "42"}),
+        json!({"role": "developer", "content": "42"}),
+        json!({"role": "system", "content": "42"}),
+    ] {
+        let body = json!({"model": "m", "messages": [{"role": "user", "content": "q"}, m]});
+        assert!(!scan_media(C, &body).wire_items, "{body}");
+    }
+    let body = json!({"model": "m", "messages": [
+        {"role": "user", "content": "q"},
+        {"role": "assistant", "content": null, "tool_calls": [{"id": "c1", "type": "function",
+            "function": {"name": "f", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "c1", "content": "ok"}]});
+    assert!(!scan_media(C, &body).wire_items, "{body}");
+}

@@ -3666,7 +3666,7 @@ async fn message_level_parts_with_no_canonical_form_reach_passthrough_only() {
 }
 
 /// A paused server-tool loop: the last message is the assistant turn
-/// holding the web search blocks, as Claude Code resends it after
+/// holding the web search blocks, as a client resends it after
 /// `stop_reason: pause_turn`.
 fn paused_server_search() -> Value {
     json!({"model": MODEL, "max_tokens": 64, "messages": [
@@ -4203,4 +4203,101 @@ async fn anthropic_typed_tools_whose_taker_is_locked_are_a_media_503() {
     }
     assert_eq!((chat.count(), anth.count()), (0, 0));
     assert_eq!(e.backend.calls("acp"), 0);
+}
+
+/// An Anthropic user turn holding a `container_upload` by file id.
+fn container_upload_turn() -> Value {
+    json!({"model": MODEL, "max_tokens": 64, "messages": [{"role": "user", "content": [
+        {"type": "text", "text": "run the script"},
+        {"type": "container_upload", "file_id": "file_011CNha8iCJcU1wXNR6q4V8w"}]}]})
+}
+
+/// F6 (W2-R4): a message-level `container_upload` with a string `file_id`
+/// is pinned like any file id. On `[anth (no file_ids), anth-ids
+/// (file_ids = true)]`, both passthrough, it reaches the second verbatim;
+/// with the first alone (and the ACP harness) the 400 names the file
+/// references, with no upstream call. Before, the passthrough provider
+/// that never opted in to file ids got it.
+#[tokio::test]
+async fn a_container_upload_file_id_reaches_an_opted_in_provider_only() {
+    let sent = container_upload_turn();
+    let (plain_url, plain) = mock(anthropic_reply(), 0).await;
+    let (ids_url, ids) = mock(anthropic_reply(), 0).await;
+    let h = api_route(&[
+        ("anth", "anthropic_messages", &plain_url, ""),
+        (
+            "anth-ids",
+            "anthropic_messages",
+            &ids_url,
+            "file_ids = true",
+        ),
+    ]);
+    let (st, _, b) = h.post("/v1/messages", sent.clone()).await;
+    assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+    assert_eq!((plain.count(), ids.count()), (0, 1));
+    assert_eq!(ids.last_body()["messages"], sent["messages"], "verbatim");
+
+    let (plain_url, plain) = mock(anthropic_reply(), 0).await;
+    let e = env(
+        ALL_ROUTE,
+        &[("anth", "anthropic_messages", &plain_url, "")],
+        "",
+    );
+    for stream in [false, true] {
+        let mut body = sent.clone();
+        body["stream"] = json!(stream);
+        let (st, _, b) = e.h.post("/v1/messages", body).await;
+        assert_unsupported(st, &body_json(&b), "file references");
+    }
+    assert_eq!(plain.count(), 0);
+    assert_eq!(e.backend.calls("acp"), 0);
+    assert_no_side_effects(&e);
+}
+
+/// A chat body whose history holds a message of string role `role` off
+/// the canonical list (legacy `function`, an unknown role).
+fn chat_unknown_role(role: &str) -> Value {
+    json!({"model": MODEL, "messages": [
+        {"role": "user", "content": "what is 6 times 7?"},
+        {"role": role, "name": "calc", "content": "42"},
+        {"role": "user", "content": "thanks"}]})
+}
+
+/// F7: a chat message with a string role other than `system`,
+/// `developer`, `user`, `assistant` or `tool` is passthrough only (`Chat-only
+/// content parts`): a route of translations (an Anthropic provider and
+/// the ACP harness) gets the 400 with no upstream call, and a passthrough
+/// chat provider behind an Anthropic one gets the body verbatim. Before,
+/// the translations served it, reading the message as the user's.
+#[tokio::test]
+async fn a_chat_message_with_an_unknown_role_reaches_passthrough_only() {
+    for role in ["function", "critic"] {
+        let sent = chat_unknown_role(role);
+        let (anth_url, anth) = mock(anthropic_reply(), 0).await;
+        let e = env(
+            ALL_ROUTE,
+            &[("anth", "anthropic_messages", &anth_url, "")],
+            "",
+        );
+        for stream in [false, true] {
+            let mut body = sent.clone();
+            body["stream"] = json!(stream);
+            let (st, _, b) = e.h.post("/v1/chat/completions", body).await;
+            assert_unsupported(st, &body_json(&b), "Chat-only content parts");
+        }
+        assert_eq!(anth.count(), 0, "{role}");
+        assert_eq!(e.backend.calls("acp"), 0, "{role}");
+        assert_no_side_effects(&e);
+
+        let (anth_url, anth) = mock(anthropic_reply(), 0).await;
+        let (chat_url, chat) = mock(chat_reply(), 0).await;
+        let h = api_route(&[
+            ("anth", "anthropic_messages", &anth_url, ""),
+            ("chat", "openai_chat", &chat_url, ""),
+        ]);
+        let (st, _, b) = h.post("/v1/chat/completions", sent.clone()).await;
+        assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        assert_eq!((anth.count(), chat.count()), (0, 1), "{role}");
+        assert_eq!(chat.last_body()["messages"], sent["messages"], "verbatim");
+    }
 }
