@@ -5203,12 +5203,21 @@ async fn restart_restores_running_hard_locks_from_the_ledger() {
         assert_eq!(r.status, StatusCode::OK, "{}", r.text);
         assert_eq!(r.body["account_id"], "ag-ended");
     }
+    // Bracket the request: the router reads its clock somewhere in between,
+    // so the expected `Retry-After` follows from these two instants rather
+    // than from how long the test has been running.
+    let before = Utc::now();
     let r = h
         .grant(json!({"model": MODEL, "exclude_accounts": ["ag-ended"]}))
         .await;
+    let after = Utc::now();
     assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "{}", r.text);
-    // The soonest stored end, not a fresh hour.
-    assert!(near(retry_after(&r), 40 * 60), "{}", retry_after(&r));
+    // The soonest stored end, not a fresh hour: whole seconds until `hour`,
+    // rounded up as the router does.
+    let secs_until = |t: DateTime<Utc>| ((hour - t).num_milliseconds() + 999).div_euclid(1000);
+    let (lo, hi) = (secs_until(after), secs_until(before));
+    let got = retry_after(&r);
+    assert!((lo..=hi).contains(&got), "{got} not in [{lo}, {hi}]");
     // Nothing went upstream for the locked accounts.
     for id in ["ag-weekly", "ag-hour"] {
         assert!(!h.mock.posts().contains(&refresh_of(id)), "{id} refreshed");
