@@ -1642,9 +1642,12 @@ mod tests {
         let mut buf = [0u8; 64];
         let n = rx.recv(&mut buf).unwrap();
         assert_eq!(&buf[..n], b"MAINPID=4242");
-        // No socket at all: the send itself fails.
         drop(rx);
-        let err = hand_main_pid_via(path.as_os_str(), 4242, Duration::from_millis(300))
+        // No socket at all: the send itself fails. A path that never held
+        // one (a closed socket that still queues a passed descriptor can
+        // outlive its close for a moment).
+        let missing = dir.path().join("missing");
+        let err = hand_main_pid_via(missing.as_os_str(), 4242, Duration::from_millis(300))
             .await
             .unwrap_err();
         assert!(err.contains("MAINPID=4242"), "{err}");
