@@ -5,9 +5,13 @@
 //! ignored; one that may serve now (or at an unknown time) removes both
 //! headers, as does a wait over five minutes; when every target waits that
 //! long, the 503 says `x-should-retry: false` and names the time instead (a
-//! dry pool). Statuses and error types stay exactly as they were. An account at the router's own session
-//! limit (busy) counts from a short floor; when every account tried was
-//! busy, the 503 is the router's own `session_limit`.
+//! dry pool). Statuses stay as they were, and so do error types, except a
+//! dry pool's to an Anthropic client (`api_error`). An account at the
+//! router's own session limit (busy) counts from a short floor; when every
+//! account tried was busy, the 503 is the router's own `session_limit`.
+//! An every-target-failed 503 that ends with the last error shows it with
+//! the target's names and ids cut out (13; the out-of-credit 503 is not
+//! covered here).
 
 mod common;
 
@@ -621,9 +625,16 @@ async fn a_compaction_decline_beside_an_upstream_failure_stays_all_targets_faile
     );
 
     // An Anthropic Messages provider has no compaction URL: it declines too.
+    // The client text of this all-declined 503 ends with that decline, the
+    // provider's id quoted in it cut out (one letter long as it is).
     let e = account_then_api_env("anthropic_messages", UNREACHABLE, "");
     let (st, hd, body) = compact(&e.h).await;
     assert_all_failed(st, &body);
+    assert_eq!(
+        error_message(&body),
+        "every target failed; last error: provider `[redacted]` does not support this endpoint"
+    );
+    assert!(!body.contains("`p`"), "{body}");
     assert_eq!(hint(&hd), None, "{body}");
     assert_eq!(e.backend.calls("a"), 0, "no harness call");
     let rows = errors(&e.h);
@@ -1356,11 +1367,13 @@ async fn an_api_refused_at_admission_that_cannot_compact_gives_no_hint() {
     );
     let (st, hd, body) = compact(&e.h).await;
     assert_all_failed(st, &body);
-    // Refused at admission, not passed over by the plan.
+    // Refused at admission, not passed over by the plan. The client text
+    // says so without the provider's id, however short.
     assert!(
-        body.contains("provider `q` skipped: BREAKER_OPEN"),
+        body.contains("provider `[redacted]` skipped: BREAKER_OPEN"),
         "{body}"
     );
+    assert!(!body.contains("`q`"), "{body}");
     assert_eq!(hint(&hd), None, "{body}");
     assert_eq!(e.backend.calls("a"), 0, "no harness call");
 }
@@ -2420,43 +2433,63 @@ async fn a_dry_pool_past_the_cap_says_not_to_retry_and_names_when() {
 }
 
 /// 12b. The pool runs dry during the request (the only account answers out
-///      of quota until 20 minutes out): the every-target-failed 503 says
-///      not to retry too, keeps its wording and ledger kind, and names the
-///      reset.
+///      of quota until 20 minutes out): on every chat dialect but
+///      compaction (no Claude Code account takes it), the every-target-
+///      failed 503 says not to retry too, keeps its wording and ledger
+///      kind, and names the reset. Its error type is `api_error` on
+///      `/v1/messages`, else `overloaded_error`.
 #[tokio::test]
 async fn a_pool_that_runs_dry_mid_request_says_not_to_retry() {
-    let e = env(&[("dry-acct-one", "")]);
-    let reset = e.h.router.now() + Duration::minutes(20);
-    e.backend
-        .set("dry-acct-one", Reply::QuotaExhausted(Some(reset)));
-    let (path, body) = chat_requests(ALIAS).remove(0);
-    let (st, hd, b) = e.h.post(path, body).await;
-    let text = String::from_utf8_lossy(&b).to_string();
-    assert_all_failed(st, &text);
-    assert_eq!(should_retry(&hd).as_deref(), Some("false"));
-    assert_eq!(hint(&hd), None);
-    // Only the model asked for and the time: never the last error, which
-    // names the account (the ledger keeps it).
-    assert_eq!(
-        error_message(&text),
-        format!(
-            "no capacity for `{ALIAS}` until {}: every target failed",
-            named_time(reset)
-        )
-    );
-    for private in [MODEL, "dry-acct", "acct:", "claude_code", "last error"] {
-        assert!(!text.contains(private), "leaked `{private}`: {text}");
+    for (path, body) in chat_requests(ALIAS) {
+        if path == "/v1/responses/compact" {
+            continue;
+        }
+        let e = env(&[("dry-acct-one", "")]);
+        let reset = e.h.router.now() + Duration::minutes(20);
+        e.backend
+            .set("dry-acct-one", Reply::QuotaExhausted(Some(reset)));
+        let (st, hd, b) = e.h.post(path, body.clone()).await;
+        let text = String::from_utf8_lossy(&b).to_string();
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{path}: {text}");
+        assert_eq!(should_retry(&hd).as_deref(), Some("false"), "{path}");
+        assert_eq!(hint(&hd), None, "{path}");
+        let kind = if path == "/v1/messages" {
+            "api_error"
+        } else {
+            "overloaded_error"
+        };
+        assert!(
+            text.contains(&format!("\"type\":\"{kind}\"")),
+            "{path}: {text}"
+        );
+        // Only the model asked for and the time: never the last error,
+        // which names the account (the ledger keeps it).
+        assert_eq!(
+            error_message(&text),
+            format!(
+                "no capacity for `{ALIAS}` until {}: every target failed",
+                named_time(reset)
+            ),
+            "{path}"
+        );
+        for private in [MODEL, "dry-acct", "acct:", "claude_code", "last error"] {
+            assert!(!text.contains(private), "{path} leaked `{private}`: {text}");
+        }
+        assert_eq!(last_kind(&e.h), "all_targets_failed", "{path}");
+        // The next request is the plan-time one, dry alike.
+        let (st, hd, b) = e.h.post(path, body).await;
+        let text = String::from_utf8_lossy(&b).to_string();
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{path}: {text}");
+        assert!(text.contains("no capacity for"), "{path}: {text}");
+        assert!(
+            text.contains(&format!("\"type\":\"{kind}\"")),
+            "{path}: {text}"
+        );
+        assert_eq!(should_retry(&hd).as_deref(), Some("false"), "{path}");
+        assert_eq!(hint(&hd), None, "{path}");
+        assert!(text.contains(&named_time(reset)), "{path}: {text}");
+        assert_eq!(e.backend.calls("dry-acct-one"), 1, "{path}");
     }
-    assert_eq!(last_kind(&e.h), "all_targets_failed");
-    // The next request is the plan-time one, dry alike.
-    let (path, body) = chat_requests(ALIAS).remove(0);
-    let (st, hd, b) = e.h.post(path, body).await;
-    let text = String::from_utf8_lossy(&b).to_string();
-    assert_no_capacity(st, &text);
-    assert_eq!(should_retry(&hd).as_deref(), Some("false"));
-    assert_eq!(hint(&hd), None);
-    assert!(text.contains(&named_time(reset)), "{text}");
-    assert_eq!(e.backend.calls("dry-acct-one"), 1);
 }
 
 /// 12c. A reset two minutes out is within the cap: the usual hint, never
@@ -2515,4 +2548,129 @@ async fn a_near_reset_beside_a_far_one_sends_the_near_hint() {
     assert_eq!(hint(&hd), Some((60, 60_000)));
     assert_eq!(should_retry(&hd), None);
     assert!(!body.contains(" until "), "{body}");
+}
+
+// 13. When the pool is not dry, the every-target-failed 503 still ends with
+// the last error, but with every name that tells which target failed cut
+// out (account ids and labels, provider ids, names and hosts, upstream and
+// canonical model ids, `acct:`/`api:` keys, email addresses). The error
+// log keeps the last error whole.
+
+const LEAK_ACCOUNT: &str = "leak-acct-7";
+const LEAK_LABEL: &str = "Leaky Seat Label";
+const LEAK_PROVIDER: &str = "leak-provider";
+const LEAK_PROVIDER_NAME: &str = "Leaky Relay";
+const LEAK_UPSTREAM_MODEL: &str = "leak-upstream-model";
+const LEAK_EMAIL: &str = "owner@leak.example.com";
+
+/// A Responses upstream that fails every call with a `500` whose message
+/// names everything about the target it can: the account, the provider,
+/// both model ids, their target keys, an email address and its own host.
+async fn leaky_upstream() -> String {
+    let app = Router::new().fallback(|h: HeaderMap| async move {
+        let host = h
+            .get(header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        json_resp(
+            500,
+            json!({"error": {"type": "server_error", "message": format!(
+                "upstream boom: {LEAK_UPSTREAM_MODEL} ({MODEL}) on {LEAK_PROVIDER} \
+                 ({LEAK_PROVIDER_NAME}) for {LEAK_LABEL}, acct:{LEAK_ACCOUNT}, \
+                 api:{LEAK_PROVIDER}:{LEAK_UPSTREAM_MODEL}, {LEAK_EMAIL} via {host}"
+            )}}),
+        )
+    });
+    spawn(app).await
+}
+
+/// A disabled Claude Code account [`LEAK_ACCOUNT`] (labelled), then the
+/// Responses provider [`LEAK_PROVIDER`] at `url` (named, its upstream model
+/// aliased), for [`MODEL`] asked as [`ALIAS`].
+fn leaky_env(url: &str) -> Harness {
+    let h = Harness::with(
+        &format!(
+            r#"
+            [[accounts]]
+            id = "{LEAK_ACCOUNT}"
+            provider = "claude_code"
+            label = "{LEAK_LABEL}"
+            enabled = false
+
+            [[api_providers]]
+            id = "{LEAK_PROVIDER}"
+            name = "{LEAK_PROVIDER_NAME}"
+            dialect = "openai_responses"
+            base_url = "{url}"
+            model_aliases = {{ "{MODEL}" = "{LEAK_UPSTREAM_MODEL}" }}
+
+            [[models]]
+            model = "{MODEL}"
+            aliases = ["{ALIAS}"]
+            [[models.tiers]]
+            strategy = "strict_priority"
+            target = {{ kind = "subscription_pool", provider = "claude_code" }}
+            [[models.tiers]]
+            target = {{ kind = "api_provider_pool", providers = ["{LEAK_PROVIDER}"] }}
+            "#
+        ),
+        HarnessOpts {
+            clock: Some(Arc::new(ManualClock::new(Utc::now()))),
+            ..Default::default()
+        },
+    );
+    h.add_key(LEAK_PROVIDER, "sk-test-retry-after-000131");
+    h
+}
+
+/// 13. On all four chat endpoints, a not-dry every-target-failed 503 keeps
+///     its status, error type (`overloaded_error`, `/v1/messages` too) and
+///     `last error:` tail, with the upstream's own words, but names no
+///     account, provider or model id but the one asked for. The ledger row
+///     keeps every name.
+#[tokio::test]
+async fn the_every_target_failed_tail_names_no_target_on_any_dialect() {
+    let url = leaky_upstream().await;
+    for (path, body) in chat_requests(ALIAS) {
+        let h = leaky_env(&url);
+        let (st, hd, b) = h.post(path, body).await;
+        let text = String::from_utf8_lossy(&b).to_string();
+        assert_all_failed(st, &text);
+        assert_eq!(should_retry(&hd), None, "{path}");
+        let msg = error_message(&text);
+        assert!(
+            msg.starts_with("every target failed; last error: "),
+            "{path}: {msg}"
+        );
+        assert!(msg.contains("upstream boom: [redacted]"), "{path}: {msg}");
+        assert!(msg.contains("for [redacted],"), "{path}: {msg}");
+        for private in [
+            MODEL,
+            LEAK_ACCOUNT,
+            LEAK_LABEL,
+            LEAK_PROVIDER,
+            LEAK_PROVIDER_NAME,
+            LEAK_UPSTREAM_MODEL,
+            LEAK_EMAIL,
+            "acct:",
+            "api:",
+            "127.0.0.1",
+        ] {
+            assert!(!text.contains(private), "{path} leaked `{private}`: {text}");
+        }
+        let rows = errors(&h);
+        let row = rows
+            .iter()
+            .find(|r| r.kind == "all_targets_failed")
+            .unwrap_or_else(|| panic!("{path}: {rows:?}"));
+        for kept in [
+            LEAK_PROVIDER,
+            LEAK_UPSTREAM_MODEL,
+            LEAK_LABEL,
+            &format!("acct:{LEAK_ACCOUNT}"),
+        ] {
+            assert!(row.message.contains(kept), "{path}: {row:?}");
+        }
+    }
 }

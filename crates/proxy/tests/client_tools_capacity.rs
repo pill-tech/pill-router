@@ -3,9 +3,10 @@
 //! terminal `400 client_tools_unsupported` is only for routes where no
 //! target that could run the tools can serve the model at all. While such a
 //! target is merely out of service for now (exhausted, locked, out of
-//! credit), the request is a retryable `503`. The error ledger names those
-//! targets and why; the client text names only the requested model, never
-//! account ids or other requests' upstream errors.
+//! credit), the request is a `503` (past 5 minutes it says not to retry).
+//! The error ledger names those targets and why; the client text names only
+//! the requested model, never account ids or other requests' upstream
+//! errors.
 
 mod common;
 
@@ -376,41 +377,43 @@ fn retry_hint(hd: &HeaderMap) -> Option<(u64, u64)> {
     }
 }
 
-/// A retryable capacity `503` whose only retry time is a reached daily
-/// cap's rollover at the next UTC midnight: the usual hint when that is at
-/// most 300 s away, else a dry pool told not to retry (`x-should-retry:
-/// false`, no hint) that names the rollover. Within a few seconds of the
-/// boundary either answer passes.
+/// A capacity `503` on `/v1/messages` whose only retry time is a reached
+/// daily cap's rollover at the next UTC midnight: the usual hint when that
+/// is at most 300 s away (an `overloaded_error`), else a dry pool told not
+/// to retry (`x-should-retry: false`, no hint, an `api_error`) that names
+/// the rollover. Within a few seconds of the boundary either answer passes.
+/// Neither names a target, provider or account.
 fn assert_waits_for_the_daily_rollover(h: &Harness, hd: &HeaderMap, body: &str, label: &str) {
     let now = h.router.now();
     let midnight = pill_router_proxy::pool::start_of_day(now) + Duration::days(1);
     let wait = (midnight - now).num_seconds();
     let dry = hd.get("x-should-retry").map(|v| v.to_str().unwrap()) == Some("false");
+    let v: Value = serde_json::from_str(body).unwrap_or_else(|_| panic!("{label}: {body}"));
+    assert_eq!(v["type"], "error", "{label}: an Anthropic body: {body}");
     if wait > 305 || (wait > 295 && dry) {
         assert!(dry, "{label}: {hd:?}");
         assert_eq!(retry_hint(hd), None, "{label}");
+        assert_eq!(v["error"]["type"], "api_error", "{label}: {body}");
         let at = midnight.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
         assert!(body.contains(&format!(" until {at}")), "{label}: {body}");
-        // A dry pool's text names no target, provider or account, nor the
-        // last error that would (the ledger keeps it).
-        for private in [
-            API,
-            OAUTH,
-            SECOND,
-            "api:",
-            "acct:",
-            "DAILY_SPEND_CAP",
-            "last error",
-        ] {
-            assert!(
-                !body.contains(private),
-                "{label}: leaked `{private}`: {body}"
-            );
-        }
+        // A dry pool's text has no last error at all (the ledger keeps it).
+        assert!(!body.contains("last error"), "{label}: {body}");
     } else {
         assert!(!dry, "{label}: {hd:?}");
         assert!(retry_hint(hd).is_some(), "{label}: {hd:?}");
+        assert_eq!(v["error"]["type"], "overloaded_error", "{label}: {body}");
         assert!(!body.contains(" until "), "{label}: {body}");
+    }
+    // Neither names the target, as its key or its id, nor (outside the
+    // ledger) the provider's own skip reason when dry.
+    for private in [API, OAUTH, SECOND, "api:", "acct:"] {
+        assert!(
+            !body.contains(private),
+            "{label}: leaked `{private}`: {body}"
+        );
+    }
+    if dry {
+        assert!(!body.contains("DAILY_SPEND_CAP"), "{label}: {body}");
     }
 }
 
@@ -1191,8 +1194,8 @@ async fn a_claude_oauth_account_tried_before_the_refusal_is_no_hint() {
 /// it) gives a retry nothing, as a disabled one does: the refusal is the
 /// non-retryable 400, with or without tools, and the provider is never
 /// called. Control: a reached $5 daily cap frees up at the next UTC day, so
-/// the same refusal stays a retryable 503 (the next UTC day: usually past
-/// the 300 s limit, so not asserted).
+/// the same refusal stays a 503, never the 400 (the next UTC day is usually
+/// past the 300 s limit: then it says not to retry and names that time).
 #[tokio::test]
 async fn after_a_claude_oauth_shape_refusal_a_paused_api_is_no_retry() {
     for api_extra in [
@@ -1251,7 +1254,7 @@ async fn after_a_claude_oauth_shape_refusal_a_paused_api_is_no_retry() {
     let (st, hd, body) = post_messages(&h, tools_request(MODEL)).await;
     assert_all_failed_503(st, &body);
     assert!(hd.get("x-pill-router-error").is_none(), "{body}");
-    // Retryable (no 400), until the cap rolls over at the next UTC day.
+    // A 503 (no 400) until the cap rolls over at the next UTC day.
     assert_waits_for_the_daily_rollover(&h, &hd, &body, "reached cap");
     assert_eq!(rec.count(), 1);
 }
@@ -1357,9 +1360,10 @@ async fn acp_only_accounts_beside_a_paused_api_is_the_client_tools_400() {
 
 /// D2. Control for D1: a $5 daily cap the API provider has reached frees up
 /// at the next UTC day, so beside ACP-only accounts the tools request stays
-/// a retryable 503, never the 400, and the provider is not called.
+/// a 503 (past 5 minutes from that day, one that says not to retry), never
+/// the 400, and the provider is not called.
 #[tokio::test]
-async fn acp_only_accounts_beside_a_reached_nonzero_cap_stay_a_retryable_503() {
+async fn acp_only_accounts_beside_a_reached_nonzero_cap_stay_a_503() {
     let (anthropic, rec, _) = anthropic_mock().await;
     let h = claude_code_harness_with_api(
         &anthropic,
