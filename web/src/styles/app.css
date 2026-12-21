@@ -4111,7 +4111,8 @@ pre.snippet {
 }
 .am-list:focus-visible .am-opt[data-active] {
   background: var(--s1);
-  box-shadow: inset 0 0 0 2px var(--sig);
+  outline: 2px solid var(--sig);
+  outline-offset: -2px;
 }
 .am-check {
   flex: none;
@@ -4119,8 +4120,8 @@ pre.snippet {
   place-items: center;
   width: 18px;
   height: 18px;
+  border: 1.5px solid var(--ctrl-edge);
   border-radius: 50%;
-  box-shadow: inset 0 0 0 1.5px var(--ctrl-edge);
   color: var(--oninv);
 }
 .am-check svg.ic {
@@ -4129,11 +4130,11 @@ pre.snippet {
   stroke-width: 2.25;
 }
 .am-opt[aria-selected="true"] .am-check {
+  border-color: var(--inv);
   background: var(--inv);
-  box-shadow: none;
 }
 .am-opt[aria-disabled="true"] .am-check {
-  box-shadow: none;
+  border-color: transparent;
 }
 .am-txt {
   flex: 1 1 auto;
