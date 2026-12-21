@@ -93,7 +93,7 @@ pub struct CreditSignal {
 
 /// `word` without the characters around it that are no ASCII letter or
 /// digit, as [`secret_like`] reads it.
-pub(crate) fn trim_to_key_chars(word: &str) -> &str {
+fn trim_to_key_chars(word: &str) -> &str {
     word.trim_matches(|c: char| !c.is_ascii_alphanumeric())
 }
 

@@ -125,19 +125,24 @@ image endpoints, and the out-of-credit ``… Last error: …``) ends with the la
   more digits after `project ` or `project #`; and a Google Cloud project id (6 to 30 lowercase
   letters, digits and `-`, starting with a letter, with a digit or `-` in it) after `projects/`,
   `project=`, `project ` or `project #`. The word `project` must stand alone (`myproject=123` is
-  kept), and a number or id is cut only where no letter, digit, `-` or `_` follows it;
+  kept). A number after the word `project`, and a Google Cloud project id, is cut only where no
+  letter, digit, `-` or `_` follows it; the digits after `project_number:` or `projects/` are cut
+  up to the first other character;
 - local paths starting `/home/`, `/Users/`, `/root/`, `/tmp/`, `/var/`, `/private/` or `/Volumes/`
   (also after `file://`).
 
 Prefixes match ASCII case aside. The model you asked for (2 characters to 256 bytes) is left as you
-sent it, unless a longer cut covers it (an email address or configured name that starts with it,
-such as `gpt-5.2@relay.example.org`, or a configured name that starts inside it and runs past it),
-a target key, email address or upstream id of the same length is cut there, or the out-of-credit
-`503`'s 240-character cut falls on it. A key, `Bearer` token or `key=` value that only holds the
-model is still cut whole. The out-of-credit `503` says "a provider" where it would name the one that
-ran out. Web search failures carry no upstream text. The error log keeps all of it whole, except an
-image request's tail that is only a skip reason (``provider `[redacted]` skipped: …``): no error-log
-row holds that one, so the router's operator log keeps it (credentials redacted, on one line).
+sent it, unless a cut starting at the same place is as long or longer (a configured name, email
+address, target key, upstream id or local path, such as `gpt-5.2@relay.example.org`), any cut that
+starts inside it runs past its end (a configured name, email address, target key, upstream id or
+local path), or the out-of-credit `503`'s 240-character cut falls on it. A word counts as the model
+when it is the model once punctuation at its ends is trimmed: one with more glued on
+(`<model>-Основной`) is judged like any other word. A key, `Bearer` token or `key=` value that
+holds the model and more is still cut whole. The out-of-credit `503` says "a provider" where it
+would name the one that ran out. Web search failures carry no upstream text. The error log keeps
+all of it whole, except an image request's tail that is only a skip reason
+(``provider `[redacted]` skipped: …``): no error-log row holds that one, so the router's operator
+log keeps it (credentials redacted, on one line).
 
 | Client | Models | MCP |
 | --- | --- | --- |

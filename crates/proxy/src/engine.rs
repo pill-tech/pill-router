@@ -49,7 +49,7 @@ use crate::oauth::{
 use crate::pool::{
     Admission, CREDIT_EXHAUSTED_BASE_COOLDOWN_SECS, CREDIT_EXHAUSTED_MAX_COOLDOWN_SECS,
     CREDIT_EXHAUSTED_MIN_COOLDOWN_SECS, CreditWarningKind, InFlightGuard, SkipReason,
-    cut_credit_message, redact_credentials_keeping, trim_to_key_chars,
+    cut_credit_message, redact_credentials_keeping,
 };
 use crate::sniff::{BodyKind, sniff_body};
 use crate::speed;
@@ -8075,9 +8075,11 @@ pub(crate) fn client_last_error(
 
 /// [`redact_credentials`](crate::pool::redact_credentials) over `text`,
 /// in one run, with the client's own model left alone:
-/// - a word that is `requested`, both trimmed the way `secret_like` trims
-///   ([`trim_to_key_chars`]), ASCII case aside ([`keeps_requested`]), is
-///   never redacted (it still starts a `Bearer`-style pair);
+/// - a word that is `requested`, both trimmed of the characters at their
+///   ends that are no name character ([`trim_to_name_chars`]), ASCII case
+///   aside ([`keeps_requested`]), is never redacted (it still starts a
+///   `Bearer`-style pair). A name glued to the model (`<model>-Основной`)
+///   is part of the word, so the word is not the model;
 /// - every other word is judged as a key with each whole occurrence of
 ///   `requested` ([`requested_len`]) read as one `-`
 ///   ([`without_requested`]).
@@ -8086,12 +8088,18 @@ pub(crate) fn client_last_error(
 /// key, a `Bearer` token or a `key=` value that merely holds the model is
 /// still cut whole.
 fn redact_credentials_around(text: &str, requested: &str) -> String {
-    let own = Some(trim_to_key_chars(requested)).filter(|own| keeps_requested(own));
+    let own = Some(trim_to_name_chars(requested)).filter(|own| keeps_requested(own));
     redact_credentials_keeping(
         text,
-        |word| own.is_some_and(|own| trim_to_key_chars(word).eq_ignore_ascii_case(own)),
+        |word| own.is_some_and(|own| trim_to_name_chars(word).eq_ignore_ascii_case(own)),
         |word| without_requested(word, requested),
     )
+}
+
+/// `s` without the characters at its ends that are no name character
+/// ([`name_char`]): the punctuation around a word.
+fn trim_to_name_chars(s: &str) -> &str {
+    s.trim_matches(|c: char| !name_char(c))
 }
 
 /// `word` with each whole occurrence of `requested` ([`requested_len`],
@@ -8344,7 +8352,7 @@ struct ProseNames<'n> {
 impl<'n> ProseNames<'n> {
     fn new(names: &[&'n str]) -> Self {
         let mut by_first = vec![Vec::new(); 256];
-        for n in names.iter().copied().filter(|n| n.len() >= 2) {
+        for n in names.iter().copied().filter(|n| n.chars().nth(1).is_some()) {
             by_first[usize::from(n.as_bytes()[0].to_ascii_lowercase())].push(n);
         }
         Self { by_first }
@@ -10651,6 +10659,14 @@ mod tests {
     /// About 800 names: 266 API providers (id, name and host each), an
     /// account (id and the label `a.a.a`) and the route's model.
     fn many_names_config() -> RouterConfig {
+        relay_names_config(266)
+    }
+
+    /// `providers` API providers (id, name and host each: `relay-NNN`,
+    /// `Team Relay NNN`, `edge-NNN.example.net`), an account (id and the
+    /// label `a.a.a`), the route's model and the 2 default poller hosts:
+    /// `3 × providers + 5` names.
+    fn relay_names_config(providers: usize) -> RouterConfig {
         let mut toml = String::from(
             r#"
             [[accounts]]
@@ -10659,7 +10675,7 @@ mod tests {
             label = "a.a.a"
             "#,
         );
-        for n in 0..266 {
+        for n in 0..providers {
             toml.push_str(&format!(
                 r#"
                 [[api_providers]]
@@ -10682,6 +10698,19 @@ mod tests {
         RouterConfig::parse(&toml).unwrap()
     }
 
+    /// The fastest of `runs` calls of `f`: what the scan costs with the
+    /// least interference from a loaded machine.
+    fn fastest_of(runs: usize, mut f: impl FnMut()) -> std::time::Duration {
+        (0..runs)
+            .map(|_| {
+                let started = std::time::Instant::now();
+                f();
+                started.elapsed()
+            })
+            .min()
+            .unwrap()
+    }
+
     /// The scan stays linear, and cheap per configured name: a 64 KiB
     /// upstream body (`MAX_ERROR_BODY`) of one long run where every byte
     /// starts a word (`.`, `+`, `a.`), of non-ASCII words or letters, of a
@@ -10690,12 +10719,48 @@ mod tests {
     /// overlaps itself and has a configured name running past each
     /// occurrence), with about 800 names configured, is redacted in well
     /// under the time a quadratic scan needs (seconds even optimized).
+    ///
+    /// Where the 800 names add none that start with the body's bytes, 800
+    /// names cost about what 14 do: each position tries only the names that
+    /// start with its byte, and works out once whether a word starts there.
+    /// A scan that does either per name costs ~70× more with 800 (P2-1);
+    /// the bound is a ratio of the fastest of 3 runs each, so a loaded
+    /// machine slows both sides alike.
     #[test]
     fn the_client_last_error_is_linear_on_long_runs() {
         let small = redaction_config();
+        let few = relay_names_config(3);
         let many = many_names_config();
         let names = target_names(&many, "opus", "claude-opus-5-5");
         assert!(names.len() >= 800, "{}", names.len());
+        let few_names = target_names(&few, "opus", "claude-opus-5-5");
+        assert!(few_names.len() <= 16, "{few_names:?}");
+        let body = |unit: &str| unit.repeat(64 * 1024 / unit.len());
+        // The names that start with these units' bytes are the same few in
+        // both configs.
+        for unit in [
+            ".",
+            "a.",
+            "слово ",
+            "é",
+            "日本",
+            "project ",
+            "project #",
+            "project=",
+            "opus ",
+        ] {
+            let body = body(unit);
+            let cost = |cfg: &RouterConfig| {
+                fastest_of(3, || {
+                    std::hint::black_box(client_last_error(cfg, "opus", "claude-opus-5-5", &body));
+                })
+            };
+            let (few_took, many_took) = (cost(&few), cost(&many));
+            assert!(
+                many_took <= few_took * 8 + std::time::Duration::from_millis(50),
+                "{unit:?}: {many_took:?} with 800 names, {few_took:?} with 14"
+            );
+        }
         // Over `a.a.a…`, each occurrence has `a.a.a` running past its end.
         let overlapping = format!("{}a", "a.".repeat(127));
         assert!(overlapping.len() <= MAX_KEPT_MODEL_LEN);
@@ -10719,7 +10784,7 @@ mod tests {
             (&many, &overlapping, "a."),
         ];
         for (cfg, requested, unit) in cases {
-            let body = unit.repeat(64 * 1024 / unit.len());
+            let body = body(unit);
             let started = std::time::Instant::now();
             let out = client_last_error(cfg, requested, "claude-opus-5-5", &body);
             let took = started.elapsed();
@@ -10737,6 +10802,33 @@ mod tests {
         let past = shown(&format!("{overlapping}.a"));
         assert!(!past.contains(&overlapping), "{past}");
         assert!(past.ends_with("[redacted]"), "{past}");
+    }
+
+    /// `cap_error_text` keeps at most `MAX_ERROR_BODY` bytes and never
+    /// splits a character: a 2-, 3- or 4-byte character ending at each of
+    /// the 4 offsets around the cap is kept whole when it fits and dropped
+    /// whole when it does not.
+    #[test]
+    fn cap_error_text_cuts_on_a_character_boundary() {
+        assert_eq!(cap_error_text(""), "");
+        let full = "a".repeat(MAX_ERROR_BODY);
+        assert_eq!(cap_error_text(&full), full);
+        assert_eq!(cap_error_text(&format!("{full}b")), full);
+        for wide in ['é', '日', '😀'] {
+            let width = wide.len_utf8();
+            // The character starts `back` bytes before the cap.
+            for back in 0..4 {
+                let lead = MAX_ERROR_BODY - back;
+                let text = format!("{}{wide}tail", "a".repeat(lead));
+                let capped = cap_error_text(&text);
+                let fits = lead + width <= MAX_ERROR_BODY;
+                let want = if fits { lead + width } else { lead };
+                assert_eq!(capped.len(), want, "{wide:?} {back} bytes back");
+                assert!(capped.len() <= MAX_ERROR_BODY, "{wide:?} {back}");
+                assert!(text.starts_with(capped), "{wide:?} {back}");
+                assert_eq!(capped.ends_with(wide), fits, "{wide:?} {back}");
+            }
+        }
     }
 
     /// Mi-1: the model the client asked for is kept wherever it stands
@@ -10951,6 +11043,79 @@ mod tests {
         assert!(!keeps_requested(&"m".repeat(MAX_KEPT_MODEL_LEN + 1)));
         assert_eq!(requested_len("é x", true, "é"), None);
         assert_eq!(requested_len("éé x", true, "éé"), Some(4));
+    }
+
+    /// Round-2 Mi-1: a configured name glued to the requested model makes
+    /// the word more than the model (only punctuation at its ends is
+    /// trimmed), so the word is judged as a key: a long dated id with a
+    /// non-ASCII label glued on, by `-`, `_` or nothing, is cut whole.
+    #[test]
+    fn a_name_glued_to_the_requested_model_is_not_the_model() {
+        let cfg = RouterConfig::parse(
+            r#"
+            [[accounts]]
+            id = "seat-1"
+            provider = "claude_code"
+            label = "Основной"
+
+            [[accounts]]
+            id = "seat-2"
+            provider = "claude_code"
+            label = "日本チーム"
+
+            [[models]]
+            model = "gpt-5"
+            [[models.tiers]]
+            target = { kind = "subscription_pool", provider = "claude_code" }
+            "#,
+        )
+        .unwrap();
+        let dated = "gpt-4o-mini-search-preview-2025-03-11";
+        let shown = |last: &str| client_last_error(&cfg, dated, "gpt-5", last);
+        for glued in [
+            format!("{dated}-Основной"),
+            format!("{dated}_Основной"),
+            format!("{dated}日本チーム"),
+            format!("Основной_{dated}"),
+            format!("`{dated}-Основной`"),
+        ] {
+            assert_eq!(
+                shown(&format!("model {glued} is overloaded")),
+                "model [redacted] is overloaded",
+                "{glued}"
+            );
+        }
+        // Apart from it, the label is cut and the model kept, in each of
+        // the forms the model is kept in.
+        assert_eq!(
+            shown(&format!("model {dated} (Основной) is overloaded")),
+            format!("model {dated} ([redacted]) is overloaded")
+        );
+        for kept in [
+            format!("`{dated}`"),
+            format!("{dated}."),
+            format!("({dated})"),
+            format!("model={dated}"),
+        ] {
+            assert_eq!(
+                shown(&format!("{kept} is overloaded on 日本チーム")),
+                format!("{kept} is overloaded on [redacted]")
+            );
+        }
+    }
+
+    /// A configured name of one character, ASCII or not, is cut only when
+    /// quoted: in prose it would cut every such word.
+    #[test]
+    fn a_one_character_name_is_left_in_prose() {
+        assert_eq!(
+            redact_names("日 and é stay; `日` and `é` go", &["日", "é"], "opus"),
+            "日 and é stay; `[redacted]` and `[redacted]` go"
+        );
+        assert_eq!(
+            redact_names("日本 and éé go", &["日本", "éé"], "opus"),
+            "[redacted] and [redacted] go"
+        );
     }
 
     /// Mi-2: a local path after `file://` (or any `/`) is cut too, never
