@@ -160,10 +160,10 @@ fn chat_bare_strings_and_typeless_text_are_text_in_order() {
 }
 
 /// The Anthropic message blocks with no neutral form (server tool, MCP,
-/// code execution, `compaction`).
-const OPAQUE: [&str; 10] = [
+/// code execution, `compaction`). A `server_tool_use` here has no `name`;
+/// server-side web search is translated as text (`web_search_blocks.rs`).
+const OPAQUE: [&str; 9] = [
     "server_tool_use",
-    "web_search_tool_result",
     "web_fetch_tool_result",
     "tool_search_tool_result",
     "mcp_tool_use",

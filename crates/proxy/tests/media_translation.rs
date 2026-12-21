@@ -3453,7 +3453,7 @@ async fn a_codex_view_image_turn_fails_over_to_an_anthropic_provider_with_its_im
 
 /// A Claude Code session whose history holds server-side web search
 /// blocks (`server_tool_use`, `web_search_tool_result`) in an assistant
-/// turn: Anthropic-only content parts (M2).
+/// turn: translated, each as its own JSON in a text part (W1-W3).
 fn claude_code_web_search_history() -> Value {
     json!({"model": MODEL, "max_tokens": 64, "messages": [
         {"role": "user", "content": "what is new in rust?"},
@@ -3468,6 +3468,53 @@ fn claude_code_web_search_history() -> Value {
         {"role": "user", "content": "thanks, more?"}]})
 }
 
+/// The text a translation carries for each web search block of
+/// [`claude_code_web_search_history`]: `\n`, the block's compact JSON
+/// without `encrypted_content`, `\n`.
+const RENDERED_SEARCH: [&str; 2] = [
+    "\n{\"type\":\"server_tool_use\",\"id\":\"srvtoolu_1\",\"name\":\"web_search\",\
+     \"input\":{\"query\":\"rust release\"}}\n",
+    "\n{\"type\":\"web_search_tool_result\",\"tool_use_id\":\"srvtoolu_1\",\"content\":[\
+     {\"type\":\"web_search_result\",\"url\":\"https://example.com/r\",\"title\":\"Rust\",\
+     \"page_age\":null}]}\n",
+];
+
+/// A Claude Code session whose history holds a server-side web fetch:
+/// Anthropic-only content parts (M2), passthrough only.
+fn claude_code_web_fetch_history() -> Value {
+    json!({"model": MODEL, "max_tokens": 64, "messages": [
+        {"role": "user", "content": "read example.com"},
+        {"role": "assistant", "content": [
+            {"type": "server_tool_use", "id": "srvtoolu_1", "name": "web_fetch",
+             "input": {"url": "https://example.com/"}},
+            {"type": "web_fetch_tool_result", "tool_use_id": "srvtoolu_1", "content": {
+                "type": "web_fetch_result", "url": "https://example.com/",
+                "content": {"type": "document", "source": {
+                    "type": "text", "media_type": "text/plain", "data": "page"}}}},
+            {"type": "text", "text": "Read."}]},
+        {"role": "user", "content": "thanks, more?"}]})
+}
+
+/// The text of the `assistant` entries of a chat `messages` or Responses
+/// `input` array (a string `content`, or each part's `text`), joined.
+fn assistant_text(list: &Value) -> String {
+    let mut out = String::new();
+    for m in list.as_array().unwrap() {
+        if m["role"] != "assistant" {
+            continue;
+        }
+        match &m["content"] {
+            Value::String(t) => out.push_str(t),
+            Value::Array(parts) => parts
+                .iter()
+                .filter_map(|p| p["text"].as_str())
+                .for_each(|t| out.push_str(t)),
+            _ => {}
+        }
+    }
+    out
+}
+
 /// A chat body whose user content holds a part with no canonical form
 /// (M1).
 fn chat_unknown_user_part() -> Value {
@@ -3477,16 +3524,64 @@ fn chat_unknown_user_part() -> Value {
             {"type": "future_part", "data": "x"}]}]})
 }
 
-/// U3 (M1, M2): a Claude Code-style body with `server_tool_use` and
-/// `web_search_tool_result` in its history, and a chat body with an
-/// unknown user part, reach a same-dialect passthrough target verbatim,
-/// past a translation target listed first; a route with none answers the
-/// 400 naming them by the client's wire, with an error row and no
-/// upstream call. Before, a translation dropped them with no mark.
+/// U3 (M1, M2) and X4, X6 (W1-W3): a Claude Code-style body with web
+/// search history (`server_tool_use`, `web_search_tool_result`) is served
+/// by a route with one chat target, whose assistant text holds each block
+/// as its own JSON, and a passthrough Anthropic target gets the blocks
+/// verbatim; an Anthropic rebuild (`inline_remote_images`) alone serves
+/// it with text blocks in place. A chat body with an unknown user part
+/// (M1), and a Claude Code body with web fetch history (M2), reach a
+/// same-dialect passthrough target verbatim, past a translation target
+/// listed first; a route with none answers the 400 naming them by the
+/// client's wire, with an error row and no upstream call. Before, the web
+/// search body got that 400 on the chat route.
 #[tokio::test]
 async fn message_level_parts_with_no_canonical_form_reach_passthrough_only() {
-    let anth_body = claude_code_web_search_history();
+    let search_body = claude_code_web_search_history();
+    let anth_body = claude_code_web_fetch_history();
     let chat_body = chat_unknown_user_part();
+
+    // X4: one chat target serves web search history, as text.
+    let (chat_url, chat) = mock(chat_reply(), 0).await;
+    let h = api_route(&[("chat", "openai_chat", &chat_url, "")]);
+    let (st, _, b) = h.post("/v1/messages", search_body.clone()).await;
+    assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+    assert_eq!(chat.count(), 1);
+    let up = chat.last_body();
+    let text = assistant_text(&up["messages"]);
+    for r in RENDERED_SEARCH {
+        assert!(text.contains(r), "{up}");
+    }
+    assert!(!up.to_string().contains("encrypted_content"), "{up}");
+    // X4: a passthrough Anthropic target gets the blocks verbatim.
+    let (anth_url, anth) = mock(anthropic_reply(), 0).await;
+    let h = api_route(&[
+        ("anth", "anthropic_messages", &anth_url, ""),
+        ("chat", "openai_chat", &chat_url, ""),
+    ]);
+    let (st, _, b) = h.post("/v1/messages", search_body.clone()).await;
+    assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+    assert_eq!(anth.last_body()["messages"], search_body["messages"], "verbatim");
+    assert_eq!((chat.count(), anth.count()), (1, 1));
+    // X6: an Anthropic rebuild alone sends text blocks in place.
+    let (inline_url, inline) = mock(anthropic_reply(), 0).await;
+    let h = api_route(&[("inline", "anthropic_messages", &inline_url, INLINE)]);
+    let (st, _, b) = h.post("/v1/messages", search_body.clone()).await;
+    assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+    let up = inline.last_body();
+    let blocks = up["messages"][1]["content"].as_array().unwrap().clone();
+    assert_eq!(
+        blocks,
+        [
+            json!({"type": "text", "text": "Searching."}),
+            json!({"type": "text", "text": RENDERED_SEARCH[0]}),
+            json!({"type": "text", "text": RENDERED_SEARCH[1]}),
+            json!({"type": "text", "text": "Rust shipped."}),
+        ],
+        "{up}"
+    );
+
+    // M2 web fetch and M1: a passthrough target, past a translation.
     let (chat_url, chat) = mock(chat_reply(), 0).await;
     let (resp_url, resp) = mock(responses_reply(), 0).await;
     let (anth_url, anth) = mock(anthropic_reply(), 0).await;
@@ -3642,18 +3737,17 @@ async fn redacted_thinking_skips_an_anthropic_rebuild_only() {
     assert_eq!(inline.count(), 2);
 }
 
-/// U5 (M2): an Anthropic client whose history holds `server_tool_use` /
-/// `web_search_tool_result` fails over from a Claude Code HTTP OAuth
-/// account answering 5xx to a passthrough Anthropic API provider, past a
-/// chat and a Responses provider listed first, and the upstream body holds
-/// the blocks verbatim. Before, the failover reached the chat provider,
-/// which lost that history silently.
-#[tokio::test]
-async fn claude_code_server_tool_history_fails_over_to_a_passthrough_anthropic_provider() {
-    let (cc_url, cc) = mock(anthropic_reply(), usize::MAX).await;
-    let (chat_url, chat) = mock(chat_reply(), 0).await;
-    let (resp_url, resp) = mock(responses_reply(), 0).await;
-    let (anth_url, anth) = mock(anthropic_reply(), 0).await;
+/// A route whose first tier is a Claude Code HTTP OAuth account that
+/// answers 5xx, then a strict-priority pool of API providers `apis`
+/// (`(id, dialect, base_url)`).
+fn claude_code_then(cc_url: &str, apis: &[(&str, &str, &str)]) -> Harness {
+    let mut providers = String::new();
+    for (id, dialect, url) in apis {
+        providers.push_str(&format!(
+            "[[api_providers]]\nid = \"{id}\"\ndialect = \"{dialect}\"\nbase_url = \"{url}\"\n\n"
+        ));
+    }
+    let ids: Vec<String> = apis.iter().map(|(id, _, _)| format!("\"{id}\"")).collect();
     let toml = format!(
         r#"
 [pollers]
@@ -3664,21 +3758,7 @@ id = "cc"
 provider = "claude_code"
 http_oauth_enabled = true
 
-[[api_providers]]
-id = "chat"
-dialect = "openai_chat"
-base_url = "{chat_url}"
-
-[[api_providers]]
-id = "resp"
-dialect = "openai_responses"
-base_url = "{resp_url}"
-
-[[api_providers]]
-id = "anth"
-dialect = "anthropic_messages"
-base_url = "{anth_url}"
-
+{providers}
 [[models]]
 model = "{MODEL}"
 {ALL_ROUTE}
@@ -3686,8 +3766,9 @@ model = "{MODEL}"
 target = {{ kind = "subscription_pool", provider = "claude_code" }}
 [[models.tiers]]
 strategy = "strict_priority"
-target = {{ kind = "api_provider_pool", providers = ["chat", "resp", "anth"] }}
-"#
+target = {{ kind = "api_provider_pool", providers = [{}] }}
+"#,
+        ids.join(", ")
     );
     let h = Harness::new(&toml);
     h.db.upsert_account("cc", SubscriptionProvider::ClaudeCode, "", "active")
@@ -3698,20 +3779,65 @@ target = {{ kind = "api_provider_pool", providers = ["chat", "resp", "anth"] }}
     };
     h.db.set_account_credential(&h.vault, "cc", &cred.to_secret(), None)
         .unwrap();
+    h
+}
+
+/// X5 (W3) and U5 (M2): an Anthropic client whose history holds server
+/// web search fails over from a Claude Code HTTP OAuth account answering
+/// 5xx to a Responses API provider, whose upstream `input` holds each
+/// block as its own JSON in the assistant text (no `encrypted_content`);
+/// one whose history holds web fetch fails over past a chat and a
+/// Responses provider listed first to a passthrough Anthropic API
+/// provider, which gets the blocks verbatim. Before, the web search body
+/// skipped the Responses provider too.
+#[tokio::test]
+async fn claude_code_server_tool_history_fails_over_by_block_kind() {
+    // X5: web search, to a Responses API target.
+    let (cc_url, cc) = mock(anthropic_reply(), usize::MAX).await;
+    let (resp_url, resp) = mock(responses_reply(), 0).await;
+    let (anth_url, anth) = mock(anthropic_reply(), 0).await;
+    let h = claude_code_then(
+        &cc_url,
+        &[
+            ("resp", "openai_responses", &resp_url),
+            ("anth", "anthropic_messages", &anth_url),
+        ],
+    );
     let sent = claude_code_web_search_history();
     let (st, _, b) = h.post("/v1/messages", sent.clone()).await;
     assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
     assert!(cc.count() >= 1, "Claude Code is tried first");
-    let cc_up = cc.last_body();
-    assert_eq!(
-        cc_up["messages"][1]["content"][1]["type"], "server_tool_use",
-        "{cc_up}"
+    assert_eq!(cc.last_body()["messages"], sent["messages"], "verbatim");
+    assert_eq!((resp.count(), anth.count()), (1, 0));
+    let up = resp.last_body();
+    let text = assistant_text(&up["input"]);
+    for r in RENDERED_SEARCH {
+        assert!(text.contains(r), "{up}");
+    }
+    assert!(!up.to_string().contains("encrypted_content"), "{up}");
+
+    // M2: web fetch, past chat and Responses, to a passthrough Anthropic.
+    let (cc_url, cc) = mock(anthropic_reply(), usize::MAX).await;
+    let (chat_url, chat) = mock(chat_reply(), 0).await;
+    let (resp_url, resp) = mock(responses_reply(), 0).await;
+    let (anth_url, anth) = mock(anthropic_reply(), 0).await;
+    let h = claude_code_then(
+        &cc_url,
+        &[
+            ("chat", "openai_chat", &chat_url),
+            ("resp", "openai_responses", &resp_url),
+            ("anth", "anthropic_messages", &anth_url),
+        ],
     );
+    let sent = claude_code_web_fetch_history();
+    let (st, _, b) = h.post("/v1/messages", sent.clone()).await;
+    assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+    assert!(cc.count() >= 1, "Claude Code is tried first");
     assert_eq!((chat.count(), resp.count(), anth.count()), (0, 0, 1));
     let up = anth.last_body();
     assert_eq!(up["messages"], sent["messages"], "verbatim");
     assert_eq!(
-        up["messages"][1]["content"][2]["type"],
-        "web_search_tool_result"
+        up["messages"][1]["content"][1]["type"],
+        "web_fetch_tool_result"
     );
 }

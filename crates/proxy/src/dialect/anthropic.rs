@@ -113,12 +113,17 @@ fn parse_block(b: &Value) -> Option<ContentPart> {
 /// place.
 ///
 /// A bare string, or a type-less block with a string `text`, is a text
-/// part in place ([`super::untyped_text`]).
+/// part in place ([`super::untyped_text`]), and so is a server-side web
+/// search block ([`super::is_web_search_block`]), as
+/// [`render_server_block`] lays it out.
 fn parse_blocks(blocks: &[Value], held: &mut Vec<ContentPart>) -> Vec<ContentPart> {
     let mut content = Vec::new();
     for b in blocks {
         let part = match super::untyped_text(b) {
             Some(text) => Some(ContentPart::Text { text: text.into() }),
+            None if super::is_web_search_block(b) => Some(ContentPart::Text {
+                text: render_server_block(b),
+            }),
             None => parse_block(b),
         };
         match part {
@@ -134,6 +139,35 @@ fn parse_blocks(blocks: &[Value], held: &mut Vec<ContentPart>) -> Vec<ContentPar
         }
     }
     content
+}
+
+/// Keys [`render_server_block`] removes at any depth: opaque provider state
+/// (`encrypted_content`, `encrypted_index`) and a cache breakpoint
+/// (`cache_control`), none of them words a model reads.
+const UNRENDERED_KEYS: [&str; 3] = ["encrypted_content", "encrypted_index", "cache_control"];
+
+/// The text a server-side web search block of a request's message content
+/// ([`super::is_web_search_block`]) is translated to: `\n`, the compact
+/// JSON of the block as the client sent it (key order kept) with every
+/// [`UNRENDERED_KEYS`] key removed at any depth, then `\n`. Nothing else:
+/// no label, marker or note, so the router puts none of its own words in
+/// model context; every other key (the query, each result's `url`,
+/// `title` and `page_age`, an error result's `error_code`) is carried as
+/// sent. One function for both block types.
+fn render_server_block(b: &Value) -> String {
+    fn strip(v: &mut Value) {
+        match v {
+            Value::Object(o) => {
+                o.retain(|k, _| !UNRENDERED_KEYS.contains(&k.as_str()));
+                o.values_mut().for_each(strip);
+            }
+            Value::Array(a) => a.iter_mut().for_each(strip),
+            _ => {}
+        }
+    }
+    let mut v = b.clone();
+    strip(&mut v);
+    format!("\n{}\n", serde_json::to_string(&v).unwrap_or_default())
 }
 
 /// The `image` blocks of a `tool_result`'s `content` array, as canonical
