@@ -3899,3 +3899,308 @@ async fn claude_code_server_tool_history_fails_over_by_block_kind() {
         "web_fetch_tool_result"
     );
 }
+
+// ------------------------------------------- Anthropic tool definitions (A1-A7)
+
+/// The tools of a Claude Code WebSearch sub-request: Anthropic's server
+/// web search tool, which no other wire can run, beside a custom tool.
+fn anthropic_typed_tools() -> Value {
+    json!([
+        {"name": "Bash", "description": "Run a command.",
+         "input_schema": {"type": "object", "properties": {"command": {"type": "string"}}},
+         "cache_control": {"type": "ephemeral"}, "strict": true},
+        {"type": "web_search_20250305", "name": "web_search", "max_uses": 8,
+         "allowed_domains": ["example.com"]}
+    ])
+}
+
+/// An Anthropic body declaring [`anthropic_typed_tools`] and a forced
+/// choice.
+fn anthropic_typed_tools_request(stream: bool) -> Value {
+    json!({"model": MODEL, "max_tokens": 64, "stream": stream,
+        "messages": [{"role": "user", "content": "what is new in rust?"}],
+        "tools": anthropic_typed_tools(),
+        "tool_choice": {"type": "any", "disable_parallel_tool_use": true}})
+}
+
+/// T3: a body declaring `web_search_20250305` beside a custom tool, on a
+/// route of chat, Responses, Gemini, an Anthropic rebuild
+/// (`inline_remote_images`) and a passthrough Anthropic provider: the
+/// translations are skipped (no call), and the rebuild serves it with the
+/// client's `tools` and `tool_choice` byte for byte. Before, the chat
+/// provider served it with `web_search` re-declared as a plain function.
+#[tokio::test]
+async fn anthropic_typed_tools_skip_translations_and_reach_an_anthropic_rebuild() {
+    let (chat_url, chat) = mock(chat_reply(), 0).await;
+    let (resp_url, resp) = mock(responses_reply(), 0).await;
+    let (gem_url, gem) = mock(gemini_reply(), 0).await;
+    let (inline_url, inline) = mock(anthropic_reply(), 0).await;
+    let (anth_url, anth) = mock(anthropic_reply(), 0).await;
+    let h = api_route(&[
+        ("chat", "openai_chat", &chat_url, ""),
+        ("resp", "openai_responses", &resp_url, ""),
+        ("gem", "gemini_native", &gem_url, ""),
+        ("inline", "anthropic_messages", &inline_url, INLINE),
+        ("anth", "anthropic_messages", &anth_url, ""),
+    ]);
+    let sent = anthropic_typed_tools_request(false);
+    let (st, _, b) = h.post("/v1/messages", sent.clone()).await;
+    assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+    assert_eq!(
+        (chat.count(), resp.count(), gem.count()),
+        (0, 0, 0),
+        "no translation"
+    );
+    assert_eq!((inline.count(), anth.count()), (1, 0));
+    let up = inline.last_body();
+    for key in ["tools", "tool_choice"] {
+        assert_eq!(
+            serde_json::to_string(&up[key]).unwrap(),
+            serde_json::to_string(&sent[key]).unwrap(),
+            "{key} byte for byte: {up}"
+        );
+    }
+    let now = h.router.now();
+    assert!(h.router.locks().snapshot(now).is_empty());
+    let named: Vec<_> = errors(&h)
+        .into_iter()
+        .filter(|r| r.target.is_some())
+        .collect();
+    assert!(named.is_empty(), "{named:?}");
+}
+
+/// T3: the same body on a chat-only route (behind a Claude Code ACP
+/// harness) and on a route of a Claude Code ACP harness alone: the 400
+/// names `Anthropic-only tools`, streamed or not, with an error row and no
+/// upstream call. Never served with the server tool as a plain function,
+/// nor run by the harness without it.
+#[tokio::test]
+async fn anthropic_typed_tools_off_the_anthropic_wire_are_a_400() {
+    let (chat_url, chat) = mock(chat_reply(), 0).await;
+    for apis in [vec![("chat", "openai_chat", chat_url.as_str(), "")], vec![]] {
+        let e = env(ALL_ROUTE, &apis, "");
+        for stream in [false, true] {
+            let (st, _, b) =
+                e.h.post("/v1/messages", anthropic_typed_tools_request(stream))
+                    .await;
+            assert_unsupported(st, &body_json(&b), "Anthropic-only tools");
+        }
+        // The WebSearch sub-request's own shape: the server tool alone.
+        let sub = json!({"model": MODEL, "max_tokens": 64,
+            "messages": [{"role": "user", "content": "Perform a web search for: rust"}],
+            "tools": [{"type": "web_search_20250305", "name": "web_search", "max_uses": 8}]});
+        let (st, _, b) = e.h.post("/v1/messages", sub).await;
+        assert_unsupported(st, &body_json(&b), "Anthropic-only tools");
+        assert_eq!(e.backend.calls("acp"), 0, "{apis:?}");
+        assert_no_side_effects(&e);
+        let rows = errors(&e.h);
+        assert_eq!(rows.len(), 3, "{rows:?}");
+        for r in &rows {
+            assert_eq!(r.kind, "unsupported_input_modality", "{r:?}");
+            assert_eq!(r.target, None, "{r:?}");
+            assert_eq!(
+                r.message, "no target of this route can take Anthropic-only tools",
+                "{r:?}"
+            );
+        }
+    }
+    assert_eq!(chat.count(), 0);
+}
+
+/// T3 (A2): a declared `mcp_servers` (the MCP connector) is Anthropic wire
+/// only too: a chat-only route answers the 400, and a passthrough
+/// Anthropic provider after a chat one gets it as sent.
+#[tokio::test]
+async fn anthropic_mcp_servers_reach_the_anthropic_wire_only() {
+    let servers = json!([{"type": "url", "url": "https://example.com/mcp", "name": "ex"}]);
+    let sent = json!({"model": MODEL, "max_tokens": 64, "mcp_servers": servers,
+        "messages": [{"role": "user", "content": "q"}]});
+    let (chat_url, chat) = mock(chat_reply(), 0).await;
+    let h = api_route(&[("chat", "openai_chat", &chat_url, "")]);
+    let (st, _, b) = h.post("/v1/messages", sent.clone()).await;
+    assert_unsupported(st, &body_json(&b), "Anthropic-only tools");
+    assert_eq!(chat.count(), 0);
+    let (inline_url, inline) = mock(anthropic_reply(), 0).await;
+    let h = api_route(&[
+        ("chat", "openai_chat", &chat_url, ""),
+        ("inline", "anthropic_messages", &inline_url, INLINE),
+    ]);
+    let (st, _, b) = h.post("/v1/messages", sent).await;
+    assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+    assert_eq!((chat.count(), inline.count()), (0, 1));
+    assert_eq!(inline.last_body()["mcp_servers"], servers);
+}
+
+/// T4: a Claude Code HTTP OAuth account answering 5xx on a body that
+/// declares `web_search_20250305` and holds web search history fails over
+/// past the Responses provider listed first (which could take the history,
+/// X5, but not the tool) to a passthrough Anthropic provider, verbatim.
+#[tokio::test]
+async fn claude_code_typed_tools_fail_over_to_the_anthropic_wire_only() {
+    let (cc_url, cc) = mock(anthropic_reply(), usize::MAX).await;
+    let (resp_url, resp) = mock(responses_reply(), 0).await;
+    let (anth_url, anth) = mock(anthropic_reply(), 0).await;
+    let h = claude_code_then(
+        &cc_url,
+        &[
+            ("resp", "openai_responses", &resp_url),
+            ("anth", "anthropic_messages", &anth_url),
+        ],
+    );
+    let mut sent = claude_code_web_search_history();
+    sent["tools"] = anthropic_typed_tools();
+    let (st, _, b) = h.post("/v1/messages", sent.clone()).await;
+    assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+    assert!(cc.count() >= 1, "Claude Code is tried first");
+    assert_eq!(cc.last_body()["tools"], sent["tools"], "verbatim");
+    assert_eq!((resp.count(), anth.count()), (0, 1));
+    let up = anth.last_body();
+    assert_eq!(up["messages"], sent["messages"], "verbatim");
+    assert_eq!(up["tools"], sent["tools"], "verbatim");
+}
+
+/// T6: Anthropic-only content parts (web fetch history) and tool
+/// definitions (`web_search_20250305`) on a route with no target on the
+/// Anthropic wire: one 400 naming both, by the client's wire.
+#[tokio::test]
+async fn anthropic_items_and_tools_off_the_anthropic_wire_name_both() {
+    let (chat_url, chat) = mock(chat_reply(), 0).await;
+    let (resp_url, resp) = mock(responses_reply(), 0).await;
+    let h = api_route(&[
+        ("chat", "openai_chat", &chat_url, ""),
+        ("resp", "openai_responses", &resp_url, ""),
+    ]);
+    let mut sent = claude_code_web_fetch_history();
+    sent["tools"] = anthropic_typed_tools();
+    for stream in [false, true] {
+        sent["stream"] = json!(stream);
+        let (st, _, b) = h.post("/v1/messages", sent.clone()).await;
+        assert_unsupported(st, &body_json(&b), "Anthropic-only content parts and tools");
+    }
+    assert_eq!((chat.count(), resp.count()), (0, 0));
+    // An Anthropic rebuild takes the tools but not the content: only the
+    // content is named.
+    let (inline_url, inline) = mock(anthropic_reply(), 0).await;
+    let h = api_route(&[
+        ("chat", "openai_chat", &chat_url, ""),
+        ("inline", "anthropic_messages", &inline_url, INLINE),
+    ]);
+    let (st, _, b) = h.post("/v1/messages", sent).await;
+    assert_unsupported(st, &body_json(&b), "Anthropic-only content parts");
+    assert_eq!((chat.count(), inline.count()), (0, 0));
+}
+
+/// A same-origin Anthropic rebuild (`inline_remote_images`) and client-side
+/// tool search: a deferred tool (`defer_loading: true`) loads only when a
+/// `tool_reference` naming it is in history, and the rebuild flattens the
+/// `ToolSearch` `tool_result` to its text, which drops that reference. So
+/// the rebuild sends the tool declared up front, every `defer_loading` key
+/// removed and every other key as sent; a passthrough Anthropic provider
+/// gets the body verbatim, reference and `defer_loading` included. Before,
+/// the rebuild sent `defer_loading: true` with no reference to load it, so
+/// the discovered tool never loaded.
+#[tokio::test]
+async fn an_anthropic_rebuild_declares_deferred_tools_up_front() {
+    let deferred = json!({"name": "mcp__ex__fetch", "description": "Fetch a page.",
+        "input_schema": {"type": "object", "properties": {"url": {"type": "string"}}},
+        "defer_loading": true, "cache_control": {"type": "ephemeral"}});
+    let sent = json!({"model": MODEL, "max_tokens": 64,
+        "messages": [
+            {"role": "user", "content": "fetch example.com"},
+            {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "toolu_1", "name": "ToolSearch",
+                 "input": {"query": "fetch"}}]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_1", "content": [
+                    {"type": "tool_reference", "tool_name": "mcp__ex__fetch"}]}]}],
+        "tools": [
+            {"name": "ToolSearch", "description": "Search for tools.",
+             "input_schema": {"type": "object", "properties": {"query": {"type": "string"}}}},
+            deferred],
+        "tool_choice": {"type": "auto"}});
+    let (inline_url, inline) = mock(anthropic_reply(), 0).await;
+    let h = api_route(&[("inline", "anthropic_messages", &inline_url, INLINE)]);
+    let (st, _, b) = h.post("/v1/messages", sent.clone()).await;
+    assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+    assert_eq!(inline.count(), 1);
+    let up = inline.last_body();
+    // The rebuilt history holds no reference to load the tool by ...
+    assert!(
+        !up["messages"].to_string().contains("tool_reference"),
+        "{up}"
+    );
+    // ... so the tool is declared, not deferred, its other keys as sent.
+    let mut expected = sent["tools"].clone();
+    expected[1].as_object_mut().unwrap().remove("defer_loading");
+    assert_eq!(up["tools"], expected, "{up}");
+    assert_eq!(up["tools"][1]["name"], "mcp__ex__fetch", "{up}");
+    assert!(up["tools"][1].get("defer_loading").is_none(), "{up}");
+    assert_eq!(up["tool_choice"], sent["tool_choice"], "{up}");
+
+    // Passthrough: verbatim, the reference and `defer_loading` kept.
+    let (anth_url, anth) = mock(anthropic_reply(), 0).await;
+    let h = api_route(&[("anth", "anthropic_messages", &anth_url, "")]);
+    let (st, _, b) = h.post("/v1/messages", sent.clone()).await;
+    assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+    let up = anth.last_body();
+    assert_eq!(up["tools"], sent["tools"], "{up}");
+    assert_eq!(up["messages"], sent["messages"], "{up}");
+}
+
+/// A6 for an Anthropic client: tool definitions with no canonical form
+/// (`web_search_20250305`) whose only taker on the Anthropic wire (a
+/// passthrough Anthropic provider) is locked for now: a 503 that calls
+/// them media, with the locked target's time as its `Retry-After`. The
+/// chat provider and the Claude Code ACP harness are never tried.
+#[tokio::test]
+async fn anthropic_typed_tools_whose_taker_is_locked_are_a_media_503() {
+    let (chat_url, chat) = mock(chat_reply(), 0).await;
+    let (anth_url, anth) = mock(anthropic_reply(), 0).await;
+    let e = env(
+        ALL_ROUTE,
+        &[
+            ("chat", "openai_chat", &chat_url, ""),
+            ("anth", "anthropic_messages", &anth_url, ""),
+        ],
+        "",
+    );
+    let now = e.h.router.now();
+    e.h.router.locks().observe_rejection(
+        "api:anth",
+        pill_router_core::routing::LockKind::Transient,
+        now,
+        now + chrono::Duration::seconds(30),
+        "test lock",
+    );
+    for stream in [false, true] {
+        let (st, hd, b) =
+            e.h.post("/v1/messages", anthropic_typed_tools_request(stream))
+                .await;
+        let body = body_json(&b);
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert_eq!(
+            body["error"]["message"],
+            format!(
+                "no capacity for `{MODEL}` with this request's media: every target that can \
+                 take it is exhausted or locked for now"
+            ),
+            "{body}"
+        );
+        let secs: u64 = hd
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse().ok())
+            .unwrap_or_else(|| panic!("no Retry-After: {hd:?}"));
+        assert!((1..=30).contains(&secs), "{secs}");
+    }
+    let rows = errors(&e.h);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    for r in &rows {
+        assert_eq!(
+            r.message, "every target that can take this request's media is temporarily unavailable",
+            "{r:?}"
+        );
+    }
+    assert_eq!((chat.count(), anth.count()), (0, 0));
+    assert_eq!(e.backend.calls("acp"), 0);
+}

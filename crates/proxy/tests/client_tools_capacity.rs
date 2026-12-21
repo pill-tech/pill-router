@@ -919,36 +919,57 @@ async fn no_capacity_rows_name_the_client() {
     assert_eq!(rec.count(), 0);
 }
 
-/// B4. `"tools": []`, or tools the parser drops (no name), are no client
-/// tools: at plan time (the ACP-only lock counts) and in the failover loop
-/// alike (the ACP-only account is tried, never the tools 400).
+/// B4. `"tools": []` is no client tools: at plan time (the ACP-only lock
+/// counts) and in the failover loop alike (the ACP-only account is tried,
+/// never the tools 400).
 #[tokio::test]
-async fn empty_or_dropped_tools_are_no_tools_at_plan_time_and_in_the_loop() {
-    let dropped = json!([{"description": "no name", "input_schema": {"type": "object"}}]);
-    for tools in [json!([]), dropped] {
-        let (anthropic, _, _) = anthropic_mock().await;
-        let h = clocked(&anthropic, false, Some(&anthropic));
-        lock_for(&h, "acct:acp-acct", 5);
-        lock_for(&h, "api:tools-api", 60);
-        let (st, hd, body) = post_messages(&h, request_with_tools(Some(tools.clone()))).await;
-        assert_plan_time_503(st, &body);
-        assert_eq!(retry_hint(&hd), Some((5, 5000)), "{tools}");
+async fn empty_tools_are_no_tools_at_plan_time_and_in_the_loop() {
+    let (anthropic, _, _) = anthropic_mock().await;
+    let h = clocked(&anthropic, false, Some(&anthropic));
+    lock_for(&h, "acct:acp-acct", 5);
+    lock_for(&h, "api:tools-api", 60);
+    let (st, hd, body) = post_messages(&h, request_with_tools(Some(json!([])))).await;
+    assert_plan_time_503(st, &body);
+    assert_eq!(retry_hint(&hd), Some((5, 5000)));
 
-        // The loop agrees: the ACP-only account is not tool-skipped.
-        let (anthropic, _, _) = anthropic_mock().await;
-        let h = clocked(&anthropic, false, None);
-        let (st, _, body) = post_messages(&h, request_with_tools(Some(tools.clone()))).await;
-        assert_ne!(st, 400, "{tools}: {body}");
-        assert!(
-            errors_of_kind(&h, "client_tools_unsupported").is_empty(),
-            "{tools}"
-        );
-        // Control: real tools on the same route are the tools 400.
-        let (anthropic, _, _) = anthropic_mock().await;
-        let h = clocked(&anthropic, false, None);
-        let (st, _, body) = post_messages(&h, tools_request(MODEL)).await;
-        assert_client_tools_400(&h, st, &body);
-    }
+    // The loop agrees: the ACP-only account is not tool-skipped.
+    let (anthropic, _, _) = anthropic_mock().await;
+    let h = clocked(&anthropic, false, None);
+    let (st, _, body) = post_messages(&h, request_with_tools(Some(json!([])))).await;
+    assert_ne!(st, 400, "{body}");
+    assert!(errors_of_kind(&h, "client_tools_unsupported").is_empty());
+    // Control: real tools on the same route are the tools 400.
+    let (anthropic, _, _) = anthropic_mock().await;
+    let h = clocked(&anthropic, false, None);
+    let (st, _, body) = post_messages(&h, tools_request(MODEL)).await;
+    assert_client_tools_400(&h, st, &body);
+}
+
+/// B4 under the Anthropic tool allow-list (A1): a `tools` entry with no
+/// string `name` has no canonical form, so it is Anthropic wire only
+/// (`wire_tools`), never dropped for an ACP harness. At plan time only the
+/// Anthropic API provider counts (its 60 s lock is the hint, not the
+/// harness's 5 s); in the loop, on a route of the ACP-only account alone,
+/// it is the media 400 naming `Anthropic-only tools`, never the tools 400
+/// and never run by the harness without the entry.
+#[tokio::test]
+async fn nameless_tools_reach_the_anthropic_wire_only() {
+    let dropped = json!([{"description": "no name", "input_schema": {"type": "object"}}]);
+    let (anthropic, _, _) = anthropic_mock().await;
+    let h = clocked(&anthropic, false, Some(&anthropic));
+    lock_for(&h, "acct:acp-acct", 5);
+    lock_for(&h, "api:tools-api", 60);
+    let (st, hd, body) = post_messages(&h, request_with_tools(Some(dropped.clone()))).await;
+    assert_plan_time_503(st, &body);
+    assert_eq!(retry_hint(&hd), Some((60, 60000)));
+
+    let (anthropic, _, _) = anthropic_mock().await;
+    let h = clocked(&anthropic, false, None);
+    let (st, _, body) = post_messages(&h, request_with_tools(Some(dropped))).await;
+    assert_eq!(st, 400, "{body}");
+    assert!(body.contains("unsupported_input_modality"), "{body}");
+    assert!(body.contains("cannot take Anthropic-only tools"), "{body}");
+    assert!(errors_of_kind(&h, "client_tools_unsupported").is_empty());
 }
 
 /// The account beside [`OAUTH`] in [`refusal_harness`].

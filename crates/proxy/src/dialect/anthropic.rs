@@ -16,6 +16,13 @@ use crate::sse::{SseFrame, frame};
 use crate::thinking::anthropic_tool_turn_lacks_thinking;
 use pill_router_core::ApiDialect;
 
+/// Fields the parse maps to canonical ones; every other field travels in
+/// `extra` back to a same-origin build only. `tools` and `tool_choice` are
+/// not among them: they are parsed (every named tool into a
+/// [`CanonTool`], the choice as sent), but the client's values travel
+/// whole too, so a same-origin build sends them as passthrough would, but
+/// for every tool's `defer_loading` ([`super::build_request`];
+/// [`super::MediaShape::wire_tools`]).
 const KNOWN: &[&str] = &[
     "model",
     "system",
@@ -23,8 +30,6 @@ const KNOWN: &[&str] = &[
     "max_tokens",
     "temperature",
     "stream",
-    "tools",
-    "tool_choice",
     "thinking",
 ];
 
