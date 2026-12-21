@@ -360,13 +360,12 @@ async fn rejected_renewal_marks_needs_signin_and_never_spawns() {
     }
 }
 
-/// A rejected renewal reaches an alias-only client as "needs sign-in" naming
-/// only the alias it asked for, and so does a pinned call on the account it
-/// flagged; the operator record keeps the account id and the canonical model.
-#[tokio::test]
-async fn needs_signin_reaches_alias_clients_without_internal_names() {
-    const CANON: &str = "canonical-acp-secret";
-    const ALIAS: &str = "public-acp-alias";
+const CANON: &str = "canonical-acp-secret";
+const ALIAS: &str = "public-acp-alias";
+
+/// [`ag_env`] with `ag1` serving [`CANON`] under [`ALIAS`], and a renewal
+/// the token endpoint rejects with HTTP 401.
+async fn alias_env_with_a_rejected_renewal() -> (Env, Mock) {
     let (base, mock) = token_mock().await;
     let e = ag_env(&base);
     // Parsed with its account so the route validates; only the route is used.
@@ -398,17 +397,40 @@ async fn needs_signin_reaches_alias_clients_without_internal_names() {
     let exp = expiring_in(-600);
     store(&e, "expired-at", "rt-1", exp);
     write_token_file(&e, &base, "expired-at", "rt-1", exp);
+    (e, mock)
+}
 
-    let assert_client_safe = |what: &str, msg: &str| {
-        assert!(msg.contains("needs sign-in"), "{what}: {msg}");
-        assert!(msg.contains(ALIAS), "{what}: {msg}");
-        assert!(
-            !msg.contains(CANON),
-            "{what} leaked the canonical model: {msg}"
-        );
-        assert!(!msg.contains("ag1"), "{what} leaked the account id: {msg}");
-        assert!(!msg.contains("rt-1"), "{what} leaked a secret: {msg}");
-    };
+/// `msg` says the account needs sign-in and names only the alias the client
+/// asked for: no canonical model, account id or refresh token.
+fn assert_client_safe(what: &str, msg: &str) {
+    assert!(msg.contains("needs sign-in"), "{what}: {msg}");
+    assert!(msg.contains(ALIAS), "{what}: {msg}");
+    assert!(
+        !msg.contains(CANON),
+        "{what} leaked the canonical model: {msg}"
+    );
+    assert!(!msg.contains("ag1"), "{what} leaked the account id: {msg}");
+    assert!(!msg.contains("rt-1"), "{what} leaked a secret: {msg}");
+}
+
+/// The operator record of the rejected renewal keeps the account id and the
+/// canonical model.
+fn assert_operator_record(e: &Env) {
+    let errs = e.db.recent_errors(20).unwrap();
+    assert!(
+        errs.iter().any(|x| x.kind == "needs_signin"
+            && x.message.contains("`ag1`")
+            && x.model.as_deref() == Some(CANON)),
+        "{errs:?}"
+    );
+}
+
+/// A rejected renewal reaches an alias-only client as "needs sign-in" naming
+/// only the alias it asked for, and so does a pinned call on the account it
+/// flagged; the operator record keeps the account id and the canonical model.
+#[tokio::test]
+async fn needs_signin_reaches_alias_clients_without_internal_names() {
+    let (e, mock) = alias_env_with_a_rejected_renewal().await;
 
     // Pooled ACP session for an alias-only key.
     let ctx = pill_router_acp::ConnCtx::connection(
@@ -448,13 +470,42 @@ async fn needs_signin_reaches_alias_clients_without_internal_names() {
     assert_eq!(mock.posts.lock().len(), 1, "the rejected token again");
 
     // The operator record keeps both.
-    let errs = e.db.recent_errors(20).unwrap();
+    assert_operator_record(&e);
+}
+
+/// A pinned call whose own renewal is rejected (nothing flagged the account
+/// before it) tells its alias-only caller the account needs sign-in, without
+/// internal names, and flags the account; the next pinned call skips it.
+#[tokio::test]
+async fn pinned_call_whose_own_renewal_is_rejected_needs_signin_without_internal_names() {
+    let (e, mock) = alias_env_with_a_rejected_renewal().await;
+    assert!(e.pool.quotas().get("ag1").is_none_or(|q| !q.needs_signin));
+
+    let err = e
+        .router
+        .run_prompt_on_account_for_client("ag1", CANON, ALIAS, vec![])
+        .await
+        .unwrap_err();
+    assert!(matches!(err, AcpError::Unavailable(_)), "{err:?}");
+    assert_client_safe("pinned", &err.to_string());
+    assert_eq!(mock.posts.lock().len(), 1);
+    assert!(e.pool.quotas().get("ag1").unwrap().needs_signin);
+    assert_eq!(status(&e), "needs_signin");
+    assert!(!e.harness.is_live("ag1"));
     assert!(
-        errs.iter().any(|x| x.kind == "needs_signin"
-            && x.message.contains("`ag1`")
-            && x.model.as_deref() == Some(CANON)),
-        "{errs:?}"
+        !home(&e).join("mock-methods.log").exists(),
+        "the harness must not be spawned"
     );
+    assert_operator_record(&e);
+
+    // The flag now keeps the next pinned call off the account.
+    let err = e
+        .router
+        .run_prompt_on_account_for_client("ag1", CANON, ALIAS, vec![])
+        .await
+        .unwrap_err();
+    assert_client_safe("pinned again", &err.to_string());
+    assert_eq!(mock.posts.lock().len(), 1, "the rejected token again");
 }
 
 #[tokio::test]
@@ -1443,6 +1494,86 @@ async fn pinned_prompt_skips_an_account_needing_signin() {
     assert_eq!(spawns(&e, "a1"), 0);
     assert!(!e.harness.is_live("a1"));
     assert_eq!(mock.posts.lock().len(), 0);
+}
+
+/// A pooled session waiting on full a1 (its only slot held by another
+/// session) when a1 gets flagged `needs_signin`: the wait ends with the
+/// usual no-capacity error, without a token request, a capacity record or a
+/// bind. With `freed`, the slot frees up right after the flag, so the wait
+/// wins a slot on the flagged account and must still not bind it (the check
+/// after the wait); otherwise the slot stays held and the wait's own
+/// periodic recheck drops a1.
+async fn full_account_wait_skips_an_account_needing_signin(freed: bool) {
+    let (base, mock) = token_mock().await;
+    let e = ag_pool_env(&base, &["a1"]);
+    e.config
+        .update(|c| {
+            c.acp.max_concurrent_sessions_per_account = 1;
+            Ok(())
+        })
+        .unwrap();
+    store_for(&e, "a1", "valid-at", expiring_in(3600));
+    let mut holder = Client::new(e.router.clone());
+    let (held, _) = holder.new_session().await;
+    assert_eq!(e.router.sessions_in_use("a1"), 1);
+
+    let mut waiter = Client::new(e.router.clone());
+    let waiting = tokio::spawn(async move {
+        waiter
+            .call("session/new", json!({"cwd": "/tmp", "mcpServers": []}))
+            .await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(!waiting.is_finished(), "freed: {freed}");
+
+    let started = std::time::Instant::now();
+    let mut q = AccountQuota::new("a1", AG, chrono::Utc::now());
+    q.needs_signin = true;
+    e.pool.quotas().upsert(q);
+    if freed {
+        holder
+            .call("session/close", json!({"sessionId": held}))
+            .await
+            .unwrap();
+    }
+    let err = tokio::time::timeout(std::time::Duration::from_secs(10), waiting)
+        .await
+        .expect("the wait ends")
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "freed: {freed}: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(err.code, codes::NO_CAPACITY, "freed: {freed}: {err:?}");
+    assert!(
+        !e.db
+            .recent_errors(50)
+            .unwrap()
+            .iter()
+            .any(|x| x.kind == "session_limit"),
+        "freed: {freed}"
+    );
+    assert_eq!(mock.posts.lock().len(), 0, "freed: {freed}");
+    assert_eq!(needs_signin_rows(&e, "a1"), 0, "freed: {freed}");
+    assert_eq!(spawns(&e, "a1"), 1, "freed: {freed}");
+    // Only the holder's slot, while it is open.
+    assert_eq!(
+        e.router.sessions_in_use("a1"),
+        usize::from(!freed),
+        "freed: {freed}"
+    );
+}
+
+#[tokio::test]
+async fn full_account_wait_drops_an_account_flagged_needs_signin() {
+    full_account_wait_skips_an_account_needing_signin(false).await;
+}
+
+#[tokio::test]
+async fn full_account_wait_never_binds_a_freed_slot_on_an_account_flagged_needs_signin() {
+    full_account_wait_skips_an_account_needing_signin(true).await;
 }
 
 /// An Antigravity poller probing the mock server, which logs quota on `--debug`.
