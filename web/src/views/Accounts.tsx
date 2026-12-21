@@ -395,6 +395,7 @@ function SubscriptionGroup({
         now={now}
         onOpen={onOpen}
         actionFor={(c) => accountsRowAction(c, byId.get(c.account_id), onSignin, onOpen)}
+        pools={teamPools}
       />
     </section>
   )

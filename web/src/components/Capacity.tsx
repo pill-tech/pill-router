@@ -8,6 +8,7 @@ import {
   glyphOf,
   hasFigures,
   healthCap,
+  poolOfSeat,
   isExcluded,
   isResting,
   isStale,
@@ -85,12 +86,18 @@ export function PoolStrips({ accounts, provider, activeGroup, group }: { account
 
 // ------------------------------------------------------------------ estimates
 
-/** The quiet `est.` tag on a figure that is an estimate (a Workspace Team seat), never a measurement. */
+/**
+ * The quiet `est.` tag on a figure that is an estimate (a Workspace Team seat), never a measurement. Screen readers
+ * hear "Estimated" (visually hidden); the visible `est.` is hidden from them.
+ */
 export function EstChip() {
   return (
-    <abbr className="tag tag-mu est" title="Estimated" aria-label="Estimated">
-      est.
-    </abbr>
+    <span className="tag tag-mu est">
+      <span aria-hidden="true" title="Estimated">
+        est.
+      </span>
+      <span className="sr-only">Estimated</span>
+    </span>
   )
 }
 
@@ -221,10 +228,12 @@ export interface AccountRowProps {
   isNext?: boolean
   onOpen: (id: string) => void
   action?: RowAction | null
+  /** An estimated seat's short window length, in hours (its pool's), for the bar's key. */
+  shortHours?: number
 }
 
 /** One account as a flat 4-column ledger row: who, twin bars, state, one action. */
-export function AccountRow({ cap: raw, account, now, isNext, onOpen, action }: AccountRowProps) {
+export function AccountRow({ cap: raw, account, now, isNext, onOpen, action, shortHours }: AccountRowProps) {
   // Excluded by account health whichever of the capacity and the account says so: nothing usable, never Ready.
   const cap = healthCap(raw, account)
   const name = account ? account.label || account.id : cap.label || cap.account_id
@@ -257,7 +266,7 @@ export function AccountRow({ cap: raw, account, now, isNext, onOpen, action }: A
       <div className="a-bars">
         {short ? (
           <span className="a-bar">
-            <span className="a-k">5h</span>
+            <span className="a-k">{cap.quota_estimated && shortHours ? `${shortHours}h` : "5h"}</span>
             <CapBar fill={short} size="now" label={fillLabel(`${name} ${cap.quota_estimated ? "short window (estimated)" : "5 hour"}`, short)} />
             <span className="a-v num">{cap.short_left_pct == null ? "—" : pct(cap.short_left_pct)}</span>
           </span>
@@ -338,13 +347,16 @@ export interface AccountListProps {
   nextId?: string | null
   onOpen: (id: string) => void
   actionFor: (cap: AccountCapacity) => RowAction | null
+  /** Estimated Team pools: an estimated seat's short bar is keyed by its pool's window length. */
+  pools?: readonly EstimatedPool[] | null
 }
 
 /** A provider's accounts: grouped by state (Wall, every group collapsed) or flat rows (List). */
-export function AccountList({ provider, name: poolName, caps, accounts, now, nextId, onOpen, actionFor }: AccountListProps) {
+export function AccountList({ provider, name: poolName, caps, accounts, now, nextId, onOpen, actionFor, pools }: AccountListProps) {
   const [mode, setMode] = useState<"wall" | "list">("wall")
   const row = (c: AccountCapacity) => (
     <AccountRow
+      shortHours={c.quota_estimated ? poolOfSeat(pools, c.account_id)?.short_window_hours : undefined}
       key={c.account_id}
       cap={c}
       account={accounts?.get(c.account_id)}

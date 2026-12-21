@@ -702,7 +702,10 @@ function ForecastTabs({ data, groups, now, onGroup }: { data: DetailedForecast; 
                   <b>{scopeName(g.group)}</b>
                   <span className="mu">{providerShort[g.provider] ?? g.provider}</span>
                 </span>
-                <span className="mg-v num">{pct(g.usable_now_pct)}</span>
+                <span className="mg-v num">
+                  {pct(g.usable_now_pct)}
+                  {g.estimated ? <EstChip /> : null}
+                </span>
                 <CapBar fill={{ solid: g.usable_now_pct, hatched: Math.max(0, g.week_left_pct - g.usable_now_pct) }} size="week" />
                 <span className="sub num">
                   {g.week_left_pct > g.usable_now_pct ? `${pct(g.week_left_pct - g.usable_now_pct)} trapped · ` : ""}

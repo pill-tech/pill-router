@@ -172,6 +172,7 @@ export function Overview() {
                 {lead.others.map((o) => (
                   <span key={o.label}>
                     {o.label} <b>{o.text}</b>
+                    {o.estimated ? <EstChip /> : null}
                   </span>
                 ))}
               </p>
@@ -189,7 +190,10 @@ export function Overview() {
             </div>
             <div>
               <span className="lbl">{unlock && leadCap && !unlock.other ? `${providerLabel(leadCap)} next unlock` : "Next unlock"}</span>
-              <span className="v">{unlock ? backAt(unlock.at, now) : "None soon"}</span>
+              <span className="v">
+                {unlock ? backAt(unlock.at, now) : "None soon"}
+                {unlock?.estimated ? <EstChip /> : null}
+              </span>
               {unlock ? (
                 <span className="sub">
                   {unlock.other ? `${providerLabel(snapshot.providers.find((p) => providerKey(p) === unlock.key) ?? { provider: unlock.provider, group: unlock.group })} · ` : ""}
@@ -283,6 +287,7 @@ export function Overview() {
                       nextId={nextId}
                       onOpen={setOpenId}
                       actionFor={(c) => rowAction(c, byId.get(c.account_id), setOpenId)}
+                      pools={snapshot.estimates}
                     />
                   </section>
                 )

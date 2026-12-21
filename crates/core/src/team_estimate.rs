@@ -5,8 +5,10 @@
 //! come from `[estimates.workspace_team]` (tokens per short window and per
 //! week); its use is the seats' grant-reported tokens (`lease_ledger`
 //! feedback rows) plus their data-plane rollups. Its windows are anchored
-//! on the hard locks the router saw on its seats: a long lock is a weekly
-//! limit, a shorter one a short-window limit.
+//! on the quota-limit hard locks the router saw on its seats
+//! ([`is_quota_limit_reason`]): a long lock is a weekly limit, a shorter one
+//! a short-window limit. Only the router's lock table says a lock is
+//! running; the ledger's lock rows give ended anchors.
 //!
 //! Pure: no clock, no storage, no network. The control plane gathers the
 //! inputs and applies the result only to view paths (overview, forecast,
@@ -23,8 +25,9 @@ use crate::quota::{
     ANTIGRAVITY_GEMINI, BucketKey, BucketKind, QuotaBucket, antigravity_lane_of,
     is_workspace_plan_tier,
 };
+use crate::routing::is_harness_rejection_reason;
 use crate::usage::{UsageRollup, floor_hour};
-use crate::usage_study::{LedgerKind, LedgerRow, TokenCounts, grant_tokens};
+use crate::usage_study::{LedgerKind, LedgerRow, SOURCE_ROUTER, TokenCounts, grant_tokens};
 
 /// A window anchored on a hard lock.
 pub const ANCHOR_LOCK: &str = "lock";
@@ -37,6 +40,27 @@ pub const LOCK_LOOKBACK_DAYS: i64 = 14;
 pub const BURN_RECENT_SHARE: f64 = 0.6;
 
 const WEEK_HOURS: i64 = 168;
+
+/// Lock reason prefixes the Antigravity grant broker installs for problems
+/// other than a quota limit: a seat to sign in again (or with no Cloud Code
+/// project), an unusable token, a rejected token. Kept in step with the
+/// broker's own list (`server::grants`, tested there).
+pub const BROKER_NON_LIMIT_REASONS: [&str; 3] = [
+    "grant:needs_signin",
+    "grant:token_unavailable",
+    "grant:unauthorized",
+];
+
+/// Whether a hard lock with this reason says its seat hit a quota limit.
+/// A harness's refusal of a model (a short rejection or a learned
+/// exclusion) and the broker's sign-in and token locks are not limits: they
+/// never anchor a pool's windows.
+pub fn is_quota_limit_reason(reason: &str) -> bool {
+    !is_harness_rejection_reason(reason)
+        && !BROKER_NON_LIMIT_REASONS
+            .iter()
+            .any(|p| reason.starts_with(p))
+}
 
 /// One Antigravity account, as pool membership reads it.
 #[derive(Debug, Clone, PartialEq)]
@@ -58,6 +82,9 @@ pub struct TeamLock {
     pub model: Option<String>,
     pub rejected_at: DateTime<Utc>,
     pub until: DateTime<Utc>,
+    /// Why it was installed: only a quota limit ([`is_quota_limit_reason`])
+    /// anchors a window.
+    pub reason: String,
 }
 
 /// Everything [`estimate_pools`] reads.
@@ -66,12 +93,14 @@ pub struct TeamEstimateInput<'a> {
     pub config: &'a WorkspaceTeamEstimates,
     /// Antigravity accounts in config order.
     pub seats: &'a [TeamSeat],
-    /// `lease_ledger` rows from [`ledger_since`] on (any account; others
-    /// are ignored).
+    /// `lease_ledger` rows in id order: the router's `lock` / `unlock` rows
+    /// from [`ledger_since`] on, the rest from 7 days back (any account;
+    /// others are ignored, and so is use older than a week).
     pub ledger: &'a [LedgerRow],
     /// Data-plane hourly rollups of the last 7 days (any target).
     pub rollups: &'a [UsageRollup],
-    /// Hard locks running now (any account).
+    /// Hard locks running now in the router's lock table (any account): the
+    /// only source of a running lock.
     pub running_locks: &'a [TeamLock],
 }
 
@@ -109,6 +138,8 @@ pub struct EstimatedPool {
     /// Enabled seats, in config order.
     pub seats: Vec<String>,
     pub active_seats: usize,
+    /// Length of `short`, in hours (`short_window_hours`).
+    pub short_window_hours: i64,
     pub short: Option<EstimatedWindow>,
     pub week: Option<EstimatedWindow>,
     pub burn_tokens_per_hour: f64,
@@ -242,6 +273,68 @@ fn window(
     }
 }
 
+/// A quota-limit lock a pool's windows are anchored on.
+struct Anchor {
+    rejected_at: DateTime<Utc>,
+    /// When it ended (or ends, while running).
+    until: DateTime<Utc>,
+    /// Installed for [`WorkspaceTeamEstimates::weekly_lock_min_hours`] or
+    /// longer: a weekly limit (even when lifted earlier).
+    weekly: bool,
+}
+
+/// The router's hard locks the ledger recorded on `ids`, each with the
+/// length it was installed for and `until` set to when it ended: at its
+/// `until`, or earlier at the next `lock` / `unlock` row on the same key
+/// (account, or account and model), which lifted or replaced it. One still
+/// running by the ledger (no end at or before `now`) is left out: only the
+/// router's lock table says a lock is running.
+fn ended_ledger_locks(
+    ledger: &[LedgerRow],
+    ids: &BTreeSet<&str>,
+    now: DateTime<Utc>,
+) -> Vec<(TeamLock, Duration)> {
+    let mut rows: Vec<&LedgerRow> = ledger
+        .iter()
+        .filter(|r| {
+            let e = &r.entry;
+            matches!(e.kind, LedgerKind::Lock | LedgerKind::Unlock)
+                && e.source == SOURCE_ROUTER
+                && ids.contains(e.account_id.as_str())
+        })
+        .collect();
+    rows.sort_by_key(|r| (r.entry.ts, r.id));
+    // Newest first, so each key's next row is known when its lock is read.
+    let mut next: BTreeMap<(&str, Option<&str>), DateTime<Utc>> = BTreeMap::new();
+    let mut out = Vec::new();
+    for r in rows.iter().rev() {
+        let e = &r.entry;
+        let key = (e.account_id.as_str(), e.model.as_deref());
+        let later = next.insert(key, e.ts);
+        if e.kind != LedgerKind::Lock || e.lock_kind.as_deref() != Some("hard") {
+            continue;
+        }
+        let Some(until) = e.lock_until else {
+            continue;
+        };
+        let end = later.map_or(until, |n| n.min(until));
+        if end > now {
+            continue;
+        }
+        out.push((
+            TeamLock {
+                account_id: e.account_id.clone(),
+                model: e.model.clone(),
+                rejected_at: e.ts,
+                until: end,
+                reason: e.reason.clone().unwrap_or_default(),
+            },
+            until - e.ts,
+        ));
+    }
+    out
+}
+
 /// `(usd, tokens)` of the priced uses in `uses` since `from`.
 fn priced(uses: &[Use<'_>], from: DateTime<Utc>, pricing: &dyn Fn(&str) -> Pricing) -> (f64, u64) {
     let mut usd = 0.0;
@@ -299,28 +392,20 @@ pub fn estimate_pools(
     let mut grant_rollups: BTreeMap<(DateTime<Utc>, String, String), UsageRollup> = BTreeMap::new();
     for domain in order {
         let seats = &members[&domain];
-        let profile = cfg
-            .domains
+        // The domain's profile, else the first seat tier that has one.
+        let profile = seats
             .iter()
-            .find(|(k, _)| estimate_key(k) == domain)
-            .map(|(_, v)| v.clone())
-            .or_else(|| {
-                seats.iter().find_map(|s| {
-                    let tier = estimate_key(&s.plan_tier);
-                    cfg.tiers
-                        .iter()
-                        .find(|(k, _)| estimate_key(k) == tier)
-                        .map(|(_, v)| v.clone())
-                })
-            });
+            .find_map(|s| cfg.profile_for(&domain, &s.plan_tier));
         let Some((profile, budgets)) =
-            profile.and_then(|p| cfg.profiles.get(&p).map(|b| (p, b.clone())))
+            profile.and_then(|p| cfg.profiles.get(p).map(|b| (p.to_string(), b.clone())))
         else {
             continue;
         };
         let ids: BTreeSet<&str> = seats.iter().map(|s| s.account_id.as_str()).collect();
 
-        // Use: grant-reported tokens plus data-plane rollups.
+        // Use: grant-reported tokens plus data-plane rollups, of the last
+        // week (nothing older is ever read).
+        let week_ago = now - hours(WEEK_HOURS);
         let mut uses: Vec<Use<'_>> = Vec::new();
         for r in input.ledger {
             if !ids.contains(r.entry.account_id.as_str()) {
@@ -329,7 +414,7 @@ pub fn estimate_pools(
             let Some((at, tokens)) = grant_tokens(r) else {
                 continue;
             };
-            if tokens.total_tokens() == 0 {
+            if tokens.total_tokens() == 0 || at < week_ago {
                 continue;
             }
             let model = r.entry.model.as_deref();
@@ -390,32 +475,28 @@ pub fn estimate_pools(
         }
         uses.sort_by_key(|u| u.at);
 
-        // Anchors: hard locks on any seat, account-wide or on a Gemini model.
-        let lock_rows = input.ledger.iter().filter_map(|r| {
-            let e = &r.entry;
-            (e.kind == LedgerKind::Lock
-                && e.lock_kind.as_deref() == Some("hard")
-                && ids.contains(e.account_id.as_str()))
-            .then_some(())?;
-            Some(TeamLock {
-                account_id: e.account_id.clone(),
-                model: e.model.clone(),
-                rejected_at: e.ts,
-                until: e.lock_until?,
-            })
-        });
-        let locks: Vec<TeamLock> = lock_rows
+        // Anchors: quota-limit hard locks on any seat, account-wide or on a
+        // Gemini model. Ended ones from the ledger, running ones from the
+        // router's lock table.
+        let locks: Vec<Anchor> = ended_ledger_locks(input.ledger, &ids, now)
+            .into_iter()
             .chain(
                 input
                     .running_locks
                     .iter()
-                    .filter(|l| ids.contains(l.account_id.as_str()))
-                    .cloned(),
+                    .filter(|l| ids.contains(l.account_id.as_str()) && l.until > now)
+                    .map(|l| (l.clone(), l.until - l.rejected_at)),
             )
-            .filter(|l| l.model.as_deref().is_none_or(is_gemini_model))
-            .filter(|l| l.until > l.rejected_at)
+            .filter(|(l, _)| l.model.as_deref().is_none_or(is_gemini_model))
+            .filter(|(l, _)| is_quota_limit_reason(&l.reason))
+            .filter(|(l, _)| l.until > l.rejected_at)
+            .map(|(l, length)| Anchor {
+                rejected_at: l.rejected_at,
+                until: l.until,
+                weekly: length >= weekly_min,
+            })
             .collect();
-        let is_weekly = |l: &TeamLock| l.until - l.rejected_at >= weekly_min;
+        let is_weekly = |l: &Anchor| l.weekly;
 
         // Week.
         let lookback = now - Duration::days(LOCK_LOOKBACK_DAYS);
@@ -471,7 +552,7 @@ pub fn estimate_pools(
         });
 
         // Short window.
-        let running_short: Vec<&TeamLock> = locks
+        let running_short: Vec<&Anchor> = locks
             .iter()
             .filter(|l| !is_weekly(l) && l.until > now)
             .collect();
@@ -531,6 +612,7 @@ pub fn estimate_pools(
                 profile,
                 seats: seats.iter().map(|s| s.account_id.clone()).collect(),
                 active_seats,
+                short_window_hours: short_h,
                 short,
                 week,
                 burn_tokens_per_hour: round1(burn),
@@ -648,11 +730,38 @@ mod tests {
         LedgerRow { id: 0, entry: e }
     }
 
+    /// The router's quota-limit hard lock on `id`, as the ledger records it.
     fn lock_row(id: &str, at: DateTime<Utc>, until: DateTime<Utc>) -> LedgerRow {
         let mut e = NewLedgerEntry::new(at, LedgerKind::Lock, SOURCE_ROUTER, id);
         e.lock_kind = Some("hard".into());
         e.lock_until = Some(until);
+        e.reason = Some("RESOURCE_EXHAUSTED".into());
         LedgerRow { id: 0, entry: e }
+    }
+
+    /// The ledger row of a running lock lifted at `at`.
+    fn unlock_row(id: &str, at: DateTime<Utc>, until: DateTime<Utc>) -> LedgerRow {
+        let mut e = NewLedgerEntry::new(at, LedgerKind::Unlock, SOURCE_ROUTER, id);
+        e.lock_kind = Some("hard".into());
+        e.lock_until = Some(until);
+        e.reason = Some("RESOURCE_EXHAUSTED".into());
+        LedgerRow { id: 0, entry: e }
+    }
+
+    /// A quota-limit hard lock running in the router's lock table.
+    fn running(
+        id: &str,
+        model: Option<&str>,
+        from: DateTime<Utc>,
+        until: DateTime<Utc>,
+    ) -> TeamLock {
+        TeamLock {
+            account_id: id.into(),
+            model: model.map(str::to_string),
+            rejected_at: from,
+            until,
+            reason: "RESOURCE_EXHAUSTED".into(),
+        }
     }
 
     fn rollup(id: &str, hour: DateTime<Utc>, model: &str, tokens: u64) -> UsageRollup {
@@ -763,16 +872,16 @@ mod tests {
             grant("a", now() - h(10), "gemini-3-flash", 100),
             lock_row("b", now() - h(150), until),
         ];
-        let e = run(
-            &config(),
-            &[
-                seat("a", Some("example.com")),
-                seat("b", Some("example.com")),
-            ],
-            &ledger,
-            &[],
-            &[],
-        );
+        let seats = [
+            seat("a", Some("example.com")),
+            seat("b", Some("example.com")),
+        ];
+        // The ledger alone never says a lock is running: only the router's
+        // lock table does.
+        let e = run(&config(), &seats, &ledger, &[], &[]);
+        assert!(!e.pools[0].week.as_ref().unwrap().limited);
+        let table = [running("b", None, now() - h(150), until)];
+        let e = run(&config(), &seats, &ledger, &[], &table);
         let w = e.pools[0].week.as_ref().unwrap();
         assert!(w.limited);
         assert_eq!(w.remaining_pct, 0.0);
@@ -791,12 +900,7 @@ mod tests {
     #[test]
     fn a_running_lock_from_the_router_counts_too() {
         let until = now() + h(100);
-        let running = [TeamLock {
-            account_id: "a".into(),
-            model: Some("gemini-3-pro".into()),
-            rejected_at: now() - h(80),
-            until,
-        }];
+        let running = [running("a", Some("gemini-3-pro"), now() - h(80), until)];
         let e = run(
             &config(),
             &[seat("a", Some("example.com"))],
@@ -859,12 +963,7 @@ mod tests {
 
     #[test]
     fn running_short_lock_limits_the_short_window() {
-        let running = [TeamLock {
-            account_id: "a".into(),
-            model: None,
-            rejected_at: now() - h(1),
-            until: now() + h(1),
-        }];
+        let running = [running("a", None, now() - h(1), now() + h(1))];
         let e = run(
             &config(),
             &[seat("a", Some("example.com"))],
@@ -879,6 +978,153 @@ mod tests {
         assert_eq!(s.resets_at, Some(now() + h(1)));
         // A one-hour lock is never a weekly one.
         assert!(!p.week.as_ref().unwrap().limited);
+    }
+
+    #[test]
+    fn only_quota_limits_anchor_a_pool() {
+        use crate::routing::{HARNESS_MODEL_EXCLUDED, HARNESS_MODEL_REJECTED};
+        let seats = [seat("a", Some("example.com"))];
+        let with = |reason: &str, model: Option<&str>, length: i64| TeamLock {
+            reason: reason.into(),
+            ..running(
+                "a",
+                model,
+                now() - Duration::minutes(30),
+                now() - Duration::minutes(30) + h(length),
+            )
+        };
+        // A learned exclusion on a Gemini pair, a harness rejection, and the
+        // broker's sign-in and token locks say nothing about the pool's
+        // quota: running in the router's table, they leave it unlimited.
+        for lock in [
+            with(HARNESS_MODEL_EXCLUDED, Some("gemini-3-pro"), 24),
+            with(HARNESS_MODEL_REJECTED, Some("gemini-3-flash"), 1),
+            with("grant:needs_signin", None, 1),
+            with("grant:needs_signin: no Cloud Code project", None, 1),
+            with("grant:token_unavailable", None, 1),
+            with("grant:unauthorized", None, 1),
+            with(HARNESS_MODEL_EXCLUDED, Some("gemini-3-pro"), 200),
+        ] {
+            let e = run(&config(), &seats, &[], &[], std::slice::from_ref(&lock));
+            let p = &e.pools[0];
+            assert!(!p.short.as_ref().unwrap().limited, "{lock:?}");
+            assert!(!p.week.as_ref().unwrap().limited, "{lock:?}");
+            assert_eq!(p.short.as_ref().unwrap().anchor, ANCHOR_ROLLING, "{lock:?}");
+            assert_eq!(p.week.as_ref().unwrap().anchor, ANCHOR_ROLLING, "{lock:?}");
+        }
+        // Nor do they anchor anything once ended, from the ledger.
+        let mut row = lock_row("a", now() - h(3), now() - h(2));
+        row.entry.reason = Some("grant:needs_signin".into());
+        let e = run(&config(), &seats, &[row], &[], &[]);
+        assert_eq!(e.pools[0].short.as_ref().unwrap().anchor, ANCHOR_ROLLING);
+        // A quota limit does.
+        let e = run(
+            &config(),
+            &seats,
+            &[],
+            &[],
+            &[with("grant:rate_limited", None, 1)],
+        );
+        assert!(e.pools[0].short.as_ref().unwrap().limited);
+        assert!(is_quota_limit_reason("RESOURCE_EXHAUSTED"));
+        assert!(is_quota_limit_reason(""));
+        assert!(!is_quota_limit_reason(HARNESS_MODEL_EXCLUDED));
+    }
+
+    #[test]
+    fn a_lifted_lock_ends_when_it_is_lifted() {
+        let seats = [seat("a", Some("example.com"))];
+        // A short lock lifted an hour ago, though it was to run 3 more:
+        // not limited, and the short window counts from the lift.
+        let lifted = now() - h(1);
+        let ledger = [
+            lock_row("a", now() - h(2), now() + h(3)),
+            grant("a", now() - h(3), "gemini-3-flash", 100_000),
+            unlock_row("a", lifted, now() + h(3)),
+            grant(
+                "a",
+                now() - Duration::minutes(30),
+                "gemini-3-flash",
+                200_000,
+            ),
+        ];
+        let e = run(&config(), &seats, &ledger, &[], &[]);
+        let s = e.pools[0].short.as_ref().unwrap();
+        assert!(!s.limited);
+        assert_eq!(s.anchor, ANCHOR_LOCK);
+        assert_eq!(s.used_tokens, 200_000);
+        assert_eq!(s.remaining_pct, 80.0);
+        // A newer lock on the same key ends the older one too.
+        let ledger = [
+            lock_row("a", now() - h(2), now() + h(200)),
+            lock_row("a", now() - h(1), now() - Duration::minutes(30)),
+        ];
+        let e = run(&config(), &seats, &ledger, &[], &[]);
+        assert!(!e.pools[0].week.as_ref().unwrap().limited);
+        // A weekly lock lifted early is still a weekly limit: the week
+        // starts again from the lift.
+        let lifted = now() - h(10);
+        let ledger = [
+            lock_row("a", now() - h(20), now() + h(150)),
+            unlock_row("a", lifted, now() + h(150)),
+        ];
+        let e = run(&config(), &seats, &ledger, &[], &[]);
+        let w = e.pools[0].week.as_ref().unwrap();
+        assert!(!w.limited);
+        assert_eq!(w.anchor, ANCHOR_LOCK);
+        assert_eq!(w.started_at, Some(lifted));
+        assert_eq!(w.resets_at, Some(lifted + h(168)));
+        // A row on another key (one model) does not end an account-wide
+        // lock: it ran to its own end an hour ago.
+        let mut other = unlock_row("a", lifted, now() + h(150));
+        other.entry.model = Some("gemini-3-pro".into());
+        let ledger = [lock_row("a", now() - h(20), now() - h(1)), other];
+        let e = run(&config(), &seats, &ledger, &[], &[]);
+        let s = e.pools[0].short.as_ref().unwrap();
+        assert_eq!(s.anchor, ANCHOR_LOCK);
+        assert!(!s.limited);
+        assert_eq!(e.pools[0].week.as_ref().unwrap().anchor, ANCHOR_ROLLING);
+    }
+
+    #[test]
+    fn a_lock_of_six_days_or_more_is_weekly() {
+        let cfg = config();
+        assert_eq!(cfg.weekly_lock_min_hours, 144);
+        let seats = [seat("a", Some("example.com"))];
+        let from = now() - h(1);
+        // "7 days" measured a hair short (the reset read before the lock's
+        // own clock): weekly.
+        let seven = [running(
+            "a",
+            None,
+            from,
+            from + h(168) - Duration::seconds(1),
+        )];
+        let e = run(&cfg, &seats, &[], &[], &seven);
+        assert!(e.pools[0].week.as_ref().unwrap().limited);
+        assert!(!e.pools[0].short.as_ref().unwrap().limited);
+        let six = [running("a", None, from, from + h(144))];
+        let e = run(&cfg, &seats, &[], &[], &six);
+        assert!(e.pools[0].week.as_ref().unwrap().limited);
+        // 143 hours: a short-window limit.
+        let short = [running("a", None, from, from + h(143))];
+        let e = run(&cfg, &seats, &[], &[], &short);
+        assert!(!e.pools[0].week.as_ref().unwrap().limited);
+        assert!(e.pools[0].short.as_ref().unwrap().limited);
+    }
+
+    #[test]
+    fn use_older_than_a_week_is_never_read() {
+        let ledger = [grant("a", now() - h(169), "gemini-3-flash", 1_000_000)];
+        let e = run(
+            &config(),
+            &[seat("a", Some("example.com"))],
+            &ledger,
+            &[],
+            &[],
+        );
+        assert_eq!(e.pools[0].week.as_ref().unwrap().used_tokens, 0);
+        assert!(e.grant_rollups.is_empty());
     }
 
     #[test]
@@ -1117,29 +1363,26 @@ mod tests {
 [estimates.workspace_team]
 short_window_hours = 5
 
-[estimates.workspace_team.profiles.business-standard]
-short_window_tokens = 600_000_000
-weekly_tokens = 4_480_000_000
+[estimates.workspace_team.profiles.team-default]
+short_window_tokens = 100_000_000
+weekly_tokens = 1_000_000_000
 
 [estimates.workspace_team.tiers]
-"ws-gemini-teams-premium-tier" = "business-standard"
+"ws-gemini-teams-premium-tier" = "team-default"
 
 [estimates.workspace_team.domains]
-"example.com" = "business-standard"
+"example.com" = "team-default"
 "#;
         let cfg: crate::RouterConfig = toml::from_str(text).unwrap();
         cfg.validate().unwrap();
         let w = cfg.estimates.workspace_team_enabled().unwrap();
         assert!(w.enabled, "on by default once the section exists");
-        assert_eq!(w.weekly_lock_min_hours, 168);
+        assert_eq!(w.weekly_lock_min_hours, 144);
         assert_eq!(
-            w.profiles["business-standard"].weekly_tokens,
-            Some(4_480_000_000)
+            w.profiles["team-default"].weekly_tokens,
+            Some(1_000_000_000)
         );
-        assert_eq!(
-            w.profile_for("example.com", "other"),
-            Some("business-standard")
-        );
+        assert_eq!(w.profile_for("example.com", "other"), Some("team-default"));
         let off: crate::RouterConfig =
             toml::from_str("[estimates.workspace_team]\nenabled = false\n").unwrap();
         assert!(off.estimates.workspace_team_enabled().is_none());

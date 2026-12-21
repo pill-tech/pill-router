@@ -2939,9 +2939,14 @@ pre.snippet {
 }
 .phead-figs dd .est,
 .strip .v .est,
-.lead .est {
+.lead .est,
+.also .est,
+.mg-v .est {
   margin-inline-start: 6px;
   vertical-align: middle;
+}
+.mg-v .est {
+  font-weight: 400;
 }
 
 /* Estimated Team pools: one row per Workspace domain, labelled tokens that wrap on a phone. */

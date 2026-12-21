@@ -318,6 +318,8 @@ export interface FamilyCapacity {
   trapped_week_pct: number
   eligible: boolean
   ineligible_reason: string | null
+  /** Its windows are estimated (a Workspace Team seat's Gemini family). Missing reads as false. */
+  estimated?: boolean
 }
 
 export interface AccountCapacity {
@@ -386,6 +388,8 @@ export interface NextUnlock {
   kind: AccountState
   adds_account_pct: number
   adds_pool_pct: number
+  /** The unlocking account's figures are estimated (a Workspace Team seat). Missing reads as false. */
+  estimated?: boolean
 }
 
 export interface ModelGroupCapacity {
@@ -397,6 +401,8 @@ export interface ModelGroupCapacity {
   usable_now_pct: number
   week_left_pct: number
   next_reset_at: Iso | null
+  /** Some account's windows in this group are estimated (a Workspace Team seat). Missing reads as false. */
+  estimated?: boolean
 }
 
 export interface ProviderCapacity {
@@ -453,6 +459,8 @@ export interface EstimatedPool {
   profile: string
   seats: string[]
   active_seats: number
+  /** Length of the short window, in hours. */
+  short_window_hours: number
   short: EstimatedWindow | null
   week: EstimatedWindow | null
   burn_tokens_per_hour: number

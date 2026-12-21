@@ -3600,6 +3600,30 @@ mod tests {
         )));
     }
 
+    /// Estimated Team quota keeps its own copy of the broker's non-limit
+    /// reasons: every one of them, and nothing else the broker installs,
+    /// stays out of a pool's anchors.
+    #[test]
+    fn broker_non_limit_locks_never_anchor_team_estimates() {
+        use pill_router_core::team_estimate::is_quota_limit_reason;
+        for r in [
+            REASON_NEEDS_SIGNIN.to_string(),
+            REASON_NO_PROJECT.to_string(),
+            REASON_TOKEN_UNAVAILABLE.to_string(),
+            format!("{REASON_UNAUTHORIZED}: x"),
+        ] {
+            assert!(broker_non_rate_limit(&r), "{r}");
+            assert!(!is_quota_limit_reason(&r), "{r}");
+        }
+        for r in [
+            format!("{REASON_RATE_LIMITED}: quota"),
+            format!("{REASON_QUOTA_EXHAUSTED}: Usage Limit Reached"),
+        ] {
+            assert!(!broker_non_rate_limit(&r), "{r}");
+            assert!(is_quota_limit_reason(&r), "{r}");
+        }
+    }
+
     #[test]
     fn retry_after_rounds_up_to_whole_seconds() {
         let now = Utc::now();

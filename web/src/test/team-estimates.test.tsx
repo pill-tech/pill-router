@@ -1,11 +1,15 @@
-import { act, render, screen, within } from "@testing-library/react"
+import { act, render, screen, waitFor, within } from "@testing-library/react"
+import userEvent from "@testing-library/user-event"
 import { afterEach, describe, expect, test, vi } from "vitest"
-import type { Account, AccountCapacity, DetailedForecast, EstimatedPool, OverviewResponse, ProviderCapacity, Runway } from "../api/types"
-import { AccountRow, ProviderHead, TeamPools } from "../components/Capacity"
-import { deriveProviderCapacity, hasFigures, isUnmetered, laneSegments, poolOfSeat, poolQuotaKnown, shortFill, weekFill } from "../lib/capacity"
+import type { Account, AccountCapacity, DetailedForecast, EstimatedPool, OverviewResponse, PoolCapacitySnapshot, ProviderCapacity, Runway } from "../api/types"
+import { AccountRow, EstChip, ProviderHead, TeamPools } from "../components/Capacity"
+import { deriveProviderCapacity, figureEstimated, hasFigures, isUnmetered, laneSegments, leadSentence, poolOfSeat, poolQuotaKnown, shortFill, stripUnlock, weekFill } from "../lib/capacity"
 import { Forecast, chartEstimated, chartPool, withEstimatedRunway } from "../views/Forecast"
 import { Overview } from "../views/Overview"
-import { stubFetchWithDemo } from "./fetch-demo"
+import { openWallGroups, stubFetchWithDemo } from "./fetch-demo"
+
+/** The `est.` chips inside an element. */
+const ests = (el: Element) => [...el.querySelectorAll(".est")]
 
 const NOW = Date.parse("2026-12-21T12:00:00Z")
 const inH = (h: number) => new Date(NOW + h * 3_600_000).toISOString()
@@ -60,8 +64,8 @@ const win = (over: Partial<NonNullable<EstimatedPool["week"]>> = {}): NonNullabl
 })
 
 const POOLS: EstimatedPool[] = [
-  { domain: "example.com", profile: "std", seats: ["ws-1", "ws-2"], active_seats: 2, short: win({ remaining_pct: 0, limited: true, resets_at: inH(2), anchor: "lock" }), week: win({ remaining_pct: 31, resets_at: inH(30) }), burn_tokens_per_hour: 10, usd_per_mtok: 0.4 },
-  { domain: "example.org", profile: "std", seats: ["ws-3"], active_seats: 1, short: null, week: win({ remaining_pct: 62, exhausts_at: inH(20), resets_at: inH(50) }), burn_tokens_per_hour: 10, usd_per_mtok: null },
+  { domain: "example.com", profile: "std", seats: ["ws-1", "ws-2"], active_seats: 2, short_window_hours: 3, short: win({ remaining_pct: 0, limited: true, resets_at: inH(2), anchor: "lock" }), week: win({ remaining_pct: 31, resets_at: inH(30) }), burn_tokens_per_hour: 10, usd_per_mtok: 0.4 },
+  { domain: "example.org", profile: "std", seats: ["ws-3"], active_seats: 1, short_window_hours: 3, short: null, week: win({ remaining_pct: 62, exhausts_at: inH(20), resets_at: inH(50) }), burn_tokens_per_hour: 10, usd_per_mtok: null },
 ]
 
 describe("estimated Team quota", () => {
@@ -89,7 +93,8 @@ describe("estimated Team quota", () => {
   test("its row shows figures with the est. tag, not Quota not reported", () => {
     const { container } = render(<AccountRow cap={seat()} now={NOW} onOpen={() => {}} />)
     const row = container.querySelector<HTMLElement>(".arow2")!
-    expect(within(row).getByLabelText("Estimated")).toHaveTextContent("est.")
+    expect(ests(row)).toHaveLength(1)
+    expect(ests(row)[0]).toHaveTextContent("est.")
     expect(row).not.toHaveTextContent("Quota not reported")
     expect(row.querySelector(".a-bars")).toHaveTextContent("80%")
     expect(row.querySelector(".a-bars")).not.toHaveTextContent("—")
@@ -101,7 +106,7 @@ describe("estimated Team quota", () => {
     const figs = container.querySelector<HTMLElement>(".phead-figs")!
     expect(figs).toHaveTextContent("60%")
     expect(figs).not.toHaveTextContent("—")
-    expect(within(figs).getAllByLabelText("Estimated").length).toBe(2)
+    expect(ests(figs)).toHaveLength(2)
     const rows = within(screen.getByRole("list", { name: "Team pools" })).getAllByRole("listitem")
     expect(rows).toHaveLength(2)
     // A limited window: out, back when its lock ends.
@@ -114,7 +119,7 @@ describe("estimated Team quota", () => {
     expect(rows[1]).toHaveTextContent("1 seat")
     expect(rows[1]).toHaveTextContent(/Week\s*62%/)
     expect(rows[1]).toHaveTextContent(/Runs out .+ \| Resets .+/)
-    expect(within(rows[1]!).getAllByLabelText("Estimated")).toHaveLength(1)
+    expect(ests(rows[1]!)).toHaveLength(1)
   })
 
   test("pools are shown only under Antigravity's Gemini lane, and nothing without pools", () => {
@@ -137,6 +142,43 @@ describe("estimated Team quota", () => {
     expect(chartEstimated(fc, null)).toBe(true)
   })
 
+  test("EstChip: screen readers hear Estimated, sighted users see est.", () => {
+    const { container } = render(<EstChip />)
+    const chip = container.querySelector(".est")!
+    expect(chip.tagName).toBe("SPAN")
+    expect(chip.hasAttribute("aria-label")).toBe(false)
+    expect(screen.getByText("Estimated")).toHaveClass("sr-only")
+    expect(screen.getByText("est.")).toHaveAttribute("aria-hidden", "true")
+  })
+
+  test("an estimated seat's short bar is keyed by its pool's window", () => {
+    const { container, rerender } = render(<AccountRow cap={seat()} now={NOW} onOpen={() => {}} shortHours={3} />)
+    expect(container.querySelector(".a-k")).toHaveTextContent(/^3h$/)
+    rerender(<AccountRow cap={seat()} now={NOW} onOpen={() => {}} />)
+    expect(container.querySelector(".a-k")).toHaveTextContent(/^5h$/)
+    // A measured account keeps its own 5h key.
+    rerender(<AccountRow cap={seat("m", { quota_estimated: undefined, quota_known: true })} now={NOW} onOpen={() => {}} shortHours={3} />)
+    expect(container.querySelector(".a-k")).toHaveTextContent(/^5h$/)
+  })
+
+  test("the headline's secondary lines and the strip unlock carry the estimate", () => {
+    const est = deriveProviderCapacity("antigravity", [seat("ws-1", { unlock_at: inH(2), unlock_adds_pct: 40, state: "waiting_5h", usable_now_pct: 0 }), seat("ws-2")], undefined, "gemini")
+    expect(est.next_unlock).toMatchObject({ account_id: "ws-1", estimated: true })
+    const claude: ProviderCapacity = { ...deriveProviderCapacity("claude_code", []), provider: "claude_code", counts: { ...est.counts, enabled: 1 }, quota_known: true, usable_now_pct: 10, quota_estimated: undefined, next_unlock: null }
+    const runways: Runway[] = [
+      { provider: "claude_code", days_runway: 0.5, runs_dry_at: inH(12), days_runway_with_resets: 0.5, runs_dry_at_with_resets: inH(12), hours_gained: 0, api_usd_saved: 0, reason: "", has_demand: true, horizon_days: 14 },
+      { provider: "antigravity", group: "gemini", days_runway: 14, runs_dry_at: null, days_runway_with_resets: 14, runs_dry_at_with_resets: null, hours_gained: 0, api_usd_saved: 0, reason: "", has_demand: true, horizon_days: 14, estimated: true },
+    ]
+    const snap: PoolCapacitySnapshot = { generated_at: inH(0), providers: [claude, est], accounts: [] }
+    const lead = leadSentence(snap, runways, NOW)!
+    expect(lead.provider.provider).toBe("claude_code")
+    expect(lead.others).toEqual([expect.objectContaining({ label: "Antigravity (Gemini)", estimated: true })])
+    expect(figureEstimated(claude, runways[0])).toBe(false)
+    // A lane with no reading is never tagged.
+    expect(figureEstimated({ ...est, quota_known: false, quota_estimated: undefined }, undefined)).toBe(false)
+    expect(stripUnlock(snap, claude, NOW)).toMatchObject({ estimated: true, other: true })
+  })
+
   describe("the ?demo=estimates QA scenario", () => {
     afterEach(() => {
       window.history.replaceState(null, "", "/")
@@ -149,20 +191,35 @@ describe("estimated Team quota", () => {
       return import("../api/demo")
     }
 
-    test("two pools: one weekly-limited, one with an open short window", async () => {
+    test("?demo=estimates turns the demo on from a real URL", async () => {
+      window.history.replaceState(null, "", "/?demo=estimates")
+      vi.resetModules()
+      const client = await import("../api/client")
+      expect(client.DEMO_VALUES).toContain("estimates")
+      expect(client.isDemo).toBe(true)
+      window.history.replaceState(null, "", "/?demo=nope")
+      vi.resetModules()
+      expect((await import("../api/client")).isDemo).toBe(false)
+    })
+
+    test("three pools: weekly-limited, an open short window, and one over its estimate", async () => {
       const demo = await estimatesDemo()
       const ov = await demo.demoFetch<OverviewResponse>("GET", "/api/overview")
       const pools = ov.capacity!.estimates!
-      expect(pools.map((p) => p.domain)).toEqual(["example.com", "example.org"])
+      expect(pools.map((p) => p.domain)).toEqual(["example.com", "example.org", "example.net"])
+      // The example config's placeholder budgets, never measured ones.
+      expect(pools.every((p) => p.profile === "team-default" && p.short?.budget_tokens === 100_000_000 && p.week?.budget_tokens === 1_000_000_000)).toBe(true)
+      expect(pools.every((p) => p.short_window_hours === 5)).toBe(true)
       expect(pools[0]!.week).toMatchObject({ limited: true, remaining_pct: 0 })
       expect(pools[1]!.short).toMatchObject({ limited: false })
       expect(pools[1]!.short!.exhausts_at).not.toBeNull()
+      expect(pools[2]!.short).toMatchObject({ over_budget: true, limited: false, remaining_pct: 0 })
       const seats = ov.capacity!.accounts.filter((a) => pools.some((p) => p.seats.includes(a.account_id)))
-      expect(seats).toHaveLength(5)
+      expect(seats).toHaveLength(6)
       expect(seats.every((a) => a.quota_estimated && !a.quota_known)).toBe(true)
       expect(seats.find((a) => a.account_id === "ag-team-a1")).toMatchObject({ state: "week_spent" })
       const gem = ov.capacity!.providers.find((p) => p.group === "gemini")!
-      expect(gem).toMatchObject({ quota_estimated: true, estimated_accounts: 5 })
+      expect(gem).toMatchObject({ quota_estimated: true, estimated_accounts: 6 })
 
       const { accounts } = await demo.demoFetch<{ accounts: Account[] }>("GET", "/api/accounts")
       stubFetchWithDemo({ "GET /api/overview": ov, "GET /api/accounts": { accounts } })
@@ -171,7 +228,48 @@ describe("estimated Team quota", () => {
       const rows = within(within(region).getByRole("list", { name: "Team pools" })).getAllByRole("listitem")
       expect(rows[0]).toHaveTextContent(/Week\s*Out · back ~/)
       expect(rows[1]).toHaveTextContent("Runs out")
-      expect(within(region.querySelector<HTMLElement>(".phead-figs")!).getAllByLabelText("Estimated").length).toBe(2)
+      expect(ests(region.querySelector<HTMLElement>(".phead-figs")!)).toHaveLength(2)
+      // The secondary Antigravity (Gemini) line under the headline is tagged too.
+      const also = [...document.querySelectorAll<HTMLElement>(".answer .also > span")]
+      const gemLine = also.find((s) => s.textContent?.startsWith("Antigravity (Gemini)"))
+      expect(gemLine, also.map((s) => s.textContent).join(" | ")).toBeTruthy()
+      expect(ests(gemLine!)).toHaveLength(1)
+      // Lines resting on no estimate stay plain.
+      for (const s of also.filter((x) => x !== gemLine && !x.textContent?.startsWith("Antigravity (Gemini)"))) expect(ests(s)).toHaveLength(0)
+      await act(async () => {})
+    })
+
+    test("the drawer of a seat over its estimate says so", async () => {
+      const demo = await estimatesDemo()
+      const ov = await demo.demoFetch<OverviewResponse>("GET", "/api/overview")
+      const { accounts } = await demo.demoFetch<{ accounts: Account[] }>("GET", "/api/accounts")
+      stubFetchWithDemo({ "GET /api/overview": ov, "GET /api/accounts": { accounts } })
+      render(<Overview />)
+      await openWallGroups()
+      await userEvent.setup().click((await screen.findAllByRole("button", { name: "Team example.net #1 details" }))[0]!)
+      const drawer = await screen.findByRole("dialog", { name: "Team example.net #1" })
+      expect(drawer).toHaveTextContent("Used more than estimated")
+      expect(within(drawer).getByText(/Gemini short window/).closest(".drw-bucket")).toHaveTextContent("0% left")
+      await act(async () => {})
+    })
+
+    test("an estimated next unlock in the strip is tagged", async () => {
+      const demo = await estimatesDemo()
+      const ov = await demo.demoFetch<OverviewResponse>("GET", "/api/overview")
+      const cap = ov.capacity!
+      const gem = cap.providers.find((p) => p.provider === "antigravity" && p.group === "gemini")!
+      const seat = cap.accounts.find((a) => a.account_id === "ag-team-a1")!
+      const at = new Date(Date.now() + 3_600_000).toISOString()
+      const providers = cap.providers.map((p) =>
+        p === gem ? { ...p, next_unlock: { at, account_id: seat.account_id, account_label: seat.label, kind: "week_spent" as const, adds_account_pct: 100, adds_pool_pct: 20, estimated: true } } : { ...p, next_unlock: null },
+      )
+      const { accounts } = await demo.demoFetch<{ accounts: Account[] }>("GET", "/api/accounts")
+      stubFetchWithDemo({ "GET /api/overview": { ...ov, capacity: { ...cap, providers } }, "GET /api/accounts": { accounts } })
+      render(<Overview />)
+      const lbl = await screen.findByText(/next unlock$|^Next unlock$/i, { selector: ".strip .lbl" })
+      const cell = lbl.parentElement!
+      expect(cell).toHaveTextContent(seat.label)
+      expect(ests(cell.querySelector(".v")!)).toHaveLength(1)
       await act(async () => {})
     })
 
@@ -188,7 +286,13 @@ describe("estimated Team quota", () => {
       const marked = chartEstimated(fc, chartPool(fc))
       const slider = await screen.findByRole("slider", { name: /usable capacity over the next/ })
       expect(slider.getAttribute("aria-label")?.endsWith("(estimated)") ?? false).toBe(marked)
-      if (marked) expect(screen.getAllByLabelText("Estimated").length).toBeGreaterThan(0)
+      if (marked) expect(ests(document.body).length).toBeGreaterThan(0)
+      // The Model groups tab tags the Gemini group the estimated seats report, and only it.
+      expect(fc.model_groups.find((g) => g.provider === "antigravity" && g.group === "gemini")?.estimated).toBe(true)
+      await userEvent.setup().click(screen.getByRole("tab", { name: "Model groups" }))
+      const gemini = await screen.findByRole("button", { name: /^Chart Gemini on / })
+      expect(ests(gemini)).toHaveLength(1)
+      for (const b of screen.getAllByRole("button", { name: /^Chart / })) if (b !== gemini) expect(ests(b)).toHaveLength(0)
       await act(async () => {})
     })
   })

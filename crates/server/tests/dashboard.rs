@@ -1427,6 +1427,26 @@ fn workspace_seat(h: &Harness) {
     db.insert_ledger_entry(&e).unwrap();
 }
 
+/// Every object in `v` naming `account_id` `id`.
+fn collect_account(v: &Value, id: &str, out: &mut Vec<Value>) {
+    match v {
+        Value::Object(m) => {
+            if m.get("account_id").and_then(Value::as_str) == Some(id) {
+                out.push(v.clone());
+            }
+            for x in m.values() {
+                collect_account(x, id, out);
+            }
+        }
+        Value::Array(a) => {
+            for x in a {
+                collect_account(x, id, out);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn hints(run: &pill_router_planner::SchedulerRun) -> Value {
     serde_json::to_value(&run.plan.routing_hints).unwrap()
 }
@@ -1536,6 +1556,27 @@ async fn overview_and_forecast_carry_estimated_team_quota() {
     let (err, v, t) = tool(&h, "quotas_summary", json!({})).await;
     assert!(!err, "{t}");
     assert_eq!(v["capacity"]["estimates"][0]["domain"], "example.com");
+    // Its text marks the estimated runway, and `next_up` the estimated seat.
+    assert!(
+        v["runway"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["estimated"] == true && r["has_demand"] == true),
+        "{}",
+        v["runway"]
+    );
+    let headline = v["headline"].as_str().unwrap();
+    assert!(headline.contains("Antigravity (Gemini) est."), "{headline}");
+    let summary = v["planner_summary"].as_str().unwrap();
+    assert!(summary.contains("Antigravity (Gemini) est."), "{summary}");
+    let mut seats = Vec::new();
+    collect_account(&v["next_up"], "ag-1", &mut seats);
+    assert!(!seats.is_empty(), "{}", v["next_up"]);
+    assert!(
+        seats.iter().all(|s| s["quota_estimated"] == true),
+        "{seats:?}"
+    );
 
     let f = send(&h.app, get("/api/forecast?horizon_hours=24", &[])).await;
     assert_eq!(f.status, 200, "{}", f.text);
@@ -1637,4 +1678,92 @@ async fn estimates_are_cached_until_the_config_changes() {
         .unwrap();
     assert_eq!(d.pools[0].week.as_ref().unwrap().budget_tokens, 20_000_000);
     assert_eq!(d.pools[0].week.as_ref().unwrap().remaining_pct, 90.0);
+}
+
+#[tokio::test]
+async fn only_quota_limit_locks_mark_a_team_pool_limited() {
+    use pill_router_core::routing::{
+        HARNESS_MODEL_EXCLUDED, LockKind, account_key, account_model_key,
+    };
+    let h = harness().await;
+    workspace_seat(&h);
+    h.services
+        .config
+        .update(|c| {
+            estimates_on(c, 10_000_000);
+            Ok(())
+        })
+        .unwrap();
+    let control = &h.services.control;
+    let pool = &h.services.pool;
+    let now = Utc::now();
+    // Each read a minute apart: past the estimates cache.
+    let short_limited = |at: DateTime<Utc>| {
+        let e = control.team_estimates(at).unwrap().unwrap();
+        e.pools[0].short.as_ref().unwrap().limited
+    };
+    assert!(!short_limited(now));
+    // A learned exclusion on a Gemini pair, and a sign-in lock on the
+    // seat, are no quota limits.
+    pool.observe_rejection(
+        &account_model_key("ag-1", "gemini-3-pro"),
+        LockKind::Hard,
+        Some(Duration::hours(24)),
+        None,
+        HARNESS_MODEL_EXCLUDED,
+    );
+    assert!(!short_limited(now + Duration::seconds(61)));
+    pool.observe_rejection(
+        &account_key("ag-1"),
+        LockKind::Hard,
+        Some(Duration::hours(1)),
+        None,
+        "grant:needs_signin",
+    );
+    assert!(!short_limited(now + Duration::seconds(122)));
+    // A quota limit is.
+    pool.locks().clear(&account_key("ag-1"));
+    pool.observe_rejection(
+        &account_key("ag-1"),
+        LockKind::Hard,
+        Some(Duration::hours(1)),
+        None,
+        "RESOURCE_EXHAUSTED",
+    );
+    assert!(short_limited(now + Duration::seconds(183)));
+    // Lifted, it ends at once (its ledger rows say when).
+    pool.locks().clear(&account_key("ag-1"));
+    assert!(!short_limited(now + Duration::seconds(244)));
+}
+
+#[tokio::test]
+async fn a_storage_error_leaves_estimates_out_and_fails_no_view() {
+    let h = harness().await;
+    workspace_seat(&h);
+    h.services
+        .config
+        .update(|c| {
+            estimates_on(c, 10_000_000);
+            Ok(())
+        })
+        .unwrap();
+    // The ledger the estimates read is gone.
+    h.services
+        .db
+        .with(|c| c.execute_batch("DROP TABLE lease_ledger"))
+        .unwrap();
+    assert!(h.services.control.team_estimates(Utc::now()).is_err());
+    for path in ["/api/overview", "/api/forecast?horizon_hours=24"] {
+        let r = send(&h.app, get(path, &[])).await;
+        assert_eq!(r.status, 200, "{path}: {}", r.text);
+        assert!(!r.text.contains("estimates_applied"), "{path}");
+        assert!(!r.text.contains("quota_estimated"), "{path}");
+    }
+    let (err, v, t) = tool(&h, "quotas_summary", json!({})).await;
+    assert!(!err, "{t}");
+    assert!(
+        v["capacity"].get("estimates").is_none(),
+        "{}",
+        v["capacity"]
+    );
 }

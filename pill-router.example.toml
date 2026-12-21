@@ -131,7 +131,7 @@ interval_secs = 300
 # [estimates.workspace_team]
 # enabled = true                     # default once the section exists
 # short_window_hours = 5             # 1..=24
-# weekly_lock_min_hours = 168        # a hard lock this long or longer is a weekly limit
+# weekly_lock_min_hours = 144        # a hard lock of 6 days or more is a weekly limit
 # usd_per_mtok = 0.0                 # tokens -> USD for the forecast; 0 derives it from priced use
 # [estimates.workspace_team.profiles.team-default]
 # short_window_tokens = 100_000_000  # per domain pool, per short window

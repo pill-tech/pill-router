@@ -95,7 +95,9 @@ pub struct WorkspaceTeamEstimates {
     /// Length of the short window, in hours (`1..=24`, default 5).
     pub short_window_hours: u32,
     /// A hard lock this long or longer (from rejection to its end) is a
-    /// weekly limit; a shorter one is a short-window limit (default 168).
+    /// weekly limit; a shorter one is a short-window limit (default 144: a
+    /// hard lock of 6 days or more is a weekly limit, with margin under a
+    /// "7 days" reset measured a moment short).
     pub weekly_lock_min_hours: u32,
     /// USD per million tokens used to price the budgets for the forecast;
     /// `0` derives it from the pool's own priced use.
@@ -116,7 +118,7 @@ impl Default for WorkspaceTeamEstimates {
         Self {
             enabled: true,
             short_window_hours: 5,
-            weekly_lock_min_hours: 168,
+            weekly_lock_min_hours: 144,
             usd_per_mtok: 0.0,
             profiles: BTreeMap::new(),
             tiers: BTreeMap::new(),

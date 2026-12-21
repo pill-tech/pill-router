@@ -18,7 +18,9 @@ use pill_router_core::routing::{LockKind, account_key};
 use pill_router_core::team_estimate::{
     TeamEstimateInput, TeamEstimates, TeamLock, TeamSeat, estimate_pools, ledger_since,
 };
+use pill_router_core::usage_study::{LedgerKind, SOURCE_ROUTER};
 use pill_router_planner::PlannerInput;
+use std::collections::BTreeSet;
 
 use super::{ControlError, ControlPlane};
 
@@ -84,8 +86,8 @@ impl ControlPlane {
         let excluded = self.health.excluded_until(now);
         let mut seats = Vec::new();
         let mut running = Vec::new();
-        let mut ledger = Vec::new();
-        let from = ledger_since(now, team);
+        // Seats that can join a pool: only their ledger rows and locks count.
+        let mut members: BTreeSet<String> = BTreeSet::new();
         for a in cfg
             .accounts
             .iter()
@@ -108,11 +110,7 @@ impl ControlPlane {
                 && !priorities.get(&a.id).is_some_and(|p| p.is_rest());
             // Only seats that can join a pool need their ledger and locks.
             if a.enabled && is_workspace_plan_tier(&a.plan_tier) && domain.is_some() {
-                ledger.extend(self.db.ledger_entries(
-                    Some(&a.id),
-                    from,
-                    now + Duration::seconds(1),
-                )?);
+                members.insert(a.id.clone());
                 let key = account_key(&a.id);
                 if let Some(l) = self
                     .router
@@ -125,6 +123,7 @@ impl ControlPlane {
                         model: None,
                         rejected_at: l.rejected_at,
                         until: l.until,
+                        reason: l.reason.clone(),
                     });
                 }
                 let prefix = format!("{key}:");
@@ -140,6 +139,7 @@ impl ControlPlane {
                         model: Some(model.to_string()),
                         rejected_at: l.rejected_at,
                         until: l.until,
+                        reason: l.reason.clone(),
                     });
                 }
             }
@@ -151,7 +151,27 @@ impl ControlPlane {
                 active,
             });
         }
-        let rollups = self.db.usage_since(now - Duration::days(7))?;
+        // One pass over the ledger, kept to the pool seats: the router's
+        // lock rows back to where an anchor can start, the rest (use) for
+        // the last week only.
+        let week_ago = now - Duration::days(7);
+        let ledger: Vec<_> = if members.is_empty() {
+            Vec::new()
+        } else {
+            self.db
+                .ledger_entries(None, ledger_since(now, team), now + Duration::seconds(1))?
+                .into_iter()
+                .filter(|r| {
+                    let e = &r.entry;
+                    members.contains(&e.account_id)
+                        && ((matches!(e.kind, LedgerKind::Lock | LedgerKind::Unlock)
+                            && e.source == SOURCE_ROUTER)
+                            || e.ts >= week_ago
+                            || e.attributed_at() >= week_ago)
+                })
+                .collect()
+        };
+        let rollups = self.db.usage_since(week_ago)?;
         let pricing = |m: &str| reference_pricing(&cfg, m);
         let est = Arc::new(estimate_pools(
             &TeamEstimateInput {
@@ -172,10 +192,17 @@ impl ControlPlane {
     /// with estimated Workspace Team quota applied when it is on. Only the
     /// overview / `quotas_summary`, the detailed forecast and the reset
     /// preview use it.
+    ///
+    /// Estimates never fail a view: when they cannot be computed (a storage
+    /// error), the view is served without them and a warning is logged.
     pub fn view_input(&self, horizon_days: Option<u32>) -> Result<PlannerInput, ControlError> {
         let mut input = self.calibrated_input(horizon_days)?;
-        if let Some(est) = self.team_estimates(input.now)? {
-            input.apply_team_estimates((*est).clone());
+        match self.team_estimates(input.now) {
+            Ok(Some(est)) => input.apply_team_estimates((*est).clone()),
+            Ok(None) => {}
+            Err(err) => {
+                tracing::warn!(error = %err, "estimated Team quota left out of this view");
+            }
         }
         Ok(input)
     }

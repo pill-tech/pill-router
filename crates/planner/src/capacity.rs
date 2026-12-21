@@ -99,6 +99,10 @@ pub struct FamilyCapacity {
     pub trapped_week_pct: f64,
     pub eligible: bool,
     pub ineligible_reason: Option<String>,
+    /// Its windows are estimated (an estimated Workspace Team seat's
+    /// Gemini family), never a measurement.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub estimated: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -235,6 +239,10 @@ pub struct NextUnlock {
     pub kind: AccountState,
     pub adds_account_pct: f64,
     pub adds_pool_pct: f64,
+    /// The unlocking account's figures rest on estimated windows (an
+    /// estimated Workspace Team seat): its time is an estimate.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub estimated: bool,
 }
 
 /// A model group: one scoped weekly allowance or one Antigravity family.
@@ -250,6 +258,10 @@ pub struct ModelGroupCapacity {
     pub usable_now_pct: f64,
     pub week_left_pct: f64,
     pub next_reset_at: Option<DateTime<Utc>>,
+    /// Some account's windows in this group are estimated (an estimated
+    /// Workspace Team seat's Gemini family).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub estimated: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -635,6 +647,7 @@ fn evaluate_antigravity(q: Option<&AccountQuota>, gate: &Gate, now: DateTime<Utc
                 trapped_week_pct: 0.0,
                 eligible: false,
                 ineligible_reason: Some(PLAN_NOT_INCLUDED.to_string()),
+                estimated: false,
             });
             continue;
         }
@@ -684,6 +697,7 @@ fn evaluate_antigravity(q: Option<&AccountQuota>, gate: &Gate, now: DateTime<Utc
             trapped_week_pct: week_left.map(|w| (w - usable).max(0.0)).unwrap_or(0.0),
             eligible,
             ineligible_reason,
+            estimated: [five, week].into_iter().flatten().any(|b| b.estimated),
         });
     }
     let n = families.len() as f64;
@@ -1477,6 +1491,7 @@ fn provider_capacity(
             } else {
                 0.0
             },
+            estimated: a.quota_estimated || a.families.iter().any(|f| f.estimated),
         });
     // A family an enabled account reports is named with the share it
     // carries there (flagship Gemini folded onto `gemini` as served). When
@@ -1545,8 +1560,8 @@ fn provider_capacity(
 }
 
 fn model_groups(p: SubscriptionProvider, enabled: &[&AccountCapacity]) -> Vec<ModelGroupCapacity> {
-    // group -> [(weight, usable, week_left, ready, exhausted, resets)]
-    type Row = (f64, f64, f64, bool, bool, Option<DateTime<Utc>>);
+    // group -> [(weight, usable, week_left, ready, exhausted, resets, estimated)]
+    type Row = (f64, f64, f64, bool, bool, Option<DateTime<Utc>>, bool);
     let mut groups: BTreeMap<String, Vec<Row>> = BTreeMap::new();
     for a in enabled {
         let serving = matches!(a.state, AccountState::Ready) && !held_back(a);
@@ -1566,6 +1581,7 @@ fn model_groups(p: SubscriptionProvider, enabled: &[&AccountCapacity]) -> Vec<Mo
                     usable > 0.0,
                     !c.eligible,
                     c.resets_at,
+                    false,
                 ));
         }
         for f in &a.families {
@@ -1580,6 +1596,7 @@ fn model_groups(p: SubscriptionProvider, enabled: &[&AccountCapacity]) -> Vec<Mo
                     usable > 0.0,
                     !f.eligible,
                     f.short_resets_at.into_iter().chain(f.week_resets_at).min(),
+                    f.estimated,
                 ));
         }
     }
@@ -1602,6 +1619,7 @@ fn model_groups(p: SubscriptionProvider, enabled: &[&AccountCapacity]) -> Vec<Mo
                 usable_now_pct: avg(|r| r.1),
                 week_left_pct: avg(|r| r.2),
                 next_reset_at: rows.iter().filter_map(|r| r.5).min(),
+                estimated: rows.iter().any(|r| r.6),
                 group,
             }
         })

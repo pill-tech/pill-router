@@ -1700,7 +1700,8 @@ fn runway_summary_named(
 
 /// Headline parts for a runway list: `"3.8 days Claude Code"` for providers
 /// that run dry (soonest first), `"14+ days Codex"` for those covering the
-/// horizon, and one `"No recent usage: …"` for the rest.
+/// horizon, and one `"No recent usage: …"` for the rest. A runway resting on
+/// estimated quota ends in `est.` (`"6.2 days Antigravity (Gemini) est."`).
 pub fn runway_parts(runway: &[RunwaySummary], with_resets: bool) -> Vec<String> {
     let mut sorted: Vec<&RunwaySummary> = runway.iter().collect();
     sorted.sort_by(|a, b| {
@@ -1714,8 +1715,9 @@ pub fn runway_parts(runway: &[RunwaySummary], with_resets: bool) -> Vec<String> 
     for r in sorted {
         match r.runway_label(with_resets) {
             Some(label) => parts.push(format!(
-                "{label} {}",
-                lane_display_name(r.provider, r.group.as_deref())
+                "{label} {}{}",
+                lane_display_name(r.provider, r.group.as_deref()),
+                if r.estimated { " est." } else { "" }
             )),
             None => idle.push(lane_display_name(r.provider, r.group.as_deref())),
         }

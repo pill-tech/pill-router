@@ -561,9 +561,11 @@ function workspaceScenarioSeed(s: Seed): Seed {
 const workspaceScenario = typeof window !== "undefined" && new URLSearchParams(window.location.search).get("demo") === "workspace"
 
 /**
- * The estimated Team quota QA scenario, `?demo=estimates`: the default fleet plus two Workspace Team domains whose
- * Gemini is estimated from configured budgets. `example.com` is weekly-limited (a running weekly lock, out until it
- * ends); `example.org` has an open short window that runs out before it resets.
+ * The estimated Team quota QA scenario, `?demo=estimates`: the default fleet plus three Workspace Team domains whose
+ * Gemini is estimated from the example config's placeholder budgets (`team-default`, 100M a short window, 1B a
+ * week). `example.com` is weekly-limited (a running weekly lock, out until it ends); `example.org` has an open short
+ * window that runs out before it resets; `example.net` used more than its short-window estimate with no lock
+ * (`over_budget`, the drawer's "Used more than estimated").
  */
 const estimatesScenario = typeof window !== "undefined" && new URLSearchParams(window.location.search).get("demo") === "estimates"
 
@@ -572,22 +574,35 @@ export function demoEstimatePools(): EstimatedPool[] {
   return [
     {
       domain: "example.com",
-      profile: "business-standard",
+      profile: "team-default",
       seats: ["ag-team-a1", "ag-team-a2"],
       active_seats: 2,
-      short: { budget_tokens: 600_000_000, used_tokens: 120_000_000, remaining_pct: 80, started_at: at(-1), resets_at: at(4), limited: false, over_budget: false, exhausts_at: null, anchor: "rolling" },
-      week: { budget_tokens: 4_480_000_000, used_tokens: 4_480_000_000, remaining_pct: 0, started_at: null, resets_at: at(52), limited: true, over_budget: false, exhausts_at: null, anchor: "lock" },
-      burn_tokens_per_hour: 21_000_000,
+      short_window_hours: 5,
+      short: { budget_tokens: 100_000_000, used_tokens: 20_000_000, remaining_pct: 80, started_at: at(-1), resets_at: at(4), limited: false, over_budget: false, exhausts_at: null, anchor: "rolling" },
+      week: { budget_tokens: 1_000_000_000, used_tokens: 1_000_000_000, remaining_pct: 0, started_at: null, resets_at: at(52), limited: true, over_budget: false, exhausts_at: null, anchor: "lock" },
+      burn_tokens_per_hour: 3_500_000,
       usd_per_mtok: 0.42,
     },
     {
       domain: "example.org",
-      profile: "business-standard",
+      profile: "team-default",
       seats: ["ag-team-b1", "ag-team-b2", "ag-team-b3"],
       active_seats: 3,
-      short: { budget_tokens: 600_000_000, used_tokens: 228_000_000, remaining_pct: 62, started_at: at(-2), resets_at: at(3), limited: false, over_budget: false, exhausts_at: at(2), anchor: "rolling" },
-      week: { budget_tokens: 4_480_000_000, used_tokens: 3_091_200_000, remaining_pct: 31, started_at: at(-110), resets_at: at(58), limited: false, over_budget: false, exhausts_at: at(40), anchor: "lock" },
-      burn_tokens_per_hour: 34_000_000,
+      short_window_hours: 5,
+      short: { budget_tokens: 100_000_000, used_tokens: 38_000_000, remaining_pct: 62, started_at: at(-2), resets_at: at(3), limited: false, over_budget: false, exhausts_at: at(2), anchor: "rolling" },
+      week: { budget_tokens: 1_000_000_000, used_tokens: 690_000_000, remaining_pct: 31, started_at: at(-110), resets_at: at(58), limited: false, over_budget: false, exhausts_at: at(10), anchor: "lock" },
+      burn_tokens_per_hour: 31_000_000,
+      usd_per_mtok: 0.42,
+    },
+    {
+      domain: "example.net",
+      profile: "team-default",
+      seats: ["ag-team-c1"],
+      active_seats: 1,
+      short_window_hours: 5,
+      short: { budget_tokens: 100_000_000, used_tokens: 112_000_000, remaining_pct: 0, started_at: at(-3), resets_at: at(2), limited: false, over_budget: true, exhausts_at: null, anchor: "rolling" },
+      week: { budget_tokens: 1_000_000_000, used_tokens: 412_000_000, remaining_pct: 58.8, started_at: at(-78), resets_at: at(90), limited: false, over_budget: false, exhausts_at: at(65), anchor: "rolling" },
+      burn_tokens_per_hour: 9_000_000,
       usd_per_mtok: 0.42,
     },
   ]
@@ -600,6 +615,7 @@ const ESTIMATE_SEEDS: Seed[] = [
   { id: "ag-team-b1", provider: "antigravity", label: "Team example.org #1", plan: "ws-gemini-teams-premium-tier" },
   { id: "ag-team-b2", provider: "antigravity", label: "Team example.org #2", plan: "ws-gemini-teams-premium-tier" },
   { id: "ag-team-b3", provider: "antigravity", label: "Team example.org #3", plan: "ws-gemini-teams-premium-tier" },
+  { id: "ag-team-c1", provider: "antigravity", label: "Team example.net #1", plan: "ws-gemini-teams-premium-tier" },
 ]
 
 /**
@@ -612,7 +628,7 @@ function estimatedCap(a: Account, pool: EstimatedPool): AccountCapacity {
   if (pool.short) est.push(bucket("family_five_hour:gemini", 100 - pool.short.remaining_pct, left(pool.short.resets_at)))
   if (pool.week) est.push(bucket("family_seven_day:gemini", 100 - pool.week.remaining_pct, left(pool.week.resets_at)))
   const c = deriveAccountCapacity({ ...a, buckets: [...a.buckets, ...est] }, NOW)
-  return { ...c, quota_known: false, quota_estimated: true }
+  return { ...c, quota_known: false, quota_estimated: true, families: c.families.map((f) => (f.family === "gemini" ? { ...f, estimated: true } : f)) }
 }
 
 /**
@@ -1299,6 +1315,7 @@ function modelGroups(caps: AccountCapacity[], provider?: Provider | null): Model
         usable_now_pct: total > 0 ? r1(rows.reduce((x, r) => x + r.c.tier_weight * r.usable, 0) / total) : 0,
         week_left_pct: total > 0 ? r1(rows.reduce((x, r) => x + r.c.tier_weight * r.week, 0) / total) : 0,
         next_reset_at: rows.map((r) => r.resets).filter((x): x is string => !!x).sort()[0] ?? null,
+        ...(members.some((c) => c.families.some((f) => f.family === g && f.estimated)) ? { estimated: true } : {}),
       })
     }
   }

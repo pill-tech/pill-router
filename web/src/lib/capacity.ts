@@ -822,6 +822,7 @@ export function deriveProviderCapacity(provider: Provider, accounts: AccountCapa
           kind: next.state,
           adds_account_pct: next.unlock_adds_pct,
           adds_pool_pct: total > 0 ? round1((next.unlock_adds_pct * next.tier_weight) / total) : 0,
+          ...(next.quota_estimated ? { estimated: true } : {}),
         }
       : null,
     calibrated: pool.length > 0 && pool.every((a) => a.calibrated),
@@ -978,8 +979,8 @@ export interface Lead {
   /** The figure in Signal. */
   hit: string
   rest: string
-  /** Secondary per-provider figures under the headline, each with its display label. */
-  others: Array<{ provider: Provider; label: string; text: string }>
+  /** Secondary per-provider figures under the headline, each with its display label; `estimated` when the figure rests on estimated Team quota. */
+  others: Array<{ provider: Provider; label: string; text: string; estimated?: true }>
 }
 
 /**
@@ -1005,6 +1006,12 @@ function runwayTail(r: Runway | undefined): string {
     case "idle":
       return ", no recent usage"
   }
+}
+
+/** Whether a pool's secondary figure (usable now and its runway, or its unlock) rests on estimated Team quota. */
+export function figureEstimated(p: ProviderCapacity, runway: Runway | undefined): boolean {
+  if (!poolQuotaKnown(p)) return false
+  return p.quota_estimated === true || runway?.estimated === true || p.next_unlock?.estimated === true
 }
 
 function providerFigure(p: ProviderCapacity, runway: Runway | undefined, now: number): string {
@@ -1053,7 +1060,9 @@ export function leadSentence(snapshot: PoolCapacitySnapshot, runway: Runway[], n
     hit = poolQuotaKnown(lead) ? pct(lead.usable_now_pct) : "—"
     rest = `of ${providerLabel(lead)} usable now${runwayTail(rw(lead))}`
   }
-  const others = live.filter((p) => p !== lead).map((p) => ({ provider: p.provider, label: providerLabel(p), text: providerFigure(p, rw(p), now) }))
+  const others = live
+    .filter((p) => p !== lead)
+    .map((p) => ({ provider: p.provider, label: providerLabel(p), text: providerFigure(p, rw(p), now), ...(figureEstimated(p, rw(p)) ? { estimated: true as const } : {}) }))
   return { provider: lead, hit, rest, others }
 }
 

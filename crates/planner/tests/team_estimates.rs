@@ -355,3 +355,87 @@ fn runways_and_swimlanes_flag_estimates() {
     i.apply_team_estimates(estimates(None, 5));
     assert!(plan_run(&i).plan.runway.iter().all(|r| !r.estimated));
 }
+
+#[test]
+fn model_groups_and_the_next_unlock_flag_estimates() {
+    // Without estimates nothing is flagged.
+    let off = capacity(&fleet());
+    let lane = gemini_lane(&off);
+    assert!(lane.model_groups.iter().all(|g| !g.estimated));
+    assert!(lane.next_unlock.as_ref().is_none_or(|u| !u.estimated));
+
+    // Both seats' estimated short windows are spent and reset in 3 hours:
+    // the lane's next unlock is an estimated seat's, before Ultra's week.
+    let mut i = fleet();
+    let mut est = estimates(None, 5);
+    for s in est.seats.values_mut() {
+        s.buckets = vec![
+            estimated(BucketKind::FamilyFiveHour, 100.0, 3),
+            estimated(BucketKind::FamilySevenDay, 20.0, 100),
+        ];
+    }
+    i.apply_team_estimates(est);
+    let on = capacity(&i);
+    let ws = on.account("ws-1").unwrap();
+    let gemini = ws.families.iter().find(|f| f.family == "gemini").unwrap();
+    assert!(gemini.estimated);
+    assert!(
+        ws.families
+            .iter()
+            .filter(|f| f.family != "gemini")
+            .all(|f| !f.estimated)
+    );
+    let ultra = on.account("ultra").unwrap();
+    assert!(ultra.families.iter().all(|f| !f.estimated));
+    let lane = gemini_lane(&on);
+    let unlock = lane.next_unlock.as_ref().expect("an unlock");
+    assert!(unlock.account_id.starts_with("ws-"), "{unlock:?}");
+    assert!(unlock.estimated);
+    let group = lane
+        .model_groups
+        .iter()
+        .find(|g| g.group == "gemini")
+        .expect("the Gemini group");
+    assert!(group.estimated, "{group:?}");
+    assert!(
+        lane.model_groups
+            .iter()
+            .filter(|g| g.group != "gemini")
+            .all(|g| !g.estimated)
+    );
+    let text = serde_json::to_string(&off).unwrap();
+    assert!(!text.contains("estimated"), "skipped when false: {text}");
+}
+
+#[test]
+fn headline_parts_mark_an_estimated_runway() {
+    let off = plan_run(&fleet());
+    assert!(
+        runway_parts(&off.plan.runway, false)
+            .iter()
+            .all(|p| !p.contains("est."))
+    );
+    assert!(!off.plan.summary.contains("est."), "{}", off.plan.summary);
+
+    let mut i = fleet();
+    i.apply_team_estimates(estimates(Some((2.0, 10.0)), 5));
+    let on = plan_run(&i);
+    let parts = runway_parts(&on.plan.runway, false);
+    let gem = parts
+        .iter()
+        .find(|p| p.contains("Antigravity (Gemini)"))
+        .expect("a Gemini runway part");
+    assert!(gem.ends_with("Antigravity (Gemini) est."), "{parts:?}");
+    assert!(
+        parts
+            .iter()
+            .filter(|p| !p.contains("(Gemini)"))
+            .all(|p| !p.contains("est.")),
+        "{parts:?}"
+    );
+    assert!(
+        on.plan.summary.contains("(Gemini) est."),
+        "{}",
+        on.plan.summary
+    );
+}

@@ -416,7 +416,7 @@ impl ControlPlane {
         match kind {
             "subscription" => {
                 let a = capacity.account(id);
-                json!({
+                let mut v = json!({
                     "target": key,
                     "kind": kind,
                     "account_id": id,
@@ -426,7 +426,12 @@ impl ControlPlane {
                     "usable_now_pct": a.map(|a| a.usable_now_pct),
                     "week_left_pct": a.and_then(|a| a.week_left_pct),
                     "low": a.is_some_and(|a| a.low),
-                })
+                });
+                // Figures read from estimated windows say so (only then).
+                if a.is_some_and(|a| a.quota_estimated) {
+                    v["quota_estimated"] = json!(true);
+                }
+                v
             }
             _ => json!({
                 "target": key,
