@@ -778,6 +778,10 @@ pub struct CommitDiag {
     pub speed_requested: Option<&'static str>,
     /// The speed the reply ran at (set whenever one was requested).
     pub speed_used: Option<&'static str>,
+    /// The upstream refused the replayed thinking (its conversation prefix
+    /// changed) and the reply came from the one recovery retry
+    /// ([`THINKING_REPLAY_REJECTED`](crate::thinking::THINKING_REPLAY_REJECTED)).
+    pub thinking_replay_recovered: bool,
 }
 
 impl CommitDiag {
@@ -794,8 +798,11 @@ impl CommitDiag {
     /// speed ones: [`HEADER_SPEED`](crate::speed::HEADER_SPEED) whenever a
     /// speed was requested, and a route switch reason of
     /// [`SPEED_DOWNGRADED`](crate::speed::SPEED_DOWNGRADED) when the reply
-    /// ran slower (it replaces the usual reason). A private reply never
-    /// carries a cache reason.
+    /// ran slower (it replaces the usual reason). Likewise, a reply that came
+    /// from the recovery retry after refused thinking says
+    /// [`THINKING_REPLAY_REJECTED`](crate::thinking::THINKING_REPLAY_REJECTED),
+    /// private or not (a speed downgrade wins when both happened). A private
+    /// reply never carries a cache reason.
     pub fn apply_headers(&self, headers: &mut HeaderMap) {
         let mut set = |name: &'static str, value: &str| {
             if let Ok(v) = HeaderValue::from_str(value) {
@@ -809,14 +816,20 @@ impl CommitDiag {
             );
         }
         let downgraded = self.speed_downgraded();
+        let switched = downgraded || self.thinking_replay_recovered;
         if downgraded {
             set(HEADER_ROUTE_SWITCH_REASON, crate::speed::SPEED_DOWNGRADED);
+        } else if self.thinking_replay_recovered {
+            set(
+                HEADER_ROUTE_SWITCH_REASON,
+                crate::thinking::THINKING_REPLAY_REJECTED,
+            );
         }
         if self.private {
             return;
         }
         set(HEADER_CACHE_COHORT, &self.cache_cohort);
-        if !downgraded {
+        if !switched {
             set(
                 HEADER_ROUTE_SWITCH_REASON,
                 self.route_switch_reason.as_str(),
@@ -1369,6 +1382,7 @@ mod tests {
             wait_ms: 0,
             speed_requested: None,
             speed_used: None,
+            thinking_replay_recovered: false,
         };
         let mut h = HeaderMap::new();
         d.apply_headers(&mut h);
@@ -1409,6 +1423,7 @@ mod tests {
             wait_ms: 0,
             speed_requested: None,
             speed_used: None,
+            thinking_replay_recovered: false,
         };
         let headers = |d: &CommitDiag| {
             let mut h = HeaderMap::new();
@@ -1473,5 +1488,26 @@ mod tests {
             assert_eq!(h.len(), 1, "{h:?}");
             assert!(h.get(HEADER_ROUTE_SWITCH_REASON).is_none());
         }
+        // A reply from the refused-thinking recovery retry says so, private
+        // or not; a speed downgrade wins.
+        use crate::thinking::THINKING_REPLAY_REJECTED;
+        let recovered = CommitDiag {
+            thinking_replay_recovered: true,
+            ..base.clone()
+        };
+        let h = headers(&recovered);
+        assert_eq!(h[HEADER_ROUTE_SWITCH_REASON], THINKING_REPLAY_REJECTED);
+        assert_eq!(h[HEADER_CACHE_COHORT], "c1_0011223344556677");
+        let h = headers(&CommitDiag {
+            private: true,
+            ..recovered.clone()
+        });
+        assert_eq!(h.len(), 1, "{h:?}");
+        assert_eq!(h[HEADER_ROUTE_SWITCH_REASON], THINKING_REPLAY_REJECTED);
+        let h = headers(&CommitDiag {
+            thinking_replay_recovered: true,
+            ..down
+        });
+        assert_eq!(h[HEADER_ROUTE_SWITCH_REASON], SPEED_DOWNGRADED);
     }
 }

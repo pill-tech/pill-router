@@ -422,7 +422,9 @@ pub fn route_efforts_at(
         default_effort = None;
     }
     if efforts.is_empty()
-        && let Some((ladder, default)) = ids.iter().find_map(|id| builtin_claude_efforts(id))
+        && let Some((ladder, default)) = anthropic_wire_ids(cfg, m)
+            .iter()
+            .find_map(|id| builtin_claude_efforts(id))
     {
         efforts = ladder.iter().map(|e| e.to_string()).collect();
         default_effort = Some(default.to_string());
@@ -438,6 +440,32 @@ pub fn route_efforts_at(
         default_effort = None;
     }
     (efforts, default_effort)
+}
+
+/// The model ids a route's Anthropic-wire tiers serve: a Claude Code
+/// subscription tier's harness model (else the route id), and an Anthropic
+/// Messages API provider's upstream model. Tiers on other wires say nothing
+/// about Claude efforts.
+fn anthropic_wire_ids<'a>(cfg: &'a RouterConfig, m: &'a ModelRoute) -> Vec<&'a str> {
+    let mut ids = Vec::new();
+    for t in &m.tiers {
+        match &t.target {
+            TierTarget::SubscriptionPool {
+                provider: SubscriptionProvider::ClaudeCode,
+                harness_model,
+                ..
+            } => ids.push(harness_model.as_deref().unwrap_or(m.model.as_str())),
+            TierTarget::SubscriptionPool { .. } => {}
+            TierTarget::ApiProviderPool { providers } => ids.extend(
+                providers
+                    .iter()
+                    .filter_map(|id| cfg.api_provider(id))
+                    .filter(|p| p.dialect == ApiDialect::AnthropicMessages)
+                    .map(|p| p.upstream_model(&m.model)),
+            ),
+        }
+    }
+    ids
 }
 
 /// The effort ladder and default effort of a known Claude model, for routes
@@ -1284,6 +1312,26 @@ model = "sonnet-max"
 default_effort = "max"
 [[models.tiers]]
 target = { kind = "subscription_pool", provider = "claude_code", harness_model = "claude-sonnet-5-6" }
+
+[[api_providers]]
+id = "chat-wire"
+dialect = "openai_chat"
+base_url = "http://127.0.0.1:9/chat/v1"
+
+[[api_providers]]
+id = "anthropic-wire"
+dialect = "anthropic_messages"
+base_url = "http://127.0.0.1:9/anthropic"
+
+[[models]]
+model = "claude-opus-5-5"
+[[models.tiers]]
+target = { kind = "api_provider_pool", providers = ["chat-wire"] }
+
+[[models]]
+model = "claude-haiku-5-5"
+[[models.tiers]]
+target = { kind = "api_provider_pool", providers = ["anthropic-wire"] }
 "#;
         let s = state(toml);
         let c = capabilities(&s, None);
@@ -1303,6 +1351,15 @@ target = { kind = "subscription_pool", provider = "claude_code", harness_model =
             vec!["low", "medium", "high", "max"]
         );
         assert_eq!(m("claude-opus-4-6").default_effort.as_deref(), Some("high"));
+        // Only Anthropic-wire tiers count: a Claude id served over another
+        // wire gets no built-in ladder; an Anthropic API provider does.
+        assert!(m("claude-opus-5-5").efforts.is_empty());
+        assert_eq!(m("claude-opus-5-5").default_effort, None);
+        assert_eq!(m("claude-haiku-5-5").efforts, full);
+        assert_eq!(
+            m("claude-haiku-5-5").default_effort.as_deref(),
+            Some("medium")
+        );
         // Models with no known ladder stay without one.
         assert!(m("claude-haiku-4-5").efforts.is_empty());
         assert_eq!(m("claude-haiku-4-5").default_effort, None);

@@ -432,18 +432,6 @@ ALTER TABLE discovered_models ADD COLUMN speeds_json TEXT;
 ALTER TABLE discovered_models ADD COLUMN default_speed TEXT;
 "#,
     ),
-    (
-        12,
-        r#"
--- Where a captured thought signature was produced: the router target
--- (`acct:<id>` / `api:<id>`, config ids only) and the upstream model id.
--- Claude models that bind thinking to the account and model that wrote it
--- only get a block replayed when both match. NULL: not recorded (rows
--- written before this version, or captures without a target).
-ALTER TABLE thought_signatures ADD COLUMN origin_target TEXT;
-ALTER TABLE thought_signatures ADD COLUMN origin_model TEXT;
-"#,
-    ),
 ];
 
 /// Schema version that added the usage study tables.

@@ -18,7 +18,7 @@ use pill_router_core::routing::{
     RouteError, RoutePlan, SessionGuard, SessionKey, TierTarget, UNKNOWN_TARGET, account_key,
     account_model_key, api_key, api_model_key, is_harness_rejection_reason, session_hash,
 };
-use pill_router_core::signatures::{SignatureNamespace, SignatureOrigin};
+use pill_router_core::signatures::SignatureNamespace;
 use pill_router_core::usage::{ErrorEvent, ErrorProvenance, UsageRecord};
 use pill_router_core::{
     AccountConfig, ApiDialect, CallerIdentity, ErrorCaller, OAuthCredential, RouterConfig,
@@ -59,8 +59,7 @@ use crate::sse::SseParser;
 use crate::state::{AccountLock, ProxyState, RequestGuard};
 use crate::thinking;
 use crate::thinking::{
-    SignatureCapture, producing_family, replay_binding, sanitize_passthrough_json,
-    sanitize_signatures,
+    SignatureCapture, producing_family, sanitize_passthrough_json, sanitize_signatures,
 };
 
 const MAX_JSON_BODY: usize = 64 * 1024 * 1024;
@@ -3332,6 +3331,9 @@ struct Engine<'a> {
     diag_pending: Option<(PrefixLaneKey, PrefixDiag)>,
     /// The current attempt's body had a foreign signature removed or replaced.
     sanitizer_modified: bool,
+    /// The current attempt's reply comes from the recovery retry after the
+    /// upstream refused replayed thinking ([`thinking::THINKING_REPLAY_REJECTED`]).
+    thinking_recovered: bool,
     /// The current attempt is an HTTP OAuth account served through its
     /// harness instead (terse 429 or its memo).
     transport_fallback: bool,
@@ -3888,6 +3890,7 @@ impl<'a> Engine<'a> {
             speed_used: self
                 .speed
                 .map(|_| self.speed_used.unwrap_or(speed::STANDARD)),
+            thinking_replay_recovered: self.thinking_recovered,
         }
     }
 
@@ -3922,34 +3925,32 @@ impl<'a> Engine<'a> {
         dialect: ApiDialect,
         upstream_model: &str,
         producer: pill_router_core::ModelFamily,
-        target_key: &str,
         passthrough: bool,
         inline_images: bool,
     ) -> Result<(Value, bool), BodyError> {
         self.strip_usage_chunk = false;
-        // Claude 5.5+ only takes back thinking this target and model wrote.
-        let bound = replay_binding(target_key, upstream_model);
+        self.thinking_recovered = false;
         if passthrough {
             let mut b = self.ctx.body.clone();
             if let Some(o) = b.as_object_mut() {
                 o.insert("model".into(), json!(upstream_model));
             }
+            // A model that thinks by default rejects some thinking settings
+            // (`disabled`, budgets, `between_tools`, depending on the model
+            // and effort): first put the client's thinking in a form it
+            // takes, so the sanitizer below sees what is sent.
+            let normalized = dialect == ApiDialect::AnthropicMessages
+                && dialect::anthropic::normalize_passthrough_thinking(&mut b, upstream_model);
             // Same-dialect passthrough still never forwards a foreign signature.
             self.sanitizer_modified = sanitize_passthrough_json(
                 &mut b,
                 dialect,
                 producer,
-                bound.as_ref(),
+                upstream_model,
                 self.ctx.ns(),
                 &self.state.signatures,
-            ) > 0;
-            // A model that thinks by default rejects `disabled` thinking and
-            // budgets: the client's thinking is sent in a form it takes.
-            if dialect == ApiDialect::AnthropicMessages
-                && dialect::anthropic::normalize_passthrough_thinking(&mut b, upstream_model)
-            {
-                self.sanitizer_modified = true;
-            }
+            ) > 0
+                || normalized;
             if dialect == ApiDialect::OpenaiChat && self.ctx.client_stream {
                 self.strip_usage_chunk = ensure_stream_usage(&mut b);
             }
@@ -3962,13 +3963,8 @@ impl<'a> Engine<'a> {
         let wire = dialect::media_wire::MediaWire::Api(dialect);
         dialect::media_wire::precheck(wire, &c).map_err(BodyError::from)?;
         c.stream = self.ctx.client_stream || dialect == ApiDialect::AnthropicMessages;
-        self.sanitizer_modified = sanitize_signatures(
-            &mut c,
-            producer,
-            bound.as_ref(),
-            self.ctx.ns(),
-            &self.state.signatures,
-        ) > 0;
+        self.sanitizer_modified =
+            sanitize_signatures(&mut c, producer, self.ctx.ns(), &self.state.signatures) > 0;
         self.prefetch_media(
             &mut c,
             wire,
@@ -3989,15 +3985,16 @@ impl<'a> Engine<'a> {
         Ok((body, defaulted))
     }
 
-    /// An upstream `400` refused replayed thinking as another conversation's
-    /// or account's; the attempt is retried once on the same target without
-    /// it. One ledger row of its own kind, with the router's own words: the
-    /// upstream text is not kept, so nothing of the refused blocks is.
+    /// An upstream `400` refused replayed thinking because the conversation
+    /// before it changed; the attempt gets one recovery on the same target
+    /// ([`thinking::ReplayRetry`]). One ledger row of its own kind, with the
+    /// router's own words: the upstream text is not kept, so nothing of the
+    /// refused blocks is.
     fn note_thinking_replay_rejected(&self, t: &Target<'_>, status: Option<StatusCode>) {
         tracing::info!(
             target = %t.key,
             model = %t.upstream_model,
-            "upstream refused replayed thinking from another conversation or account; retrying once without it"
+            "upstream refused replayed thinking (conversation changed); retrying once with drop_block"
         );
         record_error(
             self.state,
@@ -4007,7 +4004,7 @@ impl<'a> Engine<'a> {
             Some(&t.key),
             status.map(|s| s.as_u16()),
             thinking::THINKING_REPLAY_REJECTED,
-            "upstream refused replayed thinking from another conversation or account; retried once without it",
+            "upstream refused replayed thinking (conversation changed); retried with drop_block, else without thinking",
         );
     }
 
@@ -4449,10 +4446,7 @@ impl<'a> Engine<'a> {
             ns: self.ctx.ns(),
             usage: Usage::default(),
             images: 0,
-            capture: SignatureCapture::new(producer).with_origin(SignatureOrigin {
-                target: t.key.clone(),
-                model: t.upstream_model.clone(),
-            }),
+            capture: SignatureCapture::new(producer),
             message_id: None,
             translated: matches!(mode, Mode::Translate),
             diag: diag.clone(),
@@ -5016,7 +5010,6 @@ impl<'a> Engine<'a> {
                 p.dialect,
                 &upstream_model,
                 target.family(),
-                &target.key,
                 passthrough,
                 inline_images,
             )
@@ -5141,9 +5134,14 @@ impl<'a> Engine<'a> {
             let mut may_drop_default_tier = speed_default_droppable;
             // A reactive clamp being retried.
             let mut pending_clamp: Option<PendingEffortClamp> = None;
-            // Thinking the upstream refuses as another conversation's or
-            // account's gets one try on the same key without it.
-            let mut may_strip_thinking = !search;
+            // Replayed thinking the upstream refuses (its conversation prefix
+            // changed) gets one recovery on the same key.
+            let mut replay_retry = if search {
+                thinking::ReplayRetry::off()
+            } else {
+                thinking::ReplayRetry::default()
+            };
+            self.thinking_recovered = false;
             let (result, sent_at) = loop {
                 let guard = self.state.pool.start(&p.id);
                 let sent_at = self.state.router.now();
@@ -5310,14 +5308,29 @@ impl<'a> Engine<'a> {
                     );
                     continue;
                 }
-                if let Err((_, status @ Some(StatusCode::BAD_REQUEST), _, text)) = &result
-                    && may_strip_thinking
-                    && thinking::rejects_replayed_thinking(text)
-                    && let Some(retry) = thinking::strip_replayed_thinking(&attempt_body, p.dialect)
+                if let Err((_, status, _, text)) = &result
+                    && let Some(resend) = replay_retry.next(
+                        &attempt_body,
+                        status.map(|s| s.as_u16()),
+                        text,
+                        p.dialect,
+                        &target.upstream_model,
+                    )
                 {
-                    may_strip_thinking = false;
-                    self.note_thinking_replay_rejected(&target, *status);
-                    attempt_body = Cow::Owned(retry);
+                    if resend.first {
+                        self.note_thinking_replay_rejected(&target, *status);
+                    }
+                    self.thinking_recovered = true;
+                    key_beta = if resend.binding_beta {
+                        Some(thinking::with_beta(
+                            key_beta.as_deref(),
+                            thinking::THINKING_BINDING_BETA,
+                        ))
+                    } else {
+                        thinking::without_beta(key_beta.as_deref(), thinking::THINKING_BINDING_BETA)
+                    };
+                    headers = auth_headers(p, key.as_deref(), key_beta.as_deref());
+                    attempt_body = Cow::Owned(resend.body);
                     payload = attempt_body.to_string().into_bytes();
                     self.note_outbound_json(
                         TransportKind::Api,
@@ -5346,8 +5359,15 @@ impl<'a> Engine<'a> {
                     attempt_body = Cow::Owned(retry);
                     payload = attempt_body.to_string().into_bytes();
                     // Without the speed, without the fast mode beta the
-                    // router added: the client's own betas only.
+                    // router added: the client's own betas only (and the
+                    // thinking binding beta while its body is out).
                     key_beta = self.ctx.anthropic_beta.clone();
+                    if replay_retry.binding_beta() {
+                        key_beta = Some(thinking::with_beta(
+                            key_beta.as_deref(),
+                            thinking::THINKING_BINDING_BETA,
+                        ));
+                    }
                     headers = auth_headers(p, key.as_deref(), key_beta.as_deref());
                     self.note_outbound_json(
                         TransportKind::Api,
@@ -5719,7 +5739,6 @@ impl<'a> Engine<'a> {
                 ot.dialect,
                 &self.plan.model.clone(),
                 target.family(),
-                &key,
                 passthrough,
                 false,
             )
@@ -5769,9 +5788,13 @@ impl<'a> Engine<'a> {
         let mut body_bytes = body.to_string().into_bytes();
         let timeouts = Timeouts::for_secs(600);
         let mut refreshed = false;
-        // Thinking the upstream refuses as another conversation's or
-        // account's gets one try on this account without it.
-        let mut may_strip_thinking = !search;
+        // Replayed thinking the upstream refuses (its conversation prefix
+        // changed) gets one recovery on this account.
+        let mut replay_retry = if search {
+            thinking::ReplayRetry::off()
+        } else {
+            thinking::ReplayRetry::default()
+        };
         loop {
             let mut scoped_rejection: Option<String> = None;
             let mut unified: Option<UnifiedRateLimit> = None;
@@ -5856,6 +5879,12 @@ impl<'a> Engine<'a> {
                                 if fast_beta {
                                     speed::add_fast_beta_header(&mut ot.headers);
                                 }
+                                if replay_retry.binding_beta() {
+                                    thinking::add_beta_header(
+                                        &mut ot.headers,
+                                        thinking::THINKING_BINDING_BETA,
+                                    );
+                                }
                                 continue;
                             }
                             Err(e) => return Outcome::Next(e.to_string()),
@@ -5903,6 +5932,9 @@ impl<'a> Engine<'a> {
                         Ok(t) => ot = t,
                         Err(e) => return Outcome::Next(e.to_string()),
                     }
+                    if replay_retry.binding_beta() {
+                        thinking::add_beta_header(&mut ot.headers, thinking::THINKING_BINDING_BETA);
+                    }
                     beta = outbound_beta(&ot);
                 }
                 self.note_outbound_json(
@@ -5914,14 +5946,26 @@ impl<'a> Engine<'a> {
                 );
                 continue;
             }
-            if let Err((_, status @ Some(StatusCode::BAD_REQUEST), _, text)) = &result
-                && may_strip_thinking
-                && thinking::rejects_replayed_thinking(text)
-                && let Some(retry) = thinking::strip_replayed_thinking(&body, ot.dialect)
+            if let Err((_, status, _, text)) = &result
+                && let Some(resend) = replay_retry.next(
+                    &body,
+                    status.map(|s| s.as_u16()),
+                    text,
+                    ot.dialect,
+                    &upstream_model,
+                )
             {
-                may_strip_thinking = false;
-                self.note_thinking_replay_rejected(&target, *status);
-                body = retry;
+                if resend.first {
+                    self.note_thinking_replay_rejected(&target, *status);
+                }
+                self.thinking_recovered = true;
+                if resend.binding_beta {
+                    thinking::add_beta_header(&mut ot.headers, thinking::THINKING_BINDING_BETA);
+                } else {
+                    thinking::remove_beta_header(&mut ot.headers, thinking::THINKING_BINDING_BETA);
+                }
+                beta = outbound_beta(&ot);
+                body = resend.body;
                 body_bytes = body.to_string().into_bytes();
                 self.note_outbound_json(
                     TransportKind::HttpOauth,
@@ -6304,7 +6348,6 @@ impl<'a> Engine<'a> {
         self.sanitizer_modified = sanitize_signatures(
             &mut req,
             target.family(),
-            replay_binding(&target.key, &target.upstream_model).as_ref(),
             self.ctx.ns(),
             &self.state.signatures,
         ) > 0;
@@ -7298,6 +7341,7 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
             .map(|s| session_hash(&s.value)),
         diag_pending: None,
         sanitizer_modified: false,
+        thinking_recovered: false,
         transport_fallback: false,
         passthrough_declined: false,
         api_key_id: None,

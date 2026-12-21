@@ -1104,12 +1104,11 @@ pub fn assemble(a: &Assembled, model: &str) -> Value {
     // `incomplete_details.reason`, so the two always go together.
     let incomplete_reason = match a.stop.as_deref() {
         Some("max_tokens") => Some("max_output_tokens"),
+        // Output that cannot be used as is (see `output_unusable`): the
+        // closest documented reason, so clients treat it as cut off.
+        Some(r) if super::output_unusable(r) => Some("max_output_tokens"),
         // A policy refusal is how OpenAI reports a blocked answer.
         Some("refusal") => Some("content_filter"),
-        // `incomplete_details.reason` only knows `max_output_tokens` and
-        // `content_filter`, neither of which a schema miss (Claude
-        // `schema_enforcement_failed`) is: the response is `completed`.
-        Some("schema_enforcement_failed") => None,
         _ => None,
     };
     let mut out = json!({

@@ -5,16 +5,8 @@
 //! with the client's dialect. A signature only travels to a target of the same
 //! family: on translated requests, on same-dialect passthrough bodies, and on
 //! the way back to clients (see [`crate::dialect::writer_for_producer`]).
-//!
-//! Claude 5.5 and later also bind a thinking block to the account and model
-//! that wrote it: replayed anywhere else it is rejected ("bound to a
-//! different conversation"). For those targets ([`replay_binding`]) a block
-//! goes back only when its capture recorded that same target and model (see
-//! [`SignatureOrigin`]); anything else is stripped.
 
-use pill_router_core::signatures::{
-    SignatureNamespace, SignatureOrigin, SignedOrigin, ThoughtSignatureStore, signature_key,
-};
+use pill_router_core::signatures::{SignatureNamespace, ThoughtSignatureStore, signature_key};
 use pill_router_core::{ApiDialect, ModelFamily, SubscriptionProvider};
 use serde_json::Value;
 
@@ -71,17 +63,6 @@ fn lookup_family(
     store.lookup(ns, m, key).ok().flatten()
 }
 
-/// [`lookup_family`], with the stored signature's origin.
-fn lookup_family_from(
-    store: &ThoughtSignatureStore,
-    ns: SignatureNamespace,
-    family: ModelFamily,
-    key: &str,
-) -> Option<SignedOrigin> {
-    let m = family_probe_model(family)?;
-    store.lookup_with_origin(ns, m, key).ok().flatten()
-}
-
 /// Store key for a signature bound to a tool call (Gemini `functionCall`).
 pub fn tool_signature_key(id: &str, name: &str, arguments: &str) -> String {
     // Normalize the argument JSON so re-serialized client copies match.
@@ -128,58 +109,17 @@ fn replayable(producer: ModelFamily, target: ModelFamily) -> bool {
     producer.compatible_with(&target)
 }
 
-/// The origin a thinking block must have been captured from to be replayed
-/// to `upstream_model` on router target `target_key`: `Some` for Claude 5.5
-/// and later, which reject thinking another account or model wrote; `None`
-/// for targets that only check the family.
-pub fn replay_binding(target_key: &str, upstream_model: &str) -> Option<SignatureOrigin> {
-    let m = crate::dialect::anthropic::parse_claude_model(upstream_model)?;
-    m.family?;
-    let binds = match m.version? {
-        (5, Some(minor)) => minor >= 5,
-        (major, _) => major >= 6,
-    };
-    binds.then(|| SignatureOrigin {
-        target: target_key.to_string(),
-        model: upstream_model.to_string(),
-    })
-}
-
-/// Whether two upstream model ids name the same model: the same Claude
-/// family and version (so a dated or namespaced id matches its plain one),
-/// else the same id.
-fn same_model(a: &str, b: &str) -> bool {
-    use crate::dialect::anthropic::parse_claude_model;
-    match (parse_claude_model(a), parse_claude_model(b)) {
-        (Some(x), Some(y)) if x.family.is_some() && x.version.is_some() => x == y,
-        _ => a.trim().eq_ignore_ascii_case(b.trim()),
-    }
-}
-
-/// Whether a block captured from `origin` may go to a target bound to
-/// `bound` (any block may when the target is not bound).
-fn origin_allows(origin: Option<&SignatureOrigin>, bound: Option<&SignatureOrigin>) -> bool {
-    match bound {
-        None => true,
-        Some(b) => origin.is_some_and(|o| o.target == b.target && same_model(&o.model, &b.model)),
-    }
-}
-
 /// Prepare thinking blocks and tool calls for a `target`-family upstream:
 /// - a signature stored for this exact thinking text (or tool call) and the
 ///   target family wins;
 /// - a client-supplied signature is only kept when its producing family (as
 ///   recorded at capture, else the client's dialect family) matches the target
 ///   (never Claude -> Gemini or the reverse);
-/// - for a `bound` target (see [`replay_binding`]) a thinking signature,
-///   stored or client-supplied, is only kept when it was captured from that
-///   target and model;
 /// - everything else is stripped (the dialect serializer then drops unsigned
 ///   blocks where the upstream requires signatures).
 pub fn sanitize_signatures(
     req: &mut CanonicalRequest,
     target: ModelFamily,
-    bound: Option<&SignatureOrigin>,
     ns: SignatureNamespace,
     store: &ThoughtSignatureStore,
 ) -> usize {
@@ -190,10 +130,8 @@ pub fn sanitize_signatures(
             match p {
                 ContentPart::Thinking { text, signature } => {
                     let key = signature_key(text);
-                    match lookup_family_from(store, ns, target, &key)
-                        .filter(|(_, o)| origin_allows(o.as_ref(), bound))
-                    {
-                        Some((sig, _)) => {
+                    match lookup_family(store, ns, target, &key) {
+                        Some(sig) => {
                             if signature.as_deref() != Some(sig.as_str()) {
                                 injected += 1;
                             }
@@ -203,9 +141,7 @@ pub fn sanitize_signatures(
                             if let Some(sig) = signature.as_deref() {
                                 let producer =
                                     store.producing_family(ns, &key, sig).unwrap_or(origin);
-                                let bound_ok = bound.is_none()
-                                    || origin_allows(store.origin(ns, &key, sig).as_ref(), bound);
-                                if !replayable(producer, target) || !bound_ok {
+                                if !replayable(producer, target) {
                                     *signature = None;
                                 }
                             }
@@ -246,22 +182,18 @@ pub fn sanitize_signatures(
 ///   Claude); a stored target-family signature is injected when available;
 ///   blocks left unsigned are removed (Anthropic rejects unsigned thinking).
 ///   `redacted_thinking` blocks only go to Claude targets.
-///   For a `bound` target (see [`replay_binding`]) a `thinking` block is
-///   kept, or given a stored signature, only when that signature was
-///   captured from the same target and model; `redacted_thinking` carries
-///   no capture to check, so it is removed.
 ///   If that leaves the final tool-calling assistant turn without a leading
-///   thinking block, the request's `thinking` is removed (see
-///   [`anthropic_tool_turn_lacks_thinking`]): never set to `disabled`, and
-///   an `output_config.effort` stays, so a model that thinks by default
-///   keeps its effort.
+///   thinking block, extended thinking is turned off for the request (see
+///   [`anthropic_tool_turn_lacks_thinking`]), except on an `upstream_model`
+///   that thinks by default (Claude 5.x, Fable, Mythos): it thinks anyway,
+///   so its `thinking` (with `display` and `block_binding`) stays as sent.
 /// - OpenAI Responses `reasoning` items with foreign `encrypted_content` are
 ///   removed.
 pub fn sanitize_passthrough_json(
     body: &mut Value,
     dialect: ApiDialect,
     target: ModelFamily,
-    bound: Option<&SignatureOrigin>,
+    upstream_model: &str,
     ns: SignatureNamespace,
     store: &ThoughtSignatureStore,
 ) -> usize {
@@ -294,16 +226,12 @@ pub fn sanitize_passthrough_json(
                         let keep = current.as_deref().is_some_and(|sig| {
                             let producer = store.producing_family(ns, &key, sig).unwrap_or(native);
                             replayable(producer, target)
-                                && (bound.is_none()
-                                    || origin_allows(store.origin(ns, &key, sig).as_ref(), bound))
                         });
                         if keep {
                             return true;
                         }
-                        match lookup_family_from(store, ns, target, &key)
-                            .filter(|(_, o)| origin_allows(o.as_ref(), bound))
-                        {
-                            Some((sig, _)) => {
+                        match lookup_family(store, ns, target, &key) {
+                            Some(sig) => {
                                 b["signature"] = Value::String(sig);
                                 edits += 1;
                                 true
@@ -311,7 +239,7 @@ pub fn sanitize_passthrough_json(
                             None => false,
                         }
                     }
-                    Some("redacted_thinking") => target == ModelFamily::Claude && bound.is_none(),
+                    Some("redacted_thinking") => target == ModelFamily::Claude,
                     _ => true,
                 });
                 changed += edits + (before - blocks.len());
@@ -322,6 +250,7 @@ pub fn sanitize_passthrough_json(
                 .is_some_and(|t| t.get("type").and_then(Value::as_str) != Some("disabled"));
             if thinking_on
                 && lacks_thinking
+                && !thinks_by_default(upstream_model)
                 && let Some(o) = body.as_object_mut()
             {
                 o.remove("thinking");
@@ -362,34 +291,95 @@ pub fn sanitize_passthrough_json(
     changed
 }
 
-/// Error-ledger kind of an upstream `400` that refused replayed thinking as
-/// another conversation's or account's, retried once without it.
+/// Whether `upstream_model` thinks even when `thinking` is left out (Claude
+/// 5.x, Fable, Mythos).
+fn thinks_by_default(upstream_model: &str) -> bool {
+    use crate::dialect::anthropic::{ThinkingMode, thinking_mode};
+    matches!(
+        thinking_mode(upstream_model),
+        ThinkingMode::Adaptive {
+            thinks_by_default: true,
+            ..
+        }
+    )
+}
+
+/// Error-ledger kind (and route-switch reason) of an upstream `400` that
+/// refused replayed thinking because the conversation before it changed,
+/// recovered with one retry.
 pub const THINKING_REPLAY_REJECTED: &str = "thinking_replay_rejected";
 
-/// Whether an upstream error text says a replayed thinking block (or its
-/// signature) belongs to a different conversation, account or model, as
-/// Claude 5.5+ answer thinking captured elsewhere.
+/// The Anthropic beta that enables `thinking.block_binding`.
+pub const THINKING_BINDING_BETA: &str = "thinking-binding-controls-2026-08-01";
+
+/// Whether an upstream error text is Anthropic's prefix-check refusal of a
+/// replayed thinking block: "Invalid `signature` in `thinking` block. The
+/// block is bound to a different conversation." (the history before the
+/// block is not the one it was written after).
 pub fn rejects_replayed_thinking(text: &str) -> bool {
     let t = text.to_ascii_lowercase();
     (t.contains("thinking") || t.contains("signature"))
-        && [
-            "bound to a different",
-            "different conversation",
-            "different account",
-            "different organization",
-            "different model",
-        ]
-        .iter()
-        .any(|p| t.contains(p))
+        && ["bound to a different", "different conversation"]
+            .iter()
+            .any(|p| t.contains(p))
 }
 
-/// The Anthropic body to resend once after [`rejects_replayed_thinking`]:
-/// every `thinking` and `redacted_thinking` block removed, and the request's
-/// `thinking` removed too when the final tool-calling turn is then left
-/// without one (see [`anthropic_tool_turn_lacks_thinking`]); never set to
-/// `disabled`, and `output_config.effort` stays. `None` for other dialects
-/// or a body with no such block.
-pub fn strip_replayed_thinking(body: &Value, dialect: ApiDialect) -> Option<Value> {
+/// The Anthropic body for the first retry after
+/// [`rejects_replayed_thinking`]: `thinking.block_binding` set to
+/// `{prefix_mismatch_behavior: "drop_block"}`, so the API drops the blocks
+/// whose prefix no longer matches and keeps the rest (sent with
+/// [`THINKING_BINDING_BETA`]). A body without `thinking` gets
+/// `{type: "adaptive"}` for it only on a model that thinks by default.
+/// `None` for other dialects, a `disabled` or non-object `thinking`, a
+/// client that set its own `block_binding` (its choice stands), or a model
+/// that would have to start thinking for it.
+pub fn drop_block_retry_body(
+    body: &Value,
+    dialect: ApiDialect,
+    upstream_model: &str,
+) -> Option<Value> {
+    if dialect != ApiDialect::AnthropicMessages {
+        return None;
+    }
+    let mut out = body.clone();
+    let o = out.as_object_mut()?;
+    match o.get_mut("thinking") {
+        Some(t) => {
+            let t = t.as_object_mut()?;
+            if t.get("type").and_then(Value::as_str) == Some("disabled")
+                || t.contains_key("block_binding")
+            {
+                return None;
+            }
+            t.insert(
+                "block_binding".into(),
+                serde_json::json!({"prefix_mismatch_behavior": "drop_block"}),
+            );
+        }
+        None if thinks_by_default(upstream_model) => {
+            o.insert(
+                "thinking".into(),
+                serde_json::json!({"type": "adaptive",
+                    "block_binding": {"prefix_mismatch_behavior": "drop_block"}}),
+            );
+        }
+        None => return None,
+    }
+    Some(out)
+}
+
+/// The Anthropic body for the last-resort retry after
+/// [`rejects_replayed_thinking`] (when the `drop_block` retry was refused):
+/// every `thinking` and `redacted_thinking` block removed, and an assistant
+/// turn left empty dropped. The request's `thinking` is removed too when
+/// the final tool-calling turn is then left without one, except on a model
+/// that thinks by default; never set to `disabled`. `None` for other
+/// dialects or a body with no such block.
+pub fn strip_replayed_thinking(
+    body: &Value,
+    dialect: ApiDialect,
+    upstream_model: &str,
+) -> Option<Value> {
     if dialect != ApiDialect::AnthropicMessages {
         return None;
     }
@@ -412,7 +402,6 @@ pub fn strip_replayed_thinking(body: &Value, dialect: ApiDialect) -> Option<Valu
     if removed == 0 {
         return None;
     }
-    // A turn left with no content at all is dropped: Anthropic rejects empty content.
     msgs.retain(|m| {
         m.get("content")
             .and_then(Value::as_array)
@@ -424,11 +413,155 @@ pub fn strip_replayed_thinking(body: &Value, dialect: ApiDialect) -> Option<Valu
         .is_some_and(|t| t.get("type").and_then(Value::as_str) != Some("disabled"));
     if lacks
         && thinking_on
+        && !thinks_by_default(upstream_model)
         && let Some(o) = out.as_object_mut()
     {
         o.remove("thinking");
     }
     Some(out)
+}
+
+/// The one recovery an attempt gets after an upstream `400` that refuses
+/// replayed thinking ([`rejects_replayed_thinking`]): first a resend with
+/// `drop_block` ([`drop_block_retry_body`], with [`THINKING_BINDING_BETA`]);
+/// if that resend is refused with a `400` too, one last resend with every
+/// thinking block removed ([`strip_replayed_thinking`], without the beta).
+/// Bodies a `drop_block` resend cannot be made from go straight to the
+/// strip; a body whose `thinking` has the client's own `block_binding` gets
+/// no recovery (the refusal is what it asked for).
+#[derive(Debug, Clone, Default)]
+pub enum ReplayRetry {
+    #[default]
+    Ready,
+    /// The `drop_block` resend is out; the body before it, for the strip.
+    DropBlockSent(Value),
+    Done,
+}
+
+/// A resend [`ReplayRetry::next`] asks for.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReplayResend {
+    pub body: Value,
+    /// Send it with [`THINKING_BINDING_BETA`] (else without it).
+    pub binding_beta: bool,
+    /// The first resend for this refusal (record it once).
+    pub first: bool,
+}
+
+impl ReplayRetry {
+    /// A recovery that never runs (web search bodies go as sent).
+    pub fn off() -> Self {
+        Self::Done
+    }
+
+    /// Whether the body now out carries `block_binding` (its beta must stay
+    /// on any header rebuilt meanwhile).
+    pub fn binding_beta(&self) -> bool {
+        matches!(self, Self::DropBlockSent(_))
+    }
+
+    /// The resend after an upstream answer of `status` and `text` to
+    /// `current`, if any.
+    pub fn next(
+        &mut self,
+        current: &Value,
+        status: Option<u16>,
+        text: &str,
+        dialect: ApiDialect,
+        upstream_model: &str,
+    ) -> Option<ReplayResend> {
+        if status != Some(400) {
+            return None;
+        }
+        match std::mem::replace(self, Self::Done) {
+            // A client that chose its own `block_binding` keeps its choice:
+            // the refusal is its answer.
+            Self::Ready if client_binding(current) => None,
+            Self::Ready if rejects_replayed_thinking(text) => {
+                if let Some(body) = drop_block_retry_body(current, dialect, upstream_model) {
+                    *self = Self::DropBlockSent(current.clone());
+                    return Some(ReplayResend {
+                        body,
+                        binding_beta: true,
+                        first: true,
+                    });
+                }
+                strip_replayed_thinking(current, dialect, upstream_model).map(|body| ReplayResend {
+                    body,
+                    binding_beta: false,
+                    first: true,
+                })
+            }
+            Self::Ready => {
+                *self = Self::Ready;
+                None
+            }
+            Self::DropBlockSent(before) => {
+                strip_replayed_thinking(&before, dialect, upstream_model).map(|body| ReplayResend {
+                    body,
+                    binding_beta: false,
+                    first: false,
+                })
+            }
+            Self::Done => None,
+        }
+    }
+}
+
+/// Whether an Anthropic body's `thinking` carries the client's own
+/// `block_binding`.
+fn client_binding(body: &Value) -> bool {
+    body.get("thinking")
+        .and_then(|t| t.get("block_binding"))
+        .is_some()
+}
+
+/// `betas` without `beta`; `None` when nothing is left.
+pub fn without_beta(betas: Option<&str>, beta: &str) -> Option<String> {
+    let kept: Vec<&str> = betas?
+        .split(',')
+        .map(str::trim)
+        .filter(|t| !t.is_empty() && !t.eq_ignore_ascii_case(beta))
+        .collect();
+    (!kept.is_empty()).then(|| kept.join(","))
+}
+
+/// Remove `beta` from the `anthropic-beta` header of `headers` (and the
+/// header when nothing is left).
+pub fn remove_beta_header(headers: &mut Vec<(String, String)>, beta: &str) {
+    headers.retain_mut(|(k, v)| {
+        if !k.eq_ignore_ascii_case("anthropic-beta") {
+            return true;
+        }
+        match without_beta(Some(v), beta) {
+            Some(rest) => {
+                *v = rest;
+                true
+            }
+            None => false,
+        }
+    });
+}
+
+/// `betas` (a comma-separated `anthropic-beta` value) with `beta` added once.
+pub fn with_beta(betas: Option<&str>, beta: &str) -> String {
+    match betas.map(str::trim).filter(|b| !b.is_empty()) {
+        Some(b) if b.split(',').any(|t| t.trim().eq_ignore_ascii_case(beta)) => b.to_string(),
+        Some(b) => format!("{b},{beta}"),
+        None => beta.to_string(),
+    }
+}
+
+/// Add `beta` to the `anthropic-beta` header of `headers` (adding the header
+/// when missing).
+pub fn add_beta_header(headers: &mut Vec<(String, String)>, beta: &str) {
+    match headers
+        .iter_mut()
+        .find(|(k, _)| k.eq_ignore_ascii_case("anthropic-beta"))
+    {
+        Some((_, v)) => *v = with_beta(Some(v), beta),
+        None => headers.push(("anthropic-beta".into(), beta.to_string())),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -443,9 +576,6 @@ enum Last {
 #[derive(Debug)]
 pub struct SignatureCapture {
     family: ModelFamily,
-    /// The target and model this response comes from, recorded with each
-    /// capture (see [`replay_binding`]).
-    origin: Option<SignatureOrigin>,
     thinking: String,
     tool: Option<(String, String, String)>,
     last: Last,
@@ -464,19 +594,11 @@ impl SignatureCapture {
     pub fn new(family: ModelFamily) -> Self {
         Self {
             family,
-            origin: None,
             thinking: String::new(),
             tool: None,
             last: Last::None,
             captured: 0,
         }
-    }
-
-    /// Record `origin` (the target and upstream model answering) with every
-    /// capture.
-    pub fn with_origin(mut self, origin: SignatureOrigin) -> Self {
-        self.origin = Some(origin);
-        self
     }
 
     pub fn family(&self) -> ModelFamily {
@@ -526,7 +648,7 @@ impl SignatureCapture {
                 self.last = Last::None;
                 if let Some(key) = key
                     && store
-                        .capture_from(ns, self.family, &key, signature, self.origin.as_ref())
+                        .capture_family(ns, self.family, &key, signature)
                         .unwrap_or(false)
                 {
                     self.captured += 1;
@@ -630,13 +752,13 @@ mod tests {
             ..Default::default()
         };
         let mut r = mk();
-        sanitize_signatures(&mut r, ModelFamily::Gemini, None, ns, &store);
+        sanitize_signatures(&mut r, ModelFamily::Gemini, ns, &store);
         assert!(matches!(
             &r.messages[0].content[0],
             ContentPart::ToolUse { signature: Some(s), .. } if s == "fc-sig"
         ));
         let mut r = mk();
-        sanitize_signatures(&mut r, ModelFamily::Claude, None, ns, &store);
+        sanitize_signatures(&mut r, ModelFamily::Claude, ns, &store);
         assert!(matches!(
             &r.messages[0].content[0],
             ContentPart::ToolUse {
@@ -666,7 +788,7 @@ mod tests {
             origin: Some(ApiDialect::AnthropicMessages),
             ..Default::default()
         };
-        sanitize_signatures(&mut r, ModelFamily::Claude, None, ns, &store);
+        sanitize_signatures(&mut r, ModelFamily::Claude, ns, &store);
         assert!(matches!(
             &r.messages[0].content[0],
             ContentPart::Thinking {
@@ -703,7 +825,7 @@ mod tests {
             &mut body,
             ApiDialect::AnthropicMessages,
             ModelFamily::Claude,
-            None,
+            "claude-sonnet-4-5",
             ns,
             &store,
         );
@@ -742,7 +864,7 @@ mod tests {
             &mut body,
             ApiDialect::AnthropicMessages,
             ModelFamily::Gemini,
-            None,
+            "claude-sonnet-4-5",
             ns,
             &store,
         );
@@ -765,7 +887,7 @@ mod tests {
             &mut body,
             ApiDialect::OpenaiResponses,
             ModelFamily::Openai,
-            None,
+            "claude-sonnet-4-5",
             ns,
             &store,
         );
@@ -813,7 +935,7 @@ mod tests {
                 origin: Some(ApiDialect::AnthropicMessages),
                 ..Default::default()
             };
-            sanitize_signatures(&mut r, ModelFamily::Claude, None, ns, &store);
+            sanitize_signatures(&mut r, ModelFamily::Claude, ns, &store);
             assert!(matches!(
                 &r.messages[0].content[0],
                 ContentPart::Thinking {
@@ -831,7 +953,7 @@ mod tests {
                 &mut body,
                 ApiDialect::AnthropicMessages,
                 ModelFamily::Claude,
-                None,
+                "claude-sonnet-4-5",
                 ns,
                 &store,
             );
@@ -849,7 +971,7 @@ mod tests {
                 &mut body,
                 ApiDialect::OpenaiResponses,
                 ModelFamily::Openai,
-                None,
+                "claude-sonnet-4-5",
                 ns,
                 &store,
             );
@@ -911,7 +1033,7 @@ mod tests {
             )
             .unwrap();
         let mut r = cross_family_tool_turn(Some(json!({"budget_tokens": 4096})));
-        sanitize_signatures(&mut r, ModelFamily::Claude, None, ns, &store);
+        sanitize_signatures(&mut r, ModelFamily::Claude, ns, &store);
         let body =
             crate::dialect::build_request(ApiDialect::AnthropicMessages, &r, "claude-opus-5-5")
                 .unwrap();
@@ -937,7 +1059,7 @@ mod tests {
             )
             .unwrap();
         let mut r = cross_family_tool_turn(Some(json!({"budget_tokens": 4096})));
-        sanitize_signatures(&mut r, ModelFamily::Claude, None, ns, &store);
+        sanitize_signatures(&mut r, ModelFamily::Claude, ns, &store);
         // Claude 5.5 takes adaptive thinking with an effort ...
         let body =
             crate::dialect::build_request(ApiDialect::AnthropicMessages, &r, "claude-opus-5-5")
@@ -964,7 +1086,7 @@ mod tests {
             .capture_family(ns, ModelFamily::Claude, &key, "g-fc-sig")
             .unwrap();
         let mut r = cross_family_tool_turn(None);
-        sanitize_signatures(&mut r, ModelFamily::Gemini, None, ns, &store);
+        sanitize_signatures(&mut r, ModelFamily::Gemini, ns, &store);
         let body =
             crate::dialect::build_request(ApiDialect::GeminiNative, &r, "gemini-4-neon").unwrap();
         let parts = &body["contents"][1]["parts"];
@@ -1005,7 +1127,7 @@ mod tests {
             &mut body,
             ApiDialect::AnthropicMessages,
             ModelFamily::Claude,
-            None,
+            "claude-sonnet-4-5",
             ns,
             &store,
         );
@@ -1018,7 +1140,7 @@ mod tests {
             &mut body,
             ApiDialect::AnthropicMessages,
             ModelFamily::Claude,
-            None,
+            "claude-sonnet-4-5",
             ns,
             &store,
         );
@@ -1026,26 +1148,16 @@ mod tests {
         assert_eq!(body["messages"][1]["content"][0]["type"], "thinking");
     }
 
-    fn origin(target: &str, model: &str) -> SignatureOrigin {
-        SignatureOrigin {
-            target: target.into(),
-            model: model.into(),
-        }
-    }
-
-    /// An Anthropic follow-up turn replaying thinking `plan` signed `sig`
-    /// (and a redacted block) before a tool call.
-    fn replay_body(sig: &str) -> Value {
+    /// An Anthropic follow-up turn replaying `blocks` before a tool call.
+    fn replay_body(blocks: Value) -> Value {
+        let mut content = blocks.as_array().cloned().unwrap_or_default();
+        content.push(json!({"type": "tool_use", "id": "t1", "name": "f", "input": {}}));
         json!({
-            "thinking": {"type": "adaptive"},
+            "thinking": {"type": "adaptive", "display": "omitted"},
             "output_config": {"effort": "high"},
             "messages": [
                 {"role": "user", "content": "q"},
-                {"role": "assistant", "content": [
-                    {"type": "thinking", "thinking": "plan", "signature": sig},
-                    {"type": "redacted_thinking", "data": "opaque"},
-                    {"type": "tool_use", "id": "t1", "name": "f", "input": {}}
-                ]},
+                {"role": "assistant", "content": content},
                 {"role": "user", "content": [
                     {"type": "tool_result", "tool_use_id": "t1", "content": "ok"}
                 ]}
@@ -1062,238 +1174,296 @@ mod tests {
             .collect()
     }
 
+    /// Omitted thinking (`display: "omitted"`, the 5.5 / 5.6 default) comes
+    /// back as a signed block with empty text, and `display: "updates"`
+    /// turns mix such blocks with text ones: all go back as sent, whatever
+    /// target or model produced them.
     #[test]
-    fn claude_5_5_and_later_bind_thinking_to_target_and_model() {
-        for (model, binds) in [
-            ("claude-opus-5-6", true),
-            ("claude-sonnet-5-6", true),
-            ("claude-opus-5-5", true),
-            ("claude-sonnet-5-5", true),
-            ("claude-haiku-5-5", true),
-            ("anthropic/claude-opus-5.6", true),
-            ("claude-opus-6", true),
-            ("claude-opus-5", false),
-            ("claude-sonnet-5", false),
-            ("claude-fable-5-2", false),
-            ("claude-opus-4-8", false),
-            ("claude-mythos-preview", false),
-            ("gemini-4-neon", false),
-        ] {
-            assert_eq!(
-                replay_binding("acct:a", model),
-                binds.then(|| origin("acct:a", model)),
-                "{model}"
-            );
-        }
-        assert!(same_model("claude-opus-5-6", "claude-opus-5-6-20261201"));
-        assert!(same_model("claude-opus-5-6", "anthropic/claude-opus-5.6"));
-        assert!(!same_model("claude-opus-5-6", "claude-sonnet-5-6"));
-        assert!(!same_model("claude-opus-5-6", "claude-opus-5-5"));
-        assert!(same_model("custom-x", "Custom-X"));
-    }
-
-    #[test]
-    fn passthrough_replays_thinking_only_to_its_own_target_and_model() {
+    fn empty_text_and_updates_style_thinking_go_back_as_sent() {
         let store = ThoughtSignatureStore::new(64, None);
         let ns = SignatureNamespace::Captured;
-        let wrote = origin("acct:a", "claude-opus-5-6");
-        store
-            .capture_from(
-                ns,
-                ModelFamily::Claude,
-                &signature_key("plan"),
-                "sig-a",
-                Some(&wrote),
-            )
-            .unwrap();
-        let run = |target: &str, model: &str| {
-            let mut body = replay_body("sig-a");
-            let bound = replay_binding(target, model);
-            sanitize_passthrough_json(
+        let blocks = json!([
+            {"type": "thinking", "thinking": "", "signature": "sig-empty"},
+            {"type": "thinking", "thinking": "Reading the files.", "signature": "sig-update"},
+            {"type": "redacted_thinking", "data": "opaque"},
+            {"type": "text", "text": "Looking."}
+        ]);
+        for model in ["claude-opus-5-6", "claude-sonnet-5-6", "claude-opus-5-5"] {
+            let mut body = replay_body(blocks.clone());
+            let before = body.clone();
+            let n = sanitize_passthrough_json(
                 &mut body,
                 ApiDialect::AnthropicMessages,
                 ModelFamily::Claude,
-                bound.as_ref(),
+                model,
                 ns,
                 &store,
             );
-            body
-        };
-        // Same account and model (a dated id names the same model): kept.
-        for model in ["claude-opus-5-6", "claude-opus-5-6-20261201"] {
-            let body = run("acct:a", model);
-            assert_eq!(block_types(&body), ["thinking", "tool_use"], "{model}");
-            assert_eq!(body["messages"][1]["content"][0]["signature"], "sig-a");
-            assert_eq!(body["thinking"], json!({"type": "adaptive"}));
+            assert_eq!(n, 0, "{model}");
+            assert_eq!(body, before, "{model}");
         }
-        // Another account, or another model: stripped, effort only.
-        for (target, model) in [
-            ("acct:b", "claude-opus-5-6"),
-            ("api:p", "claude-opus-5-6"),
-            ("acct:a", "claude-sonnet-5-6"),
-            ("acct:a", "claude-opus-5-5"),
-        ] {
-            let body = run(target, model);
-            assert_eq!(block_types(&body), ["tool_use"], "{target} {model}");
-            assert!(body.get("thinking").is_none(), "{target} {model}: {body}");
-            assert_eq!(body["output_config"]["effort"], "high");
-            assert!(!body.to_string().contains("disabled"));
-        }
-        // A signature never captured (or captured without an origin) is
-        // stripped for a bound target.
-        store
-            .capture_family(ns, ModelFamily::Claude, &signature_key("old"), "sig-old")
-            .unwrap();
-        let mut body = replay_body("sig-unknown");
-        body["messages"][1]["content"][0]["thinking"] = json!("unseen");
-        sanitize_passthrough_json(
-            &mut body,
-            ApiDialect::AnthropicMessages,
-            ModelFamily::Claude,
-            replay_binding("acct:a", "claude-opus-5-6").as_ref(),
-            ns,
-            &store,
-        );
-        assert_eq!(block_types(&body), ["tool_use"]);
-        let mut body = replay_body("sig-old");
-        body["messages"][1]["content"][0]["thinking"] = json!("old");
-        sanitize_passthrough_json(
-            &mut body,
-            ApiDialect::AnthropicMessages,
-            ModelFamily::Claude,
-            replay_binding("acct:a", "claude-opus-5-6").as_ref(),
-            ns,
-            &store,
-        );
-        assert_eq!(block_types(&body), ["tool_use"]);
-        // A target that does not bind keeps the family rule: kept.
-        let body = run("acct:b", "claude-opus-4-8");
-        assert_eq!(
-            block_types(&body),
-            ["thinking", "redacted_thinking", "tool_use"]
-        );
-    }
-
-    #[test]
-    fn passthrough_injects_a_stored_signature_only_from_the_same_target() {
-        let store = ThoughtSignatureStore::new(64, None);
-        let ns = SignatureNamespace::Captured;
-        store
-            .capture_from(
-                ns,
-                ModelFamily::Claude,
-                &signature_key("plan"),
-                "sig-a",
-                Some(&origin("acct:a", "claude-sonnet-5-6")),
-            )
-            .unwrap();
-        // The client lost the signature.
-        let run = |target: &str| {
-            let mut body = replay_body("");
-            sanitize_passthrough_json(
-                &mut body,
-                ApiDialect::AnthropicMessages,
-                ModelFamily::Claude,
-                replay_binding(target, "claude-sonnet-5-6").as_ref(),
-                ns,
-                &store,
-            );
-            body
-        };
-        let body = run("acct:a");
-        assert_eq!(body["messages"][1]["content"][0]["signature"], "sig-a");
-        let body = run("acct:b");
-        assert_eq!(block_types(&body), ["tool_use"]);
-    }
-
-    #[test]
-    fn translated_requests_replay_thinking_only_to_its_own_target_and_model() {
-        let store = ThoughtSignatureStore::new(64, None);
-        let ns = SignatureNamespace::Captured;
-        store
-            .capture_from(
-                ns,
-                ModelFamily::Claude,
-                &signature_key("plan"),
-                "sig-a",
-                Some(&origin("acct:a", "claude-opus-5-6")),
-            )
-            .unwrap();
-        let mk = |sig: Option<&str>| CanonicalRequest {
-            messages: vec![CanonMessage {
-                role: Role::Assistant,
-                content: vec![ContentPart::Thinking {
-                    text: "plan".into(),
-                    signature: sig.map(str::to_string),
-                }],
-            }],
+        // Translated: the signatures stay, so the builder sends the blocks.
+        let mut r = CanonicalRequest {
+            messages: vec![
+                CanonMessage {
+                    role: Role::User,
+                    content: vec![ContentPart::Text { text: "q".into() }],
+                },
+                CanonMessage {
+                    role: Role::Assistant,
+                    content: vec![
+                        ContentPart::Thinking {
+                            text: String::new(),
+                            signature: Some("sig-empty".into()),
+                        },
+                        ContentPart::Thinking {
+                            text: "Reading the files.".into(),
+                            signature: Some("sig-update".into()),
+                        },
+                        ContentPart::Text {
+                            text: "Looking.".into(),
+                        },
+                    ],
+                },
+            ],
             origin: Some(ApiDialect::AnthropicMessages),
             ..Default::default()
         };
-        let sig_of = |r: &CanonicalRequest| match &r.messages[0].content[0] {
-            ContentPart::Thinking { signature, .. } => signature.clone(),
-            _ => unreachable!(),
-        };
-        for (target, model, sig, want) in [
-            ("acct:a", "claude-opus-5-6", Some("sig-a"), Some("sig-a")),
-            // A lost signature is injected from the same target only.
-            ("acct:a", "claude-opus-5-6", None, Some("sig-a")),
-            ("acct:b", "claude-opus-5-6", Some("sig-a"), None),
-            ("acct:b", "claude-opus-5-6", None, None),
-            ("acct:a", "claude-sonnet-5-6", Some("sig-a"), None),
-            // Not a binding target: the family rule alone.
-            ("acct:b", "claude-opus-4-8", Some("sig-a"), Some("sig-a")),
-        ] {
-            let mut r = mk(sig);
-            let bound = replay_binding(target, model);
-            sanitize_signatures(&mut r, ModelFamily::Claude, bound.as_ref(), ns, &store);
-            assert_eq!(sig_of(&r).as_deref(), want, "{target} {model} {sig:?}");
-        }
+        sanitize_signatures(&mut r, ModelFamily::Claude, ns, &store);
+        let sigs: Vec<Option<String>> = r.messages[1]
+            .content
+            .iter()
+            .filter_map(|p| match p {
+                ContentPart::Thinking { signature, .. } => Some(signature.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            sigs,
+            [
+                Some("sig-empty".to_string()),
+                Some("sig-update".to_string())
+            ]
+        );
+        let built =
+            crate::dialect::build_request(ApiDialect::AnthropicMessages, &r, "claude-opus-5-6")
+                .unwrap();
+        let content = built["messages"][1]["content"].as_array().unwrap().clone();
+        assert_eq!(
+            content[0],
+            json!({"type": "thinking", "thinking": "", "signature": "sig-empty"})
+        );
+        assert_eq!(content[1]["signature"], "sig-update");
     }
 
+    /// A tool turn whose thinking was stripped (foreign family) turns
+    /// thinking off only on models that may have it off; a model that
+    /// thinks by default keeps its `thinking` (`display`, `block_binding`).
     #[test]
-    fn capture_records_the_answering_target_and_model() {
+    fn a_tool_turn_without_thinking_keeps_thinking_on_always_thinking_models() {
         let store = ThoughtSignatureStore::new(64, None);
         let ns = SignatureNamespace::Captured;
-        let mut c = SignatureCapture::new(ModelFamily::Claude)
-            .with_origin(origin("api:p", "claude-sonnet-5-6"));
-        c.observe(&ev_thinking("idea"), ns, &store);
-        c.observe(&ev_sig("s-1"), ns, &store);
-        assert_eq!(
-            store.origin(ns, &signature_key("idea"), "s-1"),
-            Some(origin("api:p", "claude-sonnet-5-6"))
+        store
+            .capture_family(ns, ModelFamily::Gemini, &signature_key("g"), "g-sig")
+            .unwrap();
+        let mk = || {
+            let mut b = replay_body(json!([
+                {"type": "thinking", "thinking": "g", "signature": "g-sig"}
+            ]));
+            b["thinking"]["block_binding"] = json!({"prefix_mismatch_behavior": "drop_block"});
+            b
+        };
+        for model in ["claude-opus-5-6", "claude-sonnet-5-6", "claude-fable-5-2"] {
+            let mut body = mk();
+            sanitize_passthrough_json(
+                &mut body,
+                ApiDialect::AnthropicMessages,
+                ModelFamily::Claude,
+                model,
+                ns,
+                &store,
+            );
+            assert_eq!(block_types(&body), ["tool_use"], "{model}");
+            assert_eq!(
+                body["thinking"],
+                json!({"type": "adaptive", "display": "omitted",
+                       "block_binding": {"prefix_mismatch_behavior": "drop_block"}}),
+                "{model}"
+            );
+        }
+        let mut body = mk();
+        sanitize_passthrough_json(
+            &mut body,
+            ApiDialect::AnthropicMessages,
+            ModelFamily::Claude,
+            "claude-opus-4-6",
+            ns,
+            &store,
         );
+        assert!(body.get("thinking").is_none(), "{body}");
+        assert_eq!(body["output_config"]["effort"], "high");
     }
 
     #[test]
-    fn bound_thinking_errors_are_recognised_and_stripped_effort_only() {
+    fn refused_replays_are_recognised() {
         assert!(rejects_replayed_thinking(
-            r#"{"type":"error","error":{"type":"invalid_request_error","message":"messages.1.content.0: thinking block is bound to a different conversation"}}"#
-        ));
-        assert!(rejects_replayed_thinking(
-            "Invalid `signature` in `thinking` block: issued for a different account"
+            r#"{"type":"error","error":{"type":"invalid_request_error","message":"messages.1.content.0: Invalid `signature` in `thinking` block. The block is bound to a different conversation."}}"#
         ));
         assert!(!rejects_replayed_thinking("max_tokens: too large"));
         assert!(!rejects_replayed_thinking(
+            "Invalid `signature` in `thinking` block"
+        ));
+        assert!(!rejects_replayed_thinking(
             "a different conversation entirely"
         ));
+    }
 
-        let body = replay_body("sig-a");
-        let out = strip_replayed_thinking(&body, ApiDialect::AnthropicMessages).unwrap();
-        assert_eq!(block_types(&out), ["tool_use"]);
-        assert!(out.get("thinking").is_none(), "{out}");
-        assert_eq!(out["output_config"]["effort"], "high");
-        assert!(!out.to_string().contains("disabled"));
-        // Nothing to strip, or another wire: no retry.
-        assert!(strip_replayed_thinking(&out, ApiDialect::AnthropicMessages).is_none());
-        assert!(strip_replayed_thinking(&body, ApiDialect::OpenaiChat).is_none());
+    #[test]
+    fn drop_block_and_strip_bodies() {
+        let a = ApiDialect::AnthropicMessages;
+        let body = replay_body(json!([
+            {"type": "thinking", "thinking": "", "signature": "s"},
+            {"type": "redacted_thinking", "data": "x"}
+        ]));
+        // drop_block: the client's thinking with the binding added.
+        let d = drop_block_retry_body(&body, a, "claude-opus-5-6").unwrap();
+        assert_eq!(
+            d["thinking"],
+            json!({"type": "adaptive", "display": "omitted",
+                   "block_binding": {"prefix_mismatch_behavior": "drop_block"}})
+        );
+        assert_eq!(d["messages"], body["messages"]);
+        // No `thinking`: added as adaptive only for a model that thinks anyway.
+        let mut bare = body.clone();
+        bare.as_object_mut().unwrap().remove("thinking");
+        let d = drop_block_retry_body(&bare, a, "claude-sonnet-5-6").unwrap();
+        assert_eq!(d["thinking"]["type"], "adaptive");
+        assert!(drop_block_retry_body(&bare, a, "claude-opus-4-6").is_none());
+        // `disabled`, a client binding, other wires: none.
+        let mut off = body.clone();
+        off["thinking"] = json!({"type": "disabled"});
+        assert!(drop_block_retry_body(&off, a, "claude-sonnet-5").is_none());
+        let mut own = body.clone();
+        own["thinking"]["block_binding"] = json!({"prefix_mismatch_behavior": "error"});
+        assert!(drop_block_retry_body(&own, a, "claude-opus-5-6").is_none());
+        assert!(drop_block_retry_body(&body, ApiDialect::OpenaiChat, "claude-opus-5-6").is_none());
+
+        // Strip: every block gone; a model that thinks by default keeps its
+        // thinking settings, another loses `thinking` (never `disabled`).
+        let st = strip_replayed_thinking(&body, a, "claude-opus-5-6").unwrap();
+        assert_eq!(block_types(&st), ["tool_use"]);
+        assert_eq!(st["thinking"], body["thinking"]);
+        let st = strip_replayed_thinking(&body, a, "claude-opus-4-6").unwrap();
+        assert!(st.get("thinking").is_none());
+        assert_eq!(st["output_config"]["effort"], "high");
+        assert!(!st.to_string().contains("disabled"));
+        assert!(strip_replayed_thinking(&st, a, "claude-opus-4-6").is_none());
+        assert!(strip_replayed_thinking(&body, ApiDialect::OpenaiChat, "m").is_none());
         // A thinking-only assistant turn goes entirely.
         let only = json!({"messages": [
             {"role": "user", "content": "q"},
             {"role": "assistant", "content": [{"type": "thinking", "thinking": "x", "signature": "s"}]},
             {"role": "user", "content": "go on"}
         ]});
-        let out = strip_replayed_thinking(&only, ApiDialect::AnthropicMessages).unwrap();
-        assert_eq!(out["messages"].as_array().unwrap().len(), 2);
+        let st = strip_replayed_thinking(&only, a, "claude-opus-5-6").unwrap();
+        assert_eq!(st["messages"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn the_replay_recovery_runs_drop_block_then_strip_once() {
+        let a = ApiDialect::AnthropicMessages;
+        let m = "claude-opus-5-6";
+        let body = replay_body(json!([
+            {"type": "thinking", "thinking": "", "signature": "s"}
+        ]));
+        const BOUND: &str = "Invalid `signature` in `thinking` block. The block is bound to a different conversation.";
+        // Not a 400, or another 400: nothing, and still ready.
+        let mut r = ReplayRetry::default();
+        assert!(r.next(&body, Some(500), BOUND, a, m).is_none());
+        assert!(
+            r.next(&body, Some(400), "max_tokens: too large", a, m)
+                .is_none()
+        );
+        assert!(r.next(&body, None, BOUND, a, m).is_none());
+        // The refusal: drop_block with its beta.
+        let first = r.next(&body, Some(400), BOUND, a, m).unwrap();
+        assert!(first.binding_beta && first.first);
+        assert!(r.binding_beta());
+        assert_eq!(
+            first.body["thinking"]["block_binding"]["prefix_mismatch_behavior"],
+            "drop_block"
+        );
+        // That refused too (any 400): the strip, from the original body.
+        let second = r
+            .next(&first.body, Some(400), "unknown beta", a, m)
+            .unwrap();
+        assert!(!second.binding_beta && !second.first);
+        assert!(!r.binding_beta());
+        assert_eq!(block_types(&second.body), ["tool_use"]);
+        assert!(second.body["thinking"].get("block_binding").is_none());
+        // Then nothing more.
+        assert!(r.next(&second.body, Some(400), BOUND, a, m).is_none());
+        // Without a drop_block body (thinking `disabled`): straight to the strip.
+        let mut off = body.clone();
+        off["thinking"] = json!({"type": "disabled"});
+        let mut r = ReplayRetry::default();
+        let only = r
+            .next(&off, Some(400), BOUND, a, "claude-sonnet-5")
+            .unwrap();
+        assert!(!only.binding_beta && only.first);
+        assert!(
+            r.next(&only.body, Some(400), BOUND, a, "claude-sonnet-5")
+                .is_none()
+        );
+        // A client's own binding: no recovery; `off()`: none ever.
+        let mut own = body.clone();
+        own["thinking"]["block_binding"] = json!({"prefix_mismatch_behavior": "error"});
+        assert!(
+            ReplayRetry::default()
+                .next(&own, Some(400), BOUND, a, m)
+                .is_none()
+        );
+        assert!(
+            ReplayRetry::off()
+                .next(&body, Some(400), BOUND, a, m)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn betas_are_added_once_and_removed_cleanly() {
+        let b = THINKING_BINDING_BETA;
+        assert_eq!(with_beta(None, b), b);
+        assert_eq!(with_beta(Some(" "), b), b);
+        assert_eq!(with_beta(Some("x-1"), b), format!("x-1,{b}"));
+        assert_eq!(
+            with_beta(Some(&format!("x-1, {b}")), b),
+            format!("x-1, {b}")
+        );
+        assert_eq!(
+            without_beta(Some(&format!("x-1,{b}")), b).as_deref(),
+            Some("x-1")
+        );
+        assert_eq!(without_beta(Some(b), b), None);
+        assert_eq!(without_beta(None, b), None);
+        let mut h = vec![("Anthropic-Beta".to_string(), "oauth-2025-04-20".to_string())];
+        add_beta_header(&mut h, b);
+        add_beta_header(&mut h, b);
+        assert_eq!(
+            h,
+            [(
+                "Anthropic-Beta".to_string(),
+                format!("oauth-2025-04-20,{b}")
+            )]
+        );
+        remove_beta_header(&mut h, b);
+        assert_eq!(
+            h,
+            [("Anthropic-Beta".to_string(), "oauth-2025-04-20".to_string())]
+        );
+        let mut h = Vec::new();
+        add_beta_header(&mut h, b);
+        remove_beta_header(&mut h, b);
+        assert!(h.is_empty());
     }
 }

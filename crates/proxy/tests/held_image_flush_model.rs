@@ -152,7 +152,7 @@ fn built(
     // cannot replay is stripped (an OpenAI one, for Anthropic), so the
     // Anthropic writer drops that thinking. Chat keeps it, but its writer
     // sends no thinking at all.
-    sanitize_signatures(&mut req, family, None, SignatureNamespace::Private, store);
+    sanitize_signatures(&mut req, family, SignatureNamespace::Private, store);
     build_request(wire, &req, model).map_err(|e| e.to_string())
 }
 
