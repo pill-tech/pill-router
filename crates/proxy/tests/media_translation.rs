@@ -2371,6 +2371,68 @@ async fn a_replayed_router_image_is_user_image_input() {
     assert_eq!(chat.count(), 0);
 }
 
+/// A replayed router image after parallel tool calls, with a reasoning item
+/// between their outputs: Anthropic drops the reasoning (another family's,
+/// or unsigned), and the server merges the user messages around it, so the
+/// image must come after both results. Before, it sat between them and the
+/// request was refused (`tool_result` blocks first).
+#[tokio::test]
+async fn a_replayed_router_image_waits_past_reasoning_between_tool_outputs() {
+    for encrypted in [None, Some("gAAA")] {
+        let (anth_url, anth) = mock(anthropic_reply(), 0).await;
+        let h = api_route(&[("anth", "anthropic_messages", &anth_url, "")]);
+        let mut reasoning = json!({"type": "reasoning", "summary": []});
+        if let Some(e) = encrypted {
+            reasoning["encrypted_content"] = json!(e);
+        }
+        let fc = |id: &str| json!({"type": "function_call", "call_id": id, "name": "f", "arguments": "{}"});
+        let fco = |id: &str| json!({"type": "function_call_output", "call_id": id, "output": "ok"});
+        let sent = json!({"model": MODEL, "max_output_tokens": 64, "input": [
+            {"role": "user", "content": [{"type": "input_text", "text": "q"}]},
+            fc("c1"), fc("c2"),
+            {"type": "image_generation_call", "id": "ig_1", "status": "completed",
+             "output_format": "png", "result": "iVBORw0KGgoAAAANSUhEUgAAAAE="},
+            fco("c1"), reasoning, fco("c2")
+        ]});
+        let (st, _, b) = h.post("/v1/responses", sent).await;
+        assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let up = anth.last_body();
+        let msgs = up["messages"].as_array().unwrap();
+        // The server's merge of consecutive same-role messages.
+        let mut merged: Vec<(Value, Vec<Value>)> = Vec::new();
+        for m in msgs {
+            let blocks = m["content"].as_array().cloned().unwrap_or_default();
+            match merged.last_mut() {
+                Some((role, b)) if *role == m["role"] => b.extend(blocks),
+                _ => merged.push((m["role"].clone(), blocks)),
+            }
+        }
+        let types = |b: &[Value]| -> Vec<String> {
+            b.iter()
+                .map(|x| match x["type"].as_str() {
+                    Some("tool_use") => format!("tu {}", x["id"].as_str().unwrap()),
+                    Some("tool_result") => format!("tr {}", x["tool_use_id"].as_str().unwrap()),
+                    t => t.unwrap_or_default().to_string(),
+                })
+                .collect()
+        };
+        let got: Vec<(Value, Vec<String>)> =
+            merged.iter().map(|(r, b)| (r.clone(), types(b))).collect();
+        assert_eq!(
+            got,
+            [
+                (json!("user"), vec!["text".to_string()]),
+                (json!("assistant"), vec!["tu c1".into(), "tu c2".into()]),
+                (
+                    json!("user"),
+                    vec!["tr c1".into(), "tr c2".into(), "image".into()]
+                ),
+            ],
+            "{up}"
+        );
+    }
+}
+
 /// A reasoning-only replay on a route whose one provider is disabled: the
 /// reasoning item is not what stops it (Anthropic takes it), so the
 /// answer is the one a text-only request gets, never the media 400. Fails

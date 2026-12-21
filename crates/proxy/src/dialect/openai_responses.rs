@@ -40,6 +40,19 @@ fn push_part(messages: &mut Vec<CanonMessage>, role: Role, part: ContentPart) {
     }
 }
 
+/// What a Responses `input` item is to the held-image flush.
+#[derive(Clone, Copy, PartialEq)]
+enum Item {
+    /// An `image_generation_call`: its image is held.
+    Images,
+    /// A `function_call_output`.
+    Fco,
+    Reasoning,
+    /// A `message` of role `user` or none.
+    UserMessage,
+    Other,
+}
+
 pub fn parse_request(body: &Value) -> Result<CanonicalRequest, String> {
     let obj = body
         .as_object()
@@ -57,13 +70,17 @@ pub fn parse_request(body: &Value) -> Result<CanonicalRequest, String> {
     // Images of `image_generation_call` items, held until their turn ends
     // and placed after the tool results that answer it (Anthropic and Chat
     // want every `tool_use` answered in the next message, `tool_result`
-    // blocks first). They flush at the end of `input`; before a user-role
-    // `message` (role `user` or none); and before any other item but a
-    // `function_call_output` or a `system` / `developer` message (it adds
-    // no turn), when the last parsed turn is not an assistant turn. So an
-    // image never lands between an assistant turn's tool calls and their
-    // results, whatever (a message, reasoning, another call) sits between
-    // them.
+    // blocks first). Pass 1 parses each item to the parts it adds; pass 2
+    // places them. An item that adds no part (an empty message, a `system`
+    // / `developer` one, another image) never flushes. The held images
+    // flush at the end of `input`; before a user-role `message` (role
+    // `user` or none); and before any other item but a
+    // `function_call_output`, when the last placed turn is not an
+    // assistant turn, except a `reasoning` item whose next part-adding item
+    // (past further `reasoning`) is a `function_call_output`: a writer may
+    // drop that reasoning, joining the results around it into one turn. So
+    // an image never lands between an assistant turn's tool calls and their
+    // results on the wire, whatever sits between them.
     let mut held_images: Vec<ContentPart> = Vec::new();
     let flush_images = |messages: &mut Vec<CanonMessage>, held: &mut Vec<ContentPart>| {
         for part in held.drain(..) {
@@ -77,29 +94,33 @@ pub fn parse_request(body: &Value) -> Result<CanonicalRequest, String> {
             ContentPart::Text { text: s.clone() },
         ),
         Some(Value::Array(items)) => {
+            // Pass 1: each part-adding item's kind, turn role and parts.
+            let mut parsed: Vec<(Item, Role, Vec<ContentPart>)> = Vec::new();
             for item in items {
                 let ty = item
                     .get("type")
                     .and_then(Value::as_str)
                     .unwrap_or("message");
-                if ty == "image_generation_call" {
-                    held_images.extend(super::media_wire::parse_image_generation_call(item));
-                    continue;
-                }
-                let user_message = ty == "message"
-                    && matches!(
-                        item.get("role").and_then(Value::as_str),
-                        None | Some("user")
-                    );
-                let turnless = ty == "message"
-                    && matches!(
-                        item.get("role").and_then(Value::as_str),
-                        Some("system" | "developer")
-                    );
-                let after_user = messages.last().is_none_or(|m| m.role == Role::User);
-                if user_message || (ty != "function_call_output" && !turnless && after_user) {
-                    flush_images(&mut messages, &mut held_images);
-                }
+                let kind = match ty {
+                    "image_generation_call" => {
+                        let image = super::media_wire::parse_image_generation_call(item);
+                        parsed.push((Item::Images, Role::User, image.into_iter().collect()));
+                        continue;
+                    }
+                    "function_call_output" => Item::Fco,
+                    "reasoning" => Item::Reasoning,
+                    "message"
+                        if matches!(
+                            item.get("role").and_then(Value::as_str),
+                            None | Some("user")
+                        ) =>
+                    {
+                        Item::UserMessage
+                    }
+                    _ => Item::Other,
+                };
+                // This item's parts, by turn (each arm adds one role).
+                let mut item_out: Vec<CanonMessage> = Vec::new();
                 match ty {
                     "reasoning" => {
                         let text = item
@@ -113,7 +134,7 @@ pub fn parse_request(body: &Value) -> Result<CanonicalRequest, String> {
                             })
                             .unwrap_or_default();
                         push_part(
-                            &mut messages,
+                            &mut item_out,
                             Role::Assistant,
                             ContentPart::Thinking {
                                 text,
@@ -125,7 +146,7 @@ pub fn parse_request(body: &Value) -> Result<CanonicalRequest, String> {
                         );
                     }
                     "function_call" => push_part(
-                        &mut messages,
+                        &mut item_out,
                         Role::Assistant,
                         ContentPart::ToolUse {
                             id: item
@@ -148,7 +169,7 @@ pub fn parse_request(body: &Value) -> Result<CanonicalRequest, String> {
                         },
                     ),
                     "function_call_output" => push_part(
-                        &mut messages,
+                        &mut item_out,
                         Role::User,
                         ContentPart::ToolResult {
                             tool_use_id: item
@@ -173,14 +194,14 @@ pub fn parse_request(body: &Value) -> Result<CanonicalRequest, String> {
                         };
                         match item.get("content") {
                             Some(Value::String(s)) => {
-                                push_part(&mut messages, r, ContentPart::Text { text: s.clone() })
+                                push_part(&mut item_out, r, ContentPart::Text { text: s.clone() })
                             }
                             Some(Value::Array(parts)) => {
                                 for p in parts {
                                     match p.get("type").and_then(Value::as_str) {
                                         Some("input_text") | Some("output_text") | Some("text") => {
                                             push_part(
-                                                &mut messages,
+                                                &mut item_out,
                                                 r,
                                                 ContentPart::Text {
                                                     text: p
@@ -194,7 +215,7 @@ pub fn parse_request(body: &Value) -> Result<CanonicalRequest, String> {
                                         Some("refusal") => {
                                             if let Some(text) = refusal_text(p) {
                                                 push_part(
-                                                    &mut messages,
+                                                    &mut item_out,
                                                     r,
                                                     ContentPart::Text { text },
                                                 )
@@ -210,7 +231,7 @@ pub fn parse_request(body: &Value) -> Result<CanonicalRequest, String> {
                                                 })
                                                 .unwrap_or_default();
                                             push_part(
-                                                &mut messages,
+                                                &mut item_out,
                                                 r,
                                                 ContentPart::Image {
                                                     source: ImageSource::from_url(url),
@@ -221,7 +242,7 @@ pub fn parse_request(body: &Value) -> Result<CanonicalRequest, String> {
                                             if let Some(part) =
                                                 super::media_wire::parse_responses_part(p)
                                             {
-                                                push_part(&mut messages, r, part)
+                                                push_part(&mut item_out, r, part)
                                             }
                                         }
                                     }
@@ -232,9 +253,39 @@ pub fn parse_request(body: &Value) -> Result<CanonicalRequest, String> {
                     }
                     _ => {
                         if let Some(part) = super::media_wire::parse_responses_part(item) {
-                            push_part(&mut messages, Role::User, part)
+                            push_part(&mut item_out, Role::User, part)
                         }
                     }
+                }
+                for turn in item_out {
+                    parsed.push((kind, turn.role, turn.content));
+                }
+            }
+            // Pass 2: place the held images, then each item's parts.
+            let kinds: Vec<Item> = parsed.iter().map(|(k, ..)| *k).collect();
+            for (i, (kind, role, parts)) in parsed.into_iter().enumerate() {
+                let after_user = messages.last().is_none_or(|m| m.role == Role::User);
+                let flush = match kind {
+                    Item::Images => {
+                        held_images.extend(parts);
+                        continue;
+                    }
+                    Item::UserMessage => true,
+                    Item::Fco => false,
+                    Item::Other => after_user,
+                    Item::Reasoning => {
+                        after_user
+                            && kinds[i + 1..]
+                                .iter()
+                                .find(|k| !matches!(k, Item::Images | Item::Reasoning))
+                                != Some(&Item::Fco)
+                    }
+                };
+                if flush {
+                    flush_images(&mut messages, &mut held_images);
+                }
+                for part in parts {
+                    push_part(&mut messages, role, part);
                 }
             }
             flush_images(&mut messages, &mut held_images);

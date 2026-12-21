@@ -2917,10 +2917,15 @@ target = { kind = "subscription_pool", provider = "antigravity" }
     }
 
     /// Held images (a resent `image_generation_call` with its `result`)
-    /// flush at the end of `input`, before a user-role message, and before
-    /// any other item but a `function_call_output` or a `system` /
-    /// `developer` message (no turn) when the last turn is not an
-    /// assistant's: never between a turn's tool calls and their results.
+    /// wait for their turn to end. An item that adds no part (an empty
+    /// message, a `system` / `developer` one, another image) never flushes
+    /// them. They flush at the end of `input`; before a user-role message;
+    /// and before any other item but a `function_call_output` when the last
+    /// placed turn is not an assistant turn, except a `reasoning` item whose
+    /// next part-adding item (past further `reasoning`) is a
+    /// `function_call_output`: a writer may drop that reasoning, joining the
+    /// results around it into one turn. So an image never lands between an
+    /// assistant turn's tool calls and their results on the wire.
     #[test]
     fn held_images_flush_at_turn_boundaries_only() {
         let r = ApiDialect::OpenaiResponses;
@@ -2941,7 +2946,120 @@ target = { kind = "subscription_pool", provider = "antigravity" }
         };
         let reasoning = json!({"type": "reasoning", "summary": [],
                                "encrypted_content": "gAAA"});
-        for (input, want, system) in [
+        let unsigned = json!({"type": "reasoning", "summary": []});
+        let empty_user = |content: Option<Value>| {
+            let mut m = json!({"type": "message", "role": "user"});
+            if let Some(c) = content {
+                m["content"] = c;
+            }
+            m
+        };
+        // A reasoning item between parallel outputs is dropped by a writer
+        // that cannot replay it, so its results become one turn: the image
+        // waits past them.
+        let mut rows = vec![];
+        for r in [&unsigned, &reasoning] {
+            rows.push((
+                json!([fc("c1"), fc("c2"), igc, fco("c1"), r, fco("c2")]),
+                vec![
+                    "Asst[tu c1, tu c2]",
+                    "User[tr c1]",
+                    "Asst[thinking]",
+                    "User[tr c2, img]",
+                ],
+                None,
+            ));
+        }
+        rows.push((
+            json!([
+                fc("c1"),
+                fc("c2"),
+                igc,
+                fco("c1"),
+                unsigned,
+                reasoning,
+                fco("c2")
+            ]),
+            vec![
+                "Asst[tu c1, tu c2]",
+                "User[tr c1]",
+                "Asst[thinking, thinking]",
+                "User[tr c2, img]",
+            ],
+            None,
+        ));
+        // A second image between the reasoning and the output: the
+        // lookahead skips it, and both wait past the output.
+        rows.push((
+            json!([
+                fc("c1"),
+                fc("c2"),
+                igc,
+                fco("c1"),
+                reasoning,
+                igc,
+                fco("c2")
+            ]),
+            vec![
+                "Asst[tu c1, tu c2]",
+                "User[tr c1]",
+                "Asst[thinking]",
+                "User[tr c2, img, img]",
+            ],
+            None,
+        ));
+        // An item that adds no part never flushes.
+        for m in [
+            empty_user(Some(json!([]))),
+            empty_user(Some(Value::Null)),
+            empty_user(None),
+            json!({"role": "user"}),
+            json!({"role": "user", "content": []}),
+        ] {
+            rows.push((
+                json!([fc("c1"), igc, m, fco("c1")]),
+                vec!["Asst[tu c1]", "User[tr c1, img]"],
+                None,
+            ));
+        }
+        rows.push((
+            json!([
+                fc("c1"),
+                fc("c2"),
+                igc,
+                fco("c1"),
+                {"type": "message", "role": "assistant", "content": []},
+                fco("c2")
+            ]),
+            vec!["Asst[tu c1, tu c2]", "User[tr c1, tr c2, img]"],
+            None,
+        ));
+        // A system message (no turn) between parallel outputs.
+        rows.push((
+            json!([
+                fc("c1"),
+                fc("c2"),
+                igc,
+                fco("c1"),
+                msg("system", "s"),
+                fco("c2")
+            ]),
+            vec!["Asst[tu c1, tu c2]", "User[tr c1, tr c2, img]"],
+            Some("s"),
+        ));
+        // A reasoning item followed by anything but an output: the image
+        // flushes before it.
+        rows.push((
+            json!([fc("c1"), igc, fco("c1"), reasoning, {"role": "user", "content": "u"}]),
+            vec![
+                "Asst[tu c1]",
+                "User[tr c1, img]",
+                "Asst[thinking]",
+                "User[u]",
+            ],
+            None,
+        ));
+        for (input, want, system) in rows.into_iter().chain([
             // A: an assistant message between the call and its output.
             (
                 json!([q, fc("c1"), igc, msg("assistant", "done"), fco("c1")]),
@@ -3008,7 +3126,7 @@ target = { kind = "subscription_pool", provider = "antigravity" }
                 None,
             ),
             (json!([q, igc]), vec!["User[q, img]"], None),
-        ] {
+        ]) {
             let body = json!({"model": "m", "input": input});
             let req = parse_request(r, &body).unwrap();
             assert_eq!(turns(&req), want, "{body}");
