@@ -97,8 +97,8 @@ use pill_router_core::routing::{
     SessionKeySource, TRANSIENT_ESCALATION_THRESHOLD, TierTarget, account_key, account_model_key,
 };
 use pill_router_core::usage_study::{
-    LEDGER_FIELD_MAX, LEDGER_TEXT_MAX, LedgerKind, NewLedgerEntry, ReportedUsage, SOURCE_GRANT,
-    lease_id, quoted_error_field, sanitize_text, session_digest,
+    INTERVAL_FUTURE_SKEW_SECS, LEDGER_FIELD_MAX, LEDGER_TEXT_MAX, LedgerKind, NewLedgerEntry,
+    ReportedUsage, SOURCE_GRANT, lease_id, quoted_error_field, sanitize_text, session_digest,
 };
 use pill_router_core::{
     CallerIdentity, ConfigStore, Database, OAuthCredential, REDACTED, RouterConfig,
@@ -859,8 +859,6 @@ struct StudyFields {
 const OUTCOME_USAGE: &str = "usage";
 /// Longest `report_id` accepted.
 const MAX_REPORT_ID_CHARS: usize = 64;
-/// A report interval may end at most this far ahead of the router's clock.
-const INTERVAL_FUTURE_SKEW_SECS: i64 = 300;
 /// A report interval may start at most this long ago.
 const INTERVAL_MAX_AGE_DAYS: i64 = 7;
 

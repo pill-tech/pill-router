@@ -284,24 +284,55 @@ struct Anchor {
 }
 
 /// What the ledger says about the router's hard locks on a pool's seats.
+///
+/// A lock is a chain of hard `lock` rows on one key (account, or account
+/// and model): a row written while the chain's lock was still running that
+/// keeps or moves out its `until` (a re-rejection that extended it or
+/// changed its reason; the router never shortens a lock) joins it. Any
+/// other row ends it: an `unlock`, a transient `lock`, or a hard `lock`
+/// written after it ran out or ending sooner, which starts a new lock.
 struct LedgerLocks<'a> {
-    /// Each hard lock that has ended by `now`, with the length it was
-    /// installed for and `until` set to when it ended: at its `until`, or
-    /// earlier at the next `lock` / `unlock` row on the same key (account,
-    /// or account and model), which lifted, extended or replaced it.
+    /// Each lock that has ended by `now`, once: `rejected_at` its first
+    /// row, `until` when it ended (its last row's `until`, or earlier at the
+    /// row that lifted or replaced it), the reason of its last row, and the
+    /// longest length any of its rows was installed for.
     ended: Vec<(TeamLock, Duration)>,
-    /// Per key whose last row is a hard lock still running at `now`: the
-    /// longest length that lock was installed for. Its earlier hard `lock`
-    /// rows count while each was still running when the next one came (a
-    /// rejection that extended the same lock, not a new one after it ran
-    /// out). A running lock is classed by this, not by its `rejected_at`,
-    /// which the router raises on every re-rejection without writing a row.
+    /// Per key whose lock is still running by the ledger at `now`: the
+    /// longest length any of its rows was installed for. A running lock is
+    /// classed by this, not by its `rejected_at`, which the router raises
+    /// on every re-rejection without writing a row. Running locks are never
+    /// ended anchors: only the router's lock table says a lock is running.
     open: BTreeMap<(&'a str, Option<&'a str>), Duration>,
 }
 
-/// Read the router's hard lock rows on `ids` (see [`LedgerLocks`]). A lock
-/// still running by the ledger (no end at or before `now`) is never an
-/// ended anchor: only the router's lock table says a lock is running.
+/// One lock being read from its rows (see [`LedgerLocks`]).
+struct Chain<'a> {
+    first: &'a LedgerRow,
+    last: &'a LedgerRow,
+    until: DateTime<Utc>,
+    installed: Duration,
+}
+
+impl Chain<'_> {
+    /// The lock, ended at `end`: an ended anchor when that is by `now`.
+    fn close(&self, end: DateTime<Utc>, now: DateTime<Utc>, ended: &mut Vec<(TeamLock, Duration)>) {
+        if end > now {
+            return;
+        }
+        ended.push((
+            TeamLock {
+                account_id: self.first.entry.account_id.clone(),
+                model: self.first.entry.model.clone(),
+                rejected_at: self.first.entry.ts,
+                until: end,
+                reason: self.last.entry.reason.clone().unwrap_or_default(),
+            },
+            self.installed,
+        ));
+    }
+}
+
+/// Read the router's hard lock rows on `ids` (see [`LedgerLocks`]).
 fn ledger_locks<'a>(
     ledger: &'a [LedgerRow],
     ids: &BTreeSet<&str>,
@@ -317,54 +348,53 @@ fn ledger_locks<'a>(
         })
         .collect();
     rows.sort_by_key(|r| (r.entry.ts, r.id));
-    // Newest first, so each key's next row is known when its lock is read.
-    let mut next: BTreeMap<(&str, Option<&str>), DateTime<Utc>> = BTreeMap::new();
-    // Keys whose running lock's rows are still being walked back.
-    let mut walking: BTreeSet<(&str, Option<&str>)> = BTreeSet::new();
     let mut out = LedgerLocks {
         ended: Vec::new(),
         open: BTreeMap::new(),
     };
-    for r in rows.iter().rev() {
+    // Oldest first: each key's lock being read.
+    let mut chains: BTreeMap<(&str, Option<&str>), Chain<'_>> = BTreeMap::new();
+    for r in rows {
         let e = &r.entry;
         let key = (e.account_id.as_str(), e.model.as_deref());
-        let later = next.insert(key, e.ts);
         let until = e
             .lock_until
             .filter(|_| e.kind == LedgerKind::Lock && e.lock_kind.as_deref() == Some("hard"));
         let Some(until) = until else {
-            // An unlock, or a transient lock: whatever came before it on
-            // this key is not the running lock.
-            walking.remove(&key);
+            // An unlock, or a transient lock: it ends the key's lock.
+            if let Some(c) = chains.remove(&key) {
+                c.close(c.until.min(e.ts), now, &mut out.ended);
+            }
             continue;
         };
         let installed = until - e.ts;
-        let end = later.map_or(until, |n| n.min(until));
-        if end > now {
-            // The key's last row, still running.
-            out.open.insert(key, installed);
-            walking.insert(key);
+        // Still running when this row came, and not cut short: the same
+        // lock.
+        if let Some(c) = chains
+            .get_mut(&key)
+            .filter(|c| c.until > e.ts && until >= c.until)
+        {
+            c.last = r;
+            c.until = until;
+            c.installed = c.installed.max(installed);
             continue;
         }
-        if walking.contains(&key) {
-            if later.is_some_and(|n| until > n) {
-                // Still running when the next row extended it.
-                let len = out.open.entry(key).or_insert(installed);
-                *len = (*len).max(installed);
-            } else {
-                walking.remove(&key);
-            }
-        }
-        out.ended.push((
-            TeamLock {
-                account_id: e.account_id.clone(),
-                model: e.model.clone(),
-                rejected_at: e.ts,
-                until: end,
-                reason: e.reason.clone().unwrap_or_default(),
-            },
+        let next = Chain {
+            first: r,
+            last: r,
+            until,
             installed,
-        ));
+        };
+        if let Some(c) = chains.insert(key, next) {
+            c.close(c.until.min(e.ts), now, &mut out.ended);
+        }
+    }
+    for (key, c) in chains {
+        if c.until > now {
+            out.open.insert(key, c.installed);
+        } else {
+            c.close(c.until, now, &mut out.ended);
+        }
     }
     out
 }
@@ -515,8 +545,8 @@ pub fn estimate_pools(
         // open row on its key says it was installed for; the router's own
         // `until - rejected_at` (shortened by every re-rejection) only
         // counts when longer, or when there is no such row.
-        let ledger_locks = ledger_locks(input.ledger, &ids, now);
-        let locks: Vec<Anchor> = ledger_locks
+        let recorded = ledger_locks(input.ledger, &ids, now);
+        let locks: Vec<Anchor> = recorded
             .ended
             .into_iter()
             .chain(
@@ -526,7 +556,7 @@ pub fn estimate_pools(
                     .filter(|l| ids.contains(l.account_id.as_str()) && l.until > now)
                     .map(|l| {
                         let router = l.until - l.rejected_at;
-                        let length = ledger_locks
+                        let length = recorded
                             .open
                             .get(&(l.account_id.as_str(), l.model.as_deref()))
                             .map_or(router, |installed| router.max(*installed));
@@ -1202,6 +1232,62 @@ mod tests {
         let e = run(&config(), &seats, &[], &[], &table);
         assert!(!e.pools[0].week.as_ref().unwrap().limited);
         assert!(e.pools[0].short.as_ref().unwrap().limited);
+    }
+
+    #[test]
+    fn an_extended_lock_is_one_lock_once_it_ends() {
+        let seats = [seat("a", Some("example.com"))];
+        let day = Duration::days(1);
+        // A 7-day lock installed 8 days ago, extended by 30 s on day 3 (a
+        // row of its own, 4 days long), ended yesterday.
+        let installed = now() - day * 8;
+        let extended_at = now() - day * 5;
+        let ended = installed + h(168) + Duration::seconds(30);
+        let ledger = [
+            lock_row("a", installed, installed + h(168)),
+            lock_row("a", extended_at, ended),
+        ];
+        let e = run(&config(), &seats, &ledger, &[], &[]);
+        let w = e.pools[0].week.as_ref().unwrap();
+        assert!(!w.limited);
+        assert_eq!(w.anchor, ANCHOR_LOCK);
+        assert_eq!(w.started_at, Some(ended));
+        assert_eq!(w.resets_at, Some(ended + h(168)));
+        // Read as it would be with no extension row.
+        let plain = [lock_row("a", installed, ended)];
+        let p = run(&config(), &seats, &plain, &[], &[]);
+        assert_eq!(p.pools[0].week, e.pools[0].week);
+        assert_eq!(p.pools[0].short, e.pools[0].short);
+        // The extension row is no short lock of its own.
+        let s = e.pools[0].short.as_ref().unwrap();
+        assert_eq!(s.anchor, ANCHOR_ROLLING);
+        assert!(!s.limited);
+
+        // While it runs, its extension rows end nothing: no short anchor
+        // two hours ago.
+        let until = now() + h(50);
+        let ledger = [
+            lock_row("a", now() - h(118), now() + h(50) - Duration::seconds(60)),
+            lock_row("a", now() - h(30), now() + h(50) - Duration::seconds(30)),
+            lock_row("a", now() - h(2), until),
+        ];
+        let table = [running("a", None, now() - h(1), until)];
+        let e = run(&config(), &seats, &ledger, &[], &table);
+        assert!(reads_weekly(&e));
+        assert_eq!(e.pools[0].short.as_ref().unwrap().anchor, ANCHOR_ROLLING);
+
+        // An unlock still ends the lock, and a row after it ran out starts
+        // a new one.
+        let ledger = [
+            lock_row("a", now() - h(100), now() + h(68)),
+            unlock_row("a", now() - h(20), now() + h(68)),
+            lock_row("a", now() - h(4), now() - h(1)),
+        ];
+        let e = run(&config(), &seats, &ledger, &[], &[]);
+        let w = e.pools[0].week.as_ref().unwrap();
+        assert_eq!(w.started_at, Some(now() - h(20)));
+        let s = e.pools[0].short.as_ref().unwrap();
+        assert_eq!(s.anchor, ANCHOR_LOCK);
     }
 
     #[test]

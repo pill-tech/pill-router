@@ -9,8 +9,8 @@ use super::migrations::{USAGE_STUDY_DOWN, USAGE_STUDY_VERSION};
 use crate::error::CoreResult;
 use crate::usage::{UsageRollup, floor_hour};
 use crate::usage_study::{
-    LEASE_LEDGER_MAX_ROWS, LEDGER_FIELD_MAX, LEDGER_TEXT_MAX, LedgerKind, LedgerRow,
-    MAX_SAMPLES_PER_POLL, NewLedgerEntry, QUOTA_HISTORY_COMPACT_AFTER_DAYS,
+    INTERVAL_FUTURE_SKEW_SECS, LEASE_LEDGER_MAX_ROWS, LEDGER_FIELD_MAX, LEDGER_TEXT_MAX,
+    LedgerKind, LedgerRow, MAX_SAMPLES_PER_POLL, NewLedgerEntry, QUOTA_HISTORY_COMPACT_AFTER_DAYS,
     QUOTA_HISTORY_HEARTBEAT_SECS, QUOTA_HISTORY_MAX_ROWS, QuotaHistoryRow, QuotaSample,
     QuotaSource, ReportedUsage, SOURCE_ROUTER, USAGE_STUDY_RETENTION_DAYS, parse_ts_text,
     sanitize_field, sanitize_text_known, truncate_chars, ts_text,
@@ -458,13 +458,15 @@ impl Database {
     /// `[locks_from, to)`, and `feedback` rows written in `[locks_from, to)`
     /// that happened, or whose tokens count ([`NewLedgerEntry::
     /// attributed_at`]), at or after `use_from`. Each account is one range
-    /// of `idx_lease_ledger_account_ts`, so other accounts' rows and other
-    /// kinds are never read into memory.
+    /// of `idx_lease_ledger_account_ts`: other accounts' rows are never
+    /// visited, and rows of other kinds are skipped without being decoded.
     ///
-    /// A row's tokens never count before it was written by more than a
-    /// grant report's interval can reach back, so `use_from` should be at or
-    /// after `locks_from` (the estimates read 7 days of use and up to
-    /// [`crate::team_estimate::ledger_since`] of locks).
+    /// Only rows written at or after `locks_from` are read, while a row's
+    /// tokens can count up to [`INTERVAL_FUTURE_SKEW_SECS`] after it was
+    /// written. So `locks_from` must be at least that long before
+    /// `use_from`, or use written just before `locks_from` and counting
+    /// after `use_from` would be missed (the estimates read 7 days of use
+    /// and [`crate::team_estimate::ledger_since`], about 20 days, of locks).
     pub fn team_estimate_ledger(
         &self,
         account_ids: &[&str],
@@ -472,6 +474,10 @@ impl Database {
         use_from: DateTime<Utc>,
         to: DateTime<Utc>,
     ) -> CoreResult<Vec<LedgerRow>> {
+        debug_assert!(
+            locks_from <= use_from - Duration::seconds(INTERVAL_FUTURE_SKEW_SECS),
+            "locks_from must reach far enough back for the use read"
+        );
         if account_ids.is_empty() {
             return Ok(Vec::new());
         }
@@ -1491,6 +1497,11 @@ mod tests {
         let mut late = fb(use_from + Duration::minutes(2), "ws-2");
         late.interval_start = Some(use_from + Duration::minutes(1));
         want.push(ins(&late));
+        // Written before `use_from`, its tokens count after: only its
+        // `attributed_at` keeps it.
+        let mut ahead = fb(use_from - Duration::seconds(60), "ws-1");
+        ahead.interval_start = Some(use_from + Duration::seconds(60));
+        want.push(ins(&ahead));
         want.push(ins(&fb(now, "ws-2")));
         // Left out: before the windows, at or after `to`, other kinds,
         // another source's lock rows and other accounts.
