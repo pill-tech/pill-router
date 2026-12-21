@@ -798,7 +798,9 @@ pub enum StreamEvent {
 }
 
 impl StreamEvent {
-    /// Real user-visible progress: commits a stream to the client.
+    /// Upstream progress: commits a stream to the client. Real output (see
+    /// [`StreamEvent::is_output`]) or a [`StreamEvent::Keepalive`] (the model
+    /// working, nothing to show yet).
     ///
     /// A policy refusal (`Stop { reason: "refusal" }`) is a final answer even
     /// with no content: it commits, so it reaches the client as is instead of

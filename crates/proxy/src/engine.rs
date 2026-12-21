@@ -1369,7 +1369,7 @@ impl Source {
 enum Peek {
     Committed {
         buffered: Vec<Chunk>,
-        /// When the reply committed (its headers' and `CommitDiag`'s ttft).
+        /// When the reply committed (`CommitDiag`'s ttft).
         ttft_ms: f64,
         /// When its first real output ([`StreamEvent::is_output`]) came, if
         /// the peek saw it: a commit on keepalives alone leaves it unset.
@@ -1558,7 +1558,9 @@ async fn peek(
     let mut buffered_bytes = 0usize;
     let mut first_output_ms = None;
     // A whole JSON reply (compaction, web search) needs no progress event to
-    // commit: the reply itself is its first output.
+    // commit: the reply itself is its first output. Safe as a latency
+    // sample: Compact and Search only reach OpenAI Responses upstreams,
+    // which send no keepalives.
     let committed = |buffered, first_output_ms: Option<f64>, budget_stop| {
         let ttft_ms = elapsed_ms(started);
         Peek::Committed {

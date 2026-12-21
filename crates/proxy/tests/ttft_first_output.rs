@@ -213,6 +213,7 @@ async fn a_reply_with_no_output_records_no_latency() {
     for (client, ending) in [
         (Client::Passthrough, Ending::Stop),
         (Client::TranslatedStream, Ending::Stop),
+        (Client::TranslatedDrain, Ending::Stop),
         (Client::Passthrough, Ending::Cut),
         (Client::TranslatedStream, Ending::Cut),
     ] {
@@ -238,16 +239,16 @@ async fn a_reply_with_no_output_records_no_latency() {
 async fn a_text_first_reply_records_one_sample_at_commit() {
     for client in CLIENTS {
         let h = setup(Ending::TextFirst).await;
-        h.router.record_latency(TARGET, 1000.0);
-        h.state.pool.record_success(PROVIDER, MODEL, Some(1000.0));
+        h.router.record_latency(TARGET, 10_000.0);
+        h.state.pool.record_success(PROVIDER, MODEL, Some(10_000.0));
         let text = ask(&h, client).await;
         assert!(text.contains("ok"), "{client:?}: {text}");
-        // One sample s < 100 ms: 0.8 * 1000 + 0.2 * s, in [800, 820).
-        // Two would be under 660.
+        // One sample s under 4 s: 0.8 * 10000 + 0.2 * s, in [8000, 8800).
+        // Two would be under 7200 (0.64 * 10000 + 0.36 * s).
         let router = h.router.latency(TARGET).unwrap();
         let pool = h.state.pool.ewma(PROVIDER).unwrap();
-        assert!((800.0..820.0).contains(&router), "{client:?}: {router}");
-        assert!((800.0..820.0).contains(&pool), "{client:?}: {pool}");
+        assert!((8000.0..8800.0).contains(&router), "{client:?}: {router}");
+        assert!((8000.0..8800.0).contains(&pool), "{client:?}: {pool}");
     }
 }
 
@@ -265,8 +266,11 @@ const HARNESS_CONFIG: &str = r#"
 "#;
 
 /// A harness session that reports it is working (keepalives) every
-/// [`BEAT`] before its text.
-struct ThinkingBackend;
+/// [`BEAT`], then (`text`) answers in two parts a [`BEAT`] apart, or stops
+/// with no output at all.
+struct ThinkingBackend {
+    text: bool,
+}
 
 #[async_trait]
 impl SubscriptionBackend for ThinkingBackend {
@@ -289,7 +293,10 @@ impl SubscriptionBackend for ThinkingBackend {
         for _ in 0..BEATS {
             evs.push((BEAT, StreamEvent::Keepalive));
         }
-        evs.push((Duration::ZERO, StreamEvent::TextDelta { text: "ok".into() }));
+        if self.text {
+            evs.push((Duration::ZERO, StreamEvent::TextDelta { text: "ok".into() }));
+            evs.push((BEAT, StreamEvent::TextDelta { text: "!".into() }));
+        }
         evs.push((
             Duration::ZERO,
             StreamEvent::Stop {
@@ -307,32 +314,55 @@ impl SubscriptionBackend for ThinkingBackend {
     }
 }
 
-/// On paused time the sample is the think exactly (to a millisecond),
-/// streamed or drained.
+fn harness(text: bool) -> Harness {
+    Harness::with(
+        HARNESS_CONFIG,
+        HarnessOpts {
+            backend: Some(Arc::new(ThinkingBackend { text })),
+            ..Default::default()
+        },
+    )
+}
+
+async fn ask_harness(h: &Harness, stream: bool) -> String {
+    let (status, _, out) = h
+        .post(
+            "/v1/chat/completions",
+            json!({"model": "gpt-5.5", "stream": stream,
+                "messages": [{"role": "user", "content": "hi"}]}),
+        )
+        .await;
+    let text = String::from_utf8_lossy(&out).to_string();
+    assert_eq!(status, 200, "stream={stream}: {text}");
+    text
+}
+
+/// On paused time the sample is the think exactly (to a millisecond):
+/// the first output, not the second a beat later, streamed or drained.
 #[tokio::test(start_paused = true)]
 async fn a_harness_reply_records_its_time_to_first_output() {
     for stream in [true, false] {
-        let h = Harness::with(
-            HARNESS_CONFIG,
-            HarnessOpts {
-                backend: Some(Arc::new(ThinkingBackend)),
-                ..Default::default()
-            },
-        );
-        let (status, _, out) = h
-            .post(
-                "/v1/chat/completions",
-                json!({"model": "gpt-5.5", "stream": stream,
-                    "messages": [{"role": "user", "content": "hi"}]}),
-            )
-            .await;
-        let text = String::from_utf8_lossy(&out);
-        assert_eq!(status, 200, "{text}");
+        let h = harness(true);
+        let text = ask_harness(&h, stream).await;
         assert!(text.contains("ok"), "{text}");
         let ms = h.router.latency("acct:cx").expect("a latency sample");
         assert!(
             (THINK_MS..THINK_MS + 1.0).contains(&ms),
             "stream={stream}: {ms}"
         );
+    }
+}
+
+/// A harness reply that only reports it is working, then stops: no
+/// latency sample, and an earlier one is kept as is.
+#[tokio::test(start_paused = true)]
+async fn a_harness_reply_with_no_output_records_no_latency() {
+    for stream in [true, false] {
+        let h = harness(false);
+        ask_harness(&h, stream).await;
+        assert_eq!(h.router.latency("acct:cx"), None, "stream={stream}");
+        h.router.record_latency("acct:cx", 1234.0);
+        ask_harness(&h, stream).await;
+        assert_eq!(h.router.latency("acct:cx"), Some(1234.0), "stream={stream}");
     }
 }
