@@ -43,7 +43,8 @@ fn push_part(messages: &mut Vec<CanonMessage>, role: Role, part: ContentPart) {
 /// What a Responses `input` item is to the held-image flush.
 #[derive(Clone, Copy, PartialEq)]
 enum Item {
-    /// An `image_generation_call`: its image is held.
+    /// An `image_generation_call`, or the images lifted from a
+    /// `function_call_output`'s `output` (right after its result): held.
     Images,
     /// A `function_call_output`.
     Fco,
@@ -63,16 +64,30 @@ pub fn parse_request(body: &Value) -> Result<CanonicalRequest, String> {
         .ok_or("missing `model`")?
         .to_string();
     let mut system: Vec<String> = Vec::new();
-    if let Some(i) = obj.get("instructions").and_then(Value::as_str) {
-        system.push(i.to_string());
+    // A non-string `instructions` is leading `developer` content: its text
+    // comes first in the system text ([`instructions_text`]).
+    match obj.get("instructions") {
+        Some(Value::String(i)) => system.push(i.clone()),
+        i @ Some(Value::Array(_) | Value::Object(_)) => {
+            let text = instructions_text(i);
+            if !text.is_empty() {
+                system.push(text);
+            }
+        }
+        _ => {}
     }
     let mut messages: Vec<CanonMessage> = Vec::new();
     // Images of `image_generation_call` items, held until their turn ends
     // and placed after the tool results that answer it (Anthropic and Chat
     // want every `tool_use` answered in the next message, `tool_result`
     // blocks first). Pass 1 parses each item to the parts it adds; pass 2
-    // places them. An item that adds no part (an empty message, a `system`
-    // / `developer` one, another image) never flushes. The held images
+    // places them. The images of a `function_call_output`'s `output` are
+    // lifted the same way: held from right after their tool result, so they
+    // follow the whole run of results that answers the turn, in source
+    // order (with parallel calls, N images follow N results, and that order
+    // is the only link from an image to its call). An item that adds no
+    // part (an empty message, a `system` / `developer` one, another image)
+    // never flushes. The held images
     // flush at the end of `input`; before a user-role `message` (role
     // `user` or none); and before any other item but a
     // `function_call_output`, when the last placed turn is not an
@@ -121,6 +136,8 @@ pub fn parse_request(body: &Value) -> Result<CanonicalRequest, String> {
                 };
                 // This item's parts, by turn (each arm adds one role).
                 let mut item_out: Vec<CanonMessage> = Vec::new();
+                // Images lifted from a tool output: held, as generated ones.
+                let mut lifted: Vec<ContentPart> = Vec::new();
                 match ty {
                     "reasoning" => {
                         let text = item
@@ -168,19 +185,23 @@ pub fn parse_request(body: &Value) -> Result<CanonicalRequest, String> {
                             signature: None,
                         },
                     ),
-                    "function_call_output" => push_part(
-                        &mut item_out,
-                        Role::User,
-                        ContentPart::ToolResult {
-                            tool_use_id: item
-                                .get("call_id")
-                                .and_then(Value::as_str)
-                                .unwrap_or_default()
-                                .to_string(),
-                            content: flatten_text(item.get("output").unwrap_or(&Value::Null)),
-                            is_error: false,
-                        },
-                    ),
+                    "function_call_output" => {
+                        let output = item.get("output").unwrap_or(&Value::Null);
+                        push_part(
+                            &mut item_out,
+                            Role::User,
+                            ContentPart::ToolResult {
+                                tool_use_id: item
+                                    .get("call_id")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default()
+                                    .to_string(),
+                                content: flatten_text(output),
+                                is_error: false,
+                            },
+                        );
+                        lifted = output_images(output);
+                    }
                     "message" => {
                         let role = item.get("role").and_then(Value::as_str).unwrap_or("user");
                         if role == "system" || role == "developer" {
@@ -259,6 +280,9 @@ pub fn parse_request(body: &Value) -> Result<CanonicalRequest, String> {
                 }
                 for turn in item_out {
                     parsed.push((kind, turn.role, turn.content));
+                }
+                if !lifted.is_empty() {
+                    parsed.push((Item::Images, Role::User, lifted));
                 }
             }
             // Pass 2: place the held images, then each item's parts.
@@ -500,18 +524,72 @@ fn system_text(content: &Value) -> String {
     match content {
         Value::Array(parts) => parts
             .iter()
-            .filter_map(|p| match p.get("type").and_then(Value::as_str) {
-                Some("refusal") => refusal_text(p),
-                _ => p
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-                    .or_else(|| p.as_str().map(str::to_string)),
-            })
+            .filter_map(system_part_text)
             .collect::<Vec<_>>()
             .join("\n"),
         other => flatten_text(other),
     }
+}
+
+/// The text of one part of system content: a `refusal` part's
+/// ([`refusal_text`]), else its `text` string, else the part itself when
+/// it is a string. Media and other parts have none.
+fn system_part_text(p: &Value) -> Option<String> {
+    match p.get("type").and_then(Value::as_str) {
+        Some("refusal") => refusal_text(p),
+        _ => p
+            .get("text")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .or_else(|| p.as_str().map(str::to_string)),
+    }
+}
+
+/// The text of a non-string Responses `instructions` (an array, or an
+/// object as a one-element array), read as leading `developer` content:
+/// each element's text by [`super::instruction_element`], joined by
+/// newlines. A bare string or a content part gives its text as a system
+/// message's part does ([`system_text`], `refusal` included); a message
+/// item gives its `content`'s system text; any other element gives none
+/// (it marks [`super::MediaShape::wire_items`]). The one rule the parser
+/// and the Codex HTTP OAuth normalize
+/// ([`crate::oauth::normalize_codex_responses_body`]) share.
+pub(crate) fn instructions_text(instructions: Option<&Value>) -> String {
+    use super::Instruction;
+    super::instruction_elements(instructions)
+        .iter()
+        .filter_map(|el| match super::instruction_element(el) {
+            Instruction::Part(p) => system_part_text(p),
+            Instruction::Message(m) => Some(system_text(m.get("content").unwrap_or(&Value::Null))),
+            Instruction::Other(_) => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The images of a `function_call_output`'s `output` array, lifted to
+/// canonical user images (the tool result keeps its text, which may be
+/// empty; the router adds no words): each `input_image` part, in order,
+/// except one given by file id alone, which has no canonical form (it
+/// marks [`super::MediaShape::opaque`]: passthrough only). The parser
+/// holds them like a generated image, so they follow the turn's run of
+/// tool results.
+fn output_images(output: &Value) -> Vec<ContentPart> {
+    output
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|p| p.get("type").and_then(Value::as_str) == Some("input_image"))
+        .filter_map(|p| {
+            let url = super::url_of(p.get("image_url"));
+            if url.is_none() && p.get("file_id").and_then(Value::as_str).is_some() {
+                return None;
+            }
+            Some(ContentPart::Image {
+                source: ImageSource::from_url(url.unwrap_or_default()),
+            })
+        })
+        .collect()
 }
 
 fn non_empty_str(v: &Value, key: &str) -> bool {

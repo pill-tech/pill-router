@@ -1158,7 +1158,7 @@ mod tests {
     fn responses_system_images_are_passthrough_only() {
         use crate::canonical::FileProviderSet;
         use crate::dialect::scan_media;
-        use ApiDialect::{OpenaiChat as C, OpenaiResponses as R};
+        use ApiDialect::OpenaiResponses as R;
         let image = ModalitySet::of(&[Modality::Image]);
         let openai = FileProviderSet::default().with(FileProvider::Openai);
         let user = json!({"role": "user", "content": "q"});
@@ -1202,8 +1202,10 @@ mod tests {
                 }
             }
         }
-        // A user image, a tool output's image and a chat system image keep
-        // their handling: not marked, not passthrough only.
+        // A user image and a tool output's image (lifted to a user image)
+        // keep their handling: not marked, not passthrough only. A chat
+        // system image is marked now: see
+        // `chat_and_anthropic_system_images_are_passthrough_only`.
         for (wire, body) in [
             (R, responses(url.clone())),
             (
@@ -1211,13 +1213,6 @@ mod tests {
                 json!({"model": "m", "input": [
                     {"type": "function_call", "call_id": "t1", "name": "f", "arguments": "{}"},
                     {"type": "function_call_output", "call_id": "t1", "output": [url]}]}),
-            ),
-            (
-                C,
-                json!({"model": "m", "messages": [
-                    {"role": "system", "content": [
-                        {"type": "image_url", "image_url": {"url": "https://x/a.png"}}]},
-                    {"role": "user", "content": "q"}]}),
             ),
         ] {
             let got = scan_media(wire, &body);

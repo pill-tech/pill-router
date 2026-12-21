@@ -101,6 +101,52 @@ fn parse_block(b: &Value) -> Option<ContentPart> {
     })
 }
 
+/// A message's blocks, with the images of each `tool_result` lifted to
+/// canonical user images (the tool result keeps its text, which may be
+/// empty; the router adds no words): held until the run of tool results
+/// ends and placed after it, in source order, before the message's next
+/// part (with parallel calls, N images follow N results, and that order is
+/// the only link from an image to its call). So `[tool_result(image),
+/// tool_result, text]` is `[result, result, image, text]`.
+fn parse_blocks(blocks: &[Value]) -> Vec<ContentPart> {
+    let mut content = Vec::new();
+    let mut held = Vec::new();
+    for b in blocks {
+        match parse_block(b) {
+            Some(p @ ContentPart::ToolResult { .. }) => {
+                content.push(p);
+                held.extend(tool_result_images(b));
+            }
+            Some(p) => {
+                content.append(&mut held);
+                content.push(p);
+            }
+            None => {}
+        }
+    }
+    content.append(&mut held);
+    content
+}
+
+/// The `image` blocks of a `tool_result`'s `content` array, as canonical
+/// images, in order. One with a `file` source has no canonical form (it
+/// marks [`super::MediaShape::opaque`]: passthrough only) and is not
+/// lifted.
+fn tool_result_images(b: &Value) -> impl Iterator<Item = ContentPart> + '_ {
+    b.get("content")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|i| {
+            i.get("type").and_then(Value::as_str) == Some("image")
+                && i.get("source")
+                    .and_then(|src| src.get("type"))
+                    .and_then(Value::as_str)
+                    != Some("file")
+        })
+        .filter_map(parse_block)
+}
+
 pub fn parse_request(body: &Value) -> Result<CanonicalRequest, String> {
     let obj = body
         .as_object()
@@ -126,7 +172,7 @@ pub fn parse_request(body: &Value) -> Result<CanonicalRequest, String> {
         };
         let content = match m.get("content") {
             Some(Value::String(s)) => vec![ContentPart::Text { text: s.clone() }],
-            Some(Value::Array(blocks)) => blocks.iter().filter_map(parse_block).collect(),
+            Some(Value::Array(blocks)) => parse_blocks(blocks),
             _ => Vec::new(),
         };
         messages.push(CanonMessage { role, content });

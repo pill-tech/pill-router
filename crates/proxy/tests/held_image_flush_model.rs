@@ -6,6 +6,11 @@
 //! An input counts as invalid only when it fails while the same input
 //! without the image passes: the image itself broke it.
 //!
+//! The same inputs are swept again with each `function_call_output` in
+//! turn holding an `input_image` in its `output`: the parser lifts it to a
+//! user image held like a generated one, so it must reach both wires and
+//! never break a tool turn.
+//!
 //! - Anthropic: after merging consecutive same-role messages (the server
 //!   does), every assistant `tool_use` is answered by `tool_result` blocks
 //!   at the start of the next user message.
@@ -70,7 +75,7 @@ const COMMITTED: &[Tok] = &[
     Tok::UserEmpty,
 ];
 
-type Check = fn(&[Value], &ThoughtSignatureStore) -> Result<(), String>;
+type Check = fn(&[Value], &ThoughtSignatureStore) -> Result<Value, String>;
 
 fn item(t: Tok) -> Value {
     let msg =
@@ -103,6 +108,15 @@ fn igc() -> Value {
     json!({"type": "image_generation_call", "id": "ig_1", "result": "iVBORw0KGgo="})
 }
 
+/// The base64 of the image a tool output holds (a lifted image).
+const LIFTED: &str = "iVBORw0KGgoAAAANSUhEUgAAAAE=";
+
+/// A `function_call_output`'s `output` holding text and an image.
+fn output_with_image() -> Value {
+    json!([{"type": "input_text", "text": "ok"},
+        {"type": "input_image", "image_url": format!("data:image/png;base64,{LIFTED}")}])
+}
+
 fn built(
     input: &[Value],
     wire: ApiDialect,
@@ -128,7 +142,7 @@ fn ids(blocks: &[Value], ty: &str, key: &str) -> Vec<String> {
         .collect()
 }
 
-fn anthropic_ok(input: &[Value], store: &ThoughtSignatureStore) -> Result<(), String> {
+fn anthropic_ok(input: &[Value], store: &ThoughtSignatureStore) -> Result<Value, String> {
     let v = built(
         input,
         ApiDialect::AnthropicMessages,
@@ -168,10 +182,10 @@ fn anthropic_ok(input: &[Value], store: &ThoughtSignatureStore) -> Result<(), St
             return Err(format!("tool_use not answered first: {v}"));
         }
     }
-    Ok(())
+    Ok(v)
 }
 
-fn chat_ok(input: &[Value], store: &ThoughtSignatureStore) -> Result<(), String> {
+fn chat_ok(input: &[Value], store: &ThoughtSignatureStore) -> Result<Value, String> {
     let v = built(
         input,
         ApiDialect::OpenaiChat,
@@ -198,7 +212,7 @@ fn chat_ok(input: &[Value], store: &ThoughtSignatureStore) -> Result<(), String>
             return Err(format!("tool_calls not answered directly: {v}"));
         }
     }
-    Ok(())
+    Ok(v)
 }
 
 #[derive(Default, Debug)]
@@ -210,6 +224,11 @@ struct Counts {
     /// Inputs with the image that fail while the image-free one passes.
     with_image: usize,
     invalid: [usize; 2],
+    /// Inputs with a tool output's image (one per `function_call_output`).
+    lifted: usize,
+    /// Of those, the ones whose build fails or lacks the image while the
+    /// image-free one passes.
+    lift_invalid: [usize; 2],
     examples: Vec<String>,
 }
 
@@ -217,9 +236,11 @@ impl Counts {
     fn add(&mut self, o: Counts) {
         self.inputs += o.inputs;
         self.with_image += o.with_image;
+        self.lifted += o.lifted;
         for w in 0..2 {
             self.base_invalid[w] += o.base_invalid[w];
             self.invalid[w] += o.invalid[w];
+            self.lift_invalid[w] += o.lift_invalid[w];
         }
         self.examples.extend(o.examples);
         self.examples.truncate(8);
@@ -265,6 +286,31 @@ fn sweep_from(first: Tok, alphabet: &[Tok], max_len: usize) -> Counts {
                     }
                 }
             }
+            // A tool output's image, lifted: each `function_call_output`
+            // in turn holds one. It must reach the wire, never between an
+            // assistant turn's calls and their results.
+            for (pos, t) in seq.iter().enumerate() {
+                if !matches!(t, Tok::Fco1 | Tok::Fco2) {
+                    continue;
+                }
+                let mut with = items.clone();
+                with[pos]["output"] = output_with_image();
+                c.lifted += 1;
+                for (w, f) in checks.iter().enumerate() {
+                    if !base[w] {
+                        continue;
+                    }
+                    let err = match f(&with, &store) {
+                        Ok(v) if v.to_string().contains(LIFTED) => continue,
+                        Ok(v) => format!("the image was dropped: {v}"),
+                        Err(e) => e,
+                    };
+                    c.lift_invalid[w] += 1;
+                    if c.examples.len() < 8 {
+                        c.examples.push(format!("{seq:?} image in output {pos}: {err}"));
+                    }
+                }
+            }
             let mut k = 0;
             while k < digits.len() {
                 digits[k] += 1;
@@ -295,14 +341,18 @@ fn sweep(alphabet: &[Tok], max_len: usize) -> Counts {
         total.add(p);
     }
     println!(
-        "inputs {} (+{} with an image) · base invalid anthropic {} chat {} · \
-         invalid anthropic {} chat {}",
+        "inputs {} (+{} with an image, +{} with a tool output's image) · \
+         base invalid anthropic {} chat {} · invalid anthropic {} chat {} · \
+         lifted invalid anthropic {} chat {}",
         total.inputs,
         total.with_image,
+        total.lifted,
         total.base_invalid[0],
         total.base_invalid[1],
         total.invalid[0],
         total.invalid[1],
+        total.lift_invalid[0],
+        total.lift_invalid[1],
     );
     total
 }
@@ -312,6 +362,8 @@ fn sweep(alphabet: &[Tok], max_len: usize) -> Counts {
 fn an_image_never_breaks_a_tool_turn_on_the_wire() {
     let c = sweep(COMMITTED, 5);
     assert_eq!(c.invalid, [0, 0], "{:#?}", c.examples);
+    assert!(c.lifted > 0);
+    assert_eq!(c.lift_invalid, [0, 0], "{:#?}", c.examples);
 }
 
 /// The full sweep: the whole alphabet, up to seven items plus the image
@@ -321,4 +373,5 @@ fn an_image_never_breaks_a_tool_turn_on_the_wire() {
 fn an_image_never_breaks_a_tool_turn_on_the_wire_up_to_seven() {
     let c = sweep(ALPHABET, 7);
     assert_eq!(c.invalid, [0, 0], "{:#?}", c.examples);
+    assert_eq!(c.lift_invalid, [0, 0], "{:#?}", c.examples);
 }

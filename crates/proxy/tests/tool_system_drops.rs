@@ -1,0 +1,674 @@
+//! N3 silent drops (folded): images in tool results are lifted to user
+//! images placed after their turn's tool results (R1), system images are
+//! passthrough only on every wire (R2), every content array a parser
+//! flattens to text has a default-deny allow-list (R3), and a non-string
+//! Responses `instructions` is leading `developer` content, Codex HTTP
+//! OAuth included (R4). Dialect-level tests on the public API, so they
+//! run unchanged against the code before the change (where each fails).
+
+use pill_router_core::{ApiDialect, Modality, ModalitySet};
+use pill_router_proxy::canonical::{ContentPart, ImageSource};
+use pill_router_proxy::dialect::{build_request, parse_request, scan_media};
+use pill_router_proxy::oauth::normalize_codex_responses_body;
+use pill_router_proxy::prefetch::{ImageFetcher, PrefetchError};
+use serde_json::{Value, json};
+
+const PDF: &str = "JVBERi0xLjcK"; // "%PDF-1.7\n"
+
+fn chat(part: Value) -> Value {
+    json!({"model": "m", "messages": [{"role": "user", "content": [
+        {"type": "text", "text": "q"}, part
+    ]}]})
+}
+
+fn anthropic(block: Value) -> Value {
+    json!({"model": "m", "max_tokens": 10, "messages": [{"role": "user", "content": [
+        {"type": "text", "text": "q"}, block
+    ]}]})
+}
+
+
+/// An image's base64.
+const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAE=";
+const PNG2: &str = "iVBORw0KGgoAAAANSUhEUgAAAAI=";
+
+fn png_url(data: &str) -> String {
+    format!("data:image/png;base64,{data}")
+}
+
+fn png(data: &str) -> ContentPart {
+    ContentPart::Image {
+        source: ImageSource::Base64 {
+            media_type: "image/png".into(),
+            data: data.into(),
+        },
+    }
+}
+
+fn tool_result(id: &str, text: &str) -> ContentPart {
+    ContentPart::ToolResult {
+        tool_use_id: id.into(),
+        content: text.into(),
+        is_error: false,
+    }
+}
+
+fn text(t: &str) -> ContentPart {
+    ContentPart::Text { text: t.into() }
+}
+
+/// The blocks of an Anthropic build's last message.
+fn last_blocks(built: &Value) -> Vec<Value> {
+    built["messages"].as_array().unwrap().last().unwrap()["content"]
+        .as_array()
+        .unwrap()
+        .clone()
+}
+
+/// T1 (R1, A5, A8): a Responses `function_call_output` whose `output`
+/// holds an `input_image` is lifted to a user image right after the
+/// turn's tool results, in source order and before the turn's other
+/// parts; the tool result keeps its text and the router adds no words.
+/// Built for Anthropic (`tool_result`, then `image`), chat (`tool`
+/// messages, then a `user` message) and Gemini (`functionResponse`,
+/// then `inlineData`). With two parallel calls they stay one assistant
+/// turn and the Anthropic blocks are `[tool_result, tool_result,
+/// image]`. Before, the image was dropped with no mark.
+#[test]
+fn responses_tool_output_images_are_lifted_after_the_tool_results() {
+        use ApiDialect::{
+        AnthropicMessages as A, GeminiNative as G, OpenaiChat as C, OpenaiResponses as R,
+    };
+    let image = |d: &str| json!({"type": "input_image", "image_url": png_url(d)});
+    let call = |id: &str| {
+        json!({"type": "function_call", "call_id": id, "name": "view_image", "arguments": "{}"})
+    };
+    let body = json!({"model": "m", "input": [
+        {"role": "user", "content": "look"},
+        call("c1"),
+        {"type": "function_call_output", "call_id": "c1",
+         "output": [{"type": "input_text", "text": "seen"}, image(PNG)]},
+        {"role": "user", "content": "next"}]});
+    let shape = scan_media(R, &body);
+    assert!(!shape.passthrough_only() && !shape.wire_items, "{shape:?}");
+    assert_eq!(shape.kinds, ModalitySet::of(&[Modality::Image]));
+    let req = parse_request(R, &body).unwrap();
+    assert_eq!(
+        req.messages.last().unwrap().content,
+        [tool_result("c1", "seen"), png(PNG), text("next")]
+    );
+    let built = build_request(A, &req, "m").unwrap();
+    let blocks = last_blocks(&built);
+    assert_eq!(
+        blocks[0],
+        json!({"type": "tool_result", "tool_use_id": "c1", "content": "seen", "is_error": false}),
+        "{built}"
+    );
+    assert_eq!(
+        blocks[1],
+        json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": PNG}}),
+        "{built}"
+    );
+    assert_eq!(blocks[2], json!({"type": "text", "text": "next"}), "{built}");
+    let built = build_request(C, &req, "m").unwrap();
+    let msgs = built["messages"].as_array().unwrap();
+    let n = msgs.len();
+    assert_eq!(
+        msgs[n - 2],
+        json!({"role": "tool", "tool_call_id": "c1", "content": "seen"}),
+        "{built}"
+    );
+    assert_eq!(msgs[n - 1]["role"], "user", "{built}");
+    assert_eq!(
+        msgs[n - 1]["content"][0],
+        json!({"type": "image_url", "image_url": {"url": png_url(PNG)}}),
+        "{built}"
+    );
+    assert_eq!(msgs[n - 1]["content"][1]["text"], "next", "{built}");
+    let built = build_request(G, &req, "m").unwrap();
+    let parts = built["contents"].as_array().unwrap().last().unwrap()["parts"].clone();
+    assert!(parts[0].get("functionResponse").is_some(), "{built}");
+    assert_eq!(
+        parts[1],
+        json!({"inlineData": {"mimeType": "image/png", "data": PNG}}),
+        "{built}"
+    );
+    assert_eq!(parts[2]["text"], "next", "{built}");
+
+    // Two parallel calls, an image in each output: the calls stay one
+    // assistant turn, the results lead the next user turn, and the
+    // images follow in source order (the only link from an image to its
+    // call).
+    let body = json!({"model": "m", "input": [
+        {"role": "user", "content": "look"},
+        call("c1"), call("c2"),
+        {"type": "function_call_output", "call_id": "c1", "output": [image(PNG)]},
+        {"type": "function_call_output", "call_id": "c2",
+         "output": [{"type": "input_text", "text": "two"}, image(PNG2)]}]});
+    let req = parse_request(R, &body).unwrap();
+    let last = req.messages.last().unwrap();
+    assert_eq!(
+        last.content[..2],
+        [tool_result("c1", ""), tool_result("c2", "two")],
+        "{last:?}"
+    );
+    let built = build_request(A, &req, "m").unwrap();
+    let msgs = built["messages"].as_array().unwrap();
+    let uses = msgs[msgs.len() - 2]["content"].as_array().unwrap();
+    let kinds: Vec<_> = uses.iter().map(|b| b["type"].as_str().unwrap()).collect();
+    assert_eq!(kinds, ["tool_use", "tool_use"], "{built}");
+    let blocks = last_blocks(&built);
+    let kinds: Vec<_> = blocks.iter().map(|b| b["type"].as_str().unwrap()).collect();
+    assert_eq!(
+        kinds,
+        ["tool_result", "tool_result", "image", "image"],
+        "{built}"
+    );
+    assert_eq!(blocks[2]["source"]["data"], PNG, "{built}");
+    assert_eq!(blocks[3]["source"]["data"], PNG2, "{built}");
+
+    // One parallel output with an image: `[tool_result, tool_result,
+    // image]`.
+    let body = json!({"model": "m", "input": [
+        {"role": "user", "content": "look"},
+        call("c1"), call("c2"),
+        {"type": "function_call_output", "call_id": "c1", "output": [image(PNG)]},
+        {"type": "function_call_output", "call_id": "c2", "output": "ok"}]});
+    let built = build_request(A, &parse_request(R, &body).unwrap(), "m").unwrap();
+    let kinds: Vec<_> = last_blocks(&built)
+        .iter()
+        .map(|b| b["type"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(kinds, ["tool_result", "tool_result", "image"], "{built}");
+
+    // An image by file id is not lifted: opaque, passthrough only.
+    let body = json!({"model": "m", "input": [
+        {"role": "user", "content": "look"}, call("c1"),
+        {"type": "function_call_output", "call_id": "c1",
+         "output": [{"type": "input_image", "file_id": "file-i"}]}]});
+    let shape = scan_media(R, &body);
+    assert!(shape.opaque && shape.passthrough_only(), "{shape:?}");
+    let req = parse_request(R, &body).unwrap();
+    assert!(
+        req.messages
+            .iter()
+            .flat_map(|m| &m.content)
+            .all(|p| !matches!(p, ContentPart::Image { .. })),
+        "{req:?}"
+    );
+}
+
+/// T2 (R1): a chat `tool` message's `image_url` is lifted after the
+/// run of tool messages and carried by the Anthropic and Responses
+/// builds. Before, it was dropped with no mark.
+#[test]
+fn chat_tool_images_are_lifted_after_the_tool_messages() {
+        use ApiDialect::{AnthropicMessages as A, OpenaiChat as C, OpenaiResponses as R};
+    let body = json!({"model": "m", "messages": [
+        {"role": "user", "content": "look"},
+        {"role": "assistant", "content": null, "tool_calls": [
+            {"id": "t1", "type": "function", "function": {"name": "f", "arguments": "{}"}},
+            {"id": "t2", "type": "function", "function": {"name": "f", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "t1", "content": [
+            {"type": "text", "text": "seen"},
+            {"type": "image_url", "image_url": {"url": png_url(PNG)}}]},
+        {"role": "system", "content": "between"},
+        {"role": "tool", "tool_call_id": "t2", "content": "ok"},
+        {"role": "user", "content": "next"}]});
+    let shape = scan_media(C, &body);
+    assert!(!shape.passthrough_only() && !shape.wire_items, "{shape:?}");
+    let req = parse_request(C, &body).unwrap();
+    assert_eq!(
+        req.messages.last().unwrap().content,
+        [
+            tool_result("t1", "seen"),
+            tool_result("t2", "ok"),
+            png(PNG),
+            text("next")
+        ]
+    );
+    let built = build_request(A, &req, "m").unwrap();
+    let kinds: Vec<_> = last_blocks(&built)
+        .iter()
+        .map(|b| b["type"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(kinds, ["tool_result", "tool_result", "image", "text"], "{built}");
+    assert_eq!(last_blocks(&built)[2]["source"]["data"], PNG, "{built}");
+    let built = build_request(R, &req, "m").unwrap();
+    let input = built["input"].as_array().unwrap();
+    let n = input.len();
+    assert_eq!(input[n - 3]["type"], "function_call_output", "{built}");
+    assert_eq!(input[n - 2]["type"], "function_call_output", "{built}");
+    assert_eq!(
+        input[n - 1]["content"][0],
+        json!({"type": "input_image", "image_url": png_url(PNG)}),
+        "{built}"
+    );
+    // A tool run at the end of the request: the image still follows.
+    let body = json!({"model": "m", "messages": [
+        {"role": "user", "content": "look"},
+        {"role": "assistant", "content": null, "tool_calls": [
+            {"id": "t1", "type": "function", "function": {"name": "f", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "t1", "content": [
+            {"type": "image_url", "image_url": {"url": png_url(PNG)}}]}]});
+    let req = parse_request(C, &body).unwrap();
+    assert_eq!(
+        req.messages.last().unwrap().content,
+        [tool_result("t1", ""), png(PNG)]
+    );
+}
+
+/// T3 (R1, A5): an Anthropic `tool_result`'s `image` (base64 or URL) is
+/// lifted: `[tool_result(image), tool_result, text]` is `[result,
+/// result, image, text]`, and the chat build sends the `tool` messages,
+/// then a `user` message with the image. An image with a `file`
+/// source is not lifted (opaque). Before, the image was dropped.
+#[test]
+fn anthropic_tool_result_images_are_lifted_after_the_run() {
+        use ApiDialect::{AnthropicMessages as A, OpenaiChat as C};
+    let b64 = json!({"type": "image",
+        "source": {"type": "base64", "media_type": "image/png", "data": PNG}});
+    let url = json!({"type": "image", "source": {"type": "url", "url": "https://x/a.png"}});
+    let body = json!({"model": "m", "max_tokens": 10, "messages": [
+        {"role": "user", "content": "look"},
+        {"role": "assistant", "content": [
+            {"type": "tool_use", "id": "t1", "name": "f", "input": {}},
+            {"type": "tool_use", "id": "t2", "name": "f", "input": {}}]},
+        {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "t1",
+             "content": [b64, {"type": "text", "text": "seen"}, url]},
+            {"type": "tool_result", "tool_use_id": "t2", "content": "ok"},
+            {"type": "text", "text": "next"}]}]});
+    let shape = scan_media(A, &body);
+    assert!(!shape.passthrough_only() && !shape.wire_items, "{shape:?}");
+    let req = parse_request(A, &body).unwrap();
+    assert_eq!(
+        req.messages.last().unwrap().content,
+        [
+            tool_result("t1", "seen"),
+            tool_result("t2", "ok"),
+            png(PNG),
+            ContentPart::Image {
+                source: ImageSource::Url {
+                    url: "https://x/a.png".into()
+                }
+            },
+            text("next")
+        ]
+    );
+    let built = build_request(C, &req, "m").unwrap();
+    let msgs = built["messages"].as_array().unwrap();
+    let n = msgs.len();
+    assert_eq!(
+        msgs[n - 3],
+        json!({"role": "tool", "tool_call_id": "t1", "content": "seen"})
+    );
+    assert_eq!(
+        msgs[n - 2],
+        json!({"role": "tool", "tool_call_id": "t2", "content": "ok"})
+    );
+    assert_eq!(
+        msgs[n - 1],
+        json!({"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": png_url(PNG)}},
+            {"type": "image_url", "image_url": {"url": "https://x/a.png"}},
+            {"type": "text", "text": "next"}]}),
+        "{built}"
+    );
+    // An image by file id: opaque, never lifted.
+    let body = json!({"model": "m", "max_tokens": 10, "messages": [
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1",
+            "content": [{"type": "image", "source": {"type": "file", "file_id": "f"}}]}]}]});
+    assert!(scan_media(A, &body).opaque);
+    let req = parse_request(A, &body).unwrap();
+    assert_eq!(req.messages[0].content, [tool_result("t1", "")]);
+}
+
+/// T4 (R2): a chat `system` / `developer` `image_url` and an Anthropic
+/// `system` `image` mark `MediaShape::system_images`: passthrough
+/// only, since the canonical system is text only. Still image media.
+#[test]
+fn chat_and_anthropic_system_images_are_passthrough_only() {
+        use ApiDialect::{AnthropicMessages as A, OpenaiChat as C};
+    let image = ModalitySet::of(&[Modality::Image]);
+    let mut rows = Vec::new();
+    for role in ["system", "developer"] {
+        rows.push((
+            C,
+            json!({"model": "m", "messages": [
+                {"role": role, "content": [{"type": "text", "text": "be brief"},
+                    {"type": "image_url", "image_url": {"url": png_url(PNG)}}]},
+                {"role": "user", "content": "q"}]}),
+        ));
+    }
+    rows.push((
+        A,
+        json!({"model": "m", "max_tokens": 10, "system": [
+            {"type": "text", "text": "be brief"},
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": PNG}}],
+            "messages": [{"role": "user", "content": "q"}]}),
+    ));
+    for (wire, body) in rows {
+        let got = scan_media(wire, &body);
+        assert!(got.system_images && got.passthrough_only(), "{body}");
+        assert!(!got.wire_items && !got.opaque, "{body}");
+        assert_eq!(got.kinds, image, "{body}");
+        let req = parse_request(wire, &body).unwrap();
+        assert_eq!(req.system.as_deref(), Some("be brief"), "{body}");
+    }
+    // A user image is not marked.
+    let got = scan_media(C, &chat(json!({"type": "image_url",
+        "image_url": {"url": png_url(PNG)}})));
+    assert!(!got.system_images && !got.passthrough_only());
+}
+
+/// T5 (R3): a part off the allow-list in content a parser flattens to
+/// text marks `MediaShape::wire_items`: chat `tool` / `system` /
+/// `developer` content (`refusal`, an unknown type, a non-string
+/// type), an Anthropic `tool_result` (`search_result`, whose words are
+/// not in a top-level `text`) and the Anthropic `system` (an unknown
+/// block). Type-less parts, bare strings and string content are not;
+/// user content is out of scope.
+#[test]
+fn unknown_flattened_parts_are_passthrough_only() {
+        use ApiDialect::{AnthropicMessages as A, OpenaiChat as C};
+    let calls = json!({"role": "assistant", "content": null, "tool_calls": [
+        {"id": "t1", "type": "function", "function": {"name": "f", "arguments": "{}"}}]});
+    let chat_at = |role: &str, content: Value| {
+        if role == "tool" {
+            json!({"model": "m", "messages": [{"role": "user", "content": "q"}, calls,
+                {"role": "tool", "tool_call_id": "t1", "content": content}]})
+        } else {
+            json!({"model": "m", "messages": [{"role": role, "content": content},
+                {"role": "user", "content": "q"}]})
+        }
+    };
+    let anth_tool = |content: Value| {
+        json!({"model": "m", "max_tokens": 10, "messages": [
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "f", "input": {}}]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "t1", "content": content}]}]})
+    };
+    let anth_system = |system: Value| {
+        json!({"model": "m", "max_tokens": 10, "system": system,
+            "messages": [{"role": "user", "content": "q"}]})
+    };
+    let mut marked = Vec::new();
+    let mut unmarked = Vec::new();
+    for role in ["tool", "system", "developer"] {
+        for part in [
+            json!({"type": "refusal", "refusal": "no"}),
+            json!({"type": "future_part", "data": 1}),
+            json!({"type": 7, "text": "x"}),
+            json!({"type": ["text"], "text": "x"}),
+        ] {
+            marked.push((C, chat_at(role, json!([{"type": "text", "text": "a"}, part]))));
+        }
+        for content in [
+            json!("plain"),
+            json!(null),
+            json!(["bare"]),
+            json!([{"text": "type-less"}]),
+            json!([{"type": null, "text": "null type"}]),
+            json!([{"type": "text", "text": "a"},
+                {"type": "file", "file": {"file_data": format!("data:application/pdf;base64,{PDF}")}}]),
+        ] {
+            unmarked.push((C, chat_at(role, content)));
+        }
+    }
+    // Chat user content: out of scope.
+    unmarked.push((C, chat(json!({"type": "future_part"}))));
+    for part in [
+        json!({"type": "search_result", "source": "s", "title": "t",
+            "content": [{"type": "text", "text": "found"}]}),
+        json!({"type": "tool_reference", "tool_name": "x"}),
+        json!({"type": "tool_result", "tool_use_id": "t0", "content": "inner"}),
+        json!({"type": 7}),
+    ] {
+        marked.push((A, anth_tool(json!([{"type": "text", "text": "a"}, part]))));
+    }
+    marked.push((
+        A,
+        anth_system(json!([{"type": "text", "text": "a"}, {"type": "future_block"}])),
+    ));
+    for content in [
+        json!("plain"),
+        json!([{"type": "text", "text": "a"}]),
+        json!([{"text": "type-less"}]),
+        json!([{"type": "document", "source": {"type": "base64",
+            "media_type": "application/pdf", "data": PDF}}]),
+    ] {
+        unmarked.push((A, anth_tool(content.clone())));
+        unmarked.push((A, anth_system(content)));
+    }
+    // Anthropic message-level blocks: out of scope.
+    unmarked.push((A, anthropic(json!({"type": "future_block"}))));
+    for (wire, body) in marked {
+        let got = scan_media(wire, &body);
+        assert!(got.wire_items && got.passthrough_only(), "{body}");
+        assert!(!got.state && !got.state_items, "{body}");
+    }
+    for (wire, body) in unmarked {
+        assert!(!scan_media(wire, &body).wire_items, "{body}");
+    }
+}
+
+/// T6 (R4): a non-string Responses `instructions` is leading
+/// `developer` content. An array of a message item, text parts and a
+/// bare string gives the full system text, ahead of the system text
+/// from `input`; an object is a one-element array. An image in it marks
+/// `MediaShape::system_images`; an `input_file` is nested; an unknown
+/// part, a `function_call` item, any other element and a scalar
+/// `instructions` mark `MediaShape::wire_items`. Before, the parse
+/// dropped it whole.
+#[test]
+fn non_string_instructions_are_leading_developer_content() {
+        use ApiDialect::OpenaiResponses as R;
+    let with = |instructions: Value| {
+        json!({"model": "m", "instructions": instructions, "input": [
+            {"role": "developer", "content": "from input"},
+            {"role": "user", "content": "q"}]})
+    };
+    let body = with(json!([
+        {"type": "message", "role": "developer", "content": [
+            {"type": "input_text", "text": "A"}, {"type": "refusal", "refusal": "B"}]},
+        {"type": "input_text", "text": "C"},
+        "D",
+        {"role": "system", "content": "E"},
+        {"text": "F"}]));
+    let req = parse_request(R, &body).unwrap();
+    assert_eq!(
+        req.system.as_deref(),
+        Some("A\nB\nC\nD\nE\nF\n\nfrom input")
+    );
+    let got = scan_media(R, &body);
+    assert!(got.is_empty() && !got.wire_items, "{got:?}");
+    // An object: one element.
+    for (obj, want) in [
+        (json!({"type": "input_text", "text": "X"}), "X"),
+        (json!({"type": "message", "role": "developer", "content": "Y"}), "Y"),
+    ] {
+        let body = with(obj);
+        let req = parse_request(R, &body).unwrap();
+        assert_eq!(
+            req.system.as_deref(),
+            Some(format!("{want}\n\nfrom input").as_str())
+        );
+        assert!(scan_media(R, &body).is_empty(), "{body}");
+    }
+    // An image: system_images, at the top level or in a message item.
+    let image = json!({"type": "input_image", "image_url": png_url(PNG)});
+    for instructions in [
+        json!([{"type": "input_text", "text": "A"}, image]),
+        json!({"type": "message", "role": "developer", "content": [image]}),
+        image.clone(),
+    ] {
+        let body = with(instructions);
+        let got = scan_media(R, &body);
+        assert!(got.system_images && got.passthrough_only(), "{body}");
+        assert!(!got.wire_items, "{body}");
+        assert_eq!(got.kinds, ModalitySet::of(&[Modality::Image]), "{body}");
+    }
+    // A file: nested, passthrough only by its kind.
+    let body = with(json!([{"type": "input_file",
+        "file_data": format!("data:application/pdf;base64,{PDF}"), "filename": "a.pdf"}]));
+    let got = scan_media(R, &body);
+    assert_eq!(got.nested, ModalitySet::of(&[Modality::Pdf]));
+    assert!(got.passthrough_only() && !got.wire_items && !got.system_images);
+    // Unknown parts, items and values, and scalars: wire items.
+    for instructions in [
+        json!([{"type": "input_text", "text": "A"}, {"type": "future_part"}]),
+        json!([{"type": "function_call", "call_id": "c", "name": "f", "arguments": "{}"}]),
+        json!([{"type": "message", "role": "developer",
+            "content": [{"type": "output_audio", "data": "x"}]}]),
+        json!([7]),
+        json!([true]),
+        json!([{"type": 7, "text": "x"}]),
+        json!([{"secret": "x"}]),
+        json!({"type": "custom_tool_call", "call_id": "c", "name": "f", "input": "x"}),
+        json!(3),
+        json!(false),
+    ] {
+        let body = with(instructions);
+        let got = scan_media(R, &body);
+        assert!(got.wire_items && got.passthrough_only(), "{body}");
+        assert!(!got.state && !got.state_items, "{body}");
+    }
+    // A string, null or missing one: unchanged.
+    for instructions in [json!("S"), json!(null)] {
+        let body = with(instructions.clone());
+        assert!(scan_media(R, &body).is_empty(), "{body}");
+        let req = parse_request(R, &body).unwrap();
+        let want = if instructions.is_null() {
+            "from input".to_string()
+        } else {
+            "S\n\nfrom input".to_string()
+        };
+        assert_eq!(req.system.as_deref(), Some(want.as_str()));
+    }
+}
+
+/// T6 (R4, A1-A4): an array or object `instructions` becomes its full
+/// text by the parser's rule (a message item's text included; before,
+/// it was ""), and every element that is not a text part or a bare
+/// string is prepended to `input` in source order, so nothing is
+/// dropped: each run of consecutive non-text content parts as one
+/// `developer` message, a message item or any other item or value (an
+/// unknown part type included) as sent. The
+/// prepend follows the string-to-array conversion of `input`, and a
+/// missing or null `input` becomes the prepended items.
+#[test]
+fn codex_structured_instructions_keep_their_non_text_elements() {
+    let img = json!({"type": "input_image", "image_url": "data:image/png;base64,iVBORw0KGgo="});
+    let file = json!({"type": "input_file", "file_id": "file-1"});
+    let audio = json!({"type": "input_audio", "input_audio": {"data": "UklG", "format": "wav"}});
+    let future = json!({"type": "future_part", "x": 1});
+    let msg = json!({"type": "message", "role": "developer",
+        "content": [{"type": "input_text", "text": "M"}, img]});
+    let call = json!({"type": "function_call", "call_id": "c", "name": "f", "arguments": "{}"});
+    let instructions = json!([
+        {"type": "input_text", "text": "A"},
+        img, file,
+        "B",
+        audio,
+        msg,
+        future,
+        call,
+        {"type": "refusal", "refusal": "R"},
+        7
+    ]);
+    let user = json!({"type": "message", "role": "user",
+        "content": [{"type": "input_text", "text": "x"}]});
+    let developer =
+        |parts: Value| json!({"type": "message", "role": "developer", "content": parts});
+    let leading = vec![
+        developer(json!([img, file, audio])),
+        msg.clone(),
+        // A part type off the allow-list is no known part: as sent.
+        future.clone(),
+        call.clone(),
+        json!(7),
+    ];
+    for (input, want_input) in [
+        (Some(json!("x")), {
+            let mut v = leading.clone();
+            v.push(user.clone());
+            Value::Array(v)
+        }),
+        (
+            Some(json!([user.clone()])),
+            Value::Array(leading.iter().cloned().chain([user.clone()]).collect()),
+        ),
+        (None, Value::Array(leading.clone())),
+        (Some(json!(null)), Value::Array(leading.clone())),
+        // Any other non-array `input` is left as is.
+        (Some(json!(5)), json!(5)),
+    ] {
+        let mut b = json!({"model": "m", "instructions": instructions});
+        if let Some(i) = &input {
+            b["input"] = i.clone();
+        }
+        normalize_codex_responses_body(&mut b);
+        assert_eq!(b["instructions"], "A\nB\nM\nR", "{input:?}");
+        assert_eq!(b["input"], want_input, "{input:?}");
+    }
+    // An object is a one-element array.
+    let mut b = json!({"model": "m", "input": "x", "instructions": img});
+    normalize_codex_responses_body(&mut b);
+    assert_eq!(b["instructions"], "");
+    assert_eq!(b["input"][0], developer(json!([img])));
+    assert_eq!(b["input"][1], user);
+    let mut b = json!({"model": "m", "input": "x", "instructions": msg});
+    normalize_codex_responses_body(&mut b);
+    assert_eq!(b["instructions"], "M");
+    assert_eq!(b["input"][0], msg);
+    // Text only (parts, bare strings, a type-less part): nothing is
+    // prepended.
+    let mut b = json!({"model": "m", "input": "x", "instructions": [
+        {"type": "input_text", "text": "A"}, "B", {"text": "C"},
+        {"type": "output_text", "text": "D"}, {"type": "text", "text": "E"}]});
+    normalize_codex_responses_body(&mut b);
+    assert_eq!(b["instructions"], "A\nB\nC\nD\nE");
+    assert_eq!(b["input"], json!([user]));
+}
+
+/// A7: an image lifted from a tool result is a top-level canonical
+/// image, so the prefetch walker (`CanonicalRequest::indexed_images_mut`)
+/// reaches it and its remote URL goes through the SSRF check: a
+/// loopback or link-local one is refused before any network access, on
+/// every client wire.
+#[tokio::test]
+async fn a_lifted_tool_result_image_url_goes_through_the_ssrf_check() {
+    let f = ImageFetcher::default();
+    for url in ["http://127.0.0.1:9/a.png", "http://169.254.169.254/a.png"] {
+        for (client, body) in [
+            (
+                ApiDialect::OpenaiResponses,
+                json!({"model": "m", "input": [
+                    {"type": "function_call", "call_id": "c1", "name": "f", "arguments": "{}"},
+                    {"type": "function_call_output", "call_id": "c1",
+                     "output": [{"type": "input_image", "image_url": url}]}]}),
+            ),
+            (
+                ApiDialect::OpenaiChat,
+                json!({"model": "m", "messages": [
+                    {"role": "tool", "tool_call_id": "c1",
+                     "content": [{"type": "image_url", "image_url": {"url": url}}]}]}),
+            ),
+            (
+                ApiDialect::AnthropicMessages,
+                json!({"model": "m", "messages": [{"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "c1",
+                     "content": [{"type": "image", "source": {"type": "url", "url": url}}]}]}]}),
+            ),
+        ] {
+            let mut req = parse_request(client, &body).unwrap();
+            assert_eq!(req.indexed_images_mut().count(), 1, "{client:?}");
+            let r = f.inline_images(&mut req).await;
+            assert!(
+                matches!(r, Err(PrefetchError::PrivateAddress(_))),
+                "{client:?} {url}: {r:?}"
+            );
+        }
+    }
+}

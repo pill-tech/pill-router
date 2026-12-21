@@ -48,29 +48,44 @@ pub fn parse_request(body: &Value) -> Result<CanonicalRequest, String> {
         .to_string();
     let mut system: Vec<String> = Vec::new();
     let mut messages: Vec<CanonMessage> = Vec::new();
+    // Images lifted from `tool` messages, held until the run of tool
+    // messages ends and placed after it, in source order, in the same user
+    // turn (with parallel calls, N images follow N results, and that order
+    // is the only link from an image to its call). A `system` /
+    // `developer` message adds no part and never places them.
+    let mut held: Vec<ContentPart> = Vec::new();
     for m in obj
         .get("messages")
         .and_then(Value::as_array)
         .ok_or("missing `messages`")?
     {
         let role = m.get("role").and_then(Value::as_str).unwrap_or("user");
+        if !matches!(role, "system" | "developer" | "tool") {
+            for p in held.drain(..) {
+                push_part(&mut messages, Role::User, p);
+            }
+        }
         match role {
             "system" | "developer" => {
                 system.push(flatten_text(m.get("content").unwrap_or(&Value::Null)))
             }
-            "tool" => push_part(
-                &mut messages,
-                Role::User,
-                ContentPart::ToolResult {
-                    tool_use_id: m
-                        .get("tool_call_id")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_string(),
-                    content: flatten_text(m.get("content").unwrap_or(&Value::Null)),
-                    is_error: false,
-                },
-            ),
+            "tool" => {
+                let content = m.get("content").unwrap_or(&Value::Null);
+                push_part(
+                    &mut messages,
+                    Role::User,
+                    ContentPart::ToolResult {
+                        tool_use_id: m
+                            .get("tool_call_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string(),
+                        content: flatten_text(content),
+                        is_error: false,
+                    },
+                );
+                held.extend(tool_images(content));
+            }
             _ => {
                 let r = if role == "assistant" {
                     Role::Assistant
@@ -159,6 +174,9 @@ pub fn parse_request(body: &Value) -> Result<CanonicalRequest, String> {
             }
         }
     }
+    for p in held {
+        push_part(&mut messages, Role::User, p);
+    }
     let tools = obj
         .get("tools")
         .and_then(Value::as_array)
@@ -205,6 +223,21 @@ pub fn parse_request(body: &Value) -> Result<CanonicalRequest, String> {
         extra,
         origin: None,
     })
+}
+
+/// The images of a `tool` message's `content` array, lifted to canonical
+/// user images (the tool result keeps its text, which may be empty; the
+/// router adds no words): each `image_url` part, in order. The parser
+/// places them after the run of tool messages.
+fn tool_images(content: &Value) -> impl Iterator<Item = ContentPart> + '_ {
+    content
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|p| p.get("type").and_then(Value::as_str) == Some("image_url"))
+        .map(|p| ContentPart::Image {
+            source: ImageSource::from_url(super::url_of(p.get("image_url")).unwrap_or_default()),
+        })
 }
 
 pub fn build_request(

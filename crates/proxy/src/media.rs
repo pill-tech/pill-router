@@ -299,16 +299,35 @@ fn named_kind(missing: MediaSet) -> &'static str {
 }
 
 /// What the 400 calls input items with no canonical form
-/// ([`MediaShape::wire_items`]).
+/// ([`MediaShape::wire_items`]) from a Responses client.
 pub(crate) const WIRE_ITEMS_NOUN: &str = "Responses-only input items";
 
 /// What the 400 calls tool definitions with no canonical form
-/// ([`MediaShape::wire_tools`]).
+/// ([`MediaShape::wire_tools`]), set only by a Responses client.
 pub(crate) const WIRE_TOOLS_NOUN: &str = "Responses-only tools";
 
 /// What the 400 calls both ([`MediaShape::wire_items`] and
-/// [`MediaShape::wire_tools`]).
+/// [`MediaShape::wire_tools`]); only a Responses client sets the tools.
 pub(crate) const WIRE_ITEMS_AND_TOOLS_NOUN: &str = "Responses-only input items and tools";
+
+/// What the 400 calls content parts with no canonical form
+/// ([`MediaShape::wire_items`]) from a chat client.
+pub(crate) const CHAT_WIRE_ITEMS_NOUN: &str = "Chat-only content parts";
+
+/// What the 400 calls content blocks with no canonical form
+/// ([`MediaShape::wire_items`]) from an Anthropic client.
+pub(crate) const ANTHROPIC_WIRE_ITEMS_NOUN: &str = "Anthropic-only content parts";
+
+/// What the 400 calls a `client`-dialect request's content with no
+/// canonical form ([`MediaShape::wire_items`]): the noun follows the
+/// client's wire. Gemini clients set no such mark.
+pub(crate) fn wire_items_noun(client: ApiDialect) -> &'static str {
+    match client {
+        ApiDialect::OpenaiChat => CHAT_WIRE_ITEMS_NOUN,
+        ApiDialect::AnthropicMessages => ANTHROPIC_WIRE_ITEMS_NOUN,
+        ApiDialect::OpenaiResponses | ApiDialect::GeminiNative => WIRE_ITEMS_NOUN,
+    }
+}
 
 /// Whether some target of `keys` refuses the request's reasoning item by
 /// `id` ([`MediaShape::reasoning_ids`], per [`reasoning_ids_ok`]): only
@@ -333,14 +352,17 @@ pub(crate) enum Uncarried {
     Kinds(MediaSet),
     /// The kinds are taken, but no target may get the request's file ids.
     FileRefs,
-    /// The kinds are taken, but no target passes the request's input items
-    /// with no canonical form through ([`MediaShape::wire_items`]).
-    WireItems,
+    /// The kinds are taken, but no target passes the request's content with
+    /// no canonical form through ([`MediaShape::wire_items`]), named by the
+    /// client's wire ([`wire_items_noun`]).
+    WireItems(&'static str),
     /// The kinds are taken, but no target on the client's wire would get
     /// the request's tool definitions with no canonical form
     /// ([`MediaShape::wire_tools`]).
     WireTools,
-    /// [`Self::WireItems`] and [`Self::WireTools`] both.
+    /// [`Self::WireItems`] and [`Self::WireTools`] both. Only a Responses
+    /// client sets [`MediaShape::wire_tools`], so this keeps the Responses
+    /// noun ([`WIRE_ITEMS_AND_TOOLS_NOUN`]).
     WireItemsAndTools,
     /// No target keeps the stored prompt and/or conversation state
     /// ([`responses_only_ok`]; named by
@@ -354,7 +376,7 @@ impl Uncarried {
         match self {
             Uncarried::Kinds(k) => format!("{} input", k.names().join(", ")),
             Uncarried::FileRefs => "file references".into(),
-            Uncarried::WireItems => WIRE_ITEMS_NOUN.into(),
+            Uncarried::WireItems(noun) => (*noun).into(),
             Uncarried::WireTools => WIRE_TOOLS_NOUN.into(),
             Uncarried::WireItemsAndTools => WIRE_ITEMS_AND_TOOLS_NOUN.into(),
             Uncarried::ResponsesOnly(what) => (*what).into(),
@@ -374,7 +396,7 @@ pub(crate) fn unsupported_modality_response(
     let what = match missing {
         Uncarried::Kinds(k) => format!("{} input", named_kind(k)),
         Uncarried::FileRefs => "file references".into(),
-        Uncarried::WireItems => WIRE_ITEMS_NOUN.into(),
+        Uncarried::WireItems(noun) => noun.into(),
         Uncarried::WireTools => WIRE_TOOLS_NOUN.into(),
         Uncarried::WireItemsAndTools => WIRE_ITEMS_AND_TOOLS_NOUN.into(),
         Uncarried::ResponsesOnly(what) => what.into(),
@@ -395,22 +417,23 @@ pub(crate) fn unsupported_modality_response(
 /// takes them all, the kinds some target lacks (each is really missing
 /// where it is asked). When some target takes every kind, the request's
 /// structure is what no target can take: its file references, else its
-/// nested or opaque parts (passthrough only; an image in Responses system
-/// content, [`MediaShape::system_images`], too), named by kind, else its
+/// nested or opaque parts (passthrough only; an image in system content,
+/// [`MediaShape::system_images`], too), named by kind, else its
 /// stored prompt or conversation state (whose keeper is out of service). A
 /// stored prompt or conversation state no target keeps
 /// ([`responses_only_ok`]; a reasoning item by `id` counts as
 /// conversation state when some target refuses it,
 /// [`reasoning_ids_refused`]) is named before any kind, and so are they
-/// with no media kind at all. Input items with no canonical form
-/// ([`MediaShape::wire_items`]) are named where an opaque part is, and so
-/// are tool definitions with none ([`MediaShape::wire_tools`]) when no
-/// target that takes every kind is on the client's wire ([`same_wire`]),
-/// both together as one noun. Tool definitions with none are also named
-/// when their taker on the client's wire is out of service (disabled,
-/// paused by a $0 cap, refusing the model) where the kinds would
-/// otherwise be named, and when the request has no media kind and no
-/// target takes every kind: never an empty kind list.
+/// with no media kind at all. Content with no canonical form
+/// ([`MediaShape::wire_items`]) is named where an opaque part is, by the
+/// client's wire ([`wire_items_noun`]), and so are tool definitions with
+/// none ([`MediaShape::wire_tools`]) when no target that takes every kind
+/// is on the client's wire ([`same_wire`]), both together as one noun.
+/// Tool definitions with none are also named when their taker on the
+/// client's wire is out of service (disabled, paused by a $0 cap, refusing
+/// the model) where the kinds would otherwise be named, and when the
+/// request has no media kind and no target takes every kind: never an
+/// empty kind list.
 pub(crate) fn uncarried(
     cfg: &RouterConfig,
     caps: Option<&PromptCapsBoard>,
@@ -478,7 +501,7 @@ pub(crate) fn uncarried(
         let wire_tools = media.wire_tools && !wire_tools_taken;
         match (media.wire_items, wire_tools) {
             (true, true) => return Uncarried::WireItemsAndTools,
-            (true, false) => return Uncarried::WireItems,
+            (true, false) => return Uncarried::WireItems(wire_items_noun(client)),
             (false, true) => return Uncarried::WireTools,
             (false, false) => {}
         }
@@ -1074,6 +1097,94 @@ target = { kind = "api_provider_pool", providers = ["anth", "anth-inline", "chat
         );
     }
 
+    /// T4 (R2): a chat `system` / `developer` image and an Anthropic
+    /// `system` image reach a same-dialect passthrough target only, and
+    /// with none the 400 names `image input`.
+    #[test]
+    fn chat_and_anthropic_system_images_are_passthrough_only() {
+        let cfg = RouterConfig::parse(CFG).unwrap();
+        let (a, c) = (ApiDialect::AnthropicMessages, ApiDialect::OpenaiChat);
+        let png = "iVBORw0KGgoAAAANSUhEUgAAAAE=";
+        let chat = crate::dialect::scan_media(
+            c,
+            &serde_json::json!({"model": "m", "messages": [
+                {"role": "system", "content": [{"type": "image_url",
+                    "image_url": {"url": format!("data:image/png;base64,{png}")}}]},
+                {"role": "user", "content": "q"}]}),
+        );
+        let anth = crate::dialect::scan_media(
+            a,
+            &serde_json::json!({"model": "m", "max_tokens": 8, "system": [{"type": "image",
+                "source": {"type": "base64", "media_type": "image/png", "data": png}}],
+                "messages": [{"role": "user", "content": "q"}]}),
+        );
+        for img in [chat, anth] {
+            assert!(img.system_images && img.passthrough_only(), "{img:?}");
+            assert_eq!(img.kinds.media(), ModalitySet::of(&[Modality::Image]));
+        }
+        assert!(can_carry(&cfg, None, "m", c, "api:chat", &chat));
+        assert!(!can_carry(&cfg, None, "m", c, "api:anth", &chat));
+        assert!(!can_carry(&cfg, None, "m", c, "api:resp", &chat));
+        assert!(can_carry(&cfg, None, "m", a, "api:anth", &anth));
+        assert!(can_carry(&cfg, None, "m", a, "acct:cc-oauth", &anth));
+        assert!(!can_carry(&cfg, None, "m", a, "api:anth-inline", &anth));
+        assert!(!can_carry(&cfg, None, "m", a, "api:chat", &anth));
+        let cc = cfg.account("cc-oauth").unwrap();
+        assert!(!harness_can_take(&cfg, None, "m", cc, &anth));
+        let image = Uncarried::Kinds(ModalitySet::of(&[Modality::Image]));
+        assert_eq!(uncarried(&cfg, None, "m", c, ["api:anth"], &chat), image);
+        assert_eq!(uncarried(&cfg, None, "m", a, ["api:chat"], &anth), image);
+        assert_eq!(image.describe(), "image input");
+    }
+
+    /// T5 (R3): content with no canonical form is named by the client's
+    /// wire: `Responses-only input items`, `Chat-only content parts`,
+    /// `Anthropic-only content parts`.
+    #[test]
+    fn wire_items_are_named_by_the_clients_wire() {
+        let cfg = RouterConfig::parse(CFG).unwrap();
+        let wire = MediaShape {
+            wire_items: true,
+            ..MediaShape::default()
+        };
+        for (client, key, noun) in [
+            (
+                ApiDialect::OpenaiResponses,
+                "api:chat",
+                "Responses-only input items",
+            ),
+            (ApiDialect::OpenaiChat, "api:anth", "Chat-only content parts"),
+            (
+                ApiDialect::AnthropicMessages,
+                "api:chat",
+                "Anthropic-only content parts",
+            ),
+        ] {
+            assert!(!can_carry(&cfg, None, "m", client, key, &wire), "{client:?}");
+            let got = uncarried(&cfg, None, "m", client, [key], &wire);
+            assert_eq!(got, Uncarried::WireItems(noun), "{client:?}");
+            assert_eq!(got.describe(), noun);
+            assert_eq!(wire_items_noun(client), noun);
+        }
+        // A same-dialect passthrough target takes them.
+        assert!(can_carry(
+            &cfg,
+            None,
+            "m",
+            ApiDialect::OpenaiChat,
+            "api:chat",
+            &wire
+        ));
+        assert!(can_carry(
+            &cfg,
+            None,
+            "m",
+            ApiDialect::AnthropicMessages,
+            "api:anth",
+            &wire
+        ));
+    }
+
     #[test]
     fn responses_system_images_are_passthrough_only() {
         let cfg = RouterConfig::parse(CFG).unwrap();
@@ -1382,7 +1493,7 @@ target = { kind = "api_provider_pool", providers = ["anth", "chat"] }
         };
         assert_eq!(
             uncarried(&cfg, None, "m", r, ["api:chat", "api:resp-inline"], &both),
-            Uncarried::WireItems
+            Uncarried::WireItems(WIRE_ITEMS_NOUN)
         );
         assert_eq!(
             uncarried(&cfg, None, "m", r, ["api:chat", "api:anth"], &both),
