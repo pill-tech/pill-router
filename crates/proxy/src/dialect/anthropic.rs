@@ -214,21 +214,10 @@ pub fn parse_request(body: &Value) -> Result<CanonicalRequest, String> {
         .get("system")
         .map(flatten_text)
         .filter(|s| !s.is_empty());
-    let mut messages: Vec<CanonMessage> = Vec::new();
-    // Images lifted from `tool_result` blocks ([`parse_blocks`]), held
-    // across consecutive user messages: a client may split one turn's run
-    // of tool results over several (`[user: tool_result t1(image)] [user:
-    // tool_result t2]`), and an image placed inside the run would put a
-    // non-tool block between the results that answer one assistant turn,
-    // which Anthropic and chat refuse. They are placed before the first
-    // part that is not a `tool_result`, else at the end of the last user
-    // message before an assistant message, else at the end.
-    let mut held: Vec<ContentPart> = Vec::new();
-    let flush = |messages: &mut Vec<CanonMessage>, held: &mut Vec<ContentPart>| {
-        if let Some(last) = messages.last_mut() {
-            last.content.append(held);
-        }
-    };
+    // Pass 1: each message's role, its parts, and the images its own
+    // `tool_result` blocks lift that no later part of it placed (parsed
+    // with a holder of its own, [`parse_blocks`]).
+    let mut parsed: Vec<(Role, Vec<ContentPart>, Vec<ContentPart>)> = Vec::new();
     for m in obj
         .get("messages")
         .and_then(Value::as_array)
@@ -238,21 +227,74 @@ pub fn parse_request(body: &Value) -> Result<CanonicalRequest, String> {
             Some("assistant") => Role::Assistant,
             _ => Role::User,
         };
-        if role == Role::Assistant {
-            flush(&mut messages, &mut held);
-        }
-        let mut content = match m.get("content") {
-            Some(Value::String(s)) => {
-                let mut c = std::mem::take(&mut held);
-                c.push(ContentPart::Text { text: s.clone() });
-                c
-            }
-            Some(Value::Array(blocks)) => parse_blocks(blocks, &mut held),
+        let mut lifted = Vec::new();
+        let content = match m.get("content") {
+            Some(Value::String(s)) => vec![ContentPart::Text { text: s.clone() }],
+            Some(Value::Array(blocks)) => parse_blocks(blocks, &mut lifted),
             _ => Vec::new(),
         };
-        if role == Role::Assistant {
-            // An assistant message holds no run a user message goes on.
-            content.append(&mut held);
+        parsed.push((role, content, lifted));
+    }
+    // Images lifted from `tool_result` blocks, held across consecutive user
+    // messages: a client may split one turn's run of tool results over
+    // several (`[user: tool_result t1(image)] [user: tool_result t2]`),
+    // and an image placed inside the run would put a non-tool block
+    // between the results that answer one assistant turn, which Anthropic
+    // and chat refuse. They are placed before the first part that is not a
+    // `tool_result`, else at the end of the last user message before an
+    // assistant message, else at the end. An assistant message whose every
+    // part is thinking (or that has none) places none when the next
+    // message adding a part that is not thinking (past further such
+    // messages) is a user message that starts with a `tool_result`: most
+    // writers drop that thinking, which joins the results around it into
+    // one turn, so the images wait for the end of that run, as the
+    // Responses parse holds them past a `reasoning` item.
+    let thinking_only = |parts: &[ContentPart]| {
+        parts
+            .iter()
+            .all(|p| matches!(p, ContentPart::Thinking { .. }))
+    };
+    // Per message, whether the next message from it on that adds a part
+    // that is not thinking is a user message starting with a
+    // `tool_result` (one backward pass, so the lookahead stays linear).
+    let mut run_goes_on = vec![false; parsed.len()];
+    let mut next = false;
+    for (i, (role, content, _)) in parsed.iter().enumerate().rev() {
+        if !thinking_only(content) {
+            next = *role == Role::User
+                && matches!(content.first(), Some(ContentPart::ToolResult { .. }));
+        }
+        run_goes_on[i] = next;
+    }
+    let mut messages: Vec<CanonMessage> = Vec::new();
+    let mut held: Vec<ContentPart> = Vec::new();
+    let flush = |messages: &mut Vec<CanonMessage>, held: &mut Vec<ContentPart>| {
+        if let Some(last) = messages.last_mut() {
+            last.content.append(held);
+        }
+    };
+    for (i, (role, mut content, mut lifted)) in parsed.into_iter().enumerate() {
+        match role {
+            Role::Assistant => {
+                let holds = thinking_only(&content) && run_goes_on.get(i + 1) == Some(&true);
+                if !holds {
+                    flush(&mut messages, &mut held);
+                }
+                // An assistant message holds no run a user message goes
+                // on, and never the user images still held.
+                content.append(&mut lifted);
+            }
+            Role::User => {
+                // The held images go before this message's first part
+                // that is not a `tool_result`, else stay held.
+                if let Some(at) = content
+                    .iter()
+                    .position(|p| !matches!(p, ContentPart::ToolResult { .. }))
+                {
+                    content.splice(at..at, held.drain(..));
+                }
+                held.append(&mut lifted);
+            }
         }
         messages.push(CanonMessage { role, content });
     }

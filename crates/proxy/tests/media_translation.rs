@@ -4616,3 +4616,148 @@ async fn chat_one_call_per_turn_reaches_an_anthropic_provider() {
     );
     assert!(up.get("parallel_tool_calls").is_none(), "{up}");
 }
+
+// ------------------------------------------------- Default-deny siblings
+
+/// G1: a Responses message item whose `role` is a string off the list
+/// (`tool`) is passthrough only: a route with only a chat target answers
+/// 400 `Responses-only input items` with no upstream call, streamed or
+/// not, and a passthrough Responses provider behind the chat one gets the
+/// input verbatim. Before, the chat target was served the item as the
+/// user's.
+#[tokio::test]
+async fn a_responses_message_with_an_off_list_role_reaches_passthrough_only() {
+    let sent = json!({"model": MODEL, "input": [
+        {"role": "user", "content": "q"},
+        {"type": "message", "role": "tool", "content": "hi"}]});
+    let (chat_url, chat) = mock(chat_reply(), 0).await;
+    let h = api_route(&[("chat", "openai_chat", &chat_url, "")]);
+    for stream in [false, true] {
+        let mut body = sent.clone();
+        body["stream"] = json!(stream);
+        let (st, _, b) = h.post("/v1/responses", body).await;
+        assert_unsupported(st, &body_json(&b), "Responses-only input items");
+    }
+    assert_eq!(chat.count(), 0);
+
+    let (chat_url, chat) = mock(chat_reply(), 0).await;
+    let (resp_url, resp) = mock(responses_reply(), 0).await;
+    let h = api_route(&[
+        ("chat", "openai_chat", &chat_url, ""),
+        ("resp", "openai_responses", &resp_url, ""),
+    ]);
+    let (st, _, b) = h.post("/v1/responses", sent.clone()).await;
+    assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+    assert_eq!((chat.count(), resp.count()), (0, 1));
+    assert_eq!(resp.last_body()["input"], sent["input"], "verbatim");
+}
+
+/// G1: an Anthropic message whose `role` is a string off the list
+/// (`system`) is passthrough only: a route with only a chat target answers
+/// 400 `Anthropic-only content parts` with no upstream call.
+#[tokio::test]
+async fn an_anthropic_message_with_an_off_list_role_reaches_passthrough_only() {
+    let sent = json!({"model": MODEL, "max_tokens": 64, "messages": [
+        {"role": "system", "content": "Answer in French."},
+        {"role": "user", "content": "q"}]});
+    let (chat_url, chat) = mock(chat_reply(), 0).await;
+    let h = api_route(&[("chat", "openai_chat", &chat_url, "")]);
+    for stream in [false, true] {
+        let mut body = sent.clone();
+        body["stream"] = json!(stream);
+        let (st, _, b) = h.post("/v1/messages", body).await;
+        assert_unsupported(st, &body_json(&b), "Anthropic-only content parts");
+    }
+    assert_eq!(chat.count(), 0);
+}
+
+/// G2: a chat message with a non-blank `text` of its own is passthrough
+/// only: a route with only an Anthropic target answers 400 `Chat-only
+/// content parts` with no upstream call. Before, the words were lost.
+#[tokio::test]
+async fn a_chat_message_with_its_own_text_reaches_passthrough_only() {
+    let sent = json!({"model": MODEL, "messages": [
+        {"role": "user", "content": "q"},
+        {"role": "user", "text": "and briefly"}]});
+    let (anth_url, anth) = mock(anthropic_reply(), 0).await;
+    let h = api_route(&[("anth", "anthropic_messages", &anth_url, "")]);
+    for stream in [false, true] {
+        let mut body = sent.clone();
+        body["stream"] = json!(stream);
+        let (st, _, b) = h.post("/v1/chat/completions", body).await;
+        assert_unsupported(st, &body_json(&b), "Chat-only content parts");
+    }
+    assert_eq!(anth.count(), 0);
+}
+
+/// N1: a Responses function `tool_choice` holding both `name` (`f`, what
+/// the Responses wire forces) and `function.name` (`g`, what the parser
+/// reads first) is Responses wire only: a route with only a chat target
+/// answers 400 `Responses-only tools` with no upstream call. Before, the
+/// chat target was sent a choice forcing `g`.
+#[tokio::test]
+async fn a_responses_tool_choice_with_both_names_is_a_400_off_the_wire() {
+    let sent = json!({"model": MODEL, "input": "q",
+        "tools": [
+            {"type": "function", "name": "f", "parameters": {"type": "object"}},
+            {"type": "function", "name": "g", "parameters": {"type": "object"}}],
+        "tool_choice": {"type": "function", "name": "f", "function": {"name": "g"}}});
+    let (chat_url, chat) = mock(chat_reply(), 0).await;
+    let h = api_route(&[("chat", "openai_chat", &chat_url, "")]);
+    let (st, _, b) = h.post("/v1/responses", sent).await;
+    assert_unsupported(st, &body_json(&b), "Responses-only tools");
+    assert_eq!(chat.count(), 0);
+}
+
+/// G6: a type-less part and a bare string in a Responses user message's
+/// `content` reach a chat target as text, both words, in order. Before,
+/// the parser dropped them.
+#[tokio::test]
+async fn responses_typeless_text_parts_reach_a_chat_target() {
+    let sent = json!({"model": MODEL, "input": [
+        {"role": "user", "content": [{"text": "hi"}, "there"]}]});
+    let (chat_url, chat) = mock(chat_reply(), 0).await;
+    let h = api_route(&[("chat", "openai_chat", &chat_url, "")]);
+    let (st, _, b) = h.post("/v1/responses", sent).await;
+    assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+    let up = chat.last_body();
+    let user = up["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["role"] == "user")
+        .cloned()
+        .unwrap_or_else(|| panic!("no user message: {up}"));
+    let words: Vec<&str> = user["content"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{up}"))
+        .iter()
+        .filter_map(|p| p["text"].as_str())
+        .collect();
+    assert_eq!(words, ["hi", "there"], "{up}");
+}
+
+/// G8: a bare top-level `input_image` item reaches a chat target's
+/// `image_url`, in place. Before, the parser dropped it, so a target
+/// picked for its image support was served without the image.
+#[tokio::test]
+async fn a_bare_input_image_item_reaches_a_chat_target() {
+    let png = "iVBORw0KGgoAAAANSUhEUgAAAAE=";
+    let sent = json!({"model": MODEL, "input": [
+        {"type": "input_text", "text": "what is this?"},
+        {"type": "input_image", "image_url": format!("data:image/png;base64,{png}")}]});
+    let (chat_url, chat) = mock(chat_reply(), 0).await;
+    let h = api_route(&[("chat", "openai_chat", &chat_url, "")]);
+    let (st, _, b) = h.post("/v1/responses", sent).await;
+    assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+    let up = chat.last_body();
+    let content = &up["messages"][0]["content"];
+    assert_eq!(up["messages"][0]["role"], "user", "{up}");
+    assert_eq!(content[0]["text"], "what is this?", "{up}");
+    assert_eq!(content[1]["type"], "image_url", "{up}");
+    assert_eq!(
+        content[1]["image_url"]["url"],
+        format!("data:image/png;base64,{png}"),
+        "{up}"
+    );
+}

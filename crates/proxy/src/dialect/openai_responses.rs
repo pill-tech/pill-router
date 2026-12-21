@@ -218,6 +218,16 @@ pub fn parse_request(body: &Value) -> Result<CanonicalRequest, String> {
                             }
                             Some(Value::Array(parts)) => {
                                 for p in parts {
+                                    // A bare string, or a type-less part
+                                    // with a string `text`: text, in place.
+                                    if let Some(text) = super::untyped_text(p) {
+                                        push_part(
+                                            &mut item_out,
+                                            r,
+                                            ContentPart::Text { text: text.into() },
+                                        );
+                                        continue;
+                                    }
                                     match p.get("type").and_then(Value::as_str) {
                                         Some("input_text") | Some("output_text") | Some("text") => {
                                             push_part(
@@ -242,21 +252,7 @@ pub fn parse_request(body: &Value) -> Result<CanonicalRequest, String> {
                                             }
                                         }
                                         Some("input_image") => {
-                                            let url = p
-                                                .get("image_url")
-                                                .and_then(|u| {
-                                                    u.as_str().or_else(|| {
-                                                        u.get("url").and_then(Value::as_str)
-                                                    })
-                                                })
-                                                .unwrap_or_default();
-                                            push_part(
-                                                &mut item_out,
-                                                r,
-                                                ContentPart::Image {
-                                                    source: ImageSource::from_url(url),
-                                                },
-                                            )
+                                            push_part(&mut item_out, r, input_image(p))
                                         }
                                         _ => {
                                             if let Some(part) =
@@ -271,8 +267,18 @@ pub fn parse_request(body: &Value) -> Result<CanonicalRequest, String> {
                             _ => {}
                         }
                     }
+                    // A bare content part at the top level: user content,
+                    // in place, read as a message part is.
                     _ => {
-                        if let Some(part) = super::media_wire::parse_responses_part(item) {
+                        let part = match ty {
+                            "input_text" => item
+                                .get("text")
+                                .and_then(Value::as_str)
+                                .map(|text| ContentPart::Text { text: text.into() }),
+                            "input_image" => Some(input_image(item)),
+                            _ => super::media_wire::parse_responses_part(item),
+                        };
+                        if let Some(part) = part {
                             push_part(&mut item_out, Role::User, part)
                         }
                     }
@@ -508,6 +514,20 @@ fn error_from(e: &Value) -> StreamEvent {
     StreamEvent::Error {
         kind: classify_error_text(kind, message),
         message: format!("{kind}: {message}"),
+    }
+}
+
+/// An `input_image` part (in a message's `content`, or bare at the top
+/// level of `input`) as a canonical image, by its `image_url` string or
+/// `image_url.url`. One given by file id only has no canonical form (it
+/// marks [`super::MediaShape::opaque`]: passthrough only).
+fn input_image(p: &Value) -> ContentPart {
+    let url = p
+        .get("image_url")
+        .and_then(|u| u.as_str().or_else(|| u.get("url").and_then(Value::as_str)))
+        .unwrap_or_default();
+    ContentPart::Image {
+        source: ImageSource::from_url(url),
     }
 }
 
