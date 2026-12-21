@@ -114,6 +114,12 @@ impl Request {
     /// malformed one, or one whose `upgrade` command has stopped waiting,
     /// is dropped.
     pub fn take_pending(data_dir: &Path) -> Vec<Request> {
+        Self::take_pending_at(data_dir, SystemTime::now())
+    }
+
+    /// [`Request::take_pending`] with each request aged against `now` (a
+    /// file modified after `now` counts as age 0).
+    fn take_pending_at(data_dir: &Path, now: SystemTime) -> Vec<Request> {
         let private = pill_router_core::layout::DataLayout::of(data_dir).private;
         let Ok(entries) = std::fs::read_dir(&private) else {
             return Vec::new();
@@ -141,7 +147,7 @@ impl Request {
             let Some(req) = text.and_then(|t| serde_json::from_str::<Request>(&t).ok()) else {
                 continue;
             };
-            let waited = modified.elapsed().unwrap_or_default();
+            let waited = now.duration_since(modified).unwrap_or_default();
             if req.nonce != nonce || waited > req.timeout() + FOLLOW_GRACE {
                 continue;
             }
@@ -1343,17 +1349,30 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let private = private(dir.path());
         assert!(Request::take_pending(dir.path()).is_empty());
+        // Ages are measured against a fixed `now` from pinned mtimes, so a
+        // stalled run or a coarse or skewed fs clock cannot change them.
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let pin = |r: &Request, at: SystemTime| {
+            std::fs::File::options()
+                .write(true)
+                .open(request_path(dir.path(), &r.nonce))
+                .unwrap()
+                .set_modified(at)
+                .unwrap();
+        };
         let first = Request {
             nonce: nonce(),
             timeout_secs: 1,
         };
-        first.write(dir.path()).unwrap();
-        std::thread::sleep(Duration::from_millis(20));
         let second = Request {
             nonce: nonce(),
             timeout_secs: 60,
         };
+        // Written newest first: order comes from the mtimes alone.
         second.write(dir.path()).unwrap();
+        pin(&second, t0 + Duration::from_secs(1));
+        first.write(dir.path()).unwrap();
+        pin(&first, t0);
         // A file whose body names another nonce, or a file name that is
         // not a nonce, is never used.
         std::fs::write(
@@ -1368,36 +1387,57 @@ mod tests {
         )
         .unwrap();
 
-        let got = Request::take_pending(dir.path());
+        let now = t0 + Duration::from_secs(2);
+        let got = Request::take_pending_at(dir.path(), now);
         assert_eq!(got, vec![first.clone(), second.clone()]);
         assert_eq!(got[0].timeout(), Duration::from_secs(MIN_TIMEOUT_SECS));
-        assert!(Request::take_pending(dir.path()).is_empty(), "taken once");
+        assert!(
+            Request::take_pending_at(dir.path(), now).is_empty(),
+            "taken once"
+        );
 
-        // A request its command stopped waiting for is dropped.
+        // A request its command stopped waiting for (older than its timeout
+        // plus the grace) is dropped; one a second inside the limit is kept.
         let stale = Request {
             nonce: nonce(),
             timeout_secs: 5,
         };
+        let limit = stale.timeout() + FOLLOW_GRACE;
         stale.write(dir.path()).unwrap();
-        let old = SystemTime::now() - Duration::from_secs(120);
-        std::fs::File::options()
-            .write(true)
-            .open(request_path(dir.path(), &stale.nonce))
-            .unwrap()
-            .set_modified(old)
-            .unwrap();
-        assert!(Request::take_pending(dir.path()).is_empty());
+        pin(&stale, t0);
+        assert!(
+            Request::take_pending_at(dir.path(), t0 + limit + Duration::from_secs(1)).is_empty()
+        );
+        let fresh = Request {
+            nonce: nonce(),
+            timeout_secs: 5,
+        };
+        fresh.write(dir.path()).unwrap();
+        pin(&fresh, t0);
+        assert_eq!(
+            Request::take_pending_at(dir.path(), t0 + limit - Duration::from_secs(1)),
+            vec![fresh.clone()]
+        );
+        // A file modified after `now` counts as age 0.
+        fresh.write(dir.path()).unwrap();
+        pin(&fresh, t0 + Duration::from_secs(60));
+        assert_eq!(Request::take_pending_at(dir.path(), t0), vec![fresh]);
 
         // Refusing answers each pending request in its own status file.
-        first.write(dir.path()).unwrap();
-        second.write(dir.path()).unwrap();
+        // `refuse_pending` reads the wall clock: an mtime an hour ahead is
+        // age 0, so a stall before it runs cannot age these out.
+        let ahead = SystemTime::now() + Duration::from_secs(3600);
+        for r in [&first, &second] {
+            r.write(dir.path()).unwrap();
+            pin(r, ahead);
+        }
         refuse_pending(dir.path());
         for r in [&first, &second] {
             let s = Status::read(dir.path(), &r.nonce).unwrap();
             assert_eq!(s.phase, Some(Phase::Refused));
             assert!(s.error.unwrap().contains("already running"));
         }
-        assert!(Request::take_pending(dir.path()).is_empty());
+        assert!(Request::take_pending_at(dir.path(), ahead).is_empty());
     }
 
     #[test]
