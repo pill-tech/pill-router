@@ -43,6 +43,9 @@ fn parse_block(b: &Value) -> Option<ContentPart> {
                 .unwrap_or_default()
                 .to_string(),
         },
+        // An image reads `data` for a `base64` source and `url` for any
+        // other: when that payload is blank (or there is no `source`), the
+        // scan marks it [`super::MediaShape::opaque`] (passthrough only).
         "image" => {
             let src = b.get("source")?;
             match src.get("type").and_then(Value::as_str) {
@@ -185,7 +188,8 @@ fn render_server_block(b: &Value) -> String {
 /// The `image` blocks of a `tool_result`'s `content` array, as canonical
 /// images, in order. One with a `file` source has no canonical form (it
 /// marks [`super::MediaShape::opaque`]: passthrough only) and is not
-/// lifted.
+/// lifted. One whose payload is blank is lifted empty, but the scan marks
+/// it `opaque` too, so it is never translated.
 fn tool_result_images(b: &Value) -> impl Iterator<Item = ContentPart> + '_ {
     b.get("content")
         .and_then(Value::as_array)
@@ -243,18 +247,18 @@ pub fn parse_request(body: &Value) -> Result<CanonicalRequest, String> {
     // and chat refuse. They are placed before the first part that is not a
     // `tool_result`, else at the end of the last user message before an
     // assistant message, else at the end. An assistant message whose every
-    // part is thinking or empty text (or that has none) places none when
+    // part is thinking or blank text (or that has none) places none when
     // the next message adding a part that is not one (past further such
     // messages) is a user message that starts with a `tool_result`: most
-    // writers drop that thinking, and the Anthropic, chat and Gemini
-    // writers drop empty text in an assistant turn ([`build_request`]),
-    // which joins the results around it into one turn, so the images wait
-    // for the end of that run, as the Responses parse holds them past a
-    // `reasoning` item. Empty text in a user turn is sent, so it counts.
+    // writers drop that thinking, and the Anthropic writer drops blank
+    // text in an assistant turn ([`build_request`]; chat and Gemini drop
+    // empty text), which joins the results around it into one turn, so the
+    // images wait for the end of that run, as the Responses parse holds
+    // them past a `reasoning` item. Text in a user turn counts.
     let thinking_only = |role: Role, parts: &[ContentPart]| {
         parts.iter().all(|p| match p {
             ContentPart::Thinking { .. } => true,
-            ContentPart::Text { text } => role == Role::Assistant && text.is_empty(),
+            ContentPart::Text { text } => role == Role::Assistant && text.trim().is_empty(),
             _ => false,
         })
     };
@@ -426,12 +430,11 @@ pub fn build_request(
         let mut blocks = Vec::new();
         for p in &m.content {
             match p {
-                // An assistant turn sends no empty text block (whitespace
-                // is still sent), as Gemini and the chat assistant writer:
-                // one left with no blocks adds no message. A user turn is
-                // unchanged: dropping it could leave the request ending on
-                // an assistant turn (a prefill).
-                ContentPart::Text { text } if m.role == Role::Assistant && text.is_empty() => {}
+                // An assistant turn sends no blank text block (Anthropic
+                // rejects whitespace-only text too): one left with no
+                // blocks adds no message. A user turn's blank text is
+                // dropped below, only beside another block.
+                ContentPart::Text { text } if m.role == Role::Assistant && text.trim().is_empty() => {}
                 ContentPart::Text { text } => blocks.push(json!({"type": "text", "text": text})),
                 ContentPart::Image { source } => blocks.push(image_block(source)),
                 // An assistant turn holds no documents.
@@ -458,6 +461,16 @@ pub fn build_request(
                     "type": "tool_result", "tool_use_id": tool_use_id, "content": content, "is_error": is_error
                 })),
             }
+        }
+        // A user turn sends no blank text block beside another block. A
+        // user turn of only blank text is sent unchanged, so Anthropic
+        // returns its own error: dropping it could leave the request
+        // ending on an assistant turn (a prefill).
+        let blank_text = |b: &Value| {
+            b["type"] == "text" && b["text"].as_str().is_some_and(|t| t.trim().is_empty())
+        };
+        if m.role == Role::User && blocks.iter().any(|b| !blank_text(b)) {
+            blocks.retain(|b| !blank_text(b));
         }
         if blocks.is_empty() {
             continue;

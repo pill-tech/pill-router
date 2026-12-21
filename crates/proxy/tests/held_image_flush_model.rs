@@ -20,6 +20,11 @@
 //! which may go on over several user messages, so the build for every
 //! wire must keep it and never break a tool turn.
 //!
+//! A chat client's messages are swept the same way ([`CTok`]): tool
+//! calls, `tool` messages, text, and assistant messages that add only
+//! thinking or blank text, or nothing, with each `tool` message in turn
+//! holding an `image_url`.
+//!
 //! - Anthropic: after merging consecutive same-role messages (the server
 //!   does), every assistant `tool_use` is answered by `tool_result` blocks
 //!   at the start of the next user message.
@@ -738,6 +743,213 @@ fn anthropic_sweep(alphabet: &[ATok], max_len: usize) -> Counts {
         total.lift_invalid[2],
     );
     total
+}
+
+/// One message of a chat client's turns.
+#[derive(Clone, Copy, Debug)]
+enum CTok {
+    /// An assistant message calling `c1` and `c2`.
+    Calls,
+    /// A `tool` message for `c1` / `c2`.
+    Tool1,
+    Tool2,
+    UText,
+    AText,
+    /// An assistant message with `content: ""`.
+    AEmpty,
+    /// An assistant message with `content: null`.
+    ANull,
+    /// An assistant message with only `reasoning_content` (`content:
+    /// null`).
+    AReasoning,
+    System,
+    /// An assistant message of only whitespace text, which the Anthropic
+    /// writer drops (the chat and Gemini writers send it).
+    ABlank,
+}
+
+/// The full chat alphabet.
+const C_ALPHABET: &[CTok] = &[
+    CTok::Calls,
+    CTok::Tool1,
+    CTok::Tool2,
+    CTok::UText,
+    CTok::AText,
+    CTok::AEmpty,
+    CTok::ANull,
+    CTok::AReasoning,
+    CTok::System,
+    CTok::ABlank,
+];
+
+/// The committed test's chat alphabet: the spec's tokens.
+const C_COMMITTED: &[CTok] = &[
+    CTok::Calls,
+    CTok::Tool1,
+    CTok::Tool2,
+    CTok::UText,
+    CTok::AText,
+    CTok::AEmpty,
+    CTok::ANull,
+    CTok::AReasoning,
+    CTok::System,
+];
+
+/// The chat messages for `seq`, with the `tool` message at `image_at`
+/// holding text and an image.
+fn chat_messages(seq: &[CTok], image_at: Option<usize>) -> Vec<Value> {
+    let call = |id: &str| json!({"id": id, "type": "function", "function": {"name": "f", "arguments": "{}"}});
+    seq.iter()
+        .enumerate()
+        .map(|(i, &t)| {
+            let tool = |id: &str| {
+                let content = if image_at == Some(i) {
+                    json!([{"type": "text", "text": "ok"}, {"type": "image_url",
+                        "image_url": {"url": format!("data:image/png;base64,{LIFTED}")}}])
+                } else {
+                    json!("ok")
+                };
+                json!({"role": "tool", "tool_call_id": id, "content": content})
+            };
+            match t {
+                CTok::Calls => json!({"role": "assistant", "content": null,
+                    "tool_calls": [call("c1"), call("c2")]}),
+                CTok::Tool1 => tool("c1"),
+                CTok::Tool2 => tool("c2"),
+                CTok::UText => json!({"role": "user", "content": "u"}),
+                CTok::AText => json!({"role": "assistant", "content": "a"}),
+                CTok::AEmpty => json!({"role": "assistant", "content": ""}),
+                CTok::ANull => json!({"role": "assistant", "content": null}),
+                CTok::AReasoning => {
+                    json!({"role": "assistant", "content": null, "reasoning_content": "r"})
+                }
+                CTok::System => json!({"role": "system", "content": "s"}),
+                CTok::ABlank => json!({"role": "assistant", "content": " "}),
+            }
+        })
+        .collect()
+}
+
+/// The chat client's body built for each wire, checked.
+fn chat_client(messages: Vec<Value>) -> [Result<Value, String>; 3] {
+    let body = json!({"model": "m", "messages": messages});
+    let req = match parse_request(ApiDialect::OpenaiChat, &body) {
+        Ok(r) => r,
+        Err(e) => return [Err(e.clone()), Err(e.clone()), Err(e)],
+    };
+    let build = |wire, model| build_request(wire, &req, model).map_err(|e| e.to_string());
+    [
+        build(ApiDialect::AnthropicMessages, "claude-sonnet-4-5").and_then(anthropic_valid),
+        build(ApiDialect::OpenaiChat, "gpt-5").and_then(chat_valid),
+        build(ApiDialect::GeminiNative, "gemini-2.5-pro").and_then(gemini_valid),
+    ]
+}
+
+/// Every chat sequence of 1..=`max_len` tokens starting with `first`,
+/// with each `tool` message in turn holding an image (counted in
+/// [`Counts::lifted`] and [`Counts::lift_invalid`]).
+fn chat_sweep_from(first: CTok, alphabet: &[CTok], max_len: usize) -> Counts {
+    let mut c = Counts::default();
+    for len in 1..=max_len {
+        let mut digits = vec![0usize; len - 1];
+        loop {
+            let seq: Vec<CTok> = std::iter::once(first)
+                .chain(digits.iter().map(|&d| alphabet[d]))
+                .collect();
+            c.inputs += 1;
+            let base = chat_client(chat_messages(&seq, None));
+            for (w, r) in base.iter().enumerate() {
+                if r.is_err() {
+                    c.base_invalid[w] += 1;
+                }
+            }
+            for (pos, t) in seq.iter().enumerate() {
+                if !matches!(t, CTok::Tool1 | CTok::Tool2) {
+                    continue;
+                }
+                c.lifted += 1;
+                let with = chat_client(chat_messages(&seq, Some(pos)));
+                for (w, r) in with.into_iter().enumerate() {
+                    if base[w].is_err() {
+                        continue;
+                    }
+                    let err = match r {
+                        Ok(v) if v.to_string().contains(LIFTED) => continue,
+                        Ok(v) => format!("the image was dropped: {v}"),
+                        Err(e) => e,
+                    };
+                    c.lift_invalid[w] += 1;
+                    if c.examples.len() < 8 {
+                        c.examples
+                            .push(format!("{seq:?}, image in tool message {pos}: {err}"));
+                    }
+                }
+            }
+            let mut k = 0;
+            while k < digits.len() {
+                digits[k] += 1;
+                if digits[k] < alphabet.len() {
+                    break;
+                }
+                digits[k] = 0;
+                k += 1;
+            }
+            if k == digits.len() {
+                break;
+            }
+        }
+    }
+    c
+}
+
+fn chat_sweep(alphabet: &[CTok], max_len: usize) -> Counts {
+    let mut total = Counts::default();
+    let parts: Vec<Counts> = std::thread::scope(|s| {
+        let handles: Vec<_> = alphabet
+            .iter()
+            .map(|&first| s.spawn(move || chat_sweep_from(first, alphabet, max_len)))
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    for p in parts {
+        total.add(p);
+    }
+    println!(
+        "chat client: inputs {} (+{} with a tool message's image) · \
+         base invalid anthropic {} chat {} gemini {} · \
+         lifted invalid anthropic {} chat {} gemini {}",
+        total.inputs,
+        total.lifted,
+        total.base_invalid[0],
+        total.base_invalid[1],
+        total.base_invalid[2],
+        total.lift_invalid[0],
+        total.lift_invalid[1],
+        total.lift_invalid[2],
+    );
+    total
+}
+
+/// The chat client's committed bound: up to five messages. Before, an
+/// image was placed before every assistant message, so one with empty or
+/// null content between the `tool` messages answering one turn (which
+/// adds no part) left it inside the run (`user[tr c1, image, tr c2]`), and
+/// one of only thinking, which the Anthropic writer drops, did the same.
+#[test]
+fn a_chat_tool_image_never_breaks_a_tool_turn() {
+    let c = chat_sweep(C_COMMITTED, 5);
+    assert!(c.lifted > 0);
+    assert_eq!(c.lift_invalid, [0, 0, 0], "{:#?}", c.examples);
+}
+
+/// The chat client's full sweep: the whole chat alphabet up to seven
+/// messages (slow: run with `--ignored` in release).
+#[test]
+#[ignore]
+fn a_chat_tool_image_never_breaks_a_tool_turn_up_to_seven() {
+    let c = chat_sweep(C_ALPHABET, 7);
+    assert!(c.lifted > 0);
+    assert_eq!(c.lift_invalid, [0, 0, 0], "{:#?}", c.examples);
 }
 
 /// The Anthropic client's committed bound: up to five tokens, split and

@@ -49,8 +49,9 @@ enum Item {
     /// A `function_call_output`.
     Fco,
     Reasoning,
-    /// An assistant turn of only empty text, which the Anthropic, chat and
-    /// Gemini writers drop: to the flush, as a `reasoning` item.
+    /// An assistant turn of only blank text, which the Anthropic writer
+    /// drops (the chat and Gemini writers drop empty text): to the flush,
+    /// as a `reasoning` item.
     EmptyAssistant,
     /// A `message` of role `user` or none.
     UserMessage,
@@ -94,10 +95,10 @@ pub fn parse_request(body: &Value) -> Result<CanonicalRequest, String> {
     // user-role `message` (role `user` or none); and before any other item
     // but a `function_call_output`, when the last placed turn is not an
     // assistant turn, except a `reasoning` item (or an assistant turn of
-    // only empty text) whose next part-adding item (past further such
+    // only blank text) whose next part-adding item (past further such
     // items) is a `function_call_output`: a writer may drop that reasoning,
-    // and the Anthropic, chat and Gemini writers drop that empty text,
-    // joining the results around it into one turn. So
+    // and the Anthropic writer drops that blank text (chat and Gemini drop
+    // empty text), joining the results around it into one turn. So
     // an image never lands between an assistant turn's tool calls and their
     // results on the wire, whatever sits between them.
     let mut held_images: Vec<ContentPart> = Vec::new();
@@ -143,17 +144,24 @@ pub fn parse_request(body: &Value) -> Result<CanonicalRequest, String> {
                 // Images lifted from a tool output: held, as generated ones.
                 let mut lifted: Vec<ContentPart> = Vec::new();
                 match ty {
+                    // The thinking text: each `summary` element's string
+                    // `text`, then each `content` element's (such as a
+                    // `reasoning_text`), in order, joined by "\n", empties
+                    // skipped. Words in any other shape mark the request
+                    // `wire_items` ([`super::MediaShape::wire_items`]).
                     "reasoning" => {
-                        let text = item
-                            .get("summary")
-                            .and_then(Value::as_array)
-                            .map(|s| {
-                                s.iter()
-                                    .filter_map(|x| x.get("text").and_then(Value::as_str))
-                                    .collect::<Vec<_>>()
-                                    .join("\n")
-                            })
-                            .unwrap_or_default();
+                        let words = |key: &str| {
+                            item.get(key)
+                                .and_then(Value::as_array)
+                                .into_iter()
+                                .flatten()
+                                .filter_map(|x| x.get("text").and_then(Value::as_str))
+                        };
+                        let text = words("summary")
+                            .chain(words("content"))
+                            .filter(|t| !t.is_empty())
+                            .collect::<Vec<_>>()
+                            .join("\n");
                         push_part(
                             &mut item_out,
                             Role::Assistant,
@@ -290,10 +298,9 @@ pub fn parse_request(body: &Value) -> Result<CanonicalRequest, String> {
                 }
                 for turn in item_out {
                     let empty_text = turn.role == Role::Assistant
-                        && turn
-                            .content
-                            .iter()
-                            .all(|p| matches!(p, ContentPart::Text { text } if text.is_empty()));
+                        && turn.content.iter().all(
+                            |p| matches!(p, ContentPart::Text { text } if text.trim().is_empty()),
+                        );
                     let kind = if kind == Item::Other && empty_text {
                         Item::EmptyAssistant
                     } else {

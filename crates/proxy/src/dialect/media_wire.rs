@@ -134,6 +134,8 @@ fn media(kind: Modality, source: MediaSource, filename: Option<&str>) -> Content
 }
 
 /// An OpenAI `input_audio` part (`{"input_audio": {"data", "format"}}`).
+/// A blank `data` is read as empty, but the scan marks it
+/// [`super::MediaShape::opaque`] (passthrough only), on chat and Responses.
 fn parse_input_audio(part: &Value) -> ContentPart {
     let a = part.get("input_audio").unwrap_or(&Value::Null);
     let data = str_at(a, "data").unwrap_or_default();
@@ -155,7 +157,10 @@ fn file_data_source(data: &str, kind: Modality) -> MediaSource {
 }
 
 /// A Chat Completions media part (`input_audio`, `file`, `video_url`);
-/// `None` for any other part.
+/// `None` for any other part. A `file` reads `file_data` when present,
+/// else `file_id`. When the source read is blank (a `video_url` URL, an
+/// `input_audio` `data`, that `file` source), it is read as empty, but the
+/// scan marks it [`super::MediaShape::opaque`] (passthrough only).
 pub(crate) fn parse_chat_part(part: &Value) -> Option<ContentPart> {
     match str_at(part, "type")? {
         "input_audio" => Some(parse_input_audio(part)),

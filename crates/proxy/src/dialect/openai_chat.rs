@@ -40,6 +40,31 @@ fn push_part(messages: &mut Vec<CanonMessage>, role: Role, part: ContentPart) {
     }
 }
 
+/// A chat message, as the parser reads it.
+enum Msg {
+    /// A `system` / `developer` message's text.
+    System(String),
+    /// A `tool` message's result and the images lifted from its content.
+    Tool(ContentPart, Vec<ContentPart>),
+    /// Any other message's turn role and parts.
+    Turn(Role, Vec<ContentPart>),
+}
+
+impl Msg {
+    /// An assistant message that adds only thinking or blank text, or
+    /// nothing (no tool calls, refusal words or media).
+    fn quiet(&self) -> bool {
+        match self {
+            Msg::Turn(Role::Assistant, parts) => parts.iter().all(|p| match p {
+                ContentPart::Thinking { .. } => true,
+                ContentPart::Text { text } => text.trim().is_empty(),
+                _ => false,
+            }),
+            _ => false,
+        }
+    }
+}
+
 pub fn parse_request(body: &Value) -> Result<CanonicalRequest, String> {
     let obj = body
         .as_object()
@@ -55,28 +80,29 @@ pub fn parse_request(body: &Value) -> Result<CanonicalRequest, String> {
     // messages ends and placed after it, in source order, in the same user
     // turn (with parallel calls, N images follow N results, and that order
     // is the only link from an image to its call). A `system` /
-    // `developer` message adds no part and never places them.
-    let mut held: Vec<ContentPart> = Vec::new();
+    // `developer` message adds no part and never places them. Nor does a
+    // quiet assistant message (one that adds only thinking or blank text,
+    // or nothing: no tool calls, refusal or media) whose next message
+    // adding a part (past `system` / `developer` messages and further
+    // quiet ones) is a `tool` message: most writers drop that thinking,
+    // and the Anthropic writer drops that blank text (chat and Gemini drop
+    // empty text), joining the results around it into one turn, as the
+    // Anthropic and Responses parses hold them. Pass 1 parses each message
+    // to the parts it adds; pass 2 places them.
+    let mut parsed: Vec<Msg> = Vec::new();
     for m in obj
         .get("messages")
         .and_then(Value::as_array)
         .ok_or("missing `messages`")?
     {
         let role = m.get("role").and_then(Value::as_str).unwrap_or("user");
-        if !matches!(role, "system" | "developer" | "tool") {
-            for p in held.drain(..) {
-                push_part(&mut messages, Role::User, p);
-            }
-        }
-        match role {
+        parsed.push(match role {
             "system" | "developer" => {
-                system.push(flatten_text(m.get("content").unwrap_or(&Value::Null)))
+                Msg::System(flatten_text(m.get("content").unwrap_or(&Value::Null)))
             }
             "tool" => {
                 let content = m.get("content").unwrap_or(&Value::Null);
-                push_part(
-                    &mut messages,
-                    Role::User,
+                Msg::Tool(
                     ContentPart::ToolResult {
                         tool_use_id: m
                             .get("tool_call_id")
@@ -86,8 +112,8 @@ pub fn parse_request(body: &Value) -> Result<CanonicalRequest, String> {
                         content: flatten_text(content),
                         is_error: false,
                     },
-                );
-                held.extend(tool_images(content));
+                    tool_images(content).collect(),
+                )
             }
             _ => {
                 let r = if role == "assistant" {
@@ -176,6 +202,39 @@ pub fn parse_request(body: &Value) -> Result<CanonicalRequest, String> {
                         ),
                         signature: None,
                     });
+                }
+                Msg::Turn(r, parts)
+            }
+        });
+    }
+    // Per message, whether the next message from it on that adds a part,
+    // past `system` / `developer` and quiet ones, is a `tool` message (one
+    // backward pass, so the lookahead stays linear).
+    let mut run_goes_on = vec![false; parsed.len()];
+    let mut next = false;
+    for (i, m) in parsed.iter().enumerate().rev() {
+        match m {
+            Msg::System(_) => {}
+            m if m.quiet() => {}
+            Msg::Tool(..) => next = true,
+            Msg::Turn(..) => next = false,
+        }
+        run_goes_on[i] = next;
+    }
+    let mut held: Vec<ContentPart> = Vec::new();
+    for (i, m) in parsed.into_iter().enumerate() {
+        let holds = m.quiet() && run_goes_on.get(i + 1) == Some(&true);
+        match m {
+            Msg::System(text) => system.push(text),
+            Msg::Tool(result, images) => {
+                push_part(&mut messages, Role::User, result);
+                held.extend(images);
+            }
+            Msg::Turn(r, parts) => {
+                if !holds {
+                    for p in held.drain(..) {
+                        push_part(&mut messages, Role::User, p);
+                    }
                 }
                 for p in parts {
                     push_part(&mut messages, r, p);
@@ -287,6 +346,17 @@ pub fn build_request(
                         } => tools.push(json!({"role": "tool", "tool_call_id": tool_use_id, "content": content})),
                         _ => {}
                     }
+                }
+                // A user turn sends no empty text part beside another part
+                // (its tool results too); whitespace is still sent. A user
+                // turn of only empty text is sent unchanged, never dropped.
+                let empty_text = |p: &Value| p["type"] == "text" && p["text"] == "";
+                let other_result = m
+                    .content
+                    .iter()
+                    .any(|p| matches!(p, ContentPart::ToolResult { .. }));
+                if other_result || parts.iter().any(|p| !empty_text(p)) {
+                    parts.retain(|p| !empty_text(p));
                 }
                 if !parts.is_empty() {
                     let content = if parts.len() == 1 && parts[0]["type"] == "text" {

@@ -209,21 +209,18 @@ fn an_anthropic_assistant_turn_sends_no_empty_text_block() {
     assert_eq!(types, ["tool_use"], "{built}");
 }
 
-/// Guard: whitespace in an assistant turn is still sent, and a user turn
-/// of an empty text block is unchanged.
+/// Guard: a user turn of an empty text block is unchanged. (Whitespace in
+/// an assistant turn was sent here too, until follow-ups 2 dropped blank
+/// assistant text: `default_deny_followups_2.rs`.)
 #[test]
-fn guard_anthropic_whitespace_and_user_empty_text_are_sent() {
+fn guard_anthropic_user_empty_text_is_sent() {
     let built = build_anthropic(vec![
         msg(Role::User, vec![text("q")]),
-        msg(Role::Assistant, vec![text(" ")]),
+        msg(Role::Assistant, vec![text("a")]),
         msg(Role::User, vec![text("")]),
     ]);
     let msgs = sent(&built);
     assert_eq!(msgs.len(), 3, "{built}");
-    assert_eq!(
-        msgs[1],
-        json!({"role": "assistant", "content": [{"type": "text", "text": " "}]})
-    );
     assert_eq!(
         msgs[2],
         json!({"role": "user", "content": [{"type": "text", "text": ""}]})
