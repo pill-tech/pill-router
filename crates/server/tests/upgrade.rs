@@ -1048,7 +1048,8 @@ async fn a_bind_change_is_refused_and_the_guard_follows_the_served_socket() {
 /// (a stuck notify socket: `MAINPID=` is sent, `BARRIER=1` never answered),
 /// the old process never commits: systemd would stop the unit with it, the
 /// new process included. The new process is aborted; the old one serves on
-/// with its own files and lock, and no request fails.
+/// with its own files and lock, and no request fails. It accepts again
+/// before taking the main PID back (which waits on the stuck socket too).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_unconfirmed_main_pid_in_a_service_is_never_committed_to() {
     let mut site = Site::new().await;
@@ -1065,7 +1066,63 @@ async fn an_unconfirmed_main_pid_in_a_service_is_never_committed_to() {
     let probes = Probes::start(addr);
     tokio::time::sleep(Duration::from_millis(300)).await;
 
-    let out = site.upgrade(&[]).await;
+    // Once the aborted new process is gone, the old one resumes; it accepts
+    // again before taking the main PID back, which waits on the same stuck
+    // socket (up to 5 s): a request sent right then is answered at once.
+    let private = site.data.join("private");
+    let after_abort = async {
+        let until = Instant::now() + Duration::from_secs(60);
+        let new = loop {
+            let new = std::fs::read_dir(&private)
+                .unwrap()
+                .flatten()
+                .find_map(|e| {
+                    let n = e.file_name().to_string_lossy().to_string();
+                    if !(n.starts_with("upgrade-") && n.ends_with(".status")) {
+                        return None;
+                    }
+                    let v: Value =
+                        serde_json::from_str(&std::fs::read_to_string(e.path()).ok()?).ok()?;
+                    if v["phase"] != "prepared" {
+                        return None;
+                    }
+                    v["new_pid"].as_u64()
+                });
+            if let Some(new) = new {
+                break new as u32;
+            }
+            assert!(Instant::now() < until, "the new process was never prepared");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+        while alive(new) {
+            assert!(
+                Instant::now() < until,
+                "the new process {new} was never stopped"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let fresh = reqwest::Client::builder()
+            .pool_max_idle_per_host(0)
+            .timeout(Duration::from_secs(30))
+            .build()
+            .unwrap();
+        let sent = Instant::now();
+        let r = fresh.get(format!("http://{addr}/healthz")).send().await;
+        (
+            sent.elapsed(),
+            r.map(|r| r.status()).map_err(|e| e.to_string()),
+        )
+    };
+    let (out, (latency, healthz)) = tokio::join!(site.upgrade(&[]), after_abort);
+    assert!(
+        healthz.as_ref().is_ok_and(|s| s.is_success()),
+        "{healthz:?}"
+    );
+    assert!(
+        latency < Duration::from_secs(1),
+        "healthz after the abort took {latency:?}: accepting waited for the main PID\n{}",
+        site.log_text()
+    );
     assert!(!out.status.success(), "{}", text(&out));
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("did not confirm"), "{}", text(&out));

@@ -829,7 +829,7 @@ pub trait Handover {
     /// `committed`: the main PID comes back, draining stops) after a
     /// failure: take the lock back and rewrite this process's files; unless
     /// `stopping` (a shutdown follows), restart background work and accept
-    /// again.
+    /// again, before waiting for the main PID to come back.
     fn resume(
         &mut self,
         committed: bool,

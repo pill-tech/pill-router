@@ -1123,16 +1123,20 @@ impl crate::handover::Handover for SwapHooks<'_> {
         r.files.rewrite();
         if committed {
             r.front.set_phase(ConnPhase::Open);
+        }
+        if !stopping {
+            // Accept again before taking the main PID back: that waits on
+            // systemd (`BARRIER=1`, up to 5 s), and new connections would
+            // queue meanwhile.
+            r.background = Some(Background::start(&r.services, &r.config));
+            r.front.accept();
+        }
+        if committed {
             let pid = std::process::id();
             if let Err(e) = crate::handover::hand_main_pid(pid).await {
                 tracing::warn!(pid, error = %e, "upgrade: could not take the service's main process back");
             }
         }
-        if stopping {
-            return;
-        }
-        r.background = Some(Background::start(&r.services, &r.config));
-        r.front.accept();
     }
 }
 
