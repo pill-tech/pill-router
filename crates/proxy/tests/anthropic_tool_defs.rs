@@ -1,7 +1,8 @@
 //! Anthropic tool definitions with no canonical form (A1-A7): the scan
 //! marks `MediaShape::wire_tools` for every `tools` entry but a custom
 //! tool, and for a declared `mcp_servers`; a same-origin Anthropic rebuild
-//! sends the client's `tools` and `tool_choice` as sent. Dialect-level
+//! sends the client's `tools` (but for every `defer_loading`) and
+//! `tool_choice` as sent. Dialect-level
 //! tests on the public API, so they run unchanged against the code before
 //! the change (where each fails).
 
@@ -43,6 +44,9 @@ fn anthropic_uncanonical_tools_are_marked() {
         json!({"type": "memory_20250818", "name": "memory"}),
         json!({"type": "tool_search_tool_regex_20251119", "name": "tool_search_tool_regex"}),
         json!({"type": "mcp_toolset", "mcp_server_name": "s"}),
+        // The advisor Claude Code declares when a session enables it: a
+        // server tool, so such a session is Anthropic wire only.
+        json!({"type": "advisor_20260301", "name": "advisor", "model": "m"}),
         // Any future type, a numeric `type`, a non-object entry, an
         // entry with no string `name`.
         json!({"type": "foo_20270101", "name": "foo"}),
@@ -117,12 +121,14 @@ fn anthropic_mcp_servers_are_marked() {
 }
 
 /// T5 (rebuild): a same-origin Anthropic build sends the client's
-/// `tools` (built-in tools and every per-tool key) and `tool_choice`
-/// exactly as sent, `mcp_servers` too, and no `tools` or `tool_choice`
-/// key when the client sent none. A build for another wire keeps the
-/// builder's function tools. Before, the rebuild re-declared each named
-/// tool as a bare `{name, description, input_schema}`, dropping its
-/// `type`, `cache_control` and `strict`.
+/// `tools` (built-in tools and every per-tool key but `defer_loading`,
+/// which it removes: the rebuild drops the `tool_reference` blocks that
+/// would load a deferred tool) and `tool_choice` exactly as sent,
+/// `mcp_servers` too, and no `tools` or `tool_choice` key when the client
+/// sent none. A build for another wire keeps the builder's function tools.
+/// Before, the rebuild re-declared each named tool as a bare
+/// `{name, description, input_schema}`, dropping its `type`,
+/// `cache_control` and `strict`.
 #[test]
 fn same_origin_anthropic_build_keeps_tools_as_sent() {
     let tools = json!([
@@ -134,6 +140,9 @@ fn same_origin_anthropic_build_keeps_tools_as_sent() {
         {"type": "web_search_20250305", "name": "web_search", "max_uses": 8,
          "allowed_domains": ["example.com"]}
     ]);
+    // What goes up: the same, but for `defer_loading`.
+    let mut expected = tools.clone();
+    expected[1].as_object_mut().unwrap().remove("defer_loading");
     let choice = json!({"type": "any", "disable_parallel_tool_use": true});
     let servers = json!([{"type": "url", "url": "https://example.com/mcp", "name": "ex"}]);
     let body = json!({"model": "m", "max_tokens": 8,
@@ -141,13 +150,14 @@ fn same_origin_anthropic_build_keeps_tools_as_sent() {
         "tools": tools, "tool_choice": choice, "mcp_servers": servers});
     let req = parse_request(A, &body).unwrap();
     let out = build_request(A, &req, "up").unwrap();
-    assert_eq!(out["tools"], tools, "{out}");
+    assert_eq!(out["tools"], expected, "{out}");
+    assert!(out["tools"][1].get("defer_loading").is_none(), "{out}");
     assert_eq!(out["tool_choice"], choice, "{out}");
     assert_eq!(out["mcp_servers"], servers, "{out}");
     assert_eq!(
         serde_json::to_string(&out["tools"]).unwrap(),
-        serde_json::to_string(&tools).unwrap(),
-        "byte for byte"
+        serde_json::to_string(&expected).unwrap(),
+        "byte for byte, but for defer_loading"
     );
     // None sent: no key.
     let bare = json!({"model": "m", "max_tokens": 8,

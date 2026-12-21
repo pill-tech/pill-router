@@ -159,10 +159,11 @@ pub fn build_request(
     if req.origin == Some(upstream)
         && let Some(obj) = v.as_object_mut()
     {
-        // A same-origin Anthropic build sends the client's `tools` and
-        // `tool_choice` exactly as sent, and neither when it sent none (the
-        // builder writes a bare canonical tool per named entry, which drops
-        // every built-in tool's type and each tool's own keys;
+        // A same-origin Anthropic build sends the client's `tools` (every
+        // `defer_loading` key removed, [`without_defer_loading`]) and
+        // `tool_choice` as sent, and neither when it sent none (the builder
+        // writes a bare canonical tool per named entry, which drops every
+        // built-in tool's type and each tool's own keys;
         // [`MediaShape::wire_tools`]).
         if upstream == ApiDialect::AnthropicMessages {
             obj.remove("tools");
@@ -178,8 +179,11 @@ pub fn build_request(
                 // drops `strict` and every other tool type, and re-maps
                 // the choice; [`MediaShape::wire_tools`]), ...
                 (ApiDialect::OpenaiResponses, "reasoning" | "tools" | "tool_choice")
-                | (ApiDialect::AnthropicMessages, "tools" | "tool_choice") => {
+                | (ApiDialect::AnthropicMessages, "tool_choice") => {
                     obj.insert(k.clone(), val.clone());
+                }
+                (ApiDialect::AnthropicMessages, "tools") => {
+                    obj.insert(k.clone(), without_defer_loading(val));
                 }
                 // ... and its `include`, with any entry the builder asked
                 // for that it lacks.
@@ -194,6 +198,23 @@ pub fn build_request(
         }
     }
     Ok(v)
+}
+
+/// A same-origin Anthropic `tools`: the client's value with the
+/// `defer_loading` key of every object entry removed, every other key as
+/// sent. The rebuild flattens a `tool_result`'s content to text
+/// ([`flatten_text`]), which drops the `tool_reference` blocks a
+/// client-side tool search returns, so a deferred tool would never load;
+/// declared up front, every tool is there from the first turn, as a
+/// translation's are. A value that is not an array is sent as is.
+fn without_defer_loading(tools: &Value) -> Value {
+    let mut out = tools.clone();
+    for t in out.as_array_mut().into_iter().flatten() {
+        if let Some(o) = t.as_object_mut() {
+            o.remove("defer_loading");
+        }
+    }
+    out
 }
 
 /// A same-origin Responses `include`: the client's array first, in its
@@ -444,7 +465,8 @@ pub struct MediaShape {
     /// A `tools` value that is neither an array nor null counts too. Unlike
     /// [`Self::wire_items`] they are not passthrough only: a same-origin
     /// rebuild sends the client's `tools` and `tool_choice` verbatim
-    /// ([`build_request`]; an Anthropic `mcp_servers` travels in `extra`),
+    /// ([`build_request`]; an Anthropic one removes every tool's
+    /// `defer_loading`, and its `mcp_servers` travels in `extra`),
     /// so any target whose upstream wire is the client's takes them
     /// ([`crate::media::same_wire`]), an `inline_remote_images` API
     /// provider included. A translation and every ACP harness never do.
@@ -1209,10 +1231,11 @@ pub(crate) enum AnthropicContent {
 ///   of the blocks (a tool result's image is lifted,
 ///   [`MediaShape::nested`]): `text`, `image` and `document` are not
 ///   marked (known media keep their handling), and in a `tool_result`,
-///   `tool_reference` neither, since a translation drops it as redundant
-///   (every translation carries the client's full `tools`,
-///   `defer_loading` ones included: the Anthropic tool parse filters
-///   none). Any other type (`search_result`, whose words are not in a
+///   `tool_reference` neither, since a translation or a rebuild drops it
+///   as redundant (each carries the client's full `tools`, `defer_loading`
+///   ones included and declared up front: the Anthropic tool parse filters
+///   none, and a same-origin rebuild removes every `defer_loading` key,
+///   [`build_request`]). Any other type (`search_result`, whose words are not in a
 ///   top-level `text`, a `tool_reference` in the `system`, a nested
 ///   `tool_result`, any future one) is one.
 ///
@@ -1763,8 +1786,8 @@ pub(crate) fn refusal_text(part: &Value) -> Option<String> {
 /// [`is_uncanonical_chat_part`], [`is_uncanonical_anthropic_part`]), so
 /// nothing it leaves out reaches a translation silently. The one exception
 /// is an Anthropic `tool_reference` in a `tool_result`: left out unmarked,
-/// as redundant, since every translation carries the client's full
-/// `tools` ([`is_uncanonical_anthropic_part`]).
+/// as redundant, since every translation and rebuild carries the client's
+/// full `tools`, none deferred ([`is_uncanonical_anthropic_part`]).
 pub(crate) fn flatten_text(v: &Value) -> String {
     match v {
         Value::String(s) => s.clone(),

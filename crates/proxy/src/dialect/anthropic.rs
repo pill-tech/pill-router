@@ -20,8 +20,9 @@ use pill_router_core::ApiDialect;
 /// `extra` back to a same-origin build only. `tools` and `tool_choice` are
 /// not among them: they are parsed (every named tool into a
 /// [`CanonTool`], the choice as sent), but the client's values travel
-/// whole too, so a same-origin build sends them as passthrough would
-/// ([`super::build_request`]; [`super::MediaShape::wire_tools`]).
+/// whole too, so a same-origin build sends them as passthrough would, but
+/// for every tool's `defer_loading` ([`super::build_request`];
+/// [`super::MediaShape::wire_tools`]).
 const KNOWN: &[&str] = &[
     "model",
     "system",

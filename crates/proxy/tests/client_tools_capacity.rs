@@ -923,7 +923,7 @@ async fn no_capacity_rows_name_the_client() {
 /// counts) and in the failover loop alike (the ACP-only account is tried,
 /// never the tools 400).
 #[tokio::test]
-async fn empty_or_dropped_tools_are_no_tools_at_plan_time_and_in_the_loop() {
+async fn empty_tools_are_no_tools_at_plan_time_and_in_the_loop() {
     let (anthropic, _, _) = anthropic_mock().await;
     let h = clocked(&anthropic, false, Some(&anthropic));
     lock_for(&h, "acct:acp-acct", 5);
