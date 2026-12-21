@@ -199,6 +199,7 @@ pub(crate) fn parse_responses_part(part: &Value) -> Option<ContentPart> {
                     provider: FileProvider::Openai,
                     id: id.to_string(),
                 },
+                // No source: the scan marks it `opaque` (passthrough only).
                 (None, None, None) => MediaSource::Url { url: String::new() },
             };
             Some(media(kind, source, filename))
@@ -233,8 +234,11 @@ pub(crate) fn parse_image_generation_call(item: &Value) -> Option<ContentPart> {
 /// An Anthropic `document` block. A `content`-source document (and any
 /// source type this router does not know) has no canonical form: `None`,
 /// and [`super::scan_media`] marks the request `opaque` (same-dialect
-/// passthrough only). `citations` / `context` are output behaviour, not
-/// input media: a translation leaves them out.
+/// passthrough only). A known source whose payload (`data`, `url`,
+/// `file_id`) is present and not a string is read as empty here, but the
+/// scan marks it [`super::MediaShape::wire_items`] (passthrough only), so
+/// it is never translated. `citations` / `context` are output behaviour,
+/// not input media: a translation leaves them out.
 pub(crate) fn parse_anthropic_document(block: &Value) -> Option<ContentPart> {
     let src = block.get("source")?;
     let title = str_at(block, "title");

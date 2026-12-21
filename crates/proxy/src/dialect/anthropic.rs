@@ -243,16 +243,20 @@ pub fn parse_request(body: &Value) -> Result<CanonicalRequest, String> {
     // and chat refuse. They are placed before the first part that is not a
     // `tool_result`, else at the end of the last user message before an
     // assistant message, else at the end. An assistant message whose every
-    // part is thinking (or that has none) places none when the next
-    // message adding a part that is not thinking (past further such
+    // part is thinking or empty text (or that has none) places none when
+    // the next message adding a part that is not one (past further such
     // messages) is a user message that starts with a `tool_result`: most
-    // writers drop that thinking, which joins the results around it into
-    // one turn, so the images wait for the end of that run, as the
-    // Responses parse holds them past a `reasoning` item.
-    let thinking_only = |parts: &[ContentPart]| {
-        parts
-            .iter()
-            .all(|p| matches!(p, ContentPart::Thinking { .. }))
+    // writers drop that thinking, and the Anthropic, chat and Gemini
+    // writers drop empty text in an assistant turn ([`build_request`]),
+    // which joins the results around it into one turn, so the images wait
+    // for the end of that run, as the Responses parse holds them past a
+    // `reasoning` item. Empty text in a user turn is sent, so it counts.
+    let thinking_only = |role: Role, parts: &[ContentPart]| {
+        parts.iter().all(|p| match p {
+            ContentPart::Thinking { .. } => true,
+            ContentPart::Text { text } => role == Role::Assistant && text.is_empty(),
+            _ => false,
+        })
     };
     // Per message, whether the next message from it on that adds a part
     // that is not thinking is a user message starting with a
@@ -260,7 +264,7 @@ pub fn parse_request(body: &Value) -> Result<CanonicalRequest, String> {
     let mut run_goes_on = vec![false; parsed.len()];
     let mut next = false;
     for (i, (role, content, _)) in parsed.iter().enumerate().rev() {
-        if !thinking_only(content) {
+        if !thinking_only(*role, content) {
             next = *role == Role::User
                 && matches!(content.first(), Some(ContentPart::ToolResult { .. }));
         }
@@ -276,7 +280,7 @@ pub fn parse_request(body: &Value) -> Result<CanonicalRequest, String> {
     for (i, (role, mut content, mut lifted)) in parsed.into_iter().enumerate() {
         match role {
             Role::Assistant => {
-                let holds = thinking_only(&content) && run_goes_on.get(i + 1) == Some(&true);
+                let holds = thinking_only(role, &content) && run_goes_on.get(i + 1) == Some(&true);
                 if !holds {
                     flush(&mut messages, &mut held);
                 }
@@ -422,6 +426,12 @@ pub fn build_request(
         let mut blocks = Vec::new();
         for p in &m.content {
             match p {
+                // An assistant turn sends no empty text block (whitespace
+                // is still sent), as Gemini and the chat assistant writer:
+                // one left with no blocks adds no message. A user turn is
+                // unchanged: dropping it could leave the request ending on
+                // an assistant turn (a prefill).
+                ContentPart::Text { text } if m.role == Role::Assistant && text.is_empty() => {}
                 ContentPart::Text { text } => blocks.push(json!({"type": "text", "text": text})),
                 ContentPart::Image { source } => blocks.push(image_block(source)),
                 // An assistant turn holds no documents.

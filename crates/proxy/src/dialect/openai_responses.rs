@@ -49,6 +49,9 @@ enum Item {
     /// A `function_call_output`.
     Fco,
     Reasoning,
+    /// An assistant turn of only empty text, which the Anthropic, chat and
+    /// Gemini writers drop: to the flush, as a `reasoning` item.
+    EmptyAssistant,
     /// A `message` of role `user` or none.
     UserMessage,
     Other,
@@ -90,9 +93,11 @@ pub fn parse_request(body: &Value) -> Result<CanonicalRequest, String> {
     // never flushes. The held images flush at the end of `input`; before a
     // user-role `message` (role `user` or none); and before any other item
     // but a `function_call_output`, when the last placed turn is not an
-    // assistant turn, except a `reasoning` item whose next part-adding item
-    // (past further `reasoning`) is a `function_call_output`: a writer may
-    // drop that reasoning, joining the results around it into one turn. So
+    // assistant turn, except a `reasoning` item (or an assistant turn of
+    // only empty text) whose next part-adding item (past further such
+    // items) is a `function_call_output`: a writer may drop that reasoning,
+    // and the Anthropic, chat and Gemini writers drop that empty text,
+    // joining the results around it into one turn. So
     // an image never lands between an assistant turn's tool calls and their
     // results on the wire, whatever sits between them.
     let mut held_images: Vec<ContentPart> = Vec::new();
@@ -284,6 +289,16 @@ pub fn parse_request(body: &Value) -> Result<CanonicalRequest, String> {
                     }
                 }
                 for turn in item_out {
+                    let empty_text = turn.role == Role::Assistant
+                        && turn
+                            .content
+                            .iter()
+                            .all(|p| matches!(p, ContentPart::Text { text } if text.is_empty()));
+                    let kind = if kind == Item::Other && empty_text {
+                        Item::EmptyAssistant
+                    } else {
+                        kind
+                    };
                     parsed.push((kind, turn.role, turn.content));
                 }
                 if !lifted.is_empty() {
@@ -302,12 +317,11 @@ pub fn parse_request(body: &Value) -> Result<CanonicalRequest, String> {
                     Item::UserMessage => true,
                     Item::Fco => false,
                     Item::Other => after_user,
-                    Item::Reasoning => {
+                    Item::Reasoning | Item::EmptyAssistant => {
                         after_user
-                            && kinds[i + 1..]
-                                .iter()
-                                .find(|k| !matches!(k, Item::Images | Item::Reasoning))
-                                != Some(&Item::Fco)
+                            && kinds[i + 1..].iter().find(|k| {
+                                !matches!(k, Item::Images | Item::Reasoning | Item::EmptyAssistant)
+                            }) != Some(&Item::Fco)
                     }
                 };
                 if flush {
@@ -519,8 +533,10 @@ fn error_from(e: &Value) -> StreamEvent {
 
 /// An `input_image` part (in a message's `content`, or bare at the top
 /// level of `input`) as a canonical image, by its `image_url` string or
-/// `image_url.url`. One given by file id only has no canonical form (it
-/// marks [`super::MediaShape::opaque`]: passthrough only).
+/// `image_url.url`. One given by file id only, or with no non-blank string
+/// URL at all, has no canonical form (it marks
+/// [`super::MediaShape::opaque`]: passthrough only), so the empty URL it
+/// would parse to is never sent.
 fn input_image(p: &Value) -> ContentPart {
     let url = p
         .get("image_url")
