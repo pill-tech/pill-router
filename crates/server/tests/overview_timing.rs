@@ -115,4 +115,18 @@ async fn fleet_overview_latency() {
             all.iter().map(|x| x.round()).collect::<Vec<_>>()
         );
     }
+    // The portal's Overview loads `/api/overview` and `/api/resets`
+    // together: two cold passes side by side (view and planning input),
+    // sharing the search thread budget.
+    for label in ["cold", "warm"] {
+        if label == "cold" {
+            touch_config(&h);
+        }
+        let (overview, resets) =
+            futures::future::join(timed(&h, "/api/overview"), timed(&h, "/api/resets")).await;
+        println!(
+            "pair_timing kind={label} overview_ms={overview:.0} resets_ms={resets:.0} max_ms={:.0}",
+            overview.max(resets)
+        );
+    }
 }

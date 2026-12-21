@@ -42,8 +42,9 @@ pub use model_locks::{
     LOCKOUT_DEMAND_COVERAGE, ModelLockout, demanded_model_weights, model_lockouts,
 };
 pub use optimizer::{
-    DEFAULT_MAX_SEARCH_THREADS, PlanRun, auto_due, build_world, evaluate_schedule,
-    lane_display_name, plan, plan_run, provider_name, runway_parts, set_search_threads,
+    DEFAULT_MAX_SEARCH_THREADS, PlanRun, auto_due, build_world, default_search_threads,
+    evaluate_schedule, lane_display_name, plan, plan_run, provider_name, runway_parts,
+    with_search_threads,
 };
 pub use scheduler::{AutoConsumeScheduler, PlannerInputSource, SchedulerRun, SharedCalibration};
 pub use types::*;

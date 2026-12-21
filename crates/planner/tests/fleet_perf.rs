@@ -199,11 +199,12 @@ fn fingerprint(shape: FleetShape, tweak: Tweak) -> String {
 }
 
 /// Compares (or with `PILL_GOLDEN_WRITE` writes) `tests/golden/{name}`:
-/// searched on one thread and on several, the output is the same.
+/// searched on one thread and on several, the output is the same. The
+/// thread count is this call's own ([`with_search_threads`]), so tests
+/// running beside it never change it.
 fn check_golden(name: &str, shape: FleetShape, tweak: Tweak) {
     let path = format!("{}/tests/golden/{name}", env!("CARGO_MANIFEST_DIR"));
-    set_search_threads(1);
-    let got = fingerprint(shape, tweak);
+    let got = with_search_threads(1, || fingerprint(shape, tweak));
     if std::env::var_os("PILL_GOLDEN_WRITE").is_some() {
         std::fs::create_dir_all(std::path::Path::new(&path).parent().unwrap()).unwrap();
         std::fs::write(&path, &got).unwrap();
@@ -214,9 +215,7 @@ fn check_golden(name: &str, shape: FleetShape, tweak: Tweak) {
         got, want,
         "planner output changed for fixture {name} (1 thread)"
     );
-    set_search_threads(4);
-    let got = fingerprint(shape, tweak);
-    set_search_threads(0);
+    let got = with_search_threads(4, || fingerprint(shape, tweak));
     assert_eq!(
         got, want,
         "planner output changed for fixture {name} (4 threads)"
@@ -362,11 +361,9 @@ fn fleet_planner_phase_timings() {
         );
         let beam_suggest_ms = ms(t);
 
-        set_search_threads(1);
         let t = Instant::now();
-        let _ = plan_run(&i);
+        let _ = with_search_threads(1, || plan_run(&i));
         let plan_run_1t_ms = ms(t);
-        set_search_threads(0);
         let t = Instant::now();
         let run = plan_run(&i);
         let plan_run_ms = ms(t);
@@ -392,9 +389,7 @@ fn fleet_planner_phase_timings() {
             i.grants.len(),
             i.usage.len(),
             i.calibration_samples.len(),
-            std::thread::available_parallelism()
-                .map_or(1, |n| n.get())
-                .min(DEFAULT_MAX_SEARCH_THREADS),
+            default_search_threads(),
         );
     }
 }

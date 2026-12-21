@@ -57,7 +57,9 @@
 //! that would actually be spent.
 
 use chrono::{DateTime, Duration, Utc};
+use std::cell::Cell;
 use std::collections::BTreeSet;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::time::Instant;
 
@@ -1013,33 +1015,130 @@ fn expand(
     }
 }
 
-/// Most threads the search spreads its simulations over by default.
+/// Most threads one search spreads its simulations over by default.
 pub const DEFAULT_MAX_SEARCH_THREADS: usize = 8;
 
-/// `0`: [`DEFAULT_MAX_SEARCH_THREADS`] or the CPUs available, if fewer.
-static SEARCH_THREADS: AtomicUsize = AtomicUsize::new(0);
-
-/// Set how many threads the search uses (`0`: the default, see
-/// [`DEFAULT_MAX_SEARCH_THREADS`]). The plan is the same whatever the count.
-pub fn set_search_threads(n: usize) {
-    SEARCH_THREADS.store(n, AtomicOrdering::Relaxed);
+/// Threads one search uses by default: [`DEFAULT_MAX_SEARCH_THREADS`], or
+/// the CPUs available if fewer (read once).
+pub fn default_search_threads() -> usize {
+    static THREADS: OnceLock<usize> = OnceLock::new();
+    *THREADS.get_or_init(|| {
+        std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .min(DEFAULT_MAX_SEARCH_THREADS)
+    })
 }
 
+thread_local! {
+    /// This thread's own search thread count ([`with_search_threads`]).
+    static SEARCH_THREADS: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
+/// Runs `f` with the searches it starts on this thread spread over exactly
+/// `n` threads (at least one), outside the shared [`ThreadBudget`]. Other
+/// threads keep their own count. The plan is the same whatever the count.
+pub fn with_search_threads<R>(n: usize, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<usize>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SEARCH_THREADS.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(SEARCH_THREADS.with(|c| c.replace(Some(n.max(1)))));
+    f()
+}
+
+/// Threads a search started on this thread asks for.
 fn search_threads() -> usize {
-    match SEARCH_THREADS.load(AtomicOrdering::Relaxed) {
-        0 => std::thread::available_parallelism()
-            .map_or(1, |n| n.get())
-            .min(DEFAULT_MAX_SEARCH_THREADS),
-        n => n,
+    SEARCH_THREADS
+        .with(Cell::get)
+        .unwrap_or_else(default_search_threads)
+}
+
+/// The helper threads every search of the process shares, so passes
+/// running side by side (views, forecasts, the scheduler) never take more
+/// than the host spares: `max(1, CPUs - 2)`. A search runs on its own
+/// thread plus the helpers it gets, sequentially when it gets none.
+struct ThreadBudget {
+    left: AtomicUsize,
+}
+
+impl ThreadBudget {
+    fn new(helpers: usize) -> Self {
+        Self {
+            left: AtomicUsize::new(helpers),
+        }
+    }
+
+    /// Up to `want` helpers, given back when the lease drops.
+    fn take(&self, want: usize) -> Lease<'_> {
+        let mut got = 0;
+        if want > 0 {
+            let _ =
+                self.left
+                    .fetch_update(AtomicOrdering::AcqRel, AtomicOrdering::Acquire, |left| {
+                        got = want.min(left);
+                        Some(left - got)
+                    });
+        }
+        Lease { budget: self, got }
+    }
+
+    #[cfg(test)]
+    fn left(&self) -> usize {
+        self.left.load(AtomicOrdering::Acquire)
     }
 }
 
-/// `items.iter().map(f).collect()`, spread over [`search_threads`] scoped
-/// threads; results keep the items' order, so callers see exactly the
-/// sequential result.
+/// Helper threads taken from a [`ThreadBudget`].
+struct Lease<'a> {
+    budget: &'a ThreadBudget,
+    got: usize,
+}
+
+impl Drop for Lease<'_> {
+    fn drop(&mut self) {
+        if self.got > 0 {
+            self.budget.left.fetch_add(self.got, AtomicOrdering::AcqRel);
+        }
+    }
+}
+
+/// The process's [`ThreadBudget`].
+fn search_budget() -> &'static ThreadBudget {
+    static BUDGET: OnceLock<ThreadBudget> = OnceLock::new();
+    BUDGET.get_or_init(|| {
+        let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+        ThreadBudget::new(cpus.saturating_sub(2).max(1))
+    })
+}
+
+/// `items.iter().map(f).collect()`, spread over up to [`search_threads`]
+/// threads: this one plus helpers from the process's [`ThreadBudget`] (or
+/// exactly the count [`with_search_threads`] set). Results keep the items'
+/// order, so callers see exactly the sequential result.
 fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
-    let threads = search_threads().min(items.len());
-    if threads <= 1 {
+    par_map_in(search_budget(), items, f)
+}
+
+fn par_map_in<T: Sync, R: Send>(
+    budget: &ThreadBudget,
+    items: &[T],
+    f: impl Fn(&T) -> R + Sync,
+) -> Vec<R> {
+    let want = search_threads().min(items.len()).saturating_sub(1);
+    match SEARCH_THREADS.with(Cell::get) {
+        Some(_) => par_map_on(items, want, f),
+        None => {
+            let lease = budget.take(want);
+            par_map_on(items, lease.got, f)
+        }
+    }
+}
+
+/// [`par_map`] on this thread and `helpers` scoped threads.
+fn par_map_on<T: Sync, R: Send>(items: &[T], helpers: usize, f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    if helpers == 0 {
         return items.iter().map(f).collect();
     }
     let next = AtomicUsize::new(0);
@@ -1055,9 +1154,9 @@ fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> 
         mine
     };
     let parts: Vec<Vec<(usize, R)>> = std::thread::scope(|scope| {
-        let helpers: Vec<_> = (1..threads).map(|_| scope.spawn(work)).collect();
+        let spawned: Vec<_> = (0..helpers).map(|_| scope.spawn(work)).collect();
         let mut parts = vec![work()];
-        for h in helpers {
+        for h in spawned {
             match h.join() {
                 Ok(p) => parts.push(p),
                 Err(panic) => std::panic::resume_unwind(panic),
@@ -2039,6 +2138,67 @@ pub fn effective_mode(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_thread_budget_lends_what_it_has_and_takes_it_back() {
+        let b = ThreadBudget::new(3);
+        let first = b.take(2);
+        assert_eq!(first.got, 2);
+        let second = b.take(5);
+        assert_eq!(second.got, 1, "only what is left");
+        assert_eq!(b.take(4).got, 0, "spent: none");
+        assert_eq!(b.take(0).got, 0);
+        drop(first);
+        assert_eq!(b.left(), 2);
+        drop(second);
+        assert_eq!(b.left(), 3);
+    }
+
+    #[test]
+    fn par_map_keeps_the_order_on_any_thread_count() {
+        let items: Vec<u64> = (0..257).collect();
+        let f = |x: &u64| x * x + 1;
+        let want: Vec<u64> = items.iter().map(f).collect();
+        for helpers in [0, 1, 3, 7, 300] {
+            assert_eq!(par_map_on(&items, helpers, f), want, "{helpers} helpers");
+        }
+        // A spent budget: the search runs on the calling thread alone,
+        // with the same output.
+        let spent = ThreadBudget::new(0);
+        let me = std::thread::current().id();
+        let ids = par_map_in(&spent, &items, |_| std::thread::current().id());
+        assert!(ids.iter().all(|id| *id == me), "sequential when spent");
+        assert_eq!(par_map_in(&spent, &items, f), want);
+        // A budget with room lends helpers and gets them all back.
+        let room = ThreadBudget::new(2);
+        assert_eq!(par_map_in(&room, &items, f), want);
+        assert_eq!(room.left(), 2);
+    }
+
+    #[test]
+    fn a_search_thread_count_is_the_calling_threads_own() {
+        let outer = search_threads();
+        assert_eq!(outer, default_search_threads());
+        with_search_threads(1, || {
+            assert_eq!(search_threads(), 1);
+            // Taken as given: no budget is asked, so none is spent.
+            let spent = ThreadBudget::new(0);
+            let me = std::thread::current().id();
+            let ids = par_map_in(&spent, &[1, 2, 3], |_| std::thread::current().id());
+            assert!(ids.iter().all(|id| *id == me));
+            with_search_threads(4, || {
+                assert_eq!(search_threads(), 4);
+                let ids = par_map_in(&spent, &[0u8; 64], |_| std::thread::current().id());
+                assert_eq!(ids.len(), 64);
+            });
+            assert_eq!(search_threads(), 1, "restored after the inner call");
+            std::thread::spawn(|| assert_eq!(search_threads(), default_search_threads()))
+                .join()
+                .unwrap();
+        });
+        assert_eq!(search_threads(), outer);
+        assert_eq!(with_search_threads(0, search_threads), 1, "at least one");
+    }
     use pill_router_core::config::AccountConfig;
     use pill_router_core::grants::{BankedGrant, GrantClears};
     use pill_router_core::quota::{AccountQuota, BucketKey, BucketKind, QuotaBucket};
