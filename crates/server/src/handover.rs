@@ -1397,7 +1397,7 @@ mod tests {
         );
 
         // A request its command stopped waiting for (older than its timeout
-        // plus the grace) is dropped; one a second inside the limit is kept.
+        // plus the grace) is dropped; one a second inside, or at, the limit is kept.
         let stale = Request {
             nonce: nonce(),
             timeout_secs: 5,
@@ -1416,6 +1416,13 @@ mod tests {
         pin(&fresh, t0);
         assert_eq!(
             Request::take_pending_at(dir.path(), t0 + limit - Duration::from_secs(1)),
+            vec![fresh.clone()]
+        );
+        // Exactly at the limit is still kept: only older is stale.
+        fresh.write(dir.path()).unwrap();
+        pin(&fresh, t0);
+        assert_eq!(
+            Request::take_pending_at(dir.path(), t0 + limit),
             vec![fresh.clone()]
         );
         // A file modified after `now` counts as age 0.
