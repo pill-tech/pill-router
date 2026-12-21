@@ -49,7 +49,7 @@ use crate::oauth::{
 use crate::pool::{
     Admission, CREDIT_EXHAUSTED_BASE_COOLDOWN_SECS, CREDIT_EXHAUSTED_MAX_COOLDOWN_SECS,
     CREDIT_EXHAUSTED_MIN_COOLDOWN_SECS, CreditWarningKind, InFlightGuard, SkipReason,
-    redact_credentials, sanitize_credit_message,
+    cut_credit_message, redact_credentials_keeping,
 };
 use crate::sniff::{BodyKind, sniff_body};
 use crate::speed;
@@ -1848,6 +1848,17 @@ async fn send(
 
 /// Largest upstream error body read (the rest is dropped).
 pub(crate) const MAX_ERROR_BODY: usize = 64 * 1024;
+
+/// `text` cut to at most [`MAX_ERROR_BODY`] bytes, on a character boundary:
+/// an error text read whole (images reads its bodies so) kept to what a
+/// capped read would hold.
+pub(crate) fn cap_error_text(text: &str) -> &str {
+    let mut end = text.len().min(MAX_ERROR_BODY);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
 /// Longest wait for an upstream error body.
 const ERROR_BODY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
@@ -2045,9 +2056,19 @@ impl CreditFailure {
     /// The client answer once every target failed and one of them for lack
     /// of upstream credit: a `503` that blames the upstream, never a raw
     /// `402` that reads as if the router itself were out of funds. `last`
-    /// is sanitized (no control characters, no key-like strings, bounded).
-    pub(crate) fn response(&self, client: ApiDialect, last: &str) -> Response {
-        let last = sanitize_credit_message(&extract_error_message(last));
+    /// (any target's error, not only a credit one) is shown as
+    /// [`credit_last_error`] says: no credentials, no account or provider
+    /// names, bounded. `requested` is the model the client asked for,
+    /// `canonical` the route's own id.
+    pub(crate) fn response(
+        &self,
+        client: ApiDialect,
+        cfg: &RouterConfig,
+        requested: &str,
+        canonical: &str,
+        last: &str,
+    ) -> Response {
+        let last = credit_last_error(cfg, requested, canonical, last);
         let msg = if self.reservation {
             format!(
                 concat!(
@@ -7604,7 +7625,7 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
     }
     // Every target tried answered only with an empty completion, below the
     // cap (a pool narrowed to one account): the same non-retryable 502 as
-    // the cap, never the retryable every-target-failed 503. An empty
+    // the cap, never the every-target-failed 503. An empty
     // completion is driven by the request's shape, so a client re-sending
     // it would only get the same empty answer again. Targets never tried
     // (passed over by the plan or skipped in the loop) do not change that,
@@ -7665,10 +7686,10 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
     // Client-side tools only an ACP harness candidate was left to refuse:
     // a 400 only when no target that could run them is merely out of
     // service for now (exhausted or locked, skipped by the plan). Then
-    // nothing upstream was tried and the request is retryable: a 503 like
-    // the plan-time no-capacity answer. The ledger names those targets and
-    // why; the client text names only the model it asked for, never account
-    // ids or other requests' upstream errors. An API provider a $0 spend cap
+    // nothing upstream was tried: a 503 like the plan-time no-capacity
+    // answer. The ledger names those targets and why; the client text names
+    // only the model it asked for, never account ids or other requests'
+    // upstream errors. An API provider a $0 spend cap
     // pauses, locked or not, reads as disabled here: it never comes back by
     // waiting, so it never turns the 400 into a 503. A nonzero cap it has
     // merely reached never counts in `never_admitted`: its refusal reads
@@ -7848,7 +7869,7 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
         );
     }
     if credit.any() {
-        return credit.response(client, &last);
+        return credit.response(client, &cfg, &ctx.model, &plan.model, &last);
     }
     // The targets the plan passed over (only those that could run the
     // request's client-side tools, if it has any, once one refused its
@@ -7969,12 +7990,21 @@ const REDACTED_NAME: &str = "[redacted]";
 /// [`REDACTED_NAME`] in backticks, for a backtick-quoted name.
 const REDACTED_QUOTED: &str = "`[redacted]`";
 
+/// How a provider's own credit failover message
+/// ([`KeyCredit::finish`]) starts once its id is cut.
+const REDACTED_PROVIDER: &str = "provider `[redacted]` ";
+
 /// The longest email address there is (RFC 5321): the scan for one never
 /// reads further, so a long run of `.`, `+` or `@` stays linear.
 const MAX_EMAIL_LEN: usize = 254;
 
 /// The longest backtick-quoted span checked against the configured names.
 const MAX_QUOTED_NAME_LEN: usize = 256;
+
+/// The longest model name (in bytes) the client asks for that a client
+/// message keeps as written ([`requested_len`]): a longer one is read like
+/// any other text, so looking for it at each position reads a bounded span.
+const MAX_KEPT_MODEL_LEN: usize = 256;
 
 /// Base-URL path segments that name no one (an API version, a dialect, an
 /// endpoint): a configured base-URL path made only of these is not a name.
@@ -8010,20 +8040,150 @@ const UPSTREAM_ID_PREFIXES: &[&str] = &["org-", "proj_", "user_", "req_"];
 /// See [`UPSTREAM_ID_PREFIXES`].
 const MIN_UPSTREAM_ID_LEN: usize = 16;
 
-/// Prefixes of numeric upstream project ids (Google's).
+/// Prefixes of numeric upstream project ids (Google's). After `projects/`
+/// a Google Cloud project's string id ([`gcp_project_id_len`]) is one too.
 const NUMERIC_ID_PREFIXES: &[&str] = &["project_number:", "projects/"];
 
+/// The fewest digits after `project ` that make a project number: shorter
+/// counts (`project 2`) are prose.
+const MIN_PROJECT_NUMBER_LEN: usize = 6;
+
+/// The shortest and longest Google Cloud project string id.
+const GCP_PROJECT_ID_LEN: std::ops::RangeInclusive<usize> = 6..=30;
+
 /// Local directories an absolute path in a harness's error text starts in.
-const LOCAL_PATH_PREFIXES: &[&str] = &["/home/", "/Users/", "/root/", "/tmp/", "/var/"];
+const LOCAL_PATH_PREFIXES: &[&str] = &[
+    "/home/",
+    "/Users/",
+    "/root/",
+    "/tmp/",
+    "/var/",
+    "/private/",
+    "/Volumes/",
+];
 
 /// The last error as the client reads it at the end of an every-target-
 /// failed `503`: the upstream's own message out of its JSON envelope
 /// ([`extract_error_message`]), credentials redacted
-/// ([`redact_credentials`]), and every name or id that tells which target
-/// failed cut out ([`redact_target_names`]). The error log keeps it whole.
-fn client_last_error(cfg: &RouterConfig, requested: &str, canonical: &str, last: &str) -> String {
-    let message = redact_credentials(&extract_error_message(last));
+/// ([`redact_credentials_around`]), and every name or id that tells which
+/// target failed cut out ([`redact_target_names`]). The model the client
+/// asked for (`requested`) is kept in both passes where it stands whole
+/// and nothing longer covers it: the client sent it. The error log keeps
+/// the text whole.
+pub(crate) fn client_last_error(
+    cfg: &RouterConfig,
+    requested: &str,
+    canonical: &str,
+    last: &str,
+) -> String {
+    let message = redact_credentials_around(&extract_error_message(last), requested);
     redact_target_names(cfg, requested, canonical, &message)
+}
+
+/// [`redact_credentials`](crate::pool::redact_credentials) over `text`,
+/// in one run, with the client's own model left alone:
+/// - a word that is `requested`, both trimmed of the characters at their
+///   ends that are no name character ([`trim_to_name_chars`]), ASCII case
+///   aside ([`keeps_requested`]), is never redacted (it still starts a
+///   `Bearer`-style pair). A name glued to the model (`<model>-Основной`)
+///   is part of the word, so the word is not the model;
+/// - every other word is judged as a key with each whole occurrence of
+///   `requested` ([`requested_len`]) read as one `-`
+///   ([`without_requested`]).
+///
+/// So a long dated model id, alone or as `model=<id>`, is no key, while a
+/// key, a `Bearer` token or a `key=` value that merely holds the model is
+/// still cut whole.
+fn redact_credentials_around(text: &str, requested: &str) -> String {
+    let own = Some(trim_to_name_chars(requested)).filter(|own| keeps_requested(own));
+    redact_credentials_keeping(
+        text,
+        |word| own.is_some_and(|own| trim_to_name_chars(word).eq_ignore_ascii_case(own)),
+        |word| without_requested(word, requested),
+    )
+}
+
+/// `s` without the characters at its ends that are no name character
+/// ([`name_char`]): the punctuation around a word.
+fn trim_to_name_chars(s: &str) -> &str {
+    s.trim_matches(|c: char| !name_char(c))
+}
+
+/// `word` with each whole occurrence of `requested` ([`requested_len`],
+/// the word's edges counting as word starts and ends) read as one `-`: a
+/// key character that is neither a letter nor a digit, so what is left is
+/// judged as if the model were not there.
+fn without_requested<'w>(word: &'w str, requested: &str) -> std::borrow::Cow<'w, str> {
+    let mut out: Option<String> = None;
+    let mut kept_to = 0;
+    let mut i = 0;
+    let mut prev: Option<char> = None;
+    while let Some(c) = word[i..].chars().next() {
+        let word_start = prev.is_none_or(|p| !name_char(p));
+        if let Some(len) = requested_len(&word[i..], word_start, requested) {
+            let out = out.get_or_insert_with(|| String::with_capacity(word.len()));
+            out.push_str(&word[kept_to..i]);
+            out.push('-');
+            i += len;
+            kept_to = i;
+            prev = word[..i].chars().next_back();
+            continue;
+        }
+        i += c.len_utf8();
+        prev = Some(c);
+    }
+    match out {
+        Some(mut out) => {
+            out.push_str(&word[kept_to..]);
+            std::borrow::Cow::Owned(out)
+        }
+        None => std::borrow::Cow::Borrowed(word),
+    }
+}
+
+/// The byte length of `requested` when `rest` starts with it whole
+/// ([`whole_from`]; `word_start`: no name character right before `rest`),
+/// ASCII case aside; never for one shorter than two characters or longer
+/// than [`MAX_KEPT_MODEL_LEN`] bytes ([`keeps_requested`]).
+fn requested_len(rest: &str, word_start: bool, requested: &str) -> Option<usize> {
+    (keeps_requested(requested) && whole_from(rest, word_start, requested))
+        .then_some(requested.len())
+}
+
+/// Whether a client message may keep `requested` as written: two
+/// characters or more (one would keep every such word), at most
+/// [`MAX_KEPT_MODEL_LEN`] bytes.
+fn keeps_requested(requested: &str) -> bool {
+    requested.chars().nth(1).is_some() && requested.len() <= MAX_KEPT_MODEL_LEN
+}
+
+/// Whether `rest` starts with `name`, ASCII case aside, and whole: no name
+/// character ([`name_char`]) touches it on a side where `name` itself
+/// starts or ends with one. `word_start`: no name character comes right
+/// before `rest` (worked out once per position, not once per name).
+fn whole_from(rest: &str, word_start: bool, name: &str) -> bool {
+    starts_with_ignore_case(rest, name)
+        && (word_start || !name.starts_with(name_char))
+        && (!name.ends_with(name_char)
+            || rest[name.len()..]
+                .chars()
+                .next()
+                .is_none_or(|c| !name_char(c)))
+}
+
+/// The last error as the out-of-credit `503` shows it: as
+/// [`client_last_error`], a leading ``provider `[redacted]` `` (a provider's
+/// own credit message) read as "a provider", then cut to
+/// [`CREDIT_WARNING_MAX_CHARS`](crate::pool::CREDIT_WARNING_MAX_CHARS)
+/// characters ([`cut_credit_message`]). Redacted before the cut, so the
+/// cut never leaves part of a name or credential behind.
+fn credit_last_error(cfg: &RouterConfig, requested: &str, canonical: &str, last: &str) -> String {
+    let shown = client_last_error(cfg, requested, canonical, last);
+    let shown = match shown.strip_prefix(REDACTED_PROVIDER) {
+        Some(rest) => format!("a provider {rest}"),
+        None => shown,
+    };
+    cut_credit_message(&shown)
 }
 
 /// `text` with every name and id that tells which target failed replaced
@@ -8035,11 +8195,13 @@ fn client_last_error(cfg: &RouterConfig, requested: &str, canonical: &str, last:
 ///   request's own model id.
 ///
 /// `requested`, the model the client asked for, is no name here, whatever
-/// else it is spelled like: the client sent it.
+/// else it is spelled like: the client sent it. Wherever it stands whole,
+/// it is kept as written unless a cut as long or longer starts at the same
+/// place, or one starting inside it runs past it ([`redact_names`]).
 fn redact_target_names(cfg: &RouterConfig, requested: &str, canonical: &str, text: &str) -> String {
     let names = target_names(cfg, requested, canonical);
     let names: Vec<&str> = names.iter().map(String::as_str).collect();
-    redact_names(text, &names)
+    redact_names(text, &names, requested)
 }
 
 /// The names [`redact_target_names`] cuts: every account's id and label;
@@ -8121,20 +8283,34 @@ fn starts_with_ignore_case(s: &str, prefix: &str) -> bool {
 ///   becomes `` `[redacted]` `` (the router's own texts quote ids so);
 /// - at a word start (no name character before it, [`name_char`]): a
 ///   target key ([`target_key_len`]), an email address ([`email_len`]), an
-///   upstream id ([`upstream_id_len`]) or a local path ([`local_path_len`]);
+///   upstream id ([`upstream_id_len`]), a Google project id after
+///   `project `, `project #` or `project=` ([`project_id_len`]) or a local
+///   path ([`local_path_len`]);
 /// - anywhere else in prose, a name of two characters or more, matched
-///   whole (ASCII case aside): no name character may touch it on a side
-///   where the name itself starts or ends with one. A one-character name
-///   is cut only when quoted: in prose it would cut every such word.
-fn redact_names(text: &str, names: &[&str]) -> String {
-    let prose: Vec<&str> = names.iter().copied().filter(|n| n.len() >= 2).collect();
+///   whole ([`ProseNames`]). A one-character name is cut only when quoted:
+///   in prose it would cut every such word;
+/// - `requested` standing whole is kept as written, unless a cut starting
+///   at the same place is as long or longer, or a cut starting inside it
+///   runs past its end ([`CutReach`]): then it is read like any other text.
+fn redact_names(text: &str, names: &[&str], requested: &str) -> String {
+    let prose = ProseNames::new(names);
+    let mut reach = CutReach::default();
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
     let mut prev: Option<char> = None;
     while let Some(c) = text[i..].chars().next() {
-        let hit = redaction_at(&text[i..], prev, names, &prose);
+        let word_start = prev.is_none_or(|p| !name_char(p));
+        let rest = &text[i..];
+        let cut = cut_at(&text[..i], rest, word_start, names, &prose);
+        let kept = requested_len(rest, word_start, requested)
+            .filter(|&kept| cut.is_none_or(|(len, _)| kept > len))
+            .filter(|&kept| !reach.runs_past(text, i, i + kept, names, &prose));
+        let hit = match (kept, cut) {
+            (Some(kept), _) => Some((kept, None)),
+            (None, cut) => cut.map(|(len, with)| (len, Some(with))),
+        };
         if let Some((len, with)) = hit {
-            out.push_str(with);
+            out.push_str(with.unwrap_or(&text[i..i + len]));
             i += len;
             prev = text[..i].chars().next_back();
             continue;
@@ -8146,44 +8322,112 @@ fn redact_names(text: &str, names: &[&str]) -> String {
     out
 }
 
-/// What [`redact_names`] cuts at the start of `rest` (after `prev`): its
-/// length and what stands in for it.
-fn redaction_at(
+/// The cut [`redact_names`] makes at the start of `rest` (after `before`;
+/// `word_start`: no name character ends `before`), whatever the requested
+/// model: its length and what stands in for it.
+fn cut_at(
+    before: &str,
     rest: &str,
-    prev: Option<char>,
+    word_start: bool,
     names: &[&str],
-    prose: &[&str],
+    prose: &ProseNames,
 ) -> Option<(usize, &'static str)> {
     if let Some(len) = quoted_name_len(rest, names) {
         return Some((len, REDACTED_QUOTED));
     }
-    let word_start = prev.is_none_or(|p| !name_char(p));
     let shaped = if word_start {
         target_key_len(rest)
             .or_else(|| email_len(rest))
             .or_else(|| upstream_id_len(rest))
-            .or_else(|| {
-                if prev == Some('/') {
-                    None
-                } else {
-                    local_path_len(rest)
-                }
-            })
+            .or_else(|| project_id_len(before, rest))
+            .or_else(|| local_path_len(rest))
     } else {
         None
     };
-    let len = shaped.or_else(|| {
-        prose
+    shaped
+        .or_else(|| prose.len_at(rest, word_start))
+        .map(|len| (len, REDACTED_NAME))
+}
+
+/// The names [`redact_names`] cuts in prose (two characters or more), by
+/// their first byte, ASCII case aside: at each position only the names
+/// that start with its byte are tried, in the order given (longest first),
+/// and none inside a word, where every name that could match starts with a
+/// name character ([`whole_from`] needs a word start for those).
+struct ProseNames<'n> {
+    by_first: Vec<Vec<&'n str>>,
+}
+
+impl<'n> ProseNames<'n> {
+    fn new(names: &[&'n str]) -> Self {
+        let mut by_first = vec![Vec::new(); 256];
+        for n in names.iter().copied().filter(|n| n.chars().nth(1).is_some()) {
+            by_first[usize::from(n.as_bytes()[0].to_ascii_lowercase())].push(n);
+        }
+        Self { by_first }
+    }
+
+    /// The length of the first name `rest` starts with whole
+    /// ([`whole_from`]), if any.
+    fn len_at(&self, rest: &str, word_start: bool) -> Option<usize> {
+        // A name `rest` starts with (ASCII case aside) starts with the same
+        // character, so inside a word it starts with a name character too.
+        if !word_start && rest.starts_with(name_char) {
+            return None;
+        }
+        let first = *rest.as_bytes().first()?;
+        self.by_first[usize::from(first.to_ascii_lowercase())]
             .iter()
-            .find(|n| {
-                (word_start || !n.starts_with(name_char))
-                    && starts_with_ignore_case(rest, n)
-                    && (!n.ends_with(name_char)
-                        || rest[n.len()..].chars().next().is_none_or(|c| !name_char(c)))
-            })
+            .find(|n| whole_from(rest, word_start, n))
             .map(|n| n.len())
-    })?;
-    Some((len, REDACTED_NAME))
+    }
+}
+
+/// Where the cuts ([`cut_at`]) that start strictly inside a span of
+/// [`redact_names`]' text end, for spans that only move right and are all
+/// one length (the requested model's): a sliding-window maximum, so each
+/// position's cut is worked out once however many spans overlap it.
+#[derive(Default)]
+struct CutReach {
+    /// `(start, end)` of the cuts read so far that may still be the
+    /// farthest-reaching one of a later span, ends decreasing.
+    ends: std::collections::VecDeque<(usize, usize)>,
+    /// The first position not read yet.
+    next: usize,
+}
+
+impl CutReach {
+    /// Whether a cut starting inside `start..end` (not at `start`) ends
+    /// past `end`. `start` never goes back from one call to the next, and
+    /// `end - start` stays the same.
+    fn runs_past(
+        &mut self,
+        text: &str,
+        start: usize,
+        end: usize,
+        names: &[&str],
+        prose: &ProseNames,
+    ) -> bool {
+        self.next = self.next.max(start + 1);
+        while self.next < end {
+            let at = self.next;
+            self.next += 1;
+            if !text.is_char_boundary(at) {
+                continue;
+            }
+            let word_start = text[..at].chars().next_back().is_none_or(|p| !name_char(p));
+            if let Some((len, _)) = cut_at(&text[..at], &text[at..], word_start, names, prose) {
+                while self.ends.back().is_some_and(|&(_, e)| e <= at + len) {
+                    self.ends.pop_back();
+                }
+                self.ends.push_back((at, at + len));
+            }
+        }
+        while self.ends.front().is_some_and(|&(s, _)| s <= start) {
+            self.ends.pop_front();
+        }
+        self.ends.front().is_some_and(|&(_, e)| e > end)
+    }
 }
 
 /// The length of the backtick-quoted span `s` starts with (backticks
@@ -8268,7 +8512,72 @@ fn upstream_id_len(s: &str) -> Option<usize> {
     let digits = after
         .find(|c: char| !c.is_ascii_digit())
         .unwrap_or(after.len());
-    (digits > 0).then_some(p.len() + digits)
+    if digits > 0 {
+        return Some(p.len() + digits);
+    }
+    if *p != "projects/" {
+        return None;
+    }
+    gcp_project_id_len(after).map(|len| p.len() + len)
+}
+
+/// The length of the Google project id `rest` starts with, when what comes
+/// right before it (`before`) is `project ` or `project #` (then at least
+/// [`MIN_PROJECT_NUMBER_LEN`] digits) or `project=` (then any digits), or
+/// any of them then a string id ([`gcp_project_id_len`]), that word
+/// standing alone (no name character before it: `myproject=1` is no
+/// match). ASCII case aside; the id must end where a name character
+/// ([`name_char`]) does not follow.
+fn project_id_len(before: &str, rest: &str) -> Option<usize> {
+    let after = |p: &str| {
+        ends_with_ignore_case(before, p)
+            && before[..before.len() - p.len()]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !name_char(c))
+    };
+    let min_digits = if after("project=") {
+        1
+    } else if after("project ") || after("project #") {
+        MIN_PROJECT_NUMBER_LEN
+    } else {
+        return None;
+    };
+    let digits = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
+    let ends = rest[digits..].chars().next().is_none_or(|c| !name_char(c));
+    if digits >= min_digits && ends {
+        return Some(digits);
+    }
+    gcp_project_id_len(rest)
+}
+
+/// The length of the Google Cloud project string id `s` starts with, if it
+/// starts with one: [`GCP_PROJECT_ID_LEN`] lowercase ASCII letters, digits
+/// and `-`, the first a letter, with a digit or `-` among them (so a plain
+/// word is none), and no name character ([`name_char`]) right after.
+/// Reads at most one byte past the longest.
+fn gcp_project_id_len(s: &str) -> Option<usize> {
+    let id_char = |b: &u8| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-';
+    let len = s
+        .bytes()
+        .take(GCP_PROJECT_ID_LEN.end() + 1)
+        .take_while(id_char)
+        .count();
+    let id = &s.as_bytes()[..len];
+    let ok = GCP_PROJECT_ID_LEN.contains(&len)
+        && id[0].is_ascii_lowercase()
+        && id.iter().any(|b| b.is_ascii_digit() || *b == b'-')
+        && s[len..].chars().next().is_none_or(|c| !name_char(c));
+    ok.then_some(len)
+}
+
+/// Whether `s` ends with `suffix`, ASCII case aside.
+fn ends_with_ignore_case(s: &str, suffix: &str) -> bool {
+    s.len() >= suffix.len()
+        && s.is_char_boundary(s.len() - suffix.len())
+        && s.as_bytes()[s.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
 }
 
 /// The length of the absolute local path `s` starts with
@@ -9107,6 +9416,7 @@ mod tests {
 
     #[test]
     fn credit_failure_answers_503_with_scoped_headers() {
+        let cfg = redaction_config();
         let mut c = CreditFailure::default();
         assert!(!c.any());
         c.note(
@@ -9114,7 +9424,13 @@ mod tests {
             Some(402),
             Some(ChronoDuration::seconds(86_400)),
         );
-        let r = c.response(ApiDialect::AnthropicMessages, "boom");
+        let r = c.response(
+            ApiDialect::AnthropicMessages,
+            &cfg,
+            "opus",
+            "claude-opus-5-5",
+            "boom",
+        );
         assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
         let hv =
             |r: &Response, n: &str| r.headers().get(n).map(|v| v.to_str().unwrap().to_string());
@@ -9135,13 +9451,25 @@ mod tests {
             Some(400),
             Some(ChronoDuration::milliseconds(1500)),
         );
-        let r = short.response(ApiDialect::OpenaiChat, "boom");
+        let r = short.response(
+            ApiDialect::OpenaiChat,
+            &cfg,
+            "opus",
+            "claude-opus-5-5",
+            "boom",
+        );
         assert_eq!(hv(&r, "retry-after").as_deref(), Some("5"));
         assert_eq!(hv(&r, "x-pill-router-upstream-status"), None);
 
         // A reservation shortfall wins over exhaustion elsewhere.
         c.note(CreditWarningKind::LowCredit, Some(402), None);
-        let r = c.response(ApiDialect::OpenaiChat, "boom");
+        let r = c.response(
+            ApiDialect::OpenaiChat,
+            &cfg,
+            "opus",
+            "claude-opus-5-5",
+            "boom",
+        );
         assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(
             hv(&r, "x-pill-router-error").as_deref(),
@@ -9156,16 +9484,30 @@ mod tests {
             had_retryable_failure: true,
             ..Default::default()
         });
-        let r = retryable.response(ApiDialect::OpenaiChat, "boom");
+        let r = retryable.response(
+            ApiDialect::OpenaiChat,
+            &cfg,
+            "opus",
+            "claude-opus-5-5",
+            "boom",
+        );
         assert_eq!(hv(&r, "x-should-retry"), None);
     }
 
     #[tokio::test]
     async fn credit_503_copy_is_clean_and_sanitized() {
+        let cfg = redaction_config();
         let mut c = CreditFailure::default();
         c.note(CreditWarningKind::LowCredit, Some(402), None);
         let last = r#"{"error":{"type":"insufficient_credit","message":"Insufficient USDC credit for the request reservation: requires 5, available 1 (key sk-abcdef1234567890)"}}"#;
-        let v = body_json(c.response(ApiDialect::OpenaiChat, last)).await;
+        let v = body_json(c.response(
+            ApiDialect::OpenaiChat,
+            &cfg,
+            "opus",
+            "claude-opus-5-5",
+            last,
+        ))
+        .await;
         let msg = v["error"]["message"].as_str().unwrap();
         assert!(!msg.contains("  "), "{msg}");
         assert!(!msg.contains('{'), "{msg}");
@@ -9179,7 +9521,14 @@ mod tests {
         assert_eq!(v["error"]["type"], "overloaded_error");
         let mut e = CreditFailure::default();
         e.note(CreditWarningKind::Exhausted, None, None);
-        let v = body_json(e.response(ApiDialect::OpenaiChat, "gone")).await;
+        let v = body_json(e.response(
+            ApiDialect::OpenaiChat,
+            &cfg,
+            "opus",
+            "claude-opus-5-5",
+            "gone",
+        ))
+        .await;
         let msg = v["error"]["message"].as_str().unwrap();
         assert!(!msg.contains("  "), "{msg}");
         assert!(msg.ends_with("Last error: gone"), "{msg}");
@@ -10309,6 +10658,11 @@ mod tests {
             shown("cannot read /Users/someone/x and /tmp/y/z: denied"),
             "cannot read [redacted] and [redacted]: denied"
         );
+        // macOS: an external volume and the `/private/` real paths.
+        assert_eq!(
+            shown("cannot read /Volumes/Work/x and /private/var/folders/ab/T/y: denied"),
+            "cannot read [redacted] and [redacted]: denied"
+        );
         // A path inside a URL is the URL's, not a local one.
         assert_eq!(
             shown("see https://docs.example.com/var/limits"),
@@ -10316,24 +10670,582 @@ mod tests {
         );
     }
 
-    /// The scan stays linear: a 64 KiB upstream body (`MAX_ERROR_BODY`) of
-    /// one long run of `.`, `+` or `a.`, where every byte starts a word,
-    /// is redacted in well under the time a quadratic scan needs (seconds
-    /// even optimized).
+    /// About 800 names: 266 API providers (id, name and host each), an
+    /// account (id and the label `a.a.a`) and the route's model.
+    fn many_names_config() -> RouterConfig {
+        relay_names_config(266)
+    }
+
+    /// `providers` API providers (id, name and host each: `relay-NNN`,
+    /// `Team Relay NNN`, `edge-NNN.example.net`), an account (id and the
+    /// label `a.a.a`), the route's model and the 2 default poller hosts:
+    /// `3 × providers + 5` names.
+    fn relay_names_config(providers: usize) -> RouterConfig {
+        let mut toml = String::from(
+            r#"
+            [[accounts]]
+            id = "seat-a"
+            provider = "claude_code"
+            label = "a.a.a"
+            "#,
+        );
+        for n in 0..providers {
+            toml.push_str(&format!(
+                r#"
+                [[api_providers]]
+                id = "relay-{n:03}"
+                name = "Team Relay {n:03}"
+                dialect = "openai_chat"
+                base_url = "https://edge-{n:03}.example.net/v1"
+                "#
+            ));
+        }
+        toml.push_str(
+            r#"
+            [[models]]
+            model = "claude-opus-5-5"
+            aliases = ["opus"]
+            [[models.tiers]]
+            target = { kind = "subscription_pool", provider = "claude_code" }
+            "#,
+        );
+        RouterConfig::parse(&toml).unwrap()
+    }
+
+    /// The fastest of `runs` calls of `f`: what the scan costs with the
+    /// least interference from a loaded machine.
+    fn fastest_of(runs: usize, mut f: impl FnMut()) -> std::time::Duration {
+        (0..runs)
+            .map(|_| {
+                let started = std::time::Instant::now();
+                f();
+                started.elapsed()
+            })
+            .min()
+            .unwrap()
+    }
+
+    /// The scan stays linear, and cheap per configured name: a 64 KiB
+    /// upstream body (`MAX_ERROR_BODY`) of one long run where every byte
+    /// starts a word (`.`, `+`, `a.`), of non-ASCII words or letters, of a
+    /// prefix the shaped rules look behind (`project `), of names that share
+    /// a first letter, or of the requested model itself (also one that
+    /// overlaps itself and has a configured name running past each
+    /// occurrence), with about 800 names configured, is redacted in well
+    /// under the time a quadratic scan needs (seconds even optimized).
+    ///
+    /// Where the 800 names add none that start with the body's word-start
+    /// bytes, 800 names cost about what 14 do: each position tries only the
+    /// names that start with its byte, none inside a word, and works out
+    /// once whether a word starts there.
+    /// A scan that does either per name costs ~70× more with 800 (P2-1);
+    /// the bound is a ratio of the fastest of 3 runs each, so a loaded
+    /// machine slows both sides alike.
     #[test]
     fn the_client_last_error_is_linear_on_long_runs() {
-        let cfg = redaction_config();
-        for unit in [".", "+", "a.", "@", "`"] {
-            let body = unit.repeat(64 * 1024 / unit.len());
+        let small = redaction_config();
+        let few = relay_names_config(3);
+        let many = many_names_config();
+        let names = target_names(&many, "opus", "claude-opus-5-5");
+        assert!(names.len() >= 800, "{}", names.len());
+        let few_names = target_names(&few, "opus", "claude-opus-5-5");
+        assert!(few_names.len() <= 16, "{few_names:?}");
+        let body = |unit: &str| unit.repeat(64 * 1024 / unit.len());
+        let (mut costs, mut over) = (Vec::new(), false);
+        // The names tried at these units' positions are the same few in
+        // both configs: inside a word (`r`, `e`, `t` of `project`, which
+        // start 266 names each) none is tried.
+        for unit in [
+            ".",
+            "a.",
+            "слово ",
+            "é",
+            "日本",
+            "project ",
+            "project #",
+            "project=",
+            "opus ",
+        ] {
+            let body = body(unit);
+            let cost = |cfg: &RouterConfig| {
+                fastest_of(3, || {
+                    std::hint::black_box(client_last_error(cfg, "opus", "claude-opus-5-5", &body));
+                })
+            };
+            let (few_took, many_took) = (cost(&few), cost(&many));
+            let held = many_took <= few_took * 8 + std::time::Duration::from_millis(50);
+            costs.push(format!(
+                "{unit:?}: {many_took:?} with 800 names, {few_took:?} with 14{}",
+                if held { "" } else { " (over)" }
+            ));
+            over |= !held;
+        }
+        assert!(!over, "{costs:#?}");
+        // Over `a.a.a…`, each occurrence has `a.a.a` running past its end.
+        let overlapping = format!("{}a", "a.".repeat(127));
+        assert!(overlapping.len() <= MAX_KEPT_MODEL_LEN);
+        let cases: &[(&RouterConfig, &str, &str)] = &[
+            (&small, "opus", "."),
+            (&small, "opus", "+"),
+            (&small, "opus", "a."),
+            (&small, "opus", "@"),
+            (&small, "opus", "`"),
+            (&many, "opus", "."),
+            (&many, "opus", "a."),
+            (&many, "opus", "слово "),
+            (&many, "opus", "é"),
+            (&many, "opus", "project "),
+            (&many, "opus", "project #"),
+            (&many, "opus", "project="),
+            (&many, "opus", "relay-"),
+            (&many, "opus", "Team Relay "),
+            (&many, "opus", "opus "),
+            (&many, "opus", "opus."),
+            (&many, &overlapping, "a."),
+        ];
+        for (cfg, requested, unit) in cases {
+            let body = body(unit);
             let started = std::time::Instant::now();
-            let out = client_last_error(&cfg, "opus", "claude-opus-5-5", &body);
+            let out = client_last_error(cfg, requested, "claude-opus-5-5", &body);
             let took = started.elapsed();
             assert!(
                 took < std::time::Duration::from_secs(3),
-                "{unit:?}: {took:?}"
+                "{unit:?} (asked for {} bytes): {took:?}",
+                requested.len()
             );
             assert!(!out.is_empty(), "{unit:?}");
         }
+        // The overlapping model stays where no name runs past its end, and
+        // is cut like any other text where one does.
+        let shown = |last: &str| client_last_error(&many, &overlapping, "claude-opus-5-5", last);
+        assert_eq!(shown(&overlapping), overlapping);
+        let past = shown(&format!("{overlapping}.a"));
+        assert!(!past.contains(&overlapping), "{past}");
+        assert!(past.ends_with("[redacted]"), "{past}");
+    }
+
+    /// `cap_error_text` keeps at most `MAX_ERROR_BODY` bytes and never
+    /// splits a character: a 2-, 3- or 4-byte character ending at each of
+    /// the 4 offsets around the cap is kept whole when it fits and dropped
+    /// whole when it does not.
+    #[test]
+    fn cap_error_text_cuts_on_a_character_boundary() {
+        assert_eq!(cap_error_text(""), "");
+        let full = "a".repeat(MAX_ERROR_BODY);
+        assert_eq!(cap_error_text(&full), full);
+        assert_eq!(cap_error_text(&format!("{full}b")), full);
+        for wide in ['é', '日', '😀'] {
+            let width = wide.len_utf8();
+            // A run of `wide` starts `back` bytes before the cap, so one of
+            // its characters ends at each of the 4 offsets `MAX - 3..=MAX`.
+            for back in 0..4 {
+                let lead = MAX_ERROR_BODY - back;
+                let text = format!("{}{}", "a".repeat(lead), wide.to_string().repeat(4));
+                let capped = cap_error_text(&text);
+                // As many whole characters as fit, never part of one.
+                let want = lead + back / width * width;
+                assert_eq!(capped.len(), want, "{wide:?} {back} bytes back");
+                assert!(capped.len() <= MAX_ERROR_BODY, "{wide:?} {back}");
+                assert!(capped.len() + width > MAX_ERROR_BODY, "{wide:?} {back}");
+                assert!(text.starts_with(capped), "{wide:?} {back}");
+            }
+        }
+    }
+
+    /// Mi-1: the model the client asked for is kept wherever it stands
+    /// whole, in both passes: a dated id of 32+ characters is no key, and a
+    /// configured name inside it (`gpt-5` in `gpt-5.2`, the canonical id
+    /// in an `anthropic/` alias) does not cut it. Elsewhere those names
+    /// are still cut, and a longer cut starting at the same place wins.
+    #[test]
+    fn the_client_last_error_keeps_the_requested_model() {
+        let cfg = RouterConfig::parse(
+            r#"
+            [[api_providers]]
+            id = "relay"
+            dialect = "openai_chat"
+            base_url = "https://relay.example.net/v1"
+            [[models]]
+            model = "gpt-5"
+            [[models.tiers]]
+            target = { kind = "api_provider_pool", providers = ["relay"] }
+            "#,
+        )
+        .unwrap();
+        let shown = |requested: &str, last: &str| client_last_error(&cfg, requested, "gpt-5", last);
+        assert_eq!(
+            shown(
+                "gpt-5.2",
+                "model gpt-5.2 (`gpt-5.2`) is not served here; gpt-5 is"
+            ),
+            "model gpt-5.2 (`gpt-5.2`) is not served here; [redacted] is"
+        );
+        // A configured name and the requested model in one word: the
+        // longer one decides.
+        assert_eq!(
+            shown("gpt-5.2", "gpt-5.2-mini failed"),
+            "[redacted].2-mini failed"
+        );
+        for dated in [
+            "gpt-4o-mini-search-preview-2025-03-11",
+            "gemini-2.5-flash-preview-09-2025",
+        ] {
+            assert!(dated.len() >= 32, "{dated}");
+            assert_eq!(
+                shown(dated, &format!("model `{dated}` is overloaded: {dated}.")),
+                format!("model `{dated}` is overloaded: {dated}.")
+            );
+            // Any other long key-like run is still a key.
+            assert_eq!(
+                shown(
+                    dated,
+                    &format!("{dated} with key 9f8e7d6c5b4a39281706f5e4d3c2b1a0")
+                ),
+                format!("{dated} with key [redacted]")
+            );
+        }
+        // As `model=<id>` too: the model is read as one `-` when the word
+        // is judged as a key.
+        for dated in [
+            "gpt-4o-mini-search-preview-2025-03-11",
+            "claude-3-5-sonnet-20241022",
+        ] {
+            assert_eq!(
+                shown(dated, &format!("unknown model={dated} here")),
+                format!("unknown model={dated} here")
+            );
+        }
+        // An email starting with the requested model is cut whole.
+        assert_eq!(
+            shown("gpt-5.2", "gpt-5.2@relay.example.org refused"),
+            "[redacted] refused"
+        );
+        let cfg = redaction_config();
+        assert_eq!(
+            client_last_error(
+                &cfg,
+                "anthropic/claude-opus-5-5",
+                "claude-opus-5-5",
+                "anthropic/claude-opus-5-5 is busy; claude-opus-5-5 too"
+            ),
+            "anthropic/claude-opus-5-5 is busy; [redacted] too"
+        );
+        // A shaped cut as long as the requested model wins: asking for a
+        // target key, an email or an org id confirms nothing.
+        for (requested, last) in [
+            ("acct:work-max-2", "acct:work-max-2 stayed locked"),
+            ("ops@corp.example.com", "ops@corp.example.com stayed locked"),
+            (
+                "org-AbCdEf0123456789XyZ01234",
+                "org-AbCdEf0123456789XyZ01234 stayed locked",
+            ),
+        ] {
+            assert_eq!(
+                client_last_error(&cfg, requested, "claude-opus-5-5", last),
+                "[redacted] stayed locked",
+                "{requested}"
+            );
+        }
+    }
+
+    /// Mi-1 holes: the requested model never shields a credential, in the
+    /// one credential pass or the name pass.
+    #[test]
+    fn the_requested_model_shields_no_credential_or_name() {
+        let cfg = RouterConfig::parse(
+            r#"
+            [[api_providers]]
+            id = "relay"
+            dialect = "openai_chat"
+            base_url = "https://relay.example.net/v1"
+            [[models]]
+            model = "gpt-5"
+            [[models.tiers]]
+            target = { kind = "api_provider_pool", providers = ["relay"] }
+            "#,
+        )
+        .unwrap();
+        let shown = |requested: &str, last: &str| client_last_error(&cfg, requested, "gpt-5", last);
+        // A key split by the model is still one key.
+        let (left, right) = ("AbCdEfGhIjKlMnOpQrStUvWx12", "Zz9YyXxWwVvUuTtSsRrQqPp2Rr");
+        assert_eq!((left.len(), right.len()), (26, 26));
+        for requested in ["gpt-5.2", "o1"] {
+            assert_eq!(
+                shown(
+                    requested,
+                    &format!("the key {left}/{requested}/{right} was rejected")
+                ),
+                "the key [redacted] was rejected",
+                "{requested}"
+            );
+        }
+        // A bearer token that starts with the model.
+        assert_eq!(
+            shown(
+                "gpt-5.2",
+                "sent Authorization: Bearer gpt-5.2.abcdEFGHijkl and failed"
+            ),
+            "sent Authorization: Bearer [redacted] and failed"
+        );
+        // A model named like a trigger word still triggers.
+        for (requested, last, redacted) in [
+            (
+                "Bearer",
+                "upstream saw Bearer abcd1234efgh5678 and refused",
+                "upstream saw Bearer [redacted] and refused",
+            ),
+            (
+                "Bearer",
+                "Authorization: Bearer abcd1234efgh5678 refused",
+                "Authorization: Bearer [redacted] refused",
+            ),
+            (
+                "token:",
+                "token: abcd1234efgh5678 refused",
+                "token: [redacted] refused",
+            ),
+            (
+                "x-api-key:",
+                "x-api-key: abcd1234efgh5678 refused",
+                "x-api-key: [redacted] refused",
+            ),
+            (
+                "key",
+                "GET /v1/models?key=abcd1234efgh5678 refused",
+                "GET /v1/models?key=[redacted] refused",
+            ),
+        ] {
+            assert_eq!(shown(requested, last), redacted, "{requested}");
+        }
+        // A configured name that starts inside the model and runs past it:
+        // the model is read like any other text.
+        assert_eq!(
+            shown("gpt-5.relay", "gpt-5.relay.example.net refused"),
+            "[redacted].[redacted] refused"
+        );
+        let cfg = RouterConfig::parse(
+            r#"
+            [[api_providers]]
+            id = "relay"
+            dialect = "openai_chat"
+            base_url = "https://gpt-5.relay.example.net/v1"
+            [[models]]
+            model = "gpt-5"
+            [[models.tiers]]
+            target = { kind = "api_provider_pool", providers = ["relay"] }
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            client_last_error(
+                &cfg,
+                "gpt-5.relay",
+                "gpt-5",
+                "gpt-5.relay.example.net refused"
+            ),
+            "[redacted] refused"
+        );
+        // Still kept where nothing longer covers it.
+        assert_eq!(
+            client_last_error(&cfg, "gpt-5.relay", "gpt-5", "gpt-5.relay refused"),
+            "gpt-5.relay refused"
+        );
+    }
+
+    /// Only a model of two characters or more (not bytes) and at most
+    /// `MAX_KEPT_MODEL_LEN` bytes is kept.
+    #[test]
+    fn a_kept_model_counts_characters() {
+        assert!(!keeps_requested("é"));
+        assert!(!keeps_requested("q"));
+        assert!(keeps_requested("éé"));
+        assert!(keeps_requested("o1"));
+        assert!(keeps_requested(&"m".repeat(MAX_KEPT_MODEL_LEN)));
+        assert!(!keeps_requested(&"m".repeat(MAX_KEPT_MODEL_LEN + 1)));
+        assert_eq!(requested_len("é x", true, "é"), None);
+        assert_eq!(requested_len("éé x", true, "éé"), Some(4));
+    }
+
+    /// Round-2 Mi-1: a configured name glued to the requested model makes
+    /// the word more than the model (only punctuation at its ends is
+    /// trimmed), so the word is judged as a key: a long dated id with a
+    /// non-ASCII label glued on, by `-`, `_` or nothing, is cut whole.
+    #[test]
+    fn a_name_glued_to_the_requested_model_is_not_the_model() {
+        let cfg = RouterConfig::parse(
+            r#"
+            [[accounts]]
+            id = "seat-1"
+            provider = "claude_code"
+            label = "Основной"
+
+            [[accounts]]
+            id = "seat-2"
+            provider = "claude_code"
+            label = "日本チーム"
+
+            [[models]]
+            model = "gpt-5"
+            [[models.tiers]]
+            target = { kind = "subscription_pool", provider = "claude_code" }
+            "#,
+        )
+        .unwrap();
+        let dated = "gpt-4o-mini-search-preview-2025-03-11";
+        let shown = |last: &str| client_last_error(&cfg, dated, "gpt-5", last);
+        for glued in [
+            format!("{dated}-Основной"),
+            format!("{dated}_Основной"),
+            format!("{dated}日本チーム"),
+            format!("Основной_{dated}"),
+            format!("`{dated}-Основной`"),
+        ] {
+            assert_eq!(
+                shown(&format!("model {glued} is overloaded")),
+                "model [redacted] is overloaded",
+                "{glued}"
+            );
+        }
+        // Apart from it, the label is cut and the model kept, in each of
+        // the forms the model is kept in.
+        assert_eq!(
+            shown(&format!("model {dated} (Основной) is overloaded")),
+            format!("model {dated} ([redacted]) is overloaded")
+        );
+        for kept in [
+            format!("`{dated}`"),
+            format!("{dated}."),
+            format!("({dated})"),
+            format!("model={dated}"),
+        ] {
+            assert_eq!(
+                shown(&format!("{kept} is overloaded on 日本チーム")),
+                format!("{kept} is overloaded on [redacted]")
+            );
+        }
+    }
+
+    /// A configured name of one character, ASCII or not, is cut only when
+    /// quoted: in prose it would cut every such word.
+    #[test]
+    fn a_one_character_name_is_left_in_prose() {
+        assert_eq!(
+            redact_names("日 and é stay; `日` and `é` go", &["日", "é"], "opus"),
+            "日 and é stay; `[redacted]` and `[redacted]` go"
+        );
+        assert_eq!(
+            redact_names("日本 and éé go", &["日本", "éé"], "opus"),
+            "[redacted] and [redacted] go"
+        );
+    }
+
+    /// Mi-2: a local path after `file://` (or any `/`) is cut too, never
+    /// one inside a URL's path.
+    #[test]
+    fn the_client_last_error_cuts_file_urls() {
+        let cfg = redaction_config();
+        let shown = |last: &str| client_last_error(&cfg, "opus", "claude-opus-5-5", last);
+        assert_eq!(
+            shown("cannot open file:///home/alice/.config/x.json: denied"),
+            "cannot open file://[redacted]: denied"
+        );
+        assert_eq!(
+            shown("see file:///Users/alice/Library/x"),
+            "see file://[redacted]"
+        );
+        assert_eq!(shown("wrote //var/lib/pill/x."), "wrote /[redacted].");
+        assert_eq!(
+            shown("see https://docs.example.com/home/limits"),
+            "see https://docs.example.com/home/limits"
+        );
+    }
+
+    /// Mi-3: Google project numbers after `project ` or `project #` (6+
+    /// digits) or `project=` (any), and string project ids after any of
+    /// them or `projects/`.
+    #[test]
+    fn the_client_last_error_cuts_google_project_ids() {
+        let cfg = redaction_config();
+        let shown = |last: &str| client_last_error(&cfg, "opus", "claude-opus-5-5", last);
+        assert_eq!(
+            shown(
+                r#"{"error":{"code":403,"message":"Generative Language API has not been used in project 123456789012 before or it is disabled. Enable it by visiting https://console.developers.google.com/apis/api/generativelanguage.googleapis.com/overview?project=123456789012 then retry.","status":"PERMISSION_DENIED"}}"#
+            ),
+            "Generative Language API has not been used in project [redacted] before or it is \
+             disabled. Enable it by visiting https://console.developers.google.com/apis/api/\
+             generativelanguage.googleapis.com/overview?project=[redacted] then retry."
+        );
+        assert_eq!(
+            shown("Permission denied on resource project example-proj-42x."),
+            "Permission denied on resource project [redacted]."
+        );
+        assert_eq!(
+            shown("Project Example-proj-42x and PROJECT 1234567 differ"),
+            "Project Example-proj-42x and PROJECT [redacted] differ"
+        );
+        // (A word of 32+ key-like characters is cut whole as a key
+        // first, so keep the path short.)
+        assert_eq!(
+            shown("denied in projects/example-proj-42x/x."),
+            "denied in [redacted]/x."
+        );
+        // BILLING_DISABLED, as Google words it, with a number and with a
+        // string id.
+        for id in ["123456789012", "example-proj-42x"] {
+            assert_eq!(
+                shown(&format!(
+                    "Billing is disabled. Please enable billing on project #{id} by visiting \
+                     https://console.developers.google.com/billing/enable?project={id} then retry."
+                )),
+                "Billing is disabled. Please enable billing on project #[redacted] by visiting \
+                 https://console.developers.google.com/billing/enable?project=[redacted] then \
+                 retry.",
+                "{id}"
+            );
+        }
+        // Prose stays: short numbers, plain words, other ids.
+        for kept in [
+            "see project #12345 here",
+            "myproject=example-proj-42x stays",
+            "project 12345 is fine",
+            "project settings are fine",
+            "the project quota is fine",
+            "myproject=123 and project-level 1234567",
+            "project abcdefghij0123456789abcdefghij0 is too long",
+            "projects/settings",
+        ] {
+            assert_eq!(shown(kept), kept);
+        }
+    }
+
+    /// The out-of-credit 503's last error names no provider, whichever
+    /// target's error it is, and reads "a provider" for the provider's own
+    /// credit message; it is redacted before it is cut, so no part of a
+    /// name is left at the cut.
+    #[test]
+    fn the_credit_last_error_names_no_provider() {
+        let cfg = redaction_config();
+        let shown = |last: &str| credit_last_error(&cfg, "opus", "claude-opus-5-5", last);
+        assert_eq!(
+            shown(
+                "provider `gateway-east` lacks credit for this request: Insufficient credit \
+                 on Acme Relay"
+            ),
+            "a provider lacks credit for this request: Insufficient credit on [redacted]"
+        );
+        assert_eq!(
+            shown("provider `q` is out of credit: balance 0"),
+            "a provider is out of credit: balance 0"
+        );
+        assert_eq!(
+            shown("acct:work-max-2 stayed locked past the wait budget"),
+            "[redacted] stayed locked past the wait budget"
+        );
+        let long = format!("{} gateway-east done", "a".repeat(233));
+        let cut = shown(&long);
+        assert_eq!(cut.chars().count(), crate::pool::CREDIT_WARNING_MAX_CHARS);
+        assert!(cut.ends_with(" [reda…"), "{cut}");
+        assert!(!cut.contains("gate"), "{cut}");
     }
 
     #[test]

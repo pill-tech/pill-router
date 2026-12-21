@@ -12,6 +12,7 @@ use pill_router_core::config::ApiProviderConfig;
 use pill_router_core::routing::{ModelRoute, RoutingStrategy, TierTarget, api_key};
 use pill_router_core::{Database, RouterConfig, SecretString, SharedClock, Vault};
 use serde::Serialize;
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -90,10 +91,16 @@ pub struct CreditSignal {
     pub cooldown: Option<Duration>,
 }
 
+/// `word` without the characters around it that are no ASCII letter or
+/// digit, as [`secret_like`] reads it.
+fn trim_to_key_chars(word: &str) -> &str {
+    word.trim_matches(|c: char| !c.is_ascii_alphanumeric())
+}
+
 /// Whether `word` looks like a credential: a known key prefix, or a long
 /// unbroken run of key characters.
 fn secret_like(word: &str) -> bool {
-    let w = word.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+    let w = trim_to_key_chars(word);
     let lower = w.to_ascii_lowercase();
     let prefixed = [
         "sk-", "sk_", "pk-", "pk_", "rk-", "ak-", "key-", "ghp_", "gho_", "xox", "aiza",
@@ -112,11 +119,17 @@ fn secret_like(word: &str) -> bool {
 /// [`redact_credentials`], cut to [`CREDIT_WARNING_MAX_CHARS`] characters on
 /// a character boundary.
 pub fn sanitize_credit_message(msg: &str) -> String {
-    let joined = redact_credentials(msg);
-    if joined.chars().count() <= CREDIT_WARNING_MAX_CHARS {
-        return joined;
+    cut_credit_message(&redact_credentials(msg))
+}
+
+/// `msg` cut to [`CREDIT_WARNING_MAX_CHARS`] characters on a character
+/// boundary, the last one an ellipsis when it was longer. Redact first: a
+/// cut can split a credential or a name.
+pub fn cut_credit_message(msg: &str) -> String {
+    if msg.chars().count() <= CREDIT_WARNING_MAX_CHARS {
+        return msg.to_string();
     }
-    let mut out: String = joined.chars().take(CREDIT_WARNING_MAX_CHARS - 1).collect();
+    let mut out: String = msg.chars().take(CREDIT_WARNING_MAX_CHARS - 1).collect();
     out.push('…');
     out
 }
@@ -127,6 +140,25 @@ pub fn sanitize_credit_message(msg: &str) -> String {
 /// known key prefixes such as `sk-...`, and long key-like runs. Plain words
 /// such as "token" or "basic" in a sentence stay as they are.
 pub fn redact_credentials(msg: &str) -> String {
+    redact_credentials_keeping(msg, |_| false, as_written)
+}
+
+/// `word` as written: [`redact_credentials`] judges every word whole.
+fn as_written(word: &str) -> Cow<'_, str> {
+    Cow::Borrowed(word)
+}
+
+/// [`redact_credentials`] with two exceptions its caller decides:
+/// - a word `own` holds (the client's own text) is never redacted, though
+///   it still starts a `Bearer`-style pair, and one standing where a pair's
+///   value would leaves the value to the next word;
+/// - [`secret_like`] judges each other word as `judged` gives it (with the
+///   client's own text taken out), never longer than the word.
+pub(crate) fn redact_credentials_keeping<O, J>(msg: &str, own: O, judged: J) -> String
+where
+    O: Fn(&str) -> bool,
+    J: for<'w> Fn(&'w str) -> Cow<'w, str>,
+{
     let mut words: Vec<String> = Vec::new();
     let mut redact_next = false;
     for word in msg.split(|c: char| c.is_whitespace() || c.is_control()) {
@@ -136,7 +168,7 @@ pub fn redact_credentials(msg: &str) -> String {
         let lower = word.to_ascii_lowercase();
         if redact_next {
             // `Authorization: Bearer <secret>`: keep the scheme, redact after it.
-            if matches!(lower.as_str(), "bearer" | "basic") {
+            if matches!(lower.as_str(), "bearer" | "basic") || own(word) {
                 words.push(word.to_string());
                 continue;
             }
@@ -152,6 +184,10 @@ pub fn redact_credentials(msg: &str) -> String {
             words.push(word.to_string());
             continue;
         }
+        if own(word) {
+            words.push(word.to_string());
+            continue;
+        }
         if let Some((k, v)) = word.split_once('=') {
             let k = k.to_ascii_lowercase();
             if !v.is_empty()
@@ -163,7 +199,7 @@ pub fn redact_credentials(msg: &str) -> String {
                 continue;
             }
         }
-        if secret_like(word) {
+        if secret_like(&judged(word)) {
             words.push("[redacted]".into());
         } else {
             words.push(word.to_string());

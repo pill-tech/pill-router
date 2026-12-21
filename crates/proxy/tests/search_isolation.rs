@@ -784,3 +784,90 @@ async fn a_route_whose_search_targets_never_come_back_is_a_400() {
         "{errors:?}"
     );
 }
+
+// ---------------------------------------------------------- tail redaction
+
+/// A provider whose every identifying string an upstream error can echo.
+const LEAK_PROVIDER: &str = "leaky-relay-3";
+const LEAK_PROVIDER_NAME: &str = "Acme Search Relay";
+const LEAK_UPSTREAM_MODEL: &str = "acme/astra-up";
+const LEAK_EMAIL: &str = "ops@relay.example.com";
+const LEAK_ORG: &str = "org-AbCdEf0123456789XyZ01234";
+
+/// The client-facing search `503`, `400` and `502` name no account,
+/// provider, upstream model, email or upstream id (nor the route's
+/// canonical model, as the client asked by alias), whatever the upstream
+/// text said; the error log keeps that text whole, on the attempt's row.
+#[tokio::test]
+async fn search_failures_name_no_target_to_the_client() {
+    let leaky = format!(
+        r#"{{"error":{{"message":"{LEAK_PROVIDER} ({LEAK_PROVIDER_NAME}) failed on {LEAK_UPSTREAM_MODEL} for {LEAK_EMAIL} in {LEAK_ORG}"}}}}"#
+    );
+    for (upstream, status, kind, row_kind) in [
+        (503, 503, "overloaded_error", "search_unavailable"),
+        (400, 400, "invalid_request_error", "search_bad_request"),
+        (404, 502, "api_error", "search_no_endpoint"),
+    ] {
+        let up = Upstream::default();
+        let base = up.spawn().await;
+        let h = Harness::new(&format!(
+            r#"
+            [[api_providers]]
+            id = "{LEAK_PROVIDER}"
+            name = "{LEAK_PROVIDER_NAME}"
+            dialect = "openai_responses"
+            base_url = "{base}/v1"
+            model_aliases = {{ "{API_MODEL}" = "{LEAK_UPSTREAM_MODEL}" }}
+            [[models]]
+            model = "{API_MODEL}"
+            aliases = ["astra"]
+            [[models.tiers]]
+            target = {{ kind = "api_provider_pool", providers = ["{LEAK_PROVIDER}"] }}
+            "#
+        ));
+        h.add_key(LEAK_PROVIDER, "sk-test-search-leak-0001");
+        up.fail_search(upstream, &leaky);
+        let (st, _, b) = h.post("/v1/alpha/search", search_req("astra")).await;
+        let t = text(&b);
+        assert_eq!(st, status, "{upstream}: {t}");
+        assert_own_error(&b, kind, "astra");
+        for private in [
+            LEAK_PROVIDER,
+            LEAK_PROVIDER_NAME,
+            LEAK_UPSTREAM_MODEL,
+            LEAK_EMAIL,
+            LEAK_ORG,
+            API_MODEL,
+            "api:",
+            "127.0.0.1",
+            "sk-test",
+        ] {
+            assert!(!t.contains(private), "{upstream} leaked `{private}`: {t}");
+        }
+        let rows = h.db.recent_errors(100).unwrap();
+        let failed = rows
+            .iter()
+            .find(|e| e.kind == "search_failed")
+            .unwrap_or_else(|| panic!("{upstream}: {rows:?}"));
+        assert_eq!(failed.status, Some(status), "{failed:?}");
+        let attempt = rows
+            .iter()
+            .find(|e| e.kind == row_kind)
+            .unwrap_or_else(|| panic!("{upstream}: {rows:?}"));
+        assert!(
+            attempt
+                .target
+                .as_deref()
+                .is_some_and(|k| k.contains(LEAK_PROVIDER)),
+            "{attempt:?}"
+        );
+        for kept in [
+            LEAK_PROVIDER_NAME,
+            LEAK_UPSTREAM_MODEL,
+            LEAK_EMAIL,
+            LEAK_ORG,
+        ] {
+            assert!(attempt.message.contains(kept), "{upstream}: {attempt:?}");
+        }
+    }
+}

@@ -2844,3 +2844,80 @@ async fn a_2xx_content_policy_envelope_is_the_refusal_400() {
     // A refusal says nothing about the provider's health.
     assert!(breaker_closed(&h, "pa", MODEL));
 }
+
+/// The every-target-failed `503`'s `last error:` names no provider, upstream
+/// model, email or project id, and keeps the model the client asked for;
+/// each attempt's error-log row keeps the upstream text whole.
+#[tokio::test]
+async fn the_every_target_failed_tail_names_no_image_target() {
+    const PROVIDERS: [&str; 2] = ["img-east-7", "img-west-9"];
+    const NAME: &str = "Acme Pixel Relay";
+    const UPSTREAM_MODEL: &str = "nb3-upstream-x";
+    let mut toml = String::new();
+    for id in PROVIDERS {
+        let reply = json!({"error": {"message": format!(
+            "{id} ({NAME}) failed {MODEL} as {UPSTREAM_MODEL} for ops@pixel.example.com \
+             in projects/example-proj-42x"
+        )}});
+        let base = spawn(images_upstream_status(Recorder::default(), 500, reply)).await;
+        toml.push_str(&format!(
+            r#"
+            [[api_providers]]
+            id = "{id}"
+            name = "{NAME}"
+            dialect = "openai_chat"
+            base_url = "{base}"
+            model_aliases = {{ "{MODEL}" = "{UPSTREAM_MODEL}" }}
+            "#
+        ));
+    }
+    toml.push_str(&format!(
+        r#"
+        [[models]]
+        model = "{MODEL}"
+        image_generation = true
+        [[models.tiers]]
+        strategy = "strict_priority"
+        target = {{ kind = "api_provider_pool", providers = ["{}", "{}"] }}
+        "#,
+        PROVIDERS[0], PROVIDERS[1]
+    ));
+    let h = Harness::new(&toml);
+    let (s, _, body) = h
+        .post(
+            "/v1/images/generations",
+            json!({"model": MODEL, "prompt": "a cat"}),
+        )
+        .await;
+    let text = String::from_utf8_lossy(&body).to_string();
+    assert_eq!(s, 503, "{text}");
+    let msg = error_of(&body)["message"].as_str().unwrap().to_string();
+    assert!(
+        msg.starts_with("every target failed; last error: "),
+        "{msg}"
+    );
+    assert!(
+        msg.contains(&format!("failed {MODEL} as [redacted]")),
+        "the requested model stays: {msg}"
+    );
+    for private in [
+        PROVIDERS[0],
+        PROVIDERS[1],
+        NAME,
+        UPSTREAM_MODEL,
+        "ops@pixel",
+        "example-proj",
+        "127.0.0.1",
+        "api:",
+    ] {
+        assert!(!text.contains(private), "leaked `{private}`: {text}");
+    }
+    let rows = h.db.recent_errors(100).unwrap();
+    for id in PROVIDERS {
+        let row = rows
+            .iter()
+            .find(|r| r.message.contains(&format!("{id} ({NAME})")))
+            .unwrap_or_else(|| panic!("{id}: {rows:?}"));
+        assert!(row.message.contains("example-proj-42x"), "{row:?}");
+    }
+}

@@ -18,10 +18,11 @@ use crate::canonical::{
 };
 use crate::dialect;
 use crate::engine::{
-    DEFAULT_TRANSIENT_LOCK_SECS, RequestShape, auth_headers, deadline_passed,
-    first_output_timeout_response, json_response, local_retry_after, model_unsupported_everywhere,
-    reference_pricing, retry_hint, skipped_floor,
+    DEFAULT_TRANSIENT_LOCK_SECS, RequestShape, auth_headers, cap_error_text, client_last_error,
+    deadline_passed, first_output_timeout_response, json_response, local_retry_after,
+    model_unsupported_everywhere, reference_pricing, retry_hint, skipped_floor,
 };
+use crate::pool::redact_credentials;
 use crate::state::{AccountLock, ProxyState};
 
 fn err(status: StatusCode, msg: &str) -> Response {
@@ -1640,14 +1641,28 @@ pub async fn handle_images(
     if let Some(resp) = last.no_image_response() {
         return resp;
     }
+    // The last error, cut as chat cuts an upstream error body. Each failed
+    // attempt's error is already in the error log; a skip (``provider `x`
+    // skipped: …``) is in none, so the operator log keeps the last one here,
+    // credentials redacted and on one line, before either 503 below. The
+    // client reads it with no account, provider or upstream id in it.
+    let last_msg = cap_error_text(&last.msg);
+    tracing::warn!(
+        model = %plan.model,
+        last = %redact_credentials(last_msg),
+        "every image target failed"
+    );
     // Providers skipped by an out-of-credit breaker count too.
     credit.absorb_pool(state, &cfg, &plan);
     if credit.any() {
-        return credit.response(ApiDialect::OpenaiChat, &last.msg);
+        return credit.response(ApiDialect::OpenaiChat, &cfg, &model, &plan.model, last_msg);
     }
     let mut resp = err(
         StatusCode::SERVICE_UNAVAILABLE,
-        &format!("every target failed; last error: {}", last.msg),
+        &format!(
+            "every target failed; last error: {}",
+            client_last_error(&cfg, &model, &plan.model, last_msg)
+        ),
     );
     // The targets the plan passed over count too (those it tried are noted
     // above).

@@ -516,6 +516,85 @@ async fn image_credit_errors_rotate_keys_fail_over_and_never_leak_402() {
     assert_eq!(v["error"]["type"], "overloaded_error", "{v}");
 }
 
+/// The images out-of-credit `503` names no provider either: its last error
+/// reads "a provider is out of credit", with the provider's id, name and
+/// upstream org id cut from the upstream's own words, status and headers
+/// as before; each attempt's error-log row keeps the upstream text whole.
+#[tokio::test]
+async fn the_image_credit_503_names_no_provider() {
+    const PROVIDERS: [&str; 2] = ["pixel-east", "pixel-west"];
+    const NAME: &str = "Acme Pixel Relay";
+    const ORG: &str = "org-AbCdEf0123456789XyZ01234";
+    let (a, b) = (Upstream::default(), Upstream::default());
+    let (au, bu) = (a.spawn().await, b.spawn().await);
+    let h = Harness::new(&format!(
+        r#"
+        [[api_providers]]
+        id = "{}"
+        name = "{NAME}"
+        dialect = "openai_chat"
+        base_url = "{au}"
+        priority = 0
+        [[api_providers]]
+        id = "{}"
+        name = "{NAME}"
+        dialect = "openai_chat"
+        base_url = "{bu}"
+        priority = 1
+        [[models]]
+        model = "pix"
+        image_generation = true
+        [[models.tiers]]
+        strategy = "strict_priority"
+        target = {{ kind = "api_provider_pool", providers = ["{}", "{}"] }}
+        "#,
+        PROVIDERS[0], PROVIDERS[1], PROVIDERS[0], PROVIDERS[1]
+    ));
+    h.add_key(PROVIDERS[0], "east-key-1");
+    h.add_key(PROVIDERS[1], "west-key-1");
+    let upstream_text = |id: &str| format!("{USDC_EMPTY} ({NAME} {id}, {ORG})");
+    for (up, id) in [(&a, PROVIDERS[0]), (&b, PROVIDERS[1])] {
+        up.set(
+            "pix",
+            Rule::Status(
+                402,
+                json!({"error": {"type": "insufficient_credit", "message": upstream_text(id)}}),
+            ),
+        );
+    }
+
+    let req = json!({"model": "pix", "prompt": "a lighthouse"});
+    let (st, hdrs, body) = h.post("/v1/images/generations", req).await;
+    let text = String::from_utf8_lossy(&body).to_string();
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{text}");
+    assert_eq!(header(&hdrs, "x-pill-router-upstream-status"), Some("402"));
+    assert_eq!(
+        header(&hdrs, "x-pill-router-error"),
+        Some("upstream_credit_exhausted")
+    );
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["error"]["type"], "overloaded_error", "{v}");
+    let msg = v["error"]["message"].as_str().unwrap();
+    assert!(
+        msg.ends_with(&format!(
+            "Last error: a provider is out of credit: {USDC_EMPTY} ([redacted] [redacted], \
+             [redacted])"
+        )),
+        "{msg}"
+    );
+    for private in [PROVIDERS[0], PROVIDERS[1], NAME, ORG, "127.0.0.1", "api:"] {
+        assert!(!text.contains(private), "leaked `{private}`: {text}");
+    }
+    let rows = h.db.recent_errors(100).unwrap();
+    for id in PROVIDERS {
+        assert!(
+            rows.iter()
+                .any(|r| r.kind == "image_generation" && r.message.contains(&upstream_text(id))),
+            "{id}: {rows:?}"
+        );
+    }
+}
+
 fn credit_warning_kind(s: &Setup, model: &str) -> Option<CreditWarningKind> {
     s.h.state
         .pool
@@ -708,6 +787,9 @@ async fn a_429_that_names_credit_is_a_credit_error_not_a_rate_limit() {
     );
 }
 
+/// The out-of-credit 503's `Last error:` names no provider, whichever
+/// target's error it is (a credit one or any other); the error log keeps
+/// it whole.
 #[tokio::test]
 async fn the_503_is_clean_and_lets_clients_retry_after_a_passing_failure() {
     let s = setup().await;
@@ -716,7 +798,7 @@ async fn the_503_is_clean_and_lets_clients_retry_after_a_passing_failure() {
         "big",
         Rule::Status(
             503,
-            json!({"error": {"message": "No requested model is ready"}}),
+            json!({"error": {"message": "No requested model is ready on backup"}}),
         ),
     );
 
@@ -735,6 +817,12 @@ async fn the_503_is_clean_and_lets_clients_retry_after_a_passing_failure() {
     let msg = v["error"]["message"].as_str().unwrap();
     assert!(!msg.contains("  "), "{msg}");
     assert!(!msg.contains('{'), "no raw JSON envelope: {msg}");
+    // Another target's error is the last one: shown, its provider cut.
+    assert!(
+        msg.ends_with("Last error: No requested model is ready on [redacted]"),
+        "{msg}"
+    );
+    assert_no_provider(&s.h, msg, "No requested model is ready on backup");
 
     // The warning keeps the upstream's message, not its JSON envelope.
     let w =
@@ -756,9 +844,25 @@ async fn the_503_is_clean_and_lets_clients_retry_after_a_passing_failure() {
     let msg = v["error"]["message"].as_str().unwrap();
     assert!(!msg.contains("  ") && !msg.contains('{'), "{msg}");
     assert!(
-        msg.contains("Last error: provider `backup` lacks credit"),
+        msg.contains("Last error: a provider lacks credit for this request: "),
         "{msg}"
     );
+    assert_no_provider(&s.h, msg, "provider `backup` lacks credit");
+}
+
+/// `msg` (a client's) names neither provider, while the newest
+/// `all_targets_failed` error-log row keeps `kept` whole.
+fn assert_no_provider(h: &Harness, msg: &str, kept: &str) {
+    for private in ["primary", "backup", "127.0.0.1", "api:"] {
+        assert!(!msg.contains(private), "leaked `{private}`: {msg}");
+    }
+    let row =
+        h.db.recent_errors(100)
+            .unwrap()
+            .into_iter()
+            .find(|r| r.kind == "all_targets_failed")
+            .expect("an all_targets_failed row");
+    assert!(row.message.contains(kept), "{row:?}");
 }
 
 #[tokio::test]
