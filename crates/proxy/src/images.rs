@@ -18,7 +18,7 @@ use crate::canonical::{
 };
 use crate::dialect;
 use crate::engine::{
-    DEFAULT_TRANSIENT_LOCK_SECS, RequestShape, auth_headers, deadline_passed,
+    DEFAULT_TRANSIENT_LOCK_SECS, RequestShape, auth_headers, client_last_error, deadline_passed,
     first_output_timeout_response, json_response, local_retry_after, model_unsupported_everywhere,
     reference_pricing, retry_hint, skipped_floor,
 };
@@ -1643,11 +1643,18 @@ pub async fn handle_images(
     // Providers skipped by an out-of-credit breaker count too.
     credit.absorb_pool(state, &cfg, &plan);
     if credit.any() {
-        return credit.response(ApiDialect::OpenaiChat, &last.msg);
+        return credit.response(ApiDialect::OpenaiChat, &cfg, &model, &plan.model, &last.msg);
     }
+    // Each failed attempt's error is already in the error log whole (a
+    // skip only in the operator log, here); the client reads the last one
+    // with no account, provider or upstream id in it.
+    tracing::warn!(model = %plan.model, last = %last.msg, "every image target failed");
     let mut resp = err(
         StatusCode::SERVICE_UNAVAILABLE,
-        &format!("every target failed; last error: {}", last.msg),
+        &format!(
+            "every target failed; last error: {}",
+            client_last_error(&cfg, &model, &plan.model, &last.msg)
+        ),
     );
     // The targets the plan passed over count too (those it tried are noted
     // above).

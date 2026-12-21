@@ -112,11 +112,17 @@ fn secret_like(word: &str) -> bool {
 /// [`redact_credentials`], cut to [`CREDIT_WARNING_MAX_CHARS`] characters on
 /// a character boundary.
 pub fn sanitize_credit_message(msg: &str) -> String {
-    let joined = redact_credentials(msg);
-    if joined.chars().count() <= CREDIT_WARNING_MAX_CHARS {
-        return joined;
+    cut_credit_message(&redact_credentials(msg))
+}
+
+/// `msg` cut to [`CREDIT_WARNING_MAX_CHARS`] characters on a character
+/// boundary, the last one an ellipsis when it was longer. Redact first: a
+/// cut can split a credential or a name.
+pub fn cut_credit_message(msg: &str) -> String {
+    if msg.chars().count() <= CREDIT_WARNING_MAX_CHARS {
+        return msg.to_string();
     }
-    let mut out: String = joined.chars().take(CREDIT_WARNING_MAX_CHARS - 1).collect();
+    let mut out: String = msg.chars().take(CREDIT_WARNING_MAX_CHARS - 1).collect();
     out.push('…');
     out
 }

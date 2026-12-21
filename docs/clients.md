@@ -113,10 +113,15 @@ and park running ones until
 `available_at` rather than retrying every minute, then try again (capacity can come back sooner,
 so a gateway may also re-read the listing).
 
-When every target failed, the `503` message (``every target failed; last error: …``) ends with the
-last error, with the configured account, provider and model names, upstream account and request
-ids, and local paths in it replaced by `[redacted]` (the error log keeps them whole). The
-out-of-credit `503` still names the provider that ran out.
+When every target failed, the `503` message (``every target failed; last error: …``, on chat and
+image endpoints, and the out-of-credit ``… Last error: …``) ends with the last error, with
+`[redacted]` in place of the configured account, provider and model names, email addresses,
+`acct:`/`api:` target keys, upstream ids (`org-`, `proj_`, `user_`, `req_` ids; Google project
+numbers and project ids after `project_number:`, `projects/`, `project=` and the word `project`),
+and local paths (`/home/`, `/Users/`, `/root/`, `/tmp/`, `/var/`, also after `file://`). The model
+you asked for is always left as you sent it. The out-of-credit `503` says "a provider" where it
+would name the one that ran out. Web search failures carry no upstream text. The error log keeps
+all of it whole.
 
 | Client | Models | MCP |
 | --- | --- | --- |

@@ -708,6 +708,9 @@ async fn a_429_that_names_credit_is_a_credit_error_not_a_rate_limit() {
     );
 }
 
+/// The out-of-credit 503's `Last error:` names no provider, whichever
+/// target's error it is (a credit one or any other); the error log keeps
+/// it whole.
 #[tokio::test]
 async fn the_503_is_clean_and_lets_clients_retry_after_a_passing_failure() {
     let s = setup().await;
@@ -716,7 +719,7 @@ async fn the_503_is_clean_and_lets_clients_retry_after_a_passing_failure() {
         "big",
         Rule::Status(
             503,
-            json!({"error": {"message": "No requested model is ready"}}),
+            json!({"error": {"message": "No requested model is ready on backup"}}),
         ),
     );
 
@@ -735,6 +738,12 @@ async fn the_503_is_clean_and_lets_clients_retry_after_a_passing_failure() {
     let msg = v["error"]["message"].as_str().unwrap();
     assert!(!msg.contains("  "), "{msg}");
     assert!(!msg.contains('{'), "no raw JSON envelope: {msg}");
+    // Another target's error is the last one: shown, its provider cut.
+    assert!(
+        msg.ends_with("Last error: No requested model is ready on [redacted]"),
+        "{msg}"
+    );
+    assert_no_provider(&s.h, msg, "No requested model is ready on backup");
 
     // The warning keeps the upstream's message, not its JSON envelope.
     let w =
@@ -756,9 +765,25 @@ async fn the_503_is_clean_and_lets_clients_retry_after_a_passing_failure() {
     let msg = v["error"]["message"].as_str().unwrap();
     assert!(!msg.contains("  ") && !msg.contains('{'), "{msg}");
     assert!(
-        msg.contains("Last error: provider `backup` lacks credit"),
+        msg.contains("Last error: a provider lacks credit for this request: "),
         "{msg}"
     );
+    assert_no_provider(&s.h, msg, "provider `backup` lacks credit");
+}
+
+/// `msg` (a client's) names neither provider, while the newest
+/// `all_targets_failed` error-log row keeps `kept` whole.
+fn assert_no_provider(h: &Harness, msg: &str, kept: &str) {
+    for private in ["primary", "backup", "127.0.0.1", "api:"] {
+        assert!(!msg.contains(private), "leaked `{private}`: {msg}");
+    }
+    let row =
+        h.db.recent_errors(100)
+            .unwrap()
+            .into_iter()
+            .find(|r| r.kind == "all_targets_failed")
+            .expect("an all_targets_failed row");
+    assert!(row.message.contains(kept), "{row:?}");
 }
 
 #[tokio::test]
