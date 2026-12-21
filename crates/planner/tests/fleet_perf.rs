@@ -2,16 +2,17 @@
 //! planner output (any speed-up must leave it byte-identical) and, run
 //! explicitly in release, per-phase timings.
 //!
-//! Golden: `PILL_GOLDEN_WRITE=1 cargo test -p pill-router-planner --test
-//! fleet_perf` rewrites `tests/golden/fleet_plan.fnv` from the current code.
-//! Timings: `cargo test --release -p pill-router-planner --test fleet_perf --
-//! --ignored --nocapture`.
+//! A small fleet runs in the normal suite; the full 124-account fleet and
+//! the timings run explicitly in release:
+//! `cargo test --release -p pill-router-planner --test fleet_perf --
+//! --ignored --nocapture`. `PILL_GOLDEN_WRITE=1` rewrites the golden
+//! fingerprints in `tests/golden/` from the current code.
 
 use std::collections::BTreeMap;
 use std::time::Instant;
 
 use pill_router_core::grants::EffectiveConsume;
-use pill_router_planner::fixture::{FleetShape, fleet, fleet_accounts, fleet_history};
+use pill_router_planner::fixture::{FleetShape, fleet, fleet_accounts, fleet_history, fleet_with};
 use pill_router_planner::optimizer::{Objective, beam_search, candidate_hours};
 use pill_router_planner::*;
 
@@ -22,13 +23,28 @@ fn fnv(bytes: &[u8]) -> u64 {
     })
 }
 
+/// A fleet small enough for an unoptimized test build.
+fn small() -> FleetShape {
+    FleetShape {
+        claude: 14,
+        codex: 2,
+        antigravity_ultra: 2,
+        antigravity_workspace: 3,
+        usage_days: 10,
+        history_per_window: 8,
+    }
+}
+
 /// The calibrated fleet input, as the control plane builds it: the shared
 /// history holds `fleet_history` and `augment` adds it.
-fn calibrated(horizon_days: u32) -> PlannerInput {
-    let mut i = fleet();
+fn calibrated(shape: FleetShape, horizon_days: u32) -> PlannerInput {
+    let mut i = fleet_with(shape, 7);
     i.config.horizon_days = horizon_days;
     let shared = SharedCalibration::new(32);
-    shared.record(fleet_history(&fleet_accounts(FleetShape::default(), 7), 24));
+    shared.record(fleet_history(
+        &fleet_accounts(shape, 7),
+        shape.history_per_window,
+    ));
     let now = i.now;
     shared.augment(&mut i, now);
     i
@@ -36,8 +52,8 @@ fn calibrated(horizon_days: u32) -> PlannerInput {
 
 /// Every planner output the views read, as JSON text: the reset plan, the
 /// capacity snapshot built from it and the 7-day detailed forecast.
-fn outputs() -> Vec<(&'static str, String)> {
-    let input = calibrated(14);
+fn outputs(shape: FleetShape) -> Vec<(&'static str, String)> {
+    let input = calibrated(shape, 14);
     let run = plan_run(&input);
     let capacity = compute_capacity_with_demand(
         &input,
@@ -48,7 +64,7 @@ fn outputs() -> Vec<(&'static str, String)> {
         &input.routing_priorities,
         &run.world.demand.family_shares(),
     );
-    let mut f_input = calibrated(7);
+    let mut f_input = calibrated(shape, 7);
     f_input.horizon_hours = Some(7 * 24);
     let forecast = build_detailed_forecast(&f_input, &[], &ForecastOptions::default());
     vec![
@@ -58,26 +74,31 @@ fn outputs() -> Vec<(&'static str, String)> {
     ]
 }
 
-#[test]
-fn fleet_planner_output_matches_the_golden_fingerprint() {
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/golden/fleet_plan.fnv");
-    let got: String = outputs()
+/// Compares (or with `PILL_GOLDEN_WRITE` writes) `tests/golden/{name}`.
+fn check_golden(name: &str, shape: FleetShape) {
+    let path = format!("{}/tests/golden/{name}", env!("CARGO_MANIFEST_DIR"));
+    let got: String = outputs(shape)
         .iter()
-        .map(|(name, json)| {
-            format!(
-                "{name} {:016x} {}\n",
-                fnv(json.as_bytes()),
-                json.len()
-            )
-        })
+        .map(|(part, json)| format!("{part} {:016x} {}\n", fnv(json.as_bytes()), json.len()))
         .collect();
     if std::env::var_os("PILL_GOLDEN_WRITE").is_some() {
-        std::fs::create_dir_all(std::path::Path::new(path).parent().unwrap()).unwrap();
-        std::fs::write(path, &got).unwrap();
+        std::fs::create_dir_all(std::path::Path::new(&path).parent().unwrap()).unwrap();
+        std::fs::write(&path, &got).unwrap();
         return;
     }
-    let want = std::fs::read_to_string(path).expect("golden file");
-    assert_eq!(got, want, "planner output changed for the fleet fixture");
+    let want = std::fs::read_to_string(&path).expect("golden file");
+    assert_eq!(got, want, "planner output changed for fixture {name}");
+}
+
+#[test]
+fn small_fleet_planner_output_matches_the_golden_fingerprint() {
+    check_golden("fleet_small.fnv", small());
+}
+
+#[test]
+#[ignore = "full fleet; run explicitly in release"]
+fn full_fleet_planner_output_matches_the_golden_fingerprint() {
+    check_golden("fleet_full.fnv", FleetShape::default());
 }
 
 #[test]
