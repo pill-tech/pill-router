@@ -867,3 +867,63 @@ fn an_empty_model_turn_never_splits_a_tool_answer_from_anthropic() {
         );
     }
 }
+
+/// F1 on chat with an image: once the dropped reasoning turn no longer
+/// splits the user run, the run's results may come in two canonical user
+/// messages with a user message (the held image, text) between them. The
+/// chat writer sends the run's `tool` messages first, then its `user`
+/// messages (as the Gemini writer does), so the image never lands between
+/// two `tool` messages of one turn. The sweep's own failures
+/// (`[Fc1, Fco2, Reasoning, User, Fco1]` with the image after `Fc1`) and the
+/// matched-ids shape, with a generated image and a tool output's image
+/// (chat only: Anthropic and Gemini refuse these inputs with no image).
+#[test]
+fn a_held_image_never_splits_a_chat_tool_run_across_a_dropped_turn() {
+    let store = ThoughtSignatureStore::new(64, None);
+    let cases: [(&[Tok], usize); 3] = [
+        (
+            &[Tok::Fc1, Tok::Fco2, Tok::Reasoning, Tok::User, Tok::Fco1],
+            1,
+        ),
+        (
+            &[
+                Tok::Fc1,
+                Tok::Fc2,
+                Tok::Fco1,
+                Tok::Reasoning,
+                Tok::User,
+                Tok::Fco2,
+            ],
+            3,
+        ),
+        (
+            &[
+                Tok::Fc1,
+                Tok::Fc2,
+                Tok::Fco1,
+                Tok::ReasoningEnc,
+                Tok::User,
+                Tok::Fco2,
+            ],
+            3,
+        ),
+    ];
+    for (seq, at) in cases {
+        let items: Vec<Value> = seq.iter().map(|&t| item(t)).collect();
+        let mut generated = items.clone();
+        generated.insert(at, igc());
+        let mut lifted = items.clone();
+        let fco = seq
+            .iter()
+            .position(|t| matches!(t, Tok::Fco1 | Tok::Fco2))
+            .unwrap();
+        lifted[fco]["output"] = output_with_image();
+        // Valid on chat without the image (the other wires refuse the
+        // user text before the late result, image or not).
+        chat_ok(&items, &store).unwrap_or_else(|e| panic!("{seq:?}: {e}"));
+        for (with, image) in [(&generated, "iVBORw0KGgo="), (&lifted, LIFTED)] {
+            let v = chat_ok(with, &store).unwrap_or_else(|e| panic!("{seq:?}: {e}"));
+            assert!(v.to_string().contains(image), "{seq:?}: {v}");
+        }
+    }
+}
