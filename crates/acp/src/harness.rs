@@ -1069,7 +1069,8 @@ impl AcpChild {
     /// running" before reaching the harness, so the caller may rebind.
     ///
     /// The router rebinds a session whose binding sees this to the same
-    /// account (see `AcpRouter::prompt_session`). A bound session only ever
+    /// account (see `AcpRouter::prompt_session`), unless it moved on or the
+    /// account is flagged `needs_signin`. A bound session only ever
     /// sees a retire for the access token ([`AcpChild::token_expiring`]):
     /// the retire of an unused harness
     /// ([`AcpChild::try_retire_when_unused`]) needs zero open sessions, and
@@ -1249,17 +1250,19 @@ impl AcpChild {
     /// Remember the access-token expiry the harness was started with;
     /// `checked_at` is when its pre-spawn renewal check started (see
     /// [`token_renewable`]). Called once, right after the spawn and before
-    /// the harness is shared; a second call changes nothing.
+    /// the harness is shared; a second call is a bug (it panics in debug
+    /// builds, and changes nothing in release builds).
     fn watch_token(
         &self,
         expires_at: Option<chrono::DateTime<chrono::Utc>>,
         checked_at: chrono::DateTime<chrono::Utc>,
     ) {
         let renewable = token_renewable(expires_at, checked_at);
-        let _ = self.token.set(TokenWatch {
+        let set = self.token.set(TokenWatch {
             expires_at,
             renewable,
         });
+        debug_assert!(set.is_ok(), "watch_token called twice");
     }
 
     /// Whether this Antigravity harness should be retired before its next

@@ -2111,11 +2111,12 @@ impl AcpRouter {
                 }
             }
         }
-        // No candidate left: every one became disabled, was removed from the
-        // config or got locked while waiting. Whatever happened to them is
-        // already recorded; it is not a full account, so `None` without a
-        // `session_limit` record. Otherwise the wait timed out on accounts
-        // still full: a genuine capacity limit, recorded below.
+        // No candidate left: every one became disabled or rested, was removed
+        // from the config, got flagged (`needs_signin` or account
+        // verification) or got locked while waiting. Whatever happened to
+        // them is already recorded; it is not a full account, so `None`
+        // without a `session_limit` record. Otherwise the wait timed out on
+        // accounts still full: a genuine capacity limit, recorded below.
         let first_key = account_key(&deferred.first()?.account_id);
         deferred.clear();
         let msg = "account is at its concurrent session limit";
