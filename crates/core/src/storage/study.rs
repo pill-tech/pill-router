@@ -9,8 +9,8 @@ use super::migrations::{USAGE_STUDY_DOWN, USAGE_STUDY_VERSION};
 use crate::error::CoreResult;
 use crate::usage::{UsageRollup, floor_hour};
 use crate::usage_study::{
-    LEASE_LEDGER_MAX_ROWS, LEDGER_FIELD_MAX, LEDGER_TEXT_MAX, LedgerKind, LedgerRow,
-    MAX_SAMPLES_PER_POLL, NewLedgerEntry, QUOTA_HISTORY_COMPACT_AFTER_DAYS,
+    INTERVAL_FUTURE_SKEW_SECS, LEASE_LEDGER_MAX_ROWS, LEDGER_FIELD_MAX, LEDGER_TEXT_MAX,
+    LedgerKind, LedgerRow, MAX_SAMPLES_PER_POLL, NewLedgerEntry, QUOTA_HISTORY_COMPACT_AFTER_DAYS,
     QUOTA_HISTORY_HEARTBEAT_SECS, QUOTA_HISTORY_MAX_ROWS, QuotaHistoryRow, QuotaSample,
     QuotaSource, ReportedUsage, SOURCE_ROUTER, USAGE_STUDY_RETENTION_DAYS, parse_ts_text,
     sanitize_field, sanitize_text_known, truncate_chars, ts_text,
@@ -89,6 +89,18 @@ const LEDGER_COLS: &str = "id, ts, kind, source, account_id, lease_id, model, se
      message, lock_kind, lock_until, input_tokens, output_tokens, cache_read_tokens, \
      cache_write_tokens, reasoning_tokens, requests, interval_start, interval_end, \
      attributed_at, api_key_id, report_id, lease_known";
+
+/// One account's rows of [`Database::team_estimate_ledger`]: `?1` the
+/// account, `?2` / `?3` / `?4` locks from / use from / to, `?5` the router's
+/// source.
+fn team_ledger_sql() -> String {
+    format!(
+        "SELECT {LEDGER_COLS} FROM lease_ledger
+         WHERE account_id = ?1 AND ts >= ?2 AND ts < ?4
+           AND ((kind IN ('lock','unlock') AND source = ?5)
+             OR (kind = 'feedback' AND (ts >= ?3 OR attributed_at >= ?3)))"
+    )
+}
 
 /// Account meta key of an account's Cloud Code project (written by the
 /// Antigravity poller and grant broker); its value is scrubbed from every
@@ -439,6 +451,54 @@ impl Database {
             let rows = st.query_map(params![ts_text(from), ts_text(to), account_id], ledger_row)?;
             rows.collect()
         })
+    }
+
+    /// The ledger rows estimated Workspace Team quota reads, of `account_ids`
+    /// only, in id order: the router's `lock` / `unlock` rows written in
+    /// `[locks_from, to)`, and `feedback` rows written in `[locks_from, to)`
+    /// that happened, or whose tokens count ([`NewLedgerEntry::
+    /// attributed_at`]), at or after `use_from`. Each account is one range
+    /// of `idx_lease_ledger_account_ts`: other accounts' rows are never
+    /// visited, and rows of other kinds are skipped without being decoded.
+    ///
+    /// Only rows written at or after `locks_from` are read, while a row's
+    /// tokens can count up to [`INTERVAL_FUTURE_SKEW_SECS`] after it was
+    /// written. So `locks_from` must be at least that long before
+    /// `use_from`, or use written just before `locks_from` and counting
+    /// after `use_from` would be missed (the estimates read 7 days of use
+    /// and [`crate::team_estimate::ledger_since`], about 20 days, of locks).
+    pub fn team_estimate_ledger(
+        &self,
+        account_ids: &[&str],
+        locks_from: DateTime<Utc>,
+        use_from: DateTime<Utc>,
+        to: DateTime<Utc>,
+    ) -> CoreResult<Vec<LedgerRow>> {
+        debug_assert!(
+            locks_from <= use_from - Duration::seconds(INTERVAL_FUTURE_SKEW_SECS),
+            "locks_from must reach far enough back for the use read"
+        );
+        if account_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut rows: Vec<LedgerRow> = self.with(|c| {
+            let mut st = c.prepare_cached(&team_ledger_sql())?;
+            let (locks_from, use_from, to) = (ts_text(locks_from), ts_text(use_from), ts_text(to));
+            let mut out = Vec::new();
+            for id in account_ids {
+                let rows = st.query_map(
+                    params![id, locks_from, use_from, to, SOURCE_ROUTER],
+                    ledger_row,
+                )?;
+                for r in rows {
+                    out.push(r?);
+                }
+            }
+            Ok(out)
+        })?;
+        rows.sort_by_key(|r| r.id);
+        rows.dedup_by_key(|r| r.id);
+        Ok(rows)
     }
 
     /// One account's `lease`, `feedback` and `limit` rows in `[from, to]`:
@@ -1390,6 +1450,136 @@ mod tests {
             db.running_hard_locks(weekly + Duration::seconds(1))
                 .unwrap()
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn team_estimate_ledger_reads_only_pool_seats_and_kinds() {
+        let db = Database::open_in_memory().unwrap();
+        let now = t("2026-12-21T12:00:00Z");
+        let locks_from = now - Duration::days(20);
+        let use_from = now - Duration::days(7);
+        let to = now + Duration::seconds(1);
+        let ins = |e: &NewLedgerEntry| db.insert_ledger_entry(e).unwrap().unwrap();
+        let lock = |at: DateTime<Utc>, acct: &str, kind: LedgerKind, source: &str| {
+            let mut e = NewLedgerEntry::new(at, kind, source, acct);
+            e.lock_kind = Some("hard".into());
+            e.lock_until = Some(at + Duration::days(7));
+            e
+        };
+        let fb = |at: DateTime<Utc>, acct: &str| {
+            let mut e = NewLedgerEntry::new(at, LedgerKind::Feedback, SOURCE_GRANT, acct);
+            e.model = Some("gemini-4-carbon".into());
+            e.usage = Some(ReportedUsage {
+                input: Some(10),
+                requests: Some(1),
+                ..ReportedUsage::default()
+            });
+            e
+        };
+        let mut want = Vec::new();
+        // Kept: the seats' router lock rows back to `locks_from`...
+        want.push(ins(&lock(
+            locks_from,
+            "ws-1",
+            LedgerKind::Lock,
+            SOURCE_ROUTER,
+        )));
+        want.push(ins(&lock(
+            now - Duration::days(10),
+            "ws-2",
+            LedgerKind::Unlock,
+            SOURCE_ROUTER,
+        )));
+        // ...and their feedback of the last week, by when it happened or
+        // when its tokens count.
+        want.push(ins(&fb(use_from, "ws-1")));
+        let mut late = fb(use_from + Duration::minutes(2), "ws-2");
+        late.interval_start = Some(use_from + Duration::minutes(1));
+        want.push(ins(&late));
+        // Written before `use_from`, its tokens count after: only its
+        // `attributed_at` keeps it.
+        let mut ahead = fb(use_from - Duration::seconds(60), "ws-1");
+        ahead.interval_start = Some(use_from + Duration::seconds(60));
+        want.push(ins(&ahead));
+        want.push(ins(&fb(now, "ws-2")));
+        // Left out: before the windows, at or after `to`, other kinds,
+        // another source's lock rows and other accounts.
+        ins(&lock(
+            locks_from - Duration::seconds(1),
+            "ws-1",
+            LedgerKind::Lock,
+            SOURCE_ROUTER,
+        ));
+        ins(&fb(use_from - Duration::seconds(1), "ws-1"));
+        ins(&fb(to, "ws-1"));
+        ins(&lock(now, "ws-1", LedgerKind::Lock, SOURCE_GRANT));
+        ins(&NewLedgerEntry::new(
+            now,
+            LedgerKind::Lease,
+            SOURCE_GRANT,
+            "ws-1",
+        ));
+        ins(&NewLedgerEntry::new(
+            now,
+            LedgerKind::Limit,
+            SOURCE_GRANT,
+            "ws-2",
+        ));
+        ins(&fb(now, "ultra-1"));
+        ins(&lock(now, "ultra-1", LedgerKind::Lock, SOURCE_ROUTER));
+
+        // Duplicate ids read once; rows come in id order.
+        let got = db
+            .team_estimate_ledger(&["ws-2", "ws-1", "ws-2"], locks_from, use_from, to)
+            .unwrap();
+        let ids: Vec<i64> = got.iter().map(|r| r.id).collect();
+        assert_eq!(ids, want);
+        assert_eq!(got[3].entry.interval_start, late.interval_start);
+        assert!(
+            db.team_estimate_ledger(&[], locks_from, use_from, to)
+                .unwrap()
+                .is_empty()
+        );
+        // Same rows as the full read, filtered the way the estimates did.
+        let seats = ["ws-1", "ws-2"];
+        let full: Vec<i64> = db
+            .ledger_entries(None, locks_from, to)
+            .unwrap()
+            .into_iter()
+            .filter(|r| {
+                let e = &r.entry;
+                seats.contains(&e.account_id.as_str())
+                    && ((matches!(e.kind, LedgerKind::Lock | LedgerKind::Unlock)
+                        && e.source == SOURCE_ROUTER)
+                        || (e.kind == LedgerKind::Feedback
+                            && (e.ts >= use_from || e.attributed_at() >= use_from)))
+            })
+            .map(|r| r.id)
+            .collect();
+        assert_eq!(full, want);
+
+        // Each account is a range of the (account, ts) index.
+        let plan: Vec<String> = db
+            .with(|c| {
+                let mut st = c.prepare(&format!("EXPLAIN QUERY PLAN {}", team_ledger_sql()))?;
+                let rows = st.query_map(
+                    params![
+                        "ws-1",
+                        ts_text(locks_from),
+                        ts_text(use_from),
+                        ts_text(to),
+                        SOURCE_ROUTER
+                    ],
+                    |r| r.get::<_, String>(3),
+                )?;
+                rows.collect()
+            })
+            .unwrap();
+        assert!(
+            plan.iter()
+                .any(|d| d.contains("idx_lease_ledger_account_ts")),
+            "{plan:?}"
         );
     }
 }

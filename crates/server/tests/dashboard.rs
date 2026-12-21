@@ -1752,7 +1752,17 @@ async fn a_storage_error_leaves_estimates_out_and_fails_no_view() {
         .db
         .with(|c| c.execute_batch("DROP TABLE lease_ledger"))
         .unwrap();
-    assert!(h.services.control.team_estimates(Utc::now()).is_err());
+    let control = &h.services.control;
+    let now = Utc::now();
+    assert!(control.team_estimates(now).is_err());
+    // The failure is cached as no estimates for the usual minute: views in
+    // it neither retry nor warn again.
+    assert!(
+        control
+            .team_estimates(now + Duration::seconds(30))
+            .unwrap()
+            .is_none()
+    );
     for path in ["/api/overview", "/api/forecast?horizon_hours=24"] {
         let r = send(&h.app, get(path, &[])).await;
         assert_eq!(r.status, 200, "{path}: {}", r.text);
@@ -1765,5 +1775,27 @@ async fn a_storage_error_leaves_estimates_out_and_fails_no_view() {
         v["capacity"].get("estimates").is_none(),
         "{}",
         v["capacity"]
+    );
+    // Past the minute it is tried (and fails) once more, then cached again.
+    let later = now + Duration::seconds(61);
+    assert!(control.team_estimates(later).is_err());
+    assert!(
+        control
+            .team_estimates(later + Duration::seconds(1))
+            .unwrap()
+            .is_none()
+    );
+    // A config change tries again at once.
+    h.services
+        .config
+        .update(|c| {
+            estimates_on(c, 20_000_000);
+            Ok(())
+        })
+        .unwrap();
+    assert!(
+        control
+            .team_estimates(later + Duration::seconds(2))
+            .is_err()
     );
 }

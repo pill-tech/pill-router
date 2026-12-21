@@ -541,6 +541,11 @@ pub fn sanitize_field(s: &str) -> Option<String> {
     sanitize_text(s, LEDGER_FIELD_MAX)
 }
 
+/// A grant report's interval may end at most this far ahead of the
+/// router's clock, so a `feedback` row's tokens can count
+/// ([`NewLedgerEntry::attributed_at`]) up to this long after it was written.
+pub const INTERVAL_FUTURE_SKEW_SECS: i64 = 300;
+
 /// The fixed-width RFC 3339 form both tables store (sorts as text).
 pub fn ts_text(t: DateTime<Utc>) -> String {
     t.to_rfc3339_opts(chrono::SecondsFormat::Micros, true)

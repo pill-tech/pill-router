@@ -12,37 +12,39 @@ use std::sync::{Arc, Mutex};
 
 use pill_router_acp::account_identity::META_WORKSPACE_DOMAIN;
 use pill_router_core::SubscriptionProvider;
+use pill_router_core::config::{RouterConfig, WorkspaceTeamEstimates};
 use pill_router_core::pricing::reference_pricing;
 use pill_router_core::quota::is_workspace_plan_tier;
 use pill_router_core::routing::{LockKind, account_key};
 use pill_router_core::team_estimate::{
     TeamEstimateInput, TeamEstimates, TeamLock, TeamSeat, estimate_pools, ledger_since,
 };
-use pill_router_core::usage_study::{LedgerKind, SOURCE_ROUTER};
 use pill_router_planner::PlannerInput;
 use std::collections::BTreeSet;
 
 use super::{ControlError, ControlPlane};
 
-/// How long computed estimates are reused (a config change recomputes them
-/// at once).
+/// How long computed estimates, or a failure to compute them, are reused (a
+/// config change recomputes them at once).
 pub const ESTIMATES_CACHE_SECS: i64 = 60;
 
 #[derive(Debug, Clone)]
 struct Cached {
     revision: u64,
     at: DateTime<Utc>,
-    value: Arc<TeamEstimates>,
+    /// `None`: computing them failed.
+    value: Option<Arc<TeamEstimates>>,
 }
 
-/// The last computed estimates, keyed on the config revision.
+/// The last computed estimates (or failure), keyed on the config revision.
 #[derive(Debug, Default)]
 pub struct EstimatesCache {
     inner: Mutex<Option<Cached>>,
 }
 
 impl EstimatesCache {
-    fn get(&self, revision: u64, now: DateTime<Utc>) -> Option<Arc<TeamEstimates>> {
+    /// The cached result while fresh: `Some(None)` is a cached failure.
+    fn get(&self, revision: u64, now: DateTime<Utc>) -> Option<Option<Arc<TeamEstimates>>> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let c = guard.as_ref()?;
         let fresh = c.revision == revision
@@ -51,7 +53,7 @@ impl EstimatesCache {
         fresh.then(|| c.value.clone())
     }
 
-    fn put(&self, revision: u64, at: DateTime<Utc>, value: Arc<TeamEstimates>) {
+    fn put(&self, revision: u64, at: DateTime<Utc>, value: Option<Arc<TeamEstimates>>) {
         *self.inner.lock().unwrap_or_else(|e| e.into_inner()) = Some(Cached {
             revision,
             at,
@@ -68,6 +70,11 @@ impl ControlPlane {
     /// Estimated Workspace Team quota at `now`, or `None` when
     /// `[estimates.workspace_team]` is absent or turned off. Reused for
     /// [`ESTIMATES_CACHE_SECS`] while the config is unchanged.
+    ///
+    /// A failure (a storage error) is returned once and then cached as no
+    /// estimates (`Ok(None)`) for the same [`ESTIMATES_CACHE_SECS`], so a
+    /// persistent error is retried, and warned about by
+    /// [`ControlPlane::view_input`], at most once per window.
     pub fn team_estimates(
         &self,
         now: DateTime<Utc>,
@@ -79,8 +86,26 @@ impl ControlPlane {
             return Ok(None);
         };
         if let Some(hit) = self.estimates_cache.get(revision, now) {
-            return Ok(Some(hit));
+            return Ok(hit);
         }
+        match self.compute_team_estimates(now, &cfg, team) {
+            Ok(est) => {
+                self.estimates_cache.put(revision, now, Some(est.clone()));
+                Ok(Some(est))
+            }
+            Err(err) => {
+                self.estimates_cache.put(revision, now, None);
+                Err(err)
+            }
+        }
+    }
+
+    fn compute_team_estimates(
+        &self,
+        now: DateTime<Utc>,
+        cfg: &RouterConfig,
+        team: &WorkspaceTeamEstimates,
+    ) -> Result<Arc<TeamEstimates>, ControlError> {
         let quotas = self.router.quotas();
         let priorities = self.router.priorities().snapshot();
         let excluded = self.health.excluded_until(now);
@@ -151,28 +176,19 @@ impl ControlPlane {
                 active,
             });
         }
-        // One pass over the ledger, kept to the pool seats: the router's
-        // lock rows back to where an anchor can start, the rest (use) for
-        // the last week only.
+        // The pool seats' ledger rows only, filtered in storage: the
+        // router's lock rows back to where an anchor can start, use
+        // (feedback) for the last week only.
         let week_ago = now - Duration::days(7);
-        let ledger: Vec<_> = if members.is_empty() {
-            Vec::new()
-        } else {
-            self.db
-                .ledger_entries(None, ledger_since(now, team), now + Duration::seconds(1))?
-                .into_iter()
-                .filter(|r| {
-                    let e = &r.entry;
-                    members.contains(&e.account_id)
-                        && ((matches!(e.kind, LedgerKind::Lock | LedgerKind::Unlock)
-                            && e.source == SOURCE_ROUTER)
-                            || e.ts >= week_ago
-                            || e.attributed_at() >= week_ago)
-                })
-                .collect()
-        };
+        let member_ids: Vec<&str> = members.iter().map(String::as_str).collect();
+        let ledger = self.db.team_estimate_ledger(
+            &member_ids,
+            ledger_since(now, team),
+            week_ago,
+            now + Duration::seconds(1),
+        )?;
         let rollups = self.db.usage_since(week_ago)?;
-        let pricing = |m: &str| reference_pricing(&cfg, m);
+        let pricing = |m: &str| reference_pricing(cfg, m);
         let est = Arc::new(estimate_pools(
             &TeamEstimateInput {
                 now,
@@ -184,8 +200,7 @@ impl ControlPlane {
             },
             &pricing,
         ));
-        self.estimates_cache.put(revision, now, est.clone());
-        Ok(Some(est))
+        Ok(est)
     }
 
     /// The input the view paths read: [`ControlPlane::calibrated_input`]
