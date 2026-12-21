@@ -227,11 +227,23 @@ pub fn normalize_oauth_body(provider: SubscriptionProvider, route: CodexRoute, b
 /// - `stream` is forced to `true`. A non-streaming client still gets JSON: the
 ///   engine sees the SSE reply differs from the client's mode and assembles it.
 /// - `store` is forced to `false`.
-/// - `instructions` is always a string: an existing string is kept; an array
-///   of content parts (`[{"type":"input_text","text":"..."}]` or plain
-///   strings) is flattened to its texts joined by newlines; an object keeps
-///   only its `text` string (other keys are never stringified into the
-///   prompt); missing, `null`, booleans and numbers become `""`.
+/// - `instructions` is a string: an existing string is kept; missing and
+///   `null` become `""`; a number or bool is left as sent (the upstream
+///   refuses it loudly; it is never replaced by `""`). An array, or an
+///   object as a one-element array, is leading `developer` content
+///   ([`crate::dialect::instruction_element`]), each element either folded
+///   into the text or prepended, never both: `instructions` becomes the
+///   text of its text parts, bare strings and all-text message items
+///   ([`crate::dialect::openai_responses::codex_instructions_text`], the
+///   parser's rule; other keys of a part are never stringified into the
+///   prompt), and every other element (an image, an `input_file` or
+///   `input_audio`, an unknown part, a message item with any part that is
+///   not text, any other item or value) is prepended to `input`, in source
+///   order, so nothing is dropped: each run of consecutive known content
+///   parts (images, `input_file`, `input_audio`) as one `developer`
+///   message, a message item (its text with it), an unknown part or any
+///   other item or value as sent (an upstream refusal is loud, never
+///   silent).
 /// - `max_output_tokens`, `max_tokens` and `max_completion_tokens` are removed.
 /// - `include` always gains `reasoning.encrypted_content`, whatever
 ///   `reasoning` is (a Codex model reasons by default even when the body
@@ -243,7 +255,10 @@ pub fn normalize_oauth_body(provider: SubscriptionProvider, route: CodexRoute, b
 ///   Codex with `Input must be a list`) becomes a single user message:
 ///   `[{"type":"message","role":"user","content":[{"type":"input_text","text":s}]}]`.
 ///   An array `input` is kept verbatim; a missing, `null` or other non-string
-///   `input` is left as is (never added).
+///   `input` is left as is (never added), except that the elements an
+///   array or object `instructions` prepends (above; after this
+///   conversion) become a missing or `null` `input`. Any other non-array
+///   `input` is left as is.
 ///
 /// All other fields (`tools`, `reasoning`, ...) are untouched. A non-object
 /// body is left as is.
@@ -261,19 +276,30 @@ pub fn normalize_codex_responses_body(body: &mut Value) {
     }
     o.insert("stream".into(), Value::Bool(true));
     o.insert("store".into(), Value::Bool(false));
-    let instructions = match o.get("instructions") {
-        Some(Value::String(_)) => None,
-        Some(v @ Value::Array(_)) => Some(crate::dialect::flatten_text(v)),
-        Some(Value::Object(m)) => Some(
-            m.get("text")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string(),
+    let instructions = o.get("instructions");
+    let (text, leading) = match instructions {
+        Some(Value::String(_) | Value::Number(_) | Value::Bool(_)) => (None, Vec::new()),
+        Some(Value::Array(_) | Value::Object(_)) => (
+            Some(crate::dialect::openai_responses::codex_instructions_text(
+                instructions,
+            )),
+            instructions_leading_items(instructions),
         ),
-        _ => Some(String::new()),
+        _ => (Some(String::new()), Vec::new()),
     };
-    if let Some(i) = instructions {
+    if let Some(i) = text {
         o.insert("instructions".into(), Value::String(i));
+    }
+    if !leading.is_empty() {
+        match o.get_mut("input") {
+            Some(Value::Array(input)) => {
+                input.splice(0..0, leading);
+            }
+            None | Some(Value::Null) => {
+                o.insert("input".into(), Value::Array(leading));
+            }
+            Some(_) => {}
+        }
     }
     for k in CODEX_UNSUPPORTED_LIMIT_FIELDS {
         o.remove(*k);
@@ -289,6 +315,50 @@ pub fn normalize_codex_responses_body(body: &mut Value) {
             o.insert("include".into(), Value::Array(vec![encrypted]));
         }
     }
+}
+
+/// The elements of an array or object `instructions` that its text
+/// ([`crate::dialect::openai_responses::codex_instructions_text`]) does
+/// not hold, as `input` items to prepend, in source order: every element
+/// but a text part or a bare string ([`crate::dialect::is_text_part`]) or
+/// an all-text message item ([`crate::dialect::Instruction::TextMessage`]).
+/// Each run of consecutive other parts (`input_image`, `input_file`,
+/// `input_audio`, a part whose words the text does not read: a type-less
+/// or text part with no string `text`, a `refusal` part with no non-empty
+/// `refusal`; consecutive among these elements, so a text element between
+/// two does not split them) becomes one `developer` message; a message
+/// item with any part that is not text or a `text` of its own, or any
+/// other element ([`crate::dialect::Instruction::Other`]: an unknown part
+/// type, a non-message item, a scalar), is kept as sent.
+fn instructions_leading_items(instructions: Option<&Value>) -> Vec<Value> {
+    use crate::dialect::Instruction;
+    fn developer(parts: &mut Vec<Value>, out: &mut Vec<Value>) {
+        if !parts.is_empty() {
+            out.push(serde_json::json!({
+                "type": "message",
+                "role": "developer",
+                "content": std::mem::take(parts),
+            }));
+        }
+    }
+    let mut out = Vec::new();
+    let mut parts = Vec::new();
+    for el in crate::dialect::instruction_elements(instructions) {
+        match crate::dialect::instruction_element(el) {
+            Instruction::Part(p) => {
+                if !crate::dialect::is_text_part(p) {
+                    parts.push(p.clone());
+                }
+            }
+            Instruction::TextMessage(_) => {}
+            Instruction::Message(v) | Instruction::Other(v) => {
+                developer(&mut parts, &mut out);
+                out.push(v.clone());
+            }
+        }
+    }
+    developer(&mut parts, &mut out);
+    out
 }
 
 /// One window from the unified rate-limit headers.
@@ -1169,20 +1239,30 @@ mod tests {
         let mut b = json!({"model": "m", "input": "x", "instructions": ""});
         normalize_codex_responses_body(&mut b);
         assert_eq!(b["instructions"], "");
-        for bad in [
-            json!(null),
-            json!(3),
-            json!(true),
-            json!({"a": 1}),
-            json!([]),
-        ] {
+        for bad in [json!(null), json!([])] {
             let mut b = json!({"model": "m", "input": "x", "instructions": bad});
             normalize_codex_responses_body(&mut b);
             assert_eq!(b["instructions"], "");
+            assert_eq!(b["input"].as_array().map(Vec::len), Some(1), "{b}");
         }
         let mut b = json!({"model": "m", "input": "x"});
         normalize_codex_responses_body(&mut b);
         assert_eq!(b["instructions"], "");
+        // A4: a number or bool is left as sent (the upstream refuses it
+        // loudly), never replaced by "".
+        for scalar in [json!(3), json!(true)] {
+            let mut b = json!({"model": "m", "input": "x", "instructions": scalar});
+            normalize_codex_responses_body(&mut b);
+            assert_eq!(b["instructions"], scalar);
+            assert_eq!(b["input"].as_array().map(Vec::len), Some(1), "{b}");
+        }
+        // An object that is neither a part nor a message: no text, and it
+        // is prepended to `input` as sent, never dropped.
+        let mut b = json!({"model": "m", "input": "x", "instructions": {"a": 1}});
+        normalize_codex_responses_body(&mut b);
+        assert_eq!(b["instructions"], "");
+        assert_eq!(b["input"][0], json!({"a": 1}), "{b}");
+        assert_eq!(b["input"][1]["role"], "user", "{b}");
     }
 
     #[test]

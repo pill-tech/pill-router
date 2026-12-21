@@ -314,17 +314,24 @@ pub struct MediaShape {
     pub kinds: MediaSet,
     /// Media kinds found inside tool results (`tool_result`, a chat `tool`
     /// message, a `function_call_output`) or system content (a chat or
-    /// Responses `system` / `developer` message, the Anthropic `system`).
-    /// A translation keeps only their text, so non-image ones reach a
-    /// same-dialect passthrough target only (images too in Responses
-    /// system content: [`Self::system_images`]).
+    /// Responses `system` / `developer` message, a non-string Responses
+    /// `instructions`, the Anthropic `system`). A translation keeps only
+    /// the text of a tool result or of system content, so non-image ones
+    /// reach a same-dialect passthrough target only. Images are the
+    /// exception both ways: a tool result's image is lifted by the parser
+    /// into a user image right after its turn's tool results (not
+    /// passthrough only; one given by file id is [`Self::opaque`]), and a
+    /// system image is passthrough only by [`Self::system_images`].
     pub nested: MediaSet,
-    /// An `input_image` in a Responses `system` / `developer` message's
-    /// content. The canonical system is text only, so a translation would
-    /// drop it: a same-dialect passthrough target only
-    /// ([`Self::passthrough_only`]). It counts toward [`Self::kinds`],
-    /// [`Self::nested`], the inline cap and the file-id pin as any image.
-    /// Images in tool results keep their handling.
+    /// An image in system content: an `input_image` in a Responses `system`
+    /// / `developer` message's content or in a non-string `instructions`,
+    /// an `image_url` in a chat `system` / `developer` message's content,
+    /// or an `image` block in the Anthropic `system`. The canonical system
+    /// is text only, so a translation would drop it: a same-dialect
+    /// passthrough target only ([`Self::passthrough_only`]). It counts
+    /// toward [`Self::kinds`], [`Self::nested`], the inline cap and the
+    /// file-id pin as any image. Images in tool results are lifted instead
+    /// ([`Self::nested`]).
     pub system_images: bool,
     /// A part with no canonical form (an Anthropic `content`-source
     /// document, or an image given by file id): same-dialect passthrough
@@ -362,18 +369,31 @@ pub struct MediaShape {
     /// on the Responses wire that would send it on without its stored
     /// reasoning cannot take it ([`crate::media::reasoning_ids_ok`]).
     pub reasoning_ids: bool,
-    /// Responses input items with no canonical form
-    /// ([`is_uncanonical_item`]: `custom_tool_call`, `local_shell_call`,
-    /// `web_search_call`, `mcp_*`, `compaction`, any future type, ...),
-    /// and `message` content parts with none ([`is_uncanonical_part`]:
-    /// `output_audio`, any future type, ...), in a message of any role, and
-    /// `function_call_output` `output` parts with none
-    /// ([`is_uncanonical_output_part`]: `refusal`, any future type, ...).
-    /// The parser drops them, so every translation and every rebuild would
-    /// lose them: they reach a passthrough target only
-    /// ([`Self::passthrough_only`]). Not conversation state (no stored
-    /// state is pointed at): a passthrough Codex HTTP OAuth account takes
-    /// them too.
+    /// Client content with no canonical form, wherever a parser would drop
+    /// it (each a default-deny allow-list; a non-string `type` counts):
+    ///
+    /// - Responses: input items with none ([`is_uncanonical_item`]:
+    ///   `custom_tool_call`, `local_shell_call`, `web_search_call`,
+    ///   `mcp_*`, `compaction`, any future type, ...); `message` content
+    ///   parts with none ([`is_uncanonical_part`]: `output_audio`, any
+    ///   future type, ...), in a message of any role; `function_call_output`
+    ///   `output` parts with none ([`is_uncanonical_output_part`]:
+    ///   `refusal`, any future type, ...); and in a non-string
+    ///   `instructions`, an element that is neither a content part nor a
+    ///   message item, an unknown part, or a number or bool `instructions`
+    ///   ([`instruction_element`]).
+    /// - chat: parts of a `tool`, `system` or `developer` message's content
+    ///   with none ([`is_uncanonical_chat_part`]).
+    /// - Anthropic: blocks of a `tool_result`'s content or of the `system`
+    ///   with none ([`is_uncanonical_anthropic_part`]: `search_result`,
+    ///   a `tool_reference` in the `system`, any future type, ...).
+    ///
+    /// Every translation and every rebuild would lose them: they reach a
+    /// passthrough target only ([`Self::passthrough_only`]), and the 400
+    /// names them by the client's wire
+    /// ([`crate::media::wire_items_noun`]). Not conversation state (no
+    /// stored state is pointed at): a passthrough Codex HTTP OAuth account
+    /// takes Responses ones too.
     pub wire_items: bool,
     /// Responses `tools` entries or a `tool_choice` with no canonical form
     /// ([`is_uncanonical_tool`], [`is_uncanonical_tool_choice`]: a
@@ -427,9 +447,9 @@ impl MediaShape {
     }
 
     /// Whether some part reaches a same-dialect passthrough target only
-    /// (nested non-image media, an image in Responses system content,
+    /// (nested non-image media, an image in system content,
     /// [`Self::system_images`], an opaque part, a stored-state input item,
-    /// [`Self::state_items`], or an input item with no canonical form,
+    /// [`Self::state_items`], or content with no canonical form,
     /// [`Self::wire_items`]).
     pub fn passthrough_only(&self) -> bool {
         self.opaque
@@ -457,23 +477,34 @@ pub fn media_kinds(client: ApiDialect, body: &Value) -> MediaSet {
 /// it covers same-dialect passthrough as well as translation):
 ///
 /// - chat: `image_url`, `input_audio`, `file`, `video_url` (a `tool`,
-///   `system` or `developer` message's parts are nested)
+///   `system` or `developer` message's parts are nested; an image in the
+///   latter two marks [`MediaShape::system_images`], and a part type off
+///   [`is_uncanonical_chat_part`]'s allow-list in any of the three marks
+///   [`MediaShape::wire_items`])
 /// - responses: `input_image`, `input_file`, `input_audio` (inside a
-///   `function_call_output`'s `output` or a `system` / `developer`
-///   message: nested, and an image in the latter marks
-///   [`MediaShape::system_images`]; a stored prompt's `prompt.variables`
+///   `function_call_output`'s `output`, a `system` / `developer` message
+///   or a non-string `instructions`: nested, and an image in the latter
+///   two marks [`MediaShape::system_images`]; a stored prompt's `prompt.variables`
 ///   values, or arrays of them: nested and opaque, and the `prompt` itself
 ///   marks the shape a [`MediaShape::template`]; a `previous_response_id`
 ///   or `conversation` marks it [`MediaShape::state`], and so does an input
 ///   item that points at stored state, [`MediaShape::state_items`]; a
 ///   reasoning item by `id` marks it [`MediaShape::reasoning_ids`])
 /// - anthropic: `image`, `document` (inside a `tool_result` or the
-///   top-level `system`: nested)
+///   top-level `system`: nested; an image in the latter marks
+///   [`MediaShape::system_images`], an image with no `source` in either
+///   marks [`MediaShape::opaque`], and a block type off
+///   [`is_uncanonical_anthropic_part`]'s allow-list for either marks
+///   [`MediaShape::wire_items`])
 /// - gemini: `inlineData` / `fileData`, classified by MIME type
 ///
-/// Nested parts are those the parsers flatten to text (tool results and
-/// system content), so a translation would lose them: passthrough only
-/// (ruling W2-R2).
+/// Nested parts are those inside content the parsers flatten to text (tool
+/// results and system content), so a translation would lose them:
+/// passthrough only (ruling W2-R2). A tool result's image is the
+/// exception: every parser lifts it to a user image placed after its
+/// turn's tool results, so it is carried like any image (one by file id
+/// stays opaque). A system image is not lifted:
+/// [`MediaShape::system_images`].
 ///
 /// Files are classified by their MIME type, else their file name's
 /// extension, else as a plain `file`; a file container (chat `file`,
@@ -487,20 +518,29 @@ pub fn scan_media(client: ApiDialect, body: &Value) -> MediaShape {
     match client {
         ApiDialect::AnthropicMessages => {
             // System blocks are flattened to text like tool results: nested.
-            scan_anthropic(body.get("system"), &mut s, 1);
+            // The system text keeps no image: passthrough only.
+            let system = body.get("system");
+            s.system_images |= arr(system).any(|b| str_at(b, "type") == Some("image"));
+            scan_anthropic(system, &mut s, 1, Flattened::System);
             for m in arr(body.get("messages")) {
-                scan_anthropic(m.get("content"), &mut s, 0);
+                scan_anthropic(m.get("content"), &mut s, 0, Flattened::ToolResult);
             }
         }
         ApiDialect::OpenaiChat => {
             for m in arr(body.get("messages")) {
-                let nested = matches!(str_at(m, "role"), Some("tool" | "system" | "developer"));
+                let role = str_at(m, "role");
+                let system = matches!(role, Some("system" | "developer"));
+                let nested = system || role == Some("tool");
                 for part in arr(m.get("content")) {
+                    // The parser keeps only the text of these.
+                    s.wire_items |= nested && is_uncanonical_chat_part(part);
+                    s.system_images |= system && str_at(part, "type") == Some("image_url");
                     scan_chat_part(part, &mut s, nested);
                 }
             }
         }
         ApiDialect::OpenaiResponses => {
+            scan_instructions(body.get("instructions"), &mut s);
             for item in arr(body.get("input")) {
                 scan_responses_item(item, &mut s);
             }
@@ -638,13 +678,19 @@ fn mime_of(v: &Value) -> Option<&str> {
     str_at(v, "mimeType").or_else(|| str_at(v, "mime_type"))
 }
 
-fn scan_anthropic(content: Option<&Value>, s: &mut MediaShape, depth: usize) {
+/// Scan Anthropic blocks: a message's content (`depth` 0), or content the
+/// parser flattens to text (nested: `depth` above 0), which is a
+/// `tool_result`'s content or the `system`, as `within` says (a message's
+/// `tool_result` blocks recurse as [`Flattened::ToolResult`]).
+fn scan_anthropic(content: Option<&Value>, s: &mut MediaShape, depth: usize, within: Flattened) {
     use pill_router_core::Modality;
     if depth > MAX_MEDIA_DEPTH {
         return;
     }
     let nested = depth > 0;
     for block in arr(content) {
+        // A `tool_result`'s content and the `system` keep only their text.
+        s.wire_items |= nested && is_uncanonical_anthropic_part(block, within);
         let src = block.get("source");
         let src_type = src.and_then(|x| str_at(x, "type"));
         let b64 = src
@@ -657,6 +703,9 @@ fn scan_anthropic(content: Option<&Value>, s: &mut MediaShape, depth: usize) {
                     s.opaque = true;
                     s.file_ids.insert(FileProvider::Anthropic);
                 }
+                // Nor has one with no source, anywhere (message content
+                // too): the parser has no image to lift or keep.
+                s.opaque |= src.is_none_or(Value::is_null);
                 s.add(Modality::Image, b64, nested)
             }
             Some("document") => {
@@ -679,7 +728,9 @@ fn scan_anthropic(content: Option<&Value>, s: &mut MediaShape, depth: usize) {
                 }
                 s.add(kind, b64, nested);
             }
-            Some("tool_result") => scan_anthropic(block.get("content"), s, depth + 1),
+            Some("tool_result") => {
+                scan_anthropic(block.get("content"), s, depth + 1, Flattened::ToolResult)
+            }
             _ => {}
         }
     }
@@ -946,6 +997,210 @@ pub(crate) fn is_uncanonical_tool_choice(choice: &Value) -> bool {
             !(str_at(choice, "type") == Some("function") && named)
         }
         _ => true,
+    }
+}
+
+/// Whether part `part` of a chat `tool`, `system` or `developer` message's
+/// `content` array has no canonical form: a default-deny allow-list, as
+/// [`is_uncanonical_output_part`]. The parser keeps only the text of that
+/// content (a tool result's image is lifted, [`MediaShape::nested`]), so
+/// the part types not marked are `text`, `image_url`, `input_audio`,
+/// `file` and `video_url` (known media keep their handling: nested, and
+/// [`MediaShape::system_images`]). Any other string `type` (`refusal`,
+/// any future one) is one, and so is a non-string `type`: passthrough
+/// only. A part with no `type` (or a null one), a bare string part and a
+/// string or null `content` are not. The one test [`scan_media`] marks
+/// [`MediaShape::wire_items`] by for chat. Unknown parts of `user` and
+/// `assistant` content are out of its scope.
+pub(crate) fn is_uncanonical_chat_part(part: &Value) -> bool {
+    let Some(t) = part.get("type").filter(|t| !t.is_null()) else {
+        return false;
+    };
+    !matches!(
+        t.as_str(),
+        Some("text" | "image_url" | "input_audio" | "file" | "video_url")
+    )
+}
+
+/// Which Anthropic content the parser flattens to text a block is in
+/// ([`is_uncanonical_anthropic_part`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Flattened {
+    /// A `tool_result`'s `content`.
+    ToolResult,
+    /// The top-level `system`.
+    System,
+}
+
+/// Whether block `block` of an Anthropic `tool_result`'s `content` array
+/// or of the top-level `system` array (`within`) has no canonical form: a
+/// default-deny allow-list, as [`is_uncanonical_output_part`]. The parser
+/// keeps only the `text` of those blocks (a tool result's image is lifted,
+/// [`MediaShape::nested`]), so the block types not marked are `text`,
+/// `image` and `document` (known media keep their handling), and in a
+/// `tool_result`, `tool_reference` too: a translation drops it as
+/// redundant, since every translation carries the client's full `tools`,
+/// `defer_loading` ones included (the Anthropic tool parse filters none).
+/// Any other string `type` (`search_result`, whose words are not in a
+/// top-level `text`, a `tool_reference` in the `system`, a nested
+/// `tool_result`, any future one) is one, and so is a non-string `type`:
+/// passthrough only. A block with no `type` (or a null one), a bare
+/// string and a string `content` or `system` are not. The one test
+/// [`scan_media`] marks [`MediaShape::wire_items`] by for Anthropic.
+/// Unknown blocks of message content are out of its scope.
+pub(crate) fn is_uncanonical_anthropic_part(block: &Value, within: Flattened) -> bool {
+    let Some(t) = block.get("type").filter(|t| !t.is_null()) else {
+        return false;
+    };
+    match t.as_str() {
+        Some("text" | "image" | "document") => false,
+        Some("tool_reference") => within == Flattened::System,
+        _ => true,
+    }
+}
+
+/// What one element of a non-string Responses `instructions` is (an
+/// object `instructions` is one element; an array's every value is one).
+/// A non-string `instructions` is leading `developer` content.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Instruction<'v> {
+    /// A bare string, or a content part on [`is_uncanonical_part`]'s
+    /// allow-list (`input_text`, `output_text`, `text`, `refusal`,
+    /// `input_image`, `input_file`, `input_audio`), or a type-less object
+    /// with a `text` (and no `role` or `content`).
+    Part(&'v Value),
+    /// A message item (`type: message`, or a type-less object with a
+    /// `role` or `content`) that is all text ([`is_text_message`]): its
+    /// `content` counts as parts, every one a text part.
+    TextMessage(&'v Value),
+    /// Any other message item: its `content` counts as parts, and at least
+    /// one is not a text part ([`is_text_part`]: an image, an
+    /// `input_file`, an unknown part, a type-less part with no `text`, ...),
+    /// or the item has a `text` of its own ([`is_text_message`]).
+    Message(&'v Value),
+    /// Anything else: a non-message item (`function_call`, ...), a part
+    /// type off the allow-list, a non-string `type`, or a value that is
+    /// not a string or an object (a number, a bool, null, an array).
+    Other(&'v Value),
+}
+
+/// The elements of a non-string Responses `instructions` (each classified
+/// by [`instruction_element`]): an array's values, or an object as a
+/// one-element array. A string, null, missing or scalar `instructions`
+/// has none.
+pub(crate) fn instruction_elements(instructions: Option<&Value>) -> &[Value] {
+    match instructions {
+        Some(Value::Array(items)) => items,
+        Some(v @ Value::Object(_)) => std::slice::from_ref(v),
+        _ => &[],
+    }
+}
+
+/// Classify element `el` of a non-string `instructions` ([`Instruction`]).
+/// The one rule the parser's system text, [`scan_media`] and the Codex
+/// HTTP OAuth normalize read.
+pub(crate) fn instruction_element(el: &Value) -> Instruction<'_> {
+    let Some(obj) = el.as_object() else {
+        return if el.is_string() {
+            Instruction::Part(el)
+        } else {
+            Instruction::Other(el)
+        };
+    };
+    let message = || {
+        if is_text_message(el) {
+            Instruction::TextMessage(el)
+        } else {
+            Instruction::Message(el)
+        }
+    };
+    match obj.get("type").filter(|t| !t.is_null()) {
+        Some(t) if t.as_str() == Some("message") => message(),
+        Some(_) if !is_uncanonical_part(el) => Instruction::Part(el),
+        Some(_) => Instruction::Other(el),
+        None if present(el, "role") || present(el, "content") => message(),
+        None if present(el, "text") => Instruction::Part(el),
+        None => Instruction::Other(el),
+    }
+}
+
+/// Whether part `p` of a non-string `instructions` (an element, or a
+/// message item's content part) is text and nothing else (A4), with words
+/// the system text reads (`system_part_text` in the Responses parser): a
+/// bare string, a `refusal` part with a non-empty string `refusal`
+/// ([`refusal_text`]), an `input_text`, `output_text` or `text` part with
+/// a string `text`, or a type-less (or null-type) part with a string
+/// `text`. Every other part (an image, an `input_file` or `input_audio`,
+/// an unknown part, a `refusal` part whose words are elsewhere, such as in
+/// a `text`, a text part with a non-string `text`, a type-less part with
+/// no string `text`) is not, so the Codex HTTP OAuth normalize keeps it as
+/// sent rather than fold it into the text, where it would be lost.
+pub(crate) fn is_text_part(p: &Value) -> bool {
+    if p.is_string() {
+        return true;
+    }
+    if !p.is_object() {
+        return false;
+    }
+    let text = || p.get("text").is_some_and(Value::is_string);
+    match p.get("type").filter(|t| !t.is_null()) {
+        Some(t) => match t.as_str() {
+            Some("refusal") => refusal_text(p).is_some(),
+            Some("input_text" | "output_text" | "text") => text(),
+            _ => false,
+        },
+        None => text(),
+    }
+}
+
+/// Whether message item `m` of a non-string `instructions` is all text:
+/// its `content` is a string, null or missing, or an array whose every
+/// part is a text part ([`is_text_part`]). Any other `content` (an object,
+/// a number, ...) is not, and nor is an item with a `text` of its own
+/// (such as `{"role": "developer", "text": "X"}`): the system text reads
+/// a message's `content` only, so folding it would lose those words.
+/// Classified once here ([`Instruction::TextMessage`]): the Codex HTTP
+/// OAuth normalize folds an all-text item into `instructions` only, and
+/// prepends any other as sent, never both.
+pub(crate) fn is_text_message(m: &Value) -> bool {
+    if present(m, "text") {
+        return false;
+    }
+    match m.get("content") {
+        None | Some(Value::Null | Value::String(_)) => true,
+        Some(Value::Array(parts)) => parts.iter().all(is_text_part),
+        Some(_) => false,
+    }
+}
+
+/// Scan a Responses `instructions` as a system message's content: a
+/// string, null or missing one holds nothing; a number or bool marks
+/// [`MediaShape::wire_items`] (the parser has no form for it); an array or
+/// object holds elements ([`instruction_element`]) whose parts, a message
+/// item's content parts included, are scanned as system content (nested;
+/// an image marks [`MediaShape::system_images`]; a part off the allow-list
+/// marks [`MediaShape::wire_items`]), and any other element marks
+/// [`MediaShape::wire_items`].
+fn scan_instructions(instructions: Option<&Value>, s: &mut MediaShape) {
+    if matches!(instructions, Some(Value::Number(_) | Value::Bool(_))) {
+        s.wire_items = true;
+        return;
+    }
+    let part = |p: &Value, s: &mut MediaShape| {
+        s.wire_items |= is_uncanonical_part(p);
+        s.system_images |= str_at(p, "type") == Some("input_image");
+        scan_responses_part(p, s, true);
+    };
+    for el in instruction_elements(instructions) {
+        match instruction_element(el) {
+            Instruction::Part(p) => part(p, s),
+            Instruction::TextMessage(m) | Instruction::Message(m) => {
+                for p in arr(m.get("content")) {
+                    part(p, s);
+                }
+            }
+            Instruction::Other(_) => s.wire_items = true,
+        }
     }
 }
 
@@ -1264,7 +1519,19 @@ pub(crate) fn refusal_text(part: &Value) -> Option<String> {
         .map(str::to_string)
 }
 
-/// Text content of a tool result value (string or array of text blocks).
+/// Text content of a tool result value (string or array of text blocks):
+/// each element's `text` string, or the element itself when it is a
+/// string, joined by newlines. Every other element is left out, so each
+/// content array a parser flattens with this is guarded: its images are
+/// lifted (tool results) or mark [`MediaShape::system_images`] (system
+/// content), its other known media are nested ([`MediaShape::nested`]),
+/// and any part off the dialect's allow-list marks
+/// [`MediaShape::wire_items`] ([`is_uncanonical_output_part`],
+/// [`is_uncanonical_chat_part`], [`is_uncanonical_anthropic_part`]), so
+/// nothing it leaves out reaches a translation silently. The one exception
+/// is an Anthropic `tool_reference` in a `tool_result`: left out unmarked,
+/// as redundant, since every translation carries the client's full
+/// `tools` ([`is_uncanonical_anthropic_part`]).
 pub(crate) fn flatten_text(v: &Value) -> String {
     match v {
         Value::String(s) => s.clone(),

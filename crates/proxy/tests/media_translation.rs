@@ -3026,3 +3026,425 @@ async fn uncanonical_tools_whose_taker_is_locked_are_a_media_503() {
     assert_eq!(resp.count(), 0);
     assert_eq!(e.backend.calls("acp"), 0);
 }
+
+// ------------------- N3: tool-result images lifted, system images, unknown
+// flattened parts
+
+const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAE=";
+
+fn png_url() -> String {
+    format!("data:image/png;base64,{PNG}")
+}
+
+const INLINE: &str = "transforms = { inline_remote_images = true }";
+
+/// T1 (A6): a Responses API provider with `inline_remote_images` rebuilds
+/// the body (no passthrough), so a `function_call_output`'s image reaches
+/// it as a user `input_image` message right after the tool outputs, the
+/// output keeping its text. Before, the rebuild dropped the image with no
+/// mark.
+#[tokio::test]
+async fn a_responses_rebuild_sends_a_tool_output_image_after_the_outputs() {
+    let (url, rec) = mock(responses_reply(), 0).await;
+    let h = api_route(&[("inline", "openai_responses", &url, INLINE)]);
+    let sent = json!({"model": MODEL, "input": [
+        {"role": "user", "content": "look"},
+        {"type": "function_call", "call_id": "c1", "name": "view_image", "arguments": "{}"},
+        {"type": "function_call", "call_id": "c2", "name": "f", "arguments": "{}"},
+        {"type": "function_call_output", "call_id": "c1", "output": [
+            {"type": "input_text", "text": "seen"},
+            {"type": "input_image", "image_url": png_url()}]},
+        {"type": "function_call_output", "call_id": "c2", "output": "ok"}]});
+    let (st, _, b) = h.post("/v1/responses", sent).await;
+    assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+    assert_eq!(rec.count(), 1);
+    let up = rec.last_body();
+    let input = up["input"].as_array().unwrap();
+    let n = input.len();
+    assert_eq!(
+        input[n - 3],
+        json!({"type": "function_call_output", "call_id": "c1", "output": "seen"}),
+        "{up}"
+    );
+    assert_eq!(
+        input[n - 2],
+        json!({"type": "function_call_output", "call_id": "c2", "output": "ok"}),
+        "{up}"
+    );
+    assert_eq!(
+        input[n - 1],
+        json!({"type": "message", "role": "user", "content": [
+            {"type": "input_image", "image_url": png_url()}]}),
+        "{up}"
+    );
+}
+
+/// T3 (A6): an Anthropic API provider with `inline_remote_images` rebuilds
+/// the body, so `[tool_result(image), tool_result, text]` reaches it as
+/// `[tool_result, tool_result, image, text]`. Before, the rebuild dropped
+/// the image with no mark.
+#[tokio::test]
+async fn an_anthropic_rebuild_sends_a_tool_result_image_after_the_results() {
+    let (url, rec) = mock(anthropic_reply(), 0).await;
+    let h = api_route(&[("inline", "anthropic_messages", &url, INLINE)]);
+    let image = json!({"type": "image",
+        "source": {"type": "base64", "media_type": "image/png", "data": PNG}});
+    let sent = json!({"model": MODEL, "max_tokens": 64, "messages": [
+        {"role": "user", "content": "look"},
+        {"role": "assistant", "content": [
+            {"type": "tool_use", "id": "t1", "name": "view", "input": {}},
+            {"type": "tool_use", "id": "t2", "name": "f", "input": {}}]},
+        {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "t1",
+             "content": [image, {"type": "text", "text": "seen"}]},
+            {"type": "tool_result", "tool_use_id": "t2", "content": "ok"},
+            {"type": "text", "text": "next"}]}]});
+    let (st, _, b) = h.post("/v1/messages", sent).await;
+    assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+    assert_eq!(rec.count(), 1);
+    let up = rec.last_body();
+    let last = up["messages"].as_array().unwrap().last().unwrap().clone();
+    assert_eq!(
+        last["content"],
+        json!([
+            {"type": "tool_result", "tool_use_id": "t1", "content": "seen", "is_error": false},
+            {"type": "tool_result", "tool_use_id": "t2", "content": "ok", "is_error": false},
+            image,
+            {"type": "text", "text": "next"}]),
+        "{up}"
+    );
+}
+
+/// P2-2 (A6): the same rebuild with the run of tool results split over
+/// two user messages: the image is held across them, so the user blocks
+/// after the calls are `[tool_result, tool_result, image]`. Before, the
+/// image went between the results, which the upstream refuses.
+#[tokio::test]
+async fn an_anthropic_rebuild_holds_a_tool_result_image_across_split_user_messages() {
+    let (url, rec) = mock(anthropic_reply(), 0).await;
+    let h = api_route(&[("inline", "anthropic_messages", &url, INLINE)]);
+    let image = json!({"type": "image",
+        "source": {"type": "base64", "media_type": "image/png", "data": PNG}});
+    let sent = json!({"model": MODEL, "max_tokens": 64, "messages": [
+        {"role": "user", "content": "look"},
+        {"role": "assistant", "content": [
+            {"type": "tool_use", "id": "t1", "name": "view", "input": {}},
+            {"type": "tool_use", "id": "t2", "name": "f", "input": {}}]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1",
+            "content": [image, {"type": "text", "text": "seen"}]}]},
+        {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "t2", "content": "ok"}]}]});
+    let (st, _, b) = h.post("/v1/messages", sent).await;
+    assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+    assert_eq!(rec.count(), 1);
+    let up = rec.last_body();
+    let msgs = up["messages"].as_array().unwrap();
+    assert_eq!(msgs[1]["role"], "assistant", "{up}");
+    let blocks: Vec<Value> = msgs[2..]
+        .iter()
+        .flat_map(|m| {
+            assert_eq!(m["role"], "user", "{up}");
+            m["content"].as_array().unwrap().clone()
+        })
+        .collect();
+    assert_eq!(
+        blocks,
+        [
+            json!({"type": "tool_result", "tool_use_id": "t1", "content": "seen", "is_error": false}),
+            json!({"type": "tool_result", "tool_use_id": "t2", "content": "ok", "is_error": false}),
+            image
+        ],
+        "{up}"
+    );
+}
+
+/// Minor 2 (A6): a chat API provider with `inline_remote_images` rebuilds
+/// the body too, so a `tool` message's image reaches it as a `user`
+/// message right after the `tool` messages, each keeping its text. Before,
+/// the rebuild dropped the image with no mark.
+#[tokio::test]
+async fn a_chat_rebuild_sends_a_tool_image_after_the_tool_messages() {
+    let (url, rec) = mock(chat_reply(), 0).await;
+    let h = api_route(&[("inline", "openai_chat", &url, INLINE)]);
+    let sent = json!({"model": MODEL, "messages": [
+        {"role": "user", "content": "look"},
+        {"role": "assistant", "content": null, "tool_calls": [
+            {"id": "t1", "type": "function", "function": {"name": "view", "arguments": "{}"}},
+            {"id": "t2", "type": "function", "function": {"name": "f", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "t1", "content": [
+            {"type": "text", "text": "seen"},
+            {"type": "image_url", "image_url": {"url": png_url()}}]},
+        {"role": "tool", "tool_call_id": "t2", "content": "ok"}]});
+    let (st, _, b) = h.post("/v1/chat/completions", sent).await;
+    assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+    assert_eq!(rec.count(), 1);
+    let up = rec.last_body();
+    let msgs = up["messages"].as_array().unwrap();
+    let n = msgs.len();
+    assert_eq!(msgs[n - 4]["role"], "assistant", "{up}");
+    assert_eq!(
+        msgs[n - 3],
+        json!({"role": "tool", "tool_call_id": "t1", "content": "seen"}),
+        "{up}"
+    );
+    assert_eq!(
+        msgs[n - 2],
+        json!({"role": "tool", "tool_call_id": "t2", "content": "ok"}),
+        "{up}"
+    );
+    assert_eq!(
+        msgs[n - 1],
+        json!({"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": png_url()}}]}),
+        "{up}"
+    );
+}
+
+/// T2 at the engine: a chat `tool` message's image reaches an Anthropic
+/// provider as an `image` block after the `tool_result`.
+#[tokio::test]
+async fn a_chat_tool_image_reaches_an_anthropic_provider() {
+    let (url, rec) = mock(anthropic_reply(), 0).await;
+    let h = api_route(&[("anth", "anthropic_messages", &url, "")]);
+    let sent = json!({"model": MODEL, "messages": [
+        {"role": "user", "content": "look"},
+        {"role": "assistant", "content": null, "tool_calls": [
+            {"id": "t1", "type": "function", "function": {"name": "f", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "t1", "content": [
+            {"type": "image_url", "image_url": {"url": png_url()}}]}]});
+    let (st, _, b) = h.post("/v1/chat/completions", sent).await;
+    assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+    let up = rec.last_body();
+    let last = up["messages"].as_array().unwrap().last().unwrap().clone();
+    assert_eq!(last["content"][0]["type"], "tool_result", "{up}");
+    assert_eq!(last["content"][1]["type"], "image", "{up}");
+    assert_eq!(last["content"][1]["source"]["data"], PNG, "{up}");
+}
+
+/// T4 (R2): a chat `system` / `developer` image and an Anthropic `system`
+/// image reach a same-dialect passthrough target verbatim; a translation
+/// target is skipped, and a route with none answers the 400 naming image
+/// input, with no upstream call. Before, a translation dropped the image
+/// with no mark.
+#[tokio::test]
+async fn chat_and_anthropic_system_images_never_reach_a_translation() {
+    let image_url = json!({"type": "image_url", "image_url": {"url": png_url()}});
+    let chat_body = |role: &str| {
+        json!({"model": MODEL, "messages": [
+            {"role": role, "content": [{"type": "text", "text": "be brief"}, image_url]},
+            {"role": "user", "content": "describe"}]})
+    };
+    let anth_body = json!({"model": MODEL, "max_tokens": 64, "system": [
+        {"type": "text", "text": "be brief"},
+        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": PNG}}],
+        "messages": [{"role": "user", "content": "describe"}]});
+
+    let (chat_url, chat) = mock(chat_reply(), 0).await;
+    let (anth_url, anth) = mock(anthropic_reply(), 0).await;
+    // Translation targets first: each is skipped for the passthrough one.
+    let e = env(
+        ALL_ROUTE,
+        &[
+            ("anth", "anthropic_messages", &anth_url, ""),
+            ("chat", "openai_chat", &chat_url, ""),
+        ],
+        "",
+    );
+    for role in ["system", "developer"] {
+        let sent = chat_body(role);
+        let (st, _, b) = e.h.post("/v1/chat/completions", sent.clone()).await;
+        assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        assert_eq!(chat.last_body()["messages"], sent["messages"], "verbatim");
+    }
+    assert_eq!((anth.count(), chat.count()), (0, 2));
+    let e2 = env(
+        ALL_ROUTE,
+        &[
+            ("chat", "openai_chat", &chat_url, ""),
+            ("anth", "anthropic_messages", &anth_url, ""),
+        ],
+        "",
+    );
+    let (st, _, b) = e2.h.post("/v1/messages", anth_body.clone()).await;
+    assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+    assert_eq!(anth.last_body()["system"], anth_body["system"], "verbatim");
+    assert_eq!((anth.count(), chat.count()), (1, 2));
+    for e in [&e, &e2] {
+        assert_eq!(e.backend.calls("acp"), 0);
+        assert_no_side_effects(e);
+    }
+
+    // No passthrough target: the 400 naming the image.
+    let (chat_url, chat) = mock(chat_reply(), 0).await;
+    let (anth_url, anth) = mock(anthropic_reply(), 0).await;
+    let e = env(
+        ALL_ROUTE,
+        &[("anth", "anthropic_messages", &anth_url, "")],
+        "",
+    );
+    for role in ["system", "developer"] {
+        let (st, _, b) = e.h.post("/v1/chat/completions", chat_body(role)).await;
+        assert_unsupported(st, &body_json(&b), "image input");
+    }
+    let e2 = env(ALL_ROUTE, &[("chat", "openai_chat", &chat_url, "")], "");
+    let (st, _, b) = e2.h.post("/v1/messages", anth_body).await;
+    let body = body_json(&b);
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(
+        body["error"]["code"], "unsupported_input_modality",
+        "{body}"
+    );
+    assert_eq!(
+        body["error"]["message"],
+        format!("model {MODEL} cannot take image input on this route"),
+        "{body}"
+    );
+    assert_eq!(anth.count() + chat.count(), 0);
+    for e in [&e, &e2] {
+        assert_eq!(e.backend.calls("acp"), 0);
+        assert_no_side_effects(e);
+    }
+}
+
+/// T5 (R3): a part with no canonical form in content a parser flattens to
+/// text reaches a same-dialect passthrough target verbatim, and a route
+/// with none answers the 400 naming it by the client's wire: `Chat-only
+/// content parts` (a `refusal` in a `tool` message), `Anthropic-only
+/// content parts` (a `search_result` in a `tool_result`, an unknown block
+/// in the `system`). Before, a translation dropped it with no mark.
+#[tokio::test]
+async fn unknown_flattened_parts_are_named_by_the_clients_wire() {
+    let chat_body = json!({"model": MODEL, "messages": [
+        {"role": "user", "content": "q"},
+        {"role": "assistant", "content": null, "tool_calls": [
+            {"id": "t1", "type": "function", "function": {"name": "f", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "t1", "content": [
+            {"type": "text", "text": "a"}, {"type": "refusal", "refusal": "no"}]}]});
+    let search = json!({"model": MODEL, "max_tokens": 64, "messages": [
+        {"role": "user", "content": "q"},
+        {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "f", "input": {}}]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": [
+            {"type": "search_result", "source": "https://x", "title": "t",
+             "content": [{"type": "text", "text": "found"}]}]}]}]});
+    let system = json!({"model": MODEL, "max_tokens": 64,
+        "system": [{"type": "text", "text": "a"}, {"type": "future_block", "x": 1}],
+        "messages": [{"role": "user", "content": "q"}]});
+
+    let (chat_url, chat) = mock(chat_reply(), 0).await;
+    let (anth_url, anth) = mock(anthropic_reply(), 0).await;
+    let h = api_route(&[
+        ("anth", "anthropic_messages", &anth_url, ""),
+        ("chat", "openai_chat", &chat_url, ""),
+    ]);
+    let (st, _, b) = h.post("/v1/chat/completions", chat_body.clone()).await;
+    assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+    assert_eq!(
+        chat.last_body()["messages"],
+        chat_body["messages"],
+        "verbatim"
+    );
+    assert_eq!((anth.count(), chat.count()), (0, 1));
+    let h = api_route(&[
+        ("chat", "openai_chat", &chat_url, ""),
+        ("anth", "anthropic_messages", &anth_url, ""),
+    ]);
+    for sent in [&search, &system] {
+        let (st, _, b) = h.post("/v1/messages", sent.clone()).await;
+        assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        let up = anth.last_body();
+        assert_eq!(up["messages"], sent["messages"], "verbatim");
+        assert_eq!(up["system"], sent["system"], "verbatim");
+    }
+    assert_eq!((anth.count(), chat.count()), (2, 1));
+
+    let (chat_url, chat) = mock(chat_reply(), 0).await;
+    let (anth_url, anth) = mock(anthropic_reply(), 0).await;
+    let e = env(
+        ALL_ROUTE,
+        &[("anth", "anthropic_messages", &anth_url, "")],
+        "",
+    );
+    for stream in [false, true] {
+        let mut sent = chat_body.clone();
+        sent["stream"] = json!(stream);
+        let (st, _, b) = e.h.post("/v1/chat/completions", sent).await;
+        assert_unsupported(st, &body_json(&b), "Chat-only content parts");
+    }
+    let e2 = env(ALL_ROUTE, &[("chat", "openai_chat", &chat_url, "")], "");
+    for sent in [&search, &system] {
+        let (st, _, b) = e2.h.post("/v1/messages", sent.clone()).await;
+        let body = body_json(&b);
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(
+            body["error"]["message"],
+            format!("model {MODEL} cannot take Anthropic-only content parts on this route"),
+            "{body}"
+        );
+    }
+    assert_eq!(anth.count() + chat.count(), 0);
+    for e in [&e, &e2] {
+        assert_eq!(e.backend.calls("acp"), 0);
+        assert_no_side_effects(e);
+    }
+    let rows = errors(&e2.h);
+    assert!(
+        rows.iter()
+            .any(|r| r.message == "no target of this route can take Anthropic-only content parts"),
+        "{rows:?}"
+    );
+}
+
+/// T7: a Codex `view_image` turn (an `input_image` in a
+/// `function_call_output`) whose Codex HTTP OAuth account fails fails over
+/// to an Anthropic API provider, and the upstream body holds the image,
+/// right after the tool result. Before, the failover dropped the image
+/// with no mark.
+#[tokio::test]
+async fn a_codex_view_image_turn_fails_over_to_an_anthropic_provider_with_its_image() {
+    let codex = Recorder::default();
+    let app = Router::new().route(
+        "/backend-api/codex/responses",
+        post({
+            let codex = codex.clone();
+            move |h: HeaderMap, b: Bytes| {
+                let codex = codex.clone();
+                async move {
+                    codex.record(&h, &b);
+                    json_resp(
+                        500,
+                        json!({"error": {"message": "boom", "type": "server_error"}}),
+                    )
+                }
+            }
+        }),
+    );
+    let codex_base = spawn(app).await;
+    let (anth_url, anth) = mock(anthropic_reply(), 0).await;
+    let h = codex_route(&codex_base, None, Some(&anth_url)).await;
+    let sent = json!({"model": MODEL, "stream": false, "store": false,
+        "instructions": "You are a coding agent.",
+        "input": [
+            {"type": "message", "role": "user",
+             "content": [{"type": "input_text", "text": "what is in shot.png?"}]},
+            {"type": "function_call", "call_id": "call_1", "name": "view_image",
+             "arguments": "{\"path\":\"shot.png\"}"},
+            {"type": "function_call_output", "call_id": "call_1", "output": [
+                {"type": "input_image", "image_url": png_url()}]}]});
+    let (st, _, b) = h.post("/v1/responses", sent.clone()).await;
+    assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+    assert!(codex.count() >= 1, "Codex is tried first");
+    // Codex got the body as sent (passthrough): the image in its output.
+    assert_eq!(codex.last_body()["input"], sent["input"]);
+    assert_eq!(anth.count(), 1);
+    let up = anth.last_body();
+    let msgs = up["messages"].as_array().unwrap();
+    let last = msgs.last().unwrap();
+    assert_eq!(last["role"], "user", "{up}");
+    assert_eq!(last["content"][0]["type"], "tool_result", "{up}");
+    assert_eq!(last["content"][0]["tool_use_id"], "call_1", "{up}");
+    assert_eq!(
+        last["content"][1],
+        json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": PNG}}),
+        "{up}"
+    );
+}
