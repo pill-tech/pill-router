@@ -61,8 +61,10 @@ fn accounts(n: usize) -> String {
 /// Explicit routes asking a subscription pool for a harness model none of
 /// its accounts lists (fresh rows only), one warning each. Warn only: the
 /// routes keep routing as configured, and every outcome here is `ok`.
-/// Tiers whose members have no fresh list are counted as unchecked, since
-/// nothing can be concluded about them.
+/// Tiers whose members have no fresh list are counted as unchecked, and
+/// tiers asking for a harness model no list can ever hold (a Claude Code
+/// alias such as `opus`) are counted apart as aliases: nothing can be
+/// concluded about either.
 fn harness_model_checks(cfg: &RouterConfig, lists: &StoredLists, now: DateTime<Utc>) -> Vec<Check> {
     const NAME: &str = "harness_models";
     if !cfg.catalog.enabled {
@@ -82,14 +84,31 @@ fn harness_model_checks(cfg: &RouterConfig, lists: &StoredLists, now: DateTime<U
     };
     let found = check_harness_models(cfg, rows, now);
     if found.unlisted.is_empty() {
-        let detail = match (found.checked, found.unchecked) {
-            (0, 0) => "no route sets a harness_model".to_string(),
-            (0, u) => format!("not checked: no fresh model list for {}", tiers(u)),
-            (c, 0) => format!("no unlisted harness models · {} checked", tiers(c)),
-            (c, u) => format!(
+        let mut parts = match (found.checked, found.unchecked) {
+            (0, 0) => Vec::new(),
+            (0, u) => vec![format!("not checked: no fresh model list for {}", tiers(u))],
+            (c, 0) => vec![format!("no unlisted harness models · {} checked", tiers(c))],
+            (c, u) => vec![format!(
                 "no unlisted harness models · {} checked · {u} unchecked (no fresh model list)",
                 tiers(c)
-            ),
+            )],
+        };
+        if found.aliases > 0 {
+            let a = found.aliases;
+            let token = format!(
+                "{a} {} (not listable)",
+                if a == 1 { "alias" } else { "aliases" }
+            );
+            parts.push(if parts.is_empty() {
+                format!("not checked: {token}")
+            } else {
+                token
+            });
+        }
+        let detail = if parts.is_empty() {
+            "no route sets a harness_model".to_string()
+        } else {
+            parts.join(" · ")
         };
         return vec![check(NAME, true, detail)];
     }
@@ -690,6 +709,63 @@ target = {{ kind = \"subscription_pool\", provider = \"antigravity\", accounts =
         let none = RouterConfig::parse("").unwrap();
         let c = harness_model_checks(&none, &StoredLists::Rows(Vec::new()), now);
         assert_eq!(one_ok(&c), "no route sets a harness_model");
+    }
+
+    #[test]
+    fn harness_model_checks_count_claude_code_aliases_apart_from_unchecked_tiers() {
+        let alias = |n: usize| {
+            let mut t = String::from("[[accounts]]\nid = \"cc-1\"\nprovider = \"claude_code\"\n");
+            for (i, name) in ["opus", "sonnet"].iter().take(n).enumerate() {
+                t += &format!(
+                    "[[models]]\nmodel = \"cc-{i}\"\n[[models.tiers]]\n\
+                     target = {{ kind = \"subscription_pool\", provider = \"claude_code\", harness_model = \"{name}\" }}\n"
+                );
+            }
+            t
+        };
+        let now = Utc::now();
+        let fresh = || StoredLists::Rows(vec![listed("cc-1", "claude-opus-5-5", now)]);
+
+        // The list is fresh: the alias is the reason, never a missing list.
+        let cfg = RouterConfig::parse(&alias(1)).unwrap();
+        let c = harness_model_checks(&cfg, &fresh(), now);
+        assert_eq!(one_ok(&c), "not checked: 1 alias (not listable)");
+        let cfg = RouterConfig::parse(&alias(2)).unwrap();
+        let c = harness_model_checks(&cfg, &fresh(), now);
+        assert_eq!(one_ok(&c), "not checked: 2 aliases (not listable)");
+
+        // Beside a checked tier, an unchecked tier, or both.
+        let both = format!("{}{ROUTED}", alias(1));
+        let cfg = RouterConfig::parse(&both).unwrap();
+        let rows = StoredLists::Rows(vec![
+            listed("cc-1", "claude-opus-5-5", now),
+            listed("ag-1", "gemini-9-flash-high", now),
+        ]);
+        let c = harness_model_checks(&cfg, &rows, now);
+        assert_eq!(
+            one_ok(&c),
+            "no unlisted harness models · 1 tier checked · 1 alias (not listable)"
+        );
+        let c = harness_model_checks(&cfg, &fresh(), now);
+        assert_eq!(
+            one_ok(&c),
+            "not checked: no fresh model list for 1 tier · 1 alias (not listable)"
+        );
+        let three = format!(
+            "{both}
+[[models]]
+model = \"pro\"
+[[models.tiers]]
+target = {{ kind = \"subscription_pool\", provider = \"antigravity\", accounts = [\"ag-2\"], harness_model = \"gemini-9-pro\" }}
+"
+        );
+        let cfg = RouterConfig::parse(&three).unwrap();
+        let c = harness_model_checks(&cfg, &rows, now);
+        assert_eq!(
+            one_ok(&c),
+            "no unlisted harness models · 1 tier checked · 1 unchecked (no fresh model list) \
+             · 1 alias (not listable)"
+        );
     }
 
     #[test]

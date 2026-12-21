@@ -9,9 +9,10 @@
 //!
 //! A listed id counts when it names the same model the way routing and the
 //! probe read it ([`lists_model`]): case aside, and with or without an
-//! effort as a `/<effort>` or `-<effort>` suffix. Aliases a harness accepts
-//! without listing them (a CLI's short names, say) are not resolved, so a
-//! tier asking for one may warn although it routes.
+//! effort as a `/<effort>` or `-<effort>` suffix. Other aliases a harness
+//! accepts without listing them are not resolved, so a tier asking for one
+//! may warn although it routes (Claude Code's short names are the exception,
+//! see below).
 //!
 //! Silence is the answer when nothing can be concluded: with the model
 //! catalog off (`catalog.enabled = false`) nothing is checked, and a tier
@@ -20,8 +21,9 @@
 //! tier whose `harness_model` fails
 //! [`passive_model_id_ok`](crate::catalog::passive_model_id_ok) for its
 //! provider (a Claude Code alias such as `opus`): such ids are never stored,
-//! so they can never be listed. Both count as unchecked. The cost: a
-//! misspelt non-`claude-*` Claude Code harness model goes unflagged.
+//! so they can never be listed. The first counts as unchecked, the second as
+//! an alias. The cost: a misspelt non-`claude-*` Claude Code harness model
+//! goes unflagged.
 
 use chrono::{DateTime, Utc};
 use serde::Serialize;
@@ -58,10 +60,13 @@ pub struct HarnessModelCheck {
     /// Tiers with at least one enabled member holding a fresh list
     /// (`unlisted` included).
     pub checked: usize,
-    /// Tiers none of whose enabled members holds a fresh list, or whose
-    /// harness model can never be listed ([`passive_model_id_ok`] fails):
-    /// nothing to conclude, so never in `unlisted`.
+    /// Tiers none of whose enabled members holds a fresh list: nothing to
+    /// conclude, so never in `unlisted`.
     pub unchecked: usize,
+    /// Tiers whose harness model can never be listed, fresh list or not
+    /// ([`passive_model_id_ok`] fails, e.g. a Claude Code alias such as
+    /// `opus`): never in `unlisted`, and not counted in `unchecked`.
+    pub aliases: usize,
 }
 
 /// Every explicit route tier in `cfg` whose `harness_model` no enabled
@@ -103,7 +108,7 @@ pub fn check_harness_models<'a>(
             // Code picker alias such as `opus`) cannot show up in any list,
             // so "not listed" would be a false warning: nothing to conclude.
             if !passive_model_id_ok(*provider, harness_model) {
-                out.unchecked += 1;
+                out.aliases += 1;
                 continue;
             }
             let members: Vec<&str> = cfg
@@ -324,7 +329,7 @@ mod tests {
     }
 
     #[test]
-    fn a_claude_code_alias_harness_model_is_unchecked_never_unlisted() {
+    fn a_claude_code_alias_harness_model_counts_as_an_alias_never_unlisted() {
         let c = RouterConfig::parse(
             r#"
             [[accounts]]
@@ -344,14 +349,18 @@ mod tests {
         )
         .unwrap();
         // Only full ids are stored for Claude Code, so `opus` can never be
-        // listed: no warning, and it counts as unchecked. A full id nobody
-        // lists is still flagged.
+        // listed: no warning, and it counts as an alias, not as unchecked
+        // (the list is fresh). A full id nobody lists is still flagged.
         let rows = [
             row("cc-1", "claude-opus-5-5", t0()),
             row("cc-1", "claude-sonnet-5-6", t0()),
         ];
         let got = check_harness_models(&c, &rows, t0());
-        assert_eq!((got.checked, got.unchecked), (1, 1), "{got:?}");
+        assert_eq!(
+            (got.checked, got.unchecked, got.aliases),
+            (1, 0, 1),
+            "{got:?}"
+        );
         assert_eq!(got.unlisted.len(), 1, "{got:?}");
         assert_eq!(
             (
@@ -360,6 +369,16 @@ mod tests {
             ),
             ("typo", "claude-nonexistent-9")
         );
+
+        // With no fresh list, the full id is unchecked and the alias is still
+        // an alias.
+        let got = check_harness_models(&c, &[], t0());
+        assert_eq!(
+            (got.checked, got.unchecked, got.aliases),
+            (0, 1, 1),
+            "{got:?}"
+        );
+        assert!(got.unlisted.is_empty(), "{got:?}");
     }
 
     #[test]
