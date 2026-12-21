@@ -771,14 +771,12 @@ fn scan_anthropic(
                 }
                 s.add(kind, b64, nested);
             }
-            Some("tool_result") => {
-                scan_anthropic(
+            Some("tool_result") => scan_anthropic(
                 block.get("content"),
                 s,
                 depth + 1,
                 AnthropicContent::ToolResult,
-            )
-            }
+            ),
             _ => {}
         }
     }
@@ -1157,15 +1155,16 @@ pub(crate) fn is_uncanonical_anthropic_part(block: &Value, within: AnthropicCont
     let Some(t) = block.get("type").filter(|t| !t.is_null()) else {
         return false;
     };
-    match (t.as_str(), within) {
-        (Some("text" | "image" | "document"), _) => false,
-        (
-            Some("thinking" | "redacted_thinking" | "tool_use" | "tool_result"),
-            AnthropicContent::Message,
-        ) => false,
-        (Some("tool_reference"), AnthropicContent::ToolResult) => false,
-        _ => true,
-    }
+    let translated = matches!(
+        (t.as_str(), within),
+        (Some("text" | "image" | "document"), _)
+            | (
+                Some("thinking" | "redacted_thinking" | "tool_use" | "tool_result"),
+                AnthropicContent::Message,
+            )
+            | (Some("tool_reference"), AnthropicContent::ToolResult)
+    );
+    !translated
 }
 
 /// Server-side, MCP, code execution and compaction blocks: real model

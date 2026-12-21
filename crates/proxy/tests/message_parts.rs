@@ -270,12 +270,8 @@ fn anthropic_bare_strings_and_typeless_text_are_text_in_order() {
 /// non-string `data` marks nothing. Before, nothing was marked.
 #[test]
 fn redacted_thinking_with_data_is_pinned_like_reasoning_by_id() {
-    let asst = |block: Value| {
-        anthropic_with(
-            "assistant",
-            json!([block, {"type": "text", "text": "a"}]),
-        )
-    };
+    let asst =
+        |block: Value| anthropic_with("assistant", json!([block, {"type": "text", "text": "a"}]));
     let body = asst(json!({"type": "redacted_thinking", "data": "EmwKAhgBEgy"}));
     let got = scan_media(A, &body);
     assert!(got.reasoning_ids, "{body}");
@@ -290,6 +286,9 @@ fn redacted_thinking_with_data_is_pinned_like_reasoning_by_id() {
     ] {
         let body = asst(block);
         let got = scan_media(A, &body);
-        assert!(!got.reasoning_ids && !got.wire_items && got.is_empty(), "{body}");
+        assert!(
+            !got.reasoning_ids && !got.wire_items && got.is_empty(),
+            "{body}"
+        );
     }
 }

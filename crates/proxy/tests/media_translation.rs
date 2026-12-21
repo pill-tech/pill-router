@@ -3497,7 +3497,11 @@ async fn message_level_parts_with_no_canonical_form_reach_passthrough_only() {
     ]);
     let (st, _, b) = h.post("/v1/messages", anth_body.clone()).await;
     assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
-    assert_eq!(anth.last_body()["messages"], anth_body["messages"], "verbatim");
+    assert_eq!(
+        anth.last_body()["messages"],
+        anth_body["messages"],
+        "verbatim"
+    );
     assert_eq!((chat.count(), resp.count(), anth.count()), (0, 0, 1));
     let h = api_route(&[
         ("anth", "anthropic_messages", &anth_url, ""),
@@ -3506,7 +3510,11 @@ async fn message_level_parts_with_no_canonical_form_reach_passthrough_only() {
     ]);
     let (st, _, b) = h.post("/v1/chat/completions", chat_body.clone()).await;
     assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
-    assert_eq!(chat.last_body()["messages"], chat_body["messages"], "verbatim");
+    assert_eq!(
+        chat.last_body()["messages"],
+        chat_body["messages"],
+        "verbatim"
+    );
     assert_eq!((chat.count(), resp.count(), anth.count()), (1, 0, 1));
 
     // No passthrough target (translations, a rebuild, a harness): the 400.
@@ -3628,9 +3636,7 @@ async fn redacted_thinking_skips_an_anthropic_rebuild_only() {
     );
     // An empty or missing `data` carries nothing: the rebuild serves it.
     for data in [Some(""), None] {
-        let (st, _, b) = h
-            .post("/v1/messages", redacted_thinking_turn(data))
-            .await;
+        let (st, _, b) = h.post("/v1/messages", redacted_thinking_turn(data)).await;
         assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
     }
     assert_eq!(inline.count(), 2);
@@ -3697,9 +3703,15 @@ target = {{ kind = "api_provider_pool", providers = ["chat", "resp", "anth"] }}
     assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
     assert!(cc.count() >= 1, "Claude Code is tried first");
     let cc_up = cc.last_body();
-    assert_eq!(cc_up["messages"][1]["content"][1]["type"], "server_tool_use", "{cc_up}");
+    assert_eq!(
+        cc_up["messages"][1]["content"][1]["type"], "server_tool_use",
+        "{cc_up}"
+    );
     assert_eq!((chat.count(), resp.count(), anth.count()), (0, 0, 1));
     let up = anth.last_body();
     assert_eq!(up["messages"], sent["messages"], "verbatim");
-    assert_eq!(up["messages"][1]["content"][2]["type"], "web_search_tool_result");
+    assert_eq!(
+        up["messages"][1]["content"][2]["type"],
+        "web_search_tool_result"
+    );
 }

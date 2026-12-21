@@ -1068,9 +1068,24 @@ target = { kind = "api_provider_pool", providers = ["anth", "anth-inline", "chat
             "api:anth-inline",
             &MediaShape::default()
         ));
-        assert!(!reasoning_ids_refused(&cfg, a, ["api:anth", "api:anth-inline"], &MediaShape::default()));
-        assert!(reasoning_ids_refused(&cfg, a, ["api:anth", "api:anth-inline"], &ri));
-        assert!(!reasoning_ids_refused(&cfg, a, ["api:anth", "api:chat"], &ri));
+        assert!(!reasoning_ids_refused(
+            &cfg,
+            a,
+            ["api:anth", "api:anth-inline"],
+            &MediaShape::default()
+        ));
+        assert!(reasoning_ids_refused(
+            &cfg,
+            a,
+            ["api:anth", "api:anth-inline"],
+            &ri
+        ));
+        assert!(!reasoning_ids_refused(
+            &cfg,
+            a,
+            ["api:anth", "api:chat"],
+            &ri
+        ));
         assert_eq!(
             uncarried(&cfg, None, "m", a, ["api:anth-inline"], &ri),
             Uncarried::ResponsesOnly("conversation state")
