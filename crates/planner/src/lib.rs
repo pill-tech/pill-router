@@ -9,6 +9,8 @@ pub mod calibration;
 pub mod capacity;
 pub mod demand;
 pub mod executor;
+#[cfg(feature = "fixture")]
+pub mod fixture;
 pub mod forecast;
 pub mod model_locks;
 pub mod optimizer;

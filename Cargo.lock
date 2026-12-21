@@ -1456,6 +1456,7 @@ dependencies = [
  "chrono",
  "parking_lot",
  "pill-router-core",
+ "pill-router-planner",
  "rusqlite",
  "serde",
  "serde_json",

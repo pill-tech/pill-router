@@ -19,5 +19,12 @@ tokio.workspace = true
 tracing.workspace = true
 uuid.workspace = true
 
+[features]
+# A planner fixture of a large mixed fleet, for tests and timings.
+fixture = []
+
+[dev-dependencies]
+pill-router-planner = { path = ".", features = ["fixture"] }
+
 [lints]
 workspace = true

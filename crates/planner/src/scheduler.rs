@@ -103,6 +103,15 @@ impl SharedCalibration {
         input.calibration_samples.extend(add);
     }
 
+    /// Record `samples` as history (fixtures and timings only).
+    #[cfg(feature = "fixture")]
+    pub fn record(&self, samples: impl IntoIterator<Item = CalibrationSample>) {
+        let mut hist = self.inner.lock();
+        for s in samples {
+            hist.push(s);
+        }
+    }
+
     /// Snapshot of every recorded sample.
     pub fn samples(&self) -> Vec<CalibrationSample> {
         self.inner.lock().all()
