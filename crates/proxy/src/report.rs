@@ -8,6 +8,7 @@ use pill_router_core::routing::{
 use pill_router_core::{CallerIdentity, RouterConfig};
 use serde::Serialize;
 
+use crate::engine::{capacity_returns_at, route_dry_until};
 use crate::pool::ProviderHealth;
 use crate::state::ProxyState;
 
@@ -256,6 +257,12 @@ pub struct ModelEntry {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ModelHealth {
     pub available: bool,
+    /// The route's pool is dry, as `GET /v1/capabilities` says it
+    /// ([`crate::engine::route_dry_until`]).
+    pub dry: bool,
+    /// When a dry pool's capacity returns (RFC 3339 UTC); `null` unless
+    /// `dry`.
+    pub available_at: Option<String>,
     pub available_targets: usize,
     pub tiers: usize,
     pub error: Option<String>,
@@ -281,6 +288,9 @@ pub fn models_list(state: &ProxyState, caller: Option<&CallerIdentity>) -> Model
             continue;
         };
         let report = route_test_summary(state, &cfg, &m.model);
+        let dry_until = (!m.image_generation)
+            .then(|| route_dry_until(state, &cfg, &report))
+            .flatten();
         let (available, available_targets, error) =
             if sub_refusal.is_some() && report.has_subscription_tier() {
                 (false, 0, sub_refusal.clone())
@@ -298,6 +308,8 @@ pub fn models_list(state: &ProxyState, caller: Option<&CallerIdentity>) -> Model
             image_generation: m.image_generation,
             health: ModelHealth {
                 available,
+                dry: dry_until.is_some(),
+                available_at: dry_until.map(capacity_returns_at),
                 available_targets,
                 tiers: m.tiers.len(),
                 error,
@@ -415,6 +427,8 @@ target = { kind = "api_provider_pool", providers = ["prov-two"] }
     fn health(available: bool, targets: usize, tiers: usize, error: Option<&str>) -> ModelHealth {
         ModelHealth {
             available,
+            dry: false,
+            available_at: None,
             available_targets: targets,
             tiers,
             error: error.map(str::to_string),
@@ -526,9 +540,17 @@ target = { kind = "api_provider_pool", providers = ["prov-two"] }
         let l = models_list(&s, Some(&caller(&["opus"])));
         let text = body(&l);
         assert_eq!(ids(&l), ["opus"]);
+        // Every target is hard-locked for an hour: dry, back when the
+        // locks end.
+        let at = l.data[0].health.available_at.clone();
+        assert!(at.as_deref().is_some_and(|t| t.ends_with('Z')), "{at:?}");
         assert_eq!(
             l.data[0].health,
-            health(false, 0, 2, Some(NO_TARGET_AVAILABLE))
+            ModelHealth {
+                dry: true,
+                available_at: at,
+                ..health(false, 0, 2, Some(NO_TARGET_AVAILABLE))
+            }
         );
         assert!(!text.contains("claude-opus-5-5"), "{text}");
         assert!(!text.contains("no capacity"), "{text}");
@@ -540,6 +562,9 @@ target = { kind = "api_provider_pool", providers = ["prov-two"] }
             assert!(!m.health.available, "{}", m.id);
             assert_eq!(m.health.available_targets, 0, "{}", m.id);
             assert_eq!(m.health.error.as_deref(), Some(NO_TARGET_AVAILABLE));
+            // An image route is never dry: its 503 keeps its hint.
+            assert_eq!(m.health.dry, !m.image_generation, "{}", m.id);
+            assert_eq!(m.health.available_at.is_some(), m.health.dry, "{}", m.id);
         }
     }
 
@@ -670,7 +695,14 @@ target = { kind = "api_provider_pool", providers = ["chat"] }
                 );
                 assert_eq!(
                     sorted_keys(&m["health"]),
-                    ["available", "available_targets", "error", "tiers"]
+                    [
+                        "available",
+                        "available_at",
+                        "available_targets",
+                        "dry",
+                        "error",
+                        "tiers"
+                    ]
                 );
                 saw_null |= m["health"]["error"].is_null();
                 saw_error |= m["health"]["error"].is_string();

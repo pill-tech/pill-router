@@ -6542,9 +6542,69 @@ pub(crate) fn dry_pool_until(
     earliest.filter(|t| *t > now && local_retry_after_values(Some(*t), now).is_none())
 }
 
+/// When a route's dry pool returns, as a plain chat request to it (no
+/// client-side tools, no media) would be told now: the time its dry-pool
+/// `503` names ([`dry_pool_until`]), from the same targets and times that
+/// answer counts. A no-capacity plan counts every target the plan passed
+/// over ([`skipped_floor`]); a plan whose every API provider the pool would
+/// refuse counts those too, each dated by [`admit_retry_at`] as when the
+/// request tries them. `None` when any target is ready (`report.ok`), any
+/// may serve now or at an unknown time, none comes back by itself, or the
+/// first is back within [`LOCAL_RETRY_AFTER_MAX_SECS`]. Strictly read-only:
+/// `report` is a [`route_test_summary`](crate::report::route_test_summary).
+///
+/// For the availability listings (`GET /v1/capabilities`, `GET /v1/models`),
+/// so a gateway can park a dry model until it returns instead of polling.
+pub(crate) fn route_dry_until(
+    state: &ProxyState,
+    cfg: &RouterConfig,
+    report: &crate::report::RouteTestReport,
+) -> Option<DateTime<Utc>> {
+    if report.ok {
+        return None;
+    }
+    let mut floor = skipped_floor(
+        state,
+        cfg,
+        &report.model,
+        &report.skipped_retry,
+        &report.skipped,
+        |_, _| true,
+    );
+    for (id, code) in report.api_tiers.iter().flat_map(|t| &t.pool_skipped) {
+        floor.note(pool_skip_retry_at(state, cfg, &report.model, id, code));
+    }
+    dry_pool_until(floor.earliest(), state.router.now())
+}
+
+/// [`admit_retry_at`] for an API provider the route report says the pool
+/// would skip (`code` is the [`SkipReason::as_str`] it records). A provider
+/// or code it cannot read is unknown: it may serve at any moment.
+fn pool_skip_retry_at(
+    state: &ProxyState,
+    cfg: &RouterConfig,
+    model: &str,
+    id: &str,
+    code: &str,
+) -> RetryAt {
+    let reason = [
+        SkipReason::Disabled,
+        SkipReason::BreakerOpen,
+        SkipReason::DailyCap,
+        SkipReason::MonthlyCap,
+        SkipReason::NoKeys,
+    ]
+    .into_iter()
+    .find(|r| r.as_str() == code);
+    match (reason, cfg.api_provider(id)) {
+        (Some(r), Some(p)) => admit_retry_at(state, p, p.upstream_model(model), &r),
+        _ => RetryAt::Unknown,
+    }
+}
+
 /// `t` as the client reads it: RFC 3339 UTC, rounded up to the whole second
 /// so it is never before capacity returns.
-fn capacity_returns_at(t: DateTime<Utc>) -> String {
+pub(crate) fn capacity_returns_at(t: DateTime<Utc>) -> String {
     let whole = t.with_nanosecond(0).unwrap_or(t);
     let up = if whole < t {
         whole
@@ -10511,6 +10571,88 @@ mod tests {
         neg.monthly_cap_usd = Some(-1.0);
         assert_eq!(
             admit_retry_at(&state, &neg, "m", &SkipReason::DailyCap),
+            RetryAt::Never
+        );
+    }
+
+    /// `route_dry_until` dates an API provider the pool would refuse (no
+    /// lock, an open breaker on the route's upstream model) by its
+    /// breaker's end, as the request that tries it would: dry past five
+    /// minutes, not within them. A ready provider is never dry.
+    #[test]
+    fn route_dry_until_counts_a_pool_refused_provider_by_its_breaker() {
+        let toml = |cooldown: u32| {
+            format!(
+                r#"
+                [[api_providers]]
+                id = "p"
+                dialect = "anthropic_messages"
+                base_url = "https://example.invalid"
+                model_aliases = {{ "canon" = "up" }}
+                [api_providers.breaker]
+                failure_threshold = 1
+                cooldown_secs = {cooldown}
+                [[models]]
+                model = "canon"
+                [[models.tiers]]
+                target = {{ kind = "api_provider_pool", providers = ["p"] }}
+                "#
+            )
+        };
+        for (cooldown, dry) in [(600, true), (60, false)] {
+            let cfg = RouterConfig::parse(&toml(cooldown)).unwrap();
+            let clock = pill_router_core::system_clock();
+            let router = std::sync::Arc::new(pill_router_core::routing::ModelPoolRouter::new(
+                clock.clone(),
+            ));
+            let state = ProxyState::new(crate::state::ProxyDeps::new(
+                pill_router_core::ConfigStore::new(cfg.clone(), None).unwrap(),
+                router,
+                pill_router_core::Database::open_in_memory().unwrap(),
+                std::sync::Arc::new(pill_router_core::Vault::new(
+                    pill_router_core::MasterKey::generate(),
+                )),
+                clock,
+            ));
+            let report = crate::report::route_test_summary(&state, &cfg, "canon");
+            assert!(report.ok, "{report:?}");
+            assert_eq!(route_dry_until(&state, &cfg, &report), None);
+
+            state
+                .pool
+                .record_failure(cfg.api_provider("p").unwrap(), "up");
+            let breaker = state.pool.breaker_open_until("p", "up").unwrap();
+            let report = crate::report::route_test_summary(&state, &cfg, "canon");
+            assert!(!report.ok, "{report:?}");
+            assert!(report.skipped_retry.is_empty(), "{report:?}");
+            assert_eq!(
+                route_dry_until(&state, &cfg, &report),
+                dry.then_some(breaker),
+                "cooldown {cooldown}"
+            );
+        }
+        // A pool skip it cannot read may serve at any moment.
+        let cfg = RouterConfig::parse(&toml(600)).unwrap();
+        let state = ProxyState::new(crate::state::ProxyDeps::new(
+            pill_router_core::ConfigStore::new(cfg.clone(), None).unwrap(),
+            std::sync::Arc::new(pill_router_core::routing::ModelPoolRouter::new(
+                pill_router_core::system_clock(),
+            )),
+            pill_router_core::Database::open_in_memory().unwrap(),
+            std::sync::Arc::new(pill_router_core::Vault::new(
+                pill_router_core::MasterKey::generate(),
+            )),
+            pill_router_core::system_clock(),
+        ));
+        for (id, code) in [("p", "UNKNOWN"), ("gone", "BREAKER_OPEN")] {
+            assert_eq!(
+                pool_skip_retry_at(&state, &cfg, "canon", id, code),
+                RetryAt::Unknown,
+                "{id} {code}"
+            );
+        }
+        assert_eq!(
+            pool_skip_retry_at(&state, &cfg, "canon", "p", "DISABLED"),
             RetryAt::Never
         );
     }

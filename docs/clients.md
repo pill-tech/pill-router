@@ -73,6 +73,8 @@ like a disabled one. A real quota rejection
 still locks the account and fails over. If no harness is set up, or the harness also fails, the
 usual lock and failover apply.
 
+<a id="when-no-target-can-serve"></a>
+
 **When no target can serve.** The router's own `503` on a chat endpoint says whether to retry. A
 target is an account or an API provider; the first row that applies wins:
 
@@ -91,6 +93,22 @@ says, but stops on this one. Other clients with their own retry logic may still 
 (`/v1/alpha/search`) keeps its `503` without `x-should-retry`. The named time is the earliest the
 router knows of: capacity can come back sooner, when a probe heals a broken account or a quota poll
 lifts a lock early.
+
+The same state is on the model listings, so a gateway or hub need not send a request to learn it.
+`GET /v1/capabilities` (each `models[]` entry) and `GET /v1/models` (each `data[].health`) carry
+`dry` and `available_at` for every model:
+
+```json
+{"id": "claude-opus-5-5", "available": false, "dry": true, "available_at": "2026-12-21T02:00:00Z"}
+```
+
+`dry` is true exactly when a plain chat request to the model would get the dry-pool `503` above,
+and `available_at` is the time that `503` names. Otherwise `dry` is false and `available_at` is
+`null`: something can serve now, a target may be back at any moment, nothing comes back by itself,
+or the first one is back within 5 minutes (follow `Retry-After` then). Image generation models are
+never `dry`. While a model is `dry`, hold new turns for it and park running ones until
+`available_at` rather than retrying every minute, then try again (capacity can come back sooner,
+so a gateway may also re-read the listing).
 
 When every target failed, the `503` message (``every target failed; last error: …``) ends with the
 last error, with the configured account, provider and model names, upstream account and request
@@ -582,7 +600,8 @@ with, whether it is available now, and whether Antigravity token grants are on. 
 on the router and is never cached.
 
 A model's `available` is live: it turns false when nothing can serve it right now, for example
-while every account is cooling down.
+while every account is cooling down. `dry` and `available_at` say when a model out for longer than
+5 minutes comes back (see [When no target can serve](#when-no-target-can-serve)).
 `grant_brokers.antigravity.available` only says that signed-in Antigravity accounts are set up, so it
 stays true through a cooldown. `wires` lists the HTTP APIs that accept client-side tools for that
 model, plus `antigravity_grant` when you can lease an Antigravity token for it.

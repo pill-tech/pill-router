@@ -21,6 +21,7 @@ use serde::Serialize;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use crate::engine::{capacity_returns_at, route_dry_until};
 use crate::report::{route_test_summary, visible_names};
 use crate::state::ProxyState;
 
@@ -66,6 +67,15 @@ pub struct ModelCapabilities {
     pub aliases: Vec<String>,
     pub image_generation: bool,
     pub available: bool,
+    /// The route's pool is dry: nothing serves it now, and the first target
+    /// back returns at a known time over five minutes away, so a chat
+    /// request gets the dry-pool `503` that says not to retry
+    /// ([`crate::engine::route_dry_until`]). Always `false` for an image
+    /// generation route, whose `503` keeps its retry hint.
+    pub dry: bool,
+    /// When a dry pool's capacity returns (RFC 3339 UTC, rounded up to the
+    /// second, as the dry-pool `503` names it); `null` unless `dry`.
+    pub available_at: Option<String>,
     pub http_tools_supported: bool,
     pub wires: Vec<&'static str>,
     pub recommended_harnesses: Vec<&'static str>,
@@ -860,6 +870,9 @@ pub fn capabilities(state: &ProxyState, caller: Option<&CallerIdentity>) -> Capa
             ag_scoped.extend(facts.antigravity_accounts.iter().cloned());
         }
         let report = route_test_summary(state, &cfg, &m.model);
+        let dry_until = (!m.image_generation)
+            .then(|| route_dry_until(state, &cfg, &report))
+            .flatten();
         let (http_tools_supported, wires, recommended_harnesses) = classify(m, &facts);
         let (efforts, default_effort) = route_efforts_at(state, &cfg, m, config_rev);
         let (speeds, default_speed) = if m.image_generation {
@@ -874,6 +887,8 @@ pub fn capabilities(state: &ProxyState, caller: Option<&CallerIdentity>) -> Capa
             aliases,
             image_generation: m.image_generation,
             available: report.ok && !(sub_refused && report.has_subscription_tier()),
+            dry: dry_until.is_some(),
+            available_at: dry_until.map(capacity_returns_at),
             http_tools_supported,
             wires,
             recommended_harnesses,

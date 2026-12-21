@@ -289,10 +289,31 @@ fn assert_key_sets(body: &Value) {
         );
         assert_eq!(
             keys(&m["health"]),
-            ["available", "available_targets", "error", "tiers"],
+            [
+                "available",
+                "available_at",
+                "available_targets",
+                "dry",
+                "error",
+                "tiers"
+            ],
             "{m}"
         );
     }
+}
+
+/// The `available_at` of a dry route's `health`: an RFC 3339 UTC time in
+/// whole seconds, between 55 and 65 minutes out (the test locks run an hour).
+fn dry_at(health: &Value) -> String {
+    let at = health["available_at"].as_str().expect("a dry route's time");
+    assert!(at.ends_with('Z') && !at.contains('.'), "{at}");
+    let t = chrono::DateTime::parse_from_rfc3339(at).unwrap();
+    let left = t.with_timezone(&Utc) - Utc::now();
+    assert!(
+        left > Duration::minutes(55) && left <= Duration::minutes(65),
+        "{at}"
+    );
+    at.to_string()
 }
 
 fn model<'a>(body: &'a Value, id: &str) -> &'a Value {
@@ -313,24 +334,20 @@ fn ids(body: &Value) -> Vec<String> {
         .collect()
 }
 
-/// `(id, aliases, image_generation, available)` of every listed model, from
-/// either endpoint.
+/// `(id, aliases, image_generation, [available, dry, available_at])` of
+/// every listed model, from either endpoint.
 fn rows(body: &Value, list: &str) -> Vec<(Value, Value, Value, Value)> {
     body[list]
         .as_array()
         .unwrap()
         .iter()
         .map(|m| {
-            let available = if list == "data" {
-                m["health"]["available"].clone()
-            } else {
-                m["available"].clone()
-            };
+            let live = if list == "data" { &m["health"] } else { m };
             (
                 m["id"].clone(),
                 m["aliases"].clone(),
                 m["image_generation"].clone(),
-                available,
+                json!([live["available"], live["dry"], live["available_at"]]),
             )
         })
         .collect()
@@ -382,6 +399,8 @@ async fn open_data_plane_answers_with_no_store() {
             "image_generation": false,
             "health": {
                 "available": true,
+                "dry": false,
+                "available_at": null,
                 "available_targets": 2,
                 "tiers": 2,
                 "error": null
@@ -390,7 +409,7 @@ async fn open_data_plane_answers_with_no_store() {
     );
     assert_eq!(
         model(b, "gpt-test")["health"],
-        json!({"available": true, "available_targets": 2, "tiers": 1, "error": null})
+        json!({"available": true, "dry": false, "available_at": null, "available_targets": 2, "tiers": 1, "error": null})
     );
     assert_eq!(model(b, "gemini-4-neon")["aliases"], json!(["neon"]));
     assert_eq!(
@@ -515,7 +534,7 @@ async fn model_restricted_keys_see_only_their_models() {
             "owned_by": "pill-router",
             "aliases": [],
             "image_generation": false,
-            "health": {"available": true, "available_targets": 1, "tiers": 1, "error": null}
+            "health": {"available": true, "dry": false, "available_at": null, "available_targets": 1, "tiers": 1, "error": null}
         })
     );
     assert!(!r.text.contains("gemini-4-neon"), "{}", r.text);
@@ -563,9 +582,12 @@ async fn alias_only_key_on_a_route_with_no_capacity_never_learns_the_canonical_n
     assert_no_secrets(&r.text);
     assert_key_sets(&r.body);
     assert_eq!(ids(&r.body), ["neon"]);
+    // Locked for an hour: dry, back when the lock ends.
+    let at = dry_at(&model(&r.body, "neon")["health"]);
     assert_eq!(
         model(&r.body, "neon")["health"],
-        json!({"available": false, "available_targets": 0, "tiers": 1, "error": NO_TARGET})
+        json!({"available": false, "dry": true, "available_at": at,
+               "available_targets": 0, "tiers": 1, "error": NO_TARGET})
     );
     assert!(!r.text.contains("gemini-4-neon"), "{}", r.text);
     assert!(!r.text.contains("no capacity"), "{}", r.text);
@@ -578,9 +600,11 @@ async fn alias_only_key_on_a_route_with_no_capacity_never_learns_the_canonical_n
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
     assert_no_secrets(&r.text);
     assert_eq!(ids(&r.body), ["opus-latest"]);
+    let at = dry_at(&model(&r.body, "opus-latest")["health"]);
     assert_eq!(
         model(&r.body, "opus-latest")["health"],
-        json!({"available": false, "available_targets": 0, "tiers": 2, "error": NO_TARGET})
+        json!({"available": false, "dry": true, "available_at": at,
+               "available_targets": 0, "tiers": 2, "error": NO_TARGET})
     );
     assert!(!r.text.contains("claude-opus-5-5"), "{}", r.text);
 }
@@ -634,14 +658,14 @@ async fn exposed_bind_refusal_is_reported_without_recording_errors() {
             let tiers = model(&b, id)["health"]["tiers"].clone();
             assert_eq!(
                 model(&b, id)["health"],
-                json!({"available": false, "available_targets": 0, "tiers": tiers, "error": refusal}),
+                json!({"available": false, "dry": false, "available_at": null, "available_targets": 0, "tiers": tiers, "error": refusal}),
                 "{id}"
             );
         }
         // API-only routes stay available.
         assert_eq!(
             model(&b, "gpt-test")["health"],
-            json!({"available": true, "available_targets": 2, "tiers": 1, "error": null})
+            json!({"available": true, "dry": false, "available_at": null, "available_targets": 2, "tiers": 1, "error": null})
         );
         // And the capabilities view agrees.
         let c = h.caps_ok(&[]).await;

@@ -2432,6 +2432,146 @@ async fn a_dry_pool_past_the_cap_says_not_to_retry_and_names_when() {
     );
 }
 
+/// `(dry, available_at)` of [`MODEL`] on `GET /v1/capabilities` and on
+/// `GET /v1/models`, which must agree.
+async fn listed_dry(h: &Harness) -> (bool, Option<String>) {
+    let read = |body: &[u8]| -> Value { serde_json::from_slice(body).unwrap() };
+    let (st, _, caps) = h.get("/v1/capabilities").await;
+    assert_eq!(st, StatusCode::OK);
+    let caps = read(&caps);
+    let c = caps["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == MODEL)
+        .unwrap_or_else(|| panic!("{caps}"))
+        .clone();
+    let (st, _, models) = h.get("/v1/models").await;
+    assert_eq!(st, StatusCode::OK);
+    let models = read(&models);
+    let m = models["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == MODEL)
+        .unwrap_or_else(|| panic!("{models}"))["health"]
+        .clone();
+    for v in [&c, &m] {
+        // Both fields always present: `available_at` is null unless dry.
+        assert!(v["dry"].is_boolean(), "{v}");
+        assert!(v.get("available_at").is_some(), "{v}");
+        assert_eq!(v["dry"], v["available_at"].is_string(), "{v}");
+        if v["dry"] == true {
+            assert_eq!(v["available"], false, "{v}");
+        }
+    }
+    assert_eq!(
+        (&c["available"], &c["dry"], &c["available_at"]),
+        (&m["available"], &m["dry"], &m["available_at"])
+    );
+    (
+        c["dry"].as_bool().unwrap(),
+        c["available_at"].as_str().map(str::to_string),
+    )
+}
+
+/// The time a chat dialect's dry-pool 503 names, or `None` when it is not
+/// told not to retry.
+async fn told_until(h: &Harness, path: &str, body: Value) -> Option<String> {
+    let (st, hd, b) = h.post(path, body).await;
+    let text = String::from_utf8_lossy(&b).to_string();
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{path}: {text}");
+    let msg = error_message(&text);
+    let until = msg
+        .split_once(" until ")
+        .map(|(_, rest)| rest.split(':').take(3).collect::<Vec<_>>().join(":"));
+    assert_eq!(
+        should_retry(&hd).as_deref(),
+        until.as_ref().map(|_| "false"),
+        "{path}: {text}"
+    );
+    until
+}
+
+/// 12a'. The availability listings say what the 503 says: on the same dry
+///       pool `GET /v1/capabilities` and `GET /v1/models` list the model
+///       as `dry` with `available_at` the time every chat dialect's 503
+///       names (RFC 3339 UTC, rounded up). Within five minutes of that
+///       time, `dry` is false and `available_at` null while the 503 gives
+///       a retry hint; once it comes, the model is available again.
+#[tokio::test]
+async fn the_listings_name_a_dry_pool_and_when_it_returns() {
+    let e = env(&[("dry-acct-one", ""), ("dry-acct-two", "")]);
+    let now = e.h.router.now();
+    let reset = now + Duration::minutes(20) + Duration::milliseconds(250);
+    exhaust(&e.h, "dry-acct-one", Some(reset));
+    exhaust(&e.h, "dry-acct-two", Some(reset + Duration::minutes(5)));
+    let want = named_time(reset);
+    assert_eq!(listed_dry(&e.h).await, (true, Some(want.clone())));
+    for (path, body) in chat_requests(ALIAS) {
+        if path == "/v1/responses/compact" {
+            continue;
+        }
+        assert_eq!(
+            told_until(&e.h, path, body).await.as_deref(),
+            Some(want.as_str()),
+            "{path}"
+        );
+    }
+    // Listing it recorded nothing and sent nothing upstream.
+    let errors = e.h.db.recent_errors(100).unwrap().len();
+    listed_dry(&e.h).await;
+    assert_eq!(e.h.db.recent_errors(100).unwrap().len(), errors);
+    assert_eq!(e.backend.calls("dry-acct-one"), 0);
+
+    // A millisecond over 300 s before the reset: still dry (the wait rounds
+    // up to 301 s). Exactly 300 s before: the 503 gives a hint instead,
+    // and the listings say not dry.
+    e.clock
+        .advance(reset - e.h.router.now() - Duration::milliseconds(300_001));
+    assert_eq!(listed_dry(&e.h).await, (true, Some(want.clone())));
+    e.clock.advance(Duration::milliseconds(1));
+    assert_eq!(listed_dry(&e.h).await, (false, None));
+    let (st, hd, body) = ask(&e.h).await;
+    assert_no_capacity(st, &body);
+    assert_eq!(should_retry(&hd), None);
+    assert_eq!(hint(&hd), Some((300, 300_000)));
+
+    // Past the reset: not dry.
+    e.clock.advance(secs(301));
+    assert_eq!(listed_dry(&e.h).await, (false, None));
+}
+
+/// 12a''. Not dry, alike on the listings and the 503: one target with no
+///        known reset (it may serve at any moment), or one ready account.
+#[tokio::test]
+async fn the_listings_are_not_dry_when_a_target_is_unknown_or_ready() {
+    // One exhaustion with no known reset beside one with a reset 20 min out.
+    let e = env(&[("dry-acct-one", ""), ("dry-acct-two", "")]);
+    let reset = e.h.router.now() + Duration::minutes(20);
+    exhaust(&e.h, "dry-acct-one", Some(reset));
+    exhaust(&e.h, "dry-acct-two", None);
+    assert_eq!(listed_dry(&e.h).await, (false, None));
+    for (path, body) in chat_requests(ALIAS) {
+        assert_eq!(told_until(&e.h, path, body).await, None, "{path}");
+    }
+
+    // One ready account beside one exhausted for 20 min.
+    let e = env(&[("dry-acct-one", ""), ("ready-acct", "")]);
+    exhaust(&e.h, "dry-acct-one", Some(reset));
+    assert_eq!(listed_dry(&e.h).await, (false, None));
+    let (st, _, models) = e.h.get("/v1/capabilities").await;
+    assert_eq!(st, StatusCode::OK);
+    let v: Value = serde_json::from_slice(&models).unwrap();
+    let m = v["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == MODEL)
+        .unwrap();
+    assert_eq!(m["available"], true, "{m}");
+}
+
 /// 12b. The pool runs dry during the request (the only account answers out
 ///      of quota until 20 minutes out): on every chat dialect but
 ///      compaction (no Claude Code account takes it), the every-target-
