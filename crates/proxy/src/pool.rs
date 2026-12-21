@@ -304,6 +304,18 @@ impl SkipReason {
             SkipReason::NoKeys => "NO_KEYS",
         }
     }
+
+    /// The reason [`as_str`](Self::as_str) names `code`, if any.
+    pub fn from_code(code: &str) -> Option<SkipReason> {
+        match code {
+            "DISABLED" => Some(SkipReason::Disabled),
+            "BREAKER_OPEN" => Some(SkipReason::BreakerOpen),
+            "DAILY_SPEND_CAP" => Some(SkipReason::DailyCap),
+            "MONTHLY_SPEND_CAP" => Some(SkipReason::MonthlyCap),
+            "NO_KEYS" => Some(SkipReason::NoKeys),
+            _ => None,
+        }
+    }
 }
 
 /// Breaker of one upstream model that has failed recently.

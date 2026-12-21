@@ -322,6 +322,8 @@ async fn open_data_plane_answers_with_no_store() {
             "aliases": ["opus-latest"],
             "image_generation": false,
             "available": true,
+            "dry": false,
+            "available_at": null,
             "http_tools_supported": true,
             "wires": ["anthropic", "openai_chat"],
             "recommended_harnesses": ["claude-code", "opencode", "pi"],
@@ -805,6 +807,8 @@ async fn body_holds_no_secrets_or_account_identity() {
         let mut want = vec![
             "aliases",
             "available",
+            "available_at",
+            "dry",
             "http_tools_supported",
             "id",
             "image_generation",

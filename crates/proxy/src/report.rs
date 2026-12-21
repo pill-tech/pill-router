@@ -8,6 +8,7 @@ use pill_router_core::routing::{
 use pill_router_core::{CallerIdentity, RouterConfig};
 use serde::Serialize;
 
+use crate::engine::{capacity_returns_at, route_dry_until};
 use crate::pool::ProviderHealth;
 use crate::state::ProxyState;
 
@@ -256,6 +257,12 @@ pub struct ModelEntry {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ModelHealth {
     pub available: bool,
+    /// The route's pool is dry, as `GET /v1/capabilities` says it
+    /// ([`crate::engine::route_dry_until`]).
+    pub dry: bool,
+    /// When a dry pool's capacity returns (RFC 3339 UTC); `null` unless
+    /// `dry`.
+    pub available_at: Option<String>,
     pub available_targets: usize,
     pub tiers: usize,
     pub error: Option<String>,
@@ -281,6 +288,7 @@ pub fn models_list(state: &ProxyState, caller: Option<&CallerIdentity>) -> Model
             continue;
         };
         let report = route_test_summary(state, &cfg, &m.model);
+        let dry_until = route_dry_until(state, &cfg, &report, sub_refusal.is_some());
         let (available, available_targets, error) =
             if sub_refusal.is_some() && report.has_subscription_tier() {
                 (false, 0, sub_refusal.clone())
@@ -298,6 +306,8 @@ pub fn models_list(state: &ProxyState, caller: Option<&CallerIdentity>) -> Model
             image_generation: m.image_generation,
             health: ModelHealth {
                 available,
+                dry: dry_until.is_some(),
+                available_at: dry_until.map(capacity_returns_at),
                 available_targets,
                 tiers: m.tiers.len(),
                 error,
@@ -415,6 +425,8 @@ target = { kind = "api_provider_pool", providers = ["prov-two"] }
     fn health(available: bool, targets: usize, tiers: usize, error: Option<&str>) -> ModelHealth {
         ModelHealth {
             available,
+            dry: false,
+            available_at: None,
             available_targets: targets,
             tiers,
             error: error.map(str::to_string),
@@ -526,9 +538,17 @@ target = { kind = "api_provider_pool", providers = ["prov-two"] }
         let l = models_list(&s, Some(&caller(&["opus"])));
         let text = body(&l);
         assert_eq!(ids(&l), ["opus"]);
+        // Every target is hard-locked for an hour: dry, back when the
+        // locks end.
+        let at = l.data[0].health.available_at.clone();
+        assert!(at.as_deref().is_some_and(|t| t.ends_with('Z')), "{at:?}");
         assert_eq!(
             l.data[0].health,
-            health(false, 0, 2, Some(NO_TARGET_AVAILABLE))
+            ModelHealth {
+                dry: true,
+                available_at: at,
+                ..health(false, 0, 2, Some(NO_TARGET_AVAILABLE))
+            }
         );
         assert!(!text.contains("claude-opus-5-5"), "{text}");
         assert!(!text.contains("no capacity"), "{text}");
@@ -540,7 +560,81 @@ target = { kind = "api_provider_pool", providers = ["prov-two"] }
             assert!(!m.health.available, "{}", m.id);
             assert_eq!(m.health.available_targets, 0, "{}", m.id);
             assert_eq!(m.health.error.as_deref(), Some(NO_TARGET_AVAILABLE));
+            // Every route is dry, an image route too: a chat request to it
+            // gets the dry-pool 503 (`/v1/images/generations` keeps its
+            // plain one).
+            assert!(m.health.dry, "{}", m.id);
+            assert!(m.health.available_at.is_some(), "{}", m.id);
         }
+        let img = entry(&l, "gemini-image");
+        assert!(img.image_generation);
+        assert_eq!(
+            (img.health.dry, img.health.available_at.is_some()),
+            (true, true)
+        );
+    }
+
+    /// A mixed route whose Claude Code account is locked for an hour and
+    /// whose API provider the pool refuses for 10 minutes (open breaker) is
+    /// dry until the breaker ends, on both listings. Under a subscription
+    /// refusal its request answers the refusal's `403`, not the dry 503: the
+    /// listings say neither available nor dry.
+    #[test]
+    fn a_subscription_refusal_is_never_dry() {
+        const MIXED: &str = r#"
+[[accounts]]
+id = "acct-sentinel"
+provider = "claude_code"
+
+[[api_providers]]
+id = "prov-sentinel"
+dialect = "openai_chat"
+base_url = "http://base-sentinel.invalid/v1"
+api_keys = ["sk-sentinel-0123456789"]
+[api_providers.breaker]
+failure_threshold = 1
+cooldown_secs = 600
+
+[[models]]
+model = "claude-opus-5-5"
+[[models.tiers]]
+target = { kind = "subscription_pool", provider = "claude_code", accounts = ["acct-sentinel"] }
+[[models.tiers]]
+target = { kind = "api_provider_pool", providers = ["prov-sentinel"] }
+"#;
+        let s = state(MIXED);
+        let cfg = s.config.current();
+        s.router.observe_rejection(
+            &account_key("acct-sentinel"),
+            LockKind::Hard,
+            None,
+            None,
+            "x",
+        );
+        s.pool.record_failure(
+            cfg.api_provider("prov-sentinel").unwrap(),
+            "claude-opus-5-5",
+        );
+        let breaker = s
+            .pool
+            .breaker_open_until("prov-sentinel", "claude-opus-5-5")
+            .unwrap();
+        let report = route_test_summary(&s, &cfg, "claude-opus-5-5");
+        assert!(!report.ok && report.has_subscription_tier(), "{report:?}");
+        let want = Some(capacity_returns_at(breaker));
+        let listed = |s: &ProxyState| {
+            let m = models_list(s, None).data.remove(0).health;
+            let c = crate::capabilities::capabilities(s, None).models.remove(0);
+            assert_eq!(
+                (m.available, m.dry, &m.available_at),
+                (c.available, c.dry, &c.available_at)
+            );
+            (m.available, m.dry, m.available_at)
+        };
+        assert_eq!(listed(&s), (false, true, want));
+
+        s.set_subscription_gate(Arc::new(|| Some("refused".to_string())));
+        assert_eq!(listed(&s), (false, false, None));
     }
 
     #[test]
@@ -670,7 +764,14 @@ target = { kind = "api_provider_pool", providers = ["chat"] }
                 );
                 assert_eq!(
                     sorted_keys(&m["health"]),
-                    ["available", "available_targets", "error", "tiers"]
+                    [
+                        "available",
+                        "available_at",
+                        "available_targets",
+                        "dry",
+                        "error",
+                        "tiers"
+                    ]
                 );
                 saw_null |= m["health"]["error"].is_null();
                 saw_error |= m["health"]["error"].is_string();
