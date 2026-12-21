@@ -64,6 +64,9 @@ pub fn build_request(
         }
     }
     let mut contents = Vec::new();
+    // The parts of the consecutive user messages since the last model
+    // turn, one list per message ([`push_user_run`]).
+    let mut run: Vec<Vec<Value>> = Vec::new();
     for m in &req.messages {
         let mut parts = Vec::new();
         for p in &m.content {
@@ -108,15 +111,17 @@ pub fn build_request(
                 }})),
             }
         }
-        if parts.is_empty() {
-            continue;
+        match m.role {
+            Role::User => run.push(parts),
+            Role::Assistant => {
+                push_user_run(&mut contents, std::mem::take(&mut run));
+                if !parts.is_empty() {
+                    contents.push(json!({"role": "model", "parts": parts}));
+                }
+            }
         }
-        let role = match m.role {
-            Role::User => "user",
-            Role::Assistant => "model",
-        };
-        contents.push(json!({"role": role, "parts": parts}));
     }
+    push_user_run(&mut contents, run);
     let mut gen_cfg = serde_json::Map::new();
     if let Some(m) = req.max_tokens {
         gen_cfg.insert("maxOutputTokens".into(), json!(m));
@@ -154,6 +159,33 @@ pub fn build_request(
         })).collect::<Vec<_>>()}]);
     }
     Ok(out)
+}
+
+/// Push the `user` contents of `run`, the parts of consecutive canonical
+/// user messages (one list per message), onto `contents`. Gemini answers a
+/// model turn's N `functionCall` parts with a content of exactly N
+/// `functionResponse` parts and nothing else: a sibling part (a lifted
+/// tool-result image, text, media) breaks the count, a 400
+/// INVALID_ARGUMENT, and so do responses split over two contents. So a
+/// run with any `functionResponse` becomes one `user` content of all its
+/// `functionResponse` parts, in order (G1), then one `user` content of
+/// every other part, in source order, when there is any (G2). A run with
+/// none keeps one content per message (Gemini takes consecutive same-role
+/// contents); an empty message adds none.
+fn push_user_run(contents: &mut Vec<Value>, run: Vec<Vec<Value>>) {
+    let is_response = |p: &Value| p.get("functionResponse").is_some();
+    if !run.iter().flatten().any(is_response) {
+        for parts in run.into_iter().filter(|p| !p.is_empty()) {
+            contents.push(json!({"role": "user", "parts": parts}));
+        }
+        return;
+    }
+    let (responses, others): (Vec<Value>, Vec<Value>) =
+        run.into_iter().flatten().partition(is_response);
+    contents.push(json!({"role": "user", "parts": responses}));
+    if !others.is_empty() {
+        contents.push(json!({"role": "user", "parts": others}));
+    }
 }
 
 fn usage_from(u: &Value) -> Usage {

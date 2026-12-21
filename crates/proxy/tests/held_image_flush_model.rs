@@ -2,13 +2,14 @@
 //! lands. Every input of up to `N` items over a small alphabet, with one
 //! `image_generation_call` inserted at every position, is parsed, signed
 //! for the target family as the engine does on a translation, built for
-//! Anthropic and for Chat, and checked against each wire's tool-call rule.
+//! Anthropic, Chat and Gemini, and checked against each wire's tool-call
+//! rule.
 //! An input counts as invalid only when it fails while the same input
 //! without the image passes: the image itself broke it.
 //!
 //! The same inputs are swept again with each `function_call_output` in
 //! turn holding an `input_image` in its `output`: the parser lifts it to a
-//! user image held like a generated one, so it must reach both wires and
+//! user image held like a generated one, so it must reach every wire and
 //! never break a tool turn.
 //!
 //! An Anthropic client's turns are swept too ([`ATok`]): every sequence
@@ -16,7 +17,7 @@
 //! block in a message of its own (split) and with consecutive same-role
 //! blocks in one message (unsplit), with each `tool_result` in turn
 //! holding an `image`. The parser lifts it after the run of results,
-//! which may go on over several user messages, so the build for either
+//! which may go on over several user messages, so the build for every
 //! wire must keep it and never break a tool turn.
 //!
 //! - Anthropic: after merging consecutive same-role messages (the server
@@ -24,6 +25,12 @@
 //!   at the start of the next user message.
 //! - Chat: every assistant `tool_calls` message is followed directly by a
 //!   `tool` message for each call.
+//! - Gemini: a model content with N `functionCall` parts is followed
+//!   directly by a `user` content of exactly N `functionResponse` parts
+//!   and nothing else, and every content with a `functionResponse` is
+//!   such an answer (400 INVALID_ARGUMENT otherwise: "the number of
+//!   function response parts is equal to the number of function call
+//!   parts of the function call turn").
 
 use pill_router_core::signatures::{SignatureNamespace, ThoughtSignatureStore};
 use pill_router_core::{ApiDialect, ModelFamily};
@@ -68,8 +75,8 @@ const ALPHABET: &[Tok] = &[
 /// The committed test's alphabet, trimmed so that it runs in seconds. The
 /// tokens left out add no part (an empty assistant message, `developer`,
 /// `system`, like the empty user message kept) or act as one kept does on
-/// both wires (signed reasoning: the Anthropic run strips its foreign
-/// signature; the Chat run keeps it, and the Chat writer drops every
+/// every wire (signed reasoning: the Anthropic and Gemini runs strip its
+/// foreign signature; the Chat run keeps it, and the Chat writer drops every
 /// thinking part anyway). With no signed token here, the strip is pinned
 /// by the full sweep and the engine test, not by this alphabet.
 const COMMITTED: &[Tok] = &[
@@ -197,6 +204,52 @@ fn anthropic_valid(v: Value) -> Result<Value, String> {
     Ok(v)
 }
 
+fn gemini_ok(input: &[Value], store: &ThoughtSignatureStore) -> Result<Value, String> {
+    gemini_valid(built(
+        input,
+        ApiDialect::GeminiNative,
+        ModelFamily::Gemini,
+        "gemini-2.5-pro",
+        store,
+    )?)
+}
+
+/// Whether Gemini body `v` keeps the function-call rule: each model
+/// content with N `functionCall` parts is followed directly by a `user`
+/// content of exactly N parts, all `functionResponse`, and no other
+/// content holds a `functionResponse`.
+fn gemini_valid(v: Value) -> Result<Value, String> {
+    let contents = v["contents"].as_array().cloned().unwrap_or_default();
+    let count = |c: &Value, k: &str| {
+        c["parts"]
+            .as_array()
+            .map_or(0, |p| p.iter().filter(|p| p.get(k).is_some()).count())
+    };
+    let mut answers = HashSet::new();
+    for (i, c) in contents.iter().enumerate() {
+        let calls = count(c, "functionCall");
+        if c["role"] != "model" || calls == 0 {
+            continue;
+        }
+        let Some(next) = contents.get(i + 1) else {
+            return Err(format!("unanswered functionCall: {v}"));
+        };
+        let parts = next["parts"].as_array().map_or(0, Vec::len);
+        if next["role"] != "user" || count(next, "functionResponse") != calls || parts != calls {
+            return Err(format!(
+                "{calls} functionCall not answered by exactly {calls} functionResponse: {v}"
+            ));
+        }
+        answers.insert(i + 1);
+    }
+    for (i, c) in contents.iter().enumerate() {
+        if count(c, "functionResponse") > 0 && !answers.contains(&i) {
+            return Err(format!("a functionResponse outside an answer: {v}"));
+        }
+    }
+    Ok(v)
+}
+
 fn chat_ok(input: &[Value], store: &ThoughtSignatureStore) -> Result<Value, String> {
     chat_valid(built(
         input,
@@ -236,15 +289,15 @@ struct Counts {
     /// Image-free inputs.
     inputs: usize,
     /// Image-free inputs that already fail, per wire (not the image's doing).
-    base_invalid: [usize; 2],
+    base_invalid: [usize; 3],
     /// Inputs with the image that fail while the image-free one passes.
     with_image: usize,
-    invalid: [usize; 2],
+    invalid: [usize; 3],
     /// Inputs with a tool output's image (one per `function_call_output`).
     lifted: usize,
     /// Of those, the ones whose build fails or lacks the image while the
     /// image-free one passes.
-    lift_invalid: [usize; 2],
+    lift_invalid: [usize; 3],
     examples: Vec<String>,
 }
 
@@ -253,7 +306,7 @@ impl Counts {
         self.inputs += o.inputs;
         self.with_image += o.with_image;
         self.lifted += o.lifted;
-        for w in 0..2 {
+        for w in 0..3 {
             self.base_invalid[w] += o.base_invalid[w];
             self.invalid[w] += o.invalid[w];
             self.lift_invalid[w] += o.lift_invalid[w];
@@ -266,7 +319,7 @@ impl Counts {
 /// Every sequence of 1..=`max_len` tokens starting with `first`.
 fn sweep_from(first: Tok, alphabet: &[Tok], max_len: usize) -> Counts {
     let store = ThoughtSignatureStore::new(64, None);
-    let checks: [Check; 2] = [anthropic_ok, chat_ok];
+    let checks: [Check; 3] = [anthropic_ok, chat_ok, gemini_ok];
     let mut c = Counts::default();
     for len in 1..=max_len {
         // An odometer over the tail.
@@ -359,17 +412,20 @@ fn sweep(alphabet: &[Tok], max_len: usize) -> Counts {
     }
     println!(
         "inputs {} (+{} with an image, +{} with a tool output's image) · \
-         base invalid anthropic {} chat {} · invalid anthropic {} chat {} · \
-         lifted invalid anthropic {} chat {}",
+         base invalid anthropic {} chat {} gemini {} · invalid anthropic {} chat {} gemini {} · \
+         lifted invalid anthropic {} chat {} gemini {}",
         total.inputs,
         total.with_image,
         total.lifted,
         total.base_invalid[0],
         total.base_invalid[1],
+        total.base_invalid[2],
         total.invalid[0],
         total.invalid[1],
+        total.invalid[2],
         total.lift_invalid[0],
         total.lift_invalid[1],
+        total.lift_invalid[2],
     );
     total
 }
@@ -462,16 +518,17 @@ fn anthropic_messages(seq: &[ATok], split: bool, image_at: Option<usize>) -> Vec
 }
 
 /// The Anthropic client's body built for each wire, checked.
-fn anthropic_client(messages: Vec<Value>) -> [Result<Value, String>; 2] {
+fn anthropic_client(messages: Vec<Value>) -> [Result<Value, String>; 3] {
     let body = json!({"model": "m", "max_tokens": 10, "messages": messages});
     let req = match parse_request(ApiDialect::AnthropicMessages, &body) {
         Ok(r) => r,
-        Err(e) => return [Err(e.clone()), Err(e)],
+        Err(e) => return [Err(e.clone()), Err(e.clone()), Err(e)],
     };
     let build = |wire, model| build_request(wire, &req, model).map_err(|e| e.to_string());
     [
         build(ApiDialect::AnthropicMessages, "claude-sonnet-4-5").and_then(anthropic_valid),
         build(ApiDialect::OpenaiChat, "gpt-5").and_then(chat_valid),
+        build(ApiDialect::GeminiNative, "gemini-2.5-pro").and_then(gemini_valid),
     ]
 }
 
@@ -549,13 +606,16 @@ fn anthropic_sweep(alphabet: &[ATok], max_len: usize) -> Counts {
     }
     println!(
         "anthropic client: inputs {} (split and unsplit; +{} with a tool result's image) · \
-         base invalid anthropic {} chat {} · lifted invalid anthropic {} chat {}",
+         base invalid anthropic {} chat {} gemini {} · \
+         lifted invalid anthropic {} chat {} gemini {}",
         total.inputs,
         total.lifted,
         total.base_invalid[0],
         total.base_invalid[1],
+        total.base_invalid[2],
         total.lift_invalid[0],
         total.lift_invalid[1],
+        total.lift_invalid[2],
     );
     total
 }
@@ -568,16 +628,16 @@ fn anthropic_sweep(alphabet: &[ATok], max_len: usize) -> Counts {
 fn an_anthropic_tool_result_image_never_breaks_a_tool_turn() {
     let c = anthropic_sweep(A_COMMITTED, 5);
     assert!(c.lifted > 0);
-    assert_eq!(c.lift_invalid, [0, 0], "{:#?}", c.examples);
+    assert_eq!(c.lift_invalid, [0, 0, 0], "{:#?}", c.examples);
 }
 
 /// The committed bound: up to five items plus the image.
 #[test]
 fn an_image_never_breaks_a_tool_turn_on_the_wire() {
     let c = sweep(COMMITTED, 5);
-    assert_eq!(c.invalid, [0, 0], "{:#?}", c.examples);
+    assert_eq!(c.invalid, [0, 0, 0], "{:#?}", c.examples);
     assert!(c.lifted > 0);
-    assert_eq!(c.lift_invalid, [0, 0], "{:#?}", c.examples);
+    assert_eq!(c.lift_invalid, [0, 0, 0], "{:#?}", c.examples);
 }
 
 /// The full sweep: the whole alphabet, up to seven items plus the image,
@@ -587,9 +647,9 @@ fn an_image_never_breaks_a_tool_turn_on_the_wire() {
 #[ignore]
 fn an_image_never_breaks_a_tool_turn_on_the_wire_up_to_seven() {
     let c = sweep(ALPHABET, 7);
-    assert_eq!(c.invalid, [0, 0], "{:#?}", c.examples);
-    assert_eq!(c.lift_invalid, [0, 0], "{:#?}", c.examples);
+    assert_eq!(c.invalid, [0, 0, 0], "{:#?}", c.examples);
+    assert_eq!(c.lift_invalid, [0, 0, 0], "{:#?}", c.examples);
     let c = anthropic_sweep(A_ALPHABET, 7);
     assert!(c.lifted > 0);
-    assert_eq!(c.lift_invalid, [0, 0], "{:#?}", c.examples);
+    assert_eq!(c.lift_invalid, [0, 0, 0], "{:#?}", c.examples);
 }

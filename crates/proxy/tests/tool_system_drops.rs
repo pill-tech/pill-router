@@ -69,8 +69,8 @@ fn last_blocks(built: &Value) -> Vec<Value> {
 /// turn's tool results, in source order and before the turn's other
 /// parts; the tool result keeps its text and the router adds no words.
 /// Built for Anthropic (`tool_result`, then `image`), chat (`tool`
-/// messages, then a `user` message) and Gemini (`functionResponse`,
-/// then `inlineData`). With two parallel calls they stay one assistant
+/// messages, then a `user` message) and Gemini (a `functionResponse`
+/// content, then a separate `user` content with `inlineData`). With two parallel calls they stay one assistant
 /// turn and the Anthropic blocks are `[tool_result, tool_result,
 /// image]`. Before, the image was dropped with no mark.
 #[test]
@@ -126,15 +126,22 @@ fn responses_tool_output_images_are_lifted_after_the_tool_results() {
         "{built}"
     );
     assert_eq!(msgs[n - 1]["content"][1]["text"], "next", "{built}");
+    // Gemini: the `functionResponse` alone in its content (G1), then the
+    // turn's other parts in a separate `user` content (G2).
     let built = build_request(G, &req, "m").unwrap();
-    let parts = built["contents"].as_array().unwrap().last().unwrap()["parts"].clone();
+    let contents = built["contents"].as_array().unwrap();
+    let n = contents.len();
+    assert_eq!(contents[n - 2]["role"], "user", "{built}");
+    let parts = contents[n - 2]["parts"].as_array().unwrap();
+    assert_eq!(parts.len(), 1, "{built}");
     assert!(parts[0].get("functionResponse").is_some(), "{built}");
+    assert_eq!(contents[n - 1]["role"], "user", "{built}");
+    let parts = contents[n - 1]["parts"].clone();
     assert_eq!(
-        parts[1],
-        json!({"inlineData": {"mimeType": "image/png", "data": PNG}}),
+        parts,
+        json!([{"inlineData": {"mimeType": "image/png", "data": PNG}}, {"text": "next"}]),
         "{built}"
     );
-    assert_eq!(parts[2]["text"], "next", "{built}");
 
     // Two parallel calls, an image in each output: the calls stay one
     // assistant turn, the results lead the next user turn, and the
@@ -196,6 +203,148 @@ fn responses_tool_output_images_are_lifted_after_the_tool_results() {
             .flat_map(|m| &m.content)
             .all(|p| !matches!(p, ContentPart::Image { .. })),
         "{req:?}"
+    );
+}
+
+/// A Gemini body's contents as `(role, part kinds)`: each part named by
+/// its first key of `functionCall`, `functionResponse`, `inlineData`,
+/// `fileData` and `text`.
+fn gemini_shape(built: &Value) -> Vec<(String, Vec<&'static str>)> {
+    built["contents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| {
+            let kinds = c["parts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|p| {
+                    [
+                        "functionCall",
+                        "functionResponse",
+                        "inlineData",
+                        "fileData",
+                        "text",
+                    ]
+                    .into_iter()
+                    .find(|k| p.get(*k).is_some())
+                    .unwrap_or("?")
+                })
+                .collect();
+            (c["role"].as_str().unwrap().to_string(), kinds)
+        })
+        .collect()
+}
+
+/// G1/G2: Gemini answers a model turn's N `functionCall` parts with a
+/// content of exactly N `functionResponse` parts and nothing else (400
+/// INVALID_ARGUMENT otherwise: "the number of function response parts is
+/// equal to the number of function call parts"). So the user content
+/// after a model turn holds only that turn's `functionResponse` parts,
+/// merged across consecutive canonical user messages, and every other
+/// part of those messages (a lifted image, text, media) follows in one
+/// separate `user` content, in source order. From Responses, chat and
+/// Anthropic clients (split and unsplit runs), and with a plain image and
+/// text after the results. A single call with no image is unchanged.
+/// Before (`6ddc4ea`), the lifted image shared the responses' content,
+/// and a split Anthropic run gave two contents of one response each.
+#[test]
+fn gemini_function_responses_are_alone_in_their_content() {
+    use ApiDialect::{
+        AnthropicMessages as A, GeminiNative as G, OpenaiChat as C, OpenaiResponses as R,
+    };
+    let shape = |client: ApiDialect, body: Value| {
+        let req = parse_request(client, &body).unwrap();
+        let built = build_request(G, &req, "gemini-2.5-pro").unwrap();
+        (gemini_shape(&built), built)
+    };
+    let s = |v: &str| v.to_string();
+    let want = vec![
+        (s("user"), vec!["text"]),
+        (s("model"), vec!["functionCall", "functionCall"]),
+        (s("user"), vec!["functionResponse", "functionResponse"]),
+        (s("user"), vec!["inlineData"]),
+    ];
+    let call =
+        |id: &str| json!({"type": "function_call", "call_id": id, "name": "f", "arguments": "{}"});
+    let responses = json!({"model": "m", "input": [
+        {"role": "user", "content": "look"},
+        call("c1"), call("c2"),
+        {"type": "function_call_output", "call_id": "c1",
+         "output": [{"type": "input_image", "image_url": png_url(PNG)}]},
+        {"type": "function_call_output", "call_id": "c2", "output": "ok"}]});
+    let chat = json!({"model": "m", "messages": [
+        {"role": "user", "content": "look"},
+        {"role": "assistant", "content": null, "tool_calls": [
+            {"id": "c1", "type": "function", "function": {"name": "f", "arguments": "{}"}},
+            {"id": "c2", "type": "function", "function": {"name": "f", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "c1",
+         "content": [{"type": "image_url", "image_url": {"url": png_url(PNG)}}]},
+        {"role": "tool", "tool_call_id": "c2", "content": "ok"}]});
+    let image = json!({"type": "image",
+        "source": {"type": "base64", "media_type": "image/png", "data": PNG}});
+    let uses = json!({"role": "assistant", "content": [
+        {"type": "tool_use", "id": "c1", "name": "f", "input": {}},
+        {"type": "tool_use", "id": "c2", "name": "f", "input": {}}]});
+    let tr1 = json!({"type": "tool_result", "tool_use_id": "c1", "content": [image]});
+    let tr2 = json!({"type": "tool_result", "tool_use_id": "c2", "content": "ok"});
+    let unsplit = json!({"model": "m", "max_tokens": 10, "messages": [
+        {"role": "user", "content": "look"}, uses,
+        {"role": "user", "content": [tr1, tr2]}]});
+    let split = json!({"model": "m", "max_tokens": 10, "messages": [
+        {"role": "user", "content": "look"}, uses,
+        {"role": "user", "content": [tr1]},
+        {"role": "user", "content": [tr2]}]});
+    for (client, body) in [(R, responses), (C, chat), (A, unsplit), (A, split)] {
+        let (got, built) = shape(client, body);
+        assert_eq!(got, want, "{client:?}: {built}");
+        let n = built["contents"].as_array().unwrap().len();
+        assert_eq!(
+            built["contents"][n - 1]["parts"][0],
+            json!({"inlineData": {"mimeType": "image/png", "data": PNG}}),
+            "{client:?}: {built}"
+        );
+    }
+    // `[TR, TR, image, text]` in one user message: the responses, then
+    // the image and the text in one content, in source order.
+    let after = json!({"model": "m", "max_tokens": 10, "messages": [
+        {"role": "user", "content": "look"}, uses,
+        {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "c1", "content": "a"}, tr2,
+            image, {"type": "text", "text": "q"}]}]});
+    let (got, built) = shape(A, after);
+    assert_eq!(
+        got[2..],
+        [
+            (s("user"), vec!["functionResponse", "functionResponse"]),
+            (s("user"), vec!["inlineData", "text"]),
+        ],
+        "{built}"
+    );
+    assert_eq!(
+        built["contents"][3]["parts"][1],
+        json!({"text": "q"}),
+        "{built}"
+    );
+    // A single call with no image: unchanged.
+    let single = json!({"model": "m", "input": [
+        {"role": "user", "content": "look"}, call("c1"),
+        {"type": "function_call_output", "call_id": "c1", "output": "ok"}]});
+    let (got, built) = shape(R, single);
+    assert_eq!(
+        got,
+        [
+            (s("user"), vec!["text"]),
+            (s("model"), vec!["functionCall"]),
+            (s("user"), vec!["functionResponse"]),
+        ],
+        "{built}"
+    );
+    assert_eq!(
+        built["contents"][2]["parts"][0],
+        json!({"functionResponse": {"name": "f", "response": {"content": "ok"}}}),
+        "{built}"
     );
 }
 
