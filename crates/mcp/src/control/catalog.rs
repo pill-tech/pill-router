@@ -311,6 +311,7 @@ impl ControlPlane {
             ));
         }
         res?;
+        self.plan_cache.invalidate();
         if let Some(l) = &label {
             self.db.set_account_label(&id, l)?;
         }
@@ -384,6 +385,7 @@ impl ControlPlane {
                 hard
             });
         if cleared {
+            self.plan_cache.invalidate();
             // A wildcard miss cached while this pair was locked would keep
             // refusing the name until it ran out.
             self.router.catalog().evict_negative(&model);
@@ -434,6 +436,7 @@ impl ControlPlane {
         // Storage first: a failed write leaves the live board untouched.
         self.db.set_account_routing_priority(id, p)?;
         self.router.priorities().set(id, p);
+        self.plan_cache.invalidate();
         if before != p {
             self.record_account_control(
                 id,
@@ -518,6 +521,7 @@ impl ControlPlane {
         self.router
             .catalog()
             .forget_source(&self.db, DiscoveredSourceKind::Subscription, &id)?;
+        self.plan_cache.invalidate();
         self.remove_account_home(&id).await;
         Ok(json!({"removed": id, "was_configured": existed, "vault_entry_wiped": wiped}))
     }
@@ -1160,6 +1164,7 @@ impl ControlPlane {
                 self.db.set_reset_policy(&format!("grant:{g}"), &mode_s)?;
             }
         }
+        self.plan_cache.invalidate();
         Ok(json!({ "policy": next.reset_policy }))
     }
 

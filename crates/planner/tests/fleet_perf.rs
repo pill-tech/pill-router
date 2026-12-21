@@ -18,7 +18,9 @@ use pill_router_core::SubscriptionProvider;
 use pill_router_core::grants::{ConsumeMode, EffectiveConsume};
 use pill_router_core::quota::{BucketKind, QuotaBucket};
 use pill_router_core::routing::RoutingPriority;
-use pill_router_planner::fixture::{FleetShape, fleet, fleet_accounts, fleet_history, fleet_with};
+use pill_router_planner::fixture::{
+    FleetShape, fixture_now, fleet, fleet_accounts, fleet_history, fleet_with,
+};
 use pill_router_planner::optimizer::{Objective, beam_search, candidate_hours};
 use pill_router_planner::*;
 
@@ -144,8 +146,9 @@ fn calibrated(shape: FleetShape, tweak: Tweak, horizon_days: u32) -> PlannerInpu
     i.config.horizon_days = horizon_days;
     let shared = SharedCalibration::new(32);
     shared.record(fleet_history(
-        &fleet_accounts(shape, 7),
+        &fleet_accounts(shape, 7, fixture_now()),
         shape.history_per_window,
+        fixture_now(),
     ));
     let now = i.now;
     shared.augment(&mut i, now);
@@ -169,6 +172,18 @@ fn outputs(shape: FleetShape, tweak: Tweak) -> Vec<(&'static str, String)> {
     let mut f_input = calibrated(shape, tweak, 7);
     f_input.horizon_hours = Some(7 * 24);
     let forecast = build_detailed_forecast(&f_input, &[], &ForecastOptions::default());
+    // The forecast the control plane builds from a shared pass is the same.
+    let from_run = build_detailed_forecast_from_run(
+        &f_input,
+        &plan_run(&f_input),
+        &[],
+        &ForecastOptions::default(),
+    );
+    assert_eq!(
+        serde_json::to_string(&from_run).unwrap(),
+        serde_json::to_string(&forecast).unwrap(),
+        "a forecast from a shared pass differs"
+    );
     vec![
         ("plan", serde_json::to_string(&run.plan).unwrap()),
         ("capacity", serde_json::to_string(&capacity).unwrap()),
@@ -176,20 +191,36 @@ fn outputs(shape: FleetShape, tweak: Tweak) -> Vec<(&'static str, String)> {
     ]
 }
 
-/// Compares (or with `PILL_GOLDEN_WRITE` writes) `tests/golden/{name}`.
-fn check_golden(name: &str, shape: FleetShape, tweak: Tweak) {
-    let path = format!("{}/tests/golden/{name}", env!("CARGO_MANIFEST_DIR"));
-    let got: String = outputs(shape, tweak)
+fn fingerprint(shape: FleetShape, tweak: Tweak) -> String {
+    outputs(shape, tweak)
         .iter()
         .map(|(part, json)| format!("{part} {:016x} {}\n", fnv(json.as_bytes()), json.len()))
-        .collect();
+        .collect()
+}
+
+/// Compares (or with `PILL_GOLDEN_WRITE` writes) `tests/golden/{name}`:
+/// searched on one thread and on several, the output is the same.
+fn check_golden(name: &str, shape: FleetShape, tweak: Tweak) {
+    let path = format!("{}/tests/golden/{name}", env!("CARGO_MANIFEST_DIR"));
+    set_search_threads(1);
+    let got = fingerprint(shape, tweak);
     if std::env::var_os("PILL_GOLDEN_WRITE").is_some() {
         std::fs::create_dir_all(std::path::Path::new(&path).parent().unwrap()).unwrap();
         std::fs::write(&path, &got).unwrap();
         return;
     }
     let want = std::fs::read_to_string(&path).expect("golden file");
-    assert_eq!(got, want, "planner output changed for fixture {name}");
+    assert_eq!(
+        got, want,
+        "planner output changed for fixture {name} (1 thread)"
+    );
+    set_search_threads(4);
+    let got = fingerprint(shape, tweak);
+    set_search_threads(0);
+    assert_eq!(
+        got, want,
+        "planner output changed for fixture {name} (4 threads)"
+    );
 }
 
 #[test]
@@ -272,7 +303,11 @@ fn fleet_planner_phase_timings() {
         i.config.horizon_days = days;
         let fixture_ms = ms(t);
         let shared = SharedCalibration::new(32);
-        shared.record(fleet_history(&fleet_accounts(FleetShape::default(), 7), 24));
+        shared.record(fleet_history(
+            &fleet_accounts(FleetShape::default(), 7, fixture_now()),
+            24,
+            fixture_now(),
+        ));
         let t = Instant::now();
         let now = i.now;
         shared.augment(&mut i, now);
@@ -327,6 +362,11 @@ fn fleet_planner_phase_timings() {
         );
         let beam_suggest_ms = ms(t);
 
+        set_search_threads(1);
+        let t = Instant::now();
+        let _ = plan_run(&i);
+        let plan_run_1t_ms = ms(t);
+        set_search_threads(0);
         let t = Instant::now();
         let run = plan_run(&i);
         let plan_run_ms = ms(t);
@@ -346,12 +386,15 @@ fn fleet_planner_phase_timings() {
              fixture_ms={fixture_ms:.1} augment_ms={augment_ms:.1} build_world_ms={world_ms:.1} \
              baseline_traced_ms={baseline_ms:.1} simulate_plain_ms={plain_ms:.1} \
              candidates_ms={candidates_ms:.1} beam_auto_ms={beam_auto_ms:.1} \
-             beam_suggest_ms={beam_suggest_ms:.1} plan_run_ms={plan_run_ms:.1} \
-             capacity_ms={capacity_ms:.1}",
+             beam_suggest_ms={beam_suggest_ms:.1} plan_run_1t_ms={plan_run_1t_ms:.1} \
+             plan_run_ms={plan_run_ms:.1} threads={} capacity_ms={capacity_ms:.1}",
             i.accounts.len(),
             i.grants.len(),
             i.usage.len(),
             i.calibration_samples.len(),
+            std::thread::available_parallelism()
+                .map_or(1, |n| n.get())
+                .min(DEFAULT_MAX_SEARCH_THREADS),
         );
     }
 }

@@ -131,9 +131,8 @@ fn grant(id: String, account: &str, provider: SubscriptionProvider) -> BankedGra
     }
 }
 
-/// The accounts of `shape`, deterministic for `seed`.
-pub fn fleet_accounts(shape: FleetShape, seed: u64) -> Vec<FixtureAccount> {
-    let now = fixture_now();
+/// The accounts of `shape` as of `now`, deterministic for `seed`.
+pub fn fleet_accounts(shape: FleetShape, seed: u64, now: DateTime<Utc>) -> Vec<FixtureAccount> {
     let mut rng = Lcg(seed);
     let mut out = Vec::new();
     let cc = SubscriptionProvider::ClaudeCode;
@@ -268,10 +267,14 @@ pub fn fleet_accounts(shape: FleetShape, seed: u64) -> Vec<FixtureAccount> {
     out
 }
 
-/// Hourly rollups over the last `days`: each account is busy in about 40%
-/// of hours (more by day), with each model's use around its mean.
-pub fn fleet_usage(accounts: &[FixtureAccount], days: i64, seed: u64) -> Vec<UsageRollup> {
-    let now = fixture_now();
+/// Hourly rollups over the `days` before `now`: each account is busy in
+/// about 40% of hours (more by day), with each model's use around its mean.
+pub fn fleet_usage(
+    accounts: &[FixtureAccount],
+    days: i64,
+    seed: u64,
+    now: DateTime<Utc>,
+) -> Vec<UsageRollup> {
     let mut rng = Lcg(seed ^ 0x9e37_79b9);
     let mut out = Vec::new();
     for h in 1..=days * 24 {
@@ -306,10 +309,13 @@ pub fn fleet_usage(accounts: &[FixtureAccount], days: i64, seed: u64) -> Vec<Usa
     out
 }
 
-/// Calibration history: `per_window` past readings per account and
-/// window, rising through the current window.
-pub fn fleet_history(accounts: &[FixtureAccount], per_window: usize) -> Vec<CalibrationSample> {
-    let now = fixture_now();
+/// Calibration history: `per_window` readings per account and window over
+/// the last minutes before `now`, rising through the current window.
+pub fn fleet_history(
+    accounts: &[FixtureAccount],
+    per_window: usize,
+    now: DateTime<Utc>,
+) -> Vec<CalibrationSample> {
     let mut out = Vec::new();
     for a in accounts {
         for b in &a.quota.buckets {
@@ -347,9 +353,10 @@ pub fn fleet() -> PlannerInput {
 
 /// [`fleet`] for another shape or seed.
 pub fn fleet_with(shape: FleetShape, seed: u64) -> PlannerInput {
-    let accounts = fleet_accounts(shape, seed);
-    let mut i = PlannerInput::new(fixture_now());
-    i.usage = fleet_usage(&accounts, shape.usage_days, seed);
+    let now = fixture_now();
+    let accounts = fleet_accounts(shape, seed, now);
+    let mut i = PlannerInput::new(now);
+    i.usage = fleet_usage(&accounts, shape.usage_days, seed, now);
     for a in accounts {
         i.accounts.push(a.config);
         i.quotas.push(a.quota);

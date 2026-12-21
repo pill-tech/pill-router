@@ -6,10 +6,12 @@ mod dashboard;
 mod error;
 mod estimates;
 mod events;
+mod plan_cache;
 mod planning;
 
 pub use error::ControlError;
 pub use estimates::{ESTIMATES_CACHE_SECS, EstimatesCache};
+pub use plan_cache::{CachedPlan, PLAN_CACHE_SECS, PlanCache, PlanKey};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -63,6 +65,9 @@ pub struct ControlPlane {
     /// ([`ControlPlane::view_input`]); never read by planning for
     /// auto-consume or routing hints.
     pub estimates_cache: EstimatesCache,
+    /// The shared planner pass of the read paths ([`ControlPlane::cached_plan`]);
+    /// operator writes invalidate it.
+    pub plan_cache: PlanCache,
 }
 
 /// Required argument.
@@ -187,6 +192,7 @@ impl ControlPlane {
             .complete_signin(&flow_id, &input)
             .await
             .map_err(acp_err)?;
+        self.plan_cache.invalidate();
         let account = self.account_view(&result.account_id).ok();
         Ok(json!({ "result": result, "account": account }))
     }
@@ -229,7 +235,11 @@ impl ControlPlane {
             .probe_now_on(&id, TRIGGER_MANUAL, model.as_deref())
             .await
         {
-            Ok(r) => r,
+            // The probe may change the account's health, which planning reads.
+            Ok(r) => {
+                self.plan_cache.invalidate();
+                r
+            }
             Err(ProbeRefusal::UnknownAccount) => {
                 return Err(ControlError::NotFound(format!("account `{id}`")));
             }

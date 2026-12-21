@@ -23,14 +23,14 @@ use pill_router_core::usage::{UsageRollup, UsageTotals, floor_hour};
 use pill_router_planner::{
     AccountCapacity, AccountState, ApiProviderSpend, Calibration, FamilyShares, ForecastOptions,
     ModelLock, PlannerInput, PoolCapacitySnapshot, RunwaySummary, build_detailed_forecast,
-    compute_capacity_with_demand, provider_name,
+    build_detailed_forecast_from_run, compute_capacity_with_demand, provider_name,
 };
 
 use pill_router_proxy::SkipReason;
 use pill_router_proxy::canonical::is_plan_exclusion_reason;
 use pill_router_proxy::engine::{admit_retry_at, skipped_retry_at};
 
-use super::{ControlError, ControlPlane, arg, opt_arg};
+use super::{ControlError, ControlPlane, PlanKey, arg, opt_arg};
 
 /// Lead models listed in `next_up`.
 pub const NEXT_UP_MODELS: usize = 6;
@@ -257,10 +257,9 @@ impl ControlPlane {
             .collect()
     }
 
-    /// The input with the vault's sign-in state folded into the quota flags,
+    /// `input` with the vault's sign-in state folded into the quota flags,
     /// so an account without a credential reads as needing sign-in.
-    fn capacity_input(&self, input: &PlannerInput) -> Result<PlannerInput, ControlError> {
-        let mut input = input.clone();
+    fn fold_signin(&self, input: &mut PlannerInput) -> Result<(), ControlError> {
         for a in &input.accounts {
             let rec = self.db.get_account(&a.id)?;
             let needs_signin = rec
@@ -285,7 +284,35 @@ impl ControlPlane {
                 }
             }
         }
-        Ok(input)
+        Ok(())
+    }
+
+    /// The shared pass's `input` with live readings over it, for the
+    /// capacity snapshot and what reads it: quota readings, hard locks,
+    /// routing priorities, account health and the clock as of now. An
+    /// estimated Workspace Team seat keeps the pass's quota (its estimated
+    /// windows). The plan's runway, calibration and demand stay the pass's.
+    pub(crate) fn live_input(&self, input: &PlannerInput) -> PlannerInput {
+        let mut live = input.clone();
+        live.now = self.clock.now();
+        for q in self.router.quotas().snapshot() {
+            if live.is_estimated(&q.account_id) {
+                continue;
+            }
+            match live
+                .quotas
+                .iter_mut()
+                .find(|x| x.account_id == q.account_id)
+            {
+                Some(x) => *x = q,
+                None => live.quotas.push(q),
+            }
+        }
+        live.active_locks = self.hard_account_locks();
+        live.active_model_locks = self.hard_model_locks();
+        live.routing_priorities = self.router.priorities().snapshot();
+        live.health_excluded = self.health.excluded_until(live.now).into_keys().collect();
+        live
     }
 
     /// Each account's position in the router's current order for the first
@@ -342,9 +369,11 @@ impl ControlPlane {
         family_demand: &FamilyShares,
         lead: &[String],
     ) -> Result<PoolCapacitySnapshot, ControlError> {
+        let mut folded = input.clone();
+        self.fold_signin(&mut folded)?;
         let cfg = self.config.current();
         let mut snap = compute_capacity_with_demand(
-            &self.capacity_input(input)?,
+            &folded,
             calibration,
             runway,
             &self.active_account_locks(),
@@ -906,7 +935,11 @@ impl ControlPlane {
     /// Detailed forecast for `quotas_forecast`. `what_if` carries the
     /// already validated what-if fields (demand multiplier, offline
     /// accounts, previewed grant); the rest of `ForecastOptions` is set here.
-    pub(crate) fn detailed_forecast(
+    ///
+    /// Without a what-if the live plan is the shared pass
+    /// ([`ControlPlane::cached_plan`]); a what-if runs its own pass on a
+    /// fresh input.
+    pub(crate) async fn detailed_forecast(
         &self,
         horizon_hours: Option<usize>,
         days: Option<u32>,
@@ -914,19 +947,44 @@ impl ControlPlane {
         group: Option<String>,
         what_if: ForecastOptions,
     ) -> Result<Value, ControlError> {
-        let mut input = self.view_input(days)?;
-        input.horizon_hours = Some(match horizon_hours {
-            Some(h) => h.clamp(1, pill_router_planner::MAX_HORIZON_HOURS),
-            None => input.config.horizon_days as usize * 24,
-        });
         let opts = ForecastOptions {
             provider,
             group: group.filter(|g| !g.trim().is_empty()),
             active_locks: self.active_account_locks(),
             ..what_if
         };
-        let spend = self.api_provider_spend(&input.usage, input.now);
-        let f = build_detailed_forecast(&input, &spend, &opts);
+        let horizon = |input_days: u32| match horizon_hours {
+            Some(h) => h.clamp(1, pill_router_planner::MAX_HORIZON_HOURS),
+            None => input_days as usize * 24,
+        };
+        let f = if opts.what_if_active() {
+            let mut input = self.view_input(days)?;
+            input.horizon_hours = Some(horizon(input.config.horizon_days));
+            let spend = self.api_provider_spend(&input.usage, input.now);
+            build_detailed_forecast(&input, &spend, &opts)
+        } else {
+            // `planner_input` clamps a `days` override the same way.
+            let input_days = days.map_or(self.config.current().planner.horizon_days, |d| {
+                d.clamp(1, 30)
+            });
+            let key = PlanKey {
+                view: true,
+                days,
+                horizon_hours: Some(horizon(input_days)),
+            };
+            let cached = self.cached_plan(key).await?;
+            let t = std::time::Instant::now();
+            let input = &cached.input;
+            let spend = self.api_provider_spend(&input.usage, input.now);
+            let f = build_detailed_forecast_from_run(input, &cached.run, &spend, &opts);
+            tracing::debug!(
+                target: "pill_router::timing",
+                phase = "forecast",
+                ms = super::planning::ms(t),
+                "forecast built from the shared pass"
+            );
+            f
+        };
         Ok(serde_json::to_value(f)?)
     }
 }

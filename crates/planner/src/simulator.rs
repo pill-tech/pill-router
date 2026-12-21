@@ -215,6 +215,7 @@ impl SimAccount {
         a
     }
 
+    #[cfg(test)]
     fn consume(&mut self, idx: usize, x: f64) {
         self.lanes[idx].consume(x);
         if self.lanes[idx].draws_base
@@ -804,18 +805,31 @@ impl World {
         &self,
         providers: &BTreeMap<SubscriptionProvider, ProviderSeries>,
     ) -> Vec<bool> {
+        // Each provider's spill per 24h block, summed once (in hour order,
+        // as per hour).
+        let days = self.hours.div_ceil(24);
+        let day_spill: Vec<Vec<f64>> = providers
+            .values()
+            .map(|s| {
+                (0..days)
+                    .map(|day| s.spill_usd.iter().skip(day * 24).take(24).sum())
+                    .collect()
+            })
+            .collect();
+        let fallback: Vec<bool> = providers
+            .keys()
+            .map(|p| self.has_api_fallback(*p))
+            .collect();
         (0..self.hours)
             .map(|h| {
-                providers.iter().any(|(p, s)| {
+                providers.values().enumerate().any(|(pi, s)| {
                     if !s.dry.get(h).copied().unwrap_or(false) {
                         return false;
                     }
-                    if !self.has_api_fallback(*p) {
+                    if !fallback[pi] {
                         return true;
                     }
-                    let day = h / 24;
-                    let day_spill: f64 = s.spill_usd.iter().skip(day * 24).take(24).sum();
-                    day_spill > self.dry_spill_threshold_usd
+                    day_spill[pi][h / 24] > self.dry_spill_threshold_usd
                 })
             })
             .collect()
@@ -834,6 +848,58 @@ impl World {
         trace: bool,
         streams: bool,
     ) -> SimResult {
+        self.simulate_mode(
+            schedule,
+            SimMode {
+                full_trace: trace,
+                account_trace: None,
+                streams,
+                remaining: true,
+            },
+        )
+        .0
+    }
+
+    /// The simulation the search scores a schedule by: no trace, no stream
+    /// series and no pooled remaining capacity
+    /// ([`ProviderSeries::remaining_pct`] stays empty). Every other figure
+    /// is exactly [`World::simulate`]'s.
+    pub(crate) fn simulate_search(&self, schedule: &Schedule) -> SimResult {
+        self.simulate_mode(
+            schedule,
+            SimMode {
+                full_trace: false,
+                account_trace: None,
+                streams: false,
+                remaining: false,
+            },
+        )
+        .0
+    }
+
+    /// [`World::simulate_search`] tracing account `account` alone: its
+    /// state at the start of every hour (after natural resets), exactly as
+    /// [`SimResult::trace`] holds it.
+    pub(crate) fn simulate_account_trace(
+        &self,
+        schedule: &Schedule,
+        account: usize,
+    ) -> (SimResult, Vec<SimAccount>) {
+        self.simulate_mode(
+            schedule,
+            SimMode {
+                full_trace: false,
+                account_trace: Some(account),
+                streams: false,
+                remaining: false,
+            },
+        )
+    }
+
+    fn simulate_mode(&self, schedule: &Schedule, mode: SimMode) -> (SimResult, Vec<SimAccount>) {
+        let trace = mode.full_trace;
+        let streams = mode.streams;
+        let mut account_trace = Vec::new();
         let mut accounts = self.accounts.clone();
         let mut by_hour: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
         for (gi, h) in schedule.iter().enumerate() {
@@ -865,23 +931,42 @@ impl World {
         let mut groups: Vec<GiveBackGroup> = Vec::new();
         // Lane names never change during a simulation (redemptions, use and
         // rolls only move window numbers), so each stream's lane on each
-        // account is worked out once, not every hour, and only on accounts
-        // of the stream's provider: `serve_with_lanes` never reads the rest.
-        let lane_table: Vec<Vec<Option<usize>>> = self
+        // account of its provider is worked out once, not every hour, and so
+        // is each account's base lane.
+        let stream_lanes: Vec<Vec<(usize, usize)>> = self
             .demand
             .streams
             .keys()
             .map(|key| {
                 accounts
                     .iter()
-                    .map(|a| {
-                        (a.provider == key.provider)
-                            .then(|| a.lane_for(&key.scope))
-                            .flatten()
-                    })
+                    .enumerate()
+                    .filter(|(_, a)| a.provider == key.provider)
+                    .filter_map(|(i, a)| a.lane_for(&key.scope).map(|li| (i, li)))
                     .collect()
             })
             .collect();
+        let base_of: Vec<Option<usize>> = accounts.iter().map(SimAccount::base_lane).collect();
+        // Providers in `providers` order; each stream's index into them.
+        let provider_order: Vec<SubscriptionProvider> = providers.keys().copied().collect();
+        let stream_provider: Vec<usize> = self
+            .demand
+            .streams
+            .keys()
+            .map(|k| {
+                provider_order
+                    .iter()
+                    .position(|p| *p == k.provider)
+                    .unwrap_or(0)
+            })
+            .collect();
+        let fallback: Vec<bool> = provider_order
+            .iter()
+            .map(|p| self.has_api_fallback(*p))
+            .collect();
+        let mut serve_buf: Vec<ServeLane> = Vec::new();
+        let mut demand_by_p = vec![0.0f64; provider_order.len()];
+        let mut spill_by_p = vec![0.0f64; provider_order.len()];
         for h in 0..self.hours {
             let t = self.t(h);
             // Locks that ended by now no longer hold their account back.
@@ -926,6 +1011,9 @@ impl World {
             }
             if let Some(tr) = &mut res.trace {
                 tr.push(accounts.clone());
+            }
+            if let Some(ai) = mode.account_trace {
+                account_trace.push(accounts[ai].clone());
             }
             if let Some(gis) = by_hour.get(&h) {
                 for gi in gis {
@@ -1033,35 +1121,40 @@ impl World {
                     }
                 }
             }
-            let mut demand_by_p: BTreeMap<SubscriptionProvider, f64> = BTreeMap::new();
-            let mut spill_by_p: BTreeMap<SubscriptionProvider, f64> = BTreeMap::new();
-            for (key, lanes) in self.demand.streams.keys().zip(&lane_table) {
-                let d = self.demand.at(key, t);
-                *demand_by_p.entry(key.provider).or_default() += d;
-                let spill = serve_with_lanes(&mut accounts, key, d, lanes);
-                *spill_by_p.entry(key.provider).or_default() += spill;
+            demand_by_p.fill(0.0);
+            spill_by_p.fill(0.0);
+            for (si, ((key, stream), lanes)) in
+                self.demand.streams.iter().zip(&stream_lanes).enumerate()
+            {
+                let d = stream.at(t);
+                let pi = stream_provider[si];
+                demand_by_p[pi] += d;
+                let spill = serve_fast(&mut accounts, lanes, &base_of, d, &mut serve_buf);
+                spill_by_p[pi] += spill;
                 if streams {
                     let s = res.stream_series.entry(key.clone()).or_default();
                     s.demand_usd.push(d);
                     s.spill_usd.push(spill);
                 }
             }
-            for (p, series) in providers.iter_mut() {
-                let d = demand_by_p.get(p).copied().unwrap_or(0.0);
-                let s = spill_by_p.get(p).copied().unwrap_or(0.0);
-                let (cap, avail) = accounts
-                    .iter()
-                    .filter(|a| a.provider == *p && a.active)
-                    .flat_map(|a| a.primary_weeks())
-                    .fold((0.0, 0.0), |(c, v), w| (c + w.cap_usd, v + w.avail()));
+            for (pi, (p, series)) in providers.iter_mut().enumerate() {
+                let d = demand_by_p[pi];
+                let s = spill_by_p[pi];
                 let dry = d > 1e-9 && s > (0.01 * d).max(1e-9);
                 series.demand_usd.push(d);
                 series.spill_usd.push(s);
-                series
-                    .remaining_pct
-                    .push(if cap > 0.0 { 100.0 * avail / cap } else { 0.0 });
+                if mode.remaining {
+                    let (cap, avail) = accounts
+                        .iter()
+                        .filter(|a| a.provider == *p && a.active)
+                        .flat_map(|a| a.primary_weeks())
+                        .fold((0.0, 0.0), |(c, v), w| (c + w.cap_usd, v + w.avail()));
+                    series
+                        .remaining_pct
+                        .push(if cap > 0.0 { 100.0 * avail / cap } else { 0.0 });
+                }
                 series.dry.push(dry);
-                if self.has_api_fallback(*p) {
+                if fallback[pi] {
                     res.api_fallback_usd += s;
                 } else {
                     res.unmet_usd += s;
@@ -1076,8 +1169,125 @@ impl World {
         }
         res.dry_hours = self.counted_dry_hours(&providers);
         res.providers = providers;
-        res
+        (res, account_trace)
     }
+}
+
+/// What a simulation records beyond what scoring reads.
+#[derive(Debug, Clone, Copy)]
+struct SimMode {
+    /// Every account's state each hour, and natural refills.
+    full_trace: bool,
+    /// One account's state each hour (returned beside the result).
+    account_trace: Option<usize>,
+    /// Per-stream hourly demand and spill.
+    streams: bool,
+    /// Pooled remaining weekly capacity per provider and hour.
+    remaining: bool,
+}
+
+/// A lane able to serve a stream this hour: account, lane, the reset it
+/// drains toward, available USD.
+type ServeLane = (usize, usize, DateTime<Utc>, f64);
+
+/// Lanes picked one at a time before the rest is sorted: most hours the
+/// first lane or two cover the demand.
+const SERVE_PICKS: usize = 4;
+
+/// [`SimAccount::lane_avail`] with the account's base lane known.
+fn lane_avail_at(a: &SimAccount, idx: usize, base: Option<usize>) -> f64 {
+    if !a.active {
+        return 0.0;
+    }
+    let lane = &a.lanes[idx];
+    let mut v = lane.own_avail();
+    if lane.draws_base
+        && let Some(b) = base.filter(|b| *b != idx)
+    {
+        v = v.min(a.lanes[b].own_avail());
+    }
+    v
+}
+
+/// [`SimAccount::consume`] with the account's base lane known.
+fn consume_at(a: &mut SimAccount, idx: usize, base: Option<usize>, x: f64) {
+    a.lanes[idx].consume(x);
+    if a.lanes[idx].draws_base
+        && let Some(b) = base.filter(|b| *b != idx)
+    {
+        a.lanes[b].consume(x);
+    }
+}
+
+/// The drain order of [`serve_with_lanes`]: soonest weekly reset first,
+/// then most headroom, then account order. Total: every lane has headroom
+/// (never NaN) and accounts differ.
+fn serve_order(a: &ServeLane, b: &ServeLane) -> std::cmp::Ordering {
+    a.2.cmp(&b.2)
+        .then(b.3.partial_cmp(&a.3).unwrap_or(std::cmp::Ordering::Equal))
+        .then(a.0.cmp(&b.0))
+}
+
+/// [`serve_with_lanes`] over `lanes` (the stream's `(account, lane)` pairs
+/// on its provider, in account order), with each account's base lane in
+/// `base_of`: the same lanes drain in the same order by the same amounts.
+/// The first [`SERVE_PICKS`] lanes are picked by a scan (the order is total,
+/// and one lane's use never changes another account's headroom), the rest
+/// sorted only when demand reaches past them.
+fn serve_fast(
+    accounts: &mut [SimAccount],
+    lanes: &[(usize, usize)],
+    base_of: &[Option<usize>],
+    demand: f64,
+    buf: &mut Vec<ServeLane>,
+) -> f64 {
+    if demand <= 0.0 {
+        return 0.0;
+    }
+    buf.clear();
+    for &(i, li) in lanes {
+        let a = &accounts[i];
+        if !a.active || a.lock_until.is_some() {
+            continue;
+        }
+        let avail = lane_avail_at(a, li, base_of[i]);
+        let lane = &a.lanes[li];
+        let reset = lane
+            .week
+            .as_ref()
+            .or(lane.five.as_ref())
+            .map(|w| w.resets_at)
+            .unwrap_or(DateTime::<Utc>::MAX_UTC);
+        if avail > 0.0 {
+            buf.push((i, li, reset, avail));
+        }
+    }
+    let mut remaining = demand;
+    let mut next = 0;
+    while next < buf.len() {
+        if remaining <= 0.0 {
+            break;
+        }
+        if next < SERVE_PICKS {
+            let mut k = next;
+            for j in next + 1..buf.len() {
+                if serve_order(&buf[j], &buf[k]).is_lt() {
+                    k = j;
+                }
+            }
+            buf.swap(next, k);
+        } else if next == SERVE_PICKS {
+            buf[next..].sort_by(serve_order);
+        }
+        let (ai, li, _, _) = buf[next];
+        let take = lane_avail_at(&accounts[ai], li, base_of[ai]).min(remaining);
+        if take > 0.0 {
+            consume_at(&mut accounts[ai], li, base_of[ai], take);
+            remaining -= take;
+        }
+        next += 1;
+    }
+    remaining.max(0.0)
 }
 
 /// Route one hour of demand for `key`; returns the spilled USD.
@@ -1089,7 +1299,8 @@ fn serve(accounts: &mut [SimAccount], key: &StreamKey, demand: f64) -> f64 {
 
 /// `serve` with `lane_of[i]` = `accounts[i].lane_for(&key.scope)`, worked
 /// out beforehand. Only entries of accounts on `key`'s provider are read, so
-/// the rest may be `None`.
+/// the rest may be `None`. The reference [`serve_fast`] is checked against.
+#[cfg(test)]
 fn serve_with_lanes(
     accounts: &mut [SimAccount],
     key: &StreamKey,
@@ -2521,6 +2732,61 @@ pub(crate) mod tests {
         assert_eq!(serve(&mut accounts, &key, 5.0), 0.0);
         assert_eq!(accounts[1].lanes[1].week.as_ref().unwrap().used_usd, 25.0);
         assert_eq!(accounts[1].lanes[0].week.as_ref().unwrap().used_usd, 55.0);
+    }
+
+    #[test]
+    fn serve_fast_drains_exactly_as_the_sorted_reference() {
+        // A deterministic spread of fleets: equal resets and equal headroom
+        // (ties), drained, inactive and locked accounts, scoped lanes that
+        // draw the base lane, and demand from a sliver to more than the
+        // whole pool (past the picked lanes into the sorted rest).
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut rnd = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        for round in 0..400 {
+            let mut accounts = Vec::new();
+            for i in 0..(1 + rnd(24)) {
+                let mut a = claude_account_with_lanes(&["fable"]);
+                a.id = format!("a{i}");
+                for l in &mut a.lanes {
+                    for w in [&mut l.five, &mut l.week].into_iter().flatten() {
+                        w.cap_usd = [30.0, 60.0, 0.0][rnd(3) as usize];
+                        w.used_usd = (rnd(8) * 5) as f64;
+                        w.resets_at = t0() + Duration::hours(rnd(4) as i64);
+                    }
+                }
+                a.lanes[1].draws_base = rnd(2) == 0;
+                a.active = rnd(9) != 0;
+                if rnd(9) == 0 {
+                    a.lock_until = Some(t0() + Duration::hours(3));
+                }
+                accounts.push(a);
+            }
+            let scope = [None, Some("fable".to_string())][rnd(2) as usize].clone();
+            let key = StreamKey {
+                provider: SubscriptionProvider::ClaudeCode,
+                scope,
+            };
+            let demand = [0.0, 0.5, 7.0, 45.0, 400.0, 5000.0][rnd(6) as usize];
+            let lane_of: Vec<Option<usize>> =
+                accounts.iter().map(|a| a.lane_for(&key.scope)).collect();
+            let lanes: Vec<(usize, usize)> = lane_of
+                .iter()
+                .enumerate()
+                .filter_map(|(i, l)| l.map(|l| (i, l)))
+                .collect();
+            let base_of: Vec<Option<usize>> = accounts.iter().map(SimAccount::base_lane).collect();
+            let mut want = accounts.clone();
+            let spill_want = serve_with_lanes(&mut want, &key, demand, &lane_of);
+            let mut got = accounts.clone();
+            let spill_got = serve_fast(&mut got, &lanes, &base_of, demand, &mut Vec::new());
+            assert_eq!(spill_got.to_bits(), spill_want.to_bits(), "round {round}");
+            assert_eq!(got, want, "round {round}");
+        }
     }
 
     #[test]

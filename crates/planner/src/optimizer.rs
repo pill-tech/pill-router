@@ -58,6 +58,8 @@
 
 use chrono::{DateTime, Duration, Utc};
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+use std::time::Instant;
 
 use pill_router_core::config::PlannerConfig;
 use pill_router_core::grants::{EffectiveConsume, GrantScope, ResetPolicyConfig};
@@ -121,6 +123,11 @@ pub const LIVE_RESCUE_LONG_LOCK_HOURS: i64 = 5;
 /// undiscounted.
 pub const SEARCH_DISCOUNT_HALF_LIFE_HOURS: f64 = 36.0;
 
+/// Milliseconds since `t` (debug timings).
+fn ms(t: Instant) -> f64 {
+    t.elapsed().as_secs_f64() * 1000.0
+}
+
 fn search_discount(h: usize) -> f64 {
     0.5_f64.powf(h as f64 / SEARCH_DISCOUNT_HALF_LIFE_HOURS)
 }
@@ -168,6 +175,11 @@ pub struct Objective<'a> {
     /// `clear_targets` of each grant slot on its account. Lane names and
     /// shapes never change during a simulation, so they hold at every hour.
     pub grant_targets: Vec<Vec<(usize, WindowSel)>>,
+    /// [`search_discount`] of every hour of the horizon.
+    discount: Vec<f64>,
+    /// The baseline's [`World::no_fallback_dry_flags`] and their count.
+    baseline_no_fallback_dry: Vec<bool>,
+    baseline_no_fallback_dry_hours: usize,
 }
 
 impl<'a> Objective<'a> {
@@ -217,6 +229,7 @@ impl<'a> Objective<'a> {
             best_recoverable.push(best);
             grant_targets.push(targets);
         }
+        let baseline_no_fallback_dry = world.no_fallback_dry_flags(&baseline.providers);
         Self {
             world,
             baseline,
@@ -226,7 +239,27 @@ impl<'a> Objective<'a> {
             grant_value,
             grant_sized_weekly,
             grant_targets,
+            discount: (0..world.hours).map(search_discount).collect(),
+            baseline_no_fallback_dry_hours: baseline_no_fallback_dry.iter().filter(|d| **d).count(),
+            baseline_no_fallback_dry,
         }
+    }
+
+    /// [`search_discount`] of hour `h`, from the table when inside the horizon.
+    fn discount_at(&self, h: usize) -> f64 {
+        self.discount
+            .get(h)
+            .copied()
+            .unwrap_or_else(|| search_discount(h))
+    }
+
+    /// [`Objective::evaluate`] for ranking only: the simulation leaves out
+    /// what scoring never reads ([`World::simulate_search`]), so the value
+    /// is the same.
+    pub(crate) fn evaluate_search(&self, schedule: &Schedule) -> (ValueBreakdown, SimResult) {
+        let sim = self.world.simulate_search(schedule);
+        let v = self.score(&sim);
+        (v, sim)
     }
 
     /// Value of `hours` of recovered working time on providers without a
@@ -273,7 +306,7 @@ impl<'a> Objective<'a> {
         // own size (in the same units) cannot drown it out.
         let avoided_shortfall = avoided + (self.baseline.unmet_usd - sim.unmet_usd);
         let hours = self.baseline.dry_hours as f64 - sim.dry_hours as f64;
-        let lost_hours = self.world.no_fallback_dry_hours(&self.baseline.providers) as f64
+        let lost_hours = self.baseline_no_fallback_dry_hours as f64
             - self.world.no_fallback_dry_hours(&sim.providers) as f64;
         let forfeited = sim
             .events
@@ -281,9 +314,9 @@ impl<'a> Objective<'a> {
             .filter(|e| e.applied)
             .map(|e| e.forfeited_usd)
             .sum::<f64>();
+        let applied_events = first_applied(sim, self.world.grants.len());
         let mut opp = 0.0;
-        for gi in 0..self.world.grants.len() {
-            let applied = sim.events.iter().find(|e| e.grant_index == gi && e.applied);
+        for (gi, applied) in applied_events.into_iter().enumerate() {
             opp += match (applied, self.expiring[gi]) {
                 (Some(e), true) => {
                     HARVEST_WEIGHT * (self.best_recoverable[gi] - e.recovered_usd).max(0.0)
@@ -324,20 +357,20 @@ impl<'a> Objective<'a> {
             for h in 0..hours {
                 let b = base.spill_usd.get(h).copied().unwrap_or(0.0);
                 let w = with.spill_usd.get(h).copied().unwrap_or(0.0);
-                v += (b - w) * search_discount(h);
+                v += (b - w) * self.discount_at(h);
             }
         }
-        let b = self.world.no_fallback_dry_flags(&self.baseline.providers);
+        let b = &self.baseline_no_fallback_dry;
         let w = self.world.no_fallback_dry_flags(&sim.providers);
         for (h, (b, w)) in b.iter().zip(&w).enumerate() {
             let diff = f64::from(u8::from(*b)) - f64::from(u8::from(*w));
-            v += self.hours_value(diff) * search_discount(h);
+            v += self.hours_value(diff) * self.discount_at(h);
         }
         for e in sim.events.iter().filter(|e| e.applied) {
-            v -= e.forfeited_usd * search_discount(e.hour);
+            v -= e.forfeited_usd * self.discount_at(e.hour);
         }
-        for gi in 0..self.world.grants.len() {
-            let applied = sim.events.iter().find(|e| e.grant_index == gi && e.applied);
+        let applied_events = first_applied(sim, self.world.grants.len());
+        for (gi, applied) in applied_events.into_iter().enumerate() {
             v -= match (applied, self.expiring[gi]) {
                 (Some(e), true) => {
                     HARVEST_WEIGHT * (self.best_recoverable[gi] - e.recovered_usd).max(0.0)
@@ -372,6 +405,18 @@ impl<'a> Objective<'a> {
         };
         spread_discount(e.hour, span)
     }
+}
+
+/// Per grant slot, the first applied redemption event of `sim` (as
+/// `events.iter().find(..)` would return it).
+fn first_applied(sim: &SimResult, slots: usize) -> Vec<Option<&RedemptionEvent>> {
+    let mut out = vec![None; slots];
+    for e in sim.events.iter().filter(|e| e.applied) {
+        if let Some(slot @ None) = out.get_mut(e.grant_index) {
+            *slot = Some(e);
+        }
+    }
+    out
 }
 
 /// Recovered capacity that forecast demand can actually use: capped at the
@@ -466,6 +511,21 @@ pub fn candidate_hours(
     let Some(trace) = baseline.trace.as_ref() else {
         return Vec::new();
     };
+    let ai = world.grants[gi].account_index;
+    let states: Vec<&SimAccount> = trace.iter().map(|state| &state[ai]).collect();
+    candidate_hours_from(world, baseline, &states, obj, gi, config)
+}
+
+/// [`candidate_hours`] from `states`, grant slot `gi`'s account at the
+/// start of every hour of `baseline` (its trace for that account).
+fn candidate_hours_from(
+    world: &World,
+    baseline: &SimResult,
+    states: &[&SimAccount],
+    obj: &Objective<'_>,
+    gi: usize,
+    config: &PlannerConfig,
+) -> Vec<usize> {
     let g = &world.grants[gi];
     let provider = world.accounts[g.account_index].provider;
     let series = baseline.providers.get(&provider);
@@ -475,8 +535,7 @@ pub fn candidate_hours(
     let targets = &obj.grant_targets[gi];
     let mut prev = false;
     let mut prev_pool_dry = false;
-    for (h, state) in trace.iter().enumerate() {
-        let acct = &state[g.account_index];
+    for (h, acct) in states.iter().copied().enumerate() {
         let pool_dry = series.is_some_and(|s| s.dry.get(h).copied().unwrap_or(false));
         let rec = usable_recoverable(world, g, acct, h, targets).filter(|r| *r >= MIN_GAIN_USD);
         let Some(rec) = rec else {
@@ -552,7 +611,7 @@ struct Node {
 
 impl Node {
     fn new(obj: &Objective<'_>, schedule: Schedule) -> Self {
-        let (value, sim) = obj.evaluate(&schedule);
+        let (value, sim) = obj.evaluate_search(&schedule);
         Self::from_eval(obj, schedule, value, &sim)
     }
 
@@ -652,7 +711,8 @@ fn out_past_five_hours(
 }
 
 /// The tests every live rescue of grant slot `gi` passes before it is
-/// simulated, read from `sim` (traced, without the slot redeemed): its
+/// simulated, read from `sim` (without the slot redeemed; `state0` is the
+/// slot's account at hour 0 in it): its
 /// provider is dry right now with a real shortfall (no paid fallback, or a
 /// next-day spill over the tolerated paid-API spend), the grant can be
 /// redeemed now and recovers at least [`MIN_GAIN_USD`], and a grant that
@@ -663,6 +723,7 @@ fn live_rescue_eligibility(
     world: &World,
     obj: &Objective<'_>,
     sim: &SimResult,
+    state0: Option<&SimAccount>,
     gi: usize,
     config: &PlannerConfig,
 ) -> Option<bool> {
@@ -676,11 +737,7 @@ fn live_rescue_eligibility(
     if world.has_api_fallback(provider) && day0_spill <= config.fallback_threshold_usd {
         return None;
     }
-    let state = sim
-        .trace
-        .as_ref()
-        .and_then(|tr| tr.first())
-        .and_then(|s| s.get(g.account_index))?;
+    let state = state0?;
     let out_long = out_past_five_hours(world, obj, gi, state);
     if obj.expiring[gi] && !out_long {
         return None;
@@ -714,17 +771,18 @@ fn live_rescue(
     obj: &Objective<'_>,
     node: &Node,
     sim: &SimResult,
+    state0: Option<&SimAccount>,
     gi: usize,
     config: &PlannerConfig,
 ) -> LiveRescue {
-    if live_rescue_eligibility(world, obj, sim, gi, config).is_none() {
+    if live_rescue_eligibility(world, obj, sim, state0, gi, config).is_none() {
         return LiveRescue::NotApplicable;
     }
     let g = &world.grants[gi];
     let provider = world.accounts[g.account_index].provider;
     let mut s0 = node.schedule.clone();
     s0[gi] = Some(0);
-    let (v0, sim0) = obj.evaluate(&s0);
+    let (v0, sim0) = obj.evaluate_search(&s0);
     let rescues_now = spill_at(&sim0, provider, 0) < spill_at(sim, provider, 0) - 1e-9;
     let worth_it = v0.net_value_usd - node.value.net_value_usd >= MIN_GAIN_USD;
     let n0 = Node::from_eval(obj, s0, v0, &sim0);
@@ -759,12 +817,13 @@ fn keeps_live_restart(
     {
         return false;
     }
-    let sim_without = world.simulate(&without.schedule, true);
-    if live_rescue_eligibility(world, obj, &sim_without, gi, config) != Some(true) {
+    let ai = world.grants[gi].account_index;
+    let (sim_without, states) = world.simulate_account_trace(&without.schedule, ai);
+    if live_rescue_eligibility(world, obj, &sim_without, states.first(), gi, config) != Some(true) {
         return false;
     }
-    let provider = world.accounts[world.grants[gi].account_index].provider;
-    let sim_with = world.simulate(&best.schedule, false);
+    let provider = world.accounts[ai].provider;
+    let sim_with = world.simulate_search(&best.schedule);
     spill_at(&sim_with, provider, 0) < spill_at(&sim_without, provider, 0) - 1e-9
 }
 
@@ -831,41 +890,48 @@ pub fn beam_search(
             .then(a.cmp(b))
     });
     for gi in order.iter().copied() {
-        let mut next: Vec<Node> = Vec::with_capacity(beam.len() * (candidates[gi].len() + 2));
-        for node in &beam {
+        // Each node's own simulation decides its children (no child is
+        // simulated yet); then every child is simulated, in parallel, and
+        // the next beam is assembled in the order a node-by-node walk gives.
+        let expansions = par_map(&beam, |node| {
+            expand(world, obj, candidates, node, gi, config)
+        });
+        let children: Vec<(usize, usize)> = expansions
+            .iter()
+            .enumerate()
+            .flat_map(|(ni, e)| {
+                e.hours
+                    .iter()
+                    .filter(move |h| !(**h == 0 && e.at_zero.is_some()))
+                    .map(move |h| (ni, *h))
+            })
+            .collect();
+        let mut evaluated = par_map(&children, |(ni, h)| {
+            let mut s = beam[*ni].schedule.clone();
+            s[gi] = Some(*h);
+            Node::new(obj, s)
+        })
+        .into_iter();
+        let mut next: Vec<Node> = Vec::with_capacity(beam.len() + children.len());
+        for (node, e) in beam.iter().zip(expansions) {
             next.push(node.clone());
-            let min_hour = match prev_slot(world, gi) {
-                Some(p) => match node.schedule[p] {
-                    Some(h) => h + 1,
-                    // A later use needs the earlier one scheduled first.
-                    None => continue,
-                },
-                None => 0,
-            };
-            let sim = world.simulate(&node.schedule, true);
-            let mut at_zero = None;
-            if min_hour == 0 {
-                match live_rescue(world, obj, node, &sim, gi, config) {
-                    LiveRescue::Rescue(rescue) => {
-                        next.push(rescue);
-                        continue;
-                    }
-                    LiveRescue::Declined(n0) => at_zero = Some(n0),
-                    LiveRescue::NotApplicable => {}
+            match e.outcome {
+                Expansion::Skip => continue,
+                Expansion::Rescue(rescue) => {
+                    next.push(rescue);
+                    continue;
                 }
+                Expansion::Search => {}
             }
-            let mut hours: BTreeSet<usize> = candidates[gi].iter().copied().collect();
-            hours.extend(candidate_hours(world, &sim, obj, gi, config));
-            for h in hours.into_iter().filter(|h| *h >= min_hour) {
+            let mut at_zero = e.at_zero;
+            for h in e.hours {
                 if h == 0
                     && let Some(n0) = at_zero.take()
                 {
                     next.push(n0);
                     continue;
                 }
-                let mut s = node.schedule.clone();
-                s[gi] = Some(h);
-                next.push(Node::new(obj, s));
+                next.push(evaluated.next().expect("one child per searched hour"));
             }
         }
         next.sort_by(rank);
@@ -875,6 +941,137 @@ pub fn beam_search(
     }
     let best = prune_worthless(world, obj, searchable, beam.swap_remove(0), config);
     (best.schedule, best.value)
+}
+
+/// What one beam node does for grant slot `gi`.
+enum Expansion {
+    /// A later use whose earlier one is not scheduled: no children.
+    Skip,
+    /// A live rescue at hour 0: the only child.
+    Rescue(Node),
+    /// Children at `hours`.
+    Search,
+}
+
+/// One beam node's children for grant slot `gi`, not yet simulated: the
+/// candidate hours (static ones plus those its own simulation finds, at or
+/// after `min_hour`) and an hour-0 child already simulated by the live
+/// rescue test.
+struct NodeExpansion {
+    outcome: Expansion,
+    hours: Vec<usize>,
+    at_zero: Option<Node>,
+}
+
+fn expand(
+    world: &World,
+    obj: &Objective<'_>,
+    candidates: &[Vec<usize>],
+    node: &Node,
+    gi: usize,
+    config: &PlannerConfig,
+) -> NodeExpansion {
+    let skip = NodeExpansion {
+        outcome: Expansion::Skip,
+        hours: Vec::new(),
+        at_zero: None,
+    };
+    let min_hour = match prev_slot(world, gi) {
+        Some(p) => match node.schedule[p] {
+            Some(h) => h + 1,
+            // A later use needs the earlier one scheduled first.
+            None => return skip,
+        },
+        None => 0,
+    };
+    let (sim, states) =
+        world.simulate_account_trace(&node.schedule, world.grants[gi].account_index);
+    let mut at_zero = None;
+    if min_hour == 0 {
+        match live_rescue(world, obj, node, &sim, states.first(), gi, config) {
+            LiveRescue::Rescue(rescue) => {
+                return NodeExpansion {
+                    outcome: Expansion::Rescue(rescue),
+                    ..skip
+                };
+            }
+            LiveRescue::Declined(n0) => at_zero = Some(n0),
+            LiveRescue::NotApplicable => {}
+        }
+    }
+    let states: Vec<&SimAccount> = states.iter().collect();
+    let mut hours: BTreeSet<usize> = candidates[gi].iter().copied().collect();
+    hours.extend(candidate_hours_from(world, &sim, &states, obj, gi, config));
+    let hours: Vec<usize> = hours.into_iter().filter(|h| *h >= min_hour).collect();
+    // An hour-0 child the live rescue test simulated stands in for hour 0;
+    // without hour 0 among the candidates it is dropped.
+    let at_zero = at_zero.filter(|_| hours.first() == Some(&0));
+    NodeExpansion {
+        outcome: Expansion::Search,
+        hours,
+        at_zero,
+    }
+}
+
+/// Most threads the search spreads its simulations over by default.
+pub const DEFAULT_MAX_SEARCH_THREADS: usize = 8;
+
+/// `0`: [`DEFAULT_MAX_SEARCH_THREADS`] or the CPUs available, if fewer.
+static SEARCH_THREADS: AtomicUsize = AtomicUsize::new(0);
+
+/// Set how many threads the search uses (`0`: the default, see
+/// [`DEFAULT_MAX_SEARCH_THREADS`]). The plan is the same whatever the count.
+pub fn set_search_threads(n: usize) {
+    SEARCH_THREADS.store(n, AtomicOrdering::Relaxed);
+}
+
+fn search_threads() -> usize {
+    match SEARCH_THREADS.load(AtomicOrdering::Relaxed) {
+        0 => std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .min(DEFAULT_MAX_SEARCH_THREADS),
+        n => n,
+    }
+}
+
+/// `items.iter().map(f).collect()`, spread over [`search_threads`] scoped
+/// threads; results keep the items' order, so callers see exactly the
+/// sequential result.
+fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let threads = search_threads().min(items.len());
+    if threads <= 1 {
+        return items.iter().map(f).collect();
+    }
+    let next = AtomicUsize::new(0);
+    let work = || {
+        let mut mine = Vec::new();
+        loop {
+            let i = next.fetch_add(1, AtomicOrdering::Relaxed);
+            let Some(item) = items.get(i) else {
+                break;
+            };
+            mine.push((i, f(item)));
+        }
+        mine
+    };
+    let parts: Vec<Vec<(usize, R)>> = std::thread::scope(|scope| {
+        let helpers: Vec<_> = (1..threads).map(|_| scope.spawn(work)).collect();
+        let mut parts = vec![work()];
+        for h in helpers {
+            match h.join() {
+                Ok(p) => parts.push(p),
+                Err(panic) => std::panic::resume_unwind(panic),
+            }
+        }
+        parts
+    });
+    let mut out: Vec<Option<R>> = (0..items.len()).map(|_| None).collect();
+    for (i, r) in parts.into_iter().flatten() {
+        out[i] = Some(r);
+    }
+    out.into_iter()
+        .map(|r| r.expect("every item mapped once"))
+        .collect()
 }
 
 /// The final pruning of [`beam_search`]: drops every `searchable` slot of
@@ -894,13 +1091,19 @@ fn prune_worthless(
 ) -> Node {
     loop {
         let mut best_drop: Option<Node> = None;
-        for (gi, &search) in searchable.iter().enumerate().take(best.schedule.len()) {
-            if best.schedule[gi].is_none() || !search {
-                continue;
-            }
+        let slots: Vec<usize> = searchable
+            .iter()
+            .enumerate()
+            .take(best.schedule.len())
+            .filter(|(gi, search)| **search && best.schedule[*gi].is_some())
+            .map(|(gi, _)| gi)
+            .collect();
+        let dropped = par_map(&slots, |gi| {
             let mut s = best.schedule.clone();
-            clear_from(world, &mut s, gi);
-            let n = Node::new(obj, s);
+            clear_from(world, &mut s, *gi);
+            Node::new(obj, s)
+        });
+        for (gi, n) in slots.into_iter().zip(dropped) {
             if best.value.net_value_usd - n.value.net_value_usd < MIN_GAIN_USD
                 && !keeps_live_restart(world, obj, &best, &n, gi, config)
                 && best_drop.as_ref().is_none_or(|d| rank(&n, d).is_lt())
@@ -1093,11 +1296,17 @@ pub struct PlanRun {
 
 /// [`plan`], keeping the world, baseline and chosen schedule.
 pub fn plan_run(input: &PlannerInput) -> PlanRun {
+    // Wall time per phase, for debug logs only: nothing below reads it.
+    let started = Instant::now();
     let now = input.now;
     let (world, calibration) = build_world(input);
+    let world_ms = ms(started);
     let hours = world.hours;
+    let t = Instant::now();
     let baseline = world.simulate(&world.empty_schedule(), true);
     let obj = Objective::new(&world, &baseline, &input.config);
+    let baseline_ms = ms(t);
+    let t = Instant::now();
     // 4. search
     let modes: Vec<EffectiveConsume> = world
         .grants
@@ -1114,6 +1323,8 @@ pub fn plan_run(input: &PlannerInput) -> PlanRun {
         .iter()
         .map(|m| *m == EffectiveConsume::SuggestOnly)
         .collect();
+    let candidates_ms = ms(t);
+    let t = Instant::now();
     let (auto_best, _) = beam_search(
         &world,
         &obj,
@@ -1123,6 +1334,8 @@ pub fn plan_run(input: &PlannerInput) -> PlanRun {
         None,
         &input.config,
     );
+    let beam_auto_ms = ms(t);
+    let t = Instant::now();
     let (best, value) = beam_search(
         &world,
         &obj,
@@ -1132,6 +1345,8 @@ pub fn plan_run(input: &PlannerInput) -> PlanRun {
         Some(auto_best),
         &input.config,
     );
+    let beam_suggest_ms = ms(t);
+    let t = Instant::now();
     let (_, best_sim) = obj.evaluate(&best);
 
     // 5. outputs
@@ -1157,6 +1372,22 @@ pub fn plan_run(input: &PlannerInput) -> PlanRun {
     let forecast = forecast(&world, &baseline, &best_sim);
     let calibration_out = tier_calibration(input, &calibration);
     let summary = summary(&runway, &recommendations, &value);
+    tracing::debug!(
+        target: "pill_router::timing",
+        phase = "plan_run",
+        hours,
+        accounts = world.accounts.len(),
+        grants = world.grants.len(),
+        threads = search_threads(),
+        build_world_ms = world_ms,
+        baseline_ms,
+        candidates_ms,
+        beam_auto_ms,
+        beam_suggest_ms,
+        outputs_ms = ms(t),
+        total_ms = ms(started),
+        "planner run"
+    );
     let plan = ResetPlan {
         generated_at: now,
         horizon_hours: hours as i64,
@@ -1302,13 +1533,12 @@ fn recommendations(
                     && g.restarts_week
                     && spill_at(best_sim, acct.provider, 0)
                         < spill_at(&sim_without, acct.provider, 0) - 1e-9
-                    && live_rescue_eligibility(
-                        world,
-                        obj,
-                        &world.simulate(&without, true),
-                        gi,
-                        &input.config,
-                    ) == Some(true);
+                    && {
+                        let (sim, states) =
+                            world.simulate_account_trace(&without, world.grants[gi].account_index);
+                        live_rescue_eligibility(world, obj, &sim, states.first(), gi, &input.config)
+                            == Some(true)
+                    };
                 let trigger = if sim_gain > MIN_GAIN_USD * 0.5 || rescues_now || !obj.expiring[gi] {
                     RecommendationTrigger::ShortfallRescue
                 } else {
@@ -1973,8 +2203,14 @@ mod tests {
                 // not checked, say anything about the check.
                 let restart_ranks_well = best.search - without.search >= MIN_GAIN_USD
                     && best.value.net_value_usd - without.value.net_value_usd < MIN_GAIN_USD
-                    && live_rescue_eligibility(&world, &obj, &baseline, 0, &i.config)
-                        == Some(false)
+                    && live_rescue_eligibility(
+                        &world,
+                        &obj,
+                        &baseline,
+                        baseline.trace.as_ref().and_then(|t| t[0].first()),
+                        0,
+                        &i.config,
+                    ) == Some(false)
                     && spill_at(&world.simulate(&vec![Some(0)], false), CODEX, 0)
                         < spill_at(&baseline, CODEX, 0) - 1e-9;
                 if !restart_ranks_well {

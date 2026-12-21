@@ -5,6 +5,7 @@
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use pill_router_core::grants::{EffectiveConsume, GrantClears};
@@ -20,7 +21,7 @@ use crate::capacity::{
 };
 use crate::demand::{FamilyShares, MAX_DEMAND_MULTIPLIER, MIN_DEMAND_MULTIPLIER, StreamKey};
 use crate::optimizer::{
-    Objective, build_world, enabled_and_signed_in, plan_run, runway, runway_summary,
+    Objective, PlanRun, build_world, enabled_and_signed_in, plan_run, runway, runway_summary,
     tier_calibration,
 };
 use crate::simulator::{
@@ -508,11 +509,11 @@ impl DeltaParts {
 }
 
 /// The simulations a detailed forecast reads.
-struct Scenario {
-    world: World,
-    calibration: Calibration,
+struct Scenario<'a> {
+    world: Cow<'a, World>,
+    calibration: Cow<'a, Calibration>,
     /// Without resets (traced).
-    baseline: SimResult,
+    baseline: Cow<'a, SimResult>,
     /// With the chosen (or previewed) resets (traced).
     best: SimResult,
     runway: Vec<RunwaySummary>,
@@ -524,14 +525,14 @@ struct Scenario {
 /// The live plan, or with a what-if a single pass over a changed world: no
 /// search, so a what-if answers fast. Demand is scaled, offline accounts
 /// serve nothing, and a previewed grant is redeemed at hour 0.
-fn scenario(input: &PlannerInput, opts: &ForecastOptions) -> Scenario {
+fn scenario(input: &PlannerInput, opts: &ForecastOptions) -> Scenario<'static> {
     if !opts.what_if_active() {
         let run = plan_run(input);
         let best = run.world.simulate(&run.schedule, true);
         return Scenario {
-            world: run.world,
-            calibration: run.calibration,
-            baseline: run.baseline,
+            world: Cow::Owned(run.world),
+            calibration: Cow::Owned(run.calibration),
+            baseline: Cow::Owned(run.baseline),
             best,
             runway: run.plan.runway,
             value: run.plan.value,
@@ -581,9 +582,9 @@ fn scenario(input: &PlannerInput, opts: &ForecastOptions) -> Scenario {
     let runway = runway(&world, input, &baseline, &best);
     Scenario {
         tier_calibration: tier_calibration(input, &calibration),
-        world,
-        calibration,
-        baseline,
+        world: Cow::Owned(world),
+        calibration: Cow::Owned(calibration),
+        baseline: Cow::Owned(baseline),
         best,
         runway,
         value,
@@ -593,6 +594,21 @@ fn scenario(input: &PlannerInput, opts: &ForecastOptions) -> Scenario {
             preview_grant_id: opts.preview_grant_id.clone(),
             delta,
         }),
+    }
+}
+
+/// The live plan's scenario from an already computed `run` of `input`
+/// (the same as [`scenario`] without a what-if, with no search run again).
+fn scenario_from_run(run: &PlanRun) -> Scenario<'_> {
+    Scenario {
+        world: Cow::Borrowed(&run.world),
+        calibration: Cow::Borrowed(&run.calibration),
+        baseline: Cow::Borrowed(&run.baseline),
+        best: run.world.simulate(&run.schedule, true),
+        runway: run.plan.runway.clone(),
+        value: run.plan.value,
+        tier_calibration: run.plan.calibration.clone(),
+        what_if: None,
     }
 }
 
@@ -1161,10 +1177,34 @@ pub fn build_detailed_forecast(
     // The hourly simulation holds accounts back only for the input's hard
     // locks: `opts.active_locks` also carries seconds-long transient locks,
     // which must never read as a whole hour's outage.
-    let sc = scenario(input, opts);
+    detailed_forecast_of(input, api_providers, opts, scenario(input, opts))
+}
+
+/// [`build_detailed_forecast`] from `run`, an already computed
+/// [`plan_run`] of exactly `input`: the same forecast without searching
+/// again. A what-if in `opts` changes the world, so it ignores `run` and
+/// runs its own pass.
+pub fn build_detailed_forecast_from_run(
+    input: &PlannerInput,
+    run: &PlanRun,
+    api_providers: &[ApiProviderSpend],
+    opts: &ForecastOptions,
+) -> DetailedForecast {
+    if opts.what_if_active() {
+        return build_detailed_forecast(input, api_providers, opts);
+    }
+    detailed_forecast_of(input, api_providers, opts, scenario_from_run(run))
+}
+
+fn detailed_forecast_of(
+    input: &PlannerInput,
+    api_providers: &[ApiProviderSpend],
+    opts: &ForecastOptions,
+    sc: Scenario<'_>,
+) -> DetailedForecast {
     let world: &World = &sc.world;
     let best: &SimResult = &sc.best;
-    let baseline = &sc.baseline;
+    let baseline: &SimResult = &sc.baseline;
     let group = opts.group.as_deref().map(str::to_ascii_lowercase);
     let group = group.as_deref();
     let keep = |p: SubscriptionProvider| opts.provider.is_none_or(|x| x == p);

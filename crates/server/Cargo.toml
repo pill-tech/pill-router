@@ -57,6 +57,8 @@ rustix = { workspace = true, features = ["stdio", "net", "pipe"] }
 
 [dev-dependencies]
 rusqlite.workspace = true
+# A large mixed fleet fixture for the latency tests.
+pill-router-planner = { workspace = true, features = ["fixture"] }
 tempfile.workspace = true
 http-body-util.workspace = true
 

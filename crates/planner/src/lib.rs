@@ -36,14 +36,14 @@ pub use forecast::{
     AccountSwimlane, ApiProviderSpend, DetailedForecast, ForecastEventKind, ForecastOptions,
     ForecastUnlock, ForecastWhatIf, HourOutcome, HourPoint, LaneState, PaidApiForecast,
     ResetPreview, SwimlaneEvent, SwimlaneSegment, WasteRisk, WhatIfDelta, build_detailed_forecast,
-    hour_outcome, preview_reset_grant,
+    build_detailed_forecast_from_run, hour_outcome, preview_reset_grant,
 };
 pub use model_locks::{
     LOCKOUT_DEMAND_COVERAGE, ModelLockout, demanded_model_weights, model_lockouts,
 };
 pub use optimizer::{
-    PlanRun, auto_due, build_world, evaluate_schedule, lane_display_name, plan, plan_run,
-    provider_name, runway_parts,
+    DEFAULT_MAX_SEARCH_THREADS, PlanRun, auto_due, build_world, evaluate_schedule,
+    lane_display_name, plan, plan_run, provider_name, runway_parts, set_search_threads,
 };
 pub use scheduler::{AutoConsumeScheduler, PlannerInputSource, SchedulerRun, SharedCalibration};
 pub use types::*;
