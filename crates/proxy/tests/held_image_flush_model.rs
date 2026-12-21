@@ -55,7 +55,10 @@ const ALPHABET: &[Tok] = &[
 /// The committed test's alphabet, trimmed so that it runs in seconds. The
 /// tokens left out add no part (an empty assistant message, `developer`,
 /// `system`, like the empty user message kept) or act as one kept does on
-/// both wires (signed reasoning: the target strips the signature).
+/// both wires (signed reasoning: the Anthropic run strips its foreign
+/// signature; the Chat run keeps it, and the Chat writer drops every
+/// thinking part anyway). With no signed token here, the strip is pinned
+/// by the full sweep and the engine test, not by this alphabet.
 const COMMITTED: &[Tok] = &[
     Tok::Fc1,
     Tok::Fc2,
@@ -110,7 +113,9 @@ fn built(
     let body = json!({"model": "m", "input": input});
     let mut req = parse_request(ApiDialect::OpenaiResponses, &body)?;
     // The engine's step on a translation: a signature the target family
-    // cannot replay is stripped, so the writer drops that thinking.
+    // cannot replay is stripped (an OpenAI one, for Anthropic), so the
+    // Anthropic writer drops that thinking. Chat keeps it, but its writer
+    // sends no thinking at all.
     sanitize_signatures(&mut req, family, SignatureNamespace::Private, store);
     build_request(wire, &req, model).map_err(|e| e.to_string())
 }
@@ -241,6 +246,9 @@ fn sweep_from(first: Tok, alphabet: &[Tok], max_len: usize) -> Counts {
                     c.base_invalid[w] += 1;
                 }
             }
+            // One image suffices: no flush decision reads the held images
+            // (the lookahead skips image items), so n images are n
+            // independent one-image placements.
             for pos in 0..=items.len() {
                 let mut with = items.clone();
                 with.insert(pos, igc());

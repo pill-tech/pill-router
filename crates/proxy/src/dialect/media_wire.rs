@@ -2753,10 +2753,15 @@ target = { kind = "subscription_pool", provider = "antigravity" }
     }
 
     /// Held images (a resent `image_generation_call` with its `result`)
-    /// flush at the end of `input`, before a user-role message, and before
-    /// any other item but a `function_call_output` or a `system` /
-    /// `developer` message (no turn) when the last turn is not an
-    /// assistant's: never between a turn's tool calls and their results.
+    /// wait for their turn to end. An item that adds no part (an empty
+    /// message, a `system` / `developer` one, another image) never flushes
+    /// them. They flush at the end of `input`; before a user-role message;
+    /// and before any other item but a `function_call_output` when the last
+    /// placed turn is not an assistant turn, except a `reasoning` item whose
+    /// next part-adding item (past further `reasoning`) is a
+    /// `function_call_output`: a writer may drop that reasoning, joining the
+    /// results around it into one turn. So an image never lands between an
+    /// assistant turn's tool calls and their results on the wire.
     #[test]
     fn held_images_flush_at_turn_boundaries_only() {
         let r = ApiDialect::OpenaiResponses;
@@ -2816,6 +2821,26 @@ target = { kind = "subscription_pool", provider = "antigravity" }
                 "User[tr c1]",
                 "Asst[thinking, thinking]",
                 "User[tr c2, img]",
+            ],
+            None,
+        ));
+        // A second image between the reasoning and the output: the
+        // lookahead skips it, and both wait past the output.
+        rows.push((
+            json!([
+                fc("c1"),
+                fc("c2"),
+                igc,
+                fco("c1"),
+                reasoning,
+                igc,
+                fco("c2")
+            ]),
+            vec![
+                "Asst[tu c1, tu c2]",
+                "User[tr c1]",
+                "Asst[thinking]",
+                "User[tr c2, img, img]",
             ],
             None,
         ));

@@ -119,7 +119,7 @@ pub fn parse_request(body: &Value) -> Result<CanonicalRequest, String> {
                     }
                     _ => Item::Other,
                 };
-                // This item's parts, as one turn (every arm adds one role).
+                // This item's parts, by turn (each arm adds one role).
                 let mut item_out: Vec<CanonMessage> = Vec::new();
                 match ty {
                     "reasoning" => {
@@ -257,8 +257,7 @@ pub fn parse_request(body: &Value) -> Result<CanonicalRequest, String> {
                         }
                     }
                 }
-                if let Some(turn) = item_out.pop() {
-                    debug_assert!(item_out.is_empty());
+                for turn in item_out {
                     parsed.push((kind, turn.role, turn.content));
                 }
             }
