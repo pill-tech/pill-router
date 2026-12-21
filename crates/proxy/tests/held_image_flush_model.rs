@@ -13,10 +13,10 @@
 //! never break a tool turn.
 //!
 //! An Anthropic client's turns are swept too ([`ATok`]): every sequence
-//! of tool uses, tool results, text and empty messages, sent with each
-//! block in a message of its own (split) and with consecutive same-role
-//! blocks in one message (unsplit), with each `tool_result` in turn
-//! holding an `image`. The parser lifts it after the run of results,
+//! of tool uses, tool results, text, thinking and empty messages, sent
+//! with each block in a message of its own (split) and with consecutive
+//! same-role blocks in one message (unsplit), with each `tool_result` in
+//! turn holding an `image`. The parser lifts it after the run of results,
 //! which may go on over several user messages, so the build for every
 //! wire must keep it and never break a tool turn.
 //!
@@ -83,7 +83,7 @@ const ALPHABET: &[Tok] = &[
 /// thinking part anyway). With no signed token here, the strip is pinned
 /// by the full sweep and the engine test, not by this alphabet. An
 /// assistant message holding only empty text is kept: it adds a canonical
-/// turn that no wire may send as content (G4).
+/// turn that Gemini and chat never send (G4).
 const COMMITTED: &[Tok] = &[
     Tok::Fc1,
     Tok::Fc2,
@@ -1029,6 +1029,51 @@ fn an_anthropic_tool_result_image_waits_past_a_thinking_only_turn() {
     // Unsplit (both calls in one assistant message, as chat needs), every
     // wire keeps the image and the tool-call rule.
     for r in anthropic_client(anthropic_messages(&seq, false, Some(2))) {
+        let v = r.unwrap_or_else(|e| panic!("{e}"));
+        assert!(v.to_string().contains(LIFTED), "{v}");
+    }
+}
+
+/// G5: an Anthropic tool result's image is held past an empty assistant
+/// message (`content: []`) as past a thinking-only one: `[tu1, tu2]
+/// [tr1+img] [assistant: []] [tr2]` reaches Anthropic as
+/// `[tr1, tr2, img]` once merged. Before, the image was placed at the
+/// empty turn, which the writer skips: `[tr1, img, tr2]`.
+#[test]
+fn an_anthropic_tool_result_image_waits_past_an_empty_assistant_turn() {
+    let tu = |id: &str| json!({"type": "tool_use", "id": id, "name": "f", "input": {}});
+    let tr1 = json!({"type": "tool_result", "tool_use_id": "t1", "content": [
+        {"type": "text", "text": "ok"},
+        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": LIFTED}}]});
+    let tr2 = json!({"type": "tool_result", "tool_use_id": "t2", "content": "ok"});
+    let tail = [
+        json!({"role": "user", "content": [tr1]}),
+        json!({"role": "assistant", "content": []}),
+        json!({"role": "user", "content": [tr2]}),
+    ];
+    let split: Vec<Value> = [
+        json!({"role": "assistant", "content": [tu("t1")]}),
+        json!({"role": "assistant", "content": [tu("t2")]}),
+    ]
+    .into_iter()
+    .chain(tail.iter().cloned())
+    .collect();
+    let [anth, ..] = anthropic_client(split);
+    let v = anth.unwrap_or_else(|e| panic!("{e}"));
+    assert!(v.to_string().contains(LIFTED), "{v}");
+    let merged = anthropic_merged_types(&v);
+    assert_eq!(
+        merged.last().map(|(_, t)| t.as_slice()),
+        Some(&["tool_result", "tool_result", "image"].map(String::from)[..]),
+        "{v}"
+    );
+    // Unsplit (both calls in one assistant message, as chat needs), every
+    // wire keeps the image and the tool-call rule.
+    let unsplit: Vec<Value> =
+        std::iter::once(json!({"role": "assistant", "content": [tu("t1"), tu("t2")]}))
+            .chain(tail.iter().cloned())
+            .collect();
+    for r in anthropic_client(unsplit) {
         let v = r.unwrap_or_else(|e| panic!("{e}"));
         assert!(v.to_string().contains(LIFTED), "{v}");
     }
