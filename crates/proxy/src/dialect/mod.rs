@@ -446,13 +446,17 @@ pub struct MediaShape {
     ///   parts with none ([`is_uncanonical_part`]: `output_audio`, any
     ///   future type, ...), in a message of any role; a message item
     ///   (typed `message` or type-less) of any role with a non-blank `text`
-    ///   of its own, which the parse never reads; `function_call_output`
+    ///   of its own, which the parse never reads, or with a `content` that
+    ///   is not a string, an array or null, or whose `role` is a string other
+    ///   than `user`, `assistant`, `system` or `developer`
+    ///   ([`is_canonical_responses_role`]); `function_call_output`
     ///   `output` parts with none ([`is_uncanonical_output_part`]:
     ///   `refusal`, any future type, ...); a `refusal` part with a
     ///   non-blank `text` ([`is_refusal_with_unread_text`]); and in a
     ///   non-string `instructions`, an element that is neither a content
     ///   part nor a message item, an unknown part, a message item with a
-    ///   non-blank `text` of its own, or a number or bool `instructions`
+    ///   non-blank `text` of its own or a `content` that is not a string,
+    ///   an array or null, or a number or bool `instructions`
     ///   ([`instruction_element`]).
     /// - chat: parts of any message's content with none
     ///   ([`is_uncanonical_chat_part`]: an unknown type, a non-string
@@ -462,7 +466,8 @@ pub struct MediaShape {
     ///   `content` that is not a string, an array or null, and a message
     ///   whose `role` is a string other than `system`, `developer`, `user`,
     ///   `assistant` or `tool` ([`is_canonical_chat_role`]: legacy
-    ///   `function`, an unknown or future role).
+    ///   `function`, an unknown or future role), and a message of any role
+    ///   with a non-blank `text` of its own, which the parse never reads.
     /// - Anthropic: blocks of a message's content, of a `tool_result`'s
     ///   content or of the `system` with none
     ///   ([`is_uncanonical_anthropic_part`]: server tool, MCP, code
@@ -470,10 +475,14 @@ pub struct MediaShape {
     ///   server-side web search, which is translated as text
     ///   ([`is_web_search_block`]); `container_upload`, `search_result`, a
     ///   `tool_reference` outside a `tool_result`, any future type, ...),
-    ///   a message `content` that is not a string, an array or null, and
-    ///   web search blocks in the request's last message when it is an
-    ///   `assistant` one (a paused server-tool loop, which only the API
-    ///   that issued it can resume).
+    ///   a message `content` that is not a string, an array or null, a
+    ///   message whose `role` is a string other than `user` or `assistant`
+    ///   ([`is_canonical_anthropic_role`]), a message with a non-blank
+    ///   `text` of its own, and web search blocks in the request's last
+    ///   message when it is an `assistant` one (a paused server-tool loop,
+    ///   which only the API that issued it can resume).
+    /// - Every wire: a text part whose `text` is present and not a string
+    ///   ([`has_unread_text`]), wherever a part is read by its `text`.
     ///
     /// Every translation and every rebuild would lose them: they reach a
     /// passthrough target only ([`Self::passthrough_only`]), and the 400
@@ -591,9 +600,11 @@ pub fn media_kinds(client: ApiDialect, body: &Value) -> MediaSet {
 ///   any message, marks [`MediaShape::wire_items`], and so do a `refusal`
 ///   part with a non-blank `text` ([`is_refusal_with_unread_text`]),
 ///   a `user` or `assistant` `content` that is not a string, an array or
-///   null, and a string `role` other than `system`, `developer`, `user`,
-///   `assistant` or `tool`, [`is_canonical_chat_role`]); a `tools` entry
-///   off [`is_uncanonical_chat_tool`]'s allow-list, a `tool_choice` off
+///   null, a string `role` other than `system`, `developer`, `user`,
+///   `assistant` or `tool`, [`is_canonical_chat_role`], a message's own
+///   non-blank `text`, and a text part with a non-string `text`,
+///   [`has_unread_text`]); a `tools` entry off
+///   [`is_uncanonical_chat_tool`]'s allow-list, a `tool_choice` off
 ///   [`is_uncanonical_chat_tool_choice`]'s, a `tools` that is neither an
 ///   array nor null, a legacy `functions` other than null or `[]`, a
 ///   `function_call` other than null, `auto` or `none`, and a non-null
@@ -608,20 +619,29 @@ pub fn media_kinds(client: ApiDialect, body: &Value) -> MediaSet {
 ///   item that points at stored state, [`MediaShape::state_items`]; a
 ///   reasoning item by `id` marks it [`MediaShape::reasoning_ids`]; a
 ///   message part off [`is_uncanonical_part`]'s allow-list, a `refusal`
-///   part with a non-blank `text` ([`is_refusal_with_unread_text`]) and a
-///   message item with a non-blank `text` of its own, in `input` or a
-///   non-string `instructions`, mark [`MediaShape::wire_items`])
+///   part with a non-blank `text` ([`is_refusal_with_unread_text`]), a
+///   text part with a non-string `text` ([`has_unread_text`]: a tool
+///   output's parts and a bare `input_text` too), and a message item with
+///   a non-blank `text` of its own or a `content` that is not a string, an
+///   array or null, in `input` or a non-string `instructions`, mark
+///   [`MediaShape::wire_items`], and so does a message item in `input`
+///   whose `role` is a string other than `user`, `assistant`, `system` or
+///   `developer`, [`is_canonical_responses_role`])
 /// - anthropic: `image`, `document` (inside a `tool_result` or the
 ///   top-level `system`: nested; an image in the latter marks
 ///   [`MediaShape::system_images`], and an image with no `source` anywhere
 ///   marks [`MediaShape::opaque`]); a block type off
 ///   [`is_uncanonical_anthropic_part`]'s allow-list for where it is (a
 ///   message's content, a `tool_result`'s or the `system`) marks
-///   [`MediaShape::wire_items`], and so does a message `content` that is
-///   not a string, an array or null, and so do web search blocks in the
-///   request's last message when it is an `assistant` one (a paused
-///   server-tool loop, [`is_web_search_block`]); a message's
-///   `container_upload` with a string `file_id` notes an Anthropic file id
+///   [`MediaShape::wire_items`], and so do a message `content` that is
+///   not a string, an array or null, a string `role` other than `user` or
+///   `assistant` ([`is_canonical_anthropic_role`]), a message's own
+///   non-blank `text`, a text block with a non-string `text`
+///   ([`has_unread_text`]: in a message, a `tool_result` or the `system`),
+///   and web search blocks in the request's last message when it is an
+///   `assistant` one (a paused server-tool loop, [`is_web_search_block`]);
+///   a message's `container_upload` with a string `file_id` notes an
+///   Anthropic file id
 ///   ([`MediaShape::file_ids`]); a message's `redacted_thinking` with a
 ///   non-empty `data` marks [`MediaShape::reasoning_ids`]
 /// - gemini: `inlineData` / `fileData`, classified by MIME type
@@ -654,6 +674,14 @@ pub fn scan_media(client: ApiDialect, body: &Value) -> MediaShape {
             scan_anthropic(system, &mut s, 1, AnthropicContent::System);
             let last = arr(body.get("messages")).last();
             for m in arr(body.get("messages")) {
+                // A string role off the allow-list (`system`, `tool`, an
+                // unknown or future role): the parser would read it as a
+                // `user` message. A missing or non-string role is still
+                // read as `user`.
+                s.wire_items |= str_at(m, "role").is_some_and(|r| !is_canonical_anthropic_role(r));
+                // The parse reads a message's `content` only: a non-blank
+                // `text` of its own would be lost.
+                s.wire_items |= has_words(m.get("text"));
                 let content = m.get("content");
                 s.wire_items |= is_unreadable_content(content);
                 scan_anthropic(content, &mut s, 0, AnthropicContent::Message);
@@ -681,6 +709,9 @@ pub fn scan_media(client: ApiDialect, body: &Value) -> MediaShape {
                 // `user` message, so it has no canonical form. A missing or
                 // non-string role is still read as `user`.
                 s.wire_items |= role.is_some_and(|r| !is_canonical_chat_role(r));
+                // The parse reads a message's `content` only, of any role:
+                // a non-blank `text` of its own would be lost.
+                s.wire_items |= has_words(m.get("text"));
                 let system = matches!(role, Some("system" | "developer"));
                 let nested = system || role == Some("tool");
                 let within = if nested {
@@ -692,8 +723,9 @@ pub fn scan_media(client: ApiDialect, body: &Value) -> MediaShape {
                     ChatContent::Message
                 };
                 for part in arr(m.get("content")) {
-                    s.wire_items |=
-                        is_uncanonical_chat_part(part, within) || is_refusal_with_unread_text(part);
+                    s.wire_items |= is_uncanonical_chat_part(part, within)
+                        || is_refusal_with_unread_text(part)
+                        || has_unread_text(part);
                     s.system_images |= system && str_at(part, "type") == Some("image_url");
                     scan_chat_part(part, &mut s, nested);
                 }
@@ -877,7 +909,7 @@ fn scan_anthropic(
     }
     let nested = depth > 0;
     for block in arr(content) {
-        s.wire_items |= is_uncanonical_anthropic_part(block, within);
+        s.wire_items |= is_uncanonical_anthropic_part(block, within) || has_unread_text(block);
         s.reasoning_ids |= within == AnthropicContent::Message && is_redacted_reasoning(block);
         let src = block.get("source");
         let src_type = src.and_then(|x| str_at(x, "type"));
@@ -981,10 +1013,22 @@ fn scan_responses_item(item: &Value, s: &mut MediaShape) {
     let item_type = item.get("type").filter(|t| !t.is_null()).map(Value::as_str);
     let message = matches!(item_type, None | Some(Some("message")));
     // The parse reads a message item's `content` only (the system text
-    // too): a non-blank `text` of its own would be lost.
-    s.wire_items |= message && has_words(item.get("text"));
+    // too): a non-blank `text` of its own would be lost. A string role off
+    // the allow-list would be read as `user` (a missing or non-string one
+    // still is), and a `content` that is not a string, an array or null
+    // holds nothing the parse reads.
+    s.wire_items |= message
+        && (has_words(item.get("text"))
+            || str_at(item, "role").is_some_and(|r| !is_canonical_responses_role(r))
+            || is_unreadable_content(item.get("content")));
+    // A bare `input_text` with a non-string `text` (a type-less item is a
+    // message, marked above).
+    s.wire_items |= item_type == Some(Some("input_text")) && has_unread_text(item);
     for part in arr(item.get("content")) {
-        s.wire_items |= message && (is_uncanonical_part(part) || is_refusal_with_unread_text(part));
+        s.wire_items |= message
+            && (is_uncanonical_part(part)
+                || is_refusal_with_unread_text(part)
+                || has_unread_text(part));
         // The system text keeps no image: passthrough only.
         s.system_images |= system && str_at(part, "type") == Some("input_image");
         scan_responses_part(part, s, system);
@@ -992,7 +1036,7 @@ fn scan_responses_item(item: &Value, s: &mut MediaShape) {
     let call_output = item_type == Some(Some("function_call_output"));
     for part in arr(item.get("output")) {
         // The tool result keeps only the text of its parts.
-        s.wire_items |= call_output && is_uncanonical_output_part(part);
+        s.wire_items |= call_output && (is_uncanonical_output_part(part) || has_unread_text(part));
         scan_responses_part(part, s, true);
     }
 }
@@ -1100,7 +1144,7 @@ pub(crate) fn is_uncanonical_item(item: &Value) -> bool {
             | "function_call"
             | "function_call_output"
             | "item_reference"
-            // Bare top-level content parts (out of this rule's scope).
+            // Bare top-level content parts: user content, in place.
             | "input_text"
             | "input_image"
             | "input_file"
@@ -1121,9 +1165,11 @@ pub(crate) fn is_uncanonical_item(item: &Value) -> bool {
 /// is one, and so is a non-string `type`. The parser drops it (a `system` /
 /// `developer` message keeps only its text), so it reaches a passthrough
 /// target only, in a message of any role. A part with no `type` (or a null
-/// one) is not: its handling is unchanged. The one test [`scan_media`]
-/// marks [`MediaShape::wire_items`] by for message content; tool output
-/// parts have their own, [`is_uncanonical_output_part`].
+/// one) and a bare string are not: the parser reads its string `text`, or
+/// the string itself, as text in place ([`untyped_text`]; a non-string
+/// `text` marks by [`has_unread_text`]). The part-type test
+/// [`scan_media`] marks [`MediaShape::wire_items`] by for message content;
+/// tool output parts have their own, [`is_uncanonical_output_part`].
 pub(crate) fn is_uncanonical_part(part: &Value) -> bool {
     let Some(t) = part.get("type").filter(|t| !t.is_null()) else {
         return false;
@@ -1151,8 +1197,10 @@ pub(crate) fn is_uncanonical_part(part: &Value) -> bool {
 /// other string `type` (`refusal`, whose words are not in `text`,
 /// `output_audio`, any future one) is one, and so is a non-string `type`:
 /// passthrough only. A part with no `type` (or a null one), and a bare
-/// string, are not: their handling is unchanged. The one test
-/// [`scan_media`] marks [`MediaShape::wire_items`] by for tool output parts.
+/// string, are not: the tool result reads its string `text`, or the string
+/// itself, as text (a non-string `text` marks by [`has_unread_text`]). The
+/// part-type test [`scan_media`] marks [`MediaShape::wire_items`] by for
+/// tool output parts.
 pub(crate) fn is_uncanonical_output_part(part: &Value) -> bool {
     let Some(t) = part.get("type").filter(|t| !t.is_null()) else {
         return false;
@@ -1213,22 +1261,28 @@ pub(crate) fn declares_mcp_servers(servers: Option<&Value>) -> bool {
 /// Whether a Responses request's `tool_choice` has no canonical form: a
 /// default-deny allow-list, as [`is_uncanonical_tool`]. The strings
 /// `auto`, `none` and `required`, null, and a function choice naming its
-/// tool by a string, `{"type": "function", "name": <string>}` or the chat
-/// shape `{"type": "function", "function": {"name": <string>}}` (both read
-/// by the parser), have one; every other value is one: `allowed_tools` (the
-/// parser would widen it to `auto`), `custom`, `mcp` and the hosted tool
-/// types, an unknown string, a function choice with no string `name`, and
+/// tool by a string in one of two shapes, each alone,
+/// `{"type": "function", "name": <string>}` or the chat shape
+/// `{"type": "function", "function": {"name": <string>}}` (both read by
+/// the parser, [`openai_choice_name`]), have one; every other value is
+/// one: `allowed_tools` (the parser would widen it to `auto`), `custom`,
+/// `mcp` and the hosted tool types, an unknown string, a function choice
+/// whose name the parser reads is not a string, one holding both a `name`
+/// and a `function` key (the Responses wire reads `name`, the parser
+/// `function.name` first, so the two could force different tools), and
 /// any other JSON value. The other test [`scan_media`] marks
 /// [`MediaShape::wire_tools`] by.
 pub(crate) fn is_uncanonical_tool_choice(choice: &Value) -> bool {
     match choice {
         Value::Null => false,
         Value::String(s) => !matches!(s.as_str(), "auto" | "none" | "required"),
-        Value::Object(_) => {
-            let named = str_at(choice, "name")
-                .or_else(|| choice.get("function").and_then(|f| str_at(f, "name")))
-                .is_some();
-            !(str_at(choice, "type") == Some("function") && named)
+        Value::Object(o) => {
+            // The Responses wire reads `name`, the parser `function.name`
+            // first: holding both keys, the two may name different tools.
+            let both = o.contains_key("name") && o.contains_key("function");
+            !(str_at(choice, "type") == Some("function")
+                && !both
+                && openai_choice_name(choice).is_some_and(Value::is_string))
         }
         _ => true,
     }
@@ -1286,6 +1340,27 @@ pub(crate) fn is_canonical_chat_role(role: &str) -> bool {
     matches!(role, "system" | "developer" | "user" | "assistant" | "tool")
 }
 
+/// Whether string `role` of a Responses message item in `input` (typed
+/// `message`, or type-less and no state item) has a canonical form:
+/// `user`, `assistant`, `system` or `developer`. Any other string marks
+/// [`MediaShape::wire_items`] in [`scan_media`] (default-deny), as
+/// [`is_canonical_chat_role`]: the parser reads such an item as a `user`
+/// one. A missing or non-string `role` is not tested here (still read as
+/// `user`).
+pub(crate) fn is_canonical_responses_role(role: &str) -> bool {
+    matches!(role, "user" | "assistant" | "system" | "developer")
+}
+
+/// Whether string `role` of an Anthropic message has a canonical form:
+/// `user` or `assistant`. Any other string (`system`, `tool`, an unknown
+/// or future role) marks [`MediaShape::wire_items`] in [`scan_media`]
+/// (default-deny), as [`is_canonical_chat_role`]: the parser reads such a
+/// message as a `user` one. A missing or non-string `role` is not tested
+/// here (still read as `user`).
+pub(crate) fn is_canonical_anthropic_role(role: &str) -> bool {
+    matches!(role, "user" | "assistant")
+}
+
 /// Which chat message content a part is in ([`is_uncanonical_chat_part`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum ChatContent {
@@ -1312,10 +1387,11 @@ pub(crate) enum ChatContent {
 /// future one) is one, and so is a non-string `type`: passthrough only. A
 /// part with no `type` (or a null one) and a bare string part are not:
 /// the parser reads its string `text`, or the string itself, as text
-/// ([`untyped_text`]), and one with neither carries nothing. The one test
-/// [`scan_media`] marks [`MediaShape::wire_items`] by for chat parts (a
-/// `user` or `assistant` `content` that is not a string, an array or null
-/// marks it too).
+/// ([`untyped_text`]; a non-string `text` marks by [`has_unread_text`]),
+/// and one with no `text`, or a null one, carries nothing. The part-type
+/// test [`scan_media`] marks [`MediaShape::wire_items`] by for chat parts
+/// (a `user` or `assistant` `content` that is not a string, an array or
+/// null marks it too).
 pub(crate) fn is_uncanonical_chat_part(part: &Value, within: ChatContent) -> bool {
     let Some(t) = part.get("type").filter(|t| !t.is_null()) else {
         return false;
@@ -1329,7 +1405,8 @@ pub(crate) fn is_uncanonical_chat_part(part: &Value, within: ChatContent) -> boo
 
 /// The text of a type-less content part (no `type`, or a null one) with a
 /// string `text`, or of a bare string part: chat `user` / `assistant`
-/// content and Anthropic message content read it as a text part, in place.
+/// content, Responses `user` / `assistant` message content and Anthropic
+/// message content read it as a text part, in place.
 /// `None` for anything else (a part with a `type`, a type-less one with no
 /// string `text`, a number, ...).
 pub(crate) fn untyped_text(part: &Value) -> Option<&str> {
@@ -1344,8 +1421,9 @@ pub(crate) fn untyped_text(part: &Value) -> Option<&str> {
 
 /// Whether a message's `content` is a value the parsers read nothing from
 /// (an object, a number, a bool): not a string, an array or null (or
-/// missing). Chat `user` / `assistant` and Anthropic message content so
-/// mark [`MediaShape::wire_items`].
+/// missing). Chat `user` / `assistant` content, Anthropic message content
+/// and a Responses message item's content (in `input`, of any role, and in
+/// a non-string `instructions`) so mark [`MediaShape::wire_items`].
 fn is_unreadable_content(content: Option<&Value>) -> bool {
     content.is_some_and(|c| !(c.is_string() || c.is_array() || c.is_null()))
 }
@@ -1393,10 +1471,11 @@ pub(crate) enum AnthropicContent {
 /// A non-string `type` is one anywhere: passthrough only. A block with no
 /// `type` (or a null one) and a bare string are not: a message reads its
 /// string `text`, or the string itself, as text ([`untyped_text`]), as a
-/// flattened one does, and one with neither carries nothing. The one test
-/// [`scan_media`] marks [`MediaShape::wire_items`] by for Anthropic blocks
-/// (a message `content` that is not a string, an array or null marks it
-/// too).
+/// flattened one does (a non-string `text` marks by [`has_unread_text`]),
+/// and one with no `text`, or a null one, carries nothing. The block-type
+/// test [`scan_media`] marks [`MediaShape::wire_items`] by for Anthropic
+/// blocks (a message `content` that is not a string, an array or null
+/// marks it too).
 pub(crate) fn is_uncanonical_anthropic_part(block: &Value, within: AnthropicContent) -> bool {
     let Some(t) = block.get("type").filter(|t| !t.is_null()) else {
         return false;
@@ -1535,13 +1614,15 @@ pub(crate) fn instruction_element(el: &Value) -> Instruction<'_> {
 /// message item's content part) is text and nothing else (A4), with words
 /// the system text reads (`system_part_text` in the Responses parser): a
 /// bare string, a `refusal` part with a non-blank string `refusal`
-/// ([`refusal_text`]) and no non-blank `text`, an `input_text`, `output_text` or `text` part with
-/// a string `text`, or a type-less (or null-type) part with a string
-/// `text`. Every other part (an image, an `input_file` or `input_audio`,
-/// an unknown part, a `refusal` part with words in a `text`
-/// ([`is_refusal_with_unread_text`]) or none in its `refusal`, a text part with a non-string `text`, a type-less part with
-/// no string `text`) is not, so the Codex HTTP OAuth normalize keeps it as
-/// sent rather than fold it into the text, where it would be lost.
+/// ([`refusal_text`]) and no non-blank `text`, an `input_text`,
+/// `output_text` or `text` part with a string `text`, or a type-less (or
+/// null-type) part with a string `text`. Every other part (an image, an
+/// `input_file` or `input_audio`, an unknown part, a `refusal` part with
+/// words in a `text` ([`is_refusal_with_unread_text`]) or none in its
+/// `refusal`, a text part with a non-string `text` ([`has_unread_text`]),
+/// a type-less part with no string `text`) is not, so the Codex HTTP OAuth
+/// normalize keeps it as sent rather than fold it into the text, where it
+/// would be lost.
 pub(crate) fn is_text_part(p: &Value) -> bool {
     if p.is_string() {
         return true;
@@ -1585,20 +1666,23 @@ pub(crate) fn is_text_message(m: &Value) -> bool {
 /// [`MediaShape::wire_items`] (the parser has no form for it); an array or
 /// object holds elements ([`instruction_element`]) whose parts, a message
 /// item's content parts included, are scanned as system content (nested;
-/// an image marks [`MediaShape::system_images`]; a part off the allow-list
-/// or a `refusal` part with a non-blank `text`,
-/// [`is_refusal_with_unread_text`], marks [`MediaShape::wire_items`]), a
-/// message item with a non-blank `text` of its own marks
-/// [`MediaShape::wire_items`] (the system text reads a message item's
-/// `content` only, as [`is_text_message`] says), and any other element marks
-/// [`MediaShape::wire_items`].
+/// an image marks [`MediaShape::system_images`]; a part off the allow-list,
+/// a `refusal` part with a non-blank `text`
+/// ([`is_refusal_with_unread_text`]) or a text part with a non-string
+/// `text` ([`has_unread_text`]) marks [`MediaShape::wire_items`]), a
+/// message item with a non-blank `text` of its own or a `content` that is
+/// not a string, an array or null marks [`MediaShape::wire_items`] (the
+/// system text reads a message item's `content` only, as
+/// [`is_text_message`] says, and reads no words from such a `content`),
+/// and any other element marks [`MediaShape::wire_items`].
 fn scan_instructions(instructions: Option<&Value>, s: &mut MediaShape) {
     if matches!(instructions, Some(Value::Number(_) | Value::Bool(_))) {
         s.wire_items = true;
         return;
     }
     let part = |p: &Value, s: &mut MediaShape| {
-        s.wire_items |= is_uncanonical_part(p) || is_refusal_with_unread_text(p);
+        s.wire_items |=
+            is_uncanonical_part(p) || is_refusal_with_unread_text(p) || has_unread_text(p);
         s.system_images |= str_at(p, "type") == Some("input_image");
         scan_responses_part(p, s, true);
     };
@@ -1607,8 +1691,9 @@ fn scan_instructions(instructions: Option<&Value>, s: &mut MediaShape) {
             Instruction::Part(p) => part(p, s),
             Instruction::TextMessage(m) | Instruction::Message(m) => {
                 // The system text reads a message item's `content` only:
-                // a non-blank `text` of its own would be lost.
-                s.wire_items |= has_words(m.get("text"));
+                // a non-blank `text` of its own would be lost, and so would
+                // a `content` that is not a string, an array or null.
+                s.wire_items |= has_words(m.get("text")) || is_unreadable_content(m.get("content"));
                 for p in arr(m.get("content")) {
                     part(p, s);
                 }
@@ -1939,6 +2024,25 @@ fn has_words(v: Option<&Value>) -> bool {
     v.is_some_and(|v| !v.is_null() && v.as_str().is_none_or(|s| !s.trim().is_empty()))
 }
 
+/// Whether content part `part` is a text part whose words the parse does
+/// not read: its `type` is missing, null, `text`, `input_text` or
+/// `output_text`, and its `text` is present, not null and not a string (a
+/// number, an object, an array, a bool). Every parser reads a text part's
+/// `text` as a string only ([`flatten_text`] and [`untyped_text`] too), so
+/// it marks [`MediaShape::wire_items`] wherever a part is read by its
+/// `text`, on every wire, rather than lose those words: passthrough only.
+/// [`is_text_part`] refuses such a part too.
+pub(crate) fn has_unread_text(part: &Value) -> bool {
+    let text_typed = match part.get("type") {
+        None | Some(Value::Null) => true,
+        Some(t) => matches!(t.as_str(), Some("text" | "input_text" | "output_text")),
+    };
+    text_typed
+        && part
+            .get("text")
+            .is_some_and(|t| !(t.is_null() || t.is_string()))
+}
+
 /// Whether content part `part` is a `refusal` part whose words the parse
 /// does not read: it has a non-blank `text` ([`has_words`]), whatever its
 /// `refusal`. Every parser reads a `refusal` part by its `refusal` only
@@ -1957,7 +2061,8 @@ pub(crate) fn is_refusal_with_unread_text(part: &Value) -> bool {
 /// content array a parser flattens with this is guarded: its images are
 /// lifted (tool results) or mark [`MediaShape::system_images`] (system
 /// content), its other known media are nested ([`MediaShape::nested`]),
-/// and any part off the dialect's allow-list marks
+/// and any part off the dialect's allow-list, or a text part with a
+/// non-string `text` ([`has_unread_text`]), marks
 /// [`MediaShape::wire_items`] ([`is_uncanonical_output_part`],
 /// [`is_uncanonical_chat_part`], [`is_uncanonical_anthropic_part`]), so
 /// nothing it leaves out reaches a translation silently. The one exception

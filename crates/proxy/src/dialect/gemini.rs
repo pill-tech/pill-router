@@ -72,6 +72,10 @@ pub fn build_request(
         let mut parts = Vec::new();
         for p in &m.content {
             match p {
+                // An empty text part is not sent (whitespace is), so a
+                // model turn holding only empty text adds no content and
+                // ends no run, as on chat.
+                ContentPart::Text { text } if text.is_empty() => {}
                 ContentPart::Text { text } => parts.push(json!({"text": text})),
                 ContentPart::Image { source } => match source {
                     ImageSource::Base64 { media_type, data } => {
@@ -195,11 +199,11 @@ pub fn drop_output_cap(body: &mut Value) {
 /// with a content of exactly N `functionResponse` parts and nothing else:
 /// a sibling part (a lifted tool-result image, text, media) breaks the
 /// count, a 400 INVALID_ARGUMENT, and so do responses split over two
-/// contents. So a run with any `functionResponse` becomes one `user` content of all its
-/// `functionResponse` parts, in order (G1), then one `user` content of
-/// every other part, in source order, when there is any (G2). A run with
-/// none keeps one content per message (Gemini takes consecutive same-role
-/// contents); an empty message adds none.
+/// contents. So a run with any `functionResponse` becomes one `user`
+/// content of all its `functionResponse` parts, in order (G1), then one
+/// `user` content of every other part, in source order, when there is any
+/// (G2). A run with none keeps one content per message (Gemini takes
+/// consecutive same-role contents); an empty message adds none.
 fn push_user_run(contents: &mut Vec<Value>, run: Vec<Vec<Value>>) {
     let is_response = |p: &Value| p.get("functionResponse").is_some();
     if !run.iter().flatten().any(is_response) {

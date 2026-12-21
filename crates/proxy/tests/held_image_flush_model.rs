@@ -13,10 +13,10 @@
 //! never break a tool turn.
 //!
 //! An Anthropic client's turns are swept too ([`ATok`]): every sequence
-//! of tool uses, tool results, text and empty messages, sent with each
-//! block in a message of its own (split) and with consecutive same-role
-//! blocks in one message (unsplit), with each `tool_result` in turn
-//! holding an `image`. The parser lifts it after the run of results,
+//! of tool uses, tool results, text, thinking and empty messages, sent
+//! with each block in a message of its own (split) and with consecutive
+//! same-role blocks in one message (unsplit), with each `tool_result` in
+//! turn holding an `image`. The parser lifts it after the run of results,
 //! which may go on over several user messages, so the build for every
 //! wire must keep it and never break a tool turn.
 //!
@@ -53,6 +53,8 @@ enum Tok {
     Assistant,
     UserEmpty,
     AssistantEmpty,
+    /// An assistant message holding one empty `output_text`.
+    AssistantEmptyText,
     Developer,
     System,
 }
@@ -68,6 +70,7 @@ const ALPHABET: &[Tok] = &[
     Tok::Assistant,
     Tok::UserEmpty,
     Tok::AssistantEmpty,
+    Tok::AssistantEmptyText,
     Tok::Developer,
     Tok::System,
 ];
@@ -78,7 +81,9 @@ const ALPHABET: &[Tok] = &[
 /// every wire (signed reasoning: the Anthropic and Gemini runs strip its
 /// foreign signature; the Chat run keeps it, and the Chat writer drops every
 /// thinking part anyway). With no signed token here, the strip is pinned
-/// by the full sweep and the engine test, not by this alphabet.
+/// by the full sweep and the engine test, not by this alphabet. An
+/// assistant message holding only empty text is kept: it adds a canonical
+/// turn that Gemini and chat never send (G4).
 const COMMITTED: &[Tok] = &[
     Tok::Fc1,
     Tok::Fc2,
@@ -88,6 +93,7 @@ const COMMITTED: &[Tok] = &[
     Tok::User,
     Tok::Assistant,
     Tok::UserEmpty,
+    Tok::AssistantEmptyText,
 ];
 
 type Check = fn(&[Value], &ThoughtSignatureStore) -> Result<Value, String>;
@@ -114,6 +120,7 @@ fn item(t: Tok) -> Value {
         Tok::Assistant => msg("assistant", json!([{"type": "output_text", "text": "a"}])),
         Tok::UserEmpty => msg("user", json!([])),
         Tok::AssistantEmpty => msg("assistant", json!([])),
+        Tok::AssistantEmptyText => msg("assistant", json!([{"type": "output_text", "text": ""}])),
         Tok::Developer => msg("developer", text("d")),
         Tok::System => msg("system", text("s")),
     }
@@ -254,9 +261,19 @@ fn gemini_valid(v: Value) -> Result<Value, String> {
 /// not): no content holds a `functionResponse` beside another part, and
 /// no two adjacent `user` contents both hold one, since the responses of
 /// a run of user messages go in one content. A model turn that adds no
-/// content (only unsigned thinking, say) must not split that run.
+/// content (only unsigned thinking, or only empty text, say) must not
+/// split that run, so no content holds an empty text part that is not a
+/// thought (G4: it is never sent).
 fn gemini_g1(v: Value) -> Result<Value, String> {
     let contents = v["contents"].as_array().cloned().unwrap_or_default();
+    let empty_text = |p: &Value| p["text"] == "" && p.get("thought").is_none();
+    if contents.iter().any(|c| {
+        c["parts"]
+            .as_array()
+            .is_some_and(|p| p.iter().any(empty_text))
+    }) {
+        return Err(format!("an empty text part: {v}"));
+    }
     let responses = |c: &Value| {
         c["parts"].as_array().map_or(0, |p| {
             p.iter()
@@ -523,6 +540,8 @@ enum ATok {
     Tr2,
     UText,
     AText,
+    /// An assistant `thinking` block with no signature.
+    AThinking,
     /// A user message with no blocks.
     UEmpty,
     /// A user message with string content (a text block when unsplit).
@@ -536,6 +555,7 @@ const A_ALPHABET: &[ATok] = &[
     ATok::Tr2,
     ATok::UText,
     ATok::AText,
+    ATok::AThinking,
     ATok::UEmpty,
     ATok::UString,
 ];
@@ -549,6 +569,7 @@ const A_COMMITTED: &[ATok] = &[
     ATok::Tr2,
     ATok::UText,
     ATok::AText,
+    ATok::AThinking,
     ATok::UEmpty,
 ];
 
@@ -580,6 +601,10 @@ fn anthropic_messages(seq: &[ATok], split: bool, image_at: Option<usize>) -> Vec
             ATok::Tr2 => ("user", Some(result("t2"))),
             ATok::UText | ATok::UString => ("user", Some(json!({"type": "text", "text": "u"}))),
             ATok::AText => ("assistant", Some(json!({"type": "text", "text": "a"}))),
+            ATok::AThinking => (
+                "assistant",
+                Some(json!({"type": "thinking", "thinking": "t"})),
+            ),
             ATok::UEmpty => ("user", None),
         };
         if split && matches!(t, ATok::UString) {
@@ -941,4 +966,141 @@ fn a_held_image_never_splits_a_chat_tool_run_across_a_dropped_turn() {
             }
         }
     }
+}
+
+/// G4: an assistant message holding only empty text between the results
+/// that answer one turn's calls adds no Gemini content, so the answer
+/// stays one content: `model[fc,fc] user[fr,fr]`. Before, the Gemini
+/// writer sent `model[{text: ""}]` there, which split the answer.
+#[test]
+fn an_empty_text_model_turn_never_splits_a_tool_answer_on_gemini() {
+    let store = ThoughtSignatureStore::new(64, None);
+    let seq = [
+        Tok::Fc1,
+        Tok::Fc2,
+        Tok::Fco1,
+        Tok::AssistantEmptyText,
+        Tok::Fco2,
+    ];
+    let items: Vec<Value> = seq.iter().map(|&t| item(t)).collect();
+    let g = gemini_ok(&items, &store)
+        .and_then(gemini_g1)
+        .unwrap_or_else(|e| panic!("{seq:?}: {e}"));
+    assert_eq!(gemini_shape(&g), ["model:fc,fc", "user:fr,fr"], "{g}");
+}
+
+/// The blocks of each message of Anthropic body `v` once the server
+/// merges consecutive same-role messages, by type.
+fn anthropic_merged_types(v: &Value) -> Vec<(String, Vec<String>)> {
+    let mut merged: Vec<(String, Vec<String>)> = Vec::new();
+    for m in v["messages"].as_array().into_iter().flatten() {
+        let role = m["role"].as_str().unwrap_or_default().to_string();
+        let types = m["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|b| b["type"].as_str().unwrap_or_default().to_string());
+        match merged.last_mut() {
+            Some((r, t)) if *r == role => t.extend(types),
+            _ => merged.push((role, types.collect())),
+        }
+    }
+    merged
+}
+
+/// G5: an Anthropic tool result's image is held past an assistant message
+/// whose every block is (unsigned) thinking when the next content is that
+/// run's tool results: `[tu1, tu2] [tr1+img] [thinking] [tr2]` reaches
+/// Anthropic as `[tr1, tr2, img]` once merged. Before, the image was placed
+/// at the thinking turn, which the writer drops: `[tr1, img, tr2]`.
+#[test]
+fn an_anthropic_tool_result_image_waits_past_a_thinking_only_turn() {
+    use ATok::*;
+    let seq = [Tu1, Tu2, Tr1, AThinking, Tr2];
+    let [anth, ..] = anthropic_client(anthropic_messages(&seq, true, Some(2)));
+    let v = anth.unwrap_or_else(|e| panic!("{e}"));
+    assert!(v.to_string().contains(LIFTED), "{v}");
+    let merged = anthropic_merged_types(&v);
+    assert_eq!(
+        merged.last().map(|(_, t)| t.as_slice()),
+        Some(&["tool_result", "tool_result", "image"].map(String::from)[..]),
+        "{v}"
+    );
+    // Unsplit (both calls in one assistant message, as chat needs), every
+    // wire keeps the image and the tool-call rule.
+    for r in anthropic_client(anthropic_messages(&seq, false, Some(2))) {
+        let v = r.unwrap_or_else(|e| panic!("{e}"));
+        assert!(v.to_string().contains(LIFTED), "{v}");
+    }
+}
+
+/// G5: an Anthropic tool result's image is held past an empty assistant
+/// message (`content: []`) as past a thinking-only one: `[tu1, tu2]
+/// [tr1+img] [assistant: []] [tr2]` reaches Anthropic as
+/// `[tr1, tr2, img]` once merged. Before, the image was placed at the
+/// empty turn, which the writer skips: `[tr1, img, tr2]`.
+#[test]
+fn an_anthropic_tool_result_image_waits_past_an_empty_assistant_turn() {
+    let tu = |id: &str| json!({"type": "tool_use", "id": id, "name": "f", "input": {}});
+    let tr1 = json!({"type": "tool_result", "tool_use_id": "t1", "content": [
+        {"type": "text", "text": "ok"},
+        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": LIFTED}}]});
+    let tr2 = json!({"type": "tool_result", "tool_use_id": "t2", "content": "ok"});
+    let tail = [
+        json!({"role": "user", "content": [tr1]}),
+        json!({"role": "assistant", "content": []}),
+        json!({"role": "user", "content": [tr2]}),
+    ];
+    let split: Vec<Value> = [
+        json!({"role": "assistant", "content": [tu("t1")]}),
+        json!({"role": "assistant", "content": [tu("t2")]}),
+    ]
+    .into_iter()
+    .chain(tail.iter().cloned())
+    .collect();
+    let [anth, ..] = anthropic_client(split);
+    let v = anth.unwrap_or_else(|e| panic!("{e}"));
+    assert!(v.to_string().contains(LIFTED), "{v}");
+    let merged = anthropic_merged_types(&v);
+    assert_eq!(
+        merged.last().map(|(_, t)| t.as_slice()),
+        Some(&["tool_result", "tool_result", "image"].map(String::from)[..]),
+        "{v}"
+    );
+    // Unsplit (both calls in one assistant message, as chat needs), every
+    // wire keeps the image and the tool-call rule.
+    let unsplit: Vec<Value> =
+        std::iter::once(json!({"role": "assistant", "content": [tu("t1"), tu("t2")]}))
+            .chain(tail.iter().cloned())
+            .collect();
+    for r in anthropic_client(unsplit) {
+        let v = r.unwrap_or_else(|e| panic!("{e}"));
+        assert!(v.to_string().contains(LIFTED), "{v}");
+    }
+}
+
+/// G5 guard (passes on base too): before a signed thinking turn followed
+/// by user text, the image still lands right after its tool result.
+#[test]
+fn guard_an_anthropic_tool_result_image_before_thinking_then_text_stays_put() {
+    let body = json!({"model": "m", "max_tokens": 10, "messages": [
+        {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "f", "input": {}}]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": [
+            {"type": "text", "text": "ok"},
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": LIFTED}}]}]},
+        {"role": "assistant", "content": [{"type": "thinking", "thinking": "t", "signature": "sig"}]},
+        {"role": "user", "content": [{"type": "text", "text": "u"}]}]});
+    let req = parse_request(ApiDialect::AnthropicMessages, &body).unwrap();
+    let v = build_request(ApiDialect::AnthropicMessages, &req, "claude-sonnet-4-5").unwrap();
+    let merged = anthropic_merged_types(&v);
+    assert_eq!(merged.len(), 4, "{v}");
+    assert_eq!(
+        merged[1],
+        (
+            "user".to_string(),
+            vec!["tool_result".into(), "image".into()]
+        ),
+        "{v}"
+    );
+    assert_eq!(merged[2].0, "assistant", "{v}");
 }
