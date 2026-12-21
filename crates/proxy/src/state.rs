@@ -469,6 +469,77 @@ impl EffortClampMemo {
     }
 }
 
+/// How long a Codex turn-state token stays bound to the account that issued it.
+pub const TURN_STATE_MEMO_TTL_SECS: i64 = 30 * 60;
+/// Most turn-state tokens remembered at once (the oldest is evicted first).
+pub const TURN_STATE_MEMO_MAX: usize = 4096;
+
+/// Which Codex HTTP OAuth account issued each `x-codex-turn-state` token the
+/// router handed to a client, so a client's echo is forwarded only to that
+/// account (a token is an upstream shard hint for that account alone).
+///
+/// Only SHA-256 digests of tokens are held, in memory: never persisted,
+/// logged, or written to SQLite or a ledger. Entries expire after
+/// [`TURN_STATE_MEMO_TTL_SECS`]; past [`TURN_STATE_MEMO_MAX`] the oldest goes.
+#[derive(Default)]
+pub struct TurnStateMemo {
+    /// Token digest -> (issuing account id, when it was recorded).
+    entries: parking_lot::Mutex<HashMap<String, (String, DateTime<Utc>)>>,
+}
+
+impl TurnStateMemo {
+    /// Remember that `account` issued `token` at `now`.
+    pub fn record(&self, token: &str, account: &str, now: DateTime<Utc>) {
+        let key = pill_router_core::storage::hash_token(token);
+        let mut g = self.entries.lock();
+        if !g.contains_key(&key) && g.len() >= TURN_STATE_MEMO_MAX {
+            let cutoff = now - ChronoDuration::seconds(TURN_STATE_MEMO_TTL_SECS);
+            g.retain(|_, (_, at)| *at > cutoff);
+            if g.len() >= TURN_STATE_MEMO_MAX
+                && let Some(k) = g
+                    .iter()
+                    .min_by_key(|(_, (_, at))| *at)
+                    .map(|(k, _)| k.clone())
+            {
+                g.remove(&k);
+            }
+        }
+        g.insert(key, (account.to_string(), now));
+    }
+
+    /// The account that issued `token`, if it is remembered and live at
+    /// `now` (an expired entry is dropped).
+    pub fn issuer(&self, token: &str, now: DateTime<Utc>) -> Option<String> {
+        let key = pill_router_core::storage::hash_token(token);
+        let mut g = self.entries.lock();
+        match g.get(&key) {
+            Some((acct, at)) if now - *at < ChronoDuration::seconds(TURN_STATE_MEMO_TTL_SECS) => {
+                Some(acct.clone())
+            }
+            Some(_) => {
+                g.remove(&key);
+                None
+            }
+            None => None,
+        }
+    }
+
+    /// Whether `token` was issued by `account` and is still live at `now`.
+    pub fn issued_by(&self, token: &str, account: &str, now: DateTime<Utc>) -> bool {
+        self.issuer(token, now).as_deref() == Some(account)
+    }
+
+    /// Tokens remembered (live or not yet swept).
+    pub fn len(&self) -> usize {
+        self.entries.lock().len()
+    }
+
+    /// Whether nothing is remembered.
+    pub fn is_empty(&self) -> bool {
+        self.entries.lock().is_empty()
+    }
+}
+
 /// Everything the data plane needs. Construct with [`ProxyDeps`].
 pub struct ProxyInner {
     pub config: ConfigStore,
@@ -492,6 +563,8 @@ pub struct ProxyInner {
     pub clock: SharedClock,
     /// Pairs whose HTTP OAuth was just refused with a terse 429 (see [`TerseOAuthMemo`]).
     pub terse_oauth_memo: TerseOAuthMemo,
+    /// Which Codex account issued each turn-state token (see [`TurnStateMemo`]).
+    pub turn_state_memo: TurnStateMemo,
     /// Reasoning efforts an upstream rejected and the effort it then
     /// served (see [`EffortClampMemo`]).
     pub effort_clamp_memo: EffortClampMemo,
@@ -600,6 +673,7 @@ impl ProxyState {
             inflight: InFlight::default(),
             clock: d.clock,
             terse_oauth_memo: TerseOAuthMemo::default(),
+            turn_state_memo: TurnStateMemo::default(),
             effort_clamp_memo: EffortClampMemo::default(),
             cache_prefixes: Default::default(),
             cache_diag_ring: Default::default(),
@@ -874,6 +948,31 @@ mod tests {
 
     fn t0() -> DateTime<Utc> {
         Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap()
+    }
+
+    #[test]
+    fn turn_state_memo_binds_a_token_to_its_issuer_with_ttl_and_bound() {
+        let m = TurnStateMemo::default();
+        assert!(!m.issued_by("tok-a", "a", t0()));
+        m.record("tok-a", "a", t0());
+        assert!(m.issued_by("tok-a", "a", t0()));
+        assert!(!m.issued_by("tok-a", "b", t0()));
+        assert!(!m.issued_by("tok-b", "a", t0()));
+        // Only the digest is held, never the token.
+        assert!(!m.entries.lock().contains_key("tok-a"));
+        let ttl = ChronoDuration::seconds(TURN_STATE_MEMO_TTL_SECS);
+        assert!(m.issued_by("tok-a", "a", t0() + ttl - ChronoDuration::seconds(1)));
+        assert!(!m.issued_by("tok-a", "a", t0() + ttl));
+        assert!(m.is_empty());
+        for i in 0..TURN_STATE_MEMO_MAX {
+            m.record(&format!("t{i}"), "a", t0() + ChronoDuration::milliseconds(i as i64));
+        }
+        let later = t0() + ChronoDuration::milliseconds(TURN_STATE_MEMO_MAX as i64);
+        m.record("newest", "b", later);
+        assert_eq!(m.len(), TURN_STATE_MEMO_MAX);
+        assert!(!m.issued_by("t0", "a", later));
+        assert!(m.issued_by("t1", "a", later));
+        assert!(m.issued_by("newest", "b", later));
     }
 
     #[test]

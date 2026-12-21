@@ -291,6 +291,15 @@ plane is open:
 export PILL_ROUTER_API_KEY='<api-key>'   # or pill-router when open
 ```
 
+### Cache affinity
+
+On a Codex account signed in with HTTP OAuth, the router forwards Codex's `originator`, `version`,
+`user-agent`, `session-id`, `session_id` and `x-codex-window-id` headers and its
+`x-codex-turn-state` token, so consecutive turns of one thread land on the same upstream shard and
+keep its prompt cache. No other client header is forwarded. A turn-state token goes back only to
+the account that issued it: after a failover the next account starts fresh. See
+[SPEC.md](../SPEC.md#codex-shard-affinity).
+
 ### Web search
 
 Codex 0.179+ calls the provider's `alpha/search` for web search only on the built-in `openai`

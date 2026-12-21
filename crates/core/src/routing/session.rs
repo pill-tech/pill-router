@@ -42,7 +42,7 @@ pub struct SessionKey {
 }
 
 /// Session headers checked in priority order.
-pub const SESSION_HEADERS: [&str; 8] = [
+pub const SESSION_HEADERS: [&str; 9] = [
     "x-session-id",
     "x-opencode-session",
     "x-claude-code-session-id",
@@ -51,6 +51,7 @@ pub const SESSION_HEADERS: [&str; 8] = [
     "x-anthropic-session-id",
     "x-session-affinity",
     "session-id",
+    "session_id",
 ];
 
 /// Body fields checked in priority order (`metadata.user_id` is a nested path).
@@ -533,6 +534,16 @@ mod tests {
             assert_eq!(k.value, format!("v-{name}"));
             assert_eq!(k.source, SessionKeySource::Header);
         }
+        // Codex's underscore spelling is a session key, after `session-id`.
+        let codex = |n: &str| (n == "session_id").then(|| "cx-1".to_string());
+        let k = extract_session_key(None, codex, None).unwrap();
+        assert_eq!((k.value.as_str(), k.field.as_str()), ("cx-1", "session_id"));
+        let both = |n: &str| match n {
+            "session-id" => Some("dash".to_string()),
+            "session_id" => Some("under".to_string()),
+            _ => None,
+        };
+        assert_eq!(extract_session_key(None, both, None).unwrap().field, "session-id");
         let thread = |n: &str| (n == "x-pill-thread-id").then(|| " thr-1 ".to_string());
         assert_eq!(
             extract_session_key(None, thread, None).unwrap().value,
