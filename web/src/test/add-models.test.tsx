@@ -1169,6 +1169,9 @@ describe("Add models on a small, short phone", () => {
     expect(list).toMatch(/flex: 0 1 280px;/)
     expect(list).toMatch(/min-height: 96px;/)
     expect(list).not.toMatch(/(^|[^-])\bheight:|calc\(/)
+    // Under a note (its line, plus the room Try again's 44px touch box needs) the floor gives 12px, so a 740x360
+    // screen still shows Add without scrolling.
+    expect(body.match(/\n  \.am:has\(\.am-note\) \.am-list \{([^}]*)\}/)![1]!.trim()).toBe("min-height: 84px;")
     // Nothing else in the dialog may shrink or grow, or the list would not be the part that gives.
     for (const part of [".am-top", ".am-failed", ".am-foot"]) expect(css.match(new RegExp(`\\n\\${part} \\{([^}]*)\\}`))![1]!).toMatch(/flex: none;/)
     // Short screens trade padding for rows.
@@ -1211,16 +1214,21 @@ describe("Add models on a small, short phone", () => {
     const { css, body } = mediaBody("(pointer: coarse) and (min-width: 641px)", ".am-chip")
     // The scroller's padding is paid back by its margin.
     expect(body.match(/\.am-filters \{([^}]*)\}/)![1]!).toMatch(/margin: -8px -4px;\s*padding: 8px 4px;/)
-    // Every other rule in the block is a hit box or a 44px target, except the note's 4px, which clears the chips'
-    // hit boxes (8px) and the retry link's (6px) in what is otherwise a 10px gap.
+    // Every other rule in the block is a hit box or a 44px target, except the note's margins, which hold Try again's
+    // 44px box: centred on its 18px line it reaches 13px each side, past the chips' 8px boxes in the 10px gap above
+    // and short of the list's top edge, 8px (the top block's padding) below.
     const sized = [...body.matchAll(/([^{}]+)\{([^{}]*)\}/g)]
       .filter(([, , decls = ""]) => /(^|[\s;])(margin|padding|height|min-height|border)[a-z-]*:/.test(decls))
       .map(([, sel = ""]) => sel.trim())
-    expect(sized).toEqual([".am-filters", ".am-note", ".am-mi"])
-    expect(body.match(/\.am-note \{([^}]*)\}/)![1]!.trim()).toBe("margin-top: 4px;")
+    expect(sized).toEqual([".am-filters", ".am-note", ".am .am-retry::after", ".am-mi"])
+    expect(body.match(/\.am-note \{([^}]*)\}/)![1]!.trim()).toBe("margin: 12px 0 6px;")
     expect(css.match(/\n\.am-top \{([^}]*)\}/)![1]!).toMatch(/gap: 10px;/)
-    expect(body).toMatch(/\n  \.am \.am-retry::after \{\s*inset: -6px -4px;/)
-    expect(8 + 6).toBeLessThanOrEqual(10 + Number(body.match(/\.am-note \{\s*margin-top: (\d+)px;/)![1]))
+    expect(css.match(/\n\.am-top \{([^}]*)\}/)![1]!).toMatch(/padding: 18px 24px 8px;/)
+    expect(css.match(/\n\.am-note \{([^}]*)\}/)![1]!).toMatch(/line-height: 18px;/)
+    expect(body).toMatch(/\n  \.am \.am-retry::after \{\s*inset: calc\(50% - 22px\) -4px auto;\s*height: 44px;\s*\}/)
+    const reach = (44 - 18) / 2
+    expect(8 + reach).toBeLessThan(10 + 12)
+    expect(reach).toBeLessThan(6 + 8)
     // The shrinking list absorbs that line, so short screens have no coarse-only block to keep in step.
     expect(css).not.toContain("@media (pointer: coarse) and (max-height: 560px) and (min-width: 641px)")
   })
@@ -1231,6 +1239,26 @@ describe("Add models on a small, short phone", () => {
     expect(menu).toMatch(/max-height: min\(360px, var\(--available-height, 360px\)\);/)
     expect(menu).toMatch(/overflow-y: auto;/)
     expect(menu).toMatch(/overscroll-behavior: contain;/)
+  })
+
+  test("Try again is a 44 px target on phones, clear of the chips above and the list's top edge below", () => {
+    const { css, body } = mediaBody("(max-width: 640px)", ".am-chip")
+    // A phone chip is its own 44 px box and the filter row's padding is paid back by its margin, so the 10 px gap
+    // plus the note's 4 px clears Try again's box (13 px past its 18 px line); 6 px plus the top block's 8 px
+    // bottom padding keep it off the list.
+    expect(body.match(/\.am-filters \{([^}]*)\}/)![1]!).toMatch(/margin: -4px -16px;\s*padding: 4px 16px;/)
+    expect(body.match(/\.am-top \{([^}]*)\}/)![1]!).toMatch(/padding: 10px 16px 8px;/)
+    expect(body.match(/\.am-note \{([^}]*)\}/)![1]!.trim()).toBe("margin: 4px 0 6px;")
+    expect(body).toMatch(
+      /\n  \.am \.am-retry::after \{\s*content: "";\s*position: absolute;\s*inset: calc\(50% - 22px\) -4px auto;\s*height: 44px;\s*\}/
+    )
+    const reach = (44 - 18) / 2
+    expect(reach).toBeLessThan(10 + 4)
+    expect(reach).toBeLessThan(6 + 8)
+    // The box hangs off the button itself, which never breaks across lines, so it is always one box.
+    const retry = css.match(/\n\.am \.am-retry \{([^}]*)\}/)![1]!
+    expect(retry).toMatch(/position: relative;/)
+    expect(retry).toMatch(/white-space: nowrap;/)
   })
 
   test("on phones every chip and menu trigger is itself a 44 px target", () => {
