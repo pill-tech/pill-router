@@ -1339,6 +1339,8 @@ dependencies = [
  "hex",
  "hmac",
  "http-body-util",
+ "hyper",
+ "hyper-util",
  "listenfd",
  "mime_guess",
  "parking_lot",

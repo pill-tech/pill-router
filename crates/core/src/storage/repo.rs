@@ -1186,7 +1186,7 @@ impl Database {
         source_id: &str,
         rows: &[DiscoveredModel],
     ) -> CoreResult<()> {
-        self.tx(|tx| {
+        self.tx_immediate(|tx| {
             let poll = DiscoveredOrigin::Poll.as_str();
             let own: Vec<DiscoveredModel> = rows
                 .iter()
@@ -1386,7 +1386,7 @@ impl Database {
         let scope = redemption_scope(grant_id, resets_left);
         let like = format!("{}\\_r%", escape_like(&scope));
         let now = ts(Utc::now());
-        let (kind, request_id) = self.tx(|t| {
+        let (kind, request_id) = self.tx_immediate(|t| {
             let redeemed: Option<String> = t
                 .query_row(
                     "SELECT request_id FROM redemptions WHERE grant_id=?1 AND status='redeemed'

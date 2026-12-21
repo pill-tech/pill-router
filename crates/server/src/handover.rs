@@ -5,22 +5,31 @@
 //! 2. The old process starts the binary at its configured path with the
 //!    listening socket as fd 3 (`LISTEN_FDS=1`) and a control channel (a
 //!    Unix socket pair) on its stdin.
-//! 3. The new process checks itself before anything changes (config, vault
-//!    key, harness binaries, no pending schema migration) and says `ready`.
+//! 3. The new process checks itself before anything changes (config, bind,
+//!    vault key, harness binaries, no pending schema migration) and says
+//!    `ready`.
 //! 4. The old process stops accepting (the socket stays open: new connects
-//!    queue in the kernel backlog), stops its background work, flushes,
-//!    releases the data-dir lock and says `released`.
-//! 5. The new process takes the lock, bootstraps, accepts on the inherited
-//!    socket and says `serving`. The old one drains its in-flight requests
-//!    and exits.
+//!    queue in the kernel backlog; open connections keep being served),
+//!    stops its background work, flushes, releases the data-dir lock and
+//!    says `released`.
+//! 5. The new process takes the lock and bootstraps, without accepting
+//!    yet, and says `prepared`.
+//! 6. Only while its deadline has not passed, the old process hands the
+//!    service manager's main PID to the new one (`MAINPID=`, confirmed with
+//!    `BARRIER=1`), starts draining (every response closes its connection)
+//!    and says `commit`. Otherwise it says `abort`.
+//! 7. On `commit` the new process accepts on the inherited socket, records
+//!    its PID and address, says `READY=1` to systemd and `serving` to the
+//!    old process, which drains its in-flight requests and exits.
 //!
-//! Any failure before `serving` rolls back: the new process is stopped and
-//! the old one takes its lock back, restarts its background work and
-//! accepts again.
+//! Before `commit` the new process exits on `abort`, a closed channel or
+//! `SIGTERM`, having accepted nothing and recorded nothing; the old one
+//! takes its lock back, rewrites its files, restarts its background work
+//! and accepts again.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -28,18 +37,28 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 /// Set in the new process to the old one's PID; its stdin is the control
 /// channel.
 pub const UPGRADE_FROM_ENV: &str = "PILL_ROUTER_UPGRADE_FROM";
-/// How long the new process has to reach `serving` unless asked otherwise.
+/// How long the new process has to be prepared unless asked otherwise.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
 /// Bounds on a requested timeout.
 pub const MIN_TIMEOUT_SECS: u64 = 5;
 pub const MAX_TIMEOUT_SECS: u64 = 3600;
+/// How long `pill-router upgrade` waits past its timeout for the answer
+/// (the old process's rollback: stop the new process, take the lock back).
+/// A request older than its timeout plus this is no longer waited on.
+pub const FOLLOW_GRACE: Duration = Duration::from_secs(30);
 /// Under `<data_dir>/private`: the running router's PID.
 pub const PID_FILE: &str = "router.pid";
-/// Under `<data_dir>/private`: the pending `upgrade` request.
-pub const REQUEST_FILE: &str = "upgrade.request";
 /// How long the old process keeps trying to take the lock back after a
 /// failed handover (the stopped new process may still be exiting).
 const RELOCK_FOR: Duration = Duration::from_secs(10);
+/// How long the old process waits for systemd to confirm the main PID moved.
+const BARRIER_WAIT: Duration = Duration::from_secs(5);
+/// Debug builds only: milliseconds a new process waits between `released`
+/// and its bootstrap (tests make a handover miss its deadline).
+pub const TEST_PREPARE_DELAY_ENV: &str = "PILL_ROUTER_TEST_PREPARE_DELAY_MS";
+/// Debug builds only: cgroup text read instead of `/proc/<pid>/cgroup`
+/// (tests run under whatever service runs the test runner).
+pub const TEST_CGROUP_ENV: &str = "PILL_ROUTER_TEST_CGROUP";
 
 /// Path of the PID file for `data_dir`.
 pub fn pid_path(data_dir: &Path) -> PathBuf {
@@ -48,11 +67,11 @@ pub fn pid_path(data_dir: &Path) -> PathBuf {
         .join(PID_FILE)
 }
 
-/// Path of the upgrade request file for `data_dir`.
-pub fn request_path(data_dir: &Path) -> PathBuf {
+/// Path of the request file `pill-router upgrade` writes for `nonce`.
+pub fn request_path(data_dir: &Path, nonce: &str) -> PathBuf {
     pill_router_core::layout::DataLayout::of(data_dir)
         .private
-        .join(REQUEST_FILE)
+        .join(format!("upgrade-{nonce}.request"))
 }
 
 /// Path of the status file `pill-router upgrade` waits on for `nonce`.
@@ -70,7 +89,7 @@ pub fn valid_nonce(nonce: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-/// What `pill-router upgrade` asks for.
+/// What `pill-router upgrade` asks for, one file per request.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Request {
     pub nonce: String,
@@ -82,15 +101,54 @@ impl Request {
         Duration::from_secs(self.timeout_secs.clamp(MIN_TIMEOUT_SECS, MAX_TIMEOUT_SECS))
     }
 
-    /// Take (read and remove) the pending request, if any. A missing,
-    /// unreadable or malformed one is `None` (the handover runs with the
-    /// defaults and reports to the log only).
-    pub fn take(data_dir: &Path) -> Option<Request> {
-        let path = request_path(data_dir);
-        let text = std::fs::read_to_string(&path).ok()?;
-        let _ = std::fs::remove_file(&path);
-        let req: Request = serde_json::from_str(&text).ok()?;
-        valid_nonce(&req.nonce).then_some(req)
+    /// Write this request where the router looks for it.
+    pub fn write(&self, data_dir: &Path) -> anyhow::Result<()> {
+        pill_router_core::layout::write_private_file(
+            &request_path(data_dir, &self.nonce),
+            &serde_json::to_vec(self)?,
+        )?;
+        Ok(())
+    }
+
+    /// Take (read and remove) every pending request, oldest first. A
+    /// malformed one, or one whose `upgrade` command has stopped waiting,
+    /// is dropped.
+    pub fn take_pending(data_dir: &Path) -> Vec<Request> {
+        let private = pill_router_core::layout::DataLayout::of(data_dir).private;
+        let Ok(entries) = std::fs::read_dir(&private) else {
+            return Vec::new();
+        };
+        let mut found: Vec<(SystemTime, Request)> = Vec::new();
+        for e in entries.flatten() {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            let Some(nonce) = name
+                .strip_prefix("upgrade-")
+                .and_then(|n| n.strip_suffix(".request"))
+            else {
+                continue;
+            };
+            if !valid_nonce(nonce) {
+                continue;
+            }
+            let path = e.path();
+            let modified = e
+                .metadata()
+                .and_then(|m| m.modified())
+                .unwrap_or(SystemTime::UNIX_EPOCH);
+            let text = std::fs::read_to_string(&path).ok();
+            let _ = std::fs::remove_file(&path);
+            let Some(req) = text.and_then(|t| serde_json::from_str::<Request>(&t).ok()) else {
+                continue;
+            };
+            let waited = modified.elapsed().unwrap_or_default();
+            if req.nonce != nonce || waited > req.timeout() + FOLLOW_GRACE {
+                continue;
+            }
+            found.push((modified, req));
+        }
+        found.sort_by_key(|(m, _)| *m);
+        found.into_iter().map(|(_, r)| r).collect()
     }
 }
 
@@ -104,6 +162,8 @@ pub enum Phase {
     Ready,
     /// The old process stopped accepting and let the lock go.
     Released,
+    /// The new process bootstrapped and waits for `commit`.
+    Prepared,
     /// The new process accepts connections. Done.
     Serving,
     /// The handover failed; the old process serves on.
@@ -133,6 +193,8 @@ pub struct Status {
     pub ready_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub released_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prepared_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub serving_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -190,8 +252,15 @@ impl StatusWriter {
     }
 }
 
-/// Remove upgrade status files older than a day (left by an `upgrade`
-/// command that was interrupted before it read its answer).
+/// Answer every pending request: refused, because one already runs.
+pub fn refuse_pending(data_dir: &Path) {
+    for r in Request::take_pending(data_dir) {
+        StatusWriter::new(data_dir, Some(&r)).refuse("an upgrade is already running");
+    }
+}
+
+/// Remove upgrade status and request files older than a day (left by an
+/// `upgrade` command that was interrupted before it read its answer).
 pub fn sweep_stale_status_files(data_dir: &Path) {
     let private = pill_router_core::layout::DataLayout::of(data_dir).private;
     let Ok(entries) = std::fs::read_dir(&private) else {
@@ -201,7 +270,9 @@ pub fn sweep_stale_status_files(data_dir: &Path) {
     for e in entries.flatten() {
         let name = e.file_name();
         let name = name.to_string_lossy();
-        if !(name.starts_with("upgrade-") && name.ends_with(".status")) {
+        if !(name.starts_with("upgrade-")
+            && (name.ends_with(".status") || name.ends_with(".request")))
+        {
             continue;
         }
         let old = e
@@ -214,6 +285,39 @@ pub fn sweep_stale_status_files(data_dir: &Path) {
             let _ = std::fs::remove_file(e.path());
         }
     }
+}
+
+/// `/proc/<pid>/cgroup` (this process's with `None`). Debug builds take
+/// [`TEST_CGROUP_ENV`] instead when it is set.
+pub fn read_cgroup(pid: Option<u32>) -> Option<String> {
+    #[cfg(debug_assertions)]
+    if let Some(v) = std::env::var_os(TEST_CGROUP_ENV) {
+        return Some(v.to_string_lossy().into_owned());
+    }
+    let path = match pid {
+        Some(p) => format!("/proc/{p}/cgroup"),
+        None => "/proc/self/cgroup".to_string(),
+    };
+    std::fs::read_to_string(path).ok()
+}
+
+/// `(unit, is a user unit)` from `/proc/<pid>/cgroup` text: the systemd
+/// service the process runs in, if any.
+pub fn unit_from_cgroup(text: &str) -> Option<(String, bool)> {
+    // cgroup v2 (`0::/path`), else the systemd v1 hierarchy.
+    let path = text
+        .lines()
+        .find_map(|l| l.strip_prefix("0::"))
+        .or_else(|| {
+            text.lines()
+                .find_map(|l| l.split_once(":name=systemd:").map(|(_, p)| p))
+        })?;
+    let user = path.contains("/user@");
+    let unit = path
+        .split('/')
+        .rev()
+        .find(|seg| seg.ends_with(".service") && !seg.starts_with("user@"))?;
+    Some((unit.to_string(), user))
 }
 
 /// How this process is supervised, as far as a hot swap cares.
@@ -230,33 +334,76 @@ pub enum Supervisor {
     Container,
 }
 
+/// What [`Supervisor::decide`] looks at.
+#[derive(Debug, Clone, Default)]
+pub struct SupervisorFacts {
+    pub pid: u32,
+    pub ppid: Option<u32>,
+    pub in_container: bool,
+    pub notify_socket: bool,
+    pub invocation_id: bool,
+    pub systemd_exec_pid: Option<String>,
+    pub xpc_service_name: Option<String>,
+    /// `/proc/self/cgroup`.
+    pub cgroup: Option<String>,
+}
+
 impl Supervisor {
-    /// Look at this process's environment. Everything looked at is
-    /// inherited by a process a handover starts, so each generation sees the
-    /// same supervisor.
+    /// Look at this process. Everything looked at is inherited by a process
+    /// a handover starts, so each generation sees the same supervisor.
     pub fn detect() -> Supervisor {
-        let env = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty());
-        let pid = std::process::id();
+        let env = |k: &str| {
+            std::env::var_os(k)
+                .filter(|v| !v.is_empty())
+                .map(|v| v.to_string_lossy().into_owned())
+        };
         #[cfg(unix)]
         let ppid = rustix::process::getppid().map(|p| p.as_raw_nonzero().get() as u32);
         #[cfg(not(unix))]
         let ppid: Option<u32> = None;
-        let in_container =
-            Path::new("/.dockerenv").exists() || Path::new("/run/.containerenv").exists();
-        // The container's main process, or the one an init shim (`--init`)
-        // started: either way the container ends with the old process.
-        if pid == 1 || (in_container && ppid == Some(1)) {
+        Supervisor::decide(&SupervisorFacts {
+            pid: std::process::id(),
+            ppid,
+            in_container: Path::new("/.dockerenv").exists()
+                || Path::new("/run/.containerenv").exists(),
+            notify_socket: env("NOTIFY_SOCKET").is_some(),
+            invocation_id: env("INVOCATION_ID").is_some(),
+            systemd_exec_pid: env("SYSTEMD_EXEC_PID"),
+            xpc_service_name: env("XPC_SERVICE_NAME"),
+            cgroup: read_cgroup(None),
+        })
+    }
+
+    /// The supervisor `facts` describe. When unsure it leans to a
+    /// supervisor that refuses: a refused swap is safe, a wrongly allowed
+    /// one ends in an outage.
+    pub fn decide(f: &SupervisorFacts) -> Supervisor {
+        // The container's main process: the container ends with it.
+        if f.pid == 1 {
             return Supervisor::Container;
         }
-        if env("NOTIFY_SOCKET").is_some() {
+        // systemd (also systemd as a container's init) follows the main PID
+        // of a `Type=notify` unit.
+        if f.notify_socket {
             return Supervisor::Systemd { notify: true };
+        }
+        // In a systemd service without a notify socket: a unit systemd
+        // would stop when its main process exits (also user units and
+        // systemd < 248, which sets no `SYSTEMD_EXEC_PID`).
+        if f.cgroup.as_deref().and_then(unit_from_cgroup).is_some() {
+            return Supervisor::Systemd { notify: false };
+        }
+        // Started by a container's init shim (`--init`): the container ends
+        // with the old process.
+        if f.in_container && f.ppid == Some(1) {
+            return Supervisor::Container;
         }
         // `INVOCATION_ID` alone also reaches shells a desktop's services
         // start: only the process systemd itself started counts.
-        if env("INVOCATION_ID").is_some() {
-            let main = match env("SYSTEMD_EXEC_PID") {
-                Some(v) => v.to_str().and_then(|v| v.parse::<u32>().ok()) == Some(pid),
-                None => ppid == Some(1),
+        if f.invocation_id {
+            let main = match &f.systemd_exec_pid {
+                Some(v) => v.parse::<u32>().ok() == Some(f.pid),
+                None => f.ppid == Some(1),
             };
             if main {
                 return Supervisor::Systemd { notify: false };
@@ -264,10 +411,10 @@ impl Supervisor {
         }
         // launchd names the job; terminal sessions carry `0` or an
         // `application.*` name.
-        if env("XPC_SERVICE_NAME").is_some_and(|v| {
-            let v = v.to_string_lossy();
-            v != "0" && !v.starts_with("application.")
-        }) {
+        if f.xpc_service_name
+            .as_deref()
+            .is_some_and(|v| v != "0" && !v.starts_with("application."))
+        {
             return Supervisor::Launchd;
         }
         Supervisor::None
@@ -278,7 +425,7 @@ impl Supervisor {
         match self {
             Supervisor::None | Supervisor::Systemd { notify: true } => None,
             Supervisor::Systemd { notify: false } => Some(
-                "the systemd unit is not Type=notify, so systemd would stop the new process when the old one exits; reinstall the unit with `pill-router service install` (or add Type=notify and NotifyAccess=all), or run `pill-router upgrade --hard`",
+                "the router runs in a systemd service without a notify socket (not Type=notify, or a systemd too old to say), so systemd would stop the new process when the old one exits; reinstall the unit with `pill-router service install` (or add Type=notify and NotifyAccess=all), or run `pill-router upgrade --hard`",
             ),
             Supervisor::Launchd => Some(
                 "hot swap is not supported under launchd (it restarts the job when the old process exits); run `pill-router upgrade --hard`",
@@ -336,6 +483,95 @@ fn send_notify(path: &std::ffi::OsStr, state: &str) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Wait (up to `timeout`) until systemd has processed every notification
+/// this process sent before (`BARRIER=1` with a pipe it closes once done).
+/// `true` once confirmed, or without a notify socket.
+pub async fn sd_notify_barrier(timeout: Duration) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let Some(path) = std::env::var_os("NOTIFY_SOCKET").filter(|v| !v.is_empty()) else {
+            return true;
+        };
+        let read = match send_barrier(&path) {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::warn!(error = %e, "could not send systemd a barrier");
+                return false;
+            }
+        };
+        match wait_closed(read, timeout).await {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::warn!(error = %e, "systemd did not confirm the barrier");
+                false
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = timeout;
+        true
+    }
+}
+
+/// Send `BARRIER=1` with the write end of a new pipe; the read end sees EOF
+/// once systemd (or whoever reads the socket) has let the write end go.
+#[cfg(target_os = "linux")]
+fn send_barrier(path: &std::ffi::OsStr) -> std::io::Result<std::os::fd::OwnedFd> {
+    use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags, SocketAddrUnix};
+    use std::mem::MaybeUninit;
+    use std::os::fd::AsFd;
+    use std::os::unix::ffi::OsStrExt;
+    let (read, write) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC)?;
+    let sock = std::os::unix::net::UnixDatagram::unbound()?;
+    let addr = match path.as_bytes().strip_prefix(b"@") {
+        Some(name) => SocketAddrUnix::new_abstract_name(name)?,
+        None => SocketAddrUnix::new(path)?,
+    };
+    {
+        let fds = [write.as_fd()];
+        let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+        let mut control = SendAncillaryBuffer::new(&mut space);
+        if !control.push(SendAncillaryMessage::ScmRights(&fds)) {
+            return Err(std::io::Error::other("no room for the barrier descriptor"));
+        }
+        rustix::net::sendmsg_addr(
+            &sock,
+            &addr,
+            &[std::io::IoSlice::new(b"BARRIER=1")],
+            &mut control,
+            SendFlags::empty(),
+        )?;
+    }
+    drop(write);
+    Ok(read)
+}
+
+#[cfg(target_os = "linux")]
+async fn wait_closed(read: std::os::fd::OwnedFd, timeout: Duration) -> std::io::Result<()> {
+    use tokio::io::AsyncReadExt;
+    let mut rx = tokio::net::unix::pipe::Receiver::from_owned_fd(read)?;
+    let mut buf = [0u8; 16];
+    tokio::time::timeout(timeout, async {
+        while rx.read(&mut buf).await? > 0 {}
+        Ok::<_, std::io::Error>(())
+    })
+    .await
+    .map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("no answer within {} s", timeout.as_secs()),
+        )
+    })?
+}
+
+/// Make `pid` the service manager's main process and wait until systemd
+/// has taken it (no-op without systemd).
+pub async fn hand_main_pid(pid: u32) {
+    sd_notify(&format!("MAINPID={pid}"));
+    sd_notify_barrier(BARRIER_WAIT).await;
+}
+
 /// How to start this binary again: the path it was started by (the
 /// service's `ExecStart` path, not `/proc/self/exe`, which still names the
 /// replaced file) and the same arguments.
@@ -387,8 +623,17 @@ pub fn resolve_program(
 /// One message on the control channel (one line each).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Msg {
+    /// New → old: checks passed.
     Ready,
+    /// Old → new: not accepting, lock released.
     Released,
+    /// New → old: bootstrapped, waiting for `commit`.
+    Prepared,
+    /// Old → new: go ahead (the main PID is yours).
+    Commit,
+    /// Old → new: give up and exit.
+    Abort,
+    /// New → old: accepting.
     Serving,
     Error(String),
 }
@@ -398,6 +643,9 @@ impl Msg {
         match self {
             Msg::Ready => "ready\n".into(),
             Msg::Released => "released\n".into(),
+            Msg::Prepared => "prepared\n".into(),
+            Msg::Commit => "commit\n".into(),
+            Msg::Abort => "abort\n".into(),
             Msg::Serving => "serving\n".into(),
             // One line: the text may not carry its own newlines.
             Msg::Error(e) => format!("error {}\n", e.replace(['\n', '\r'], " ")),
@@ -409,6 +657,9 @@ impl Msg {
         match line {
             "ready" => Some(Msg::Ready),
             "released" => Some(Msg::Released),
+            "prepared" => Some(Msg::Prepared),
+            "commit" => Some(Msg::Commit),
+            "abort" => Some(Msg::Abort),
             "serving" => Some(Msg::Serving),
             _ => line
                 .strip_prefix("error ")
@@ -506,11 +757,23 @@ impl Incoming {
     }
 
     /// Say `ready` and wait until the old process has let the data-dir lock
-    /// go. Fails when it goes away or says anything else.
+    /// go. Fails when it aborts, goes away or says anything else.
     pub async fn ready_then_wait_released(&mut self) -> anyhow::Result<()> {
         self.control.send(&Msg::Ready).await?;
+        self.expect(Msg::Released).await
+    }
+
+    /// Say `prepared` and wait for `commit`: only then may this process
+    /// accept, record its files and tell systemd it is ready.
+    pub async fn prepared_then_wait_commit(&mut self) -> anyhow::Result<()> {
+        self.control.send(&Msg::Prepared).await?;
+        self.expect(Msg::Commit).await
+    }
+
+    async fn expect(&mut self, want: Msg) -> anyhow::Result<()> {
         match self.control.recv().await? {
-            Some(Msg::Released) => Ok(()),
+            Some(m) if m == want => Ok(()),
+            Some(Msg::Abort) => anyhow::bail!("the old process aborted the upgrade"),
             Some(Msg::Error(e)) => anyhow::bail!("the old process aborted the upgrade: {e}"),
             Some(other) => anyhow::bail!("unexpected handover message {other:?}"),
             None => anyhow::bail!("the old process closed the handover channel"),
@@ -524,6 +787,19 @@ impl Incoming {
     }
 }
 
+/// Debug builds only: wait [`TEST_PREPARE_DELAY_ENV`] milliseconds (tests
+/// make a handover miss its deadline between `released` and `prepared`).
+pub async fn test_prepare_delay() {
+    #[cfg(debug_assertions)]
+    if let Some(ms) = std::env::var(TEST_PREPARE_DELAY_ENV)
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+    {
+        tracing::warn!(ms, "test hook: holding the bootstrap");
+        tokio::time::sleep(Duration::from_millis(ms)).await;
+    }
+}
+
 /// The new process as the old one sees it.
 pub trait NewProcess {
     /// Resolves when it has exited, describing how.
@@ -534,12 +810,21 @@ pub trait NewProcess {
 
 /// What the old process does at each turn of a handover.
 pub trait Handover {
-    /// Stop accepting (the socket stays open), stop background work, flush,
-    /// release the data-dir lock.
+    /// Stop accepting (the socket stays open; open connections are still
+    /// served), stop background work, flush, release the data-dir lock.
     fn release(&mut self) -> impl std::future::Future<Output = ()> + Send;
-    /// Undo [`Handover::release`] after a failure: take the lock back,
-    /// restart background work, accept again.
-    fn resume(&mut self) -> impl std::future::Future<Output = ()> + Send;
+    /// The new process is prepared: hand it the service manager's main PID
+    /// and start draining (responses close their connections).
+    fn commit(&mut self, new_pid: u32) -> impl std::future::Future<Output = ()> + Send;
+    /// Undo [`Handover::release`] (and [`Handover::commit`] when
+    /// `committed`) after a failure: take the lock back and rewrite this
+    /// process's files; unless `stopping` (a shutdown follows), restart
+    /// background work and accept again.
+    fn resume(
+        &mut self,
+        committed: bool,
+        stopping: bool,
+    ) -> impl std::future::Future<Output = ()> + Send;
 }
 
 /// How a handover ended for the old process.
@@ -547,14 +832,20 @@ pub trait Handover {
 pub enum Outcome {
     /// The new process serves; the old one drains and exits.
     Serving,
-    /// The old process serves on.
-    Failed { error: String, released: bool },
+    /// The old process serves on (or shuts down, when `stopping`).
+    Failed {
+        error: String,
+        released: bool,
+        committed: bool,
+        stopping: bool,
+    },
 }
 
-/// Run the old process's side of a handover until `serving` or a failure,
-/// within `timeout` of the start. Each phase is logged and passed to
-/// `status`. On a failure the new process is stopped (and has exited)
-/// before the old one resumes.
+/// Run the old process's side of a handover until `serving` or a failure.
+/// The new process must be prepared within `timeout` of the start; `stop`
+/// turning true (a SIGTERM) before `commit` aborts. Each phase is logged
+/// and passed to `status`. On a failure the new process is stopped (and has
+/// exited) before the old one resumes.
 #[cfg(unix)]
 pub async fn coordinate<P: NewProcess, H: Handover>(
     control: &mut Control,
@@ -563,17 +854,32 @@ pub async fn coordinate<P: NewProcess, H: Handover>(
     hooks: &mut H,
     timeout: Duration,
     status: &mut StatusWriter,
+    stop: &mut tokio::sync::watch::Receiver<bool>,
 ) -> Outcome {
     let start = Instant::now();
     let deadline = tokio::time::Instant::now() + timeout;
     let ms = |since: Instant| since.elapsed().as_millis() as u64;
     let old_pid = std::process::id();
+    let fail = Failure {
+        child_pid,
+        start,
+        stop: stop.clone(),
+    };
 
     // a. The new process checks itself.
-    let waited = wait_for(control, child, deadline, Msg::Ready, "ready", timeout).await;
+    let waited = wait_for(
+        control,
+        child,
+        Some((deadline, timeout)),
+        Some(&mut *stop),
+        Msg::Ready,
+        "ready",
+    )
+    .await;
     if let Err(error) = waited {
+        let _ = control.send(&Msg::Abort).await;
         child.stop().await;
-        return failed(status, error, false);
+        return fail.outcome(status, error, false, false);
     }
     let ready_ms = ms(start);
     tracing::info!(
@@ -591,11 +897,12 @@ pub async fn coordinate<P: NewProcess, H: Handover>(
     hooks.release().await;
     if let Err(e) = control.send(&Msg::Released).await {
         child.stop().await;
-        hooks.resume().await;
-        return failed(
+        hooks.resume(false, fail.stopping()).await;
+        return fail.outcome(
             status,
             format!("could not reach the new process: {e}"),
             true,
+            false,
         );
     }
     let released_ms = ms(start);
@@ -611,19 +918,72 @@ pub async fn coordinate<P: NewProcess, H: Handover>(
         s.released_ms = Some(released_ms);
     });
 
-    // c. The new process takes over.
-    let waited = wait_for(control, child, deadline, Msg::Serving, "serving", timeout).await;
+    // c. The new process bootstraps; it commits only within the deadline
+    //    and while no stop was asked for.
+    let mut waited = wait_for(
+        control,
+        child,
+        Some((deadline, timeout)),
+        Some(&mut *stop),
+        Msg::Prepared,
+        "prepared",
+    )
+    .await;
+    if waited.is_ok() {
+        if fail.stopping() {
+            waited = Err(STOPPING.to_string());
+        } else if tokio::time::Instant::now() >= deadline {
+            waited = Err(format!(
+                "the new process was not prepared within {} s",
+                timeout.as_secs()
+            ));
+        }
+    }
+    if let Err(error) = waited {
+        let _ = control.send(&Msg::Abort).await;
+        child.stop().await;
+        hooks.resume(false, fail.stopping()).await;
+        return fail.outcome(status, error, true, false);
+    }
+    let prepared_ms = ms(start);
+    tracing::info!(
+        old_pid,
+        new_pid = child_pid,
+        ms = prepared_ms,
+        phase_ms = prepared_ms - released_ms,
+        "upgrade: child prepared; committing"
+    );
+    status.update(|s| {
+        s.phase = Some(Phase::Prepared);
+        s.prepared_ms = Some(prepared_ms);
+    });
+
+    // d. Commit: the main PID moves first, then the new process may go.
+    hooks.commit(child_pid).await;
+    if let Err(e) = control.send(&Msg::Commit).await {
+        child.stop().await;
+        hooks.resume(true, fail.stopping()).await;
+        return fail.outcome(
+            status,
+            format!("could not reach the new process: {e}"),
+            true,
+            true,
+        );
+    }
+
+    // e. Past the commit nothing aborts: it serves, or it died.
+    let waited = wait_for(control, child, None, None, Msg::Serving, "serving").await;
     if let Err(error) = waited {
         child.stop().await;
-        hooks.resume().await;
-        return failed(status, error, true);
+        hooks.resume(true, fail.stopping()).await;
+        return fail.outcome(status, error, true, true);
     }
     let serving_ms = ms(start);
     tracing::info!(
         old_pid,
         new_pid = child_pid,
         ms = serving_ms,
-        phase_ms = serving_ms - released_ms,
+        phase_ms = serving_ms - prepared_ms,
         ready_to_serving_ms = serving_ms - ready_ms,
         "upgrade: serving"
     );
@@ -635,28 +995,81 @@ pub async fn coordinate<P: NewProcess, H: Handover>(
 }
 
 #[cfg(unix)]
-fn failed(status: &mut StatusWriter, error: String, released: bool) -> Outcome {
-    tracing::warn!(
-        old_pid = std::process::id(),
-        error = %error,
-        "upgrade: rolled back; this process keeps serving"
-    );
-    status.update(|s| {
-        s.phase = Some(Phase::Failed);
-        s.error = Some(error.clone());
-    });
-    Outcome::Failed { error, released }
+const STOPPING: &str = "the router was asked to stop during the upgrade";
+
+/// What a failed handover reports.
+#[cfg(unix)]
+struct Failure {
+    child_pid: u32,
+    start: Instant,
+    stop: tokio::sync::watch::Receiver<bool>,
+}
+
+#[cfg(unix)]
+impl Failure {
+    fn stopping(&self) -> bool {
+        *self.stop.borrow()
+    }
+
+    fn outcome(
+        &self,
+        status: &mut StatusWriter,
+        error: String,
+        released: bool,
+        committed: bool,
+    ) -> Outcome {
+        let stopping = self.stopping();
+        tracing::warn!(
+            old_pid = std::process::id(),
+            new_pid = self.child_pid,
+            ms = self.start.elapsed().as_millis() as u64,
+            released,
+            committed,
+            error = %error,
+            "upgrade: rolled back; {}",
+            if stopping {
+                "this process shuts down as asked"
+            } else {
+                "this process keeps serving"
+            }
+        );
+        status.update(|s| {
+            s.phase = Some(Phase::Failed);
+            s.error = Some(error.clone());
+        });
+        Outcome::Failed {
+            error,
+            released,
+            committed,
+            stopping,
+        }
+    }
 }
 
 #[cfg(unix)]
 async fn wait_for<P: NewProcess>(
     control: &mut Control,
     child: &mut P,
-    deadline: tokio::time::Instant,
+    deadline: Option<(tokio::time::Instant, Duration)>,
+    stop: Option<&mut tokio::sync::watch::Receiver<bool>>,
     want: Msg,
     what: &str,
-    timeout: Duration,
 ) -> Result<(), String> {
+    let timed_out = async {
+        match deadline {
+            Some((at, _)) => tokio::time::sleep_until(at).await,
+            None => std::future::pending().await,
+        }
+    };
+    let stopped = async {
+        // A dropped sender never asks.
+        if let Some(s) = stop
+            && s.wait_for(|v| *v).await.is_ok()
+        {
+            return;
+        }
+        std::future::pending::<()>().await
+    };
     tokio::select! {
         // A message already sent wins over the exit that follows it.
         biased;
@@ -673,9 +1086,10 @@ async fn wait_for<P: NewProcess>(
             }
         },
         how = child.exited() => Err(format!("the new process exited before it was {what}: {how}")),
-        _ = tokio::time::sleep_until(deadline) => Err(format!(
+        _ = stopped => Err(STOPPING.to_string()),
+        _ = timed_out => Err(format!(
             "the new process was not {what} within {} s",
-            timeout.as_secs()
+            deadline.map(|(_, t)| t.as_secs()).unwrap_or_default()
         )),
     }
 }
@@ -756,21 +1170,55 @@ pub fn spawn(plan: &ExecPlan, listener: &tokio::net::TcpListener) -> anyhow::Res
     })
 }
 
-/// The listening socket this process was handed (`LISTEN_FDS`: a handover,
-/// or systemd socket activation), if any.
-pub fn inherited_listener() -> anyhow::Result<Option<tokio::net::TcpListener>> {
+/// The listening socket this process was handed, if any. Call it before
+/// any thread starts: taking it edits the environment. `LISTEN_FDS` counts
+/// only from a hot-swap upgrade ([`UPGRADE_FROM_ENV`] set) or systemd
+/// socket activation (`LISTEN_PID` is this process); a stray one is
+/// ignored.
+pub fn take_inherited_listener() -> anyhow::Result<Option<std::net::TcpListener>> {
+    let var = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty());
+    if var("LISTEN_FDS").is_none() {
+        return Ok(None);
+    }
+    let upgrade = var(UPGRADE_FROM_ENV).is_some();
+    let ours = var("LISTEN_PID")
+        .and_then(|v| v.to_str().and_then(|s| s.trim().parse::<u32>().ok()))
+        == Some(std::process::id());
+    if !upgrade && !ours {
+        tracing::warn!(
+            "ignoring LISTEN_FDS: it comes neither from an upgrade nor with this process's LISTEN_PID"
+        );
+        return Ok(None);
+    }
     let mut fds = listenfd::ListenFd::from_env();
     if fds.len() == 0 {
         return Ok(None);
     }
-    let Some(l) = fds
-        .take_tcp_listener(0)
-        .map_err(|e| anyhow::anyhow!("inherited socket: {e}"))?
-    else {
-        return Ok(None);
-    };
+    fds.take_tcp_listener(0)
+        .map_err(|e| anyhow::anyhow!("inherited socket: {e}"))
+}
+
+/// A taken listener, ready for the runtime.
+pub fn into_tokio(l: std::net::TcpListener) -> anyhow::Result<tokio::net::TcpListener> {
     l.set_nonblocking(true)?;
-    Ok(Some(tokio::net::TcpListener::from_std(l)?))
+    Ok(tokio::net::TcpListener::from_std(l)?)
+}
+
+/// Why `want` (the configured or `--bind` address) differs from `served`,
+/// the socket a hot swap keeps, if it does. Port `0` matches any port.
+pub async fn bind_mismatch(want: &str, served: std::net::SocketAddr) -> Option<String> {
+    let addrs: Vec<std::net::SocketAddr> = match tokio::net::lookup_host(want).await {
+        Ok(a) => a.collect(),
+        Err(e) => return Some(format!("cannot resolve the bind address {want}: {e}")),
+    };
+    let same = addrs
+        .iter()
+        .any(|a| a.ip() == served.ip() && (a.port() == 0 || a.port() == served.port()));
+    (!same).then(|| {
+        format!(
+            "the config binds {want}, but the running router listens on {served}; a hot swap keeps that socket, so a bind change needs `pill-router upgrade --hard`"
+        )
+    })
 }
 
 /// Take the data-dir lock back after a failed handover, retrying while the
@@ -805,6 +1253,9 @@ mod tests {
         for m in [
             Msg::Ready,
             Msg::Released,
+            Msg::Prepared,
+            Msg::Commit,
+            Msg::Abort,
             Msg::Serving,
             Msg::Error("bad\nconfig".into()),
         ] {
@@ -846,7 +1297,6 @@ mod tests {
         );
         let bin = dir.path().join("pill-router");
         std::fs::write(&bin, "").unwrap();
-        #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -859,41 +1309,97 @@ mod tests {
         assert!(resolve_program(Path::new("nope-not-here"), Some(&path), cwd).is_err());
     }
 
+    fn private(dir: &Path) -> PathBuf {
+        let p = dir.join("private");
+        std::fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    fn nonce() -> String {
+        uuid::Uuid::new_v4().simple().to_string()
+    }
+
+    /// Each `upgrade` command has its own request file: concurrent ones
+    /// never overwrite each other, the oldest is served first, and the rest
+    /// are answered.
     #[test]
-    fn requests_are_taken_once_and_timeouts_clamped() {
+    fn requests_are_per_nonce_taken_once_oldest_first() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(dir.path().join("private")).unwrap();
-        assert_eq!(Request::take(dir.path()), None);
-        let nonce = uuid::Uuid::new_v4().simple().to_string();
-        let req = Request {
-            nonce: nonce.clone(),
+        let private = private(dir.path());
+        assert!(Request::take_pending(dir.path()).is_empty());
+        let first = Request {
+            nonce: nonce(),
             timeout_secs: 1,
         };
-        std::fs::write(request_path(dir.path()), serde_json::to_vec(&req).unwrap()).unwrap();
-        let got = Request::take(dir.path()).unwrap();
-        assert_eq!(got, req);
-        assert_eq!(got.timeout(), Duration::from_secs(MIN_TIMEOUT_SECS));
-        assert_eq!(Request::take(dir.path()), None, "taken once");
-        // A nonce that is not a plain name is never used for a path.
+        first.write(dir.path()).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        let second = Request {
+            nonce: nonce(),
+            timeout_secs: 60,
+        };
+        second.write(dir.path()).unwrap();
+        // A file whose body names another nonce, or a file name that is
+        // not a nonce, is never used.
         std::fs::write(
-            request_path(dir.path()),
-            r#"{"nonce":"../x","timeout_secs":60}"#,
+            private.join("upgrade-x.request"),
+            r#"{"nonce":"x","timeout_secs":60}"#,
         )
         .unwrap();
-        assert_eq!(Request::take(dir.path()), None);
+        let other = nonce();
+        std::fs::write(
+            request_path(dir.path(), &other),
+            format!(r#"{{"nonce":"{}","timeout_secs":60}}"#, nonce()),
+        )
+        .unwrap();
 
+        let got = Request::take_pending(dir.path());
+        assert_eq!(got, vec![first.clone(), second.clone()]);
+        assert_eq!(got[0].timeout(), Duration::from_secs(MIN_TIMEOUT_SECS));
+        assert!(Request::take_pending(dir.path()).is_empty(), "taken once");
+
+        // A request its command stopped waiting for is dropped.
+        let stale = Request {
+            nonce: nonce(),
+            timeout_secs: 5,
+        };
+        stale.write(dir.path()).unwrap();
+        let old = SystemTime::now() - Duration::from_secs(120);
+        std::fs::File::options()
+            .write(true)
+            .open(request_path(dir.path(), &stale.nonce))
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        assert!(Request::take_pending(dir.path()).is_empty());
+
+        // Refusing answers each pending request in its own status file.
+        first.write(dir.path()).unwrap();
+        second.write(dir.path()).unwrap();
+        refuse_pending(dir.path());
+        for r in [&first, &second] {
+            let s = Status::read(dir.path(), &r.nonce).unwrap();
+            assert_eq!(s.phase, Some(Phase::Refused));
+            assert!(s.error.unwrap().contains("already running"));
+        }
+        assert!(Request::take_pending(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn status_is_written_only_for_a_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let private = private(dir.path());
+        let req = Request {
+            nonce: nonce(),
+            timeout_secs: 60,
+        };
         let mut w = StatusWriter::new(dir.path(), Some(&req));
         w.update(|s| s.phase = Some(Phase::Spawned));
-        let s = Status::read(dir.path(), &nonce).unwrap();
+        let s = Status::read(dir.path(), &req.nonce).unwrap();
         assert_eq!(s.phase, Some(Phase::Spawned));
         assert_eq!(s.old_pid, std::process::id());
-        // Without a request, nothing is written.
         let mut quiet = StatusWriter::new(dir.path(), None);
         quiet.update(|s| s.phase = Some(Phase::Failed));
-        let files = std::fs::read_dir(dir.path().join("private"))
-            .unwrap()
-            .count();
-        assert_eq!(files, 1);
+        assert_eq!(std::fs::read_dir(private).unwrap().count(), 1);
     }
 
     #[test]
@@ -907,6 +1413,130 @@ mod tests {
         ] {
             assert!(s.refusal().unwrap().contains("--hard"), "{s:?}");
         }
+    }
+
+    /// A process in a systemd service without a notify socket is refused,
+    /// whatever systemd sets in the environment: a user unit, or systemd
+    /// before 248 (no `SYSTEMD_EXEC_PID`, and a user unit's parent is not
+    /// PID 1).
+    #[test]
+    fn a_service_cgroup_without_a_notify_socket_refuses() {
+        let base = SupervisorFacts {
+            pid: 4242,
+            ppid: Some(1000),
+            ..SupervisorFacts::default()
+        };
+        let in_cgroup = |cg: &str| SupervisorFacts {
+            cgroup: Some(cg.to_string()),
+            ..base.clone()
+        };
+        let user_unit =
+            "0::/user.slice/user-1000.slice/user@1000.service/app.slice/pill-router.service\n";
+        let system_unit = "0::/system.slice/pill-router.service\n";
+        let v1 = "12:pids:/\n1:name=systemd:/system.slice/router.service\n";
+        for cg in [user_unit, system_unit, v1] {
+            let s = Supervisor::decide(&in_cgroup(cg));
+            assert_eq!(s, Supervisor::Systemd { notify: false }, "{cg}");
+            assert!(s.refusal().is_some());
+            // With a notify socket the same unit can follow the new process.
+            let notify = SupervisorFacts {
+                notify_socket: true,
+                ..in_cgroup(cg)
+            };
+            assert_eq!(
+                Supervisor::decide(&notify),
+                Supervisor::Systemd { notify: true }
+            );
+        }
+        // A shell in a login session or a terminal's scope is no service.
+        for cg in [
+            "0::/user.slice/user-1000.slice/session-3.scope\n",
+            "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-term.slice/vte-spawn-1.scope\n",
+            "0::/\n",
+        ] {
+            assert_eq!(Supervisor::decide(&in_cgroup(cg)), Supervisor::None, "{cg}");
+        }
+        assert_eq!(Supervisor::decide(&base), Supervisor::None);
+        // The older environment-only signals still count.
+        let exec_pid = SupervisorFacts {
+            invocation_id: true,
+            systemd_exec_pid: Some("4242".into()),
+            ..base.clone()
+        };
+        assert_eq!(
+            Supervisor::decide(&exec_pid),
+            Supervisor::Systemd { notify: false }
+        );
+        // A container's init shim started it: the container ends with it.
+        let shim = SupervisorFacts {
+            in_container: true,
+            ppid: Some(1),
+            cgroup: Some("0::/\n".into()),
+            ..base.clone()
+        };
+        assert_eq!(Supervisor::decide(&shim), Supervisor::Container);
+        // systemd as the container's init, running a `Type=notify` unit.
+        let systemd_in_container = SupervisorFacts {
+            notify_socket: true,
+            cgroup: Some(system_unit.into()),
+            ..shim.clone()
+        };
+        assert_eq!(
+            Supervisor::decide(&systemd_in_container),
+            Supervisor::Systemd { notify: true }
+        );
+        let main_of_container = SupervisorFacts {
+            pid: 1,
+            notify_socket: true,
+            ..base.clone()
+        };
+        assert_eq!(
+            Supervisor::decide(&main_of_container),
+            Supervisor::Container
+        );
+        let launchd = SupervisorFacts {
+            xpc_service_name: Some("dev.pill.router".into()),
+            ..base.clone()
+        };
+        assert_eq!(Supervisor::decide(&launchd), Supervisor::Launchd);
+    }
+
+    #[test]
+    fn units_come_from_the_cgroup() {
+        assert_eq!(
+            unit_from_cgroup("0::/system.slice/pill-router.service\n"),
+            Some(("pill-router.service".into(), false))
+        );
+        assert_eq!(
+            unit_from_cgroup(
+                "0::/user.slice/user-1000.slice/user@1000.service/app.slice/pill-router.service\n"
+            ),
+            Some(("pill-router.service".into(), true))
+        );
+        assert_eq!(
+            unit_from_cgroup("12:pids:/\n1:name=systemd:/system.slice/router.service\n"),
+            Some(("router.service".into(), false))
+        );
+        assert_eq!(
+            unit_from_cgroup("0::/user.slice/user-1000.slice/session-3.scope\n"),
+            None
+        );
+        assert_eq!(unit_from_cgroup("0::/\n"), None);
+    }
+
+    #[tokio::test]
+    async fn a_bind_change_is_a_mismatch_with_the_kept_socket() {
+        let served: std::net::SocketAddr = "0.0.0.0:8317".parse().unwrap();
+        let err = bind_mismatch("127.0.0.1:8317", served).await.unwrap();
+        assert!(err.contains("--hard"), "{err}");
+        assert!(err.contains("0.0.0.0:8317"), "{err}");
+        assert!(bind_mismatch("0.0.0.0:8317", served).await.is_none());
+        // Port 0 asks for any port.
+        assert!(bind_mismatch("0.0.0.0:0", served).await.is_none());
+        assert!(bind_mismatch("0.0.0.0:9000", served).await.is_some());
+        let loopback: std::net::SocketAddr = "127.0.0.1:41000".parse().unwrap();
+        assert!(bind_mismatch("127.0.0.1:0", loopback).await.is_none());
+        assert!(bind_mismatch("0.0.0.0:41000", loopback).await.is_some());
     }
 
     #[cfg(target_os = "linux")]
@@ -934,6 +1564,35 @@ mod tests {
         assert_eq!(&buf[..n], b"MAINPID=7\nREADY=1");
     }
 
+    /// `BARRIER=1` carries a pipe: it is done once the reader has taken the
+    /// message (and with it the descriptor), not before.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_barrier_waits_until_the_notification_is_read() {
+        use std::os::unix::net::UnixDatagram;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notify");
+        let rx = UnixDatagram::bind(&path).unwrap();
+        let read = send_barrier(path.as_os_str()).unwrap();
+        // Nobody read it yet: no answer.
+        let err = wait_closed(read, Duration::from_millis(300))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        let mut buf = [0u8; 64];
+        let n = rx.recv(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"BARRIER=1");
+
+        let read = send_barrier(path.as_os_str()).unwrap();
+        let reader = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            let mut buf = [0u8; 64];
+            rx.recv(&mut buf).unwrap()
+        });
+        wait_closed(read, Duration::from_secs(5)).await.unwrap();
+        assert_eq!(reader.join().unwrap(), 9);
+    }
+
     /// A stand-in new process: runs `script` against its end of the channel.
     struct FakeChild {
         done: Option<tokio::task::JoinHandle<()>>,
@@ -953,38 +1612,48 @@ mod tests {
         }
         async fn stop(&mut self) {
             self.stopped.fetch_add(1, Ordering::SeqCst);
-            if let Some(h) = self.done.take() {
+            // As SIGTERM then SIGKILL: a moment to finish, then cut off.
+            if let Some(mut h) = self.done.take()
+                && tokio::time::timeout(Duration::from_millis(200), &mut h)
+                    .await
+                    .is_err()
+            {
                 h.abort();
                 let _ = h.await;
             }
         }
     }
 
+    type Log = Arc<parking_lot::Mutex<Vec<String>>>;
+
     /// The old process's hooks against a real database lock.
     struct LockHooks {
         db: Database,
-        log: Arc<parking_lot::Mutex<Vec<&'static str>>>,
+        log: Log,
     }
 
     impl Handover for LockHooks {
         async fn release(&mut self) {
-            self.log.lock().push("release");
+            self.log.lock().push("release".into());
             self.db.release_lock();
         }
-        async fn resume(&mut self) {
-            self.log.lock().push("resume");
+        async fn commit(&mut self, new_pid: u32) {
+            self.log.lock().push(format!("commit {new_pid}"));
+        }
+        async fn resume(&mut self, committed: bool, stopping: bool) {
+            self.log.lock().push(format!(
+                "resume{}{}",
+                if committed { " committed" } else { "" },
+                if stopping { " stopping" } else { "" }
+            ));
             relock(&self.db).await;
         }
     }
 
-    fn setup() -> (
-        tempfile::TempDir,
-        LockHooks,
-        Arc<parking_lot::Mutex<Vec<&'static str>>>,
-    ) {
+    fn setup() -> (tempfile::TempDir, LockHooks, Log) {
         let dir = tempfile::tempdir().unwrap();
         let db = Database::open(dir.path()).unwrap();
-        let log = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let log: Log = Arc::default();
         (
             dir,
             LockHooks {
@@ -999,10 +1668,22 @@ mod tests {
         StatusWriter::new(dir, None)
     }
 
-    /// The lock moves only after `ready`, and the new process cannot go on
-    /// (take the lock, serve) before `released`.
+    fn never_stop() -> (
+        tokio::sync::watch::Sender<bool>,
+        tokio::sync::watch::Receiver<bool>,
+    ) {
+        tokio::sync::watch::channel(false)
+    }
+
+    fn strings(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// The lock moves only after `ready`; the new process bootstraps only
+    /// after `released`, and goes on (accepts, records, notifies) only after
+    /// `commit`, which comes after the main PID moved.
     #[tokio::test]
-    async fn the_lock_moves_only_after_ready_and_serving_waits_for_released() {
+    async fn commit_comes_only_after_prepared_and_the_main_pid_moves_first() {
         let (dir, mut hooks, log) = setup();
         let (mut ours, theirs) = Control::pair().unwrap();
         let data = dir.path().to_path_buf();
@@ -1021,10 +1702,17 @@ mod tests {
                 "released before the new process was ready"
             );
             incoming.ready_then_wait_released().await.unwrap();
-            child_log.lock().push("child saw released");
+            child_log.lock().push("child saw released".into());
             // After `released` the lock is free for the new process.
             let db = Database::open(&data).unwrap();
             assert!(db.holds_lock());
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert!(
+                !child_log.lock().iter().any(|l| l.starts_with("commit")),
+                "committed before the new process was prepared"
+            );
+            incoming.prepared_then_wait_commit().await.unwrap();
+            child_log.lock().push("child saw commit".into());
             incoming.serving().await.unwrap();
             // Keep the lock until the old side is done looking.
             tokio::time::sleep(Duration::from_millis(300)).await;
@@ -1034,6 +1722,7 @@ mod tests {
             done: Some(task),
             stopped: stopped.clone(),
         };
+        let (_tx, mut stop) = never_stop();
         let out = coordinate(
             &mut ours,
             &mut child,
@@ -1041,10 +1730,19 @@ mod tests {
             &mut hooks,
             Duration::from_secs(10),
             &mut quiet(dir.path()),
+            &mut stop,
         )
         .await;
         assert_eq!(out, Outcome::Serving);
-        assert_eq!(*log.lock(), vec!["release", "child saw released"]);
+        assert_eq!(
+            *log.lock(),
+            strings(&[
+                "release",
+                "child saw released",
+                "commit 2",
+                "child saw commit"
+            ])
+        );
         assert!(!hooks.db.holds_lock());
         assert_eq!(stopped.load(Ordering::SeqCst), 0);
         if let Some(h) = child.done.take() {
@@ -1052,29 +1750,49 @@ mod tests {
         }
     }
 
-    /// The new process blocks in `ready_then_wait_released` until the old
-    /// one says `released`.
+    /// The new process blocks until `released`, then until `commit`; an
+    /// abort or the old process going away is a failure, never a go-ahead.
     #[tokio::test]
-    async fn the_new_process_waits_for_released() {
+    async fn the_new_process_waits_for_released_then_commit() {
         let (mut old, new) = Control::pair().unwrap();
         let mut incoming = Incoming::new(new, 1);
-        let wait =
-            tokio::spawn(
-                async move { incoming.ready_then_wait_released().await.map(|_| incoming) },
-            );
+        let wait = tokio::spawn(async move {
+            incoming.ready_then_wait_released().await.unwrap();
+            incoming.prepared_then_wait_commit().await.map(|_| incoming)
+        });
         assert_eq!(old.recv().await.unwrap(), Some(Msg::Ready));
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(!wait.is_finished(), "went on before released");
         old.send(&Msg::Released).await.unwrap();
+        assert_eq!(old.recv().await.unwrap(), Some(Msg::Prepared));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!wait.is_finished(), "went on before commit");
+        old.send(&Msg::Commit).await.unwrap();
         let incoming = wait.await.unwrap().unwrap();
         incoming.serving().await.unwrap();
         assert_eq!(old.recv().await.unwrap(), Some(Msg::Serving));
 
-        // The old process going away is a failure, never a go-ahead.
-        let (old, new) = Control::pair().unwrap();
-        let mut incoming = Incoming::new(new, 1);
-        drop(old);
-        assert!(incoming.ready_then_wait_released().await.is_err());
+        for how in ["abort", "gone"] {
+            let (mut old, new) = Control::pair().unwrap();
+            let mut incoming = Incoming::new(new, 1);
+            let wait = tokio::spawn(async move {
+                incoming.ready_then_wait_released().await?;
+                incoming.prepared_then_wait_commit().await
+            });
+            assert_eq!(old.recv().await.unwrap(), Some(Msg::Ready));
+            old.send(&Msg::Released).await.unwrap();
+            assert_eq!(old.recv().await.unwrap(), Some(Msg::Prepared));
+            if how == "abort" {
+                old.send(&Msg::Abort).await.unwrap();
+            } else {
+                drop(old);
+            }
+            let err = wait.await.unwrap().unwrap_err().to_string();
+            assert!(
+                err.contains(if how == "abort" { "aborted" } else { "closed" }),
+                "{err}"
+            );
+        }
     }
 
     /// A new process that fails its checks: the old one never lets go.
@@ -1091,6 +1809,7 @@ mod tests {
             done: Some(task),
             stopped: stopped.clone(),
         };
+        let (_tx, mut stop) = never_stop();
         let out = coordinate(
             &mut ours,
             &mut child,
@@ -1098,10 +1817,13 @@ mod tests {
             &mut hooks,
             Duration::from_secs(10),
             &mut quiet(dir.path()),
+            &mut stop,
         )
         .await;
         match out {
-            Outcome::Failed { error, released } => {
+            Outcome::Failed {
+                error, released, ..
+            } => {
                 assert!(error.contains("config: bad toml"), "{error}");
                 assert!(!released);
             }
@@ -1112,21 +1834,28 @@ mod tests {
         assert_eq!(stopped.load(Ordering::SeqCst), 1);
     }
 
-    /// A new process that fails after `released` (or never says
-    /// `serving`): it is stopped, then the old one takes the lock back.
+    /// A new process that fails after `released`, or is not prepared within
+    /// the deadline (it may already hold the lock): it is told to abort and
+    /// stopped, nothing is committed, and the old one takes the lock back.
     #[tokio::test]
-    async fn a_failure_after_released_rolls_back_and_relocks() {
+    async fn a_failure_or_a_missed_deadline_before_prepared_never_commits() {
         for hang in [false, true] {
             let (dir, mut hooks, log) = setup();
             let (mut ours, theirs) = Control::pair().unwrap();
             let data = dir.path().to_path_buf();
             let stopped = Arc::new(AtomicUsize::new(0));
+            let saw_abort = Arc::new(AtomicUsize::new(0));
+            let seen = saw_abort.clone();
             let task = tokio::spawn(async move {
                 let mut incoming = Incoming::new(theirs, 1);
                 incoming.ready_then_wait_released().await.unwrap();
                 let db = Database::open(&data).unwrap();
                 if hang {
-                    // Holds the lock and never says `serving`.
+                    // Holds the lock, never prepared; then sees the abort.
+                    let r = incoming.control.recv().await.unwrap();
+                    if r == Some(Msg::Abort) {
+                        seen.fetch_add(1, Ordering::SeqCst);
+                    }
                     std::future::pending::<()>().await;
                 }
                 drop(db);
@@ -1136,6 +1865,7 @@ mod tests {
                 done: Some(task),
                 stopped: stopped.clone(),
             };
+            let (_tx, mut stop) = never_stop();
             let out = coordinate(
                 &mut ours,
                 &mut child,
@@ -1143,23 +1873,124 @@ mod tests {
                 &mut hooks,
                 Duration::from_secs(if hang { 5 } else { 10 }),
                 &mut quiet(dir.path()),
+                &mut stop,
             )
             .await;
             match out {
-                Outcome::Failed { error, released } => {
-                    assert!(released);
+                Outcome::Failed {
+                    error,
+                    released,
+                    committed,
+                    stopping,
+                } => {
+                    assert!(released && !committed && !stopping);
                     if hang {
-                        assert!(error.contains("not serving within 5 s"), "{error}");
+                        assert!(error.contains("not prepared within 5 s"), "{error}");
                     } else {
                         assert!(error.contains("bootstrap failed"), "{error}");
                     }
                 }
                 o => panic!("{o:?}"),
             }
-            assert_eq!(*log.lock(), vec!["release", "resume"]);
+            assert_eq!(*log.lock(), strings(&["release", "resume"]));
             assert!(hooks.db.holds_lock(), "lock not taken back (hang={hang})");
             assert_eq!(stopped.load(Ordering::SeqCst), 1);
+            if hang {
+                // Stopped after the abort went out.
+                assert_eq!(saw_abort.load(Ordering::SeqCst), 1);
+            }
         }
+    }
+
+    /// A stop asked for while the new process bootstraps aborts it; the old
+    /// one takes its lock back but starts nothing (a shutdown follows).
+    #[tokio::test]
+    async fn a_stop_before_commit_aborts_and_resumes_for_shutdown() {
+        let (dir, mut hooks, log) = setup();
+        let (mut ours, theirs) = Control::pair().unwrap();
+        let (tx, mut stop) = never_stop();
+        let task = tokio::spawn(async move {
+            let mut incoming = Incoming::new(theirs, 1);
+            incoming.ready_then_wait_released().await.unwrap();
+            let _ = tx.send(true);
+            let r = incoming.prepared_then_wait_commit().await;
+            assert!(r.is_err());
+            std::future::pending::<()>().await;
+        });
+        let mut child = FakeChild {
+            done: Some(task),
+            stopped: Arc::new(AtomicUsize::new(0)),
+        };
+        let out = coordinate(
+            &mut ours,
+            &mut child,
+            2,
+            &mut hooks,
+            Duration::from_secs(10),
+            &mut quiet(dir.path()),
+            &mut stop,
+        )
+        .await;
+        match out {
+            Outcome::Failed {
+                error,
+                committed,
+                stopping,
+                ..
+            } => {
+                assert!(error.contains("asked to stop"), "{error}");
+                assert!(!committed && stopping);
+            }
+            o => panic!("{o:?}"),
+        }
+        assert_eq!(*log.lock(), strings(&["release", "resume stopping"]));
+        assert!(hooks.db.holds_lock());
+    }
+
+    /// A new process that dies after `commit` (before `serving`): the old
+    /// one takes everything back, the main PID included.
+    #[tokio::test]
+    async fn a_death_after_commit_resumes_the_old_process() {
+        let (dir, mut hooks, log) = setup();
+        let (mut ours, theirs) = Control::pair().unwrap();
+        let data = dir.path().to_path_buf();
+        let task = tokio::spawn(async move {
+            let mut incoming = Incoming::new(theirs, 1);
+            incoming.ready_then_wait_released().await.unwrap();
+            let db = Database::open(&data).unwrap();
+            incoming.prepared_then_wait_commit().await.unwrap();
+            drop(db);
+            drop(incoming);
+        });
+        let mut child = FakeChild {
+            done: Some(task),
+            stopped: Arc::new(AtomicUsize::new(0)),
+        };
+        let (_tx, mut stop) = never_stop();
+        let out = coordinate(
+            &mut ours,
+            &mut child,
+            2,
+            &mut hooks,
+            Duration::from_secs(10),
+            &mut quiet(dir.path()),
+            &mut stop,
+        )
+        .await;
+        match out {
+            Outcome::Failed {
+                error, committed, ..
+            } => {
+                assert!(error.contains("exited before it was serving"), "{error}");
+                assert!(committed);
+            }
+            o => panic!("{o:?}"),
+        }
+        assert_eq!(
+            *log.lock(),
+            strings(&["release", "commit 2", "resume committed"])
+        );
+        assert!(hooks.db.holds_lock());
     }
 
     /// A new process that dies without a word.
@@ -1174,6 +2005,7 @@ mod tests {
             done: Some(task),
             stopped: Arc::new(AtomicUsize::new(0)),
         };
+        let (_tx, mut stop) = never_stop();
         let out = coordinate(
             &mut ours,
             &mut child,
@@ -1181,10 +2013,13 @@ mod tests {
             &mut hooks,
             Duration::from_secs(10),
             &mut quiet(dir.path()),
+            &mut stop,
         )
         .await;
         match out {
-            Outcome::Failed { error, released } => {
+            Outcome::Failed {
+                error, released, ..
+            } => {
                 assert!(error.contains("exited before it was ready"), "{error}");
                 assert!(!released);
             }

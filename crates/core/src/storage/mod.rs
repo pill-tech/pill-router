@@ -198,6 +198,22 @@ impl Database {
         Ok(out)
     }
 
+    /// [`Self::tx`] that takes the write lock up front (`BEGIN IMMEDIATE`),
+    /// for a transaction that reads, then writes what it read. A deferred
+    /// one fails at once (`SQLITE_BUSY`, past the busy timeout) when another
+    /// writer, e.g. the other process during a hot-swap handover, commits
+    /// between its read and its write; this one waits its turn instead.
+    pub fn tx_immediate<T>(
+        &self,
+        f: impl FnOnce(&rusqlite::Transaction<'_>) -> rusqlite::Result<T>,
+    ) -> CoreResult<T> {
+        let mut c = self.conn.lock();
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let out = f(&tx)?;
+        tx.commit()?;
+        Ok(out)
+    }
+
     pub fn schema_version(&self) -> CoreResult<i64> {
         self.with(|c| {
             c.query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
@@ -698,6 +714,29 @@ mod tests {
         assert!(!mem.holds_lock());
         mem.release_lock();
         mem.reacquire_lock().unwrap();
+    }
+
+    /// An immediate transaction holds the write lock from its first
+    /// statement: a second writer cannot slip in between its read and its
+    /// write.
+    #[test]
+    fn an_immediate_transaction_takes_the_write_lock_up_front() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path()).unwrap();
+        db.with(|c| c.execute_batch("CREATE TABLE probe (v INTEGER)"))
+            .unwrap();
+        let other = Connection::open(crate::layout::DataLayout::of(dir.path()).db_path()).unwrap();
+        other.busy_timeout(std::time::Duration::ZERO).unwrap();
+        db.tx_immediate(|t| {
+            let n: i64 = t.query_row("SELECT COUNT(*) FROM probe", [], |r| r.get(0))?;
+            // The other connection cannot begin a write now.
+            let err = other.execute_batch("BEGIN IMMEDIATE").unwrap_err();
+            assert!(err.to_string().contains("locked"), "{err}");
+            t.execute("INSERT INTO probe VALUES (?1)", [n + 1])?;
+            Ok(())
+        })
+        .unwrap();
+        other.execute_batch("BEGIN IMMEDIATE; COMMIT").unwrap();
     }
 
     #[test]

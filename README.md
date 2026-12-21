@@ -155,22 +155,28 @@ pill-router --config /path/to/pill-router.toml upgrade
 
 The running router starts the new binary and hands it the listening socket, so connections are never refused:
 
-1. The new process checks the config, the vault key, the harness binaries and the database schema while the old one keeps serving.
-2. The old process stops taking new connections (they wait in the queue instead of failing) and lets go of the data directory.
-3. The new process starts and serves the waiting connections, usually within a few seconds.
-4. The old process finishes the requests it already had (up to `server.drain_timeout_secs`), then exits.
+1. The new process checks the config, the bind address, the vault key, the harness binaries and the database schema while the old one keeps serving.
+2. The old process stops taking new connections (they wait in the queue instead of failing) and lets go of the data directory. Connections it already has keep being served.
+3. The new process opens the data directory and gets ready, without taking connections yet.
+4. If that happened within `--timeout` seconds (default 60), the old process hands over: under systemd it makes the new process the service's main process, then tells it to go. The new process serves the waiting connections, usually within a few seconds of the start.
+5. The old process finishes the requests it already had (up to `server.drain_timeout_secs`), then exits. Each of its responses from then on closes its connection, so clients that keep connections open move to the new process between requests, never in the middle of one; connections left idle close at the end of the drain.
 
-If the new process fails a check, or is not serving within `--timeout` seconds (default 60), the old one stops it and keeps serving; `upgrade` exits non-zero and prints why. One upgrade runs at a time.
+If the new process fails a check, or is not ready within `--timeout`, the old one stops it before it takes a single connection and keeps serving; `upgrade` exits non-zero and prints why. A stop (`SIGTERM`, `systemctl stop`) during an upgrade cancels it the same way, then the router shuts down as usual. One upgrade runs at a time; a second `upgrade` meanwhile is refused.
 
-What does not carry over, as with a restart: state the old process only had in memory (live harness sessions, Codex conversation bindings, cooldowns not yet saved). Connections a client keeps open between requests are closed when the old process stops taking new ones; a client that sends a request at that same moment may see the connection drop and should retry.
+What does not carry over, as with a restart: state the old process only had in memory (live harness sessions, Codex conversation bindings, cooldowns not yet saved).
 
 `pill-router upgrade --hard` stops the router and has it started again, which refuses connections until the new process is up. Use it for critical fixes, and when `upgrade` says you must:
 
 - The new binary changes the database schema. A hot swap never migrates while the old process still writes.
-- The router runs under launchd (macOS service), in a container, or under a systemd unit that is not `Type=notify` (installed by an older release: run `pill-router service install` again). Restart those the usual way, or use `--hard`.
+- The config changes `server.bind` (or you pass another `--bind`). A hot swap keeps the listening socket, so the new address needs a restart.
+- The router runs under launchd (macOS service), in a container, or in a systemd service that is not `Type=notify` (a unit installed by an older release: run `pill-router service install` again). Restart those the usual way, or use `--hard`.
 - The running router is older than this release (it has no hot swap; the first switch to this release is a restart).
 
-With the unit from `pill-router service install`, `systemctl --user reload pill-router` is the same hot swap and `systemctl --user restart pill-router` the hard one. A hand-written systemd unit needs `Type=notify`, `NotifyAccess=all` and `ExecReload=/bin/kill -USR2 $MAINPID`. `SIGUSR2` starts a hot swap; `SIGHUP` still reloads the config.
+Under a systemd service, `--hard` restarts the unit through `systemctl` and never stops the process behind systemd's back; when `systemctl` cannot act (a system unit and no root, no user session bus), it fails and prints the command to run, e.g. `sudo systemctl restart pill-router.service`.
+
+With the unit from `pill-router service install`, `systemctl --user reload pill-router` starts the same hot swap and `systemctl --user restart pill-router` is the hard one. `systemctl reload` only sends the signal: it exits 0 even when the swap is refused or rolled back, so only `pill-router upgrade` reports the outcome; deploy scripts should use it. A hand-written systemd unit needs `Type=notify`, `NotifyAccess=all` and `ExecReload=/bin/kill -USR2 $MAINPID`. `SIGUSR2` starts a hot swap; `SIGHUP` still reloads the config.
+
+Supervisors that track the router's process ID themselves (supervisord, runit, s6, pm2 and the like) are not supported for hot swaps: they read the old process's exit as a crash. Under those, upgrade by restarting.
 
 See [`SPEC.md`](SPEC.md) for the full technical architecture.
 

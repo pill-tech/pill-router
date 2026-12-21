@@ -205,13 +205,31 @@ fn init_tracing(to_stderr: bool) {
     }
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+    // A listening socket handed to `serve` (hot-swap upgrade, socket
+    // activation) is taken before the runtime starts any thread: taking it
+    // edits the environment.
+    let inherited = match cli.cmd {
+        None | Some(Cmd::Serve { .. }) => {
+            init_tracing(false);
+            Some(pill_router::handover::take_inherited_listener())
+        }
+        Some(_) => None,
+    };
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(run(cli, inherited))
+}
+
+async fn run(
+    cli: Cli,
+    inherited: Option<anyhow::Result<Option<std::net::TcpListener>>>,
+) -> anyhow::Result<()> {
     match cli.cmd.unwrap_or(Cmd::Serve { bind: None }) {
         Cmd::Serve { bind } => {
-            init_tracing(false);
-            app::serve(cli.config.as_deref(), bind).await
+            app::serve(cli.config.as_deref(), bind, inherited.unwrap_or(Ok(None))).await
         }
         Cmd::AcpStdio { url, token } => {
             // stdout carries protocol frames; logs go to stderr.

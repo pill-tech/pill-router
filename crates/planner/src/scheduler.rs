@@ -206,7 +206,6 @@ impl AutoConsumeScheduler {
         })
     }
 
-    /// Run forever on `interval` until the returned handle is aborted.
     /// Run a pass every `interval` until `stop` turns true. A pass already
     /// running finishes first (a redemption is never cut off half-way).
     pub fn spawn_until(
@@ -237,6 +236,8 @@ impl AutoConsumeScheduler {
         })
     }
 
+    /// Run a pass every `interval` forever, until the returned handle is
+    /// aborted (a pass in progress is cut off with it).
     pub fn spawn(self: Arc<Self>, interval: StdDuration) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(interval);

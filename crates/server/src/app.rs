@@ -641,60 +641,87 @@ pub fn open_database(config: &ConfigStore) -> anyhow::Result<Database> {
 /// Persisted thought signatures older than this are pruned.
 pub const SIGNATURE_RETENTION_DAYS: i64 = 7;
 
-/// `pill-router serve`.
+/// `pill-router serve`. `inherited` is the listening socket this process
+/// was handed, taken before the runtime started
+/// ([`crate::handover::take_inherited_listener`]).
 ///
 /// Started by a hot-swap upgrade (see [`crate::handover`]) it first checks
-/// itself, waits for the old process to let go of the data directory, then
-/// serves on the socket it was handed.
+/// itself, waits for the old process to let go of the data directory,
+/// bootstraps, and accepts on the socket it was handed only once the old
+/// process commits.
 pub async fn serve(
     config_path: Option<&Path>,
     bind_override: Option<String>,
+    inherited: anyhow::Result<Option<std::net::TcpListener>>,
 ) -> anyhow::Result<()> {
     // Signal handlers first: a SIGUSR2 that arrives while starting must not
     // end the process (its default action).
     let mut signals = Signals::install()?;
-    let inherited = crate::handover::inherited_listener()?;
     #[cfg(unix)]
-    let mut incoming = crate::handover::Incoming::from_env()?;
-    #[cfg(unix)]
-    if incoming.is_some() && inherited.is_none() {
-        let e = anyhow::anyhow!("started for an upgrade without a listening socket");
-        if let Some(i) = incoming.take() {
-            i.fail(&e).await;
-        }
-        return Err(e);
+    if let Some(incoming) = crate::handover::Incoming::from_env()? {
+        return serve_handover(config_path, bind_override, inherited, incoming, signals).await;
     }
-    #[cfg(unix)]
-    let started = start(config_path, bind_override, inherited, incoming.as_mut()).await;
-    #[cfg(not(unix))]
-    let started = start(config_path, bind_override, inherited).await;
-    let running = match started {
-        Ok(r) => r,
+    let inherited = inherited?.map(crate::handover::into_tokio).transpose()?;
+    let config = load_config(config_path)?;
+    let prepared = prepare(config, bind_override, inherited, false).await?;
+    let running = prepared.open();
+    crate::handover::sd_notify("READY=1");
+    running.run(&mut signals).await
+}
+
+/// [`serve`] in a process a hot-swap upgrade started. Until the old process
+/// commits, this process accepts nothing, records nothing and tells systemd
+/// nothing; it exits on an abort, a closed channel or SIGTERM.
+#[cfg(unix)]
+async fn serve_handover(
+    config_path: Option<&Path>,
+    bind_override: Option<String>,
+    inherited: anyhow::Result<Option<std::net::TcpListener>>,
+    mut incoming: crate::handover::Incoming,
+    mut signals: Signals,
+) -> anyhow::Result<()> {
+    let old_pid = incoming.old_pid;
+    let prepared = {
+        let incoming = &mut incoming;
+        let steps = async move {
+            let listener = inherited?
+                .map(crate::handover::into_tokio)
+                .transpose()?
+                .ok_or_else(|| {
+                    anyhow::anyhow!("started for an upgrade without a listening socket")
+                })?;
+            let config = load_config(config_path)?;
+            preflight(&config, bind_override.as_deref(), &listener).await?;
+            incoming.ready_then_wait_released().await?;
+            crate::handover::test_prepare_delay().await;
+            let prepared = prepare(config, bind_override, Some(listener), true).await?;
+            incoming.prepared_then_wait_commit().await?;
+            Ok::<_, anyhow::Error>(prepared)
+        };
+        tokio::select! {
+            r = steps => r,
+            _ = signals.stopped() => Err(anyhow::anyhow!("stopped before the upgrade was committed")),
+        }
+    };
+    let prepared = match prepared {
+        Ok(p) => p,
         Err(e) => {
-            #[cfg(unix)]
-            if let Some(i) = incoming.take() {
-                i.fail(&e).await;
-            }
+            tracing::warn!(old_pid, error = %format!("{e:#}"), "upgrade: this process gives up; the old one serves on");
+            incoming.fail(&e).await;
             return Err(e);
         }
     };
-    #[cfg(unix)]
-    if let Some(i) = incoming.take() {
-        // systemd follows the main process to this one (`NotifyAccess=all`).
-        crate::handover::sd_notify(&format!("MAINPID={}\nREADY=1", std::process::id()));
-        tracing::info!(
-            old_pid = i.old_pid,
-            new_pid = std::process::id(),
-            "upgrade: this process serves now"
-        );
-        if let Err(e) = i.serving().await {
-            tracing::warn!(error = %e, "upgrade: could not tell the old process");
-        }
-    } else {
-        crate::handover::sd_notify("READY=1");
-    }
-    #[cfg(not(unix))]
+    // Committed: the main PID is this process's now.
+    let running = prepared.open();
     crate::handover::sd_notify("READY=1");
+    tracing::info!(
+        old_pid,
+        new_pid = std::process::id(),
+        "upgrade: this process serves now"
+    );
+    if let Err(e) = incoming.serving().await {
+        tracing::warn!(error = %e, "upgrade: could not tell the old process");
+    }
     running.run(&mut signals).await
 }
 
@@ -704,35 +731,37 @@ struct Running {
     services: Services,
     front: Front,
     background: Option<Background>,
-    files: Vec<RecordedFile>,
+    files: RecordedFiles,
     data_dir: PathBuf,
     drain: Duration,
 }
 
-/// Open everything and start serving: the body of [`serve`] up to the
-/// first accepted connection. In a process an upgrade started, the checks
-/// and the wait for the old process come before anything is opened.
-async fn start(
-    config_path: Option<&Path>,
+/// A started router that accepts nothing yet: storage, vault and services
+/// open, the listening socket bound (or inherited).
+struct Prepared {
+    config: ConfigStore,
+    services: Services,
+    listener: tokio::net::TcpListener,
+    /// The address the socket serves (what clients reach).
+    served: String,
+    data_dir: PathBuf,
+    drain: Duration,
+}
+
+/// Open everything up to the first accepted connection. In a process an
+/// upgrade started, this runs after the old process released the data
+/// directory, and `listener` is the socket it handed over.
+async fn prepare(
+    config: ConfigStore,
     bind_override: Option<String>,
     inherited: Option<tokio::net::TcpListener>,
-    #[cfg(unix)] incoming: Option<&mut crate::handover::Incoming>,
-) -> anyhow::Result<Running> {
-    let config = load_config(config_path)?;
+    upgrading: bool,
+) -> anyhow::Result<Prepared> {
     // Resolve the bootstrap password before touching the data dir, so a
     // conflicting or unreadable setting fails before anything is created.
     // Only the variables are inspected here; a password file is read later,
     // and only while no password is stored.
     let portal_spec = crate::portal_bootstrap::spec_from_env(|k| std::env::var_os(k))?;
-    #[cfg(unix)]
-    let upgrading = incoming.is_some();
-    #[cfg(not(unix))]
-    let upgrading = false;
-    #[cfg(unix)]
-    if let Some(incoming) = incoming {
-        preflight(&config)?;
-        incoming.ready_then_wait_released().await?;
-    }
     let services = bootstrap_after_handover(&config, upgrading).await?;
     let cfg = config.current();
     let outcome = crate::portal_bootstrap::apply(&services.db, portal_spec)?;
@@ -741,68 +770,79 @@ async fn start(
         cfg.auth.portal == pill_router_core::config::PortalAuthMode::Password,
         services.db.portal_password_hash().ok().flatten().is_some(),
     );
+    let want = bind_override.unwrap_or_else(|| cfg.server.bind.clone());
     let listener = match inherited {
         Some(l) => l,
-        None => {
-            let bind = bind_override
-                .clone()
-                .unwrap_or_else(|| cfg.server.bind.clone());
-            bind_listener(&bind)
-                .await
-                .with_context(|| format!("binding {bind}"))?
+        None => bind_listener(&want)
+            .await
+            .with_context(|| format!("binding {want}"))?,
+    };
+    // The exposure guard follows the socket actually served (an inherited
+    // one, or the resolved bind), never only what the config asks for.
+    let served = match listener.local_addr() {
+        Ok(a) => a.to_string(),
+        Err(e) => {
+            tracing::warn!(error = %e, "could not read the bound address; the exposure guard uses the configured bind");
+            want
         }
     };
-    let bound = listener.local_addr().map(|a| a.to_string());
-    // The address clients reach: the override or the configured bind, as
-    // before; an inherited socket is what it is.
-    let bind = bind_override.unwrap_or_else(|| cfg.server.bind.clone());
-    services.auth.set_effective_bind(&bind);
-    for w in guard::exposure_warnings(&cfg, &bind) {
+    services.auth.set_effective_bind(&served);
+    for w in guard::exposure_warnings(&cfg, &served) {
         tracing::warn!("{w}");
     }
-
-    let background = Background::start(&services, &config);
-    // A plan change lifts the account's learned model exclusions.
-    spawn_plan_change_watch(&config, services.pool.clone());
-
-    let mut front = Front::new(listener, build_router(&services));
-    front.accept();
-    let data_dir = cfg.server.data_dir.clone();
-    let mut files = Vec::new();
-    match &bound {
-        Ok(addr) => files.push(RecordedFile::write(
-            &listen_addr_path(&data_dir),
-            addr,
-            "healthcheck falls back to server.bind",
-        )),
-        Err(e) => {
-            tracing::warn!(error = %e, "could not read the bound address; healthcheck falls back to server.bind")
-        }
-    }
-    files.push(RecordedFile::write(
-        &crate::handover::pid_path(&data_dir),
-        &std::process::id().to_string(),
-        "`pill-router upgrade` cannot find this router",
-    ));
-    crate::handover::sweep_stale_status_files(&data_dir);
-    tracing::info!(addr = %bound.as_deref().unwrap_or(&bind), pid = std::process::id(), portal = if ui::portal_built() { "embedded" } else { "fallback" }, "pill-router listening");
-    Ok(Running {
+    Ok(Prepared {
         drain: Duration::from_secs(cfg.server.drain_timeout_secs),
+        data_dir: cfg.server.data_dir.clone(),
         config,
         services,
-        front,
-        background: Some(background),
-        files,
-        data_dir,
+        listener,
+        served,
     })
+}
+
+impl Prepared {
+    /// Start background work, accept, and record this process's PID and
+    /// address.
+    fn open(self) -> Running {
+        let Prepared {
+            config,
+            services,
+            listener,
+            served,
+            data_dir,
+            drain,
+        } = self;
+        let background = Background::start(&services, &config);
+        // A plan change lifts the account's learned model exclusions.
+        spawn_plan_change_watch(&config, services.pool.clone());
+        let mut front = Front::new(listener, build_router(&services));
+        front.accept();
+        let files = RecordedFiles::write(&data_dir, &served);
+        crate::handover::sweep_stale_status_files(&data_dir);
+        tracing::info!(addr = %served, pid = std::process::id(), portal = if ui::portal_built() { "embedded" } else { "fallback" }, "pill-router listening");
+        Running {
+            config,
+            services,
+            front,
+            background: Some(background),
+            files,
+            data_dir,
+            drain,
+        }
+    }
 }
 
 /// Checks a process an upgrade started runs before the old process lets
 /// go of anything: the doctor's (config, data dir, vault key, harness
-/// binaries; read only, beside the running router) and no pending schema
-/// migration (never run while the old process still writes).
+/// binaries; read only, beside the running router), the bind (a hot swap
+/// keeps the socket, so a changed address needs a restart) and no pending
+/// schema migration (never run while the old process still writes).
 #[cfg(unix)]
-fn preflight(config: &ConfigStore) -> anyhow::Result<()> {
+async fn preflight(
+    config: &ConfigStore,
+    bind_override: Option<&str>,
+    listener: &tokio::net::TcpListener,
+) -> anyhow::Result<()> {
     let path = config.path().filter(|p| p.exists());
     let failed: Vec<String> = crate::doctor::run(path)
         .into_iter()
@@ -812,7 +852,15 @@ fn preflight(config: &ConfigStore) -> anyhow::Result<()> {
     if !failed.is_empty() {
         anyhow::bail!("preflight failed: {}", failed.join("; "));
     }
-    let data_dir = config.current().server.data_dir.clone();
+    let cfg = config.current();
+    let want = bind_override.unwrap_or(&cfg.server.bind);
+    let served = listener
+        .local_addr()
+        .context("reading the inherited socket's address")?;
+    if let Some(why) = crate::handover::bind_mismatch(want, served).await {
+        anyhow::bail!("{why}");
+    }
+    let data_dir = cfg.server.data_dir.clone();
     let pending = Database::pending_migrations(&data_dir)
         .with_context(|| format!("reading the schema in {}", data_dir.display()))?;
     if !pending.is_empty() {
@@ -854,6 +902,17 @@ async fn bootstrap_after_handover(
     }
 }
 
+/// How a hot-swap attempt ended for this process.
+#[cfg(unix)]
+enum Swap {
+    /// A new process serves; this one drained: exit.
+    Done,
+    /// This process serves on.
+    ServeOn,
+    /// A stop was asked for during the attempt: shut down.
+    Stop,
+}
+
 impl Running {
     async fn run(mut self, signals: &mut Signals) -> anyhow::Result<()> {
         #[cfg(unix)]
@@ -864,19 +923,27 @@ impl Running {
         while let SignalEvent::Upgrade = signals.next().await {
             #[cfg(unix)]
             {
-                let request = crate::handover::Request::take(&self.data_dir);
-                let done = self
+                // One request per `upgrade` command; one runs at a time.
+                let mut pending = crate::handover::Request::take_pending(&self.data_dir);
+                let request = (!pending.is_empty()).then(|| pending.remove(0));
+                for r in &pending {
+                    crate::handover::StatusWriter::new(&self.data_dir, Some(r))
+                        .refuse("an upgrade is already running");
+                }
+                let swap = self
                     .hot_swap(request, supervisor, exec.as_ref(), signals)
                     .await;
                 signals.upgrade_done();
-                if done {
-                    return Ok(());
+                match swap {
+                    Swap::Done => return Ok(()),
+                    Swap::ServeOn => {}
+                    Swap::Stop => break,
                 }
             }
         }
         tracing::info!("shutdown requested; draining in-flight streams");
-        let front = self.front;
-        if !front.drain(self.drain).await {
+        let front = std::mem::replace(&mut self.front, Front::closed());
+        if !front.drain(self.drain, true, std::future::pending()).await {
             tracing::warn!(
                 in_flight = self.services.proxy.inflight.count(),
                 "drain timeout reached; closing remaining streams"
@@ -891,8 +958,7 @@ impl Running {
         Ok(())
     }
 
-    /// One hot-swap upgrade. `true` once a new process serves (this one has
-    /// drained and should exit); `false` when this process serves on.
+    /// One hot-swap upgrade.
     #[cfg(unix)]
     async fn hot_swap(
         &mut self,
@@ -900,7 +966,7 @@ impl Running {
         supervisor: crate::handover::Supervisor,
         exec: Result<&crate::handover::ExecPlan, &anyhow::Error>,
         signals: &mut Signals,
-    ) -> bool {
+    ) -> Swap {
         use crate::handover::{self, Outcome, Phase, StatusWriter};
         let mut status = StatusWriter::new(&self.data_dir, request.as_ref());
         let timeout = request
@@ -911,7 +977,7 @@ impl Running {
         if let Some(why) = supervisor.refusal() {
             tracing::warn!(pid, "upgrade: refused: {why}");
             status.refuse(why);
-            return false;
+            return Swap::ServeOn;
         }
         let plan = match exec {
             Ok(p) => p,
@@ -919,12 +985,12 @@ impl Running {
                 let why = format!("cannot tell which binary to start: {e:#}");
                 tracing::warn!(pid, "upgrade: refused: {why}");
                 status.refuse(&why);
-                return false;
+                return Swap::ServeOn;
             }
         };
         let Some(listener) = self.front.listener.as_ref() else {
             status.refuse("the listener is closed");
-            return false;
+            return Swap::ServeOn;
         };
         let spawned = match handover::spawn(plan, listener) {
             Ok(s) => s,
@@ -935,7 +1001,7 @@ impl Running {
                     s.phase = Some(Phase::Failed);
                     s.error = Some(why);
                 });
-                return false;
+                return Swap::ServeOn;
             }
         };
         let handover::Spawned {
@@ -949,6 +1015,7 @@ impl Running {
             s.new_pid = Some(new_pid);
             s.binary = Some(plan.program.display().to_string());
         });
+        let (stop_tx, mut stop_rx) = watch::channel(false);
         let outcome = {
             let mut hooks = SwapHooks { running: self };
             let swap = handover::coordinate(
@@ -958,28 +1025,33 @@ impl Running {
                 &mut hooks,
                 timeout,
                 &mut status,
+                &mut stop_rx,
             );
             tokio::pin!(swap);
             loop {
                 tokio::select! {
                     out = &mut swap => break out,
-                    // Further SIGUSR2s are answered (refused) by `Signals`.
-                    _ = signals.ignored() => {}
+                    // Further SIGUSR2s are answered (refused) by `Signals`;
+                    // SIGTERM aborts before the commit, then shuts down.
+                    ev = signals.interrupt() => {
+                        if ev == Interrupt::Stop && !*stop_tx.borrow() {
+                            tracing::info!(pid, new_pid, "upgrade: stop requested during the upgrade");
+                            let _ = stop_tx.send(true);
+                        }
+                    }
                 }
             }
         };
+        let stopping = *stop_tx.borrow();
         match outcome {
-            Outcome::Failed { .. } => false,
+            Outcome::Failed { stopping: true, .. } => Swap::Stop,
+            Outcome::Failed { .. } => Swap::ServeOn,
             Outcome::Serving => {
-                // Should systemd not have taken the new process's own word.
-                handover::sd_notify(&format!("MAINPID={new_pid}"));
-                // The new process wrote these; leave them.
-                for f in &mut self.files {
-                    f.disarm();
-                }
+                // Responses close their connections since the commit; idle
+                // ones close at the drain deadline (at once on a stop).
                 let drained_from = std::time::Instant::now();
                 let front = std::mem::replace(&mut self.front, Front::closed());
-                let all = front.drain(self.drain).await;
+                let all = front.drain(self.drain, stopping, signals.stopped()).await;
                 if !all {
                     tracing::warn!(
                         in_flight = self.services.proxy.inflight.count(),
@@ -987,10 +1059,6 @@ impl Running {
                     );
                 }
                 self.services.harness.shutdown().await;
-                // systemd reads the new main PID before this one exits.
-                if matches!(supervisor, handover::Supervisor::Systemd { .. }) {
-                    tokio::time::sleep(Duration::from_millis(500)).await;
-                }
                 tracing::info!(
                     old_pid = pid,
                     new_pid,
@@ -998,7 +1066,7 @@ impl Running {
                     all_finished = all,
                     "upgrade: old drained"
                 );
-                true
+                Swap::Done
             }
         }
     }
@@ -1015,7 +1083,8 @@ impl crate::handover::Handover for SwapHooks<'_> {
     async fn release(&mut self) {
         let r = &mut *self.running;
         // Background work first (a pass in progress finishes), while
-        // connections are still accepted; then stop accepting.
+        // connections are still accepted; then stop the accept loop only:
+        // open connections keep being served as before.
         if let Some(bg) = r.background.take() {
             bg.stop().await;
         }
@@ -1029,9 +1098,24 @@ impl crate::handover::Handover for SwapHooks<'_> {
         .await;
     }
 
-    async fn resume(&mut self) {
+    async fn commit(&mut self, new_pid: u32) {
+        // From here on every response closes its connection, so clients
+        // reconnect (to the new process) between requests, never mid-one.
+        self.running.front.set_phase(ConnPhase::Draining);
+        crate::handover::hand_main_pid(new_pid).await;
+    }
+
+    async fn resume(&mut self, committed: bool, stopping: bool) {
         let r = &mut *self.running;
         crate::handover::relock(&r.services.db).await;
+        r.files.rewrite();
+        if committed {
+            r.front.set_phase(ConnPhase::Open);
+            crate::handover::hand_main_pid(std::process::id()).await;
+        }
+        if stopping {
+            return;
+        }
         r.background = Some(Background::start(&r.services, &r.config));
         r.front.accept();
     }
@@ -1181,6 +1265,16 @@ enum SignalEvent {
     Upgrade,
 }
 
+/// What [`Signals::interrupt`] saw.
+#[cfg(unix)]
+#[derive(Debug, PartialEq, Eq)]
+enum Interrupt {
+    /// A SIGUSR2 refused because an upgrade runs (already answered).
+    Ignored,
+    /// SIGTERM or Ctrl-C.
+    Stop,
+}
+
 /// The signals `serve` acts on: SIGTERM / Ctrl-C (shut down) and SIGUSR2
 /// (hot-swap upgrade). SIGHUP stays the config reload.
 struct Signals {
@@ -1226,11 +1320,7 @@ impl Signals {
                             tracing::warn!("upgrade: one is already running; ignoring SIGUSR2");
                             let dir = data_dir.lock().clone();
                             if let Some(dir) = dir {
-                                let request = crate::handover::Request::take(&dir);
-                                if request.is_some() {
-                                    crate::handover::StatusWriter::new(&dir, request.as_ref())
-                                        .refuse("an upgrade is already running");
-                                }
+                                crate::handover::refuse_pending(&dir);
                             }
                             let _ = ignored_tx.try_send(());
                             continue;
@@ -1282,11 +1372,24 @@ impl Signals {
         }
     }
 
-    /// Resolves on each upgrade signal refused while one runs.
+    /// SIGTERM or Ctrl-C.
+    async fn stopped(&mut self) {
+        #[cfg(unix)]
+        tokio::select! {
+            _ = self.term.recv() => {}
+            _ = self.int.recv() => {}
+        }
+        #[cfg(not(unix))]
+        let _ = tokio::signal::ctrl_c().await;
+    }
+
+    /// What arrives while an upgrade runs: a refused SIGUSR2 or a stop.
     #[cfg(unix)]
-    async fn ignored(&mut self) {
-        if self.ignored.recv().await.is_none() {
-            std::future::pending::<()>().await
+    async fn interrupt(&mut self) -> Interrupt {
+        tokio::select! {
+            Some(()) = self.ignored.recv() => Interrupt::Ignored,
+            _ = self.term.recv() => Interrupt::Stop,
+            _ = self.int.recv() => Interrupt::Stop,
         }
     }
 
@@ -1303,67 +1406,109 @@ impl Drop for Signals {
     }
 }
 
+/// What every connection of a [`Front`] does with its next response.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConnPhase {
+    /// Serve as usual (keep-alive).
+    Open,
+    /// A new process serves (or is about to): each response closes its
+    /// HTTP/1 connection (`Connection: close`), HTTP/2 gets a GOAWAY. Idle
+    /// connections are left alone: closing one could race a request the
+    /// client is sending on it.
+    Draining,
+    /// Close idle connections now and every other one after its response
+    /// (a shutdown, or the drain deadline).
+    Closing,
+}
+
 /// The HTTP surface on one listening socket. Each [`Front::accept`] starts
-/// an accept loop ("generation") on the shared socket; stopping one stops
-/// accepting (the socket stays open, so new connects wait in the kernel
-/// queue) and lets its connections finish.
+/// an accept loop on the shared socket; [`Front::stop_accepting`] stops it
+/// and nothing else (the socket stays open, so new connects wait in the
+/// kernel queue; open connections are served as before). Connections are
+/// counted, so a drain ends as soon as the last one closes.
 struct Front {
     listener: Option<Arc<tokio::net::TcpListener>>,
     app: Router,
     accepting: Option<watch::Sender<bool>>,
-    generations: Vec<tokio::task::JoinHandle<()>>,
+    loops: Vec<tokio::task::JoinHandle<()>>,
+    phase: watch::Sender<ConnPhase>,
+    conns: Arc<watch::Sender<usize>>,
 }
 
 impl Front {
     fn new(listener: tokio::net::TcpListener, app: Router) -> Front {
         Front {
             listener: Some(Arc::new(listener)),
+            ..Front::with_app(app)
+        }
+    }
+
+    fn with_app(app: Router) -> Front {
+        Front {
+            listener: None,
             app,
             accepting: None,
-            generations: Vec::new(),
+            loops: Vec::new(),
+            phase: watch::channel(ConnPhase::Open).0,
+            conns: Arc::new(watch::channel(0).0),
         }
     }
 
     /// A front with no socket (what a handed-over process keeps).
-    #[cfg(unix)]
     fn closed() -> Front {
-        Front {
-            listener: None,
-            app: Router::new(),
-            accepting: None,
-            generations: Vec::new(),
-        }
+        Front::with_app(Router::new())
+    }
+
+    fn set_phase(&self, phase: ConnPhase) {
+        self.phase.send_replace(phase);
     }
 
     /// Start accepting (no-op while accepting or closed).
     fn accept(&mut self) {
-        use axum::serve::ListenerExt;
         let Some(listener) = self.listener.clone() else {
             return;
         };
         if self.accepting.is_some() {
             return;
         }
-        let (tx, mut rx) = watch::channel(false);
-        let serve = axum::serve(
-            SharedListener(listener).tap_io(|_| {}),
-            self.app
-                .clone()
-                .into_make_service_with_connect_info::<std::net::SocketAddr>(),
-        )
-        .with_graceful_shutdown(async move {
-            let _ = rx.wait_for(|stop| *stop).await;
-        });
-        self.generations.push(tokio::spawn(async move {
-            if let Err(e) = serve.await {
-                tracing::error!(error = %e, "server error");
+        let (tx, mut stop) = watch::channel(false);
+        let app = self.app.clone();
+        let phase = self.phase.subscribe();
+        let conns = self.conns.clone();
+        self.loops.push(tokio::spawn(async move {
+            loop {
+                let accepted = tokio::select! {
+                    biased;
+                    _ = stop.wait_for(|s| *s) => return,
+                    r = listener.accept() => r,
+                };
+                match accepted {
+                    Ok((io, peer)) => {
+                        serve_connection(io, peer, app.clone(), phase.clone(), conns.clone())
+                    }
+                    // As axum's own listener: a connection that failed
+                    // before it was accepted is skipped; anything else is
+                    // logged and retried after a pause (e.g. out of file
+                    // descriptors).
+                    Err(e) => match e.kind() {
+                        std::io::ErrorKind::ConnectionRefused
+                        | std::io::ErrorKind::ConnectionAborted
+                        | std::io::ErrorKind::ConnectionReset => {}
+                        _ => {
+                            tracing::error!(error = %e, "accept error");
+                            tokio::select! {
+                                _ = stop.wait_for(|s| *s) => return,
+                                _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                            }
+                        }
+                    },
+                }
             }
         }));
         self.accepting = Some(tx);
     }
 
-    /// Stop accepting; open connections finish their requests (idle ones
-    /// close). The socket stays open.
+    /// Stop the accept loop. Open connections, busy or idle, are untouched.
     fn stop_accepting(&mut self) {
         if let Some(tx) = self.accepting.take() {
             let _ = tx.send(true);
@@ -1371,52 +1516,152 @@ impl Front {
     }
 
     /// Stop accepting, close this process's copy of the socket and wait (up
-    /// to `timeout`) for the open connections to finish. `true` when all did.
-    async fn drain(mut self, timeout: Duration) -> bool {
+    /// to `timeout`) for the open connections to close. With `close_now`
+    /// idle connections close at once; otherwise responses close their
+    /// connections and idle ones close at the deadline, or once `stop`
+    /// resolves. `true` when every connection closed in time.
+    async fn drain(
+        mut self,
+        timeout: Duration,
+        close_now: bool,
+        stop: impl std::future::Future<Output = ()>,
+    ) -> bool {
         self.stop_accepting();
+        for l in self.loops.drain(..) {
+            l.abort();
+        }
         self.listener = None;
+        let mut closing = close_now;
+        self.set_phase(if closing {
+            ConnPhase::Closing
+        } else {
+            ConnPhase::Draining
+        });
+        let mut conns = self.conns.subscribe();
         let deadline = tokio::time::Instant::now() + timeout;
-        let mut all = true;
-        for mut g in self.generations.drain(..) {
-            if tokio::time::timeout_at(deadline, &mut g).await.is_err() {
-                g.abort();
-                all = false;
+        tokio::pin!(stop);
+        loop {
+            tokio::select! {
+                done = tokio::time::timeout_at(deadline, conns.wait_for(|n| *n == 0)) => {
+                    if done.is_ok() {
+                        return true;
+                    }
+                    break;
+                }
+                _ = &mut stop, if !closing => {
+                    closing = true;
+                    self.set_phase(ConnPhase::Closing);
+                }
             }
         }
-        all
+        // The deadline: idle leftovers close now; a response still running
+        // is cut off when the process exits.
+        self.set_phase(ConnPhase::Closing);
+        tokio::time::timeout(CLOSE_GRACE, conns.wait_for(|n| *n == 0))
+            .await
+            .is_ok()
     }
 }
 
-/// The listening socket, shared between accept loops.
-struct SharedListener(Arc<tokio::net::TcpListener>);
+/// How long idle connections get to close once told to.
+const CLOSE_GRACE: Duration = Duration::from_secs(1);
 
-impl axum::serve::Listener for SharedListener {
-    type Io = tokio::net::TcpStream;
-    type Addr = std::net::SocketAddr;
+/// One open connection in [`Front::conns`].
+struct ConnSlot(Arc<watch::Sender<usize>>);
 
-    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
-        loop {
-            match self.0.accept().await {
-                Ok(conn) => return conn,
-                // As axum's own listener: a connection that failed before it
-                // was accepted is skipped; anything else is logged and
-                // retried after a pause (e.g. out of file descriptors).
-                Err(e) => match e.kind() {
-                    std::io::ErrorKind::ConnectionRefused
-                    | std::io::ErrorKind::ConnectionAborted
-                    | std::io::ErrorKind::ConnectionReset => {}
-                    _ => {
-                        tracing::error!(error = %e, "accept error");
-                        tokio::time::sleep(Duration::from_secs(1)).await;
+impl ConnSlot {
+    fn take(conns: Arc<watch::Sender<usize>>) -> ConnSlot {
+        conns.send_modify(|n| *n += 1);
+        ConnSlot(conns)
+    }
+}
+
+impl Drop for ConnSlot {
+    fn drop(&mut self) {
+        self.0.send_modify(|n| *n = n.saturating_sub(1));
+    }
+}
+
+/// Serve one accepted connection (HTTP/1 or HTTP/2, upgrades included) on
+/// its own task, following `phase`.
+fn serve_connection(
+    io: tokio::net::TcpStream,
+    peer: std::net::SocketAddr,
+    app: Router,
+    mut phase: watch::Receiver<ConnPhase>,
+    conns: Arc<watch::Sender<usize>>,
+) {
+    use axum::http::{HeaderValue, Version, header};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let slot = ConnSlot::take(conns);
+    let h2 = Arc::new(AtomicBool::new(false));
+    let goaway = Arc::new(tokio::sync::Notify::new());
+    let service = {
+        let (h2, goaway, phase) = (h2.clone(), goaway.clone(), phase.clone());
+        hyper::service::service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
+            req.extensions_mut()
+                .insert(axum::extract::ConnectInfo(peer));
+            let is_h2 = req.version() == Version::HTTP_2;
+            if is_h2 {
+                h2.store(true, Ordering::Relaxed);
+            }
+            let app = app.clone();
+            let (goaway, phase) = (goaway.clone(), phase.clone());
+            async move {
+                let mut res = tower::ServiceExt::oneshot(app, req.map(axum::body::Body::new))
+                    .await
+                    .unwrap_or_else(|e| match e {});
+                if *phase.borrow() != ConnPhase::Open {
+                    if is_h2 {
+                        goaway.notify_one();
+                    } else {
+                        res.headers_mut()
+                            .insert(header::CONNECTION, HeaderValue::from_static("close"));
                     }
-                },
+                }
+                Ok::<_, std::convert::Infallible>(res)
+            }
+        })
+    };
+    tokio::spawn(async move {
+        let _slot = slot;
+        let builder =
+            hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new());
+        let conn =
+            builder.serve_connection_with_upgrades(hyper_util::rt::TokioIo::new(io), service);
+        tokio::pin!(conn);
+        let mut shut = false;
+        let mut detached = false;
+        loop {
+            if !shut {
+                let now = *phase.borrow_and_update();
+                if now == ConnPhase::Closing
+                    || (now == ConnPhase::Draining && h2.load(Ordering::Relaxed))
+                {
+                    conn.as_mut().graceful_shutdown();
+                    shut = true;
+                }
+            }
+            tokio::select! {
+                r = conn.as_mut() => {
+                    if let Err(e) = r {
+                        tracing::trace!(error = %e, "connection ended with an error");
+                    }
+                    break;
+                }
+                changed = phase.changed(), if !shut && !detached => {
+                    // The front is gone (the process is exiting).
+                    if changed.is_err() {
+                        detached = true;
+                    }
+                }
+                _ = goaway.notified(), if !shut => {
+                    conn.as_mut().graceful_shutdown();
+                    shut = true;
+                }
             }
         }
-    }
-
-    fn local_addr(&self) -> std::io::Result<Self::Addr> {
-        self.0.local_addr()
-    }
+    });
 }
 
 /// Connections the listen socket may queue before they are accepted. The OS
@@ -1470,33 +1715,69 @@ pub fn listen_addr_path(data_dir: &Path) -> PathBuf {
         .join(LISTEN_ADDR_FILE)
 }
 
-/// A file `serve` publishes for other commands (the bound address for
-/// `healthcheck`, the PID for `upgrade`) and removes on a graceful shutdown
-/// (best effort). After a hot-swap upgrade the new process owns them:
-/// [`RecordedFile::disarm`] leaves them in place.
-struct RecordedFile(Option<PathBuf>);
+/// The files `serve` publishes for other commands: the bound address (for
+/// `healthcheck`) and the PID (for `upgrade`). They are removed on a
+/// graceful shutdown (best effort), and only by the process they name: after
+/// a hot swap the new process has written its own.
+struct RecordedFiles {
+    pid_file: PathBuf,
+    /// `(path, contents)`, the PID file last.
+    files: Vec<(PathBuf, String)>,
+}
 
-impl RecordedFile {
-    fn write(path: &Path, contents: &str, otherwise: &str) -> RecordedFile {
-        match pill_router_core::layout::write_private_file(path, contents.as_bytes()) {
-            Ok(()) => RecordedFile(Some(path.to_path_buf())),
-            Err(e) => {
-                tracing::warn!(path = %path.display(), error = %e, "could not record {}; {otherwise}", path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
-                RecordedFile(None)
+impl RecordedFiles {
+    fn write(data_dir: &Path, addr: &str) -> RecordedFiles {
+        let pid_file = crate::handover::pid_path(data_dir);
+        let recorded = RecordedFiles {
+            files: vec![
+                (listen_addr_path(data_dir), addr.to_string()),
+                (pid_file.clone(), std::process::id().to_string()),
+            ],
+            pid_file,
+        };
+        recorded.rewrite();
+        recorded
+    }
+
+    /// Write (again) what this process records: at start, and when it takes
+    /// over again after a failed upgrade.
+    fn rewrite(&self) {
+        for (path, contents) in &self.files {
+            if let Err(e) = pill_router_core::layout::write_private_file(path, contents.as_bytes())
+            {
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                let otherwise = if *path == self.pid_file {
+                    "`pill-router upgrade` cannot find this router"
+                } else {
+                    "healthcheck falls back to server.bind"
+                };
+                tracing::warn!(path = %path.display(), error = %e, "could not record {name}; {otherwise}");
             }
         }
     }
 
-    #[cfg(unix)]
-    fn disarm(&mut self) {
-        self.0 = None;
+    /// Whether the PID file names this process.
+    fn mine(&self) -> bool {
+        std::fs::read_to_string(&self.pid_file)
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            == Some(std::process::id())
     }
 }
 
-impl Drop for RecordedFile {
+impl Drop for RecordedFiles {
     fn drop(&mut self) {
-        if let Some(path) = self.0.take() {
-            let _ = std::fs::remove_file(path);
+        if !self.mine() {
+            return;
+        }
+        for (path, contents) in &self.files {
+            let same = std::fs::read_to_string(path).is_ok_and(|s| s == *contents);
+            if same {
+                let _ = std::fs::remove_file(path);
+            }
         }
     }
 }
