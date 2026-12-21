@@ -283,17 +283,30 @@ struct Anchor {
     weekly: bool,
 }
 
-/// The router's hard locks the ledger recorded on `ids`, each with the
-/// length it was installed for and `until` set to when it ended: at its
-/// `until`, or earlier at the next `lock` / `unlock` row on the same key
-/// (account, or account and model), which lifted or replaced it. One still
-/// running by the ledger (no end at or before `now`) is left out: only the
-/// router's lock table says a lock is running.
-fn ended_ledger_locks(
-    ledger: &[LedgerRow],
+/// What the ledger says about the router's hard locks on a pool's seats.
+struct LedgerLocks<'a> {
+    /// Each hard lock that has ended by `now`, with the length it was
+    /// installed for and `until` set to when it ended: at its `until`, or
+    /// earlier at the next `lock` / `unlock` row on the same key (account,
+    /// or account and model), which lifted, extended or replaced it.
+    ended: Vec<(TeamLock, Duration)>,
+    /// Per key whose last row is a hard lock still running at `now`: the
+    /// longest length that lock was installed for. Its earlier hard `lock`
+    /// rows count while each was still running when the next one came (a
+    /// rejection that extended the same lock, not a new one after it ran
+    /// out). A running lock is classed by this, not by its `rejected_at`,
+    /// which the router raises on every re-rejection without writing a row.
+    open: BTreeMap<(&'a str, Option<&'a str>), Duration>,
+}
+
+/// Read the router's hard lock rows on `ids` (see [`LedgerLocks`]). A lock
+/// still running by the ledger (no end at or before `now`) is never an
+/// ended anchor: only the router's lock table says a lock is running.
+fn ledger_locks<'a>(
+    ledger: &'a [LedgerRow],
     ids: &BTreeSet<&str>,
     now: DateTime<Utc>,
-) -> Vec<(TeamLock, Duration)> {
+) -> LedgerLocks<'a> {
     let mut rows: Vec<&LedgerRow> = ledger
         .iter()
         .filter(|r| {
@@ -306,22 +319,43 @@ fn ended_ledger_locks(
     rows.sort_by_key(|r| (r.entry.ts, r.id));
     // Newest first, so each key's next row is known when its lock is read.
     let mut next: BTreeMap<(&str, Option<&str>), DateTime<Utc>> = BTreeMap::new();
-    let mut out = Vec::new();
+    // Keys whose running lock's rows are still being walked back.
+    let mut walking: BTreeSet<(&str, Option<&str>)> = BTreeSet::new();
+    let mut out = LedgerLocks {
+        ended: Vec::new(),
+        open: BTreeMap::new(),
+    };
     for r in rows.iter().rev() {
         let e = &r.entry;
         let key = (e.account_id.as_str(), e.model.as_deref());
         let later = next.insert(key, e.ts);
-        if e.kind != LedgerKind::Lock || e.lock_kind.as_deref() != Some("hard") {
-            continue;
-        }
-        let Some(until) = e.lock_until else {
+        let until = e
+            .lock_until
+            .filter(|_| e.kind == LedgerKind::Lock && e.lock_kind.as_deref() == Some("hard"));
+        let Some(until) = until else {
+            // An unlock, or a transient lock: whatever came before it on
+            // this key is not the running lock.
+            walking.remove(&key);
             continue;
         };
+        let installed = until - e.ts;
         let end = later.map_or(until, |n| n.min(until));
         if end > now {
+            // The key's last row, still running.
+            out.open.insert(key, installed);
+            walking.insert(key);
             continue;
         }
-        out.push((
+        if walking.contains(&key) {
+            if later.is_some_and(|n| until > n) {
+                // Still running when the next row extended it.
+                let len = out.open.entry(key).or_insert(installed);
+                *len = (*len).max(installed);
+            } else {
+                walking.remove(&key);
+            }
+        }
+        out.ended.push((
             TeamLock {
                 account_id: e.account_id.clone(),
                 model: e.model.clone(),
@@ -329,7 +363,7 @@ fn ended_ledger_locks(
                 until: end,
                 reason: e.reason.clone().unwrap_or_default(),
             },
-            until - e.ts,
+            installed,
         ));
     }
     out
@@ -477,15 +511,27 @@ pub fn estimate_pools(
 
         // Anchors: quota-limit hard locks on any seat, account-wide or on a
         // Gemini model. Ended ones from the ledger, running ones from the
-        // router's lock table.
-        let locks: Vec<Anchor> = ended_ledger_locks(input.ledger, &ids, now)
+        // router's lock table. A running lock is as long as the ledger's
+        // open row on its key says it was installed for; the router's own
+        // `until - rejected_at` (shortened by every re-rejection) only
+        // counts when longer, or when there is no such row.
+        let ledger_locks = ledger_locks(input.ledger, &ids, now);
+        let locks: Vec<Anchor> = ledger_locks
+            .ended
             .into_iter()
             .chain(
                 input
                     .running_locks
                     .iter()
                     .filter(|l| ids.contains(l.account_id.as_str()) && l.until > now)
-                    .map(|l| (l.clone(), l.until - l.rejected_at)),
+                    .map(|l| {
+                        let router = l.until - l.rejected_at;
+                        let length = ledger_locks
+                            .open
+                            .get(&(l.account_id.as_str(), l.model.as_deref()))
+                            .map_or(router, |installed| router.max(*installed));
+                        (l.clone(), length)
+                    }),
             )
             .filter(|(l, _)| l.model.as_deref().is_none_or(is_gemini_model))
             .filter(|(l, _)| is_quota_limit_reason(&l.reason))
@@ -1110,6 +1156,81 @@ mod tests {
         let short = [running("a", None, from, from + h(143))];
         let e = run(&cfg, &seats, &[], &[], &short);
         assert!(!e.pools[0].week.as_ref().unwrap().limited);
+        assert!(e.pools[0].short.as_ref().unwrap().limited);
+    }
+
+    /// Whether the pool's week is limited and its short window is not:
+    /// a running weekly lock.
+    fn reads_weekly(e: &TeamEstimates) -> bool {
+        e.pools[0].week.as_ref().unwrap().limited && !e.pools[0].short.as_ref().unwrap().limited
+    }
+
+    #[test]
+    fn a_re_rejected_weekly_lock_stays_weekly() {
+        let seats = [seat("a", Some("example.com"))];
+        // Installed 3 days ago for 7 days; re-rejected an hour ago with the
+        // same reset. The router raised its `rejected_at` (96 h left) and
+        // wrote no row.
+        let installed = now() - h(72);
+        let until = installed + h(168);
+        let table = [running("a", None, now() - h(1), until)];
+        let ledger = [lock_row("a", installed, until)];
+        let e = run(&config(), &seats, &ledger, &[], &table);
+        assert!(reads_weekly(&e));
+        let w = e.pools[0].week.as_ref().unwrap();
+        assert_eq!(w.resets_at, Some(until));
+        // Per model too.
+        let table = [running("a", Some("gemini-3-pro"), now() - h(1), until)];
+        let mut row = lock_row("a", installed, until);
+        row.entry.model = Some("gemini-3-pro".into());
+        let e = run(&config(), &seats, &[row], &[], &table);
+        assert!(reads_weekly(&e));
+
+        // A re-rejection that moved the reset a little wrote a row of its
+        // own (96 h long): the lock it extended was installed for a week.
+        let later = until + Duration::seconds(30);
+        let table = [running("a", None, now() - h(1), later)];
+        let ledger = [
+            lock_row("a", installed, until),
+            lock_row("a", now() - h(1), later),
+        ];
+        let e = run(&config(), &seats, &ledger, &[], &table);
+        assert!(reads_weekly(&e));
+
+        // No ledger row: the router's own length decides (96 h: short).
+        let table = [running("a", None, now() - h(1), until)];
+        let e = run(&config(), &seats, &[], &[], &table);
+        assert!(!e.pools[0].week.as_ref().unwrap().limited);
+        assert!(e.pools[0].short.as_ref().unwrap().limited);
+    }
+
+    #[test]
+    fn only_the_running_locks_own_rows_make_it_weekly() {
+        let seats = [seat("a", Some("example.com"))];
+        let until = now() + h(4);
+        let table = [running("a", None, now() - h(1), until)];
+        // A weekly lock that ran out before this short one was installed is
+        // another lock.
+        let ledger = [
+            lock_row("a", now() - h(200), now() - h(32)),
+            lock_row("a", now() - h(1), until),
+        ];
+        let e = run(&config(), &seats, &ledger, &[], &table);
+        assert!(e.pools[0].short.as_ref().unwrap().limited);
+        // So is one lifted before it.
+        let ledger = [
+            lock_row("a", now() - h(30), now() + h(138)),
+            unlock_row("a", now() - h(2), now() + h(138)),
+            lock_row("a", now() - h(1), until),
+        ];
+        let e = run(&config(), &seats, &ledger, &[], &table);
+        assert!(e.pools[0].short.as_ref().unwrap().limited);
+        // A weekly row on another key (one model) says nothing about the
+        // account-wide lock.
+        let mut other = lock_row("a", now() - h(30), now() + h(138));
+        other.entry.model = Some("gemini-3-pro".into());
+        let ledger = [other, lock_row("a", now() - h(1), until)];
+        let e = run(&config(), &seats, &ledger, &[], &table);
         assert!(e.pools[0].short.as_ref().unwrap().limited);
     }
 
