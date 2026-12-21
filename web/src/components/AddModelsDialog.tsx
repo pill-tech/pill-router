@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type RefObject } from "react"
+import { Fragment, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode, type RefObject } from "react"
 import { Dialog, DialogBackdrop, DialogClose, DialogContent, DialogTitle } from "@ui-sdk/react/dialog"
 import { Input } from "@ui-sdk/react/input"
-import { Toggle } from "@ui-sdk/react/toggle"
+import { Menu, MenuCheckboxItem, MenuContent, MenuItemIndicator, MenuTrigger } from "@ui-sdk/react/menu"
+import { Toggle, ToggleGroup } from "@ui-sdk/react/toggle"
 import { errorMessage } from "../api/client"
 import type { ApiProvider, ProviderModel } from "../api/types"
 import { CAPABILITIES, failureWords, filterModels, hasCapability, loadProviderModels, type Capability, type ModelLoad } from "../lib/providerModels"
@@ -145,9 +146,31 @@ export const pressSelectedText = (atPress: string, atClick: string) => atClick !
 
 const plural = (n: number, one: string, many = `${one}s`) => `${n.toLocaleString()} ${n === 1 ? one : many}`
 
+/** The capabilities menu's trigger: its name, the one capability that's on, or how many are. */
+export function capabilitiesLabel(on: readonly Capability[]): string {
+  if (on.length === 0) return "Capabilities"
+  if (on.length === 1) return CAPABILITIES.find((c) => c.value === on[0])?.label ?? "Capabilities"
+  return `${on.length} capabilities`
+}
+
+/** The API chip pressed on open: a link to exactly one known API opens on it, anything else on All (null). */
+export function initialScope(providers: readonly ApiProvider[], initial: readonly string[] | null | undefined): string | null {
+  const known = (initial ?? []).filter((id) => providers.some((p) => p.id === id))
+  return known.length === 1 ? known[0]! : null
+}
+
+/** The search field's count: every loaded model, or how many of them match. Null while nothing has loaded. */
+export function countLabel(shown: number, total: number, filtered: boolean): string | null {
+  if (total === 0) return null
+  return filtered ? `${shown.toLocaleString()} of ${total.toLocaleString()}` : total.toLocaleString()
+}
+
 /** Before the list has a size of its own (or in tests), it renders this many pixels of rows. */
 const FALLBACK_VIEWPORT = 480
 const FALLBACK_ROW = 52
+const SKELETON_ROWS = 7
+/** The All chip's value: API ids never hold a NUL. */
+const ALL = "\u0000all"
 
 type AddFn = (picks: ModelPick[], progress: (done: number, total: number) => void) => AddOutcome | Promise<AddOutcome>
 
@@ -174,7 +197,7 @@ export function AddModelsDialog({
   title: string
   /** The custom APIs to browse. */
   providers: ApiProvider[]
-  /** The APIs chosen when it opens; left out, all of them. */
+  /** A link's APIs: exactly one opens on its chip; otherwise it opens on All. */
   initial?: readonly string[] | null
   unavailable: Unavailable
   /** The tag of a model added in this dialog, until `unavailable` catches up. */
@@ -264,10 +287,9 @@ function AddModelsBody({
   const uid = useId()
   const listId = `${uid}-list`
   const [mySession] = useState(session)
-  const [chosen, setChosen] = useState<string[]>(() => {
-    const known = (initial ?? []).filter((id) => providers.some((p) => p.id === id))
-    return known.length ? known : providers.map((p) => p.id)
-  })
+  // The API chip pressed, or null for All.
+  const [scope, setScope] = useState<string | null>(() => initialScope(providers, initial))
+  const chosen = useMemo(() => (scope !== null && providers.some((p) => p.id === scope) ? [scope] : providers.map((p) => p.id)), [scope, providers])
   const [loads, setLoads] = useState<Record<string, ModelLoad>>({})
   const [query, setQuery] = useState("")
   const [caps, setCaps] = useState<Capability[]>([])
@@ -312,7 +334,11 @@ function AddModelsBody({
   )
   // Only picks still in a chosen API and still pickable count; hiding an API keeps its picks for when it's back.
   const picks = useMemo(() => livePicks(picked, chosen, isUnavailable), [picked, chosen, isUnavailable])
-  const multi = providers.length > 1
+  const multi = chosen.length > 1
+  const nameOf = (id: string) => {
+    const p = providers.find((x) => x.id === id)
+    return p ? p.name || p.id : id
+  }
 
   const toggleRow = (row: ModelRow | undefined) => {
     if (!row || row.tag || busy) return
@@ -344,148 +370,200 @@ function AddModelsBody({
       setProgress(null)
     }
   }
+  const clearFilters = (alsoQuery: boolean) => {
+    if (alsoQuery) setQuery("")
+    setCaps([])
+    setActive(0)
+    searchRef.current?.focus()
+  }
 
-  const notes = chosen.flatMap((id) => {
-    const p = providers.find((x) => x.id === id)
+  // APIs in view whose list couldn't be read; each can be tried again.
+  const problems = chosen.flatMap((id) => {
     const l = loads[id]
-    if (!p || !l) return []
-    const name = p.name || p.id
-    if (l.state === "loading") return [{ id, text: `Loading ${name}…` }]
-    if (l.state === "unsupported") return [{ id, text: `${name} can't list its models here.` }]
-    if (l.state === "failed") return [{ id, text: `${name}: ${l.message}` }]
-    if (l.models.length === 0) return [{ id, text: `${name} lists no models.` }]
-    if (l.truncated) return [{ id, text: `Showing the first ${l.models.length.toLocaleString()} ${name} models.` }]
+    if (l?.state === "unsupported") return [{ id, text: `${nameOf(id)} can't list its models here.` }]
+    if (l?.state === "failed") return [{ id, text: `${nameOf(id)}: ${l.message}` }]
     return []
   })
-  const anyReady = chosen.some((id) => loads[id]?.state === "ready")
+  const lead = blocked || note
+  const readyIds = chosen.filter((id) => loads[id]?.state === "ready")
+  const anyReady = readyIds.length > 0
+  // Placeholder rows until some list in view has models to show.
+  const loading = total === 0 && chosen.some((id) => !loads[id] || loads[id]!.state === "loading")
   const filtered = query.trim() !== "" || activeCaps.length > 0
-  const countText = !anyReady || total === 0 ? null : filtered ? `${rows.length.toLocaleString()} of ${total.toLocaleString()}` : plural(total, "model")
+  const countText = anyReady ? countLabel(rows.length, total, filtered) : null
+  const truncated = readyIds.flatMap((id) => {
+    const l = loads[id]
+    return l?.state === "ready" && l.truncated ? [`Showing the first ${l.models.length.toLocaleString()} ${nameOf(id)} models.`] : []
+  })
   const label = progress ? `Adding ${Math.min(progress.done + 1, progress.total).toLocaleString()} of ${progress.total.toLocaleString()}…` : actionLabel(picks.length)
+
+  let empty: ReactNode = null
+  if (providers.length === 0) {
+    empty = (
+      <>
+        <p>No custom APIs yet.</p>
+        <Link className="btn" to="/accounts">
+          Add one in Accounts
+        </Link>
+      </>
+    )
+  } else if (anyReady && !loading && rows.length === 0) {
+    if (total === 0) {
+      empty = <p>{readyIds.map((id) => `${nameOf(id)} lists no models.`).join(" · ")}</p>
+    } else if (query.trim() !== "") {
+      empty = (
+        <>
+          <p>No models match “{query.trim()}”.</p>
+          <Button className="btn" onClick={() => clearFilters(true)}>
+            Clear search
+          </Button>
+        </>
+      )
+    } else {
+      empty = (
+        <>
+          <p>No models match these filters.</p>
+          <Button className="btn" onClick={() => clearFilters(false)}>
+            Clear filters
+          </Button>
+        </>
+      )
+    }
+  }
 
   return (
     <>
-      <div className="dlg-head">
-        <div>
+      <div className="am-top">
+        <div className="am-head">
           <DialogTitle>{title}</DialogTitle>
+          {providers.length > 0 ? (
+            <Button
+              className="btn btn-ghost btn-icon am-icon"
+              aria-label="Refresh model lists"
+              title="Refresh model lists"
+              disabled={busy}
+              onClick={() => chosen.forEach((id) => load(id, true))}
+            >
+              <Icon name="refresh" />
+            </Button>
+          ) : null}
+          <DialogClose className="btn btn-ghost btn-icon am-icon am-close" aria-label="Close" disabled={busy}>
+            <Icon name="close" />
+          </DialogClose>
         </div>
-      </div>
-      <Input
-        ref={searchRef}
-        className="am-search"
-        type="search"
-        value={query}
-        onValueChange={(v) => {
-          setQuery(v)
-          setActive(0)
-        }}
-        onKeyDown={(e: KeyboardEvent<HTMLInputElement>) => {
-          if (e.key === "ArrowDown" && rows.length > 0) {
-            e.preventDefault()
-            document.getElementById(listId)?.focus()
-          } else if (e.key === "Enter") {
-            e.preventDefault()
-            void submit()
-          }
-        }}
-        placeholder="Search models…"
-        aria-label="Search models"
-        aria-controls={listId}
-        autoComplete="off"
-        spellCheck={false}
-      />
-      {providers.length === 0 ? (
-        <div className="nr-none">
-          <p className="mu">No custom APIs yet.</p>
-          <Link className="btn btn-sm" to="/accounts">
-            Add one in Accounts
-          </Link>
+        <div className="am-field">
+          <Icon name="search" size="sm" />
+          <Input
+            ref={searchRef}
+            className="am-q"
+            type="search"
+            value={query}
+            onValueChange={(v) => {
+              setQuery(v)
+              setActive(0)
+            }}
+            onKeyDown={(e: KeyboardEvent<HTMLInputElement>) => {
+              if (e.key === "ArrowDown" && rows.length > 0) {
+                e.preventDefault()
+                document.getElementById(listId)?.focus()
+              } else if (e.key === "Enter") {
+                e.preventDefault()
+                void submit()
+              }
+            }}
+            placeholder="Search models"
+            aria-label="Search models"
+            aria-controls={listId}
+            autoComplete="off"
+            spellCheck={false}
+          />
+          <span className="am-count" aria-live="polite">
+            {providers.length > 0 ? (countText ?? "") : ""}
+          </span>
         </div>
-      ) : (
-        <div className="am-filters">
-          <div className="am-provs" role="group" aria-label="Custom APIs">
-            {providers.map((p) => {
-              const name = p.name || p.id
-              const l = chosen.includes(p.id) ? loads[p.id] : undefined
-              const n = l?.state === "ready" ? l.models.length : null
-              return (
-                <span key={p.id} className="am-prov">
-                  {multi ? (
-                    <Toggle
-                      pressed={chosen.includes(p.id)}
-                      aria-label={name}
-                      onPressedChange={(on) => {
-                        setChosen((c) => (on ? providers.map((x) => x.id).filter((id) => id === p.id || c.includes(id)) : c.filter((x) => x !== p.id)))
+        {providers.length > 1 || offered.length > 0 ? (
+          <div className="am-filters">
+            {providers.length > 1 ? (
+              <ToggleGroup
+                className="am-apis"
+                aria-label="Custom APIs"
+                value={[scope ?? ALL]}
+                deselectable={false}
+                disabled={busy}
+                onValueChange={(v) => {
+                  const next = v[0]
+                  if (next === undefined) return
+                  setScope(next === ALL ? null : next)
+                  setActive(0)
+                }}
+              >
+                <Toggle className="am-chip" value={ALL}>
+                  All
+                </Toggle>
+                {providers.map((p) => (
+                  <Toggle key={p.id} className="am-chip" value={p.id}>
+                    {p.name || p.id}
+                  </Toggle>
+                ))}
+              </ToggleGroup>
+            ) : null}
+            {offered.length > 0 ? (
+              <Menu>
+                <MenuTrigger className={activeCaps.length > 0 ? "am-chip am-caps is-on" : "am-chip am-caps"} disabled={busy}>
+                  {capabilitiesLabel(activeCaps)}
+                  <Icon name="down" size="sm" />
+                </MenuTrigger>
+                <MenuContent className="am-menu" side="bottom" align="start" sideOffset={6} collisionPadding={8}>
+                  {CAPABILITIES.filter((c) => offered.includes(c.value)).map((c) => (
+                    <MenuCheckboxItem
+                      key={c.value}
+                      className="am-mi"
+                      value={c.value}
+                      checked={activeCaps.includes(c.value)}
+                      onCheckedChange={(on) => {
+                        setCaps((cs) => (on ? [...cs.filter((x) => x !== c.value), c.value] : cs.filter((x) => x !== c.value)))
                         setActive(0)
                       }}
                     >
-                      {name}
-                      {n === null ? null : <span className="am-n">{n.toLocaleString()}</span>}
-                    </Toggle>
-                  ) : (
-                    <span className="am-prov-name">{name}</span>
-                  )}
-                  <Button
-                    className="btn btn-sm btn-ghost btn-icon"
-                    aria-label={`Refresh models from ${name}`}
-                    title={`Refresh models from ${name}`}
-                    disabled={!chosen.includes(p.id) || l?.state === "loading"}
-                    onClick={() => load(p.id, true)}
-                  >
-                    <Icon name="refresh" size="sm" />
-                  </Button>
-                </span>
-              )
-            })}
+                      <MenuItemIndicator className="am-mi-check" keepMounted>
+                        <Icon name="check" size="sm" />
+                      </MenuItemIndicator>
+                      {c.label}
+                    </MenuCheckboxItem>
+                  ))}
+                </MenuContent>
+              </Menu>
+            ) : null}
           </div>
-          {offered.length > 0 ? (
-            <div className="am-caps" role="group" aria-label="Capabilities">
-              {CAPABILITIES.filter((c) => offered.includes(c.value)).map((c) => (
-                <Toggle
-                  key={c.value}
-                  pressed={caps.includes(c.value)}
-                  onPressedChange={(on) => {
-                    setCaps((cs) => (on ? [...cs, c.value] : cs.filter((x) => x !== c.value)))
-                    setActive(0)
-                  }}
-                >
-                  {c.label}
-                </Toggle>
-              ))}
-            </div>
-          ) : null}
-        </div>
-      )}
-      {blocked || note || notes.length > 0 ? (
-        <ul className="am-notes" aria-live="polite">
-          {blocked ? <li>{blocked}</li> : null}
-          {note ? <li>{note}</li> : null}
-          {notes.map((n) => (
-            <li key={n.id}>{n.text}</li>
-          ))}
-        </ul>
-      ) : null}
+        ) : null}
+        {lead || problems.length > 0 ? (
+          <p className="am-note" aria-live="polite">
+            {lead ? <span>{lead}</span> : null}
+            {problems.map((x, i) => (
+              <Fragment key={x.id}>
+                {lead || i > 0 ? " · " : null}
+                <span>{x.text}</span>{" "}
+                <Button className="am-retry" disabled={loads[x.id]?.state === "loading"} onClick={() => load(x.id, true)}>
+                  Try again
+                </Button>
+              </Fragment>
+            ))}
+          </p>
+        ) : null}
+      </div>
       <p className="sr-only" aria-live="polite">
         {progress ? label : ""}
       </p>
-      <div className="am-meta" aria-live="polite">
-        {countText ? <span>{countText}</span> : null}
-        {picks.length > 0 ? (
-          <>
-            <span>{picks.length.toLocaleString()} selected</span>
-            <Button className="btn btn-sm btn-ghost" disabled={busy} onClick={() => setPicked(new Map())}>
-              Clear
-            </Button>
-          </>
-        ) : null}
-      </div>
       <ModelList
         id={listId}
         rows={rows}
         picked={picked}
         active={active}
         multi={multi}
+        loading={loading}
+        empty={empty}
+        tail={truncated}
         resetKey={`${query}\n${chosen.join(",")}\n${activeCaps.join(",")}`}
-        empty={providers.length === 0 ? null : chosen.length === 0 ? "Choose a custom API." : anyReady && total > 0 ? "No matches." : null}
         onActive={setActive}
         onToggle={toggleRow}
         onSubmit={() => void submit()}
@@ -499,10 +577,10 @@ function AddModelsBody({
       />
       {failed.length > 0 || error ? (
         <div className="am-failed" role="alert">
-          {error ? <p className="inline-err">{error}</p> : null}
+          {error ? <p className="am-failed-head">{error}</p> : null}
           {failed.length > 0 ? (
             <>
-              <p className="inline-err">Couldn't add {plural(failed.length, "model")}:</p>
+              <p className="am-failed-head">Couldn't add {plural(failed.length, "model")}:</p>
               <ul>
                 {failed.map((f) => (
                   <li key={f.model}>
@@ -517,7 +595,7 @@ function AddModelsBody({
           ) : null}
         </div>
       ) : null}
-      <div className="dlg-actions">
+      <div className="am-foot">
         <Button
           className="btn btn-inv"
           disabled={picks.length === 0 || busy || !!blocked}
@@ -527,9 +605,11 @@ function AddModelsBody({
         >
           {label}
         </Button>
-        <DialogClose className="btn btn-ghost" disabled={busy}>
-          Cancel
-        </DialogClose>
+        {picks.length > 0 ? (
+          <Button className="btn btn-ghost" disabled={busy} onClick={() => setPicked(new Map())}>
+            Clear
+          </Button>
+        ) : null}
       </div>
     </>
   )
@@ -545,7 +625,9 @@ function ModelList({
   picked,
   active,
   multi,
+  loading,
   empty,
+  tail,
   resetKey,
   onActive,
   onToggle,
@@ -556,8 +638,14 @@ function ModelList({
   rows: ModelRow[]
   picked: ReadonlyMap<string, ModelPick>
   active: number
+  /** More than one API in view: each row names its API. */
   multi: boolean
-  empty: string | null
+  /** Nothing has loaded yet: placeholder rows. */
+  loading: boolean
+  /** What an empty list says, if anything. */
+  empty: ReactNode
+  /** Lines after the last row, like a list cut short. */
+  tail: readonly string[]
   /** Changes when the person changes what the list shows, which scrolls it back to the top. */
   resetKey: string
   onActive: (i: number) => void
@@ -579,9 +667,12 @@ function ModelList({
     const el = ref.current
     if (!el) return
     const measure = () => {
-      const h = parseFloat(getComputedStyle(el).getPropertyValue("--am-row"))
+      const cs = getComputedStyle(el)
+      const h = parseFloat(cs.getPropertyValue("--am-row"))
       setRowHeight(h > 0 ? h : FALLBACK_ROW)
-      setViewport(el.clientHeight)
+      // Rows sit inside the list's padding, so only the space between it counts as view.
+      const pad = (parseFloat(cs.paddingTop) || 0) + (parseFloat(cs.paddingBottom) || 0)
+      setViewport(Math.max(0, el.clientHeight - pad))
     }
     measure()
     const ro = new ResizeObserver(measure)
@@ -639,15 +730,17 @@ function ModelList({
   }
 
   const blank = count === 0
+  const cls = loading && blank ? "am-list am-list-loading" : blank ? "am-list am-list-empty" : "am-list"
   return (
     <div
       id={id}
       ref={ref}
-      className={blank ? "am-list am-list-empty" : "am-list"}
+      className={cls}
       role={blank ? undefined : "listbox"}
       aria-label={blank ? undefined : "Models"}
       aria-multiselectable={blank ? undefined : true}
       aria-activedescendant={blank ? undefined : optId(current)}
+      aria-busy={loading && blank ? true : undefined}
       tabIndex={blank ? undefined : 0}
       onKeyDown={blank ? undefined : onKey}
       // Arriving by keyboard shows the active row wherever the list was scrolled. A tap or click focuses the list
@@ -659,55 +752,78 @@ function ModelList({
       onScroll={(e) => setScrollTop(e.currentTarget.scrollTop)}
     >
       {blank ? (
-        empty ? (
-          <p className="am-empty">{empty}</p>
+        loading ? (
+          <>
+            <span className="sr-only">Loading models</span>
+            {Array.from({ length: SKELETON_ROWS }, (_, i) => (
+              <div key={i} className="am-skel" aria-hidden="true">
+                <i className="am-skel-check" />
+                <span>
+                  <i />
+                  <i />
+                </span>
+              </div>
+            ))}
+          </>
+        ) : empty ? (
+          <div className="am-empty">{empty}</div>
         ) : null
       ) : (
-        <div className="am-space" style={{ height: count * rowHeight }}>
-          {shown.map((i) => {
-            const row = rows[i]!
-            const on = picked.has(row.key)
-            const m = row.model
-            const sub = [
-              m.display_name && m.display_name !== m.id ? m.display_name : null,
-              multi ? row.provider.name || row.provider.id : null,
-              m.image_generation ? "Image generation" : null,
-              m.efforts?.length ? "Reasoning" : null,
-            ].filter(Boolean)
-            return (
-              <div
-                key={row.key}
-                id={optId(i)}
-                role="option"
-                className="am-opt"
-                aria-label={[m.id, ...sub, row.tag].filter(Boolean).join(", ")}
-                aria-selected={on && !row.tag}
-                aria-disabled={row.tag ? true : undefined}
-                aria-posinset={i + 1}
-                aria-setsize={count}
-                data-active={i === current ? "" : undefined}
-                data-first={i === 0 ? "" : undefined}
-                style={{ transform: `translateY(${i * rowHeight}px)` }}
-                onClick={() => {
-                  if (pressSelectedText(selectedAtPress.current, selectedText())) return
-                  onActive(i)
-                  onToggle(row)
-                }}
-              >
-                <span className="am-box" aria-hidden="true">
-                  {on && !row.tag ? <Icon name="check" size="sm" /> : null}
-                </span>
-                <span className="am-txt">
-                  <span className="am-id mono" translate="no" title={m.id}>
-                    {m.id}
+        <>
+          <div className="am-space" style={{ height: count * rowHeight }}>
+            {shown.map((i) => {
+              const row = rows[i]!
+              const on = picked.has(row.key) && !row.tag
+              const m = row.model
+              const named = !!m.display_name && m.display_name !== m.id
+              const api = row.provider.name || row.provider.id
+              const said = [
+                m.id,
+                named ? m.display_name : null,
+                multi ? api : null,
+                m.image_generation ? "Image generation" : null,
+                m.efforts?.length ? "Reasoning" : null,
+                row.tag,
+              ].filter(Boolean)
+              return (
+                <div
+                  key={row.key}
+                  id={optId(i)}
+                  role="option"
+                  className="am-opt"
+                  aria-label={said.join(", ")}
+                  aria-selected={on}
+                  aria-disabled={row.tag ? true : undefined}
+                  aria-posinset={i + 1}
+                  aria-setsize={count}
+                  data-active={i === current ? "" : undefined}
+                  style={{ transform: `translateY(${i * rowHeight}px)` }}
+                  onClick={() => {
+                    if (pressSelectedText(selectedAtPress.current, selectedText())) return
+                    onActive(i)
+                    onToggle(row)
+                  }}
+                >
+                  <span className="am-check" aria-hidden="true">
+                    {on ? <Icon name="check" size="sm" /> : null}
                   </span>
-                  {sub.length ? <span className="am-sub">{sub.join(" · ")}</span> : null}
-                </span>
-                {row.tag ? <span className="tag tag-mu">{row.tag}</span> : null}
-              </div>
-            )
-          })}
-        </div>
+                  <span className="am-txt">
+                    {named ? <span className="am-name">{m.display_name}</span> : null}
+                    <span className={named ? "am-id mono" : "am-id am-id-only mono"} translate="no" title={m.id}>
+                      {m.id}
+                    </span>
+                  </span>
+                  {row.tag ? <span className="am-meta">{row.tag}</span> : multi ? <span className="am-meta">{api}</span> : null}
+                </div>
+              )
+            })}
+          </div>
+          {tail.map((t) => (
+            <p key={t} className="am-tail">
+              {t}
+            </p>
+          ))}
+        </>
       )}
     </div>
   )

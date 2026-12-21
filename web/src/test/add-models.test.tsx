@@ -336,7 +336,8 @@ describe("Add models dialog", () => {
     await user.clear(search)
     await user.type(search, "qwen coder")
     await user.click(option(dlg, /qwen\/qwen-4-coder/))
-    expect(within(dlg).getByText("2 selected")).toBeInTheDocument()
+    expect(within(dlg).getByRole("button", { name: "Add 2 models" })).toBeEnabled()
+    expect(within(dlg).queryByText(/selected/)).toBeNull()
 
     // Already routed: shown as routed, and clicking it picks nothing.
     await user.clear(search)
@@ -345,7 +346,7 @@ describe("Add models dialog", () => {
     expect(opus).toHaveAttribute("aria-disabled", "true")
     expect(within(opus).getByText("Routed")).toBeInTheDocument()
     await user.click(opus)
-    expect(within(dlg).getByText("2 selected")).toBeInTheDocument()
+    expect(within(dlg).getByRole("button", { name: "Add 2 models" })).toBeEnabled()
 
     await user.click(within(dlg).getByRole("button", { name: "Add 2 models" }))
     await waitFor(() => expect(toastMock).toHaveBeenCalledWith("2 routes created", undefined))
@@ -420,7 +421,7 @@ describe("Add models dialog", () => {
     expect(alert.textContent).toMatch(/already exists/)
     expect(toastMock).toHaveBeenCalledWith("Route created", undefined)
     // The failed one stays picked; the added one now reads as added.
-    expect(within(dlg).getByText("1 selected")).toBeInTheDocument()
+    expect(within(dlg).getByRole("button", { name: "Add 1 model" })).toBeEnabled()
     await user.clear(search)
     await user.type(search, "v4.1 pro")
     expect(option(dlg, /deepseek\/deepseek-v4\.1-pro/)).toHaveAttribute("aria-disabled", "true")
@@ -440,23 +441,61 @@ describe("Add models dialog", () => {
     const list = await listbox(dlg)
     expect(within(list).getByRole("option", { name: "claude-haiku-5, Claude Haiku 5, Anthropic API" })).toBeInTheDocument()
     expect(dlg.textContent).not.toMatch(JARGON)
-    await user.click(within(dlg).getByRole("button", { name: "Refresh models from OpenRouter" }))
+    // One quiet line, no loading notes; each failed API has its own Try again.
+    const line = dlg.querySelector(".am-note")!
+    expect(line.textContent).toContain("OpenRouter: Its key was rejected. Try again")
+    expect(line.textContent).toContain(" · OpenAI API can't list its models here. Try again")
+    expect(within(dlg).queryByText(/Loading/)).toBeNull()
+    const retries = within(line as HTMLElement).getAllByRole("button", { name: "Try again" })
+    expect(retries.length).toBe(line.textContent!.split(" · ").length)
+    const orRetry = within(line as HTMLElement).getByText("OpenRouter: Its key was rejected.").nextElementSibling!
+    expect(orRetry).toHaveTextContent("Try again")
+    await user.click(orRetry)
     await waitFor(() => expect(modelLists().map((c) => c.url)).toContain("/api/providers/openrouter/models?refresh=1"))
-    expect(modelLists().filter((c) => c.url.includes("refresh=1"))).toHaveLength(1)
+    expect(modelLists().filter((c) => c.url.includes("refresh=1")).map((c) => c.url)).toEqual(["/api/providers/openrouter/models?refresh=1"])
+    // No per-API refresh buttons: one refreshes every list in view.
+    expect(within(dlg).queryByRole("button", { name: /Refresh models from/ })).toBeNull()
+    const enabled = new Set(modelLists().filter((c) => !c.url.includes("refresh=1")).map((c) => c.url))
+    await user.click(within(dlg).getByRole("button", { name: "Refresh model lists" }))
+    await waitFor(() => expect(modelLists().filter((c) => c.url.includes("refresh=1")).length).toBe(enabled.size + 1))
+    expect(new Set(modelLists().filter((c) => c.url.includes("refresh=1")).map((c) => c.url.replace("?refresh=1", "")))).toEqual(enabled)
   })
 
-  test("capability chips narrow the list to what the list reports", async () => {
+  test("capabilities live in one menu: its label follows what's on, each toggle filters at once and keeps it open", async () => {
     calls = stubFetchWithDemo()
     const user = userEvent.setup()
     const dlg = await openAdd()
     await listbox(dlg)
-    const caps = within(dlg).getByRole("group", { name: "Capabilities" })
-    expect(within(caps).getAllByRole("button").map((b) => b.textContent)).toEqual(["Image generation", "Reasoning"])
-    await user.click(within(caps).getByRole("button", { name: "Reasoning" }))
+    expect(within(dlg).queryByRole("group", { name: "Capabilities" })).toBeNull()
+    const trigger = within(dlg).getByRole("button", { name: "Capabilities" })
+    expect(trigger).toHaveAttribute("aria-haspopup", "menu")
+    expect(trigger).toHaveAttribute("aria-expanded", "false")
+    await user.click(trigger)
+    expect(trigger).toHaveAttribute("aria-expanded", "true")
+    const menu = await screen.findByRole("menu")
+    expect(within(menu).getAllByRole("menuitemcheckbox").map((b) => b.textContent)).toEqual(["Image generation", "Reasoning"])
+    await user.click(within(menu).getByRole("menuitemcheckbox", { name: "Reasoning" }))
+    expect(within(menu).getByRole("menuitemcheckbox", { name: "Reasoning" })).toHaveAttribute("aria-checked", "true")
+    expect(screen.getByRole("menu")).toBe(menu)
+    expect(trigger).toHaveTextContent(/^Reasoning$/)
+    expect(trigger).toHaveClass("is-on")
     const ids = within(await listbox(dlg)).getAllByRole("option").map((o) => o.querySelector(".am-id")!.textContent)
     expect(ids).toEqual(["anthropic/claude-opus-5.5", "deepseek/deepseek-v4.1-pro", "openai/gpt-6.3-astra"])
-    await user.click(within(caps).getByRole("button", { name: "Image generation" }))
-    expect(within(dlg).getByText("No matches.")).toBeInTheDocument()
+    expect(dlg.querySelector(".am-count")!.textContent).toMatch(/^3 of \d{1,3}(,\d{3})*$/)
+    await user.click(within(menu).getByRole("menuitemcheckbox", { name: "Image generation" }))
+    expect(trigger).toHaveTextContent(/^2 capabilities$/)
+    expect(within(dlg).getByText("No models match these filters.")).toBeInTheDocument()
+    // Escape closes the menu only, and focus goes back to its trigger.
+    await user.keyboard("{Escape}")
+    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull())
+    expect(screen.getByRole("dialog", { name: "Add models" })).toBe(dlg)
+    expect(document.activeElement).toBe(trigger)
+    expect(trigger).toHaveAttribute("aria-expanded", "false")
+    await user.click(within(dlg).getByRole("button", { name: "Clear filters" }))
+    expect(trigger).toHaveTextContent(/^Capabilities$/)
+    expect(trigger).not.toHaveClass("is-on")
+    expect(document.activeElement).toBe(within(dlg).getByRole("searchbox", { name: "Search models" }))
+    expect(Number(within(await listbox(dlg)).getAllByRole("option")[0]!.getAttribute("aria-setsize"))).toBeGreaterThan(400)
   })
 
   test("thousands of models stay a window; End reaches the last one; a cut-short list says so", async () => {
@@ -466,8 +505,11 @@ describe("Add models dialog", () => {
     const dlg = await openAdd()
     const list = await listbox(dlg)
     expect(within(list).getAllByRole("option").length).toBeLessThan(60)
-    expect(within(dlg).getByText("5,000 models")).toBeInTheDocument()
-    expect(within(dlg).getByText("Showing the first 5,000 OpenRouter models.")).toBeInTheDocument()
+    expect(dlg.querySelector(".am-count")!.textContent).toBe("5,000")
+    // The cut-short note is the list's last line, inside the scroller.
+    const cut = within(dlg).getByText("Showing the first 5,000 OpenRouter models.")
+    expect(list).toContainElement(cut)
+    expect(list.lastElementChild).toBe(cut)
     await user.click(list)
     await user.keyboard("{End}")
     expect(activeOf(list)).toBe(optId(list, 4999))
@@ -475,6 +517,146 @@ describe("Add models dialog", () => {
     expect(within(optAt(list, 4999)!).getByText("vendor/model-4999")).toHaveAttribute("title", "vendor/model-4999")
     await user.keyboard(" ")
     expect(within(dlg).getByRole("button", { name: "Add 1 model" })).toBeEnabled()
+  })
+})
+
+describe("Add models: one field, one list, one button", () => {
+  const searchOf = (dlg: HTMLElement) => within(dlg).getByRole("searchbox", { name: "Search models" }) as HTMLInputElement
+
+  test("API chips show one API or All; picks under a hidden API are kept for when it's back", async () => {
+    calls = stubFetchWithDemo()
+    const user = userEvent.setup()
+    const dlg = await openAdd(null)
+    const group = within(dlg).getByRole("group", { name: "Custom APIs" })
+    const chips = within(group).getAllByRole("button")
+    expect(chips[0]).toHaveTextContent(/^All$/)
+    expect(chips[0]).toHaveAttribute("aria-pressed", "true")
+    for (const c of chips.slice(1)) expect(c).toHaveAttribute("aria-pressed", "false")
+    // No counts inside chips.
+    expect(within(group).getByRole("button", { name: "OpenRouter" }).textContent).toBe("OpenRouter")
+    await listbox(dlg)
+    await user.type(searchOf(dlg), "claude haiku 5")
+    await user.click(within(dlg).getByRole("option", { name: /^claude-haiku-5, Claude Haiku 5, Anthropic API$/ }))
+    expect(within(dlg).getByRole("button", { name: "Add 1 model" })).toBeEnabled()
+
+    await user.click(within(group).getByRole("button", { name: "Anthropic API" }))
+    expect(within(group).getByRole("button", { name: "Anthropic API" })).toHaveAttribute("aria-pressed", "true")
+    expect(chips[0]).toHaveAttribute("aria-pressed", "false")
+    // Pressing the pressed chip again keeps it: one is always on.
+    await user.click(within(group).getByRole("button", { name: "Anthropic API" }))
+    expect(within(group).getByRole("button", { name: "Anthropic API" })).toHaveAttribute("aria-pressed", "true")
+    const one = await listbox(dlg)
+    expect(within(one).getAllByRole("option").map((o) => o.getAttribute("aria-label"))).toEqual(["claude-haiku-5, Claude Haiku 5"])
+    // One API in view: rows don't name it.
+    expect(one.querySelector(".am-meta")).toBeNull()
+
+    await user.click(within(group).getByRole("button", { name: "OpenRouter" }))
+    expect(within(dlg).getByRole("button", { name: "Add models" })).toBeDisabled()
+    expect(within(dlg).queryByRole("button", { name: "Clear" })).toBeNull()
+    await user.click(within(group).getByRole("button", { name: "All" }))
+    expect(within(dlg).getByRole("button", { name: "Add 1 model" })).toBeEnabled()
+    expect(within(dlg).getByRole("option", { name: /^claude-haiku-5, Claude Haiku 5, Anthropic API$/ })).toHaveAttribute("aria-selected", "true")
+  })
+
+  test("rows lead with the display name, fall back to the id, and name only their API", async () => {
+    calls = stubFetchWithDemo()
+    const user = userEvent.setup()
+    const dlg = await openAdd(null)
+    await listbox(dlg)
+    await user.type(searchOf(dlg), "haiku 5")
+    const named = within(dlg).getByRole("option", { name: /^claude-haiku-5, Claude Haiku 5, Anthropic API$/ })
+    const txt = named.querySelector(".am-txt")!
+    expect(txt.children[0]).toHaveClass("am-name")
+    expect(txt.children[0]).toHaveTextContent(/^Claude Haiku 5$/)
+    expect(txt.children[1]).toHaveClass("am-id")
+    expect(txt.children[1]).toHaveTextContent(/^claude-haiku-5$/)
+    expect(txt.children[1]).toHaveAttribute("translate", "no")
+    expect(named.querySelector(".am-meta")).toHaveTextContent(/^Anthropic API$/)
+    // No display name: the id alone, as the only line.
+    const bare = within(dlg).getByRole("option", { name: /^anthropic\.claude-haiku-5-v1, AWS Bedrock$/ })
+    expect(bare.querySelector(".am-name")).toBeNull()
+    expect(bare.querySelector(".am-txt")!.children).toHaveLength(1)
+    expect(bare.querySelector(".am-id")).toHaveClass("am-id-only")
+
+    // Capabilities stay off the rows; only the option's name says them.
+    await user.clear(searchOf(dlg))
+    await user.type(searchOf(dlg), "gpt-6 astra")
+    const reasoning = within(dlg).getByRole("option", { name: /^gpt-6-astra, GPT-6 Astra, OpenAI API, Reasoning$/ })
+    expect(reasoning.textContent).toBe("GPT-6 Astragpt-6-astraOpenAI API")
+    for (const o of within(dlg).getAllByRole("option")) expect(o.textContent).not.toMatch(/Reasoning|Image generation/)
+  })
+
+  test("Clear drops every pick; there's no Cancel", async () => {
+    calls = stubFetchWithDemo()
+    const user = userEvent.setup()
+    const dlg = await openAdd()
+    await listbox(dlg)
+    expect(within(dlg).queryByRole("button", { name: "Cancel" })).toBeNull()
+    expect(within(dlg).queryByRole("button", { name: "Clear" })).toBeNull()
+    await user.type(searchOf(dlg), "v4.1 pro")
+    await user.click(option(dlg, /deepseek\/deepseek-v4\.1-pro/))
+    await user.clear(searchOf(dlg))
+    await user.type(searchOf(dlg), "qwen coder")
+    await user.click(option(dlg, /qwen\/qwen-4-coder/))
+    await user.click(within(dlg).getByRole("button", { name: "Clear" }))
+    expect(within(dlg).getByRole("button", { name: "Add models" })).toBeDisabled()
+    expect(within(dlg).queryByRole("button", { name: "Clear" })).toBeNull()
+    expect(option(dlg, /qwen\/qwen-4-coder/)).toHaveAttribute("aria-selected", "false")
+    expect(screen.getByRole("dialog", { name: "Add models" })).toBe(dlg)
+  })
+
+  test("no matches: Clear search empties the search and the capabilities, and goes back to the search", async () => {
+    calls = stubFetchWithDemo()
+    const user = userEvent.setup()
+    const dlg = await openAdd()
+    await listbox(dlg)
+    const trigger = within(dlg).getByRole("button", { name: "Capabilities" })
+    await user.click(trigger)
+    await user.click(within(await screen.findByRole("menu")).getByRole("menuitemcheckbox", { name: "Reasoning" }))
+    await user.keyboard("{Escape}")
+    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull())
+    await user.type(searchOf(dlg), "zzz nothing")
+    expect(within(dlg).getByText("No models match “zzz nothing”.")).toBeInTheDocument()
+    expect(within(dlg).queryByRole("listbox")).toBeNull()
+    await user.click(within(dlg).getByRole("button", { name: "Clear search" }))
+    expect(searchOf(dlg).value).toBe("")
+    expect(document.activeElement).toBe(searchOf(dlg))
+    expect(trigger).toHaveTextContent(/^Capabilities$/)
+    expect(Number(within(await listbox(dlg)).getAllByRole("option")[0]!.getAttribute("aria-setsize"))).toBeGreaterThan(400)
+  })
+
+  test("a link to one API opens on its chip; with nothing to filter by there's no Capabilities menu", async () => {
+    calls = stubFetchWithDemo()
+    const dlg = await openAdd("anthropic-api")
+    await listbox(dlg)
+    expect(within(within(dlg).getByRole("group", { name: "Custom APIs" })).getByRole("button", { name: "Anthropic API" })).toHaveAttribute("aria-pressed", "true")
+    expect(within(dlg).queryByRole("button", { name: "Capabilities" })).toBeNull()
+    expect(dlg.querySelector(".am-count")!.textContent).toBe("4")
+  })
+
+  test("while lists load: placeholder rows, no count; an API that lists nothing says so in the list", async () => {
+    calls = stubFetchWithDemo({ "GET /api/providers/openrouter/models": { provider_id: "openrouter", models: [], cached: false, fetched_at: new Date().toISOString() } })
+    const inner = globalThis.fetch
+    let release!: () => void
+    const gate = new Promise<void>((r) => (release = r))
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).startsWith("/api/providers/openrouter/models")) await gate
+      return inner(input, init)
+    })
+    const dlg = await openAdd()
+    const busy = await waitFor(() => {
+      const el = dlg.querySelector('.am-list[aria-busy="true"]')
+      expect(el).not.toBeNull()
+      return el as HTMLElement
+    })
+    expect(busy.querySelectorAll(".am-skel")).toHaveLength(7)
+    expect(within(busy).getByText("Loading models")).toHaveClass("sr-only")
+    expect(dlg.querySelector(".am-count")!.textContent).toBe("")
+    expect(dlg.querySelector(".am-note")).toBeNull()
+    release()
+    expect(await within(dlg).findByText("OpenRouter lists no models.")).toBeInTheDocument()
+    expect(dlg.querySelector(".am-list")).not.toHaveAttribute("aria-busy")
+    expect(dlg.querySelector(".am-note")).toBeNull()
   })
 })
 
@@ -537,7 +719,9 @@ describe("Add models: never overwrites, never half-finishes", () => {
     expect(busy).toHaveAttribute("aria-disabled", "true")
     expect(document.activeElement).toBe(busy)
     expect(within(dlg).getAllByText("Adding 1 of 2…")).toHaveLength(2)
-    expect(within(dlg).getByRole("button", { name: "Cancel" })).toBeDisabled()
+    expect(within(dlg).queryByRole("button", { name: "Cancel" })).toBeNull()
+    expect(within(dlg).getByRole("button", { name: "Close" })).toBeDisabled()
+    expect(within(dlg).getByRole("button", { name: "Clear" })).toBeDisabled()
     await user.keyboard("{Escape}")
     expect(screen.getByRole("dialog", { name: "Add models" })).toBe(dlg)
     release()
@@ -567,7 +751,7 @@ describe("Add models: never overwrites, never half-finishes", () => {
     await user.click(option(dlg, /qwen\/qwen-4-coder/))
     await user.click(within(dlg).getByRole("button", { name: "Add 2 models" }))
     await within(dlg).findByRole("alert")
-    await user.click(within(dlg).getByRole("button", { name: "Anthropic API" }))
+    await user.click(within(dlg).getByRole("button", { name: "All" }))
     await user.clear(search)
     await user.type(search, "v4.1 pro")
     const rows = within(await listbox(dlg)).getAllByRole("option")
@@ -585,6 +769,9 @@ describe("Add models: never overwrites, never half-finishes", () => {
     expect(within(dlg).getByText("No custom APIs yet.")).toBeInTheDocument()
     expect(within(dlg).getByRole("link", { name: "Add one in Accounts" })).toHaveAttribute("href", "/accounts")
     expect(within(dlg).queryByRole("group", { name: "Custom APIs" })).toBeNull()
+    expect(within(dlg).queryByRole("button", { name: "Capabilities" })).toBeNull()
+    expect(within(dlg).queryByRole("button", { name: "Refresh model lists" })).toBeNull()
+    expect(dlg.querySelector(".am-count")!.textContent).toBe("")
   })
 })
 
@@ -601,9 +788,10 @@ describe("Accounts: Choose models", () => {
     expect(include.value).toBe("deepseek-*, qwen-*")
     await user.click(within(editor).getByRole("button", { name: "Choose models" }))
     const dlg = await screen.findByRole("dialog", { name: "Choose OpenRouter models" })
-    // One API: no API chips, its refresh still there.
+    // One API: no API chips, the refresh still there.
     expect(within(dlg).queryByRole("button", { name: "OpenRouter" })).toBeNull()
-    expect(within(dlg).getByRole("button", { name: "Refresh models from OpenRouter" })).toBeInTheDocument()
+    expect(within(dlg).queryByRole("group", { name: "Custom APIs" })).toBeNull()
+    expect(within(dlg).getByRole("button", { name: "Refresh model lists" })).toBeInTheDocument()
     await listbox(dlg)
     await user.type(within(dlg).getByRole("searchbox", { name: "Search models" }), "nano banana")
     await user.click(option(dlg, /google\/gemini-nano-banana-3/))
@@ -640,7 +828,7 @@ describe("Accounts: Choose models", () => {
     expect(option(dlg, /google\/gemini-nano-banana-3/)).toHaveAccessibleName(/Excluded$/)
     await user.click(option(dlg, /google\/gemini-nano-banana-3/))
     expect(within(dlg).getByRole("button", { name: "Include models" })).toBeDisabled()
-    await user.click(within(dlg).getByRole("button", { name: "Cancel" }))
+    await user.click(within(dlg).getByRole("button", { name: "Close" }))
     await waitFor(() => expect(screen.queryByRole("dialog", { name: "Choose OpenRouter models" })).toBeNull())
 
     await user.clear(include)
@@ -668,7 +856,7 @@ describe("Add models on a small, short phone", () => {
     return { css, at, body: css.slice(open, i - 1) }
   }
 
-  test("at ≤640 px wide and ≤520 px tall the sheet scrolls and the list gives up height, so Add and Cancel stay reachable", () => {
+  test("at ≤640 px wide and ≤520 px tall the sheet scrolls and the list gives up height, so Add stays reachable", () => {
     const { css, at, body } = mediaBody("(max-width: 640px) and (max-height: 520px)")
     const sheet = body.match(/\[data-slot="dialog-content"\]\.am,\s*\[data-slot="dialog-content"\]\.am:has\([^)]*\)\s*\{([^}]*)\}/)![1]!
     expect(sheet).toMatch(/overflow-y: auto;/)
@@ -677,7 +865,7 @@ describe("Add models on a small, short phone", () => {
     const list = body.match(/\.am-list \{([^}]*)\}/)![1]!
     expect(list).toMatch(/flex: none;/)
     expect(list).toMatch(/min-height: 96px;/)
-    expect(list).toMatch(/height: max\(96px, calc\(100dvh - 360px\)\);/)
+    expect(list).toMatch(/height: max\(96px, calc\(100dvh - 300px\)\);/)
     expect(list).toMatch(/max-height: 240px;/)
     // Same specificity as the ≤640 px sheet (overflow: hidden there), so it must come after it to win.
     expect(at).toBeGreaterThan(mediaBody("(max-width: 640px)").at)
