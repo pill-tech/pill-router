@@ -165,7 +165,7 @@ export function countLabel(shown: number, total: number, filtered: boolean): str
 
 /** Before the list has a size of its own (or in tests), it renders this many pixels of rows. */
 const FALLBACK_VIEWPORT = 480
-const FALLBACK_ROW = 52
+const FALLBACK_ROW = 40
 const SKELETON_ROWS = 7
 /** The All choice's value: no API id is a lone `*`. */
 const ALL = "*"
@@ -506,10 +506,10 @@ function AddModelsBody({
                     >
                       {[{ id: ALL, name: "All APIs" }, ...providers.map((p) => ({ id: p.id, name: p.name || p.id }))].map((o) => (
                         <MenuRadioItem key={o.id} className="am-mi" value={o.id} closeOnSelect>
+                          {o.name}
                           <MenuItemIndicator className="am-mi-check" keepMounted>
                             <Icon name="check" size="sm" />
                           </MenuItemIndicator>
-                          {o.name}
                         </MenuRadioItem>
                       ))}
                     </MenuRadioGroup>
@@ -518,7 +518,7 @@ function AddModelsBody({
               </div>
             ) : providers.length > 1 ? (
               <ToggleGroup
-                className="am-apis"
+                className="am-apis am-seg"
                 aria-label="Custom APIs"
                 value={[view]}
                 deselectable={false}
@@ -563,7 +563,7 @@ function AddModelsBody({
                         setActive(0)
                       }}
                     >
-                      <MenuItemIndicator className="am-mi-check" keepMounted>
+                      <MenuItemIndicator className="am-mi-box" keepMounted>
                         <Icon name="check" size="sm" />
                       </MenuItemIndicator>
                       {c.label}
@@ -783,7 +783,7 @@ function ModelList({
   }
 
   const blank = count === 0
-  const cls = loading && blank ? "am-list am-list-loading" : blank ? "am-list am-list-empty" : "am-list"
+  const cls = loading && blank ? "am-list am-list-loading" : "am-list"
   return (
     <div
       id={id}
@@ -794,6 +794,8 @@ function ModelList({
       aria-multiselectable={blank ? undefined : true}
       aria-activedescendant={blank ? undefined : optId(current)}
       aria-busy={loading && blank ? true : undefined}
+      // Rows have scrolled under the filters: the list draws its top rule.
+      data-scrolled={!blank && scrollTop > 0 ? "" : undefined}
       tabIndex={blank ? undefined : 0}
       onKeyDown={blank ? undefined : onKey}
       // Arriving by keyboard shows the active row wherever the list was scrolled. A tap or click focuses the list
@@ -861,7 +863,11 @@ function ModelList({
                     {on ? <Icon name="check" size="sm" /> : null}
                   </span>
                   <span className="am-txt">
-                    {named ? <span className="am-name">{m.display_name}</span> : null}
+                    {named ? (
+                      <span className="am-name" title={m.display_name}>
+                        {m.display_name}
+                      </span>
+                    ) : null}
                     <span className={named ? "am-id mono" : "am-id am-id-only mono"} translate="no" title={m.id}>
                       {m.id}
                     </span>
