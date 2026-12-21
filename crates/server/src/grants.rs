@@ -104,6 +104,7 @@ use pill_router_core::{
     CallerIdentity, ConfigStore, Database, OAuthCredential, REDACTED, RouterConfig,
     SubscriptionProvider, Vault,
 };
+use pill_router_proxy::engine::{Router503, tag_router_503};
 
 use crate::auth::AuthState;
 
@@ -2305,6 +2306,7 @@ async fn grant(
             "no_eligible_account",
             "every eligible Antigravity account is paused for this model after repeated rejections",
         );
+        tag_router_503(&mut r, Router503::NoCapacity);
         if let Ok(v) = HeaderValue::from_str(&retry_after_secs(t, now).to_string()) {
             r.headers_mut().insert(header::RETRY_AFTER, v);
         }
@@ -2319,7 +2321,9 @@ async fn grant(
     } else {
         "no Antigravity account could provide a fresh access token"
     };
-    json_error(StatusCode::SERVICE_UNAVAILABLE, "no_eligible_account", msg)
+    let mut r = json_error(StatusCode::SERVICE_UNAVAILABLE, "no_eligible_account", msg);
+    tag_router_503(&mut r, Router503::NoCapacity);
+    r
 }
 
 /// Renew after the provider rejected `rejected`: `Ok` when the account now

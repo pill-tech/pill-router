@@ -407,6 +407,10 @@ fn search_key_unavailable(key_id: &str, what: &str, retry_after_s: Option<i64>) 
         "overloaded_error",
         &format!("web search is unavailable: this API key reached its {what}; retry later"),
     );
+    pill_router_proxy::engine::tag_router_503(
+        &mut r,
+        pill_router_proxy::engine::Router503::NoCapacity,
+    );
     if let Some(s) = retry_after_s
         && let Ok(v) = HeaderValue::from_str(&s.to_string())
     {

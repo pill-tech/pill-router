@@ -3844,13 +3844,14 @@ pre.snippet {
   color: var(--mu);
   overflow-wrap: anywhere;
 }
-/* Add models: one field, one list, one button. */
+/* Add models: a search, a ledger of models, one action. Every box (field, filters, rows, button) starts on the
+   title's edge; glyphs and ticks share one column inside them, and text a second. */
 [data-slot="dialog-content"].am {
   display: flex;
   flex-direction: column;
-  width: min(600px, calc(100vw - 32px));
-  height: min(680px, calc(100vh - 96px)); /* taste-skill-ignore: fallback before dvh */
-  height: min(680px, calc(100dvh - 96px));
+  width: min(680px, calc(100vw - 32px));
+  height: min(640px, calc(100vh - 96px)); /* taste-skill-ignore: fallback before dvh */
+  height: min(640px, calc(100dvh - 96px));
   padding: 0;
   /* The list takes the squeeze; only a note plus a failure block on a short screen ever scrolls the dialog. */
   overflow-x: hidden;
@@ -3860,13 +3861,16 @@ pre.snippet {
   flex: none;
   display: flex;
   flex-direction: column;
-  gap: 14px;
-  padding: 20px 24px 0;
+  gap: 10px;
+  /* The bottom 8px holds the chips' touch hit boxes, so they never reach the list. */
+  padding: 18px 24px 8px;
 }
 .am-head {
   display: flex;
   align-items: center;
   gap: 4px;
+  min-height: 32px;
+  margin-bottom: 2px;
 }
 .am-head [data-slot="dialog-title"] {
   flex: 1 1 auto;
@@ -3879,36 +3883,40 @@ pre.snippet {
   height: 32px;
   padding: 0;
 }
+/* The glyph, not its hover box, ends on the content edge. */
 .am .am-close {
-  margin-inline-end: -6px;
+  margin-inline-end: -7px;
 }
 .am-field {
   position: relative;
   display: flex;
   align-items: center;
-  height: 44px;
+  height: 38px;
+  border: 1px solid var(--ctrl-edge);
   border-radius: var(--r-pill);
   background: var(--s1);
   color: var(--mu);
 }
+/* The ring takes the border's place, so the focused field keeps its footprint. */
 .am-field:focus-within {
+  border-color: transparent;
   outline: 2px solid var(--sig);
-  outline-offset: 2px;
+  outline-offset: -2px;
 }
 .am-field > svg.ic {
   position: absolute;
-  inset-inline-start: 16px;
+  inset-inline-start: 11px;
   pointer-events: none;
 }
 .am .am-q {
   flex: 1 1 auto;
   height: 100%;
   padding: 0;
-  padding-inline: 42px 12px;
+  padding-inline: 37px 10px;
   border: 0;
   border-radius: var(--r-pill);
   background: transparent;
-  font-size: 15px;
+  font-size: 14px;
   line-height: 20px;
 }
 .am .am-q:focus-visible {
@@ -3920,7 +3928,8 @@ pre.snippet {
 }
 .am-count {
   flex: none;
-  padding-inline-end: 16px;
+  /* With the field's 1px border: the rows' 12px end inset, so the count and the API names end on one edge. */
+  padding-inline-end: 11px;
   font-size: 13px;
   line-height: 18px;
   font-variant-numeric: tabular-nums;
@@ -3929,13 +3938,13 @@ pre.snippet {
 .am-count:empty {
   display: none;
 }
-/* One line always: past three APIs the chips fold into a menu, and a long name scrolls sideways. The padding keeps
+/* One line always: past three APIs the choices fold into a menu, and a long name scrolls sideways. The padding keeps
    focus rings inside the scroller. */
 .am-filters {
   display: flex;
   flex-wrap: nowrap;
   align-items: center;
-  gap: 12px;
+  gap: 8px;
   min-width: 0;
   margin: -4px;
   padding: 4px;
@@ -3952,6 +3961,11 @@ pre.snippet {
   flex-wrap: nowrap;
   align-items: center;
   gap: 4px;
+}
+/* Up to three APIs: the portal's segmented tray, the choice in view raised inside it. */
+.am-seg {
+  border-radius: var(--r-pill);
+  background: var(--s1);
 }
 .am .am-chip {
   position: relative;
@@ -3975,13 +3989,22 @@ pre.snippet {
     color 0.12s ease;
 }
 .am .am-chip:hover {
-  background: var(--s1);
   color: var(--tx);
+}
+/* Inside the tray the raised pill sits 3px in from the tray's edge. */
+.am .am-seg .am-chip {
+  padding: 0 9px;
+  border: 3px solid transparent;
+  background-clip: padding-box;
+}
+.am [data-slot="menu-trigger"].am-chip {
+  padding-inline-end: 8px;
+  background: var(--s1);
 }
 .am .am-chip[data-pressed],
 .am .am-chip.is-on,
 .am .am-chip[data-open] {
-  background: var(--s2);
+  background-color: var(--s3);
   color: var(--tx);
 }
 .am .am-chip[data-disabled],
@@ -3990,16 +4013,13 @@ pre.snippet {
   opacity: 0.45;
   cursor: not-allowed;
 }
-.am [data-slot="menu-trigger"].am-chip {
-  padding-inline-end: 8px;
-}
 .am-menu {
-  min-width: 200px;
+  min-width: max(var(--anchor-width, 0px), 184px);
   margin: 0;
-  padding: 6px;
+  padding: 4px;
   border: 0;
   border-radius: var(--r-md);
-  background: var(--g);
+  background: var(--s1);
   color: var(--tx);
   box-shadow:
     inset 0 0 0 1px var(--edge-strong),
@@ -4014,31 +4034,73 @@ pre.snippet {
   display: flex;
   align-items: center;
   gap: 10px;
-  height: 36px;
-  padding: 0 12px 0 10px;
+  min-height: 32px;
+  padding: 0 10px;
   border-radius: 8px;
-  font: 400 14px/20px var(--sans);
+  font: 400 13px/18px var(--sans);
   white-space: nowrap;
   cursor: pointer;
   -webkit-user-select: none;
   user-select: none;
 }
 .am-mi[data-highlighted] {
-  background: var(--s1);
+  background: var(--s2);
 }
 .am-mi:focus-visible {
   outline: 2px solid var(--sig);
   outline-offset: -2px;
 }
+/* The one API in view: a tick at the end of its line. */
 .am-mi-check {
   display: grid;
   place-items: center;
   flex: none;
   width: 16px;
   height: 16px;
+  margin-inline-start: auto;
+  padding-inline-start: 0;
 }
-.am-mi-check[data-unchecked] svg {
+.am-mi-check svg {
   visibility: hidden;
+}
+.am-mi-check[data-checked] svg {
+  visibility: visible;
+}
+/* The list's tick, and a capability's in its menu. */
+.am-check,
+.am-mi-box {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 16px;
+  height: 16px;
+  border: 1.5px solid var(--ctrl-edge);
+  border-radius: 5px;
+  background: transparent;
+  color: var(--oninv);
+}
+/* Only a row that says it is picked, or an item that says it is on, fills its box. */
+.am-opt[aria-selected="true"] .am-check,
+.am-mi-box[data-checked] {
+  border-color: var(--inv);
+  background: var(--inv);
+}
+.am-check {
+  transition:
+    background-color 0.12s ease,
+    border-color 0.12s ease;
+}
+.am-check svg.ic,
+.am-mi-box svg.ic {
+  width: 12px;
+  height: 12px;
+  stroke-width: 2.25;
+}
+.am-mi-box svg {
+  visibility: hidden;
+}
+.am-mi-box[data-checked] svg {
+  visibility: visible;
 }
 .am-note {
   margin: 0;
@@ -4059,6 +4121,8 @@ pre.snippet {
   font-weight: 500;
   text-decoration: underline;
   text-underline-offset: 2px;
+  /* One fragment, so its touch box is one box. */
+  white-space: nowrap;
   cursor: pointer;
 }
 .am .am-retry:disabled {
@@ -4066,20 +4130,23 @@ pre.snippet {
   cursor: progress;
 }
 .am-list {
-  --am-row: 52px;
+  --am-row: 40px;
   position: relative;
   flex: 1 1 auto;
   min-height: 160px;
-  padding: 10px 12px 8px;
+  padding: 2px 24px 8px;
+  /* A rule shows only once rows have scrolled under the filters. */
+  border-top: 1px solid transparent;
   overflow-y: auto;
   overscroll-behavior: contain;
+  container-type: inline-size;
+  transition: border-color 0.12s ease;
+}
+.am-list[data-scrolled] {
+  border-top-color: var(--edge);
 }
 .am-list:focus-visible {
   outline: none;
-}
-.am-list-empty {
-  display: grid;
-  place-items: center;
 }
 .am-list-loading {
   overflow: hidden;
@@ -4087,10 +4154,9 @@ pre.snippet {
 .am-empty {
   display: flex;
   flex-direction: column;
-  align-items: center;
+  align-items: flex-start;
   gap: 12px;
-  padding: 24px;
-  text-align: center;
+  padding: 8px 0 24px;
 }
 .am-empty p {
   margin: 0;
@@ -4102,52 +4168,37 @@ pre.snippet {
 .am-space {
   position: relative;
 }
+/* One line a model: tick, name, id, API. Names and ids each start on one edge down the list. */
 .am-opt {
   position: absolute;
   top: 0;
   inset-inline: 0;
   display: flex;
   align-items: center;
-  gap: 14px;
+  gap: 10px;
   height: var(--am-row);
   padding: 0 12px;
-  border-radius: 10px;
+  border-radius: 8px;
   cursor: pointer;
   -webkit-user-select: none;
   user-select: none;
 }
-.am-opt:hover {
-  background: var(--s1);
-}
 .am-opt[aria-disabled="true"] {
   cursor: default;
 }
-.am-opt[aria-disabled="true"]:hover {
-  background: transparent;
+/* Only a pointer that hovers fills a row: after a tap, a touch screen would leave the fill on the row last pressed. */
+@media (hover: hover) {
+  .am-opt:hover {
+    background: var(--s1);
+  }
+  .am-opt[aria-disabled="true"]:hover {
+    background: transparent;
+  }
 }
 .am-list:focus-visible .am-opt[data-active] {
   background: var(--s1);
   outline: 2px solid var(--sig);
   outline-offset: -2px;
-}
-.am-check {
-  flex: none;
-  display: grid;
-  place-items: center;
-  width: 18px;
-  height: 18px;
-  border: 1.5px solid var(--ctrl-edge);
-  border-radius: 50%;
-  color: var(--oninv);
-}
-.am-check svg.ic {
-  width: 12px;
-  height: 12px;
-  stroke-width: 2.25;
-}
-.am-opt[aria-selected="true"] .am-check {
-  border-color: var(--inv);
-  background: var(--inv);
 }
 .am-opt[aria-disabled="true"] .am-check {
   border-color: transparent;
@@ -4155,7 +4206,8 @@ pre.snippet {
 .am-txt {
   flex: 1 1 auto;
   display: flex;
-  flex-direction: column;
+  align-items: baseline;
+  gap: 16px;
   min-width: 0;
 }
 .am-name,
@@ -4165,11 +4217,14 @@ pre.snippet {
   text-overflow: ellipsis;
 }
 .am-name {
+  flex: 0 0 34cqi;
   font: 500 14px/20px var(--sans);
 }
 .am .am-id {
+  flex: 1 1 0;
+  min-width: 0;
   font-size: 12px;
-  line-height: 16px;
+  line-height: 20px;
   color: var(--mu);
   -webkit-user-select: text;
   user-select: text;
@@ -4177,16 +4232,18 @@ pre.snippet {
 }
 .am .am-id-only {
   font-size: 13px;
-  line-height: 20px;
   font-weight: 400;
   color: var(--tx);
 }
 .am-meta {
   flex: none;
+  max-width: 30cqi;
+  overflow: hidden;
   font-size: 12px;
-  line-height: 16px;
+  line-height: 20px;
   color: var(--mu);
   white-space: nowrap;
+  text-overflow: ellipsis;
 }
 .am .am-opt[aria-disabled="true"] .am-name,
 .am .am-opt[aria-disabled="true"] .am-id-only {
@@ -4204,7 +4261,7 @@ pre.snippet {
 .am-skel {
   display: flex;
   align-items: center;
-  gap: 14px;
+  gap: 10px;
   height: var(--am-row);
   padding: 0 12px;
   animation: am-pulse 1.2s ease-in-out infinite;
@@ -4216,38 +4273,44 @@ pre.snippet {
 }
 .am-skel .am-skel-check {
   flex: none;
-  width: 18px;
-  height: 18px;
-  border-radius: 50%;
+  width: 16px;
+  height: 16px;
+  border-radius: 5px;
 }
 .am-skel span {
   display: flex;
   flex: 1 1 auto;
-  flex-direction: column;
-  gap: 6px;
+  align-items: center;
+  gap: 16px;
 }
 .am-skel span i:first-child {
-  width: 44%;
+  flex: none;
+  width: 22cqi;
   height: 10px;
+  margin-inline-end: 12cqi;
 }
 .am-skel span i:last-child {
-  width: 62%;
+  flex: none;
+  width: 30cqi;
   height: 8px;
 }
 .am-skel:nth-of-type(3n) span i:first-child {
-  width: 34%;
+  width: 16cqi;
+  margin-inline-end: 18cqi;
 }
 .am-skel:nth-of-type(3n + 1) span i:last-child {
-  width: 52%;
+  width: 24cqi;
 }
 @keyframes am-pulse {
   50% {
     opacity: 0.55;
   }
 }
+/* What couldn't be added sits with the action it belongs to, under the dialog's one rule. */
 .am-failed {
   flex: none;
-  padding: 0 24px 12px;
+  padding: 12px 24px 0;
+  border-top: 1px solid var(--edge);
   font-size: 13px;
   line-height: 18px;
 }
@@ -4266,24 +4329,26 @@ pre.snippet {
 .am-failed li {
   display: flex;
   flex-wrap: wrap;
-  gap: 0 10px;
+  gap: 0 12px;
 }
+/* A long id wraps inside the block instead of running past its edge. */
 .am-failed .mono {
+  min-width: 0;
   font-size: 12px;
   color: var(--tx);
+  overflow-wrap: anywhere;
 }
 .am-foot {
   flex: none;
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 14px 24px 18px;
+  padding: 14px 24px;
   border-top: 1px solid var(--edge); /* taste-skill-ignore: the dialog's one rule, above its action */
 }
-.am .am-foot .btn {
-  height: 40px;
-  padding: 0 18px;
-  font-size: 14px;
+.am-failed + .am-foot {
+  border-top: 0;
+  padding-top: 12px;
 }
 .am .am-foot .btn-inv[disabled],
 .am .am-foot .btn-inv[aria-disabled="true"],
@@ -4298,16 +4363,21 @@ pre.snippet {
   gap: 8px;
   margin-top: -6px;
 }
+/* Touch and narrow windows: 44px rows and field, and 16px type in it so iOS never zooms on focus. */
 @media (pointer: coarse), (max-width: 768px) {
   .am-list {
-    --am-row: 56px;
+    --am-row: 44px;
   }
-  /* 16px so iOS never zooms on focus. */
+  .am-field {
+    height: 44px;
+  }
   .am .am-q {
     font-size: 16px;
   }
 }
-/* Coarse pointers at dialog widths keep the look and get 44px hit boxes. */
+/* Coarse pointers at dialog widths keep the look and get 44px hit boxes. The top block's own bottom padding (8px)
+   holds the chips' 8px hit boxes, so nothing paints over the list and a press on a scrolled row's top edge reaches
+   the row. Only a note line adds height here (18px, for Try again's 44px box). */
 @media (pointer: coarse) and (min-width: 641px) {
   .am-head {
     gap: 12px;
@@ -4316,11 +4386,6 @@ pre.snippet {
   .am-filters {
     margin: -8px -4px;
     padding: 8px 4px;
-  }
-  /* The list follows and is positioned, so without this its top padding would take presses meant for the chips. */
-  .am-top {
-    position: relative;
-    z-index: 1;
   }
   .am .am-chip {
     min-width: 44px;
@@ -4335,6 +4400,10 @@ pre.snippet {
   .am .am-chip::after {
     inset: -8px -2px;
   }
+  /* A tray chip's box starts inside its 3px border. */
+  .am .am-seg .am-chip::after {
+    inset: -11px -5px;
+  }
   .am .am-icon {
     position: relative;
   }
@@ -4345,17 +4414,22 @@ pre.snippet {
     position: relative;
   }
   .am .am-foot .btn::after {
-    inset: -2px;
+    inset: -6px 0;
   }
-  /* Stops short of the chips' hit boxes above. */
+  /* Try again's 44px box, centred on its 18px line, needs 13px each side: 12px over the gap (22px) clears the chips'
+     8px boxes by 1px, and 6px under it (14px to the list) keeps it 1px above the list's top edge. */
+  .am-note {
+    margin: 12px 0 6px;
+  }
   .am .am-retry::after {
-    inset: -6px -4px;
-  }
-  .am-mi {
+    inset: calc(50% - 22px) -4px auto;
     height: 44px;
   }
+  .am-mi {
+    min-height: 44px;
+  }
 }
-/* Phones: a full-height sheet, the list taking what the controls leave. */
+/* Phones: a full-height sheet, the list taking what the controls leave; a model takes two lines, name over id. */
 @media (max-width: 640px) {
   [data-slot="dialog-content"].am,
   [data-slot="dialog-content"].am:has(input:focus, textarea:focus, select:focus) {
@@ -4370,7 +4444,7 @@ pre.snippet {
     padding: env(safe-area-inset-top) env(safe-area-inset-right) 0 env(safe-area-inset-left);
   }
   .am-top {
-    padding: 16px 16px 0;
+    padding: 10px 16px 8px;
   }
   .am .am-icon {
     width: 44px;
@@ -4382,28 +4456,93 @@ pre.snippet {
   /* The row bleeds to the sheet's edges as it scrolls. */
   .am-filters {
     margin: -4px -16px;
-    padding: 4px 14px;
+    padding: 4px 16px;
   }
-  /* Phones grow the control itself to a 44px target. */
+  /* Phones grow the control itself to a 44px target; the pill drawn inside it stays a quiet 36px. */
   .am .am-chip {
     min-width: 44px;
     height: 44px;
     min-height: 44px;
   }
+  .am [data-slot="menu-trigger"].am-chip {
+    border: solid transparent;
+    border-width: 4px 0;
+    background-clip: padding-box;
+  }
+  .am-seg {
+    position: relative;
+    background: none;
+  }
+  .am-seg::before {
+    content: "";
+    position: absolute;
+    inset: 4px 0;
+    border-radius: var(--r-pill);
+    background: var(--s1);
+  }
+  .am .am-seg .am-chip {
+    padding: 0 11px;
+    border-width: 7px 3px;
+  }
   .am-mi {
+    min-height: 44px;
+    font-size: 14px;
+  }
+  /* Try again gets the same 44px box; a phone chip is its own box, so 4px over the gap (14px) clears it by 1px. */
+  .am-note {
+    margin: 4px 0 6px;
+  }
+  .am .am-retry::after {
+    content: "";
+    position: absolute;
+    inset: calc(50% - 22px) -4px auto;
     height: 44px;
   }
   .am-list {
-    padding: 8px 4px;
+    --am-row: 56px;
+    padding: 2px 16px 8px;
+  }
+  .am-txt {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 0;
+  }
+  .am-name,
+  .am .am-id {
+    flex: none;
+  }
+  .am .am-id {
+    line-height: 16px;
+  }
+  .am .am-id-only {
+    line-height: 20px;
+  }
+  .am-meta {
+    max-width: 36cqi;
+  }
+  .am-skel span {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 8px;
+  }
+  .am-skel span i:first-child,
+  .am-skel:nth-of-type(3n) span i:first-child {
+    width: 38cqi;
+    margin: 0;
+  }
+  .am-skel span i:last-child {
+    width: 54cqi;
   }
   .am-failed {
-    padding: 0 16px 12px;
+    padding-inline: 16px;
   }
   .am-foot {
     padding: 12px 16px calc(16px + env(safe-area-inset-bottom));
   }
   .am .am-foot .btn {
     height: 44px;
+    padding: 0 18px;
+    font-size: 14px;
   }
   .am .am-foot .btn-inv {
     flex: 1 1 auto;
@@ -4424,24 +4563,33 @@ pre.snippet {
     height: max(96px, calc(100dvh - 300px));
   }
 }
-/* Short, wide screens (a phone on its side, a laptop zoomed in): the whole dialog scrolls and the list keeps a
-   bounded height, so Add is always reachable. A portrait phone with its keyboard up keeps the full sheet. */
+/* Short, wide screens (a phone on its side, a laptop zoomed in): the dialog is as tall as its content, up to the
+   screen, and the list is the one part that shrinks to fit (down to 96px, 84px under a note), so Add shows without scrolling whatever
+   the rest adds up to: a touch-height field, the 44px buttons the portal gives every width up to 768px, a note
+   line. Tighter top and footer padding leave the list that room. Only past the list's floor (a failure block on
+   the shortest screens) does the dialog itself scroll. A portrait phone with its keyboard up keeps the full sheet. */
 @media (max-height: 560px) and (min-width: 641px) {
   [data-slot="dialog-content"].am,
   [data-slot="dialog-content"].am:has(input:focus, textarea:focus, select:focus) {
-    height: auto;
+    height: fit-content;
     max-height: calc(100vh - 16px); /* taste-skill-ignore: fallback before dvh */
     max-height: calc(100dvh - 16px - env(safe-area-inset-top) - env(safe-area-inset-bottom));
     margin: auto;
     overflow-y: auto;
   }
-  /* 232px: the top block (152) and the footer (73), with room to spare, so Add shows without scrolling. */
+  .am-top {
+    padding-top: 12px;
+  }
   .am-list {
-    flex: none;
+    flex: 0 1 280px;
     min-height: 96px;
-    height: max(96px, calc(100vh - 248px)); /* taste-skill-ignore: fallback before dvh */
-    height: max(96px, calc(100dvh - 16px - env(safe-area-inset-top) - env(safe-area-inset-bottom) - 232px));
-    max-height: 280px;
+  }
+  /* A note's line and the room for Try again's touch box take up to 40px, so the list may give 12px of its floor. */
+  .am:has(.am-note) .am-list {
+    min-height: 84px;
+  }
+  .am-foot {
+    padding-block: 10px;
   }
 }
 @media (prefers-reduced-motion: reduce) {

@@ -18,9 +18,10 @@ use crate::canonical::{
 };
 use crate::dialect;
 use crate::engine::{
-    DEFAULT_TRANSIENT_LOCK_SECS, RequestShape, auth_headers, cap_error_text, client_last_error,
-    deadline_passed, first_output_timeout_response, json_response, local_retry_after,
-    model_unsupported_everywhere, reference_pricing, retry_hint, skipped_floor,
+    DEFAULT_TRANSIENT_LOCK_SECS, RequestShape, Router503, auth_headers, cap_error_text,
+    client_last_error, deadline_passed, first_output_timeout_response, json_response,
+    local_retry_after, model_unsupported_everywhere, reference_pricing, retry_hint, skipped_floor,
+    tag_router_503,
 };
 use crate::pool::redact_credentials;
 use crate::state::{AccountLock, ProxyState};
@@ -1247,6 +1248,7 @@ pub async fn handle_images(
                 );
             }
             let mut resp = err(StatusCode::SERVICE_UNAVAILABLE, &e.client_message(&model));
+            tag_router_503(&mut resp, Router503::NoCapacity);
             // Every skipped target counts: no request shape rules one out.
             let shape = RequestShape::default();
             let floor = skipped_floor(state, &cfg, route_model, skipped_retry, skipped, |k, w| {
@@ -1664,6 +1666,7 @@ pub async fn handle_images(
             client_last_error(&cfg, &model, &plan.model, last_msg)
         ),
     );
+    tag_router_503(&mut resp, Router503::AllTargetsFailed);
     // The targets the plan passed over count too (those it tried are noted
     // above).
     let chain = plan.chain();

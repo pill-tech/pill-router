@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs"
-import { render, screen, waitFor, within } from "@testing-library/react"
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest"
 import { demoFetch } from "../api/demo"
@@ -721,6 +721,8 @@ describe("Add models: one field, one list, one button", () => {
     await user.type(searchOf(dlg), "zzz nothing")
     expect(within(dlg).getByText("No models match “zzz nothing”.")).toBeInTheDocument()
     expect(within(dlg).queryByRole("listbox")).toBeNull()
+    // The empty list is the plain list: its message starts on the content edge, with no class of its own.
+    expect(dlg.querySelector(".am-list")!.className).toBe("am-list")
     await user.click(within(dlg).getByRole("button", { name: "Clear search" }))
     expect(searchOf(dlg).value).toBe("")
     expect(document.activeElement).toBe(searchOf(dlg))
@@ -760,6 +762,155 @@ describe("Add models: one field, one list, one button", () => {
     expect(await within(dlg).findByText("OpenRouter lists no models.")).toBeInTheDocument()
     expect(dlg.querySelector(".am-list")).not.toHaveAttribute("aria-busy")
     expect(dlg.querySelector(".am-note")).toBeNull()
+  })
+})
+
+describe("Add models: the ledger look", () => {
+  const sheet = () =>
+    new TextDecoder().decode(readFileSync(decodeURIComponent(new URL("../styles/app.css", HERE).pathname))).replace(/\/\*[\s\S]*?\*\//g, "")
+  const rule = (css: string, selector: string) => {
+    const at = css.indexOf(`\n${selector} {`)
+    if (at < 0) throw new Error(`no rule ${selector}`)
+    return css.slice(css.indexOf("{", at) + 1, css.indexOf("}", at))
+  }
+
+  /** The first `@media <query>` block holding `marker`. */
+  const block = (css: string, query: string, marker: string) => {
+    for (let at = css.indexOf(`@media ${query} {`); at >= 0; at = css.indexOf(`@media ${query} {`, at + 1)) {
+      const end = css.indexOf("\n}", at)
+      const body = css.slice(css.indexOf("{", at) + 1, end)
+      if (body.includes(marker)) return { at, body }
+    }
+    throw new Error(`no @media ${query} block holding ${marker}`)
+  }
+
+  test("up to three APIs sit in the segmented tray", async () => {
+    calls = stubFetchWithDemo(await onlyApis(["anthropic-api", "aws-bedrock", "openrouter"]))
+    const dlg = await openAdd(null)
+    expect(within(dlg).getByRole("group", { name: "Custom APIs" })).toHaveClass("am-apis", "am-seg")
+  })
+
+  test("past three APIs the menu trigger stands alone, and the menu ticks the end of the line in view", async () => {
+    calls = stubFetchWithDemo()
+    const user = userEvent.setup()
+    const dlg = await openAdd(null)
+    await listbox(dlg)
+    const group = within(dlg).getByRole("group", { name: "Custom APIs" })
+    expect(group).not.toHaveClass("am-seg")
+    await user.click(within(group).getByRole("button", { name: "API: All APIs" }))
+    const items = within(await screen.findByRole("menu")).getAllByRole("menuitemradio")
+    for (const i of items) {
+      expect(i.lastElementChild).toHaveClass("am-mi-check")
+      expect(i.querySelector(".am-mi-box")).toBeNull()
+    }
+    // The tick shows only on the item that says it is checked.
+    expect(items[0]!.lastElementChild).toHaveAttribute("data-checked")
+    expect(items[1]!.lastElementChild).not.toHaveAttribute("data-checked")
+    const css = sheet()
+    expect(rule(css, ".am-mi-check svg")).toMatch(/visibility: hidden;/)
+    expect(rule(css, ".am-mi-check[data-checked] svg")).toMatch(/visibility: visible;/)
+  })
+
+  test("a capability is a tick box in its menu, the same box the list ticks", async () => {
+    calls = stubFetchWithDemo()
+    const user = userEvent.setup()
+    const dlg = await openAdd()
+    const list = await listbox(dlg)
+    await user.click(within(dlg).getByRole("button", { name: "Capabilities" }))
+    const menu = await screen.findByRole("menu")
+    const reasoning = within(menu).getByRole("menuitemcheckbox", { name: "Reasoning" })
+    expect(reasoning.firstElementChild).toHaveClass("am-mi-box")
+    expect(reasoning.firstElementChild).not.toHaveAttribute("data-checked")
+    await user.click(reasoning)
+    expect(reasoning.firstElementChild).toHaveAttribute("data-checked")
+    expect(within(list).getAllByRole("option")[0]!.firstElementChild).toHaveClass("am-check")
+    const css = sheet()
+    // Hollow unless told otherwise: a row or item that says nothing about its state never reads as picked.
+    expect(rule(css, ".am-check,\n.am-mi-box")).toMatch(/width: 16px;[\s\S]*border: 1\.5px solid var\(--ctrl-edge\);\s*border-radius: 5px;\s*background: transparent;/)
+    expect(rule(css, '.am-opt[aria-selected="true"] .am-check,\n.am-mi-box[data-checked]')).toMatch(/border-color: var\(--inv\);\s*background: var\(--inv\);/)
+    expect(rule(css, ".am-mi-box svg")).toMatch(/visibility: hidden;/)
+    expect(rule(css, ".am-mi-box[data-checked] svg")).toMatch(/visibility: visible;/)
+    expect(css).not.toMatch(/aria-selected="false"|\.am-mi-(box|check)\[data-unchecked\]/)
+  })
+
+  test("the list rules its top edge only while rows are scrolled under the filters", async () => {
+    calls = stubFetchWithDemo()
+    const dlg = await openAdd()
+    const list = await listbox(dlg)
+    expect(list).not.toHaveAttribute("data-scrolled")
+    list.scrollTop = 120
+    fireEvent.scroll(list)
+    expect(list).toHaveAttribute("data-scrolled")
+    list.scrollTop = 0
+    fireEvent.scroll(list)
+    expect(list).not.toHaveAttribute("data-scrolled")
+    const css = sheet()
+    expect(rule(css, ".am-list")).toMatch(/border-top: 1px solid transparent;/)
+    expect(rule(css, ".am-list[data-scrolled]")).toMatch(/border-top-color: var\(--edge\);/)
+    // Where scrollbars take room, the list's is the portal's thin one, so rows end as near the field's edge as
+    // they can.
+    expect(rule(css, "*")).toMatch(/scrollbar-width: thin;/)
+    expect(rule(css, ".am-list")).not.toMatch(/scrollbar-width/)
+  })
+
+  test("one line a model at dialog widths, names and ids each on one edge; two lines on phones", () => {
+    const css = sheet()
+    // The name column is a share of the list, not of its own row, so every id starts on the same edge.
+    expect(rule(css, ".am-list")).toMatch(/--am-row: 40px;/)
+    expect(rule(css, ".am-list")).toMatch(/container-type: inline-size;/)
+    expect(rule(css, ".am-name")).toMatch(/flex: 0 0 34cqi;/)
+    expect(rule(css, ".am-txt")).toMatch(/align-items: baseline;/)
+    expect(rule(css, ".am-txt")).not.toMatch(/flex-direction/)
+    // Touch rows are 44px; phones stack the name over the id in a 56px row.
+    const touch = block(css, "(pointer: coarse), (max-width: 768px)", ".am-list")
+    expect(touch.body).toMatch(/\.am-list \{\s*--am-row: 44px;/)
+    const phone = block(css, "(max-width: 640px)", ".am-top")
+    expect(phone.body).toMatch(/\.am-list \{\s*--am-row: 56px;/)
+    expect(phone.body).toMatch(/\.am-txt \{\s*flex-direction: column;/)
+    // Same specificity, so the phone block comes last to win.
+    expect(phone.at).toBeGreaterThan(touch.at)
+  })
+
+  test("every box starts on the title's edge and the focused search keeps its footprint", () => {
+    const css = sheet()
+    // Field, filters, rows and footer share the top block's 24px inset; glyph and tick share the next column in.
+    expect(rule(css, ".am-top")).toMatch(/padding: 18px 24px 8px;/)
+    expect(rule(css, ".am-list")).toMatch(/padding: 2px 24px 8px;/)
+    expect(rule(css, ".am-foot")).toMatch(/padding: 14px 24px;/)
+    expect(rule(css, ".am-opt")).toMatch(/padding: 0 12px;/)
+    expect(rule(css, ".am-field > svg.ic")).toMatch(/inset-inline-start: 11px;/)
+    expect(rule(css, ".am-field")).toMatch(/border: 1px solid var\(--ctrl-edge\);/)
+    // Read from the sheet, so moving any one of them breaks this: a row's inset + its tick + its gap is the field's
+    // border + its text inset, and the glyph's centre is the tick's.
+    const n = (selector: string, re: RegExp) => Number(rule(css, selector).match(re)![1])
+    const rowInset = n(".am-opt", /padding: 0 (\d+)px;/)
+    const tick = n(".am-check,\n.am-mi-box", /\bwidth: (\d+)px;/)
+    const border = n(".am-field", /border: (\d+)px solid/)
+    expect(rowInset + tick + n(".am-opt", /gap: (\d+)px;/)).toBe(border + n(".am .am-q", /padding-inline: (\d+)px \d+px;/))
+    expect(rowInset + tick / 2).toBe(border + n(".am-field > svg.ic", /inset-inline-start: (\d+)px;/) + n("svg.ic.sm", /\bwidth: (\d+)px;/) / 2)
+    // The count ends where the API names end: the field's border + its end inset is a row's end inset.
+    expect(border + n(".am-count", /padding-inline-end: (\d+)px;/)).toBe(rowInset)
+    // The Signal ring replaces the border inside the field's own box.
+    expect(rule(css, ".am-field:focus-within")).toMatch(/border-color: transparent;\s*outline: 2px solid var\(--sig\);\s*outline-offset: -2px;/)
+    // A menu trigger is a visible pill, so its box (not just its words) starts on that edge.
+    expect(rule(css, '.am [data-slot="menu-trigger"].am-chip')).toMatch(/background: var\(--s1\);/)
+    expect(rule(css, ".am-seg")).toMatch(/background: var\(--s1\);/)
+  })
+
+  test("a tap leaves no fill behind, and a long id that failed wraps inside its block", () => {
+    const css = sheet()
+    // Rows fill only under a pointer that hovers; on touch the row last pressed would keep the fill.
+    expect(css).not.toMatch(/\n\.am-opt:hover \{/)
+    const hover = block(css, "(hover: hover)", ".am-opt:hover")
+    expect(hover.body).toMatch(/\.am-opt:hover \{\s*background: var\(--s1\);/)
+    expect(hover.body).toMatch(/\.am-opt\[aria-disabled="true"\]:hover \{\s*background: transparent;/)
+    // The keyboard's active row is not a hover: it keeps its fill and ring at every pointer.
+    expect(rule(css, ".am-list:focus-visible .am-opt[data-active]")).toMatch(/background: var\(--s1\);\s*outline: 2px solid var\(--sig\);/)
+    expect(css.indexOf("\n.am-list:focus-visible .am-opt[data-active] {")).toBeGreaterThan(hover.at)
+    const id = rule(css, ".am-failed .mono")
+    expect(id).toMatch(/min-width: 0;/)
+    expect(id).toMatch(/overflow-wrap: anywhere;/)
+    expect(rule(css, ".am-failed li")).toMatch(/flex-wrap: wrap;/)
   })
 })
 
@@ -1004,38 +1155,82 @@ describe("Add models on a small, short phone", () => {
     expect(css.slice(0, at).match(/\[data-slot="dialog-content"\]\.am \{[^}]*overflow-y: auto;/)).not.toBeNull()
   })
 
-  test("short, wide screens: Add shows without scrolling; the list takes the squeeze, safe areas included", () => {
+  test("short, wide screens: the dialog is as tall as its content up to the screen, and only the list shrinks", () => {
     const { css, body } = mediaBody("(max-height: 560px) and (min-width: 641px)")
     const dialog = body.match(/\[data-slot="dialog-content"\]\.am,\s*\[data-slot="dialog-content"\]\.am:has\([^)]*\)\s*\{([^}]*)\}/)![1]!
+    // Content height, capped by the screen and its safe areas: the cap is what makes the list give way.
+    expect(dialog).toMatch(/\bheight: fit-content;/)
     expect(dialog).toMatch(/max-height: calc\(100dvh - 16px - env\(safe-area-inset-top\) - env\(safe-area-inset-bottom\)\);/)
     expect(dialog).toMatch(/overflow-y: auto;/)
+    expect(css.match(/\[data-slot="dialog-content"\]\.am \{([^}]*)\}/)![1]!).toMatch(/display: flex;\s*flex-direction: column;/)
+    // The list is the one part that shrinks: up to 280px, never under 96px, and no fixed height to keep in step
+    // with the rest (a touch-height field, 44px buttons up to 768px wide, a note line all just take from it).
     const list = body.match(/\.am-list \{([^}]*)\}/)![1]!
-    expect(list).toMatch(/flex: none;/)
+    expect(list).toMatch(/flex: 0 1 280px;/)
     expect(list).toMatch(/min-height: 96px;/)
-    expect(list).toMatch(/height: max\(96px, calc\(100dvh - 16px - env\(safe-area-inset-top\) - env\(safe-area-inset-bottom\) - 232px\)\);/)
-    expect(list).toMatch(/max-height: 280px;/)
-    // 232px holds the top block (20 + 32 + 14 + 44 + 14 + 28) and the footer (1 + 14 + 40 + 18)...
-    expect(20 + 32 + 14 + 44 + 14 + 28 + (1 + 14 + 40 + 18)).toBeLessThanOrEqual(232)
-    // ...because the filter row is one line however many APIs there are.
+    expect(list).not.toMatch(/(^|[^-])\bheight:|calc\(/)
+    // Under a note (its line, plus the room Try again's 44px touch box needs) the floor gives 12px, so a 740x360
+    // screen still shows Add without scrolling.
+    expect(body.match(/\n  \.am:has\(\.am-note\) \.am-list \{([^}]*)\}/)![1]!.trim()).toBe("min-height: 84px;")
+    // Nothing else in the dialog may shrink or grow, or the list would not be the part that gives.
+    for (const part of [".am-top", ".am-failed", ".am-foot"]) expect(css.match(new RegExp(`\\n\\${part} \\{([^}]*)\\}`))![1]!).toMatch(/flex: none;/)
+    // Short screens trade padding for rows.
+    expect(body.match(/\.am-top \{([^}]*)\}/)![1]!).toMatch(/padding-top: 12px;/)
+    expect(body.match(/\.am-foot \{([^}]*)\}/)![1]!).toMatch(/padding-block: 10px;/)
+    // The filter row is one line however many APIs there are.
     const filters = css.match(/\n\.am-filters \{([^}]*)\}/)![1]!
     expect(filters).toMatch(/flex-wrap: nowrap;/)
     expect(filters).toMatch(/overflow-x: auto;/)
-    // The desktop dialog itself scrolls as a last resort.
-    expect(css.match(/\[data-slot="dialog-content"\]\.am \{([^}]*)\}/)![1]!).toMatch(/overflow-y: auto;/)
+    // Up to 768px wide the portal's own touch rule makes every button 44px, the footer's included: nothing under
+    // `.am` sizes the footer's buttons at dialog widths, so no rule here may assume a 32px one.
+    expect(css.slice(0, css.indexOf("@media (max-width: 640px) {", css.indexOf("\n.am-foot {")))).not.toMatch(/\.am \.am-foot \.btn \{[^}]*height/)
+    expect(css).toMatch(/@media \(max-width: 768px\) \{[\s\S]*?\n  \.btn,\n  \.btn-sm,\n  \.btn-lg \{[^}]*height: 44px;/)
   })
 
   test("coarse pointers at dialog widths: the filter scroller leaves room for the chips' 8 px hit boxes", () => {
-    const { body } = mediaBody("(pointer: coarse) and (min-width: 641px)", ".am-chip")
+    const { css, body } = mediaBody("(pointer: coarse) and (min-width: 641px)", ".am-chip")
     const after = body.match(/\.am \.am-chip::after \{([^}]*)\}/)![1]!
     expect(after).toMatch(/inset: -8px -2px;/)
     // overflow-x makes the scroller clip vertically too, so its padding must cover the 8 px the hit boxes reach.
     const filters = body.match(/\.am-filters \{([^}]*)\}/)![1]!
     expect(filters).toMatch(/padding: 8px 4px;/)
     expect(filters).toMatch(/margin: -8px -4px;/)
-    // The hit boxes reach into the list's top padding; the top block stacks above the (positioned) list there.
-    const top = body.match(/\.am-top \{([^}]*)\}/)![1]!
-    expect(top).toMatch(/position: relative;/)
-    expect(top).toMatch(/z-index: 1;/)
+    // A tray chip's hit box starts inside its 3 px border, so it reaches 3 px further to net the same 8 px.
+    expect(body.match(/\.am \.am-seg \.am-chip::after \{([^}]*)\}/)![1]!).toMatch(/inset: -11px -5px;/)
+    expect(css.match(/\n\.am \.am-seg \.am-chip \{([^}]*)\}/)![1]!).toMatch(/border: 3px solid transparent;/)
+    // The hit boxes end inside the top block's own bottom padding (8 px, at every pointer), so the top block never
+    // stacks over the list: a press on a scrolled row's top edge reaches the row, not the scroller's padding or a
+    // chip. 8 + 1 (the list's rule) + 2 keeps a row's box 11 px under the chips.
+    expect(css.match(/\n\.am-list \{([^}]*)\}/)![1]!).toMatch(/padding: 2px 24px 8px;/)
+    const top = css.match(/\n\.am-top \{([^}]*)\}/)![1]!
+    expect(top).toMatch(/padding: 18px 24px 8px;/)
+    expect(top).not.toMatch(/z-index/)
+    expect(top).not.toMatch(/position/)
+    expect(body).not.toMatch(/\.am-top \{/)
+    expect(body).not.toMatch(/z-index/)
+  })
+
+  test("coarse pointers change no box at dialog widths but a note line's, and short screens need no coarse-only rule", () => {
+    const { css, body } = mediaBody("(pointer: coarse) and (min-width: 641px)", ".am-chip")
+    // The scroller's padding is paid back by its margin.
+    expect(body.match(/\.am-filters \{([^}]*)\}/)![1]!).toMatch(/margin: -8px -4px;\s*padding: 8px 4px;/)
+    // Every other rule in the block is a hit box or a 44px target, except the note's margins, which hold Try again's
+    // 44px box: centred on its 18px line it reaches 13px each side, past the chips' 8px boxes in the 10px gap above
+    // and short of the list's top edge, 8px (the top block's padding) below.
+    const sized = [...body.matchAll(/([^{}]+)\{([^{}]*)\}/g)]
+      .filter(([, , decls = ""]) => /(^|[\s;])(margin|padding|height|min-height|border)[a-z-]*:/.test(decls))
+      .map(([, sel = ""]) => sel.trim())
+    expect(sized).toEqual([".am-filters", ".am-note", ".am .am-retry::after", ".am-mi"])
+    expect(body.match(/\.am-note \{([^}]*)\}/)![1]!.trim()).toBe("margin: 12px 0 6px;")
+    expect(css.match(/\n\.am-top \{([^}]*)\}/)![1]!).toMatch(/gap: 10px;/)
+    expect(css.match(/\n\.am-top \{([^}]*)\}/)![1]!).toMatch(/padding: 18px 24px 8px;/)
+    expect(css.match(/\n\.am-note \{([^}]*)\}/)![1]!).toMatch(/line-height: 18px;/)
+    expect(body).toMatch(/\n  \.am \.am-retry::after \{\s*inset: calc\(50% - 22px\) -4px auto;\s*height: 44px;\s*\}/)
+    const reach = (44 - 18) / 2
+    expect(8 + reach).toBeLessThan(10 + 12)
+    expect(reach).toBeLessThan(6 + 8)
+    // The shrinking list absorbs that line, so short screens have no coarse-only block to keep in step.
+    expect(css).not.toContain("@media (pointer: coarse) and (max-height: 560px) and (min-width: 641px)")
   })
 
   test("both menus scroll inside the room beside their trigger", () => {
@@ -1046,11 +1241,35 @@ describe("Add models on a small, short phone", () => {
     expect(menu).toMatch(/overscroll-behavior: contain;/)
   })
 
+  test("Try again is a 44 px target on phones, clear of the chips above and the list's top edge below", () => {
+    const { css, body } = mediaBody("(max-width: 640px)", ".am-chip")
+    // A phone chip is its own 44 px box and the filter row's padding is paid back by its margin, so the 10 px gap
+    // plus the note's 4 px clears Try again's box (13 px past its 18 px line); 6 px plus the top block's 8 px
+    // bottom padding keep it off the list.
+    expect(body.match(/\.am-filters \{([^}]*)\}/)![1]!).toMatch(/margin: -4px -16px;\s*padding: 4px 16px;/)
+    expect(body.match(/\.am-top \{([^}]*)\}/)![1]!).toMatch(/padding: 10px 16px 8px;/)
+    expect(body.match(/\.am-note \{([^}]*)\}/)![1]!.trim()).toBe("margin: 4px 0 6px;")
+    expect(body).toMatch(
+      /\n  \.am \.am-retry::after \{\s*content: "";\s*position: absolute;\s*inset: calc\(50% - 22px\) -4px auto;\s*height: 44px;\s*\}/
+    )
+    const reach = (44 - 18) / 2
+    expect(reach).toBeLessThan(10 + 4)
+    expect(reach).toBeLessThan(6 + 8)
+    // The box hangs off the button itself, which never breaks across lines, so it is always one box.
+    const retry = css.match(/\n\.am \.am-retry \{([^}]*)\}/)![1]!
+    expect(retry).toMatch(/position: relative;/)
+    expect(retry).toMatch(/white-space: nowrap;/)
+  })
+
   test("on phones every chip and menu trigger is itself a 44 px target", () => {
     const { body } = mediaBody("(max-width: 640px)", ".am-chip")
     const chip = body.match(/\.am \.am-chip \{([^}]*)\}/)![1]!
     expect(chip).toMatch(/min-width: 44px;/)
     expect(chip).toMatch(/min-height: 44px;/)
     expect(chip).toMatch(/\bheight: 44px;/)
+    // The pill drawn inside stays 36 px: transparent borders inset the paint, never the box.
+    expect(body.match(/\.am \[data-slot="menu-trigger"\]\.am-chip \{([^}]*)\}/)![1]!).toMatch(/border-width: 4px 0;\s*background-clip: padding-box;/)
+    expect(body.match(/\.am-seg::before \{([^}]*)\}/)![1]!).toMatch(/inset: 4px 0;/)
+    expect(body).not.toMatch(/\.am \.am-chip \{[^}]*(?:max-height|padding-block)/)
   })
 })

@@ -470,6 +470,7 @@ async fn a_dry_search_pool_at_plan_time_keeps_todays_503() {
     let text = String::from_utf8_lossy(&body).to_string();
     assert_eq!(status, 503, "{text}");
     assert!(headers.get("x-should-retry").is_none(), "{headers:?}");
+    assert_eq!(headers["x-pill-router-error"], "no_capacity", "{headers:?}");
     // Past the cap: no hint either, as before.
     assert!(headers.get("retry-after").is_none(), "{headers:?}");
     assert!(headers.get("retry-after-ms").is_none(), "{headers:?}");
@@ -491,6 +492,7 @@ async fn a_dry_search_pool_at_plan_time_keeps_todays_503() {
     let text = String::from_utf8_lossy(&body).to_string();
     assert_eq!(status, 503, "{text}");
     assert_eq!(headers["x-should-retry"], "false", "{text}");
+    assert_eq!(headers["x-pill-router-error"], "no_capacity", "{text}");
     assert!(
         text.contains("no capacity for `gpt-6-astra` until "),
         "{text}"
