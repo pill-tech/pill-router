@@ -390,7 +390,10 @@ pub struct MediaShape {
     /// A part with no canonical form (an Anthropic `content`-source
     /// document, an image given by file id, or an Anthropic `image` with
     /// no `source`, anywhere: message content, a `tool_result` or the
-    /// `system`): same-dialect passthrough only.
+    /// `system`; a Responses `input_image` with no non-blank string URL,
+    /// or an `input_file` with no non-blank string `file_data`, `file_url`
+    /// or `file_id`, wherever a Responses part is scanned): same-dialect
+    /// passthrough only.
     pub opaque: bool,
     /// The providers whose file ids the request holds: only an API
     /// provider that opted in (`file_ids`) and speaks their family takes
@@ -457,7 +460,10 @@ pub struct MediaShape {
     ///   part nor a message item, an unknown part, a message item with a
     ///   non-blank `text` of its own or a `content` that is not a string,
     ///   an array or null, or a number or bool `instructions`
-    ///   ([`instruction_element`]).
+    ///   ([`instruction_element`]); a `reasoning` item whose summary words
+    ///   the parse does not read ([`has_unread_reasoning_summary`]: a
+    ///   `summary` that is not an array or null, an element that is not an
+    ///   object, or an element's non-string `text`).
     /// - chat: parts of any message's content with none
     ///   ([`is_uncanonical_chat_part`]: an unknown type, a non-string
     ///   `type`, and a `refusal` in a `tool`, `system` or `developer`
@@ -480,7 +486,10 @@ pub struct MediaShape {
     ///   ([`is_canonical_anthropic_role`]), a message with a non-blank
     ///   `text` of its own, and web search blocks in the request's last
     ///   message when it is an `assistant` one (a paused server-tool loop,
-    ///   which only the API that issued it can resume).
+    ///   which only the API that issued it can resume), and a `document`
+    ///   of a known source type whose payload (`data`, `url` or `file_id`)
+    ///   is present and not a string ([`has_unread_document_source`]), in
+    ///   a message, a `tool_result` or the `system`.
     /// - Every wire: a text part whose `text` is present and not a string
     ///   ([`has_unread_text`]), wherever a part is read by its `text`.
     ///
@@ -946,6 +955,8 @@ fn scan_anthropic(
                     // `content` (and any unknown source) has no canonical form.
                     _ => s.opaque = true,
                 }
+                // A known source whose payload the parser cannot read.
+                s.wire_items |= src.is_some_and(has_unread_document_source);
                 s.add(kind, b64, nested);
             }
             Some("tool_result") => scan_anthropic(
@@ -964,6 +975,51 @@ fn scan_anthropic(
             }
             _ => {}
         }
+    }
+}
+
+/// Whether an Anthropic `document` block's `source` `src` is of a known
+/// type whose payload the parser does not read: its payload key (`data`
+/// for `text` and `base64`, `url` for `url`, `file_id` for `file`) is
+/// present, not null and not a string ([`has_unread_source`]).
+/// [`media_wire::parse_anthropic_document`] reads each as a string only,
+/// so it marks [`MediaShape::wire_items`] wherever a document is scanned
+/// (a message, a `tool_result`, the `system`) rather than lose it:
+/// passthrough only. A missing, null or empty-string payload is not one.
+fn has_unread_document_source(src: &Value) -> bool {
+    let key = match str_at(src, "type") {
+        Some("text" | "base64") => "data",
+        Some("url") => "url",
+        Some("file") => "file_id",
+        _ => return false,
+    };
+    has_unread_source(src, key)
+}
+
+/// Whether `src` has key `key` present, not null and not a string, as
+/// [`has_unread_text`] tests a text part's `text`.
+fn has_unread_source(src: &Value, key: &str) -> bool {
+    src.get(key)
+        .is_some_and(|v| !(v.is_null() || v.is_string()))
+}
+
+/// Whether Responses `reasoning` input item `item` has summary words the
+/// parser does not read (it keeps each `summary` element's `text` string
+/// only): a `summary` that is present, not null and not an array, an
+/// element that is not an object, or an element whose `text` is present,
+/// not null and not a string ([`has_unread_source`]). An element with no
+/// or a null `text` holds no words. Its `content` and
+/// `encrypted_content` are not looked at.
+fn has_unread_reasoning_summary(item: &Value) -> bool {
+    if str_at(item, "type") != Some("reasoning") {
+        return false;
+    }
+    match item.get("summary") {
+        None | Some(Value::Null) => false,
+        Some(Value::Array(parts)) => parts
+            .iter()
+            .any(|p| !p.is_object() || has_unread_source(p, "text")),
+        Some(_) => true,
     }
 }
 
@@ -998,7 +1054,7 @@ fn scan_responses_item(item: &Value, s: &mut MediaShape) {
         s.state_items = true;
         return;
     }
-    s.wire_items |= is_uncanonical_item(item);
+    s.wire_items |= is_uncanonical_item(item) || has_unread_reasoning_summary(item);
     s.reasoning_ids |= is_reasoning_by_id(item);
     // An image generation call with its image: top-level image media,
     // parsed to a user image ([`media_wire::parse_image_generation_call`]).
@@ -1792,6 +1848,9 @@ fn scan_responses_part(part: &Value, s: &mut MediaShape, nested: bool) {
                 s.opaque = true;
                 s.file_ids.insert(FileProvider::Openai);
             }
+            // Nor has one with no non-blank URL: the parser would send an
+            // empty URL (and loses a file id beside a blank one).
+            s.opaque |= !has_words_str(url);
             s.add(Modality::Image, url, nested)
         }
         Some("input_audio") => s.add(
@@ -1802,9 +1861,13 @@ fn scan_responses_part(part: &Value, s: &mut MediaShape, nested: bool) {
         Some("input_file") => {
             let data = str_at(part, "file_data");
             let url = str_at(part, "file_url");
-            if data.is_none() && url.is_none() && str_at(part, "file_id").is_some() {
+            let id = str_at(part, "file_id");
+            if data.is_none() && url.is_none() && id.is_some() {
                 s.file_ids.insert(FileProvider::Openai);
             }
+            // A file with no usable source has no canonical form: the
+            // parser would send an empty URL.
+            s.opaque |= ![data, url, id].into_iter().any(has_words_str);
             let kind = file_container_kind(data, &[str_at(part, "filename"), url]);
             s.add(kind, data, nested);
         }
@@ -2022,6 +2085,11 @@ pub(crate) fn refusal_text(part: &Value) -> Option<String> {
 /// number, an object or an array counts, as default-deny).
 fn has_words(v: Option<&Value>) -> bool {
     v.is_some_and(|v| !v.is_null() && v.as_str().is_none_or(|s| !s.trim().is_empty()))
+}
+
+/// Whether string `v` is present and not blank.
+fn has_words_str(v: Option<&str>) -> bool {
+    v.is_some_and(|s| !s.trim().is_empty())
 }
 
 /// Whether content part `part` is a text part whose words the parse does

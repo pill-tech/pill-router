@@ -422,6 +422,12 @@ pub fn build_request(
         let mut blocks = Vec::new();
         for p in &m.content {
             match p {
+                // An assistant turn sends no empty text block (whitespace
+                // is still sent), as Gemini and the chat assistant writer:
+                // one left with no blocks adds no message. A user turn is
+                // unchanged: dropping it could leave the request ending on
+                // an assistant turn (a prefill).
+                ContentPart::Text { text } if m.role == Role::Assistant && text.is_empty() => {}
                 ContentPart::Text { text } => blocks.push(json!({"type": "text", "text": text})),
                 ContentPart::Image { source } => blocks.push(image_block(source)),
                 // An assistant turn holds no documents.

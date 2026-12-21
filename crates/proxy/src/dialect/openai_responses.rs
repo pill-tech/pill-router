@@ -519,8 +519,10 @@ fn error_from(e: &Value) -> StreamEvent {
 
 /// An `input_image` part (in a message's `content`, or bare at the top
 /// level of `input`) as a canonical image, by its `image_url` string or
-/// `image_url.url`. One given by file id only has no canonical form (it
-/// marks [`super::MediaShape::opaque`]: passthrough only).
+/// `image_url.url`. One given by file id only, or with no non-blank string
+/// URL at all, has no canonical form (it marks
+/// [`super::MediaShape::opaque`]: passthrough only), so the empty URL it
+/// would parse to is never sent.
 fn input_image(p: &Value) -> ContentPart {
     let url = p
         .get("image_url")
