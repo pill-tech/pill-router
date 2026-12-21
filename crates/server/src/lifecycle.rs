@@ -34,11 +34,9 @@ fn mtime(path: &PathBuf) -> Option<SystemTime> {
 
 /// Reload the config when the file changes (polled) or on SIGHUP. Invalid
 /// edits are logged and ignored; the previous config stays live.
-pub fn spawn_config_watcher(store: ConfigStore, poll: Duration) {
-    let Some(path) = store.path().map(|p| p.to_path_buf()) else {
-        return;
-    };
-    tokio::spawn(async move {
+pub fn spawn_config_watcher(store: ConfigStore, poll: Duration) -> Option<JoinHandle<()>> {
+    let path = store.path().map(|p| p.to_path_buf())?;
+    Some(tokio::spawn(async move {
         let mut last = mtime(&path);
         #[cfg(unix)]
         let mut hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok();
@@ -69,7 +67,7 @@ pub fn spawn_config_watcher(store: ConfigStore, poll: Duration) {
                 }
             }
         }
-    });
+    }))
 }
 
 /// Lift an account's learned model exclusions whenever its plan tier

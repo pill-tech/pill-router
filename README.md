@@ -77,6 +77,7 @@ cargo run --release -p pill-router -- serve     # http://127.0.0.1:8317
 | `pill-router auth set-password --stdin\|--password-file <path>` | Set the portal password and sign out every session (router stopped) |
 | `pill-router healthcheck [--url <url>]` | Exit 0 when a running router's `/healthz` answers 200 |
 | `pill-router service install\|status\|uninstall\|print` | Run the router as a per-user background service |
+| `pill-router upgrade [--hard] [--timeout <secs>]` | Switch a running router to the binary now at its path, without refusing a connection ([Upgrading](#upgrading)) |
 | `pill-router version` | Print the version |
 
 The master key comes from `PILL_ROUTER_MASTER_KEY` (base64 or hex, 32 bytes), the OS keychain when `vault.use_keychain = true`, or an auto-generated `0600` keyfile at `<data_dir>/private/master.key`. The database lives next to it in `<data_dir>/private/`; per-account harness homes live in `<data_dir>/homes/`. Files from older releases in the data directory root are moved into `private/` on first start.
@@ -142,7 +143,34 @@ pill-router service print --target linux                           # render with
 pill-router service uninstall                                      # unload and remove
 ```
 
-On macOS this writes a launchd agent at `~/Library/LaunchAgents/dev.pill.router.plist` (`RunAtLoad`, `KeepAlive`, logs in `<data_dir>/logs/pill-router.log`). On Linux it writes a systemd user unit at `~/.config/systemd/user/pill-router.service` (`Restart=on-failure`, logs in the journal). `--binary`, `--log-path` and `--env-file` (a file of `KEY=value` lines, e.g. the `PILL_ROUTER_*_OAUTH_*` variables; macOS sources it with `/bin/sh`, so use POSIX shell quoting there, while systemd reads plain `KEY=VALUE` lines; keep it `chmod 600`) adjust the unit; `install --no-load` only writes it. The unit keeps the `PATH` it was installed with, so harness binaries resolve as they do in your shell.
+On macOS this writes a launchd agent at `~/Library/LaunchAgents/dev.pill.router.plist` (`RunAtLoad`, `KeepAlive`, logs in `<data_dir>/logs/pill-router.log`). On Linux it writes a systemd user unit at `~/.config/systemd/user/pill-router.service` (`Type=notify`, `Restart=on-failure`, logs in the journal; `systemctl --user reload pill-router` upgrades without downtime, see below). `--binary`, `--log-path` and `--env-file` (a file of `KEY=value` lines, e.g. the `PILL_ROUTER_*_OAUTH_*` variables; macOS sources it with `/bin/sh`, so use POSIX shell quoting there, while systemd reads plain `KEY=VALUE` lines; keep it `chmod 600`) adjust the unit; `install --no-load` only writes it. The unit keeps the `PATH` it was installed with, so harness binaries resolve as they do in your shell.
+
+## Upgrading
+
+Replace the binary at its path (Homebrew, the installer or a copy over the old file), then:
+
+```bash
+pill-router --config /path/to/pill-router.toml upgrade
+```
+
+The running router starts the new binary and hands it the listening socket, so connections are never refused:
+
+1. The new process checks the config, the vault key, the harness binaries and the database schema while the old one keeps serving.
+2. The old process stops taking new connections (they wait in the queue instead of failing) and lets go of the data directory.
+3. The new process starts and serves the waiting connections, usually within a few seconds.
+4. The old process finishes the requests it already had (up to `server.drain_timeout_secs`), then exits.
+
+If the new process fails a check, or is not serving within `--timeout` seconds (default 60), the old one stops it and keeps serving; `upgrade` exits non-zero and prints why. One upgrade runs at a time.
+
+What does not carry over, as with a restart: state the old process only had in memory (live harness sessions, Codex conversation bindings, cooldowns not yet saved). Connections a client keeps open between requests are closed when the old process stops taking new ones; a client that sends a request at that same moment may see the connection drop and should retry.
+
+`pill-router upgrade --hard` stops the router and has it started again, which refuses connections until the new process is up. Use it for critical fixes, and when `upgrade` says you must:
+
+- The new binary changes the database schema. A hot swap never migrates while the old process still writes.
+- The router runs under launchd (macOS service), in a container, or under a systemd unit that is not `Type=notify` (installed by an older release: run `pill-router service install` again). Restart those the usual way, or use `--hard`.
+- The running router is older than this release (it has no hot swap; the first switch to this release is a restart).
+
+With the unit from `pill-router service install`, `systemctl --user reload pill-router` is the same hot swap and `systemctl --user restart pill-router` the hard one. A hand-written systemd unit needs `Type=notify`, `NotifyAccess=all` and `ExecReload=/bin/kill -USR2 $MAINPID`. `SIGUSR2` starts a hot swap; `SIGHUP` still reloads the config.
 
 See [`SPEC.md`](SPEC.md) for the full technical architecture.
 

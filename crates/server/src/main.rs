@@ -4,7 +4,7 @@ use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
 use pill_router::service::{self, SpecOptions, Target};
-use pill_router::{accounts_cli, app, doctor, healthcheck, portal_bootstrap};
+use pill_router::{accounts_cli, app, doctor, healthcheck, portal_bootstrap, upgrade};
 
 #[derive(Parser)]
 #[command(
@@ -71,6 +71,22 @@ enum Cmd {
         /// configured `server.bind`; wildcard addresses are probed on loopback).
         #[arg(long, env = "PILL_ROUTER_HEALTHCHECK_URL")]
         url: Option<String>,
+    },
+    /// Replace the running router with the binary at its configured path.
+    ///
+    /// By default a hot swap: the new process takes over the listening
+    /// socket and no connection is refused; the old one finishes its
+    /// in-flight requests. If the new process fails its checks or does not
+    /// start in time, the old one keeps serving and this exits non-zero.
+    Upgrade {
+        /// Stop the router and have it started again instead (for critical
+        /// fixes, a pending database migration, or a supervisor that cannot
+        /// hot swap). Connections are refused until the new process is up.
+        #[arg(long)]
+        hard: bool,
+        /// Seconds the new process has to start serving.
+        #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u64).range(5..=3600))]
+        timeout: u64,
     },
     /// Print the version.
     Version,
@@ -309,6 +325,19 @@ async fn main() -> anyhow::Result<()> {
                 Ok(()) => Ok(()),
                 Err(e) => {
                     eprintln!("unhealthy: {e}");
+                    std::process::exit(1)
+                }
+            }
+        }
+        Cmd::Upgrade { hard, timeout } => {
+            let opts = upgrade::Options {
+                hard,
+                timeout: std::time::Duration::from_secs(timeout),
+            };
+            match upgrade::run(cli.config.as_deref(), &opts).await {
+                Ok(()) => Ok(()),
+                Err(e) => {
+                    eprintln!("{e:#}");
                     std::process::exit(1)
                 }
             }
