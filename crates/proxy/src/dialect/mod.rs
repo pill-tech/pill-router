@@ -703,9 +703,9 @@ fn scan_anthropic(content: Option<&Value>, s: &mut MediaShape, depth: usize, wit
                     s.opaque = true;
                     s.file_ids.insert(FileProvider::Anthropic);
                 }
-                // Nor has one with no source: the parser neither lifts
-                // nor keeps it.
-                s.opaque |= nested && src.is_none_or(Value::is_null);
+                // Nor has one with no source, anywhere (message content
+                // too): the parser has no image to lift or keep.
+                s.opaque |= src.is_none_or(Value::is_null);
                 s.add(Modality::Image, b64, nested)
             }
             Some("document") => {
@@ -1075,7 +1075,8 @@ pub(crate) enum Instruction<'v> {
     TextMessage(&'v Value),
     /// Any other message item: its `content` counts as parts, and at least
     /// one is not a text part ([`is_text_part`]: an image, an
-    /// `input_file`, an unknown part, a type-less part with no `text`, ...).
+    /// `input_file`, an unknown part, a type-less part with no `text`, ...),
+    /// or the item has a `text` of its own ([`is_text_message`]).
     Message(&'v Value),
     /// Anything else: a non-message item (`function_call`, ...), a part
     /// type off the allow-list, a non-string `type`, or a value that is
@@ -1124,13 +1125,16 @@ pub(crate) fn instruction_element(el: &Value) -> Instruction<'_> {
 }
 
 /// Whether part `p` of a non-string `instructions` (an element, or a
-/// message item's content part) is text and nothing else (A4): a bare
-/// string, an `input_text`, `output_text`, `text` or `refusal` part, or a
-/// type-less (or null-type) part with a string `text`. Every other part
-/// (an image, an `input_file` or `input_audio`, an unknown part, a
-/// type-less part with no string `text`) is not, so the Codex HTTP OAuth
-/// normalize keeps it as sent rather than fold it into the text, where it
-/// would be lost.
+/// message item's content part) is text and nothing else (A4), with words
+/// the system text reads (`system_part_text` in the Responses parser): a
+/// bare string, a `refusal` part with a non-empty string `refusal`
+/// ([`refusal_text`]), an `input_text`, `output_text` or `text` part with
+/// a string `text`, or a type-less (or null-type) part with a string
+/// `text`. Every other part (an image, an `input_file` or `input_audio`,
+/// an unknown part, a `refusal` part whose words are elsewhere, such as in
+/// a `text`, a text part with a non-string `text`, a type-less part with
+/// no string `text`) is not, so the Codex HTTP OAuth normalize keeps it as
+/// sent rather than fold it into the text, where it would be lost.
 pub(crate) fn is_text_part(p: &Value) -> bool {
     if p.is_string() {
         return true;
@@ -1138,23 +1142,30 @@ pub(crate) fn is_text_part(p: &Value) -> bool {
     if !p.is_object() {
         return false;
     }
+    let text = || p.get("text").is_some_and(Value::is_string);
     match p.get("type").filter(|t| !t.is_null()) {
-        Some(t) => matches!(
-            t.as_str(),
-            Some("input_text" | "output_text" | "text" | "refusal")
-        ),
-        None => p.get("text").is_some_and(Value::is_string),
+        Some(t) => match t.as_str() {
+            Some("refusal") => refusal_text(p).is_some(),
+            Some("input_text" | "output_text" | "text") => text(),
+            _ => false,
+        },
+        None => text(),
     }
 }
 
 /// Whether message item `m` of a non-string `instructions` is all text:
 /// its `content` is a string, null or missing, or an array whose every
 /// part is a text part ([`is_text_part`]). Any other `content` (an object,
-/// a number, ...) is not. Classified once here
-/// ([`Instruction::TextMessage`]): the Codex HTTP OAuth normalize folds an
-/// all-text item into `instructions` only, and prepends any other as
-/// sent, never both.
+/// a number, ...) is not, and nor is an item with a `text` of its own
+/// (such as `{"role": "developer", "text": "X"}`): the system text reads
+/// a message's `content` only, so folding it would lose those words.
+/// Classified once here ([`Instruction::TextMessage`]): the Codex HTTP
+/// OAuth normalize folds an all-text item into `instructions` only, and
+/// prepends any other as sent, never both.
 pub(crate) fn is_text_message(m: &Value) -> bool {
+    if present(m, "text") {
+        return false;
+    }
     match m.get("content") {
         None | Some(Value::Null | Value::String(_)) => true,
         Some(Value::Array(parts)) => parts.iter().all(is_text_part),
@@ -1517,7 +1528,10 @@ pub(crate) fn refusal_text(part: &Value) -> Option<String> {
 /// and any part off the dialect's allow-list marks
 /// [`MediaShape::wire_items`] ([`is_uncanonical_output_part`],
 /// [`is_uncanonical_chat_part`], [`is_uncanonical_anthropic_part`]), so
-/// nothing it leaves out reaches a translation silently.
+/// nothing it leaves out reaches a translation silently. The one exception
+/// is an Anthropic `tool_reference` in a `tool_result`: left out unmarked,
+/// as redundant, since every translation carries the client's full
+/// `tools` ([`is_uncanonical_anthropic_part`]).
 pub(crate) fn flatten_text(v: &Value) -> String {
     match v {
         Value::String(s) => s.clone(),

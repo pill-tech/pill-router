@@ -401,13 +401,22 @@ fn anthropic_tool_result_images_held_across_split_user_messages() {
         {"role": "assistant", "content": "done"}]});
     let req = parse_request(A, &body).unwrap();
     let content: Vec<&[ContentPart]> = req.messages.iter().map(|m| &m.content[..]).collect();
+    let tool_use = |id: &str| ContentPart::ToolUse {
+        id: id.into(),
+        name: "f".into(),
+        input: json!({}),
+        signature: None,
+    };
+    let uses = [tool_use("t1"), tool_use("t2")];
+    assert_eq!(content[0], uses);
+    assert_eq!(content[4], uses);
     assert_eq!(
         content[1..],
         [
             &[tool_result("t1", "")][..],
             &[tool_result("t2", "ok")][..],
             &[png(PNG), text("next")][..],
-            content[4],
+            &uses[..],
             &[tool_result("t1", "")][..],
             &[png(PNG)][..],
             &[text("done")][..],
@@ -415,11 +424,12 @@ fn anthropic_tool_result_images_held_across_split_user_messages() {
     );
 }
 
-/// Minor 3: an Anthropic `image` with no `source` (or a null one) in a
-/// `tool_result` or the `system` has no canonical form: the parser
-/// neither lifts nor keeps it, so it marks `MediaShape::opaque`
-/// (passthrough only). Before, it was allowed and unmarked in a tool
-/// result, so a translation dropped it with no mark.
+/// Minor 3 (and Review 2 M1): an Anthropic `image` with no `source` (or
+/// a null one) has no canonical form anywhere, in a `tool_result`, the
+/// `system` or message content: the parser neither lifts nor keeps it,
+/// so it marks `MediaShape::opaque` (passthrough only). Before, it was
+/// allowed and unmarked in a tool result, so a translation dropped it
+/// with no mark; until M1, one in message content was unmarked too.
 #[test]
 fn an_anthropic_image_with_no_source_is_opaque() {
     use ApiDialect::AnthropicMessages as A;
@@ -434,7 +444,8 @@ fn an_anthropic_image_with_no_source_is_opaque() {
         let system = json!({"model": "m", "max_tokens": 10,
             "system": [{"type": "text", "text": "a"}, image],
             "messages": [{"role": "user", "content": "q"}]});
-        for body in [tool, system] {
+        let message = anthropic(image);
+        for body in [tool, system, message] {
             let got = scan_media(A, &body);
             assert!(got.opaque && got.passthrough_only(), "{body}");
             assert!(!got.wire_items, "{body}");
@@ -825,6 +836,62 @@ fn codex_instructions_message_items_are_folded_or_prepended_never_both() {
     normalize_codex_responses_body(&mut b);
     assert_eq!(b["instructions"], "");
     assert_eq!(b["input"], json!([mixed, user]));
+}
+
+/// Review 2 M2: a part counts as text only when the system text can read
+/// its words: a `refusal` part by a non-empty string `refusal`, an
+/// `input_text`, `output_text` or `text` part by a string `text`. A
+/// `refusal` part whose words are in a `text`, or a text part with a
+/// non-string `text`, is not: as an element it joins a `developer` run,
+/// and its message item is prepended as sent. A message item with a
+/// `text` of its own (and no `content`) is not all text either, since the
+/// system text reads only `content`. The Codex HTTP OAuth normalize
+/// folds none of them, so it never drops their words. At `6ddc4ea` each
+/// was folded as text with no words read: "R", "R2", 5 and "X" were
+/// dropped.
+#[test]
+fn codex_never_folds_a_part_whose_words_the_text_cannot_read() {
+    let user = json!({"type": "message", "role": "user",
+        "content": [{"type": "input_text", "text": "x"}]});
+    let developer =
+        |parts: Value| json!({"type": "message", "role": "developer", "content": parts});
+    let refusal_msg = json!({"role": "developer", "content": [{"type": "refusal", "text": "R"}]});
+    let refusal_part = json!({"type": "refusal", "text": "R2"});
+    let number_msg = json!({"type": "message", "role": "developer",
+        "content": [{"type": "input_text", "text": 5}]});
+    let number_part = json!({"type": "output_text", "text": 5});
+    let text_msg = json!({"role": "developer", "text": "X"});
+    let instructions = json!([
+        "A",
+        refusal_msg,
+        refusal_part,
+        number_msg,
+        number_part,
+        text_msg,
+        {"type": "refusal", "refusal": "ok"},
+        "B"
+    ]);
+    let mut b = json!({"model": "m", "input": "x", "instructions": instructions});
+    normalize_codex_responses_body(&mut b);
+    assert_eq!(b["instructions"], "A\nok\nB");
+    assert_eq!(
+        b["input"],
+        json!([
+            refusal_msg,
+            developer(json!([refusal_part])),
+            number_msg,
+            developer(json!([number_part])),
+            text_msg,
+            user
+        ])
+    );
+    // Each alone: prepended as sent, nothing folded.
+    for el in [&refusal_msg, &number_msg, &text_msg] {
+        let mut b = json!({"model": "m", "input": "x", "instructions": [el]});
+        normalize_codex_responses_body(&mut b);
+        assert_eq!(b["instructions"], "", "{el}");
+        assert_eq!(b["input"], json!([el, user]), "{el}");
+    }
 }
 
 /// A7: an image lifted from a tool result is a top-level canonical
