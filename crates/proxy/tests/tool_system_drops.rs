@@ -407,7 +407,7 @@ fn anthropic_tool_result_images_held_across_split_user_messages() {
             &[tool_result("t1", "")][..],
             &[tool_result("t2", "ok")][..],
             &[png(PNG), text("next")][..],
-            &content[4][..],
+            content[4],
             &[tool_result("t1", "")][..],
             &[png(PNG)][..],
             &[text("done")][..],
@@ -792,7 +792,7 @@ fn codex_instructions_message_items_are_folded_or_prepended_never_both() {
         {"text": "T5"}, "T6"]});
     let string = json!({"role": "system", "content": "S"});
     let empty = json!({"type": "message", "role": "developer", "content": []});
-    let null = json!({"type": "message", "role": "developer", "content": null});
+    let null_content = json!({"type": "message", "role": "developer", "content": null});
     let mixed = json!({"type": "message", "role": "developer", "content": [
         {"type": "input_text", "text": "M"},
         {"type": "input_image", "image_url": png_url(PNG)}]});
@@ -801,7 +801,7 @@ fn codex_instructions_message_items_are_folded_or_prepended_never_both() {
     let textless = json!({"role": "developer", "content": [
         {"type": "input_text", "text": "N"}, {"note": 1}]});
     let instructions = json!([
-        all_text, "B", empty, mixed, string, null, textless,
+        all_text, "B", empty, mixed, string, null_content, textless,
         {"type": "input_text", "text": ""}, "C"]);
     let mut b = json!({"model": "m", "input": "x", "instructions": instructions});
     normalize_codex_responses_body(&mut b);
