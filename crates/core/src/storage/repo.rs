@@ -1303,6 +1303,29 @@ impl Database {
         })
     }
 
+    /// Delete the `origin` rows of `kind` named by `(source id, model id)`,
+    /// in one transaction. Returns how many rows.
+    pub fn delete_discovered_rows(
+        &self,
+        kind: DiscoveredSourceKind,
+        origin: DiscoveredOrigin,
+        rows: &[(String, String)],
+    ) -> CoreResult<usize> {
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        self.tx(|tx| {
+            let mut n = 0;
+            for (source_id, model_id) in rows {
+                n += tx.execute(
+                    "DELETE FROM discovered_models WHERE source_kind=?1 AND source_id=?2 AND origin=?3 AND model_id=?4",
+                    params![kind.as_str(), source_id, origin.as_str(), model_id],
+                )?;
+            }
+            Ok(n)
+        })
+    }
+
     /// Delete everything one source listed (poll and passive rows).
     /// Returns how many rows.
     pub fn delete_discovered_source(

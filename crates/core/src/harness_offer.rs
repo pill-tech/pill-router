@@ -16,13 +16,20 @@
 //! Silence is the answer when nothing can be concluded: with the model
 //! catalog off (`catalog.enabled = false`) nothing is checked, and a tier
 //! whose members have no fresh listing at all (never polled, rows gone
-//! stale) is not reported, because "not listed" would be a guess.
+//! stale) is not reported, because "not listed" would be a guess. Nor is a
+//! tier whose `harness_model` fails
+//! [`passive_model_id_ok`](crate::catalog::passive_model_id_ok) for its
+//! provider (a Claude Code alias such as `opus`): such ids are never stored,
+//! so they can never be listed. Both count as unchecked. The cost: a
+//! misspelt non-`claude-*` Claude Code harness model goes unflagged.
 
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::catalog::{DiscoveredModel, DiscoveredSourceKind, lists_model, stale_cutoff};
+use crate::catalog::{
+    DiscoveredModel, DiscoveredSourceKind, lists_model, passive_model_id_ok, stale_cutoff,
+};
 use crate::config::RouterConfig;
 use crate::provider::SubscriptionProvider;
 use crate::routing::TierTarget;
@@ -51,8 +58,9 @@ pub struct HarnessModelCheck {
     /// Tiers with at least one enabled member holding a fresh list
     /// (`unlisted` included).
     pub checked: usize,
-    /// Tiers none of whose enabled members holds a fresh list: nothing to
-    /// conclude, so never in `unlisted`.
+    /// Tiers none of whose enabled members holds a fresh list, or whose
+    /// harness model can never be listed ([`passive_model_id_ok`] fails):
+    /// nothing to conclude, so never in `unlisted`.
     pub unchecked: usize,
 }
 
@@ -91,6 +99,13 @@ pub fn check_harness_models<'a>(
             else {
                 continue;
             };
+            // An id the provider's passive capture never stores (a Claude
+            // Code picker alias such as `opus`) cannot show up in any list,
+            // so "not listed" would be a false warning: nothing to conclude.
+            if !passive_model_id_ok(*provider, harness_model) {
+                out.unchecked += 1;
+                continue;
+            }
             let members: Vec<&str> = cfg
                 .accounts
                 .iter()
@@ -309,6 +324,45 @@ mod tests {
     }
 
     #[test]
+    fn a_claude_code_alias_harness_model_is_unchecked_never_unlisted() {
+        let c = RouterConfig::parse(
+            r#"
+            [[accounts]]
+            id = "cc-1"
+            provider = "claude_code"
+
+            [[models]]
+            model = "opus"
+            [[models.tiers]]
+            target = { kind = "subscription_pool", provider = "claude_code", harness_model = "opus" }
+
+            [[models]]
+            model = "typo"
+            [[models.tiers]]
+            target = { kind = "subscription_pool", provider = "claude_code", harness_model = "claude-nonexistent-9" }
+            "#,
+        )
+        .unwrap();
+        // Only full ids are stored for Claude Code, so `opus` can never be
+        // listed: no warning, and it counts as unchecked. A full id nobody
+        // lists is still flagged.
+        let rows = [
+            row("cc-1", "claude-opus-5-5", t0()),
+            row("cc-1", "claude-sonnet-5-6", t0()),
+        ];
+        let got = check_harness_models(&c, &rows, t0());
+        assert_eq!((got.checked, got.unchecked), (1, 1), "{got:?}");
+        assert_eq!(got.unlisted.len(), 1, "{got:?}");
+        assert_eq!(
+            (
+                got.unlisted[0].model.as_str(),
+                got.unlisted[0].harness_model.as_str()
+            ),
+            ("typo", "claude-nonexistent-9")
+        );
+    }
+
+    #[test]
     fn later_tiers_report_their_own_index() {
         let c = RouterConfig::parse(
             r#"
@@ -322,13 +376,16 @@ mod tests {
             [[models]]
             model = "mixed"
             [[models.tiers]]
-            target = { kind = "subscription_pool", provider = "claude_code", harness_model = "opus-x" }
+            target = { kind = "subscription_pool", provider = "claude_code", harness_model = "claude-opus-x" }
             [[models.tiers]]
             target = { kind = "subscription_pool", provider = "codex", harness_model = "gpt-y" }
             "#,
         )
         .unwrap();
-        let rows = [row("cc-1", "opus-x", t0()), row("cx-1", "gpt-z", t0())];
+        let rows = [
+            row("cc-1", "claude-opus-x", t0()),
+            row("cx-1", "gpt-z", t0()),
+        ];
         let got = unlisted_harness_models(&c, &rows, t0());
         assert_eq!(got.len(), 1);
         assert_eq!(

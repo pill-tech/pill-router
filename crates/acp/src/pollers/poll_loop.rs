@@ -795,7 +795,8 @@ impl PollerLoop {
     /// Record the models a poll listed (Antigravity's `fetchAvailableModels`)
     /// in the catalog for `account`, replacing its earlier poll rows, and the
     /// models its probe's `session/new` offered as passive rows (added or
-    /// refreshed only). A poll that listed none changes nothing. What was
+    /// refreshed only; ids the provider's passive filter rejects are not
+    /// stored, but still lift exclusions). A poll that listed none changes nothing. What was
     /// recorded lifts the account's learned exclusions of those models that
     /// predate `poll_started_at`.
     fn record_polled_models(
@@ -822,14 +823,19 @@ impl PollerLoop {
                 }
             }
         }
-        if !r.offered_models.is_empty() {
-            match catalog.upsert_discovery(
-                &self.db,
-                kind,
-                &account.id,
-                r.offered_models.clone(),
-                now,
-            ) {
+        let offered: Vec<_> = r
+            .offered_models
+            .iter()
+            .filter(|m| {
+                pill_router_core::catalog::passive_model_id_ok(account.provider, &m.model_id)
+            })
+            .cloned()
+            .collect();
+        if offered.is_empty() {
+            // Nothing to store, but the offer still lifts exclusions.
+            recorded.extend(r.offered_models.iter().map(|m| m.model_id.as_str()));
+        } else {
+            match catalog.upsert_discovery(&self.db, kind, &account.id, offered, now) {
                 Ok(_) => recorded.extend(r.offered_models.iter().map(|m| m.model_id.as_str())),
                 Err(e) => {
                     tracing::warn!(account = %account.id, error = %e, "could not record the models a probe was offered")

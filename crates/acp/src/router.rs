@@ -914,6 +914,9 @@ impl AcpRouter {
     /// rows: added or refreshed, never removed (a session may offer only
     /// part of what the account can use), and kept apart from the rows a
     /// poll lists, whose metadata wins (see `pill_router_core::catalog`).
+    /// Ids the provider's passive filter rejects (Claude Code's picker
+    /// aliases, see [`pill_router_core::catalog::passive_model_id_ok`]) are
+    /// not stored.
     /// A recorded offer also lifts the account's learned exclusions of the
     /// models it offers that predate `asked_at` (when `session/new` was
     /// sent; see [`ModelPoolRouter::lift_listed_exclusions`]).
@@ -947,14 +950,25 @@ impl AcpRouter {
             }
             seen.insert(account.id.clone(), (now, digest));
         }
+        // Every offered id lifts exclusions (a tier may name a picker alias
+        // as its harness model); only the ones the provider's filter keeps
+        // are stored.
         let ids: Vec<String> = models.iter().map(|m| m.model_id.clone()).collect();
-        if let Err(e) = self.pool.catalog().upsert_discovery(
-            &self.db,
-            pill_router_core::catalog::DiscoveredSourceKind::Subscription,
-            &account.id,
-            models,
-            self.pool.now(),
-        ) {
+        let stored: Vec<_> = models
+            .into_iter()
+            .filter(|m| {
+                pill_router_core::catalog::passive_model_id_ok(account.provider, &m.model_id)
+            })
+            .collect();
+        if !stored.is_empty()
+            && let Err(e) = self.pool.catalog().upsert_discovery(
+                &self.db,
+                pill_router_core::catalog::DiscoveredSourceKind::Subscription,
+                &account.id,
+                stored,
+                self.pool.now(),
+            )
+        {
             tracing::warn!(account = %account.id, error = %e, "could not record the models a harness offered");
             return;
         }

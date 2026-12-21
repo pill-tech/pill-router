@@ -3781,3 +3781,81 @@ async fn a_notice_before_a_quota_error_still_fails_over() {
     }
     assert_eq!(done.as_deref(), Some("a2"));
 }
+
+/// Claude Code's picker offers short aliases next to full ids in
+/// `session/new`: only the `claude-*` ids are stored as passive rows, but
+/// the whole offer still lifts learned exclusions (a tier may select an
+/// alias as its harness model).
+#[tokio::test]
+async fn a_claude_code_offer_stores_only_full_ids_and_aliases_still_lift_exclusions() {
+    use pill_router_core::catalog::{DiscoveredOrigin, DiscoveredSourceKind};
+    use pill_router_core::routing::{HarnessRejection, account_model_key};
+    let mut cfg = common::base_config("strict_priority");
+    let extra = pill_router_core::RouterConfig::parse(
+        r#"
+        [[accounts]]
+        id = "a1"
+        provider = "claude_code"
+
+        [[models]]
+        model = "claude-big-alias"
+        [[models.tiers]]
+        target = { kind = "subscription_pool", provider = "claude_code", accounts = ["a1"], harness_model = "opus" }
+        "#,
+    )
+    .unwrap();
+    cfg.models.extend(extra.models);
+    let e = common::env_with(cfg);
+    let (for_, excluded) = HarnessRejection::Excluded.lock();
+    let key = account_model_key("a1", "claude-big-alias");
+    e.pool
+        .observe_rejection(&key, LockKind::Hard, Some(for_), None, excluded);
+    assert!(e.pool.locks().get(&key, e.pool.now()).is_some());
+    let home = e.home(SubscriptionProvider::ClaudeCode, "a1");
+    std::fs::create_dir_all(&home).unwrap();
+    let offer: Vec<Value> = [
+        "default",
+        "fable",
+        "haiku",
+        "opus",
+        "sonnet",
+        "claude-opus-5-5",
+    ]
+    .iter()
+    .map(|v| json!({"value": v, "name": v}))
+    .collect();
+    std::fs::write(
+        home.join("mock-config-options"),
+        json!([{"id": "model", "name": "Model", "category": "model", "type": "select",
+                "currentValue": "claude-opus-5-5", "options": offer}])
+        .to_string(),
+    )
+    .unwrap();
+    collect(
+        e.router
+            .run_prompt_on_account("a1", "claude-opus-5-5", text("hi"))
+            .await
+            .unwrap(),
+    )
+    .await;
+    let passive = |rows: Vec<pill_router_core::catalog::DiscoveredModel>| {
+        let mut ids: Vec<String> = rows
+            .into_iter()
+            .filter(|r| {
+                r.source_kind == DiscoveredSourceKind::Subscription
+                    && r.source_id == "a1"
+                    && r.origin == DiscoveredOrigin::Passive
+            })
+            .map(|r| r.model_id)
+            .collect();
+        ids.sort();
+        ids
+    };
+    assert_eq!(
+        passive(e.db.list_discovered_models().unwrap()),
+        ["claude-opus-5-5"]
+    );
+    assert_eq!(passive(e.pool.catalog().discovered()), ["claude-opus-5-5"]);
+    // `opus` was offered: the exclusion of the model it serves is lifted.
+    assert!(e.pool.locks().get(&key, e.pool.now()).is_none());
+}
