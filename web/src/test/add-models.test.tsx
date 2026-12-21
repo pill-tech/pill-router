@@ -878,11 +878,11 @@ describe("Add models on a small, short phone", () => {
     expect(sheet).toMatch(/overflow-y: auto;/)
     // The full-height sheet stays: only its overflow changes.
     expect(sheet).not.toMatch(/height/)
+    // The list fills what the controls leave but never shrinks below its floor, so the sheet scrolls instead.
     const list = body.match(/\.am-list \{([^}]*)\}/)![1]!
-    expect(list).toMatch(/flex: none;/)
+    expect(list).toMatch(/flex: 1 0 auto;/)
     expect(list).toMatch(/min-height: 96px;/)
     expect(list).toMatch(/height: max\(96px, calc\(100dvh - 300px\)\);/)
-    expect(list).toMatch(/max-height: 240px;/)
     // Same specificity as the ≤640 px sheet (overflow: hidden there), so it must come after it to win.
     expect(at).toBeGreaterThan(mediaBody("(max-width: 640px)").at)
     expect(css.slice(0, at).match(/\[data-slot="dialog-content"\]\.am \{[^}]*overflow: hidden;/)).not.toBeNull()

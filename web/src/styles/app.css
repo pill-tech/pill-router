@@ -3931,15 +3931,15 @@ pre.snippet {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 8px 12px;
+  gap: 8px 4px;
   min-width: 0;
 }
+/* The API chips and the Capabilities trigger wrap, or scroll, as one row. */
 .am-apis {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 4px;
-  min-width: 0;
+  display: contents;
+}
+.am .am-apis + .am-caps {
+  margin-inline-start: 8px;
 }
 .am .am-chip {
   position: relative;
@@ -4296,6 +4296,10 @@ pre.snippet {
   .am-head {
     gap: 12px;
   }
+  /* Wrapped chips: 8px + 8px of hit box meet in the 16px row gap. */
+  .am-filters {
+    row-gap: 16px;
+  }
   .am .am-chip {
     min-width: 44px;
   }
@@ -4364,9 +4368,6 @@ pre.snippet {
   .am-filters::-webkit-scrollbar {
     display: none;
   }
-  .am-apis {
-    flex-wrap: nowrap;
-  }
   .am .am-chip {
     height: 32px;
   }
@@ -4398,11 +4399,10 @@ pre.snippet {
     overscroll-behavior: contain;
   }
   .am-list {
-    flex: none;
+    flex: 1 0 auto;
     min-height: 96px;
     height: max(96px, calc(100vh - 300px)); /* taste-skill-ignore: fallback before dvh */
     height: max(96px, calc(100dvh - 300px));
-    max-height: 240px;
   }
 }
 /* Short, wide screens (a phone on its side, a laptop zoomed in): the whole dialog scrolls and the list keeps a
