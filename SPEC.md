@@ -204,7 +204,7 @@ Clients request a canonical model name (e.g., `claude-opus-5-5`, `gpt-6-astra`, 
    - Preserves Anthropic compaction headers/betas and streaming/non-streaming semantics.
 5. **Image Generation & Multimodal:**
    - Dedicated `/v1/images/generations` plus chat-embedded image generation models.
-   - A Gemini-native translation (chat, Responses or Anthropic Messages client) for a route with `image_generation = true` sends no output-token cap (`generationConfig.maxOutputTokens`), as `/v1/images/generations` sends none: image models refuse it. The client's `max_tokens` / `max_completion_tokens` / `max_output_tokens` is dropped for that target only; the rest of the body, and every other dialect or route, is unchanged.
+   - A Gemini-native translation (chat, Responses or Anthropic Messages client) for a route with `image_generation = true` sends no output-token cap (`generationConfig.maxOutputTokens`), as `/v1/images/generations` sends none: Gemini image models such as Nano Banana 3 can refuse it. The client's `max_tokens` / `max_completion_tokens` / `max_output_tokens` is dropped for that target only; the rest of the body, and every other dialect or route, is unchanged.
    - Automatic remote image URL → base64 prefetch for upstream providers that cannot fetch remote URLs.
 6. **Cache-Rate Telemetry:**
    - Computes `cache_hit_rate = cache_read_tokens / (input_tokens + cache_read_tokens + cache_write_tokens)` per model, account, provider, and overall.

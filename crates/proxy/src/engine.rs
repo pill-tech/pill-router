@@ -3822,8 +3822,9 @@ impl<'a> Engine<'a> {
     /// Also returns whether the router chose the body's `max_tokens` (a
     /// translation whose client set no cap); a client's own cap is never
     /// changed, except on a Gemini-native translation for a route with
-    /// `image_generation`, which sends no output-token cap at all (image
-    /// models refuse `maxOutputTokens`, and `/v1/images` never sends one).
+    /// `image_generation`, which sends no output-token cap at all (Gemini
+    /// image models such as Nano Banana 3 can refuse `maxOutputTokens`, and
+    /// `/v1/images` never sends one).
     ///
     /// A translation to Anthropic always streams upstream: a non-streaming
     /// client gets the reply assembled as JSON (see [`Self::mode_for`]), and

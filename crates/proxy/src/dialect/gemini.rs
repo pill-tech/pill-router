@@ -163,8 +163,8 @@ pub fn build_request(
 
 /// Remove `generationConfig.maxOutputTokens` from a translated Gemini body,
 /// and `generationConfig` itself when that leaves it empty. For routes with
-/// `image_generation`: image models refuse an output-token cap with a 400
-/// (`/v1/images` never sends one). Nothing else in the body changes.
+/// `image_generation`: Gemini image models such as Nano Banana 3 can refuse
+/// an output-token cap with a 400 (`/v1/images` never sends one). Nothing else in the body changes.
 pub fn drop_output_cap(body: &mut Value) {
     let Some(obj) = body.as_object_mut() else {
         return;

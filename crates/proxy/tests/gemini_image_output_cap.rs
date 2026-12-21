@@ -245,3 +245,100 @@ async fn a_passthrough_target_on_the_image_route_keeps_the_body() {
     assert_eq!(rec.count(), 1);
     assert_eq!(rec.last_body(), client);
 }
+
+/// The production shape: an image route whose Tier 1 is gemini_native and
+/// whose Tier 2 is an OpenRouter-style chat provider. A Responses client
+/// reaches both by translation. Tier 1 (a retryable 503 here) gets no
+/// `maxOutputTokens`; Tier 2 still gets the client's cap as `max_tokens`.
+#[tokio::test]
+async fn two_tier_image_route_drops_the_cap_only_on_the_gemini_tier() {
+    let gem = Recorder::default();
+    let gem_base = spawn(Router::new().fallback(post({
+        let rec = gem.clone();
+        move |h: HeaderMap, b: Bytes| {
+            let rec = rec.clone();
+            async move {
+                rec.record(&h, &b);
+                json_resp(
+                    503,
+                    json!({"error": {
+                        "code": 503,
+                        "message": "The model is overloaded. Please try again later.",
+                        "status": "UNAVAILABLE"
+                    }}),
+                )
+            }
+        }
+    })))
+    .await;
+    let chat = Recorder::default();
+    let chat_base = spawn(Router::new().fallback(post({
+        let rec = chat.clone();
+        move |h: HeaderMap, b: Bytes| {
+            let rec = rec.clone();
+            async move {
+                rec.record(&h, &b);
+                json_resp(
+                    200,
+                    json!({
+                        "id": "chatcmpl-1", "object": "chat.completion", "created": 1,
+                        "model": IMAGE_MODEL,
+                        "choices": [{"index": 0, "finish_reason": "stop",
+                            "message": {"role": "assistant", "content": "ok"}}],
+                        "usage": {"prompt_tokens": 3, "completion_tokens": 1, "total_tokens": 4}
+                    }),
+                )
+            }
+        }
+    })))
+    .await;
+    let h = Harness::new(&format!(
+        r#"
+        [[api_providers]]
+        id = "gem"
+        dialect = "gemini_native"
+        base_url = "{gem_base}"
+        [[api_providers]]
+        id = "openrouter"
+        dialect = "openai_chat"
+        base_url = "{chat_base}"
+        [[models]]
+        model = "{IMAGE_MODEL}"
+        image_generation = true
+        [[models.tiers]]
+        target = {{ kind = "api_provider_pool", providers = ["gem"] }}
+        [[models.tiers]]
+        target = {{ kind = "api_provider_pool", providers = ["openrouter"] }}
+        "#
+    ));
+    h.add_key("gem", "gem-test-key-0001");
+    h.add_key("openrouter", "sk-or-test-0001");
+    let (s, _, body) = h
+        .post(
+            "/v1/responses",
+            json!({
+                "model": IMAGE_MODEL, "max_output_tokens": 64,
+                "input": "draw a lighthouse"
+            }),
+        )
+        .await;
+    assert_eq!(s, 200, "{}", String::from_utf8_lossy(&body));
+    // Tier 1 was tried, and no attempt carried the cap.
+    assert!(gem.count() >= 1);
+    for sent in gem.bodies.lock().clone() {
+        assert!(
+            sent.pointer("/generationConfig/maxOutputTokens").is_none(),
+            "{sent}"
+        );
+        assert_eq!(
+            sent["contents"],
+            json!([{"role": "user", "parts": [{"text": "draw a lighthouse"}]}])
+        );
+    }
+    // Tier 2 is a translation (Responses → chat), and it keeps the cap.
+    assert_eq!(chat.count(), 1);
+    let sent = chat.last_body();
+    assert_eq!(sent["max_tokens"], 64, "{sent}");
+    assert!(sent.get("max_output_tokens").is_none(), "{sent}");
+    assert!(sent.get("input").is_none(), "{sent}");
+}
