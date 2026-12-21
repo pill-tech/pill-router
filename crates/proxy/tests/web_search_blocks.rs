@@ -52,9 +52,11 @@ fn history(error: bool) -> Value {
                               "name": "web_search", "input": {"query": "rust 2.0"}}));
         assistant.push(search_error());
     }
-    assistant.push(json!({"type": "text", "text": "Rust shipped.", "citations": [
+    assistant.push(
+        json!({"type": "text", "text": "Rust shipped.", "citations": [
         {"type": "web_search_result_location", "url": "https://example.com/r1",
-         "title": "Rust 1.99", "encrypted_index": "Eo8BCioIAhgB", "cited_text": "1.99"}]}));
+         "title": "Rust 1.99", "encrypted_index": "Eo8BCioIAhgB", "cited_text": "1.99"}]}),
+    );
     assistant.push(json!({"type": "tool_use", "id": "toolu_1", "name": "Read",
                           "input": {"path": "x"}}));
     json!({"model": "m", "max_tokens": 64, "messages": [
@@ -156,8 +158,15 @@ fn web_search_blocks_are_their_own_json_as_text_in_place() {
         .find(|m| m.role == Role::Assistant)
         .unwrap();
     let sent = body["messages"][1]["content"].as_array().unwrap();
-    assert_eq!(assistant.content.len(), sent.len(), "{:?}", assistant.content);
-    assert!(matches!(&assistant.content[0], ContentPart::Thinking { text, .. } if text == "look it up"));
+    assert_eq!(
+        assistant.content.len(),
+        sent.len(),
+        "{:?}",
+        assistant.content
+    );
+    assert!(
+        matches!(&assistant.content[0], ContentPart::Thinking { text, .. } if text == "look it up")
+    );
     for (i, block) in sent.iter().enumerate().take(5).skip(1) {
         let ContentPart::Text { text } = &assistant.content[i] else {
             panic!("part {i}: {:?}", assistant.content[i]);
@@ -231,7 +240,10 @@ fn translations_carry_web_search_history_as_text() {
         for d in [C, R, G] {
             let built = build_request(d, &req, "m").unwrap();
             let text = assistant_text(d, &built);
-            assert!(text.contains(&rendered(&server_tool_use())), "{d:?}: {text}");
+            assert!(
+                text.contains(&rendered(&server_tool_use())),
+                "{d:?}: {text}"
+            );
             assert!(text.contains(&rendered(&search_result())), "{d:?}: {text}");
             for want in [
                 "rust release",
@@ -247,14 +259,19 @@ fn translations_carry_web_search_history_as_text() {
                 assert!(text.contains("max_uses_exceeded"), "{d:?}");
                 assert!(text.contains("rust 2.0"), "{d:?}");
             }
+            // No encrypted value of the client's search blocks (or of a
+            // citation) reaches the upstream body, and no rendered block
+            // names an encrypted key. (A Responses build may still send its
+            // own `reasoning` item's `encrypted_content`, the `thinking`
+            // signature: not search data.)
             let wire = built.to_string();
             for secret in ENCRYPTED {
                 assert!(!wire.contains(secret), "{d:?}: {wire}");
             }
-            assert!(
-                !wire.contains("encrypted_content") && !wire.contains("encrypted_index"),
-                "{d:?}: {wire}"
-            );
+            for key in ["encrypted_content", "encrypted_index", "cache_control"] {
+                assert!(!text.contains(key), "{d:?}: {text}");
+            }
+            assert!(!wire.contains("encrypted_index"), "{d:?}: {wire}");
         }
     }
 }
@@ -273,7 +290,9 @@ fn the_anthropic_rebuild_sends_web_search_as_text_blocks_in_place() {
     let types: Vec<&str> = blocks.iter().map(|b| b["type"].as_str().unwrap()).collect();
     assert_eq!(
         types,
-        ["thinking", "text", "text", "text", "text", "text", "tool_use"],
+        [
+            "thinking", "text", "text", "text", "text", "text", "tool_use"
+        ],
         "{built}"
     );
     for (got, block) in blocks[1..5].iter().zip(&sent[1..5]) {

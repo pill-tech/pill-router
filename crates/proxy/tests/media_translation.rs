@@ -3561,7 +3561,11 @@ async fn message_level_parts_with_no_canonical_form_reach_passthrough_only() {
     ]);
     let (st, _, b) = h.post("/v1/messages", search_body.clone()).await;
     assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
-    assert_eq!(anth.last_body()["messages"], search_body["messages"], "verbatim");
+    assert_eq!(
+        anth.last_body()["messages"],
+        search_body["messages"],
+        "verbatim"
+    );
     assert_eq!((chat.count(), anth.count()), (1, 1));
     // X6: an Anthropic rebuild alone sends text blocks in place.
     let (inline_url, inline) = mock(anthropic_reply(), 0).await;
