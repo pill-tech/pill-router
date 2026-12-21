@@ -1253,7 +1253,7 @@ async fn after_a_claude_oauth_shape_refusal_a_paused_api_is_no_retry() {
     assert!(h.state.pool.spend_today(API) >= 5.0);
     let (st, hd, body) = post_messages(&h, tools_request(MODEL)).await;
     assert_all_failed_503(st, &body);
-    assert!(hd.get("x-pill-router-error").is_none(), "{body}");
+    assert_eq!(hd["x-pill-router-error"], "no_capacity", "{body}");
     // A 503 (no 400) until the cap rolls over at the next UTC day.
     assert_waits_for_the_daily_rollover(&h, &hd, &body, "reached cap");
     assert_eq!(rec.count(), 1);
@@ -1311,7 +1311,7 @@ async fn after_a_claude_oauth_shape_refusal_a_locked_paused_api_is_no_retry() {
         lock_for(&h, &format!("api:{API}"), 60);
         let (st, hd, body) = post_messages(&h, req).await;
         assert_all_failed_503(st, &body);
-        assert!(hd.get("x-pill-router-error").is_none(), "{label}: {body}");
+        assert_eq!(hd["x-pill-router-error"], "no_capacity", "{label}: {body}");
         assert_ne!(
             hd.get("x-should-retry").map(|v| v.to_str().unwrap()),
             Some("false"),
@@ -1385,7 +1385,7 @@ async fn acp_only_accounts_beside_a_reached_nonzero_cap_stay_a_503() {
     let (st, hd, body) = post_messages(&h, tools_request(MODEL)).await;
     assert_all_failed_503(st, &body);
     assert!(!body.contains("not supported"), "{body}");
-    assert!(hd.get("x-pill-router-error").is_none(), "{body}");
+    assert_eq!(hd["x-pill-router-error"], "no_capacity", "{body}");
     assert_waits_for_the_daily_rollover(&h, &hd, &body, "reached cap");
     assert!(errors_of_kind(&h, "client_tools_unsupported").is_empty());
     assert_eq!(rec.count(), 0);
@@ -1434,7 +1434,7 @@ async fn acp_only_accounts_beside_a_paused_api_and_a_locked_oauth_account_is_a_5
             Some("false"),
             "{label}: {body}"
         );
-        assert!(hd.get("x-pill-router-error").is_none(), "{label}: {body}");
+        assert_eq!(hd["x-pill-router-error"], "no_capacity", "{label}: {body}");
         let ledger = errors_of_kind(&h, "no_capacity");
         assert_eq!(ledger.len(), 1, "{label}: {ledger:?}");
         assert_eq!(ledger[0].status, Some(503), "{label}: {ledger:?}");

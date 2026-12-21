@@ -265,6 +265,61 @@ pub(crate) fn error_response(
     json_response(status, dialect::error_body(client, kind, message))
 }
 
+/// Header naming why the router answered an error itself. Every `503` the
+/// router composes carries it (never a relayed upstream status), so a client
+/// or gateway can tell "the router answered for this model" from "the
+/// router is down".
+pub const ROUTER_ERROR_HEADER: &str = "x-pill-router-error";
+
+/// Why the router answered a `503` itself: the value of
+/// [`ROUTER_ERROR_HEADER`]. An out-of-credit `503` names its own
+/// (`upstream_credit_exhausted`, `upstream_credit_reservation`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Router503 {
+    /// No target has capacity for the request now (or for a long while).
+    NoCapacity,
+    /// Every target tried was at the router's own concurrent session cap.
+    SessionLimit,
+    /// Every target tried declined the compaction.
+    CompactionUnsupported,
+    /// Every target tried failed for a passing reason.
+    AllTargetsFailed,
+}
+
+impl Router503 {
+    /// The header value.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Router503::NoCapacity => "no_capacity",
+            Router503::SessionLimit => "session_limit",
+            Router503::CompactionUnsupported => "compaction_unsupported",
+            Router503::AllTargetsFailed => "all_targets_failed",
+        }
+    }
+}
+
+/// Tag one of the router's own `503`s with why it answered
+/// ([`ROUTER_ERROR_HEADER`]). Nothing else on the response changes.
+pub fn tag_router_503(resp: &mut Response, why: Router503) {
+    resp.headers_mut().insert(
+        header::HeaderName::from_static(ROUTER_ERROR_HEADER),
+        HeaderValue::from_static(why.as_str()),
+    );
+}
+
+/// The router's own `503` in the client's dialect, tagged with why it
+/// answered ([`tag_router_503`]). Retry hints are the caller's.
+pub(crate) fn router_503(
+    client: ApiDialect,
+    kind: &str,
+    why: Router503,
+    message: &str,
+) -> Response {
+    let mut resp = error_response(client, StatusCode::SERVICE_UNAVAILABLE, kind, message);
+    tag_router_503(&mut resp, why);
+    resp
+}
+
 /// USD cost of `usage` at `pricing`. Unpriced cache tokens fall back to the
 /// common convention (reads at 10% of input, writes at 125%).
 pub fn cost_usd(pricing: &Pricing, u: &Usage) -> f64 {
@@ -982,6 +1037,7 @@ fn search_failed_response(
     );
     match status {
         StatusCode::SERVICE_UNAVAILABLE => {
+            tag_router_503(&mut resp, Router503::AllTargetsFailed);
             local_retry_after(&mut resp, retry.earliest(), state.router.now());
         }
         StatusCode::BAD_GATEWAY => {
@@ -1020,6 +1076,7 @@ fn search_status_guard(resp: Response, client_model: &str) -> Response {
         &format!("web search for model `{client_model}` failed upstream"),
     );
     if status == StatusCode::SERVICE_UNAVAILABLE {
+        tag_router_503(&mut out, Router503::AllTargetsFailed);
         for name in [header::RETRY_AFTER.as_str(), "retry-after-ms"] {
             if let Some(v) = resp.headers().get(name) {
                 out.headers_mut()
@@ -2774,6 +2831,19 @@ pub(crate) fn assembled_response(
             resp.headers_mut().insert(
                 header::HeaderName::from_static("x-should-retry"),
                 HeaderValue::from_static("false"),
+            );
+        }
+        // The router's own out-of-credit 503 names why, as the failover
+        // loop's does.
+        let credit = match kind {
+            ErrorKind::CreditReservation => Some("upstream_credit_reservation"),
+            ErrorKind::CreditExhausted => Some("upstream_credit_exhausted"),
+            _ => None,
+        };
+        if let Some(v) = credit {
+            resp.headers_mut().insert(
+                header::HeaderName::from_static(ROUTER_ERROR_HEADER),
+                HeaderValue::from_static(v),
             );
         }
         return resp;
@@ -6757,7 +6827,7 @@ fn local_capacity_503(
     } else {
         "overloaded_error"
     };
-    let mut resp = error_response(client, StatusCode::SERVICE_UNAVAILABLE, kind, &text);
+    let mut resp = router_503(client, kind, Router503::NoCapacity, &text);
     if until.is_some() {
         resp.headers_mut().insert(
             header::HeaderName::from_static("x-should-retry"),
@@ -7070,10 +7140,10 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
                 // A web search keeps its retry hint and is never told not to
                 // retry: it answers as when it tried targets and failed
                 // (`search_failed_response`).
-                let mut resp = error_response(
+                let mut resp = router_503(
                     client,
-                    StatusCode::SERVICE_UNAVAILABLE,
                     "overloaded_error",
+                    Router503::NoCapacity,
                     &e.client_message(&ctx.model),
                 );
                 local_retry_after(&mut resp, earliest, now);
@@ -7998,12 +8068,12 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
                 client_last_error(&cfg, &ctx.model, &plan.model, &last)
             )
         };
-        let mut resp = error_response(
-            client,
-            StatusCode::SERVICE_UNAVAILABLE,
-            "overloaded_error",
-            &message,
-        );
+        let why = if all_busy {
+            Router503::SessionLimit
+        } else {
+            Router503::CompactionUnsupported
+        };
+        let mut resp = router_503(client, "overloaded_error", why, &message);
         local_retry_after(&mut resp, earliest, now);
         return resp;
     }
@@ -8994,6 +9064,14 @@ mod tests {
             let keeps_retry = to == 503;
             assert_eq!(r.headers().contains_key(header::RETRY_AFTER), keeps_retry);
             assert_eq!(r.headers().contains_key("retry-after-ms"), keeps_retry);
+            // The rewritten 503 is the router's own answer; a 502 names none.
+            assert_eq!(
+                r.headers()
+                    .get(ROUTER_ERROR_HEADER)
+                    .map(|v| v.to_str().unwrap()),
+                keeps_retry.then_some("all_targets_failed"),
+                "{from}"
+            );
             let v = body_json(r).await;
             assert_eq!(v["error"]["type"], kind, "{v}");
             assert_eq!(
@@ -10550,6 +10628,140 @@ mod tests {
         for t in [None, at(0), at(-1), at(-3_600_000)] {
             assert_eq!(dry_pool_until(t, now), None, "{t:?}");
         }
+    }
+
+    #[test]
+    fn router_503_reasons_are_the_four_contract_values() {
+        let all = [
+            Router503::NoCapacity,
+            Router503::SessionLimit,
+            Router503::CompactionUnsupported,
+            Router503::AllTargetsFailed,
+        ];
+        let values: Vec<_> = all.iter().map(|w| w.as_str()).collect();
+        assert_eq!(
+            values,
+            [
+                "no_capacity",
+                "session_limit",
+                "compaction_unsupported",
+                "all_targets_failed"
+            ]
+        );
+        for why in all {
+            let r = router_503(ApiDialect::OpenaiChat, "overloaded_error", why, "m");
+            assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(r.headers()[ROUTER_ERROR_HEADER], why.as_str());
+            assert_eq!(r.headers().get_all(ROUTER_ERROR_HEADER).iter().count(), 1);
+        }
+    }
+
+    /// Every case of the router's own capacity 503 names `no_capacity`, and
+    /// nothing else about it changes: status, body, error type,
+    /// `Retry-After`, `retry-after-ms` and `x-should-retry` are as they were.
+    #[tokio::test]
+    async fn local_capacity_503_names_no_capacity_and_keeps_its_headers() {
+        let now = Utc::now();
+        let hv =
+            |r: &Response, n: &str| r.headers().get(n).map(|v| v.to_str().unwrap().to_string());
+        // (earliest, dry, hint)
+        let cases = [
+            // Dry past the cap: told not to retry, no hint.
+            (Some(now + ChronoDuration::seconds(1_200)), true, None),
+            // Within the cap: the usual hint.
+            (
+                Some(now + ChronoDuration::seconds(60)),
+                false,
+                Some(("60", "60000")),
+            ),
+            // Unknown time: no hint, still retryable.
+            (None, false, None),
+        ];
+        for client in [
+            ApiDialect::AnthropicMessages,
+            ApiDialect::OpenaiChat,
+            ApiDialect::OpenaiResponses,
+        ] {
+            for (earliest, dry, hint) in cases {
+                let mut text = String::new();
+                let r = local_capacity_503(client, earliest, now, |until| {
+                    text = format!("no capacity for `m`{}", until_suffix(until));
+                    text.clone()
+                });
+                let label = format!("{client:?} {earliest:?}");
+                assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE, "{label}");
+                assert_eq!(
+                    hv(&r, ROUTER_ERROR_HEADER).as_deref(),
+                    Some("no_capacity"),
+                    "{label}"
+                );
+                assert_eq!(
+                    hv(&r, "x-should-retry").as_deref(),
+                    dry.then_some("false"),
+                    "{label}"
+                );
+                assert_eq!(
+                    hv(&r, "retry-after").as_deref(),
+                    hint.map(|h| h.0),
+                    "{label}"
+                );
+                assert_eq!(
+                    hv(&r, "retry-after-ms").as_deref(),
+                    hint.map(|h| h.1),
+                    "{label}"
+                );
+                // Only the header is new: the rest of the set is as before.
+                let mut names: Vec<_> =
+                    r.headers().keys().map(|k| k.as_str().to_string()).collect();
+                names.sort();
+                let mut want = vec!["content-type".to_string(), ROUTER_ERROR_HEADER.to_string()];
+                if dry {
+                    want.push("x-should-retry".into());
+                }
+                if hint.is_some() {
+                    want.extend(["retry-after".into(), "retry-after-ms".into()]);
+                }
+                want.sort();
+                assert_eq!(names, want, "{label}");
+                // The body is the plain error body of the same type and text.
+                let kind = if dry && client == ApiDialect::AnthropicMessages {
+                    "api_error"
+                } else {
+                    "overloaded_error"
+                };
+                assert_eq!(dry, text.contains(" until "), "{label}");
+                let plain = error_response(client, StatusCode::SERVICE_UNAVAILABLE, kind, &text);
+                assert_eq!(body_json(r).await, body_json(plain).await, "{label}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_assembled_credit_503_names_its_credit_reason() {
+        for (kind, want) in [
+            (ErrorKind::CreditExhausted, "upstream_credit_exhausted"),
+            (ErrorKind::CreditReservation, "upstream_credit_reservation"),
+        ] {
+            let mut a = dialect::Assembled::default();
+            a.push(&StreamEvent::Error {
+                kind,
+                message: "out of credit".into(),
+            });
+            let r = assembled_response(ApiDialect::OpenaiChat, "m", &a);
+            assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(r.headers()[ROUTER_ERROR_HEADER], want);
+            assert!(r.headers().get("x-should-retry").is_none());
+            assert!(r.headers().get(header::RETRY_AFTER).is_none());
+        }
+        // Any other in-stream error is no 503 and names no reason.
+        let mut a = dialect::Assembled::default();
+        a.push(&StreamEvent::Error {
+            kind: ErrorKind::Transient,
+            message: "reset".into(),
+        });
+        let r = assembled_response(ApiDialect::OpenaiChat, "m", &a);
+        assert_eq!(r.status(), StatusCode::BAD_GATEWAY);
+        assert!(r.headers().get(ROUTER_ERROR_HEADER).is_none());
     }
 
     #[test]

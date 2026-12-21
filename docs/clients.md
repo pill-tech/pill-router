@@ -68,7 +68,10 @@ without locking them and still fails over to any configured API provider tier; w
 target can serve, it returns a non-retryable `400` (`x-pill-router-error: oauth_terse_429_unsupported`,
 `x-should-retry: false`), or a `503` if a fallback provider is only temporarily unavailable
 (with `Retry-After` and `retry-after-ms` when it is back within 5 minutes, told not to retry when
-it is back only later). An API provider paused by a $0 spend cap counts as unavailable for good,
+it is back only later). Every `503` the router composes itself carries `x-pill-router-error`
+(`no_capacity`, `session_limit`, `compaction_unsupported` or `all_targets_failed`; the out-of-credit
+`503` names `upstream_credit_*`): a client or gateway should read a `503` with that header as the
+router answering for this model, not as the router being down. An API provider paused by a $0 spend cap counts as unavailable for good,
 like a disabled one. A real quota rejection
 still locks the account and fails over. If no harness is set up, or the harness also fails, the
 usual lock and failover apply.

@@ -898,6 +898,8 @@ async fn no_usable_account_is_503() {
     assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{}", r.text);
     assert_eq!(r.body["error"]["type"], "no_eligible_account");
     assert!(r.headers.get("retry-after").is_none());
+    // The router's own 503: it answered, it is not down.
+    assert_eq!(r.headers["x-pill-router-error"], "no_capacity");
 
     // Accounts without credentials, or needing sign-in: 503, not 429.
     let h = harness(&["ag-a", "ag-b"]).await;
@@ -3367,6 +3369,11 @@ async fn a_paused_model_on_the_only_account_answers_503_with_a_retry_hint() {
     let r = h.grant(json!({"model": MODEL})).await;
     assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{}", r.text);
     assert_eq!(r.body["error"]["type"], "no_eligible_account", "{}", r.text);
+    assert_eq!(
+        r.headers["x-pill-router-error"], "no_capacity",
+        "{}",
+        r.text
+    );
     let retry: i64 = r.headers[axum::http::header::RETRY_AFTER]
         .to_str()
         .unwrap()

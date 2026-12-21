@@ -893,7 +893,10 @@ async fn image_credit_is_judged_per_request_not_from_shared_state() {
     let (st, hdrs, _) = h.post("/v1/images/generations", req).await;
     assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!((a.hits("pix"), b.hits("pix")), (2, 2), "both tried again");
-    assert_eq!(header(&hdrs, "x-pill-router-error"), None);
+    assert_eq!(
+        header(&hdrs, "x-pill-router-error"),
+        Some("all_targets_failed")
+    );
     assert_eq!(header(&hdrs, "x-should-retry"), None);
 }
 

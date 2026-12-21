@@ -238,6 +238,19 @@ fn hint(h: &HeaderMap) -> Option<(u64, u64)> {
     }
 }
 
+/// The `x-pill-router-error` header, if sent (once at most): every 503 the
+/// router composes itself names why, so a client or gateway can tell the
+/// router answered for this model.
+fn router_error(h: &HeaderMap) -> Option<String> {
+    let all: Vec<_> = h.get_all("x-pill-router-error").iter().collect();
+    assert!(
+        all.len() <= 1,
+        "x-pill-router-error sent {} times",
+        all.len()
+    );
+    all.first().map(|v| v.to_str().unwrap().to_string())
+}
+
 fn assert_no_capacity(st: StatusCode, body: &str) {
     assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{body}");
     assert!(body.contains("no capacity for"), "{body}");
@@ -276,10 +289,14 @@ async fn a_transient_lock_on_the_only_target_names_its_remaining_time() {
     let (st, hd, body) = ask(&e.h).await;
     assert_all_failed(st, &body);
     assert_eq!(hint(&hd), Some((5, 5000)));
+    assert_eq!(router_error(&hd).as_deref(), Some("no_capacity"));
+    assert_eq!(should_retry(&hd), None);
 
     let (st, hd, body) = ask(&e.h).await;
     assert_no_capacity(st, &body);
     assert_eq!(hint(&hd), Some((5, 5000)));
+    assert_eq!(router_error(&hd).as_deref(), Some("no_capacity"));
+    assert_eq!(should_retry(&hd), None);
     assert_eq!(e.backend.calls("a"), 1, "the lock kept it from upstream");
 
     e.clock.advance(secs(3));
@@ -387,6 +404,9 @@ async fn a_target_that_may_serve_now_removes_the_header() {
     let (st, hd, body) = ask(&e.h).await;
     assert_all_failed(st, &body);
     assert_eq!(hint(&hd), None);
+    // Unknown time: still the router's own answer, still retryable.
+    assert_eq!(router_error(&hd).as_deref(), Some("no_capacity"));
+    assert_eq!(should_retry(&hd), None);
     // Again: `a` is skipped as locked, `b` is tried and runs empty again.
     // Every target tried ran empty: the non-retryable 502, still no hint.
     let (st, hd, body) = ask(&e.h).await;
@@ -398,6 +418,7 @@ async fn a_target_that_may_serve_now_removes_the_header() {
 /// `Retry-After` whatever the targets passed over are waiting on.
 fn assert_empty_completion(st: StatusCode, hd: &HeaderMap, body: &str) {
     assert_eq!(st, StatusCode::BAD_GATEWAY, "{body}");
+    assert_eq!(router_error(hd), None, "a 502 names no 503 reason: {body}");
     assert!(body.contains("empty completion"), "{body}");
     assert!(body.contains("api_error"), "{body}");
     assert_eq!(hd["x-should-retry"], "false", "{body}");
@@ -442,6 +463,12 @@ async fn every_account_busy_is_a_local_session_limit_with_a_short_hint() {
         let (st, hd, b) = e.h.post(path, body).await;
         let body = String::from_utf8_lossy(&b).to_string();
         assert_session_limit(st, &body);
+        assert_eq!(
+            router_error(&hd).as_deref(),
+            Some("session_limit"),
+            "{path}: {body}"
+        );
+        assert_eq!(should_retry(&hd), None, "{path}");
         assert!(!body.contains("work-"), "{path}: names no account: {body}");
         assert!(
             !body.contains(HARNESS_TEXT_MODEL),
@@ -611,8 +638,9 @@ async fn a_compaction_decline_beside_an_upstream_failure_stays_all_targets_faile
     );
     let url = spawn(app).await;
     let e = account_then_api_env("openai_responses", &url, "");
-    let (st, _hd, body) = compact(&e.h).await;
+    let (st, hd, body) = compact(&e.h).await;
     assert_all_failed(st, &body);
+    assert_eq!(router_error(&hd).as_deref(), Some("no_capacity"), "{body}");
     assert_eq!(rec.count(), 1, "the provider was tried upstream");
     assert_eq!(e.backend.calls("a"), 0, "no harness call");
     let rows = errors(&e.h);
@@ -636,6 +664,12 @@ async fn a_compaction_decline_beside_an_upstream_failure_stays_all_targets_faile
     );
     assert!(!body.contains("`p`"), "{body}");
     assert_eq!(hint(&hd), None, "{body}");
+    assert_eq!(
+        router_error(&hd).as_deref(),
+        Some("compaction_unsupported"),
+        "{body}"
+    );
+    assert_eq!(should_retry(&hd), None, "{body}");
     assert_eq!(e.backend.calls("a"), 0, "no harness call");
     let rows = errors(&e.h);
     let last = rows.last().expect("a row");
@@ -1016,6 +1050,11 @@ async fn an_http_oauth_account_declining_compaction_is_compaction_unsupported() 
         "{body}"
     );
     assert_eq!(hint(&hd), None, "{body}");
+    assert_eq!(
+        router_error(&hd).as_deref(),
+        Some("compaction_unsupported"),
+        "{body}"
+    );
     assert_eq!(
         (rec.count(), backend.calls("a")),
         (0, 0),
@@ -1756,6 +1795,7 @@ async fn waits_past_the_cap_send_no_hint_and_say_not_to_retry() {
     assert_no_capacity(st, &body);
     assert_eq!(hint(&hd), None);
     assert_eq!(should_retry(&hd).as_deref(), Some("false"));
+    assert_eq!(router_error(&hd).as_deref(), Some("no_capacity"));
 
     // Exactly the cap still counts and stays retryable; a second more is
     // no hint and says not to retry.
@@ -1770,6 +1810,8 @@ async fn waits_past_the_cap_send_no_hint_and_say_not_to_retry() {
         assert_no_capacity(st, &body);
         assert_eq!(hint(&hd), want, "{wait}s");
         assert_eq!(should_retry(&hd).as_deref(), retry, "{wait}s");
+        // Dry past the cap or hinted within it: the router's own answer.
+        assert_eq!(router_error(&hd).as_deref(), Some("no_capacity"), "{wait}s");
         assert_eq!(body.contains(" until "), retry.is_some(), "{wait}s: {body}");
     }
 
@@ -2020,6 +2062,9 @@ async fn bodies_are_unchanged_in_every_dialect() {
         };
         assert_eq!(names(&hd1), names(&hd2), "{path}");
         assert!(hd1.get("x-should-retry").is_none(), "{path}");
+        for hd in [&hd1, &hd2] {
+            assert_eq!(router_error(hd).as_deref(), Some("no_capacity"), "{path}");
+        }
     }
 }
 
@@ -2096,6 +2141,8 @@ async fn hints_by_alias_name_nothing_and_images_get_them_too() {
             "{path}: {text}"
         );
         assert_eq!(hint(&hd), want, "{path}");
+        // Chat and images alike: the plan-time 503 is the router's own.
+        assert_eq!(router_error(&hd).as_deref(), Some("no_capacity"), "{path}");
         for private in [
             MODEL,
             "canonical-img-sentinel",
@@ -2324,6 +2371,7 @@ async fn images_plan_time_hint_waits_for_the_open_breaker() {
     assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{text}");
     assert!(text.contains("no capacity for `img-model`"), "{text}");
     assert_eq!(hint(&hd), Some((20, 20000)));
+    assert_eq!(router_error(&hd).as_deref(), Some("no_capacity"));
 }
 
 // ---- A dry pool fails fast ----
@@ -2390,6 +2438,7 @@ async fn a_dry_pool_past_the_cap_says_not_to_retry_and_names_when() {
         let text = String::from_utf8_lossy(&b).to_string();
         assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{path}: {text}");
         assert_eq!(hint(&hd), None, "{path}");
+        assert_eq!(router_error(&hd).as_deref(), Some("no_capacity"), "{path}");
         let msg = error_message(&text);
         if path == "/v1/responses/compact" {
             assert_eq!(should_retry(&hd), None, "{path}");
