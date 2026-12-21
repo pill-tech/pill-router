@@ -4005,6 +4005,10 @@ pre.snippet {
     inset 0 0 0 1px var(--edge-strong),
     var(--overlay-shadow);
   outline: none;
+  /* A long API list scrolls inside the room beside its trigger, as the select popup does. */
+  max-height: min(360px, var(--available-height, 360px));
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 .am-mi {
   display: flex;
@@ -4307,6 +4311,11 @@ pre.snippet {
 @media (pointer: coarse) and (min-width: 641px) {
   .am-head {
     gap: 12px;
+  }
+  /* The scroller clips what overflows it, so it leaves room for the chips' 8px hit boxes; the row still nets 28px. */
+  .am-filters {
+    margin: -8px -4px;
+    padding: 8px 4px;
   }
   .am .am-chip {
     min-width: 44px;

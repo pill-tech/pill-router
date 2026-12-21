@@ -73,12 +73,12 @@ export function offeredCapabilities(loads: Readonly<Record<string, ModelLoad | u
 }
 
 /**
- * The picks that would be added now: every pick still pickable, whichever API is in view (the API filter changes
- * the view, not the picks). A model that became routed since it was picked (another tab, a reload) drops out of
- * both the count and the add.
+ * The picks that would be added now: every pick from an API the dialog still offers and still pickable, whichever
+ * API is in view (the API filter changes the view, not the picks). A model that became routed since it was picked
+ * (another tab, a reload), or whose API went away, drops out of both the count and the add.
  */
-export function livePicks(picked: ReadonlyMap<string, ModelPick>, unavailable: Unavailable): ModelPick[] {
-  return [...picked.values()].filter((p) => unavailable(p.provider, p.model.id) === null)
+export function livePicks(picked: ReadonlyMap<string, ModelPick>, providers: readonly ApiProvider[], unavailable: Unavailable): ModelPick[] {
+  return [...picked.values()].filter((p) => providers.some((x) => x.id === p.provider.id) && unavailable(p.provider, p.model.id) === null)
 }
 
 /** The picks left after an add: the ones that failed, and any that weren't sent. */
@@ -336,7 +336,7 @@ function AddModelsBody({
     [chosen, loads]
   )
   // Every pick still pickable counts, whichever API is in view.
-  const picks = useMemo(() => livePicks(picked, isUnavailable), [picked, isUnavailable])
+  const picks = useMemo(() => livePicks(picked, providers, isUnavailable), [picked, providers, isUnavailable])
   const multi = chosen.length > 1
   const nameOf = (id: string) => {
     const p = providers.find((x) => x.id === id)

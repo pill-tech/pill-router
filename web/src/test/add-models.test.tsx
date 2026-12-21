@@ -124,15 +124,26 @@ describe("selection", () => {
     let s = new Map<string, ModelPick>()
     for (const r of rows) s = togglePick(s, r)
     // Routed since it was picked: it drops out. Picks under both APIs stay.
-    const live = livePicks(s, (_, id) => (id === "qwen/qwen-4-coder" ? "Routed" : null))
+    const live = livePicks(s, [OR, AN], (_, id) => (id === "qwen/qwen-4-coder" ? "Routed" : null))
     expect(live.map((p) => p.model.id).sort()).toEqual(["anthropic/claude-opus-5.5", "claude-haiku-5", "claude-opus-5-5", "deepseek/deepseek-v4.1-pro", "google/gemini-nano-banana-3"])
+  })
+
+  test("a pick whose API went away mid-session no longer counts and isn't sent", () => {
+    const rows = buildRows([OR, AN], { openrouter: ready(OR_MODELS), "anthropic-api": ready(AN_MODELS) }, ["openrouter", "anthropic-api"], "", [], never)
+    let s = new Map<string, ModelPick>()
+    for (const r of rows) s = togglePick(s, r)
+    expect(livePicks(s, [OR, AN], never)).toHaveLength(6)
+    // Anthropic API was disabled or deleted (another tab), so only OpenRouter's picks remain.
+    const live = livePicks(s, [OR], never)
+    expect(live.map((p) => p.provider.id)).toEqual(["openrouter", "openrouter", "openrouter", "openrouter"])
+    expect(live.map((p) => p.model.id).sort()).toEqual(OR_MODELS.map((m) => m.id).sort())
   })
 
   test("after a partial failure only the failed picks stay", () => {
     const rows = buildRows([OR, AN], { openrouter: ready(OR_MODELS), "anthropic-api": ready(AN_MODELS) }, ["openrouter", "anthropic-api"], "", [], never)
     let s = new Map<string, ModelPick>()
     for (const r of rows) s = togglePick(s, r)
-    const sent = livePicks(s, never)
+    const sent = livePicks(s, [OR, AN], never)
     expect(sent).toHaveLength(6)
     const left = picksAfterAdd(s, sent, [{ model: "qwen/qwen-4-coder", message: "no" }])
     expect([...left.values()].map((p) => p.model.id)).toEqual(["qwen/qwen-4-coder"])
@@ -1011,6 +1022,24 @@ describe("Add models on a small, short phone", () => {
     expect(filters).toMatch(/overflow-x: auto;/)
     // The desktop dialog itself scrolls as a last resort.
     expect(css.match(/\[data-slot="dialog-content"\]\.am \{([^}]*)\}/)![1]!).toMatch(/overflow-y: auto;/)
+  })
+
+  test("coarse pointers at dialog widths: the filter scroller leaves room for the chips' 8 px hit boxes", () => {
+    const { body } = mediaBody("(pointer: coarse) and (min-width: 641px)", ".am-chip")
+    const after = body.match(/\.am \.am-chip::after \{([^}]*)\}/)![1]!
+    expect(after).toMatch(/inset: -8px -2px;/)
+    // overflow-x makes the scroller clip vertically too, so its padding must cover the 8 px the hit boxes reach.
+    const filters = body.match(/\.am-filters \{([^}]*)\}/)![1]!
+    expect(filters).toMatch(/padding: 8px 4px;/)
+    expect(filters).toMatch(/margin: -8px -4px;/)
+  })
+
+  test("both menus scroll inside the room beside their trigger", () => {
+    const { css } = mediaBody("(max-width: 640px)", ".am-top")
+    const menu = css.match(/\n\.am-menu \{([^}]*)\}/)![1]!
+    expect(menu).toMatch(/max-height: min\(360px, var\(--available-height, 360px\)\);/)
+    expect(menu).toMatch(/overflow-y: auto;/)
+    expect(menu).toMatch(/overscroll-behavior: contain;/)
   })
 
   test("on phones every chip and menu trigger is itself a 44 px target", () => {
