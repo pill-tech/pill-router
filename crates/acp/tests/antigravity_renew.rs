@@ -1586,6 +1586,69 @@ async fn full_account_wait_with_a_raised_cap_never_binds_an_account_flagged_need
     full_account_wait_skips_an_account_needing_signin(true).await;
 }
 
+/// The unflagged companion of the `cap_raised` case above: a pooled session
+/// waiting on full a1 (its only slot held by another session) binds a1 once
+/// the per-account cap goes to 2. Only a cap read live while the wait runs
+/// sees the raise; a value captured when the wait started would keep it
+/// waiting until `PERMIT_WAIT` and end in a `session_limit` record.
+#[tokio::test]
+async fn full_account_wait_binds_once_the_cap_is_raised() {
+    let (base, mock) = token_mock().await;
+    let e = ag_pool_env(&base, &["a1"]);
+    e.config
+        .update(|c| {
+            c.acp.max_concurrent_sessions_per_account = 1;
+            Ok(())
+        })
+        .unwrap();
+    store_for(&e, "a1", "valid-at", expiring_in(3600));
+    let mut holder = Client::new(e.router.clone());
+    let (_held, _) = holder.new_session().await;
+    assert_eq!(e.router.sessions_in_use("a1"), 1);
+
+    let mut waiter = Client::new(e.router.clone());
+    // The waiter comes back with its result, so its connection stays open
+    // while the slots are counted.
+    let waiting = tokio::spawn(async move {
+        let r = waiter
+            .call("session/new", json!({"cwd": "/tmp", "mcpServers": []}))
+            .await;
+        (waiter, r)
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(!waiting.is_finished());
+
+    let started = std::time::Instant::now();
+    e.config
+        .update(|c| {
+            c.acp.max_concurrent_sessions_per_account = 2;
+            Ok(())
+        })
+        .unwrap();
+    let (_waiter, r) = tokio::time::timeout(std::time::Duration::from_secs(10), waiting)
+        .await
+        .expect("the wait ends")
+        .unwrap();
+    let session = r.expect("the waiter binds a1");
+    assert!(session["sessionId"].is_string(), "{session}");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+    // The holder's slot and the waiter's.
+    assert_eq!(e.router.sessions_in_use("a1"), 2);
+    assert!(
+        !e.db
+            .recent_errors(50)
+            .unwrap()
+            .iter()
+            .any(|x| x.kind == "session_limit")
+    );
+    assert_eq!(mock.posts.lock().len(), 0);
+    assert_eq!(needs_signin_rows(&e, "a1"), 0);
+}
+
 /// An Antigravity poller probing the mock server, which logs quota on `--debug`.
 fn probe_poller(e: &Env) -> AntigravityPoller {
     let log = e.data_dir().join("ag-debug.log");
