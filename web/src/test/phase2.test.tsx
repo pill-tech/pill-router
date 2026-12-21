@@ -1194,9 +1194,11 @@ describe("Direction C guards for the new surfaces", () => {
   const section = (src: string) => uncomment(src.slice(src.indexOf("routing priority, activity, what-if"), src.indexOf("@media (prefers-reduced-motion")))
 
   test("colours are tokens only, nothing under 12px, flat panels", () => {
-    // Signal rings on focus and a popup's overlay shadow are the two places Direction C allows them.
+    // Direction C allows exactly these: a Signal ring on focus, a popup's overlay shadow, and taking a shadow away.
+    // Only those declarations are dropped; every other line of those rules is still checked.
     const s = section(css())
-      .replace(/[^{}]*(:focus-visible|:focus-within|\.am-menu)[^{}]*\{[^{}]*\}/g, "")
+      .replace(/([^{}]*:focus-(?:visible|within)[^{}]*\{)([^{}]*)\}/g, (_, sel: string, body: string) => `${sel}${body.replace(/outline: 2px solid var\(--sig\);/g, "")}}`)
+      .replace(/(\.am-menu \{[^{}]*?)box-shadow:\s*inset 0 0 0 1px var\(--edge-strong\),\s*var\(--overlay-shadow\);/g, "$1")
       .replace(/box-shadow: none;/g, "")
     expect(s.length).toBeGreaterThan(500)
     expect(s).not.toMatch(/#[0-9a-fA-F]{3,8}\b/)

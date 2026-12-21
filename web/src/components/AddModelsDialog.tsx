@@ -1,7 +1,7 @@
 import { Fragment, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode, type RefObject } from "react"
 import { Dialog, DialogBackdrop, DialogClose, DialogContent, DialogTitle } from "@ui-sdk/react/dialog"
 import { Input } from "@ui-sdk/react/input"
-import { Menu, MenuCheckboxItem, MenuContent, MenuItemIndicator, MenuTrigger } from "@ui-sdk/react/menu"
+import { Menu, MenuCheckboxItem, MenuContent, MenuItemIndicator, MenuRadioGroup, MenuRadioItem, MenuTrigger } from "@ui-sdk/react/menu"
 import { Toggle, ToggleGroup } from "@ui-sdk/react/toggle"
 import { errorMessage } from "../api/client"
 import type { ApiProvider, ProviderModel } from "../api/types"
@@ -73,17 +73,15 @@ export function offeredCapabilities(loads: Readonly<Record<string, ModelLoad | u
 }
 
 /**
- * The picks that would be added now: from a chosen API, and still pickable. A model that became routed since it
- * was picked (another tab, a reload) drops out of both the count and the add.
+ * The picks that would be added now: every pick still pickable, whichever API is in view (the API filter changes
+ * the view, not the picks). A model that became routed since it was picked (another tab, a reload) drops out of
+ * both the count and the add.
  */
-export function livePicks(picked: ReadonlyMap<string, ModelPick>, chosen: readonly string[], unavailable: Unavailable): ModelPick[] {
-  return [...picked.values()].filter((p) => chosen.includes(p.provider.id) && unavailable(p.provider, p.model.id) === null)
+export function livePicks(picked: ReadonlyMap<string, ModelPick>, unavailable: Unavailable): ModelPick[] {
+  return [...picked.values()].filter((p) => unavailable(p.provider, p.model.id) === null)
 }
 
-/**
- * The picks left after an add: the ones that failed, and the ones that weren't sent (picked from an API hidden from
- * view at the time), so hiding an API never loses its picks.
- */
+/** The picks left after an add: the ones that failed, and any that weren't sent. */
 export function picksAfterAdd(picked: ReadonlyMap<string, ModelPick>, sent: readonly ModelPick[], failed: AddOutcome["failed"]): Map<string, ModelPick> {
   const bad = new Set(failed.map((f) => f.model))
   const sentKeys = new Set(sent.map((p) => pickKey(p.provider.id, p.model.id)))
@@ -169,8 +167,10 @@ export function countLabel(shown: number, total: number, filtered: boolean): str
 const FALLBACK_VIEWPORT = 480
 const FALLBACK_ROW = 52
 const SKELETON_ROWS = 7
-/** The All chip's value: API ids never hold a NUL. */
-const ALL = "\u0000all"
+/** The All choice's value: no API id is a lone `*`. */
+const ALL = "*"
+/** More APIs than this fold their chips into one menu, so the filter row stays one line. */
+const CHIP_LIMIT = 3
 
 type AddFn = (picks: ModelPick[], progress: (done: number, total: number) => void) => AddOutcome | Promise<AddOutcome>
 
@@ -289,7 +289,10 @@ function AddModelsBody({
   const [mySession] = useState(session)
   // The API chip pressed, or null for All.
   const [scope, setScope] = useState<string | null>(() => initialScope(providers, initial))
-  const chosen = useMemo(() => (scope !== null && providers.some((p) => p.id === scope) ? [scope] : providers.map((p) => p.id)), [scope, providers])
+  const scoped = scope !== null && providers.some((p) => p.id === scope)
+  const chosen = useMemo(() => (scope !== null && scoped ? [scope] : providers.map((p) => p.id)), [scoped, scope, providers])
+  const apiRef = useRef<HTMLButtonElement>(null)
+  const capsRef = useRef<HTMLButtonElement>(null)
   const [loads, setLoads] = useState<Record<string, ModelLoad>>({})
   const [query, setQuery] = useState("")
   const [caps, setCaps] = useState<Capability[]>([])
@@ -332,13 +335,16 @@ function AddModelsBody({
     () => chosen.reduce((n, id) => (loads[id]?.state === "ready" ? n + (loads[id] as { models: unknown[] }).models.length : n), 0),
     [chosen, loads]
   )
-  // Only picks still in a chosen API and still pickable count; hiding an API keeps its picks for when it's back.
-  const picks = useMemo(() => livePicks(picked, chosen, isUnavailable), [picked, chosen, isUnavailable])
+  // Every pick still pickable counts, whichever API is in view.
+  const picks = useMemo(() => livePicks(picked, isUnavailable), [picked, isUnavailable])
   const multi = chosen.length > 1
   const nameOf = (id: string) => {
     const p = providers.find((x) => x.id === id)
     return p ? p.name || p.id : id
   }
+  // The API in view, or ALL.
+  const view = scoped && scope !== null ? scope : ALL
+  const scopeName = view === ALL ? "All APIs" : nameOf(view)
 
   const toggleRow = (row: ModelRow | undefined) => {
     if (!row || row.tag || busy) return
@@ -483,11 +489,38 @@ function AddModelsBody({
         </div>
         {providers.length > 1 || offered.length > 0 ? (
           <div className="am-filters">
-            {providers.length > 1 ? (
+            {providers.length > CHIP_LIMIT ? (
+              <div className="am-apis" role="group" aria-label="Custom APIs">
+                <Menu>
+                  <MenuTrigger ref={apiRef} className={scoped ? "am-chip is-on" : "am-chip"} aria-label={`API: ${scopeName}`} disabled={busy}>
+                    {scopeName}
+                    <Icon name="down" size="sm" />
+                  </MenuTrigger>
+                  <MenuContent className="am-menu" side="bottom" align="start" sideOffset={6} collisionPadding={8} finalFocus={() => apiRef.current}>
+                    <MenuRadioGroup
+                      value={view}
+                      onValueChange={(v) => {
+                        setScope(v === ALL ? null : v)
+                        setActive(0)
+                      }}
+                    >
+                      {[{ id: ALL, name: "All APIs" }, ...providers.map((p) => ({ id: p.id, name: p.name || p.id }))].map((o) => (
+                        <MenuRadioItem key={o.id} className="am-mi" value={o.id} closeOnSelect>
+                          <MenuItemIndicator className="am-mi-check" keepMounted>
+                            <Icon name="check" size="sm" />
+                          </MenuItemIndicator>
+                          {o.name}
+                        </MenuRadioItem>
+                      ))}
+                    </MenuRadioGroup>
+                  </MenuContent>
+                </Menu>
+              </div>
+            ) : providers.length > 1 ? (
               <ToggleGroup
                 className="am-apis"
                 aria-label="Custom APIs"
-                value={[scope ?? ALL]}
+                value={[view]}
                 deselectable={false}
                 disabled={busy}
                 onValueChange={(v) => {
@@ -509,11 +542,16 @@ function AddModelsBody({
             ) : null}
             {offered.length > 0 ? (
               <Menu>
-                <MenuTrigger className={activeCaps.length > 0 ? "am-chip am-caps is-on" : "am-chip am-caps"} disabled={busy}>
+                <MenuTrigger
+                  ref={capsRef}
+                  className={activeCaps.length > 0 ? "am-chip is-on" : "am-chip"}
+                  aria-label={activeCaps.length > 0 ? `Capabilities: ${capabilitiesLabel(activeCaps)}` : undefined}
+                  disabled={busy}
+                >
                   {capabilitiesLabel(activeCaps)}
                   <Icon name="down" size="sm" />
                 </MenuTrigger>
-                <MenuContent className="am-menu" side="bottom" align="start" sideOffset={6} collisionPadding={8} finalFocus=".am .am-caps">
+                <MenuContent className="am-menu" side="bottom" align="start" sideOffset={6} collisionPadding={8} finalFocus={() => capsRef.current}>
                   {CAPABILITIES.filter((c) => offered.includes(c.value)).map((c) => (
                     <MenuCheckboxItem
                       key={c.value}
@@ -543,7 +581,15 @@ function AddModelsBody({
               <Fragment key={x.id}>
                 {lead || i > 0 ? " · " : null}
                 <span>{x.text}</span>{" "}
-                <Button className="am-retry" disabled={loads[x.id]?.state === "loading"} onClick={() => load(x.id, true)}>
+                <Button
+                  className="am-retry"
+                  disabled={busy}
+                  onClick={() => {
+                    load(x.id, true)
+                    // The button goes while the list reloads; the search keeps focus in the dialog.
+                    searchRef.current?.focus()
+                  }}
+                >
                   Try again
                 </Button>
               </Fragment>
@@ -606,7 +652,14 @@ function AddModelsBody({
           {label}
         </Button>
         {picks.length > 0 ? (
-          <Button className="btn btn-ghost" disabled={busy} onClick={() => setPicked(new Map())}>
+          <Button
+            className="btn btn-ghost"
+            disabled={busy}
+            onClick={() => {
+              setPicked(new Map())
+              searchRef.current?.focus()
+            }}
+          >
             Clear
           </Button>
         ) : null}

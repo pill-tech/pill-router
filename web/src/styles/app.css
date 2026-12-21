@@ -3852,7 +3852,9 @@ pre.snippet {
   height: min(680px, calc(100vh - 96px)); /* taste-skill-ignore: fallback before dvh */
   height: min(680px, calc(100dvh - 96px));
   padding: 0;
-  overflow: hidden;
+  /* The list takes the squeeze; only a note plus a failure block on a short screen ever scrolls the dialog. */
+  overflow-x: hidden;
+  overflow-y: auto;
 }
 .am-top {
   flex: none;
@@ -3927,19 +3929,29 @@ pre.snippet {
 .am-count:empty {
   display: none;
 }
+/* One line always: past three APIs the chips fold into a menu, and a long name scrolls sideways. The padding keeps
+   focus rings inside the scroller. */
 .am-filters {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
-  gap: 8px 4px;
+  gap: 12px;
   min-width: 0;
+  margin: -4px;
+  padding: 4px;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scrollbar-width: none;
 }
-/* The API chips and the Capabilities trigger wrap, or scroll, as one row. */
+.am-filters::-webkit-scrollbar {
+  display: none;
+}
 .am-apis {
-  display: contents;
-}
-.am .am-apis + .am-caps {
-  margin-inline-start: 8px;
+  display: flex;
+  flex: none;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 4px;
 }
 .am .am-chip {
   position: relative;
@@ -3967,8 +3979,8 @@ pre.snippet {
   color: var(--tx);
 }
 .am .am-chip[data-pressed],
-.am .am-caps.is-on,
-.am .am-caps[data-open] {
+.am .am-chip.is-on,
+.am .am-chip[data-open] {
   background: var(--s2);
   color: var(--tx);
 }
@@ -3978,7 +3990,7 @@ pre.snippet {
   opacity: 0.45;
   cursor: not-allowed;
 }
-.am .am-caps {
+.am [data-slot="menu-trigger"].am-chip {
   padding-inline-end: 8px;
 }
 .am-menu {
@@ -4296,10 +4308,6 @@ pre.snippet {
   .am-head {
     gap: 12px;
   }
-  /* Wrapped chips: 8px + 8px of hit box meet in the 16px row gap. */
-  .am-filters {
-    row-gap: 16px;
-  }
   .am .am-chip {
     min-width: 44px;
   }
@@ -4325,8 +4333,9 @@ pre.snippet {
   .am .am-foot .btn::after {
     inset: -2px;
   }
+  /* Stops short of the chips' hit boxes above. */
   .am .am-retry::after {
-    inset: -13px -4px;
+    inset: -6px -4px;
   }
   .am-mi {
     height: 44px;
@@ -4356,20 +4365,16 @@ pre.snippet {
   .am .am-close {
     margin-inline-end: -13px;
   }
-  /* One row of chips that scrolls sideways, bleeding to the sheet's edges. */
+  /* The row bleeds to the sheet's edges as it scrolls. */
   .am-filters {
-    flex-wrap: nowrap;
     margin: -4px -16px;
     padding: 4px 14px;
-    overflow-x: auto;
-    overscroll-behavior-x: contain;
-    scrollbar-width: none;
   }
-  .am-filters::-webkit-scrollbar {
-    display: none;
-  }
+  /* Phones grow the control itself to a 44px target. */
   .am .am-chip {
-    height: 32px;
+    min-width: 44px;
+    height: 44px;
+    min-height: 44px;
   }
   .am-mi {
     height: 44px;
@@ -4416,10 +4421,12 @@ pre.snippet {
     margin: auto;
     overflow-y: auto;
   }
+  /* 232px: the top block (152) and the footer (73), with room to spare, so Add shows without scrolling. */
   .am-list {
     flex: none;
-    height: max(120px, calc(100vh - 252px)); /* taste-skill-ignore: fallback before dvh */
-    height: max(120px, calc(100dvh - 252px));
+    min-height: 96px;
+    height: max(96px, calc(100vh - 248px)); /* taste-skill-ignore: fallback before dvh */
+    height: max(96px, calc(100dvh - 16px - env(safe-area-inset-top) - env(safe-area-inset-bottom) - 232px));
     max-height: 280px;
   }
 }
