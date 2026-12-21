@@ -2,8 +2,10 @@
 //! planner output (any speed-up must leave it byte-identical) and, run
 //! explicitly in release, per-phase timings.
 //!
-//! A small fleet runs in the normal suite; the full 124-account fleet and
-//! the timings run explicitly in release:
+//! A small fleet and a small edge-case fleet ([`edge`]: several resets left,
+//! hard and model locks, health exclusions, resting accounts, a pool dry at
+//! hour 0, suggest-only and hold policies) run in the normal suite; the full
+//! 124-account fleet and the timings run explicitly in release:
 //! `cargo test --release -p pill-router-planner --test fleet_perf --
 //! --ignored --nocapture`. `PILL_GOLDEN_WRITE=1` rewrites the golden
 //! fingerprints in `tests/golden/` from the current code.
@@ -11,7 +13,11 @@
 use std::collections::BTreeMap;
 use std::time::Instant;
 
-use pill_router_core::grants::EffectiveConsume;
+use chrono::Duration;
+use pill_router_core::SubscriptionProvider;
+use pill_router_core::grants::{ConsumeMode, EffectiveConsume};
+use pill_router_core::quota::{BucketKind, QuotaBucket};
+use pill_router_core::routing::RoutingPriority;
 use pill_router_planner::fixture::{FleetShape, fleet, fleet_accounts, fleet_history, fleet_with};
 use pill_router_planner::optimizer::{Objective, beam_search, candidate_hours};
 use pill_router_planner::*;
@@ -35,10 +41,106 @@ fn small() -> FleetShape {
     }
 }
 
+/// A change made to a fixture's input before it is planned.
+type Tweak = fn(&mut PlannerInput);
+
+/// No change: the fleet as built.
+fn plain(_: &mut PlannerInput) {}
+
+/// The small edge-case fleet: 3 Codex accounts (one disabled), so its pool
+/// can run dry, and an Antigravity mix with model locks.
+fn edge_shape() -> FleetShape {
+    FleetShape {
+        claude: 10,
+        codex: 3,
+        antigravity_ultra: 3,
+        antigravity_workspace: 2,
+        usage_days: 7,
+        history_per_window: 6,
+    }
+}
+
+/// The planner paths the large fleet never takes:
+/// - grants with several resets left (later uses after a gap);
+/// - a hard account lock, model locks (one the plan excludes), a health
+///   exclusion and routing priorities (rest, use first, save for last);
+/// - the Codex pool dry at hour 0 (both enabled accounts drained, no paid
+///   fallback), so its week restarts are live rescues;
+/// - suggest-only and hold policies, per provider and per grant.
+fn edge(i: &mut PlannerInput) {
+    let now = i.now;
+    for g in &mut i.grants {
+        match g.id.as_str() {
+            "cc-000:reset" => {
+                g.resets_left = 3;
+                g.expires_at = Some(now + Duration::hours(240));
+            }
+            "codex-00:credit-0" | "cc-005:launch-fable" => g.resets_left = 2,
+            _ => {}
+        }
+    }
+    for q in &mut i.quotas {
+        if q.provider != SubscriptionProvider::Codex {
+            continue;
+        }
+        for b in &mut q.buckets {
+            let reset = match b.key.kind {
+                BucketKind::FiveHour => now + Duration::hours(3),
+                BucketKind::SevenDay => now + Duration::hours(120),
+                _ => continue,
+            };
+            *b = QuotaBucket::new(b.key.clone(), 100.0, Some(reset));
+        }
+    }
+    i.api_fallback_available = false;
+    i.active_locks
+        .insert("cc-001".into(), now + Duration::hours(30));
+    i.active_model_locks
+        .entry("ag-01".into())
+        .or_default()
+        .insert(
+            "claude-opus-5-5".into(),
+            ModelLock {
+                until: now + Duration::hours(10),
+                plan_excluded: false,
+            },
+        );
+    i.active_model_locks
+        .entry("ag-02".into())
+        .or_default()
+        .insert(
+            "claude-opus-5-5".into(),
+            ModelLock {
+                until: now + Duration::hours(720),
+                plan_excluded: true,
+            },
+        );
+    i.health_excluded.insert("cc-002".into());
+    i.routing_priorities
+        .insert("cc-003".into(), RoutingPriority::Rest);
+    i.routing_priorities
+        .insert("cc-004".into(), RoutingPriority::UseFirst);
+    i.routing_priorities
+        .insert("cc-006".into(), RoutingPriority::SaveForLast);
+    i.policy
+        .per_provider
+        .insert(SubscriptionProvider::Antigravity, ConsumeMode::SuggestOnly);
+    i.policy
+        .per_grant
+        .insert("cc-007:launch-fable".into(), ConsumeMode::Hold);
+    i.policy
+        .per_grant
+        .insert("cc-008:launch-fable".into(), ConsumeMode::SuggestOnly);
+    i.policy
+        .per_grant
+        .insert("codex-01:credit-1".into(), ConsumeMode::Hold);
+}
+
 /// The calibrated fleet input, as the control plane builds it: the shared
 /// history holds `fleet_history` and `augment` adds it.
-fn calibrated(shape: FleetShape, horizon_days: u32) -> PlannerInput {
+fn calibrated(shape: FleetShape, tweak: Tweak, horizon_days: u32) -> PlannerInput {
     let mut i = fleet_with(shape, 7);
+    tweak(&mut i);
     i.config.horizon_days = horizon_days;
     let shared = SharedCalibration::new(32);
     shared.record(fleet_history(
@@ -52,8 +154,8 @@ fn calibrated(shape: FleetShape, horizon_days: u32) -> PlannerInput {
 
 /// Every planner output the views read, as JSON text: the reset plan, the
 /// capacity snapshot built from it and the 7-day detailed forecast.
-fn outputs(shape: FleetShape) -> Vec<(&'static str, String)> {
-    let input = calibrated(shape, 14);
+fn outputs(shape: FleetShape, tweak: Tweak) -> Vec<(&'static str, String)> {
+    let input = calibrated(shape, tweak, 14);
     let run = plan_run(&input);
     let capacity = compute_capacity_with_demand(
         &input,
@@ -64,7 +166,7 @@ fn outputs(shape: FleetShape) -> Vec<(&'static str, String)> {
         &input.routing_priorities,
         &run.world.demand.family_shares(),
     );
-    let mut f_input = calibrated(shape, 7);
+    let mut f_input = calibrated(shape, tweak, 7);
     f_input.horizon_hours = Some(7 * 24);
     let forecast = build_detailed_forecast(&f_input, &[], &ForecastOptions::default());
     vec![
@@ -75,9 +177,9 @@ fn outputs(shape: FleetShape) -> Vec<(&'static str, String)> {
 }
 
 /// Compares (or with `PILL_GOLDEN_WRITE` writes) `tests/golden/{name}`.
-fn check_golden(name: &str, shape: FleetShape) {
+fn check_golden(name: &str, shape: FleetShape, tweak: Tweak) {
     let path = format!("{}/tests/golden/{name}", env!("CARGO_MANIFEST_DIR"));
-    let got: String = outputs(shape)
+    let got: String = outputs(shape, tweak)
         .iter()
         .map(|(part, json)| format!("{part} {:016x} {}\n", fnv(json.as_bytes()), json.len()))
         .collect();
@@ -92,13 +194,58 @@ fn check_golden(name: &str, shape: FleetShape) {
 
 #[test]
 fn small_fleet_planner_output_matches_the_golden_fingerprint() {
-    check_golden("fleet_small.fnv", small());
+    check_golden("fleet_small.fnv", small(), plain);
 }
 
 #[test]
 #[ignore = "full fleet; run explicitly in release"]
 fn full_fleet_planner_output_matches_the_golden_fingerprint() {
-    check_golden("fleet_full.fnv", FleetShape::default());
+    check_golden("fleet_full.fnv", FleetShape::default(), plain);
+}
+
+#[test]
+fn edge_fleet_planner_output_matches_the_golden_fingerprint() {
+    check_golden("fleet_edge.fnv", edge_shape(), edge);
+}
+
+/// The edge fleet takes the paths it is there for (so its golden covers
+/// them): a live rescue in the dry Codex pool, a grant with later uses,
+/// and every policy.
+#[test]
+fn edge_fleet_reaches_its_planner_paths() {
+    let input = calibrated(edge_shape(), edge, 14);
+    let run = plan_run(&input);
+    let recs = &run.plan.recommendations;
+    for r in recs {
+        println!(
+            "edge_rec {} {:?} {:?} at={:?} later={} trigger={:?}",
+            r.grant_id,
+            r.action,
+            r.effective_mode,
+            r.scheduled_at,
+            r.later_uses.len(),
+            r.trigger
+        );
+    }
+    let codex_now = recs.iter().any(|r| {
+        r.provider == SubscriptionProvider::Codex
+            && matches!(r.action, RecommendationAction::SpendNow)
+    });
+    assert!(codex_now, "no live rescue in the dry Codex pool");
+    assert!(
+        recs.iter().any(|r| !r.later_uses.is_empty()),
+        "no grant with later uses"
+    );
+    for mode in [
+        EffectiveConsume::Auto,
+        EffectiveConsume::SuggestOnly,
+        EffectiveConsume::Hold,
+    ] {
+        assert!(
+            recs.iter().any(|r| r.effective_mode == mode),
+            "no grant under {mode:?}"
+        );
+    }
 }
 
 #[test]
