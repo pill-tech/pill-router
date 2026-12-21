@@ -4,7 +4,7 @@
 //! The estimates are applied to a copy of the planner input that only those
 //! views read ([`ControlPlane::view_input`]). [`ControlPlane::planner_input`]
 //! (which the auto-consume scheduler plans from and publishes routing hints
-//! with), `build_plan` / `resets_plan`, the live quota graph, calibration and
+//! with), `resets_plan`, the live quota graph, calibration and
 //! account health never see them.
 
 use chrono::{DateTime, Duration, Utc};

@@ -11,7 +11,7 @@ use pill_router_core::config::RouterConfig;
 use pill_router_core::routing::{PlannedTierKind, TierTarget, account_key};
 use pill_router_core::usage::UsageTotals;
 use pill_router_planner::{
-    ForecastOptions, MAX_DEMAND_MULTIPLIER, MIN_DEMAND_MULTIPLIER, PlannerInput, ResetPlan, plan,
+    ForecastOptions, MAX_DEMAND_MULTIPLIER, MIN_DEMAND_MULTIPLIER, PlannerInput,
     preview_reset_grant, runway_parts,
 };
 use pill_router_proxy::pool::CreditWarningKind;
@@ -210,14 +210,20 @@ impl ControlPlane {
         &self,
         horizon_days: Option<u32>,
     ) -> Result<PlannerInput, ControlError> {
+        let t = Instant::now();
         let mut input = self.planner_input(horizon_days)?;
+        let input_ms = ms(t);
+        let t = Instant::now();
         let now = input.now;
         self.calibration.augment(&mut input, now);
+        tracing::debug!(
+            target: "pill_router::timing",
+            phase = "calibrated_input",
+            input_ms,
+            augment_ms = ms(t),
+            "calibrated planner input built"
+        );
         Ok(input)
-    }
-
-    pub fn build_plan(&self, horizon_days: Option<u32>) -> Result<ResetPlan, ControlError> {
-        Ok(plan(&self.calibrated_input(horizon_days)?))
     }
 
     pub async fn quotas_summary(&self) -> Result<Value, ControlError> {
