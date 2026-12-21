@@ -820,6 +820,11 @@ async fn body_holds_no_secrets_or_account_identity() {
             want.push("input");
         }
         want.extend(["recommended_harnesses", "tier_kinds", "wires"]);
+        // A known Claude model lists its built-in effort ladder and default.
+        if m.get("efforts").is_some() {
+            want.extend(["default_effort", "efforts"]);
+            want.sort();
+        }
         assert_eq!(keys(m), want);
         // Kinds only: never a provider or account name.
         for k in m["tier_kinds"].as_array().unwrap() {
