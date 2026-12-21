@@ -1043,3 +1043,59 @@ async fn a_bind_change_is_refused_and_the_guard_follows_the_served_socket() {
     assert_eq!(site.pid(), Some(new));
     assert!(alive(new));
 }
+
+/// Under a systemd service whose manager never confirms the new main PID
+/// (a stuck notify socket: `MAINPID=` is sent, `BARRIER=1` never answered),
+/// the old process never commits: systemd would stop the unit with it, the
+/// new process included. The new process is aborted; the old one serves on
+/// with its own files and lock, and no request fails.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unconfirmed_main_pid_in_a_service_is_never_committed_to() {
+    let mut site = Site::new().await;
+    let stuck_path = site.dir.path().join("stuck-notify.sock");
+    let _stuck = std::os::unix::net::UnixDatagram::bind(&stuck_path).unwrap();
+    site.env
+        .push(("NOTIFY_SOCKET".into(), stuck_path.display().to_string()));
+    site.env.push((
+        "PILL_ROUTER_TEST_CGROUP".into(),
+        "0::/system.slice/pill-router.service\n".into(),
+    ));
+    let (old, addr) = site.start().await;
+    let recorded = site.recorded_addr().unwrap();
+    let probes = Probes::start(addr);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let out = site.upgrade(&[]).await;
+    assert!(!out.status.success(), "{}", text(&out));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("did not confirm"), "{}", text(&out));
+    assert!(
+        err.contains(&format!("router {old} keeps serving")),
+        "{}",
+        text(&out)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let new: u32 = stdout
+        .split("as process ")
+        .nth(1)
+        .and_then(|r| r.split_whitespace().next())
+        .and_then(|p| p.parse().ok())
+        .unwrap_or_else(|| panic!("no new PID in {stdout}"));
+
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let (ok, failures) = probes.finish().await;
+    assert!(failures.is_empty(), "{failures:#?}\n{}", site.log_text());
+    assert!(ok > 20, "too few probes ran: {ok}");
+    assert!(site.first.as_mut().unwrap().try_wait().unwrap().is_none());
+    assert_eq!(site.pid(), Some(old));
+    assert_eq!(site.recorded_addr().as_deref(), Some(recorded.as_str()));
+    let lock = std::fs::read_to_string(site.data.join("pill-router.lock")).unwrap();
+    assert_eq!(lock.trim(), old.to_string());
+    assert!(!alive(new), "the aborted process {new} still runs");
+    let log = site.log_text();
+    assert!(!log.contains("upgrade: this process serves now"), "{log}");
+    let body = chat(&reqwest::Client::new(), addr, "gpt-fast")
+        .await
+        .unwrap();
+    assert!(body.contains("[DONE]"));
+}

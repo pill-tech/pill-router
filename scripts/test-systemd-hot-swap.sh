@@ -48,8 +48,7 @@ restarts() { ctr systemctl show -p NRestarts --value pill-router; }
 alive() { ctr kill -0 "$1" >/dev/null 2>&1; }
 router() { ctr pill-router --config "$CFG" "$@"; }
 wait_gone() { # wait_gone PID SECONDS
-	local i
-	for i in $(seq "$(($2 * 10))"); do
+	for _ in $(seq "$(($2 * 10))"); do
 		alive "$1" || return 0
 		sleep 0.1
 	done

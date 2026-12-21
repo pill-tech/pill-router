@@ -382,21 +382,25 @@ impl Supervisor {
         if f.pid == 1 {
             return Supervisor::Container;
         }
-        // systemd (also systemd as a container's init) follows the main PID
-        // of a `Type=notify` unit.
-        if f.notify_socket {
-            return Supervisor::Systemd { notify: true };
-        }
-        // In a systemd service without a notify socket: a unit systemd
-        // would stop when its main process exits (also user units and
-        // systemd < 248, which sets no `SYSTEMD_EXEC_PID`).
-        if f.cgroup.as_deref().and_then(unit_from_cgroup).is_some() {
-            return Supervisor::Systemd { notify: false };
+        let service = f.cgroup.as_deref().and_then(unit_from_cgroup).is_some();
+        // A systemd service (also under systemd as a container's init):
+        // with a notify socket systemd follows the main PID of a
+        // `Type=notify` unit; without one it would stop the unit when its
+        // main process exits (also user units and systemd < 248, which sets
+        // no `SYSTEMD_EXEC_PID`).
+        if service {
+            return Supervisor::Systemd {
+                notify: f.notify_socket,
+            };
         }
         // Started by a container's init shim (`--init`): the container ends
-        // with the old process.
+        // with the old process, even when the container engine passed a
+        // notify socket (Podman `--sdnotify=container`).
         if f.in_container && f.ppid == Some(1) {
             return Supervisor::Container;
+        }
+        if f.notify_socket {
+            return Supervisor::Systemd { notify: true };
         }
         // `INVOCATION_ID` alone also reaches shells a desktop's services
         // start: only the process systemd itself started counts.
@@ -483,37 +487,6 @@ fn send_notify(path: &std::ffi::OsStr, state: &str) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Wait (up to `timeout`) until systemd has processed every notification
-/// this process sent before (`BARRIER=1` with a pipe it closes once done).
-/// `true` once confirmed, or without a notify socket.
-pub async fn sd_notify_barrier(timeout: Duration) -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        let Some(path) = std::env::var_os("NOTIFY_SOCKET").filter(|v| !v.is_empty()) else {
-            return true;
-        };
-        let read = match send_barrier(&path) {
-            Ok(r) => r,
-            Err(e) => {
-                tracing::warn!(error = %e, "could not send systemd a barrier");
-                return false;
-            }
-        };
-        match wait_closed(read, timeout).await {
-            Ok(()) => true,
-            Err(e) => {
-                tracing::warn!(error = %e, "systemd did not confirm the barrier");
-                false
-            }
-        }
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = timeout;
-        true
-    }
-}
-
 /// Send `BARRIER=1` with the write end of a new pipe; the read end sees EOF
 /// once systemd (or whoever reads the socket) has let the write end go.
 #[cfg(target_os = "linux")]
@@ -565,11 +538,42 @@ async fn wait_closed(read: std::os::fd::OwnedFd, timeout: Duration) -> std::io::
     })?
 }
 
-/// Make `pid` the service manager's main process and wait until systemd
-/// has taken it (no-op without systemd).
-pub async fn hand_main_pid(pid: u32) {
-    sd_notify(&format!("MAINPID={pid}"));
-    sd_notify_barrier(BARRIER_WAIT).await;
+/// Make `pid` the service manager's main process (`MAINPID=`) and wait
+/// until systemd has taken it (`BARRIER=1`). `Ok` once confirmed, or without
+/// a notify socket; the error says what failed.
+pub async fn hand_main_pid(pid: u32) -> Result<(), String> {
+    #[cfg(unix)]
+    if let Some(path) = std::env::var_os("NOTIFY_SOCKET").filter(|v| !v.is_empty()) {
+        return hand_main_pid_via(&path, pid, BARRIER_WAIT).await;
+    }
+    let _ = pid;
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn hand_main_pid_via(path: &std::ffi::OsStr, pid: u32, wait: Duration) -> Result<(), String> {
+    send_notify(path, &format!("MAINPID={pid}"))
+        .map_err(|e| format!("sending MAINPID={pid}: {e}"))?;
+    #[cfg(target_os = "linux")]
+    {
+        let read = send_barrier(path).map_err(|e| format!("sending BARRIER=1: {e}"))?;
+        wait_closed(read, wait)
+            .await
+            .map_err(|e| format!("waiting for BARRIER=1: {e}"))?;
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = wait;
+    Ok(())
+}
+
+/// Whether this process runs in a systemd service, where a main PID systemd
+/// has not confirmed must never be committed to: the service would stop
+/// with the old process.
+pub fn in_systemd_service() -> bool {
+    read_cgroup(None)
+        .as_deref()
+        .and_then(unit_from_cgroup)
+        .is_some()
 }
 
 /// How to start this binary again: the path it was started by (the
@@ -814,12 +818,18 @@ pub trait Handover {
     /// served), stop background work, flush, release the data-dir lock.
     fn release(&mut self) -> impl std::future::Future<Output = ()> + Send;
     /// The new process is prepared: hand it the service manager's main PID
-    /// and start draining (responses close their connections).
-    fn commit(&mut self, new_pid: u32) -> impl std::future::Future<Output = ()> + Send;
+    /// and start draining (responses close their connections). An error
+    /// (systemd did not confirm the main PID where it must) stops the
+    /// handover before the new process is told to go.
+    fn commit(
+        &mut self,
+        new_pid: u32,
+    ) -> impl std::future::Future<Output = Result<(), String>> + Send;
     /// Undo [`Handover::release`] (and [`Handover::commit`] when
-    /// `committed`) after a failure: take the lock back and rewrite this
-    /// process's files; unless `stopping` (a shutdown follows), restart
-    /// background work and accept again.
+    /// `committed`: the main PID comes back, draining stops) after a
+    /// failure: take the lock back and rewrite this process's files; unless
+    /// `stopping` (a shutdown follows), restart background work and accept
+    /// again.
     fn resume(
         &mut self,
         committed: bool,
@@ -958,8 +968,14 @@ pub async fn coordinate<P: NewProcess, H: Handover>(
         s.prepared_ms = Some(prepared_ms);
     });
 
-    // d. Commit: the main PID moves first, then the new process may go.
-    hooks.commit(child_pid).await;
+    // d. Commit: the main PID moves first (confirmed), then the new process
+    //    may go.
+    if let Err(error) = hooks.commit(child_pid).await {
+        let _ = control.send(&Msg::Abort).await;
+        child.stop().await;
+        hooks.resume(true, fail.stopping()).await;
+        return fail.outcome(status, error, true, false);
+    }
     if let Err(e) = control.send(&Msg::Commit).await {
         child.stop().await;
         hooks.resume(true, fail.stopping()).await;
@@ -1485,6 +1501,23 @@ mod tests {
             Supervisor::decide(&systemd_in_container),
             Supervisor::Systemd { notify: true }
         );
+        // Podman `--sdnotify=container` with `--init`: a notify socket, but
+        // no service; the container ends with the old process.
+        let podman = SupervisorFacts {
+            notify_socket: true,
+            ..shim.clone()
+        };
+        assert_eq!(Supervisor::decide(&podman), Supervisor::Container);
+        // A notify socket outside any container or service still counts.
+        let notify_only = SupervisorFacts {
+            notify_socket: true,
+            cgroup: Some("0::/\n".into()),
+            ..base.clone()
+        };
+        assert_eq!(
+            Supervisor::decide(&notify_only),
+            Supervisor::Systemd { notify: true }
+        );
         let main_of_container = SupervisorFacts {
             pid: 1,
             notify_socket: true,
@@ -1593,6 +1626,99 @@ mod tests {
         assert_eq!(reader.join().unwrap(), 9);
     }
 
+    /// A notify socket nobody reads (a stuck or gone systemd): the main PID
+    /// is never confirmed, and the handover must not take it as given.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn an_unconfirmed_main_pid_is_an_error() {
+        use std::os::unix::net::UnixDatagram;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notify");
+        let rx = UnixDatagram::bind(&path).unwrap();
+        let err = hand_main_pid_via(path.as_os_str(), 4242, Duration::from_millis(300))
+            .await
+            .unwrap_err();
+        assert!(err.contains("BARRIER=1"), "{err}");
+        let mut buf = [0u8; 64];
+        let n = rx.recv(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"MAINPID=4242");
+        // No socket at all: the send itself fails.
+        drop(rx);
+        let err = hand_main_pid_via(path.as_os_str(), 4242, Duration::from_millis(300))
+            .await
+            .unwrap_err();
+        assert!(err.contains("MAINPID=4242"), "{err}");
+        // A reader that answers: confirmed.
+        let rx = {
+            std::fs::remove_file(&path).ok();
+            UnixDatagram::bind(&path).unwrap()
+        };
+        let reader = std::thread::spawn(move || {
+            let mut buf = [0u8; 64];
+            let a = rx.recv(&mut buf).unwrap();
+            let b = rx.recv(&mut buf).unwrap();
+            (a, b)
+        });
+        hand_main_pid_via(path.as_os_str(), 4242, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(reader.join().unwrap(), (12, 9));
+    }
+
+    /// A commit refused (the main PID unconfirmed inside a service): the
+    /// new process is told to abort and never commits; the old one takes
+    /// back the lock, the main PID and its connections.
+    #[tokio::test]
+    async fn an_unconfirmed_main_pid_aborts_before_commit() {
+        let (dir, mut hooks, log) = setup();
+        hooks.refuse_commit = Some("systemd did not confirm the new main process".into());
+        let (mut ours, theirs) = Control::pair().unwrap();
+        let data = dir.path().to_path_buf();
+        let task = tokio::spawn(async move {
+            let mut incoming = Incoming::new(theirs, 1);
+            incoming.ready_then_wait_released().await.unwrap();
+            let db = Database::open(&data).unwrap();
+            let r = incoming.prepared_then_wait_commit().await;
+            assert!(
+                r.unwrap_err().to_string().contains("aborted"),
+                "went on without a confirmed main PID"
+            );
+            drop(db);
+        });
+        let mut child = FakeChild {
+            done: Some(task),
+            stopped: Arc::new(AtomicUsize::new(0)),
+        };
+        let (_tx, mut stop) = never_stop();
+        let out = coordinate(
+            &mut ours,
+            &mut child,
+            2,
+            &mut hooks,
+            Duration::from_secs(10),
+            &mut quiet(dir.path()),
+            &mut stop,
+        )
+        .await;
+        match out {
+            Outcome::Failed {
+                error,
+                released,
+                committed,
+                stopping,
+            } => {
+                assert!(error.contains("did not confirm"), "{error}");
+                assert!(released && !committed && !stopping);
+            }
+            o => panic!("{o:?}"),
+        }
+        assert_eq!(
+            *log.lock(),
+            strings(&["release", "commit 2", "resume committed"])
+        );
+        assert!(hooks.db.holds_lock());
+    }
+
     /// A stand-in new process: runs `script` against its end of the channel.
     struct FakeChild {
         done: Option<tokio::task::JoinHandle<()>>,
@@ -1630,6 +1756,8 @@ mod tests {
     struct LockHooks {
         db: Database,
         log: Log,
+        /// Commit fails with this (systemd did not confirm the main PID).
+        refuse_commit: Option<String>,
     }
 
     impl Handover for LockHooks {
@@ -1637,8 +1765,12 @@ mod tests {
             self.log.lock().push("release".into());
             self.db.release_lock();
         }
-        async fn commit(&mut self, new_pid: u32) {
+        async fn commit(&mut self, new_pid: u32) -> Result<(), String> {
             self.log.lock().push(format!("commit {new_pid}"));
+            match &self.refuse_commit {
+                Some(why) => Err(why.clone()),
+                None => Ok(()),
+            }
         }
         async fn resume(&mut self, committed: bool, stopping: bool) {
             self.log.lock().push(format!(
@@ -1659,6 +1791,7 @@ mod tests {
             LockHooks {
                 db,
                 log: log.clone(),
+                refuse_commit: None,
             },
             log,
         )

@@ -84,7 +84,9 @@ enum Cmd {
         /// hot swap). Connections are refused until the new process is up.
         #[arg(long)]
         hard: bool,
-        /// Seconds the new process has to start serving.
+        /// Seconds the new process has to be prepared (checked and
+        /// started up, ready to take over); past that it is stopped and the
+        /// running router serves on.
         #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u64).range(5..=3600))]
         timeout: u64,
     },

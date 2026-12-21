@@ -205,6 +205,10 @@ pub async fn run(config: Option<&Path>, opts: &Options) -> anyhow::Result<()> {
     request
         .write(&data_dir)
         .context("writing the upgrade request")?;
+    if let Err(e) = give_request_to_router_user(&data_dir, &nonce) {
+        let _ = std::fs::remove_file(handover::request_path(&data_dir, &nonce));
+        return Err(e);
+    }
     println!("upgrade: asking router {pid} to hand over to a new process");
     if let Err(e) = signal(pid, rustix::process::Signal::USR2) {
         let _ = std::fs::remove_file(handover::request_path(&data_dir, &nonce));
@@ -212,7 +216,7 @@ pub async fn run(config: Option<&Path>, opts: &Options) -> anyhow::Result<()> {
     }
 
     let status_file = handover::status_path(&data_dir, &nonce);
-    let result = follow(&data_dir, &nonce, pid, request.timeout()).await;
+    let result = follow(&data_dir, &nonce, pid, request.timeout(), FIRST_ANSWER).await;
     let _ = std::fs::remove_file(&status_file);
     let _ = std::fs::remove_file(handover::request_path(&data_dir, &nonce));
     let status = result?;
@@ -241,17 +245,53 @@ pub async fn run(config: Option<&Path>, opts: &Options) -> anyhow::Result<()> {
     }
 }
 
-/// Wait for the router's final answer to `nonce`, printing each phase.
+/// How long the router has to answer a request at all (its first status:
+/// started, refused or failed comes at once).
+const FIRST_ANSWER: Duration = Duration::from_secs(10);
+
+/// The owner the request file must be handed to, if any: a root `upgrade`
+/// (sudo) against a data directory another user owns writes a file that
+/// user's router cannot read.
+#[cfg(unix)]
+fn request_owner(euid: u32, data_owner: (u32, u32)) -> Option<(u32, u32)> {
+    (euid == 0 && data_owner.0 != 0).then_some(data_owner)
+}
+
+/// Make the request readable by the router (chown to the data directory's
+/// owner under sudo). Fails at once when that is not possible.
+#[cfg(unix)]
+fn give_request_to_router_user(data_dir: &Path, nonce: &str) -> anyhow::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let private = pill_router_core::layout::DataLayout::of(data_dir).private;
+    let meta = std::fs::metadata(&private)
+        .with_context(|| format!("reading the owner of {}", private.display()))?;
+    let euid = rustix::process::geteuid().as_raw();
+    let Some((uid, gid)) = request_owner(euid, (meta.uid(), meta.gid())) else {
+        return Ok(());
+    };
+    std::os::unix::fs::chown(handover::request_path(data_dir, nonce), Some(uid), Some(gid))
+        .with_context(|| {
+            format!(
+                "handing the upgrade request to user {uid}, who owns {}; run `pill-router upgrade` as that user",
+                private.display()
+            )
+        })
+}
+
+/// Wait for the router's final answer to `nonce`, printing each phase. No
+/// answer at all within `first_answer` fails at once.
 #[cfg(unix)]
 async fn follow(
     data_dir: &Path,
     nonce: &str,
     pid: u32,
     timeout: Duration,
+    first_answer: Duration,
 ) -> anyhow::Result<Status> {
     // The router's own timeout covers the new process; allow for its
     // rollback (stop the new process, take the lock back) on top.
-    let deadline = Instant::now() + timeout + handover::FOLLOW_GRACE;
+    let started = Instant::now();
+    let deadline = started + timeout + handover::FOLLOW_GRACE;
     let mut seen = None;
     let mut announced = false;
     loop {
@@ -294,6 +334,12 @@ async fn follow(
                 return Ok(s);
             }
             bail!("router {pid} exited during the upgrade");
+        }
+        if seen.is_none() && !announced && started.elapsed() > first_answer {
+            bail!(
+                "router {pid} did not take the upgrade request within {} s: it cannot read it (run `pill-router upgrade` as the user the router runs as) or it is older than this release (use `pill-router upgrade --hard`)",
+                first_answer.as_secs()
+            );
         }
         if Instant::now() > deadline {
             bail!(
@@ -474,6 +520,39 @@ mod tests {
         let _ = other.kill();
         let _ = other.wait();
         assert!(err.unwrap_err().contains("not pill-router"));
+    }
+
+    /// A sudo run hands the request to the data directory's owner; a run as
+    /// that owner (or as root over root's data) leaves it alone.
+    #[cfg(unix)]
+    #[test]
+    fn a_root_request_goes_to_the_router_user() {
+        assert_eq!(request_owner(0, (1000, 1000)), Some((1000, 1000)));
+        assert_eq!(request_owner(0, (0, 0)), None);
+        assert_eq!(request_owner(1000, (1000, 1000)), None);
+    }
+
+    /// A router that never picks the request up (it cannot read it, or is
+    /// too old) is reported after the first-answer window, not after the
+    /// whole timeout.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn no_first_answer_fails_fast() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("private")).unwrap();
+        let started = Instant::now();
+        let err = follow(
+            dir.path(),
+            "0123456789abcdef0123456789abcdef",
+            std::process::id(),
+            Duration::from_secs(3600),
+            Duration::from_millis(300),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("did not take the upgrade request"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 
     #[cfg(unix)]

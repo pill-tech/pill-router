@@ -1098,11 +1098,22 @@ impl crate::handover::Handover for SwapHooks<'_> {
         .await;
     }
 
-    async fn commit(&mut self, new_pid: u32) {
+    async fn commit(&mut self, new_pid: u32) -> Result<(), String> {
+        // The main PID moves first, and in a systemd service only once
+        // systemd confirmed it: otherwise the unit would stop with this
+        // process, the new one included.
+        if let Err(e) = crate::handover::hand_main_pid(new_pid).await {
+            if crate::handover::in_systemd_service() {
+                return Err(format!(
+                    "systemd did not confirm process {new_pid} as the service's main process ({e})"
+                ));
+            }
+            tracing::warn!(new_pid, error = %e, "upgrade: the notify socket did not confirm the new main process; going on (not a systemd service)");
+        }
         // From here on every response closes its connection, so clients
         // reconnect (to the new process) between requests, never mid-one.
         self.running.front.set_phase(ConnPhase::Draining);
-        crate::handover::hand_main_pid(new_pid).await;
+        Ok(())
     }
 
     async fn resume(&mut self, committed: bool, stopping: bool) {
@@ -1111,7 +1122,10 @@ impl crate::handover::Handover for SwapHooks<'_> {
         r.files.rewrite();
         if committed {
             r.front.set_phase(ConnPhase::Open);
-            crate::handover::hand_main_pid(std::process::id()).await;
+            let pid = std::process::id();
+            if let Err(e) = crate::handover::hand_main_pid(pid).await {
+                tracing::warn!(pid, error = %e, "upgrade: could not take the service's main process back");
+            }
         }
         if stopping {
             return;
@@ -1611,7 +1625,9 @@ fn serve_connection(
                 let mut res = tower::ServiceExt::oneshot(app, req.map(axum::body::Body::new))
                     .await
                     .unwrap_or_else(|e| match e {});
-                if *phase.borrow() != ConnPhase::Open {
+                // An informational answer (a WebSocket's 101 Switching
+                // Protocols) keeps its own `Connection` header.
+                if *phase.borrow() != ConnPhase::Open && !res.status().is_informational() {
                     if is_h2 {
                         goaway.notify_one();
                     } else {
@@ -1850,6 +1866,74 @@ mod tests {
     /// Linux only: more connections than the old 128 backlog all complete
     /// their handshake while nothing accepts them.
     #[cfg(target_os = "linux")]
+    /// Read from `conn` until `done` holds for what arrived.
+    async fn read_until(conn: &mut tokio::net::TcpStream, done: impl Fn(&str) -> bool) -> String {
+        use tokio::io::AsyncReadExt;
+        let mut got = Vec::new();
+        let mut buf = [0u8; 1024];
+        while !done(&String::from_utf8_lossy(&got)) {
+            let n = tokio::time::timeout(Duration::from_secs(5), conn.read(&mut buf))
+                .await
+                .expect("no answer")
+                .unwrap();
+            assert!(n > 0, "closed after {:?}", String::from_utf8_lossy(&got));
+            got.extend_from_slice(&buf[..n]);
+        }
+        String::from_utf8_lossy(&got).to_string()
+    }
+
+    /// While draining, every ordinary response closes its connection, but a
+    /// WebSocket handshake on a connection the old process already holds
+    /// still answers `101` with `Connection: upgrade` (a `close` there fails
+    /// the client's handshake).
+    #[tokio::test]
+    async fn a_websocket_upgrade_on_a_held_connection_survives_the_drain() {
+        use axum::extract::ws::WebSocketUpgrade;
+        use tokio::io::AsyncWriteExt;
+        let app = Router::new().route("/ok", get(|| async { "ok" })).route(
+            "/ws",
+            get(|ws: WebSocketUpgrade| async move { ws.on_upgrade(|_socket| async {}) }),
+        );
+        let listener = bind_listener("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut front = Front::new(listener, app);
+        front.accept();
+        // Two kept-alive connections, each with a request served.
+        let mut ws = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut plain = tokio::net::TcpStream::connect(addr).await.unwrap();
+        for c in [&mut ws, &mut plain] {
+            c.write_all(b"GET /ok HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+                .await
+                .unwrap();
+            let r = read_until(c, |s| s.contains("\r\n\r\nok")).await;
+            assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+            assert!(!r.to_ascii_lowercase().contains("connection: close"), "{r}");
+        }
+        front.set_phase(ConnPhase::Draining);
+
+        ws.write_all(
+            b"GET /ws HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let head = read_until(&mut ws, |s| s.contains("\r\n\r\n")).await;
+        let lower = head.to_ascii_lowercase();
+        assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+        assert!(lower.contains("connection: upgrade"), "{head}");
+        assert!(!lower.contains("close"), "{head}");
+        assert!(
+            lower.contains("sec-websocket-accept: s3pplmbitxaq9kygzzhzrbk+xoo="),
+            "{head}"
+        );
+
+        plain
+            .write_all(b"GET /ok HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .await
+            .unwrap();
+        let r = read_until(&mut plain, |s| s.contains("\r\n\r\nok")).await;
+        assert!(r.to_ascii_lowercase().contains("connection: close"), "{r}");
+    }
+
     #[tokio::test]
     async fn bind_listener_queues_more_than_128_pending_connections() {
         const N: usize = 200;
