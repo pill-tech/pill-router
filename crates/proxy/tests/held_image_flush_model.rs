@@ -542,6 +542,9 @@ enum ATok {
     AText,
     /// An assistant `thinking` block with no signature.
     AThinking,
+    /// An assistant text block with empty text (string content `""` when
+    /// split): no wire's assistant turn keeps it.
+    AEmptyText,
     /// A user message with no blocks.
     UEmpty,
     /// A user message with string content (a text block when unsplit).
@@ -556,6 +559,7 @@ const A_ALPHABET: &[ATok] = &[
     ATok::UText,
     ATok::AText,
     ATok::AThinking,
+    ATok::AEmptyText,
     ATok::UEmpty,
     ATok::UString,
 ];
@@ -570,6 +574,7 @@ const A_COMMITTED: &[ATok] = &[
     ATok::UText,
     ATok::AText,
     ATok::AThinking,
+    ATok::AEmptyText,
     ATok::UEmpty,
 ];
 
@@ -605,11 +610,19 @@ fn anthropic_messages(seq: &[ATok], split: bool, image_at: Option<usize>) -> Vec
                 "assistant",
                 Some(json!({"type": "thinking", "thinking": "t"})),
             ),
+            ATok::AEmptyText => ("assistant", Some(json!({"type": "text", "text": ""}))),
             ATok::UEmpty => ("user", None),
         };
-        if split && matches!(t, ATok::UString) {
-            msgs.push((role, json!("u")));
-            continue;
+        match t {
+            ATok::UString if split => {
+                msgs.push((role, json!("u")));
+                continue;
+            }
+            ATok::AEmptyText if split => {
+                msgs.push((role, json!("")));
+                continue;
+            }
+            _ => {}
         }
         let blocks = Value::Array(block.into_iter().collect());
         match msgs.last_mut() {

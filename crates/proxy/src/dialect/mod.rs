@@ -391,9 +391,9 @@ pub struct MediaShape {
     /// document, an image given by file id, or an Anthropic `image` with
     /// no `source`, anywhere: message content, a `tool_result` or the
     /// `system`; a Responses `input_image` with no non-blank string URL,
-    /// or an `input_file` with no non-blank string `file_data`, `file_url`
-    /// or `file_id`, wherever a Responses part is scanned): same-dialect
-    /// passthrough only.
+    /// or an `input_file` whose source the parser reads (the first present
+    /// of `file_data`, `file_url`, `file_id`) is blank or missing, wherever
+    /// a Responses part is scanned): same-dialect passthrough only.
     pub opaque: bool,
     /// The providers whose file ids the request holds: only an API
     /// provider that opted in (`file_ids`) and speaks their family takes
@@ -463,7 +463,7 @@ pub struct MediaShape {
     ///   ([`instruction_element`]); a `reasoning` item whose summary words
     ///   the parse does not read ([`has_unread_reasoning_summary`]: a
     ///   `summary` that is not an array or null, an element that is not an
-    ///   object, or an element's non-string `text`).
+    ///   object, or an element's non-null, non-string `text`).
     /// - chat: parts of any message's content with none
     ///   ([`is_uncanonical_chat_part`]: an unknown type, a non-string
     ///   `type`, and a `refusal` in a `tool`, `system` or `developer`
@@ -488,8 +488,9 @@ pub struct MediaShape {
     ///   message when it is an `assistant` one (a paused server-tool loop,
     ///   which only the API that issued it can resume), and a `document`
     ///   of a known source type whose payload (`data`, `url` or `file_id`)
-    ///   is present and not a string ([`has_unread_document_source`]), in
-    ///   a message, a `tool_result` or the `system`.
+    ///   is present, not null and not a string
+    ///   ([`has_unread_document_source`]), in a message, a `tool_result` or
+    ///   the `system`.
     /// - Every wire: a text part whose `text` is present and not a string
     ///   ([`has_unread_text`]), wherever a part is read by its `text`.
     ///
@@ -1843,9 +1844,9 @@ fn scan_responses_part(part: &Value, s: &mut MediaShape, nested: bool) {
     match str_at(part, "type") {
         Some("input_image") => {
             let url = url_of(part.get("image_url"));
-            if url.is_none() && str_at(part, "file_id").is_some() {
-                // An image by file id has no canonical form.
-                s.opaque = true;
+            if !has_words_str(url) && str_at(part, "file_id").is_some() {
+                // An image by file id has no canonical form, beside a blank
+                // URL too: a passthrough target reads the file id.
                 s.file_ids.insert(FileProvider::Openai);
             }
             // Nor has one with no non-blank URL: the parser would send an
@@ -1862,12 +1863,14 @@ fn scan_responses_part(part: &Value, s: &mut MediaShape, nested: bool) {
             let data = str_at(part, "file_data");
             let url = str_at(part, "file_url");
             let id = str_at(part, "file_id");
-            if data.is_none() && url.is_none() && id.is_some() {
+            if !has_words_str(data) && !has_words_str(url) && id.is_some() {
                 s.file_ids.insert(FileProvider::Openai);
             }
-            // A file with no usable source has no canonical form: the
-            // parser would send an empty URL.
-            s.opaque |= ![data, url, id].into_iter().any(has_words_str);
+            // The parser reads the first present of `file_data`, `file_url`
+            // and `file_id`: when that source is blank or missing, the file
+            // has no canonical form (the parser would send an empty URL,
+            // even beside a usable later source).
+            s.opaque |= !has_words_str(data.or(url).or(id));
             let kind = file_container_kind(data, &[str_at(part, "filename"), url]);
             s.add(kind, data, nested);
         }

@@ -3,12 +3,15 @@
 //! whose summary words the parser cannot read (F2) are passthrough only;
 //! the Anthropic writer sends no empty text block in an assistant turn
 //! (F3); a Responses `input_image` / `input_file` with no usable source is
-//! opaque (F4). Dialect-level tests on the public API, so they run
+//! opaque (F4), judged by the source the parser reads, so a blank field
+//! shadowing a usable one is opaque too, and pins the file id it holds. Dialect-level tests on the public API, so they run
 //! unchanged against the code before the change: each fails there, but
 //! the ones named guards, which pass on both.
 
 use pill_router_core::ApiDialect;
-use pill_router_proxy::canonical::{CanonMessage, CanonicalRequest, ContentPart, Role};
+use pill_router_proxy::canonical::{
+    CanonMessage, CanonicalRequest, ContentPart, FileProvider, Role,
+};
 use pill_router_proxy::dialect::{MediaShape, build_request, parse_request, scan_media};
 use serde_json::{Value, json};
 
@@ -329,4 +332,66 @@ fn guard_responses_images_and_files_with_a_source_are_unchanged() {
     );
     let got = scan_media(R, &body);
     assert!(!got.opaque && !got.file_ids.is_empty(), "{body}");
+}
+
+/// F4: the parser reads the first present of `file_data`, `file_url` and
+/// `file_id`, so a blank one shadows a usable later source: opaque. Before,
+/// any usable field cleared it, and the parser sent an empty URL.
+#[test]
+fn a_responses_input_file_whose_read_source_is_blank_is_opaque() {
+    let part =
+        json!({"type": "input_file", "file_data": "", "file_url": "https://example.com/a.pdf"});
+    assert_opaque(&responses_with(json!({"role": "user", "content": [part]})));
+}
+
+/// F4: a blank `file_url` beside a `file_id` is opaque, and the file id
+/// is pinned as one alone is. Before, neither.
+#[test]
+fn a_responses_input_file_with_a_blank_url_and_a_file_id_is_opaque_and_pinned() {
+    let part = json!({"type": "input_file", "file_url": "", "file_id": "file_1"});
+    let body = responses_with(json!({"role": "user", "content": [part]}));
+    assert_opaque(&body);
+    assert!(
+        scan_media(R, &body).file_ids.contains(FileProvider::Openai),
+        "{body}"
+    );
+}
+
+/// F4: an `input_image` with a blank URL beside a `file_id` pins the file
+/// id as one alone does. Before, it was opaque but unpinned.
+#[test]
+fn a_responses_input_image_with_a_blank_url_and_a_file_id_is_pinned() {
+    let part = json!({"type": "input_image", "image_url": "", "file_id": "file_1"});
+    let body = responses_with(json!({"role": "user", "content": [part]}));
+    assert_opaque(&body);
+    assert!(
+        scan_media(R, &body).file_ids.contains(FileProvider::Openai),
+        "{body}"
+    );
+}
+
+/// Guard: a file by URL is not opaque; a file by id alone is pinned (and
+/// not opaque, as before); an image by id alone is opaque and pinned.
+#[test]
+fn guard_responses_sources_read_first_are_unchanged() {
+    let body = responses_with(json!({"role": "user", "content": [
+        {"type": "input_file", "file_url": "https://example.com/a.pdf"}
+    ]}));
+    assert!(!scan_media(R, &body).opaque, "{body}");
+    let body = responses_with(json!({"role": "user", "content": [
+        {"type": "input_file", "file_id": "file_1"}
+    ]}));
+    let got = scan_media(R, &body);
+    assert!(
+        !got.opaque && got.file_ids.contains(FileProvider::Openai),
+        "{body}"
+    );
+    let body = responses_with(json!({"role": "user", "content": [
+        {"type": "input_image", "file_id": "file_1"}
+    ]}));
+    let got = scan_media(R, &body);
+    assert!(
+        got.opaque && got.file_ids.contains(FileProvider::Openai),
+        "{body}"
+    );
 }
