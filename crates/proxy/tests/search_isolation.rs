@@ -470,6 +470,8 @@ async fn api_search_never_answers_401_402_or_429() {
     assert_own_error(&body, "overloaded_error", API_MODEL);
     let wait = retry_after(&hd).expect("Retry-After");
     assert!((1..=12).contains(&wait), "{wait}");
+    assert_eq!(hd["x-pill-router-error"], "all_targets_failed", "{hd:?}");
+    assert!(hd.get("x-should-retry").is_none(), "{hd:?}");
     assert_eq!((a.search.count(), b.search.count()), (1, 1));
     // M4: only the search keys are locked; no breaker or model lock is shared
     // with `/v1/responses`.

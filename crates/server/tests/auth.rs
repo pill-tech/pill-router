@@ -402,6 +402,7 @@ async fn key_limits_answer_503_to_web_search_and_429_elsewhere() {
         .parse()
         .unwrap();
     assert!((1..=60).contains(&wait), "Retry-After {wait}");
+    assert_eq!(second.headers["x-pill-router-error"], "no_capacity");
     assert!(!second.text.contains(limited.expose()), "{}", second.text);
     let turn_r = send(
         &h.app,
@@ -436,6 +437,7 @@ async fn key_limits_answer_503_to_web_search_and_429_elsewhere() {
         r.text
     );
     assert!(r.headers.get("retry-after").is_none());
+    assert_eq!(r.headers["x-pill-router-error"], "no_capacity");
     assert!(!r.text.contains("1.25") && !r.text.contains(capped.expose()));
     let turn_r = send(&h.app, json_req("POST", "/v1/responses", turn, &hdr)).await;
     assert_eq!(turn_r.status, 429, "{}", turn_r.text);
