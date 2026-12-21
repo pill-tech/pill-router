@@ -139,7 +139,8 @@ jobs:
           shellcheck --version
           shellcheck -s sh install.sh docker/entrypoint.sh
           shellcheck scripts/render-homebrew-formula.sh scripts/test-packaging.sh scripts/test-docker.sh \
-            scripts/check-commit-identity.sh scripts/test-commit-identity.sh scripts/check-pipefail-readers.sh
+            scripts/check-commit-identity.sh scripts/test-commit-identity.sh scripts/check-pipefail-readers.sh \
+            scripts/test-systemd-hot-swap.sh
       - name: No early-exit readers under pipefail
         run: |
           scripts/check-pipefail-readers.sh --self-test

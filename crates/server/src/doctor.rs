@@ -449,7 +449,12 @@ pub fn run(config_path: Option<&Path>) -> Vec<Check> {
     out.push(vault_check(&data_dir, env_key, keychain));
 
     for provider in SubscriptionProvider::ALL {
-        let used = cfg.accounts.iter().any(|a| a.provider == provider);
+        // Only enabled accounts start a harness: a disabled one with a
+        // missing binary fails nothing (nor a hot swap's preflight).
+        let used = cfg
+            .accounts
+            .iter()
+            .any(|a| a.provider == provider && a.enabled);
         let bin = cfg.harness.binary_for(provider);
         match which(&bin.path) {
             Some(p) => out.push(check(
@@ -461,9 +466,9 @@ pub fn run(config_path: Option<&Path>) -> Vec<Check> {
                 &format!("harness:{provider}"),
                 !used,
                 if used {
-                    format!("`{}` not found but accounts use it", bin.path)
+                    format!("`{}` not found but enabled accounts use it", bin.path)
                 } else {
-                    format!("`{}` not found (no accounts use it)", bin.path)
+                    format!("`{}` not found (no enabled accounts use it)", bin.path)
                 },
             )),
         }
@@ -519,6 +524,40 @@ mod tests {
         .unwrap();
         let checks = run(Some(&cfg_path));
         assert!(checks.iter().any(|c| c.name == "config" && !c.ok));
+    }
+
+    /// A disabled account starts no harness, so its missing binary fails
+    /// nothing (it would otherwise block every hot swap's preflight).
+    #[test]
+    fn a_disabled_account_with_a_missing_harness_fails_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("c.toml");
+        let write = |enabled: bool| {
+            std::fs::write(
+                &cfg_path,
+                format!(
+                    "[server]\ndata_dir = {:?}\n[harness.binaries.codex]\npath = \"/nonexistent/pill-router-test-codex\"\n[[accounts]]\nid = \"c\"\nprovider = \"codex\"\nenabled = {enabled}\n",
+                    dir.path().join("data").display().to_string()
+                ),
+            )
+            .unwrap();
+        };
+        fn harness(checks: &[Check]) -> &Check {
+            checks
+                .iter()
+                .find(|c| c.detail.contains("pill-router-test-codex"))
+                .unwrap()
+        }
+        write(false);
+        let checks = run(Some(&cfg_path));
+        assert!(checks.iter().any(|c| c.name == "config" && c.ok));
+        let c = harness(&checks);
+        assert!(c.ok, "{c:?}");
+        assert!(c.detail.contains("no enabled accounts"), "{c:?}");
+        write(true);
+        let checks = run(Some(&cfg_path));
+        let c = harness(&checks);
+        assert!(!c.ok, "{c:?}");
     }
 
     const ROUTED: &str = r#"

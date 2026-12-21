@@ -153,7 +153,7 @@ impl Database {
     ) -> CoreResult<usize> {
         let plan_tier = plan_tier.and_then(sanitize_field);
         let heartbeat_after = Duration::seconds(QUOTA_HISTORY_HEARTBEAT_SECS);
-        self.tx(|tx| {
+        self.tx_immediate(|tx| {
             let mut written = 0;
             let mut last = tx.prepare_cached(&format!(
                 "SELECT {QUOTA_COLS} FROM quota_history

@@ -1096,7 +1096,7 @@ impl HealthMonitor {
     }
 
     /// Evaluate every `[health] interval_secs` until `stop` turns true.
-    pub fn spawn(self: Arc<Self>, mut stop: watch::Receiver<bool>) {
+    pub fn spawn(self: Arc<Self>, mut stop: watch::Receiver<bool>) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
             loop {
                 self.tick().await;
@@ -1110,7 +1110,7 @@ impl HealthMonitor {
                     }
                 }
             }
-        });
+        })
     }
 
     /// Whether a probe of the account is running now.
