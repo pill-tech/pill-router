@@ -3192,7 +3192,11 @@ async fn chat_and_anthropic_system_images_never_reach_a_translation() {
     // No passthrough target: the 400 naming the image.
     let (chat_url, chat) = mock(chat_reply(), 0).await;
     let (anth_url, anth) = mock(anthropic_reply(), 0).await;
-    let e = env(ALL_ROUTE, &[("anth", "anthropic_messages", &anth_url, "")], "");
+    let e = env(
+        ALL_ROUTE,
+        &[("anth", "anthropic_messages", &anth_url, "")],
+        "",
+    );
     for role in ["system", "developer"] {
         let (st, _, b) = e.h.post("/v1/chat/completions", chat_body(role)).await;
         assert_unsupported(st, &body_json(&b), "image input");
@@ -3201,7 +3205,10 @@ async fn chat_and_anthropic_system_images_never_reach_a_translation() {
     let (st, _, b) = e2.h.post("/v1/messages", anth_body).await;
     let body = body_json(&b);
     assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
-    assert_eq!(body["error"]["code"], "unsupported_input_modality", "{body}");
+    assert_eq!(
+        body["error"]["code"], "unsupported_input_modality",
+        "{body}"
+    );
     assert_eq!(
         body["error"]["message"],
         format!("model {MODEL} cannot take image input on this route"),
@@ -3246,7 +3253,11 @@ async fn unknown_flattened_parts_are_named_by_the_clients_wire() {
     ]);
     let (st, _, b) = h.post("/v1/chat/completions", chat_body.clone()).await;
     assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
-    assert_eq!(chat.last_body()["messages"], chat_body["messages"], "verbatim");
+    assert_eq!(
+        chat.last_body()["messages"],
+        chat_body["messages"],
+        "verbatim"
+    );
     assert_eq!((anth.count(), chat.count()), (0, 1));
     let h = api_route(&[
         ("chat", "openai_chat", &chat_url, ""),
@@ -3263,7 +3274,11 @@ async fn unknown_flattened_parts_are_named_by_the_clients_wire() {
 
     let (chat_url, chat) = mock(chat_reply(), 0).await;
     let (anth_url, anth) = mock(anthropic_reply(), 0).await;
-    let e = env(ALL_ROUTE, &[("anth", "anthropic_messages", &anth_url, "")], "");
+    let e = env(
+        ALL_ROUTE,
+        &[("anth", "anthropic_messages", &anth_url, "")],
+        "",
+    );
     for stream in [false, true] {
         let mut sent = chat_body.clone();
         sent["stream"] = json!(stream);
@@ -3288,8 +3303,8 @@ async fn unknown_flattened_parts_are_named_by_the_clients_wire() {
     }
     let rows = errors(&e2.h);
     assert!(
-        rows.iter().any(|r| r.message
-            == "no target of this route can take Anthropic-only content parts"),
+        rows.iter()
+            .any(|r| r.message == "no target of this route can take Anthropic-only content parts"),
         "{rows:?}"
     );
 }

@@ -27,7 +27,6 @@ fn anthropic(block: Value) -> Value {
     ]}]})
 }
 
-
 /// An image's base64.
 const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAE=";
 const PNG2: &str = "iVBORw0KGgoAAAANSUhEUgAAAAI=";
@@ -76,13 +75,11 @@ fn last_blocks(built: &Value) -> Vec<Value> {
 /// image]`. Before, the image was dropped with no mark.
 #[test]
 fn responses_tool_output_images_are_lifted_after_the_tool_results() {
-        use ApiDialect::{
+    use ApiDialect::{
         AnthropicMessages as A, GeminiNative as G, OpenaiChat as C, OpenaiResponses as R,
     };
     let image = |d: &str| json!({"type": "input_image", "image_url": png_url(d)});
-    let call = |id: &str| {
-        json!({"type": "function_call", "call_id": id, "name": "view_image", "arguments": "{}"})
-    };
+    let call = |id: &str| json!({"type": "function_call", "call_id": id, "name": "view_image", "arguments": "{}"});
     let body = json!({"model": "m", "input": [
         {"role": "user", "content": "look"},
         call("c1"),
@@ -109,7 +106,11 @@ fn responses_tool_output_images_are_lifted_after_the_tool_results() {
         json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": PNG}}),
         "{built}"
     );
-    assert_eq!(blocks[2], json!({"type": "text", "text": "next"}), "{built}");
+    assert_eq!(
+        blocks[2],
+        json!({"type": "text", "text": "next"}),
+        "{built}"
+    );
     let built = build_request(C, &req, "m").unwrap();
     let msgs = built["messages"].as_array().unwrap();
     let n = msgs.len();
@@ -203,7 +204,7 @@ fn responses_tool_output_images_are_lifted_after_the_tool_results() {
 /// builds. Before, it was dropped with no mark.
 #[test]
 fn chat_tool_images_are_lifted_after_the_tool_messages() {
-        use ApiDialect::{AnthropicMessages as A, OpenaiChat as C, OpenaiResponses as R};
+    use ApiDialect::{AnthropicMessages as A, OpenaiChat as C, OpenaiResponses as R};
     let body = json!({"model": "m", "messages": [
         {"role": "user", "content": "look"},
         {"role": "assistant", "content": null, "tool_calls": [
@@ -232,7 +233,11 @@ fn chat_tool_images_are_lifted_after_the_tool_messages() {
         .iter()
         .map(|b| b["type"].as_str().unwrap().to_string())
         .collect();
-    assert_eq!(kinds, ["tool_result", "tool_result", "image", "text"], "{built}");
+    assert_eq!(
+        kinds,
+        ["tool_result", "tool_result", "image", "text"],
+        "{built}"
+    );
     assert_eq!(last_blocks(&built)[2]["source"]["data"], PNG, "{built}");
     let built = build_request(R, &req, "m").unwrap();
     let input = built["input"].as_array().unwrap();
@@ -265,7 +270,7 @@ fn chat_tool_images_are_lifted_after_the_tool_messages() {
 /// source is not lifted (opaque). Before, the image was dropped.
 #[test]
 fn anthropic_tool_result_images_are_lifted_after_the_run() {
-        use ApiDialect::{AnthropicMessages as A, OpenaiChat as C};
+    use ApiDialect::{AnthropicMessages as A, OpenaiChat as C};
     let b64 = json!({"type": "image",
         "source": {"type": "base64", "media_type": "image/png", "data": PNG}});
     let url = json!({"type": "image", "source": {"type": "url", "url": "https://x/a.png"}});
@@ -329,7 +334,7 @@ fn anthropic_tool_result_images_are_lifted_after_the_run() {
 /// only, since the canonical system is text only. Still image media.
 #[test]
 fn chat_and_anthropic_system_images_are_passthrough_only() {
-        use ApiDialect::{AnthropicMessages as A, OpenaiChat as C};
+    use ApiDialect::{AnthropicMessages as A, OpenaiChat as C};
     let image = ModalitySet::of(&[Modality::Image]);
     let mut rows = Vec::new();
     for role in ["system", "developer"] {
@@ -357,8 +362,11 @@ fn chat_and_anthropic_system_images_are_passthrough_only() {
         assert_eq!(req.system.as_deref(), Some("be brief"), "{body}");
     }
     // A user image is not marked.
-    let got = scan_media(C, &chat(json!({"type": "image_url",
-        "image_url": {"url": png_url(PNG)}})));
+    let got = scan_media(
+        C,
+        &chat(json!({"type": "image_url",
+        "image_url": {"url": png_url(PNG)}})),
+    );
     assert!(!got.system_images && !got.passthrough_only());
 }
 
@@ -371,7 +379,7 @@ fn chat_and_anthropic_system_images_are_passthrough_only() {
 /// user content is out of scope.
 #[test]
 fn unknown_flattened_parts_are_passthrough_only() {
-        use ApiDialect::{AnthropicMessages as A, OpenaiChat as C};
+    use ApiDialect::{AnthropicMessages as A, OpenaiChat as C};
     let calls = json!({"role": "assistant", "content": null, "tool_calls": [
         {"id": "t1", "type": "function", "function": {"name": "f", "arguments": "{}"}}]});
     let chat_at = |role: &str, content: Value| {
@@ -402,7 +410,10 @@ fn unknown_flattened_parts_are_passthrough_only() {
             json!({"type": 7, "text": "x"}),
             json!({"type": ["text"], "text": "x"}),
         ] {
-            marked.push((C, chat_at(role, json!([{"type": "text", "text": "a"}, part]))));
+            marked.push((
+                C,
+                chat_at(role, json!([{"type": "text", "text": "a"}, part])),
+            ));
         }
         for content in [
             json!("plain"),
@@ -463,7 +474,7 @@ fn unknown_flattened_parts_are_passthrough_only() {
 /// dropped it whole.
 #[test]
 fn non_string_instructions_are_leading_developer_content() {
-        use ApiDialect::OpenaiResponses as R;
+    use ApiDialect::OpenaiResponses as R;
     let with = |instructions: Value| {
         json!({"model": "m", "instructions": instructions, "input": [
             {"role": "developer", "content": "from input"},
@@ -486,7 +497,10 @@ fn non_string_instructions_are_leading_developer_content() {
     // An object: one element.
     for (obj, want) in [
         (json!({"type": "input_text", "text": "X"}), "X"),
-        (json!({"type": "message", "role": "developer", "content": "Y"}), "Y"),
+        (
+            json!({"type": "message", "role": "developer", "content": "Y"}),
+            "Y",
+        ),
     ] {
         let body = with(obj);
         let req = parse_request(R, &body).unwrap();

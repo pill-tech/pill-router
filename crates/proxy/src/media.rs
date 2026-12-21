@@ -1153,14 +1153,21 @@ target = { kind = "api_provider_pool", providers = ["anth", "anth-inline", "chat
                 "api:chat",
                 "Responses-only input items",
             ),
-            (ApiDialect::OpenaiChat, "api:anth", "Chat-only content parts"),
+            (
+                ApiDialect::OpenaiChat,
+                "api:anth",
+                "Chat-only content parts",
+            ),
             (
                 ApiDialect::AnthropicMessages,
                 "api:chat",
                 "Anthropic-only content parts",
             ),
         ] {
-            assert!(!can_carry(&cfg, None, "m", client, key, &wire), "{client:?}");
+            assert!(
+                !can_carry(&cfg, None, "m", client, key, &wire),
+                "{client:?}"
+            );
             let got = uncarried(&cfg, None, "m", client, [key], &wire);
             assert_eq!(got, Uncarried::WireItems(noun), "{client:?}");
             assert_eq!(got.describe(), noun);

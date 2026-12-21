@@ -307,7 +307,8 @@ fn sweep_from(first: Tok, alphabet: &[Tok], max_len: usize) -> Counts {
                     };
                     c.lift_invalid[w] += 1;
                     if c.examples.len() < 8 {
-                        c.examples.push(format!("{seq:?} image in output {pos}: {err}"));
+                        c.examples
+                            .push(format!("{seq:?} image in output {pos}: {err}"));
                     }
                 }
             }
