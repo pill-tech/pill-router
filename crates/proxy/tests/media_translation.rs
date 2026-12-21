@@ -2927,3 +2927,102 @@ async fn uncanonical_tools_skip_a_harness() {
     assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
     assert_eq!(e.backend.calls("acp"), 1);
 }
+
+/// Tool definitions with no canonical form whose only taker on the
+/// client's wire can never serve (a Responses provider disabled, or paused
+/// by a $0 cap): the 400 names the tools, never an empty kind list (`media
+/// input`), and the row says the same.
+#[tokio::test]
+async fn uncanonical_tools_whose_taker_is_out_of_service_name_the_tools() {
+    let (chat_url, chat) = mock(chat_reply(), 0).await;
+    let (resp_url, resp) = mock(responses_reply(), 0).await;
+    for more in ["enabled = false", "daily_cap_usd = 0.0"] {
+        let e = env(
+            ALL_ROUTE,
+            &[
+                ("chat", "openai_chat", &chat_url, ""),
+                ("resp", "openai_responses", &resp_url, more),
+            ],
+            "",
+        );
+        let sent = codex_tools_request(responses_input(false));
+        let (st, _, b) = e.h.post("/v1/responses", sent).await;
+        assert_unsupported(st, &body_json(&b), "Responses-only tools");
+        assert_eq!(e.backend.calls("acp"), 0, "{more}");
+        assert_no_side_effects(&e);
+        let rows = errors(&e.h);
+        assert_eq!(rows.len(), 1, "{more}: {rows:?}");
+        assert_eq!(rows[0].kind, "unsupported_input_modality", "{more}");
+        assert_eq!(
+            rows[0].message, "no target of this route can take Responses-only tools",
+            "{more}"
+        );
+    }
+    assert_eq!(chat.count(), 0);
+    assert_eq!(resp.count(), 0);
+}
+
+/// A compaction body (`/v1/responses/compact`, scanned like a turn) with
+/// Codex CLI's `custom` tools on a route with no target on the Responses
+/// wire: the media 400 naming the tools, before any decline or upstream
+/// call.
+#[tokio::test]
+async fn compaction_with_uncanonical_tools_off_the_responses_wire_is_a_400() {
+    let (chat_url, chat) = mock(chat_reply(), 0).await;
+    let e = env(ALL_ROUTE, &[("chat", "openai_chat", &chat_url, "")], "");
+    let sent = codex_tools_request(responses_input(false));
+    let (st, _, b) = e.h.post("/v1/responses/compact", sent).await;
+    assert_unsupported(st, &body_json(&b), "Responses-only tools");
+    assert_eq!(chat.count(), 0);
+    assert_eq!(e.backend.calls("acp"), 0);
+    assert_no_side_effects(&e);
+    let rows = errors(&e.h);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].kind, "unsupported_input_modality", "{rows:?}");
+}
+
+/// Tool definitions with no canonical form whose only taker on the
+/// client's wire is locked for now: a 503 that calls them media, with the
+/// locked target's time as its `Retry-After`.
+#[tokio::test]
+async fn uncanonical_tools_whose_taker_is_locked_are_a_media_503() {
+    let (chat_url, chat) = mock(chat_reply(), 0).await;
+    let (resp_url, resp) = mock(responses_reply(), 0).await;
+    let e = env(
+        ALL_ROUTE,
+        &[
+            ("chat", "openai_chat", &chat_url, ""),
+            ("resp", "openai_responses", &resp_url, ""),
+        ],
+        "",
+    );
+    let now = e.h.router.now();
+    e.h.router.locks().observe_rejection(
+        "api:resp",
+        pill_router_core::routing::LockKind::Transient,
+        now,
+        now + chrono::Duration::seconds(30),
+        "test lock",
+    );
+    let sent = codex_tools_request(responses_input(false));
+    let (st, hd, b) = e.h.post("/v1/responses", sent).await;
+    let body = body_json(&b);
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(
+        body["error"]["message"],
+        format!(
+            "no capacity for `{MODEL}` with this request's media: every target that can \
+             take it is exhausted or locked for now"
+        ),
+        "{body}"
+    );
+    let secs: u64 = hd
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse().ok())
+        .unwrap_or_else(|| panic!("no Retry-After: {hd:?}"));
+    assert!((1..=30).contains(&secs), "{secs}");
+    assert_eq!(chat.count(), 0);
+    assert_eq!(resp.count(), 0);
+    assert_eq!(e.backend.calls("acp"), 0);
+}

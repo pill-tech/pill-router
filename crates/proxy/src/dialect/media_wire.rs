@@ -1373,6 +1373,8 @@ mod tests {
             Some(json!("required")),
             Some(json!(null)),
             Some(json!({"type": "function", "name": "f"})),
+            // The chat shape the parser reads too.
+            Some(json!({"type": "function", "function": {"name": "f"}})),
         ] {
             let mut body = json!({"model": "m", "input": "q", "tools": [func]});
             if let Some(c) = &choice {
@@ -1383,6 +1385,18 @@ mod tests {
             assert!(!got.wire_tools && got.is_empty(), "{body}");
         }
         assert!(!scan_media(R, &json!({"model": "m", "input": "q", "tools": []})).wire_tools);
+        assert!(!scan_media(R, &json!({"model": "m", "input": "q", "tools": null})).wire_tools);
+        // A `tools` that is neither an array nor null: marked by
+        // default-deny (the parse reads nothing of it).
+        for tools in [
+            json!({"type": "custom", "name": "exec"}),
+            json!("exec"),
+            json!(7),
+        ] {
+            let body = json!({"model": "m", "input": "q", "tools": tools});
+            marked(&scan_media(R, &body), &body);
+            assert!(parse_request(R, &body).unwrap().tools.is_empty(), "{body}");
+        }
         // A choice with no canonical form, whatever the tools.
         for choice in [
             json!({"type": "allowed_tools", "mode": "auto",
@@ -1391,6 +1405,8 @@ mod tests {
             json!({"type": "web_search"}),
             json!({"type": "mcp", "server_label": "s"}),
             json!({"type": "function"}),
+            json!({"type": "function", "function": {}}),
+            json!({"type": "function", "function": {"name": 7}}),
             json!("x"),
             json!(7),
         ] {

@@ -490,7 +490,22 @@ pub(crate) fn uncarried(
         if let Some(r) = responses_only {
             return r;
         }
+        // Tool definitions with no canonical form whose taker on the
+        // client's wire is out of service (disabled, paused by a $0 cap,
+        // refusing the model; it stays in `keys`): the tools are what the
+        // route cannot take now, never an empty kind list. (Input items
+        // with no canonical form were named above.)
+        if media.wire_tools {
+            return Uncarried::WireTools;
+        }
         return Uncarried::Kinds(need);
+    }
+    if media.wire_tools && need.is_empty() {
+        return if media.wire_items {
+            Uncarried::WireItemsAndTools
+        } else {
+            Uncarried::WireTools
+        };
     }
     Uncarried::Kinds(if lacked.is_empty() { need } else { lacked })
 }
@@ -1329,6 +1344,24 @@ target = { kind = "api_provider_pool", providers = ["anth", "chat"] }
             Uncarried::WireTools
         );
         assert_eq!(Uncarried::WireTools.describe(), "Responses-only tools");
+        // A taker on the client's wire that can never serve (here
+        // disabled) still leaves the tools named, never an empty kind list.
+        let off = format!(
+            "{toml}\n[[api_providers]]\nid = \"resp-off\"\ndialect = \"openai_responses\"\nbase_url = \"http://127.0.0.1:9\"\nenabled = false\n"
+        );
+        let off = RouterConfig::parse(&off).unwrap();
+        assert_eq!(
+            uncarried(&off, None, "m", r, ["api:chat", "api:resp-off"], &wt),
+            Uncarried::WireTools
+        );
+        assert_eq!(
+            uncarried(&cfg, None, "m", r, ["api:chat", "api:resp"], &wt),
+            Uncarried::WireTools
+        );
+        assert_eq!(
+            uncarried(&cfg, None, "m", r, Vec::<&str>::new(), &wt),
+            Uncarried::WireTools
+        );
         let both = MediaShape {
             wire_items: true,
             ..wt

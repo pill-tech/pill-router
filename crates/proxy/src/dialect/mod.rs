@@ -509,7 +509,11 @@ pub fn scan_media(client: ApiDialect, body: &Value) -> MediaShape {
                 scan_prompt_variables(prompt, &mut s);
             }
             s.state = s.state_items || has_state_ref(|k| body.get(k));
-            s.wire_tools = arr(body.get("tools")).any(is_uncanonical_tool)
+            // A `tools` that is neither an array nor null holds nothing the
+            // parser reads: default-deny marks it too.
+            let tools = body.get("tools").filter(|t| !t.is_null());
+            s.wire_tools = tools.is_some_and(|t| !t.is_array())
+                || arr(tools).any(is_uncanonical_tool)
                 || body
                     .get("tool_choice")
                     .is_some_and(is_uncanonical_tool_choice);
@@ -923,8 +927,10 @@ pub(crate) fn is_uncanonical_tool(tool: &Value) -> bool {
 
 /// Whether a Responses request's `tool_choice` has no canonical form: a
 /// default-deny allow-list, as [`is_uncanonical_tool`]. The strings
-/// `auto`, `none` and `required`, null, and `{"type": "function", "name":
-/// <string>}` have one; every other value is one: `allowed_tools` (the
+/// `auto`, `none` and `required`, null, and a function choice naming its
+/// tool by a string, `{"type": "function", "name": <string>}` or the chat
+/// shape `{"type": "function", "function": {"name": <string>}}` (both read
+/// by the parser), have one; every other value is one: `allowed_tools` (the
 /// parser would widen it to `auto`), `custom`, `mcp` and the hosted tool
 /// types, an unknown string, a function choice with no string `name`, and
 /// any other JSON value. The other test [`scan_media`] marks
@@ -934,7 +940,10 @@ pub(crate) fn is_uncanonical_tool_choice(choice: &Value) -> bool {
         Value::Null => false,
         Value::String(s) => !matches!(s.as_str(), "auto" | "none" | "required"),
         Value::Object(_) => {
-            !(str_at(choice, "type") == Some("function") && str_at(choice, "name").is_some())
+            let named = str_at(choice, "name")
+                .or_else(|| choice.get("function").and_then(|f| str_at(f, "name")))
+                .is_some();
+            !(str_at(choice, "type") == Some("function") && named)
         }
         _ => true,
     }

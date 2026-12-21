@@ -234,6 +234,9 @@ env_key = "PILL_ROUTER_API_KEY"
 wire_api = "responses"
 ```
 
+Codex's own tools reach only a Codex account signed in with HTTP OAuth or an OpenAI Responses API
+provider on the model's route; a route with neither answers `400` `unsupported_input_modality`.
+
 Codex reads the key from the variable named in `env_key` and needs it set, even when the data
 plane is open:
 
