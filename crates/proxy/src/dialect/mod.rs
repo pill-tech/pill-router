@@ -210,11 +210,12 @@ pub fn build_request(
 
 /// A same-origin Anthropic `tools`: the client's value with each object
 /// entry's own top-level `defer_loading` removed, every other key as sent
-/// (one nested deeper, such as in an `input_schema`, is kept). The rebuild flattens a `tool_result`'s content to text
-/// ([`flatten_text`]), which drops the `tool_reference` blocks a
-/// client-side tool search returns, so a deferred tool would never load;
-/// declared up front, every tool is there from the first turn, as a
-/// translation's are. A value that is not an array is sent as is.
+/// (one nested deeper, such as in an `input_schema`, is kept). The
+/// rebuild flattens a `tool_result`'s content to text ([`flatten_text`]),
+/// which drops the `tool_reference` blocks a client-side tool search
+/// returns, so a deferred tool would never load; declared up front,
+/// every tool is there from the first turn, as a translation's are. A
+/// value that is not an array is sent as is.
 fn without_defer_loading(tools: &Value) -> Value {
     let mut out = tools.clone();
     for t in out.as_array_mut().into_iter().flatten() {
@@ -1240,23 +1241,22 @@ pub(crate) fn is_uncanonical_chat_tool(tool: &Value) -> bool {
 
 /// Whether a chat request's `tool_choice` has no canonical form: a
 /// default-deny allow-list, as [`is_uncanonical_tool`]. Null, the strings
-/// `auto`, `none` and `required`, and a function choice naming its tool by
-/// a string, `{"type": "function", "function": {"name": <string>}}`, have
+/// `auto`, `none` and `required`, and a `{"type": "function"}` choice whose
+/// name the parser reads ([`openai_choice_name`]: `function.name`, else a
+/// top-level `name`) is a string, `{"type": "function", "function":
+/// {"name": <string>}}` or `{"type": "function", "name": <string>}`, have
 /// one ([`tool_choice_from_openai`] reads them); every other value is one:
 /// `allowed_tools` (the parser would widen it to `auto`), `custom`, any
-/// other type, an unknown string, a function choice with no string `name`
-/// (or one given as the Responses shape's top-level `name`), and any other
-/// JSON value. Another test [`scan_media`] marks [`MediaShape::wire_tools`]
-/// by for a chat client.
+/// other type or none, an unknown string, a function choice whose name the
+/// parser reads is not a string, and any other JSON value. Another test
+/// [`scan_media`] marks [`MediaShape::wire_tools`] by for a chat client.
 pub(crate) fn is_uncanonical_chat_tool_choice(choice: &Value) -> bool {
     match choice {
         Value::Null => false,
         Value::String(s) => !matches!(s.as_str(), "auto" | "none" | "required"),
         Value::Object(_) => {
-            let named = choice
-                .get("function")
-                .is_some_and(|f| f.is_object() && str_at(f, "name").is_some());
-            !(str_at(choice, "type") == Some("function") && named)
+            !(str_at(choice, "type") == Some("function")
+                && openai_choice_name(choice).is_some_and(Value::is_string))
         }
         _ => true,
     }
@@ -2026,6 +2026,17 @@ pub(crate) fn thinking_budget(t: &Value) -> Option<u64> {
 }
 
 /// Canonical tool_choice is Anthropic-shaped: `{type: auto|any|tool|none, name?}`.
+/// The name an OpenAI function `tool_choice` object gives its tool, in the
+/// order [`tool_choice_from_openai`] reads it: `function.name` (the chat
+/// shape) first, else a top-level `name` (the Responses shape). Any JSON
+/// value; the caller decides what a non-string one means.
+pub(crate) fn openai_choice_name(choice: &Value) -> Option<&Value> {
+    choice
+        .get("function")
+        .and_then(|f| f.get("name"))
+        .or_else(|| choice.get("name"))
+}
+
 pub(crate) fn tool_choice_from_openai(v: &Value) -> Value {
     match v {
         Value::String(s) => match s.as_str() {
@@ -2033,12 +2044,8 @@ pub(crate) fn tool_choice_from_openai(v: &Value) -> Value {
             "none" => json!({"type": "none"}),
             _ => json!({"type": "auto"}),
         },
-        Value::Object(o) => {
-            let name = o
-                .get("function")
-                .and_then(|f| f.get("name"))
-                .or_else(|| o.get("name"))
-                .and_then(Value::as_str);
+        Value::Object(_) => {
+            let name = openai_choice_name(v).and_then(Value::as_str);
             match name {
                 Some(n) => json!({"type": "tool", "name": n}),
                 None => json!({"type": "auto"}),

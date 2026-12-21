@@ -4095,10 +4095,11 @@ async fn anthropic_items_and_tools_off_the_anthropic_wire_name_both() {
 /// `tool_reference` naming it is in history, and the rebuild flattens the
 /// `ToolSearch` `tool_result` to its text, which drops that reference. So
 /// the rebuild sends the tool declared up front, each tool's own
-/// `defer_loading` removed and every other key as sent; a passthrough Anthropic provider
-/// gets the body verbatim, reference and `defer_loading` included. Before,
-/// the rebuild sent `defer_loading: true` with no reference to load it, so
-/// the discovered tool never loaded.
+/// `defer_loading` removed and every other key as sent; a passthrough
+/// Anthropic provider gets the body verbatim, reference and
+/// `defer_loading` included. Before, the rebuild sent `defer_loading:
+/// true` with no reference to load it, so the discovered tool never
+/// loaded.
 #[tokio::test]
 async fn an_anthropic_rebuild_declares_deferred_tools_up_front() {
     let deferred = json!({"name": "mcp__ex__fetch", "description": "Fetch a page.",

@@ -3266,6 +3266,7 @@ target = { kind = "subscription_pool", provider = "antigravity" }
     fn chat_uncanonical_tools_are_marked() {
         use crate::dialect::{
             MediaShape, is_uncanonical_chat_tool, is_uncanonical_chat_tool_choice, scan_media,
+            tool_choice_from_openai,
         };
         let c = ApiDialect::OpenaiChat;
         let marked = |got: &MediaShape, at: &Value| {
@@ -3325,11 +3326,22 @@ target = { kind = "subscription_pool", provider = "antigravity" }
             Some(json!("none")),
             Some(json!("required")),
             Some(json!({"type": "function", "function": {"name": "f"}})),
+            // The Responses shape, which the parser reads too, and both
+            // (the parser reads `function.name` first).
+            Some(json!({"type": "function", "name": "f"})),
+            Some(json!({"type": "function", "function": {"name": "f"}, "name": "g"})),
         ] {
             let mut body = json!({"model": "m", "messages": msgs, "tools": tools});
             if let Some(ch) = &choice {
                 assert!(!is_uncanonical_chat_tool_choice(ch), "{ch}");
                 body["tool_choice"] = ch.clone();
+                // Every function choice allowed is one the parser names.
+                if ch.is_object() {
+                    let want = json!({"type": "tool", "name": "f"});
+                    assert_eq!(tool_choice_from_openai(ch), want, "{ch}");
+                    let req = parse_request(c, &body).unwrap();
+                    assert_eq!(req.tool_choice, Some(want), "{body}");
+                }
             }
             unmarked(&body);
             // The parse keeps every one of them.
@@ -3349,9 +3361,13 @@ target = { kind = "subscription_pool", provider = "antigravity" }
             json!({"type": "function", "function": {}}),
             json!({"type": "function", "function": {"name": 7}}),
             json!({"type": "function", "function": "f"}),
-            // The Responses shape and a type-less one: not the chat form.
-            json!({"type": "function", "name": "f"}),
+            // The name the parser reads first is not a string (it would
+            // widen the choice to `auto`, never read `name`).
+            json!({"type": "function", "function": {"name": 7}, "name": "f"}),
+            json!({"type": "function", "name": 7}),
+            // A type-less choice: not `{"type": "function"}`.
             json!({"function": {"name": "f"}}),
+            json!({"name": "f"}),
             json!("x"),
             json!("any"),
             json!(7),
