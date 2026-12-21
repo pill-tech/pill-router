@@ -68,6 +68,26 @@ pub(crate) fn passes_through(cfg: &RouterConfig, client: ApiDialect, key: &str) 
     }
 }
 
+/// Whether target `key`'s upstream wire is the client's: the arms of
+/// [`passes_through`] without its `inline_remote_images` exclusion (that
+/// rewrite rebuilds the body, but on the client's wire, so a same-origin
+/// build keeps every field the client sent in `extra`). An API provider
+/// speaking `client`'s dialect, or an HTTP OAuth account whose wire is
+/// `client`'s; ACP harnesses never are. The rule for Responses tool
+/// definitions with no canonical form ([`MediaShape::wire_tools`]).
+pub(crate) fn same_wire(cfg: &RouterConfig, client: ApiDialect, key: &str) -> bool {
+    if let Some(id) = key.strip_prefix("acct:") {
+        cfg.account(id).is_some_and(|a| {
+            crate::oauth::http_oauth_allowed(a).is_ok()
+                && crate::oauth::oauth_dialect(a.provider) == Some(client)
+        })
+    } else if let Some(id) = key.strip_prefix("api:") {
+        cfg.api_provider(id).is_some_and(|p| p.dialect == client)
+    } else {
+        false
+    }
+}
+
 /// The prompt capabilities account `id`'s harness last advertised (none
 /// until one initialized, or with no board).
 fn caps_of(caps: Option<&PromptCapsBoard>, id: &str) -> Option<PromptCaps> {
@@ -209,7 +229,8 @@ pub(crate) fn reasoning_ids_ok(
 /// same-dialect passthrough (ruling W2-R2); file ids only per
 /// [`file_ids_ok`]; a stored prompt or conversation state only per
 /// [`responses_only_ok`]; a reasoning item by `id` only per
-/// [`reasoning_ids_ok`]. Plan-time skips, `may_serve`, the `Retry-After`
+/// [`reasoning_ids_ok`]; Responses tool definitions with no canonical form
+/// only on the client's wire ([`same_wire`]). Plan-time skips, `may_serve`, the `Retry-After`
 /// logic, the 400 and the capabilities all read this one rule.
 pub fn can_carry(
     cfg: &RouterConfig,
@@ -230,11 +251,13 @@ pub fn can_carry(
         && file_ids_ok(cfg, key, media.file_ids)
         && responses_only_ok(cfg, key, media)
         && reasoning_ids_ok(cfg, client, key, media)
+        && (!media.wire_tools || same_wire(cfg, client, key))
 }
 
 /// Whether an HTTP OAuth account's ACP harness could take the request's
 /// media (the Claude Code terse-429 fallback): no file ids, no
-/// passthrough-only part, and every kind verified for the harness
+/// passthrough-only part, no Responses tool definition with no canonical
+/// form ([`MediaShape::wire_tools`]), and every kind verified for the harness
 /// transport and allowed by the capabilities it advertised (unknown caps:
 /// none beyond text and images). A reasoning item by `id`
 /// ([`MediaShape::reasoning_ids`]) never stops it: the harness gets it as
@@ -260,6 +283,7 @@ pub(crate) fn harness_can_take(
     media.file_ids.is_empty()
         && !media.responses_only()
         && !media.passthrough_only()
+        && !media.wire_tools
         && media.kinds.media().is_subset_of(v.intersect(wire))
 }
 
@@ -277,6 +301,14 @@ fn named_kind(missing: MediaSet) -> &'static str {
 /// What the 400 calls input items with no canonical form
 /// ([`MediaShape::wire_items`]).
 pub(crate) const WIRE_ITEMS_NOUN: &str = "Responses-only input items";
+
+/// What the 400 calls tool definitions with no canonical form
+/// ([`MediaShape::wire_tools`]).
+pub(crate) const WIRE_TOOLS_NOUN: &str = "Responses-only tools";
+
+/// What the 400 calls both ([`MediaShape::wire_items`] and
+/// [`MediaShape::wire_tools`]).
+pub(crate) const WIRE_ITEMS_AND_TOOLS_NOUN: &str = "Responses-only input items and tools";
 
 /// Whether some target of `keys` refuses the request's reasoning item by
 /// `id` ([`MediaShape::reasoning_ids`], per [`reasoning_ids_ok`]): only
@@ -304,6 +336,12 @@ pub(crate) enum Uncarried {
     /// The kinds are taken, but no target passes the request's input items
     /// with no canonical form through ([`MediaShape::wire_items`]).
     WireItems,
+    /// The kinds are taken, but no target on the client's wire would get
+    /// the request's tool definitions with no canonical form
+    /// ([`MediaShape::wire_tools`]).
+    WireTools,
+    /// [`Self::WireItems`] and [`Self::WireTools`] both.
+    WireItemsAndTools,
     /// No target keeps the stored prompt and/or conversation state
     /// ([`responses_only_ok`]; named by
     /// [`MediaShape::responses_only_noun`]), or the request has no media
@@ -317,6 +355,8 @@ impl Uncarried {
             Uncarried::Kinds(k) => format!("{} input", k.names().join(", ")),
             Uncarried::FileRefs => "file references".into(),
             Uncarried::WireItems => WIRE_ITEMS_NOUN.into(),
+            Uncarried::WireTools => WIRE_TOOLS_NOUN.into(),
+            Uncarried::WireItemsAndTools => WIRE_ITEMS_AND_TOOLS_NOUN.into(),
             Uncarried::ResponsesOnly(what) => (*what).into(),
         }
     }
@@ -335,6 +375,8 @@ pub(crate) fn unsupported_modality_response(
         Uncarried::Kinds(k) => format!("{} input", named_kind(k)),
         Uncarried::FileRefs => "file references".into(),
         Uncarried::WireItems => WIRE_ITEMS_NOUN.into(),
+        Uncarried::WireTools => WIRE_TOOLS_NOUN.into(),
+        Uncarried::WireItemsAndTools => WIRE_ITEMS_AND_TOOLS_NOUN.into(),
         Uncarried::ResponsesOnly(what) => what.into(),
     };
     json_response(
@@ -361,7 +403,14 @@ pub(crate) fn unsupported_modality_response(
 /// conversation state when some target refuses it,
 /// [`reasoning_ids_refused`]) is named before any kind, and so are they
 /// with no media kind at all. Input items with no canonical form
-/// ([`MediaShape::wire_items`]) are named where an opaque part is.
+/// ([`MediaShape::wire_items`]) are named where an opaque part is, and so
+/// are tool definitions with none ([`MediaShape::wire_tools`]) when no
+/// target that takes every kind is on the client's wire ([`same_wire`]),
+/// both together as one noun. Tool definitions with none are also named
+/// when their taker on the client's wire is out of service (disabled,
+/// paused by a $0 cap, refusing the model) where the kinds would
+/// otherwise be named, and when the request has no media kind and no
+/// target takes every kind: never an empty kind list.
 pub(crate) fn uncarried(
     cfg: &RouterConfig,
     caps: Option<&PromptCapsBoard>,
@@ -399,6 +448,7 @@ pub(crate) fn uncarried(
     let mut lacked = ModalitySet::EMPTY;
     let mut all_kinds = false;
     let mut pinned = false;
+    let mut wire_tools_taken = false;
     for k in keys {
         let k = k.as_ref();
         let e = effective(cfg, caps, model, client, k);
@@ -407,6 +457,7 @@ pub(crate) fn uncarried(
         if need.is_subset_of(e) && keeps(k) {
             all_kinds = true;
             pinned |= file_ids_ok(cfg, k, media.file_ids);
+            wire_tools_taken |= same_wire(cfg, client, k);
         }
     }
     let missing = need.minus(taken);
@@ -424,8 +475,12 @@ pub(crate) fn uncarried(
         if !structural.is_empty() {
             return Uncarried::Kinds(structural);
         }
-        if media.wire_items {
-            return Uncarried::WireItems;
+        let wire_tools = media.wire_tools && !wire_tools_taken;
+        match (media.wire_items, wire_tools) {
+            (true, true) => return Uncarried::WireItemsAndTools,
+            (true, false) => return Uncarried::WireItems,
+            (false, true) => return Uncarried::WireTools,
+            (false, false) => {}
         }
         if media.opaque {
             return Uncarried::Kinds(MediaSet::EMPTY.with(pill_router_core::Modality::File));
@@ -439,7 +494,22 @@ pub(crate) fn uncarried(
         if let Some(r) = responses_only {
             return r;
         }
+        // Tool definitions with no canonical form whose taker on the
+        // client's wire is out of service (disabled, paused by a $0 cap,
+        // refusing the model; it stays in `keys`): the tools are what the
+        // route cannot take now, never an empty kind list. (Input items
+        // with no canonical form were named above.)
+        if media.wire_tools {
+            return Uncarried::WireTools;
+        }
         return Uncarried::Kinds(need);
+    }
+    if media.wire_tools && need.is_empty() {
+        return if media.wire_items {
+            Uncarried::WireItemsAndTools
+        } else {
+            Uncarried::WireTools
+        };
     }
     Uncarried::Kinds(if lacked.is_empty() { need } else { lacked })
 }
@@ -1226,6 +1296,110 @@ target = { kind = "api_provider_pool", providers = ["anth", "chat"] }
         assert_eq!(
             uncarried(&cfg, None, "m", a, ["api:anth", "api:chat"], &audio),
             Uncarried::Kinds(ModalitySet::of(&[Modality::Audio]))
+        );
+    }
+
+    /// Responses tool definitions with no canonical form
+    /// ([`MediaShape::wire_tools`]) reach a target only on the client's
+    /// wire: a Responses API provider in passthrough or whose rewrite
+    /// rebuilds the body (`inline_remote_images`: a same-origin build sends
+    /// `tools` and `tool_choice` verbatim), and Codex HTTP OAuth. Never a
+    /// translation (chat, Anthropic, Gemini) and never an ACP harness.
+    #[test]
+    fn wire_tools_reach_a_target_on_the_clients_wire_only() {
+        let toml = format!(
+            "{CFG}\n[[api_providers]]\nid = \"gem\"\ndialect = \"gemini_native\"\nbase_url = \"http://127.0.0.1:9\"\n"
+        );
+        let cfg = RouterConfig::parse(&toml).unwrap();
+        let r = ApiDialect::OpenaiResponses;
+        let wt = MediaShape {
+            wire_tools: true,
+            ..MediaShape::default()
+        };
+        assert!(!wt.is_empty() && !wt.passthrough_only() && !wt.responses_only());
+        for key in ["api:resp", "api:resp-inline", "acct:cx-oauth"] {
+            assert!(same_wire(&cfg, r, key), "{key}");
+            assert!(can_carry(&cfg, None, "m", r, key, &wt), "{key}");
+        }
+        assert!(!passes_through(&cfg, r, "api:resp-inline"));
+        for key in [
+            "api:chat",
+            "api:anth",
+            "api:anth-inline",
+            "api:gem",
+            "acct:cc-oauth",
+            "acct:cc-acp",
+            "acct:ag",
+            "api:nope",
+        ] {
+            assert!(!same_wire(&cfg, r, key), "{key}");
+            assert!(!can_carry(&cfg, None, "m", r, key, &wt), "{key}");
+        }
+        // No harness takes them, whatever its account.
+        for id in ["cc-oauth", "cc-acp"] {
+            let acct = cfg.account(id).unwrap();
+            assert!(!harness_can_take(&cfg, None, "m", acct, &wt), "{id}");
+        }
+        // A Codex account without HTTP OAuth (the default) is served by
+        // its harness: off the client's wire, so it never takes them.
+        let cx_acp = format!("{toml}\n[[accounts]]\nid = \"cx-acp\"\nprovider = \"codex\"\n");
+        let cx_acp = RouterConfig::parse(&cx_acp).unwrap();
+        let acct = cx_acp.account("cx-acp").unwrap();
+        assert!(crate::oauth::http_oauth_allowed(acct).is_err());
+        assert!(!same_wire(&cx_acp, r, "acct:cx-acp"));
+        assert!(!can_carry(&cx_acp, None, "m", r, "acct:cx-acp", &wt));
+        assert!(!harness_can_take(&cx_acp, None, "m", acct, &wt));
+        assert!(can_carry(&cx_acp, None, "m", r, "acct:cx-oauth", &wt));
+        // The 400 names them where no target on the client's wire takes
+        // every kind, and with input items with no canonical form too, as
+        // one noun.
+        assert_eq!(
+            uncarried(&cfg, None, "m", r, ["api:chat", "acct:cc-acp"], &wt),
+            Uncarried::WireTools
+        );
+        assert_eq!(Uncarried::WireTools.describe(), "Responses-only tools");
+        // A taker on the client's wire that can never serve (here
+        // disabled) still leaves the tools named, never an empty kind list.
+        let off = format!(
+            "{toml}\n[[api_providers]]\nid = \"resp-off\"\ndialect = \"openai_responses\"\nbase_url = \"http://127.0.0.1:9\"\nenabled = false\n"
+        );
+        let off = RouterConfig::parse(&off).unwrap();
+        assert_eq!(
+            uncarried(&off, None, "m", r, ["api:chat", "api:resp-off"], &wt),
+            Uncarried::WireTools
+        );
+        assert_eq!(
+            uncarried(&cfg, None, "m", r, ["api:chat", "api:resp"], &wt),
+            Uncarried::WireTools
+        );
+        assert_eq!(
+            uncarried(&cfg, None, "m", r, Vec::<&str>::new(), &wt),
+            Uncarried::WireTools
+        );
+        let both = MediaShape {
+            wire_items: true,
+            ..wt
+        };
+        assert_eq!(
+            uncarried(&cfg, None, "m", r, ["api:chat", "api:resp-inline"], &both),
+            Uncarried::WireItems
+        );
+        assert_eq!(
+            uncarried(&cfg, None, "m", r, ["api:chat", "api:anth"], &both),
+            Uncarried::WireItemsAndTools
+        );
+        assert_eq!(
+            Uncarried::WireItemsAndTools.describe(),
+            "Responses-only input items and tools"
+        );
+        // A kind no target takes is named first.
+        let video = MediaShape {
+            kinds: ModalitySet::of(&[Modality::Video]),
+            ..wt
+        };
+        assert_eq!(
+            uncarried(&cfg, None, "m", r, ["api:chat"], &video),
+            Uncarried::Kinds(ModalitySet::of(&[Modality::Video]))
         );
     }
 }

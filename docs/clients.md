@@ -55,7 +55,7 @@ not). While a target that can run them is only out for now (locked, used up, or 
 spend cap until it rolls over), the answer is a `503` instead (**When no target can serve**
 below says when it says not to retry). For a coding CLI over `/v1/*`, give the model an API
 provider tier, or turn on **HTTP OAuth** (`http_oauth_enabled = true`) for a Claude Code or Codex
-account. A Claude Code account added by
+account (Codex's own tools need more: see **Codex · Models** below). A Claude Code account added by
 sign-in starts with it on, unless the sign-in passes `http_oauth_enabled: false`. Antigravity and
 Muse are ACP-only: use them in tool-using sessions through `pill-router acp-stdio`.
 
@@ -254,6 +254,9 @@ base_url = "http://127.0.0.1:8317/v1"
 env_key = "PILL_ROUTER_API_KEY"
 wire_api = "responses"
 ```
+
+Codex's own tools reach only a Codex account signed in with HTTP OAuth or an OpenAI Responses API
+provider on the model's route; a route with neither answers `400` `unsupported_input_modality`.
 
 Codex reads the key from the variable named in `env_key` and needs it set, even when the data
 plane is open:

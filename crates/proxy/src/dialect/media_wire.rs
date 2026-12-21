@@ -921,6 +921,7 @@ mod tests {
                 reasoning_ids: false,
                 wire_items: false,
                 system_images: false,
+                wire_tools: false,
             }
         );
         assert!(got.passthrough_only() && !got.is_empty());
@@ -1308,6 +1309,125 @@ mod tests {
             })
             .expect("a tool result");
         assert!(!result.contains("I can't"), "{result}");
+    }
+
+    /// Responses tool definitions with no canonical form (a default-deny
+    /// allow-list: only a `function` tool with a string `name` has one)
+    /// and a `tool_choice` with none (only `auto`, `none`, `required`,
+    /// null and a named function choice have one) mark
+    /// [`MediaShape::wire_tools`]: neither passthrough only nor state, but
+    /// media all the same. The parser keeps function tools only, so a
+    /// translation would serve the request with none of them.
+    #[test]
+    fn responses_uncanonical_tools_are_marked() {
+        use crate::dialect::{
+            MediaShape, is_uncanonical_tool, is_uncanonical_tool_choice, scan_media,
+        };
+        use ApiDialect::{OpenaiChat as C, OpenaiResponses as R};
+        let marked = |got: &MediaShape, at: &Value| {
+            assert!(got.wire_tools, "{at}");
+            assert!(!got.passthrough_only() && !got.state, "{at}");
+            assert!(!got.responses_only() && !got.is_empty(), "{at}");
+            assert!(!got.wire_items && got.kinds.media().is_empty(), "{at}");
+        };
+        let func = json!({"type": "function", "name": "f", "parameters": {"type": "object"}});
+        for tool in [
+            json!({"type": "custom", "name": "exec", "description": "Run a shell command."}),
+            json!({"type": "custom", "name": "apply_patch",
+                   "format": {"type": "grammar", "syntax": "lark", "definition": "x"}}),
+            json!({"type": "web_search"}),
+            json!({"type": "web_search_preview"}),
+            json!({"type": "web_search_preview_2025_03_11"}),
+            json!({"type": "local_shell"}),
+            json!({"type": "shell"}),
+            json!({"type": "apply_patch"}),
+            json!({"type": "mcp", "server_label": "s", "server_url": "https://x/mcp"}),
+            json!({"type": "image_generation"}),
+            json!({"type": "file_search", "vector_store_ids": ["vs_1"]}),
+            json!({"type": "code_interpreter", "container": {"type": "auto"}}),
+            json!({"type": "computer_use_preview", "display_width": 1024,
+                   "display_height": 768, "environment": "browser"}),
+            // Any future type, a non-string or missing `type`, an entry
+            // that is not an object, a function with no string name.
+            json!({"type": "future_tool"}),
+            json!({"type": 7, "name": "f"}),
+            json!({"name": "f"}),
+            json!(7),
+            json!("function"),
+            json!({"type": "function"}),
+            json!({"type": "function", "name": 7}),
+        ] {
+            assert!(is_uncanonical_tool(&tool), "{tool}");
+            let body = json!({"model": "m", "input": "q", "tools": [func, tool]});
+            marked(&scan_media(R, &body), &body);
+            // A chat body with the same keys means nothing.
+            let chat = json!({"model": "m", "messages": [], "tools": [tool]});
+            assert!(!scan_media(C, &chat).wire_tools, "{chat}");
+        }
+        // Function tools only, with each canonical choice: no mark.
+        assert!(!is_uncanonical_tool(&func));
+        for choice in [
+            None,
+            Some(json!("auto")),
+            Some(json!("none")),
+            Some(json!("required")),
+            Some(json!(null)),
+            Some(json!({"type": "function", "name": "f"})),
+            // The chat shape the parser reads too.
+            Some(json!({"type": "function", "function": {"name": "f"}})),
+        ] {
+            let mut body = json!({"model": "m", "input": "q", "tools": [func]});
+            if let Some(c) = &choice {
+                assert!(!is_uncanonical_tool_choice(c), "{c}");
+                body["tool_choice"] = c.clone();
+            }
+            let got = scan_media(R, &body);
+            assert!(!got.wire_tools && got.is_empty(), "{body}");
+        }
+        assert!(!scan_media(R, &json!({"model": "m", "input": "q", "tools": []})).wire_tools);
+        assert!(!scan_media(R, &json!({"model": "m", "input": "q", "tools": null})).wire_tools);
+        // A `tools` that is neither an array nor null: marked by
+        // default-deny (the parse reads nothing of it).
+        for tools in [
+            json!({"type": "custom", "name": "exec"}),
+            json!("exec"),
+            json!(7),
+        ] {
+            let body = json!({"model": "m", "input": "q", "tools": tools});
+            marked(&scan_media(R, &body), &body);
+            assert!(parse_request(R, &body).unwrap().tools.is_empty(), "{body}");
+        }
+        // A choice with no canonical form, whatever the tools.
+        for choice in [
+            json!({"type": "allowed_tools", "mode": "auto",
+                   "tools": [{"type": "function", "name": "f"}]}),
+            json!({"type": "custom", "name": "exec"}),
+            json!({"type": "web_search"}),
+            json!({"type": "mcp", "server_label": "s"}),
+            json!({"type": "function"}),
+            json!({"type": "function", "function": {}}),
+            json!({"type": "function", "function": {"name": 7}}),
+            json!("x"),
+            json!(7),
+        ] {
+            assert!(is_uncanonical_tool_choice(&choice), "{choice}");
+            let body = json!({"model": "m", "input": "q", "tools": [func], "tool_choice": choice});
+            marked(&scan_media(R, &body), &body);
+            let chat = json!({"model": "m", "messages": [], "tool_choice": choice});
+            assert!(!scan_media(C, &chat).wire_tools, "{chat}");
+        }
+        // Codex CLI's request shape: `custom` tools.
+        let codex = json!({"model": "m", "stream": true, "instructions": "You are a coding agent.",
+            "input": [{"type": "message", "role": "user",
+                "content": [{"type": "input_text", "text": "list the files"}]}],
+            "tools": [
+                {"type": "custom", "name": "exec", "description": "Run a shell command."},
+                {"type": "custom", "name": "apply_patch", "description": "Apply a patch."}
+            ],
+            "tool_choice": "auto", "parallel_tool_calls": false});
+        marked(&scan_media(R, &codex), &codex);
+        // Why: the parse keeps none of them.
+        assert!(parse_request(R, &codex).unwrap().tools.is_empty());
     }
 
     /// An `image_generation_call` with its `result` (the router's output,

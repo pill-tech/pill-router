@@ -164,7 +164,11 @@ pub fn build_request(
                 // A same-origin Responses build sends what passthrough
                 // would: the client's `reasoning` as sent, whole (the
                 // builder knows only its `effort`), ...
-                (ApiDialect::OpenaiResponses, "reasoning") => {
+                // ... and its `tools` and `tool_choice` as sent (the
+                // builder writes canonical function tools only, which
+                // drops `strict` and every other tool type, and re-maps
+                // the choice; [`MediaShape::wire_tools`]), ...
+                (ApiDialect::OpenaiResponses, "reasoning" | "tools" | "tool_choice") => {
                     obj.insert(k.clone(), val.clone());
                 }
                 // ... and its `include`, with any entry the builder asked
@@ -371,6 +375,18 @@ pub struct MediaShape {
     /// state is pointed at): a passthrough Codex HTTP OAuth account takes
     /// them too.
     pub wire_items: bool,
+    /// Responses `tools` entries or a `tool_choice` with no canonical form
+    /// ([`is_uncanonical_tool`], [`is_uncanonical_tool_choice`]: a
+    /// `custom` tool, a hosted one such as `web_search` or `mcp`,
+    /// `allowed_tools`, ...). The parser keeps function tools only, so a
+    /// translation would serve the request with none of them. Unlike
+    /// [`Self::wire_items`] they are not passthrough only: a same-origin
+    /// Responses rebuild sends the client's `tools` and `tool_choice`
+    /// verbatim ([`build_request`]), so any target whose upstream wire is
+    /// the client's takes them ([`crate::media::same_wire`]), an
+    /// `inline_remote_images` Responses API provider included. A
+    /// translation and every ACP harness never do. Not conversation state.
+    pub wire_tools: bool,
 }
 
 /// The pre-W2 name of [`MediaShape`].
@@ -378,8 +394,9 @@ pub type MediaScan = MediaShape;
 
 impl MediaShape {
     /// Whether the request carries any media at all (a file id, an opaque
-    /// part, a stored prompt, conversation state, a reasoning item by `id`
-    /// or an input item with no canonical form counts).
+    /// part, a stored prompt, conversation state, a reasoning item by `id`,
+    /// an input item with no canonical form or a tool definition with none
+    /// counts).
     pub fn is_empty(&self) -> bool {
         self.kinds.media().is_empty()
             && !self.opaque
@@ -387,6 +404,7 @@ impl MediaShape {
             && !self.responses_only()
             && !self.reasoning_ids
             && !self.wire_items
+            && !self.wire_tools
     }
 
     /// Whether the request holds a field only the Responses wire has a
@@ -491,6 +509,14 @@ pub fn scan_media(client: ApiDialect, body: &Value) -> MediaShape {
                 scan_prompt_variables(prompt, &mut s);
             }
             s.state = s.state_items || has_state_ref(|k| body.get(k));
+            // A `tools` that is neither an array nor null holds nothing the
+            // parser reads: default-deny marks it too.
+            let tools = body.get("tools").filter(|t| !t.is_null());
+            s.wire_tools = tools.is_some_and(|t| !t.is_array())
+                || arr(tools).any(is_uncanonical_tool)
+                || body
+                    .get("tool_choice")
+                    .is_some_and(is_uncanonical_tool_choice);
         }
         ApiDialect::GeminiNative => {
             let contents = arr(body.get("contents")).chain(
@@ -882,6 +908,45 @@ pub(crate) fn is_uncanonical_output_part(part: &Value) -> bool {
         t.as_str(),
         Some("input_text" | "output_text" | "text" | "input_image" | "input_file" | "input_audio")
     )
+}
+
+/// Whether entry `tool` of a Responses request's `tools` array has no
+/// canonical form: a default-deny allow-list, as [`is_uncanonical_item`].
+/// Only a `{"type": "function"}` entry with a string `name` has one (the
+/// parser's [`crate::canonical::CanonTool`]); every other entry is one: a
+/// `custom` tool (freeform or grammar, such as `apply_patch` or `exec`),
+/// the hosted `web_search` / `web_search_preview*`, `local_shell`,
+/// `shell`, `apply_patch`, `mcp`, `image_generation`, `file_search`,
+/// `code_interpreter` and `computer_use_preview`, any future type, a
+/// non-string or missing `type`, an entry that is not an object, and a
+/// `function` with no string `name`. The parser drops them; the one test
+/// [`scan_media`] marks [`MediaShape::wire_tools`] by.
+pub(crate) fn is_uncanonical_tool(tool: &Value) -> bool {
+    !(str_at(tool, "type") == Some("function") && str_at(tool, "name").is_some())
+}
+
+/// Whether a Responses request's `tool_choice` has no canonical form: a
+/// default-deny allow-list, as [`is_uncanonical_tool`]. The strings
+/// `auto`, `none` and `required`, null, and a function choice naming its
+/// tool by a string, `{"type": "function", "name": <string>}` or the chat
+/// shape `{"type": "function", "function": {"name": <string>}}` (both read
+/// by the parser), have one; every other value is one: `allowed_tools` (the
+/// parser would widen it to `auto`), `custom`, `mcp` and the hosted tool
+/// types, an unknown string, a function choice with no string `name`, and
+/// any other JSON value. The other test [`scan_media`] marks
+/// [`MediaShape::wire_tools`] by.
+pub(crate) fn is_uncanonical_tool_choice(choice: &Value) -> bool {
+    match choice {
+        Value::Null => false,
+        Value::String(s) => !matches!(s.as_str(), "auto" | "none" | "required"),
+        Value::Object(_) => {
+            let named = str_at(choice, "name")
+                .or_else(|| choice.get("function").and_then(|f| str_at(f, "name")))
+                .is_some();
+            !(str_at(choice, "type") == Some("function") && named)
+        }
+        _ => true,
+    }
 }
 
 /// Whether Responses input item `item` is a `reasoning` item with an `id`
@@ -1445,6 +1510,71 @@ mod tests {
         let body = json!({"model": "m", "input": "q", "include": ["a", "b"]});
         let v = build_request(r, &parse_request(r, &body).unwrap(), "up").unwrap();
         assert_eq!(v["include"], json!(["a", "b"]));
+    }
+
+    /// A same-origin Responses rebuild sends the client's `tools` and
+    /// `tool_choice` byte for byte: a function tool's `strict`, a `custom`
+    /// tool and a hosted one, and an `allowed_tools` choice (the builder
+    /// knew function tools only and widened that choice to `auto`). A key
+    /// the client did not send stays absent. The canonical parse is
+    /// unchanged (its function tools only).
+    #[test]
+    fn a_responses_rebuild_sends_the_clients_tools_verbatim() {
+        let r = ApiDialect::OpenaiResponses;
+        let tools = json!([
+            {"type": "function", "name": "f", "description": "d", "strict": true,
+             "parameters": {"type": "object", "properties": {}, "additionalProperties": false}},
+            {"type": "custom", "name": "apply_patch", "description": "Apply a patch.",
+             "format": {"type": "grammar", "syntax": "lark", "definition": "start: /.+/"}},
+            {"type": "web_search"}
+        ]);
+        let choice = json!({"type": "allowed_tools", "mode": "required",
+            "tools": [{"type": "function", "name": "f"}, {"type": "custom", "name": "apply_patch"}]});
+        let body = json!({"model": "m", "input": "q", "tools": tools, "tool_choice": choice});
+        let req = parse_request(r, &body).unwrap();
+        assert_eq!(req.tools.len(), 1);
+        assert_eq!(req.tools[0].name, "f");
+        let v = build_request(r, &req, "up").unwrap();
+        assert_eq!(v["tools"], tools, "{v}");
+        assert_eq!(v["tool_choice"], choice, "{v}");
+        // A custom choice is not re-mapped to a function one.
+        let choice = json!({"type": "custom", "name": "apply_patch"});
+        let body = json!({"model": "m", "input": "q", "tools": tools, "tool_choice": choice});
+        let v = build_request(r, &parse_request(r, &body).unwrap(), "up").unwrap();
+        assert_eq!(v["tool_choice"], choice, "{v}");
+        // Neither key sent: neither built.
+        let body = json!({"model": "m", "input": "q"});
+        let v = build_request(r, &parse_request(r, &body).unwrap(), "up").unwrap();
+        assert!(
+            v.get("tools").is_none() && v.get("tool_choice").is_none(),
+            "{v}"
+        );
+        // The same request built for another wire gets the canonical
+        // function tool only (the router never plans one: the mark).
+        let body = json!({"model": "m", "input": "q", "tools": tools});
+        let req = parse_request(r, &body).unwrap();
+        let v = build_request(ApiDialect::OpenaiChat, &req, "up").unwrap();
+        assert_eq!(v["tools"].as_array().map(Vec::len), Some(1), "{v}");
+        assert_eq!(v["tools"][0]["function"]["name"], "f", "{v}");
+    }
+
+    /// Coverage: a chat client's tools built for the Responses wire are the
+    /// builder's canonical function tools and mapped choice, as before
+    /// (nothing of the client's `extra` crosses wires).
+    #[test]
+    fn a_chat_to_responses_tools_build_is_unchanged() {
+        let body = json!({"model": "m", "messages": [{"role": "user", "content": "q"}],
+            "tools": [{"type": "function", "function": {"name": "f", "description": "d",
+                "strict": true, "parameters": {"type": "object"}}}],
+            "tool_choice": {"type": "function", "function": {"name": "f"}}});
+        let req = parse_request(ApiDialect::OpenaiChat, &body).unwrap();
+        let v = build_request(ApiDialect::OpenaiResponses, &req, "up").unwrap();
+        assert_eq!(
+            v["tools"],
+            json!([{"type": "function", "name": "f", "description": "d",
+                "parameters": {"type": "object"}}])
+        );
+        assert_eq!(v["tool_choice"], json!({"type": "function", "name": "f"}));
     }
 
     /// A build for the Responses wire from another client wire is what it

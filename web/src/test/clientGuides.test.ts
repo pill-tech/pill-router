@@ -2,6 +2,7 @@ import { describe, expect, test } from "vitest"
 import {
   API_KEY_PLACEHOLDER,
   CLIENT_ORDER,
+  CODEX_TOOLS_NOTE,
   FALLBACK_MODEL,
   MCP_TOKEN_PLACEHOLDER,
   NODE_PLACEHOLDER,
@@ -122,10 +123,18 @@ describe("every client, every auth state", () => {
       for (const transport of ["http", "stdio"] as McpTransport[]) states.push({ api, mcp, transport })
 
   test("coding CLIs note that HTTP tool calls need an API tier or HTTP OAuth", () => {
-    for (const id of ["claude", "codex", "opencode", "pi"] as const) {
+    for (const id of ["claude", "opencode", "pi"] as const) {
       expect(group(buildGuide(id, ctx()), "Models")!.note, id).toBe(TOOLS_NOTE)
     }
     expect(TOOLS_NOTE).toContainEqual({ to: "/accounts", text: "HTTP OAuth" })
+  })
+
+  test("Codex notes that its own tools need a Responses API tier or Codex HTTP OAuth", () => {
+    expect(group(buildGuide("codex", ctx()), "Models")!.note).toBe(CODEX_TOOLS_NOTE)
+    expect(CODEX_TOOLS_NOTE).toContainEqual({ to: "/accounts", text: "HTTP OAuth" })
+    const text = CODEX_TOOLS_NOTE.map((p) => (typeof p === "string" ? p : p.text)).join("")
+    expect(text).toBe("Codex's own tools need an OpenAI Responses API tier, or HTTP OAuth on a Codex account.")
+    expect(text).not.toMatch(/Claude Code|ACP|SSE/)
   })
 
   test("builds the eight guides in tab order", () => {
