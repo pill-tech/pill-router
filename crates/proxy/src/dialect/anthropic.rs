@@ -722,7 +722,8 @@ pub(crate) fn normalize_passthrough_thinking(body: &mut Value, upstream_model: &
         return false;
     };
     let budget = t.get("budget_tokens").and_then(Value::as_u64);
-    match t.get("type").and_then(Value::as_str) {
+    let ty = t.get("type").and_then(Value::as_str).map(str::to_string);
+    match ty.as_deref() {
         Some("adaptive") => match t.as_object_mut() {
             Some(a) => a.shift_remove("budget_tokens").is_some(),
             None => false,

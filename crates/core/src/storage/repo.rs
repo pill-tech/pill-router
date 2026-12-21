@@ -1006,23 +1006,22 @@ impl Database {
     }
 
     pub fn get_signature(&self, family: &str, key: &str) -> CoreResult<Option<String>> {
-        Ok(self.get_signature_from(family, key)?.map(|(sig, _)| sig))
+        Ok(self.get_signature_from(family, key)?.map(|r| r.signature))
     }
 
     /// The stored signature and its `(target, model)` origin, when recorded.
-    pub fn get_signature_from(
-        &self,
-        family: &str,
-        key: &str,
-    ) -> CoreResult<Option<(String, Option<(String, String)>)>> {
+    pub fn get_signature_from(&self, family: &str, key: &str) -> CoreResult<Option<SignatureRow>> {
         self.with(|c| {
             c.query_row(
                 "SELECT signature, origin_target, origin_model FROM thought_signatures WHERE family=?1 AND sig_key=?2",
                 params![family, key],
                 |r| {
-                    let t: Option<String> = r.get(1)?;
-                    let m: Option<String> = r.get(2)?;
-                    Ok((r.get(0)?, t.zip(m)))
+                    Ok(SignatureRow {
+                        family: family.to_string(),
+                        signature: r.get(0)?,
+                        origin_target: r.get(1)?,
+                        origin_model: r.get(2)?,
+                    })
                 },
             )
             .optional()

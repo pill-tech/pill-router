@@ -48,6 +48,9 @@ pub struct SignatureOrigin {
     pub model: String,
 }
 
+/// A signature and, when recorded, where it was produced.
+pub type SignedOrigin = (String, Option<SignatureOrigin>);
+
 /// A stored signature and, when known, where it was produced.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Entry {
@@ -195,7 +198,7 @@ impl ThoughtSignatureStore {
         ns: SignatureNamespace,
         target_model: &str,
         content_key: &str,
-    ) -> CoreResult<Option<(String, Option<SignatureOrigin>)>> {
+    ) -> CoreResult<Option<SignedOrigin>> {
         let family = ModelFamily::classify(target_model);
         if family == ModelFamily::Other {
             return Ok(None);
@@ -210,9 +213,12 @@ impl ThoughtSignatureStore {
         }
         if ns == SignatureNamespace::Captured
             && let Some(db) = &self.db
-            && let Some((sig, origin)) = db.get_signature_from(family.as_str(), content_key)?
+            && let Some(row) = db.get_signature_from(family.as_str(), content_key)?
         {
-            let origin = origin.map(|(target, model)| SignatureOrigin { target, model });
+            let origin = row
+                .origin_pair()
+                .map(|(target, model)| SignatureOrigin { target, model });
+            let sig = row.signature;
             self.lru.lock().put(k, Entry::new(&sig, origin.as_ref()));
             return Ok(Some((sig, origin)));
         }

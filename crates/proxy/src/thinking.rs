@@ -13,7 +13,7 @@
 //! [`SignatureOrigin`]); anything else is stripped.
 
 use pill_router_core::signatures::{
-    SignatureNamespace, SignatureOrigin, ThoughtSignatureStore, signature_key,
+    SignatureNamespace, SignatureOrigin, SignedOrigin, ThoughtSignatureStore, signature_key,
 };
 use pill_router_core::{ApiDialect, ModelFamily, SubscriptionProvider};
 use serde_json::Value;
@@ -77,7 +77,7 @@ fn lookup_family_from(
     ns: SignatureNamespace,
     family: ModelFamily,
     key: &str,
-) -> Option<(String, Option<SignatureOrigin>)> {
+) -> Option<SignedOrigin> {
     let m = family_probe_model(family)?;
     store.lookup_with_origin(ns, m, key).ok().flatten()
 }
@@ -1144,20 +1144,17 @@ mod tests {
         store
             .capture_family(ns, ModelFamily::Claude, &signature_key("old"), "sig-old")
             .unwrap();
-        for sig in ["sig-unknown"] {
-            let mut body = replay_body(sig);
-            body["messages"][1]["content"][0]["thinking"] = json!("unseen");
-            let bound = replay_binding("acct:a", "claude-opus-5-6");
-            sanitize_passthrough_json(
-                &mut body,
-                ApiDialect::AnthropicMessages,
-                ModelFamily::Claude,
-                bound.as_ref(),
-                ns,
-                &store,
-            );
-            assert_eq!(block_types(&body), ["tool_use"], "{sig}");
-        }
+        let mut body = replay_body("sig-unknown");
+        body["messages"][1]["content"][0]["thinking"] = json!("unseen");
+        sanitize_passthrough_json(
+            &mut body,
+            ApiDialect::AnthropicMessages,
+            ModelFamily::Claude,
+            replay_binding("acct:a", "claude-opus-5-6").as_ref(),
+            ns,
+            &store,
+        );
+        assert_eq!(block_types(&body), ["tool_use"]);
         let mut body = replay_body("sig-old");
         body["messages"][1]["content"][0]["thinking"] = json!("old");
         sanitize_passthrough_json(
