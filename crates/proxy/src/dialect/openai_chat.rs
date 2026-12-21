@@ -14,6 +14,11 @@ use crate::canonical::{
 };
 use crate::sse::{SseFrame, frame};
 
+/// Fields the canonical request holds, so never copied into `extra`. Not
+/// `tools` and `tool_choice`: the parser reads them, but they travel in
+/// `extra` too, so a same-origin rebuild sends them as the client did
+/// ([`super::build_request`]; [`super::MediaShape::wire_tools`]). Nothing
+/// of `extra` crosses wires.
 const KNOWN: &[&str] = &[
     "model",
     "messages",
@@ -22,8 +27,6 @@ const KNOWN: &[&str] = &[
     "temperature",
     "stream",
     "stream_options",
-    "tools",
-    "tool_choice",
     "reasoning_effort",
 ];
 

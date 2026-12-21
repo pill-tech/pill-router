@@ -159,13 +159,20 @@ pub fn build_request(
     if req.origin == Some(upstream)
         && let Some(obj) = v.as_object_mut()
     {
-        // A same-origin Anthropic build sends the client's `tools` (every
-        // `defer_loading` key removed, [`without_defer_loading`]) and
-        // `tool_choice` as sent, and neither when it sent none (the builder
-        // writes a bare canonical tool per named entry, which drops every
-        // built-in tool's type and each tool's own keys;
-        // [`MediaShape::wire_tools`]).
-        if upstream == ApiDialect::AnthropicMessages {
+        // A same-origin Anthropic build sends the client's `tools` (each
+        // tool's own `defer_loading` removed, [`without_defer_loading`])
+        // and `tool_choice` as sent, and neither when it sent none (the
+        // builder writes a bare canonical tool per named entry, which drops
+        // every built-in tool's type and each tool's own keys;
+        // [`MediaShape::wire_tools`]). A same-origin chat build sends both
+        // as sent too, and neither when it sent none (the builder writes
+        // canonical function tools only, which drops a `custom` or hosted
+        // tool and each function's own keys such as `strict`, and re-maps
+        // the choice).
+        if matches!(
+            upstream,
+            ApiDialect::AnthropicMessages | ApiDialect::OpenaiChat
+        ) {
             obj.remove("tools");
             obj.remove("tool_choice");
         }
@@ -179,6 +186,7 @@ pub fn build_request(
                 // drops `strict` and every other tool type, and re-maps
                 // the choice; [`MediaShape::wire_tools`]), ...
                 (ApiDialect::OpenaiResponses, "reasoning" | "tools" | "tool_choice")
+                | (ApiDialect::OpenaiChat, "tools" | "tool_choice")
                 | (ApiDialect::AnthropicMessages, "tool_choice") => {
                     obj.insert(k.clone(), val.clone());
                 }
@@ -200,13 +208,14 @@ pub fn build_request(
     Ok(v)
 }
 
-/// A same-origin Anthropic `tools`: the client's value with the
-/// `defer_loading` key of every object entry removed, every other key as
-/// sent. The rebuild flattens a `tool_result`'s content to text
-/// ([`flatten_text`]), which drops the `tool_reference` blocks a
-/// client-side tool search returns, so a deferred tool would never load;
-/// declared up front, every tool is there from the first turn, as a
-/// translation's are. A value that is not an array is sent as is.
+/// A same-origin Anthropic `tools`: the client's value with each object
+/// entry's own top-level `defer_loading` removed, every other key as sent
+/// (one nested deeper, such as in an `input_schema`, is kept). The
+/// rebuild flattens a `tool_result`'s content to text ([`flatten_text`]),
+/// which drops the `tool_reference` blocks a client-side tool search
+/// returns, so a deferred tool would never load; declared up front,
+/// every tool is there from the first turn, as a translation's are. A
+/// value that is not an array is sent as is.
 fn without_defer_loading(tools: &Value) -> Value {
     let mut out = tools.clone();
     for t in out.as_array_mut().into_iter().flatten() {
@@ -470,12 +479,22 @@ pub struct MediaShape {
     ///   such as `bash_*`, ...) and a declared `mcp_servers`
     ///   ([`declares_mcp_servers`]). A translation would declare them as
     ///   plain functions the target cannot run.
+    /// - Chat: `tools` entries or a `tool_choice`
+    ///   ([`is_uncanonical_chat_tool`], [`is_uncanonical_chat_tool_choice`]:
+    ///   a `custom` tool, a hosted or future type, `allowed_tools`, ...),
+    ///   the legacy `functions` (but `[]`) and `function_call` (but `auto`
+    ///   and `none`), and a `web_search_options`. The parser keeps function
+    ///   tools only and reads none of the rest, so a translation would drop
+    ///   them.
     ///
-    /// A `tools` value that is neither an array nor null counts too. Unlike
+    /// A `tools` value that is neither an array nor null counts too. Gemini
+    /// native is no client wire, so it sets no mark. Unlike
     /// [`Self::wire_items`] they are not passthrough only: a same-origin
     /// rebuild sends the client's `tools` and `tool_choice` verbatim
-    /// ([`build_request`]; an Anthropic one removes every tool's
-    /// `defer_loading`, and its `mcp_servers` travels in `extra`),
+    /// ([`build_request`]; an Anthropic one removes each tool's own
+    /// `defer_loading`, and its `mcp_servers` travels in `extra`, as do a
+    /// chat client's `functions`, `function_call` and
+    /// `web_search_options`),
     /// so any target whose upstream wire is the client's takes them
     /// ([`crate::media::same_wire`]), an `inline_remote_images` API
     /// provider included. A translation and every ACP harness never do.
@@ -559,7 +578,12 @@ pub fn media_kinds(client: ApiDialect, body: &Value) -> MediaSet {
 ///   part with a non-blank `text` ([`is_refusal_with_unread_text`]),
 ///   a `user` or `assistant` `content` that is not a string, an array or
 ///   null, and a string `role` other than `system`, `developer`, `user`,
-///   `assistant` or `tool`, [`is_canonical_chat_role`])
+///   `assistant` or `tool`, [`is_canonical_chat_role`]); a `tools` entry
+///   off [`is_uncanonical_chat_tool`]'s allow-list, a `tool_choice` off
+///   [`is_uncanonical_chat_tool_choice`]'s, a `tools` that is neither an
+///   array nor null, a legacy `functions` other than null or `[]`, a
+///   `function_call` other than null, `auto` or `none`, and a non-null
+///   `web_search_options` mark [`MediaShape::wire_tools`]
 /// - responses: `input_image`, `input_file`, `input_audio` (inside a
 ///   `function_call_output`'s `output`, a `system` / `developer` message
 ///   or a non-string `instructions`: nested, and an image in the latter
@@ -660,6 +684,25 @@ pub fn scan_media(client: ApiDialect, body: &Value) -> MediaShape {
                     scan_chat_part(part, &mut s, nested);
                 }
             }
+            // A `tools` that is neither an array nor null holds nothing the
+            // parser reads: default-deny marks it too. So do the legacy
+            // `functions` (unless `[]`) and `function_call` (unless `auto`
+            // or `none`), and the hosted web search's
+            // `web_search_options`: the parser reads none of them, so a
+            // translation would drop them.
+            let tools = body.get("tools").filter(|t| !t.is_null());
+            s.wire_tools = tools.is_some_and(|t| !t.is_array())
+                || arr(tools).any(is_uncanonical_chat_tool)
+                || body
+                    .get("tool_choice")
+                    .is_some_and(is_uncanonical_chat_tool_choice)
+                || body
+                    .get("functions")
+                    .is_some_and(|f| !(f.is_null() || f.as_array().is_some_and(Vec::is_empty)))
+                || body
+                    .get("function_call")
+                    .is_some_and(|c| !(c.is_null() || matches!(c.as_str(), Some("auto" | "none"))))
+                || body.get("web_search_options").is_some_and(|w| !w.is_null());
         }
         ApiDialect::OpenaiResponses => {
             scan_instructions(body.get("instructions"), &mut s);
@@ -1177,6 +1220,48 @@ pub(crate) fn is_uncanonical_tool_choice(choice: &Value) -> bool {
     }
 }
 
+/// Whether entry `tool` of a chat request's `tools` array has no canonical
+/// form: a default-deny allow-list, as [`is_uncanonical_tool`]. Only an
+/// object whose `type` is missing, null or `"function"` and whose
+/// `function` is an object with a string `name` has one (the parser's
+/// [`crate::canonical::CanonTool`]); every other entry is one: a `custom`
+/// tool (freeform or grammar), any hosted or future type, a non-string
+/// `type`, an entry that is not an object, a `function` that is not an
+/// object, and a `function` with no string `name`. The parser drops them
+/// (or would read a typed one as a plain function); one test
+/// [`scan_media`] marks [`MediaShape::wire_tools`] by for a chat client.
+pub(crate) fn is_uncanonical_chat_tool(tool: &Value) -> bool {
+    let typed = tool.get("type").is_some_and(|t| !t.is_null());
+    !(tool.is_object()
+        && (!typed || str_at(tool, "type") == Some("function"))
+        && tool
+            .get("function")
+            .is_some_and(|f| f.is_object() && str_at(f, "name").is_some()))
+}
+
+/// Whether a chat request's `tool_choice` has no canonical form: a
+/// default-deny allow-list, as [`is_uncanonical_tool`]. Null, the strings
+/// `auto`, `none` and `required`, and a `{"type": "function"}` choice whose
+/// name the parser reads ([`openai_choice_name`]: `function.name`, else a
+/// top-level `name`) is a string, `{"type": "function", "function":
+/// {"name": <string>}}` or `{"type": "function", "name": <string>}`, have
+/// one ([`tool_choice_from_openai`] reads them); every other value is one:
+/// `allowed_tools` (the parser would widen it to `auto`), `custom`, any
+/// other type or none, an unknown string, a function choice whose name the
+/// parser reads is not a string, and any other JSON value. Another test
+/// [`scan_media`] marks [`MediaShape::wire_tools`] by for a chat client.
+pub(crate) fn is_uncanonical_chat_tool_choice(choice: &Value) -> bool {
+    match choice {
+        Value::Null => false,
+        Value::String(s) => !matches!(s.as_str(), "auto" | "none" | "required"),
+        Value::Object(_) => {
+            !(str_at(choice, "type") == Some("function")
+                && openai_choice_name(choice).is_some_and(Value::is_string))
+        }
+        _ => true,
+    }
+}
+
 /// Whether string `role` of a chat message has a canonical form: `system`,
 /// `developer`, `user`, `assistant` or `tool`. Any other string (legacy
 /// `function`, an unknown or future role) marks [`MediaShape::wire_items`]
@@ -1285,10 +1370,11 @@ pub(crate) enum AnthropicContent {
 ///   `tool_reference` neither, since a translation or a rebuild drops it
 ///   as redundant (each carries the client's full `tools`, `defer_loading`
 ///   ones included and declared up front: the Anthropic tool parse filters
-///   none, and a same-origin rebuild removes every `defer_loading` key,
-///   [`build_request`]). Any other type (`search_result`, whose words are not in a
-///   top-level `text`, a `tool_reference` in the `system`, a nested
-///   `tool_result`, any future one) is one.
+///   none, and a same-origin rebuild removes each tool's own
+///   `defer_loading`, [`build_request`]). Any other type
+///   (`search_result`, whose words are not in a top-level `text`, a
+///   `tool_reference` in the `system`, a nested `tool_result`, any future
+///   one) is one.
 ///
 /// A non-string `type` is one anywhere: passthrough only. A block with no
 /// `type` (or a null one) and a bare string are not: a message reads its
@@ -1939,6 +2025,17 @@ pub(crate) fn thinking_budget(t: &Value) -> Option<u64> {
     adaptive_only(t).then_some(6_000)
 }
 
+/// The name an OpenAI function `tool_choice` object gives its tool, in the
+/// order [`tool_choice_from_openai`] reads it: `function.name` (the chat
+/// shape) first, else a top-level `name` (the Responses shape). Any JSON
+/// value; the caller decides what a non-string one means.
+pub(crate) fn openai_choice_name(choice: &Value) -> Option<&Value> {
+    choice
+        .get("function")
+        .and_then(|f| f.get("name"))
+        .or_else(|| choice.get("name"))
+}
+
 /// Canonical tool_choice is Anthropic-shaped: `{type: auto|any|tool|none, name?}`.
 pub(crate) fn tool_choice_from_openai(v: &Value) -> Value {
     match v {
@@ -1947,12 +2044,8 @@ pub(crate) fn tool_choice_from_openai(v: &Value) -> Value {
             "none" => json!({"type": "none"}),
             _ => json!({"type": "auto"}),
         },
-        Value::Object(o) => {
-            let name = o
-                .get("function")
-                .and_then(|f| f.get("name"))
-                .or_else(|| o.get("name"))
-                .and_then(Value::as_str);
+        Value::Object(_) => {
+            let name = openai_choice_name(v).and_then(Value::as_str);
             match name {
                 Some(n) => json!({"type": "tool", "name": n}),
                 None => json!({"type": "auto"}),

@@ -74,8 +74,9 @@ pub(crate) fn passes_through(cfg: &RouterConfig, client: ApiDialect, key: &str) 
 /// build keeps every field the client sent in `extra`). An API provider
 /// speaking `client`'s dialect, or an HTTP OAuth account whose wire is
 /// `client`'s; ACP harnesses never are. The rule for tool definitions with
-/// no canonical form ([`MediaShape::wire_tools`]), from a Responses or an
-/// Anthropic client.
+/// no canonical form ([`MediaShape::wire_tools`]), from a Responses, an
+/// Anthropic or a chat client (no HTTP OAuth account speaks chat, so only
+/// a chat API provider takes a chat client's).
 pub(crate) fn same_wire(cfg: &RouterConfig, client: ApiDialect, key: &str) -> bool {
     if let Some(id) = key.strip_prefix("acct:") {
         cfg.account(id).is_some_and(|a| {
@@ -339,6 +340,14 @@ pub(crate) const ANTHROPIC_WIRE_TOOLS_NOUN: &str = "Anthropic-only tools";
 pub(crate) const ANTHROPIC_WIRE_ITEMS_AND_TOOLS_NOUN: &str =
     "Anthropic-only content parts and tools";
 
+/// What the 400 calls tool definitions with no canonical form
+/// ([`MediaShape::wire_tools`]) from a chat client.
+pub(crate) const CHAT_WIRE_TOOLS_NOUN: &str = "Chat-only tools";
+
+/// What the 400 calls both ([`MediaShape::wire_items`] and
+/// [`MediaShape::wire_tools`]) from a chat client.
+pub(crate) const CHAT_WIRE_ITEMS_AND_TOOLS_NOUN: &str = "Chat-only content parts and tools";
+
 /// What the 400 calls content parts with no canonical form
 /// ([`MediaShape::wire_items`]) from a chat client.
 pub(crate) const CHAT_WIRE_ITEMS_NOUN: &str = "Chat-only content parts";
@@ -360,13 +369,12 @@ pub(crate) fn wire_items_noun(client: ApiDialect) -> &'static str {
 
 /// What the 400 calls a `client`-dialect request's tool definitions with
 /// no canonical form ([`MediaShape::wire_tools`]): the noun follows the
-/// client's wire. Only Responses and Anthropic clients set the mark.
+/// client's wire. Gemini native is no client wire: it sets no mark.
 pub(crate) fn wire_tools_noun(client: ApiDialect) -> &'static str {
     match client {
         ApiDialect::AnthropicMessages => ANTHROPIC_WIRE_TOOLS_NOUN,
-        ApiDialect::OpenaiResponses | ApiDialect::OpenaiChat | ApiDialect::GeminiNative => {
-            WIRE_TOOLS_NOUN
-        }
+        ApiDialect::OpenaiChat => CHAT_WIRE_TOOLS_NOUN,
+        ApiDialect::OpenaiResponses | ApiDialect::GeminiNative => WIRE_TOOLS_NOUN,
     }
 }
 
@@ -376,9 +384,8 @@ pub(crate) fn wire_tools_noun(client: ApiDialect) -> &'static str {
 pub(crate) fn wire_items_and_tools_noun(client: ApiDialect) -> &'static str {
     match client {
         ApiDialect::AnthropicMessages => ANTHROPIC_WIRE_ITEMS_AND_TOOLS_NOUN,
-        ApiDialect::OpenaiResponses | ApiDialect::OpenaiChat | ApiDialect::GeminiNative => {
-            WIRE_ITEMS_AND_TOOLS_NOUN
-        }
+        ApiDialect::OpenaiChat => CHAT_WIRE_ITEMS_AND_TOOLS_NOUN,
+        ApiDialect::OpenaiResponses | ApiDialect::GeminiNative => WIRE_ITEMS_AND_TOOLS_NOUN,
     }
 }
 
@@ -1717,6 +1724,57 @@ target = { kind = "api_provider_pool", providers = ["anth", "chat"] }
         assert_eq!(
             uncarried(&cfg, None, "m", r, ["api:chat", "api:anth"], &both),
             Uncarried::WireItemsAndTools(WIRE_ITEMS_AND_TOOLS_NOUN)
+        );
+    }
+
+    /// Chat tool definitions with no canonical form
+    /// ([`MediaShape::wire_tools`]: a `custom` tool, `allowed_tools`, the
+    /// legacy `functions`, ...) reach a chat API provider only: no HTTP
+    /// OAuth account speaks chat, and never a translation or an ACP
+    /// harness. The 400 names them by the chat wire.
+    #[test]
+    fn chat_wire_tools_reach_a_chat_provider_only() {
+        let cfg = RouterConfig::parse(CFG).unwrap();
+        let c = ApiDialect::OpenaiChat;
+        let wt = MediaShape {
+            wire_tools: true,
+            ..MediaShape::default()
+        };
+        assert!(same_wire(&cfg, c, "api:chat"));
+        assert!(can_carry(&cfg, None, "m", c, "api:chat", &wt));
+        for key in [
+            "api:anth",
+            "api:anth-inline",
+            "api:resp",
+            "api:resp-inline",
+            "acct:cc-oauth",
+            "acct:cx-oauth",
+            "acct:cc-acp",
+            "acct:ag",
+        ] {
+            assert!(!same_wire(&cfg, c, key), "{key}");
+            assert!(!can_carry(&cfg, None, "m", c, key, &wt), "{key}");
+        }
+        assert_eq!(wire_tools_noun(c), "Chat-only tools");
+        assert_eq!(
+            wire_items_and_tools_noun(c),
+            "Chat-only content parts and tools"
+        );
+        assert_eq!(
+            uncarried(&cfg, None, "m", c, ["api:anth", "acct:cc-acp"], &wt),
+            Uncarried::WireTools(CHAT_WIRE_TOOLS_NOUN)
+        );
+        let both = MediaShape {
+            wire_items: true,
+            ..wt
+        };
+        assert_eq!(
+            uncarried(&cfg, None, "m", c, ["api:anth", "api:resp"], &both),
+            Uncarried::WireItemsAndTools(CHAT_WIRE_ITEMS_AND_TOOLS_NOUN)
+        );
+        assert_eq!(
+            Uncarried::WireItemsAndTools(CHAT_WIRE_ITEMS_AND_TOOLS_NOUN).describe(),
+            "Chat-only content parts and tools"
         );
     }
 }
