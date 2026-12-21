@@ -1,4 +1,4 @@
-import { act, render, screen, waitFor, within } from "@testing-library/react"
+import { act, render, screen, within } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
 import { afterEach, describe, expect, test, vi } from "vitest"
 import type { Account, AccountCapacity, DetailedForecast, EstimatedPool, OverviewResponse, PoolCapacitySnapshot, ProviderCapacity, Runway } from "../api/types"
@@ -162,7 +162,10 @@ describe("estimated Team quota", () => {
   })
 
   test("the headline's secondary lines and the strip unlock carry the estimate", () => {
-    const est = deriveProviderCapacity("antigravity", [seat("ws-1", { unlock_at: inH(2), unlock_adds_pct: 40, state: "waiting_5h", usable_now_pct: 0 }), seat("ws-2")], undefined, "gemini")
+    // ws-1's estimated short window is spent until it resets in 2 hours.
+    const spent = seat("ws-1", { state: "waiting_5h", usable_now_pct: 0, short_left_pct: 0, short_resets_at: inH(2), unlock_at: inH(2), unlock_adds_pct: 80 })
+    spent.families = [{ ...spent.families[0]!, short_left_pct: 0, short_resets_at: inH(2), usable_now_pct: 0, trapped_week_pct: 80, eligible: false, ineligible_reason: "EXHAUSTED:5h", estimated: true }, spent.families[1]!]
+    const est = deriveProviderCapacity("antigravity", [spent, seat("ws-2")], undefined, "gemini")
     expect(est.next_unlock).toMatchObject({ account_id: "ws-1", estimated: true })
     const claude: ProviderCapacity = { ...deriveProviderCapacity("claude_code", []), provider: "claude_code", counts: { ...est.counts, enabled: 1 }, quota_known: true, usable_now_pct: 10, quota_estimated: undefined, next_unlock: null }
     const runways: Runway[] = [
