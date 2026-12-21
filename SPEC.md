@@ -181,7 +181,7 @@ Clients request a canonical model name (e.g., `claude-opus-5-5`, `gpt-6-astra`, 
 ## 5. Protocol & Proxy Fidelity Guarantees
 
 1. **Session Affinity & Prompt-Cache Protection:**
-   - Extracts session key from ACP `sessionId`, headers (`x-session-id`, `x-opencode-session`, `x-claude-code-session-id`, `x-session-affinity`), or body (`prompt_cache_key`, `session_id`, `conversation_id`, `metadata.user_id`).
+   - Extracts session key from ACP `sessionId`, headers (`x-session-id`, `x-opencode-session`, `x-claude-code-session-id`, `x-pill-thread-id`, `x-thread-id`, `x-anthropic-session-id`, `x-session-affinity`, `session-id`, `session_id`, in that order), or body (`prompt_cache_key`, `session_id`, `conversation_id`, `metadata.user_id`).
    - Short-lock wait (configurable, default up to 8s) for transient upstream glitches so a warm prompt cache isn't evicted prematurely; immediate failover on hard quota exhaustion or non-transient errors.
    - **Org-aware warm failover** (`[affinity] prefer_same_org_failover`, default `true`; **Claude Code only**): Anthropic shares prompt caches across the seats of one organization, so when a *warm* session bound to a Claude Code seat fails over (and for the runtime fallbacks behind its sticky hit), seats of the same Anthropic organization (`provider_org_ref` account meta) move ahead of other Claude Code seats, inside the same routing priority band and planner hint weight only. New bindings, cold sessions (idle past `warm_cache_ttl_secs`, their cache expired), cold rotations and plan refusals (`MODEL_UNSUPPORTED`, likely organization-wide) are never steered by organization. Other providers' organization refs (e.g. Codex workspaces) are recorded and logged only. A re-sign-in that cannot prove the same identity forgets the account's organization until the next poll.
    - **Warm-session admission smoothing** (quota-reset strategies `soonest_7d_reset`, `soonest_5h_reset`, `family_soonest_reset` only — which `optimal_default` resolves to for Claude Code, Codex and Antigravity; Muse and API pools are unaffected): inside a priority band and behind planner hints, accounts whose live 5h window has less than `five_hour_headroom_floor_pct` (default `15`) left go after healthier ones, then accounts go in buckets of `max_warm_sessions_per_account` (default `12`) warm sessions. Sessions already bound to an account are never moved. `0` turns either knob off; other strategies are unchanged.
@@ -208,6 +208,20 @@ Clients request a canonical model name (e.g., `claude-opus-5-5`, `gpt-6-astra`, 
 6. **Cache-Rate Telemetry:**
    - Computes `cache_hit_rate = cache_read_tokens / (input_tokens + cache_read_tokens + cache_write_tokens)` per model, account, provider, and overall.
 7. **Codex Web Search (`POST /v1/alpha/search`):** see below.
+8. **Codex shard affinity (Codex HTTP OAuth only):** see below.
+
+### Codex shard affinity
+
+The Codex backend keeps a thread on one upstream shard (and its prompt cache) through the client's headers: the requests within a turn share a shard via the turn-state, and the session headers carry the thread. On a Codex HTTP OAuth call to `/backend-api/codex/responses` or `/backend-api/codex/responses/compact`, the router forwards an explicit allow-list, never a passthrough:
+
+- `originator`, `version`, `user-agent`, as one identity: a `/v1/responses` or `/v1/responses/compact` client that sent an `originator` (Codex always does) gets its own three (a missing `version` or `user-agent` filled as below); any other client, including every `/v1/chat/completions` and `/v1/messages` client, always gets all three web-search defaults (`codex_cli_rs`, `pollers.codex_client_version` or `0.179.0`, `codex_cli_rs/{version}`). A client's own `user-agent` never travels beside the default `originator`.
+- `session-id`, `session_id`, `x-codex-window-id`: only as the client sent them on `/v1/responses` or `/v1/responses/compact` (trimmed, non-empty, at most 256 bytes; anything else is dropped). Nothing is synthesised.
+- `x-codex-turn-state`: see below.
+
+Every other client header (`thread-id`, `x-client-request-id`, `x-codex-turn-metadata`, `x-codex-beta-features`, …) stays with the router. Web search keeps its own three identity headers only. API providers (Custom API Responses included), ACP harnesses and every other provider get none of these.
+
+**Turn-state is account-bound.** The upstream's `x-codex-turn-state` reply header (visible ASCII, at most 4096 bytes; anything else is dropped) is returned to the client only when a Codex HTTP OAuth account commits a `/v1/responses` or `/v1/responses/compact` reply, streamed or assembled, over the very HTTP send that got the token (never a harness or any other target that commits after it); an attempt that failed over never hands its token out, and the committing attempt's own token is the only one returned. The router remembers which account issued each token it returned (in memory only, by SHA-256 digest, at most 4096 tokens, least recently used evicted first, until 30 minutes after last use: returning it to a client or forwarding its echo is a use; never persisted, logged or written to the database). A client's `x-codex-turn-state` is forwarded only to the account that issued it; it is stripped when the router does not know it, when it belongs to another account (the session failed over), and on any call that is not a Codex HTTP OAuth turn.
+
 
 ### Codex Web Search (`/v1/alpha/search`)
 

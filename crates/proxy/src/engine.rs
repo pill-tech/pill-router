@@ -42,9 +42,11 @@ use crate::dialect::openai_responses::ResponsesCollector;
 use crate::dialect::{self, Decoder, MediaShape, gemini};
 use crate::media;
 use crate::oauth::{
-    CodexClientHeaders, CodexRoute, UnifiedRateLimit, codex_client_headers,
+    CODEX_TURN_STATE_HEADER, CodexClientHeaders, CodexRoute, UnifiedRateLimit,
+    codex_client_headers, codex_session_headers, codex_turn_identity_headers,
     infer_scoped_weekly_rejection, is_anthropic_terse_oauth_429, mark_scoped_weekly_exhausted,
     normalize_oauth_body, oauth_dialect, oauth_target, parse_codex_headers, parse_unified_headers,
+    valid_turn_state,
 };
 use crate::pool::{
     Admission, CREDIT_EXHAUSTED_BASE_COOLDOWN_SECS, CREDIT_EXHAUSTED_MAX_COOLDOWN_SECS,
@@ -228,8 +230,10 @@ pub struct RequestCtx {
     pub session: Option<SessionKey>,
     pub client_stream: bool,
     pub anthropic_beta: Option<String>,
-    /// The client's Codex `originator`, `version` and `user-agent` headers,
-    /// forwarded on a Codex OAuth web search only.
+    /// The client's Codex `originator`, `version` and `user-agent` headers
+    /// (forwarded on a Codex OAuth web search and a Codex OAuth turn), and
+    /// its session, window and turn-state headers (a Codex OAuth turn only;
+    /// the turn-state only to the account that issued it).
     pub client_headers: CodexClientHeaders,
     /// The request's non-identifying caller class, for error rows.
     pub error_caller: ErrorCaller,
@@ -3256,6 +3260,11 @@ struct Engine<'a> {
     attempt_fail: parking_lot::Mutex<Option<RouteSwitchReason>>,
     /// Why the session's sticky target failed during this request.
     sticky_fail: Option<RouteSwitchReason>,
+    /// The `x-codex-turn-state` the current Codex HTTP OAuth turn's upstream
+    /// returned (valid and bounded), with the id of the account whose send
+    /// got it, for [`Self::client_turn_state`]. Reset at every attempt and
+    /// every send.
+    turn_state: Option<(String, String)>,
     /// The [`ConfigStore::revision`] read just before `cfg` was snapshotted:
     /// what this request's learned effort clamps are recorded under.
     config_rev: u64,
@@ -3356,6 +3365,37 @@ impl<'a> Engine<'a> {
         *self.attempt_fail.lock() = None;
         *self.attempt_clock.lock() = None;
         self.headers_hard_locked.store(false, Ordering::Relaxed);
+        self.turn_state = None;
+    }
+
+    /// The upstream turn-state to return to the client on commit, recorded
+    /// as issued by the committing account. Only for a Codex HTTP OAuth
+    /// account on `/responses` or `/responses/compact` answering a
+    /// Responses or compaction client; never for an API provider, a harness
+    /// or any other client dialect.
+    ///
+    /// The committing target must be the very HTTP OAuth send that got the
+    /// token: the same account, over HTTP (a harness target has no upstream
+    /// dialect).
+    fn client_turn_state(&mut self, t: &Target<'_>) -> Option<HeaderValue> {
+        let (issuer, token) = self.turn_state.take()?;
+        let acct = t.account.filter(|a| {
+            a.provider == SubscriptionProvider::Codex
+                && t.api.is_none()
+                && t.upstream_dialect.is_some()
+                && a.id == issuer
+        })?;
+        if self.transport_fallback
+            || !matches!(self.ctx.endpoint, Endpoint::Responses | Endpoint::Compact)
+            || !valid_turn_state(&token)
+        {
+            return None;
+        }
+        let value = HeaderValue::from_str(&token).ok()?;
+        self.state
+            .turn_state_memo
+            .record(&token, &acct.id, self.state.router.now());
+        Some(value)
     }
 
     /// Note why the current attempt failed (the first reason wins).
@@ -4387,6 +4427,9 @@ impl<'a> Engine<'a> {
                 let mut resp = Response::new(Body::from_stream(body));
                 resp.headers_mut()
                     .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+                if let Some(ts) = self.client_turn_state(t) {
+                    resp.headers_mut().insert(CODEX_TURN_STATE_HEADER, ts);
+                }
                 diag.apply_headers(resp.headers_mut());
                 Outcome::Done(resp)
             }
@@ -4451,6 +4494,9 @@ impl<'a> Engine<'a> {
                 );
                 resp.headers_mut()
                     .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+                if let Some(ts) = self.client_turn_state(t) {
+                    resp.headers_mut().insert(CODEX_TURN_STATE_HEADER, ts);
+                }
                 diag.apply_headers(resp.headers_mut());
                 Outcome::Done(resp)
             }
@@ -4523,6 +4569,9 @@ impl<'a> Engine<'a> {
                 let (mut resp, id) = drained_reply(client, &model, keep, drained);
                 tracker.note_client_message_id(id.as_deref());
                 drop(tracker);
+                if let Some(ts) = self.client_turn_state(t) {
+                    resp.headers_mut().insert(CODEX_TURN_STATE_HEADER, ts);
+                }
                 diag.apply_headers(resp.headers_mut());
                 Outcome::Done(resp)
             }
@@ -5436,6 +5485,15 @@ impl<'a> Engine<'a> {
             Err(o) => return o,
         };
         let search = self.is_search();
+        // A Codex turn (`/responses`, `/responses/compact`): Codex's own
+        // identity, session and window headers ride along, so consecutive
+        // turns keep their upstream shard (and its prompt cache).
+        let codex_turn = acct.provider == SubscriptionProvider::Codex
+            && matches!(
+                self.ctx.endpoint.codex_route(),
+                CodexRoute::Responses | CodexRoute::Compact
+            );
+        let (state, ctx) = (self.state, self.ctx);
         let build = |cred: &OAuthCredential| {
             let mut t = oauth_target(
                 acct,
@@ -5450,6 +5508,23 @@ impl<'a> Engine<'a> {
                     &self.ctx.client_headers,
                     &self.cfg.pollers,
                 ));
+            }
+            // An explicit allow-list, never a passthrough of the client's
+            // headers. The turn-state goes only to the account that issued it.
+            if codex_turn {
+                t.headers.extend(codex_turn_identity_headers(
+                    &ctx.client_headers,
+                    &self.cfg.pollers,
+                ));
+                t.headers.extend(codex_session_headers(&ctx.client_headers));
+                if let Some(ts) = &ctx.client_headers.turn_state
+                    && state
+                        .turn_state_memo
+                        .issued_by(ts, &acct.id, state.router.now())
+                {
+                    t.headers
+                        .push((CODEX_TURN_STATE_HEADER.to_string(), ts.clone()));
+                }
             }
             Ok::<_, pill_router_core::CoreError>(t)
         };
@@ -5547,6 +5622,16 @@ impl<'a> Engine<'a> {
                 deadline,
             )
             .await;
+            // This send's own turn-state only (never an earlier send's).
+            self.turn_state = match &sent {
+                Sent::Ok(r) if codex_turn => r
+                    .headers()
+                    .get(CODEX_TURN_STATE_HEADER)
+                    .and_then(|v| v.to_str().ok())
+                    .filter(|v| valid_turn_state(v))
+                    .map(|v| (acct.id.clone(), v.to_string())),
+                _ => None,
+            };
             // Provider usage headers update the quota graph (monotonic per
             // account). Not a web search's: nobody has shown they report the
             // account's general windows.
@@ -7030,6 +7115,7 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
         waited_ms: 0,
         attempt_fail: parking_lot::Mutex::new(None),
         sticky_fail: None,
+        turn_state: None,
         config_rev,
         search_tally: SearchTally::default(),
         media,

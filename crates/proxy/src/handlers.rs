@@ -133,7 +133,12 @@ async fn dispatch(
             .get("anthropic-beta")
             .and_then(|v| v.to_str().ok())
             .map(str::to_string),
-        client_headers: if endpoint == Endpoint::Search {
+        // Codex's identity (web search and Codex turns) and its session,
+        // window and turn-state headers (Codex turns only; see the engine).
+        client_headers: if matches!(
+            endpoint,
+            Endpoint::Search | Endpoint::Responses | Endpoint::Compact
+        ) {
             CodexClientHeaders::from_headers(&headers)
         } else {
             CodexClientHeaders::default()

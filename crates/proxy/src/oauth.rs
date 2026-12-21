@@ -36,11 +36,29 @@ pub fn http_oauth_allowed(account: &AccountConfig) -> Result<(), CoreError> {
 }
 
 /// A ready-to-send OAuth upstream request.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct OAuthTarget {
     pub url: String,
     pub dialect: ApiDialect,
     pub headers: Vec<(String, String)>,
+}
+
+/// Header names only: the values hold the bearer token and client tokens.
+impl std::fmt::Debug for OAuthTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OAuthTarget")
+            .field("url", &self.url)
+            .field("dialect", &self.dialect)
+            .field(
+                "headers",
+                &self
+                    .headers
+                    .iter()
+                    .map(|(k, _)| k.as_str())
+                    .collect::<Vec<_>>(),
+            )
+            .finish()
+    }
 }
 
 /// Which Codex OAuth endpoint (under `/backend-api/codex`) a request goes to.
@@ -76,34 +94,100 @@ pub const CODEX_ORIGINATOR: &str = "codex_cli_rs";
 /// Longest client header value forwarded upstream.
 const MAX_CLIENT_HEADER_LEN: usize = 256;
 
+/// Longest `x-codex-turn-state` value taken from a client or an upstream.
+pub const MAX_TURN_STATE_LEN: usize = 4096;
+
+/// Codex's sticky-routing token: the upstream issues it on a reply and the
+/// client echoes it on its next turn so that turn lands on the same shard.
+pub const CODEX_TURN_STATE_HEADER: &str = "x-codex-turn-state";
+
+/// The Codex session headers forwarded on a Codex HTTP OAuth turn
+/// (`/responses` and `/responses/compact`), in this order.
+pub const CODEX_SESSION_HEADERS: [&str; 3] = ["session-id", "session_id", "x-codex-window-id"];
+
+/// Whether `v` may travel as an `x-codex-turn-state` value: non-empty, at
+/// most [`MAX_TURN_STATE_LEN`] bytes, visible ASCII only (no spaces).
+pub fn valid_turn_state(v: &str) -> bool {
+    !v.is_empty() && v.len() <= MAX_TURN_STATE_LEN && v.bytes().all(|b| b.is_ascii_graphic())
+}
+
 /// The Codex client's own `originator`, `version` and `user-agent` headers,
-/// as the client sent them (visible ASCII, bounded), for web search.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// as the client sent them (visible ASCII, bounded), for web search and
+/// Codex turns; on a Codex turn also its session, window and turn-state
+/// headers (see [`codex_session_headers`]; the turn-state is forwarded only
+/// to the account that issued it).
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct CodexClientHeaders {
     pub originator: Option<String>,
     pub version: Option<String>,
     pub user_agent: Option<String>,
+    /// `session-id`, `session_id` and `x-codex-window-id`, in
+    /// [`CODEX_SESSION_HEADERS`] order.
+    pub session: [Option<String>; 3],
+    /// The client's `x-codex-turn-state` (never logged).
+    pub turn_state: Option<String>,
+}
+
+impl std::fmt::Debug for CodexClientHeaders {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CodexClientHeaders")
+            .field("originator", &self.originator)
+            .field("version", &self.version)
+            .field("user_agent", &self.user_agent)
+            .field(
+                "session",
+                &self
+                    .session
+                    .each_ref()
+                    .map(|v| v.as_ref().map(|_| "<redacted>")),
+            )
+            .field(
+                "turn_state",
+                &self.turn_state.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
 }
 
 impl CodexClientHeaders {
-    /// Read them from the client's request headers.
+    /// Read them from the client's request headers. A value that is blank,
+    /// over its cap or not a valid header value is dropped.
     pub fn from_headers(h: &HeaderMap) -> Self {
         let get = |name: &str| {
             h.get(name)
                 .and_then(|v| v.to_str().ok())
                 .map(str::trim)
                 .filter(|v| !v.is_empty() && v.len() <= MAX_CLIENT_HEADER_LEN)
+                .filter(|v| http::HeaderValue::from_str(v).is_ok())
                 .map(str::to_string)
         };
         Self {
             originator: get("originator"),
             version: get("version"),
             user_agent: get("user-agent"),
+            session: CODEX_SESSION_HEADERS.map(get),
+            turn_state: h
+                .get(CODEX_TURN_STATE_HEADER)
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|v| valid_turn_state(v))
+                .map(str::to_string),
         }
     }
 }
 
-/// `originator`, `version` and `user-agent` for a Codex web search: the
+/// The client's Codex session headers ([`CODEX_SESSION_HEADERS`]) it sent,
+/// for a Codex HTTP OAuth turn. Nothing is synthesised.
+pub fn codex_session_headers(client: &CodexClientHeaders) -> Vec<(String, String)> {
+    CODEX_SESSION_HEADERS
+        .iter()
+        .zip(&client.session)
+        .filter_map(|(k, v)| v.as_ref().map(|v| (k.to_string(), v.clone())))
+        .collect()
+}
+
+/// `originator`, `version` and `user-agent` for a Codex web search or a
+/// Codex turn (`/responses`, `/responses/compact`): the
 /// client's own values, else `codex_cli_rs`, `pollers.codex_client_version`
 /// (or [`CODEX_SEARCH_CLIENT_VERSION`]) and `codex_cli_rs/{version}`, as
 /// the Codex model list fetch reports them.
@@ -136,6 +220,23 @@ pub fn codex_client_headers(
         ("version".into(), version),
         ("user-agent".into(), user_agent),
     ]
+}
+
+/// `originator`, `version` and `user-agent` for a Codex turn
+/// (`/responses`, `/responses/compact`), as one consistent identity: the
+/// client's own (each missing one filled as [`codex_client_headers`] does)
+/// only when it sent an `originator` (Codex always does), else all three
+/// defaults. A client's own `user-agent` never rides beside the default
+/// `originator`. Web search keeps [`codex_client_headers`] as it is.
+pub fn codex_turn_identity_headers(
+    client: &CodexClientHeaders,
+    pollers: &PollerConfig,
+) -> Vec<(String, String)> {
+    if client.originator.is_some() {
+        codex_client_headers(client, pollers)
+    } else {
+        codex_client_headers(&CodexClientHeaders::default(), pollers)
+    }
 }
 
 /// The upstream dialect an HTTP OAuth account speaks: it hangs on the
