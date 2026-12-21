@@ -2275,8 +2275,9 @@ async fn terse_oauth_429_with_client_tools_and_failing_api_provider_returns_503(
     let text = String::from_utf8_lossy(&body).to_string();
     // The API provider may serve a retry: retryable, never the 400.
     assert_eq!(status, 503, "{text}");
-    // The router's own 503, never the terse-429 refusal.
-    assert_eq!(hd["x-pill-router-error"], "no_capacity", "{hd:?}");
+    // The router's own every-target-failed 503, never the terse-429
+    // refusal.
+    assert_eq!(hd["x-pill-router-error"], "all_targets_failed", "{hd:?}");
     assert_eq!(*hits.lock().unwrap(), ["cc1"]);
     assert!(api_rec.count() >= 1);
     assert_eq!(lock_kind(&h, "acct:cc1"), None);
@@ -2334,8 +2335,9 @@ async fn terse_oauth_429_with_client_tools_and_skipped_api_provider_returns_503(
         .await;
     let text = String::from_utf8_lossy(&body).to_string();
     assert_eq!(status, 503, "{text}");
-    // The router's own 503, never the terse-429 refusal.
-    assert_eq!(hd["x-pill-router-error"], "no_capacity", "{hd:?}");
+    // The router's own every-target-failed 503, never the terse-429
+    // refusal.
+    assert_eq!(hd["x-pill-router-error"], "all_targets_failed", "{hd:?}");
     assert_eq!(*hits.lock().unwrap(), ["cc1"]);
     assert_eq!(api_rec.count(), 0);
     assert_eq!(lock_kind(&h, "acct:cc1"), None);

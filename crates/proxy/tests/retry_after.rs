@@ -289,7 +289,7 @@ async fn a_transient_lock_on_the_only_target_names_its_remaining_time() {
     let (st, hd, body) = ask(&e.h).await;
     assert_all_failed(st, &body);
     assert_eq!(hint(&hd), Some((5, 5000)));
-    assert_eq!(router_error(&hd).as_deref(), Some("no_capacity"));
+    assert_eq!(router_error(&hd).as_deref(), Some("all_targets_failed"));
     assert_eq!(should_retry(&hd), None);
 
     let (st, hd, body) = ask(&e.h).await;
@@ -405,7 +405,7 @@ async fn a_target_that_may_serve_now_removes_the_header() {
     assert_all_failed(st, &body);
     assert_eq!(hint(&hd), None);
     // Unknown time: still the router's own answer, still retryable.
-    assert_eq!(router_error(&hd).as_deref(), Some("no_capacity"));
+    assert_eq!(router_error(&hd).as_deref(), Some("all_targets_failed"));
     assert_eq!(should_retry(&hd), None);
     // Again: `a` is skipped as locked, `b` is tried and runs empty again.
     // Every target tried ran empty: the non-retryable 502, still no hint.
@@ -640,7 +640,12 @@ async fn a_compaction_decline_beside_an_upstream_failure_stays_all_targets_faile
     let e = account_then_api_env("openai_responses", &url, "");
     let (st, hd, body) = compact(&e.h).await;
     assert_all_failed(st, &body);
-    assert_eq!(router_error(&hd).as_deref(), Some("no_capacity"), "{body}");
+    // The header names what the ledger row does.
+    assert_eq!(
+        router_error(&hd).as_deref(),
+        Some("all_targets_failed"),
+        "{body}"
+    );
     assert_eq!(rec.count(), 1, "the provider was tried upstream");
     assert_eq!(e.backend.calls("a"), 0, "no harness call");
     let rows = errors(&e.h);
@@ -2689,6 +2694,13 @@ async fn a_pool_that_runs_dry_mid_request_says_not_to_retry() {
         assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{path}: {text}");
         assert_eq!(should_retry(&hd).as_deref(), Some("false"), "{path}");
         assert_eq!(hint(&hd), None, "{path}");
+        // Dry or not, the every-target-failed 503 names what the ledger
+        // row does.
+        assert_eq!(
+            router_error(&hd).as_deref(),
+            Some("all_targets_failed"),
+            "{path}"
+        );
         let kind = if path == "/v1/messages" {
             "api_error"
         } else {
@@ -2723,6 +2735,7 @@ async fn a_pool_that_runs_dry_mid_request_says_not_to_retry() {
         );
         assert_eq!(should_retry(&hd).as_deref(), Some("false"), "{path}");
         assert_eq!(hint(&hd), None, "{path}");
+        assert_eq!(router_error(&hd).as_deref(), Some("no_capacity"), "{path}");
         assert!(text.contains(&named_time(reset)), "{path}: {text}");
         assert_eq!(e.backend.calls("dry-acct-one"), 1, "{path}");
     }

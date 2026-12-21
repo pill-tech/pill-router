@@ -273,18 +273,31 @@ pub const ROUTER_ERROR_HEADER: &str = "x-pill-router-error";
 
 /// Why the router answered a `503` itself: the value of
 /// [`ROUTER_ERROR_HEADER`]. An out-of-credit `503` names its own
-/// (`upstream_credit_exhausted`, `upstream_credit_reservation`).
+/// ([`CREDIT_EXHAUSTED_ERROR`], [`CREDIT_RESERVATION_ERROR`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Router503 {
-    /// No target has capacity for the request now (or for a long while).
+    /// No target can take the request now: a pool with no capacity at plan
+    /// time (chat, web search, images) or for the request's client-side
+    /// tools or media, an API key over its search rate limit or monthly cap
+    /// (`/v1/alpha/search`), or no eligible (or every paused) account for an
+    /// Antigravity grant.
     NoCapacity,
     /// Every target tried was at the router's own concurrent session cap.
     SessionLimit,
     /// Every target tried declined the compaction.
     CompactionUnsupported,
-    /// Every target tried failed for a passing reason.
+    /// The router tried targets and every one failed (chat, web search,
+    /// images).
     AllTargetsFailed,
 }
+
+/// [`ROUTER_ERROR_HEADER`] on the router's `503` when an upstream reported
+/// it is out of credit.
+pub const CREDIT_EXHAUSTED_ERROR: &str = "upstream_credit_exhausted";
+
+/// [`ROUTER_ERROR_HEADER`] on the router's `503` when an upstream refused
+/// the credit reservation the request needs.
+pub const CREDIT_RESERVATION_ERROR: &str = "upstream_credit_reservation";
 
 impl Router503 {
     /// The header value.
@@ -1118,7 +1131,7 @@ fn oauth_transport_refused_response(client: ApiDialect, model: &str, has_tools: 
     );
     let h = resp.headers_mut();
     h.insert(
-        header::HeaderName::from_static("x-pill-router-error"),
+        header::HeaderName::from_static(ROUTER_ERROR_HEADER),
         HeaderValue::from_static("oauth_terse_429_unsupported"),
     );
     h.insert(
@@ -2163,8 +2176,8 @@ impl CreditFailure {
         }
         if self.reservation {
             h.insert(
-                "x-pill-router-error",
-                HeaderValue::from_static("upstream_credit_reservation"),
+                ROUTER_ERROR_HEADER,
+                HeaderValue::from_static(CREDIT_RESERVATION_ERROR),
             );
             // Retrying the same request only helps where another target
             // failed for a passing reason.
@@ -2173,8 +2186,8 @@ impl CreditFailure {
             }
         } else {
             h.insert(
-                "x-pill-router-error",
-                HeaderValue::from_static("upstream_credit_exhausted"),
+                ROUTER_ERROR_HEADER,
+                HeaderValue::from_static(CREDIT_EXHAUSTED_ERROR),
             );
             h.insert(
                 header::RETRY_AFTER,
@@ -2836,8 +2849,8 @@ pub(crate) fn assembled_response(
         // The router's own out-of-credit 503 names why, as the failover
         // loop's does.
         let credit = match kind {
-            ErrorKind::CreditReservation => Some("upstream_credit_reservation"),
-            ErrorKind::CreditExhausted => Some("upstream_credit_exhausted"),
+            ErrorKind::CreditReservation => Some(CREDIT_RESERVATION_ERROR),
+            ErrorKind::CreditExhausted => Some(CREDIT_EXHAUSTED_ERROR),
             _ => None,
         };
         if let Some(v) = credit {
@@ -6811,9 +6824,12 @@ pub(crate) fn capacity_returns_at(t: DateTime<Utc>) -> String {
 /// not to retry (`x-should-retry: false`, no `Retry-After`), and its error
 /// type is `api_error` for an Anthropic client. Otherwise it is a retryable
 /// `overloaded_error` with the usual hint, if any ([`local_retry_after`]).
-/// The status is always `503`.
+/// The status is always `503`, tagged with `why` ([`tag_router_503`]):
+/// [`Router503::AllTargetsFailed`] when every target was tried and failed,
+/// else [`Router503::NoCapacity`].
 fn local_capacity_503(
     client: ApiDialect,
+    why: Router503,
     earliest: Option<DateTime<Utc>>,
     now: DateTime<Utc>,
     message: impl FnOnce(Option<&str>) -> String,
@@ -6827,7 +6843,7 @@ fn local_capacity_503(
     } else {
         "overloaded_error"
     };
-    let mut resp = router_503(client, kind, Router503::NoCapacity, &text);
+    let mut resp = router_503(client, kind, why, &text);
     if until.is_some() {
         resp.headers_mut().insert(
             header::HeaderName::from_static("x-should-retry"),
@@ -7149,7 +7165,7 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
                 local_retry_after(&mut resp, earliest, now);
                 return resp;
             }
-            return local_capacity_503(client, earliest, now, |until| {
+            return local_capacity_503(client, Router503::NoCapacity, earliest, now, |until| {
                 e.client_message_until(&ctx.model, until)
             });
         }
@@ -7915,14 +7931,20 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
                     && !chain.iter().any(|c| c == k)
             },
         ));
-        return local_capacity_503(client, retry.earliest(), state.router.now(), |until| {
-            format!(
-                "no capacity for `{}` with this request's {what}{}: every target that can take \
+        return local_capacity_503(
+            client,
+            Router503::NoCapacity,
+            retry.earliest(),
+            state.router.now(),
+            |until| {
+                format!(
+                    "no capacity for `{}` with this request's {what}{}: every target that can take \
                  it is exhausted or locked for now",
-                ctx.model,
-                until_suffix(until)
-            )
-        });
+                    ctx.model,
+                    until_suffix(until)
+                )
+            },
+        );
     }
     if tool_skips > 0 && tool_skips + tool_refusals + never_admitted + media_skips == considered {
         let tool_capable_out: Vec<_> = tool_capable_skips(&cfg, &skipped, &chain)
@@ -7957,14 +7979,20 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
                         || target_takes_json_passthrough(&cfg, k))
             },
         ));
-        return local_capacity_503(client, retry.earliest(), state.router.now(), |until| {
-            format!(
-                "no capacity for `{}` with client-side `tools`{}: every target that can run \
+        return local_capacity_503(
+            client,
+            Router503::NoCapacity,
+            retry.earliest(),
+            state.router.now(),
+            |until| {
+                format!(
+                    "no capacity for `{}` with client-side `tools`{}: every target that can run \
                  them is exhausted or locked for now",
-                ctx.model,
-                until_suffix(until)
-            )
-        });
+                    ctx.model,
+                    until_suffix(until)
+                )
+            },
+        );
     }
     // Targets skipped by an out-of-credit breaker count as credit failures.
     let mut credit = *engine.credit.lock();
@@ -8077,19 +8105,25 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
         local_retry_after(&mut resp, earliest, now);
         return resp;
     }
-    local_capacity_503(client, earliest, now, |until| match until {
-        // A dry pool's text names only the model asked for and the time:
-        // never the last error, which can name a provider or an account
-        // (the ledger row keeps it).
-        Some(t) => format!(
-            "no capacity for `{}` until {t}: every target failed",
-            ctx.model
-        ),
-        None => format!(
-            "every target failed; last error: {}",
-            client_last_error(&cfg, &ctx.model, &plan.model, &last)
-        ),
-    })
+    local_capacity_503(
+        client,
+        Router503::AllTargetsFailed,
+        earliest,
+        now,
+        |until| match until {
+            // A dry pool's text names only the model asked for and the time:
+            // never the last error, which can name a provider or an account
+            // (the ledger row keeps it).
+            Some(t) => format!(
+                "no capacity for `{}` until {t}: every target failed",
+                ctx.model
+            ),
+            None => format!(
+                "every target failed; last error: {}",
+                client_last_error(&cfg, &ctx.model, &plan.model, &last)
+            ),
+        },
+    )
 }
 
 /// Error ledger kind of the request-wide first-output deadline's `504`.
@@ -9083,6 +9117,9 @@ mod tests {
             let r = search_status_guard(upstream(status), "astra");
             assert_eq!(r.status().as_u16(), status);
             assert!(r.headers().contains_key(header::RETRY_AFTER));
+            // A passed-through status is not the router's own answer, an
+            // incoming 503 included: it names no reason.
+            assert!(r.headers().get(ROUTER_ERROR_HEADER).is_none(), "{status}");
         }
     }
 
@@ -10656,11 +10693,13 @@ mod tests {
         }
     }
 
-    /// Every case of the router's own capacity 503 names `no_capacity`, and
-    /// nothing else about it changes: status, body, error type,
-    /// `Retry-After`, `retry-after-ms` and `x-should-retry` are as they were.
+    /// Every case of the router's own capacity 503 names the reason its
+    /// caller gives (`no_capacity`, or `all_targets_failed` once every
+    /// target was tried), and nothing else about it changes: status, body,
+    /// error type, `Retry-After`, `retry-after-ms` and `x-should-retry` are
+    /// as they were.
     #[tokio::test]
-    async fn local_capacity_503_names_no_capacity_and_keeps_its_headers() {
+    async fn local_capacity_503_names_its_reason_and_keeps_its_headers() {
         let now = Utc::now();
         let hv =
             |r: &Response, n: &str| r.headers().get(n).map(|v| v.to_str().unwrap().to_string());
@@ -10682,17 +10721,22 @@ mod tests {
             ApiDialect::OpenaiChat,
             ApiDialect::OpenaiResponses,
         ] {
-            for (earliest, dry, hint) in cases {
+            for ((earliest, dry, hint), (why, want_why)) in cases.into_iter().flat_map(|c| {
+                [
+                    (c, (Router503::NoCapacity, "no_capacity")),
+                    (c, (Router503::AllTargetsFailed, "all_targets_failed")),
+                ]
+            }) {
                 let mut text = String::new();
-                let r = local_capacity_503(client, earliest, now, |until| {
+                let r = local_capacity_503(client, why, earliest, now, |until| {
                     text = format!("no capacity for `m`{}", until_suffix(until));
                     text.clone()
                 });
-                let label = format!("{client:?} {earliest:?}");
+                let label = format!("{client:?} {why:?} {earliest:?}");
                 assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE, "{label}");
                 assert_eq!(
                     hv(&r, ROUTER_ERROR_HEADER).as_deref(),
-                    Some("no_capacity"),
+                    Some(want_why),
                     "{label}"
                 );
                 assert_eq!(

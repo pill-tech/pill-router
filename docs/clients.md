@@ -68,13 +68,14 @@ without locking them and still fails over to any configured API provider tier; w
 target can serve, it returns a non-retryable `400` (`x-pill-router-error: oauth_terse_429_unsupported`,
 `x-should-retry: false`), or a `503` if a fallback provider is only temporarily unavailable
 (with `Retry-After` and `retry-after-ms` when it is back within 5 minutes, told not to retry when
-it is back only later). Every `503` the router composes itself carries `x-pill-router-error`
-(`no_capacity`, `session_limit`, `compaction_unsupported` or `all_targets_failed`; the out-of-credit
-`503` names `upstream_credit_*`): a client or gateway should read a `503` with that header as the
-router answering for this model, not as the router being down. An API provider paused by a $0 spend cap counts as unavailable for good,
+it is back only later). An API provider paused by a $0 spend cap counts as unavailable for good,
 like a disabled one. A real quota rejection
 still locks the account and fails over. If no harness is set up, or the harness also fails, the
-usual lock and failover apply.
+usual lock and failover apply. Every `503` the router composes itself carries
+`x-pill-router-error` (`no_capacity`, `session_limit`, `compaction_unsupported` or
+`all_targets_failed`; the out-of-credit `503` names `upstream_credit_*`): a client or gateway
+should read a `503` with that header as the router answering for this model, not as the router
+being down.
 
 <a id="when-no-target-can-serve"></a>
 
@@ -83,10 +84,13 @@ target is an account or an API provider; the first row that applies wins:
 
 | Pool state | Status | Headers | Message |
 | --- | --- | --- | --- |
-| Nothing comes back by itself (every target disabled, resting, broken or signed out) | `503` | none | unchanged |
-| A target may be back at any moment (no known reset, or it failed without a lock) | `503` | none | unchanged |
+| Nothing comes back by itself (every target disabled, resting, broken or signed out) | `503` | no retry headers | unchanged |
+| A target may be back at any moment (no known reset, or it failed without a lock) | `503` | no retry headers | unchanged |
 | The first target back within 5 minutes | `503` | `Retry-After`, `retry-after-ms` | unchanged |
 | Dry pool: every target that can come back does so at a known time, the first over 5 minutes away | `503` | `x-should-retry: false`, no `Retry-After` | names the time, e.g. ``no capacity for `<model>` until 2026-12-20T21:00:16Z`` |
+
+Every row also carries `x-pill-router-error`: `no_capacity` when no target could take the request
+now, `all_targets_failed` when every target the router tried failed (see above for the others).
 
 A pool known to be dry for longer than 5 minutes tells any client or gateway not to retry, and when
 capacity returns. The Anthropic and OpenAI SDKs' built-in retry stops on `x-should-retry: false`
@@ -110,9 +114,9 @@ and `available_at` is the time that `503` names. Otherwise `dry` is false and `a
 `null`: something can serve now, a target may be back at any moment, nothing comes back by itself,
 the first one is back within 5 minutes (follow `Retry-After` then), or the request would get
 another answer (an upstream out of credit, or subscriptions refused). Image generation models are
-`dry` the same way; `/v1/images/generations` itself keeps its plain `503` (a `Retry-After` at
-most, never `x-should-retry: false`) while they are. While a model is `dry`, hold new turns for it
-and park running ones until
+`dry` the same way; `/v1/images/generations` itself keeps its plain `503` (`x-pill-router-error`
+and a `Retry-After` at most, never `x-should-retry: false`) while they are. While a model is
+`dry`, hold new turns for it and park running ones until
 `available_at` rather than retrying every minute, then try again (capacity can come back sooner,
 so a gateway may also re-read the listing).
 
