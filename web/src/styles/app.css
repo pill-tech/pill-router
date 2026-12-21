@@ -4317,6 +4317,11 @@ pre.snippet {
     margin: -8px -4px;
     padding: 8px 4px;
   }
+  /* The list follows and is positioned, so without this its top padding would take presses meant for the chips. */
+  .am-top {
+    position: relative;
+    z-index: 1;
+  }
   .am .am-chip {
     min-width: 44px;
   }

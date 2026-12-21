@@ -1032,6 +1032,10 @@ describe("Add models on a small, short phone", () => {
     const filters = body.match(/\.am-filters \{([^}]*)\}/)![1]!
     expect(filters).toMatch(/padding: 8px 4px;/)
     expect(filters).toMatch(/margin: -8px -4px;/)
+    // The hit boxes reach into the list's top padding; the top block stacks above the (positioned) list there.
+    const top = body.match(/\.am-top \{([^}]*)\}/)![1]!
+    expect(top).toMatch(/position: relative;/)
+    expect(top).toMatch(/z-index: 1;/)
   })
 
   test("both menus scroll inside the room beside their trigger", () => {
