@@ -1355,9 +1355,11 @@ mod tests {
             assert!(is_uncanonical_tool(&tool), "{tool}");
             let body = json!({"model": "m", "input": "q", "tools": [func, tool]});
             marked(&scan_media(R, &body), &body);
-            // A chat body with the same keys means nothing.
+            // A chat body with the same keys is marked too: none of them
+            // is a chat function tool (no `function` with a string
+            // `name`).
             let chat = json!({"model": "m", "messages": [], "tools": [tool]});
-            assert!(!scan_media(C, &chat).wire_tools, "{chat}");
+            assert!(scan_media(C, &chat).wire_tools, "{chat}");
         }
         // Function tools only, with each canonical choice: no mark.
         assert!(!is_uncanonical_tool(&func));
@@ -1408,8 +1410,9 @@ mod tests {
             assert!(is_uncanonical_tool_choice(&choice), "{choice}");
             let body = json!({"model": "m", "input": "q", "tools": [func], "tool_choice": choice});
             marked(&scan_media(R, &body), &body);
+            // None of them is a canonical chat choice either.
             let chat = json!({"model": "m", "messages": [], "tool_choice": choice});
-            assert!(!scan_media(C, &chat).wire_tools, "{chat}");
+            assert!(scan_media(C, &chat).wire_tools, "{chat}");
         }
         // Codex CLI's request shape: `custom` tools.
         let codex = json!({"model": "m", "stream": true, "instructions": "You are a coding agent.",
@@ -3247,5 +3250,240 @@ target = { kind = "subscription_pool", provider = "antigravity" }
             assert_eq!(turns(&req), want, "{body}");
             assert_eq!(req.system.as_deref(), system, "{body}");
         }
+    }
+
+    /// Chat tool definitions with no canonical form (a default-deny
+    /// allow-list: only an object whose `type` is missing, null or
+    /// `function` and whose `function` is an object with a string `name`
+    /// has one), a `tool_choice` with none (only null, `auto`, `none`,
+    /// `required` and `{"type": "function", "function": {"name": <string>}}`
+    /// have one), a `tools` that is neither an array nor null, the legacy
+    /// `functions` (but `[]`) and `function_call` (but `auto` and `none`),
+    /// and a `web_search_options` mark [`MediaShape::wire_tools`]: neither
+    /// passthrough only nor state, but media. Before, the parse dropped
+    /// them all, so a translation served the request without them.
+    #[test]
+    fn chat_uncanonical_tools_are_marked() {
+        use crate::dialect::{
+            MediaShape, is_uncanonical_chat_tool, is_uncanonical_chat_tool_choice, scan_media,
+        };
+        let c = ApiDialect::OpenaiChat;
+        let marked = |got: &MediaShape, at: &Value| {
+            assert!(got.wire_tools, "{at}");
+            assert!(!got.passthrough_only() && !got.state, "{at}");
+            assert!(!got.responses_only() && !got.is_empty(), "{at}");
+            assert!(!got.wire_items && got.kinds.media().is_empty(), "{at}");
+        };
+        let unmarked = |body: &Value| {
+            let got = scan_media(c, body);
+            assert!(!got.wire_tools && got.is_empty(), "{body}");
+        };
+        let msgs = json!([{"role": "user", "content": "q"}]);
+        let func = json!({"type": "function", "function": {"name": "f", "description": "d",
+            "strict": true, "parameters": {"type": "object"}}});
+        // Deny: every entry but a named function.
+        for tool in [
+            json!({"type": "custom", "custom": {"name": "apply_patch",
+                   "format": {"type": "text"}}}),
+            json!({"type": "custom", "custom": {"name": "sql",
+                   "format": {"type": "grammar", "grammar": {"syntax": "lark", "definition": "x"}}}}),
+            // A typed entry the parser would read as a plain function.
+            json!({"type": "custom", "function": {"name": "f"}}),
+            json!({"type": "web_search"}),
+            json!({"type": "future_tool_2027", "function": {"name": "f"}}),
+            json!({"type": 7, "function": {"name": "f"}}),
+            json!({"type": true, "function": {"name": "f"}}),
+            json!("f"),
+            json!(7),
+            json!(null),
+            json!([func]),
+            json!({"type": "function"}),
+            json!({"type": "function", "function": {}}),
+            json!({"type": "function", "function": {"name": 7}}),
+            json!({"type": "function", "function": {"name": null}}),
+            json!({"type": "function", "function": "f"}),
+            json!({"type": "function", "function": ["f"]}),
+            // The Responses shape: its `name` is not under `function`.
+            json!({"type": "function", "name": "f"}),
+        ] {
+            assert!(is_uncanonical_chat_tool(&tool), "{tool}");
+            let body = json!({"model": "m", "messages": msgs, "tools": [func, tool]});
+            marked(&scan_media(c, &body), &body);
+        }
+        // Allow: a named function with a `function`, missing or null type.
+        let untyped = json!({"function": {"name": "g", "parameters": {"type": "object"}}});
+        let null_typed = json!({"type": null, "function": {"name": "h"}});
+        for tool in [&func, &untyped, &null_typed] {
+            assert!(!is_uncanonical_chat_tool(tool), "{tool}");
+        }
+        // Function tools only, with each canonical choice: no mark.
+        let tools = json!([func, untyped, null_typed]);
+        for choice in [
+            None,
+            Some(json!(null)),
+            Some(json!("auto")),
+            Some(json!("none")),
+            Some(json!("required")),
+            Some(json!({"type": "function", "function": {"name": "f"}})),
+        ] {
+            let mut body = json!({"model": "m", "messages": msgs, "tools": tools});
+            if let Some(ch) = &choice {
+                assert!(!is_uncanonical_chat_tool_choice(ch), "{ch}");
+                body["tool_choice"] = ch.clone();
+            }
+            unmarked(&body);
+            // The parse keeps every one of them.
+            assert_eq!(parse_request(c, &body).unwrap().tools.len(), 3, "{body}");
+        }
+        // `tools: []`, `tools: null`, a missing `tools`.
+        unmarked(&json!({"model": "m", "messages": msgs, "tools": []}));
+        unmarked(&json!({"model": "m", "messages": msgs, "tools": null}));
+        unmarked(&json!({"model": "m", "messages": msgs}));
+        // Deny: every other choice, whatever the tools.
+        for choice in [
+            json!({"type": "allowed_tools", "allowed_tools": {"mode": "auto",
+                   "tools": [{"type": "function", "function": {"name": "f"}}]}}),
+            json!({"type": "custom", "custom": {"name": "apply_patch"}}),
+            json!({"type": "custom", "function": {"name": "f"}}),
+            json!({"type": "function"}),
+            json!({"type": "function", "function": {}}),
+            json!({"type": "function", "function": {"name": 7}}),
+            json!({"type": "function", "function": "f"}),
+            // The Responses shape and a type-less one: not the chat form.
+            json!({"type": "function", "name": "f"}),
+            json!({"function": {"name": "f"}}),
+            json!("x"),
+            json!("any"),
+            json!(7),
+            json!(true),
+            json!(["auto"]),
+        ] {
+            assert!(is_uncanonical_chat_tool_choice(&choice), "{choice}");
+            let body = json!({"model": "m", "messages": msgs, "tools": [func],
+                "tool_choice": choice});
+            marked(&scan_media(c, &body), &body);
+        }
+        // A `tools` that is neither an array nor null: the parse reads
+        // nothing of it.
+        for tools in [func.clone(), json!("f"), json!(7), json!(true)] {
+            let body = json!({"model": "m", "messages": msgs, "tools": tools});
+            marked(&scan_media(c, &body), &body);
+            assert!(parse_request(c, &body).unwrap().tools.is_empty(), "{body}");
+        }
+        // The legacy `functions` (unless null or `[]`), `function_call`
+        // (unless null, `auto` or `none`) and the hosted web search's
+        // `web_search_options` (unless null): the parse reads none of them.
+        let legacy = json!({"name": "f", "parameters": {"type": "object"}});
+        for (key, value) in [
+            ("functions", json!([legacy])),
+            ("functions", json!(legacy)),
+            ("functions", json!("f")),
+            ("function_call", json!({"name": "f"})),
+            ("function_call", json!("required")),
+            ("function_call", json!("x")),
+            ("function_call", json!(7)),
+            ("web_search_options", json!({})),
+            ("web_search_options", json!({"search_context_size": "low"})),
+            ("web_search_options", json!(true)),
+        ] {
+            let mut body = json!({"model": "m", "messages": msgs});
+            body[key] = value;
+            marked(&scan_media(c, &body), &body);
+            assert!(parse_request(c, &body).unwrap().tools.is_empty(), "{body}");
+        }
+        for (key, value) in [
+            ("functions", json!([])),
+            ("functions", json!(null)),
+            ("function_call", json!("auto")),
+            ("function_call", json!("none")),
+            ("function_call", json!(null)),
+            ("web_search_options", json!(null)),
+        ] {
+            let mut body = json!({"model": "m", "messages": msgs, "tools": [func]});
+            body[key] = value;
+            unmarked(&body);
+        }
+        // Only a chat client: a Responses or an Anthropic body with the
+        // same keys is not scanned by these rules.
+        let resp = json!({"model": "m", "input": "q", "functions": [legacy],
+            "web_search_options": {}, "function_call": {"name": "f"}});
+        assert!(!scan_media(ApiDialect::OpenaiResponses, &resp).wire_tools);
+        let anth = json!({"model": "m", "max_tokens": 8, "messages": msgs,
+            "functions": [legacy], "web_search_options": {}});
+        assert!(!scan_media(ApiDialect::AnthropicMessages, &anth).wire_tools);
+    }
+
+    /// A same-origin chat rebuild (an `inline_remote_images` chat API
+    /// provider) sends the client's `tools` and `tool_choice` byte for
+    /// byte (a `custom` tool, a function's `strict`, an `allowed_tools`
+    /// choice), and its `functions`, `function_call` and
+    /// `web_search_options` as sent; neither key when it sent none. The
+    /// canonical parse is unchanged (named functions only), and a build
+    /// for another wire gets the builder's function tools and mapped
+    /// choice, nothing of the client's.
+    #[test]
+    fn a_chat_rebuild_sends_the_clients_tools_verbatim() {
+        let c = ApiDialect::OpenaiChat;
+        let tools = json!([
+            {"type": "function", "function": {"name": "f", "strict": true,
+             "parameters": {"type": "object", "properties": {}, "additionalProperties": false}}},
+            {"type": "custom", "custom": {"name": "apply_patch", "description": "Apply a patch.",
+             "format": {"type": "grammar", "grammar": {"syntax": "lark", "definition": "start: /.+/"}}}}
+        ]);
+        let choice = json!({"type": "allowed_tools", "allowed_tools": {"mode": "required",
+            "tools": [{"type": "function", "function": {"name": "f"}},
+                      {"type": "custom", "custom": {"name": "apply_patch"}}]}});
+        let body = json!({"model": "m", "messages": [{"role": "user", "content": "q"}],
+            "tools": tools, "tool_choice": choice, "web_search_options": {},
+            "functions": [{"name": "g"}], "function_call": {"name": "g"}});
+        let req = parse_request(c, &body).unwrap();
+        assert_eq!(req.tools.len(), 1);
+        assert_eq!(req.tools[0].name, "f");
+        let v = build_request(c, &req, "up").unwrap();
+        assert_eq!(v["tools"], tools, "{v}");
+        assert_eq!(v["tool_choice"], choice, "{v}");
+        for k in ["web_search_options", "functions", "function_call"] {
+            assert_eq!(v[k], body[k], "{k}: {v}");
+        }
+        // A `tool_choice: null` is sent as null, never as the builder's
+        // `auto`.
+        let body = json!({"model": "m", "messages": [{"role": "user", "content": "q"}],
+            "tools": tools, "tool_choice": null});
+        let v = build_request(c, &parse_request(c, &body).unwrap(), "up").unwrap();
+        assert_eq!(v["tool_choice"], json!(null), "{v}");
+        // Neither key sent: neither built.
+        let body = json!({"model": "m", "messages": [{"role": "user", "content": "q"}]});
+        let v = build_request(c, &parse_request(c, &body).unwrap(), "up").unwrap();
+        assert!(
+            v.get("tools").is_none() && v.get("tool_choice").is_none(),
+            "{v}"
+        );
+        // Another wire: the builder's function tool and mapped choice.
+        let body = json!({"model": "m", "messages": [{"role": "user", "content": "q"}],
+            "tools": tools, "tool_choice": {"type": "function", "function": {"name": "f"}},
+            "web_search_options": {}});
+        let req = parse_request(c, &body).unwrap();
+        let v = build_request(ApiDialect::OpenaiResponses, &req, "up").unwrap();
+        assert_eq!(
+            v["tools"],
+            json!([{"type": "function", "name": "f", "description": null,
+                "parameters": {"type": "object", "properties": {}, "additionalProperties": false}}]),
+            "{v}"
+        );
+        assert_eq!(
+            v["tool_choice"],
+            json!({"type": "function", "name": "f"}),
+            "{v}"
+        );
+        assert!(v.get("web_search_options").is_none(), "{v}");
+        let v = build_request(ApiDialect::AnthropicMessages, &req, "up").unwrap();
+        assert_eq!(v["tools"].as_array().map(Vec::len), Some(1), "{v}");
+        assert_eq!(v["tools"][0]["name"], "f", "{v}");
+        assert_eq!(
+            v["tool_choice"],
+            json!({"type": "tool", "name": "f"}),
+            "{v}"
+        );
+        assert!(v.get("web_search_options").is_none(), "{v}");
     }
 }

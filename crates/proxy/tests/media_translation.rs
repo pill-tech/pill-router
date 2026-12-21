@@ -4094,8 +4094,8 @@ async fn anthropic_items_and_tools_off_the_anthropic_wire_name_both() {
 /// tool search: a deferred tool (`defer_loading: true`) loads only when a
 /// `tool_reference` naming it is in history, and the rebuild flattens the
 /// `ToolSearch` `tool_result` to its text, which drops that reference. So
-/// the rebuild sends the tool declared up front, every `defer_loading` key
-/// removed and every other key as sent; a passthrough Anthropic provider
+/// the rebuild sends the tool declared up front, each tool's own
+/// `defer_loading` removed and every other key as sent; a passthrough Anthropic provider
 /// gets the body verbatim, reference and `defer_loading` included. Before,
 /// the rebuild sent `defer_loading: true` with no reference to load it, so
 /// the discovered tool never loaded.
@@ -4103,7 +4103,7 @@ async fn anthropic_items_and_tools_off_the_anthropic_wire_name_both() {
 async fn an_anthropic_rebuild_declares_deferred_tools_up_front() {
     let deferred = json!({"name": "mcp__ex__fetch", "description": "Fetch a page.",
         "input_schema": {"type": "object", "properties": {"url": {"type": "string"}}},
-        "defer_loading": true, "cache_control": {"type": "ephemeral"}});
+        "defer_loading": true});
     let sent = json!({"model": MODEL, "max_tokens": 64,
         "messages": [
             {"role": "user", "content": "fetch example.com"},
@@ -4114,8 +4114,11 @@ async fn an_anthropic_rebuild_declares_deferred_tools_up_front() {
                 {"type": "tool_result", "tool_use_id": "toolu_1", "content": [
                     {"type": "tool_reference", "tool_name": "mcp__ex__fetch"}]}]}],
         "tools": [
+            // `cache_control` goes on a tool that is not deferred:
+            // Anthropic refuses the pair on one tool.
             {"name": "ToolSearch", "description": "Search for tools.",
-             "input_schema": {"type": "object", "properties": {"query": {"type": "string"}}}},
+             "input_schema": {"type": "object", "properties": {"query": {"type": "string"}}},
+             "cache_control": {"type": "ephemeral"}},
             deferred],
         "tool_choice": {"type": "auto"}});
     let (inline_url, inline) = mock(anthropic_reply(), 0).await;
@@ -4343,4 +4346,220 @@ async fn a_responses_message_item_with_its_own_text_reaches_passthrough_only() {
     assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
     assert_eq!((chat.count(), resp.count()), (0, 1));
     assert_eq!(resp.last_body()["input"], sent["input"], "verbatim");
+}
+
+// ------------------------------------------------------ Chat tool definitions
+
+/// Chat tools with no canonical form: a function tool with `strict`, a
+/// `custom` grammar tool, and an `allowed_tools` choice over both.
+fn chat_custom_tools() -> (Value, Value) {
+    let tools = json!([
+        {"type": "function", "function": {"name": "f", "strict": true,
+         "parameters": {"type": "object", "properties": {}, "additionalProperties": false}}},
+        {"type": "custom", "custom": {"name": "apply_patch", "description": "Apply a patch.",
+         "format": {"type": "grammar", "grammar": {"syntax": "lark", "definition": "start: /.+/"}}}}
+    ]);
+    let choice = json!({"type": "allowed_tools", "allowed_tools": {"mode": "auto",
+        "tools": [{"type": "custom", "custom": {"name": "apply_patch"}}]}});
+    (tools, choice)
+}
+
+/// (c1) A chat request with a `custom` tool on a route of an Anthropic
+/// provider, then a Responses one, then a chat one: both translations are
+/// skipped (`media_unsupported`: no call, no lock, no row) and the chat
+/// provider gets the body by passthrough, its `tools` and `tool_choice`
+/// byte for byte. Before, the Anthropic provider served it with the
+/// function tool alone (the parse drops the `custom` one).
+#[tokio::test]
+async fn chat_custom_tools_skip_translations_and_reach_a_chat_provider() {
+    let (anth_url, anth) = mock(anthropic_reply(), 0).await;
+    let (resp_url, resp) = mock(responses_reply(), 0).await;
+    let (chat_url, chat) = mock(chat_reply(), 0).await;
+    let h = api_route(&[
+        ("anth", "anthropic_messages", &anth_url, ""),
+        ("resp", "openai_responses", &resp_url, ""),
+        ("chat", "openai_chat", &chat_url, ""),
+    ]);
+    let (tools, choice) = chat_custom_tools();
+    let sent = json!({"model": MODEL, "tools": tools, "tool_choice": choice,
+        "messages": [{"role": "user", "content": "patch it"}]});
+    let (st, _, b) = h.post("/v1/chat/completions", sent.clone()).await;
+    assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+    assert_eq!((anth.count(), resp.count(), chat.count()), (0, 0, 1));
+    let up = chat.last_body();
+    assert_eq!(
+        serde_json::to_string(&up["tools"]).unwrap(),
+        serde_json::to_string(&tools).unwrap(),
+        "{up}"
+    );
+    assert_eq!(up["tool_choice"], choice, "{up}");
+    let now = h.router.now();
+    assert!(h.router.locks().snapshot(now).is_empty());
+    let named: Vec<_> = errors(&h)
+        .into_iter()
+        .filter(|r| r.target.is_some())
+        .collect();
+    assert!(named.is_empty(), "{named:?}");
+}
+
+/// (c2) A chat provider whose rewrite rebuilds the body
+/// (`inline_remote_images`) takes them too, past an Anthropic provider
+/// listed first: its upstream body has the remote image inlined and the
+/// client's `tools` (a function's `strict`, a `custom` tool) and
+/// `tool_choice` byte for byte, and its `web_search_options` as sent.
+/// Before, the Anthropic provider served it; alone, the rebuild sent the
+/// builder's function tool only and the choice widened to `auto`.
+#[tokio::test]
+async fn a_chat_rebuild_inlines_images_and_keeps_the_clients_tools() {
+    let (files, gets) = file_server().await;
+    let (anth_url, anth) = mock(anthropic_reply(), 0).await;
+    let (inline_url, inline) = mock(chat_reply(), 0).await;
+    let h = api_route(&[
+        ("anth", "anthropic_messages", &anth_url, ""),
+        ("inline", "openai_chat", &inline_url, INLINE),
+    ]);
+    let (tools, choice) = chat_custom_tools();
+    let sent = json!({"model": MODEL, "tools": tools, "tool_choice": choice,
+        "web_search_options": {"search_context_size": "low"},
+        "messages": [{"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": format!("{files}/big.png")}},
+            {"type": "text", "text": "describe"}]}]});
+    let (st, _, b) = h.post("/v1/chat/completions", sent.clone()).await;
+    assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+    assert_eq!(anth.count(), 0);
+    assert_eq!(inline.count(), 1);
+    assert_eq!(gets.load(Ordering::SeqCst), 1);
+    let up = inline.last_body();
+    let image = up["messages"][0]["content"][0]["image_url"]["url"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(image.starts_with("data:image/png;base64,"), "{up}");
+    assert_eq!(
+        serde_json::to_string(&up["tools"]).unwrap(),
+        serde_json::to_string(&tools).unwrap(),
+        "{up}"
+    );
+    assert_eq!(up["tool_choice"], choice, "{up}");
+    assert_eq!(up["web_search_options"], sent["web_search_options"], "{up}");
+}
+
+/// (c3) Chat tool definitions with no canonical form on a route with no
+/// target on the chat wire (a Claude Code ACP harness, an Anthropic and a
+/// Responses provider): a 400 naming `Chat-only tools`, streamed or not,
+/// for each trigger (a `custom` tool, an `allowed_tools` choice over
+/// function tools, the legacy `functions` and `function_call`, a
+/// `web_search_options`), with an error row and no upstream call. With a
+/// content part with no canonical form too, one noun names both. Before,
+/// each was served with the tools dropped.
+#[tokio::test]
+async fn chat_custom_tools_off_the_chat_wire_are_a_400() {
+    let (anth_url, anth) = mock(anthropic_reply(), 0).await;
+    let (resp_url, resp) = mock(responses_reply(), 0).await;
+    let e = env(
+        ALL_ROUTE,
+        &[
+            ("anth", "anthropic_messages", &anth_url, ""),
+            ("resp", "openai_responses", &resp_url, ""),
+        ],
+        "",
+    );
+    let (tools, choice) = chat_custom_tools();
+    let msgs = json!([{"role": "user", "content": "q"}]);
+    let func = json!([{"type": "function", "function": {"name": "f"}}]);
+    let mut bodies = vec![];
+    for stream in [false, true] {
+        bodies.push(json!({"model": MODEL, "stream": stream, "messages": msgs,
+            "tools": tools, "tool_choice": choice}));
+    }
+    bodies.extend([
+        json!({"model": MODEL, "messages": msgs, "tools": func,
+            "tool_choice": {"type": "allowed_tools", "allowed_tools": {"mode": "required",
+                "tools": [{"type": "function", "function": {"name": "f"}}]}}}),
+        json!({"model": MODEL, "messages": msgs,
+            "functions": [{"name": "f", "parameters": {"type": "object"}}]}),
+        json!({"model": MODEL, "messages": msgs, "function_call": {"name": "f"}}),
+        json!({"model": MODEL, "messages": msgs, "web_search_options": {}}),
+    ]);
+    let n = bodies.len();
+    for sent in bodies {
+        let (st, _, b) = e.h.post("/v1/chat/completions", sent).await;
+        assert_unsupported(st, &body_json(&b), "Chat-only tools");
+    }
+    // Both marks: one noun.
+    let mut both = chat_unknown_user_part();
+    both["tools"] = tools;
+    let (st, _, b) = e.h.post("/v1/chat/completions", both).await;
+    assert_unsupported(st, &body_json(&b), "Chat-only content parts and tools");
+    assert_eq!((anth.count(), resp.count()), (0, 0));
+    assert_eq!(e.backend.calls("acp"), 0);
+    assert_no_side_effects(&e);
+    let rows = errors(&e.h);
+    assert_eq!(rows.len(), n + 1, "{rows:?}");
+    for r in &rows[..n] {
+        assert_eq!(r.kind, "unsupported_input_modality", "{r:?}");
+        assert_eq!(r.target, None, "{r:?}");
+        assert_eq!(
+            r.message, "no target of this route can take Chat-only tools",
+            "{r:?}"
+        );
+    }
+}
+
+/// (c4) Regression: a chat request with canonical function tools and a
+/// named function choice still translates (here past no chat target):
+/// the Anthropic provider gets them as client tools and a `tool` choice,
+/// the Responses provider as function tools and a function choice.
+#[tokio::test]
+async fn chat_function_tools_still_translate() {
+    let sent = json!({"model": MODEL, "messages": [{"role": "user", "content": "q"}],
+        "tools": [{"type": "function", "function": {"name": "f", "description": "d",
+            "parameters": {"type": "object", "properties": {"x": {"type": "string"}}}}},
+            {"function": {"name": "g"}}],
+        "tool_choice": {"type": "function", "function": {"name": "f"}},
+        "functions": [], "function_call": "auto"});
+    let (anth_url, anth) = mock(anthropic_reply(), 0).await;
+    let h = api_route(&[("anth", "anthropic_messages", &anth_url, "")]);
+    let (st, _, b) = h.post("/v1/chat/completions", sent.clone()).await;
+    assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+    let up = anth.last_body();
+    let tools = up["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 2, "{up}");
+    assert_eq!(tools[0]["name"], "f", "{up}");
+    assert_eq!(tools[0]["description"], "d", "{up}");
+    assert_eq!(
+        tools[0]["input_schema"],
+        json!({"type": "object", "properties": {"x": {"type": "string"}}}),
+        "{up}"
+    );
+    assert_eq!(tools[1]["name"], "g", "{up}");
+    assert!(tools.iter().all(|t| t.get("type").is_none()), "{up}");
+    assert_eq!(
+        up["tool_choice"],
+        json!({"type": "tool", "name": "f"}),
+        "{up}"
+    );
+    let (resp_url, resp) = mock(responses_reply(), 0).await;
+    let h = api_route(&[("resp", "openai_responses", &resp_url, "")]);
+    let (st, _, b) = h.post("/v1/chat/completions", sent).await;
+    assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+    let up = resp.last_body();
+    let names: Vec<_> = up["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| (t["type"].clone(), t["name"].clone()))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            (json!("function"), json!("f")),
+            (json!("function"), json!("g"))
+        ],
+        "{up}"
+    );
+    assert_eq!(
+        up["tool_choice"],
+        json!({"type": "function", "name": "f"}),
+        "{up}"
+    );
 }

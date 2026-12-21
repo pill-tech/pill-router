@@ -204,6 +204,12 @@ routed models, or add routes or aliases matching the IDs it sends. With a Claude
 enabled, other `claude-` IDs go to it through the built-in wildcard rule; any ID nothing routes
 gets `404`.
 
+Its ordinary turns fail over to any routed model, but its WebSearch sub-requests and sessions with
+the advisor enabled carry Anthropic-only tools: they reach only a Claude Code account signed in
+with HTTP OAuth or an Anthropic API provider on the model's route. A route with neither answers
+`400` `unsupported_input_modality` (or the no-capacity error when those targets are busy), never
+a GPT or Gemini answer without the tools.
+
 To keep it for every session, put the same variables in `~/.claude/settings.json`. Its `env`
 block wins over shell `export`s, so change values there once it is set:
 
@@ -640,6 +646,11 @@ curl http://127.0.0.1:8317/v1/chat/completions \
   -H "Content-Type: application/json" \
   -d '{"model":"gpt-5.4","messages":[{"role":"user","content":"Hello"}]}'
 ```
+
+A Chat Completions request whose tools are not all plain function tools (a `custom` tool,
+`allowed_tools`, `web_search_options`, the legacy `functions`) reaches only an OpenAI Chat
+Completions API provider on the model's route; a route with none answers `400`
+`unsupported_input_modality`.
 
 ### Capabilities
 

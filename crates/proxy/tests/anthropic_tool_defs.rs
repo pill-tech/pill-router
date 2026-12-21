@@ -1,7 +1,7 @@
 //! Anthropic tool definitions with no canonical form (A1-A7): the scan
 //! marks `MediaShape::wire_tools` for every `tools` entry but a custom
 //! tool, and for a declared `mcp_servers`; a same-origin Anthropic rebuild
-//! sends the client's `tools` (but for every `defer_loading`) and
+//! sends the client's `tools` (but for each tool's own `defer_loading`) and
 //! `tool_choice` as sent. Dialect-level
 //! tests on the public API, so they run unchanged against the code before
 //! the change (where each fails).
@@ -59,9 +59,10 @@ fn anthropic_uncanonical_tools_are_marked() {
         let body = json!({"model": "m", "max_tokens": 8, "messages": msgs,
             "tools": [custom, tool]});
         marked(&scan_media(A, &body), &body);
-        // A chat body with the same keys means nothing.
+        // A chat body with the same keys is marked too: none of them is
+        // a chat function tool (no `function` with a string `name`).
         let chat = json!({"model": "m", "messages": [], "tools": [tool]});
-        assert!(!scan_media(C, &chat).wire_tools, "{chat}");
+        assert!(scan_media(C, &chat).wire_tools, "{chat}");
     }
     // A `tools` that is neither an array nor null.
     for tools in [custom.clone(), json!("Bash"), json!(7)] {
