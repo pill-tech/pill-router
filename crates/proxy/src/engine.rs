@@ -18,7 +18,7 @@ use pill_router_core::routing::{
     RouteError, RoutePlan, SessionGuard, SessionKey, TierTarget, UNKNOWN_TARGET, account_key,
     account_model_key, api_key, api_model_key, is_harness_rejection_reason, session_hash,
 };
-use pill_router_core::signatures::SignatureNamespace;
+use pill_router_core::signatures::{SignatureNamespace, SignatureOrigin};
 use pill_router_core::usage::{ErrorEvent, ErrorProvenance, UsageRecord};
 use pill_router_core::{
     AccountConfig, ApiDialect, CallerIdentity, ErrorCaller, OAuthCredential, RouterConfig,
@@ -57,8 +57,10 @@ use crate::sniff::{BodyKind, sniff_body};
 use crate::speed;
 use crate::sse::SseParser;
 use crate::state::{AccountLock, ProxyState, RequestGuard};
+use crate::thinking;
 use crate::thinking::{
-    SignatureCapture, producing_family, sanitize_passthrough_json, sanitize_signatures,
+    SignatureCapture, producing_family, replay_binding, sanitize_passthrough_json,
+    sanitize_signatures,
 };
 
 const MAX_JSON_BODY: usize = 64 * 1024 * 1024;
@@ -3920,10 +3922,13 @@ impl<'a> Engine<'a> {
         dialect: ApiDialect,
         upstream_model: &str,
         producer: pill_router_core::ModelFamily,
+        target_key: &str,
         passthrough: bool,
         inline_images: bool,
     ) -> Result<(Value, bool), BodyError> {
         self.strip_usage_chunk = false;
+        // Claude 5.5+ only takes back thinking this target and model wrote.
+        let bound = replay_binding(target_key, upstream_model);
         if passthrough {
             let mut b = self.ctx.body.clone();
             if let Some(o) = b.as_object_mut() {
@@ -3934,9 +3939,17 @@ impl<'a> Engine<'a> {
                 &mut b,
                 dialect,
                 producer,
+                bound.as_ref(),
                 self.ctx.ns(),
                 &self.state.signatures,
             ) > 0;
+            // A model that thinks by default rejects `disabled` thinking and
+            // budgets: the client's thinking is sent in a form it takes.
+            if dialect == ApiDialect::AnthropicMessages
+                && dialect::anthropic::normalize_passthrough_thinking(&mut b, upstream_model)
+            {
+                self.sanitizer_modified = true;
+            }
             if dialect == ApiDialect::OpenaiChat && self.ctx.client_stream {
                 self.strip_usage_chunk = ensure_stream_usage(&mut b);
             }
@@ -3949,8 +3962,13 @@ impl<'a> Engine<'a> {
         let wire = dialect::media_wire::MediaWire::Api(dialect);
         dialect::media_wire::precheck(wire, &c).map_err(BodyError::from)?;
         c.stream = self.ctx.client_stream || dialect == ApiDialect::AnthropicMessages;
-        self.sanitizer_modified =
-            sanitize_signatures(&mut c, producer, self.ctx.ns(), &self.state.signatures) > 0;
+        self.sanitizer_modified = sanitize_signatures(
+            &mut c,
+            producer,
+            bound.as_ref(),
+            self.ctx.ns(),
+            &self.state.signatures,
+        ) > 0;
         self.prefetch_media(
             &mut c,
             wire,
@@ -3969,6 +3987,28 @@ impl<'a> Engine<'a> {
         }
         let defaulted = c.max_tokens.is_none() && body.get("max_tokens").is_some_and(Value::is_u64);
         Ok((body, defaulted))
+    }
+
+    /// An upstream `400` refused replayed thinking as another conversation's
+    /// or account's; the attempt is retried once on the same target without
+    /// it. One ledger row of its own kind, with the router's own words: the
+    /// upstream text is not kept, so nothing of the refused blocks is.
+    fn note_thinking_replay_rejected(&self, t: &Target<'_>, status: Option<StatusCode>) {
+        tracing::info!(
+            target = %t.key,
+            model = %t.upstream_model,
+            "upstream refused replayed thinking from another conversation or account; retrying once without it"
+        );
+        record_error(
+            self.state,
+            self.ctx.error_caller,
+            ErrorProvenance::Upstream,
+            &self.plan.model,
+            Some(&t.key),
+            status.map(|s| s.as_u16()),
+            thinking::THINKING_REPLAY_REJECTED,
+            "upstream refused replayed thinking from another conversation or account; retried once without it",
+        );
     }
 
     /// Record an upstream rejection for `target` without locking it.
@@ -4409,7 +4449,10 @@ impl<'a> Engine<'a> {
             ns: self.ctx.ns(),
             usage: Usage::default(),
             images: 0,
-            capture: SignatureCapture::new(producer),
+            capture: SignatureCapture::new(producer).with_origin(SignatureOrigin {
+                target: t.key.clone(),
+                model: t.upstream_model.clone(),
+            }),
             message_id: None,
             translated: matches!(mode, Mode::Translate),
             diag: diag.clone(),
@@ -4973,6 +5016,7 @@ impl<'a> Engine<'a> {
                 p.dialect,
                 &upstream_model,
                 target.family(),
+                &target.key,
                 passthrough,
                 inline_images,
             )
@@ -5097,6 +5141,9 @@ impl<'a> Engine<'a> {
             let mut may_drop_default_tier = speed_default_droppable;
             // A reactive clamp being retried.
             let mut pending_clamp: Option<PendingEffortClamp> = None;
+            // Thinking the upstream refuses as another conversation's or
+            // account's gets one try on the same key without it.
+            let mut may_strip_thinking = !search;
             let (result, sent_at) = loop {
                 let guard = self.state.pool.start(&p.id);
                 let sent_at = self.state.router.now();
@@ -5253,6 +5300,24 @@ impl<'a> Engine<'a> {
                         error_text: text.clone(),
                     });
                     attempt_body = Cow::Owned(retry.body);
+                    payload = attempt_body.to_string().into_bytes();
+                    self.note_outbound_json(
+                        TransportKind::Api,
+                        p.dialect,
+                        &target.upstream_model,
+                        key_beta.as_deref(),
+                        &attempt_body,
+                    );
+                    continue;
+                }
+                if let Err((_, status @ Some(StatusCode::BAD_REQUEST), _, text)) = &result
+                    && may_strip_thinking
+                    && thinking::rejects_replayed_thinking(text)
+                    && let Some(retry) = thinking::strip_replayed_thinking(&attempt_body, p.dialect)
+                {
+                    may_strip_thinking = false;
+                    self.note_thinking_replay_rejected(&target, *status);
+                    attempt_body = Cow::Owned(retry);
                     payload = attempt_body.to_string().into_bytes();
                     self.note_outbound_json(
                         TransportKind::Api,
@@ -5654,6 +5719,7 @@ impl<'a> Engine<'a> {
                 ot.dialect,
                 &self.plan.model.clone(),
                 target.family(),
+                &key,
                 passthrough,
                 false,
             )
@@ -5703,6 +5769,9 @@ impl<'a> Engine<'a> {
         let mut body_bytes = body.to_string().into_bytes();
         let timeouts = Timeouts::for_secs(600);
         let mut refreshed = false;
+        // Thinking the upstream refuses as another conversation's or
+        // account's gets one try on this account without it.
+        let mut may_strip_thinking = !search;
         loop {
             let mut scoped_rejection: Option<String> = None;
             let mut unified: Option<UnifiedRateLimit> = None;
@@ -5836,6 +5905,24 @@ impl<'a> Engine<'a> {
                     }
                     beta = outbound_beta(&ot);
                 }
+                self.note_outbound_json(
+                    TransportKind::HttpOauth,
+                    ot.dialect,
+                    &upstream_model,
+                    beta.as_deref(),
+                    &body,
+                );
+                continue;
+            }
+            if let Err((_, status @ Some(StatusCode::BAD_REQUEST), _, text)) = &result
+                && may_strip_thinking
+                && thinking::rejects_replayed_thinking(text)
+                && let Some(retry) = thinking::strip_replayed_thinking(&body, ot.dialect)
+            {
+                may_strip_thinking = false;
+                self.note_thinking_replay_rejected(&target, *status);
+                body = retry;
+                body_bytes = body.to_string().into_bytes();
                 self.note_outbound_json(
                     TransportKind::HttpOauth,
                     ot.dialect,
@@ -6217,6 +6304,7 @@ impl<'a> Engine<'a> {
         self.sanitizer_modified = sanitize_signatures(
             &mut req,
             target.family(),
+            replay_binding(&target.key, &target.upstream_model).as_ref(),
             self.ctx.ns(),
             &self.state.signatures,
         ) > 0;
@@ -9195,6 +9283,45 @@ mod tests {
         let mut body = json!({"output_config": {"effort": "low"}});
         apply_transforms(&mut body, &p);
         assert_eq!(body, json!({"output_config": {"effort": "low"}}));
+    }
+
+    /// Claude 5.5 / 5.6 reject `thinking: disabled`, `between_tools` and
+    /// `budget_tokens`: neither the thinking transform nor the smaller-cap
+    /// credit retry ever writes one for them.
+    #[test]
+    fn always_thinking_models_never_get_disabled_thinking_or_a_budget() {
+        let forbidden = |b: &Value| {
+            let t = b.to_string();
+            t.contains("disabled") || t.contains("budget_tokens") || t.contains("between_tools")
+        };
+        let strip = provider("anthropic_messages", json!({"strip_thinking_fields": true}));
+        for model in ["claude-opus-5-6", "claude-sonnet-5-6"] {
+            let adaptive = || {
+                json!({"max_tokens": 128_000, "thinking": {"type": "adaptive"},
+                       "output_config": {"effort": "max"}})
+            };
+            // The transform removes thinking and effort; it writes nothing.
+            let mut body = adaptive();
+            assert!(prepare_api_body(&mut body, &strip, model, true));
+            assert_eq!(body, json!({"max_tokens": 32_000}), "{model}");
+            assert!(!forbidden(&body), "{model}: {body}");
+            // Credit retries step the cap and effort down, nothing else.
+            for text in [
+                "This request requires more credits, or fewer max_tokens. You requested up to 128000 tokens, but can only afford 12000.",
+                "This request requires more credits, or fewer max_tokens. You requested up to 128000 tokens, but can only afford 3000.",
+                "insufficient credits",
+            ] {
+                let retry = credit_retry_body(&adaptive(), text).expect("smaller cap");
+                assert!(!forbidden(&retry), "{model} {text}: {retry}");
+                assert_eq!(retry["thinking"], json!({"type": "adaptive"}), "{model}");
+                assert!(retry["max_tokens"].as_u64().unwrap() < 128_000);
+            }
+            // An effort-only body (a turn whose thinking was stripped).
+            let effort_only = json!({"max_tokens": 64_000, "output_config": {"effort": "xhigh"}});
+            let retry = credit_retry_body(&effort_only, "insufficient credits").unwrap();
+            assert!(retry.get("thinking").is_none(), "{model}: {retry}");
+            assert!(!forbidden(&retry));
+        }
     }
 
     #[test]

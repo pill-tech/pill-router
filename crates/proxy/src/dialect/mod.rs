@@ -2202,6 +2202,88 @@ pub(crate) fn parse_args(s: &str) -> Value {
 mod tests {
     use super::*;
 
+    /// Claude's `schema_enforcement_failed` stop passes `norm_stop` as is,
+    /// and every client writer puts a value its wire documents on it:
+    /// Anthropic keeps it, Chat Completions says `stop`, Responses is
+    /// `completed` with no `incomplete_details`, and a Gemini client (never
+    /// a client wire here) gets the Chat Completions form.
+    #[test]
+    fn schema_enforcement_failed_gets_a_valid_stop_on_every_wire() {
+        const R: &str = "schema_enforcement_failed";
+        assert_eq!(norm_stop(R), R);
+        let events = |tool: bool| {
+            let mut evs = vec![
+                StreamEvent::MessageStart {
+                    id: Some("m1".into()),
+                    model: None,
+                },
+                StreamEvent::TextDelta {
+                    text: "{\"a\":".into(),
+                },
+            ];
+            if tool {
+                evs.push(StreamEvent::ToolCallStart {
+                    id: "t1".into(),
+                    name: "f".into(),
+                });
+                evs.push(StreamEvent::ToolCallDelta {
+                    id: "t1".into(),
+                    arguments: "{".into(),
+                });
+            }
+            evs.push(StreamEvent::Stop { reason: R.into() });
+            evs
+        };
+        let stream = |client: ApiDialect, evs: &[StreamEvent]| -> Vec<Value> {
+            let mut w = writer_for(client, "m");
+            let mut bytes: Vec<Bytes> = evs.iter().flat_map(|e| w.write(e)).collect();
+            bytes.extend(w.finish());
+            bytes
+                .iter()
+                .flat_map(|b| {
+                    String::from_utf8_lossy(b)
+                        .lines()
+                        .filter_map(|l| l.strip_prefix("data: "))
+                        .filter_map(|d| serde_json::from_str::<Value>(d).ok())
+                        .collect::<Vec<_>>()
+                })
+                .collect()
+        };
+        for tool in [false, true] {
+            let evs = events(tool);
+            // Anthropic: its own documented value.
+            let a = assemble(ApiDialect::AnthropicMessages, "m", &evs);
+            assert_eq!(a["stop_reason"], R, "{a}");
+            let frames = stream(ApiDialect::AnthropicMessages, &evs);
+            assert!(
+                frames
+                    .iter()
+                    .any(|f| f["type"] == "message_delta" && f["delta"]["stop_reason"] == R),
+                "{frames:?}"
+            );
+            // Chat Completions (and Gemini, which falls back to it): `stop`.
+            for client in [ApiDialect::OpenaiChat, ApiDialect::GeminiNative] {
+                let c = assemble(client, "m", &evs);
+                assert_eq!(c["choices"][0]["finish_reason"], "stop", "{c}");
+                let frames = stream(client, &evs);
+                let reasons: Vec<&Value> = frames
+                    .iter()
+                    .filter_map(|f| f.pointer("/choices/0/finish_reason"))
+                    .filter(|r| !r.is_null())
+                    .collect();
+                assert_eq!(reasons, vec![&json!("stop")], "{frames:?}");
+            }
+            // Responses: completed, no incomplete details.
+            let r = assemble(ApiDialect::OpenaiResponses, "m", &evs);
+            assert_eq!(r["status"], "completed", "{r}");
+            assert!(r.get("incomplete_details").is_none(), "{r}");
+            let frames = stream(ApiDialect::OpenaiResponses, &evs);
+            let last = frames.last().expect("frames");
+            assert_eq!(last["type"], "response.completed", "{last}");
+            assert_eq!(last["response"]["status"], "completed");
+        }
+    }
+
     /// A same-origin Responses rebuild (a provider whose rewrite rebuilds
     /// the body) sends the client's `store` as passthrough would: its value
     /// as sent, or no key when it sent none. A request from another wire

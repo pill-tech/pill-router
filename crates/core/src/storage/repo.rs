@@ -32,6 +32,24 @@ use crate::usage::{
 };
 use crate::vault::{SecretKind, Vault};
 
+/// One persisted thought signature (see [`Database::signatures_for_key`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignatureRow {
+    pub family: String,
+    pub signature: String,
+    /// The router target that produced it, when recorded.
+    pub origin_target: Option<String>,
+    /// The upstream model that produced it, when recorded.
+    pub origin_model: Option<String>,
+}
+
+impl SignatureRow {
+    /// `(target, model)` when both were recorded.
+    pub fn origin_pair(&self) -> Option<(String, String)> {
+        self.origin_target.clone().zip(self.origin_model.clone())
+    }
+}
+
 fn ts(t: DateTime<Utc>) -> String {
     t.to_rfc3339()
 }
@@ -965,21 +983,47 @@ impl Database {
     // ------------------------------------------------------------ thought signatures
 
     pub fn put_signature(&self, family: &str, key: &str, signature: &str) -> CoreResult<()> {
+        self.put_signature_from(family, key, signature, None)
+    }
+
+    /// Store a signature with the `(target, model)` that produced it, when
+    /// known. A capture without one clears any origin stored before.
+    pub fn put_signature_from(
+        &self,
+        family: &str,
+        key: &str,
+        signature: &str,
+        origin: Option<(&str, &str)>,
+    ) -> CoreResult<()> {
+        let (target, model) = origin.unzip();
         self.with(|c| {
             c.execute(
-                "INSERT OR REPLACE INTO thought_signatures(family, sig_key, signature, created_at) VALUES (?1,?2,?3,?4)",
-                params![family, key, signature, ts(Utc::now())],
+                "INSERT OR REPLACE INTO thought_signatures(family, sig_key, signature, created_at, origin_target, origin_model) VALUES (?1,?2,?3,?4,?5,?6)",
+                params![family, key, signature, ts(Utc::now()), target, model],
             )
         })?;
         Ok(())
     }
 
     pub fn get_signature(&self, family: &str, key: &str) -> CoreResult<Option<String>> {
+        Ok(self.get_signature_from(family, key)?.map(|(sig, _)| sig))
+    }
+
+    /// The stored signature and its `(target, model)` origin, when recorded.
+    pub fn get_signature_from(
+        &self,
+        family: &str,
+        key: &str,
+    ) -> CoreResult<Option<(String, Option<(String, String)>)>> {
         self.with(|c| {
             c.query_row(
-                "SELECT signature FROM thought_signatures WHERE family=?1 AND sig_key=?2",
+                "SELECT signature, origin_target, origin_model FROM thought_signatures WHERE family=?1 AND sig_key=?2",
                 params![family, key],
-                |r| r.get(0),
+                |r| {
+                    let t: Option<String> = r.get(1)?;
+                    let m: Option<String> = r.get(2)?;
+                    Ok((r.get(0)?, t.zip(m)))
+                },
             )
             .optional()
         })
@@ -992,7 +1036,7 @@ impl Database {
         &self,
         families: &[&str],
         key: &str,
-    ) -> CoreResult<Vec<(String, String)>> {
+    ) -> CoreResult<Vec<SignatureRow>> {
         if families.is_empty() {
             return Ok(Vec::new());
         }
@@ -1001,13 +1045,18 @@ impl Database {
             .collect::<Vec<_>>()
             .join(",");
         let sql = format!(
-            "SELECT family, signature FROM thought_signatures WHERE sig_key=?1 AND family IN ({placeholders})"
+            "SELECT family, signature, origin_target, origin_model FROM thought_signatures WHERE sig_key=?1 AND family IN ({placeholders})"
         );
         self.with(|c| {
             let mut stmt = c.prepare_cached(&sql)?;
             let args = std::iter::once(key).chain(families.iter().copied());
             let rows = stmt.query_map(rusqlite::params_from_iter(args), |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                Ok(SignatureRow {
+                    family: r.get(0)?,
+                    signature: r.get(1)?,
+                    origin_target: r.get(2)?,
+                    origin_model: r.get(3)?,
+                })
             })?;
             let out: rusqlite::Result<Vec<_>> = rows.collect();
             out

@@ -788,6 +788,12 @@ fn finish_reason(stop: Option<&str>, saw_tool: bool) -> &'static str {
         Some("max_tokens") => "length",
         Some("tool_use") => "tool_calls",
         Some("refusal") => "content_filter",
+        // Output the upstream could not hold to the requested schema (Claude
+        // `schema_enforcement_failed`). Chat Completions has no such reason
+        // and it is no policy block (`content_filter`); the answer simply
+        // ended, so `stop`, even after a tool call whose input may not match
+        // its schema.
+        Some("schema_enforcement_failed") => "stop",
         _ if saw_tool => "tool_calls",
         _ => "stop",
     }

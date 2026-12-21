@@ -5,6 +5,11 @@
 //! the reverse) fails or corrupts the conversation, so every entry is keyed by
 //! family and lookups are family-exact.
 //!
+//! Each capture may also record its [`SignatureOrigin`]: the router target
+//! (account or API provider) and the upstream model that produced it. Models
+//! that bind thinking to the account and model that wrote it (see the proxy's
+//! replay rules) only get a block back when both match.
+//!
 //! Two namespaces keep private traffic apart from logged traffic:
 //! - [`SignatureNamespace::Captured`]: in-memory LRU plus SQLite persistence.
 //! - [`SignatureNamespace::Private`]: in-memory LRU only, never persisted, and
@@ -35,6 +40,30 @@ struct Key {
     key: String,
 }
 
+/// Where a captured signature was produced: the router target that served it
+/// (`acct:<id>` or `api:<id>`, config ids only) and the upstream model id.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct SignatureOrigin {
+    pub target: String,
+    pub model: String,
+}
+
+/// A stored signature and, when known, where it was produced.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Entry {
+    signature: String,
+    origin: Option<SignatureOrigin>,
+}
+
+impl Entry {
+    fn new(signature: &str, origin: Option<&SignatureOrigin>) -> Self {
+        Self {
+            signature: signature.to_string(),
+            origin: origin.cloned(),
+        }
+    }
+}
+
 /// Stable key for a thinking block: hash of its text (or a tool-call id).
 pub fn signature_key(content: &str) -> String {
     hex::encode(&Sha256::digest(content.as_bytes())[..16])
@@ -60,7 +89,7 @@ fn sig_digest(signature: &str) -> [u8; 16] {
 }
 
 pub struct ThoughtSignatureStore {
-    lru: Mutex<LruCache<Key, String>>,
+    lru: Mutex<LruCache<Key, Entry>>,
     db: Option<Database>,
     /// Captured `(content_key, signature)` pairs SQLite did not know, so a
     /// signature that is unknown (never captured, pruned) costs one query, not
@@ -108,6 +137,19 @@ impl ThoughtSignatureStore {
         content_key: &str,
         signature: &str,
     ) -> CoreResult<bool> {
+        self.capture_from(ns, family, content_key, signature, None)
+    }
+
+    /// Capture a signature tagged with its producing family and, when known,
+    /// the target and model that produced it.
+    pub fn capture_from(
+        &self,
+        ns: SignatureNamespace,
+        family: ModelFamily,
+        content_key: &str,
+        signature: &str,
+        origin: Option<&SignatureOrigin>,
+    ) -> CoreResult<bool> {
         if family == ModelFamily::Other || signature.is_empty() {
             return Ok(false);
         }
@@ -119,12 +161,17 @@ impl ThoughtSignatureStore {
                 family,
                 key: content_key.to_string(),
             },
-            signature.to_string(),
+            Entry::new(signature, origin),
         );
         if ns == SignatureNamespace::Captured
             && let Some(db) = &self.db
         {
-            db.put_signature(family.as_str(), content_key, signature)?;
+            db.put_signature_from(
+                family.as_str(),
+                content_key,
+                signature,
+                origin.map(|o| (o.target.as_str(), o.model.as_str())),
+            )?;
         }
         Ok(true)
     }
@@ -137,6 +184,18 @@ impl ThoughtSignatureStore {
         target_model: &str,
         content_key: &str,
     ) -> CoreResult<Option<String>> {
+        Ok(self
+            .lookup_with_origin(ns, target_model, content_key)?
+            .map(|(sig, _)| sig))
+    }
+
+    /// [`Self::lookup`], with where the signature was produced when known.
+    pub fn lookup_with_origin(
+        &self,
+        ns: SignatureNamespace,
+        target_model: &str,
+        content_key: &str,
+    ) -> CoreResult<Option<(String, Option<SignatureOrigin>)>> {
         let family = ModelFamily::classify(target_model);
         if family == ModelFamily::Other {
             return Ok(None);
@@ -146,15 +205,16 @@ impl ThoughtSignatureStore {
             family,
             key: content_key.to_string(),
         };
-        if let Some(sig) = self.lru.lock().get(&k).cloned() {
-            return Ok(Some(sig));
+        if let Some(e) = self.lru.lock().get(&k).cloned() {
+            return Ok(Some((e.signature, e.origin)));
         }
         if ns == SignatureNamespace::Captured
             && let Some(db) = &self.db
-            && let Some(sig) = db.get_signature(family.as_str(), content_key)?
+            && let Some((sig, origin)) = db.get_signature_from(family.as_str(), content_key)?
         {
-            self.lru.lock().put(k, sig.clone());
-            return Ok(Some(sig));
+            let origin = origin.map(|(target, model)| SignatureOrigin { target, model });
+            self.lru.lock().put(k, Entry::new(&sig, origin.as_ref()));
+            return Ok(Some((sig, origin)));
         }
         Ok(None)
     }
@@ -173,6 +233,29 @@ impl ThoughtSignatureStore {
         content_key: &str,
         signature: &str,
     ) -> Option<ModelFamily> {
+        self.provenance(ns, content_key, signature).map(|(f, _)| f)
+    }
+
+    /// Where `signature` for `content_key` was produced, when the capture
+    /// recorded it (captures from older releases, or without a target, have
+    /// none). Read like [`Self::producing_family`].
+    pub fn origin(
+        &self,
+        ns: SignatureNamespace,
+        content_key: &str,
+        signature: &str,
+    ) -> Option<SignatureOrigin> {
+        self.provenance(ns, content_key, signature)
+            .and_then(|(_, o)| o)
+    }
+
+    /// Producing family and origin of `signature` for `content_key`.
+    fn provenance(
+        &self,
+        ns: SignatureNamespace,
+        content_key: &str,
+        signature: &str,
+    ) -> Option<(ModelFamily, Option<SignatureOrigin>)> {
         if signature.is_empty() {
             return None;
         }
@@ -184,8 +267,8 @@ impl ThoughtSignatureStore {
                     family,
                     key: content_key.to_string(),
                 };
-                if g.peek(&k).is_some_and(|s| s == signature) {
-                    return Some(family);
+                if let Some(e) = g.peek(&k).filter(|e| e.signature == signature) {
+                    return Some((family, e.origin.clone()));
                 }
             }
         }
@@ -211,11 +294,17 @@ impl ThoughtSignatureStore {
                 return None;
             }
         };
-        let found = REPLAYABLE_FAMILIES.into_iter().find(|f| {
+        let found = REPLAYABLE_FAMILIES.into_iter().find_map(|f| {
             rows.iter()
-                .any(|(name, sig)| name == f.as_str() && sig == signature)
+                .find(|r| r.family == f.as_str() && r.signature == signature)
+                .map(|r| {
+                    let origin = r
+                        .origin_pair()
+                        .map(|(target, model)| SignatureOrigin { target, model });
+                    (f, origin)
+                })
         });
-        let Some(family) = found else {
+        let Some((family, origin)) = found else {
             self.remember_miss(content_key, digest, epoch);
             return None;
         };
@@ -228,9 +317,9 @@ impl ThoughtSignatureStore {
         // A concurrent capture may have stored a newer signature for this key
         // while SQLite was read; never overwrite it with the persisted one.
         if !g.contains(&k) {
-            g.put(k, signature.to_string());
+            g.put(k, Entry::new(signature, origin.as_ref()));
         }
-        Some(family)
+        Some((family, origin))
     }
 
     /// Remember that SQLite holds no `digest` for `content_key`, unless a
@@ -455,7 +544,7 @@ mod tests {
                 family: ModelFamily::Gemini,
                 key: k.clone(),
             },
-            "new-sig".into(),
+            Entry::new("new-sig", None),
         );
         assert_eq!(
             s.producing_family(ns, &k, "old-sig"),
@@ -554,6 +643,55 @@ mod tests {
         s.capture_family(ns, ModelFamily::Claude, "unrelated", "u")
             .unwrap();
         assert_eq!(s.producing_family(ns, &k2, "x-sig"), None);
+    }
+
+    #[test]
+    fn origins_are_kept_with_their_signature_and_survive_a_restart() {
+        let db = Database::open_in_memory().unwrap();
+        let ns = SignatureNamespace::Captured;
+        let k = signature_key("bound thoughts");
+        let a = SignatureOrigin {
+            target: "acct:a".into(),
+            model: "claude-opus-5-6".into(),
+        };
+        let s = ThoughtSignatureStore::new(8, Some(db.clone()));
+        s.capture_from(ns, ModelFamily::Claude, &k, "sig-a", Some(&a))
+            .unwrap();
+        assert_eq!(s.origin(ns, &k, "sig-a"), Some(a.clone()));
+        assert_eq!(s.origin(ns, &k, "other"), None);
+        assert_eq!(
+            s.lookup_with_origin(ns, "claude-opus-5-6", &k).unwrap(),
+            Some(("sig-a".to_string(), Some(a.clone())))
+        );
+        // Restart: both reads come back from SQLite.
+        let fresh = ThoughtSignatureStore::new(8, Some(db.clone()));
+        assert_eq!(fresh.origin(ns, &k, "sig-a"), Some(a.clone()));
+        let fresh = ThoughtSignatureStore::new(8, Some(db.clone()));
+        assert_eq!(
+            fresh
+                .lookup_with_origin(ns, "claude-sonnet-5-6", &k)
+                .unwrap(),
+            Some(("sig-a".to_string(), Some(a.clone())))
+        );
+        // A later capture without an origin replaces it everywhere.
+        s.capture_family(ns, ModelFamily::Claude, &k, "sig-b")
+            .unwrap();
+        assert_eq!(s.origin(ns, &k, "sig-b"), None);
+        assert_eq!(
+            s.producing_family(ns, &k, "sig-b"),
+            Some(ModelFamily::Claude)
+        );
+        let fresh = ThoughtSignatureStore::new(8, Some(db));
+        assert_eq!(fresh.origin(ns, &k, "sig-b"), None);
+        assert_eq!(
+            fresh.producing_family(ns, &k, "sig-b"),
+            Some(ModelFamily::Claude)
+        );
+        // Private captures keep their origin in memory only.
+        let p = SignatureNamespace::Private;
+        s.capture_from(p, ModelFamily::Claude, "pk", "p-sig", Some(&a))
+            .unwrap();
+        assert_eq!(s.origin(p, "pk", "p-sig"), Some(a));
     }
 
     #[test]

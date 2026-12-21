@@ -15,10 +15,69 @@ const fn table(input: f64, output: f64) -> (f64, f64) {
     (input, output)
 }
 
-/// Typical list prices per model family. Matched in order on the lowercased
-/// model id; the last row is the generic fallback.
+/// `(major, minor)` version written right after `family` in a Claude model
+/// id (`claude-opus-5-6`, `claude-sonnet-5.6`, `us.anthropic.claude-opus-5-6`,
+/// `claude-sonnet-5-20261001`). Only one- or two-digit parts count, so a
+/// date is never read as a version.
+fn claude_version(model: &str, family: &str) -> Option<(u64, Option<u64>)> {
+    let short = |t: &str| -> Option<u64> {
+        if (1..=2).contains(&t.len()) && t.bytes().all(|c| c.is_ascii_digit()) {
+            t.parse().ok()
+        } else {
+            None
+        }
+    };
+    let mut tokens = model.split(|c: char| !c.is_ascii_alphanumeric());
+    tokens.find(|t| *t == family)?;
+    let major = short(tokens.next()?)?;
+    Some((major, tokens.next().and_then(short)))
+}
+
+/// List prices of versioned Claude models whose price differs from their
+/// family's: `(input, output, cache override)`, the override being
+/// `(cache read, cache write)` where it is not the usual 10% / 125% of input.
+type VersionedRate = (f64, f64, Option<(f64, f64)>);
+
+fn versioned_claude_rates(m: &str) -> Option<VersionedRate> {
+    let v = |family| claude_version(m, family);
+    if let Some(ver) = v("opus") {
+        return match ver {
+            (5, Some(6)) => Some((4.0, 20.0, Some((0.20, 5.0)))),
+            (5, Some(5)) => Some((4.0, 20.0, None)),
+            _ => None,
+        };
+    }
+    if let Some(ver) = v("sonnet") {
+        return match ver {
+            (5, Some(6)) => Some((2.0, 10.0, Some((0.10, 2.50)))),
+            (5, Some(5) | None) => Some((2.0, 10.0, None)),
+            _ => None,
+        };
+    }
+    if let Some(ver) = v("haiku") {
+        return match ver {
+            (5, Some(5)) => Some((0.10, 0.50, None)),
+            _ => None,
+        };
+    }
+    if let Some(ver) = v("fable") {
+        return match ver {
+            (5, Some(2)) => Some((8.0, 40.0, None)),
+            (5, Some(1) | None) => Some((10.0, 50.0, None)),
+            _ => None,
+        };
+    }
+    None
+}
+
+/// Typical list prices per model family. Versioned Claude rows come first;
+/// then families are matched in order on the lowercased model id; the last
+/// row is the generic fallback.
 fn builtin_rates(model: &str) -> (f64, f64) {
     let m = model.to_ascii_lowercase();
+    if let Some((input, output, _)) = versioned_claude_rates(&m) {
+        return table(input, output);
+    }
     let has = |s: &str| m.contains(s);
     if has("fable") {
         table(15.0, 75.0)
@@ -59,11 +118,16 @@ fn builtin_per_image(model: &str) -> f64 {
 /// Built-in list pricing for `model` (never all-zero).
 pub fn builtin_reference_pricing(model: &str) -> Pricing {
     let (input, output) = builtin_rates(model);
+    // `Pricing` has one cache write price: the 5-minute one, which is what
+    // a cache write without a TTL split is billed at.
+    let (cache_read, cache_write) = versioned_claude_rates(&model.to_ascii_lowercase())
+        .and_then(|(_, _, cache)| cache)
+        .unwrap_or((input * 0.1, input * 1.25));
     Pricing {
         input_per_mtok: input,
         output_per_mtok: output,
-        cache_read_per_mtok: input * 0.1,
-        cache_write_per_mtok: input * 1.25,
+        cache_read_per_mtok: cache_read,
+        cache_write_per_mtok: cache_write,
         per_image: builtin_per_image(model),
     }
 }
@@ -206,6 +270,52 @@ mod tests {
     }
 
     #[test]
+    fn versioned_claude_5_prices_come_before_family_prices() {
+        let rates = |m: &str| {
+            let p = builtin_reference_pricing(m);
+            (p.input_per_mtok, p.output_per_mtok)
+        };
+        for (m, want) in [
+            ("claude-opus-5-6", (4.0, 20.0)),
+            ("claude-opus-5-5", (4.0, 20.0)),
+            ("anthropic/claude-opus-5.6", (4.0, 20.0)),
+            ("us.anthropic.claude-opus-5-6-v1:0", (4.0, 20.0)),
+            ("claude-sonnet-5-6", (2.0, 10.0)),
+            ("claude-sonnet-5-5", (2.0, 10.0)),
+            ("claude-sonnet-5", (2.0, 10.0)),
+            ("claude-sonnet-5-20261001", (2.0, 10.0)),
+            ("claude-haiku-5-5", (0.10, 0.50)),
+            ("claude-fable-5-2", (8.0, 40.0)),
+            ("claude-fable-5-1", (10.0, 50.0)),
+            ("claude-fable-5", (10.0, 50.0)),
+            // Family prices for everything else.
+            ("claude-opus-4-8", (5.0, 25.0)),
+            ("claude-opus-5", (5.0, 25.0)),
+            ("claude-sonnet-4-6", (3.0, 15.0)),
+            ("claude-haiku-4-5", (1.0, 5.0)),
+            ("claude-fable", (15.0, 75.0)),
+        ] {
+            let got = rates(m);
+            assert!(
+                (got.0 - want.0).abs() < 1e-12 && (got.1 - want.1).abs() < 1e-12,
+                "{m}: {got:?} != {want:?}"
+            );
+        }
+        // 5.6 cache prices are listed; the write price is the 5-minute one.
+        let close = |a: f64, b: f64| (a - b).abs() < 1e-12;
+        let opus = builtin_reference_pricing("claude-opus-5-6");
+        assert!(close(opus.cache_read_per_mtok, 0.20));
+        assert!(close(opus.cache_write_per_mtok, 5.0));
+        let sonnet = builtin_reference_pricing("claude-sonnet-5-6");
+        assert!(close(sonnet.cache_read_per_mtok, 0.10));
+        assert!(close(sonnet.cache_write_per_mtok, 2.50));
+        // Other rows keep the usual 10% / 125% of input.
+        let opus55 = builtin_reference_pricing("claude-opus-5-5");
+        assert!(close(opus55.cache_read_per_mtok, 0.4));
+        assert!(close(opus55.cache_write_per_mtok, 5.0));
+    }
+
+    #[test]
     fn configured_prices_win_and_zero_prices_fall_back() {
         let set = Pricing {
             input_per_mtok: 2.0,
@@ -270,8 +380,8 @@ mod tests {
             output_tokens: 1_000_000,
             ..Default::default()
         };
-        // 1M in at $5 + 1M out at $25.
-        assert!((rollup_value_usd(&r) - 30.0).abs() < 1e-9);
+        // 1M in at $4 + 1M out at $20.
+        assert!((rollup_value_usd(&r) - 24.0).abs() < 1e-9);
         r.actual_api_usd = 3.0;
         assert_eq!(rollup_value_usd(&r), 3.0);
         r.api_equiv_usd = 7.0;

@@ -1106,6 +1106,10 @@ pub fn assemble(a: &Assembled, model: &str) -> Value {
         Some("max_tokens") => Some("max_output_tokens"),
         // A policy refusal is how OpenAI reports a blocked answer.
         Some("refusal") => Some("content_filter"),
+        // `incomplete_details.reason` only knows `max_output_tokens` and
+        // `content_filter`, neither of which a schema miss (Claude
+        // `schema_enforcement_failed`) is: the response is `completed`.
+        Some("schema_enforcement_failed") => None,
         _ => None,
     };
     let mut out = json!({

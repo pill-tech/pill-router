@@ -594,10 +594,11 @@ async fn responses_client_without_max_output_tokens_gets_model_default() {
             (json!(32000), adaptive_effort("high")),
             "{flag}"
         );
+        // A 128K-output model gives `xhigh` 64K.
         let (m, t, oc) = responses_to_anthropic("claude-opus-5-5", with("xhigh")).await;
         assert_eq!(
             (m, (t, oc)),
-            (json!(40192), adaptive_effort("xhigh")),
+            (json!(64000), adaptive_effort("xhigh")),
             "{flag}"
         );
         let (m, t, oc) = responses_to_anthropic("claude-opus-5-5", with("minimal")).await;
