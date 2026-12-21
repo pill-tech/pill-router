@@ -260,25 +260,41 @@ fn without(body: &Value, key: &str) -> Value {
 /// `parallel_tool_calls` (`false` or `true`, tools or none) as it did
 /// before the change: from `extra`, after every key the builder writes
 /// (the client sent it last), byte for byte. So the body is the build
-/// without it, with the client's value appended.
+/// without it, with the client's value appended. Each case runs bare, and
+/// shaped with a reasoning effort (Responses `reasoning`, chat
+/// `reasoning_effort`: the builder writes keys after its own
+/// `parallel_tool_calls`) and a client key before the setting
+/// (`metadata`, appended from `extra`), so a build that left the
+/// builder's key in its own place fails on either wire.
 #[test]
 fn same_origin_openai_builds_are_byte_equal() {
     for wire in [C, R] {
         for choice in CHOICES {
             for tools in [true, false] {
                 for p in [false, true] {
-                    // The client's key order, with the setting last.
-                    let mut sent =
-                        without(&body(wire, tools, choice, Some(p)), "parallel_tool_calls");
-                    sent["parallel_tool_calls"] = json!(p);
-                    let out = translate(wire, wire, &sent);
-                    let mut want = translate(wire, wire, &without(&sent, "parallel_tool_calls"));
-                    want["parallel_tool_calls"] = json!(p);
-                    assert_eq!(
-                        serde_json::to_string(&out).unwrap(),
-                        serde_json::to_string(&want).unwrap(),
-                        "{wire:?} {choice:?} tools {tools} {p}"
-                    );
+                    for shaped in [false, true] {
+                        let mut sent =
+                            without(&body(wire, tools, choice, Some(p)), "parallel_tool_calls");
+                        if shaped {
+                            if wire == R {
+                                sent["reasoning"] = json!({"effort": "low"});
+                            } else {
+                                sent["reasoning_effort"] = json!("low");
+                            }
+                            sent["metadata"] = json!({"k": "v"});
+                        }
+                        // The client's key order, with the setting last.
+                        sent["parallel_tool_calls"] = json!(p);
+                        let out = translate(wire, wire, &sent);
+                        let mut want =
+                            translate(wire, wire, &without(&sent, "parallel_tool_calls"));
+                        want["parallel_tool_calls"] = json!(p);
+                        assert_eq!(
+                            serde_json::to_string(&out).unwrap(),
+                            serde_json::to_string(&want).unwrap(),
+                            "{wire:?} {choice:?} tools {tools} {p} shaped {shaped}"
+                        );
+                    }
                 }
             }
         }
