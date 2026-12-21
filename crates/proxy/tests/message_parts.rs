@@ -302,12 +302,13 @@ fn refusal_in_text() -> Value {
     json!({"type": "refusal", "text": "I cannot help with that."})
 }
 
-/// F2a: a `refusal` part whose `refusal` carries nothing but whose `text`
-/// has words marks `wire_items` wherever a `refusal` part is translated:
-/// a Responses message of any role, a non-string `instructions` (a bare
-/// part, a message item's part) and a chat `user` / `assistant` message.
-/// Every parser reads a `refusal` part by its `refusal` alone, so before,
-/// those words were dropped with no mark.
+/// F2a: a `refusal` part with a non-blank `text` marks `wire_items`,
+/// whatever its `refusal` (Step 4, Minor 2: a readable `refusal` beside it
+/// too), wherever a `refusal` part is translated: a Responses message of
+/// any role, a non-string `instructions` (a bare part, a message item's
+/// part) and a chat `user` / `assistant` message. Every parser reads a
+/// `refusal` part by its `refusal` alone, so before, those words were
+/// dropped with no mark.
 #[test]
 fn a_refusal_part_with_its_words_in_text_is_passthrough_only() {
     let shapes = [
@@ -315,6 +316,8 @@ fn a_refusal_part_with_its_words_in_text_is_passthrough_only() {
         json!({"type": "refusal", "refusal": "", "text": "words"}),
         json!({"type": "refusal", "refusal": "  ", "text": "words"}),
         json!({"type": "refusal", "refusal": 7, "text": "words"}),
+        json!({"type": "refusal", "refusal": "No.", "text": "more"}),
+        json!({"type": "refusal", "refusal": "No.", "text": {"x": 1}}),
     ];
     for part in &shapes {
         let mut bodies = vec![];
@@ -343,10 +346,12 @@ fn a_refusal_part_with_its_words_in_text_is_passthrough_only() {
             assert_wire_items(&scan_media(*wire, body), body);
         }
     }
-    // A readable `refusal`, or one that carries nothing at all, is not
-    // marked (its handling is unchanged).
+    // A readable `refusal` with no words in a `text`, or one that carries
+    // nothing at all, is not marked (its handling is unchanged).
     for part in [
         json!({"type": "refusal", "refusal": "No."}),
+        json!({"type": "refusal", "refusal": "No.", "text": "  "}),
+        json!({"type": "refusal", "refusal": "No.", "text": null}),
         json!({"type": "refusal", "refusal": ""}),
         json!({"type": "refusal", "refusal": "", "text": "   "}),
         json!({"type": "refusal", "text": null}),
@@ -391,6 +396,55 @@ fn an_instructions_message_item_with_its_own_text_is_passthrough_only() {
         // The system text is unchanged: the message's `content`.
         let req = parse_request(R, &body).unwrap();
         assert_eq!(req.system.as_deref(), Some("c"), "{body}");
+    }
+}
+
+/// Step 4 (P2): a Responses `input` message item (typed `message` or
+/// type-less) of any role with a non-blank `text` of its own marks
+/// `wire_items`. The parse reads a message item's `content` only (the
+/// system text too), so before, `{"role": "developer", "text": "Answer in
+/// French."}` gave a blank system with no mark and every translation lost
+/// the words. A blank, null or missing `text` carries nothing and is not
+/// marked, and the parse is unchanged.
+#[test]
+fn an_input_message_item_with_its_own_text_is_passthrough_only() {
+    let user = json!({"role": "user", "content": "hi"});
+    for item in [
+        json!({"role": "developer", "text": "Answer in French."}),
+        json!({"role": "system", "text": "Answer in French."}),
+        json!({"type": "message", "role": "user", "text": "hi"}),
+        json!({"text": "hi"}),
+        json!({"type": null, "role": "user", "text": "hi"}),
+        json!({"type": "message", "role": "assistant", "content": "c", "text": "more"}),
+        json!({"type": "message", "role": "critic", "content": "c", "text": "more"}),
+        json!({"type": "message", "role": "developer", "content": [
+            {"type": "input_text", "text": "c"}], "text": {"x": 1}}),
+    ] {
+        let body = json!({"model": "m", "input": [item, user]});
+        assert_wire_items(&scan_media(R, &body), &body);
+    }
+    for (item, system, user_text) in [
+        (
+            json!({"type": "message", "role": "developer", "content": "c", "text": "  "}),
+            Some("c"),
+            vec!["hi"],
+        ),
+        (
+            json!({"role": "developer", "content": "c", "text": null}),
+            Some("c"),
+            vec!["hi"],
+        ),
+        (
+            json!({"type": "message", "role": "user", "content": "u", "text": ""}),
+            None,
+            vec!["u", "hi"],
+        ),
+    ] {
+        let body = json!({"model": "m", "input": [item, user]});
+        assert!(!scan_media(R, &body).wire_items, "{body}");
+        let req = parse_request(R, &body).unwrap();
+        assert_eq!(req.system.as_deref(), system, "{body}");
+        assert_eq!(texts(&req, Role::User), user_text, "{body}");
     }
 }
 

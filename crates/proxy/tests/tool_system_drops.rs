@@ -989,7 +989,7 @@ fn codex_instructions_message_items_are_folded_or_prepended_never_both() {
 }
 
 /// Review 2 M2: a part counts as text only when the system text can read
-/// its words: a `refusal` part by a non-empty string `refusal`, an
+/// its words: a `refusal` part by a non-blank string `refusal`, an
 /// `input_text`, `output_text` or `text` part by a string `text`. A
 /// `refusal` part whose words are in a `text`, or a text part with a
 /// non-string `text`, is not: as an element it joins a `developer` run,
@@ -1042,6 +1042,36 @@ fn codex_never_folds_a_part_whose_words_the_text_cannot_read() {
         assert_eq!(b["instructions"], "", "{el}");
         assert_eq!(b["input"], json!([el, user]), "{el}");
     }
+}
+
+/// N3 review follow-ups, Step 4 (Minor 2): a `refusal` part with a
+/// readable `refusal` and a non-blank `text` too is not text either: the
+/// system text reads its `refusal` alone, so folding it would drop the
+/// `text`. As an element it joins a `developer` run, and its message item
+/// is prepended as sent. A blank `text` beside it carries nothing, so that
+/// part still folds. Before, both were folded and "more" was dropped.
+#[test]
+fn codex_never_folds_a_refusal_with_words_in_its_text_too() {
+    let user = json!({"type": "message", "role": "user",
+        "content": [{"type": "input_text", "text": "x"}]});
+    let developer =
+        |parts: Value| json!({"type": "message", "role": "developer", "content": parts});
+    let both = json!({"type": "refusal", "refusal": "No.", "text": "more"});
+    let both_msg = json!({"type": "message", "role": "developer", "content": [both.clone()]});
+    let instructions = json!([
+        "A",
+        both,
+        both_msg,
+        {"type": "refusal", "refusal": "ok", "text": "  "},
+        "B"
+    ]);
+    let mut b = json!({"model": "m", "input": "x", "instructions": instructions});
+    normalize_codex_responses_body(&mut b);
+    assert_eq!(b["instructions"], "A\nok\nB");
+    assert_eq!(
+        b["input"],
+        json!([developer(json!([both])), both_msg, user])
+    );
 }
 
 /// A7: an image lifted from a tool result is a top-level canonical

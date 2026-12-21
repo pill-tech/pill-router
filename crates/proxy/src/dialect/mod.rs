@@ -421,18 +421,20 @@ pub struct MediaShape {
     ///   `custom_tool_call`, `local_shell_call`, `web_search_call`,
     ///   `mcp_*`, `compaction`, any future type, ...); `message` content
     ///   parts with none ([`is_uncanonical_part`]: `output_audio`, any
-    ///   future type, ...), in a message of any role; `function_call_output`
+    ///   future type, ...), in a message of any role; a message item
+    ///   (typed `message` or type-less) of any role with a non-blank `text`
+    ///   of its own, which the parse never reads; `function_call_output`
     ///   `output` parts with none ([`is_uncanonical_output_part`]:
-    ///   `refusal`, any future type, ...); a `refusal` part whose words are
-    ///   in its `text` ([`is_refusal_with_unread_text`]); and in a
+    ///   `refusal`, any future type, ...); a `refusal` part with a
+    ///   non-blank `text` ([`is_refusal_with_unread_text`]); and in a
     ///   non-string `instructions`, an element that is neither a content
     ///   part nor a message item, an unknown part, a message item with a
-    ///   `text` of its own, or a number or bool `instructions`
+    ///   non-blank `text` of its own, or a number or bool `instructions`
     ///   ([`instruction_element`]).
     /// - chat: parts of any message's content with none
     ///   ([`is_uncanonical_chat_part`]: an unknown type, a non-string
     ///   `type`, and a `refusal` in a `tool`, `system` or `developer`
-    ///   message), a `refusal` part whose words are in its `text`
+    ///   message), a `refusal` part with a non-blank `text`
     ///   ([`is_refusal_with_unread_text`]), a `user` or `assistant`
     ///   `content` that is not a string, an array or null, and a message
     ///   whose `role` is a string other than `system`, `developer`, `user`,
@@ -554,7 +556,7 @@ pub fn media_kinds(client: ApiDialect, body: &Value) -> MediaSet {
 ///   latter two marks [`MediaShape::system_images`]; a part type off
 ///   [`is_uncanonical_chat_part`]'s allow-list for its message's role, in
 ///   any message, marks [`MediaShape::wire_items`], and so do a `refusal`
-///   part whose words are in its `text` ([`is_refusal_with_unread_text`]),
+///   part with a non-blank `text` ([`is_refusal_with_unread_text`]),
 ///   a `user` or `assistant` `content` that is not a string, an array or
 ///   null, and a string `role` other than `system`, `developer`, `user`,
 ///   `assistant` or `tool`, [`is_canonical_chat_role`])
@@ -568,9 +570,9 @@ pub fn media_kinds(client: ApiDialect, body: &Value) -> MediaSet {
 ///   item that points at stored state, [`MediaShape::state_items`]; a
 ///   reasoning item by `id` marks it [`MediaShape::reasoning_ids`]; a
 ///   message part off [`is_uncanonical_part`]'s allow-list, a `refusal`
-///   part whose words are in its `text` ([`is_refusal_with_unread_text`])
-///   and, in a non-string `instructions`, a message item with a `text` of
-///   its own mark [`MediaShape::wire_items`])
+///   part with a non-blank `text` ([`is_refusal_with_unread_text`]) and a
+///   message item with a non-blank `text` of its own, in `input` or a
+///   non-string `instructions`, mark [`MediaShape::wire_items`])
 /// - anthropic: `image`, `document` (inside a `tool_result` or the
 ///   top-level `system`: nested; an image in the latter marks
 ///   [`MediaShape::system_images`], and an image with no `source` anywhere
@@ -921,6 +923,9 @@ fn scan_responses_item(item: &Value, s: &mut MediaShape) {
     let system = matches!(str_at(item, "role"), Some("system" | "developer"));
     let item_type = item.get("type").filter(|t| !t.is_null()).map(Value::as_str);
     let message = matches!(item_type, None | Some(Some("message")));
+    // The parse reads a message item's `content` only (the system text
+    // too): a non-blank `text` of its own would be lost.
+    s.wire_items |= message && has_words(item.get("text"));
     for part in arr(item.get("content")) {
         s.wire_items |= message && (is_uncanonical_part(part) || is_refusal_with_unread_text(part));
         // The system text keeps no image: passthrough only.
@@ -1430,11 +1435,11 @@ pub(crate) fn instruction_element(el: &Value) -> Instruction<'_> {
 /// message item's content part) is text and nothing else (A4), with words
 /// the system text reads (`system_part_text` in the Responses parser): a
 /// bare string, a `refusal` part with a non-blank string `refusal`
-/// ([`refusal_text`]), an `input_text`, `output_text` or `text` part with
+/// ([`refusal_text`]) and no non-blank `text`, an `input_text`, `output_text` or `text` part with
 /// a string `text`, or a type-less (or null-type) part with a string
 /// `text`. Every other part (an image, an `input_file` or `input_audio`,
-/// an unknown part, a `refusal` part whose words are elsewhere, such as in
-/// a `text`, a text part with a non-string `text`, a type-less part with
+/// an unknown part, a `refusal` part with words in a `text`
+/// ([`is_refusal_with_unread_text`]) or none in its `refusal`, a text part with a non-string `text`, a type-less part with
 /// no string `text`) is not, so the Codex HTTP OAuth normalize keeps it as
 /// sent rather than fold it into the text, where it would be lost.
 pub(crate) fn is_text_part(p: &Value) -> bool {
@@ -1447,7 +1452,7 @@ pub(crate) fn is_text_part(p: &Value) -> bool {
     let text = || p.get("text").is_some_and(Value::is_string);
     match p.get("type").filter(|t| !t.is_null()) {
         Some(t) => match t.as_str() {
-            Some("refusal") => refusal_text(p).is_some(),
+            Some("refusal") => refusal_text(p).is_some() && !is_refusal_with_unread_text(p),
             Some("input_text" | "output_text" | "text") => text(),
             _ => false,
         },
@@ -1481,11 +1486,11 @@ pub(crate) fn is_text_message(m: &Value) -> bool {
 /// object holds elements ([`instruction_element`]) whose parts, a message
 /// item's content parts included, are scanned as system content (nested;
 /// an image marks [`MediaShape::system_images`]; a part off the allow-list
-/// or a `refusal` part whose words are in its `text`,
+/// or a `refusal` part with a non-blank `text`,
 /// [`is_refusal_with_unread_text`], marks [`MediaShape::wire_items`]), a
-/// message item with a `text` of its own marks [`MediaShape::wire_items`]
-/// (the system text reads a message item's `content` only, as
-/// [`is_text_message`] says), and any other element marks
+/// message item with a non-blank `text` of its own marks
+/// [`MediaShape::wire_items`] (the system text reads a message item's
+/// `content` only, as [`is_text_message`] says), and any other element marks
 /// [`MediaShape::wire_items`].
 fn scan_instructions(instructions: Option<&Value>, s: &mut MediaShape) {
     if matches!(instructions, Some(Value::Number(_) | Value::Bool(_))) {
@@ -1502,7 +1507,7 @@ fn scan_instructions(instructions: Option<&Value>, s: &mut MediaShape) {
             Instruction::Part(p) => part(p, s),
             Instruction::TextMessage(m) | Instruction::Message(m) => {
                 // The system text reads a message item's `content` only:
-                // a `text` of its own would be lost.
+                // a non-blank `text` of its own would be lost.
                 s.wire_items |= has_words(m.get("text"));
                 for p in arr(m.get("content")) {
                     part(p, s);
@@ -1835,17 +1840,15 @@ fn has_words(v: Option<&Value>) -> bool {
 }
 
 /// Whether content part `part` is a `refusal` part whose words the parse
-/// does not read: its `refusal` carries nothing ([`refusal_text`]) but it
-/// has a `text` with words ([`has_words`]). Every parser reads a `refusal`
-/// part by its `refusal` only (the system text, [`is_text_part`] and the
-/// message parse alike), so it marks [`MediaShape::wire_items`] wherever a
+/// does not read: it has a non-blank `text` ([`has_words`]), whatever its
+/// `refusal`. Every parser reads a `refusal` part by its `refusal` only
+/// ([`refusal_text`]: the system text, [`is_text_part`] and the message
+/// parse alike), so it marks [`MediaShape::wire_items`] wherever a
 /// `refusal` part is translated (a Responses message of any role or a
 /// non-string `instructions`, a chat `user` or `assistant` message) rather
 /// than lose those words: passthrough only.
 pub(crate) fn is_refusal_with_unread_text(part: &Value) -> bool {
-    str_at(part, "type") == Some("refusal")
-        && refusal_text(part).is_none()
-        && has_words(part.get("text"))
+    str_at(part, "type") == Some("refusal") && has_words(part.get("text"))
 }
 
 /// Text content of a tool result value (string or array of text blocks):

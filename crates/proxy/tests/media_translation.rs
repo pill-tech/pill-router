@@ -4301,3 +4301,46 @@ async fn a_chat_message_with_an_unknown_role_reaches_passthrough_only() {
         assert_eq!(chat.last_body()["messages"], sent["messages"], "verbatim");
     }
 }
+
+/// A Responses history whose `developer` message item carries its words
+/// in a `text` of its own, with no `content`.
+fn responses_message_with_own_text() -> Value {
+    json!({"model": MODEL, "input": [
+        {"role": "developer", "text": "Answer in French."},
+        {"role": "user", "content": "hi"},
+        {"type": "message", "role": "user", "text": "and briefly"}]})
+}
+
+/// Step 4 (P2): a Responses `input` message item with a non-blank `text`
+/// of its own is passthrough only (`Responses-only input items`): a route
+/// of translations (a chat provider and the ACP harness) gets the 400,
+/// streamed or not, with no upstream call, and a passthrough Responses
+/// provider behind a chat one gets the input verbatim. Before, the parse
+/// read `content` only, so a translation was served with a blank system
+/// and without "and briefly".
+#[tokio::test]
+async fn a_responses_message_item_with_its_own_text_reaches_passthrough_only() {
+    let sent = responses_message_with_own_text();
+    let (chat_url, chat) = mock(chat_reply(), 0).await;
+    let e = env(ALL_ROUTE, &[("chat", "openai_chat", &chat_url, "")], "");
+    for stream in [false, true] {
+        let mut body = sent.clone();
+        body["stream"] = json!(stream);
+        let (st, _, b) = e.h.post("/v1/responses", body).await;
+        assert_unsupported(st, &body_json(&b), "Responses-only input items");
+    }
+    assert_eq!(chat.count(), 0);
+    assert_eq!(e.backend.calls("acp"), 0);
+    assert_no_side_effects(&e);
+
+    let (chat_url, chat) = mock(chat_reply(), 0).await;
+    let (resp_url, resp) = mock(responses_reply(), 0).await;
+    let h = api_route(&[
+        ("chat", "openai_chat", &chat_url, ""),
+        ("resp", "openai_responses", &resp_url, ""),
+    ]);
+    let (st, _, b) = h.post("/v1/responses", sent.clone()).await;
+    assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+    assert_eq!((chat.count(), resp.count()), (0, 1));
+    assert_eq!(resp.last_body()["input"], sent["input"], "verbatim");
+}

@@ -426,8 +426,9 @@ pub fn normalize_codex_responses_body(body: &mut Value) {
 /// Each run of consecutive other parts (`input_image`, `input_file`,
 /// `input_audio`, a part whose words the text does not read: a type-less
 /// or text part with no string `text`, a `refusal` part with no non-blank
-/// `refusal`; consecutive among these elements, so a text element between
-/// two does not split them) becomes one `developer` message; a message
+/// `refusal` or with a non-blank `text`; consecutive among these elements,
+/// so a text element between two does not split them) becomes one
+/// `developer` message; a message
 /// item with any part that is not text or a `text` of its own, or any
 /// other element ([`crate::dialect::Instruction::Other`]: an unknown part
 /// type, a non-message item, a scalar), is kept as sent.
