@@ -353,7 +353,8 @@ pub(crate) fn unsupported_modality_response(
 /// takes them all, the kinds some target lacks (each is really missing
 /// where it is asked). When some target takes every kind, the request's
 /// structure is what no target can take: its file references, else its
-/// nested or opaque parts (passthrough only), named by kind, else its
+/// nested or opaque parts (passthrough only; an image in Responses system
+/// content, [`MediaShape::system_images`], too), named by kind, else its
 /// stored prompt or conversation state (whose keeper is out of service). A
 /// stored prompt or conversation state no target keeps
 /// ([`responses_only_ok`]; a reasoning item by `id` counts as
@@ -416,7 +417,10 @@ pub(crate) fn uncarried(
         if !media.file_ids.is_empty() && !pinned {
             return Uncarried::FileRefs;
         }
-        let structural = media.nested.non_image();
+        let mut structural = media.nested.non_image();
+        if media.system_images {
+            structural.insert(pill_router_core::Modality::Image);
+        }
         if !structural.is_empty() {
             return Uncarried::Kinds(structural);
         }
@@ -997,6 +1001,33 @@ target = { kind = "api_provider_pool", providers = ["anth", "anth-inline", "chat
         assert_eq!(
             uncarried(&cfg, None, "m", a, ["api:chat"], &nested),
             Uncarried::Kinds(ModalitySet::of(&[Modality::Pdf]))
+        );
+    }
+
+    #[test]
+    fn responses_system_images_are_passthrough_only() {
+        let cfg = RouterConfig::parse(CFG).unwrap();
+        let r = ApiDialect::OpenaiResponses;
+        let img = crate::dialect::scan_media(
+            r,
+            &serde_json::json!({"model": "m", "input": [
+                {"role": "developer", "content": [
+                    {"type": "input_image", "image_url": "https://x/a.png"}]},
+                {"role": "user", "content": "q"}]}),
+        );
+        assert_eq!(img.kinds.media(), ModalitySet::of(&[Modality::Image]));
+        assert!(img.passthrough_only() && !img.wire_items && !img.opaque);
+        assert!(can_carry(&cfg, None, "m", r, "api:resp", &img));
+        assert!(can_carry(&cfg, None, "m", r, "acct:cx-oauth", &img));
+        assert!(!can_carry(&cfg, None, "m", r, "api:chat", &img));
+        assert!(!can_carry(&cfg, None, "m", r, "api:anth", &img));
+        assert!(!can_carry(&cfg, None, "m", r, "api:resp-inline", &img));
+        let cc = cfg.account("cc-oauth").unwrap();
+        assert!(!harness_can_take(&cfg, None, "m", cc, &img));
+        // With no passthrough target the 400 names the image.
+        assert_eq!(
+            uncarried(&cfg, None, "m", r, ["api:chat", "api:anth"], &img),
+            Uncarried::Kinds(ModalitySet::of(&[Modality::Image]))
         );
     }
 
