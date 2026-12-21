@@ -3370,6 +3370,7 @@ impl<'a> Engine<'a> {
             state = self.media.state,
             reasoning_ids = self.media.reasoning_ids,
             wire_items = self.media.wire_items,
+            system_images = self.media.system_images,
             reason = media::MEDIA_UNSUPPORTED,
             "skipping a target that cannot take the request's media"
         );
@@ -3483,6 +3484,7 @@ impl<'a> Engine<'a> {
             state = self.media.state,
             reasoning_ids = self.media.reasoning_ids,
             wire_items = self.media.wire_items,
+            system_images = self.media.system_images,
             reason = media::MEDIA_UNSUPPORTED,
             "skipping a target that would drop the request's media"
         );

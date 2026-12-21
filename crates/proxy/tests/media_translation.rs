@@ -2614,3 +2614,92 @@ async fn an_unknown_content_part_on_a_chat_only_route_is_a_400() {
     assert_eq!(e.backend.calls("acp"), 0);
     assert_no_side_effects(&e);
 }
+
+// ------------------------------------- system images, unknown tool output parts
+
+/// The Responses parser keeps only the text of a `system` / `developer`
+/// message, so an image there reaches a passthrough Responses target only:
+/// a translation target is skipped, and with no passthrough target the
+/// client gets the 400 naming the image. Before, a translation dropped the
+/// image with no mark.
+#[tokio::test]
+async fn a_responses_system_image_never_reaches_a_translation() {
+    let (resp_url, resp) = mock(responses_reply(), 0).await;
+    let (anth_url, anth) = mock(anthropic_reply(), 0).await;
+    let e = env(
+        ALL_ROUTE,
+        &[
+            ("anth", "anthropic_messages", &anth_url, ""),
+            ("resp", "openai_responses", &resp_url, ""),
+        ],
+        "",
+    );
+    let image = json!({"type": "input_image",
+        "image_url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAE="});
+    let turn = |role: &str| {
+        json!([
+            {"role": role, "content": [{"type": "input_text", "text": "be brief"}, image]},
+            {"role": "user", "content": "describe"}
+        ])
+    };
+    for role in ["system", "developer"] {
+        let sent = json!({"model": MODEL, "input": turn(role)});
+        let (st, _, b) = e.h.post("/v1/responses", sent.clone()).await;
+        assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        assert_eq!(resp.last_body()["input"], sent["input"], "verbatim");
+    }
+    assert_eq!(anth.count(), 0, "a translation would keep the text only");
+    assert_eq!(resp.count(), 2);
+    assert_eq!(e.backend.calls("acp"), 0);
+    assert_no_side_effects(&e);
+
+    // No passthrough target (a harness and a chat provider): the 400.
+    let (chat_url, chat) = mock(chat_reply(), 0).await;
+    let e = env(ALL_ROUTE, &[("chat", "openai_chat", &chat_url, "")], "");
+    for role in ["system", "developer"] {
+        let sent = json!({"model": MODEL, "input": turn(role)});
+        let (st, _, b) = e.h.post("/v1/responses", sent).await;
+        assert_unsupported(st, &body_json(&b), "image input");
+    }
+    assert_eq!(chat.count(), 0);
+    assert_eq!(e.backend.calls("acp"), 0);
+    assert_no_side_effects(&e);
+}
+
+/// A `function_call_output` whose `output` array holds a part with no
+/// canonical form: a passthrough Responses target gets it verbatim, and a
+/// route with none answers the 400 naming Responses-only input items with
+/// no upstream call. Before, a translation dropped the part with no mark.
+#[tokio::test]
+async fn an_unknown_tool_output_part_never_reaches_a_translation() {
+    let turn = json!([
+        {"role": "user", "content": "q"},
+        {"type": "function_call", "call_id": "c1", "name": "f", "arguments": "{}"},
+        {"type": "function_call_output", "call_id": "c1", "output": [
+            {"type": "input_text", "text": "ok"},
+            {"type": "some_future_part", "data": 1}]}
+    ]);
+    let (resp_url, resp) = mock(responses_reply(), 0).await;
+    let (anth_url, anth) = mock(anthropic_reply(), 0).await;
+    let h = api_route(&[
+        ("anth", "anthropic_messages", &anth_url, ""),
+        ("resp", "openai_responses", &resp_url, ""),
+    ]);
+    let sent = json!({"model": MODEL, "max_output_tokens": 64, "input": turn});
+    let (st, _, b) = h.post("/v1/responses", sent.clone()).await;
+    assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+    assert_eq!(anth.count(), 0);
+    assert_eq!(resp.count(), 1);
+    assert_eq!(resp.last_body()["input"], sent["input"], "verbatim");
+
+    let (chat_url, chat) = mock(chat_reply(), 0).await;
+    let e = env(ALL_ROUTE, &[("chat", "openai_chat", &chat_url, "")], "");
+    for stream in [false, true] {
+        let sent = json!({"model": MODEL, "stream": stream, "input": turn});
+        let (st, _, b) = e.h.post("/v1/responses", sent).await;
+        assert_unsupported(st, &body_json(&b), "Responses-only input items");
+    }
+    assert_eq!(chat.count(), 0);
+    assert_eq!(e.backend.calls("acp"), 0);
+    assert_no_side_effects(&e);
+}

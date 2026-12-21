@@ -312,8 +312,16 @@ pub struct MediaShape {
     /// message, a `function_call_output`) or system content (a chat or
     /// Responses `system` / `developer` message, the Anthropic `system`).
     /// A translation keeps only their text, so non-image ones reach a
-    /// same-dialect passthrough target only.
+    /// same-dialect passthrough target only (images too in Responses
+    /// system content: [`Self::system_images`]).
     pub nested: MediaSet,
+    /// An `input_image` in a Responses `system` / `developer` message's
+    /// content. The canonical system is text only, so a translation would
+    /// drop it: a same-dialect passthrough target only
+    /// ([`Self::passthrough_only`]). It counts toward [`Self::kinds`],
+    /// [`Self::nested`], the inline cap and the file-id pin as any image.
+    /// Images in tool results keep their handling.
+    pub system_images: bool,
     /// A part with no canonical form (an Anthropic `content`-source
     /// document, or an image given by file id): same-dialect passthrough
     /// only.
@@ -354,7 +362,9 @@ pub struct MediaShape {
     /// ([`is_uncanonical_item`]: `custom_tool_call`, `local_shell_call`,
     /// `web_search_call`, `mcp_*`, `compaction`, any future type, ...),
     /// and `message` content parts with none ([`is_uncanonical_part`]:
-    /// `output_audio`, any future type, ...), in a message of any role.
+    /// `output_audio`, any future type, ...), in a message of any role, and
+    /// `function_call_output` `output` parts with none
+    /// ([`is_uncanonical_output_part`]: `refusal`, any future type, ...).
     /// The parser drops them, so every translation and every rebuild would
     /// lose them: they reach a passthrough target only
     /// ([`Self::passthrough_only`]). Not conversation state (no stored
@@ -399,11 +409,16 @@ impl MediaShape {
     }
 
     /// Whether some part reaches a same-dialect passthrough target only
-    /// (nested non-image media, an opaque part, a stored-state input item,
+    /// (nested non-image media, an image in Responses system content,
+    /// [`Self::system_images`], an opaque part, a stored-state input item,
     /// [`Self::state_items`], or an input item with no canonical form,
     /// [`Self::wire_items`]).
     pub fn passthrough_only(&self) -> bool {
-        self.opaque || self.state_items || self.wire_items || !self.nested.non_image().is_empty()
+        self.opaque
+            || self.state_items
+            || self.wire_items
+            || self.system_images
+            || !self.nested.non_image().is_empty()
     }
 
     /// A shape of just these media kinds (top level, nothing else).
@@ -427,10 +442,11 @@ pub fn media_kinds(client: ApiDialect, body: &Value) -> MediaSet {
 ///   `system` or `developer` message's parts are nested)
 /// - responses: `input_image`, `input_file`, `input_audio` (inside a
 ///   `function_call_output`'s `output` or a `system` / `developer`
-///   message: nested; a stored prompt's `prompt.variables` values, or
-///   arrays of them: nested and opaque, and the `prompt` itself marks the
-///   shape a [`MediaShape::template`]; a `previous_response_id` or
-///   `conversation` marks it [`MediaShape::state`], and so does an input
+///   message: nested, and an image in the latter marks
+///   [`MediaShape::system_images`]; a stored prompt's `prompt.variables`
+///   values, or arrays of them: nested and opaque, and the `prompt` itself
+///   marks the shape a [`MediaShape::template`]; a `previous_response_id`
+///   or `conversation` marks it [`MediaShape::state`], and so does an input
 ///   item that points at stored state, [`MediaShape::state_items`]; a
 ///   reasoning item by `id` marks it [`MediaShape::reasoning_ids`])
 /// - anthropic: `image`, `document` (inside a `tool_result` or the
@@ -686,15 +702,18 @@ fn scan_responses_item(item: &Value, s: &mut MediaShape) {
     // a tool output's parts (nested).
     scan_responses_part(item, s, false);
     let system = matches!(str_at(item, "role"), Some("system" | "developer"));
-    let message = matches!(
-        item.get("type").filter(|t| !t.is_null()).map(Value::as_str),
-        None | Some(Some("message"))
-    );
+    let item_type = item.get("type").filter(|t| !t.is_null()).map(Value::as_str);
+    let message = matches!(item_type, None | Some(Some("message")));
     for part in arr(item.get("content")) {
         s.wire_items |= message && is_uncanonical_part(part);
+        // The system text keeps no image: passthrough only.
+        s.system_images |= system && str_at(part, "type") == Some("input_image");
         scan_responses_part(part, s, system);
     }
+    let call_output = item_type == Some(Some("function_call_output"));
     for part in arr(item.get("output")) {
+        // The tool result keeps only the text of its parts.
+        s.wire_items |= call_output && is_uncanonical_output_part(part);
         scan_responses_part(part, s, true);
     }
 }
@@ -824,7 +843,8 @@ pub(crate) fn is_uncanonical_item(item: &Value) -> bool {
 /// `developer` message keeps only its text), so it reaches a passthrough
 /// target only, in a message of any role. A part with no `type` (or a null
 /// one) is not: its handling is unchanged. The one test [`scan_media`]
-/// marks [`MediaShape::wire_items`] by for message content.
+/// marks [`MediaShape::wire_items`] by for message content; tool output
+/// parts have their own, [`is_uncanonical_output_part`].
 pub(crate) fn is_uncanonical_part(part: &Value) -> bool {
     let Some(t) = part.get("type").filter(|t| !t.is_null()) else {
         return false;
@@ -840,6 +860,27 @@ pub(crate) fn is_uncanonical_part(part: &Value) -> bool {
                 | "input_file"
                 | "input_audio"
         )
+    )
+}
+
+/// Whether part `part` of a Responses `function_call_output`'s `output`
+/// array has no canonical form: a default-deny allow-list, as
+/// [`is_uncanonical_part`] but without `refusal`. The tool result keeps
+/// only the `text` of its parts, so the part types not marked are
+/// `input_text`, `output_text`, `text`, `input_image`, `input_file` and
+/// `input_audio` (known media there keep their handling: nested). Any
+/// other string `type` (`refusal`, whose words are not in `text`,
+/// `output_audio`, any future one) is one, and so is a non-string `type`:
+/// passthrough only. A part with no `type` (or a null one), and a bare
+/// string, are not: their handling is unchanged. The one test
+/// [`scan_media`] marks [`MediaShape::wire_items`] by for tool output parts.
+pub(crate) fn is_uncanonical_output_part(part: &Value) -> bool {
+    let Some(t) = part.get("type").filter(|t| !t.is_null()) else {
+        return false;
+    };
+    !matches!(
+        t.as_str(),
+        Some("input_text" | "output_text" | "text" | "input_image" | "input_file" | "input_audio")
     )
 }
 

@@ -920,6 +920,7 @@ mod tests {
                 state_items: false,
                 reasoning_ids: false,
                 wire_items: false,
+                system_images: false,
             }
         );
         assert!(got.passthrough_only() && !got.is_empty());
@@ -1144,6 +1145,169 @@ mod tests {
             {"type": "custom_tool_call", "call_id": "c1", "name": "f", "input": "x"}, user]});
         let got = scan_media(R, &body);
         assert!(got.wire_items && got.state && got.state_items, "{got:?}");
+    }
+
+    /// An `input_image` in a Responses `system` / `developer` message
+    /// marks [`MediaShape::system_images`]: passthrough only, since the
+    /// parser keeps only the system text. It still counts as image media
+    /// (kinds, inline bytes, the file-id pin). Images elsewhere, a tool
+    /// output's included, keep their handling; a nested system file stays
+    /// passthrough only by its kind.
+    #[test]
+    fn responses_system_images_are_passthrough_only() {
+        use crate::canonical::FileProviderSet;
+        use crate::dialect::scan_media;
+        use ApiDialect::{OpenaiChat as C, OpenaiResponses as R};
+        let image = ModalitySet::of(&[Modality::Image]);
+        let openai = FileProviderSet::default().with(FileProvider::Openai);
+        let user = json!({"role": "user", "content": "q"});
+        let url = json!({"type": "input_image", "image_url": "https://x/a.png"});
+        let inline = json!({"type": "input_image",
+            "image_url": format!("data:image/png;base64,{BLOB}")});
+        let by_id = json!({"type": "input_image", "file_id": "file-i"});
+        for role in ["system", "developer"] {
+            for typed in [false, true] {
+                for (part, bytes, ids) in [
+                    (&url, 0, FileProviderSet::default()),
+                    (&inline, 6, FileProviderSet::default()),
+                    (&by_id, 0, openai),
+                ] {
+                    let mut msg = json!({"role": role, "content": [
+                        {"type": "input_text", "text": "be brief"}, part]});
+                    if typed {
+                        msg["type"] = json!("message");
+                    }
+                    let body = json!({"model": "m", "input": [msg, user]});
+                    let got = scan_media(R, &body);
+                    assert!(got.passthrough_only() && !got.state_items, "{body}");
+                    assert!(!got.wire_items && !got.is_empty(), "{body}");
+                    assert_eq!(got.kinds, image, "{body}");
+                    assert_eq!(got.nested, image, "{body}");
+                    assert_eq!(got.inline_bytes, bytes, "{body}");
+                    assert_eq!(got.file_ids, ids, "{body}");
+                    // Why: the parse keeps only the system text.
+                    let req = parse_request(R, &body).unwrap();
+                    assert_eq!(req.system.as_deref(), Some("be brief"), "{body}");
+                    assert!(
+                        req.messages
+                            .iter()
+                            .flat_map(|m| &m.content)
+                            .all(|p| !matches!(
+                                p,
+                                ContentPart::Image { .. } | ContentPart::Media { .. }
+                            )),
+                        "{body}"
+                    );
+                }
+            }
+        }
+        // A user image, a tool output's image and a chat system image keep
+        // their handling: not marked, not passthrough only.
+        for (wire, body) in [
+            (R, responses(url.clone())),
+            (
+                R,
+                json!({"model": "m", "input": [
+                    {"type": "function_call", "call_id": "t1", "name": "f", "arguments": "{}"},
+                    {"type": "function_call_output", "call_id": "t1", "output": [url]}]}),
+            ),
+            (
+                C,
+                json!({"model": "m", "messages": [
+                    {"role": "system", "content": [
+                        {"type": "image_url", "image_url": {"url": "https://x/a.png"}}]},
+                    {"role": "user", "content": "q"}]}),
+            ),
+        ] {
+            let got = scan_media(wire, &body);
+            assert!(!got.passthrough_only(), "{body}");
+            assert_eq!(got.kinds, image, "{body}");
+        }
+        // A nested system file: passthrough only by its kind, as before.
+        let file = json!({"type": "input_file",
+            "file_data": format!("data:application/pdf;base64,{PDF}"), "filename": "a.pdf"});
+        for role in ["system", "developer"] {
+            let body = json!({"model": "m", "input": [
+                {"role": role, "content": [file]}, user]});
+            let got = scan_media(R, &body);
+            assert!(got.passthrough_only(), "{body}");
+            assert_eq!(got.nested, ModalitySet::of(&[Modality::Pdf]), "{body}");
+        }
+    }
+
+    /// Parts of a `function_call_output`'s `output` array with no canonical
+    /// form (the message content allow-list, `refusal` aside) mark
+    /// [`MediaShape::wire_items`]: the tool result keeps only their text.
+    /// Allowed parts, a type-less part, a bare string and a string or null
+    /// `output` are not marked.
+    #[test]
+    fn responses_unknown_tool_output_parts_are_passthrough_only() {
+        use crate::dialect::scan_media;
+        use ApiDialect::OpenaiResponses as R;
+        let turn = |output: Value| {
+            json!({"model": "m", "input": [
+                {"type": "function_call", "call_id": "t1", "name": "f", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "t1", "output": output}]})
+        };
+        for output in [
+            json!([{"type": "input_text", "text": "a"}, {"type": "some_future_part"}]),
+            json!([{"type": "output_audio", "data": "AAAA"}]),
+            json!([{"type": 7, "text": "a"}]),
+            // A refusal's words are not in `text`: the tool result would
+            // lose them.
+            json!([{"type": "refusal", "refusal": "I can't"}]),
+            json!([{"type": "input_text", "text": "a"}, {"type": "refusal", "refusal": "d"}]),
+        ] {
+            let body = turn(output);
+            let got = scan_media(R, &body);
+            assert!(got.wire_items && got.passthrough_only(), "{body}");
+            assert!(!got.state && !got.responses_only(), "{body}");
+            assert!(got.kinds.media().is_empty() && !got.is_empty(), "{body}");
+        }
+        for output in [
+            json!([
+                {"type": "input_text", "text": "a"},
+                {"type": "output_text", "text": "b"},
+                {"type": "text", "text": "c"},
+                {"type": "input_image", "image_url": "https://x/a.png"},
+                {"type": "input_file", "file_url": "https://x/a.pdf"},
+                {"type": "input_audio", "input_audio": {"data": "AAAA", "format": "wav"}},
+            ]),
+            json!([{"text": "a"}, {"type": null, "text": "b"}]),
+            json!(["a", "b"]),
+            json!("ok"),
+            json!(null),
+        ] {
+            let body = turn(output);
+            assert!(!scan_media(R, &body).wire_items, "{body}");
+        }
+    }
+
+    /// A `refusal` part in a `function_call_output`'s `output` marks
+    /// [`MediaShape::wire_items`]: the tool result keeps only the `text` of
+    /// its parts, so a translation would drop the refusal's words.
+    #[test]
+    fn a_tool_output_refusal_is_passthrough_only() {
+        use crate::dialect::scan_media;
+        use ApiDialect::OpenaiResponses as R;
+        let body = json!({"model": "m", "input": [
+            {"type": "function_call", "call_id": "t1", "name": "f", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "t1",
+             "output": [{"type": "refusal", "refusal": "I can't"}]}]});
+        let got = scan_media(R, &body);
+        assert!(got.wire_items && got.passthrough_only(), "{got:?}");
+        // Why: the parse keeps none of its words.
+        let req = parse_request(R, &body).unwrap();
+        let result = req
+            .messages
+            .iter()
+            .flat_map(|m| &m.content)
+            .find_map(|p| match p {
+                ContentPart::ToolResult { content, .. } => Some(content.clone()),
+                _ => None,
+            })
+            .expect("a tool result");
+        assert!(!result.contains("I can't"), "{result}");
     }
 
     /// An `image_generation_call` with its `result` (the router's output,
