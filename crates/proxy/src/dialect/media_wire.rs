@@ -1320,7 +1320,9 @@ mod tests {
     /// translation would serve the request with none of them.
     #[test]
     fn responses_uncanonical_tools_are_marked() {
-        use crate::dialect::{is_uncanonical_tool, is_uncanonical_tool_choice, scan_media};
+        use crate::dialect::{
+            MediaShape, is_uncanonical_tool, is_uncanonical_tool_choice, scan_media,
+        };
         use ApiDialect::{OpenaiChat as C, OpenaiResponses as R};
         let marked = |got: &MediaShape, at: &Value| {
             assert!(got.wire_tools, "{at}");
