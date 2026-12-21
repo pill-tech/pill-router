@@ -896,6 +896,22 @@ describe("Add models: the ledger look", () => {
     expect(rule(css, '.am [data-slot="menu-trigger"].am-chip')).toMatch(/background: var\(--s1\);/)
     expect(rule(css, ".am-seg")).toMatch(/background: var\(--s1\);/)
   })
+
+  test("a tap leaves no fill behind, and a long id that failed wraps inside its block", () => {
+    const css = sheet()
+    // Rows fill only under a pointer that hovers; on touch the row last pressed would keep the fill.
+    expect(css).not.toMatch(/\n\.am-opt:hover \{/)
+    const hover = block(css, "(hover: hover)", ".am-opt:hover")
+    expect(hover.body).toMatch(/\.am-opt:hover \{\s*background: var\(--s1\);/)
+    expect(hover.body).toMatch(/\.am-opt\[aria-disabled="true"\]:hover \{\s*background: transparent;/)
+    // The keyboard's active row is not a hover: it keeps its fill and ring at every pointer.
+    expect(rule(css, ".am-list:focus-visible .am-opt[data-active]")).toMatch(/background: var\(--s1\);\s*outline: 2px solid var\(--sig\);/)
+    expect(css.indexOf("\n.am-list:focus-visible .am-opt[data-active] {")).toBeGreaterThan(hover.at)
+    const id = rule(css, ".am-failed .mono")
+    expect(id).toMatch(/min-width: 0;/)
+    expect(id).toMatch(/overflow-wrap: anywhere;/)
+    expect(rule(css, ".am-failed li")).toMatch(/flex-wrap: wrap;/)
+  })
 })
 
 describe("Add models: never overwrites, never half-finishes", () => {

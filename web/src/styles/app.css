@@ -4181,14 +4181,17 @@ pre.snippet {
   -webkit-user-select: none;
   user-select: none;
 }
-.am-opt:hover {
-  background: var(--s1);
-}
 .am-opt[aria-disabled="true"] {
   cursor: default;
 }
-.am-opt[aria-disabled="true"]:hover {
-  background: transparent;
+/* Only a pointer that hovers fills a row: after a tap, a touch screen would leave the fill on the row last pressed. */
+@media (hover: hover) {
+  .am-opt:hover {
+    background: var(--s1);
+  }
+  .am-opt[aria-disabled="true"]:hover {
+    background: transparent;
+  }
 }
 .am-list:focus-visible .am-opt[data-active] {
   background: var(--s1);
@@ -4326,9 +4329,12 @@ pre.snippet {
   flex-wrap: wrap;
   gap: 0 12px;
 }
+/* A long id wraps inside the block instead of running past its edge. */
 .am-failed .mono {
+  min-width: 0;
   font-size: 12px;
   color: var(--tx);
+  overflow-wrap: anywhere;
 }
 .am-foot {
   flex: none;
