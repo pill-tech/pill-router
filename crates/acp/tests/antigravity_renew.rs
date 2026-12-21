@@ -506,6 +506,8 @@ async fn pinned_call_whose_own_renewal_is_rejected_needs_signin_without_internal
         .unwrap_err();
     assert_client_safe("pinned again", &err.to_string());
     assert_eq!(mock.posts.lock().len(), 1, "the rejected token again");
+    // The skip writes no second needs_signin row.
+    assert_eq!(needs_signin_rows(&e, "ag1"), 1);
 }
 
 #[tokio::test]
@@ -1499,11 +1501,11 @@ async fn pinned_prompt_skips_an_account_needing_signin() {
 /// A pooled session waiting on full a1 (its only slot held by another
 /// session) when a1 gets flagged `needs_signin`: the wait ends with the
 /// usual no-capacity error, without a token request, a capacity record or a
-/// bind. With `freed`, the slot frees up right after the flag, so the wait
-/// wins a slot on the flagged account and must still not bind it (the check
-/// after the wait); otherwise the slot stays held and the wait's own
-/// periodic recheck drops a1.
-async fn full_account_wait_skips_an_account_needing_signin(freed: bool) {
+/// bind. With `cap_raised`, the per-account cap goes to 2 right after the
+/// flag, so the wait's next recheck always wins a slot on the flagged
+/// account and must still not bind it (the check after the wait); otherwise
+/// the cap stays at 1 and the wait's own periodic recheck drops a1.
+async fn full_account_wait_skips_an_account_needing_signin(cap_raised: bool) {
     let (base, mock) = token_mock().await;
     let e = ag_pool_env(&base, &["a1"]);
     e.config
@@ -1514,7 +1516,7 @@ async fn full_account_wait_skips_an_account_needing_signin(freed: bool) {
         .unwrap();
     store_for(&e, "a1", "valid-at", expiring_in(3600));
     let mut holder = Client::new(e.router.clone());
-    let (held, _) = holder.new_session().await;
+    let (_held, _) = holder.new_session().await;
     assert_eq!(e.router.sessions_in_use("a1"), 1);
 
     let mut waiter = Client::new(e.router.clone());
@@ -1524,16 +1526,20 @@ async fn full_account_wait_skips_an_account_needing_signin(freed: bool) {
             .await
     });
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-    assert!(!waiting.is_finished(), "freed: {freed}");
+    assert!(!waiting.is_finished(), "cap_raised: {cap_raised}");
 
     let started = std::time::Instant::now();
     let mut q = AccountQuota::new("a1", AG, chrono::Utc::now());
     q.needs_signin = true;
     e.pool.quotas().upsert(q);
-    if freed {
-        holder
-            .call("session/close", json!({"sessionId": held}))
-            .await
+    // No await between the flag and the raise: the wait's next recheck
+    // reads the raised cap and wins a slot on the flagged account.
+    if cap_raised {
+        e.config
+            .update(|c| {
+                c.acp.max_concurrent_sessions_per_account = 2;
+                Ok(())
+            })
             .unwrap();
     }
     let err = tokio::time::timeout(std::time::Duration::from_secs(10), waiting)
@@ -1543,26 +1549,30 @@ async fn full_account_wait_skips_an_account_needing_signin(freed: bool) {
         .unwrap_err();
     assert!(
         started.elapsed() < std::time::Duration::from_secs(5),
-        "freed: {freed}: {:?}",
+        "cap_raised: {cap_raised}: {:?}",
         started.elapsed()
     );
-    assert_eq!(err.code, codes::NO_CAPACITY, "freed: {freed}: {err:?}");
+    assert_eq!(
+        err.code,
+        codes::NO_CAPACITY,
+        "cap_raised: {cap_raised}: {err:?}"
+    );
     assert!(
         !e.db
             .recent_errors(50)
             .unwrap()
             .iter()
             .any(|x| x.kind == "session_limit"),
-        "freed: {freed}"
+        "cap_raised: {cap_raised}"
     );
-    assert_eq!(mock.posts.lock().len(), 0, "freed: {freed}");
-    assert_eq!(needs_signin_rows(&e, "a1"), 0, "freed: {freed}");
-    assert_eq!(spawns(&e, "a1"), 1, "freed: {freed}");
-    // Only the holder's slot, while it is open.
+    assert_eq!(mock.posts.lock().len(), 0, "cap_raised: {cap_raised}");
+    assert_eq!(needs_signin_rows(&e, "a1"), 0, "cap_raised: {cap_raised}");
+    assert_eq!(spawns(&e, "a1"), 1, "cap_raised: {cap_raised}");
+    // Only the holder's slot (a slot the wait won is given back).
     assert_eq!(
         e.router.sessions_in_use("a1"),
-        usize::from(!freed),
-        "freed: {freed}"
+        1,
+        "cap_raised: {cap_raised}"
     );
 }
 
@@ -1572,7 +1582,7 @@ async fn full_account_wait_drops_an_account_flagged_needs_signin() {
 }
 
 #[tokio::test]
-async fn full_account_wait_never_binds_a_freed_slot_on_an_account_flagged_needs_signin() {
+async fn full_account_wait_with_a_raised_cap_never_binds_an_account_flagged_needs_signin() {
     full_account_wait_skips_an_account_needing_signin(true).await;
 }
 

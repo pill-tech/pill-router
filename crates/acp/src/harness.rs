@@ -1250,8 +1250,8 @@ impl AcpChild {
     /// Remember the access-token expiry the harness was started with;
     /// `checked_at` is when its pre-spawn renewal check started (see
     /// [`token_renewable`]). Called once, right after the spawn and before
-    /// the harness is shared; a second call is a bug (it fails debug builds,
-    /// and changes nothing in release builds).
+    /// the harness is shared; a second call is a bug (it panics in debug
+    /// builds, and changes nothing in release builds).
     fn watch_token(
         &self,
         expires_at: Option<chrono::DateTime<chrono::Utc>>,
