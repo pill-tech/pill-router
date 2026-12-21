@@ -206,7 +206,38 @@ impl AutoConsumeScheduler {
         })
     }
 
-    /// Run forever on `interval` until the returned handle is aborted.
+    /// Run a pass every `interval` until `stop` turns true. A pass already
+    /// running finishes first (a redemption is never cut off half-way).
+    pub fn spawn_until(
+        self: Arc<Self>,
+        interval: StdDuration,
+        mut stop: tokio::sync::watch::Receiver<bool>,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(interval);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    _ = tick.tick() => {}
+                    r = stop.changed() => {
+                        if r.is_err() || *stop.borrow() {
+                            return;
+                        }
+                        continue;
+                    }
+                }
+                if *stop.borrow() {
+                    return;
+                }
+                if let Err(e) = self.run_once(Utc::now()).await {
+                    tracing::warn!(error = %e, "reset planner pass failed");
+                }
+            }
+        })
+    }
+
+    /// Run a pass every `interval` forever, until the returned handle is
+    /// aborted (a pass in progress is cut off with it).
     pub fn spawn(self: Arc<Self>, interval: StdDuration) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(interval);

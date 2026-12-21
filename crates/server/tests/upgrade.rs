@@ -1,0 +1,1101 @@
+//! `pill-router upgrade`: hot swap with zero refused connections and zero
+//! failed requests (fresh connects and pooled keep-alive ones), the commit
+//! handshake (a new process that misses its deadline never takes over),
+//! rollback on a failed new process, refusal of a pending migration or a
+//! bind change, stale PID files, and `--hard`.
+#![cfg(unix)]
+
+use axum::Router;
+use axum::body::Body;
+use axum::response::Response;
+use axum::routing::post;
+use parking_lot::Mutex;
+use serde_json::{Value, json};
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+const BIN: &str = env!("CARGO_BIN_EXE_pill-router");
+const SLOW_CHUNKS: usize = 20;
+const SLOW_EVERY: Duration = Duration::from_millis(250);
+
+/// A mock OpenAI-compatible upstream that streams: `gpt-slow` sends
+/// [`SLOW_CHUNKS`] chunks [`SLOW_EVERY`] apart (~5 s), `gpt-fast` three
+/// chunks at once.
+async fn streaming_upstream() -> SocketAddr {
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(|axum::Json(body): axum::Json<Value>| async move {
+            let model = body["model"].as_str().unwrap_or_default().to_string();
+            let (n, every) = if model == "gpt-slow" {
+                (SLOW_CHUNKS, SLOW_EVERY)
+            } else {
+                (3, Duration::ZERO)
+            };
+            let stream = futures::stream::unfold(0usize, move |i| {
+                let model = model.clone();
+                async move {
+                    if i > n {
+                        return None;
+                    }
+                    if i > 0 && !every.is_zero() {
+                        tokio::time::sleep(every).await;
+                    }
+                    let frame = if i == n {
+                        "data: [DONE]\n\n".to_string()
+                    } else {
+                        let chunk = json!({
+                            "id": "chatcmpl-up",
+                            "object": "chat.completion.chunk",
+                            "model": model,
+                            "choices": [{"index": 0, "delta": {"content": format!("c{i} ")}, "finish_reason": null}]
+                        });
+                        format!("data: {chunk}\n\n")
+                    };
+                    Some((Ok::<_, std::io::Error>(frame), i + 1))
+                }
+            });
+            Response::builder()
+                .header("content-type", "text/event-stream")
+                .body(Body::from_stream(stream))
+                .unwrap()
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    addr
+}
+
+fn config_text(data: &Path, upstream: SocketAddr, bind: &str) -> String {
+    format!(
+        r#"
+[server]
+bind = "{bind}"
+data_dir = {data:?}
+drain_timeout_secs = 30
+
+[pollers]
+enabled = false
+anthropic_base_url = "http://127.0.0.1:9"
+openai_base_url = "http://127.0.0.1:9"
+antigravity_quota_base_url = "http://127.0.0.1:9"
+
+[[api_providers]]
+id = "mock"
+dialect = "openai_chat"
+base_url = "http://{upstream}/v1"
+api_keys = ["sk-mock-upgrade-0123456789"]
+
+[[models]]
+model = "gpt-slow"
+[[models.tiers]]
+target = {{ kind = "api_provider_pool", providers = ["mock"] }}
+
+[[models]]
+model = "gpt-fast"
+[[models.tiers]]
+target = {{ kind = "api_provider_pool", providers = ["mock"] }}
+"#,
+        data = data.display().to_string(),
+    )
+}
+
+/// A command with none of the supervisor, socket-activation or secret
+/// variables the test runner may carry, and outside any systemd service
+/// (whatever service runs the test runner).
+fn clean(cmd: &mut Command) -> &mut Command {
+    cmd.env("PILL_ROUTER_TEST_CGROUP", "0::/\n");
+    for k in [
+        "NOTIFY_SOCKET",
+        "INVOCATION_ID",
+        "SYSTEMD_EXEC_PID",
+        "XPC_SERVICE_NAME",
+        "LISTEN_FDS",
+        "LISTEN_PID",
+        "LISTEN_FDNAMES",
+        "PILL_ROUTER_UPGRADE_FROM",
+        "PILL_ROUTER_CONFIG",
+        "PILL_ROUTER_PORTAL_PASSWORD",
+        "PILL_ROUTER_PORTAL_PASSWORD_FILE",
+        "PILL_ROUTER_MASTER_KEY",
+    ] {
+        cmd.env_remove(k);
+    }
+    cmd
+}
+
+fn alive(pid: u32) -> bool {
+    // A zombie (exited, not yet reaped by its new parent) counts as gone.
+    if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        let state = stat
+            .rsplit_once(')')
+            .and_then(|(_, rest)| rest.split_whitespace().next());
+        return state.is_some_and(|s| s != "Z" && s != "X");
+    }
+    Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+fn kill(pid: u32, sig: &str) {
+    let _ = Command::new("kill")
+        .args([sig, &pid.to_string()])
+        .stderr(Stdio::null())
+        .status();
+}
+
+/// A stand-in for systemd's notify socket: every notification the routers
+/// send, in order. Reading a `BARRIER=1` drops its descriptor, which is the
+/// answer the sender waits for.
+struct NotifyLog {
+    path: PathBuf,
+    messages: Arc<Mutex<Vec<String>>>,
+}
+
+impl NotifyLog {
+    fn bind(dir: &Path) -> NotifyLog {
+        let path = dir.join("notify.sock");
+        let sock = std::os::unix::net::UnixDatagram::bind(&path).unwrap();
+        let messages: Arc<Mutex<Vec<String>>> = Arc::default();
+        let seen = messages.clone();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = sock.recv(&mut buf) {
+                seen.lock()
+                    .push(String::from_utf8_lossy(&buf[..n]).to_string());
+            }
+        });
+        NotifyLog { path, messages }
+    }
+
+    fn all(&self) -> Vec<String> {
+        self.messages.lock().clone()
+    }
+
+    fn count(&self, needle: &str) -> usize {
+        self.all()
+            .iter()
+            .filter(|m| m.lines().any(|l| l == needle))
+            .count()
+    }
+}
+
+/// One router under test, in its own directory.
+struct Site {
+    dir: tempfile::TempDir,
+    config: PathBuf,
+    data: PathBuf,
+    log: PathBuf,
+    /// Processes this test started (directly or through an upgrade).
+    pids: Arc<Mutex<Vec<u32>>>,
+    first: Option<Child>,
+    notify: NotifyLog,
+    /// Extra variables for the first router (its upgrades inherit them).
+    env: Vec<(String, String)>,
+}
+
+impl Site {
+    async fn new() -> Site {
+        Site::with_bind("127.0.0.1:0").await
+    }
+
+    async fn with_bind(bind: &str) -> Site {
+        let upstream = streaming_upstream().await;
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let config = dir.path().join("pill-router.toml");
+        std::fs::write(&config, config_text(&data, upstream, bind)).unwrap();
+        let log = dir.path().join("router.log");
+        let notify = NotifyLog::bind(dir.path());
+        Site {
+            config,
+            data,
+            log,
+            dir,
+            pids: Arc::default(),
+            first: None,
+            notify,
+            env: Vec::new(),
+        }
+    }
+
+    fn spawn(&self) -> Child {
+        let log = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.log)
+            .unwrap();
+        let child = clean(&mut Command::new(BIN))
+            .current_dir(self.dir.path())
+            .arg("--config")
+            .arg(&self.config)
+            .arg("serve")
+            .env("PILL_ROUTER_LOG", "info")
+            // As under a `Type=notify` unit: the routers report to systemd
+            // and hand the main PID over.
+            .env("NOTIFY_SOCKET", &self.notify.path)
+            .envs(self.env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+            .stdin(Stdio::null())
+            .stdout(log.try_clone().unwrap())
+            .stderr(log)
+            .spawn()
+            .unwrap();
+        self.pids.lock().push(child.id());
+        child
+    }
+
+    async fn start(&mut self) -> (u32, SocketAddr) {
+        let child = self.spawn();
+        let pid = child.id();
+        self.first = Some(child);
+        let addr = self.wait_serving(|p| p == pid).await;
+        (pid, addr)
+    }
+
+    fn pid(&self) -> Option<u32> {
+        std::fs::read_to_string(self.data.join("private").join("router.pid"))
+            .ok()?
+            .trim()
+            .parse()
+            .ok()
+    }
+
+    /// The recorded address as written.
+    fn recorded_addr(&self) -> Option<String> {
+        std::fs::read_to_string(self.data.join("private").join("listen.addr"))
+            .ok()
+            .map(|s| s.trim().to_string())
+    }
+
+    /// The recorded address, as a client reaches it (a wildcard bind on
+    /// loopback).
+    fn addr(&self) -> Option<SocketAddr> {
+        let mut addr: SocketAddr = self.recorded_addr()?.parse().ok()?;
+        if addr.ip().is_unspecified() {
+            addr.set_ip(std::net::Ipv4Addr::LOCALHOST.into());
+        }
+        Some(addr)
+    }
+
+    /// Wait until a router whose PID passes `which` answers `/healthz`.
+    async fn wait_serving(&self, which: impl Fn(u32) -> bool) -> SocketAddr {
+        let client = reqwest::Client::new();
+        for _ in 0..600 {
+            if let (Some(pid), Some(addr)) = (self.pid(), self.addr())
+                && which(pid)
+                && alive(pid)
+                && client
+                    .get(format!("http://{addr}/healthz"))
+                    .send()
+                    .await
+                    .is_ok_and(|r| r.status().is_success())
+            {
+                return addr;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("router never served\n{}", self.log_text());
+    }
+
+    fn log_text(&self) -> String {
+        std::fs::read_to_string(&self.log).unwrap_or_default()
+    }
+
+    async fn upgrade(&self, args: &[&str]) -> Output {
+        let config = self.config.clone();
+        let cwd = self.dir.path().to_path_buf();
+        let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        tokio::task::spawn_blocking(move || {
+            clean(&mut Command::new(BIN))
+                .current_dir(cwd)
+                .arg("--config")
+                .arg(&config)
+                .arg("upgrade")
+                .args(&args)
+                .output()
+                .unwrap()
+        })
+        .await
+        .unwrap()
+    }
+
+    /// Wait for `pid` to be gone (reaping it when it is our child).
+    async fn wait_gone(&mut self, pid: u32, within: Duration) -> bool {
+        let until = Instant::now() + within;
+        while Instant::now() < until {
+            if let Some(c) = self.first.as_mut()
+                && c.id() == pid
+                && c.try_wait().unwrap().is_some()
+            {
+                return true;
+            }
+            if !alive(pid) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        false
+    }
+}
+
+impl Drop for Site {
+    fn drop(&mut self) {
+        let mut pids = self.pids.lock().clone();
+        pids.extend(self.pid());
+        for pid in pids {
+            if alive(pid) {
+                kill(pid, "-KILL");
+            }
+        }
+        if let Some(c) = self.first.as_mut() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
+/// Requests sent in a loop during an upgrade that must all succeed: some
+/// on a fresh connection each (what a closed listener would refuse), some
+/// on pooled keep-alive connections, as gateways and SDKs send them (what
+/// closing a connection under a client would fail).
+struct Probes {
+    stop: Arc<AtomicBool>,
+    ok: Arc<AtomicUsize>,
+    failures: Arc<Mutex<Vec<String>>>,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl Probes {
+    fn start(addr: SocketAddr) -> Probes {
+        let stop = Arc::new(AtomicBool::new(false));
+        let ok = Arc::new(AtomicUsize::new(0));
+        let failures: Arc<Mutex<Vec<String>>> = Arc::default();
+        // No keep-alive: every request is a new connect.
+        let fresh = reqwest::Client::builder()
+            .pool_max_idle_per_host(0)
+            .timeout(Duration::from_secs(60))
+            .build()
+            .unwrap();
+        // reqwest's default pool: requests reuse idle connections.
+        let pooled = reqwest::Client::builder()
+            .timeout(Duration::from_secs(60))
+            .build()
+            .unwrap();
+        let mut tasks = Vec::new();
+        // 0: fresh stream; 1-2: fresh healthz; 3-5: pooled stream (POST);
+        // 6: pooled healthz.
+        for n in 0..7 {
+            let client = if n < 3 { fresh.clone() } else { pooled.clone() };
+            let (stop, ok, failures) = (stop.clone(), ok.clone(), failures.clone());
+            tasks.push(tokio::spawn(async move {
+                while !stop.load(Ordering::SeqCst) {
+                    let r = if n == 0 || (3..=5).contains(&n) {
+                        // A short stream through the proxy.
+                        chat(&client, addr, "gpt-fast").await.and_then(|body| {
+                            if body.contains("[DONE]") {
+                                Ok(())
+                            } else {
+                                Err(format!("stream cut short: {body:?}"))
+                            }
+                        })
+                    } else {
+                        match client.get(format!("http://{addr}/healthz")).send().await {
+                            Ok(r) if r.status().is_success() => Ok(()),
+                            Ok(r) => Err(format!("healthz {}", r.status())),
+                            Err(e) => Err(format!("healthz: {e:?}")),
+                        }
+                    };
+                    match r {
+                        Ok(()) => {
+                            ok.fetch_add(1, Ordering::SeqCst);
+                        }
+                        Err(e) => failures.lock().push(format!("probe {n}: {e}")),
+                    }
+                    // Pooled probes go again at once: a connection is idle
+                    // only for an instant, the race a server close loses.
+                    if n < 3 {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                }
+            }));
+        }
+        Probes {
+            stop,
+            ok,
+            failures,
+            tasks,
+        }
+    }
+
+    /// Stop; `(succeeded, failures)`.
+    async fn finish(self) -> (usize, Vec<String>) {
+        self.stop.store(true, Ordering::SeqCst);
+        for t in self.tasks {
+            t.await.unwrap();
+        }
+        (self.ok.load(Ordering::SeqCst), self.failures.lock().clone())
+    }
+}
+
+async fn chat(client: &reqwest::Client, addr: SocketAddr, model: &str) -> Result<String, String> {
+    let r = client
+        .post(format!("http://{addr}/v1/chat/completions"))
+        .json(&json!({"model": model, "stream": true,
+                      "messages": [{"role": "user", "content": "hi"}]}))
+        .send()
+        .await
+        .map_err(|e| format!("{model}: {e:?}"))?;
+    let status = r.status();
+    let body = r.text().await.map_err(|e| format!("{model} body: {e:?}"))?;
+    if !status.is_success() {
+        return Err(format!("{model}: {status} {body}"));
+    }
+    Ok(body)
+}
+
+/// A long stream started before the upgrade, on its own keep-alive client.
+fn slow_stream(addr: SocketAddr) -> tokio::task::JoinHandle<Result<String, String>> {
+    tokio::spawn(async move {
+        let client = reqwest::Client::new();
+        chat(&client, addr, "gpt-slow").await
+    })
+}
+
+fn text(o: &Output) -> String {
+    format!(
+        "status {}\nstdout:\n{}\nstderr:\n{}",
+        o.status,
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hot_swap_refuses_nothing_and_the_old_stream_finishes() {
+    let mut site = Site::new().await;
+    let (old, addr) = site.start().await;
+    let probes = Probes::start(addr);
+    let slow = slow_stream(addr);
+    // Let the probes and the stream get going on the old process.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+
+    let out = site.upgrade(&[]).await;
+    assert!(out.status.success(), "{}\n{}", text(&out), site.log_text());
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let new = site.pid().unwrap();
+    assert_ne!(new, old, "the PID did not change");
+    assert!(alive(new));
+    // Keep probing the new process for a moment.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    // The stream that started on the old process completes there.
+    let body = slow
+        .await
+        .unwrap()
+        .unwrap_or_else(|e| panic!("{e}\n{}", site.log_text()));
+    for i in 0..SLOW_CHUNKS {
+        assert!(
+            body.contains(&format!("c{i} ")),
+            "chunk {i} missing: {body}"
+        );
+    }
+    assert!(body.contains("[DONE]"), "{body}");
+    let (ok, failures) = probes.finish().await;
+    assert!(
+        failures.is_empty(),
+        "{} of {} requests failed: {failures:#?}\n{}",
+        failures.len(),
+        ok + failures.len(),
+        site.log_text()
+    );
+    assert!(ok > 50, "too few probes ran: {ok}");
+
+    // The old process drained and exited 0.
+    assert!(
+        site.wait_gone(old, Duration::from_secs(40)).await,
+        "old process still running"
+    );
+    let status = site.first.as_mut().unwrap().wait().unwrap();
+    assert!(status.success(), "old exited {status}\n{}", site.log_text());
+    // The new process owns the lock, the PID file and the address file.
+    let lock = std::fs::read_to_string(site.data.join("pill-router.lock")).unwrap();
+    assert_eq!(lock.trim(), new.to_string());
+    assert_eq!(site.addr(), Some(addr));
+    let log = site.log_text();
+    for line in [
+        "upgrade: child ready",
+        "upgrade: released",
+        "upgrade: serving",
+        "upgrade: old drained",
+    ] {
+        assert!(log.contains(line), "no {line:?} in the log\n{log}");
+    }
+    eprintln!("upgrade timeline: {}", stdout.trim());
+    eprintln!("probes: {ok} requests, 0 failed");
+
+    // A second hot swap from the new process works the same way.
+    let out = site.upgrade(&[]).await;
+    assert!(out.status.success(), "{}\n{}", text(&out), site.log_text());
+    let third = site.pid().unwrap();
+    assert_ne!(third, new);
+    site.wait_serving(|p| p == third).await;
+    assert!(site.wait_gone(new, Duration::from_secs(40)).await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_new_process_rolls_back_without_a_failed_request() {
+    let mut site = Site::new().await;
+    let (old, addr) = site.start().await;
+    let probes = Probes::start(addr);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    // A config edit the router refuses (the running one keeps its last
+    // good config): the new process fails its checks.
+    let good = std::fs::read_to_string(&site.config).unwrap();
+    std::fs::write(
+        &site.config,
+        format!("{good}\n[[accounts]]\nid = \"x\"\nprovider = \"antigravity\"\nhttp_oauth_enabled = true\n"),
+    )
+    .unwrap();
+    let out = site.upgrade(&[]).await;
+    std::fs::write(&site.config, &good).unwrap();
+    assert!(!out.status.success(), "{}", text(&out));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains(&format!("router {old} keeps serving")),
+        "{}",
+        text(&out)
+    );
+    assert!(err.contains("the new process failed"), "{}", text(&out));
+
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let (ok, failures) = probes.finish().await;
+    assert!(failures.is_empty(), "{failures:#?}\n{}", site.log_text());
+    assert!(ok > 20, "too few probes ran: {ok}");
+    assert_eq!(site.pid(), Some(old));
+    assert!(site.first.as_mut().unwrap().try_wait().unwrap().is_none());
+    assert!(site.log_text().contains("upgrade: rolled back"));
+    // The old process still holds the lock and upgrades fine afterwards.
+    let lock = std::fs::read_to_string(site.data.join("pill-router.lock")).unwrap();
+    assert_eq!(lock.trim(), old.to_string());
+    let out = site.upgrade(&[]).await;
+    assert!(out.status.success(), "{}\n{}", text(&out), site.log_text());
+    assert_ne!(site.pid(), Some(old));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pending_migration_needs_hard_and_hard_restarts() {
+    let mut site = Site::new().await;
+    let (old, addr) = site.start().await;
+    // The new binary would apply a migration the database lacks: undo the
+    // self-contained usage study migration (v7), which a start re-applies.
+    let conn =
+        rusqlite::Connection::open(site.data.join("private").join("pill-router.db")).unwrap();
+    conn.busy_timeout(Duration::from_secs(5)).unwrap();
+    let latest: i64 = 7;
+    conn.execute_batch(
+        "DROP TABLE IF EXISTS quota_history; DROP TABLE IF EXISTS lease_ledger; \
+         DELETE FROM schema_migrations WHERE version = 7;",
+    )
+    .unwrap();
+    drop(conn);
+
+    let probes = Probes::start(addr);
+    let out = site.upgrade(&[]).await;
+    let (_, failures) = probes.finish().await;
+    assert!(!out.status.success(), "{}", text(&out));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("pending database migration"), "{}", text(&out));
+    assert!(err.contains(&format!("v{latest}")), "{}", text(&out));
+    assert!(err.contains("--hard"), "{}", text(&out));
+    assert!(failures.is_empty(), "{failures:#?}");
+    assert_eq!(site.pid(), Some(old));
+
+    // `--hard`: today's stop-then-start. A stand-in supervisor starts the
+    // router again once it exits.
+    let mut first = site.first.take().unwrap();
+    let respawned = Arc::new(Mutex::new(None::<Child>));
+    let supervisor = {
+        let respawned = respawned.clone();
+        let site_spawn = SpawnSpec {
+            dir: site.dir.path().to_path_buf(),
+            config: site.config.clone(),
+            log: site.log.clone(),
+            pids: site.pids.clone(),
+        };
+        std::thread::spawn(move || {
+            let status = first.wait().unwrap();
+            *respawned.lock() = Some(site_spawn.spawn());
+            status
+        })
+    };
+    let out = site.upgrade(&["--hard", "--timeout", "60"]).await;
+    assert!(out.status.success(), "{}\n{}", text(&out), site.log_text());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("refused until the new process is up"),
+        "{stdout}"
+    );
+    let status = supervisor.join().unwrap();
+    assert!(status.success(), "old exited {status}");
+    let new = site.pid().unwrap();
+    assert_ne!(new, old);
+    site.wait_serving(|p| p == new).await;
+    // The new process applied the migration at start.
+    let conn =
+        rusqlite::Connection::open(site.data.join("private").join("pill-router.db")).unwrap();
+    let back: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM schema_migrations WHERE version = ?1",
+            [latest],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(back, 1);
+    site.first = respawned.lock().take();
+}
+
+/// What a stand-in supervisor needs to start the router again.
+struct SpawnSpec {
+    dir: PathBuf,
+    config: PathBuf,
+    log: PathBuf,
+    pids: Arc<Mutex<Vec<u32>>>,
+}
+
+impl SpawnSpec {
+    fn spawn(&self) -> Child {
+        let log = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.log)
+            .unwrap();
+        let child = clean(&mut Command::new(BIN))
+            .current_dir(&self.dir)
+            .arg("--config")
+            .arg(&self.config)
+            .arg("serve")
+            .env("PILL_ROUTER_LOG", "info")
+            .stdin(Stdio::null())
+            .stdout(log.try_clone().unwrap())
+            .stderr(log)
+            .spawn()
+            .unwrap();
+        self.pids.lock().push(child.id());
+        child
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_second_upgrade_signal_during_one_is_refused() {
+    let mut site = Site::new().await;
+    let (old, addr) = site.start().await;
+    // A long stream keeps the old process draining for seconds after the
+    // handover, so the second signal surely lands while it is busy.
+    let slow = slow_stream(addr);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let first = {
+        let config = site.config.clone();
+        let cwd = site.dir.path().to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            clean(&mut Command::new(BIN))
+                .current_dir(cwd)
+                .arg("--config")
+                .arg(&config)
+                .arg("upgrade")
+                .output()
+                .unwrap()
+        })
+    };
+    // Wait until the first one has started a new process.
+    let private = site.data.join("private");
+    let until = Instant::now() + Duration::from_secs(30);
+    loop {
+        let started = std::fs::read_dir(&private).unwrap().flatten().any(|e| {
+            let n = e.file_name().to_string_lossy().to_string();
+            n.starts_with("upgrade-") && n.ends_with(".status")
+        });
+        if started {
+            break;
+        }
+        assert!(Instant::now() < until, "the first upgrade never started");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let nonce = "0123456789abcdef0123456789abcdef";
+    std::fs::write(
+        private.join(format!("upgrade-{nonce}.request")),
+        json!({"nonce": nonce, "timeout_secs": 60}).to_string(),
+    )
+    .unwrap();
+    kill(old, "-USR2");
+    let status_file = private.join(format!("upgrade-{nonce}.status"));
+    let until = Instant::now() + Duration::from_secs(10);
+    let status: Value = loop {
+        if let Ok(t) = std::fs::read_to_string(&status_file)
+            && let Ok(v) = serde_json::from_str::<Value>(&t)
+        {
+            break v;
+        }
+        assert!(
+            Instant::now() < until,
+            "the second signal was not answered\n{}",
+            site.log_text()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(status["phase"], "refused", "{status}");
+    assert!(
+        status["error"]
+            .as_str()
+            .unwrap()
+            .contains("already running"),
+        "{status}"
+    );
+    let out = first.await.unwrap();
+    assert!(out.status.success(), "{}\n{}", text(&out), site.log_text());
+    assert!(site.log_text().contains("ignoring SIGUSR2"));
+    // Exactly one new process took over.
+    let new = site.pid().unwrap();
+    assert_ne!(new, old);
+    assert!(slow.await.unwrap().unwrap().contains("[DONE]"));
+    assert!(site.wait_gone(old, Duration::from_secs(40)).await);
+    assert_eq!(site.pid(), Some(new));
+    let log = site.log_text();
+    assert_eq!(
+        log.matches("upgrade: started the new process").count(),
+        1,
+        "{log}"
+    );
+}
+
+#[tokio::test]
+async fn upgrade_without_a_running_router_says_so() {
+    let site = Site::new().await;
+    for args in [&[][..], &["--hard"][..]] {
+        let out = site.upgrade(args).await;
+        assert!(!out.status.success());
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("no router is running"), "{args:?}: {err}");
+    }
+}
+
+/// A `router.pid` left by a router that died (its PID now another
+/// process's) with no router holding the data-dir lock: nothing is
+/// signalled, and the command says no router runs.
+#[tokio::test]
+async fn a_stale_pid_file_is_never_signalled() {
+    let site = Site::new().await;
+    let private = site.data.join("private");
+    std::fs::create_dir_all(&private).unwrap();
+    // The recycled PID: a process that SIGUSR2 or SIGTERM would end.
+    let mut bystander = Command::new("sleep").arg("60").spawn().unwrap();
+    let pid = bystander.id().to_string();
+    std::fs::write(private.join("router.pid"), &pid).unwrap();
+    // The dead router's lockfile names it too, but nobody holds the lock.
+    std::fs::write(site.data.join("pill-router.lock"), format!("{pid}\n")).unwrap();
+    for args in [&[][..], &["--hard"][..]] {
+        let out = site.upgrade(args).await;
+        assert!(!out.status.success(), "{args:?}: {}", text(&out));
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("no router is running"),
+            "{args:?}: {}",
+            text(&out)
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            bystander.try_wait().unwrap().is_none(),
+            "{args:?} signalled process {pid}"
+        );
+    }
+    let _ = bystander.kill();
+    let _ = bystander.wait();
+}
+
+/// Wait for a hot swap to report one of `phases`; scans the status files of
+/// whatever upgrade runs (a fast swap can pass a phase between two reads).
+async fn wait_phase(private: &Path, phases: &[&str], within: Duration) {
+    let until = Instant::now() + within;
+    loop {
+        let seen = std::fs::read_dir(private).unwrap().flatten().any(|e| {
+            let n = e.file_name().to_string_lossy().to_string();
+            n.starts_with("upgrade-")
+                && n.ends_with(".status")
+                && std::fs::read_to_string(e.path())
+                    .ok()
+                    .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+                    .is_some_and(|v| phases.iter().any(|p| v["phase"] == *p))
+        });
+        if seen {
+            return;
+        }
+        assert!(Instant::now() < until, "no upgrade reached {phases:?}");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+}
+
+/// Keep-alive clients (reqwest's default pool, as gateways and SDKs) see no
+/// failed request across back-to-back swaps, including a stream that starts
+/// on a reused connection just as the old process stops accepting.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pooled_keep_alive_requests_survive_back_to_back_swaps() {
+    let mut site = Site::new().await;
+    let (first, addr) = site.start().await;
+    let probes = Probes::start(addr);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let private = site.data.join("private");
+    let mut olds = vec![first];
+    for round in 0..3 {
+        let old = site.pid().unwrap();
+        // A pooled client with one warm connection to the current process.
+        let client = reqwest::Client::new();
+        let warm = chat(&client, addr, "gpt-fast").await.unwrap();
+        assert!(warm.contains("[DONE]"), "{warm}");
+        let upgrade = {
+            let config = site.config.clone();
+            let cwd = site.dir.path().to_path_buf();
+            tokio::task::spawn_blocking(move || {
+                clean(&mut Command::new(BIN))
+                    .current_dir(cwd)
+                    .arg("--config")
+                    .arg(&config)
+                    .arg("upgrade")
+                    .output()
+                    .unwrap()
+            })
+        };
+        // `ready` is written just before the old process releases: the
+        // stream goes out on the reused connection as it stops accepting
+        // (or, after a faster swap, while it drains).
+        wait_phase(
+            &private,
+            &["ready", "released", "prepared", "serving"],
+            Duration::from_secs(30),
+        )
+        .await;
+        let stream = {
+            let client = client.clone();
+            tokio::spawn(async move { chat(&client, addr, "gpt-slow").await })
+        };
+        let out = upgrade.await.unwrap();
+        assert!(
+            out.status.success(),
+            "round {round}: {}\n{}",
+            text(&out),
+            site.log_text()
+        );
+        let body = stream
+            .await
+            .unwrap()
+            .unwrap_or_else(|e| panic!("round {round}: {e}\n{}", site.log_text()));
+        for i in 0..SLOW_CHUNKS {
+            assert!(
+                body.contains(&format!("c{i} ")),
+                "round {round}: chunk {i} missing: {body}"
+            );
+        }
+        // The same pooled client goes on, now to the new process.
+        let after = chat(&client, addr, "gpt-fast").await.unwrap();
+        assert!(after.contains("[DONE]"), "{after}");
+        let new = site.pid().unwrap();
+        assert_ne!(new, old, "round {round}: the PID did not change");
+        olds.push(new);
+    }
+    let (ok, failures) = probes.finish().await;
+    assert!(
+        failures.is_empty(),
+        "{} of {} requests failed: {failures:#?}\n{}",
+        failures.len(),
+        ok + failures.len(),
+        site.log_text()
+    );
+    assert!(ok > 100, "too few probes ran: {ok}");
+    let current = olds.pop().unwrap();
+    for old in olds {
+        assert!(
+            site.wait_gone(old, Duration::from_secs(40)).await,
+            "old process {old} still running\n{}",
+            site.log_text()
+        );
+    }
+    assert!(alive(current));
+    // Each swap: the old process moved the main PID (confirmed with a
+    // barrier) before the new one said it was ready.
+    let messages = site.notify.all();
+    assert_eq!(site.notify.count("READY=1"), 4, "{messages:#?}");
+    assert_eq!(site.notify.count("BARRIER=1"), 3, "{messages:#?}");
+    eprintln!("pooled swaps: {ok} requests, 0 failed");
+}
+
+/// The deadline passes after `released` and before `prepared` (a slow
+/// bootstrap): the new process is aborted before it commits. The old one
+/// serves on, its PID and address files stay its own, no request fails,
+/// and systemd never hears READY or a new main PID.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_process_that_misses_its_deadline_never_takes_over() {
+    let mut site = Site::new().await;
+    site.env
+        .push(("PILL_ROUTER_TEST_PREPARE_DELAY_MS".into(), "8000".into()));
+    let (old, addr) = site.start().await;
+    let recorded = site.recorded_addr().unwrap();
+    let probes = Probes::start(addr);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(site.notify.count("READY=1"), 1);
+
+    let out = site.upgrade(&["--timeout", "5"]).await;
+    assert!(!out.status.success(), "{}", text(&out));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("not prepared within 5 s"), "{}", text(&out));
+    assert!(
+        err.contains(&format!("router {old} keeps serving")),
+        "{}",
+        text(&out)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let new: u32 = stdout
+        .split("as process ")
+        .nth(1)
+        .and_then(|r| r.split_whitespace().next())
+        .and_then(|p| p.parse().ok())
+        .unwrap_or_else(|| panic!("no new PID in {stdout}"));
+
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let (ok, failures) = probes.finish().await;
+    assert!(failures.is_empty(), "{failures:#?}\n{}", site.log_text());
+    assert!(ok > 20, "too few probes ran: {ok}");
+    // The old process serves on with its own files and lock.
+    assert!(site.first.as_mut().unwrap().try_wait().unwrap().is_none());
+    assert_eq!(site.pid(), Some(old));
+    assert_eq!(site.recorded_addr().as_deref(), Some(recorded.as_str()));
+    let lock = std::fs::read_to_string(site.data.join("pill-router.lock")).unwrap();
+    assert_eq!(lock.trim(), old.to_string());
+    assert!(!alive(new), "the aborted process {new} still runs");
+    // Only the old process's own READY at start; no main PID moved.
+    let messages = site.notify.all();
+    assert_eq!(site.notify.count("READY=1"), 1, "{messages:#?}");
+    assert!(
+        !messages.iter().any(|m| m.contains("MAINPID=")),
+        "{messages:#?}"
+    );
+    let log = site.log_text();
+    assert!(log.contains("upgrade: rolled back"), "{log}");
+    assert!(!log.contains("upgrade: this process serves now"), "{log}");
+    // It still answers after the rollback.
+    let body = chat(&reqwest::Client::new(), addr, "gpt-fast")
+        .await
+        .unwrap();
+    assert!(body.contains("[DONE]"));
+}
+
+/// A hot swap keeps the listening socket, so the exposure guard follows
+/// that socket: warnings name the address actually served, and a config
+/// that moves the bind (here: a wildcard bind locked down to loopback) is
+/// refused, pointing to `--hard`, instead of a new process that believes it
+/// is loopback-only while it serves the network.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bind_change_is_refused_and_the_guard_follows_the_served_socket() {
+    let mut site = Site::with_bind("0.0.0.0:0").await;
+    let (old, addr) = site.start().await;
+    let served = site.recorded_addr().unwrap();
+    let port = addr.port();
+    assert_eq!(served, format!("0.0.0.0:{port}"));
+    let warning = format!("non-loopback {served} with auth.api = none");
+    assert!(site.log_text().contains(&warning), "{}", site.log_text());
+
+    // No mismatch: the swap runs and the new process warns about the same
+    // served address.
+    let out = site.upgrade(&[]).await;
+    assert!(out.status.success(), "{}\n{}", text(&out), site.log_text());
+    let new = site.pid().unwrap();
+    assert_ne!(new, old);
+    site.wait_serving(|p| p == new).await;
+    let log = site.log_text();
+    assert_eq!(log.matches(&warning).count(), 2, "{log}");
+    assert!(!log.contains("non-loopback 0.0.0.0:0 "), "{log}");
+
+    // Locked down to loopback in the config: refused, the old socket stays.
+    let text_now = std::fs::read_to_string(&site.config).unwrap();
+    std::fs::write(
+        &site.config,
+        text_now.replace(
+            "bind = \"0.0.0.0:0\"",
+            &format!("bind = \"127.0.0.1:{port}\""),
+        ),
+    )
+    .unwrap();
+    let out = site.upgrade(&[]).await;
+    assert!(!out.status.success(), "{}", text(&out));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains(&format!("listens on {served}")),
+        "{}",
+        text(&out)
+    );
+    assert!(err.contains("upgrade --hard"), "{}", text(&out));
+    assert_eq!(site.pid(), Some(new));
+    assert!(alive(new));
+}
+
+/// Under a systemd service whose manager never confirms the new main PID
+/// (a stuck notify socket: `MAINPID=` is sent, `BARRIER=1` never answered),
+/// the old process never commits: systemd would stop the unit with it, the
+/// new process included. The new process is aborted; the old one serves on
+/// with its own files and lock, and no request fails.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unconfirmed_main_pid_in_a_service_is_never_committed_to() {
+    let mut site = Site::new().await;
+    let stuck_path = site.dir.path().join("stuck-notify.sock");
+    let _stuck = std::os::unix::net::UnixDatagram::bind(&stuck_path).unwrap();
+    site.env
+        .push(("NOTIFY_SOCKET".into(), stuck_path.display().to_string()));
+    site.env.push((
+        "PILL_ROUTER_TEST_CGROUP".into(),
+        "0::/system.slice/pill-router.service\n".into(),
+    ));
+    let (old, addr) = site.start().await;
+    let recorded = site.recorded_addr().unwrap();
+    let probes = Probes::start(addr);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let out = site.upgrade(&[]).await;
+    assert!(!out.status.success(), "{}", text(&out));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("did not confirm"), "{}", text(&out));
+    assert!(
+        err.contains(&format!("router {old} keeps serving")),
+        "{}",
+        text(&out)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let new: u32 = stdout
+        .split("as process ")
+        .nth(1)
+        .and_then(|r| r.split_whitespace().next())
+        .and_then(|p| p.parse().ok())
+        .unwrap_or_else(|| panic!("no new PID in {stdout}"));
+
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let (ok, failures) = probes.finish().await;
+    assert!(failures.is_empty(), "{failures:#?}\n{}", site.log_text());
+    assert!(ok > 20, "too few probes ran: {ok}");
+    assert!(site.first.as_mut().unwrap().try_wait().unwrap().is_none());
+    assert_eq!(site.pid(), Some(old));
+    assert_eq!(site.recorded_addr().as_deref(), Some(recorded.as_str()));
+    let lock = std::fs::read_to_string(site.data.join("pill-router.lock")).unwrap();
+    assert_eq!(lock.trim(), old.to_string());
+    assert!(!alive(new), "the aborted process {new} still runs");
+    let log = site.log_text();
+    assert!(!log.contains("upgrade: this process serves now"), "{log}");
+    let body = chat(&reqwest::Client::new(), addr, "gpt-fast")
+        .await
+        .unwrap();
+    assert!(body.contains("[DONE]"));
+}

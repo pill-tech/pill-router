@@ -447,6 +447,11 @@ DROP TABLE IF EXISTS lease_ledger;
 DELETE FROM schema_migrations WHERE version = 7;
 "#;
 
+/// Every schema version this binary can apply, in order.
+pub(crate) fn versions() -> impl Iterator<Item = i64> {
+    MIGRATIONS.iter().map(|(v, _)| *v)
+}
+
 pub fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     migrate_to(conn, i64::MAX)
 }

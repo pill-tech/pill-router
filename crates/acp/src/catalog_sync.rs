@@ -707,8 +707,10 @@ impl CatalogSync {
     }
 
     /// Store what a probe listed for `a`: the server's own list replaces the
-    /// account's poll rows (only when it gave one); the offered models are
-    /// added or refreshed as passive rows, never removing anything. The
+    /// account's poll rows (only when it gave one); the offered models the
+    /// provider's passive filter keeps
+    /// ([`pill_router_core::catalog::passive_model_id_ok`]) are added or
+    /// refreshed as passive rows, never removing anything. The
     /// number of distinct usable ids it listed. Once stored, the account's
     /// learned exclusions of listed models that predate `asked_at` (when
     /// the probe started) are lifted.
@@ -738,8 +740,13 @@ impl CatalogSync {
         if let Some(fetched) = listed.fetched.filter(|f| !f.is_empty()) {
             stored(catalog.replace_discovery(&self.db, kind, &a.id, fetched, now))?;
         }
-        if !listed.offered.is_empty() {
-            stored(catalog.upsert_discovery(&self.db, kind, &a.id, listed.offered, now))?;
+        let offered: Vec<DiscoveredEntry> = listed
+            .offered
+            .into_iter()
+            .filter(|e| pill_router_core::catalog::passive_model_id_ok(a.provider, &e.model_id))
+            .collect();
+        if !offered.is_empty() {
+            stored(catalog.upsert_discovery(&self.db, kind, &a.id, offered, now))?;
         }
         if ids.is_empty() {
             return Err("listed no usable models".to_string());

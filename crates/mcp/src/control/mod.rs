@@ -4,10 +4,12 @@
 mod catalog;
 mod dashboard;
 mod error;
+mod estimates;
 mod events;
 mod planning;
 
 pub use error::ControlError;
+pub use estimates::{ESTIMATES_CACHE_SECS, EstimatesCache};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -57,6 +59,10 @@ pub struct ControlPlane {
     pub priority_writes: std::sync::Mutex<()>,
     /// Account health: evaluation, validation probes, API views.
     pub health: Arc<pill_router_acp::health::HealthMonitor>,
+    /// Estimated Workspace Team quota, reused briefly by the view paths
+    /// ([`ControlPlane::view_input`]); never read by planning for
+    /// auto-consume or routing hints.
+    pub estimates_cache: EstimatesCache,
 }
 
 /// Required argument.

@@ -25,7 +25,15 @@ pub const DB_FILE: &str = "pill-router.db";
 pub struct Database {
     conn: Arc<Mutex<Connection>>,
     path: Option<PathBuf>,
-    _lock: Option<Arc<DataDirLock>>,
+    lock: Option<Arc<HeldLock>>,
+}
+
+/// The data-dir lock a writable [`Database`] holds. A hot-swap upgrade lets
+/// it go (the connection stays open for in-flight writes) so the new
+/// process can take it, and takes it back if the new process fails.
+struct HeldLock {
+    data_dir: PathBuf,
+    lock: Mutex<Option<DataDirLock>>,
 }
 
 impl std::fmt::Debug for Database {
@@ -49,7 +57,57 @@ impl Database {
         let path = layout.db_path();
         let conn = Connection::open(&path)?;
         crate::layout::set_mode(&path, 0o600)?;
+        let lock = HeldLock {
+            data_dir: data_dir.to_path_buf(),
+            lock: Mutex::new(Some(lock)),
+        };
         Self::init(conn, Some(path), Some(Arc::new(lock)))
+    }
+
+    /// Release the data-dir lock while keeping the connection open (a
+    /// hot-swap upgrade hands the lock to the new process; in-flight
+    /// requests still write through this handle, which SQLite WAL and the
+    /// busy timeout allow). A no-op without a lock or when already released.
+    pub fn release_lock(&self) {
+        if let Some(held) = &self.lock {
+            drop(held.lock.lock().take());
+        }
+    }
+
+    /// Take the data-dir lock back after [`Self::release_lock`] (a failed
+    /// upgrade). Fails with [`crate::CoreError::AlreadyRunning`] while
+    /// another process holds it. A no-op when held or lock-less.
+    pub fn reacquire_lock(&self) -> CoreResult<()> {
+        let Some(held) = &self.lock else {
+            return Ok(());
+        };
+        let mut slot = held.lock.lock();
+        if slot.is_none() {
+            *slot = Some(DataDirLock::acquire(&held.data_dir)?);
+        }
+        Ok(())
+    }
+
+    /// Whether this handle holds the data-dir lock now.
+    pub fn holds_lock(&self) -> bool {
+        self.lock.as_ref().is_some_and(|h| h.lock.lock().is_some())
+    }
+
+    /// Schema migrations this binary knows that the database in `data_dir`
+    /// has not applied, read without the lock beside a running router.
+    /// Empty when there is no database yet (a first start creates it).
+    pub fn pending_migrations(data_dir: &Path) -> CoreResult<Vec<i64>> {
+        let Some(db) = Self::open_read_only(data_dir)? else {
+            return Ok(Vec::new());
+        };
+        let applied: std::collections::BTreeSet<i64> = db.with(|c| {
+            let mut st = c.prepare("SELECT version FROM schema_migrations")?;
+            let rows = st.query_map([], |r| r.get::<_, i64>(0))?;
+            rows.collect()
+        })?;
+        Ok(migrations::versions()
+            .filter(|v| !applied.contains(v))
+            .collect())
     }
 
     /// Open an existing database for reading only, beside a router that may
@@ -85,7 +143,7 @@ impl Database {
         Ok(Some(Self {
             conn: Arc::new(Mutex::new(conn)),
             path: Some(path),
-            _lock: None,
+            lock: None,
         }))
     }
 
@@ -97,7 +155,7 @@ impl Database {
     fn init(
         conn: Connection,
         path: Option<PathBuf>,
-        lock: Option<Arc<DataDirLock>>,
+        lock: Option<Arc<HeldLock>>,
     ) -> CoreResult<Self> {
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         if path.is_some() {
@@ -109,7 +167,7 @@ impl Database {
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             path,
-            _lock: lock,
+            lock,
         })
     }
 
@@ -135,6 +193,22 @@ impl Database {
     ) -> CoreResult<T> {
         let mut c = self.conn.lock();
         let tx = c.transaction()?;
+        let out = f(&tx)?;
+        tx.commit()?;
+        Ok(out)
+    }
+
+    /// [`Self::tx`] that takes the write lock up front (`BEGIN IMMEDIATE`),
+    /// for a transaction that reads, then writes what it read. A deferred
+    /// one fails at once (`SQLITE_BUSY`, past the busy timeout) when another
+    /// writer, e.g. the other process during a hot-swap handover, commits
+    /// between its read and its write; this one waits its turn instead.
+    pub fn tx_immediate<T>(
+        &self,
+        f: impl FnOnce(&rusqlite::Transaction<'_>) -> rusqlite::Result<T>,
+    ) -> CoreResult<T> {
+        let mut c = self.conn.lock();
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let out = f(&tx)?;
         tx.commit()?;
         Ok(out)
@@ -591,5 +665,99 @@ mod tests {
             .schema_version()
             .unwrap();
         assert_eq!(v1, v2);
+    }
+
+    /// A hot-swap handover: the lock goes to another process while this
+    /// handle keeps writing, and comes back once that process lets go.
+    #[test]
+    fn the_lock_is_released_and_reacquired_while_the_connection_stays_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path()).unwrap();
+        assert!(db.holds_lock());
+        assert!(matches!(
+            DataDirLock::acquire(dir.path()),
+            Err(CoreError::AlreadyRunning(_))
+        ));
+        db.release_lock();
+        db.release_lock();
+        assert!(!db.holds_lock());
+        // The new process takes the lock and opens the database too.
+        let next = Database::open(dir.path()).unwrap();
+        assert!(next.holds_lock());
+        // Both handles write (WAL + busy timeout).
+        db.with(|c| c.execute_batch("CREATE TABLE handover_probe (v INTEGER)"))
+            .unwrap();
+        next.with(|c| c.execute("INSERT INTO handover_probe VALUES (1)", []))
+            .unwrap();
+        db.with(|c| c.execute("INSERT INTO handover_probe VALUES (2)", []))
+            .unwrap();
+        // Taking it back fails while the new process holds it.
+        assert!(matches!(
+            db.reacquire_lock(),
+            Err(CoreError::AlreadyRunning(_))
+        ));
+        assert!(!db.holds_lock());
+        drop(next);
+        db.reacquire_lock().unwrap();
+        db.reacquire_lock().unwrap();
+        assert!(db.holds_lock());
+        assert!(matches!(
+            Database::open(dir.path()),
+            Err(CoreError::AlreadyRunning(_))
+        ));
+        let n: i64 = db
+            .with(|c| c.query_row("SELECT COUNT(*) FROM handover_probe", [], |r| r.get(0)))
+            .unwrap();
+        assert_eq!(n, 2);
+        // An in-memory database has no lock to give up.
+        let mem = Database::open_in_memory().unwrap();
+        assert!(!mem.holds_lock());
+        mem.release_lock();
+        mem.reacquire_lock().unwrap();
+    }
+
+    /// An immediate transaction holds the write lock from its first
+    /// statement: a second writer cannot slip in between its read and its
+    /// write.
+    #[test]
+    fn an_immediate_transaction_takes_the_write_lock_up_front() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path()).unwrap();
+        db.with(|c| c.execute_batch("CREATE TABLE probe (v INTEGER)"))
+            .unwrap();
+        let other = Connection::open(crate::layout::DataLayout::of(dir.path()).db_path()).unwrap();
+        other.busy_timeout(std::time::Duration::ZERO).unwrap();
+        db.tx_immediate(|t| {
+            let n: i64 = t.query_row("SELECT COUNT(*) FROM probe", [], |r| r.get(0))?;
+            // The other connection cannot begin a write now.
+            let err = other.execute_batch("BEGIN IMMEDIATE").unwrap_err();
+            assert!(err.to_string().contains("locked"), "{err}");
+            t.execute("INSERT INTO probe VALUES (?1)", [n + 1])?;
+            Ok(())
+        })
+        .unwrap();
+        other.execute_batch("BEGIN IMMEDIATE; COMMIT").unwrap();
+    }
+
+    #[test]
+    fn pending_migrations_are_read_beside_a_running_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        // No database yet: nothing pending (a first start creates it).
+        assert!(Database::pending_migrations(dir.path()).unwrap().is_empty());
+        let db = Database::open(dir.path()).unwrap();
+        assert!(Database::pending_migrations(dir.path()).unwrap().is_empty());
+        let latest = db.schema_version().unwrap();
+        db.with(|c| c.execute("DELETE FROM schema_migrations WHERE version = ?1", [latest]))
+            .unwrap();
+        assert_eq!(
+            Database::pending_migrations(dir.path()).unwrap(),
+            vec![latest]
+        );
+        // Read only: the writer keeps its lock and nothing was applied.
+        assert!(db.holds_lock());
+        assert_eq!(
+            Database::pending_migrations(dir.path()).unwrap(),
+            vec![latest]
+        );
     }
 }

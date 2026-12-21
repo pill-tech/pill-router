@@ -315,9 +315,12 @@ pub fn quota_observed_rates_with_history(
         if q.needs_signin || q.validation_required {
             continue;
         }
+        // An estimated window is never a reading: its rise says nothing
+        // about what the router recorded.
         let families: BTreeSet<String> = q
             .buckets
             .iter()
+            .filter(|b| !b.estimated)
             .filter(|b| {
                 matches!(
                     b.key.kind,
@@ -346,7 +349,7 @@ pub fn quota_observed_rates_with_history(
             let pick = |kind: BucketKind| {
                 q.buckets
                     .iter()
-                    .filter(|b| b.key.kind == kind && b.key.scope == scope)
+                    .filter(|b| !b.estimated && b.key.kind == kind && b.key.scope == scope)
                     .find_map(|b| active_window(b, q.updated_at, now).map(|w| (b, w)))
             };
             let (bucket, w, cap) = match pick(week) {

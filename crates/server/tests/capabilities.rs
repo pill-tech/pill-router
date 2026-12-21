@@ -939,3 +939,48 @@ async fn a_new_antigravity_model_reaches_capabilities_after_one_catalog_pass() {
     // The explicit neon route still wins over the discovered one.
     assert_eq!(ids(&b).iter().filter(|m| *m == "gemini-4-neon").count(), 1);
 }
+
+/// Claude Code's `session/new` offers its picker's short aliases next to
+/// full ids: after a capture, neither `/v1/capabilities` nor `/v1/models`
+/// lists a bare alias, while a new full `claude-*` id it offered is listed.
+#[tokio::test]
+async fn a_claude_code_capture_lists_no_picker_alias() {
+    let h = harness().await;
+    let cfg = h.s.config.current();
+    let account = cfg.account(CC).unwrap().clone();
+    let aliases = ["fable", "haiku", "opus", "sonnet", "opus[1m]", "opusplan"];
+    let options: Vec<Value> = ["default", "claude-sonnet-9-9"]
+        .iter()
+        .chain(aliases.iter())
+        .map(|v| json!({"value": v, "name": v}))
+        .collect();
+    h.s.acp.capture_session_models(
+        &account,
+        &json!({"sessionId": "s1", "configOptions": [
+            {"id": "model", "name": "Model", "category": "model", "type": "select",
+             "currentValue": "default", "options": options}
+        ]}),
+        h.s.pool.now(),
+    );
+    let caps = ids(&h.caps_ok(&[]).await);
+    let r = send(&h.app, get("/v1/models", &[])).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let models: Vec<String> = r.body["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["id"].as_str().unwrap().to_string())
+        .collect();
+    for (what, listed) in [("capabilities", &caps), ("models", &models)] {
+        assert!(
+            listed.contains(&"claude-sonnet-9-9".to_string()),
+            "{what}: {listed:?}"
+        );
+        for a in aliases {
+            assert!(
+                !listed.iter().any(|m| m == a),
+                "{what} lists {a}: {listed:?}"
+            );
+        }
+    }
+}

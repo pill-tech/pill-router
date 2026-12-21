@@ -7,8 +7,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use pill_router_core::config::{AccountConfig, PlannerConfig};
 use pill_router_core::grants::{BankedGrant, EffectiveConsume, ResetPolicyConfig};
 use pill_router_core::provider::SubscriptionProvider;
-use pill_router_core::quota::AccountQuota;
+use pill_router_core::quota::{
+    ANTIGRAVITY_GEMINI, AccountQuota, BucketKind, antigravity_lane_of, is_plan_not_included,
+};
 use pill_router_core::routing::{RoutingHint, RoutingPriority};
+use pill_router_core::team_estimate::TeamEstimates;
 use pill_router_core::usage::UsageRollup;
 
 use crate::calibration::{CalibrationSample, TierCalibration};
@@ -56,6 +59,10 @@ pub struct PlannerInput {
     /// redeemed, none of their resets an unlock), and capacity counts them
     /// on their own (`excluded`).
     pub health_excluded: BTreeSet<String>,
+    /// Estimated Workspace Team quota ([`PlannerInput::apply_team_estimates`]):
+    /// set only on the inputs of view paths (overview, forecast, reset
+    /// preview), never on the one auto-consume and routing hints plan from.
+    pub estimates: Option<TeamEstimates>,
 }
 
 /// A hard lock on one (account, model) pair.
@@ -99,6 +106,101 @@ impl PlannerInput {
             horizon_hours: None,
             routing_priorities: BTreeMap::new(),
             health_excluded: BTreeSet::new(),
+            estimates: None,
+        }
+    }
+
+    /// Apply estimated Workspace Team quota for display and forecasting:
+    /// each estimated seat's `estimated` Gemini windows are added to its
+    /// quota (a seat reporting any real Gemini window keeps it and gets no
+    /// estimate), and the seats' grant-reported tokens join `usage` as
+    /// hourly rollups so the Gemini lane's demand includes leased traffic
+    /// (data-plane traffic is already there). The applied seats are listed
+    /// in `estimates.applied`.
+    ///
+    /// Never call this on an input that routing, locks, health or
+    /// auto-consume read.
+    pub fn apply_team_estimates(&mut self, mut est: TeamEstimates) {
+        est.applied.clear();
+        for (id, seat) in &est.seats {
+            let Some(provider) = self
+                .accounts
+                .iter()
+                .find(|a| a.id == *id)
+                .map(|a| a.provider)
+            else {
+                continue;
+            };
+            if seat.buckets.is_empty() {
+                continue;
+            }
+            let i = match self.quotas.iter().position(|q| q.account_id == *id) {
+                Some(i) => i,
+                None => {
+                    self.quotas
+                        .push(AccountQuota::new(id.clone(), provider, self.now));
+                    self.quotas.len() - 1
+                }
+            };
+            let q = &mut self.quotas[i];
+            let real_gemini = q.buckets.iter().any(|b| {
+                !b.estimated
+                    && !is_plan_not_included(b)
+                    && matches!(
+                        b.key.kind,
+                        BucketKind::FamilyFiveHour | BucketKind::FamilySevenDay
+                    )
+                    && b.key
+                        .scope
+                        .as_deref()
+                        .is_some_and(|s| antigravity_lane_of(s) == Some(ANTIGRAVITY_GEMINI))
+            });
+            if real_gemini {
+                continue;
+            }
+            for b in &seat.buckets {
+                if q.bucket(&b.key).is_none() {
+                    q.buckets.push(b.clone());
+                }
+            }
+            est.applied.insert(id.clone());
+        }
+        // Only the applied seats' leased traffic: a seat keeping its real
+        // windows is measured, and its grants are someone else's question.
+        self.usage.extend(
+            est.grant_rollups
+                .iter()
+                .filter(|r| {
+                    r.target
+                        .strip_prefix("acct:")
+                        .is_some_and(|id| est.applied.contains(id))
+                })
+                .cloned(),
+        );
+        self.estimates = Some(est);
+    }
+
+    /// Whether estimated windows back some seat of this input.
+    pub fn estimates_applied(&self) -> bool {
+        self.estimates.as_ref().is_some_and(|e| e.any_applied())
+    }
+
+    /// Whether account `id`'s Gemini windows are estimated here.
+    pub fn is_estimated(&self, id: &str) -> bool {
+        self.estimates
+            .as_ref()
+            .is_some_and(|e| e.applied.contains(id))
+    }
+
+    /// The `(cap_5h_usd, cap_7d_usd)` estimated for account `id`, if any.
+    pub fn estimated_caps(&self, id: &str) -> (Option<f64>, Option<f64>) {
+        match self.estimates.as_ref() {
+            Some(e) if e.applied.contains(id) => e
+                .seats
+                .get(id)
+                .map(|s| (s.cap_5h_usd, s.cap_7d_usd))
+                .unwrap_or_default(),
+            _ => (None, None),
         }
     }
 }
@@ -184,6 +286,14 @@ pub struct RunwaySummary {
     /// gets one runway per lane, read from that lane's demand alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
+    /// An estimated Workspace Team seat serves in this lane: the runway
+    /// rests partly on estimated quota.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub estimated: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 /// How a provider's runway reads.
@@ -309,6 +419,7 @@ mod tests {
             has_demand: true,
             horizon_days: 14.0,
             group: None,
+            estimated: false,
         }
     }
 

@@ -285,6 +285,26 @@ pub fn discovered_model_id_ok(id: &str) -> bool {
             .any(|b| matches!(b, b'?' | b'#' | b'%' | b'\\' | b'"'))
 }
 
+/// Whether a harness-offered (passive) model id from `provider` may be
+/// stored. Claude Code's model picker (what `claude-agent-acp` advertises in
+/// `session/new`) offers short aliases (`opus`, `sonnet`, `opus[1m]`,
+/// `opusplan`, ...) next to full ids. They are not models of their own, and
+/// its HTTP model poll is authoritative for what the account serves, so only
+/// full `claude-*` ids (ASCII case-insensitive) are kept for it. Every other
+/// provider keeps everything it offers. Learned-exclusion lifting still
+/// reads the unfiltered offer: a tier may name an alias as its harness model.
+pub fn passive_model_id_ok(provider: SubscriptionProvider, id: &str) -> bool {
+    match provider {
+        SubscriptionProvider::ClaudeCode => id
+            .as_bytes()
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"claude-")),
+        SubscriptionProvider::Codex
+        | SubscriptionProvider::Antigravity
+        | SubscriptionProvider::Muse => true,
+    }
+}
+
 /// Canonical effort order, lowest first. Other names a provider advertises
 /// follow in ASCII order.
 pub const CANONICAL_EFFORTS: [&str; 9] = [
@@ -1218,6 +1238,51 @@ impl ModelCatalog {
         Ok(n)
     }
 
+    /// Forget the stored passive rows of configured Claude Code accounts
+    /// whose id fails [`passive_model_id_ok`] (picker aliases recorded
+    /// before the filter existed), in storage and memory. Poll rows, API
+    /// provider rows, other providers' rows and rows of accounts no longer
+    /// configured are untouched. Idempotent. Returns how many stored rows
+    /// went.
+    pub fn prune_passive_aliases(&self, cfg: &RouterConfig, db: &Database) -> CoreResult<usize> {
+        let _store = self.store.lock();
+        let doomed: Vec<(String, String)> = db
+            .list_discovered_models()?
+            .into_iter()
+            .filter(|r| {
+                r.source_kind == DiscoveredSourceKind::Subscription
+                    && r.origin == DiscoveredOrigin::Passive
+                    && cfg.account(&r.source_id).is_some_and(|a| {
+                        a.provider == SubscriptionProvider::ClaudeCode
+                            && !passive_model_id_ok(a.provider, &r.model_id)
+                    })
+            })
+            .map(|r| (r.source_id, r.model_id))
+            .collect();
+        if doomed.is_empty() {
+            return Ok(0);
+        }
+        let n = db.delete_discovered_rows(
+            DiscoveredSourceKind::Subscription,
+            DiscoveredOrigin::Passive,
+            &doomed,
+        )?;
+        let mut g = self.discovered.write();
+        for (source_id, model_id) in &doomed {
+            if let Some(rows) = g.get_mut(model_id) {
+                rows.remove(&(
+                    DiscoveredSourceKind::Subscription,
+                    source_id.clone(),
+                    DiscoveredOrigin::Passive,
+                ));
+                if rows.is_empty() {
+                    g.remove(model_id);
+                }
+            }
+        }
+        Ok(n)
+    }
+
     /// Effort metadata for a model listed under any of `ids` (its own id,
     /// plus the harness or upstream ids its route selects), from fresh rows
     /// of enabled sources. Subscription rows win over API provider rows,
@@ -1378,8 +1443,10 @@ fn subscription_row_serves(cfg: &RouterConfig, r: &DiscoveredModel) -> bool {
         .is_some_and(|a| has_enabled_account(cfg, a.provider))
 }
 
-/// Prune stale rows from storage and load the rest into `catalog`. Returns
-/// how many rows were loaded.
+/// Prune stale rows and Claude Code picker aliases
+/// ([`ModelCatalog::prune_passive_aliases`]) from storage and load the rest
+/// into `catalog`. Returns how many rows were loaded. A failed alias prune
+/// is logged and the restore goes on.
 pub fn restore_catalog(
     cfg: &RouterConfig,
     db: &Database,
@@ -1388,6 +1455,13 @@ pub fn restore_catalog(
 ) -> CoreResult<usize> {
     let cutoff = stale_cutoff(cfg, now);
     db.prune_discovered_models(cutoff)?;
+    // A cleanup failure never blocks the restore: the aliases stay stored
+    // (nothing serves them that full ids do not) until the next start.
+    match catalog.prune_passive_aliases(cfg, db) {
+        Ok(0) => {}
+        Ok(removed) => tracing::info!(removed, "removed stored Claude Code model aliases"),
+        Err(e) => tracing::warn!(error = %e, "could not remove stored Claude Code model aliases"),
+    }
     let rows = db.list_discovered_models()?;
     let n = rows.len();
     catalog.upsert_models(rows);
@@ -2581,6 +2655,118 @@ mod tests {
                 _ => panic!("api tier"),
             })
             .collect()
+    }
+
+    #[test]
+    fn claude_code_passive_ids_must_be_full_claude_ids() {
+        use SubscriptionProvider::{Antigravity, ClaudeCode, Codex, Muse};
+        for id in [
+            "opus",
+            "Sonnet",
+            "haiku",
+            "fable",
+            "opus[1m]",
+            "sonnet[1m]",
+            "opusplan",
+            "claude",
+            "Claude",
+            "claude_opus",
+            "xclaude-opus",
+            "",
+        ] {
+            assert!(!passive_model_id_ok(ClaudeCode, id), "{id}");
+        }
+        for id in [
+            "claude-opus-5-5",
+            "claude-sonnet-5-5/high",
+            "Claude-Haiku-5-5",
+            "CLAUDE-fable-5-2",
+        ] {
+            assert!(passive_model_id_ok(ClaudeCode, id), "{id}");
+        }
+        for (p, id) in [
+            (Codex, "gpt-9-codex"),
+            (Codex, "opus"),
+            (Antigravity, "gemini-4-neon"),
+            (Antigravity, "sonnet"),
+            (Muse, "muse-1"),
+        ] {
+            assert!(passive_model_id_ok(p, id), "{p:?} {id}");
+        }
+    }
+
+    #[test]
+    fn restore_drops_stored_claude_code_passive_aliases_only() {
+        let c = cfg();
+        let db = Database::open_in_memory().unwrap();
+        let now = t0() + Duration::minutes(1);
+        db.upsert_discovered_models(&[
+            passive(row(Sub, "cc-1", "opus", t0())),
+            passive(row(Sub, "cc-1", "opus[1m]", t0())),
+            passive(row(Sub, "cc-1", "claude-opus-5-5", t0())),
+            // The same alias as a poll row, another provider's passive row,
+            // an API provider's row and a row of an account no longer
+            // configured all stay.
+            row(Sub, "cc-1", "sonnet", t0()),
+            passive(row(Sub, "cx-1", "opus", t0())),
+            passive(row(Api, "paid-a", "haiku", t0())),
+            passive(row(Sub, "cc-gone", "haiku", t0())),
+        ])
+        .unwrap();
+        let keys = |rows: Vec<DiscoveredModel>| {
+            let mut k: Vec<(String, String, &'static str)> = rows
+                .into_iter()
+                .map(|r| (r.source_id, r.model_id, r.origin.as_str()))
+                .collect();
+            k.sort();
+            k
+        };
+        let want = vec![
+            ("cc-1".to_string(), "claude-opus-5-5".to_string(), "passive"),
+            ("cc-1".into(), "sonnet".into(), "poll"),
+            ("cc-gone".into(), "haiku".into(), "passive"),
+            ("cx-1".into(), "opus".into(), "passive"),
+            ("paid-a".into(), "haiku".into(), "passive"),
+        ];
+        let cat = ModelCatalog::new();
+        assert_eq!(restore_catalog(&c, &db, &cat, now).unwrap(), 5);
+        assert_eq!(keys(db.list_discovered_models().unwrap()), want);
+        assert_eq!(keys(cat.discovered()), want);
+        // Idempotent, and it also clears rows already in memory.
+        cat.upsert_models([passive(row(Sub, "cc-1", "haiku", t0()))]);
+        db.upsert_discovered_models(&[passive(row(Sub, "cc-1", "haiku", t0()))])
+            .unwrap();
+        assert_eq!(cat.prune_passive_aliases(&c, &db).unwrap(), 1);
+        assert_eq!(cat.prune_passive_aliases(&c, &db).unwrap(), 0);
+        assert_eq!(keys(db.list_discovered_models().unwrap()), want);
+        assert_eq!(keys(cat.discovered()), want);
+    }
+
+    #[test]
+    fn a_failed_alias_prune_never_blocks_the_restore() {
+        let c = cfg();
+        let db = Database::open_in_memory().unwrap();
+        let now = t0() + Duration::minutes(1);
+        db.upsert_discovered_models(&[
+            passive(row(Sub, "cc-1", "opus", t0())),
+            passive(row(Sub, "cc-1", "claude-opus-5-5", t0())),
+            row(Sub, "cx-1", "gpt-9-codex", t0()),
+        ])
+        .unwrap();
+        // Every delete from the table fails, as a locked database would.
+        db.with(|conn| {
+            conn.execute_batch(
+                "CREATE TRIGGER no_delete BEFORE DELETE ON discovered_models \
+                 BEGIN SELECT RAISE(ABORT, 'database is locked'); END;",
+            )
+        })
+        .unwrap();
+        let cat = ModelCatalog::new();
+        assert!(cat.prune_passive_aliases(&c, &db).is_err());
+        // The restore still loads every stored row; the alias stays until a
+        // later start removes it.
+        assert_eq!(restore_catalog(&c, &db, &cat, now).unwrap(), 3);
+        assert_eq!(cat.discovered().len(), 3);
     }
 
     #[test]

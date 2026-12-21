@@ -9,20 +9,29 @@
 //!
 //! A listed id counts when it names the same model the way routing and the
 //! probe read it ([`lists_model`]): case aside, and with or without an
-//! effort as a `/<effort>` or `-<effort>` suffix. Aliases a harness accepts
-//! without listing them (a CLI's short names, say) are not resolved, so a
-//! tier asking for one may warn although it routes.
+//! effort as a `/<effort>` or `-<effort>` suffix. Other aliases a harness
+//! accepts without listing them are not resolved, so a tier asking for one
+//! may warn although it routes (Claude Code's short names are the exception,
+//! see below).
 //!
 //! Silence is the answer when nothing can be concluded: with the model
 //! catalog off (`catalog.enabled = false`) nothing is checked, and a tier
 //! whose members have no fresh listing at all (never polled, rows gone
-//! stale) is not reported, because "not listed" would be a guess.
+//! stale) is not reported, because "not listed" would be a guess. Nor is a
+//! tier whose `harness_model` fails
+//! [`passive_model_id_ok`](crate::catalog::passive_model_id_ok) for its
+//! provider (a Claude Code alias such as `opus`): such ids are never stored,
+//! so they can never be listed. The first counts as unchecked, the second as
+//! an alias. The cost: a misspelt non-`claude-*` Claude Code harness model
+//! goes unflagged.
 
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::catalog::{DiscoveredModel, DiscoveredSourceKind, lists_model, stale_cutoff};
+use crate::catalog::{
+    DiscoveredModel, DiscoveredSourceKind, lists_model, passive_model_id_ok, stale_cutoff,
+};
 use crate::config::RouterConfig;
 use crate::provider::SubscriptionProvider;
 use crate::routing::TierTarget;
@@ -54,6 +63,10 @@ pub struct HarnessModelCheck {
     /// Tiers none of whose enabled members holds a fresh list: nothing to
     /// conclude, so never in `unlisted`.
     pub unchecked: usize,
+    /// Tiers whose harness model can never be listed, fresh list or not
+    /// ([`passive_model_id_ok`] fails, e.g. a Claude Code alias such as
+    /// `opus`): never in `unlisted`, and not counted in `unchecked`.
+    pub aliases: usize,
 }
 
 /// Every explicit route tier in `cfg` whose `harness_model` no enabled
@@ -91,6 +104,13 @@ pub fn check_harness_models<'a>(
             else {
                 continue;
             };
+            // An id the provider's passive capture never stores (a Claude
+            // Code picker alias such as `opus`) cannot show up in any list,
+            // so "not listed" would be a false warning: nothing to conclude.
+            if !passive_model_id_ok(*provider, harness_model) {
+                out.aliases += 1;
+                continue;
+            }
             let members: Vec<&str> = cfg
                 .accounts
                 .iter()
@@ -309,6 +329,59 @@ mod tests {
     }
 
     #[test]
+    fn a_claude_code_alias_harness_model_counts_as_an_alias_never_unlisted() {
+        let c = RouterConfig::parse(
+            r#"
+            [[accounts]]
+            id = "cc-1"
+            provider = "claude_code"
+
+            [[models]]
+            model = "opus"
+            [[models.tiers]]
+            target = { kind = "subscription_pool", provider = "claude_code", harness_model = "opus" }
+
+            [[models]]
+            model = "typo"
+            [[models.tiers]]
+            target = { kind = "subscription_pool", provider = "claude_code", harness_model = "claude-nonexistent-9" }
+            "#,
+        )
+        .unwrap();
+        // Only full ids are stored for Claude Code, so `opus` can never be
+        // listed: no warning, and it counts as an alias, not as unchecked
+        // (the list is fresh). A full id nobody lists is still flagged.
+        let rows = [
+            row("cc-1", "claude-opus-5-5", t0()),
+            row("cc-1", "claude-sonnet-5-6", t0()),
+        ];
+        let got = check_harness_models(&c, &rows, t0());
+        assert_eq!(
+            (got.checked, got.unchecked, got.aliases),
+            (1, 0, 1),
+            "{got:?}"
+        );
+        assert_eq!(got.unlisted.len(), 1, "{got:?}");
+        assert_eq!(
+            (
+                got.unlisted[0].model.as_str(),
+                got.unlisted[0].harness_model.as_str()
+            ),
+            ("typo", "claude-nonexistent-9")
+        );
+
+        // With no fresh list, the full id is unchecked and the alias is still
+        // an alias.
+        let got = check_harness_models(&c, &[], t0());
+        assert_eq!(
+            (got.checked, got.unchecked, got.aliases),
+            (0, 1, 1),
+            "{got:?}"
+        );
+        assert!(got.unlisted.is_empty(), "{got:?}");
+    }
+
+    #[test]
     fn later_tiers_report_their_own_index() {
         let c = RouterConfig::parse(
             r#"
@@ -322,13 +395,16 @@ mod tests {
             [[models]]
             model = "mixed"
             [[models.tiers]]
-            target = { kind = "subscription_pool", provider = "claude_code", harness_model = "opus-x" }
+            target = { kind = "subscription_pool", provider = "claude_code", harness_model = "claude-opus-x" }
             [[models.tiers]]
             target = { kind = "subscription_pool", provider = "codex", harness_model = "gpt-y" }
             "#,
         )
         .unwrap();
-        let rows = [row("cc-1", "opus-x", t0()), row("cx-1", "gpt-z", t0())];
+        let rows = [
+            row("cc-1", "claude-opus-x", t0()),
+            row("cx-1", "gpt-z", t0()),
+        ];
         let got = unlisted_harness_models(&c, &rows, t0());
         assert_eq!(got.len(), 1);
         assert_eq!(

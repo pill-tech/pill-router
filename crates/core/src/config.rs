@@ -45,6 +45,168 @@ pub struct RouterConfig {
     /// Per subscription provider settings (`[subscriptions.<provider>]`).
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub subscriptions: BTreeMap<SubscriptionProvider, SubscriptionSettings>,
+    /// Display-only quota estimates for plans that report none
+    /// (`[estimates]`). Never read by routing, locks, health or
+    /// auto-consume.
+    #[serde(skip_serializing_if = "EstimatesConfig::is_default")]
+    pub estimates: EstimatesConfig,
+}
+
+/// `[estimates]`: quota estimates shown where a plan reports no quota.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct EstimatesConfig {
+    /// `[estimates.workspace_team]`: Google Workspace Team (`ws-*`) seats,
+    /// estimated per Workspace domain pool. Absent: off.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace_team: Option<WorkspaceTeamEstimates>,
+}
+
+impl EstimatesConfig {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// The Workspace Team estimates when the section exists and is enabled.
+    pub fn workspace_team_enabled(&self) -> Option<&WorkspaceTeamEstimates> {
+        self.workspace_team.as_ref().filter(|w| w.enabled)
+    }
+
+    pub fn validate(&self) -> CoreResult<()> {
+        match &self.workspace_team {
+            Some(w) => w.validate(),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Shortest and longest estimated short window, in hours.
+pub const TEAM_SHORT_WINDOW_HOURS: std::ops::RangeInclusive<u32> = 1..=24;
+/// Longest `weekly_lock_min_hours`, in hours (30 days).
+pub const TEAM_WEEKLY_LOCK_MAX_HOURS: u32 = 720;
+
+/// `[estimates.workspace_team]`: estimated token budgets of Workspace Team
+/// domain pools. Every seat of one Workspace domain draws on one pool.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct WorkspaceTeamEstimates {
+    /// Default `true` once the section exists.
+    pub enabled: bool,
+    /// Length of the short window, in hours (`1..=24`, default 5).
+    pub short_window_hours: u32,
+    /// A hard lock this long or longer (from rejection to its end) is a
+    /// weekly limit; a shorter one is a short-window limit (default 144: a
+    /// hard lock of 6 days or more is a weekly limit, with margin under a
+    /// "7 days" reset measured a moment short).
+    pub weekly_lock_min_hours: u32,
+    /// USD per million tokens used to price the budgets for the forecast;
+    /// `0` derives it from the pool's own priced use.
+    pub usd_per_mtok: f64,
+    /// Named token budgets (`[estimates.workspace_team.profiles.<name>]`).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub profiles: BTreeMap<String, TeamEstimateProfile>,
+    /// Plan tier to profile name.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub tiers: BTreeMap<String, String>,
+    /// Workspace domain to profile name (wins over `tiers`).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub domains: BTreeMap<String, String>,
+}
+
+impl Default for WorkspaceTeamEstimates {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            short_window_hours: 5,
+            weekly_lock_min_hours: 144,
+            usd_per_mtok: 0.0,
+            profiles: BTreeMap::new(),
+            tiers: BTreeMap::new(),
+            domains: BTreeMap::new(),
+        }
+    }
+}
+
+/// One estimated budget of a whole domain pool, in tokens
+/// (`input + cache_read + cache_write + output`). Either may be left out.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct TeamEstimateProfile {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub short_window_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub weekly_tokens: Option<u64>,
+}
+
+/// A domain or plan tier key as estimates match it: trimmed, lowercase
+/// (as account health compares them).
+pub fn estimate_key(s: &str) -> String {
+    s.trim().to_ascii_lowercase()
+}
+
+impl WorkspaceTeamEstimates {
+    pub fn validate(&self) -> CoreResult<()> {
+        let bad = |m: String| Err(CoreError::Config(format!("[estimates.workspace_team] {m}")));
+        if !TEAM_SHORT_WINDOW_HOURS.contains(&self.short_window_hours) {
+            return bad(format!(
+                "short_window_hours must be {}..={}",
+                TEAM_SHORT_WINDOW_HOURS.start(),
+                TEAM_SHORT_WINDOW_HOURS.end()
+            ));
+        }
+        if self.weekly_lock_min_hours <= self.short_window_hours
+            || self.weekly_lock_min_hours > TEAM_WEEKLY_LOCK_MAX_HOURS
+        {
+            return bad(format!(
+                "weekly_lock_min_hours must be above short_window_hours and at most {TEAM_WEEKLY_LOCK_MAX_HOURS}"
+            ));
+        }
+        if !self.usd_per_mtok.is_finite() || self.usd_per_mtok < 0.0 {
+            return bad("usd_per_mtok must be a finite number >= 0".into());
+        }
+        for (name, p) in &self.profiles {
+            if name.trim().is_empty() {
+                return bad("profile names must not be empty".into());
+            }
+            if p.short_window_tokens.is_none() && p.weekly_tokens.is_none() {
+                return bad(format!(
+                    "profile `{name}` needs short_window_tokens or weekly_tokens"
+                ));
+            }
+            if p.short_window_tokens == Some(0) || p.weekly_tokens == Some(0) {
+                return bad(format!("profile `{name}` token budgets must be > 0"));
+            }
+        }
+        for (what, map) in [("tiers", &self.tiers), ("domains", &self.domains)] {
+            let mut seen = BTreeSet::new();
+            for (key, profile) in map {
+                let k = estimate_key(key);
+                if k.is_empty() {
+                    return bad(format!("{what} keys must not be empty"));
+                }
+                if !seen.insert(k) {
+                    return bad(format!("{what} lists `{key}` twice"));
+                }
+                if !self.profiles.contains_key(profile) {
+                    return bad(format!(
+                        "{what}.\"{key}\" names unknown profile `{profile}`"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The profile name for Workspace `domain` (already [`estimate_key`]ed),
+    /// else for plan tier `tier`.
+    pub fn profile_for(&self, domain: &str, tier: &str) -> Option<&str> {
+        fn find<'a>(map: &'a BTreeMap<String, String>, key: &str) -> Option<&'a str> {
+            map.iter()
+                .find(|(k, _)| estimate_key(k) == key)
+                .map(|(_, v)| v.as_str())
+        }
+        find(&self.domains, domain).or_else(|| find(&self.tiers, &estimate_key(tier)))
+    }
 }
 
 /// `[subscriptions.<provider>]`: settings shared by one provider's accounts.
@@ -1079,6 +1241,7 @@ impl RouterConfig {
     /// Validate the whole config, including the provider compliance invariant.
     pub fn validate(&self) -> CoreResult<()> {
         self.health.validate()?;
+        self.estimates.validate()?;
         let mut account_ids = BTreeSet::new();
         for a in &self.accounts {
             validate_resource_id("account", &a.id).map_err(|e| CoreError::Config(e.to_string()))?;

@@ -3,7 +3,8 @@
 //! - macOS: a launchd agent, `~/Library/LaunchAgents/dev.pill.router.plist`
 //!   (`RunAtLoad`, `KeepAlive`, `ThrottleInterval = 10`, logs under `data_dir`).
 //! - Linux: a systemd user unit, `~/.config/systemd/user/pill-router.service`
-//!   (`Restart=on-failure`, `RestartSec=5`).
+//!   (`Type=notify`, `Restart=on-failure`, `RestartSec=5`; `systemctl --user
+//!   reload` is a hot-swap upgrade, `restart` a hard one).
 //!
 //! Rendering is pure (and tested for both targets on any OS); only `install`,
 //! `uninstall` and `status` touch the user's service manager.
@@ -215,8 +216,13 @@ pub fn render_systemd(spec: &UnitSpec) -> String {
     u.push_str("After=network-online.target\n");
     u.push_str("Wants=network-online.target\n\n");
     u.push_str("[Service]\n");
-    u.push_str("Type=simple\n");
+    // The router says when it is ready, and a hot-swap upgrade
+    // (`systemctl reload`, `pill-router upgrade`) hands the main process
+    // over to the new one it starts (`NotifyAccess=all`, `MAINPID=`).
+    u.push_str("Type=notify\n");
+    u.push_str("NotifyAccess=all\n");
     u.push_str(&format!("ExecStart={}\n", exec.join(" ")));
+    u.push_str("ExecReload=/bin/kill -USR2 $MAINPID\n");
     u.push_str(&format!(
         "WorkingDirectory={}\n",
         systemd_path(&spec.working_dir.display().to_string())
@@ -601,6 +607,36 @@ mod tests {
         assert!(!u.contains("StandardOutput"));
         assert!(!u.contains("EnvironmentFile"));
         assert!(u.contains("ExecStart=\"/opt/pill router/bin/pill-router\" serve\n"));
+    }
+
+    /// The whole unit: `Type=notify` (the router reports ready, and a hot
+    /// swap hands the main PID over), `NotifyAccess=all` (the new process
+    /// may say so itself) and `reload` = hot-swap upgrade.
+    #[test]
+    fn systemd_unit_snapshot_hot_swaps_on_reload() {
+        let mut s = spec();
+        s.log_path = None;
+        s.env_file = None;
+        assert_eq!(
+            render_systemd(&s),
+            "[Unit]\n\
+             Description=pill-router (ACP-first subscription & API router)\n\
+             After=network-online.target\n\
+             Wants=network-online.target\n\
+             \n\
+             [Service]\n\
+             Type=notify\n\
+             NotifyAccess=all\n\
+             ExecStart=\"/opt/pill router/bin/pill-router\" --config \"/srv/pr/config & co.toml\" serve\n\
+             ExecReload=/bin/kill -USR2 $MAINPID\n\
+             WorkingDirectory=/srv/pr\n\
+             Environment=\"PATH=/usr/local/bin:/usr/bin:/bin\"\n\
+             Restart=on-failure\n\
+             RestartSec=5\n\
+             \n\
+             [Install]\n\
+             WantedBy=default.target\n"
+        );
     }
 
     #[test]
