@@ -3821,7 +3821,9 @@ impl<'a> Engine<'a> {
     ///
     /// Also returns whether the router chose the body's `max_tokens` (a
     /// translation whose client set no cap); a client's own cap is never
-    /// changed.
+    /// changed, except on a Gemini-native translation for a route with
+    /// `image_generation`, which sends no output-token cap at all (image
+    /// models refuse `maxOutputTokens`, and `/v1/images` never sends one).
     ///
     /// A translation to Anthropic always streams upstream: a non-streaming
     /// client gets the reply assembled as JSON (see [`Self::mode_for`]), and
@@ -3868,7 +3870,16 @@ impl<'a> Engine<'a> {
             inline_images || dialect == ApiDialect::GeminiNative,
         )
         .await?;
-        let body = dialect::build_request(dialect, &c, upstream_model)?;
+        let mut body = dialect::build_request(dialect, &c, upstream_model)?;
+        if dialect == ApiDialect::GeminiNative
+            && self
+                .state
+                .router
+                .resolve_route(self.cfg, &self.plan.model)
+                .is_some_and(|r| r.route.image_generation)
+        {
+            dialect::gemini::drop_output_cap(&mut body);
+        }
         let defaulted = c.max_tokens.is_none() && body.get("max_tokens").is_some_and(Value::is_u64);
         Ok((body, defaulted))
     }

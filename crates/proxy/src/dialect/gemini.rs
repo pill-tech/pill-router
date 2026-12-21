@@ -161,6 +161,26 @@ pub fn build_request(
     Ok(out)
 }
 
+/// Remove `generationConfig.maxOutputTokens` from a translated Gemini body,
+/// and `generationConfig` itself when that leaves it empty. For routes with
+/// `image_generation`: image models refuse an output-token cap with a 400
+/// (`/v1/images` never sends one). Nothing else in the body changes.
+pub fn drop_output_cap(body: &mut Value) {
+    let Some(obj) = body.as_object_mut() else {
+        return;
+    };
+    let Some(cfg) = obj
+        .get_mut("generationConfig")
+        .and_then(Value::as_object_mut)
+    else {
+        return;
+    };
+    cfg.remove("maxOutputTokens");
+    if cfg.is_empty() {
+        obj.remove("generationConfig");
+    }
+}
+
 /// Push the `user` contents of `run`, the parts of consecutive canonical
 /// user messages (one list per message), onto `contents`. Gemini answers a
 /// model turn's N `functionCall` parts with a content of exactly N
@@ -389,6 +409,37 @@ mod tests {
         assert_eq!(encode_model_segment("a%2Fb\\c d"), "a%252Fb%5Cc%20d");
         assert_eq!(encode_model_segment("m:v@1+x~y_z"), "m:v@1+x~y_z");
         assert_eq!(encode_model_segment("caf\u{e9}"), "caf%C3%A9");
+    }
+
+    #[test]
+    fn drop_output_cap_removes_only_the_cap() {
+        let mut both = json!({"contents": [], "generationConfig": {
+            "maxOutputTokens": 64, "temperature": 0.5,
+            "thinkingConfig": {"thinkingBudget": 128, "includeThoughts": true}
+        }});
+        drop_output_cap(&mut both);
+        assert_eq!(
+            both,
+            json!({"contents": [], "generationConfig": {
+                "temperature": 0.5,
+                "thinkingConfig": {"thinkingBudget": 128, "includeThoughts": true}
+            }})
+        );
+        let mut only = json!({"contents": [], "generationConfig": {"maxOutputTokens": 64}});
+        drop_output_cap(&mut only);
+        assert_eq!(only, json!({"contents": []}));
+        let mut none = json!({"contents": []});
+        drop_output_cap(&mut none);
+        assert_eq!(none, json!({"contents": []}));
+        // The builder itself still sends the cap.
+        let req = CanonicalRequest {
+            max_tokens: Some(64),
+            ..Default::default()
+        };
+        assert_eq!(
+            build_request(&req, "m").unwrap()["generationConfig"]["maxOutputTokens"],
+            64
+        );
     }
 
     #[test]
