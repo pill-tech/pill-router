@@ -4,18 +4,24 @@ use chrono::Duration;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::sync::Weak;
+use std::time::Instant;
 
 use pill_router_core::SubscriptionProvider;
 use pill_router_core::config::RouterConfig;
 use pill_router_core::routing::{PlannedTierKind, TierTarget, account_key};
 use pill_router_core::usage::UsageTotals;
 use pill_router_planner::{
-    ForecastOptions, MAX_DEMAND_MULTIPLIER, MIN_DEMAND_MULTIPLIER, PlannerInput, ResetPlan, plan,
-    plan_run, preview_reset_grant, runway_parts,
+    ForecastOptions, MAX_DEMAND_MULTIPLIER, MIN_DEMAND_MULTIPLIER, PlannerInput,
+    preview_reset_grant, runway_parts,
 };
 use pill_router_proxy::pool::CreditWarningKind;
 
-use super::{ControlError, ControlPlane, arg, opt_arg};
+use super::{ControlError, ControlPlane, PlanKey, arg, opt_arg};
+
+/// Milliseconds since `t` (debug timings).
+pub(crate) fn ms(t: Instant) -> f64 {
+    t.elapsed().as_secs_f64() * 1000.0
+}
 
 /// Whether some route sends `provider`'s subscription spill on to a paid API
 /// tier: a `SubscriptionPool` tier of that provider followed, at a later
@@ -204,32 +210,48 @@ impl ControlPlane {
         &self,
         horizon_days: Option<u32>,
     ) -> Result<PlannerInput, ControlError> {
+        let t = Instant::now();
         let mut input = self.planner_input(horizon_days)?;
+        let input_ms = ms(t);
+        let t = Instant::now();
         let now = input.now;
         self.calibration.augment(&mut input, now);
+        tracing::debug!(
+            target: "pill_router::timing",
+            phase = "calibrated_input",
+            input_ms,
+            augment_ms = ms(t),
+            "calibrated planner input built"
+        );
         Ok(input)
     }
 
-    pub fn build_plan(&self, horizon_days: Option<u32>) -> Result<ResetPlan, ControlError> {
-        Ok(plan(&self.calibrated_input(horizon_days)?))
-    }
-
     pub async fn quotas_summary(&self) -> Result<Value, ControlError> {
+        let started = Instant::now();
+        // A view: estimated Workspace Team quota shows here when it is on.
+        // The planner pass is shared and reused briefly (`cached_plan`).
+        let cached = self.cached_plan(PlanKey::VIEW).await?;
+        let plan_ms = ms(started);
         let cfg = self.config.current();
         let now = self.clock.now();
-        // A view: estimated Workspace Team quota shows here when it is on.
-        let input = self.view_input(None)?;
-        let run = plan_run(&input);
+        let (input, run) = (&cached.input, &cached.run);
         let p = &run.plan;
+        let t = Instant::now();
         let usage_24h = self.db.usage_since(now - Duration::hours(24))?;
         let lead = self.lead_models(&usage_24h);
+        let usage_ms = ms(t);
+        let t = Instant::now();
+        // Capacity reads live quota, locks and health over the pass, so a
+        // fresh reading shows at once; the runway is the pass's.
         let capacity = self.capacity_snapshot(
-            &input,
+            &self.live_input(input),
             &run.calibration,
             &p.runway,
             &run.world.demand.family_shares(),
             &lead,
         )?;
+        let capacity_ms = ms(t);
+        let t = Instant::now();
 
         // Pooled remaining capacity per canonical model across its subscription candidates.
         let mut models = Vec::new();
@@ -272,21 +294,25 @@ impl ControlPlane {
             models.push(entry);
         }
 
+        let models_ms = ms(t);
         // 24h cache hit rate.
         let mut totals = UsageTotals::default();
         for r in &usage_24h {
             totals.add_rollup(r);
         }
         let cache = totals.cache_hit_rate();
+        let t = Instant::now();
         let next_up = self.next_up(&lead, &capacity, &usage_24h);
+        let next_up_ms = ms(t);
 
         // Attention flags.
+        let t = Instant::now();
         let mut attention = Vec::new();
         for a in &cfg.accounts {
-            let v = self.account_view(&a.id)?;
             if !a.enabled {
                 continue;
             }
+            let v = self.account_view(&a.id)?;
             if v["needs_signin"].as_bool() == Some(true) {
                 attention.push(
                     json!({"kind": "needs_signin", "account_id": a.id, "provider": a.provider}),
@@ -391,6 +417,18 @@ impl ControlPlane {
         } else {
             parts.join(" · ")
         };
+        tracing::debug!(
+            target: "pill_router::timing",
+            phase = "quotas_summary",
+            plan_ms,
+            usage_ms,
+            capacity_ms,
+            models_ms,
+            next_up_ms,
+            attention_ms = ms(t),
+            total_ms = ms(started),
+            "quotas summary built"
+        );
 
         Ok(json!({
             "headline": headline,
@@ -456,15 +494,18 @@ impl ControlPlane {
             group,
             what_if,
         )
+        .await
     }
 
     pub async fn resets_plan(&self) -> Result<Value, ControlError> {
-        let p = self.build_plan(None)?;
+        // The planning input (no estimates), as auto-consume plans; shared
+        // and reused briefly (`cached_plan`).
+        let cached = self.cached_plan(PlanKey::PLAN).await?;
         let cfg = self.config.current();
         Ok(json!({
             "auto_consume_enabled": cfg.reset_policy.auto_consume_enabled,
             "policy": cfg.reset_policy,
-            "plan": p,
+            "plan": cached.run.plan,
             "recent_redemptions": self.db.list_redemptions(20)?,
         }))
     }
@@ -502,10 +543,12 @@ impl ControlPlane {
         // overlaps an auto-consume pass for the same grant.
         let scheduler = self.scheduler.get().and_then(Weak::upgrade);
         let rec = match scheduler {
-            Some(s) => s.redeem_exclusive(account, &grant, "manual").await?,
-            None => self.executor.redeem(account, &grant, "manual").await?,
+            Some(s) => s.redeem_exclusive(account, &grant, "manual").await,
+            None => self.executor.redeem(account, &grant, "manual").await,
         };
-        Ok(json!({ "redemption": rec }))
+        // Tried or done, the grant's state may have moved: plan afresh.
+        self.plan_cache.invalidate();
+        Ok(json!({ "redemption": rec? }))
     }
 
     /// Dry run of redeeming `grant_id` now: the forecast without and with it

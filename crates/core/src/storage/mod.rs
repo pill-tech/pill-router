@@ -14,6 +14,7 @@ use parking_lot::Mutex;
 use rusqlite::{Connection, OpenFlags};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::error::CoreResult;
 
@@ -26,6 +27,9 @@ pub struct Database {
     conn: Arc<Mutex<Connection>>,
     path: Option<PathBuf>,
     lock: Option<Arc<HeldLock>>,
+    /// Bumped by every write that changes the stored grant set or a
+    /// redemption ([`Database::grants_revision`]), shared by every clone.
+    grants_rev: Arc<AtomicU64>,
 }
 
 /// The data-dir lock a writable [`Database`] holds. A hot-swap upgrade lets
@@ -144,6 +148,7 @@ impl Database {
             conn: Arc::new(Mutex::new(conn)),
             path: Some(path),
             lock: None,
+            grants_rev: Arc::default(),
         }))
     }
 
@@ -168,7 +173,20 @@ impl Database {
             conn: Arc::new(Mutex::new(conn)),
             path,
             lock,
+            grants_rev: Arc::default(),
         })
+    }
+
+    /// A counter of this process's writes to the stored grants and
+    /// redemptions: a grant set that changed (a poll's save, an account's
+    /// removal) or a redemption that moved on. Readers that keep something
+    /// planned from grants compare it to know it is stale.
+    pub fn grants_revision(&self) -> u64 {
+        self.grants_rev.load(Ordering::SeqCst)
+    }
+
+    fn bump_grants_revision(&self) {
+        self.grants_rev.fetch_add(1, Ordering::SeqCst);
     }
 
     pub fn path(&self) -> Option<&Path> {

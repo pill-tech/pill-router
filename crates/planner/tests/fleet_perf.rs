@@ -1,0 +1,395 @@
+//! The large mixed fleet ([`pill_router_planner::fixture`]): golden
+//! planner output (any speed-up must leave it byte-identical) and, run
+//! explicitly in release, per-phase timings.
+//!
+//! A small fleet and a small edge-case fleet ([`edge`]: several resets left,
+//! hard and model locks, health exclusions, resting accounts, a pool dry at
+//! hour 0, suggest-only and hold policies) run in the normal suite; the full
+//! 124-account fleet and the timings run explicitly in release:
+//! `cargo test --release -p pill-router-planner --test fleet_perf --
+//! --ignored --nocapture`. `PILL_GOLDEN_WRITE=1` rewrites the golden
+//! fingerprints in `tests/golden/` from the current code.
+
+use std::collections::BTreeMap;
+use std::time::Instant;
+
+use chrono::Duration;
+use pill_router_core::SubscriptionProvider;
+use pill_router_core::grants::{ConsumeMode, EffectiveConsume};
+use pill_router_core::quota::{BucketKind, QuotaBucket};
+use pill_router_core::routing::RoutingPriority;
+use pill_router_planner::fixture::{
+    FleetShape, fixture_now, fleet, fleet_accounts, fleet_history, fleet_with,
+};
+use pill_router_planner::optimizer::{Objective, beam_search, candidate_hours};
+use pill_router_planner::*;
+
+/// 64-bit FNV-1a: a dependency-free fingerprint of the output bytes.
+fn fnv(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, b| {
+        (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+/// A fleet small enough for an unoptimized test build.
+fn small() -> FleetShape {
+    FleetShape {
+        claude: 14,
+        codex: 2,
+        antigravity_ultra: 2,
+        antigravity_workspace: 3,
+        usage_days: 10,
+        history_per_window: 8,
+    }
+}
+
+/// A change made to a fixture's input before it is planned.
+type Tweak = fn(&mut PlannerInput);
+
+/// No change: the fleet as built.
+fn plain(_: &mut PlannerInput) {}
+
+/// The small edge-case fleet: 3 Codex accounts (one disabled), so its pool
+/// can run dry, and an Antigravity mix with model locks.
+fn edge_shape() -> FleetShape {
+    FleetShape {
+        claude: 10,
+        codex: 3,
+        antigravity_ultra: 3,
+        antigravity_workspace: 2,
+        usage_days: 7,
+        history_per_window: 6,
+    }
+}
+
+/// The planner paths the large fleet never takes:
+/// - grants with several resets left (later uses after a gap);
+/// - a hard account lock, model locks (one the plan excludes), a health
+///   exclusion and routing priorities (rest, use first, save for last);
+/// - the Codex pool dry at hour 0 (both enabled accounts drained, no paid
+///   fallback), so its week restarts are live rescues;
+/// - suggest-only and hold policies, per provider and per grant.
+fn edge(i: &mut PlannerInput) {
+    let now = i.now;
+    for g in &mut i.grants {
+        match g.id.as_str() {
+            "cc-000:reset" => {
+                g.resets_left = 3;
+                g.expires_at = Some(now + Duration::hours(240));
+            }
+            "codex-00:credit-0" | "cc-005:launch-fable" => g.resets_left = 2,
+            _ => {}
+        }
+    }
+    for q in &mut i.quotas {
+        if q.provider != SubscriptionProvider::Codex {
+            continue;
+        }
+        for b in &mut q.buckets {
+            let reset = match b.key.kind {
+                BucketKind::FiveHour => now + Duration::hours(3),
+                BucketKind::SevenDay => now + Duration::hours(120),
+                _ => continue,
+            };
+            *b = QuotaBucket::new(b.key.clone(), 100.0, Some(reset));
+        }
+    }
+    i.api_fallback_available = false;
+    i.active_locks
+        .insert("cc-001".into(), now + Duration::hours(30));
+    i.active_model_locks
+        .entry("ag-01".into())
+        .or_default()
+        .insert(
+            "claude-opus-5-5".into(),
+            ModelLock {
+                until: now + Duration::hours(10),
+                plan_excluded: false,
+            },
+        );
+    i.active_model_locks
+        .entry("ag-02".into())
+        .or_default()
+        .insert(
+            "claude-opus-5-5".into(),
+            ModelLock {
+                until: now + Duration::hours(720),
+                plan_excluded: true,
+            },
+        );
+    i.health_excluded.insert("cc-002".into());
+    i.routing_priorities
+        .insert("cc-003".into(), RoutingPriority::Rest);
+    i.routing_priorities
+        .insert("cc-004".into(), RoutingPriority::UseFirst);
+    i.routing_priorities
+        .insert("cc-006".into(), RoutingPriority::SaveForLast);
+    i.policy
+        .per_provider
+        .insert(SubscriptionProvider::Antigravity, ConsumeMode::SuggestOnly);
+    i.policy
+        .per_grant
+        .insert("cc-007:launch-fable".into(), ConsumeMode::Hold);
+    i.policy
+        .per_grant
+        .insert("cc-008:launch-fable".into(), ConsumeMode::SuggestOnly);
+    i.policy
+        .per_grant
+        .insert("codex-01:credit-1".into(), ConsumeMode::Hold);
+}
+
+/// The calibrated fleet input, as the control plane builds it: the shared
+/// history holds `fleet_history` and `augment` adds it.
+fn calibrated(shape: FleetShape, tweak: Tweak, horizon_days: u32) -> PlannerInput {
+    let mut i = fleet_with(shape, 7);
+    tweak(&mut i);
+    i.config.horizon_days = horizon_days;
+    let shared = SharedCalibration::new(32);
+    shared.record(fleet_history(
+        &fleet_accounts(shape, 7, fixture_now()),
+        shape.history_per_window,
+        fixture_now(),
+    ));
+    let now = i.now;
+    shared.augment(&mut i, now);
+    i
+}
+
+/// Every planner output the views read, as JSON text: the reset plan, the
+/// capacity snapshot built from it and the 7-day detailed forecast.
+fn outputs(shape: FleetShape, tweak: Tweak) -> Vec<(&'static str, String)> {
+    let input = calibrated(shape, tweak, 14);
+    let run = plan_run(&input);
+    let capacity = compute_capacity_with_demand(
+        &input,
+        &run.calibration,
+        &run.plan.runway,
+        &input.active_locks,
+        &BTreeMap::new(),
+        &input.routing_priorities,
+        &run.world.demand.family_shares(),
+    );
+    let mut f_input = calibrated(shape, tweak, 7);
+    f_input.horizon_hours = Some(7 * 24);
+    let forecast = build_detailed_forecast(&f_input, &[], &ForecastOptions::default());
+    // The forecast the control plane builds from a shared pass is the same.
+    let from_run = build_detailed_forecast_from_run(
+        &f_input,
+        &plan_run(&f_input),
+        &[],
+        &ForecastOptions::default(),
+    );
+    assert_eq!(
+        serde_json::to_string(&from_run).unwrap(),
+        serde_json::to_string(&forecast).unwrap(),
+        "a forecast from a shared pass differs"
+    );
+    vec![
+        ("plan", serde_json::to_string(&run.plan).unwrap()),
+        ("capacity", serde_json::to_string(&capacity).unwrap()),
+        ("forecast", serde_json::to_string(&forecast).unwrap()),
+    ]
+}
+
+fn fingerprint(shape: FleetShape, tweak: Tweak) -> String {
+    outputs(shape, tweak)
+        .iter()
+        .map(|(part, json)| format!("{part} {:016x} {}\n", fnv(json.as_bytes()), json.len()))
+        .collect()
+}
+
+/// Compares (or with `PILL_GOLDEN_WRITE` writes) `tests/golden/{name}`:
+/// searched on one thread and on several, the output is the same. The
+/// thread count is this call's own ([`with_search_threads`]), so tests
+/// running beside it never change it.
+fn check_golden(name: &str, shape: FleetShape, tweak: Tweak) {
+    let path = format!("{}/tests/golden/{name}", env!("CARGO_MANIFEST_DIR"));
+    let got = with_search_threads(1, || fingerprint(shape, tweak));
+    if std::env::var_os("PILL_GOLDEN_WRITE").is_some() {
+        std::fs::create_dir_all(std::path::Path::new(&path).parent().unwrap()).unwrap();
+        std::fs::write(&path, &got).unwrap();
+        return;
+    }
+    let want = std::fs::read_to_string(&path).expect("golden file");
+    assert_eq!(
+        got, want,
+        "planner output changed for fixture {name} (1 thread)"
+    );
+    let got = with_search_threads(4, || fingerprint(shape, tweak));
+    assert_eq!(
+        got, want,
+        "planner output changed for fixture {name} (4 threads)"
+    );
+}
+
+#[test]
+fn small_fleet_planner_output_matches_the_golden_fingerprint() {
+    check_golden("fleet_small.fnv", small(), plain);
+}
+
+#[test]
+#[ignore = "full fleet; run explicitly in release"]
+fn full_fleet_planner_output_matches_the_golden_fingerprint() {
+    check_golden("fleet_full.fnv", FleetShape::default(), plain);
+}
+
+#[test]
+fn edge_fleet_planner_output_matches_the_golden_fingerprint() {
+    check_golden("fleet_edge.fnv", edge_shape(), edge);
+}
+
+/// The edge fleet takes the paths it is there for (so its golden covers
+/// them): a live rescue in the dry Codex pool, a grant with later uses,
+/// and every policy.
+#[test]
+fn edge_fleet_reaches_its_planner_paths() {
+    let input = calibrated(edge_shape(), edge, 14);
+    let run = plan_run(&input);
+    let recs = &run.plan.recommendations;
+    for r in recs {
+        println!(
+            "edge_rec {} {:?} {:?} at={:?} later={} trigger={:?}",
+            r.grant_id,
+            r.action,
+            r.effective_mode,
+            r.scheduled_at,
+            r.later_uses.len(),
+            r.trigger
+        );
+    }
+    let codex_now = recs.iter().any(|r| {
+        r.provider == SubscriptionProvider::Codex
+            && matches!(r.action, RecommendationAction::SpendNow)
+    });
+    assert!(codex_now, "no live rescue in the dry Codex pool");
+    assert!(
+        recs.iter().any(|r| !r.later_uses.is_empty()),
+        "no grant with later uses"
+    );
+    for mode in [
+        EffectiveConsume::Auto,
+        EffectiveConsume::SuggestOnly,
+        EffectiveConsume::Hold,
+    ] {
+        assert!(
+            recs.iter().any(|r| r.effective_mode == mode),
+            "no grant under {mode:?}"
+        );
+    }
+}
+
+#[test]
+fn fleet_fixture_has_the_large_mixed_shape() {
+    let i = fleet();
+    assert_eq!(i.accounts.len(), 124);
+    assert_eq!(i.accounts.iter().filter(|a| !a.enabled).count(), 2);
+    assert!(i.grants.len() > 80, "{}", i.grants.len());
+    assert!(i.usage.len() > 50_000, "{}", i.usage.len());
+}
+
+fn ms(t: Instant) -> f64 {
+    t.elapsed().as_secs_f64() * 1000.0
+}
+
+/// Per-phase wall time of one planner pass over the fleet, from the public
+/// pieces `plan_run` is made of.
+#[test]
+#[ignore = "timing; run explicitly in release"]
+fn fleet_planner_phase_timings() {
+    for days in [7u32, 14] {
+        let t = Instant::now();
+        let mut i = fleet();
+        i.config.horizon_days = days;
+        let fixture_ms = ms(t);
+        let shared = SharedCalibration::new(32);
+        shared.record(fleet_history(
+            &fleet_accounts(FleetShape::default(), 7, fixture_now()),
+            24,
+            fixture_now(),
+        ));
+        let t = Instant::now();
+        let now = i.now;
+        shared.augment(&mut i, now);
+        let augment_ms = ms(t);
+
+        let t = Instant::now();
+        let (world, _calibration) = build_world(&i);
+        let world_ms = ms(t);
+        let t = Instant::now();
+        let baseline = world.simulate(&world.empty_schedule(), true);
+        let baseline_ms = ms(t);
+        let t = Instant::now();
+        let plain = world.simulate(&world.empty_schedule(), false);
+        let plain_ms = ms(t);
+        drop(plain);
+        let obj = Objective::new(&world, &baseline, &i.config);
+        let t = Instant::now();
+        let candidates: Vec<Vec<usize>> = (0..world.grants.len())
+            .map(|gi| candidate_hours(&world, &baseline, &obj, gi, &i.config))
+            .collect();
+        let candidates_ms = ms(t);
+        let modes: Vec<EffectiveConsume> = world
+            .grants
+            .iter()
+            .map(|g| i.policy.effective(g.grant.provider, &g.grant.id))
+            .collect();
+        let auto: Vec<bool> = modes.iter().map(|m| *m == EffectiveConsume::Auto).collect();
+        let suggest: Vec<bool> = modes
+            .iter()
+            .map(|m| *m == EffectiveConsume::SuggestOnly)
+            .collect();
+        let t = Instant::now();
+        let (auto_best, _) = beam_search(
+            &world,
+            &obj,
+            &candidates,
+            &auto,
+            i.config.beam_width,
+            None,
+            &i.config,
+        );
+        let beam_auto_ms = ms(t);
+        let t = Instant::now();
+        let _ = beam_search(
+            &world,
+            &obj,
+            &candidates,
+            &suggest,
+            i.config.beam_width,
+            Some(auto_best),
+            &i.config,
+        );
+        let beam_suggest_ms = ms(t);
+
+        let t = Instant::now();
+        let _ = with_search_threads(1, || plan_run(&i));
+        let plan_run_1t_ms = ms(t);
+        let t = Instant::now();
+        let run = plan_run(&i);
+        let plan_run_ms = ms(t);
+        let t = Instant::now();
+        let _ = compute_capacity_with_demand(
+            &i,
+            &run.calibration,
+            &run.plan.runway,
+            &i.active_locks,
+            &BTreeMap::new(),
+            &i.routing_priorities,
+            &run.world.demand.family_shares(),
+        );
+        let capacity_ms = ms(t);
+        println!(
+            "fleet_timing days={days} accounts={} grants={} usage_rows={} samples={} \
+             fixture_ms={fixture_ms:.1} augment_ms={augment_ms:.1} build_world_ms={world_ms:.1} \
+             baseline_traced_ms={baseline_ms:.1} simulate_plain_ms={plain_ms:.1} \
+             candidates_ms={candidates_ms:.1} beam_auto_ms={beam_auto_ms:.1} \
+             beam_suggest_ms={beam_suggest_ms:.1} plan_run_1t_ms={plan_run_1t_ms:.1} \
+             plan_run_ms={plan_run_ms:.1} threads={} capacity_ms={capacity_ms:.1}",
+            i.accounts.len(),
+            i.grants.len(),
+            i.usage.len(),
+            i.calibration_samples.len(),
+            default_search_threads(),
+        );
+    }
+}

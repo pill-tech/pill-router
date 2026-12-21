@@ -564,9 +564,9 @@ impl Database {
     /// Remove an account and wipe its vault entry, buckets, grants and
     /// routing priority.
     pub fn delete_account(&self, id: &str) -> CoreResult<bool> {
-        self.tx(|t| {
+        let (removed, grants) = self.tx(|t| {
             t.execute("DELETE FROM quota_buckets WHERE account_id=?1", params![id])?;
-            t.execute("DELETE FROM banked_grants WHERE account_id=?1", params![id])?;
+            let grants = t.execute("DELETE FROM banked_grants WHERE account_id=?1", params![id])?;
             t.execute("DELETE FROM account_meta WHERE account_id=?1", params![id])?;
             t.execute(
                 "DELETE FROM account_health WHERE account_id=?1",
@@ -580,8 +580,15 @@ impl Database {
                 "UPDATE accounts SET credential_ct=NULL WHERE id=?1",
                 params![id],
             )?;
-            Ok(t.execute("DELETE FROM accounts WHERE id=?1", params![id])? > 0)
-        })
+            Ok((
+                t.execute("DELETE FROM accounts WHERE id=?1", params![id])? > 0,
+                grants,
+            ))
+        })?;
+        if grants > 0 {
+            self.bump_grants_revision();
+        }
+        Ok(removed)
     }
 
     // ------------------------------------------------------------ account meta
@@ -839,7 +846,8 @@ impl Database {
 
     // ------------------------------------------------------------ banked grants
 
-    /// Replace the full grant set reported for an account.
+    /// Replace the full grant set reported for an account. A set that
+    /// differs from the stored one bumps [`Database::grants_revision`].
     pub fn save_grants(&self, account_id: &str, grants: &[BankedGrant]) -> CoreResult<()> {
         let now = ts(Utc::now());
         let encoded: Vec<(String, String, String)> = grants
@@ -852,7 +860,22 @@ impl Database {
                 ))
             })
             .collect::<CoreResult<_>>()?;
-        self.tx(|t| {
+        // What the rows will hold (a repeated id: its last entry wins, as
+        // with INSERT OR REPLACE).
+        let next: std::collections::BTreeMap<&str, (&str, &str)> = encoded
+            .iter()
+            .map(|(id, p, j)| (id.as_str(), (p.as_str(), j.as_str())))
+            .collect();
+        let changed = self.tx(|t| {
+            let before: std::collections::BTreeMap<String, (String, String)> = {
+                let mut st = t.prepare(
+                    "SELECT id, provider, grant_json FROM banked_grants WHERE account_id=?1",
+                )?;
+                st.query_map(params![account_id], |r| {
+                    Ok((r.get::<_, String>(0)?, (r.get(1)?, r.get(2)?)))
+                })?
+                .collect::<rusqlite::Result<_>>()?
+            };
             t.execute("DELETE FROM banked_grants WHERE account_id=?1", params![account_id])?;
             for (id, provider, json) in &encoded {
                 t.execute(
@@ -860,8 +883,15 @@ impl Database {
                     params![id, account_id, provider, json, now],
                 )?;
             }
-            Ok(())
-        })
+            Ok(before.len() != next.len()
+                || before.iter().any(|(id, (p, j))| {
+                    next.get(id.as_str()) != Some(&(p.as_str(), j.as_str()))
+                }))
+        })?;
+        if changed {
+            self.bump_grants_revision();
+        }
+        Ok(())
     }
 
     pub fn list_grants(&self) -> CoreResult<Vec<BankedGrant>> {
@@ -1483,6 +1513,10 @@ impl Database {
                 params![request_id, status.as_str(), detail, ts(Utc::now()), bump],
             )
         })?;
+        // A spend tried or done moves the account's quota and grants.
+        if n > 0 {
+            self.bump_grants_revision();
+        }
         Ok(n > 0)
     }
 
@@ -2383,6 +2417,41 @@ mod tests {
         };
         db.save_grants("a", std::slice::from_ref(&g)).unwrap();
         assert_eq!(db.get_grant("g1").unwrap().unwrap(), g);
+
+        // The grants revision moves only when the stored set changes, and on
+        // a redemption that moves on, never on the same set saved again.
+        let rev = db.grants_revision();
+        db.save_grants("a", std::slice::from_ref(&g)).unwrap();
+        assert_eq!(db.grants_revision(), rev, "same set again");
+        let mut g2 = g.clone();
+        g2.resets_left = 2;
+        db.save_grants("a", std::slice::from_ref(&g2)).unwrap();
+        assert_eq!(db.grants_revision(), rev + 1, "a grant changed");
+        db.save_grants("a", &[g2.clone(), g2.clone()]).unwrap();
+        assert_eq!(db.grants_revision(), rev + 1, "a repeated id is one row");
+        db.save_grants("b", &[]).unwrap();
+        assert_eq!(
+            db.grants_revision(),
+            rev + 1,
+            "nothing stored, nothing saved"
+        );
+        db.save_grants("a", &[]).unwrap();
+        assert_eq!(db.grants_revision(), rev + 2, "a grant gone");
+        db.save_grants("a", std::slice::from_ref(&g)).unwrap();
+        assert_eq!(db.grants_revision(), rev + 3, "a grant added");
+        let r = db.insert_redemption("rq", "g1", "a", "auto").unwrap();
+        assert_eq!(db.grants_revision(), rev + 3, "a pending row moves nothing");
+        assert!(
+            db.update_redemption(&r.request_id, RedemptionStatus::Redeemed, "ok")
+                .unwrap()
+        );
+        assert_eq!(db.grants_revision(), rev + 4, "a redemption done");
+        assert!(
+            !db.update_redemption(&r.request_id, RedemptionStatus::Rejected, "late")
+                .unwrap()
+        );
+        assert_eq!(db.grants_revision(), rev + 4, "a final row stays");
+        assert_eq!(db.clone().grants_revision(), rev + 4, "clones share it");
 
         let now = Utc::now();
         let rec = UsageRecord {

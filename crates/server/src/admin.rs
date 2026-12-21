@@ -143,14 +143,25 @@ pub fn open_routes(state: AdminState) -> axum::Router {
 }
 
 async fn overview(State(s): State<AdminState>) -> Response {
+    let started = std::time::Instant::now();
     let mut summary = match s.control.quotas_summary().await {
         Ok(v) => v,
         Err(e) => return err(e),
     };
+    let summary_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let t = std::time::Instant::now();
     let accounts = match s.control.accounts_list().await {
         Ok(v) => v,
         Err(e) => return err(e),
     };
+    tracing::debug!(
+        target: "pill_router::timing",
+        phase = "overview",
+        summary_ms,
+        accounts_list_ms = t.elapsed().as_secs_f64() * 1000.0,
+        total_ms = started.elapsed().as_secs_f64() * 1000.0,
+        "overview built"
+    );
     // Promoted to the top level; sent once.
     let (capacity, next_up) = match summary.as_object_mut() {
         Some(m) => (
