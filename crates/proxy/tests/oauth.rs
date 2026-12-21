@@ -2394,3 +2394,81 @@ async fn real_rate_limit_429_with_client_tools_still_locks_and_fails_over() {
         );
     }
 }
+
+// ------------------------------------------------- One tool call per turn
+
+/// Codex HTTP OAuth: an Anthropic client's
+/// `tool_choice.disable_parallel_tool_use: true` becomes
+/// `parallel_tool_calls: false` in the translated Responses body, and the
+/// Codex normalize keeps it (the backend accepts it; Codex CLI sends it).
+#[tokio::test]
+async fn codex_oauth_translation_keeps_one_call_per_turn() {
+    let m = codex_mock().await;
+    let h = codex_harness(&m.base);
+    let (status, _, body) = h
+        .post(
+            "/v1/messages",
+            json!({
+                "model": "gpt-5.5-codex",
+                "max_tokens": 50,
+                "messages": [{"role": "user", "content": "hi"}],
+                "tools": [{"name": "f", "description": "d", "input_schema": {"type": "object"}}],
+                "tool_choice": {"type": "any", "disable_parallel_tool_use": true}
+            }),
+        )
+        .await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let up = m.responses.last_body();
+    assert_normalized(&up);
+    assert_eq!(up["parallel_tool_calls"], json!(false), "{up}");
+    assert_eq!(up["tool_choice"], json!("required"), "{up}");
+}
+
+/// Claude Code HTTP OAuth: a chat client's `parallel_tool_calls: false`
+/// becomes `tool_choice.disable_parallel_tool_use: true` in the Anthropic
+/// body, beside its forced tool.
+#[tokio::test]
+async fn claude_oauth_translation_keeps_one_call_per_turn() {
+    let (base, rec) = claude_oauth_stream_only_mock().await;
+    let toml = format!(
+        r#"
+        [pollers]
+        anthropic_base_url = "{base}"
+        [[accounts]]
+        id = "cc"
+        provider = "claude_code"
+        http_oauth_enabled = true
+        [[models]]
+        model = "claude-opus-5-5"
+        [[models.tiers]]
+        target = {{ kind = "subscription_pool", provider = "claude_code" }}
+        "#
+    );
+    let h = Harness::new(&toml);
+    h.db.upsert_account("cc", SubscriptionProvider::ClaudeCode, "", "active")
+        .unwrap();
+    h.db.set_account_credential(&h.vault, "cc", &cred().to_secret(), None)
+        .unwrap();
+    let (status, _, body) = h
+        .post(
+            "/v1/chat/completions",
+            json!({
+                "model": "claude-opus-5-5",
+                "messages": [{"role": "user", "content": "x"}],
+                "tools": [{"type": "function", "function": {"name": "f", "description": "d",
+                    "parameters": {"type": "object"}}}],
+                "tool_choice": {"type": "function", "function": {"name": "f"}},
+                "parallel_tool_calls": false
+            }),
+        )
+        .await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(rec.count(), 1);
+    let up = rec.last_body();
+    assert_eq!(
+        up["tool_choice"],
+        json!({"type": "tool", "name": "f", "disable_parallel_tool_use": true}),
+        "{up}"
+    );
+    assert!(up.get("parallel_tool_calls").is_none(), "{up}");
+}

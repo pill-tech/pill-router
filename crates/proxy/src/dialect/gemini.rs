@@ -157,6 +157,9 @@ pub fn build_request(
     if !gen_cfg.is_empty() {
         out["generationConfig"] = Value::Object(gen_cfg);
     }
+    // Gemini has no one-call-per-turn setting, so a client's
+    // `parallel_tool_calls: false` ([`CanonicalRequest::parallel_tool_calls`])
+    // is dropped here, as every `tool_choice` is (no `toolConfig` is sent).
     if !req.tools.is_empty() {
         out["tools"] = json!([{"functionDeclarations": req.tools.iter().map(|t| json!({
             "name": t.name, "description": t.description, "parameters": t.input_schema

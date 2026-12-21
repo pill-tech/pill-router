@@ -225,6 +225,7 @@ pub fn parse_request(body: &Value) -> Result<CanonicalRequest, String> {
         stream: obj.get("stream").and_then(Value::as_bool).unwrap_or(false),
         tools,
         tool_choice: obj.get("tool_choice").map(tool_choice_from_openai),
+        parallel_tool_calls: obj.get("parallel_tool_calls").and_then(Value::as_bool),
         thinking: obj
             .get("reasoning_effort")
             .and_then(Value::as_str)
@@ -360,6 +361,10 @@ pub fn build_request(
     }
     if let Some(tc) = &req.tool_choice {
         o.insert("tool_choice".into(), tool_choice_to_openai(tc, false));
+    }
+    // One tool call per turn ([`CanonicalRequest::one_call_per_turn`]).
+    if req.one_call_per_turn() {
+        o.insert("parallel_tool_calls".into(), json!(false));
     }
     if let Some(e) = req.thinking.as_ref().and_then(thinking_effort) {
         o.insert("reasoning_effort".into(), json!(e));
