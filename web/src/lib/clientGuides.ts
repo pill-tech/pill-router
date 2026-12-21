@@ -55,6 +55,12 @@ export const TOOLS_NOTE: NotePart[] = [
   { to: "/accounts", text: "HTTP OAuth" },
   " on a Claude Code or Codex account.",
 ]
+/** Codex declares its own tools in a shape only the OpenAI Responses wire keeps. */
+export const CODEX_TOOLS_NOTE: NotePart[] = [
+  "Codex's own tools need an OpenAI Responses API tier, or ",
+  { to: "/accounts", text: "HTTP OAuth" },
+  " on a Codex account.",
+]
 
 export const CLIENT_ORDER: ReadonlyArray<{ id: ClientId; name: string }> = [
   { id: "claude", name: "Claude" },
@@ -213,7 +219,7 @@ function codex(p: Parts): ClientGuide {
           { id: "codex-config", label: "Codex config.toml", where: "~/.codex/config.toml", code: toml },
           { id: "codex-env", label: "Codex API key", code: exportVar("PILL_ROUTER_API_KEY", p.apiKey) },
         ],
-        note: TOOLS_NOTE,
+        note: CODEX_TOOLS_NOTE,
       },
       { title: "MCP", snippets: [{ id: "codex-mcp", label: "Codex MCP command", code: mcp }] },
     ],

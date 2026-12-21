@@ -406,7 +406,11 @@ pub(crate) fn unsupported_modality_response(
 /// ([`MediaShape::wire_items`]) are named where an opaque part is, and so
 /// are tool definitions with none ([`MediaShape::wire_tools`]) when no
 /// target that takes every kind is on the client's wire ([`same_wire`]),
-/// both together as one noun.
+/// both together as one noun. Tool definitions with none are also named
+/// when their taker on the client's wire is out of service (disabled,
+/// paused by a $0 cap, refusing the model) where the kinds would
+/// otherwise be named, and when the request has no media kind and no
+/// target takes every kind: never an empty kind list.
 pub(crate) fn uncarried(
     cfg: &RouterConfig,
     caps: Option<&PromptCapsBoard>,
@@ -1336,6 +1340,16 @@ target = { kind = "api_provider_pool", providers = ["anth", "chat"] }
             let acct = cfg.account(id).unwrap();
             assert!(!harness_can_take(&cfg, None, "m", acct, &wt), "{id}");
         }
+        // A Codex account without HTTP OAuth (the default) is served by
+        // its harness: off the client's wire, so it never takes them.
+        let cx_acp = format!("{toml}\n[[accounts]]\nid = \"cx-acp\"\nprovider = \"codex\"\n");
+        let cx_acp = RouterConfig::parse(&cx_acp).unwrap();
+        let acct = cx_acp.account("cx-acp").unwrap();
+        assert!(crate::oauth::http_oauth_allowed(acct).is_err());
+        assert!(!same_wire(&cx_acp, r, "acct:cx-acp"));
+        assert!(!can_carry(&cx_acp, None, "m", r, "acct:cx-acp", &wt));
+        assert!(!harness_can_take(&cx_acp, None, "m", acct, &wt));
+        assert!(can_carry(&cx_acp, None, "m", r, "acct:cx-oauth", &wt));
         // The 400 names them where no target on the client's wire takes
         // every kind, and with input items with no canonical form too, as
         // one noun.
