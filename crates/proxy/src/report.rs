@@ -288,9 +288,7 @@ pub fn models_list(state: &ProxyState, caller: Option<&CallerIdentity>) -> Model
             continue;
         };
         let report = route_test_summary(state, &cfg, &m.model);
-        let dry_until = (!m.image_generation)
-            .then(|| route_dry_until(state, &cfg, &report))
-            .flatten();
+        let dry_until = route_dry_until(state, &cfg, &report, sub_refusal.is_some());
         let (available, available_targets, error) =
             if sub_refusal.is_some() && report.has_subscription_tier() {
                 (false, 0, sub_refusal.clone())
@@ -562,10 +560,81 @@ target = { kind = "api_provider_pool", providers = ["prov-two"] }
             assert!(!m.health.available, "{}", m.id);
             assert_eq!(m.health.available_targets, 0, "{}", m.id);
             assert_eq!(m.health.error.as_deref(), Some(NO_TARGET_AVAILABLE));
-            // An image route is never dry: its 503 keeps its hint.
-            assert_eq!(m.health.dry, !m.image_generation, "{}", m.id);
-            assert_eq!(m.health.available_at.is_some(), m.health.dry, "{}", m.id);
+            // Every route is dry, an image route too: a chat request to it
+            // gets the dry-pool 503 (`/v1/images/generations` keeps its
+            // plain one).
+            assert!(m.health.dry, "{}", m.id);
+            assert!(m.health.available_at.is_some(), "{}", m.id);
         }
+        let img = entry(&l, "gemini-image");
+        assert!(img.image_generation);
+        assert_eq!(
+            (img.health.dry, img.health.available_at.is_some()),
+            (true, true)
+        );
+    }
+
+    /// A mixed route whose Claude Code account is locked for an hour and
+    /// whose API provider the pool refuses for 10 minutes (open breaker) is
+    /// dry until the breaker ends, on both listings. Under a subscription
+    /// refusal its request answers the refusal's `403`, not the dry 503: the
+    /// listings say neither available nor dry.
+    #[test]
+    fn a_subscription_refusal_is_never_dry() {
+        const MIXED: &str = r#"
+[[accounts]]
+id = "acct-sentinel"
+provider = "claude_code"
+
+[[api_providers]]
+id = "prov-sentinel"
+dialect = "openai_chat"
+base_url = "http://base-sentinel.invalid/v1"
+api_keys = ["sk-sentinel-0123456789"]
+[api_providers.breaker]
+failure_threshold = 1
+cooldown_secs = 600
+
+[[models]]
+model = "claude-opus-5-5"
+[[models.tiers]]
+target = { kind = "subscription_pool", provider = "claude_code", accounts = ["acct-sentinel"] }
+[[models.tiers]]
+target = { kind = "api_provider_pool", providers = ["prov-sentinel"] }
+"#;
+        let s = state(MIXED);
+        let cfg = s.config.current();
+        s.router.observe_rejection(
+            &account_key("acct-sentinel"),
+            LockKind::Hard,
+            None,
+            None,
+            "x",
+        );
+        s.pool.record_failure(
+            cfg.api_provider("prov-sentinel").unwrap(),
+            "claude-opus-5-5",
+        );
+        let breaker = s
+            .pool
+            .breaker_open_until("prov-sentinel", "claude-opus-5-5")
+            .unwrap();
+        let report = route_test_summary(&s, &cfg, "claude-opus-5-5");
+        assert!(!report.ok && report.has_subscription_tier(), "{report:?}");
+        let want = Some(capacity_returns_at(breaker));
+        let listed = |s: &ProxyState| {
+            let m = models_list(s, None).data.remove(0).health;
+            let c = crate::capabilities::capabilities(s, None).models.remove(0);
+            assert_eq!(
+                (m.available, m.dry, &m.available_at),
+                (c.available, c.dry, &c.available_at)
+            );
+            (m.available, m.dry, m.available_at)
+        };
+        assert_eq!(listed(&s), (false, true, want));
+
+        s.set_subscription_gate(Arc::new(|| Some("refused".to_string())));
+        assert_eq!(listed(&s), (false, false, None));
     }
 
     #[test]

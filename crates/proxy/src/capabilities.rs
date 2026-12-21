@@ -70,8 +70,9 @@ pub struct ModelCapabilities {
     /// The route's pool is dry: nothing serves it now, and the first target
     /// back returns at a known time over five minutes away, so a chat
     /// request gets the dry-pool `503` that says not to retry
-    /// ([`crate::engine::route_dry_until`]). Always `false` for an image
-    /// generation route, whose `503` keeps its retry hint.
+    /// ([`crate::engine::route_dry_until`]). An image generation route is
+    /// dated alike; `/v1/images/generations` still answers its plain `503`
+    /// (a hint at most, no `x-should-retry`) while it is dry.
     pub dry: bool,
     /// When a dry pool's capacity returns (RFC 3339 UTC, rounded up to the
     /// second, as the dry-pool `503` names it); `null` unless `dry`.
@@ -870,9 +871,7 @@ pub fn capabilities(state: &ProxyState, caller: Option<&CallerIdentity>) -> Capa
             ag_scoped.extend(facts.antigravity_accounts.iter().cloned());
         }
         let report = route_test_summary(state, &cfg, &m.model);
-        let dry_until = (!m.image_generation)
-            .then(|| route_dry_until(state, &cfg, &report))
-            .flatten();
+        let dry_until = route_dry_until(state, &cfg, &report, sub_refused);
         let (http_tools_supported, wires, recommended_harnesses) = classify(m, &facts);
         let (efforts, default_effort) = route_efforts_at(state, &cfg, m, config_rev);
         let (speeds, default_speed) = if m.image_generation {

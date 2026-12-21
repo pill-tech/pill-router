@@ -2572,6 +2572,53 @@ async fn the_listings_are_not_dry_when_a_target_is_unknown_or_ready() {
     assert_eq!(m["available"], true, "{m}");
 }
 
+/// 12a'''. The listings match the 503 on an API route the pool refuses
+///         (no lock, an open breaker): with a 600 s breaker both name its
+///         end and every chat dialect's every-target-failed 503 says not
+///         to retry; 300 s before that end, and with a 60 s breaker, both
+///         say not dry and the 503 gives the hint.
+#[tokio::test]
+async fn the_listings_match_the_503_on_a_pool_refused_api_route() {
+    for cooldown in [600, 60] {
+        let extra =
+            format!("[api_providers.breaker]\nfailure_threshold = 1\ncooldown_secs = {cooldown}");
+        let (h, clock) = api_env(&[("p", UNREACHABLE, &extra)]);
+        let cfg = h.state.config.current();
+        h.state
+            .pool
+            .record_failure(cfg.api_provider("p").unwrap(), MODEL);
+        let end = h.state.pool.breaker_open_until("p", MODEL).unwrap();
+        if cooldown == 60 {
+            assert_eq!(listed_dry(&h).await, (false, None));
+            let (st, hd, body) = ask(&h).await;
+            assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+            assert_eq!(should_retry(&hd), None, "{body}");
+            assert_eq!(hint(&hd), Some((60, 60_000)), "{body}");
+            continue;
+        }
+        let want = named_time(end);
+        assert_eq!(listed_dry(&h).await, (true, Some(want.clone())));
+        for (path, body) in chat_requests(MODEL) {
+            // No API provider here takes compaction: its 503 has no time.
+            if path == "/v1/responses/compact" {
+                continue;
+            }
+            assert_eq!(
+                told_until(&h, path, body).await.as_deref(),
+                Some(want.as_str()),
+                "{path}"
+            );
+        }
+        // Exactly 300 s before the breaker ends: not dry, and a hint.
+        clock.advance(end - h.router.now() - secs(300));
+        assert_eq!(listed_dry(&h).await, (false, None));
+        let (st, hd, body) = ask(&h).await;
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert_eq!(should_retry(&hd), None, "{body}");
+        assert_eq!(hint(&hd), Some((300, 300_000)), "{body}");
+    }
+}
+
 /// 12b. The pool runs dry during the request (the only account answers out
 ///      of quota until 20 minutes out): on every chat dialect but
 ///      compaction (no Claude Code account takes it), the every-target-

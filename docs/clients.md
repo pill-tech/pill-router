@@ -105,8 +105,11 @@ The same state is on the model listings, so a gateway or hub need not send a req
 `dry` is true exactly when a plain chat request to the model would get the dry-pool `503` above,
 and `available_at` is the time that `503` names. Otherwise `dry` is false and `available_at` is
 `null`: something can serve now, a target may be back at any moment, nothing comes back by itself,
-or the first one is back within 5 minutes (follow `Retry-After` then). Image generation models are
-never `dry`. While a model is `dry`, hold new turns for it and park running ones until
+the first one is back within 5 minutes (follow `Retry-After` then), or the request would get
+another answer (an upstream out of credit, or subscriptions refused). Image generation models are
+`dry` the same way; `/v1/images/generations` itself keeps its plain `503` (a `Retry-After` at
+most, never `x-should-retry: false`) while they are. While a model is `dry`, hold new turns for it
+and park running ones until
 `available_at` rather than retrying every minute, then try again (capacity can come back sooner,
 so a gateway may also re-read the listing).
 
