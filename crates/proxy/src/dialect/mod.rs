@@ -2025,7 +2025,6 @@ pub(crate) fn thinking_budget(t: &Value) -> Option<u64> {
     adaptive_only(t).then_some(6_000)
 }
 
-/// Canonical tool_choice is Anthropic-shaped: `{type: auto|any|tool|none, name?}`.
 /// The name an OpenAI function `tool_choice` object gives its tool, in the
 /// order [`tool_choice_from_openai`] reads it: `function.name` (the chat
 /// shape) first, else a top-level `name` (the Responses shape). Any JSON
@@ -2037,6 +2036,7 @@ pub(crate) fn openai_choice_name(choice: &Value) -> Option<&Value> {
         .or_else(|| choice.get("name"))
 }
 
+/// Canonical tool_choice is Anthropic-shaped: `{type: auto|any|tool|none, name?}`.
 pub(crate) fn tool_choice_from_openai(v: &Value) -> Value {
     match v {
         Value::String(s) => match s.as_str() {

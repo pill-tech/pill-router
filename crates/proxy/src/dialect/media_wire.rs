@@ -3256,9 +3256,11 @@ target = { kind = "subscription_pool", provider = "antigravity" }
     /// allow-list: only an object whose `type` is missing, null or
     /// `function` and whose `function` is an object with a string `name`
     /// has one), a `tool_choice` with none (only null, `auto`, `none`,
-    /// `required` and `{"type": "function", "function": {"name": <string>}}`
-    /// have one), a `tools` that is neither an array nor null, the legacy
-    /// `functions` (but `[]`) and `function_call` (but `auto` and `none`),
+    /// `required`, and a function choice whose name the parser reads is a
+    /// string, `{"type": "function", "function": {"name": <string>}}` or
+    /// `{"type": "function", "name": <string>}`, have one), a `tools` that
+    /// is neither an array nor null, the legacy `functions` (but `[]`) and
+    /// `function_call` (but `auto` and `none`),
     /// and a `web_search_options` mark [`MediaShape::wire_tools`]: neither
     /// passthrough only nor state, but media. Before, the parse dropped
     /// them all, so a translation served the request without them.
