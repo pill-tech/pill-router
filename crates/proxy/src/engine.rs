@@ -43,9 +43,10 @@ use crate::dialect::{self, Decoder, MediaShape, gemini};
 use crate::media;
 use crate::oauth::{
     CODEX_TURN_STATE_HEADER, CodexClientHeaders, CodexRoute, UnifiedRateLimit,
-    codex_client_headers, codex_session_headers, infer_scoped_weekly_rejection,
-    is_anthropic_terse_oauth_429, mark_scoped_weekly_exhausted, normalize_oauth_body,
-    oauth_dialect, oauth_target, parse_codex_headers, parse_unified_headers, valid_turn_state,
+    codex_client_headers, codex_session_headers, codex_turn_identity_headers,
+    infer_scoped_weekly_rejection, is_anthropic_terse_oauth_429, mark_scoped_weekly_exhausted,
+    normalize_oauth_body, oauth_dialect, oauth_target, parse_codex_headers, parse_unified_headers,
+    valid_turn_state,
 };
 use crate::pool::{
     Admission, CREDIT_EXHAUSTED_BASE_COOLDOWN_SECS, CREDIT_EXHAUSTED_MAX_COOLDOWN_SECS,
@@ -3260,9 +3261,10 @@ struct Engine<'a> {
     /// Why the session's sticky target failed during this request.
     sticky_fail: Option<RouteSwitchReason>,
     /// The `x-codex-turn-state` the current Codex HTTP OAuth turn's upstream
-    /// returned (valid and bounded), for [`Self::client_turn_state`]. Reset
-    /// at every attempt and every send.
-    turn_state: Option<String>,
+    /// returned (valid and bounded), with the id of the account whose send
+    /// got it, for [`Self::client_turn_state`]. Reset at every attempt and
+    /// every send.
+    turn_state: Option<(String, String)>,
     /// The [`ConfigStore::revision`] read just before `cfg` was snapshotted:
     /// what this request's learned effort clamps are recorded under.
     config_rev: u64,
@@ -3371,11 +3373,18 @@ impl<'a> Engine<'a> {
     /// account on `/responses` or `/responses/compact` answering a
     /// Responses or compaction client; never for an API provider, a harness
     /// or any other client dialect.
+    ///
+    /// The committing target must be the very HTTP OAuth send that got the
+    /// token: the same account, over HTTP (a harness target has no upstream
+    /// dialect).
     fn client_turn_state(&mut self, t: &Target<'_>) -> Option<HeaderValue> {
-        let token = self.turn_state.take()?;
-        let acct = t
-            .account
-            .filter(|a| a.provider == SubscriptionProvider::Codex && t.api.is_none())?;
+        let (issuer, token) = self.turn_state.take()?;
+        let acct = t.account.filter(|a| {
+            a.provider == SubscriptionProvider::Codex
+                && t.api.is_none()
+                && t.upstream_dialect.is_some()
+                && a.id == issuer
+        })?;
         if self.transport_fallback
             || !matches!(self.ctx.endpoint, Endpoint::Responses | Endpoint::Compact)
             || !valid_turn_state(&token)
@@ -5503,8 +5512,10 @@ impl<'a> Engine<'a> {
             // An explicit allow-list, never a passthrough of the client's
             // headers. The turn-state goes only to the account that issued it.
             if codex_turn {
-                t.headers
-                    .extend(codex_client_headers(&ctx.client_headers, &self.cfg.pollers));
+                t.headers.extend(codex_turn_identity_headers(
+                    &ctx.client_headers,
+                    &self.cfg.pollers,
+                ));
                 t.headers.extend(codex_session_headers(&ctx.client_headers));
                 if let Some(ts) = &ctx.client_headers.turn_state
                     && state
@@ -5618,7 +5629,7 @@ impl<'a> Engine<'a> {
                     .get(CODEX_TURN_STATE_HEADER)
                     .and_then(|v| v.to_str().ok())
                     .filter(|v| valid_turn_state(v))
-                    .map(str::to_string),
+                    .map(|v| (acct.id.clone(), v.to_string())),
                 _ => None,
             };
             // Provider usage headers update the quota graph (monotonic per

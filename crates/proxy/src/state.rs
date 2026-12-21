@@ -479,11 +479,13 @@ pub const TURN_STATE_MEMO_MAX: usize = 4096;
 /// account (a token is an upstream shard hint for that account alone).
 ///
 /// Only SHA-256 digests of tokens are held, in memory: never persisted,
-/// logged, or written to SQLite or a ledger. Entries expire after
-/// [`TURN_STATE_MEMO_TTL_SECS`]; past [`TURN_STATE_MEMO_MAX`] the oldest goes.
+/// logged, or written to SQLite or a ledger. An entry expires
+/// [`TURN_STATE_MEMO_TTL_SECS`] after its last use (recorded, or looked up
+/// live), so a long turn that keeps echoing its token keeps it; past
+/// [`TURN_STATE_MEMO_MAX`] the least recently used goes.
 #[derive(Default)]
 pub struct TurnStateMemo {
-    /// Token digest -> (issuing account id, when it was recorded).
+    /// Token digest -> (issuing account id, when it was last used).
     entries: parking_lot::Mutex<HashMap<String, (String, DateTime<Utc>)>>,
 }
 
@@ -508,12 +510,14 @@ impl TurnStateMemo {
     }
 
     /// The account that issued `token`, if it is remembered and live at
-    /// `now` (an expired entry is dropped).
+    /// `now`. A live hit counts as a use: its TTL starts again at `now`
+    /// (sliding). An expired entry is dropped.
     pub fn issuer(&self, token: &str, now: DateTime<Utc>) -> Option<String> {
         let key = pill_router_core::storage::hash_token(token);
         let mut g = self.entries.lock();
-        match g.get(&key) {
+        match g.get_mut(&key) {
             Some((acct, at)) if now - *at < ChronoDuration::seconds(TURN_STATE_MEMO_TTL_SECS) => {
+                *at = (*at).max(now);
                 Some(acct.clone())
             }
             Some(_) => {
@@ -961,8 +965,21 @@ mod tests {
         // Only the digest is held, never the token.
         assert!(!m.entries.lock().contains_key("tok-a"));
         let ttl = ChronoDuration::seconds(TURN_STATE_MEMO_TTL_SECS);
-        assert!(m.issued_by("tok-a", "a", t0() + ttl - ChronoDuration::seconds(1)));
+        // Idle for the whole TTL: expired and dropped.
         assert!(!m.issued_by("tok-a", "a", t0() + ttl));
+        assert!(m.is_empty());
+        // Sliding: an echo every 10 minutes keeps it live well past 30.
+        m.record("tok-s", "a", t0());
+        let ten = ChronoDuration::minutes(10);
+        for i in 1..=9 {
+            assert!(m.issued_by("tok-s", "a", t0() + ten * i), "echo {i}");
+        }
+        let last = t0() + ten * 9;
+        assert!(m.issued_by("tok-s", "a", last + ttl - ChronoDuration::seconds(1)));
+        let last = last + ttl - ChronoDuration::seconds(1);
+        // A lookup for the wrong account still counts as live, never as its issuer.
+        assert!(!m.issued_by("tok-s", "b", last));
+        assert!(!m.issued_by("tok-s", "a", last + ttl + ChronoDuration::seconds(1)));
         assert!(m.is_empty());
         for i in 0..TURN_STATE_MEMO_MAX {
             m.record(

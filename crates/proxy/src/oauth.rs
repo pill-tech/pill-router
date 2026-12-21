@@ -36,11 +36,29 @@ pub fn http_oauth_allowed(account: &AccountConfig) -> Result<(), CoreError> {
 }
 
 /// A ready-to-send OAuth upstream request.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct OAuthTarget {
     pub url: String,
     pub dialect: ApiDialect,
     pub headers: Vec<(String, String)>,
+}
+
+/// Header names only: the values hold the bearer token and client tokens.
+impl std::fmt::Debug for OAuthTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OAuthTarget")
+            .field("url", &self.url)
+            .field("dialect", &self.dialect)
+            .field(
+                "headers",
+                &self
+                    .headers
+                    .iter()
+                    .map(|(k, _)| k.as_str())
+                    .collect::<Vec<_>>(),
+            )
+            .finish()
+    }
 }
 
 /// Which Codex OAuth endpoint (under `/backend-api/codex`) a request goes to.
@@ -116,7 +134,13 @@ impl std::fmt::Debug for CodexClientHeaders {
             .field("originator", &self.originator)
             .field("version", &self.version)
             .field("user_agent", &self.user_agent)
-            .field("session", &self.session)
+            .field(
+                "session",
+                &self
+                    .session
+                    .each_ref()
+                    .map(|v| v.as_ref().map(|_| "<redacted>")),
+            )
             .field(
                 "turn_state",
                 &self.turn_state.as_ref().map(|_| "<redacted>"),
@@ -196,6 +220,23 @@ pub fn codex_client_headers(
         ("version".into(), version),
         ("user-agent".into(), user_agent),
     ]
+}
+
+/// `originator`, `version` and `user-agent` for a Codex turn
+/// (`/responses`, `/responses/compact`), as one consistent identity: the
+/// client's own (each missing one filled as [`codex_client_headers`] does)
+/// only when it sent an `originator` (Codex always does), else all three
+/// defaults. A client's own `user-agent` never rides beside the default
+/// `originator`. Web search keeps [`codex_client_headers`] as it is.
+pub fn codex_turn_identity_headers(
+    client: &CodexClientHeaders,
+    pollers: &PollerConfig,
+) -> Vec<(String, String)> {
+    if client.originator.is_some() {
+        codex_client_headers(client, pollers)
+    } else {
+        codex_client_headers(&CodexClientHeaders::default(), pollers)
+    }
 }
 
 /// The upstream dialect an HTTP OAuth account speaks: it hangs on the

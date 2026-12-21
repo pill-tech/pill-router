@@ -6,14 +6,22 @@
 
 mod common;
 
+use async_trait::async_trait;
 use axum::Router;
 use axum::body::Bytes;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use axum::routing::post;
+use chrono::{Duration, Utc};
 use common::*;
+use futures::StreamExt;
 use pill_router_core::routing::{LockKind, account_key, extract_session_key};
-use pill_router_core::{OAuthCredential, SubscriptionProvider};
+use pill_router_core::{
+    AccountConfig, ManualClock, OAuthCredential, SharedClock, SubscriptionProvider,
+};
+use pill_router_proxy::{
+    CanonicalRequest, CanonicalStream, ExecContext, ExecError, StreamEvent, SubscriptionBackend,
+};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -74,6 +82,8 @@ struct Behavior {
     status: u16,
     /// The `x-codex-turn-state` it issues, if any.
     turn_state: Option<String>,
+    /// A 200 body sent instead of the normal reply.
+    body: Option<String>,
 }
 
 /// One Codex backend serving every account, told apart by
@@ -92,6 +102,19 @@ impl Codex {
             Behavior {
                 status,
                 turn_state: turn_state.map(str::to_string),
+                body: None,
+            },
+        );
+    }
+
+    /// A 200 carrying `turn_state` whose body is `body` (e.g. not an API reply).
+    fn set_body(&self, account_ref: &str, turn_state: &str, body: &str) {
+        self.behaviors.lock().unwrap().insert(
+            account_ref.to_string(),
+            Behavior {
+                status: 200,
+                turn_state: Some(turn_state.to_string()),
+                body: Some(body.to_string()),
             },
         );
     }
@@ -111,6 +134,7 @@ impl Codex {
             .unwrap_or(Behavior {
                 status: 200,
                 turn_state: Some(format!("ts-{account}")),
+                body: None,
             });
         let mut resp = if b.status != 200 {
             let mut r = json_resp(
@@ -119,6 +143,8 @@ impl Codex {
             );
             r.headers_mut().insert("retry-after", "60".parse().unwrap());
             r
+        } else if let Some(body) = b.body {
+            chunked(vec![body], Some("text/html"))
         } else if compact {
             chunked(vec![COMPACT_REPLY.to_string()], Some("application/json"))
         } else {
@@ -179,13 +205,19 @@ fn add_codex_account(h: &Harness, id: &str) {
 
 /// Codex HTTP OAuth accounts `ids`, in priority order.
 fn codex_harness(base: &str, ids: &[&str]) -> Harness {
+    codex_harness_with(base, ids, "", HarnessOpts::default())
+}
+
+/// [`codex_harness`], then `extra` TOML (more accounts), with `opts`.
+fn codex_harness_with(base: &str, ids: &[&str], extra: &str, opts: HarnessOpts) -> Harness {
     let mut toml = format!("[pollers]\nopenai_base_url = \"{base}\"\n");
     for (i, id) in ids.iter().enumerate() {
         toml.push_str(&format!(
             "[[accounts]]\nid = \"{id}\"\nprovider = \"codex\"\nhttp_oauth_enabled = true\npriority = {i}\n"
         ));
     }
-    let h = Harness::new(&toml);
+    toml.push_str(extra);
+    let h = Harness::with(&toml, opts);
     for id in ids {
         add_codex_account(&h, id);
     }
@@ -418,6 +450,10 @@ async fn a_chat_client_on_codex_never_sees_or_sends_turn_state() {
         ] {
             assert!(sent.get(k).is_none(), "{k} (stream={stream})");
         }
+        // A chat client's own identity is never read: always the defaults.
+        assert_eq!(header(&sent, "originator"), Some("codex_cli_rs"));
+        assert_eq!(header(&sent, "version"), Some("0.179.0"));
+        assert_eq!(header(&sent, "user-agent"), Some("codex_cli_rs/0.179.0"));
     }
 }
 
@@ -579,4 +615,164 @@ async fn web_search_forwards_no_session_or_turn_state() {
     ] {
         assert!(sent.get(k).is_none(), "{k}");
     }
+}
+
+// F4: one consistent identity on a Codex turn.
+#[tokio::test]
+async fn a_responses_client_without_originator_gets_the_whole_default_identity() {
+    let up = Codex::default();
+    let h = codex_harness(&up.spawn().await, &["a"]);
+    // A user-agent alone (an SDK client) never rides beside the default originator.
+    let (st, _, _) = h
+        .post_with(
+            "/v1/responses",
+            responses_req(true),
+            &[("user-agent", "OpenAI/Python 1.55.0"), ("version", "9.9.9")],
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let sent = up.rec.last_headers();
+    assert_eq!(header(&sent, "originator"), Some("codex_cli_rs"));
+    assert_eq!(header(&sent, "version"), Some("0.179.0"));
+    assert_eq!(header(&sent, "user-agent"), Some("codex_cli_rs/0.179.0"));
+    // With an originator the client's own values win; a missing one is filled.
+    let (st, _, _) = h
+        .post_with(
+            "/v1/responses",
+            responses_req(true),
+            &[("originator", "codex_exec"), ("version", "0.180.1")],
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    let sent = up.rec.last_headers();
+    assert_eq!(header(&sent, "originator"), Some("codex_exec"));
+    assert_eq!(header(&sent, "version"), Some("0.180.1"));
+    assert_eq!(header(&sent, "user-agent"), Some("codex_cli_rs/0.180.1"));
+}
+
+// F1: the turn-state TTL slides with use.
+#[tokio::test]
+async fn a_long_turn_keeps_its_turn_state_while_it_echoes_it() {
+    let up = Codex::default();
+    up.set("org-a", 200, Some("TS"));
+    let clock = Arc::new(ManualClock::new(Utc::now()));
+    let h = codex_harness_with(
+        &up.spawn().await,
+        &["a"],
+        "",
+        HarnessOpts {
+            clock: Some(clock.clone() as SharedClock),
+            ..Default::default()
+        },
+    );
+    let (st, resp, _) = h
+        .post_with("/v1/responses", responses_req(true), CLIENT_ALLOWED)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(header(&resp, TURN), Some("TS"));
+    // Codex sends the token on a turn's first reply only, then the client
+    // replays it on every request of the turn.
+    up.set("org-a", 200, None);
+    let mut echo = CLIENT_ALLOWED.to_vec();
+    echo.push((TURN, "TS"));
+    for i in 1..=6 {
+        clock.advance(Duration::minutes(10));
+        let (st, _, _) = h
+            .post_with("/v1/responses", responses_req(true), &echo)
+            .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(
+            header(&up.rec.last_headers(), TURN),
+            Some("TS"),
+            "echo after {} minutes",
+            i * 10
+        );
+    }
+    // Idle for the whole TTL: forgotten, so stripped.
+    clock.advance(Duration::minutes(30));
+    let (st, _, _) = h
+        .post_with("/v1/responses", responses_req(true), &echo)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(up.rec.last_headers().get(TURN).is_none());
+}
+
+/// A harness that streams a short text reply for any account.
+struct TextHarness;
+
+#[async_trait]
+impl SubscriptionBackend for TextHarness {
+    async fn execute(
+        &self,
+        _account: &AccountConfig,
+        _req: &CanonicalRequest,
+        _ctx: &ExecContext,
+    ) -> Result<CanonicalStream, ExecError> {
+        let evs: Vec<Result<StreamEvent, ExecError>> = vec![
+            Ok(StreamEvent::MessageStart {
+                id: None,
+                model: None,
+            }),
+            Ok(StreamEvent::TextDelta {
+                text: "from the harness".into(),
+            }),
+            Ok(StreamEvent::Usage {
+                usage: pill_router_proxy::Usage {
+                    input_tokens: 4,
+                    output_tokens: 3,
+                    ..Default::default()
+                },
+            }),
+            Ok(StreamEvent::Stop {
+                reason: "end_turn".into(),
+            }),
+        ];
+        Ok(futures::stream::iter(evs).boxed())
+    }
+}
+
+// F2: a token is returned only through the HTTP send that got it.
+#[tokio::test]
+async fn a_token_from_a_send_that_failed_before_commit_never_reaches_a_harness_reply() {
+    let up = Codex::default();
+    // `a` answers 200 with a token, but its body is no API reply: it fails
+    // before commit and the request moves to `hx`, a Codex account served
+    // by the harness (no HTTP send of its own).
+    up.set_body("org-a", "TA", "<html>sign in</html>");
+    let h = codex_harness_with(
+        &up.spawn().await,
+        &["a"],
+        "[[accounts]]\nid = \"hx\"\nprovider = \"codex\"\npriority = 5\n",
+        HarnessOpts {
+            backend: Some(Arc::new(TextHarness)),
+            ..Default::default()
+        },
+    );
+    let (st, resp, body) = h
+        .post_with("/v1/responses", responses_req(true), CLIENT_ALLOWED)
+        .await;
+    assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    assert!(
+        String::from_utf8_lossy(&body).contains("from the harness"),
+        "served by the harness"
+    );
+    assert!(up.accounts().iter().all(|a| a == "org-a"), "a was tried");
+    assert!(!up.accounts().is_empty());
+    assert!(
+        resp.get(TURN).is_none(),
+        "a's token never reaches the client"
+    );
+    // TA was never handed out: an echo of it to `a` is stripped.
+    h.router.locks().clear(&account_key("a"));
+    h.router.clear_account_model_locks("a");
+    lock(&h, "hx");
+    up.set("org-a", 200, None);
+    let mut echo = CLIENT_ALLOWED.to_vec();
+    echo.push((TURN, "TA"));
+    let (st, _, _) = h
+        .post_with("/v1/responses", responses_req(true), &echo)
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(up.accounts().last().map(String::as_str), Some("org-a"));
+    assert!(up.rec.last_headers().get(TURN).is_none());
 }
