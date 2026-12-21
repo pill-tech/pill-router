@@ -2094,7 +2094,7 @@ impl Assembled {
             StreamEvent::Usage { usage } => self.usage.merge(usage),
             StreamEvent::Stop { reason } => self.stop = Some(reason.clone()),
             StreamEvent::Error { kind, message } => self.error = Some((*kind, message.clone())),
-            StreamEvent::Progress => {}
+            StreamEvent::Progress | StreamEvent::Keepalive => {}
         }
     }
 
@@ -2423,6 +2423,90 @@ mod tests {
         // The default interval: a quick think sends none.
         check(&run(writer_for(ApiDialect::OpenaiChat, "m")), false);
         check(&run(writer_for(ApiDialect::OpenaiResponses, "m")), false);
+    }
+
+    /// A `Keepalive` is written exactly as `Progress` on every client wire:
+    /// at each point of a stream, both give the same bytes from the same
+    /// writer (a keepalive comment on Chat / Responses when quiet, nothing on
+    /// Anthropic, and a signed thinking block left open).
+    #[test]
+    fn keepalives_are_written_exactly_as_progress() {
+        use std::time::Duration;
+        let stream = [
+            StreamEvent::MessageStart {
+                id: Some("m1".into()),
+                model: None,
+            },
+            StreamEvent::Progress,
+            StreamEvent::ThinkingDelta { text: "".into() },
+            StreamEvent::Progress,
+            StreamEvent::SignatureDelta {
+                signature: "s1".into(),
+            },
+            StreamEvent::Progress,
+            StreamEvent::SignatureDelta {
+                signature: "s2".into(),
+            },
+            StreamEvent::Progress,
+            StreamEvent::TextDelta { text: "ok".into() },
+            StreamEvent::Progress,
+            StreamEvent::Stop {
+                reason: "end_turn".into(),
+            },
+        ];
+        let check = |name: &str, mut w: Box<dyn Writer>| {
+            let mut all = Vec::new();
+            for ev in &stream {
+                if matches!(ev, StreamEvent::Progress) {
+                    let k = w.write(&StreamEvent::Keepalive);
+                    let p = w.write(&StreamEvent::Progress);
+                    assert_eq!(k, p, "{name}");
+                    all.extend(k);
+                    all.extend(p);
+                } else {
+                    all.extend(w.write(ev));
+                }
+            }
+            all.extend(w.finish());
+            let text: String = all.iter().map(|b| String::from_utf8_lossy(b)).collect();
+            assert!(text.contains("ok"), "{name}: {text}");
+            text
+        };
+        let zero = Duration::ZERO;
+        for (name, w) in [
+            (
+                "chat",
+                Box::new(openai_chat::ChatWriter::new("m").with_keepalive_every(zero))
+                    as Box<dyn Writer>,
+            ),
+            (
+                "responses",
+                Box::new(openai_responses::ResponsesWriter::new("m").with_keepalive_every(zero)),
+            ),
+            ("chat-default", writer_for(ApiDialect::OpenaiChat, "m")),
+            (
+                "responses-default",
+                writer_for(ApiDialect::OpenaiResponses, "m"),
+            ),
+        ] {
+            check(name, w);
+        }
+        // Anthropic: nothing written for either, and the signed thinking
+        // block stays one block (a keepalive never closes it).
+        let text = check(
+            "anthropic",
+            writer_for_producer(
+                ApiDialect::AnthropicMessages,
+                "m",
+                pill_router_core::ModelFamily::Claude,
+            ),
+        );
+        assert_eq!(text.matches("\"signature_delta\"").count(), 2, "{text}");
+        assert_eq!(
+            text.matches("event: content_block_stop").count(),
+            2,
+            "{text}"
+        );
     }
 
     fn check_unusable_stop(r: &str) {

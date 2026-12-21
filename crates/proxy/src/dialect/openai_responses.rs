@@ -1409,7 +1409,7 @@ impl Writer for ResponsesWriter {
             }
             StreamEvent::Usage { .. } | StreamEvent::Stop { .. } => {}
             // Upstream still working (a silent think): keep the stream alive.
-            StreamEvent::Progress => self.keepalive.on_progress(&mut out),
+            StreamEvent::Progress | StreamEvent::Keepalive => self.keepalive.on_progress(&mut out),
             StreamEvent::Error { kind, message } => {
                 let code = super::in_band_error_type(*kind, "upstream_error");
                 out.push(self.ev("error", json!({"code": code, "message": message})));
