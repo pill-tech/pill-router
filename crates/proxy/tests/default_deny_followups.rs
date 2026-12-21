@@ -9,7 +9,7 @@
 
 use pill_router_core::ApiDialect;
 use pill_router_proxy::canonical::{CanonMessage, CanonicalRequest, ContentPart, Role};
-use pill_router_proxy::dialect::{MediaShape, build_request, scan_media};
+use pill_router_proxy::dialect::{MediaShape, build_request, parse_request, scan_media};
 use serde_json::{Value, json};
 
 const A: ApiDialect = ApiDialect::AnthropicMessages;
@@ -225,6 +225,36 @@ fn guard_anthropic_whitespace_and_user_empty_text_are_sent() {
         msgs[2],
         json!({"role": "user", "content": [{"type": "text", "text": ""}]})
     );
+}
+
+/// F3 with a tool-result image: an Anthropic client's assistant turn of
+/// only empty text between the results that answer one turn's calls is
+/// dropped, so the lifted image waits past it and follows both results.
+/// Before, the image was placed before that turn, which was sent as an
+/// empty text block.
+#[test]
+fn a_tool_result_image_waits_past_an_empty_text_assistant_turn() {
+    let call = |id: &str| json!({"type": "tool_use", "id": id, "name": "f", "input": {}});
+    let image = json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="}});
+    for empty in [json!([{"type": "text", "text": ""}]), json!("")] {
+        let body = json!({"model": "m", "max_tokens": 10, "messages": [
+            {"role": "user", "content": "q"},
+            {"role": "assistant", "content": [call("t1"), call("t2")]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": [image.clone()]}]},
+            {"role": "assistant", "content": empty},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t2", "content": "ok"}]}
+        ]});
+        let req = parse_request(A, &body).unwrap();
+        let built = build_request(A, &req, "up").unwrap();
+        // The user turns after the calls, as Anthropic joins them.
+        let after: Vec<&str> = sent(&built)[2..]
+            .iter()
+            .inspect(|m| assert_eq!(m["role"], "user", "{built}"))
+            .flat_map(|m| m["content"].as_array().unwrap())
+            .map(|b| b["type"].as_str().unwrap())
+            .collect();
+        assert_eq!(after, ["tool_result", "tool_result", "image"], "{built}");
+    }
 }
 
 // ---------------------------------------------------------------- F4
