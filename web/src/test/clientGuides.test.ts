@@ -6,6 +6,7 @@ import {
   MCP_TOKEN_PLACEHOLDER,
   NODE_PLACEHOLDER,
   OPEN_KEY,
+  TIMEOUT_NOTE,
   TOOLS_NOTE,
   buildGuide,
   buildGuides,
@@ -369,6 +370,8 @@ describe("Other", () => {
     const http = snippet(g, "other-http")
     for (const p of ["/v1/responses", "/v1/chat/completions", "/v1/messages"]) expect(http).toContain(`${ORIGIN}${p}`)
     expect(http).toContain("Authorization: Bearer <api-key>")
+    expect(group(g, "HTTP")!.note).toBe(TIMEOUT_NOTE)
+    expect(TIMEOUT_NOTE.join("")).toContain("504")
     expect(snippet(g, "other-acp")).toBe(`PILL_ROUTER_API_KEY='<api-key>' pill-router acp-stdio --url ${ORIGIN}`)
     expect(snippet(buildGuide("other", ctx()), "other-acp")).toBe(`pill-router acp-stdio --url ${ORIGIN}`)
     expect(JSON.parse(snippet(buildGuide("other", ctx()), "other-mcp"))).toEqual({ mcpServers: { "pill-router": { type: "http", url: `${ORIGIN}/mcp` } } })

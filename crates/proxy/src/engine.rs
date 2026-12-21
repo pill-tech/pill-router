@@ -10308,7 +10308,12 @@ mod tests {
         // its own: the guard above is what kept it from being polled.
         let later = tokio::time::Instant::now() + Duration::from_secs(5);
         match send(&state, url, &headers, b"{}".to_vec(), later).await {
-            Sent::Network(m) => assert_ne!(m, TIMEOUT_HEADERS, "{m}"),
+            Sent::Network(m) => {
+                assert_ne!(m, TIMEOUT_HEADERS, "{m}");
+                // reqwest rejects the header when it builds the request; if
+                // an upgrade stops doing so, this control proves nothing.
+                assert!(m.contains("builder"), "{m}");
+            }
             Sent::Ok(_) | Sent::Status(..) => panic!("the builder must fail"),
         }
     }

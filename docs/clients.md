@@ -71,11 +71,12 @@ a $0 spend cap counts as unavailable for good, like a disabled one. A real quota
 still locks the account and fails over. If no harness is set up, or the harness also fails, the
 usual lock and failover apply.
 
-**When no target can serve.** The router's own `503` on a chat endpoint says whether to retry. A
-target is an account or an API provider; the first row that applies wins:
+**When no target can serve.** The router's own `503` or `504` on a chat endpoint says whether to
+retry. A target is an account or an API provider; the first row that applies wins:
 
 | Pool state | Status | Headers | Message |
 | --- | --- | --- | --- |
+| Nothing reached the client within the request deadline (`[server] first_output_deadline_secs`, 540 s by default, `0` turns it off) | `504` | none | ``no output for `<model>` within <N>s; retry`` |
 | Nothing comes back by itself (every target disabled, resting, broken or signed out) | `503` | none | unchanged |
 | A target may be back at any moment (no known reset, or it failed without a lock) | `503` | none | unchanged |
 | The first target back within 5 minutes | `503` | `Retry-After`, `retry-after-ms` | unchanged |
@@ -87,6 +88,12 @@ and shows the message. To an Anthropic client (`/v1/messages`) this `503`'s erro
 `api_error`, not `overloaded_error`: Claude Code retries any `overloaded_error` whatever the header
 says, but stops on this one. Other clients with their own retry logic may still retry. Web search
 (`/v1/alpha/search`) keeps its retryable `503`.
+
+The `504` (error type `timeout_error`) is retryable: it carries no `Retry-After` and no
+`x-should-retry: false`, and names no account or provider. Once the deadline passes, the router
+tries no further target. When every target failed before then, the `503` rows above apply. A reply
+already under way is never cut. `/v1/images/generations` ends with the same `504`, but never cuts a
+generation already running.
 
 | Client | Models | MCP |
 | --- | --- | --- |

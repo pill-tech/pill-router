@@ -56,6 +56,9 @@ export const TOOLS_NOTE: NotePart[] = [
   " on a Claude Code or Codex account.",
 ]
 
+/** The router's `504` when no output reaches the client by the request deadline; clients without built-in retries should retry it. */
+export const TIMEOUT_NOTE: NotePart[] = ["When no reply starts in time, the router answers 504. Retry the request."]
+
 export const CLIENT_ORDER: ReadonlyArray<{ id: ClientId; name: string }> = [
   { id: "claude", name: "Claude" },
   { id: "codex", name: "Codex" },
@@ -437,7 +440,7 @@ function other(p: Parts): ClientGuide {
     id: "other",
     name: "Other",
     groups: [
-      { title: "HTTP", snippets: [{ id: "other-http", label: "HTTP endpoints", code: endpoints }] },
+      { title: "HTTP", snippets: [{ id: "other-http", label: "HTTP endpoints", code: endpoints }], note: TIMEOUT_NOTE },
       { title: "Editor agents", snippets: [{ id: "other-acp", label: "Editor agent command", code: acp }] },
       {
         title: "MCP",
