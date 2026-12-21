@@ -321,7 +321,7 @@ pub(crate) fn model_unsupported_everywhere(
 /// on this request, as in [`refusal_reasons`]. Each key appears once, at its
 /// first skip, even when it sits in several tiers.
 /// While any such target exists, a tools request the remaining candidates
-/// could not serve is a retryable `503`, not `client_tools_unsupported`.
+/// could not serve is a `503`, not `client_tools_unsupported`.
 fn tool_capable_skips<'a>(
     cfg: &RouterConfig,
     skipped: &'a [(String, String)],
@@ -767,7 +767,7 @@ fn target_takes_json_passthrough(cfg: &RouterConfig, key: &str) -> bool {
 /// over that some clock brings back. A passed-over target nothing will ever
 /// retry (disabled, resting, broken, model-refused, paused by a $0 cap) does
 /// not count, so such a route gets the 400. A capable target that is merely
-/// out for now still ends in the retryable 503.
+/// out for now still ends in the 503.
 fn route_can_search(state: &ProxyState, cfg: &RouterConfig, plan: &RoutePlan) -> bool {
     let skipped = plan
         .skipped_retry
@@ -6831,7 +6831,7 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
                 }
                 // Every account's plan recently refused this model (and
                 // nothing else is enabled): the same 400 as the refusal
-                // itself, never a retryable 503.
+                // itself, never a 503.
                 return model_unsupported_response(state, caller, client, &ctx.model, &reason);
             }
             // Media no passed-over target could ever take: the same 400 as
@@ -7617,7 +7617,7 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
     }
     // Every candidate was skipped for its media (or can never be admitted):
     // a 400 unless a target that could take them is merely out of service
-    // for now (passed over by the plan), which answers a retryable 503.
+    // for now (passed over by the plan), which answers a 503.
     if media_skips > 0 && media_skips + never_admitted == considered {
         if let Some(r) = media_unservable(
             state,
@@ -7892,47 +7892,140 @@ pub(crate) fn first_output_timeout_response(
 /// What stands in for a name cut out of a client message.
 const REDACTED_NAME: &str = "[redacted]";
 
+/// [`REDACTED_NAME`] in backticks, for a backtick-quoted name.
+const REDACTED_QUOTED: &str = "`[redacted]`";
+
+/// The longest email address there is (RFC 5321): the scan for one never
+/// reads further, so a long run of `.`, `+` or `@` stays linear.
+const MAX_EMAIL_LEN: usize = 254;
+
+/// The longest backtick-quoted span checked against the configured names.
+const MAX_QUOTED_NAME_LEN: usize = 256;
+
+/// Base-URL path segments that name no one (an API version, a dialect, an
+/// endpoint): a configured base-URL path made only of these is not a name.
+const GENERIC_PATH_SEGMENTS: &[&str] = &[
+    "v1",
+    "v1beta",
+    "v1alpha",
+    "v2",
+    "v3",
+    "v4",
+    "api",
+    "apis",
+    "openai",
+    "anthropic",
+    "beta",
+    "compat",
+    "compatible",
+    "compatible-mode",
+    "chat",
+    "completions",
+    "responses",
+    "messages",
+    "models",
+    "gemini",
+    "google",
+    "inference",
+];
+
+/// Prefixes of upstream account, project, user and request ids: one
+/// followed by at least [`MIN_UPSTREAM_ID_LEN`] letters and digits is an id.
+const UPSTREAM_ID_PREFIXES: &[&str] = &["org-", "proj_", "user_", "req_"];
+
+/// See [`UPSTREAM_ID_PREFIXES`].
+const MIN_UPSTREAM_ID_LEN: usize = 16;
+
+/// Prefixes of numeric upstream project ids (Google's).
+const NUMERIC_ID_PREFIXES: &[&str] = &["project_number:", "projects/"];
+
+/// Local directories an absolute path in a harness's error text starts in.
+const LOCAL_PATH_PREFIXES: &[&str] = &["/home/", "/Users/", "/root/", "/tmp/", "/var/"];
+
 /// The last error as the client reads it at the end of an every-target-
-/// failed `503`: credentials redacted ([`redact_credentials`]) and every
-/// name that tells which target failed cut out ([`redact_target_names`]).
-/// The error log keeps it whole.
+/// failed `503`: the upstream's own message out of its JSON envelope
+/// ([`extract_error_message`]), credentials redacted
+/// ([`redact_credentials`]), and every name or id that tells which target
+/// failed cut out ([`redact_target_names`]). The error log keeps it whole.
 fn client_last_error(cfg: &RouterConfig, requested: &str, canonical: &str, last: &str) -> String {
-    redact_target_names(cfg, requested, canonical, &redact_credentials(last))
+    let message = redact_credentials(&extract_error_message(last));
+    redact_target_names(cfg, requested, canonical, &message)
 }
 
-/// `text` with every name that tells which target failed replaced by
-/// [`REDACTED_NAME`]: any `acct:` or `api:` target key, an email address,
-/// and each name the config holds (account ids and labels, API provider
-/// ids, names, base URL hosts and upstream model ids, the routes' canonical
-/// model ids) plus `canonical`, the request's own. A name matches whole,
-/// ASCII case aside, never inside a longer word; one of a single character
-/// is left alone (it would cut every such word, and names nothing), and so
-/// is `requested`, the model the client asked for (the client knows it).
+/// `text` with every name and id that tells which target failed replaced
+/// by [`REDACTED_NAME`] ([`redact_names`] says where they match):
+/// - any `acct:` or `api:` target key, email address, upstream id
+///   ([`UPSTREAM_ID_PREFIXES`], [`NUMERIC_ID_PREFIXES`]) and absolute local
+///   path ([`LOCAL_PATH_PREFIXES`]);
+/// - each name the config holds ([`target_names`]), plus `canonical`, the
+///   request's own model id.
+///
+/// `requested`, the model the client asked for, is no name here, whatever
+/// else it is spelled like: the client sent it.
 fn redact_target_names(cfg: &RouterConfig, requested: &str, canonical: &str, text: &str) -> String {
-    let hosts: Vec<String> = cfg
-        .api_providers
-        .iter()
-        .filter_map(|p| Some(url::Url::parse(&p.base_url).ok()?.host_str()?.to_string()))
-        .collect();
-    let mut names: Vec<&str> = hosts.iter().map(String::as_str).collect();
-    for a in &cfg.accounts {
-        names.extend([a.id.as_str(), a.label.as_str()]);
-    }
-    for p in &cfg.api_providers {
-        names.extend([p.id.as_str(), p.name.as_str()]);
-        names.extend(p.model_aliases.values().map(String::as_str));
-    }
-    names.extend(cfg.models.iter().map(|m| m.model.as_str()));
-    names.push(canonical);
-    let mut names: Vec<&str> = names
-        .into_iter()
-        .map(str::trim)
-        .filter(|n| n.len() >= 2 && !n.eq_ignore_ascii_case(requested))
-        .collect();
-    // The longest first, so a name never leaves part of a longer one.
-    names.sort_unstable_by(|a, b| b.len().cmp(&a.len()).then(a.cmp(b)));
-    names.dedup();
+    let names = target_names(cfg, requested, canonical);
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
     redact_names(text, &names)
+}
+
+/// The names [`redact_target_names`] cuts: every account's id and label;
+/// every API provider's id, name and upstream model ids; every route's
+/// canonical model id and its tiers' harness model ids; `canonical`; the
+/// host of every API provider's base URL and of the quota pollers'
+/// Anthropic and OpenAI base URLs, and the path of each such base URL that
+/// holds a segment not in [`GENERIC_PATH_SEGMENTS`]. Trimmed, never empty,
+/// never `requested` (ASCII case aside), each once, the longest first (so a
+/// name never leaves part of a longer one).
+fn target_names(cfg: &RouterConfig, requested: &str, canonical: &str) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for a in &cfg.accounts {
+        names.extend([a.id.clone(), a.label.clone()]);
+    }
+    let mut base_urls: Vec<&str> = vec![
+        cfg.pollers.anthropic_base_url.as_str(),
+        cfg.pollers.openai_base_url.as_str(),
+    ];
+    for p in &cfg.api_providers {
+        names.extend([p.id.clone(), p.name.clone()]);
+        names.extend(p.model_aliases.values().cloned());
+        base_urls.push(&p.base_url);
+    }
+    for m in &cfg.models {
+        names.push(m.model.clone());
+        for t in &m.tiers {
+            if let TierTarget::SubscriptionPool {
+                harness_model: Some(h),
+                ..
+            } = &t.target
+            {
+                names.push(h.clone());
+            }
+        }
+    }
+    names.push(canonical.to_string());
+    for url in base_urls.iter().filter_map(|u| url::Url::parse(u).ok()) {
+        if let Some(host) = url.host_str() {
+            names.push(host.to_string());
+        }
+        let path = url.path().trim_end_matches('/');
+        let named = path.split('/').any(|seg| {
+            !seg.is_empty()
+                && !GENERIC_PATH_SEGMENTS
+                    .iter()
+                    .any(|g| g.eq_ignore_ascii_case(seg))
+        });
+        if named {
+            names.push(path.to_string());
+        }
+    }
+    let mut names: Vec<String> = names
+        .into_iter()
+        .map(|n| n.trim().to_string())
+        .filter(|n| !n.is_empty() && !n.eq_ignore_ascii_case(requested))
+        .collect();
+    names.sort_unstable_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    names.dedup();
+    names
 }
 
 /// A character inside a name: a name matches only where none is next to it.
@@ -7947,27 +8040,27 @@ fn starts_with_ignore_case(s: &str, prefix: &str) -> bool {
         && s.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
 }
 
-/// The core of [`redact_target_names`]: `names` sorted longest first.
+/// The core of [`redact_target_names`], over `names` sorted longest first.
+/// One left-to-right pass, linear in `text` (each rule reads a bounded
+/// span or consumes what it reads):
+/// - a backtick-quoted span that is exactly one of `names`, of any length,
+///   becomes `` `[redacted]` `` (the router's own texts quote ids so);
+/// - at a word start (no name character before it, [`name_char`]): a
+///   target key ([`target_key_len`]), an email address ([`email_len`]), an
+///   upstream id ([`upstream_id_len`]) or a local path ([`local_path_len`]);
+/// - anywhere else in prose, a name of two characters or more, matched
+///   whole (ASCII case aside): no name character may touch it on a side
+///   where the name itself starts or ends with one. A one-character name
+///   is cut only when quoted: in prose it would cut every such word.
 fn redact_names(text: &str, names: &[&str]) -> String {
+    let prose: Vec<&str> = names.iter().copied().filter(|n| n.len() >= 2).collect();
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
     let mut prev: Option<char> = None;
     while let Some(c) = text[i..].chars().next() {
-        let rest = &text[i..];
-        if prev.is_none_or(|p| !name_char(p))
-            && let Some(len) = target_key_len(rest)
-                .or_else(|| email_len(rest))
-                .or_else(|| {
-                    names
-                        .iter()
-                        .find(|n| {
-                            starts_with_ignore_case(rest, n)
-                                && rest[n.len()..].chars().next().is_none_or(|c| !name_char(c))
-                        })
-                        .map(|n| n.len())
-                })
-        {
-            out.push_str(REDACTED_NAME);
+        let hit = redaction_at(&text[i..], prev, names, &prose);
+        if let Some((len, with)) = hit {
+            out.push_str(with);
             i += len;
             prev = text[..i].chars().next_back();
             continue;
@@ -7977,6 +8070,63 @@ fn redact_names(text: &str, names: &[&str]) -> String {
         prev = Some(c);
     }
     out
+}
+
+/// What [`redact_names`] cuts at the start of `rest` (after `prev`): its
+/// length and what stands in for it.
+fn redaction_at(
+    rest: &str,
+    prev: Option<char>,
+    names: &[&str],
+    prose: &[&str],
+) -> Option<(usize, &'static str)> {
+    if let Some(len) = quoted_name_len(rest, names) {
+        return Some((len, REDACTED_QUOTED));
+    }
+    let word_start = prev.is_none_or(|p| !name_char(p));
+    let shaped = if word_start {
+        target_key_len(rest)
+            .or_else(|| email_len(rest))
+            .or_else(|| upstream_id_len(rest))
+            .or_else(|| {
+                if prev == Some('/') {
+                    None
+                } else {
+                    local_path_len(rest)
+                }
+            })
+    } else {
+        None
+    };
+    let len = shaped.or_else(|| {
+        prose
+            .iter()
+            .find(|n| {
+                (word_start || !n.starts_with(name_char))
+                    && starts_with_ignore_case(rest, n)
+                    && (!n.ends_with(name_char)
+                        || rest[n.len()..].chars().next().is_none_or(|c| !name_char(c)))
+            })
+            .map(|n| n.len())
+    })?;
+    Some((len, REDACTED_NAME))
+}
+
+/// The length of the backtick-quoted span `s` starts with (backticks
+/// included) when what it quotes is exactly one of `names`, ASCII case
+/// aside. Only [`MAX_QUOTED_NAME_LEN`] bytes are read.
+fn quoted_name_len(s: &str, names: &[&str]) -> Option<usize> {
+    let inner = s.strip_prefix('`')?;
+    let close = inner
+        .char_indices()
+        .take_while(|(at, _)| *at <= MAX_QUOTED_NAME_LEN)
+        .find(|(_, c)| *c == '`')?
+        .0;
+    let quoted = &inner[..close];
+    names
+        .iter()
+        .any(|n| n.eq_ignore_ascii_case(quoted))
+        .then_some(close + 2)
 }
 
 /// The length of the `acct:` or `api:` target key `s` starts with (its
@@ -7994,10 +8144,19 @@ fn target_key_len(s: &str) -> Option<usize> {
 }
 
 /// The length of the email address `s` starts with, if it starts with one.
+/// Reads at most [`MAX_EMAIL_LEN`] bytes (plus one, to see where it ends).
 fn email_len(s: &str) -> Option<usize> {
+    if !s.starts_with(name_char) {
+        return None;
+    }
     let end = s
-        .find(|c: char| !(name_char(c) || matches!(c, '.' | '+' | '@')))
-        .unwrap_or(s.len());
+        .char_indices()
+        .take_while(|(at, _)| *at <= MAX_EMAIL_LEN)
+        .find(|(_, c)| !(name_char(*c) || matches!(c, '.' | '+' | '@')))
+        .map_or(s.len(), |(at, _)| at);
+    if end > MAX_EMAIL_LEN {
+        return None;
+    }
     let word = s[..end].trim_end_matches('.');
     let (local, domain) = word.split_once('@')?;
     let ok = !local.is_empty()
@@ -8005,6 +8164,50 @@ fn email_len(s: &str) -> Option<usize> {
         && domain.split('.').count() >= 2
         && domain.split('.').all(|part| !part.is_empty());
     ok.then_some(word.len())
+}
+
+/// The length of the upstream id `s` starts with, if it starts with one:
+/// an [`UPSTREAM_ID_PREFIXES`] prefix and at least [`MIN_UPSTREAM_ID_LEN`]
+/// letters and digits (and the name characters that run on after them), or
+/// a [`NUMERIC_ID_PREFIXES`] prefix and digits. ASCII case aside.
+fn upstream_id_len(s: &str) -> Option<usize> {
+    if let Some(p) = UPSTREAM_ID_PREFIXES
+        .iter()
+        .find(|p| starts_with_ignore_case(s, p))
+    {
+        let after = &s[p.len()..];
+        let alnum = after
+            .find(|c: char| !c.is_ascii_alphanumeric())
+            .unwrap_or(after.len());
+        if alnum >= MIN_UPSTREAM_ID_LEN {
+            let tail = after[alnum..]
+                .find(|c: char| !name_char(c))
+                .unwrap_or(after.len() - alnum);
+            return Some(p.len() + alnum + tail);
+        }
+        return None;
+    }
+    let p = NUMERIC_ID_PREFIXES
+        .iter()
+        .find(|p| starts_with_ignore_case(s, p))?;
+    let after = &s[p.len()..];
+    let digits = after
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(after.len());
+    (digits > 0).then_some(p.len() + digits)
+}
+
+/// The length of the absolute local path `s` starts with
+/// ([`LOCAL_PATH_PREFIXES`]), up to whitespace, a quote or a bracket, less
+/// a trailing `.` or `:`.
+fn local_path_len(s: &str) -> Option<usize> {
+    LOCAL_PATH_PREFIXES
+        .iter()
+        .find(|p| starts_with_ignore_case(s, p))?;
+    let end = s
+        .find(|c: char| c.is_whitespace() || "`'\"()[]{}<>,;".contains(c))
+        .unwrap_or(s.len());
+    Some(s[..end].trim_end_matches(['.', ':']).len())
 }
 
 /// The retry time of the every-target-failed 503. A target that may serve
@@ -9852,32 +10055,49 @@ mod tests {
         assert_eq!(capacity_returns_at(tiny), "2026-12-20T21:00:16Z");
     }
 
-    #[test]
-    fn the_client_last_error_names_no_target() {
-        let cfg = RouterConfig::parse(
+    /// The config of the redaction tests: an account, a one-letter API
+    /// provider, a named relay with an aliased upstream model and an
+    /// account id in its base-URL path, and a harness model.
+    fn redaction_config() -> RouterConfig {
+        RouterConfig::parse(
             r#"
+            [pollers]
+            anthropic_base_url = "https://oauth-edge.example.org"
+
             [[accounts]]
             id = "work-max-2"
             provider = "claude_code"
             label = "Team Seat Nine"
 
             [[api_providers]]
+            id = "q"
+            dialect = "openai_chat"
+            base_url = "https://q.example.net/v1"
+
+            [[api_providers]]
             id = "gateway-east"
             name = "Acme Relay"
             dialect = "openai_chat"
-            base_url = "https://relay.internal.example:8443/v1"
+            base_url = "https://relay.internal.example:8443/v1/acct-7741/gw-9/openai"
             model_aliases = { "claude-opus-5-5" = "acme/opus-five" }
 
             [[models]]
             model = "claude-opus-5-5"
             aliases = ["opus"]
             [[models.tiers]]
-            target = { kind = "api_provider_pool", providers = ["gateway-east"] }
+            target = { kind = "subscription_pool", provider = "claude_code", harness_model = "opus-harness-x1" }
+            [[models.tiers]]
+            target = { kind = "api_provider_pool", providers = ["gateway-east", "q"] }
             "#,
         )
-        .unwrap();
+        .unwrap()
+    }
+
+    #[test]
+    fn the_client_last_error_names_no_target() {
+        let cfg = redaction_config();
         let shown = |last: &str| client_last_error(&cfg, "opus", "claude-opus-5-5", last);
-        // The router's own texts.
+        // The router's own texts, ids quoted at any length.
         assert_eq!(
             shown("acct:work-max-2 stayed locked past the wait budget"),
             "[redacted] stayed locked past the wait budget"
@@ -9885,6 +10105,14 @@ mod tests {
         assert_eq!(
             shown("provider `gateway-east` skipped: DAILY_SPEND_CAP"),
             "provider `[redacted]` skipped: DAILY_SPEND_CAP"
+        );
+        assert_eq!(
+            shown("provider `q` skipped: BREAKER_OPEN"),
+            "provider `[redacted]` skipped: BREAKER_OPEN"
+        );
+        assert_eq!(
+            shown("provider `q` does not support this endpoint"),
+            "provider `[redacted]` does not support this endpoint"
         );
         assert_eq!(
             shown("all keys of provider `gateway-east` refused: auth"),
@@ -9898,17 +10126,35 @@ mod tests {
         let raw = "Acme relay: model ACME/OPUS-FIVE (claude-opus-5-5) is overloaded for \
                    team seat nine <ops@corp.example.com> at relay.internal.example, \
                    key sk-abcdef1234567890; retry later";
-        let out = shown(raw);
         assert_eq!(
-            out,
+            shown(raw),
             "[redacted]: model [redacted] ([redacted]) is overloaded for [redacted] \
              <[redacted]> at [redacted], key [redacted] retry later"
         );
-        // The model the client asked for stays, and a name inside a longer
-        // word is no match; plain upstream words stay readable.
+        // The harness model, a poller's host, and a base-URL path echoed
+        // whole (a path of generic segments only, `/v1`, names no one).
+        assert_eq!(
+            shown("model opus-harness-x1 refused by oauth-edge.example.org"),
+            "model [redacted] refused by [redacted]"
+        );
+        assert_eq!(
+            shown(
+                "POST https://relay.internal.example:8443/v1/acct-7741/gw-9/openai/chat/completions \
+                 failed; see https://q.example.net/v1"
+            ),
+            "POST https://[redacted]:8443[redacted]/chat/completions failed; see \
+             https://[redacted]/v1"
+        );
+        // The model the client asked for stays, a name inside a longer word
+        // is no match, a one-letter name only counts quoted, and plain
+        // upstream words stay readable.
         assert_eq!(
             shown("opus is overloaded; work-max-20 and gateway-eastern are not ours"),
             "opus is overloaded; work-max-20 and gateway-eastern are not ours"
+        );
+        assert_eq!(
+            shown("q is not a queue; `qq` neither"),
+            "q is not a queue; `qq` neither"
         );
         assert_eq!(
             shown("API: rate limited (upstream 529)"),
@@ -9928,6 +10174,92 @@ mod tests {
             ),
             "claude-opus-5-5 busy"
         );
+    }
+
+    /// Upstream account, project, user and request ids, and local paths in
+    /// harness texts, are cut by their shape; a JSON error body shows only
+    /// its message.
+    #[test]
+    fn the_client_last_error_cuts_upstream_ids_and_local_paths() {
+        let cfg = redaction_config();
+        let shown = |last: &str| client_last_error(&cfg, "opus", "claude-opus-5-5", last);
+        // OpenAI: organization and project ids.
+        assert_eq!(
+            shown(
+                r#"{"error":{"message":"Rate limit reached for gpt-x in organization org-AbCdEf0123456789XyZ01234 on tokens per min (TPM): Limit 30000","type":"tokens","code":"rate_limit_exceeded"}}"#
+            ),
+            "Rate limit reached for gpt-x in organization [redacted] on tokens per min (TPM): \
+             Limit 30000"
+        );
+        assert_eq!(
+            shown("Project `proj_AbCdEf0123456789XyZ01234` does not have access to model `gpt-x`"),
+            "Project `[redacted]` does not have access to model `gpt-x`"
+        );
+        // OpenRouter and Anthropic envelopes: only the message is shown, so
+        // the user and request ids around it are not.
+        let openrouter = r#"{"error":{"message":"Provider returned error","code":429},"user_id":"user_2abcDEF0123456789xyz"}"#;
+        assert_eq!(shown(openrouter), "Provider returned error");
+        let anthropic = r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"},"request_id":"req_011CXyzAbc0123456789AbCd"}"#;
+        assert_eq!(shown(anthropic), "Overloaded");
+        // Outside an envelope, the shape alone.
+        assert_eq!(
+            shown(
+                "upstream 500 (request_id: req_011CXyzAbc0123456789AbCd, user user_2abcDEF0123456789xyz)"
+            ),
+            "upstream 500 (request_id: [redacted], user [redacted])"
+        );
+        // Short look-alikes stay.
+        assert_eq!(
+            shown("req_short and org-team and user_id stay"),
+            "req_short and org-team and user_id stay"
+        );
+        // Gemini: numeric project ids.
+        assert_eq!(
+            shown(
+                "Quota exceeded for quota metric 'Generate Content API requests per minute' for \
+                 consumer 'project_number:123456789012'. See projects/123456789012/locations"
+            ),
+            "Quota exceeded for quota metric 'Generate Content API requests per minute' for \
+             consumer '[redacted]'. See [redacted]/locations"
+        );
+        // Harness texts: absolute local paths.
+        assert_eq!(
+            shown("failed to spawn `/home/someone/.local/bin/claude`: No such file or directory"),
+            "failed to spawn `[redacted]`: No such file or directory"
+        );
+        assert_eq!(
+            shown("acp.scratch_dir /var/lib/pill/scratch is not writable."),
+            "acp.scratch_dir [redacted] is not writable."
+        );
+        assert_eq!(
+            shown("cannot read /Users/someone/x and /tmp/y/z: denied"),
+            "cannot read [redacted] and [redacted]: denied"
+        );
+        // A path inside a URL is the URL's, not a local one.
+        assert_eq!(
+            shown("see https://docs.example.com/var/limits"),
+            "see https://docs.example.com/var/limits"
+        );
+    }
+
+    /// The scan stays linear: a 64 KiB upstream body (`MAX_ERROR_BODY`) of
+    /// one long run of `.`, `+` or `a.`, where every byte starts a word,
+    /// is redacted in well under the time a quadratic scan needs (seconds
+    /// even optimized).
+    #[test]
+    fn the_client_last_error_is_linear_on_long_runs() {
+        let cfg = redaction_config();
+        for unit in [".", "+", "a.", "@", "`"] {
+            let body = unit.repeat(64 * 1024 / unit.len());
+            let started = std::time::Instant::now();
+            let out = client_last_error(&cfg, "opus", "claude-opus-5-5", &body);
+            let took = started.elapsed();
+            assert!(
+                took < std::time::Duration::from_secs(3),
+                "{unit:?}: {took:?}"
+            );
+            assert!(!out.is_empty(), "{unit:?}");
+        }
     }
 
     #[test]

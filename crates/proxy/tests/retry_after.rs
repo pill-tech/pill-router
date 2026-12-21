@@ -9,8 +9,9 @@
 //! dry pool's to an Anthropic client (`api_error`). An account at the
 //! router's own session limit (busy) counts from a short floor; when every
 //! account tried was busy, the 503 is the router's own `session_limit`.
-//! Whatever the 503, its text names no account, provider or canonical
-//! model.
+//! An every-target-failed 503 that ends with the last error shows it with
+//! the target's names and ids cut out (13; the out-of-credit 503 is not
+//! covered here).
 
 mod common;
 
@@ -624,9 +625,16 @@ async fn a_compaction_decline_beside_an_upstream_failure_stays_all_targets_faile
     );
 
     // An Anthropic Messages provider has no compaction URL: it declines too.
+    // The client text of this all-declined 503 ends with that decline, the
+    // provider's id quoted in it cut out (one letter long as it is).
     let e = account_then_api_env("anthropic_messages", UNREACHABLE, "");
     let (st, hd, body) = compact(&e.h).await;
     assert_all_failed(st, &body);
+    assert_eq!(
+        error_message(&body),
+        "every target failed; last error: provider `[redacted]` does not support this endpoint"
+    );
+    assert!(!body.contains("`p`"), "{body}");
     assert_eq!(hint(&hd), None, "{body}");
     assert_eq!(e.backend.calls("a"), 0, "no harness call");
     let rows = errors(&e.h);
@@ -1359,11 +1367,13 @@ async fn an_api_refused_at_admission_that_cannot_compact_gives_no_hint() {
     );
     let (st, hd, body) = compact(&e.h).await;
     assert_all_failed(st, &body);
-    // Refused at admission, not passed over by the plan.
+    // Refused at admission, not passed over by the plan. The client text
+    // says so without the provider's id, however short.
     assert!(
-        body.contains("provider `q` skipped: BREAKER_OPEN"),
+        body.contains("provider `[redacted]` skipped: BREAKER_OPEN"),
         "{body}"
     );
+    assert!(!body.contains("`q`"), "{body}");
     assert_eq!(hint(&hd), None, "{body}");
     assert_eq!(e.backend.calls("a"), 0, "no harness call");
 }

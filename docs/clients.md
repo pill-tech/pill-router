@@ -92,9 +92,10 @@ says, but stops on this one. Other clients with their own retry logic may still 
 router knows of: capacity can come back sooner, when a probe heals a broken account or a quota poll
 lifts a lock early.
 
-When every target failed, the `503` message (``every target failed; last error: …``) names no
-account, provider or router-side model id: the last error it ends with has those names replaced
-by `[redacted]` (the error log keeps them).
+When every target failed, the `503` message (``every target failed; last error: …``) ends with the
+last error, with the configured account, provider and model names, upstream account and request
+ids, and local paths in it replaced by `[redacted]` (the error log keeps them whole). The
+out-of-credit `503` still names the provider that ran out.
 
 | Client | Models | MCP |
 | --- | --- | --- |
