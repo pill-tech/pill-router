@@ -876,7 +876,7 @@ impl Writer for ChatWriter {
                 out.push(self.chunk(json!({"refusal": text}), None));
             }
             // Upstream still working (a silent think): keep the stream alive.
-            StreamEvent::Progress => self.keepalive.on_progress(&mut out),
+            StreamEvent::Progress | StreamEvent::Keepalive => self.keepalive.on_progress(&mut out),
             // Opaque Responses items have no Chat Completions form.
             StreamEvent::RawItem { .. } => {}
             StreamEvent::SignatureDelta { .. }

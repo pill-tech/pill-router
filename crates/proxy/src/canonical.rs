@@ -789,6 +789,12 @@ pub enum StreamEvent {
     /// mode, passthrough and translate alike, so the pre-commit peek commits
     /// the stream. Writers and `Assembled::push` drop it.
     Progress,
+    /// The model is working but has produced no output yet (a Claude 5.x
+    /// empty `thinking_delta` into an open thinking block, about once a
+    /// second during a silent think). Progress for commit, stall and deadline
+    /// purposes, exactly like [`StreamEvent::Progress`], and written the same
+    /// way; but not output, so it never sets a time to first output.
+    Keepalive,
 }
 
 impl StreamEvent {
@@ -811,9 +817,18 @@ impl StreamEvent {
             | StreamEvent::ToolCallDelta { .. }
             | StreamEvent::ImageOutput { .. }
             | StreamEvent::RawItem { .. }
-            | StreamEvent::Progress => true,
+            | StreamEvent::Progress
+            | StreamEvent::Keepalive => true,
             _ => false,
         }
+    }
+
+    /// The first real output of a reply: progress that is not a mere
+    /// [`StreamEvent::Keepalive`]. Non-empty thinking text counts (it is
+    /// client-visible output); empty deltas, usage and keepalives never do.
+    /// It sets the time to first output (ttft) used for latency routing.
+    pub fn is_output(&self) -> bool {
+        self.is_progress() && !matches!(self, StreamEvent::Keepalive)
     }
 }
 
@@ -1991,6 +2006,93 @@ mod tests {
             .is_progress()
         );
         assert!(!StreamEvent::ThinkingDelta { text: "".into() }.is_progress());
+    }
+
+    #[test]
+    fn keepalive_is_progress_but_not_output() {
+        let text = |t: &str| StreamEvent::TextDelta { text: t.into() };
+        let think = |t: &str| StreamEvent::ThinkingDelta { text: t.into() };
+        // (event, is_progress, is_output)
+        let table = [
+            (StreamEvent::Keepalive, true, false),
+            (StreamEvent::Progress, true, true),
+            (text("hi"), true, true),
+            (text(""), false, false),
+            (think("hmm"), true, true),
+            (think(""), false, false),
+            (StreamEvent::RefusalDelta { text: "No.".into() }, true, true),
+            (
+                StreamEvent::ToolCallStart {
+                    id: "t".into(),
+                    name: "f".into(),
+                },
+                true,
+                true,
+            ),
+            (
+                StreamEvent::ToolCallDelta {
+                    id: "t".into(),
+                    arguments: "{}".into(),
+                },
+                true,
+                true,
+            ),
+            (
+                StreamEvent::ImageOutput {
+                    media_type: "image/png".into(),
+                    data: "AA==".into(),
+                },
+                true,
+                true,
+            ),
+            (
+                StreamEvent::RawItem {
+                    item: serde_json::json!({"type": "custom_tool_call"}),
+                },
+                true,
+                true,
+            ),
+            (
+                StreamEvent::Stop {
+                    reason: "refusal".into(),
+                },
+                true,
+                true,
+            ),
+            (
+                StreamEvent::Stop {
+                    reason: "end_turn".into(),
+                },
+                false,
+                false,
+            ),
+            (
+                StreamEvent::SignatureDelta {
+                    signature: "EqQB".into(),
+                },
+                false,
+                false,
+            ),
+            (
+                StreamEvent::Usage {
+                    usage: Usage::default(),
+                },
+                false,
+                false,
+            ),
+            (
+                StreamEvent::MessageStart {
+                    id: None,
+                    model: None,
+                },
+                false,
+                false,
+            ),
+        ];
+        for (ev, progress, output) in table {
+            assert_eq!(ev.is_progress(), progress, "progress {ev:?}");
+            assert_eq!(ev.is_output(), output, "output {ev:?}");
+        }
     }
 
     #[test]

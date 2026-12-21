@@ -1130,15 +1130,17 @@ impl Decoder for AnthropicDecoder {
                 // about once a second (with `estimated_tokens` only under a
                 // beta). Any delta into an open thinking or redacted thinking
                 // block is the model working: real progress, so a long
-                // think is never taken for a stall. (A signature is judged
-                // on its own below: only a non-empty one is progress.)
+                // think is never taken for a stall. It is a keepalive, not
+                // output: the time to first output waits for real content.
+                // (A signature is judged on its own below: only a non-empty
+                // one is progress.)
                 let signature = d.get("type").and_then(Value::as_str) == Some("signature_delta");
                 if !signature
                     && (self.thinking.contains(&idx)
                         || d.get("estimated_tokens").is_some()
                         || v.get("estimated_tokens").is_some())
                 {
-                    out.push(StreamEvent::Progress);
+                    out.push(StreamEvent::Keepalive);
                 }
                 let s = |k: &str| {
                     d.get(k)
@@ -1389,11 +1391,12 @@ impl Writer for AnthropicWriter {
         let mut out = Vec::new();
         // A signed thinking block ends at the first event that is not another
         // chunk of its signature (thinking after a signature is a new block).
-        // `Progress` writes nothing and comes with every signature chunk.
+        // `Progress` writes nothing and comes with every signature chunk;
+        // `Keepalive` writes nothing either.
         if self.signed
             && !matches!(
                 ev,
-                StreamEvent::SignatureDelta { .. } | StreamEvent::Progress
+                StreamEvent::SignatureDelta { .. } | StreamEvent::Progress | StreamEvent::Keepalive
             )
         {
             self.close(&mut out);
@@ -1472,7 +1475,7 @@ impl Writer for AnthropicWriter {
             StreamEvent::Usage { usage } => self.usage.merge(usage),
             StreamEvent::Stop { reason } => self.stop = Some(reason.clone()),
             // Opaque Responses items have no Messages form.
-            StreamEvent::Progress | StreamEvent::RawItem { .. } => {}
+            StreamEvent::Progress | StreamEvent::Keepalive | StreamEvent::RawItem { .. } => {}
             StreamEvent::Error { kind, message } => {
                 let ty = super::in_band_error_type(*kind, "api_error");
                 out.push(frame(
@@ -1811,13 +1814,19 @@ mod writer_tests {
             json!({"type": "message_delta", "delta": {"stop_reason": "max_tokens"},
                 "usage": {"output_tokens": 32000}}),
         ]);
-        // Each chunk comes with its own progress marker, as does the empty
-        // thinking delta (the model is reasoning).
+        // Each chunk comes with its own progress marker; the empty thinking
+        // delta (the model is reasoning) comes with a keepalive.
         assert_eq!(
             evs.iter()
                 .filter(|e| matches!(e, StreamEvent::Progress))
                 .count(),
-            3
+            2
+        );
+        assert_eq!(
+            evs.iter()
+                .filter(|e| matches!(e, StreamEvent::Keepalive))
+                .count(),
+            1
         );
         let s = out(
             &mut AnthropicWriter::for_producer("m", ModelFamily::Claude),
@@ -1911,8 +1920,8 @@ mod writer_tests {
 
     /// Claude 5.6 thinks before any summary: meanwhile it sends an empty
     /// `thinking_delta` about once a second (`estimated_tokens` only under
-    /// a beta). Any delta into an open thinking block is progress; an empty
-    /// one outside any is not.
+    /// a beta). Any delta into an open thinking block is progress (a
+    /// keepalive, not output); an empty one outside any is not.
     #[test]
     fn thinking_keepalives_are_progress() {
         let start = json!({"type": "message_start", "message": {"id": "m"}});
@@ -1920,20 +1929,35 @@ mod writer_tests {
                            "content_block": {"type": "thinking", "thinking": ""}});
         let bare = json!({"type": "content_block_delta", "index": 0,
             "delta": {"type": "thinking_delta", "thinking": ""}});
-        let evs = decode_stream(&[start.clone(), block.clone(), bare.clone()]);
-        assert!(evs.contains(&StreamEvent::Progress), "{evs:?}");
+        let evs = decode_stream(&[block.clone(), bare.clone()]);
+        assert_eq!(
+            evs,
+            vec![
+                StreamEvent::Keepalive,
+                StreamEvent::ThinkingDelta { text: "".into() }
+            ]
+        );
+        assert!(evs.iter().any(StreamEvent::is_progress), "{evs:?}");
+        assert!(!evs.iter().any(StreamEvent::is_output), "{evs:?}");
         // With the beta's `estimated_tokens` (any value) too.
         for n in [0, 1200] {
             let counted = json!({"type": "content_block_delta", "index": 0,
                 "delta": {"type": "thinking_delta", "thinking": "", "estimated_tokens": n}});
             let evs = decode_stream(&[start.clone(), block.clone(), counted]);
-            assert!(evs.contains(&StreamEvent::Progress), "{evs:?}");
+            assert!(evs.contains(&StreamEvent::Keepalive), "{evs:?}");
+            assert!(!evs.contains(&StreamEvent::Progress), "{evs:?}");
+            assert!(!evs.iter().any(StreamEvent::is_output), "{evs:?}");
         }
+        // Real thinking text into the open block is output.
+        let said = json!({"type": "content_block_delta", "index": 0,
+            "delta": {"type": "thinking_delta", "thinking": "Let me see"}});
+        let evs = decode_stream(&[block.clone(), said]);
+        assert!(evs.iter().any(StreamEvent::is_output), "{evs:?}");
         // No open thinking block (never started, or stopped): no progress.
         let evs = decode_stream(&[start.clone(), bare.clone()]);
         assert!(!evs.iter().any(StreamEvent::is_progress), "{evs:?}");
         let stop = json!({"type": "content_block_stop", "index": 0});
-        let evs = decode_stream(&[start.clone(), block, stop, bare]);
+        let evs = decode_stream(&[start.clone(), block.clone(), stop, bare]);
         assert!(!evs.iter().any(StreamEvent::is_progress), "{evs:?}");
         // A `redacted_thinking` block carrying `estimated_tokens` parses, and
         // what streams into it is progress.
@@ -1944,7 +1968,19 @@ mod writer_tests {
         let evs = decode_stream(&[start.clone(), redacted.clone()]);
         assert!(!evs.iter().any(StreamEvent::is_progress), "{evs:?}");
         let evs = decode_stream(&[start.clone(), redacted, into]);
-        assert!(evs.contains(&StreamEvent::Progress), "{evs:?}");
+        assert!(evs.contains(&StreamEvent::Keepalive), "{evs:?}");
+        // Redacted thinking with data is real output, still `Progress`.
+        let evs = decode_stream(&[json!({"type": "content_block_start", "index": 2,
+                "content_block": {"type": "redacted_thinking", "data": "EmwKAhgB"}})]);
+        assert_eq!(evs, vec![StreamEvent::Progress]);
+        // A non-empty signature into an open thinking block is still
+        // `Progress` (real output), never a keepalive.
+        let evs = decode_stream(&[
+            block.clone(),
+            json!({"type": "content_block_delta", "index": 0,
+                "delta": {"type": "signature_delta", "signature": "EqQB"}}),
+        ]);
+        assert_eq!(evs, vec![StreamEvent::Progress, sig_ev("EqQB")]);
         // The rest of the stream decodes as before.
         let sig = json!({"type": "content_block_delta", "index": 0,
             "delta": {"type": "signature_delta", "signature": "s"}});

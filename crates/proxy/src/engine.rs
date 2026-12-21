@@ -28,7 +28,6 @@ use serde_json::{Value, json};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
 
 use crate::backend::{CanonicalStream, ExecContext, ExecError, SpeedSlot};
 use crate::canonical::{
@@ -1370,7 +1369,11 @@ impl Source {
 enum Peek {
     Committed {
         buffered: Vec<Chunk>,
+        /// When the reply committed (its headers' and `CommitDiag`'s ttft).
         ttft_ms: f64,
+        /// When its first real output ([`StreamEvent::is_output`]) came, if
+        /// the peek saw it: a commit on keepalives alone leaves it unset.
+        first_output_ms: Option<f64>,
         /// Set when the reply streamed no content but stopped on its token
         /// budget after spending output tokens (see
         /// [`EmptyInfo::is_token_budget_stop`]): its metadata, for the log.
@@ -1382,6 +1385,16 @@ enum Peek {
     },
     /// The body ended without progress (see [`EmptyInfo::decoded`]).
     Empty(EmptyInfo),
+}
+
+/// An attempt's clock at commit (see [`Peek::Committed`]).
+struct CommitTiming {
+    /// When the attempt was sent.
+    started: tokio::time::Instant,
+    /// When it committed.
+    ttft_ms: f64,
+    /// When its first real output came, if the peek saw it.
+    first_output_ms: Option<f64>,
 }
 
 /// Upstream response headers that may carry the upstream's request id.
@@ -1505,6 +1518,7 @@ fn event_kind(ev: &StreamEvent) -> &'static str {
         StreamEvent::RawItem { .. } => "raw_item",
         StreamEvent::RefusalDelta { .. } => "refusal_delta",
         StreamEvent::Progress => "progress",
+        StreamEvent::Keepalive => "keepalive",
     }
 }
 
@@ -1529,14 +1543,31 @@ fn upstream_request_id(headers: &HeaderMap) -> Option<String> {
     })
 }
 
+/// Milliseconds since `started`.
+fn elapsed_ms(started: tokio::time::Instant) -> f64 {
+    started.elapsed().as_secs_f64() * 1000.0
+}
+
 async fn peek(
     source: &mut Source,
     require_progress: bool,
-    started: Instant,
+    started: tokio::time::Instant,
     deadline: tokio::time::Instant,
 ) -> Peek {
     let mut buffered = Vec::new();
     let mut buffered_bytes = 0usize;
+    let mut first_output_ms = None;
+    // A whole JSON reply (compaction, web search) needs no progress event to
+    // commit: the reply itself is its first output.
+    let committed = |buffered, first_output_ms: Option<f64>, budget_stop| {
+        let ttft_ms = elapsed_ms(started);
+        Peek::Committed {
+            buffered,
+            ttft_ms,
+            first_output_ms: first_output_ms.or((!require_progress).then_some(ttft_ms)),
+            budget_stop,
+        }
+    };
     loop {
         let next = match tokio::time::timeout_at(deadline, source.next()).await {
             Ok(n) => n,
@@ -1555,19 +1586,11 @@ async fn peek(
                         .is_some_and(|r| !r.iter().all(u8::is_ascii_whitespace))
                 });
                 if !require_progress && has_body {
-                    return Peek::Committed {
-                        buffered,
-                        ttft_ms: started.elapsed().as_secs_f64() * 1000.0,
-                        budget_stop: None,
-                    };
+                    return committed(buffered, first_output_ms, None);
                 }
                 let info = EmptyInfo::from_buffered(&buffered, source.body_kind());
                 if info.is_token_budget_stop() {
-                    return Peek::Committed {
-                        buffered,
-                        ttft_ms: started.elapsed().as_secs_f64() * 1000.0,
-                        budget_stop: Some(info),
-                    };
+                    return committed(buffered, first_output_ms, Some(info));
                 }
                 return Peek::Empty(info);
             }
@@ -1591,6 +1614,9 @@ async fn peek(
                     if ev.is_progress() {
                         progressed = true;
                     }
+                    if first_output_ms.is_none() && ev.is_output() {
+                        first_output_ms = Some(elapsed_ms(started));
+                    }
                 }
                 // Compaction output has no "progress" deltas: any non-error body commits.
                 if !require_progress && !chunk.events.is_empty() {
@@ -1602,11 +1628,7 @@ async fn peek(
                 // Bounded peek window: a long error-free preamble commits rather
                 // than being held in memory indefinitely.
                 if progressed || buffered_bytes > PEEK_MAX_BYTES {
-                    return Peek::Committed {
-                        buffered,
-                        ttft_ms: started.elapsed().as_secs_f64() * 1000.0,
-                        budget_stop: None,
-                    };
+                    return committed(buffered, first_output_ms, None);
                 }
             }
         }
@@ -1619,7 +1641,18 @@ async fn peek(
 struct Tracker {
     state: ProxyState,
     model: String,
+    /// The target's key: usage rows and its latency sample.
     target: String,
+    /// When the attempt was sent (the peek's clock).
+    started: tokio::time::Instant,
+    /// When the reply's first real output ([`StreamEvent::is_output`])
+    /// came: its time to first output, the target's latency sample. Seeded
+    /// from the peek; unset while only keepalives have come.
+    first_output_ms: Option<f64>,
+    /// Record the latency sample in [`Tracker::observe`] as the first output
+    /// comes. Off for a drained (non-stream) reply: its sample is recorded
+    /// only once the drain gives an answer the client gets.
+    live_latency: bool,
     paid_pricing: Option<Pricing>,
     equiv_pricing: Option<Pricing>,
     caller_key: Option<String>,
@@ -1651,6 +1684,13 @@ struct Tracker {
 
 impl Tracker {
     fn observe(&mut self, ev: &StreamEvent) {
+        if self.first_output_ms.is_none() && ev.is_output() {
+            let ms = elapsed_ms(self.started);
+            self.first_output_ms = Some(ms);
+            if self.live_latency {
+                self.state.router.record_latency(&self.target, ms);
+            }
+        }
         match ev {
             StreamEvent::MessageStart { id: Some(id), .. } if !self.translated => {
                 self.note_client_message_id(Some(id));
@@ -1684,6 +1724,10 @@ impl Tracker {
         }
         let d = &self.diag;
         let u = &self.usage;
+        // The time to first output once known, else the commit time.
+        let ttft_ms = self
+            .first_output_ms
+            .map_or(d.ttft_ms, |ms| ms.max(0.0).round() as u64);
         self.state
             .cache_diag_ring
             .push(crate::cache_diag::CacheDiagEntry {
@@ -1709,7 +1753,7 @@ impl Tracker {
                 cache_write_1h_tokens: u.cache_write_1h_tokens.unwrap_or(0),
                 input_tokens: u.input_tokens,
                 output_tokens: u.output_tokens,
-                ttft_ms: d.ttft_ms,
+                ttft_ms,
                 wait_ms: d.wait_ms,
             });
         tracing::info!(
@@ -1732,7 +1776,7 @@ impl Tracker {
             cache_write_1h_tokens = ?self.usage.cache_write_1h_tokens,
             input_tokens = self.usage.input_tokens,
             output_tokens = self.usage.output_tokens,
-            ttft_ms = d.ttft_ms,
+            ttft_ms,
             wait_ms = d.wait_ms,
             speed = d.speed_used.unwrap_or(""),
             "cache diagnostic"
@@ -2893,7 +2937,7 @@ fn event_payload_len(ev: &StreamEvent) -> usize {
         StreamEvent::RawItem { item } => item.to_string().len(),
         StreamEvent::Stop { reason } => reason.len(),
         StreamEvent::Error { message, .. } => message.len(),
-        StreamEvent::Usage { .. } | StreamEvent::Progress => 0,
+        StreamEvent::Usage { .. } | StreamEvent::Progress | StreamEvent::Keepalive => 0,
     }
 }
 
@@ -3111,7 +3155,6 @@ struct Settle {
     /// The request's client, for the error rows the stream records.
     caller: ErrorCaller,
     sent_at: DateTime<Utc>,
-    ttft_ms: f64,
     typed: Option<TypedErrorSlot>,
     /// Web search: the target's search-only lock key. Its verdict touches
     /// that key alone (see [`Engine::search_failure`]).
@@ -3121,8 +3164,10 @@ struct Settle {
 
 impl Settle {
     /// The stream completed cleanly: clear this target's lock and streak
-    /// (for API targets, this model's only) and close its breaker.
-    fn record_clean_success(&mut self) {
+    /// (for API targets, this model's only) and close its breaker. `ttft_ms`
+    /// is the reply's time to first output (the tracker's), `None` when it
+    /// had none: the pool's latency then keeps its earlier value.
+    fn record_clean_success(&mut self, ttft_ms: Option<f64>) {
         if std::mem::replace(&mut self.settled, true) {
             return;
         }
@@ -3142,7 +3187,7 @@ impl Settle {
         if let Some(p) = &self.api {
             self.state
                 .pool
-                .record_success(&p.id, &self.upstream_model, Some(self.ttft_ms));
+                .record_success(&p.id, &self.upstream_model, ttft_ms);
         }
     }
 
@@ -4363,11 +4408,11 @@ impl<'a> Engine<'a> {
         }
     }
 
-    /// A target's reply is going to the client: record its latency and bind
-    /// the session to it. A web search never moves the session: it may be
-    /// served by a target the conversation does not use.
-    fn note_committed(&self, t: &Target<'_>, ttft_ms: f64) {
-        self.state.router.record_latency(&t.key, ttft_ms);
+    /// A target's reply is going to the client: bind the session to it. A
+    /// web search never moves the session: it may be served by a target the
+    /// conversation does not use. (Its latency sample is the time to first
+    /// output, recorded by the [`Tracker`] as that output comes.)
+    fn note_committed(&self, t: &Target<'_>) {
         if let Some(s) = &self.ctx.session
             && !self.is_search()
         {
@@ -4377,8 +4422,10 @@ impl<'a> Engine<'a> {
 
     /// Turn a committed source into the client response.
     ///
-    /// The target's latency and the session binding are recorded now; its
-    /// success is only recorded once the stream completes (see [`Settle`]).
+    /// The session binding is recorded now; the target's latency once its
+    /// first real output comes (now, if the peek saw it; see [`Tracker`]),
+    /// never for a reply with none; its success only once the stream
+    /// completes (see [`Settle`]).
     ///
     /// A non-streaming translated reply is drained whole before the client
     /// sees a byte, so a retryable upstream failure inside it (see
@@ -4394,16 +4441,19 @@ impl<'a> Engine<'a> {
         buffered: Vec<Chunk>,
         mode: Mode,
         sent_at: DateTime<Utc>,
-        ttft_ms: f64,
+        timing: CommitTiming,
         provider_guard: Option<InFlightGuard>,
         admission: Option<Admission>,
         typed: Option<TypedErrorSlot>,
     ) -> Outcome {
         let state = self.state.clone();
         let drains = matches!(mode, Mode::Translate) && !self.ctx.client_stream;
-        let mut diag = self.commit_diag(t, matches!(mode, Mode::Passthrough), ttft_ms);
+        let mut diag = self.commit_diag(t, matches!(mode, Mode::Passthrough), timing.ttft_ms);
         if !drains {
-            self.note_committed(t, ttft_ms);
+            self.note_committed(t);
+            if let Some(ms) = timing.first_output_ms {
+                state.router.record_latency(&t.key, ms);
+            }
             self.record_committed_prefix();
         }
         // A half-open probe that made progress frees its slot now, so other
@@ -4425,7 +4475,6 @@ impl<'a> Engine<'a> {
             session: self.ctx.session.clone(),
             caller: self.ctx.error_caller,
             sent_at,
-            ttft_ms,
             typed,
             search_lock: self.is_search().then(|| search_lock_key(t)),
             settled: false,
@@ -4436,6 +4485,9 @@ impl<'a> Engine<'a> {
             state: state.clone(),
             model: self.plan.model.clone(),
             target: t.key.clone(),
+            started: timing.started,
+            first_output_ms: timing.first_output_ms,
+            live_latency: !drains,
             equiv_pricing: if paid.is_none() {
                 Some(reference_pricing(self.cfg, &self.plan.model))
             } else {
@@ -4553,7 +4605,7 @@ impl<'a> Engine<'a> {
                                     yield Ok(Bytes::from(frame));
                                 }
                             } else {
-                                settle.record_clean_success();
+                                settle.record_clean_success(tracker.first_output_ms);
                             }
                         }
                     }
@@ -4615,7 +4667,7 @@ impl<'a> Engine<'a> {
                             };
                             for b in writer.write(&ev) { yield Ok(b); }
                         } else {
-                            settle.record_clean_success();
+                            settle.record_clean_success(tracker.first_output_ms);
                             for b in writer.finish() { yield Ok(b); }
                         }
                     }
@@ -4683,14 +4735,19 @@ impl<'a> Engine<'a> {
                     diag.speed_used = Some(slower);
                     tracker.diag.speed_used = Some(slower);
                 }
-                self.note_committed(t, ttft_ms);
+                self.note_committed(t);
+                // The answer reaches the client: its latency sample, once,
+                // at its first output (none for a reply without any).
+                if let Some(ms) = tracker.first_output_ms {
+                    state.router.record_latency(&t.key, ms);
+                }
                 self.record_committed_prefix();
                 match &drained {
                     Drained::Done { assembled, .. } => match &assembled.error {
                         // Not retryable elsewhere (see `drained_failover`):
                         // recorded only, and answered to the client.
                         Some((ek, msg)) => settle.penalize(*ek, "mid_stream_error", msg),
-                        None => settle.record_clean_success(),
+                        None => settle.record_clean_success(tracker.first_output_ms),
                     },
                     // Too large to assemble is no verdict on the target.
                     Drained::TooLarge => {}
@@ -4815,7 +4872,7 @@ impl<'a> Engine<'a> {
         t: &Target<'_>,
         sent: Sent,
         sent_at: DateTime<Utc>,
-        started: Instant,
+        started: tokio::time::Instant,
         passthrough_body: bool,
         retry_statuses: &[u16],
         provider_guard: Option<InFlightGuard>,
@@ -4849,6 +4906,7 @@ impl<'a> Engine<'a> {
                     Peek::Committed {
                         buffered,
                         ttft_ms,
+                        first_output_ms,
                         budget_stop,
                     } => {
                         if let Some(mut info) = budget_stop {
@@ -4865,7 +4923,11 @@ impl<'a> Engine<'a> {
                                 buffered,
                                 mode,
                                 sent_at,
-                                ttft_ms,
+                                CommitTiming {
+                                    started,
+                                    ttft_ms,
+                                    first_output_ms,
+                                },
                                 provider_guard,
                                 admission.take(),
                                 None,
@@ -5147,7 +5209,7 @@ impl<'a> Engine<'a> {
             let (result, sent_at) = loop {
                 let guard = self.state.pool.start(&p.id);
                 let sent_at = self.state.router.now();
-                let started = Instant::now();
+                let started = tokio::time::Instant::now();
                 // Cut to the request deadline, whichever comes first.
                 let (deadline, _) = self.attempt_deadline(timeouts.first_progress);
                 let sent = send(
@@ -5812,7 +5874,7 @@ impl<'a> Engine<'a> {
             let mut unified: Option<UnifiedRateLimit> = None;
             self.headers_hard_locked.store(false, Ordering::Relaxed);
             let sent_at = self.state.router.now();
-            let started = Instant::now();
+            let started = tokio::time::Instant::now();
             // Cut to the request deadline, whichever comes first (each
             // refresh, speed or effort retry below waits afresh within it).
             let (deadline, _) = self.attempt_deadline(timeouts.first_progress);
@@ -6367,7 +6429,7 @@ impl<'a> Engine<'a> {
         ) > 0;
         let upstream_model = self.plan.model.clone();
         self.note_outbound_canonical(&upstream_model, &req);
-        let started = Instant::now();
+        let started = tokio::time::Instant::now();
         let first_progress = std::time::Duration::from_secs(
             self.cfg
                 .harness
@@ -6414,6 +6476,7 @@ impl<'a> Engine<'a> {
             Peek::Committed {
                 buffered,
                 ttft_ms,
+                first_output_ms,
                 budget_stop,
             } => {
                 if let Some(info) = &budget_stop {
@@ -6425,7 +6488,11 @@ impl<'a> Engine<'a> {
                     buffered,
                     Mode::Translate,
                     sent_at,
-                    ttft_ms,
+                    CommitTiming {
+                        started,
+                        ttft_ms,
+                        first_output_ms,
+                    },
                     None,
                     None,
                     Some(first_err.clone()),
@@ -10057,7 +10124,7 @@ mod tests {
             )
         };
         let far = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
-        let started = Instant::now();
+        let started = std::time::Instant::now();
         let big = read_error_body(resp(Bytes::from(vec![b'x'; 200 * 1024])), far).await;
         assert_eq!(big.len(), MAX_ERROR_BODY);
         let soon = tokio::time::Instant::now() + std::time::Duration::from_millis(300);
@@ -10346,7 +10413,54 @@ mod tests {
     async fn peek_body(body: &str) -> Peek {
         let mut src = anthropic_source(body);
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-        peek(&mut src, true, Instant::now(), deadline).await
+        peek(&mut src, true, tokio::time::Instant::now(), deadline).await
+    }
+
+    /// A Claude 5.x keepalive commits the peek but sets no first-output
+    /// time; real output in the peeked window does.
+    #[tokio::test]
+    async fn peek_commits_on_a_keepalive_but_times_only_real_output() {
+        let frame = |v: Value| format!("event: {}\ndata: {v}\n\n", v["type"].as_str().unwrap());
+        let mut body = [
+            json!({"type": "message_start", "message": {"id": "m"}}),
+            json!({"type": "content_block_start", "index": 0,
+                "content_block": {"type": "thinking", "thinking": ""}}),
+            json!({"type": "content_block_delta", "index": 0,
+                "delta": {"type": "thinking_delta", "thinking": ""}}),
+        ]
+        .map(frame)
+        .concat();
+        let Peek::Committed {
+            first_output_ms, ..
+        } = peek_body(&body).await
+        else {
+            panic!("a keepalive commits");
+        };
+        assert_eq!(first_output_ms, None);
+        body.push_str(&frame(json!({"type": "content_block_delta", "index": 0,
+            "delta": {"type": "thinking_delta", "thinking": "Let me see"}})));
+        let Peek::Committed {
+            first_output_ms, ..
+        } = peek_body(&body).await
+        else {
+            panic!("output commits");
+        };
+        assert!(first_output_ms.is_some());
+        // A whole JSON reply (compaction, web search) commits with no
+        // progress event: the reply itself is its first output.
+        let mut src = anthropic_source(&frame(
+            json!({"type": "message_start", "message": {"id": "m"}}),
+        ));
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        let Peek::Committed {
+            ttft_ms,
+            first_output_ms,
+            ..
+        } = peek(&mut src, false, tokio::time::Instant::now(), deadline).await
+        else {
+            panic!("any body commits without require_progress");
+        };
+        assert_eq!(first_output_ms, Some(ttft_ms));
     }
 
     #[tokio::test]
@@ -10462,7 +10576,7 @@ mod tests {
             async move {
                 let mut src = dialect_source(&body, ApiDialect::GeminiNative);
                 let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-                peek(&mut src, true, Instant::now(), deadline).await
+                peek(&mut src, true, tokio::time::Instant::now(), deadline).await
             }
         };
         let usage = json!({"promptTokenCount": 5, "candidatesTokenCount": 0,
