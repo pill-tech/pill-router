@@ -721,6 +721,8 @@ describe("Add models: one field, one list, one button", () => {
     await user.type(searchOf(dlg), "zzz nothing")
     expect(within(dlg).getByText("No models match “zzz nothing”.")).toBeInTheDocument()
     expect(within(dlg).queryByRole("listbox")).toBeNull()
+    // The empty list is the plain list: its message starts on the content edge, with no class of its own.
+    expect(dlg.querySelector(".am-list")!.className).toBe("am-list")
     await user.click(within(dlg).getByRole("button", { name: "Clear search" }))
     expect(searchOf(dlg).value).toBe("")
     expect(document.activeElement).toBe(searchOf(dlg))
@@ -801,8 +803,12 @@ describe("Add models: the ledger look", () => {
       expect(i.lastElementChild).toHaveClass("am-mi-check")
       expect(i.querySelector(".am-mi-box")).toBeNull()
     }
-    expect(items[0]!.lastElementChild).not.toHaveAttribute("data-unchecked")
-    expect(items[1]!.lastElementChild).toHaveAttribute("data-unchecked")
+    // The tick shows only on the item that says it is checked.
+    expect(items[0]!.lastElementChild).toHaveAttribute("data-checked")
+    expect(items[1]!.lastElementChild).not.toHaveAttribute("data-checked")
+    const css = sheet()
+    expect(rule(css, ".am-mi-check svg")).toMatch(/visibility: hidden;/)
+    expect(rule(css, ".am-mi-check[data-checked] svg")).toMatch(/visibility: visible;/)
   })
 
   test("a capability is a tick box in its menu, the same box the list ticks", async () => {
@@ -814,14 +820,17 @@ describe("Add models: the ledger look", () => {
     const menu = await screen.findByRole("menu")
     const reasoning = within(menu).getByRole("menuitemcheckbox", { name: "Reasoning" })
     expect(reasoning.firstElementChild).toHaveClass("am-mi-box")
-    expect(reasoning.firstElementChild).toHaveAttribute("data-unchecked")
+    expect(reasoning.firstElementChild).not.toHaveAttribute("data-checked")
     await user.click(reasoning)
-    expect(reasoning.firstElementChild).not.toHaveAttribute("data-unchecked")
+    expect(reasoning.firstElementChild).toHaveAttribute("data-checked")
     expect(within(list).getAllByRole("option")[0]!.firstElementChild).toHaveClass("am-check")
     const css = sheet()
-    expect(css).toMatch(/\n\.am-check,\n\.am-mi-box \{[^}]*width: 16px;[^}]*border-radius: 5px;[^}]*background: var\(--inv\);/)
-    expect(rule(css, '.am-opt[aria-selected="false"] .am-check')).toMatch(/border-color: var\(--ctrl-edge\);\s*background: transparent;/)
-    expect(rule(css, ".am-mi-box[data-unchecked]")).toMatch(/border-color: var\(--ctrl-edge\);\s*background: transparent;/)
+    // Hollow unless told otherwise: a row or item that says nothing about its state never reads as picked.
+    expect(rule(css, ".am-check,\n.am-mi-box")).toMatch(/width: 16px;[\s\S]*border: 1\.5px solid var\(--ctrl-edge\);\s*border-radius: 5px;\s*background: transparent;/)
+    expect(rule(css, '.am-opt[aria-selected="true"] .am-check,\n.am-mi-box[data-checked]')).toMatch(/border-color: var\(--inv\);\s*background: var\(--inv\);/)
+    expect(rule(css, ".am-mi-box svg")).toMatch(/visibility: hidden;/)
+    expect(rule(css, ".am-mi-box[data-checked] svg")).toMatch(/visibility: visible;/)
+    expect(css).not.toMatch(/aria-selected="false"|\.am-mi-(box|check)\[data-unchecked\]/)
   })
 
   test("the list rules its top edge only while rows are scrolled under the filters", async () => {
@@ -838,6 +847,10 @@ describe("Add models: the ledger look", () => {
     const css = sheet()
     expect(rule(css, ".am-list")).toMatch(/border-top: 1px solid transparent;/)
     expect(rule(css, ".am-list[data-scrolled]")).toMatch(/border-top-color: var\(--edge\);/)
+    // Where scrollbars take room, the list's is the portal's thin one, so rows end as near the field's edge as
+    // they can.
+    expect(rule(css, "*")).toMatch(/scrollbar-width: thin;/)
+    expect(rule(css, ".am-list")).not.toMatch(/scrollbar-width/)
   })
 
   test("one line a model at dialog widths, names and ids each on one edge; two lines on phones", () => {
@@ -867,12 +880,16 @@ describe("Add models: the ledger look", () => {
     expect(rule(css, ".am-opt")).toMatch(/padding: 0 12px;/)
     expect(rule(css, ".am-field > svg.ic")).toMatch(/inset-inline-start: 11px;/)
     expect(rule(css, ".am-field")).toMatch(/border: 1px solid var\(--ctrl-edge\);/)
-    // 12px tick column + 16px tick + 10px gap = the field's 1px border + 37px text inset.
-    expect(rule(css, ".am-opt")).toMatch(/gap: 10px;/)
-    expect(rule(css, ".am .am-q")).toMatch(/padding-inline: 37px 10px;/)
-    expect(12 + 16 + 10).toBe(1 + 37)
-    // The count ends where the API names end: the field's border + 11px = a row's 12px end inset.
-    expect(rule(css, ".am-count")).toMatch(/padding-inline-end: 11px;/)
+    // Read from the sheet, so moving any one of them breaks this: a row's inset + its tick + its gap is the field's
+    // border + its text inset, and the glyph's centre is the tick's.
+    const n = (selector: string, re: RegExp) => Number(rule(css, selector).match(re)![1])
+    const rowInset = n(".am-opt", /padding: 0 (\d+)px;/)
+    const tick = n(".am-check,\n.am-mi-box", /\bwidth: (\d+)px;/)
+    const border = n(".am-field", /border: (\d+)px solid/)
+    expect(rowInset + tick + n(".am-opt", /gap: (\d+)px;/)).toBe(border + n(".am .am-q", /padding-inline: (\d+)px \d+px;/))
+    expect(rowInset + tick / 2).toBe(border + n(".am-field > svg.ic", /inset-inline-start: (\d+)px;/) + n("svg.ic.sm", /\bwidth: (\d+)px;/) / 2)
+    // The count ends where the API names end: the field's border + its end inset is a row's end inset.
+    expect(border + n(".am-count", /padding-inline-end: (\d+)px;/)).toBe(rowInset)
     // The Signal ring replaces the border inside the field's own box.
     expect(rule(css, ".am-field:focus-within")).toMatch(/border-color: transparent;\s*outline: 2px solid var\(--sig\);\s*outline-offset: -2px;/)
     // A menu trigger is a visible pill, so its box (not just its words) starts on that edge.
@@ -1122,37 +1139,33 @@ describe("Add models on a small, short phone", () => {
     expect(css.slice(0, at).match(/\[data-slot="dialog-content"\]\.am \{[^}]*overflow-y: auto;/)).not.toBeNull()
   })
 
-  test("short, wide screens: Add shows without scrolling; the list takes the squeeze, safe areas included", () => {
+  test("short, wide screens: the dialog is as tall as its content up to the screen, and only the list shrinks", () => {
     const { css, body } = mediaBody("(max-height: 560px) and (min-width: 641px)")
     const dialog = body.match(/\[data-slot="dialog-content"\]\.am,\s*\[data-slot="dialog-content"\]\.am:has\([^)]*\)\s*\{([^}]*)\}/)![1]!
+    // Content height, capped by the screen and its safe areas: the cap is what makes the list give way.
+    expect(dialog).toMatch(/\bheight: fit-content;/)
     expect(dialog).toMatch(/max-height: calc\(100dvh - 16px - env\(safe-area-inset-top\) - env\(safe-area-inset-bottom\)\);/)
     expect(dialog).toMatch(/overflow-y: auto;/)
+    expect(css.match(/\[data-slot="dialog-content"\]\.am \{([^}]*)\}/)![1]!).toMatch(/display: flex;\s*flex-direction: column;/)
+    // The list is the one part that shrinks: up to 280px, never under 96px, and no fixed height to keep in step
+    // with the rest (a touch-height field, 44px buttons up to 768px wide, a note line all just take from it).
     const list = body.match(/\.am-list \{([^}]*)\}/)![1]!
-    expect(list).toMatch(/flex: none;/)
+    expect(list).toMatch(/flex: 0 1 280px;/)
     expect(list).toMatch(/min-height: 96px;/)
-    expect(list).toMatch(/height: max\(96px, calc\(100vh - 236px\)\);/)
-    expect(list).toMatch(/height: max\(96px, calc\(100dvh - 16px - env\(safe-area-inset-top\) - env\(safe-area-inset-bottom\) - 220px\)\);/)
-    expect(list).toMatch(/max-height: 280px;/)
-    // 220px holds the top block (18 + 32 + 2 + 10 + a 44px touch field + 10 + 28 + 8), the list's rule (1) and the
-    // footer (1 + 14 + 32 + 14)...
-    expect(18 + 32 + 2 + 10 + 44 + 10 + 28 + 8 + 1 + (1 + 14 + 32 + 14)).toBeLessThanOrEqual(220)
-    const px = (rule: string, prop: string) => Number(rule.match(new RegExp(`(?:^|[;\\s])${prop}: (\\d+)px`))![1])
-    const top = css.match(/\n\.am-top \{([^}]*)\}/)![1]!
-    expect(top).toMatch(/padding: 18px 24px 8px;/)
-    expect(px(top, "gap")).toBe(10)
-    const head = css.match(/\n\.am-head \{([^}]*)\}/)![1]!
-    expect(px(head, "min-height") + px(head, "margin-bottom")).toBe(34)
-    expect(px(mediaBody("(pointer: coarse), (max-width: 768px)", ".am-field").body.match(/\.am-field \{([^}]*)\}/)![1]!, "height")).toBe(44)
-    expect(px(css.match(/\n\.am \.am-chip \{([^}]*)\}/)![1]!, "height")).toBe(28)
-    expect(css.match(/\n\.am-foot \{([^}]*)\}/)![1]!).toMatch(/padding: 14px 24px;/)
-    // The footer's buttons are the portal's own 32px pills: nothing under `.am` resizes them at dialog widths.
-    expect(css.slice(0, css.indexOf("@media (pointer: coarse), (max-width: 768px)"))).not.toMatch(/\.am \.am-foot \.btn \{/)
-    // ...because the filter row is one line however many APIs there are.
+    expect(list).not.toMatch(/(^|[^-])\bheight:|calc\(/)
+    // Nothing else in the dialog may shrink or grow, or the list would not be the part that gives.
+    for (const part of [".am-top", ".am-failed", ".am-foot"]) expect(css.match(new RegExp(`\\n\\${part} \\{([^}]*)\\}`))![1]!).toMatch(/flex: none;/)
+    // Short screens trade padding for rows.
+    expect(body.match(/\.am-top \{([^}]*)\}/)![1]!).toMatch(/padding-top: 12px;/)
+    expect(body.match(/\.am-foot \{([^}]*)\}/)![1]!).toMatch(/padding-block: 10px;/)
+    // The filter row is one line however many APIs there are.
     const filters = css.match(/\n\.am-filters \{([^}]*)\}/)![1]!
     expect(filters).toMatch(/flex-wrap: nowrap;/)
     expect(filters).toMatch(/overflow-x: auto;/)
-    // The desktop dialog itself scrolls as a last resort.
-    expect(css.match(/\[data-slot="dialog-content"\]\.am \{([^}]*)\}/)![1]!).toMatch(/overflow-y: auto;/)
+    // Up to 768px wide the portal's own touch rule makes every button 44px, the footer's included: nothing under
+    // `.am` sizes the footer's buttons at dialog widths, so no rule here may assume a 32px one.
+    expect(css.slice(0, css.indexOf("@media (max-width: 640px) {", css.indexOf("\n.am-foot {")))).not.toMatch(/\.am \.am-foot \.btn \{[^}]*height/)
+    expect(css).toMatch(/@media \(max-width: 768px\) \{[\s\S]*?\n  \.btn,\n  \.btn-sm,\n  \.btn-lg \{[^}]*height: 44px;/)
   })
 
   test("coarse pointers at dialog widths: the filter scroller leaves room for the chips' 8 px hit boxes", () => {
@@ -1178,14 +1191,21 @@ describe("Add models on a small, short phone", () => {
     expect(body).not.toMatch(/z-index/)
   })
 
-  test("coarse pointers add no height at dialog widths, so one list height serves both pointers on short, wide screens", () => {
+  test("coarse pointers change no box at dialog widths but a note line's, and short screens need no coarse-only rule", () => {
     const { css, body } = mediaBody("(pointer: coarse) and (min-width: 641px)", ".am-chip")
-    // The scroller's padding is paid back by its margin, and nothing else in the block changes the top block,
-    // the list or the footer's box.
+    // The scroller's padding is paid back by its margin.
     expect(body.match(/\.am-filters \{([^}]*)\}/)![1]!).toMatch(/margin: -8px -4px;\s*padding: 8px 4px;/)
-    expect(body).not.toMatch(/\.am-(top|list|foot|field) \{/)
-    expect(body).not.toMatch(/(^|[^-])\bheight: /)
-    // So there is no second, coarse-only short-screen block to keep in step.
+    // Every other rule in the block is a hit box or a 44px target, except the note's 4px, which clears the chips'
+    // hit boxes (8px) and the retry link's (6px) in what is otherwise a 10px gap.
+    const sized = [...body.matchAll(/([^{}]+)\{([^{}]*)\}/g)]
+      .filter(([, , decls = ""]) => /(^|[\s;])(margin|padding|height|min-height|border)[a-z-]*:/.test(decls))
+      .map(([, sel = ""]) => sel.trim())
+    expect(sized).toEqual([".am-filters", ".am-note", ".am-mi"])
+    expect(body.match(/\.am-note \{([^}]*)\}/)![1]!.trim()).toBe("margin-top: 4px;")
+    expect(css.match(/\n\.am-top \{([^}]*)\}/)![1]!).toMatch(/gap: 10px;/)
+    expect(body).toMatch(/\n  \.am \.am-retry::after \{\s*inset: -6px -4px;/)
+    expect(8 + 6).toBeLessThanOrEqual(10 + Number(body.match(/\.am-note \{\s*margin-top: (\d+)px;/)![1]))
+    // The shrinking list absorbs that line, so short screens have no coarse-only block to keep in step.
     expect(css).not.toContain("@media (pointer: coarse) and (max-height: 560px) and (min-width: 641px)")
   })
 

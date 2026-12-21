@@ -4060,8 +4060,11 @@ pre.snippet {
   margin-inline-start: auto;
   padding-inline-start: 0;
 }
-.am-mi-check[data-unchecked] svg {
+.am-mi-check svg {
   visibility: hidden;
+}
+.am-mi-check[data-checked] svg {
+  visibility: visible;
 }
 /* The list's tick, and a capability's in its menu. */
 .am-check,
@@ -4071,10 +4074,16 @@ pre.snippet {
   place-items: center;
   width: 16px;
   height: 16px;
-  border: 1.5px solid var(--inv);
+  border: 1.5px solid var(--ctrl-edge);
   border-radius: 5px;
-  background: var(--inv);
+  background: transparent;
   color: var(--oninv);
+}
+/* Only a row that says it is picked, or an item that says it is on, fills its box. */
+.am-opt[aria-selected="true"] .am-check,
+.am-mi-box[data-checked] {
+  border-color: var(--inv);
+  background: var(--inv);
 }
 .am-check {
   transition:
@@ -4087,12 +4096,11 @@ pre.snippet {
   height: 12px;
   stroke-width: 2.25;
 }
-.am-mi-box[data-unchecked] {
-  border-color: var(--ctrl-edge);
-  background: transparent;
-}
-.am-mi-box[data-unchecked] svg {
+.am-mi-box svg {
   visibility: hidden;
+}
+.am-mi-box[data-checked] svg {
+  visibility: visible;
 }
 .am-note {
   margin: 0;
@@ -4186,10 +4194,6 @@ pre.snippet {
   background: var(--s1);
   outline: 2px solid var(--sig);
   outline-offset: -2px;
-}
-.am-opt[aria-selected="false"] .am-check {
-  border-color: var(--ctrl-edge);
-  background: transparent;
 }
 .am-opt[aria-disabled="true"] .am-check {
   border-color: transparent;
@@ -4363,9 +4367,9 @@ pre.snippet {
     font-size: 16px;
   }
 }
-/* Coarse pointers at dialog widths keep the look and get 44px hit boxes. None of this adds height: the top block's
-   own bottom padding (8px) holds the chips' 8px hit boxes, so nothing paints over the list and a press on a
-   scrolled row's top edge reaches the row. */
+/* Coarse pointers at dialog widths keep the look and get 44px hit boxes. The top block's own bottom padding (8px)
+   holds the chips' 8px hit boxes, so nothing paints over the list and a press on a scrolled row's top edge reaches
+   the row. Only a note line adds height here (4px, to clear those hit boxes). */
 @media (pointer: coarse) and (min-width: 641px) {
   .am-head {
     gap: 12px;
@@ -4539,25 +4543,29 @@ pre.snippet {
     height: max(96px, calc(100dvh - 300px));
   }
 }
-/* Short, wide screens (a phone on its side, a laptop zoomed in): the whole dialog scrolls and the list keeps a
-   bounded height, so Add is always reachable. A portrait phone with its keyboard up keeps the full sheet. */
+/* Short, wide screens (a phone on its side, a laptop zoomed in): the dialog is as tall as its content, up to the
+   screen, and the list is the one part that shrinks to fit (down to 96px), so Add shows without scrolling whatever
+   the rest adds up to: a touch-height field, the 44px buttons the portal gives every width up to 768px, a note
+   line. Tighter top and footer padding leave the list that room. Only past the list's floor (a failure block on
+   the shortest screens) does the dialog itself scroll. A portrait phone with its keyboard up keeps the full sheet. */
 @media (max-height: 560px) and (min-width: 641px) {
   [data-slot="dialog-content"].am,
   [data-slot="dialog-content"].am:has(input:focus, textarea:focus, select:focus) {
-    height: auto;
+    height: fit-content;
     max-height: calc(100vh - 16px); /* taste-skill-ignore: fallback before dvh */
     max-height: calc(100dvh - 16px - env(safe-area-inset-top) - env(safe-area-inset-bottom));
     margin: auto;
     overflow-y: auto;
   }
-  /* 220px: the top block with a touch-height field (152), the list's rule (1) and the footer (61), with room to
-     spare, so Add shows without scrolling on fine and coarse pointers alike. */
+  .am-top {
+    padding-top: 12px;
+  }
   .am-list {
-    flex: none;
+    flex: 0 1 280px;
     min-height: 96px;
-    height: max(96px, calc(100vh - 236px)); /* taste-skill-ignore: fallback before dvh */
-    height: max(96px, calc(100dvh - 16px - env(safe-area-inset-top) - env(safe-area-inset-bottom) - 220px));
-    max-height: 280px;
+  }
+  .am-foot {
+    padding-block: 10px;
   }
 }
 @media (prefers-reduced-motion: reduce) {

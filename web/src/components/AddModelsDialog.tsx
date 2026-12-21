@@ -783,7 +783,7 @@ function ModelList({
   }
 
   const blank = count === 0
-  const cls = loading && blank ? "am-list am-list-loading" : blank ? "am-list am-list-empty" : "am-list"
+  const cls = loading && blank ? "am-list am-list-loading" : "am-list"
   return (
     <div
       id={id}
