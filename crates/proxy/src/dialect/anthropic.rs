@@ -1032,6 +1032,9 @@ fn opaque_block_is_output(b: &Value) -> bool {
 #[derive(Default)]
 pub struct AnthropicDecoder {
     tools: HashMap<u64, String>,
+    /// Indexes of open `redacted_thinking` blocks: anything streamed into
+    /// one is the model still reasoning.
+    redacted: std::collections::HashSet<u64>,
 }
 
 impl Decoder for AnthropicDecoder {
@@ -1097,6 +1100,12 @@ impl Decoder for AnthropicDecoder {
                             });
                         }
                     }
+                    Some("redacted_thinking") => {
+                        self.redacted.insert(idx);
+                        if opaque_block_is_output(b) {
+                            out.push(StreamEvent::Progress);
+                        }
+                    }
                     _ if opaque_block_is_output(b) => out.push(StreamEvent::Progress),
                     _ => {}
                 }
@@ -1104,6 +1113,18 @@ impl Decoder for AnthropicDecoder {
             "content_block_delta" => {
                 let idx = v.get("index").and_then(Value::as_u64).unwrap_or(0);
                 let d = v.get("delta").unwrap_or(&Value::Null);
+                // Claude 5.6 streams its reasoning summary only once the
+                // reasoning ends; meanwhile it sends empty `thinking_delta`
+                // keepalives about once a second, carrying
+                // `estimated_tokens`. Those (and anything inside a
+                // `redacted_thinking` block) are the model working: real
+                // progress, so a long think is never taken for a stall.
+                if d.get("estimated_tokens").is_some()
+                    || v.get("estimated_tokens").is_some()
+                    || self.redacted.contains(&idx)
+                {
+                    out.push(StreamEvent::Progress);
+                }
                 let s = |k: &str| {
                     d.get(k)
                         .and_then(Value::as_str)
@@ -1867,6 +1888,48 @@ mod writer_tests {
         assert!(decode_stream(&[delta("")]).is_empty());
     }
 
+    /// Claude 5.6 thinks before any summary: meanwhile it sends empty
+    /// `thinking_delta` keepalives with `estimated_tokens`, which are
+    /// progress; an empty delta without one is not.
+    #[test]
+    fn thinking_keepalives_are_progress() {
+        let start = json!({"type": "message_start", "message": {"id": "m"}});
+        let block = json!({"type": "content_block_start", "index": 0,
+                           "content_block": {"type": "thinking", "thinking": ""}});
+        let keepalive = json!({"type": "content_block_delta", "index": 0,
+            "delta": {"type": "thinking_delta", "thinking": "", "estimated_tokens": 1200}});
+        let evs = decode_stream(&[start.clone(), block.clone(), keepalive]);
+        assert!(evs.iter().any(StreamEvent::is_progress), "{evs:?}");
+        assert!(evs.contains(&StreamEvent::Progress), "{evs:?}");
+        // `estimated_tokens` of zero still says the model is working.
+        let zero = json!({"type": "content_block_delta", "index": 0,
+            "delta": {"type": "thinking_delta", "thinking": "", "estimated_tokens": 0}});
+        let evs = decode_stream(&[start.clone(), block.clone(), zero]);
+        assert!(evs.contains(&StreamEvent::Progress), "{evs:?}");
+        // An empty delta without it: no progress, as before.
+        let bare = json!({"type": "content_block_delta", "index": 0,
+            "delta": {"type": "thinking_delta", "thinking": ""}});
+        let evs = decode_stream(&[start.clone(), block, bare]);
+        assert!(!evs.iter().any(StreamEvent::is_progress), "{evs:?}");
+        // A `redacted_thinking` block carrying `estimated_tokens` parses, and
+        // what streams into it is progress.
+        let redacted = json!({"type": "content_block_start", "index": 1,
+            "content_block": {"type": "redacted_thinking", "data": "", "estimated_tokens": 40}});
+        let into = json!({"type": "content_block_delta", "index": 1,
+            "delta": {"type": "thinking_delta", "thinking": "", "estimated_tokens": 80}});
+        let evs = decode_stream(&[start.clone(), redacted.clone()]);
+        assert!(!evs.iter().any(StreamEvent::is_progress), "{evs:?}");
+        let evs = decode_stream(&[start.clone(), redacted, into]);
+        assert!(evs.contains(&StreamEvent::Progress), "{evs:?}");
+        // The rest of the stream decodes as before.
+        let sig = json!({"type": "content_block_delta", "index": 0,
+            "delta": {"type": "signature_delta", "signature": "s"}});
+        let evs = decode_stream(&[start, sig]);
+        assert!(evs.contains(&StreamEvent::SignatureDelta {
+            signature: "s".into()
+        }));
+    }
+
     #[test]
     fn refusal_stop_is_progress_in_stream_and_json() {
         let evs = decode_stream(&[
@@ -2290,6 +2353,7 @@ mod max_tokens_tests {
             for ok in [
                 json!({"thinking": {"type": "adaptive", "display": "omitted"},
                        "output_config": {"effort": "high"}}),
+                json!({"thinking": {"type": "adaptive", "display": "titles"}}),
                 json!({"thinking": {"type": "future_type"}}),
                 json!({"max_tokens": 5}),
             ] {
