@@ -111,10 +111,17 @@ fn parse_block(b: &Value) -> Option<ContentPart> {
 /// image, text]`. A run may go on in the next user message, so the images
 /// still held at the end are left in `held` for [`parse_request`] to
 /// place.
+///
+/// A bare string, or a type-less block with a string `text`, is a text
+/// part in place ([`super::untyped_text`]).
 fn parse_blocks(blocks: &[Value], held: &mut Vec<ContentPart>) -> Vec<ContentPart> {
     let mut content = Vec::new();
     for b in blocks {
-        match parse_block(b) {
+        let part = match super::untyped_text(b) {
+            Some(text) => Some(ContentPart::Text { text: text.into() }),
+            None => parse_block(b),
+        };
+        match part {
             Some(p @ ContentPart::ToolResult { .. }) => {
                 content.push(p);
                 held.extend(tool_result_images(b));
@@ -760,21 +767,6 @@ fn error_event(v: &Value) -> StreamEvent {
     }
 }
 
-/// Server-side, MCP, code execution and compaction blocks: real model output
-/// with no neutral form. Passthrough forwards them as they are.
-const OPAQUE_BLOCKS: [&str; 10] = [
-    "server_tool_use",
-    "web_search_tool_result",
-    "web_fetch_tool_result",
-    "tool_search_tool_result",
-    "mcp_tool_use",
-    "mcp_tool_result",
-    "code_execution_tool_result",
-    "bash_code_execution_tool_result",
-    "text_editor_code_execution_tool_result",
-    "compaction",
-];
-
 fn has_value(v: &Value) -> bool {
     match v {
         Value::Null => false,
@@ -795,7 +787,7 @@ fn opaque_block_is_output(b: &Value) -> bool {
             .get("data")
             .and_then(Value::as_str)
             .is_some_and(|d| !d.is_empty()),
-        Some(t) if OPAQUE_BLOCKS.contains(&t) => b
+        Some(t) if super::ANTHROPIC_OPAQUE_BLOCKS.contains(&t) => b
             .as_object()
             .is_some_and(|o| o.iter().any(|(k, v)| k != "type" && has_value(v))),
         _ => false,
