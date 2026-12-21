@@ -3486,7 +3486,7 @@ impl<'a> Engine<'a> {
     /// get, a stored prompt or conversation state `key` cannot keep
     /// ([`media::responses_only_ok`]), or a reasoning item by `id` `key`
     /// would send on without its stored reasoning
-    /// ([`media::reasoning_ids_ok`], the plan-time rule), or Responses tool
+    /// ([`media::reasoning_ids_ok`], the plan-time rule), or tool
     /// definitions with no canonical form ([`MediaShape::wire_tools`]) off
     /// the client's wire (`same_wire`: the target's upstream wire is the
     /// client's, a rebuild included; never a harness).

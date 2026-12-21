@@ -159,6 +159,15 @@ pub fn build_request(
     if req.origin == Some(upstream)
         && let Some(obj) = v.as_object_mut()
     {
+        // A same-origin Anthropic build sends the client's `tools` and
+        // `tool_choice` exactly as sent, and neither when it sent none (the
+        // builder writes a bare canonical tool per named entry, which drops
+        // every built-in tool's type and each tool's own keys;
+        // [`MediaShape::wire_tools`]).
+        if upstream == ApiDialect::AnthropicMessages {
+            obj.remove("tools");
+            obj.remove("tool_choice");
+        }
         for (k, val) in &req.extra {
             match (upstream, k.as_str()) {
                 // A same-origin Responses build sends what passthrough
@@ -168,7 +177,8 @@ pub fn build_request(
                 // builder writes canonical function tools only, which
                 // drops `strict` and every other tool type, and re-maps
                 // the choice; [`MediaShape::wire_tools`]), ...
-                (ApiDialect::OpenaiResponses, "reasoning" | "tools" | "tool_choice") => {
+                (ApiDialect::OpenaiResponses, "reasoning" | "tools" | "tool_choice")
+                | (ApiDialect::AnthropicMessages, "tools" | "tool_choice") => {
                     obj.insert(k.clone(), val.clone());
                 }
                 // ... and its `include`, with any entry the builder asked
@@ -419,17 +429,26 @@ pub struct MediaShape {
     /// stored state is pointed at): a passthrough Codex HTTP OAuth account
     /// takes Responses ones too.
     pub wire_items: bool,
-    /// Responses `tools` entries or a `tool_choice` with no canonical form
-    /// ([`is_uncanonical_tool`], [`is_uncanonical_tool_choice`]: a
-    /// `custom` tool, a hosted one such as `web_search` or `mcp`,
-    /// `allowed_tools`, ...). The parser keeps function tools only, so a
-    /// translation would serve the request with none of them. Unlike
+    /// Tool definitions with no canonical form, on the client's wire:
+    /// - Responses: `tools` entries or a `tool_choice`
+    ///   ([`is_uncanonical_tool`], [`is_uncanonical_tool_choice`]: a
+    ///   `custom` tool, a hosted one such as `web_search` or `mcp`,
+    ///   `allowed_tools`, ...). The parser keeps function tools only, so a
+    ///   translation would serve the request with none of them.
+    /// - Anthropic: `tools` entries ([`is_uncanonical_anthropic_tool`]:
+    ///   server tools such as `web_search_*`, Anthropic-schema client tools
+    ///   such as `bash_*`, ...) and a declared `mcp_servers`
+    ///   ([`declares_mcp_servers`]). A translation would declare them as
+    ///   plain functions the target cannot run.
+    ///
+    /// A `tools` value that is neither an array nor null counts too. Unlike
     /// [`Self::wire_items`] they are not passthrough only: a same-origin
-    /// Responses rebuild sends the client's `tools` and `tool_choice`
-    /// verbatim ([`build_request`]), so any target whose upstream wire is
-    /// the client's takes them ([`crate::media::same_wire`]), an
-    /// `inline_remote_images` Responses API provider included. A
-    /// translation and every ACP harness never do. Not conversation state.
+    /// rebuild sends the client's `tools` and `tool_choice` verbatim
+    /// ([`build_request`]; an Anthropic `mcp_servers` travels in `extra`),
+    /// so any target whose upstream wire is the client's takes them
+    /// ([`crate::media::same_wire`]), an `inline_remote_images` API
+    /// provider included. A translation and every ACP harness never do.
+    /// Not conversation state.
     pub wire_tools: bool,
 }
 
@@ -565,6 +584,12 @@ pub fn scan_media(client: ApiDialect, body: &Value) -> MediaShape {
                 str_at(m, "role") == Some("assistant")
                     && arr(m.get("content")).any(is_web_search_block)
             });
+            // A `tools` that is neither an array nor null holds nothing the
+            // parser reads: default-deny marks it too.
+            let tools = body.get("tools").filter(|t| !t.is_null());
+            s.wire_tools = tools.is_some_and(|t| !t.is_array())
+                || arr(tools).any(is_uncanonical_anthropic_tool)
+                || declares_mcp_servers(body.get("mcp_servers"));
         }
         ApiDialect::OpenaiChat => {
             for m in arr(body.get("messages")) {
@@ -1033,6 +1058,38 @@ pub(crate) fn is_uncanonical_output_part(part: &Value) -> bool {
 /// [`scan_media`] marks [`MediaShape::wire_tools`] by.
 pub(crate) fn is_uncanonical_tool(tool: &Value) -> bool {
     !(str_at(tool, "type") == Some("function") && str_at(tool, "name").is_some())
+}
+
+/// Whether entry `tool` of an Anthropic request's `tools` array has no
+/// canonical form: a default-deny allow-list, as [`is_uncanonical_tool`].
+/// Only an object whose `type` is missing, null or `"custom"` and which
+/// has a string `name` has one (a client tool with an `input_schema`, the
+/// parser's [`crate::canonical::CanonTool`]); every other entry is one:
+/// the server tools (`web_search_*`, `web_fetch_*`, `code_execution_*`,
+/// `tool_search_tool_*`, `mcp_toolset`), the Anthropic-schema client tools
+/// (`bash_*`, `text_editor_*`, `computer_*`, `memory_*`), any future type,
+/// a non-string `type`, an entry that is not an object, and one with no
+/// string `name`. A translation would declare them as plain functions the
+/// target cannot run; one test [`scan_media`] marks
+/// [`MediaShape::wire_tools`] by.
+pub(crate) fn is_uncanonical_anthropic_tool(tool: &Value) -> bool {
+    let typed = tool.get("type").is_some_and(|t| !t.is_null());
+    !(tool.is_object()
+        && (!typed || str_at(tool, "type") == Some("custom"))
+        && str_at(tool, "name").is_some())
+}
+
+/// Whether an Anthropic request's top-level `mcp_servers` declares MCP
+/// servers (the MCP connector), which no other wire has a form for: a
+/// non-empty array, or any other non-null value that is not an array. Null,
+/// `[]` and a missing key do not. The other test [`scan_media`] marks
+/// [`MediaShape::wire_tools`] by for an Anthropic client.
+pub(crate) fn declares_mcp_servers(servers: Option<&Value>) -> bool {
+    match servers {
+        None | Some(Value::Null) => false,
+        Some(Value::Array(a)) => !a.is_empty(),
+        Some(_) => true,
+    }
 }
 
 /// Whether a Responses request's `tool_choice` has no canonical form: a
