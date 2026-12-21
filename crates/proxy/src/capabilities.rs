@@ -1301,6 +1301,11 @@ model = "opus-alias"
 target = { kind = "subscription_pool", provider = "claude_code", harness_model = "claude-opus-5-6" }
 
 [[models]]
+model = "opus-short"
+[[models.tiers]]
+target = { kind = "subscription_pool", provider = "claude_code", harness_model = "opus" }
+
+[[models]]
 model = "opus-pinned"
 efforts = ["high", "low"]
 default_effort = "high"
@@ -1351,6 +1356,10 @@ target = { kind = "api_provider_pool", providers = ["anthropic-wire"] }
             vec!["low", "medium", "high", "max"]
         );
         assert_eq!(m("claude-opus-4-6").default_effort.as_deref(), Some("high"));
+        // A Claude Code picker alias names no version: no built-in ladder
+        // (a full `claude-opus-5-6` harness model above gets one).
+        assert!(m("opus-short").efforts.is_empty());
+        assert_eq!(m("opus-short").default_effort, None);
         // Only Anthropic-wire tiers count: a Claude id served over another
         // wire gets no built-in ladder; an Anthropic API provider does.
         assert!(m("claude-opus-5-5").efforts.is_empty());
