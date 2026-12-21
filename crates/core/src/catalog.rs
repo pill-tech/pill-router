@@ -1445,7 +1445,8 @@ fn subscription_row_serves(cfg: &RouterConfig, r: &DiscoveredModel) -> bool {
 
 /// Prune stale rows and Claude Code picker aliases
 /// ([`ModelCatalog::prune_passive_aliases`]) from storage and load the rest
-/// into `catalog`. Returns how many rows were loaded.
+/// into `catalog`. Returns how many rows were loaded. A failed alias prune
+/// is logged and the restore goes on.
 pub fn restore_catalog(
     cfg: &RouterConfig,
     db: &Database,
@@ -1454,12 +1455,12 @@ pub fn restore_catalog(
 ) -> CoreResult<usize> {
     let cutoff = stale_cutoff(cfg, now);
     db.prune_discovered_models(cutoff)?;
-    let aliases = catalog.prune_passive_aliases(cfg, db)?;
-    if aliases > 0 {
-        tracing::info!(
-            removed = aliases,
-            "removed stored Claude Code model aliases"
-        );
+    // A cleanup failure never blocks the restore: the aliases stay stored
+    // (nothing serves them that full ids do not) until the next start.
+    match catalog.prune_passive_aliases(cfg, db) {
+        Ok(0) => {}
+        Ok(removed) => tracing::info!(removed, "removed stored Claude Code model aliases"),
+        Err(e) => tracing::warn!(error = %e, "could not remove stored Claude Code model aliases"),
     }
     let rows = db.list_discovered_models()?;
     let n = rows.len();
@@ -2739,6 +2740,33 @@ mod tests {
         assert_eq!(cat.prune_passive_aliases(&c, &db).unwrap(), 0);
         assert_eq!(keys(db.list_discovered_models().unwrap()), want);
         assert_eq!(keys(cat.discovered()), want);
+    }
+
+    #[test]
+    fn a_failed_alias_prune_never_blocks_the_restore() {
+        let c = cfg();
+        let db = Database::open_in_memory().unwrap();
+        let now = t0() + Duration::minutes(1);
+        db.upsert_discovered_models(&[
+            passive(row(Sub, "cc-1", "opus", t0())),
+            passive(row(Sub, "cc-1", "claude-opus-5-5", t0())),
+            row(Sub, "cx-1", "gpt-9-codex", t0()),
+        ])
+        .unwrap();
+        // Every delete from the table fails, as a locked database would.
+        db.with(|conn| {
+            conn.execute_batch(
+                "CREATE TRIGGER no_delete BEFORE DELETE ON discovered_models \
+                 BEGIN SELECT RAISE(ABORT, 'database is locked'); END;",
+            )
+        })
+        .unwrap();
+        let cat = ModelCatalog::new();
+        assert!(cat.prune_passive_aliases(&c, &db).is_err());
+        // The restore still loads every stored row; the alias stays until a
+        // later start removes it.
+        assert_eq!(restore_catalog(&c, &db, &cat, now).unwrap(), 3);
+        assert_eq!(cat.discovered().len(), 3);
     }
 
     #[test]
