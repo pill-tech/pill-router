@@ -362,8 +362,9 @@ pub struct MediaShape {
     /// ([`is_uncanonical_item`]: `custom_tool_call`, `local_shell_call`,
     /// `web_search_call`, `mcp_*`, `compaction`, any future type, ...),
     /// and `message` content parts with none ([`is_uncanonical_part`]:
-    /// `output_audio`, any future type, ...), in a message of any role or
-    /// in a `function_call_output`'s `output` array.
+    /// `output_audio`, any future type, ...), in a message of any role, and
+    /// `function_call_output` `output` parts with none
+    /// ([`is_uncanonical_output_part`]: `refusal`, any future type, ...).
     /// The parser drops them, so every translation and every rebuild would
     /// lose them: they reach a passthrough target only
     /// ([`Self::passthrough_only`]). Not conversation state (no stored
@@ -712,7 +713,7 @@ fn scan_responses_item(item: &Value, s: &mut MediaShape) {
     let call_output = item_type == Some(Some("function_call_output"));
     for part in arr(item.get("output")) {
         // The tool result keeps only the text of its parts.
-        s.wire_items |= call_output && is_uncanonical_part(part);
+        s.wire_items |= call_output && is_uncanonical_output_part(part);
         scan_responses_part(part, s, true);
     }
 }
@@ -833,19 +834,17 @@ pub(crate) fn is_uncanonical_item(item: &Value) -> bool {
     }
 }
 
-/// Whether part `part` of a Responses `message` item's `content` array, or
-/// of a `function_call_output`'s `output` array, has no canonical form: a
-/// default-deny allow-list, as [`is_uncanonical_item`].
+/// Whether part `part` of a Responses `message` item's `content` array has
+/// no canonical form: a default-deny allow-list, as [`is_uncanonical_item`].
 /// The part types with one are `input_text`, `output_text`, `text`,
 /// `refusal` (assistant text), `input_image`, `input_file` and
 /// `input_audio`; any other string `type` (`output_audio`, any future one)
 /// is one, and so is a non-string `type`. The parser drops it (a `system` /
-/// `developer` message keeps only its text, and a tool result only the
-/// text of its parts), so it reaches a passthrough target only, in a
-/// message of any role or a tool output. A part with no `type` (or a null
-/// one), and a bare string, are not: their handling is unchanged. The one
-/// test [`scan_media`] marks [`MediaShape::wire_items`] by for message
-/// content and tool output parts.
+/// `developer` message keeps only its text), so it reaches a passthrough
+/// target only, in a message of any role. A part with no `type` (or a null
+/// one) is not: its handling is unchanged. The one test [`scan_media`]
+/// marks [`MediaShape::wire_items`] by for message content; tool output
+/// parts have their own, [`is_uncanonical_output_part`].
 pub(crate) fn is_uncanonical_part(part: &Value) -> bool {
     let Some(t) = part.get("type").filter(|t| !t.is_null()) else {
         return false;
@@ -861,6 +860,27 @@ pub(crate) fn is_uncanonical_part(part: &Value) -> bool {
                 | "input_file"
                 | "input_audio"
         )
+    )
+}
+
+/// Whether part `part` of a Responses `function_call_output`'s `output`
+/// array has no canonical form: a default-deny allow-list, as
+/// [`is_uncanonical_part`] but without `refusal`. The tool result keeps
+/// only the `text` of its parts, so the part types not marked are
+/// `input_text`, `output_text`, `text`, `input_image`, `input_file` and
+/// `input_audio` (known media there keep their handling: nested). Any
+/// other string `type` (`refusal`, whose words are not in `text`,
+/// `output_audio`, any future one) is one, and so is a non-string `type`:
+/// passthrough only. A part with no `type` (or a null one), and a bare
+/// string, are not: their handling is unchanged. The one test
+/// [`scan_media`] marks [`MediaShape::wire_items`] by for tool output parts.
+pub(crate) fn is_uncanonical_output_part(part: &Value) -> bool {
+    let Some(t) = part.get("type").filter(|t| !t.is_null()) else {
+        return false;
+    };
+    !matches!(
+        t.as_str(),
+        Some("input_text" | "output_text" | "text" | "input_image" | "input_file" | "input_audio")
     )
 }
 

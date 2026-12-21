@@ -1192,7 +1192,10 @@ mod tests {
                         req.messages
                             .iter()
                             .flat_map(|m| &m.content)
-                            .all(|p| !matches!(p, ContentPart::Media { .. })),
+                            .all(|p| !matches!(
+                                p,
+                                ContentPart::Image { .. } | ContentPart::Media { .. }
+                            )),
                         "{body}"
                     );
                 }
@@ -1233,7 +1236,7 @@ mod tests {
     }
 
     /// Parts of a `function_call_output`'s `output` array with no canonical
-    /// form (the message content allow-list) mark
+    /// form (the message content allow-list, `refusal` aside) mark
     /// [`MediaShape::wire_items`]: the tool result keeps only their text.
     /// Allowed parts, a type-less part, a bare string and a string or null
     /// `output` are not marked.
@@ -1250,6 +1253,10 @@ mod tests {
             json!([{"type": "input_text", "text": "a"}, {"type": "some_future_part"}]),
             json!([{"type": "output_audio", "data": "AAAA"}]),
             json!([{"type": 7, "text": "a"}]),
+            // A refusal's words are not in `text`: the tool result would
+            // lose them.
+            json!([{"type": "refusal", "refusal": "I can't"}]),
+            json!([{"type": "input_text", "text": "a"}, {"type": "refusal", "refusal": "d"}]),
         ] {
             let body = turn(output);
             let got = scan_media(R, &body);
@@ -1262,7 +1269,6 @@ mod tests {
                 {"type": "input_text", "text": "a"},
                 {"type": "output_text", "text": "b"},
                 {"type": "text", "text": "c"},
-                {"type": "refusal", "refusal": "d"},
                 {"type": "input_image", "image_url": "https://x/a.png"},
                 {"type": "input_file", "file_url": "https://x/a.pdf"},
                 {"type": "input_audio", "input_audio": {"data": "AAAA", "format": "wav"}},
@@ -1275,6 +1281,33 @@ mod tests {
             let body = turn(output);
             assert!(!scan_media(R, &body).wire_items, "{body}");
         }
+    }
+
+    /// A `refusal` part in a `function_call_output`'s `output` marks
+    /// [`MediaShape::wire_items`]: the tool result keeps only the `text` of
+    /// its parts, so a translation would drop the refusal's words.
+    #[test]
+    fn a_tool_output_refusal_is_passthrough_only() {
+        use crate::dialect::scan_media;
+        use ApiDialect::OpenaiResponses as R;
+        let body = json!({"model": "m", "input": [
+            {"type": "function_call", "call_id": "t1", "name": "f", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "t1",
+             "output": [{"type": "refusal", "refusal": "I can't"}]}]});
+        let got = scan_media(R, &body);
+        assert!(got.wire_items && got.passthrough_only(), "{got:?}");
+        // Why: the parse keeps none of its words.
+        let req = parse_request(R, &body).unwrap();
+        let result = req
+            .messages
+            .iter()
+            .flat_map(|m| &m.content)
+            .find_map(|p| match p {
+                ContentPart::ToolResult { content, .. } => Some(content.clone()),
+                _ => None,
+            })
+            .expect("a tool result");
+        assert!(!result.contains("I can't"), "{result}");
     }
 
     /// An `image_generation_call` with its `result` (the router's output,
