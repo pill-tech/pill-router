@@ -2,6 +2,7 @@ import type {
   Account,
   AccountCapacity,
   AccountState,
+  EstimatedPool,
   FamilyCapacity,
   OverviewResponse,
   PoolCapacitySnapshot,
@@ -90,7 +91,7 @@ export function servesNothing(a: Pick<AccountCapacity, "state" | "binding" | "ro
 export function asExcluded(c: AccountCapacity): AccountCapacity {
   if (c.state === "disabled" || c.state === "needs_signin") return c
   if (isExcluded(c) && c.usable_now_pct === 0 && !c.low && c.route_rank === null && c.unlock_adds_pct === 0) return c
-  const room = c.quota_known ? clamp(c.week_left_pct ?? c.usable_now_pct + c.trapped_week_pct) : 0
+  const room = hasFigures(c) ? clamp(c.week_left_pct ?? c.usable_now_pct + c.trapped_week_pct) : 0
   return { ...c, excluded: true, binding: "excluded", low: false, usable_now_pct: 0, trapped_week_pct: round1(room), unlock_at: null, unlock_adds_pct: 0, route_rank: null }
 }
 
@@ -179,10 +180,20 @@ export interface BarFill {
 
 const NO_FILL: BarFill = { solid: 0, hatched: 0 }
 
+/** Real quota or an estimate (a Workspace Team seat): either way the account's figures are drawn. */
+export function hasFigures(a: Pick<AccountCapacity, "quota_known" | "quota_estimated">): boolean {
+  return a.quota_known || a.quota_estimated === true
+}
+
+/** The estimated Team pool an account draws on, if any. */
+export function poolOfSeat(pools: readonly EstimatedPool[] | null | undefined, accountId: string): EstimatedPool | null {
+  return (pools ?? []).find((p) => p.seats.includes(accountId)) ?? null
+}
+
 /** The 5h bar: what the 5h window holds, solid only where it can be spent now. Null for weekly-only accounts. */
 export function shortFill(a: AccountCapacity): BarFill | null {
   if (a.short_left_pct == null) return null
-  if (!a.quota_known) return NO_FILL
+  if (!hasFigures(a)) return NO_FILL
   const left = clamp(a.short_left_pct)
   // A resting or excluded account serves nothing: no solid ink, whatever its windows hold.
   const solid = servesNothing(a) ? 0 : Math.min(left, clamp(a.usable_now_pct))
@@ -194,7 +205,7 @@ export function shortFill(a: AccountCapacity): BarFill | null {
  * never polled draws no ink: the router reports it as fully usable, but nothing is known yet.
  */
 export function weekFill(a: AccountCapacity): BarFill {
-  if (!a.quota_known) return NO_FILL
+  if (!hasFigures(a)) return NO_FILL
   if (servesNothing(a)) {
     // Its weekly room is all out of reach: hollow, never solid.
     const room = clamp(a.week_left_pct ?? a.trapped_week_pct)
@@ -280,7 +291,7 @@ export function poolSegments(accounts: AccountCapacity[], activeGroup?: string |
   return on.map((a) => ({
     account: a,
     share: a.tier_weight / total,
-    now: shortFill(a) ?? (!a.quota_known ? NO_FILL : servesNothing(a) ? { solid: 0, hatched: clamp(a.week_left_pct ?? a.trapped_week_pct) } : { solid: clamp(a.usable_now_pct), hatched: 0 }),
+    now: shortFill(a) ?? (!hasFigures(a) ? NO_FILL : servesNothing(a) ? { solid: 0, hatched: clamp(a.week_left_pct ?? a.trapped_week_pct) } : { solid: clamp(a.usable_now_pct), hatched: 0 }),
     week: weekFill(a),
   }))
 }
@@ -371,6 +382,7 @@ export function laneAccountView(cap: AccountCapacity, group: string): AccountCap
     return {
       ...cap,
       quota_known: false,
+      quota_estimated: false,
       state: gate ?? "ready",
       low: false,
       binding: excluded ? "excluded" : gate ? cap.binding : resting ? "rest" : null,
@@ -467,7 +479,8 @@ export function laneAccountView(cap: AccountCapacity, group: string): AccountCap
   const u = round1(clamp(usable))
   return {
     ...cap,
-    quota_known: true,
+    // An estimated seat's lane reads its estimate: figures, never known quota.
+    quota_known: cap.quota_estimated !== true,
     state,
     low: !resting && !excluded && state === "ready" && u > 0 && u <= LOW_USABLE_PCT,
     binding,
@@ -485,8 +498,8 @@ export function laneAccountView(cap: AccountCapacity, group: string): AccountCap
 }
 
 /** Checked, signed in, and still no quota reported for what it is read on (a Workspace plan under Gemini). */
-export function isUnmetered(a: Pick<AccountCapacity, "quota_known" | "updated_at" | "state">): boolean {
-  return !a.quota_known && !!a.updated_at && a.state !== "needs_signin" && a.state !== "disabled"
+export function isUnmetered(a: Pick<AccountCapacity, "quota_known" | "quota_estimated" | "updated_at" | "state">): boolean {
+  return !hasFigures(a) && !!a.updated_at && a.state !== "needs_signin" && a.state !== "disabled"
 }
 
 /** The accounts of one pool, each read for that pool (its lane's families on a lane). */
@@ -501,7 +514,7 @@ export function laneAccounts(accounts: AccountCapacity[], lane: Lane): AccountCa
  */
 export function laneSegments(accounts: AccountCapacity[], lane: Lane): Segment[] {
   const mine = laneAccounts(accounts, lane)
-  return poolSegments(lane.group ? mine.filter((a) => a.quota_known) : mine)
+  return poolSegments(lane.group ? mine.filter(hasFigures) : mine)
 }
 
 /** The lanes Antigravity is split into: Gemini always, third-party models while an account or a runway is in it. */
@@ -787,7 +800,7 @@ export function stateCounts(accounts: AccountCapacity[]): StateCounts {
 export function deriveProviderCapacity(provider: Provider, accounts: AccountCapacity[], runway?: Runway, group?: string | null): ProviderCapacity {
   const mine = laneAccounts(accounts, { provider, group })
   const on = mine.filter((a) => a.enabled)
-  const pool = group ? on.filter((a) => a.quota_known) : on
+  const pool = group ? on.filter(hasFigures) : on
   const total = pool.reduce((s, a) => s + a.tier_weight, 0)
   const usable = total > 0 ? pool.reduce((s, a) => s + a.tier_weight * a.usable_now_pct, 0) / total : 0
   const week = total > 0 ? pool.reduce((s, a) => s + a.tier_weight * (a.week_left_pct ?? a.usable_now_pct), 0) / total : 0
@@ -809,6 +822,7 @@ export function deriveProviderCapacity(provider: Provider, accounts: AccountCapa
           kind: next.state,
           adds_account_pct: next.unlock_adds_pct,
           adds_pool_pct: total > 0 ? round1((next.unlock_adds_pct * next.tier_weight) / total) : 0,
+          ...(next.quota_estimated ? { estimated: true } : {}),
         }
       : null,
     calibrated: pool.length > 0 && pool.every((a) => a.calibrated),
@@ -822,6 +836,7 @@ export function deriveProviderCapacity(provider: Provider, accounts: AccountCapa
     // As the router: false when no enabled account has quota known; unmetered accounts only on a lane.
     quota_known: pool.some((a) => a.quota_known),
     unmetered_accounts: group ? on.filter(isUnmetered).length : 0,
+    ...(pool.some((a) => a.quota_estimated) ? { quota_estimated: true, estimated_accounts: pool.filter((a) => a.quota_estimated).length } : {}),
     ...(group ? { group, active_group: group } : {}),
   }
 }
@@ -964,8 +979,8 @@ export interface Lead {
   /** The figure in Signal. */
   hit: string
   rest: string
-  /** Secondary per-provider figures under the headline, each with its display label. */
-  others: Array<{ provider: Provider; label: string; text: string }>
+  /** Secondary per-provider figures under the headline, each with its display label; `estimated` when the figure rests on estimated Team quota. */
+  others: Array<{ provider: Provider; label: string; text: string; estimated?: true }>
 }
 
 /**
@@ -978,8 +993,8 @@ export function providerLabel(p: Pick<ProviderCapacity, "provider" | "active_gro
   return p.active_group ? `${name} (${scopeName(p.active_group)})` : name
 }
 
-/** False only for a lane none of whose enabled accounts reports quota: its figures are not a reading. */
-export const poolQuotaKnown = (p: Pick<ProviderCapacity, "quota_known">) => p.quota_known !== false
+/** False only for a lane none of whose enabled accounts reports quota or an estimate: its figures are not a reading. */
+export const poolQuotaKnown = (p: Pick<ProviderCapacity, "quota_known" | "quota_estimated">) => p.quota_known !== false || p.quota_estimated === true
 
 function runwayTail(r: Runway | undefined): string {
   if (!r) return ""
@@ -991,6 +1006,12 @@ function runwayTail(r: Runway | undefined): string {
     case "idle":
       return ", no recent usage"
   }
+}
+
+/** Whether a pool's secondary figure (usable now and its runway, or its unlock) rests on estimated Team quota. */
+export function figureEstimated(p: ProviderCapacity, runway: Runway | undefined): boolean {
+  if (!poolQuotaKnown(p)) return false
+  return p.quota_estimated === true || runway?.estimated === true || p.next_unlock?.estimated === true
 }
 
 function providerFigure(p: ProviderCapacity, runway: Runway | undefined, now: number): string {
@@ -1039,7 +1060,9 @@ export function leadSentence(snapshot: PoolCapacitySnapshot, runway: Runway[], n
     hit = poolQuotaKnown(lead) ? pct(lead.usable_now_pct) : "—"
     rest = `of ${providerLabel(lead)} usable now${runwayTail(rw(lead))}`
   }
-  const others = live.filter((p) => p !== lead).map((p) => ({ provider: p.provider, label: providerLabel(p), text: providerFigure(p, rw(p), now) }))
+  const others = live
+    .filter((p) => p !== lead)
+    .map((p) => ({ provider: p.provider, label: providerLabel(p), text: providerFigure(p, rw(p), now), ...(figureEstimated(p, rw(p)) ? { estimated: true as const } : {}) }))
   return { provider: lead, hit, rest, others }
 }
 

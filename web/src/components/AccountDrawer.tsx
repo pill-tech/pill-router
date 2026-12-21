@@ -3,6 +3,7 @@ import { Drawer, DrawerBackdrop, DrawerClose, DrawerContent, DrawerDescription, 
 import { Toggle } from "@ui-sdk/react/toggle"
 import { ApiError, del, errorMessage, patch, post } from "../api/client"
 import type {
+  EstimatedPool,
   Account,
   AccountCapacity,
   AccountHealth,
@@ -40,7 +41,7 @@ import {
 import { resetEffect, spendReset } from "../lib/resets"
 import { invalidate, useResource } from "../lib/resource"
 import { ActivityLog } from "./ActivityLog"
-import { CapBar, HealthChip, StateMark, planName } from "./Capacity"
+import { CapBar, EstChip, HealthChip, StateMark, planName } from "./Capacity"
 import { Button, Confirm, SwitchRow, notifyOk, run } from "./ui"
 
 const GATED = new Set(["disabled", "needs_signin", "locked"])
@@ -347,9 +348,40 @@ function Sparkline({ values, label }: { values: number[]; label: string }) {
   )
 }
 
+/** An estimated seat's Gemini windows, read from its Team pool: each bar tagged `est.`. */
+function EstimatedBars({ pool, cap, now }: { pool: EstimatedPool; cap: AccountCapacity; now: number }) {
+  const rows = [
+    { key: "short", label: "Gemini short window", w: pool.short, fill: shortFill(cap), size: "now" as const },
+    { key: "week", label: "Gemini week", w: pool.week, fill: weekFill(cap), size: "week" as const },
+  ]
+  const over = [pool.short, pool.week].some((w) => w?.over_budget)
+  return (
+    <>
+      {rows.map((r) =>
+        r.w ? (
+          <div className="drw-bucket" key={r.key}>
+            <span className="n">
+              {r.label} <EstChip />
+            </span>
+            <span className="v num">{r.w.limited ? "Out" : `${pct(r.w.remaining_pct)} left`}</span>
+            <CapBar fill={r.fill ?? { solid: 0, hatched: 0 }} size={r.size} label={`${r.label} (estimated): ${r.w.limited ? "out" : `${pct(r.w.remaining_pct)} left`}`} />
+            <span className="sub num">{r.w.resets_at && Date.parse(r.w.resets_at) > now ? `resets in ${until(r.w.resets_at, now)}` : "no reset date"}</span>
+          </div>
+        ) : null,
+      )}
+      {over ? (
+        <div className="drw-bucket">
+          <span className="n">Used more than estimated</span>
+        </div>
+      ) : null}
+    </>
+  )
+}
+
 export function AccountDrawer({
   account,
   cap: raw,
+  pool,
   now,
   onClose,
   onSignin,
@@ -357,6 +389,8 @@ export function AccountDrawer({
 }: {
   account: Account | null
   cap: AccountCapacity | undefined
+  /** The estimated Team pool the account draws on, when it has estimated windows. */
+  pool?: EstimatedPool | null
   now: number
   onClose: () => void
   onSignin: (a: Account) => void
@@ -418,7 +452,8 @@ export function AccountDrawer({
 
             <section className="drw-sec" aria-label="Quota">
               <h3>Quota</h3>
-              {buckets.length === 0 ? (
+              {cap?.quota_estimated && pool ? <EstimatedBars pool={pool} cap={cap} now={now} /> : null}
+              {buckets.length === 0 && cap?.quota_estimated && pool ? null : buckets.length === 0 ? (
                 <p className="mu">No live quota</p>
               ) : (
                 buckets.map((b) => {

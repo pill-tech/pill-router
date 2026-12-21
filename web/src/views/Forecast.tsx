@@ -21,9 +21,10 @@ import type {
   ResetPolicyBody,
   ResetPreview,
   ResetsResponse,
+  Runway,
   WhatIfDelta,
 } from "../api/types"
-import { CapBar } from "../components/Capacity"
+import { CapBar, EstChip } from "../components/Capacity"
 import { EVENT_WORD, ForecastChart, Swimlanes, type ChartCompare, type ChartMark } from "../components/ForecastChart"
 import { Icon } from "../components/Icon"
 import { Bar, BlockError, Button, Confirm, Empty, Loading, Pick, ReloadNotice, Seg, Skel, Stamp, SwitchRow, notifyError, run } from "../components/ui"
@@ -316,6 +317,21 @@ export function chartPoints(fc: Pick<DetailedForecast, "provider" | "group" | "s
   if (!pool) return []
   if (pool.group && !fc.provider && !fc.group) return fc.lane_series?.[providerKey(pool)] ?? []
   return fc.series[pool.provider] ?? []
+}
+
+/**
+ * The runways the lead reads: the reset plan's, except where the live forecast (unfiltered, no what-if) has the same
+ * pool resting on estimated Team quota, which the reset plan never counts; that pool's runway is the forecast's.
+ */
+export function withEstimatedRunway(runway: Runway[], fc: Pick<DetailedForecast, "runway" | "provider" | "group" | "what_if" | "estimates_applied"> | null | undefined): Runway[] {
+  if (!fc?.estimates_applied || fc.what_if || fc.provider || fc.group) return runway
+  return runway.map((r) => fc.runway.find((x) => x.estimated && x.provider === r.provider && (x.group ?? null) === (r.group ?? null)) ?? r)
+}
+
+/** Whether the charted pool rests partly on estimated Team quota. */
+export function chartEstimated(fc: Pick<DetailedForecast, "runway" | "estimates_applied">, pool: Lane | null): boolean {
+  if (!fc.estimates_applied) return false
+  return fc.runway.some((r) => r.estimated && (!pool || (r.provider === pool.provider && (!pool.group || (r.group ?? pool.group) === pool.group))))
 }
 
 /** The swimlanes under the chart: only the charted pool's accounts, and on a lane each account's swimlane for that lane. */
@@ -686,7 +702,10 @@ function ForecastTabs({ data, groups, now, onGroup }: { data: DetailedForecast; 
                   <b>{scopeName(g.group)}</b>
                   <span className="mu">{providerShort[g.provider] ?? g.provider}</span>
                 </span>
-                <span className="mg-v num">{pct(g.usable_now_pct)}</span>
+                <span className="mg-v num">
+                  {pct(g.usable_now_pct)}
+                  {g.estimated ? <EstChip /> : null}
+                </span>
                 <CapBar fill={{ solid: g.usable_now_pct, hatched: Math.max(0, g.week_left_pct - g.usable_now_pct) }} size="week" />
                 <span className="sub num">
                   {g.week_left_pct > g.usable_now_pct ? `${pct(g.week_left_pct - g.usable_now_pct)} trapped · ` : ""}
@@ -779,7 +798,7 @@ export function Forecast() {
     setProvider(lane ? providerKey({ provider: g.provider, group: lane }) : g.provider)
     setGroup(g.group)
   }
-  const runway = sortRunway(plan?.runway ?? fc?.runway ?? [])
+  const runway = sortRunway(withEstimatedRunway(plan?.runway ?? fc?.runway ?? [], fc))
   const lead = runway[0]
   // Everything under the chart heading follows the reply on screen, not the selection still loading.
   const pool = fc ? chartPool(fc) : null
@@ -865,11 +884,13 @@ export function Forecast() {
                 <span className="rest">No usage yet</span>
               ) : lead.hours_gained > 0 ? (
                 <>
-                  <span className="hit">{runwayLabel(lead, true)}</span> <span className="rest">with smart resets</span>
+                  <span className="hit">{runwayLabel(lead, true)}</span>
+                  {lead.estimated ? <EstChip /> : null} <span className="rest">with smart resets</span>
                 </>
               ) : (
                 <>
-                  <span className="hit">{runwayLabel(lead)}</span>{" "}
+                  <span className="hit">{runwayLabel(lead)}</span>
+                  {lead.estimated ? <EstChip /> : null}{" "}
                   <span className="rest">
                     of {laneName(lead.provider, lead.group, true)}
                     {runwayState(lead) === "depletes" ? " left" : ""}
@@ -979,7 +1000,8 @@ export function Forecast() {
               marks={marks}
               now={now}
               compare={compare}
-              title={`${poolName ?? ""}${shownGroup ? ` ${scopeName(shownGroup)}` : ""} usable capacity over the next ${hLabel}`}
+              title={`${poolName ?? ""}${shownGroup ? ` ${scopeName(shownGroup)}` : ""} usable capacity over the next ${hLabel}${chartEstimated(fc, pool) ? " (estimated)" : ""}`}
+              estimated={chartEstimated(fc, pool)}
             />
             {lanes.length > 0 ? (
               <div className="hide-phone">

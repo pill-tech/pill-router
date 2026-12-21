@@ -375,10 +375,20 @@ pub struct QuotaBucket {
     pub eligible: bool,
     #[serde(default)]
     pub ineligible_reason: Option<String>,
+    /// An estimate, never a measurement: a display-only window the planner
+    /// derives for a plan that reports no quota
+    /// ([`crate::team_estimate`]). It never enters the live quota graph,
+    /// and nothing that learns from quota readings reads it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub estimated: bool,
 }
 
 fn default_true() -> bool {
     true
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 impl QuotaBucket {
@@ -391,6 +401,7 @@ impl QuotaBucket {
             independent: false,
             eligible: true,
             ineligible_reason: None,
+            estimated: false,
         }
     }
 

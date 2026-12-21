@@ -1,6 +1,7 @@
 import { useLayoutEffect, useRef, useState, type KeyboardEvent, type PointerEvent } from "react"
 import type { AccountSwimlane, ForecastEventKind, HourOutcome, HourPoint, LaneState } from "../api/types"
 import { clock, dayMonth, pct, usd, weekday, when } from "../lib/format"
+import { EstChip } from "./Capacity"
 
 const HOUR = 3_600_000
 
@@ -139,6 +140,7 @@ export function ForecastChart({
   title,
   now,
   compare = "resets",
+  estimated = false,
 }: {
   points: HourPoint[]
   horizonHours: number
@@ -146,6 +148,8 @@ export function ForecastChart({
   title: string
   now: number
   compare?: ChartCompare
+  /** The charted pool rests partly on estimated Team quota. */
+  estimated?: boolean
 }) {
   const [ref, measured] = useWidth<HTMLDivElement>(900)
   const [idx, setIdx] = useState<number | null>(null)
@@ -284,6 +288,7 @@ export function ForecastChart({
         <span>
           <i />
           {compare === "none" ? "Usable" : compare === "preview" ? "Usable, with this reset" : "Usable, with resets"}
+          {estimated ? <EstChip /> : null}
         </span>
         {differ ? (
           <span>
@@ -332,6 +337,7 @@ export function Swimlanes({ lanes, points, horizonHours, now }: { lanes: Account
             <g key={`${l.account_id}:${l.group ?? ""}`}>
               <text className="lane-lbl" x={M.l} y={top + 11}>
                 {l.account_label}
+                {l.estimated ? <tspan className="lane-est"> est.</tspan> : null}
               </text>
               {l.segments.map((s, j) => {
                 const x0 = clampX(Date.parse(s.start_t))
@@ -339,7 +345,7 @@ export function Swimlanes({ lanes, points, horizonHours, now }: { lanes: Account
                 if (x1 - x0 <= 0) return null
                 return (
                   <rect key={j} className={`ln ln-${s.state}`} x={x0} y={top + 15} width={Math.max(0.5, x1 - x0 - 1)} height={LANE} fill={s.state === "waiting_5h" ? `url(#${hatchId})` : undefined}>
-                    <title>{`${l.account_label}: ${LANE_WORD[s.state] ?? s.state} ${when(s.start_t, now)} to ${when(s.end_t, now)}`}</title>
+                    <title>{`${l.account_label}${l.estimated ? " (estimated)" : ""}: ${LANE_WORD[s.state] ?? s.state} ${when(s.start_t, now)} to ${when(s.end_t, now)}`}</title>
                   </rect>
                 )
               })}

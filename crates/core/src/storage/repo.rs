@@ -830,6 +830,8 @@ impl Database {
                     independent: indep,
                     eligible: elig,
                     ineligible_reason: reason,
+                    // Estimates never enter the quota graph, so never storage.
+                    estimated: false,
                 })
             })
             .collect()

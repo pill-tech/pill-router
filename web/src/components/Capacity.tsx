@@ -1,12 +1,14 @@
 import { useState, type ReactNode } from "react"
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "@ui-sdk/react/collapsible"
-import type { Account, AccountCapacity, AccountHealth, AccountState, HealthState, Provider, ProviderCapacity } from "../api/types"
+import type { Account, AccountCapacity, AccountHealth, AccountState, EstimatedPool, EstimatedWindow, HealthState, Provider, ProviderCapacity } from "../api/types"
 import {
   STATE_TONE,
   STATE_WORD,
   backAt,
   glyphOf,
+  hasFigures,
   healthCap,
+  poolOfSeat,
   isExcluded,
   isResting,
   isStale,
@@ -22,7 +24,7 @@ import {
   weekFill,
   type BarFill,
 } from "../lib/capacity"
-import { HEALTH_STATE_WORD, ago, healthLabel, pct, plural, providerName } from "../lib/format"
+import { HEALTH_STATE_WORD, ago, clock, healthLabel, pct, plural, providerName, when } from "../lib/format"
 import { Icon } from "./Icon"
 import { Button, Seg } from "./ui"
 
@@ -78,6 +80,79 @@ export function PoolStrips({ accounts, provider, activeGroup, group }: { account
         <span className="pool-k">Week</span>
         {strip("week")}
       </div>
+    </div>
+  )
+}
+
+// ------------------------------------------------------------------ estimates
+
+/**
+ * The quiet `est.` tag on a figure that is an estimate (a Workspace Team seat), never a measurement. Screen readers
+ * hear "Estimated" (visually hidden); the visible `est.` is hidden from them.
+ */
+export function EstChip() {
+  return (
+    <span className="tag tag-mu est">
+      <span aria-hidden="true" title="Estimated">
+        est.
+      </span>
+      <span className="sr-only">Estimated</span>
+    </span>
+  )
+}
+
+/** `Dec 23 14:00`: a run-out or reset time in a Team pool row. */
+function poolTime(iso: string, now: number): string {
+  return new Date(iso).toDateString() === new Date(now).toDateString() ? clock(iso) : when(iso, now)
+}
+
+/** One window of a Team pool: `Now 62% est.`, or `Now Out · back ~14:20` while a lock holds it. */
+function PoolWindow({ k, w, now }: { k: string; w: EstimatedWindow; now: number }) {
+  return (
+    <span className="tpool-w">
+      <span className="tpool-k">{k}</span>
+      {w.limited ? (
+        <span className="num">Out{w.resets_at ? ` · back ~${poolTime(w.resets_at, now)}` : ""}</span>
+      ) : (
+        <span className="num">{pct(w.remaining_pct)}</span>
+      )}
+      <EstChip />
+    </span>
+  )
+}
+
+/** The pool's next run-out (its earliest), and the reset of that window (else of the week). */
+function poolTimes(p: EstimatedPool): { out: string | null; resets: string | null } {
+  const wins = [p.short, p.week].filter((w): w is EstimatedWindow => !!w)
+  const out = wins.filter((w) => !w.limited && w.exhausts_at).sort((a, b) => Date.parse(a.exhausts_at!) - Date.parse(b.exhausts_at!))[0]
+  const resets = out?.resets_at ?? p.week?.resets_at ?? p.short?.resets_at ?? null
+  return { out: out?.exhausts_at ?? null, resets: wins.some((w) => w.limited) && !out ? null : resets }
+}
+
+/**
+ * Estimated Workspace Team pools, one row per domain as labelled tokens:
+ * `example.com · 4 seats · Now 62% est. · Week 31% est. · Runs out Dec 23 14:00 | Resets Dec 27 23:22`.
+ */
+export function TeamPools({ pools, now }: { pools: readonly EstimatedPool[] | null | undefined; now: number }) {
+  if (!pools || pools.length === 0) return null
+  return (
+    <div className="tpools" role="list" aria-label="Team pools">
+      {pools.map((p) => {
+        const t = poolTimes(p)
+        return (
+          <div className="tpool" role="listitem" key={p.domain} data-domain={p.domain}>
+            <b className="tpool-d">{p.domain}</b>
+            <span className="mu num">{plural(p.seats.length, "seat")}</span>
+            {p.short ? <PoolWindow k="Now" w={p.short} now={now} /> : null}
+            {p.week ? <PoolWindow k="Week" w={p.week} now={now} /> : null}
+            {t.out || t.resets ? (
+              <span className="tpool-t num">
+                {[t.out ? `Runs out ${poolTime(t.out, now)}` : null, t.resets ? `Resets ${poolTime(t.resets, now)}` : null].filter(Boolean).join(" | ")}
+              </span>
+            ) : null}
+          </div>
+        )
+      })}
     </div>
   )
 }
@@ -153,10 +228,12 @@ export interface AccountRowProps {
   isNext?: boolean
   onOpen: (id: string) => void
   action?: RowAction | null
+  /** An estimated seat's short window length, in hours (its pool's), for the bar's key. */
+  shortHours?: number
 }
 
 /** One account as a flat 4-column ledger row: who, twin bars, state, one action. */
-export function AccountRow({ cap: raw, account, now, isNext, onOpen, action }: AccountRowProps) {
+export function AccountRow({ cap: raw, account, now, isNext, onOpen, action, shortHours }: AccountRowProps) {
   // Excluded by account health whichever of the capacity and the account says so: nothing usable, never Ready.
   const cap = healthCap(raw, account)
   const name = account ? account.label || account.id : cap.label || cap.account_id
@@ -182,28 +259,29 @@ export function AccountRow({ cap: raw, account, now, isNext, onOpen, action }: A
           {plan ? <span className="a-plan">{plan}</span> : null}
           {isNext && !resting && !left ? <span className="tag tag-line a-next">Next</span> : null}
           {prio ? <span className="tag tag-mu a-prio">{prio}</span> : null}
+          {cap.quota_estimated ? <EstChip /> : null}
           <HealthChip health={account?.account_health} />
         </span>
       </div>
       <div className="a-bars">
         {short ? (
           <span className="a-bar">
-            <span className="a-k">5h</span>
-            <CapBar fill={short} size="now" label={fillLabel(`${name} 5 hour`, short)} />
+            <span className="a-k">{cap.quota_estimated && shortHours ? `${shortHours}h` : "5h"}</span>
+            <CapBar fill={short} size="now" label={fillLabel(`${name} ${cap.quota_estimated ? "short window (estimated)" : "5 hour"}`, short)} />
             <span className="a-v num">{cap.short_left_pct == null ? "—" : pct(cap.short_left_pct)}</span>
           </span>
         ) : null}
         <span className="a-bar">
           <span className="a-k">Week</span>
-          <CapBar fill={week} size="week" label={cap.quota_known ? fillLabel(`${name} week`, week) : `${name} week: ${cap.updated_at ? "quota not reported" : "not checked yet"}`} />
-          <span className="a-v num">{!cap.quota_known ? "—" : cap.week_left_pct == null ? pct(cap.usable_now_pct) : pct(cap.week_left_pct)}</span>
+          <CapBar fill={week} size="week" label={hasFigures(cap) ? fillLabel(`${name} week${cap.quota_estimated ? " (estimated)" : ""}`, week) : `${name} week: ${cap.updated_at ? "quota not reported" : "not checked yet"}`} />
+          <span className="a-v num">{!hasFigures(cap) ? "—" : cap.week_left_pct == null ? pct(cap.usable_now_pct) : pct(cap.week_left_pct)}</span>
         </span>
       </div>
       <div className="a-st">
         <StateMark state={cap.state} low={cap.low} resting={resting} excluded={excluded} />
         {back && tone !== "ready" && !resting && !excluded ? <span className="a-sub num">back {back}</span> : null}
         {split ? <span className="a-sub">{split}</span> : null}
-        {!cap.quota_known && (tone !== "blocked" || (cap.state === "locked" && !!cap.updated_at)) ? <span className="a-sub">{cap.updated_at ? "Quota not reported" : "Not checked yet"}</span> : null}
+        {!hasFigures(cap) && (tone !== "blocked" || (cap.state === "locked" && !!cap.updated_at)) ? <span className="a-sub">{cap.updated_at ? "Quota not reported" : "Not checked yet"}</span> : null}
         {stale ? <span className="a-sub a-stale">Checked {ago(cap.updated_at, now)}</span> : null}
       </div>
       <div className="a-act">
@@ -269,13 +347,16 @@ export interface AccountListProps {
   nextId?: string | null
   onOpen: (id: string) => void
   actionFor: (cap: AccountCapacity) => RowAction | null
+  /** Estimated Team pools: an estimated seat's short bar is keyed by its pool's window length. */
+  pools?: readonly EstimatedPool[] | null
 }
 
 /** A provider's accounts: grouped by state (Wall, every group collapsed) or flat rows (List). */
-export function AccountList({ provider, name: poolName, caps, accounts, now, nextId, onOpen, actionFor }: AccountListProps) {
+export function AccountList({ provider, name: poolName, caps, accounts, now, nextId, onOpen, actionFor, pools }: AccountListProps) {
   const [mode, setMode] = useState<"wall" | "list">("wall")
   const row = (c: AccountCapacity) => (
     <AccountRow
+      shortHours={c.quota_estimated ? poolOfSeat(pools, c.account_id)?.short_window_hours : undefined}
       key={c.account_id}
       cap={c}
       account={accounts?.get(c.account_id)}
@@ -364,9 +445,26 @@ function countsLine(p: ProviderCapacity): string {
  * Provider header: truthful pool figures, state counts and both aligned pool strips (read for the lane, or the active
  * group on older routers). A lane with no quota reported shows no figures.
  */
-export function ProviderHead({ cap, accounts, headingLevel = 3, end }: { cap: ProviderCapacity; accounts: AccountCapacity[]; headingLevel?: 2 | 3; end?: ReactNode }) {
+export function ProviderHead({
+  cap,
+  accounts,
+  headingLevel = 3,
+  end,
+  pools,
+  now,
+}: {
+  cap: ProviderCapacity
+  accounts: AccountCapacity[]
+  headingLevel?: 2 | 3
+  end?: ReactNode
+  /** Estimated Team pools, shown under the Gemini lane's figures. */
+  pools?: readonly EstimatedPool[] | null
+  now?: number
+}) {
   const H = headingLevel === 2 ? "h2" : "h3"
   const known = poolQuotaKnown(cap)
+  const est = known && cap.quota_estimated === true ? <EstChip /> : null
+  const showPools = cap.provider === "antigravity" && (cap.group ?? "gemini") === "gemini" && !!pools?.length
   return (
     <div className="phead">
       <div className="phead-t">
@@ -377,11 +475,17 @@ export function ProviderHead({ cap, accounts, headingLevel = 3, end }: { cap: Pr
       <dl className="phead-figs num">
         <div>
           <dt>Usable now</dt>
-          <dd>{known ? pct(cap.usable_now_pct) : "—"}</dd>
+          <dd>
+            {known ? pct(cap.usable_now_pct) : "—"}
+            {est}
+          </dd>
         </div>
         <div>
           <dt>Week left</dt>
-          <dd>{known ? pct(cap.week_left_pct) : "—"}</dd>
+          <dd>
+            {known ? pct(cap.week_left_pct) : "—"}
+            {est}
+          </dd>
         </div>
         {known && cap.trapped_week_pct > 0 ? (
           <div>
@@ -391,6 +495,7 @@ export function ProviderHead({ cap, accounts, headingLevel = 3, end }: { cap: Pr
         ) : null}
       </dl>
       <PoolStrips accounts={accounts} provider={cap.provider} activeGroup={cap.active_group} group={cap.group} />
+      {showPools ? <TeamPools pools={pools} now={now ?? Date.now()} /> : null}
     </div>
   )
 }

@@ -181,13 +181,13 @@ pub const TOOLS: &[ToolDef] = &[
     },
     ToolDef {
         name: "quotas_summary",
-        description: "Plain-English runway, pooled capacity across all models and providers, cache hit rate and attention flags.",
+        description: "Plain-English runway, pooled capacity across all models and providers, cache hit rate and attention flags. With Workspace Team estimates configured, estimated seats count at their estimate, marked `quota_estimated` / `estimated_accounts`, and `capacity.estimates` lists each domain pool; `quota_known` stays real quota only.",
         admin: false,
         schema: empty,
     },
     ToolDef {
         name: "quotas_forecast",
-        description: "Hourly projection with and without smart resets: usable capacity, hourly outcome (covered, tight, paid_api, outage, idle), per-account swimlanes, upcoming unlocks, weekly quota at risk of expiring unused and paid-API spill. What-if (read-only): demand_multiplier, offline_accounts and preview_grant_id add `what_if` with the change in plain English.",
+        description: "Hourly projection with and without smart resets: usable capacity, hourly outcome (covered, tight, paid_api, outage, idle), per-account swimlanes, upcoming unlocks, weekly quota at risk of expiring unused and paid-API spill. With Workspace Team estimates configured, runways and swimlanes resting on them carry `estimated` and the forecast `estimates_applied`. What-if (read-only): demand_multiplier, offline_accounts and preview_grant_id add `what_if` with the change in plain English.",
         admin: false,
         schema: || {
             json!({"type": "object", "properties": {

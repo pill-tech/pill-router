@@ -22,6 +22,7 @@ pub mod routing;
 pub mod secret;
 pub mod signatures;
 pub mod storage;
+pub mod team_estimate;
 pub mod usage;
 pub mod usage_study;
 pub mod vault;

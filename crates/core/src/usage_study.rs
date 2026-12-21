@@ -229,7 +229,7 @@ impl TokenCounts {
 
     /// A data-plane rollup. Its `output_tokens` already include reasoning
     /// (every dialect folds thinking into output), as §1 asks of reports.
-    fn from_rollup(r: &UsageRollup) -> Self {
+    pub fn from_rollup(r: &UsageRollup) -> Self {
         Self {
             input: r.input_tokens,
             output: r.output_tokens,
@@ -739,7 +739,7 @@ pub struct UsageHistory {
 
 /// Tokens of a feedback row: when they count ([`NewLedgerEntry::
 /// attributed_at`]) and how many.
-fn grant_tokens(r: &LedgerRow) -> Option<(DateTime<Utc>, TokenCounts)> {
+pub fn grant_tokens(r: &LedgerRow) -> Option<(DateTime<Utc>, TokenCounts)> {
     let u = r.entry.usage?;
     (r.entry.kind == LedgerKind::Feedback && !u.is_empty())
         .then(|| (r.entry.attributed_at(), u.counts()))

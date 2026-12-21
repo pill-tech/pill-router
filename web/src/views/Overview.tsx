@@ -3,10 +3,10 @@ import type { Account, AccountCapacity, ApiProvider, ModelRoute, OverviewRespons
 import { isDemo } from "../api/client"
 import { AccountDrawer } from "../components/AccountDrawer"
 import { ActivityLog } from "../components/ActivityLog"
-import { AccountList, ProviderHead, plansName, type RowAction } from "../components/Capacity"
+import { AccountList, EstChip, ProviderHead, plansName, type RowAction } from "../components/Capacity"
 import { BlockError, Empty, ReloadNotice, Skel, Stamp } from "../components/ui"
 import { modelBreakerOpen, routesServedBy } from "../lib/breakers"
-import { backAt, isExcluded, isResting, laneAccounts, laneOfModel, leadSentence, poolQuotaKnown, providerDomId, providerKey, providerLabel, snapshotOf, stripUnlock } from "../lib/capacity"
+import { backAt, isExcluded, isResting, laneAccounts, laneOfModel, leadSentence, poolOfSeat, poolQuotaKnown, providerDomId, providerKey, providerLabel, snapshotOf, stripUnlock } from "../lib/capacity"
 import { HEALTH_REASON_WORD, accountName, healthReason, hours, pct, plural, providerShort, ratioPct, usd, when } from "../lib/format"
 import { domainKey, drainedDomains, isHealthAttention, type DomainDrain } from "../lib/health"
 import { focusRecommendation, scheduledAt } from "../lib/resets"
@@ -160,7 +160,8 @@ export function Overview() {
             <h2 className="lead">
               {lead ? (
                 <>
-                  <span className="hit">{lead.hit}</span> <span className="rest">{lead.rest}</span>
+                  <span className="hit">{lead.hit}</span>
+                  {lead.provider.quota_estimated && poolQuotaKnown(lead.provider) ? <EstChip /> : null} <span className="rest">{lead.rest}</span>
                 </>
               ) : (
                 <span className="rest">No subscription accounts yet</span>
@@ -171,6 +172,7 @@ export function Overview() {
                 {lead.others.map((o) => (
                   <span key={o.label}>
                     {o.label} <b>{o.text}</b>
+                    {o.estimated ? <EstChip /> : null}
                   </span>
                 ))}
               </p>
@@ -180,12 +182,18 @@ export function Overview() {
           <div className="strip">
             <div>
               <span className="lbl">{leadCap ? `${providerLabel(leadCap)} usable now` : "Usable now"}</span>
-              <span className="v">{leadCap && poolQuotaKnown(leadCap) ? pct(leadCap.usable_now_pct) : "—"}</span>
+              <span className="v">
+                {leadCap && poolQuotaKnown(leadCap) ? pct(leadCap.usable_now_pct) : "—"}
+                {leadCap?.quota_estimated && poolQuotaKnown(leadCap) ? <EstChip /> : null}
+              </span>
               {leadCap && poolQuotaKnown(leadCap) && leadCap.trapped_week_pct > 0 ? <span className="sub">{pct(leadCap.trapped_week_pct)} trapped this week</span> : null}
             </div>
             <div>
               <span className="lbl">{unlock && leadCap && !unlock.other ? `${providerLabel(leadCap)} next unlock` : "Next unlock"}</span>
-              <span className="v">{unlock ? backAt(unlock.at, now) : "None soon"}</span>
+              <span className="v">
+                {unlock ? backAt(unlock.at, now) : "None soon"}
+                {unlock?.estimated ? <EstChip /> : null}
+              </span>
               {unlock ? (
                 <span className="sub">
                   {unlock.other ? `${providerLabel(snapshot.providers.find((p) => providerKey(p) === unlock.key) ?? { provider: unlock.provider, group: unlock.group })} · ` : ""}
@@ -269,7 +277,7 @@ export function Overview() {
                 const nextId = next?.next?.kind === "subscription" ? next.next.account_id : null
                 return (
                   <section className="pblock" key={providerKey(p)} aria-labelledby={providerDomId(p)}>
-                    <ProviderHead cap={p} accounts={caps} />
+                    <ProviderHead cap={p} accounts={caps} pools={snapshot.estimates} now={now} />
                     <AccountList
                       provider={p.provider}
                       name={p.group ? providerLabel(p, true) : undefined}
@@ -279,6 +287,7 @@ export function Overview() {
                       nextId={nextId}
                       onOpen={setOpenId}
                       actionFor={(c) => rowAction(c, byId.get(c.account_id), setOpenId)}
+                      pools={snapshot.estimates}
                     />
                   </section>
                 )
@@ -298,6 +307,7 @@ export function Overview() {
       <AccountDrawer
         account={opened}
         cap={opened ? snapshot?.accounts.find((c) => c.account_id === opened.id) : undefined}
+        pool={opened ? poolOfSeat(snapshot?.estimates, opened.id) : null}
         now={now}
         onClose={() => setOpenId(null)}
         onSignin={(a) => navigate(`/accounts?signin=${encodeURIComponent(a.id)}`)}

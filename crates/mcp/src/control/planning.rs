@@ -217,7 +217,8 @@ impl ControlPlane {
     pub async fn quotas_summary(&self) -> Result<Value, ControlError> {
         let cfg = self.config.current();
         let now = self.clock.now();
-        let input = self.calibrated_input(None)?;
+        // A view: estimated Workspace Team quota shows here when it is on.
+        let input = self.view_input(None)?;
         let run = plan_run(&input);
         let p = &run.plan;
         let usage_24h = self.db.usage_since(now - Duration::hours(24))?;
@@ -249,7 +250,7 @@ impl ControlPlane {
             // Tier-weighted share the model can draw now (each account
             // bounded by its tightest window; skipped accounts count as 0).
             let truthful = self.model_capacity(&cfg, &m.model, &capacity);
-            models.push(json!({
+            let mut entry = json!({
                 "model": m.model,
                 "source": resolved.source.label(),
                 "subscription_accounts_available": remaining.len(),
@@ -261,7 +262,14 @@ impl ControlPlane {
                 "waiting_accounts": truthful["waiting_accounts"],
                 "next_account_id": truthful["next_account_id"],
                 "next_account_label": truthful["next_account_label"],
-            }));
+            });
+            // Present only when estimated members count in the figures.
+            for key in ["quota_estimated", "estimated_accounts"] {
+                if let Some(v) = truthful.get(key) {
+                    entry[key] = v.clone();
+                }
+            }
+            models.push(entry);
         }
 
         // 24h cache hit rate.
@@ -505,7 +513,7 @@ impl ControlPlane {
     /// call, no grant lock and no stored row. On hold or not redeemable now
     /// still answers, with those flags and a plain-English summary.
     fn reset_preview(&self, grant_id: &str) -> Result<Value, ControlError> {
-        let input = self.calibrated_input(None)?;
+        let input = self.view_input(None)?;
         let preview = preview_reset_grant(&input, grant_id)
             .ok_or_else(|| ControlError::NotFound(format!("grant `{grant_id}`")))?;
         Ok(serde_json::to_value(preview)?)

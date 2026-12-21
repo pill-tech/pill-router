@@ -696,9 +696,11 @@ pub fn derive_samples(
             WindowKind::SevenDay,
         ),
     ] {
+        // An estimated window is never a reading: nothing learns from it.
         let mut buckets: Vec<_> = quota
             .buckets
             .iter()
+            .filter(|b| !b.estimated)
             .filter(|b| b.key.kind == bucket_kind && b.key.scope.is_none())
             .take(1)
             .collect();
@@ -706,6 +708,7 @@ pub fn derive_samples(
             buckets = quota
                 .buckets
                 .iter()
+                .filter(|b| !b.estimated)
                 .filter(|b| b.key.kind == family_kind && b.key.scope.is_some())
                 .collect();
         }

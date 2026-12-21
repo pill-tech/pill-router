@@ -293,6 +293,13 @@ pub struct AccountSwimlane {
     /// one swimlane per lane it belongs to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
+    /// Its windows here are estimated (a Workspace Team seat).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub estimated: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -357,6 +364,9 @@ pub struct DetailedForecast {
     /// Present only when a what-if was asked for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub what_if: Option<ForecastWhatIf>,
+    /// Estimated Workspace Team quota backs some seat of this forecast.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub estimates_applied: bool,
 }
 
 /// `"2d 4h"`, `"5h"`, `"3d"` for a whole number of hours (sign dropped).
@@ -1424,6 +1434,7 @@ pub fn build_detailed_forecast(
                 } else {
                     None
                 },
+                estimated: input.is_estimated(&sa.id) && reads_gemini_lane(g),
             });
         }
     }
@@ -1822,6 +1833,15 @@ pub fn build_detailed_forecast(
         }
     }
 
+    // A Gemini runway an estimated seat serves in rests on estimates.
+    let estimated_active = crate::optimizer::estimated_seat_active(world, input);
+    for r in runway
+        .iter_mut()
+        .filter(|r| r.provider == ag && reads_gemini_lane(r.group.as_deref().or(group)))
+    {
+        r.estimated = estimated_active;
+    }
+
     DetailedForecast {
         generated_at: input.now,
         horizon_hours: world.hours,
@@ -1838,7 +1858,14 @@ pub fn build_detailed_forecast(
         model_groups,
         calibration,
         what_if: sc.what_if,
+        estimates_applied: input.estimates_applied(),
     }
+}
+
+/// Whether a read of Antigravity `group` (a lane, a family, or none: the
+/// whole provider) covers the Gemini lane, where estimates live.
+fn reads_gemini_lane(group: Option<&str>) -> bool {
+    group.is_none_or(|g| antigravity_lane_of(g).unwrap_or(ANTIGRAVITY_GEMINI) == ANTIGRAVITY_GEMINI)
 }
 
 #[cfg(test)]
