@@ -1,20 +1,31 @@
 #!/usr/bin/env bash
 # End-to-end check of hot-swap upgrades under systemd, in a systemd container:
-#   scripts/test-systemd-hot-swap.sh BINARY
+#   scripts/test-systemd-hot-swap.sh BINARY [MOCK_HARNESS]
 # BINARY is a debug build of pill-router (the timeout case uses its test hook).
+# MOCK_HARNESS is the workspace's mock-acp-harness test fixture (default: beside
+# BINARY, where `cargo build --workspace` puts it).
 # The unit is the one `pill-router service print --target linux` renders
 # (Type=notify, NotifyAccess=all, Restart=on-failure), run as a system unit.
 # Cases: a swap moves MainPID to the new process and the unit stays active;
 # `systemctl reload` swaps; a new process that misses its deadline is rolled
 # back with MainPID unchanged; `systemctl stop` while the old process drains
-# stops the unit within TimeoutStopSec.
+# stops the unit within TimeoutStopSec; a swapped-in MainPID (no longer
+# systemd's child when it took over) that is killed is still seen to exit and
+# restarted (Restart=on-failure), also while a harness it spawned left a
+# long-lived process in the unit cgroup.
 # Needs docker (privileged containers). Creates and removes its own image and
 # container. The base image follows the host's /etc/os-release (Debian or
 # Ubuntu), so the host-built binary finds the same C library.
 
 set -euo pipefail
 
-BIN="$(realpath "${1:?usage: $0 BINARY}")"
+BIN="$(realpath "${1:?usage: $0 BINARY [MOCK_HARNESS]}")"
+HARNESS="${2:-$(dirname "$BIN")/mock-acp-harness}"
+[ -x "$HARNESS" ] || {
+	printf 'FAIL no mock-acp-harness at %s (cargo build --workspace builds it)\n' "$HARNESS" >&2
+	exit 1
+}
+HARNESS="$(realpath "$HARNESS")"
 NAME="pr-systemd-$$"
 IMAGE="pr-systemd-e2e:$$"
 WORK="$(mktemp -d)"
@@ -46,6 +57,10 @@ main_pid() { ctr systemctl show -p MainPID --value pill-router; }
 state() { ctr systemctl is-active pill-router || true; }
 restarts() { ctr systemctl show -p NRestarts --value pill-router; }
 alive() { ctr kill -0 "$1" >/dev/null 2>&1; }
+now_ms() {
+	local t="${EPOCHREALTIME//[!0-9]/}"
+	printf '%s\n' "$((10#$t / 1000))"
+}
 router() { ctr pill-router --config "$CFG" "$@"; }
 wait_gone() { # wait_gone PID SECONDS
 	for _ in $(seq "$(($2 * 10))"); do
@@ -74,7 +89,8 @@ EOF
 docker build -q -t "$IMAGE" "$WORK" >/dev/null || fail "building the systemd image from $BASE"
 docker run -d --name "$NAME" --privileged --cgroupns=private \
 	--tmpfs /run --tmpfs /run/lock \
-	-v "$BIN:/usr/local/bin/pill-router:ro" "$IMAGE" >/dev/null || fail "starting a privileged systemd container"
+	-v "$BIN:/usr/local/bin/pill-router:ro" \
+	-v "$HARNESS:/usr/local/bin/mock-acp-harness:ro" "$IMAGE" >/dev/null || fail "starting a privileged systemd container"
 for _ in $(seq 120); do
 	s="$(ctr systemctl is-system-running 2>/dev/null || true)"
 	case "$s" in running | degraded) break ;; esac
@@ -228,6 +244,145 @@ printf '     | stop took %ss (TimeoutStopSec %s)\n' "$took" "$limit_us"
 result="$(ctr systemctl show -p Result --value pill-router)"
 [ "$result" = success ] || fail "unit result is $result (killed at the stop timeout?)"
 pass "stop mid-drain: inactive in ${took}s, result $result"
+
+# 5-6 run with a Claude Code account whose harness is a test wrapper: it starts
+# a long-lived process in the harness's process group (as a harness's helpers
+# would), then runs the mock-acp-harness fixture. No router test hook needed:
+# the config's [harness.binaries] override, as the integration tests use.
+cat >"$WORK/harness.sh" <<'EOF'
+#!/bin/sh
+/bin/sleep 86399 </dev/null >/dev/null 2>&1 &
+exec /usr/local/bin/mock-acp-harness "$@"
+EOF
+cat >>"$WORK/pill-router.toml" <<'EOF'
+
+[harness.binaries.claude_code]
+path = "/srv/pr/harness.sh"
+
+[[accounts]]
+id = "cc-1"
+provider = "claude_code"
+
+[[models]]
+model = "claude-opus-5-5"
+[[models.tiers]]
+target = { kind = "subscription_pool", provider = "claude_code" }
+EOF
+docker cp "$WORK/harness.sh" "$NAME:/srv/pr/harness.sh"
+ctr chmod 755 /srv/pr/harness.sh
+docker cp "$WORK/pill-router.toml" "$NAME:$CFG"
+
+unit_procs() {
+	local cg
+	cg="$(ctr systemctl show -p ControlGroup --value pill-router)"
+	ctr cat "/sys/fs/cgroup$cg/cgroup.procs"
+}
+in_unit_cgroup() { # in_unit_cgroup PID
+	local cg
+	cg="$(ctr cat "/proc/$1/cgroup")"
+	case "$cg" in *"/system.slice/pill-router.service"*) return 0 ;; esac
+	return 1
+}
+# fresh_swap LABEL: (re)start the unit, hot swap, wait for the old process to
+# exit (the new one is then re-parented). Sets SWAPPED to the new MainPID.
+fresh_swap() {
+	local old out ppid
+	ctr systemctl restart pill-router
+	[ "$(state)" = active ] || fail "$1: the unit did not start"
+	old="$(main_pid)"
+	out="$(router upgrade 2>&1)" || fail "$1: upgrade failed: $out"
+	SWAPPED="$(main_pid)"
+	[ "$SWAPPED" != "$old" ] || fail "$1: MainPID did not move ($old)"
+	wait_gone "$old" 40 || fail "$1: old process $old still runs"
+	sleep 1
+	[ "$(state)" = active ] || fail "$1: the unit is $(state) after the swap"
+	[ "$(main_pid)" = "$SWAPPED" ] || fail "$1: MainPID is $(main_pid), not $SWAPPED"
+	ppid="$(ctr ps -o ppid= -p "$SWAPPED")"
+	printf '     | %s: swapped %s -> %s, old exited, new ppid %s\n' "$1" "$old" "$SWAPPED" "${ppid// /}"
+}
+# crash_restart LABEL: kill -9 the MainPID. systemd must notice, restart the
+# unit once (Restart=on-failure, RestartSec=5) and the new process must reach
+# READY (active/running) and serve. Sets NOTICED_MS, UP_MS, RESTARTED.
+crash_restart() {
+	local pid n0 t0 props k v a s m n
+	pid="$(main_pid)"
+	n0="$(restarts)"
+	NOTICED_MS=""
+	UP_MS=""
+	RESTARTED=""
+	t0="$(now_ms)"
+	ctr kill -9 "$pid"
+	while [ $(($(now_ms) - t0)) -lt 30000 ]; do
+		props="$(ctr systemctl show -p ActiveState -p SubState -p MainPID -p NRestarts pill-router)"
+		a="" s="" m="" n=""
+		while IFS='=' read -r k v; do
+			case "$k" in
+			ActiveState) a="$v" ;;
+			SubState) s="$v" ;;
+			MainPID) m="$v" ;;
+			NRestarts) n="$v" ;;
+			esac
+		done <<<"$props"
+		if [ -z "$NOTICED_MS" ] && { [ "$a" != active ] || [ "$m" != "$pid" ]; }; then
+			NOTICED_MS=$(($(now_ms) - t0))
+			printf '     | %s: systemd saw MainPID %s die at +%sms (%s/%s)\n' "$1" "$pid" "$NOTICED_MS" "$a" "$s"
+		fi
+		if [ "$a" = active ] && [ "$s" = running ] && [ "${m:-0}" != 0 ] && [ "$m" != "$pid" ] && [ "${n:-0}" -gt "$n0" ]; then
+			UP_MS=$(($(now_ms) - t0))
+			RESTARTED="$m"
+			break
+		fi
+		sleep 0.1
+	done
+	[ -n "$NOTICED_MS" ] || fail "$1: systemd never noticed MainPID $pid die: still $a/$s, MainPID $m, NRestarts $n after 30 s"
+	[ -n "$UP_MS" ] || fail "$1: no restart within 30 s: $a/$s, MainPID $m, NRestarts $n0 -> $n"
+	[ "$n" = $((n0 + 1)) ] || fail "$1: NRestarts $n0 -> $n, not +1"
+	alive "$pid" && fail "$1: killed process $pid still runs"
+	for _ in $(seq 100); do
+		ctr curl -fsS http://127.0.0.1:8317/healthz >/dev/null 2>&1 && break
+		sleep 0.1
+	done
+	ctr curl -fsS http://127.0.0.1:8317/healthz >/dev/null || fail "$1: healthz after the restart"
+	[ "$(ctr cat /srv/pr/data/private/router.pid)" = "$RESTARTED" ] || fail "$1: router.pid is not MainPID $RESTARTED"
+	printf '     | %s: NRestarts %s -> %s, MainPID %s active/running at +%sms, healthz 200\n' "$1" "$n0" "$n" "$RESTARTED" "$UP_MS"
+}
+
+# 5. A crash after a swap: systemd restarts the unit although the swapped-in
+#    MainPID was never its child when it took over.
+fresh_swap "crash after swap"
+procs="$(unit_procs)"
+[ "$procs" = "$SWAPPED" ] || fail "crash after swap: the unit cgroup holds more than MainPID $SWAPPED: ${procs//$'\n'/ }"
+crash_restart "crash after swap"
+pass "crash after swap: kill -9 $SWAPPED, seen +${NOTICED_MS}ms, restarted as $RESTARTED, serving +${UP_MS}ms"
+
+# 6. The same with a harness the swapped-in process spawned and a long-lived
+#    process of that harness left in the unit cgroup.
+fresh_swap "crash with harness child"
+code="$(ctr curl -sS --max-time 60 -o /tmp/acp.out -w '%{http_code}' -X POST http://127.0.0.1:8317/v1/chat/completions \
+	-H 'content-type: application/json' \
+	-d '{"model":"claude-opus-5-5","messages":[{"role":"user","content":"hi"}]}')" || code="curl failed"
+printf '     | crash with harness child: ACP request -> %s %s\n' "$code" "$(ctr head -c 160 /tmp/acp.out || true)"
+hp="$(ctr pgrep -P "$SWAPPED" -f /usr/local/bin/mock-acp-harness || true)"
+[ -n "$hp" ] || fail "crash with harness child: MainPID $SWAPPED has no mock-acp-harness child (request: $code)"
+lp="$(ctr pgrep -x -f '/bin/sleep 86399' || true)"
+[ -n "$lp" ] || fail "crash with harness child: the harness's long-lived process is not running"
+in_unit_cgroup "$hp" || fail "crash with harness child: harness $hp is not in the unit cgroup"
+in_unit_cgroup "$lp" || fail "crash with harness child: process $lp is not in the unit cgroup"
+procs="$(unit_procs)"
+printf '     | crash with harness child: harness %s (ppid %s), long-lived %s; unit cgroup: %s\n' \
+	"$hp" "$SWAPPED" "$lp" "${procs//$'\n'/ }"
+crash_restart "crash with harness child"
+if alive "$lp"; then
+	linger="still runs (cgroup $(ctr cat "/proc/$lp/cgroup"))"
+	ctr kill -9 "$lp" || true
+else
+	linger="ended by systemd with the old instance"
+fi
+printf '     | crash with harness child: long-lived process %s %s\n' "$lp" "$linger"
+pass "crash with harness child: kill -9 $SWAPPED with $lp in the cgroup, seen +${NOTICED_MS}ms, restarted as $RESTARTED, serving +${UP_MS}ms"
+
+printf -- '--- systemd on the swapped-in MainPIDs (journal) ---\n'
+ctr journalctl -u pill-router --no-pager -o cat | sed -n -e '/not our child/s/^/     | /p' -e '/Main process exited/s/^/     | /p' -e '/Scheduled restart job/s/^/     | /p'
 
 printf -- '--- handover timeline (journal) ---\n'
 ctr journalctl -u pill-router --no-pager -o cat | sed -e 's/\x1b\[[0-9;]*m//g' -n -e '/upgrade: /s/^/     | /p'
