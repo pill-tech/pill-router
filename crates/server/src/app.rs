@@ -1098,6 +1098,11 @@ impl Running {
                 tokio::pin!(drain);
                 // The new process is still this one's child until this one
                 // exits: systemd cannot see it die, so this process watches.
+                // Limit: a second upgrade inside this drain makes the new
+                // process a parent in turn. If it then dies abnormally during
+                // its own drain, this process takes the main PID back from
+                // the healthy grandchild and exits non-zero: the unit
+                // restarts (a short outage, never a dead unit).
                 let mut child_gone = false;
                 let all = loop {
                     tokio::select! {
@@ -1126,6 +1131,17 @@ impl Running {
                         }
                     }
                 };
+                if !child_gone {
+                    // Nothing watches the new process from here to this
+                    // process's exit (harness shutdown takes up to seconds).
+                    // Dropping tokio's `Child` would reap it, or queue it as
+                    // an orphan the runtime reaps, so a death in that window
+                    // would again be this process's to see, not systemd's.
+                    // Forgotten, it is never waited on: a death stays a zombie,
+                    // is re-parented to systemd when this process exits, and
+                    // systemd reaps it and restarts on its status.
+                    std::mem::forget(child);
+                }
                 if !all {
                     tracing::warn!(
                         in_flight = self.services.proxy.inflight.count(),
@@ -1140,6 +1156,7 @@ impl Running {
                     all_finished = all,
                     "upgrade: old drained"
                 );
+                handover::test_exit_delay().await;
                 Swap::Done
             }
         }

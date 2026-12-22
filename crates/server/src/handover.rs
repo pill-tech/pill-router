@@ -56,6 +56,9 @@ const BARRIER_WAIT: Duration = Duration::from_secs(5);
 /// Debug builds only: milliseconds a new process waits between `released`
 /// and its bootstrap (tests make a handover miss its deadline).
 pub const TEST_PREPARE_DELAY_ENV: &str = "PILL_ROUTER_TEST_PREPARE_DELAY_MS";
+/// Debug builds only: milliseconds an old process waits after its drain,
+/// before it exits (tests kill the new process in that window).
+pub const TEST_EXIT_DELAY_ENV: &str = "PILL_ROUTER_TEST_EXIT_DELAY_MS";
 /// Debug builds only: cgroup text read instead of `/proc/<pid>/cgroup`
 /// (tests run under whatever service runs the test runner).
 pub const TEST_CGROUP_ENV: &str = "PILL_ROUTER_TEST_CGROUP";
@@ -818,6 +821,19 @@ pub async fn test_prepare_delay() {
         .and_then(|v| v.parse::<u64>().ok())
     {
         tracing::warn!(ms, "test hook: holding the bootstrap");
+        tokio::time::sleep(Duration::from_millis(ms)).await;
+    }
+}
+
+/// Debug builds only: wait [`TEST_EXIT_DELAY_ENV`] milliseconds after the
+/// old process drained, before it exits.
+pub async fn test_exit_delay() {
+    #[cfg(debug_assertions)]
+    if let Some(ms) = std::env::var(TEST_EXIT_DELAY_ENV)
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+    {
+        tracing::warn!(ms, "test hook: holding the exit");
         tokio::time::sleep(Duration::from_millis(ms)).await;
     }
 }

@@ -1243,5 +1243,6 @@ async fn a_new_process_that_exits_cleanly_mid_drain_lets_the_old_one_finish() {
         log.contains("upgrade: the new process exited while this one drains; draining on"),
         "{log}"
     );
+    assert!(!log.contains("cannot watch the new process"), "{log}");
     assert!(log.contains("upgrade: old drained"), "{log}");
 }

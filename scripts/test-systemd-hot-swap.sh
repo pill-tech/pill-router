@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # End-to-end check of hot-swap upgrades under systemd, in a systemd container:
 #   scripts/test-systemd-hot-swap.sh BINARY [MOCK_HARNESS]
-# BINARY is a debug build of pill-router (the timeout case uses its test hook).
+# BINARY is a debug build of pill-router (the timeout and post-drain crash
+# cases use its test hooks).
 # MOCK_HARNESS is the workspace's mock-acp-harness test fixture (default: beside
 # BINARY, where `cargo build --workspace` puts it).
 # The unit is the one `pill-router service print --target linux` renders
@@ -15,7 +16,9 @@
 # MainPID killed while the old process still drains (still the old one's
 # child, so systemd cannot see it die: the old process takes the main PID
 # back and exits non-zero) is restarted under Restart=on-failure and, via a
-# drop-in, Restart=always, well before the drain would have ended.
+# drop-in, Restart=always, well before the drain would have ended; one
+# killed after the old process drained but before it exited (held there by a
+# debug hook) is left for systemd to reap and is restarted too.
 # MID_DRAIN_EXPECT (restart | miss) says what the mid-drain cases expect;
 # `miss` (for a router without that fix) reports them as XFAIL and fails a
 # restart as XPASS.
@@ -355,6 +358,7 @@ crash_watch() {
 	[ "$(main_pid)" = "$pid" ] || fail "$label: MainPID is $(main_pid), not the swapped-in $pid"
 	N0="$(restarts)"
 	EXITS0="$(exits_logged)"
+	ZOMBIE_SEEN=""
 	NOTICED_MS=""
 	UP_MS=""
 	RESTARTED=""
@@ -374,6 +378,13 @@ crash_watch() {
 			esac
 		done <<<"$props"
 		cur="$a/$s MainPID=$m NRestarts=$n Result=$r"
+		# With ZOMBIE_CHECK=1: how the killed PID looks while OLD still runs
+		# (a zombie of OLD's that nobody reaped, once it has had time to be).
+		if [ "${ZOMBIE_CHECK:-0}" = 1 ] && [ -z "$ZOMBIE_SEEN" ] && [ -n "$old" ] && [ "$now" -ge 500 ] && alive "$old"; then
+			ZOMBIE_SEEN="$(ctr ps -o stat=,ppid= -p "$pid" || echo gone)"
+			ZOMBIE_SEEN="$(printf '%s' "$ZOMBIE_SEEN" | tr -s ' ')"
+			printf '     | %s: +%sms killed %s while old %s still runs: stat,ppid =%s\n' "$label" "$now" "$pid" "$old" "$ZOMBIE_SEEN"
+		fi
 		if [ -n "$old" ] && ! alive "$old"; then
 			printf '     | %s: +%sms old process %s exited\n' "$label" "$now" "$old"
 			old=""
@@ -501,6 +512,47 @@ ctr systemctl daemon-reload
 mid_drain_case "crash mid-drain, Restart=always"
 ctr rm -f /etc/systemd/system/pill-router.service.d/always.conf
 ctr systemctl daemon-reload
+
+# 7c. A crash after the drain, before the old process exits (the debug hook
+#     PILL_ROUTER_TEST_EXIT_DELAY_MS holds it 4 s past "old drained", where
+#     its harness shutdown would otherwise take milliseconds to seconds). The
+#     old process no longer watches the new one there and must not reap it
+#     either: the killed process stays its zombie until it exits, is then
+#     re-parented to systemd, and systemd restarts on its SIGKILL status
+#     (Restart=on-failure), within 15 s.
+printf 'PILL_ROUTER_LOG=info\nPILL_ROUTER_TEST_EXIT_DELAY_MS=4000\n' >"$WORK/env"
+docker cp "$WORK/env" "$NAME:/srv/pr/env"
+EXIT_LINE="$KILLED_LINE"
+label="crash after the drain"
+ctr systemctl restart pill-router
+[ "$(state)" = active ] || fail "$label: the unit did not start"
+old7c="$(main_pid)"
+out="$(router upgrade 2>&1)" || fail "$label: upgrade failed: $out"
+new7c="$(main_pid)"
+[ "$new7c" != "$old7c" ] || fail "$label: MainPID did not move ($old7c)"
+drained=""
+for _ in $(seq 100); do
+	j="$(ctr journalctl -u pill-router --no-pager -o cat)"
+	j="$(sed 's/\x1b\[[0-9;]*m//g' <<<"$j")"
+	case "$j" in *"upgrade: old drained old_pid=$old7c "*) drained=1 && break ;; esac
+	sleep 0.1
+done
+[ -n "$drained" ] || fail "$label: old process $old7c never logged 'old drained'"
+alive "$old7c" || fail "$label: old process $old7c exited before the hold"
+ppid="$(ppid_of "$new7c")" || fail "$label: no ppid for $new7c"
+[ "$ppid" = "$old7c" ] || fail "$label: $new7c has ppid $ppid, not the held old process $old7c"
+printf '     | %s: swapped %s -> %s; old drained, held; new ppid %s\n' "$label" "$old7c" "$new7c" "$ppid"
+ZOMBIE_CHECK=1
+crash_watch "$label" "$new7c" 15 30 "$old7c" || fail "$label: not back within 15 s (seen at +${NOTICED_MS:-never}ms, up at +${UP_MS:-never}ms)"
+ZOMBIE_CHECK=0
+case "$ZOMBIE_SEEN" in " Z"*" $old7c" | "Z"*" $old7c") ;; *)
+	fail "$label: killed $new7c was not left a zombie of $old7c while it ran: '$ZOMBIE_SEEN'"
+	;;
+esac
+restarted_ok "$label" "$new7c"
+pass "$label: kill -9 $new7c (ppid $old7c, held after its drain): a zombie until $old7c exited, restarted as $RESTARTED, serving +${UP_MS}ms"
+printf 'PILL_ROUTER_LOG=info\n' >"$WORK/env"
+docker cp "$WORK/env" "$NAME:/srv/pr/env"
 
 printf -- '--- systemd on the swapped-in MainPIDs (journal) ---\n'
 ctr journalctl -u pill-router --no-pager -o short-precise |
