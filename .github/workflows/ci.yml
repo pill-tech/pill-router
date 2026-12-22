@@ -179,6 +179,6 @@ jobs:
           push: false
           tags: pill-router:test
           cache-from: type=gha,scope=ci-docker
-          cache-to: type=gha,mode=max,scope=ci-docker
+          cache-to: type=gha,mode=max,scope=ci-docker,ignore-error=true
       - name: Container smoke test
         run: scripts/test-docker.sh pill-router:test
