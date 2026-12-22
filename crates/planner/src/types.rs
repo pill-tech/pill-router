@@ -400,6 +400,11 @@ pub struct ResetPlan {
     pub value: ValueBreakdown,
     pub calibration: Vec<TierCalibration>,
     pub summary: String,
+    /// The grant the executor spends right now under the just-in-time
+    /// policy: one pool ran out (or will within the lead time) and this is
+    /// its pick. At most one per plan; the next waits for a fresh look.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub due_now_grant_id: Option<String>,
 }
 
 #[cfg(test)]

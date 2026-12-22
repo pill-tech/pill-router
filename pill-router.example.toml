@@ -144,6 +144,12 @@ interval_secs = 300
 # Banked-reset auto-consume is ON by default.
 [reset_policy]
 auto_consume_enabled = true
+# Banked resets are spent just in time: only when a pool has run out (or will
+# within `jit_lead_minutes` at the current burn rate), one at a time, on the
+# blocked account that refills last. An account that refills on its own
+# within `jit_min_refill_minutes` is never reset; the pool waits for it.
+# jit_lead_minutes = 10
+# jit_min_refill_minutes = 60
 # per_provider = { codex = "suggest_only" }
 # per_grant = { "some-grant-id" = "hold" }
 

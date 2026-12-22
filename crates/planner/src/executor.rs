@@ -313,8 +313,11 @@ impl RedemptionExecutor {
             .ok_or_else(|| CoreError::NotFound(format!("redemption {request_id}")))
     }
 
-    /// Execute every recommendation that is due now and resolves to `Auto`.
-    /// Suggest-only and held grants are never spent here.
+    /// Spend the plan's just-in-time pick
+    /// ([`ResetPlan::due_now_grant_id`]) when it still resolves to `Auto`
+    /// under the live policy: at most one grant per pass, so the pool is
+    /// looked at again before another is spent. Suggest-only and held
+    /// grants are never spent here.
     pub async fn execute_due(
         &self,
         plan: &ResetPlan,
@@ -324,28 +327,33 @@ impl RedemptionExecutor {
         now: DateTime<Utc>,
     ) -> Vec<RedemptionRecord> {
         let mut out = Vec::new();
-        for rec in &plan.recommendations {
-            // Re-resolve against the live policy: a pause after planning wins.
-            let mut rec = rec.clone();
-            rec.effective_mode = policy.effective(rec.provider, &rec.grant_id);
-            if !auto_due(&rec, now) {
-                continue;
-            }
-            let (Some(account), Some(grant)) = (
-                accounts.iter().find(|a| a.id == rec.account_id),
-                grants.iter().find(|g| g.id == rec.grant_id),
-            ) else {
-                continue;
-            };
-            // Disabled or resting: its quota is not to be used, so a reset
-            // spent on it now would be wasted.
-            if !account.enabled || self.resting(&account.id) {
-                continue;
-            }
-            match self.redeem(account, grant, "auto").await {
-                Ok(r) => out.push(r),
-                Err(e) => tracing::warn!(grant = %grant.id, error = %e, "auto redemption failed"),
-            }
+        let Some(rec) = plan
+            .due_now_grant_id
+            .as_deref()
+            .and_then(|id| plan.recommendations.iter().find(|r| r.grant_id == id))
+        else {
+            return out;
+        };
+        // Re-resolve against the live policy: a pause after planning wins.
+        let mut rec = rec.clone();
+        rec.effective_mode = policy.effective(rec.provider, &rec.grant_id);
+        if !auto_due(&rec, now) {
+            return out;
+        }
+        let (Some(account), Some(grant)) = (
+            accounts.iter().find(|a| a.id == rec.account_id),
+            grants.iter().find(|g| g.id == rec.grant_id),
+        ) else {
+            return out;
+        };
+        // Disabled or resting: its quota is not to be used, so a reset
+        // spent on it now would be wasted.
+        if !account.enabled || self.resting(&account.id) {
+            return out;
+        }
+        match self.redeem(account, grant, "auto").await {
+            Ok(r) => out.push(r),
+            Err(e) => tracing::warn!(grant = %grant.id, error = %e, "auto redemption failed"),
         }
         out
     }

@@ -112,13 +112,29 @@ pub enum EffectiveConsume {
     Hold,
 }
 
+/// Default [`ResetPolicyConfig::jit_lead_minutes`].
+pub const DEFAULT_JIT_LEAD_MINUTES: u32 = 10;
+/// Default [`ResetPolicyConfig::jit_min_refill_minutes`].
+pub const DEFAULT_JIT_MIN_REFILL_MINUTES: u32 = 60;
+
 /// Auto-consume policy. **ON by default.**
+///
+/// Automatic redemption is just in time: a reset is spent only when a pool
+/// has run out, or is projected to within `jit_lead_minutes`, one at a
+/// time, on the blocked account whose limit refills last (never one that
+/// refills within `jit_min_refill_minutes`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ResetPolicyConfig {
     pub auto_consume_enabled: bool,
     pub per_provider: BTreeMap<SubscriptionProvider, ConsumeMode>,
     pub per_grant: BTreeMap<String, ConsumeMode>,
+    /// A pool whose capacity runs out within this many minutes at the
+    /// current burn rate counts as run out.
+    pub jit_lead_minutes: u32,
+    /// An account whose blocking limit refills on its own within this many
+    /// minutes is never reset: the pool waits for it instead.
+    pub jit_min_refill_minutes: u32,
 }
 
 impl Default for ResetPolicyConfig {
@@ -127,6 +143,8 @@ impl Default for ResetPolicyConfig {
             auto_consume_enabled: true,
             per_provider: BTreeMap::new(),
             per_grant: BTreeMap::new(),
+            jit_lead_minutes: DEFAULT_JIT_LEAD_MINUTES,
+            jit_min_refill_minutes: DEFAULT_JIT_MIN_REFILL_MINUTES,
         }
     }
 }

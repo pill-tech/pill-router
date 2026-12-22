@@ -415,6 +415,8 @@ async fn resets_returns_the_stored_policy() {
             "auto_consume_enabled": false,
             "per_provider": {"claude_code": "hold"},
             "per_grant": {"g-cc1-weekly": "suggest_only"},
+            "jit_lead_minutes": 10,
+            "jit_min_refill_minutes": 60,
         }),
         "{}",
         r.text

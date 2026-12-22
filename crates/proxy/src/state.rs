@@ -586,11 +586,16 @@ pub struct ProxyInner {
     switch_spells: SpillThrottle,
     refresher: parking_lot::RwLock<Option<Arc<dyn CredentialRefresher>>>,
     subscription_gate: parking_lot::RwLock<Option<SubscriptionGate>>,
+    capacity_miss: parking_lot::RwLock<Option<CapacityMissHook>>,
 }
 
 /// Returns a refusal message when subscription (harness) routes must not be
 /// served to this data plane right now (e.g. unauthenticated on an exposed bind).
 pub type SubscriptionGate = Arc<dyn Fn() -> Option<String> + Send + Sync>;
+
+/// Told every time a request is turned away because no target has capacity
+/// (`no_capacity`): a pool may have run out. Must return quickly.
+pub type CapacityMissHook = Arc<dyn Fn() + Send + Sync>;
 
 /// Cheaply clonable handle.
 #[derive(Clone)]
@@ -685,6 +690,7 @@ impl ProxyState {
             switch_spells: SpillThrottle::new(),
             refresher: parking_lot::RwLock::new(d.refresher),
             subscription_gate: parking_lot::RwLock::new(None),
+            capacity_miss: parking_lot::RwLock::new(None),
         }))
     }
 
@@ -700,6 +706,19 @@ impl ProxyState {
     /// Refuse route plans with a subscription tier while `gate` says so.
     pub fn set_subscription_gate(&self, gate: SubscriptionGate) {
         *self.0.subscription_gate.write() = Some(gate);
+    }
+
+    /// Call `hook` whenever a request is turned away for lack of capacity.
+    pub fn set_capacity_miss_hook(&self, hook: CapacityMissHook) {
+        *self.0.capacity_miss.write() = Some(hook);
+    }
+
+    /// A request was turned away for lack of capacity: tell the hook.
+    pub(crate) fn capacity_miss(&self) {
+        let hook = self.0.capacity_miss.read().clone();
+        if let Some(h) = hook {
+            h();
+        }
     }
 
     /// Why subscription routes are refused right now, if they are.

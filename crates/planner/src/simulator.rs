@@ -24,6 +24,7 @@ use pill_router_core::routing::RoutingPriority;
 
 use crate::calibration::{Calibration, WindowKind};
 use crate::demand::{DemandProfile, StreamKey};
+use crate::jit::{self, JitPolicy, JitRedemption};
 
 /// A window counts as "at limit" for `requires_limit` grants at this utilization.
 pub const LIMIT_FRAC: f64 = 0.95;
@@ -855,49 +856,43 @@ impl World {
                 account_trace: None,
                 streams,
                 remaining: true,
+                jit: None,
             },
         )
         .0
     }
 
-    /// The simulation the search scores a schedule by: no trace, no stream
-    /// series and no pooled remaining capacity
-    /// ([`ProviderSeries::remaining_pct`] stays empty). Every other figure
-    /// is exactly [`World::simulate`]'s.
-    pub(crate) fn simulate_search(&self, schedule: &Schedule) -> SimResult {
-        self.simulate_mode(
-            schedule,
+    /// The just-in-time policy run over the horizon from the live state: at
+    /// every hour a pool runs out, it redeems one grant at a time (see
+    /// [`crate::jit`]) until the pool can serve the hour again. Returns the
+    /// simulation (traced when `trace`) and the redemptions it made.
+    pub fn simulate_jit(&self, policy: &JitPolicy, trace: bool) -> (SimResult, Vec<JitRedemption>) {
+        let (res, _, jit) = self.simulate_core(
+            &self.empty_schedule(),
             SimMode {
-                full_trace: false,
+                full_trace: trace,
                 account_trace: None,
-                streams: false,
-                remaining: false,
+                streams: trace,
+                remaining: true,
+                jit: Some(policy),
             },
-        )
-        .0
-    }
-
-    /// [`World::simulate_search`] tracing account `account` alone: its
-    /// state at the start of every hour (after natural resets), exactly as
-    /// [`SimResult::trace`] holds it.
-    pub(crate) fn simulate_account_trace(
-        &self,
-        schedule: &Schedule,
-        account: usize,
-    ) -> (SimResult, Vec<SimAccount>) {
-        self.simulate_mode(
-            schedule,
-            SimMode {
-                full_trace: false,
-                account_trace: Some(account),
-                streams: false,
-                remaining: false,
-            },
-        )
+        );
+        (res, jit)
     }
 
     fn simulate_mode(&self, schedule: &Schedule, mode: SimMode) -> (SimResult, Vec<SimAccount>) {
+        let (res, account_trace, _) = self.simulate_core(schedule, mode);
+        (res, account_trace)
+    }
+
+    fn simulate_core(
+        &self,
+        schedule: &Schedule,
+        mode: SimMode,
+    ) -> (SimResult, Vec<SimAccount>, Vec<JitRedemption>) {
         let trace = mode.full_trace;
+        let mut jit_used: Vec<Option<usize>> = vec![None; self.grants.len()];
+        let mut jit_out: Vec<JitRedemption> = Vec::new();
         let streams = mode.streams;
         let mut account_trace = Vec::new();
         let mut accounts = self.accounts.clone();
@@ -1017,109 +1012,31 @@ impl World {
             }
             if let Some(gis) = by_hour.get(&h) {
                 for gi in gis {
-                    let g = &self.grants[*gi];
-                    let ai = g.account_index;
-                    let before = window_usage(&accounts[ai]);
-                    let targets = clear_targets(&accounts[ai], &g.grant);
-                    let base = accounts[ai].base_lane();
-                    let out = apply_redemption(&mut accounts[ai], &g.grant, t, h == 0);
-                    let event = res.events.len();
-                    res.events.push(RedemptionEvent {
-                        grant_index: *gi,
-                        hour: h,
-                        at: t,
-                        applied: out.applied,
-                        recovered_usd: out.recovered_usd,
-                        usable_usd: 0.0,
-                        weekly_giveback_usd: out.weekly_giveback_usd,
-                        weekly_usable_usd: 0.0,
-                        forfeited_usd: out.forfeited_usd,
-                        note: out.note,
-                    });
-                    // A give-back pairs the base week with the scoped weeks
-                    // it was handed back from; a base 5h window it clawed
-                    // back without clearing is the same capacity again and
-                    // is not followed.
-                    let give_back = (out.weekly_giveback_usd > 1e-12).then(|| {
-                        groups.push(GiveBackGroup {
-                            event,
-                            base_usable: 0.0,
-                            scoped_usable: 0.0,
-                            cap: 0.0,
-                            credited: 0.0,
-                        });
-                        groups.len() - 1
-                    });
-                    let clawed_five = g.grant.gives_back_weekly
-                        && base.is_some_and(|b| {
-                            !targets.contains(&(b, WindowSel::Five))
-                                && !targets.contains(&(b, WindowSel::Week))
-                        });
-                    for (lane, sel, used_before) in before {
-                        let Some(w) = window(&accounts[ai], lane, sel) else {
-                            continue;
-                        };
-                        let is_base = Some(lane) == base;
-                        // The base week a give-back handed capacity to frees
-                        // exactly what was handed back. Its headroom is what
-                        // it has beyond that: none when a locked account's
-                        // stale reading was clamped to full first.
-                        let given_back_week =
-                            is_base && sel == WindowSel::Week && give_back.is_some();
-                        let (freed, headroom) = if given_back_week {
-                            let back = out.weekly_giveback_usd;
-                            (
-                                (w.used_usd + back).min(w.cap_usd) - w.used_usd.min(w.cap_usd),
-                                (w.cap_usd - (w.used_usd + back)).max(0.0),
-                            )
-                        } else {
-                            (
-                                used_before.min(w.cap_usd) - w.used_usd.min(w.cap_usd),
-                                (w.cap_usd - used_before).max(0.0),
-                            )
-                        };
-                        if freed <= 1e-12 {
-                            continue;
-                        }
-                        let group = give_back.and_then(|gid| {
-                            if sel != WindowSel::Week {
-                                return None;
-                            }
-                            if is_base {
-                                Some((gid, true))
-                            } else if accounts[ai].lanes[lane].draws_base
-                                && targets.contains(&(lane, sel))
-                            {
-                                groups[gid].cap += freed;
-                                Some((gid, false))
-                            } else {
-                                None
-                            }
-                        });
-                        // Cleared again before it refilled: close the earlier tracking.
-                        cleared.retain(|c| {
-                            if c.account == ai && c.lane == lane && c.sel == sel {
-                                close_cleared(c, used_before, &mut res.events, &mut groups);
-                                false
-                            } else {
-                                true
-                            }
-                        });
-                        if clawed_five && is_base && sel == WindowSel::Five {
-                            continue;
-                        }
-                        cleared.push(ClearedWindow {
-                            event,
-                            account: ai,
-                            lane,
-                            sel,
-                            used_after: w.used_usd,
-                            headroom,
-                            cleared: freed,
-                            group,
-                        });
-                    }
+                    redeem_and_track(
+                        &self.grants[*gi],
+                        *gi,
+                        h,
+                        t,
+                        &mut accounts,
+                        &mut res.events,
+                        &mut cleared,
+                        &mut groups,
+                    );
                 }
+            }
+            if let Some(jit) = mode.jit {
+                self.jit_hour(
+                    jit,
+                    h,
+                    t,
+                    &stream_lanes,
+                    &mut accounts,
+                    &mut res.events,
+                    &mut cleared,
+                    &mut groups,
+                    &mut jit_used,
+                    &mut jit_out,
+                );
             }
             demand_by_p.fill(0.0);
             spill_by_p.fill(0.0);
@@ -1169,13 +1086,196 @@ impl World {
         }
         res.dry_hours = self.counted_dry_hours(&providers);
         res.providers = providers;
-        (res, account_trace)
+        (res, account_trace, jit_out)
+    }
+
+    /// Hour `h` (`t`) of a just-in-time run: every pool (demand stream, in
+    /// order) that cannot serve the hour gets one grant at a time, picked by
+    /// [`jit::pick`], until it can or no grant is left that would help.
+    #[allow(clippy::too_many_arguments)]
+    fn jit_hour(
+        &self,
+        policy: &JitPolicy,
+        h: usize,
+        t: DateTime<Utc>,
+        stream_lanes: &[Vec<(usize, usize)>],
+        accounts: &mut [SimAccount],
+        events: &mut Vec<RedemptionEvent>,
+        cleared: &mut Vec<ClearedWindow>,
+        groups: &mut Vec<GiveBackGroup>,
+        used: &mut [Option<usize>],
+        out: &mut Vec<JitRedemption>,
+    ) {
+        let mut order = 0;
+        for (key, lanes) in self.demand.streams.keys().zip(stream_lanes) {
+            if self
+                .demand
+                .streams
+                .get(key)
+                .is_none_or(|s| s.base_usd_per_hour <= 0.0)
+            {
+                continue;
+            }
+            for _ in 0..self.grants.len() {
+                let pool = jit::pool_state(self, accounts, lanes, key, t);
+                // Hour 0 is the executor's own check; later hours act once
+                // the pool cannot cover the hour's demand.
+                let out_now = pool.out_within(policy.lead_minutes);
+                let short = pool.out() || pool.avail_usd < pool.burn_usd_per_hour;
+                if !(out_now || short) {
+                    break;
+                }
+                let Some(c) = jit::pick(self, policy, accounts, key, h, t, used) else {
+                    break;
+                };
+                let gi = c.grant_index;
+                if !redeem_and_track(
+                    &self.grants[gi],
+                    gi,
+                    h,
+                    t,
+                    accounts,
+                    events,
+                    cleared,
+                    groups,
+                ) {
+                    break;
+                }
+                used[gi] = Some(h);
+                out.push(JitRedemption {
+                    grant_index: gi,
+                    hour: h,
+                    pool: key.clone(),
+                    weekly: c.block.weekly,
+                    refills_at: c.block.refills_at,
+                    minutes_left: pool.minutes_left(),
+                    out_now: h == 0 && out_now,
+                    order,
+                });
+                order += 1;
+            }
+        }
     }
 }
 
-/// What a simulation records beyond what scoring reads.
+/// Apply grant slot `gi` (`g`) to its account at hour `h` (`t`), record
+/// the redemption in `events`, and follow every window it cleared until it
+/// next refills (`cleared`, `groups`). Returns whether it was applied.
+#[allow(clippy::too_many_arguments)]
+fn redeem_and_track(
+    g: &SimGrant,
+    gi: usize,
+    h: usize,
+    t: DateTime<Utc>,
+    accounts: &mut [SimAccount],
+    events: &mut Vec<RedemptionEvent>,
+    cleared: &mut Vec<ClearedWindow>,
+    groups: &mut Vec<GiveBackGroup>,
+) -> bool {
+    let ai = g.account_index;
+    let before = window_usage(&accounts[ai]);
+    let targets = clear_targets(&accounts[ai], &g.grant);
+    let base = accounts[ai].base_lane();
+    let out = apply_redemption(&mut accounts[ai], &g.grant, t, h == 0);
+    let event = events.len();
+    events.push(RedemptionEvent {
+        grant_index: gi,
+        hour: h,
+        at: t,
+        applied: out.applied,
+        recovered_usd: out.recovered_usd,
+        usable_usd: 0.0,
+        weekly_giveback_usd: out.weekly_giveback_usd,
+        weekly_usable_usd: 0.0,
+        forfeited_usd: out.forfeited_usd,
+        note: out.note,
+    });
+    // A give-back pairs the base week with the scoped weeks
+    // it was handed back from; a base 5h window it clawed
+    // back without clearing is the same capacity again and
+    // is not followed.
+    let give_back = (out.weekly_giveback_usd > 1e-12).then(|| {
+        groups.push(GiveBackGroup {
+            event,
+            base_usable: 0.0,
+            scoped_usable: 0.0,
+            cap: 0.0,
+            credited: 0.0,
+        });
+        groups.len() - 1
+    });
+    let clawed_five = g.grant.gives_back_weekly
+        && base.is_some_and(|b| {
+            !targets.contains(&(b, WindowSel::Five)) && !targets.contains(&(b, WindowSel::Week))
+        });
+    for (lane, sel, used_before) in before {
+        let Some(w) = window(&accounts[ai], lane, sel) else {
+            continue;
+        };
+        let is_base = Some(lane) == base;
+        // The base week a give-back handed capacity to frees
+        // exactly what was handed back. Its headroom is what
+        // it has beyond that: none when a locked account's
+        // stale reading was clamped to full first.
+        let given_back_week = is_base && sel == WindowSel::Week && give_back.is_some();
+        let (freed, headroom) = if given_back_week {
+            let back = out.weekly_giveback_usd;
+            (
+                (w.used_usd + back).min(w.cap_usd) - w.used_usd.min(w.cap_usd),
+                (w.cap_usd - (w.used_usd + back)).max(0.0),
+            )
+        } else {
+            (
+                used_before.min(w.cap_usd) - w.used_usd.min(w.cap_usd),
+                (w.cap_usd - used_before).max(0.0),
+            )
+        };
+        if freed <= 1e-12 {
+            continue;
+        }
+        let group = give_back.and_then(|gid| {
+            if sel != WindowSel::Week {
+                return None;
+            }
+            if is_base {
+                Some((gid, true))
+            } else if accounts[ai].lanes[lane].draws_base && targets.contains(&(lane, sel)) {
+                groups[gid].cap += freed;
+                Some((gid, false))
+            } else {
+                None
+            }
+        });
+        // Cleared again before it refilled: close the earlier tracking.
+        cleared.retain(|c| {
+            if c.account == ai && c.lane == lane && c.sel == sel {
+                close_cleared(c, used_before, events, groups);
+                false
+            } else {
+                true
+            }
+        });
+        if clawed_five && is_base && sel == WindowSel::Five {
+            continue;
+        }
+        cleared.push(ClearedWindow {
+            event,
+            account: ai,
+            lane,
+            sel,
+            used_after: w.used_usd,
+            headroom,
+            cleared: freed,
+            group,
+        });
+    }
+    out.applied
+}
+
+/// What a simulation records beyond what scoring reads, and whether the
+/// just-in-time policy redeems grants as pools run out.
 #[derive(Debug, Clone, Copy)]
-struct SimMode {
+struct SimMode<'a> {
     /// Every account's state each hour, and natural refills.
     full_trace: bool,
     /// One account's state each hour (returned beside the result).
@@ -1184,6 +1284,8 @@ struct SimMode {
     streams: bool,
     /// Pooled remaining weekly capacity per provider and hour.
     remaining: bool,
+    /// Redeem grants by the just-in-time policy as pools run out.
+    jit: Option<&'a JitPolicy>,
 }
 
 /// A lane able to serve a stream this hour: account, lane, the reset it

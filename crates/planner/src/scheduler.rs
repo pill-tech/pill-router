@@ -1,7 +1,14 @@
-//! Auto-consume scheduler: plan, publish routing hints, execute due redemptions.
+//! Auto-consume scheduler: plan, publish routing hints, and spend the
+//! just-in-time policy's pick (see [`crate::jit`]) when a pool runs out.
+//!
+//! A pass runs at least every [`JIT_CHECK_MAX_INTERVAL_SECS`], after every
+//! quota poll, and as soon as [`AutoConsumeScheduler::nudge`] is called (a
+//! hard quota lock, or a request turned away for lack of capacity). Each
+//! pass spends at most one grant; after one, the next waits until that
+//! account's quota was polled again or [`RECHECK_FLOOR_SECS`] passed.
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 use parking_lot::{Mutex, RwLock};
 use std::sync::Arc;
 use std::time::Duration as StdDuration;
@@ -17,8 +24,12 @@ use crate::calibration::{
     repeats_in_active_segment,
 };
 use crate::executor::RedemptionExecutor;
+use crate::jit::RECHECK_FLOOR_SECS;
 use crate::optimizer::plan;
 use crate::types::{PlannerInput, ResetPlan};
+
+/// The longest the scheduler waits between two just-in-time checks.
+pub const JIT_CHECK_MAX_INTERVAL_SECS: u64 = 60;
 
 /// Supplies fresh planner inputs (accounts, live quotas, grants, usage, policy).
 #[async_trait]
@@ -144,6 +155,11 @@ pub struct AutoConsumeScheduler {
     latest: RwLock<Option<ResetPlan>>,
     /// Single flight: interval ticks, post-poll passes and manual spends never overlap.
     run_lock: tokio::sync::Mutex<()>,
+    /// The last automatic redemption: account and when. The next waits for
+    /// a fresh poll of that account (or [`RECHECK_FLOOR_SECS`]).
+    last_auto: Mutex<Option<(String, DateTime<Utc>)>>,
+    /// Wakes the interval loop for a pass right away.
+    wake: tokio::sync::Notify,
 }
 
 impl AutoConsumeScheduler {
@@ -168,6 +184,8 @@ impl AutoConsumeScheduler {
             calibration,
             latest: RwLock::new(None),
             run_lock: tokio::sync::Mutex::new(()),
+            last_auto: Mutex::new(None),
+            wake: tokio::sync::Notify::new(),
         }
     }
 
@@ -208,8 +226,32 @@ impl AutoConsumeScheduler {
         Ok(input)
     }
 
-    /// One pass: plan, publish hints, auto-redeem what is due. Overlapping
-    /// calls wait for the running pass instead of running concurrently.
+    /// Ask the running loop ([`Self::spawn_until`], [`Self::spawn`]) for a
+    /// pass right away: a pool may just have run out. Calls while a pass
+    /// runs fold into one more pass after it.
+    pub fn nudge(&self) {
+        self.wake.notify_one();
+    }
+
+    /// Whether the last automatic redemption still waits for its account's
+    /// quota to be polled again (or [`RECHECK_FLOOR_SECS`] to pass) before
+    /// another may be spent.
+    fn awaiting_recheck(&self, input: &PlannerInput, now: DateTime<Utc>) -> bool {
+        let Some((account, at)) = self.last_auto.lock().clone() else {
+            return false;
+        };
+        if now >= at + Duration::seconds(RECHECK_FLOOR_SECS) {
+            return false;
+        }
+        !input
+            .quotas
+            .iter()
+            .any(|q| q.account_id == account && q.updated_at > at)
+    }
+
+    /// One pass: plan, publish hints, spend the just-in-time pick if one is
+    /// due (at most one). Overlapping calls wait for the running pass
+    /// instead of running concurrently.
     pub async fn run_once(&self, now: DateTime<Utc>) -> CoreResult<SchedulerRun> {
         let _flight = self.run_lock.lock().await;
         let input = self.prepared_input(now).await?;
@@ -217,10 +259,16 @@ impl AutoConsumeScheduler {
         if let Some(h) = &self.hints {
             h.publish(p.routing_hints.clone());
         }
-        let redemptions = self
-            .executor
-            .execute_due(&p, &input.accounts, &input.grants, &input.policy, now)
-            .await;
+        let redemptions = if self.awaiting_recheck(&input, now) {
+            Vec::new()
+        } else {
+            self.executor
+                .execute_due(&p, &input.accounts, &input.grants, &input.policy, now)
+                .await
+        };
+        if let Some(r) = redemptions.first() {
+            *self.last_auto.lock() = Some((r.account_id.clone(), now));
+        }
         *self.latest.write() = Some(p.clone());
         Ok(SchedulerRun {
             plan: p,
@@ -241,6 +289,7 @@ impl AutoConsumeScheduler {
             loop {
                 tokio::select! {
                     _ = tick.tick() => {}
+                    _ = self.wake.notified() => {}
                     r = stop.changed() => {
                         if r.is_err() || *stop.borrow() {
                             return;
@@ -268,7 +317,10 @@ impl AutoConsumeScheduler {
             let mut tick = tokio::time::interval(interval);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
-                tick.tick().await;
+                tokio::select! {
+                    _ = tick.tick() => {}
+                    _ = self.wake.notified() => {}
+                }
                 if let Err(e) = self.run_once(Utc::now()).await {
                     tracing::warn!(error = %e, "reset planner pass failed");
                 }
