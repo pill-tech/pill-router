@@ -463,13 +463,24 @@ pub struct MediaShape {
     /// file-id pin as any image. Images in tool results are lifted instead
     /// ([`Self::nested`]).
     pub system_images: bool,
-    /// A part with no canonical form (an Anthropic `content`-source
-    /// document, an image given by file id, or an Anthropic `image` with
-    /// no `source`, anywhere: message content, a `tool_result` or the
-    /// `system`; a Responses `input_image` with no non-blank string URL,
-    /// or an `input_file` whose source the parser reads (the first present
-    /// of `file_data`, `file_url`, `file_id`) is blank or missing, wherever
-    /// a Responses part is scanned): same-dialect passthrough only.
+    /// A part with no canonical form, or none the parser can read: the
+    /// parser would send it empty. Same-dialect passthrough only.
+    ///
+    /// - Anthropic, anywhere (message content, a `tool_result` or the
+    ///   `system`): a `content`-source document, an image given by file
+    ///   id, an `image` with no `source`, or one whose payload the parser
+    ///   reads (`data` for a `base64` source, `url` for any other type
+    ///   but `file`) is blank (missing, null, not a string or whitespace).
+    /// - Responses, wherever a Responses part is scanned: an `input_image`
+    ///   with no non-blank string URL, an `input_file` whose source the
+    ///   parser reads (the first present of `file_data`, `file_url`,
+    ///   `file_id`) is blank or missing, or an `input_audio` with a blank
+    ///   `data`.
+    /// - Chat, in any message's content (a `tool` message's too): an
+    ///   `image_url` or `video_url` with no non-blank string URL, an
+    ///   `input_audio` with a blank `data`, or a `file` whose source the
+    ///   parser reads (`file_data` when present, else `file_id`) is blank
+    ///   or missing.
     pub opaque: bool,
     /// The providers whose file ids the request holds: only an API
     /// provider that opted in (`file_ids`) and speaks their family takes
@@ -537,9 +548,10 @@ pub struct MediaShape {
     ///   non-blank `text` of its own or a `content` that is not a string,
     ///   an array or null, or a number or bool `instructions`
     ///   ([`instruction_element`]); a `reasoning` item whose summary words
-    ///   the parse does not read ([`has_unread_reasoning_summary`]: a
-    ///   `summary` that is not an array or null, an element that is not an
-    ///   object, or an element's non-null, non-string `text`).
+    ///   the parse does not read ([`has_unread_reasoning_words`]: a
+    ///   `summary` or a `content` that is not an array or null, an element
+    ///   of either that is not an object, or an element's non-null,
+    ///   non-string `text`).
     /// - chat: parts of any message's content with none
     ///   ([`is_uncanonical_chat_part`]: an unknown type, a non-string
     ///   `type`, and a `refusal` in a `tool`, `system` or `developer`
@@ -681,7 +693,8 @@ pub fn media_kinds(client: ApiDialect, body: &Value) -> MediaSet {
 ///
 /// - chat: `image_url`, `input_audio`, `file`, `video_url` (a `tool`,
 ///   `system` or `developer` message's parts are nested; an image in the
-///   latter two marks [`MediaShape::system_images`]; a part type off
+///   latter two marks [`MediaShape::system_images`]; one with a blank or
+///   missing source marks [`MediaShape::opaque`]; a part type off
 ///   [`is_uncanonical_chat_part`]'s allow-list for its message's role, in
 ///   any message, marks [`MediaShape::wire_items`], and so do a `refusal`
 ///   part with a non-blank `text` ([`is_refusal_with_unread_text`]),
@@ -698,7 +711,8 @@ pub fn media_kinds(client: ApiDialect, body: &Value) -> MediaSet {
 /// - responses: `input_image`, `input_file`, `input_audio` (inside a
 ///   `function_call_output`'s `output`, a `system` / `developer` message
 ///   or a non-string `instructions`: nested, and an image in the latter
-///   two marks [`MediaShape::system_images`]; a stored prompt's `prompt.variables`
+///   two marks [`MediaShape::system_images`]; one with a blank or missing
+///   source marks [`MediaShape::opaque`]; a stored prompt's `prompt.variables`
 ///   values, or arrays of them: nested and opaque, and the `prompt` itself
 ///   marks the shape a [`MediaShape::template`]; a `previous_response_id`
 ///   or `conversation` marks it [`MediaShape::state`], and so does an input
@@ -715,8 +729,8 @@ pub fn media_kinds(client: ApiDialect, body: &Value) -> MediaSet {
 ///   `developer`, [`is_canonical_responses_role`])
 /// - anthropic: `image`, `document` (inside a `tool_result` or the
 ///   top-level `system`: nested; an image in the latter marks
-///   [`MediaShape::system_images`], and an image with no `source` anywhere
-///   marks [`MediaShape::opaque`]); a block type off
+///   [`MediaShape::system_images`], and an image with no `source` or a
+///   blank payload, anywhere, marks [`MediaShape::opaque`]); a block type off
 ///   [`is_uncanonical_anthropic_part`]'s allow-list for where it is (a
 ///   message's content, a `tool_result`'s or the `system`) marks
 ///   [`MediaShape::wire_items`], and so do a message `content` that is
@@ -744,9 +758,13 @@ pub fn media_kinds(client: ApiDialect, body: &Value) -> MediaSet {
 /// extension, else as a plain `file`; a file container (chat `file`,
 /// Responses `input_file`) or an Anthropic `document` is never `image`
 /// ([`never_image`]): an image-typed one counts as `file`, and Anthropic
-/// text and content documents are `file` too. File ids are noted by provider; an
-/// Anthropic `content` document, an image given by file id and an
-/// Anthropic `image` with no `source` (anywhere) are opaque.
+/// text and content documents are `file` too. File ids are noted by
+/// provider. The parts [`MediaShape::opaque`] lists are opaque: an
+/// Anthropic `content` document, an image given by file id, and media
+/// whose source the parser reads is blank or missing (an Anthropic
+/// `image` with no `source` or a blank payload, anywhere; a chat
+/// `image_url`, `video_url`, `input_audio` or `file`, and a Responses
+/// `input_image`, `input_file` or `input_audio`, with a blank source).
 /// Any other part (text, tool use, `search_result`, ...) is no media
 /// kind.
 pub fn scan_media(client: ApiDialect, body: &Value) -> MediaShape {
@@ -1012,6 +1030,17 @@ fn scan_anthropic(
                 // Nor has one with no source, anywhere (message content
                 // too): the parser has no image to lift or keep.
                 s.opaque |= src.is_none_or(Value::is_null);
+                // Nor one whose payload the parser reads (`data` for a
+                // `base64` source, `url` for any other type but `file`) is
+                // blank: it would send an empty image.
+                if let Some(src) = src.filter(|x| !x.is_null() && src_type != Some("file")) {
+                    let key = if src_type == Some("base64") {
+                        "data"
+                    } else {
+                        "url"
+                    };
+                    s.opaque |= !has_words_str(str_at(src, key));
+                }
                 s.add(Modality::Image, b64, nested)
             }
             Some("document") => {
@@ -1080,42 +1109,72 @@ fn has_unread_source(src: &Value, key: &str) -> bool {
         .is_some_and(|v| !(v.is_null() || v.is_string()))
 }
 
-/// Whether Responses `reasoning` input item `item` has summary words the
-/// parser does not read (it keeps each `summary` element's `text` string
-/// only): a `summary` that is present, not null and not an array, an
-/// element that is not an object, or an element whose `text` is present,
-/// not null and not a string ([`has_unread_source`]). An element with no
-/// or a null `text` holds no words. Its `content` and
-/// `encrypted_content` are not looked at.
-fn has_unread_reasoning_summary(item: &Value) -> bool {
+/// Whether Responses `reasoning` input item `item` has words the parser
+/// does not read (it keeps each `summary` element's `text` string, then
+/// each `content` element's `text` string, as thinking): a `summary` or a
+/// `content` that is present, not null and not an array, an element that
+/// is not an object, or an element whose `text` is present, not null and
+/// not a string ([`has_unread_source`]). An element with no or a null
+/// `text` holds no words. Its `encrypted_content` is not looked at.
+fn has_unread_reasoning_words(item: &Value) -> bool {
     if str_at(item, "type") != Some("reasoning") {
         return false;
     }
-    match item.get("summary") {
-        None | Some(Value::Null) => false,
-        Some(Value::Array(parts)) => parts
-            .iter()
-            .any(|p| !p.is_object() || has_unread_source(p, "text")),
-        Some(_) => true,
-    }
+    ["summary", "content"]
+        .iter()
+        .any(|key| match item.get(*key) {
+            None | Some(Value::Null) => false,
+            Some(Value::Array(parts)) => parts
+                .iter()
+                .any(|p| !p.is_object() || has_unread_source(p, "text")),
+            Some(_) => true,
+        })
 }
 
+/// An `input_audio` part's `data`, marking [`MediaShape::opaque`] when it
+/// is blank: the parser would send empty base64 ([`media_wire`]).
+fn scan_input_audio<'v>(part: &'v Value, s: &mut MediaShape) -> Option<&'v str> {
+    let data = part.get("input_audio").and_then(|a| str_at(a, "data"));
+    s.opaque |= !has_words_str(data);
+    data
+}
+
+/// Scan a chat content part (user content, or nested in a `tool` or
+/// `system` / `developer` message). A media part with no source the
+/// parser can read (a blank `image_url` / `video_url` URL, a blank
+/// `input_audio` `data`, a `file` whose picked source, `file_data` else
+/// `file_id`, is blank) marks [`MediaShape::opaque`]: the parser would
+/// send an empty one.
 fn scan_chat_part(part: &Value, s: &mut MediaShape, nested: bool) {
     use pill_router_core::Modality;
     match str_at(part, "type") {
-        Some("image_url") => s.add(Modality::Image, url_of(part.get("image_url")), nested),
-        Some("input_audio") => s.add(
-            Modality::Audio,
-            part.get("input_audio").and_then(|a| str_at(a, "data")),
-            nested,
-        ),
-        Some("video_url") => s.add(Modality::Video, url_of(part.get("video_url")), nested),
+        Some(t @ ("image_url" | "video_url")) => {
+            let url = url_of(part.get(t));
+            s.opaque |= !has_words_str(url);
+            let kind = if t == "image_url" {
+                Modality::Image
+            } else {
+                Modality::Video
+            };
+            s.add(kind, url, nested)
+        }
+        Some("input_audio") => {
+            let data = scan_input_audio(part, s);
+            s.add(Modality::Audio, data, nested)
+        }
         Some("file") => {
             let f = part.get("file").unwrap_or(&Value::Null);
             let data = str_at(f, "file_data");
-            if data.is_none() && str_at(f, "file_id").is_some() {
+            let id = str_at(f, "file_id");
+            if !has_words_str(data) && id.is_some() {
+                // A file id, beside a blank `file_data` too: a passthrough
+                // target reads the file id.
                 s.file_ids.insert(FileProvider::Openai);
             }
+            // The parser reads `file_data` when present, else `file_id`:
+            // when that source is blank or missing, the file has no
+            // canonical form (even beside a usable `file_id`).
+            s.opaque |= !has_words_str(data.or(id));
             s.add(
                 file_container_kind(data, &[str_at(f, "filename")]),
                 data,
@@ -1131,7 +1190,7 @@ fn scan_responses_item(item: &Value, s: &mut MediaShape) {
         s.state_items = true;
         return;
     }
-    s.wire_items |= is_uncanonical_item(item) || has_unread_reasoning_summary(item);
+    s.wire_items |= is_uncanonical_item(item) || has_unread_reasoning_words(item);
     s.reasoning_ids |= is_reasoning_by_id(item);
     // An image generation call with its image: top-level image media,
     // parsed to a user image ([`media_wire::parse_image_generation_call`]).
@@ -1930,11 +1989,10 @@ fn scan_responses_part(part: &Value, s: &mut MediaShape, nested: bool) {
             s.opaque |= !has_words_str(url);
             s.add(Modality::Image, url, nested)
         }
-        Some("input_audio") => s.add(
-            Modality::Audio,
-            part.get("input_audio").and_then(|a| str_at(a, "data")),
-            nested,
-        ),
+        Some("input_audio") => {
+            let data = scan_input_audio(part, s);
+            s.add(Modality::Audio, data, nested)
+        }
         Some("input_file") => {
             let data = str_at(part, "file_data");
             let url = str_at(part, "file_url");
