@@ -914,6 +914,36 @@ enum Swap {
     ServeOn,
     /// A stop was asked for during the attempt: shut down.
     Stop,
+    /// The new process died (by a signal or non-zero) while this one
+    /// drained, with no stop under way: exit non-zero, so the service
+    /// manager sees its main process fail and restarts the router.
+    ChildDied(String),
+}
+
+/// The new process died while this one drains: log it and, under systemd,
+/// make this process the main process again (confirmed with `BARRIER=1`,
+/// bounded), so its non-zero exit is what systemd sees and restarts on.
+#[cfg(unix)]
+async fn take_main_pid_back(pid: u32, new_pid: u32, why: &str) {
+    tracing::warn!(
+        old_pid = pid,
+        new_pid,
+        status = why,
+        "upgrade: the new process died while this one drained; exiting non-zero so the service manager restarts the router"
+    );
+    if std::env::var_os("NOTIFY_SOCKET").is_none_or(|v| v.is_empty()) {
+        tracing::warn!(
+            pid,
+            "upgrade: no NOTIFY_SOCKET; the supervisor sees this process's exit only"
+        );
+        return;
+    }
+    match crate::handover::hand_main_pid(pid).await {
+        Ok(()) => tracing::info!(pid, "upgrade: took the service's main process back"),
+        Err(e) => {
+            tracing::warn!(pid, error = %e, "upgrade: could not take the service's main process back")
+        }
+    }
 }
 
 impl Running {
@@ -941,6 +971,11 @@ impl Running {
                     Swap::Done => return Ok(()),
                     Swap::ServeOn => {}
                     Swap::Stop => break,
+                    Swap::ChildDied(why) => {
+                        anyhow::bail!(
+                            "the new process died while this one drained ({why}); exiting so the service manager restarts the router"
+                        )
+                    }
                 }
             }
         }
@@ -1054,7 +1089,43 @@ impl Running {
                 // ones close at the drain deadline (at once on a stop).
                 let drained_from = std::time::Instant::now();
                 let front = std::mem::replace(&mut self.front, Front::closed());
-                let all = front.drain(self.drain, stopping, signals.stopped()).await;
+                let stop_seen = std::sync::atomic::AtomicBool::new(false);
+                let stop = async {
+                    signals.stopped().await;
+                    stop_seen.store(true, std::sync::atomic::Ordering::SeqCst);
+                };
+                let drain = front.drain(self.drain, stopping, stop);
+                tokio::pin!(drain);
+                // The new process is still this one's child until this one
+                // exits: systemd cannot see it die, so this process watches.
+                let mut child_gone = false;
+                let all = loop {
+                    tokio::select! {
+                        // The drain first: a stop that arrives with the
+                        // child's exit is seen before that exit is judged.
+                        biased;
+                        all = &mut drain => break all,
+                        status = child.wait(), if !child_gone => {
+                            child_gone = true;
+                            let stop_now = stopping
+                                || stop_seen.load(std::sync::atomic::Ordering::SeqCst);
+                            let crashed = match &status {
+                                Ok(s) => handover::crashed_while_draining(s, stop_now),
+                                // Not seen dying: the drain goes on as before.
+                                Err(e) => {
+                                    tracing::warn!(old_pid = pid, new_pid, error = %e, "upgrade: cannot watch the new process; draining on");
+                                    None
+                                }
+                            };
+                            if let Some(why) = crashed {
+                                take_main_pid_back(pid, new_pid, &why).await;
+                                self.services.harness.shutdown().await;
+                                return Swap::ChildDied(why);
+                            }
+                            tracing::info!(old_pid = pid, new_pid, status = ?status, "upgrade: the new process exited while this one drains; draining on");
+                        }
+                    }
+                };
                 if !all {
                     tracing::warn!(
                         in_flight = self.services.proxy.inflight.count(),

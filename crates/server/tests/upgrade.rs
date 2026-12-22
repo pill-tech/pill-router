@@ -1156,3 +1156,92 @@ async fn an_unconfirmed_main_pid_in_a_service_is_never_committed_to() {
         .unwrap();
     assert!(body.contains("[DONE]"));
 }
+
+/// Hot swap while a stream keeps the old process draining; returns the old
+/// and new PIDs and the stream.
+async fn swap_mid_drain(
+    site: &mut Site,
+) -> (u32, u32, tokio::task::JoinHandle<Result<String, String>>) {
+    let (old, addr) = site.start().await;
+    let slow = slow_stream(addr);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let out = site.upgrade(&[]).await;
+    assert!(out.status.success(), "{}\n{}", text(&out), site.log_text());
+    let new = site.pid().unwrap();
+    assert_ne!(new, old, "the PID did not change");
+    assert!(
+        alive(old),
+        "the old process is not draining\n{}",
+        site.log_text()
+    );
+    (old, new, slow)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_process_killed_mid_drain_makes_the_old_one_exit_non_zero() {
+    let mut site = Site::new().await;
+    let (old, new, slow) = swap_mid_drain(&mut site).await;
+    kill(new, "-KILL");
+    // The old process does not wait for its drain (the stream has seconds
+    // left): it takes the main PID back and exits non-zero at once.
+    assert!(
+        site.wait_gone(old, Duration::from_secs(10)).await,
+        "the old process still runs\n{}",
+        site.log_text()
+    );
+    let status = site.first.as_mut().unwrap().wait().unwrap();
+    assert!(
+        !status.success(),
+        "old exited {status}\n{}",
+        site.log_text()
+    );
+    let body = slow.await.unwrap();
+    assert!(
+        !body.as_deref().unwrap_or_default().contains("[DONE]"),
+        "the stream finished: the old process waited for its drain\n{}",
+        site.log_text()
+    );
+    assert!(
+        site.notify.count(&format!("MAINPID={old}")) >= 1,
+        "the old process did not take the main PID back: {:?}",
+        site.notify.all()
+    );
+    let log = site.log_text();
+    assert!(
+        log.contains("upgrade: the new process died while this one drained"),
+        "{log}"
+    );
+    assert!(!log.contains("upgrade: old drained"), "{log}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_process_that_exits_cleanly_mid_drain_lets_the_old_one_finish() {
+    let mut site = Site::new().await;
+    let (old, new, slow) = swap_mid_drain(&mut site).await;
+    // A clean exit (a stop, or a hot swap of its own) is not a crash.
+    kill(new, "-TERM");
+    let body = slow
+        .await
+        .unwrap()
+        .unwrap_or_else(|e| panic!("{e}\n{}", site.log_text()));
+    assert!(body.contains("[DONE]"), "{body}");
+    assert!(
+        site.wait_gone(old, Duration::from_secs(40)).await,
+        "the old process still runs\n{}",
+        site.log_text()
+    );
+    let status = site.first.as_mut().unwrap().wait().unwrap();
+    assert!(status.success(), "old exited {status}\n{}", site.log_text());
+    assert_eq!(
+        site.notify.count(&format!("MAINPID={old}")),
+        0,
+        "{:?}",
+        site.notify.all()
+    );
+    let log = site.log_text();
+    assert!(
+        log.contains("upgrade: the new process exited while this one drains; draining on"),
+        "{log}"
+    );
+    assert!(log.contains("upgrade: old drained"), "{log}");
+}

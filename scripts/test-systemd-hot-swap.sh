@@ -13,11 +13,12 @@
 # old process exited (re-parented to PID 1) is restarted, also with a harness
 # it spawned leaving a long-lived process in the unit cgroup; a swapped-in
 # MainPID killed while the old process still drains (still the old one's
-# child, not systemd's), under Restart=on-failure and, via a drop-in,
-# Restart=always.
-# MID_DRAIN_EXPECT (miss | restart) says what the mid-drain cases expect:
-# `miss` reports them as XFAIL (exit 0) until the router covers that window;
-# a restart then fails as XPASS, so the expectation is flipped with the fix.
+# child, so systemd cannot see it die: the old process takes the main PID
+# back and exits non-zero) is restarted under Restart=on-failure and, via a
+# drop-in, Restart=always, well before the drain would have ended.
+# MID_DRAIN_EXPECT (restart | miss) says what the mid-drain cases expect;
+# `miss` (for a router without that fix) reports them as XFAIL and fails a
+# restart as XPASS.
 # Needs docker (privileged containers). Creates and removes its own image and
 # container. The base image follows the host's /etc/os-release (Debian or
 # Ubuntu), so the host-built binary finds the same C library.
@@ -46,7 +47,7 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-MID_DRAIN_EXPECT="${MID_DRAIN_EXPECT:-miss}"
+MID_DRAIN_EXPECT="${MID_DRAIN_EXPECT:-restart}"
 case "$MID_DRAIN_EXPECT" in miss | restart) ;; *)
 	printf 'FAIL MID_DRAIN_EXPECT is %s, not miss or restart\n' "$MID_DRAIN_EXPECT" >&2
 	exit 1
@@ -314,10 +315,16 @@ ppid_of() {
 	p="$(ctr ps -o ppid= -p "$1")" || return 1
 	printf '%s\n' "${p// /}"
 }
-kills_logged() { # systemd's "main process was SIGKILLed" lines so far
+# The journal line a restart must follow: systemd saw its main process end
+# this way (the killed MainPID itself, or, mid-drain, the old process that
+# took the main PID back).
+KILLED_LINE='Main process exited, code=killed, status=9/KILL'
+FAILED_LINE='Main process exited, code=exited, status=1/FAILURE'
+EXIT_LINE="$KILLED_LINE"
+exits_logged() { # EXIT_LINE lines in the unit's journal so far
 	local j
 	j="$(ctr journalctl -u pill-router --no-pager -o cat)"
-	grep -c 'Main process exited, code=killed, status=9/KILL' <<<"$j" || true
+	grep -cF "$EXIT_LINE" <<<"$j" || true
 }
 # fresh_swap LABEL: (re)start the unit, hot swap, wait for the old process to
 # exit; the new one is then re-parented to PID 1 (systemd). Sets SWAPPED.
@@ -341,13 +348,13 @@ fresh_swap() {
 # and watch the unit for up to WATCH s, logging every change of its state (and
 # OLD's exit). Sets NOTICED_MS (state or MainPID moved), UP_MS and RESTARTED
 # (NRestarts up and a new MainPID active/running, i.e. past READY), N0, N1 and
-# KILLS0. Returns 0 when the unit was back within BOUND s.
+# EXITS0. Returns 0 when the unit was back within BOUND s.
 crash_watch() {
 	local label="$1" pid="$2" bound_ms=$(($3 * 1000)) watch_ms=$(($4 * 1000)) old="${5:-}"
 	local t0 now props k v a s m n r cur last=""
 	[ "$(main_pid)" = "$pid" ] || fail "$label: MainPID is $(main_pid), not the swapped-in $pid"
 	N0="$(restarts)"
-	KILLS0="$(kills_logged)"
+	EXITS0="$(exits_logged)"
 	NOTICED_MS=""
 	UP_MS=""
 	RESTARTED=""
@@ -400,15 +407,15 @@ restarted_ok() {
 	done
 	ctr curl -fsS http://127.0.0.1:8317/healthz >/dev/null || fail "$1: healthz after the restart"
 	[ "$(ctr cat /srv/pr/data/private/router.pid)" = "$RESTARTED" ] || fail "$1: router.pid is not MainPID $RESTARTED"
-	k="$KILLS0"
+	k="$EXITS0"
 	for _ in $(seq 30); do
-		k="$(kills_logged)"
-		[ "$k" -gt "$KILLS0" ] && break
+		k="$(exits_logged)"
+		[ "$k" -gt "$EXITS0" ] && break
 		sleep 0.1
 	done
-	[ "$k" -gt "$KILLS0" ] || fail "$1: systemd logged no 'Main process exited, code=killed, status=9/KILL' for $2"
-	printf '     | %s: NRestarts %s -> %s, MainPID %s active/running at +%sms, healthz 200, journal: main process killed (9)\n' \
-		"$1" "$N0" "$N1" "$RESTARTED" "$UP_MS"
+	[ "$k" -gt "$EXITS0" ] || fail "$1: systemd logged no '$EXIT_LINE' after killing $2"
+	printf '     | %s: NRestarts %s -> %s, MainPID %s active/running at +%sms, healthz 200, journal: %s\n' \
+		"$1" "$N0" "$N1" "$RESTARTED" "$UP_MS" "$EXIT_LINE"
 }
 
 # 5. A crash after a swap (old process gone, MainPID re-parented to systemd):
@@ -445,8 +452,10 @@ pass "crash with harness child: kill -9 $SWAPPED with $lp in the cgroup, seen +$
 # 7. A crash mid-drain: kill the swapped-in MainPID while the old process
 #    still drains a stream (40 chunks, 0.5 s apart; drain_timeout_secs 30).
 #    The new process is then the old one's child, not systemd's: the window
-#    of systemd's "not our child" warning. It must be back within 15 s, well
-#    before the drain ends, so a restart that only follows the drain fails.
+#    of systemd's "not our child" warning. The old process sees the crash,
+#    takes the main PID back and exits non-zero. The unit must be back within
+#    15 s, well before the drain ends, so a restart that only follows the
+#    drain fails.
 # mid_drain_crash LABEL: sets MID_OLD, MID_NEW; returns crash_watch's status.
 mid_drain_crash() {
 	local label="$1" out ppid
@@ -469,7 +478,7 @@ mid_drain_case() {
 	local label="$1" late state_now
 	if mid_drain_crash "$label"; then
 		restarted_ok "$label" "$MID_NEW"
-		[ "$MID_DRAIN_EXPECT" = restart ] || fail "$label: XPASS, back within 15 s; the known miss is gone, set MID_DRAIN_EXPECT=restart"
+		[ "$MID_DRAIN_EXPECT" = restart ] || fail "$label: XPASS, back within 15 s although MID_DRAIN_EXPECT=miss"
 		pass "$label: kill -9 $MID_NEW (ppid $MID_OLD, draining), seen +${NOTICED_MS}ms, restarted as $RESTARTED, serving +${UP_MS}ms"
 		return
 	fi
@@ -480,6 +489,7 @@ mid_drain_case() {
 	xfail "$label: kill -9 $MID_NEW (ppid $MID_OLD, draining): seen at +${NOTICED_MS:-never}ms, $late, NRestarts $N0 -> $N1; now $state_now (known miss, MID_DRAIN_EXPECT=miss)"
 }
 
+EXIT_LINE="$FAILED_LINE"
 mid_drain_case "crash mid-drain"
 
 # 7b. The same under Restart=always (a drop-in), as production units may set.
