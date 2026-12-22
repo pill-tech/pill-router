@@ -232,8 +232,16 @@ pub struct ServerConfig {
     pub data_dir: PathBuf,
     /// Externally reachable base URL (used for OAuth callbacks and MCP configs).
     pub public_url: Option<String>,
-    /// Max seconds to wait for in-flight streams on shutdown.
+    /// Max seconds to wait for in-flight streams on shutdown (a stop, a
+    /// `--hard` upgrade), and what is left of a hot swap's drain once a stop
+    /// reaches the old process. Read at start.
     pub drain_timeout_secs: u64,
+    /// Max seconds the old process drains its in-flight requests after a hot
+    /// swap (`pill-router upgrade`) handed the socket over (default 120,
+    /// 1..=3600). Read when the swap commits, so a reload applies to the next
+    /// swap. A stop during the drain cuts what is left to
+    /// `drain_timeout_secs`.
+    pub swap_drain_timeout_secs: u64,
     /// Extra `Host` values (host or host:port) accepted besides loopback and
     /// the `public_url` host. Guards against DNS rebinding.
     pub allowed_hosts: Vec<String>,
@@ -262,6 +270,7 @@ impl Default for ServerConfig {
             data_dir: PathBuf::from("data"),
             public_url: None,
             drain_timeout_secs: 30,
+            swap_drain_timeout_secs: DEFAULT_SWAP_DRAIN_TIMEOUT_SECS,
             allowed_hosts: Vec::new(),
             allow_insecure_remote: false,
             max_body_bytes: 64 * 1024 * 1024,
@@ -269,6 +278,14 @@ impl Default for ServerConfig {
         }
     }
 }
+
+/// Default [`ServerConfig::swap_drain_timeout_secs`]: long enough for a slow
+/// non-streaming harness reply in flight at a hot swap to finish on the old
+/// process.
+pub const DEFAULT_SWAP_DRAIN_TIMEOUT_SECS: u64 = 120;
+
+/// Largest [`ServerConfig::swap_drain_timeout_secs`] accepted.
+pub const MAX_SWAP_DRAIN_TIMEOUT_SECS: u64 = 3600;
 
 /// Default [`ServerConfig::first_output_deadline_secs`]: 60 s under the
 /// common 600 s client timeouts (Anthropic and OpenAI SDKs, turn-silence
@@ -1245,6 +1262,12 @@ impl RouterConfig {
     pub fn validate(&self) -> CoreResult<()> {
         self.health.validate()?;
         self.estimates.validate()?;
+        let swap_drain = self.server.swap_drain_timeout_secs;
+        if !(1..=MAX_SWAP_DRAIN_TIMEOUT_SECS).contains(&swap_drain) {
+            return Err(CoreError::Config(format!(
+                "server.swap_drain_timeout_secs must be 1..={MAX_SWAP_DRAIN_TIMEOUT_SECS}, got {swap_drain}"
+            )));
+        }
         let mut account_ids = BTreeSet::new();
         for a in &self.accounts {
             validate_resource_id("account", &a.id).map_err(|e| CoreError::Config(e.to_string()))?;
@@ -1652,6 +1675,25 @@ fn validate_models_path(path: &str) -> Result<(), &'static str> {
 mod tests {
     use super::*;
     use crate::routing::{RouteTier, RoutingStrategy};
+
+    #[test]
+    fn swap_drain_defaults_to_two_minutes_and_is_bounded() {
+        let c = RouterConfig::parse("").unwrap();
+        assert_eq!(c.server.swap_drain_timeout_secs, 120);
+        // The stop drain is unchanged.
+        assert_eq!(c.server.drain_timeout_secs, 30);
+        let with =
+            |v: &str| RouterConfig::parse(&format!("[server]\nswap_drain_timeout_secs = {v}\n"));
+        assert_eq!(with("1").unwrap().server.swap_drain_timeout_secs, 1);
+        assert_eq!(with("3600").unwrap().server.swap_drain_timeout_secs, 3600);
+        for bad in ["0", "3601"] {
+            let err = with(bad).unwrap_err().to_string();
+            assert!(
+                err.contains("server.swap_drain_timeout_secs must be 1..=3600"),
+                "{bad}: {err}"
+            );
+        }
+    }
 
     fn sample() -> RouterConfig {
         RouterConfig::parse(

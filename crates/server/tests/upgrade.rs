@@ -2,8 +2,13 @@
 //! failed requests (fresh connects and pooled keep-alive ones), the commit
 //! handshake (a new process that misses its deadline never takes over),
 //! rollback on a failed new process, refusal of a pending migration or a
-//! bind change, stale PID files, and `--hard`.
+//! bind change, stale PID files, and `--hard`; the swap drain
+//! (`server.swap_drain_timeout_secs`) a slow harness reply finishes in, the
+//! retryable `503` for one it cuts, and a stop that cuts a long swap drain
+//! short.
 #![cfg(unix)]
+
+mod common;
 
 use axum::Router;
 use axum::body::Body;
@@ -329,6 +334,26 @@ impl Site {
         std::fs::read_to_string(&self.log).unwrap_or_default()
     }
 
+    /// The log without terminal colour codes, so `key=value` fields match.
+    fn plain_log(&self) -> String {
+        let log = self.log_text();
+        let mut out = String::with_capacity(log.len());
+        let mut chars = log.chars();
+        while let Some(c) = chars.next() {
+            if c == '\u{1b}' {
+                // `ESC [ ... m`
+                for c in chars.by_ref() {
+                    if c == 'm' {
+                        break;
+                    }
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    }
+
     async fn upgrade(&self, args: &[&str]) -> Output {
         let config = self.config.clone();
         let cwd = self.dir.path().to_path_buf();
@@ -364,6 +389,84 @@ impl Site {
         }
         false
     }
+}
+
+impl Site {
+    /// A router whose `claude-opus-5-5` is served by one Claude Code account
+    /// (`cc-1`) on the mock ACP harness, with these swap and stop drains.
+    async fn harness(swap_drain_secs: u64, drain_secs: u64) -> Site {
+        let site = Site::new().await;
+        let text = std::fs::read_to_string(&site.config).unwrap().replace(
+            "drain_timeout_secs = 30\n",
+            &format!(
+                "drain_timeout_secs = {drain_secs}\nswap_drain_timeout_secs = {swap_drain_secs}\n"
+            ),
+        );
+        // No credential: health only flags the account, and probes nothing.
+        let text = format!(
+            r#"{text}
+[health]
+enforce = false
+probe = false
+
+[harness.binaries.claude_code]
+path = {bin:?}
+
+[[accounts]]
+id = "cc-1"
+provider = "claude_code"
+
+[[models]]
+model = "claude-opus-5-5"
+[[models.tiers]]
+target = {{ kind = "subscription_pool", provider = "claude_code" }}
+"#,
+            bin = common::mock_bin(),
+        );
+        std::fs::write(&site.config, text).unwrap();
+        site
+    }
+
+    /// `cc-1`'s harness home, where the mock harness reads its mode.
+    fn harness_home(&self) -> PathBuf {
+        let home = self.data.join("homes").join("claude_code").join("cc-1");
+        std::fs::create_dir_all(&home).unwrap();
+        home
+    }
+
+    /// Wait until the mock harness has a turn in flight.
+    async fn wait_prompt(&self) {
+        let log = self.harness_home().join("mock-methods.log");
+        let until = Instant::now() + Duration::from_secs(60);
+        while !std::fs::read_to_string(&log).is_ok_and(|l| l.contains("session/prompt")) {
+            assert!(
+                Instant::now() < until,
+                "the harness never got the turn\n{}",
+                self.log_text()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+}
+
+/// A non-streaming harness turn: `(status, retry-after, body)`.
+fn harness_turn(addr: SocketAddr) -> tokio::task::JoinHandle<(u16, Option<String>, String)> {
+    tokio::spawn(async move {
+        let r = reqwest::Client::new()
+            .post(format!("http://{addr}/v1/chat/completions"))
+            .timeout(Duration::from_secs(120))
+            .json(&json!({"model": "claude-opus-5-5", "stream": false,
+                          "messages": [{"role": "user", "content": "slow one"}]}))
+            .send()
+            .await
+            .expect("an answer, never a cut connection");
+        let status = r.status().as_u16();
+        let retry = r
+            .headers()
+            .get("retry-after")
+            .map(|v| v.to_str().unwrap().to_string());
+        (status, retry, r.text().await.unwrap_or_default())
+    })
 }
 
 impl Drop for Site {
@@ -1322,4 +1425,133 @@ async fn a_new_process_that_exits_cleanly_mid_drain_lets_the_old_one_finish() {
     );
     assert!(!log.contains("cannot watch the new process"), "{log}");
     assert!(log.contains("upgrade: old drained"), "{log}");
+}
+
+/// A slow non-streaming harness reply (~5 s) in flight at a swap finishes on
+/// the old process: the swap drain (8 s), not the stop drain (2 s), applies.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slow_non_streaming_reply_finishes_inside_the_swap_drain() {
+    let mut site = Site::harness(8, 2).await;
+    let home = site.harness_home();
+    std::fs::write(home.join("mock-mode"), "slow").unwrap();
+    std::fs::write(home.join("mock-slow-ms"), "2500").unwrap();
+    let (old, addr) = site.start().await;
+    let turn = harness_turn(addr);
+    site.wait_prompt().await;
+    let swapped = Instant::now();
+    let out = site.upgrade(&[]).await;
+    assert!(out.status.success(), "{}\n{}", text(&out), site.log_text());
+    assert_ne!(site.pid().unwrap(), old);
+    let (status, _, body) = turn.await.unwrap();
+    assert_eq!(status, 200, "{body}\n{}", site.log_text());
+    assert!(body.contains("echo: slow one"), "{body}");
+    // Past the 2 s stop drain: the old process still drained it.
+    assert!(
+        swapped.elapsed() > Duration::from_secs(2),
+        "the reply came too early to prove anything: {:?}",
+        swapped.elapsed()
+    );
+    assert!(
+        site.wait_gone(old, Duration::from_secs(20)).await,
+        "old process still running\n{}",
+        site.log_text()
+    );
+    let log = site.plain_log();
+    let drained = log
+        .lines()
+        .find(|l| l.contains("upgrade: old drained"))
+        .unwrap_or_else(|| panic!("no old drained line\n{log}"));
+    assert!(drained.contains("all_finished=true"), "{drained}");
+    assert!(drained.contains(r#"deadline="swap""#), "{drained}");
+    assert!(!log.contains("cut by the router's shutdown"), "{log}");
+}
+
+/// A harness reply still running at the swap drain's deadline is cut by the
+/// router's own shutdown: the client gets a retryable 503, and the error
+/// log blames no account.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reply_cut_at_the_swap_deadline_gets_a_retryable_503() {
+    let mut site = Site::harness(2, 30).await;
+    std::fs::write(site.harness_home().join("mock-mode"), "hang").unwrap();
+    let (old, addr) = site.start().await;
+    let turn = harness_turn(addr);
+    site.wait_prompt().await;
+    let out = site.upgrade(&[]).await;
+    assert!(out.status.success(), "{}\n{}", text(&out), site.log_text());
+    let new = site.pid().unwrap();
+    let (status, retry, body) = turn.await.unwrap();
+    assert_eq!(status, 503, "{body}\n{}", site.log_text());
+    assert_eq!(retry.as_deref(), Some("1"));
+    assert!(body.contains("pill-router is restarting"), "{body}");
+    assert!(
+        site.wait_gone(old, Duration::from_secs(20)).await,
+        "old process still running\n{}",
+        site.log_text()
+    );
+    let log = site.plain_log();
+    assert!(
+        log.lines()
+            .any(|l| l.contains("drain timeout reached") && l.contains(r#"deadline="swap""#)),
+        "{log}"
+    );
+    // One local row naming no account, read through the new process.
+    let addr = site.wait_serving(|p| p == new).await;
+    let errors: Value = reqwest::get(format!("http://{addr}/api/errors"))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let rows = errors["errors"].as_array().cloned().unwrap_or_default();
+    let cut: Vec<_> = rows
+        .iter()
+        .filter(|e| e["kind"] == "shutdown_cut")
+        .collect();
+    assert_eq!(cut.len(), 1, "{errors}");
+    assert!(cut[0]["target"].is_null(), "{errors}");
+    assert!(
+        rows.iter().all(|e| e["kind"] != "mid_stream_error"),
+        "{errors}"
+    );
+}
+
+/// A stop reaching the old process during a long swap drain (systemd stops
+/// the whole unit) cuts what is left of it to the stop drain.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_during_a_long_swap_drain_ends_it_within_the_stop_drain() {
+    let mut site = Site::harness(60, 2).await;
+    std::fs::write(site.harness_home().join("mock-mode"), "hang").unwrap();
+    let (old, addr) = site.start().await;
+    let turn = harness_turn(addr);
+    site.wait_prompt().await;
+    let out = site.upgrade(&[]).await;
+    assert!(out.status.success(), "{}\n{}", text(&out), site.log_text());
+    assert!(
+        alive(old),
+        "the old process is not draining\n{}",
+        site.log_text()
+    );
+    let stopped = Instant::now();
+    kill(old, "-TERM");
+    // 2 s stop drain, 1 s close grace, the harness stop and at most the
+    // rest of the stop budget for the cut answer: never the 60 s.
+    assert!(
+        site.wait_gone(old, Duration::from_secs(15)).await,
+        "the old process still runs\n{}",
+        site.log_text()
+    );
+    let took = stopped.elapsed();
+    assert!(took < Duration::from_secs(10), "{took:?}");
+    let status = site.first.as_mut().unwrap().wait().unwrap();
+    assert!(status.success(), "old exited {status}\n{}", site.log_text());
+    let (code, retry, body) = turn.await.unwrap();
+    assert_eq!(code, 503, "{body}\n{}", site.log_text());
+    assert_eq!(retry.as_deref(), Some("1"));
+    let log = site.plain_log();
+    let drained = log
+        .lines()
+        .find(|l| l.contains("upgrade: old drained"))
+        .unwrap_or_else(|| panic!("no old drained line\n{log}"));
+    assert!(drained.contains(r#"deadline="stop""#), "{drained}");
+    eprintln!("stop mid swap drain: old gone {took:?} after TERM");
 }

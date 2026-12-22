@@ -1014,9 +1014,19 @@ impl Running {
         let stop_began = tokio::time::Instant::now();
         let front = std::mem::replace(&mut self.front, Front::closed());
         let conns = front.conns.clone();
-        if !front.drain(self.drain, true, std::future::pending()).await {
+        let end = front
+            .drain(
+                self.drain,
+                true,
+                std::future::pending(),
+                self.drain,
+                DrainDeadline::Stop,
+            )
+            .await;
+        if !end.all {
             tracing::warn!(
                 in_flight = self.services.proxy.inflight.count(),
+                deadline = end.deadline.as_str(),
                 "drain timeout reached; closing remaining streams"
             );
         }
@@ -1131,7 +1141,18 @@ impl Running {
                     signals.stopped().await;
                     stop_seen.store(true, std::sync::atomic::Ordering::SeqCst);
                 };
-                let drain = front.drain(self.drain, stopping, stop);
+                // The swap drain (read now, so a reload applies to the next
+                // swap) gives slow replies in flight time to finish here; a
+                // stop, already seen or arriving during it, leaves at most
+                // the stop drain, so the unit still stops in time.
+                let swap_drain =
+                    Duration::from_secs(self.config.current().server.swap_drain_timeout_secs);
+                let drain_began = tokio::time::Instant::now();
+                let drain = if stopping {
+                    front.drain(self.drain, true, stop, self.drain, DrainDeadline::Stop)
+                } else {
+                    front.drain(swap_drain, false, stop, self.drain, DrainDeadline::Swap)
+                };
                 tokio::pin!(drain);
                 // The new process is still this one's child until this one
                 // exits: systemd cannot see it die, so this process watches.
@@ -1145,12 +1166,12 @@ impl Running {
                 // gone), never on a failed wait.
                 let mut watching = true;
                 let mut reaped = false;
-                let all = loop {
+                let end = loop {
                     tokio::select! {
                         // The drain first: a stop that arrives with the
                         // child's exit is seen before that exit is judged.
                         biased;
-                        all = &mut drain => break all,
+                        end = &mut drain => break end,
                         status = child.wait(), if watching => {
                             watching = false;
                             match status {
@@ -1187,21 +1208,30 @@ impl Running {
                     // systemd reaps it and acts on its status.
                     std::mem::forget(child);
                 }
-                if !all {
+                if !end.all {
                     tracing::warn!(
                         in_flight = self.services.proxy.inflight.count(),
+                        deadline = end.deadline.as_str(),
                         "drain timeout reached; closing remaining streams"
                     );
                 }
                 self.services.harness.shutdown().await;
-                // The answers to what that cut go out (systemd times no
-                // swapped-out process: its main PID is the new one).
-                flush_cut_answers(&conns, tokio::time::Instant::now() + CUT_ANSWER_GRACE).await;
+                // The answers to what that cut go out. With no stop, nothing
+                // times this process (systemd's main PID is the new one);
+                // after a stop, only inside the stop budget.
+                let now = tokio::time::Instant::now();
+                let until = match (stopping, end.stop_at) {
+                    (true, _) => term_flush_until(drain_began, self.drain, now),
+                    (false, Some(at)) => term_flush_until(at, self.drain, now),
+                    (false, None) => now + CUT_ANSWER_GRACE,
+                };
+                flush_cut_answers(&conns, until).await;
                 tracing::info!(
                     old_pid = pid,
                     new_pid,
                     ms = drained_from.elapsed().as_millis() as u64,
-                    all_finished = all,
+                    all_finished = end.all,
+                    deadline = end.deadline.as_str(),
                     "upgrade: old drained"
                 );
                 handover::test_exit_delay().await;
@@ -1681,16 +1711,20 @@ impl Front {
     }
 
     /// Stop accepting, close this process's copy of the socket and wait (up
-    /// to `timeout`) for the open connections to close. With `close_now`
-    /// idle connections close at once; otherwise responses close their
-    /// connections and idle ones close at the deadline, or once `stop`
-    /// resolves. `true` when every connection closed in time.
+    /// to `timeout`, labelled `deadline`) for the open connections to close.
+    /// With `close_now` idle connections close at once; otherwise responses
+    /// close their connections and idle ones close at the deadline, or once
+    /// `stop` resolves. A `stop` also cuts what is left of the wait to
+    /// `stop_cap` from then (labelled [`DrainDeadline::Stop`] when that is
+    /// sooner).
     async fn drain(
         mut self,
         timeout: Duration,
         close_now: bool,
         stop: impl std::future::Future<Output = ()>,
-    ) -> bool {
+        stop_cap: Duration,
+        deadline: DrainDeadline,
+    ) -> DrainEnd {
         self.stop_accepting();
         for l in self.loops.drain(..) {
             l.abort();
@@ -1703,29 +1737,73 @@ impl Front {
             ConnPhase::Draining
         });
         let mut conns = self.conns.subscribe();
-        let deadline = tokio::time::Instant::now() + timeout;
+        let mut end = DrainEnd {
+            all: false,
+            deadline,
+            stop_at: None,
+        };
+        let mut until = tokio::time::Instant::now() + timeout;
         tokio::pin!(stop);
         loop {
             tokio::select! {
-                done = tokio::time::timeout_at(deadline, conns.wait_for(|n| *n == 0)) => {
+                done = tokio::time::timeout_at(until, conns.wait_for(|n| *n == 0)) => {
                     if done.is_ok() {
-                        return true;
+                        end.all = true;
+                        return end;
                     }
                     break;
                 }
-                _ = &mut stop, if !closing => {
-                    closing = true;
-                    self.set_phase(ConnPhase::Closing);
+                _ = &mut stop, if end.stop_at.is_none() => {
+                    let now = tokio::time::Instant::now();
+                    end.stop_at = Some(now);
+                    if !closing {
+                        closing = true;
+                        self.set_phase(ConnPhase::Closing);
+                    }
+                    if now + stop_cap < until {
+                        until = now + stop_cap;
+                        end.deadline = DrainDeadline::Stop;
+                    }
                 }
             }
         }
         // The deadline: idle leftovers close now; a response still running
         // is cut off when the process exits.
         self.set_phase(ConnPhase::Closing);
-        tokio::time::timeout(CLOSE_GRACE, conns.wait_for(|n| *n == 0))
+        end.all = tokio::time::timeout(CLOSE_GRACE, conns.wait_for(|n| *n == 0))
             .await
-            .is_ok()
+            .is_ok();
+        end
     }
+}
+
+/// Which deadline a drain ran to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DrainDeadline {
+    /// The hot swap's (`server.swap_drain_timeout_secs`).
+    Swap,
+    /// A stop's (`server.drain_timeout_secs`).
+    Stop,
+}
+
+impl DrainDeadline {
+    fn as_str(self) -> &'static str {
+        match self {
+            DrainDeadline::Swap => "swap",
+            DrainDeadline::Stop => "stop",
+        }
+    }
+}
+
+/// How a [`Front::drain`] ended.
+#[derive(Debug)]
+struct DrainEnd {
+    /// Every connection closed in time.
+    all: bool,
+    /// The deadline that applied.
+    deadline: DrainDeadline,
+    /// When a stop arrived during the drain.
+    stop_at: Option<tokio::time::Instant>,
 }
 
 /// How long idle connections get to close once told to.
@@ -2114,6 +2192,104 @@ mod tests {
     /// WebSocket handshake on a connection the old process already holds
     /// still answers `101` with `Connection: upgrade` (a `close` there fails
     /// the client's handshake).
+    /// A front with one request still running at `/slow` (10 s), and the
+    /// client task holding it.
+    async fn busy_front() -> (Front, tokio::task::JoinHandle<()>) {
+        use tokio::io::AsyncWriteExt;
+        let app = Router::new().route(
+            "/slow",
+            get(|| async {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                "late"
+            }),
+        );
+        let listener = bind_listener("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut front = Front::new(listener, app);
+        front.accept();
+        let mut c = tokio::net::TcpStream::connect(addr).await.unwrap();
+        c.write_all(b"GET /slow HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .await
+            .unwrap();
+        let held = tokio::spawn(async move {
+            let mut buf = [0u8; 256];
+            let _ = tokio::io::AsyncReadExt::read(&mut c, &mut buf).await;
+        });
+        // The request is in: one open connection.
+        let mut open = front.conns.subscribe();
+        tokio::time::timeout(Duration::from_secs(5), open.wait_for(|n| *n == 1))
+            .await
+            .unwrap()
+            .unwrap();
+        (front, held)
+    }
+
+    #[tokio::test]
+    async fn a_stop_cuts_a_long_swap_drain_to_the_stop_cap() {
+        let (front, held) = busy_front().await;
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let stop = async move {
+            let _ = rx.await;
+        };
+        let t = std::time::Instant::now();
+        let drain = tokio::spawn(front.drain(
+            Duration::from_secs(60),
+            false,
+            stop,
+            Duration::from_millis(300),
+            DrainDeadline::Swap,
+        ));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        tx.send(()).unwrap();
+        let end = drain.await.unwrap();
+        let took = t.elapsed();
+        assert!(!end.all);
+        assert_eq!(end.deadline, DrainDeadline::Stop);
+        assert!(end.stop_at.is_some());
+        // 0.2 s, then the 0.3 s cap and the 1 s close grace: never the 60 s.
+        assert!(took < Duration::from_secs(4), "{took:?}");
+        held.abort();
+    }
+
+    #[tokio::test]
+    async fn a_swap_drain_runs_to_its_own_deadline_without_a_stop() {
+        let (front, held) = busy_front().await;
+        let end = front
+            .drain(
+                Duration::from_millis(300),
+                false,
+                std::future::pending(),
+                Duration::from_secs(30),
+                DrainDeadline::Swap,
+            )
+            .await;
+        assert!(!end.all);
+        assert_eq!(end.deadline, DrainDeadline::Swap);
+        assert!(end.stop_at.is_none());
+        held.abort();
+    }
+
+    /// A stop with less of the swap drain left than the stop cap leaves the
+    /// swap deadline in place.
+    #[tokio::test]
+    async fn a_late_stop_keeps_the_sooner_swap_deadline() {
+        let (front, held) = busy_front().await;
+        let t = std::time::Instant::now();
+        let end = front
+            .drain(
+                Duration::from_millis(400),
+                false,
+                async { tokio::time::sleep(Duration::from_millis(100)).await },
+                Duration::from_secs(30),
+                DrainDeadline::Swap,
+            )
+            .await;
+        assert_eq!(end.deadline, DrainDeadline::Swap);
+        assert!(end.stop_at.is_some());
+        assert!(t.elapsed() < Duration::from_secs(4));
+        held.abort();
+    }
+
     #[tokio::test]
     async fn a_websocket_upgrade_on_a_held_connection_survives_the_drain() {
         use axum::extract::ws::WebSocketUpgrade;

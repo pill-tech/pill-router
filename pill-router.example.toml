@@ -7,7 +7,8 @@
 bind = "127.0.0.1:8317"
 data_dir = "data"
 # public_url = "https://router.example.com"   # used for OAuth callbacks and Secure cookies
-drain_timeout_secs = 30
+drain_timeout_secs = 30                      # stop / restart: how long in-flight requests get to finish
+# swap_drain_timeout_secs = 120              # hot swap (`upgrade`): how long the old process finishes its requests (1-3600); a stop meanwhile cuts it to drain_timeout_secs
 # allowed_hosts = ["router.lan:8317"]        # extra Host names served (DNS-rebinding protection)
 # max_body_bytes = 67108864                  # /v1/* request body limit (64 MiB)
 # allow_insecure_remote = false              # never expose /acp on a non-loopback bind without API keys
