@@ -695,12 +695,13 @@ fn unknown_model_response(
 /// What the media 503 calls the part of the request only some targets
 /// take: its media, its stored prompt ([`MediaShape::template`]), its
 /// conversation state ([`MediaShape::state`], or reasoning pinned by `id`,
-/// a Responses item by `id` or an Anthropic `redacted_thinking`,
-/// [`MediaShape::reasoning_ids`], when some of `keys`, the route's
-/// targets, refuses it: [`media::reasoning_ids_refused`]), or several of
-/// them. Input items or content parts with no canonical form
-/// ([`MediaShape::wire_items`]) and tool definitions with none
-/// ([`MediaShape::wire_tools`]) count as media, as an opaque part does.
+/// a Responses item by `id`, an Anthropic `redacted_thinking` or a chat
+/// client's signed or encrypted reasoning, [`MediaShape::reasoning_ids`],
+/// when some of `keys`, the route's targets, refuses it:
+/// [`media::reasoning_ids_refused`]), or several of them. Input items or
+/// content parts with no canonical form ([`MediaShape::wire_items`]) and
+/// tool definitions with none ([`MediaShape::wire_tools`]) count as media,
+/// as an opaque part does.
 fn media_noun(
     cfg: &RouterConfig,
     client: ApiDialect,
@@ -748,8 +749,9 @@ fn media_unservable(
             .map(|(k, _)| k.as_str())
             .chain(remaining.iter().map(String::as_str))
     };
-    // Reasoning pinned by `id` (a Responses item by `id`, or an Anthropic
-    // `redacted_thinking`) that no target of the route refuses
+    // Reasoning pinned by `id` (a Responses item by `id`, an Anthropic
+    // `redacted_thinking`, or a chat client's signed or encrypted
+    // reasoning) that no target of the route refuses
     // ([`media::reasoning_ids_ok`]), and nothing else: it is not what
     // stops the request, so the answer is the one with no media.
     let others = MediaShape {
@@ -3661,8 +3663,9 @@ impl<'a> Engine<'a> {
     /// (nested non-image media, an opaque part) or file ids `key` may not
     /// get, a stored prompt or conversation state `key` cannot keep
     /// ([`media::responses_only_ok`]), or reasoning pinned by `id` (a
-    /// Responses item by `id`, or an Anthropic `redacted_thinking`) `key`
-    /// would send on without the reasoning it points at
+    /// Responses item by `id`, an Anthropic `redacted_thinking`, or a chat
+    /// client's signed or encrypted reasoning) `key` would send on without
+    /// the reasoning it points at
     /// ([`media::reasoning_ids_ok`], the plan-time rule), or tool
     /// definitions with no canonical form ([`MediaShape::wire_tools`]) off
     /// the client's wire (`same_wire`: the target's upstream wire is the
