@@ -11,6 +11,7 @@
 
 use parking_lot::Mutex;
 use pill_router_core::config::AccountConfig;
+use pill_router_core::shutdown::{HARNESS_SHUTDOWN_MSG, STOP_RACE, ShutdownFlag};
 use pill_router_core::{ConfigStore, Database, OAuthCredential, SubscriptionProvider, Vault};
 
 use serde_json::{Value, json};
@@ -760,9 +761,33 @@ struct Shared {
     subscribers: Mutex<HashMap<String, mpsc::Sender<ChildEvent>>>,
     alive: AtomicBool,
     out_tx: mpsc::UnboundedSender<String>,
+    /// The manager's shutdown marks (see [`AcpChild::watch_shutdown`]).
+    shutdown: OnceLock<ShutdownFlag>,
 }
 
 impl Shared {
+    /// The harness went away on its own (its output closed, or its input
+    /// broke) and nothing here stopped it: fail its pending calls with
+    /// `why`, or with [`HARNESS_SHUTDOWN_MSG`] when the process is stopping.
+    ///
+    /// A service stop signals the router and its harnesses at once, and the
+    /// harness's output can close before the router's signal task marks the
+    /// stop. So, unless the router is known to be stopping already, this
+    /// waits up to [`STOP_RACE`] for that mark first. Only a harness that
+    /// died unasked pays the wait (one the router stops is no longer alive).
+    ///
+    /// The harness is marked dead before the wait: new turns never reach it
+    /// (they start a fresh harness, or fail with "harness is not running"),
+    /// only the calls it already had wait for the verdict.
+    async fn fail_all_on_death(&self, why: &str) {
+        let unasked = self.alive.swap(false, Ordering::SeqCst);
+        let stopping = match self.shutdown.get() {
+            Some(flag) if unasked => flag.stopping_within(STOP_RACE).await,
+            _ => false,
+        };
+        self.fail_all(if stopping { HARNESS_SHUTDOWN_MSG } else { why });
+    }
+
     fn fail_all(&self, why: &str) {
         self.alive.store(false, Ordering::SeqCst);
         let pending: Vec<_> = self.pending.lock().drain().collect();
@@ -969,6 +994,7 @@ impl AcpChild {
             subscribers: Mutex::new(HashMap::new()),
             alive: AtomicBool::new(true),
             out_tx,
+            shutdown: OnceLock::new(),
         });
 
         // Writer: serialize every outgoing line through one task.
@@ -977,7 +1003,9 @@ impl AcpChild {
             let mut stdin = stdin;
             while let Some(line) = out_rx.recv().await {
                 if stdin.write_all(line.as_bytes()).await.is_err() || stdin.flush().await.is_err() {
-                    writer_shared.fail_all("harness stdin closed");
+                    writer_shared
+                        .fail_all_on_death("harness stdin closed")
+                        .await;
                     break;
                 }
             }
@@ -1004,7 +1032,7 @@ impl AcpChild {
                 }
             }
             tracing::debug!(account = %acct, "harness stdout closed");
-            reader_shared.fail_all("harness exited");
+            reader_shared.fail_all_on_death("harness exited").await;
         });
 
         if let Some(stderr) = stderr {
@@ -1245,6 +1273,20 @@ impl AcpChild {
     pub async fn terminate(&self) {
         self.shared.alive.store(false, Ordering::SeqCst);
         self.process.lock().await.shutdown(TERMINATE_GRACE).await;
+    }
+
+    /// Read `flag` when this harness dies on its own (see
+    /// [`Shared::fail_all_on_death`]). Set once, right after the spawn.
+    pub fn watch_shutdown(&self, flag: ShutdownFlag) {
+        let _ = self.shared.shutdown.set(flag);
+    }
+
+    /// [`AcpChild::terminate`] for the router's shutdown: the pending calls
+    /// fail with [`HARNESS_SHUTDOWN_MSG`] at once, before the process is
+    /// signalled (so never with "harness exited").
+    pub async fn terminate_for_shutdown(&self) {
+        self.shared.fail_all(HARNESS_SHUTDOWN_MSG);
+        self.terminate().await;
     }
 
     /// Remember the access-token expiry the harness was started with;
@@ -1829,6 +1871,11 @@ pub struct HarnessManager {
     /// Where each account's harness `promptCapabilities` are recorded once
     /// it initializes (see [`prompt_capabilities`]).
     prompt_caps: Option<Arc<pill_router_core::modality::PromptCapsBoard>>,
+    /// Set by [`HarnessManager::shutdown`]: no harness starts after it, and
+    /// the stopped ones fail their pending calls with
+    /// [`HARNESS_SHUTDOWN_MSG`]. Shared with the proxy (see
+    /// [`HarnessManager::with_shutdown`]).
+    shutdown: ShutdownFlag,
 }
 
 impl HarnessManager {
@@ -1853,7 +1900,20 @@ impl HarnessManager {
             draining: Mutex::new(Vec::new()),
             init_locks: Mutex::new(HashMap::new()),
             prompt_caps: None,
+            shutdown: ShutdownFlag::new(),
         }
+    }
+
+    /// Share `flag` as this manager's shutdown mark: [`HarnessManager::shutdown`]
+    /// sets it, so whoever holds a clone (the proxy) sees the shutdown.
+    pub fn with_shutdown(mut self, flag: ShutdownFlag) -> Self {
+        self.shutdown = flag;
+        self
+    }
+
+    /// This manager's shutdown mark.
+    pub fn shutdown_flag(&self) -> &ShutdownFlag {
+        &self.shutdown
     }
 
     /// Record each account's harness `promptCapabilities` on `board`.
@@ -2005,6 +2065,8 @@ impl HarnessManager {
     /// the current, renewed if need be, token; one serving a request is
     /// returned untouched, so an active turn is never killed.
     pub async fn child(&self, account: &AccountConfig) -> AcpResult<Arc<AcpChild>> {
+        // An exiting process starts no harness.
+        self.refuse_if_shutting_down()?;
         if let Some(c) = self.live(&account.id)
             && !c.token_expiring()
         {
@@ -2012,6 +2074,7 @@ impl HarnessManager {
         }
         let lock = self.init_lock(&account.id);
         let _guard = lock.lock().await;
+        self.refuse_if_shutting_down()?;
         if let Some(c) = self.live(&account.id) {
             if !c.token_expiring() || !c.try_retire() {
                 return Ok(c);
@@ -2035,6 +2098,7 @@ impl HarnessManager {
             &bin.path,
             &bin.args,
         )?);
+        child.watch_shutdown(self.shutdown.clone());
         if account.provider == SubscriptionProvider::Antigravity {
             child.watch_token(
                 read_home_credential(account.provider, &home).and_then(|(c, _)| c.expires_at),
@@ -2049,10 +2113,30 @@ impl HarnessManager {
         if let Some(board) = &self.prompt_caps {
             board.set(account.id.clone(), prompt_capabilities(&child.agent_info()));
         }
-        self.children
-            .lock()
-            .insert(account.id.clone(), child.clone());
+        // Checked under the `children` lock, which `shutdown` takes after it
+        // sets the mark: either that drain sees this harness, or this sees
+        // the mark. A shutdown that began during the cold start already
+        // stopped every harness it could see, so this one would outlive it.
+        let shutting_down = {
+            let mut children = self.children.lock();
+            let down = self.shutdown.is_set();
+            if !down {
+                children.insert(account.id.clone(), child.clone());
+            }
+            down
+        };
+        if shutting_down {
+            child.terminate_for_shutdown().await;
+            return Err(AcpError::Harness(HARNESS_SHUTDOWN_MSG.into()));
+        }
         Ok(child)
+    }
+
+    fn refuse_if_shutting_down(&self) -> AcpResult<()> {
+        if self.shutdown.is_set() {
+            return Err(AcpError::Harness(HARNESS_SHUTDOWN_MSG.into()));
+        }
+        Ok(())
     }
 
     /// A live harness for `account` with one more client session counted on
@@ -2320,12 +2404,17 @@ impl HarnessManager {
         futures::future::join_all(children.iter().map(|c| c.terminate())).await;
     }
 
-    /// Stop every harness process (cached and draining), and everything they started.
+    /// Stop every harness process (cached and draining), and everything they
+    /// started, for the router's shutdown: the shutdown mark is set first, so
+    /// the requests this cuts are known as the router's own doing (see
+    /// [`ShutdownFlag`]), no harness starts after it, and the pending calls
+    /// fail with [`HARNESS_SHUTDOWN_MSG`].
     pub async fn shutdown(&self) {
+        self.shutdown.set();
         let mut children: Vec<Arc<AcpChild>> =
             self.children.lock().drain().map(|(_, c)| c).collect();
         children.extend(self.draining.lock().drain(..).map(|(_, c)| c));
-        futures::future::join_all(children.iter().map(|c| c.terminate())).await;
+        futures::future::join_all(children.iter().map(|c| c.terminate_for_shutdown())).await;
     }
 }
 
@@ -3231,6 +3320,110 @@ mod tests {
             let gc = read_pid(&file).await;
             assert_gone(&[gc], Duration::from_secs(5)).await;
             assert!(!m.is_live("a"));
+        }
+
+        /// The router's shutdown: a call the harness was still answering
+        /// fails with the shutdown message (never "harness exited"), the
+        /// shared mark is set, and no harness starts afterwards.
+        #[tokio::test]
+        async fn shutdown_fails_pending_calls_as_shutdown_and_refuses_new_harnesses() {
+            use pill_router_core::shutdown::{HARNESS_SHUTDOWN_MSG, ShutdownFlag};
+            let dir = tempfile::tempdir().unwrap();
+            let shared = ShutdownFlag::new();
+            // Reads requests and never answers them.
+            let m =
+                manager(dir.path(), Some("cat >/dev/null".into())).with_shutdown(shared.clone());
+            let child = Arc::new(sh_child(dir.path(), "a", "cat >/dev/null"));
+            let pid = pid_of(&child).await;
+            m.children.lock().insert("a".to_string(), child.clone());
+            let call = {
+                let child = child.clone();
+                tokio::spawn(async move {
+                    child
+                        .request("session/prompt", serde_json::json!({}), None)
+                        .await
+                })
+            };
+            // Let the call reach the pending map.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(!shared.is_set());
+            m.shutdown().await;
+            assert!(shared.is_set());
+            assert!(m.shutdown_flag().is_set());
+            let err = tokio::time::timeout(Duration::from_secs(5), call)
+                .await
+                .expect("the pending call ends with the shutdown")
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(err.message, HARNESS_SHUTDOWN_MSG);
+            assert_gone(&[pid], Duration::from_secs(5)).await;
+            // Nothing starts in the exiting process.
+            let account: AccountConfig =
+                toml::from_str("id = \"b\"\nprovider = \"claude_code\"").unwrap();
+            let err = m.child(&account).await.unwrap_err();
+            assert!(err.to_string().contains(HARNESS_SHUTDOWN_MSG), "{err}");
+            assert!(!m.is_live("b"));
+        }
+
+        /// A service stop signals the router and its harnesses together: a
+        /// harness that dies on its own while the stop is (or within
+        /// `STOP_RACE` becomes) known fails its calls as a shutdown; one
+        /// that dies with no stop in sight says "harness exited".
+        #[tokio::test]
+        async fn a_harness_dying_as_the_router_stops_fails_its_calls_as_shutdown() {
+            use pill_router_core::shutdown::{HARNESS_SHUTDOWN_MSG, STOP_RACE, ShutdownFlag};
+            let dir = tempfile::tempdir().unwrap();
+            for (stop, want) in [
+                (Some(Duration::ZERO), HARNESS_SHUTDOWN_MSG),
+                // The harness dies first; the stop is marked 50 ms later.
+                (Some(Duration::from_millis(50)), HARNESS_SHUTDOWN_MSG),
+                (None, "harness exited"),
+            ] {
+                let flag = ShutdownFlag::new();
+                // Reads one request, then exits.
+                let child = sh_child(dir.path(), "a", "read -r _line; exit 0");
+                child.watch_shutdown(flag.clone());
+                if stop == Some(Duration::ZERO) {
+                    flag.mark_stopping();
+                } else if let Some(after) = stop {
+                    let flag = flag.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(after).await;
+                        flag.mark_stopping();
+                    });
+                }
+                let started = std::time::Instant::now();
+                let err = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    child.request("session/prompt", serde_json::json!({}), None),
+                )
+                .await
+                .expect("the call ends when the harness exits")
+                .unwrap_err();
+                assert_eq!(err.message, want, "{stop:?}");
+                // A stop never seen costs at most the race window.
+                assert!(started.elapsed() < STOP_RACE + Duration::from_secs(2));
+                assert!(!flag.is_set(), "a stop alone stops nothing");
+            }
+        }
+
+        /// A harness that exits on its own still fails its calls with
+        /// "harness exited", and the mark stays unset.
+        #[tokio::test]
+        async fn a_harness_exiting_on_its_own_is_not_a_shutdown() {
+            let dir = tempfile::tempdir().unwrap();
+            let m = manager(dir.path(), None);
+            // Reads one request, then exits.
+            let child = Arc::new(sh_child(dir.path(), "a", "read -r _line; exit 0"));
+            let err = tokio::time::timeout(
+                Duration::from_secs(5),
+                child.request("session/prompt", serde_json::json!({}), None),
+            )
+            .await
+            .expect("the call ends when the harness exits")
+            .unwrap_err();
+            assert_eq!(err.message, "harness exited");
+            assert!(!m.shutdown_flag().is_set());
         }
     }
 }

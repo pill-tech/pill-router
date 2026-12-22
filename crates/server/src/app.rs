@@ -402,6 +402,9 @@ pub fn bootstrap(
     deps.backend = Some(Arc::new(AcpBackend::new(acp.clone())));
     deps.http = Some(http.clone());
     deps.refresher = Some(refresher.clone());
+    // Stopping the harnesses to exit marks the proxy too: what that cuts is
+    // the router's own doing, never the upstream's.
+    deps.shutdown = Some(harness.shutdown_flag().clone());
     let proxy = ProxyState::new(deps);
 
     let executor = Arc::new(
@@ -981,6 +984,7 @@ impl Running {
         #[cfg(unix)]
         let exec = crate::handover::ExecPlan::current();
         signals.set_data_dir(&self.data_dir);
+        signals.set_stop_mark(self.services.harness.shutdown_flag());
         while let SignalEvent::Upgrade = signals.next().await {
             #[cfg(unix)]
             {
@@ -1008,10 +1012,22 @@ impl Running {
             }
         }
         tracing::info!("shutdown requested; draining in-flight streams");
+        let stop_began = tokio::time::Instant::now();
         let front = std::mem::replace(&mut self.front, Front::closed());
-        if !front.drain(self.drain, true, std::future::pending()).await {
+        let conns = front.conns.clone();
+        let end = front
+            .drain(
+                self.drain,
+                true,
+                std::future::pending(),
+                self.drain,
+                DrainDeadline::Stop,
+            )
+            .await;
+        if !end.all {
             tracing::warn!(
                 in_flight = self.services.proxy.inflight.count(),
+                deadline = end.deadline.as_str(),
                 "drain timeout reached; closing remaining streams"
             );
         }
@@ -1020,6 +1036,9 @@ impl Running {
         }
         flush_affinity(&self.services.db, &self.services.pool);
         self.services.harness.shutdown().await;
+        // The answers to what that cut go out, inside the stop budget.
+        let until = term_flush_until(stop_began, self.drain, tokio::time::Instant::now());
+        flush_cut_answers(&conns, until).await;
         drop(self.files);
         Ok(())
     }
@@ -1117,12 +1136,24 @@ impl Running {
                 // ones close at the drain deadline (at once on a stop).
                 let drained_from = std::time::Instant::now();
                 let front = std::mem::replace(&mut self.front, Front::closed());
+                let conns = front.conns.clone();
                 let stop_seen = std::sync::atomic::AtomicBool::new(false);
                 let stop = async {
                     signals.stopped().await;
                     stop_seen.store(true, std::sync::atomic::Ordering::SeqCst);
                 };
-                let drain = front.drain(self.drain, stopping, stop);
+                // The swap drain (read now, so a reload applies to the next
+                // swap) gives slow replies in flight time to finish here; a
+                // stop, already seen or arriving during it, leaves at most
+                // the stop drain, so the unit still stops in time.
+                let swap_drain =
+                    Duration::from_secs(self.config.current().server.swap_drain_timeout_secs);
+                let drain_began = tokio::time::Instant::now();
+                let drain = if stopping {
+                    front.drain(self.drain, true, stop, self.drain, DrainDeadline::Stop)
+                } else {
+                    front.drain(swap_drain, false, stop, self.drain, DrainDeadline::Swap)
+                };
                 tokio::pin!(drain);
                 // The new process is still this one's child until this one
                 // exits: systemd cannot see it die, so this process watches.
@@ -1136,12 +1167,12 @@ impl Running {
                 // gone), never on a failed wait.
                 let mut watching = true;
                 let mut reaped = false;
-                let all = loop {
+                let end = loop {
                     tokio::select! {
                         // The drain first: a stop that arrives with the
                         // child's exit is seen before that exit is judged.
                         biased;
-                        all = &mut drain => break all,
+                        end = &mut drain => break end,
                         status = child.wait(), if watching => {
                             watching = false;
                             match status {
@@ -1152,6 +1183,7 @@ impl Running {
                                     if let Some(why) = handover::crashed_while_draining(&status, stop_now) {
                                         take_main_pid_back(pid, new_pid, &why).await;
                                         self.services.harness.shutdown().await;
+                                        flush_cut_answers(&conns, tokio::time::Instant::now() + CUT_ANSWER_GRACE).await;
                                         return Swap::ChildDied(why);
                                     }
                                     tracing::info!(old_pid = pid, new_pid, %status, "upgrade: the new process exited while this one drains; draining on");
@@ -1174,21 +1206,33 @@ impl Running {
                     // would again be this process's to see, not systemd's.
                     // Forgotten, it is never waited on: a death stays a zombie,
                     // is re-parented to systemd when this process exits, and
-                    // systemd reaps it and restarts on its status.
+                    // systemd reaps it and acts on its status.
                     std::mem::forget(child);
                 }
-                if !all {
+                if !end.all {
                     tracing::warn!(
                         in_flight = self.services.proxy.inflight.count(),
+                        deadline = end.deadline.as_str(),
                         "drain timeout reached; closing remaining streams"
                     );
                 }
                 self.services.harness.shutdown().await;
+                // The answers to what that cut go out. With no stop, nothing
+                // times this process (systemd's main PID is the new one);
+                // after a stop, only inside the stop budget.
+                let now = tokio::time::Instant::now();
+                let until = match (stopping, end.stop_at) {
+                    (true, _) => term_flush_until(drain_began, self.drain, now),
+                    (false, Some(at)) => term_flush_until(at, self.drain, now),
+                    (false, None) => now + CUT_ANSWER_GRACE,
+                };
+                flush_cut_answers(&conns, until).await;
                 tracing::info!(
                     old_pid = pid,
                     new_pid,
                     ms = drained_from.elapsed().as_millis() as u64,
-                    all_finished = all,
+                    all_finished = end.all,
+                    deadline = end.deadline.as_str(),
                     "upgrade: old drained"
                 );
                 handover::test_exit_delay().await;
@@ -1448,6 +1492,65 @@ struct Signals {
     data_dir: Arc<parking_lot::Mutex<Option<PathBuf>>>,
     #[cfg(unix)]
     task: tokio::task::JoinHandle<()>,
+    /// Marks the services' shutdown flag "stopping" the moment a stop
+    /// arrives, whatever this process is busy with (see [`Self::set_stop_mark`]).
+    #[cfg(unix)]
+    stop_mark: StopMark,
+    #[cfg(unix)]
+    stop_task: tokio::task::JoinHandle<()>,
+}
+
+/// The "stopping" mark (`pill_router_core::shutdown`) as the signal task
+/// sees it: set on the first `SIGTERM` or `SIGINT`, by its own task, so a
+/// stop is marked even while the serve loop is busy (a drain, an upgrade).
+#[cfg(unix)]
+#[derive(Clone, Default)]
+struct StopMark {
+    seen: Arc<std::sync::atomic::AtomicBool>,
+    flag: Arc<std::sync::OnceLock<pill_router_core::shutdown::ShutdownFlag>>,
+}
+
+#[cfg(unix)]
+impl StopMark {
+    /// A stop arrived: mark the flag (once it is known).
+    fn stop(&self) {
+        use std::sync::atomic::Ordering;
+        self.seen.store(true, Ordering::SeqCst);
+        // Store, then load: the fence keeps `watch` from missing both sides.
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if let Some(f) = self.flag.get() {
+            f.mark_stopping();
+        }
+    }
+
+    /// The flag to mark; marked at once if a stop came before it was known.
+    fn watch(&self, flag: &pill_router_core::shutdown::ShutdownFlag) {
+        use std::sync::atomic::Ordering;
+        let _ = self.flag.set(flag.clone());
+        // Store, then load: the fence keeps `stop` from missing both sides.
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if self.seen.load(Ordering::SeqCst)
+            && let Some(f) = self.flag.get()
+        {
+            f.mark_stopping();
+        }
+    }
+
+    /// Listen for stops on their own task (a second listener per signal:
+    /// every listener of a signal is woken).
+    fn spawn(&self) -> anyhow::Result<tokio::task::JoinHandle<()>> {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut term = signal(SignalKind::terminate())?;
+        let mut int = signal(SignalKind::interrupt())?;
+        let mark = self.clone();
+        Ok(tokio::spawn(async move {
+            tokio::select! {
+                _ = term.recv() => {}
+                _ = int.recv() => {}
+            }
+            mark.stop();
+        }))
+    }
 }
 
 impl Signals {
@@ -1483,6 +1586,8 @@ impl Signals {
                     }
                 })
             };
+            let stop_mark = StopMark::default();
+            let stop_task = stop_mark.spawn()?;
             Ok(Signals {
                 term,
                 int,
@@ -1491,10 +1596,21 @@ impl Signals {
                 busy,
                 data_dir,
                 task,
+                stop_mark,
+                stop_task,
             })
         }
         #[cfg(not(unix))]
         Ok(Signals {})
+    }
+
+    /// The services' shutdown flag, marked "stopping" as soon as a stop
+    /// arrives (or at once, if one already did).
+    fn set_stop_mark(&self, flag: &pill_router_core::shutdown::ShutdownFlag) {
+        #[cfg(unix)]
+        self.stop_mark.watch(flag);
+        #[cfg(not(unix))]
+        let _ = flag;
     }
 
     fn set_data_dir(&self, dir: &Path) {
@@ -1555,6 +1671,7 @@ impl Signals {
 impl Drop for Signals {
     fn drop(&mut self) {
         self.task.abort();
+        self.stop_task.abort();
     }
 }
 
@@ -1668,16 +1785,20 @@ impl Front {
     }
 
     /// Stop accepting, close this process's copy of the socket and wait (up
-    /// to `timeout`) for the open connections to close. With `close_now`
-    /// idle connections close at once; otherwise responses close their
-    /// connections and idle ones close at the deadline, or once `stop`
-    /// resolves. `true` when every connection closed in time.
+    /// to `timeout`, labelled `deadline`) for the open connections to close.
+    /// With `close_now` idle connections close at once; otherwise responses
+    /// close their connections and idle ones close at the deadline, or once
+    /// `stop` resolves. A `stop` also cuts what is left of the wait to
+    /// `stop_cap` from then (labelled [`DrainDeadline::Stop`] when that is
+    /// sooner).
     async fn drain(
         mut self,
         timeout: Duration,
         close_now: bool,
         stop: impl std::future::Future<Output = ()>,
-    ) -> bool {
+        stop_cap: Duration,
+        deadline: DrainDeadline,
+    ) -> DrainEnd {
         self.stop_accepting();
         for l in self.loops.drain(..) {
             l.abort();
@@ -1690,33 +1811,106 @@ impl Front {
             ConnPhase::Draining
         });
         let mut conns = self.conns.subscribe();
-        let deadline = tokio::time::Instant::now() + timeout;
+        let mut end = DrainEnd {
+            all: false,
+            deadline,
+            stop_at: None,
+        };
+        let mut until = tokio::time::Instant::now() + timeout;
         tokio::pin!(stop);
         loop {
             tokio::select! {
-                done = tokio::time::timeout_at(deadline, conns.wait_for(|n| *n == 0)) => {
+                done = tokio::time::timeout_at(until, conns.wait_for(|n| *n == 0)) => {
                     if done.is_ok() {
-                        return true;
+                        end.all = true;
+                        return end;
                     }
                     break;
                 }
-                _ = &mut stop, if !closing => {
-                    closing = true;
-                    self.set_phase(ConnPhase::Closing);
+                _ = &mut stop, if end.stop_at.is_none() => {
+                    let now = tokio::time::Instant::now();
+                    end.stop_at = Some(now);
+                    if !closing {
+                        closing = true;
+                        self.set_phase(ConnPhase::Closing);
+                    }
+                    if now + stop_cap < until {
+                        until = now + stop_cap;
+                        end.deadline = DrainDeadline::Stop;
+                    }
                 }
             }
         }
         // The deadline: idle leftovers close now; a response still running
         // is cut off when the process exits.
         self.set_phase(ConnPhase::Closing);
-        tokio::time::timeout(CLOSE_GRACE, conns.wait_for(|n| *n == 0))
+        end.all = tokio::time::timeout(CLOSE_GRACE, conns.wait_for(|n| *n == 0))
             .await
-            .is_ok()
+            .is_ok();
+        end
     }
+}
+
+/// Which deadline a drain ran to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DrainDeadline {
+    /// The hot swap's (`server.swap_drain_timeout_secs`).
+    Swap,
+    /// A stop's (`server.drain_timeout_secs`).
+    Stop,
+}
+
+impl DrainDeadline {
+    fn as_str(self) -> &'static str {
+        match self {
+            DrainDeadline::Swap => "swap",
+            DrainDeadline::Stop => "stop",
+        }
+    }
+}
+
+/// How a [`Front::drain`] ended.
+#[derive(Debug)]
+struct DrainEnd {
+    /// Every connection closed in time.
+    all: bool,
+    /// The deadline that applied.
+    deadline: DrainDeadline,
+    /// When a stop arrived during the drain.
+    stop_at: Option<tokio::time::Instant>,
 }
 
 /// How long idle connections get to close once told to.
 const CLOSE_GRACE: Duration = Duration::from_secs(1);
+
+/// How long the answers to requests the shutdown cut (a retryable `503`,
+/// see `pill_router_core::shutdown`) get to reach their clients before the
+/// process exits.
+const CUT_ANSWER_GRACE: Duration = Duration::from_secs(1);
+
+/// On a stop, how far past the drain timeout (counted from the stop) the
+/// process may still spend flushing cut answers. With the default 30 s drain
+/// it never flushes past 33 s, inside a 35 s `TimeoutStopSec`.
+const TERM_FLUSH_SLACK: Duration = Duration::from_secs(3);
+
+/// Wait until every open connection closed, or `until`: the cut requests'
+/// answers (each closing its connection) go out first.
+async fn flush_cut_answers(conns: &Arc<watch::Sender<usize>>, until: tokio::time::Instant) {
+    let mut open = conns.subscribe();
+    let _ = tokio::time::timeout_at(until, open.wait_for(|n| *n == 0)).await;
+}
+
+/// When a stop's cut-answer flush ends: [`CUT_ANSWER_GRACE`] from `now`, but
+/// never past `drain` + [`TERM_FLUSH_SLACK`] after the stop began, so the
+/// flush only spends time left in the stop budget and never adds to a stop
+/// already over it.
+fn term_flush_until(
+    stop_began: tokio::time::Instant,
+    drain: Duration,
+    now: tokio::time::Instant,
+) -> tokio::time::Instant {
+    (now + CUT_ANSWER_GRACE).min((stop_began + drain + TERM_FLUSH_SLACK).max(now))
+}
 
 /// One open connection in [`Front::conns`].
 struct ConnSlot(Arc<watch::Sender<usize>>);
@@ -1958,6 +2152,57 @@ mod tests {
         target = { kind = "subscription_pool", provider = "claude_code" }
     "#;
 
+    /// A stop's cut-answer flush only spends time left in its budget.
+    #[test]
+    fn term_flush_never_runs_past_the_stop_budget() {
+        let began = tokio::time::Instant::now();
+        let drain = Duration::from_secs(30);
+        let at = |ms: u64| began + Duration::from_millis(ms);
+        // Early in the budget (the drain ended at once): the whole grace.
+        assert_eq!(
+            term_flush_until(began, drain, at(200)),
+            at(200) + CUT_ANSWER_GRACE
+        );
+        // 31 s in (a full drain plus its close grace): still the whole grace.
+        assert_eq!(term_flush_until(began, drain, at(31_000)), at(32_000));
+        // 32.5 s in: only the 0.5 s left before 33 s.
+        assert_eq!(term_flush_until(began, drain, at(32_500)), at(33_000));
+        // Already past 33 s (a slow background or harness stop): no flush.
+        assert_eq!(term_flush_until(began, drain, at(40_000)), at(40_000));
+    }
+
+    #[tokio::test]
+    async fn flush_cut_answers_ends_once_connections_close_or_at_its_deadline() {
+        let conns = Arc::new(watch::Sender::new(0usize));
+        // Nothing open: at once.
+        let t = std::time::Instant::now();
+        flush_cut_answers(&conns, tokio::time::Instant::now() + Duration::from_secs(5)).await;
+        assert!(t.elapsed() < Duration::from_secs(1));
+        // One open until its answer went out.
+        conns.send_replace(1);
+        let closer = {
+            let conns = conns.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                conns.send_replace(0);
+            })
+        };
+        let t = std::time::Instant::now();
+        flush_cut_answers(&conns, tokio::time::Instant::now() + Duration::from_secs(5)).await;
+        assert!(t.elapsed() < Duration::from_secs(2));
+        closer.await.unwrap();
+        // One that stays open: the deadline.
+        conns.send_replace(1);
+        let t = std::time::Instant::now();
+        flush_cut_answers(
+            &conns,
+            tokio::time::Instant::now() + Duration::from_millis(200),
+        )
+        .await;
+        let waited = t.elapsed();
+        assert!(waited >= Duration::from_millis(150) && waited < Duration::from_secs(2));
+    }
+
     #[tokio::test]
     async fn bind_listener_takes_ipv4_ephemeral_ports_and_accepts() {
         let l = bind_listener("127.0.0.1:0").await.unwrap();
@@ -2015,6 +2260,104 @@ mod tests {
             got.extend_from_slice(&buf[..n]);
         }
         String::from_utf8_lossy(&got).to_string()
+    }
+
+    /// A front with one request still running at `/slow` (10 s), and the
+    /// client task holding it.
+    async fn busy_front() -> (Front, tokio::task::JoinHandle<()>) {
+        use tokio::io::AsyncWriteExt;
+        let app = Router::new().route(
+            "/slow",
+            get(|| async {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                "late"
+            }),
+        );
+        let listener = bind_listener("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut front = Front::new(listener, app);
+        front.accept();
+        let mut c = tokio::net::TcpStream::connect(addr).await.unwrap();
+        c.write_all(b"GET /slow HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .await
+            .unwrap();
+        let held = tokio::spawn(async move {
+            let mut buf = [0u8; 256];
+            let _ = tokio::io::AsyncReadExt::read(&mut c, &mut buf).await;
+        });
+        // The request is in: one open connection.
+        let mut open = front.conns.subscribe();
+        tokio::time::timeout(Duration::from_secs(5), open.wait_for(|n| *n == 1))
+            .await
+            .unwrap()
+            .unwrap();
+        (front, held)
+    }
+
+    #[tokio::test]
+    async fn a_stop_cuts_a_long_swap_drain_to_the_stop_cap() {
+        let (front, held) = busy_front().await;
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let stop = async move {
+            let _ = rx.await;
+        };
+        let t = std::time::Instant::now();
+        let drain = tokio::spawn(front.drain(
+            Duration::from_secs(60),
+            false,
+            stop,
+            Duration::from_millis(300),
+            DrainDeadline::Swap,
+        ));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        tx.send(()).unwrap();
+        let end = drain.await.unwrap();
+        let took = t.elapsed();
+        assert!(!end.all);
+        assert_eq!(end.deadline, DrainDeadline::Stop);
+        assert!(end.stop_at.is_some());
+        // 0.2 s, then the 0.3 s cap and the 1 s close grace: never the 60 s.
+        assert!(took < Duration::from_secs(4), "{took:?}");
+        held.abort();
+    }
+
+    #[tokio::test]
+    async fn a_swap_drain_runs_to_its_own_deadline_without_a_stop() {
+        let (front, held) = busy_front().await;
+        let end = front
+            .drain(
+                Duration::from_millis(300),
+                false,
+                std::future::pending(),
+                Duration::from_secs(30),
+                DrainDeadline::Swap,
+            )
+            .await;
+        assert!(!end.all);
+        assert_eq!(end.deadline, DrainDeadline::Swap);
+        assert!(end.stop_at.is_none());
+        held.abort();
+    }
+
+    /// A stop with less of the swap drain left than the stop cap leaves the
+    /// swap deadline in place.
+    #[tokio::test]
+    async fn a_late_stop_keeps_the_sooner_swap_deadline() {
+        let (front, held) = busy_front().await;
+        let t = std::time::Instant::now();
+        let end = front
+            .drain(
+                Duration::from_millis(400),
+                false,
+                async { tokio::time::sleep(Duration::from_millis(100)).await },
+                Duration::from_secs(30),
+                DrainDeadline::Swap,
+            )
+            .await;
+        assert_eq!(end.deadline, DrainDeadline::Swap);
+        assert!(end.stop_at.is_some());
+        assert!(t.elapsed() < Duration::from_secs(4));
+        held.abort();
     }
 
     /// While draining, every ordinary response closes its connection, but a

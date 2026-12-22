@@ -12,7 +12,8 @@
 //!   (scrubbing tests).
 //! - `quota_text`: reports the usage limit as the first assistant message chunk.
 //! - `quota_after_output`: streams `partial`, then fails with a usage-limit error.
-//! - `slow`: like `ok`, with a delay before each chunk.
+//! - `slow`: like `ok`, with a delay before each chunk (150 ms, or as many
+//!   milliseconds as `$HOME/mock-slow-ms` says).
 //! - `burst`: streams the chunks `b0`, `b1`, ... at once (as many as
 //!   `$HOME/mock-burst-count` says, default 100), then `end_turn`.
 //! - `permission`: asks the client `session/request_permission` and echoes the outcome.
@@ -896,7 +897,12 @@ fn main() {
                         );
                     }
                     m => {
-                        let slow = m == "slow";
+                        let slow = (m == "slow").then(|| {
+                            std::fs::read_to_string(home().join("mock-slow-ms"))
+                                .ok()
+                                .and_then(|v| v.trim().parse::<u64>().ok())
+                                .unwrap_or(150)
+                        });
                         if m == "fast_mode_off" {
                             fast_mode_off(&mut out, &sid, client_notices);
                         }
@@ -914,8 +920,8 @@ fn main() {
                             lines.push(format!("blocks={blocks}"));
                         }
                         for t in lines {
-                            if slow {
-                                std::thread::sleep(std::time::Duration::from_millis(150));
+                            if let Some(ms) = slow {
+                                std::thread::sleep(std::time::Duration::from_millis(ms));
                             }
                             chunk(&mut out, &sid, &t);
                         }

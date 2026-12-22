@@ -38,6 +38,7 @@ use pill_router_core::routing::{
     SessionGuard, SessionKey, SessionKeySource, TRANSIENT_ESCALATION_THRESHOLD, account_key,
     account_model_key, skip_is_harness_rejection,
 };
+use pill_router_core::shutdown::{HARNESS_SHUTDOWN_MSG, SHUTDOWN_CUT_KIND};
 use pill_router_core::usage::{ErrorEvent, ErrorProvenance, UsageRecord};
 use pill_router_core::usage_study::{
     LedgerKind, NewLedgerEntry, SOURCE_DATA_PLANE, quoted_error_field,
@@ -466,12 +467,13 @@ fn note_model_rejected(
 /// that says nothing about the model. A harness that is no longer alive
 /// never answered for the model, whatever the error says.
 fn is_harness_answer(e: &RpcError, child: &AcpChild) -> bool {
-    const LOCAL: [&str; 5] = [
+    const LOCAL: [&str; 6] = [
         "harness did not answer",
         "harness is not running",
         "harness stdin closed",
         "harness dropped the request",
         "harness exited",
+        HARNESS_SHUTDOWN_MSG,
     ];
     child.is_alive() && !LOCAL.iter().any(|p| e.message.starts_with(p))
 }
@@ -1992,7 +1994,14 @@ impl AcpRouter {
         e: &RpcError,
         kind: Option<LockKind>,
         client_message: Option<String>,
-    ) {
+    ) -> bool {
+        // The router's own shutdown cut the call: no lock, no upstream row,
+        // and (for the caller) no other account in the exiting process.
+        if self.harness.shutdown_flag().cuts_harness(&e.message) {
+            self.note_shutdown_cut(session, &e.message);
+            *session.last_error.lock() = Some(Failure::Other(HARNESS_SHUTDOWN_MSG.into()));
+            return true;
+        }
         let failure = match kind {
             Some(kind) => {
                 if !session.pinned {
@@ -2016,6 +2025,28 @@ impl AcpRouter {
             }
         };
         *session.last_error.lock() = Some(failure);
+        false
+    }
+
+    /// The router's shutdown cut a call of `session` (see
+    /// [`pill_router_core::shutdown::ShutdownFlag::cuts_harness`]): one local row
+    /// naming no account for a native session. A pinned session's caller (the
+    /// proxy) records its own.
+    fn note_shutdown_cut(&self, session: &RoutedSession, message: &str) {
+        if session.pinned {
+            return;
+        }
+        let _ = self.db.record_error(&ErrorEvent {
+            ts: Utc::now(),
+            provenance: ErrorProvenance::Local,
+            model: Some(session.model.clone()),
+            target: None,
+            status: None,
+            kind: SHUTDOWN_CUT_KIND.to_string(),
+            message: message.to_string(),
+            client: Some(ClientFamily::Unknown),
+            session_source: None,
+        });
     }
 
     /// The error for a session whose candidates are all used up.
@@ -2303,6 +2334,11 @@ impl AcpRouter {
             if first_tried.is_none() {
                 first_tried = Some(account.id.clone());
             }
+            // The router is shutting down: no harness starts, and no other
+            // account is tried in the exiting process.
+            if self.harness.shutdown_flag().is_set() {
+                return Err(AcpError::Harness(HARNESS_SHUTDOWN_MSG.into()));
+            }
             let guard = match self.harness.acquire_session_child(&account).await {
                 Ok(g) => g,
                 Err(AcpError::NeedsSignin { account_id, reason }) => {
@@ -2413,7 +2449,9 @@ impl AcpRouter {
                 },
                 Err(e) => {
                     let kind = session.limit_kind(&e, None);
-                    self.note_failure(session, &account.id, "session_new", &e, kind, None);
+                    if self.note_failure(session, &account.id, "session_new", &e, kind, None) {
+                        return Err(AcpError::Harness(HARNESS_SHUTDOWN_MSG.into()));
+                    }
                     continue;
                 }
             };
@@ -2584,8 +2622,9 @@ impl AcpRouter {
                             }),
                             rejection,
                         );
-                    } else {
-                        self.note_failure(session, &account.id, "set_model", &e, kind, client);
+                    } else if self.note_failure(session, &account.id, "set_model", &e, kind, client)
+                    {
+                        return Err(AcpError::Harness(HARNESS_SHUTDOWN_MSG.into()));
                     }
                     continue;
                 }
@@ -2649,14 +2688,16 @@ impl AcpRouter {
                         // No answer (timeout, lost harness): the set may
                         // still land, so the session's speed is unknown.
                         Err(e) => {
-                            self.note_failure(
+                            if self.note_failure(
                                 session,
                                 &account.id,
                                 "set_speed",
                                 &e,
                                 None,
                                 Some("harness failed to set the requested speed".into()),
-                            );
+                            ) {
+                                return Err(AcpError::Harness(HARNESS_SHUTDOWN_MSG.into()));
+                            }
                             continue;
                         }
                     }
@@ -2970,6 +3011,14 @@ impl AcpRouter {
                         self.pool.bind(&session.model, sk, &key);
                     }
                     Ok(v)
+                }
+                Err(e) if self.harness.shutdown_flag().cuts_harness(&e.message) => {
+                    // The router's own shutdown cut the turn: no verdict on
+                    // the account.
+                    self.note_shutdown_cut(session, &e.message);
+                    *slot = None;
+                    *session.current.lock() = None;
+                    Err(e)
                 }
                 Err(e) => {
                     if let Some(kind) = session.limit_kind(&e, harness_model.as_deref()) {

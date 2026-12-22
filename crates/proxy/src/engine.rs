@@ -18,6 +18,7 @@ use pill_router_core::routing::{
     RouteError, RoutePlan, SessionGuard, SessionKey, TierTarget, UNKNOWN_TARGET, account_key,
     account_model_key, api_key, api_model_key, is_harness_rejection_reason, session_hash,
 };
+use pill_router_core::shutdown::{SHUTDOWN_CUT_KIND, SHUTDOWN_CUT_MSG};
 use pill_router_core::signatures::SignatureNamespace;
 use pill_router_core::usage::{ErrorEvent, ErrorProvenance, UsageRecord};
 use pill_router_core::{
@@ -1201,6 +1202,65 @@ fn record_error(
     if kind == "no_capacity" {
         state.capacity_miss();
     }
+}
+
+/// Record that the router's own shutdown cut this request (see
+/// [`ShutdownFlag::cuts`](pill_router_core::shutdown::ShutdownFlag::cuts)):
+/// one local [`SHUTDOWN_CUT_KIND`] row per request (`noted`, the request's
+/// "cut" mark, guards it), naming no target. Nothing else: no lock, streak,
+/// breaker, health or session change.
+fn note_shutdown_cut(
+    state: &ProxyState,
+    caller: ErrorCaller,
+    model: &str,
+    noted: &AtomicBool,
+    msg: &str,
+) {
+    if noted.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    tracing::info!(model = %model, "in-flight request cut by the router's shutdown; not the upstream's failure");
+    record_error(
+        state,
+        caller,
+        ErrorProvenance::Local,
+        model,
+        None,
+        None,
+        SHUTDOWN_CUT_KIND,
+        msg,
+    );
+}
+
+/// Whether a failure `msg` is the router's own shutdown: always once it
+/// stopped its harnesses; while it is only stopping, for a `harness`
+/// attempt's death alone (see
+/// [`ShutdownFlag::cuts_harness`](pill_router_core::shutdown::ShutdownFlag::cuts_harness)).
+/// An HTTP upstream's text is never read for it.
+fn shutdown_cuts(state: &ProxyState, harness: bool, msg: &str) -> bool {
+    if harness {
+        state.shutdown.cuts_harness(msg)
+    } else {
+        state.shutdown.is_set()
+    }
+}
+
+/// The answer to a request the router's shutdown cut before any byte of it
+/// went out: a retryable `503` that closes the connection, so the client
+/// retries on the process that serves now.
+fn shutdown_cut_response(client: ApiDialect) -> Response {
+    let mut resp = error_response(
+        client,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "overloaded_error",
+        SHUTDOWN_CUT_MSG,
+    );
+    let h = resp.headers_mut();
+    h.insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+    // HTTP/1 only: hyper strips it from an HTTP/2 answer (the server sends
+    // GOAWAY there instead).
+    h.insert(header::CONNECTION, HeaderValue::from_static("close"));
+    resp
 }
 
 // ---------------------------------------------------------------- sources
@@ -3166,6 +3226,11 @@ struct Settle {
     /// Web search: the target's search-only lock key. Its verdict touches
     /// that key alone (see [`Engine::search_failure`]).
     search_lock: Option<String>,
+    /// The request's "cut by the router's shutdown" mark (see
+    /// [`note_shutdown_cut`]).
+    cut_by_shutdown: std::sync::Arc<AtomicBool>,
+    /// The stream comes from a harness (see [`Engine::cut_by_shutdown_msg`]).
+    harness: bool,
     settled: bool,
 }
 
@@ -3203,6 +3268,17 @@ impl Settle {
     /// binding to this target so its next turn fails over.
     fn penalize(&mut self, kind: ErrorKind, code: &str, msg: &str) {
         if std::mem::replace(&mut self.settled, true) {
+            return;
+        }
+        // The router's own shutdown cut the stream: no verdict on the target.
+        if shutdown_cuts(&self.state, self.harness, msg) {
+            note_shutdown_cut(
+                &self.state,
+                self.caller,
+                &self.model,
+                &self.cut_by_shutdown,
+                msg,
+            );
             return;
         }
         if let Some(key) = &self.search_lock {
@@ -3431,6 +3507,14 @@ struct Engine<'a> {
     request_deadline: Option<tokio::time::Instant>,
     /// The current attempt's latest first-progress wait.
     attempt_clock: parking_lot::Mutex<Option<AttemptClock>>,
+    /// The router's shutdown cut this request, and that was recorded (see
+    /// [`note_shutdown_cut`]): nothing more is tried. Shared with each
+    /// committed attempt's [`Settle`].
+    cut_by_shutdown: std::sync::Arc<AtomicBool>,
+    /// The current attempt runs on a harness (ACP): a harness death while
+    /// the process is stopping is then the router's shutdown (see
+    /// [`Self::cut_by_shutdown_msg`]). Never for an HTTP upstream's text.
+    harness_attempt: bool,
 }
 
 impl<'a> Engine<'a> {
@@ -3507,6 +3591,7 @@ impl<'a> Engine<'a> {
         *self.attempt_clock.lock() = None;
         self.headers_hard_locked.store(false, Ordering::Relaxed);
         self.turn_state = None;
+        self.harness_attempt = false;
     }
 
     /// The upstream turn-state to return to the client on commit, recorded
@@ -4061,6 +4146,29 @@ impl<'a> Engine<'a> {
         );
     }
 
+    /// Nothing more is tried for this request: the router stopped its
+    /// harnesses, or its shutdown already cut this request.
+    fn shut_down(&self) -> bool {
+        self.state.shutdown.is_set() || self.cut_by_shutdown.load(Ordering::SeqCst)
+    }
+
+    /// Whether the current attempt's failure `msg` is the router's shutdown
+    /// (see [`shutdown_cuts`]).
+    fn cut_by_shutdown_msg(&self, msg: &str) -> bool {
+        shutdown_cuts(self.state, self.harness_attempt, msg)
+    }
+
+    /// [`note_shutdown_cut`] for this request.
+    fn note_shutdown_cut(&self, msg: &str) {
+        note_shutdown_cut(
+            self.state,
+            self.ctx.error_caller,
+            &self.plan.model,
+            &self.cut_by_shutdown,
+            msg,
+        );
+    }
+
     /// Record an upstream rejection for `target` without locking it.
     fn record_rejection(
         &self,
@@ -4185,6 +4293,11 @@ impl<'a> Engine<'a> {
         retry: Option<ChronoDuration>,
         msg: &str,
     ) {
+        // The router's own shutdown cut the attempt: not the target's fault.
+        if self.cut_by_shutdown_msg(msg) {
+            self.note_shutdown_cut(msg);
+            return;
+        }
         // The request deadline cut this attempt's wait short (it timed
         // out: [`is_wait_timeout`]) before the target had
         // [`DEADLINE_STRIKE_FLOOR_SECS`] to answer: not its fault. No error
@@ -4319,6 +4432,11 @@ impl<'a> Engine<'a> {
         headers: &HeaderMap,
         text: &str,
     ) -> Outcome {
+        // As in [`Self::reject`]: the router's shutdown is no search failure.
+        if self.cut_by_shutdown_msg(text) {
+            self.note_shutdown_cut(text);
+            return Outcome::Next(SHUTDOWN_CUT_MSG.to_string());
+        }
         // As in [`Self::reject`]: a short wait the request deadline cut is
         // no failure of the target's (no row, no search lock).
         if kind == ErrorKind::Transient
@@ -4485,6 +4603,8 @@ impl<'a> Engine<'a> {
             sent_at,
             typed,
             search_lock: self.is_search().then(|| search_lock_key(t)),
+            cut_by_shutdown: self.cut_by_shutdown.clone(),
+            harness: self.harness_attempt,
             settled: false,
         };
         let producer = committed_family(t, &buffered);
@@ -4720,6 +4840,15 @@ impl<'a> Engine<'a> {
                 // the request on to the next target instead of answering it.
                 if let Some((kind, code, msg)) = drained_failover(&drained) {
                     settle.penalize(kind, code, &msg);
+                    // The router's own shutdown cut it: no failover in an
+                    // exiting process. The client is told to retry; nothing
+                    // answered it, so it is no served request (spent usage
+                    // is still recorded).
+                    if self.shut_down() {
+                        tracker.failed_over = true;
+                        drop(tracker);
+                        return Outcome::Client(shutdown_cut_response(client));
+                    }
                     self.note_failed_attempt(kind, None);
                     self.note_attempt_fail(attempt_fail_reason(kind, None));
                     // The request is still in flight on its next target.
@@ -5732,8 +5861,12 @@ impl<'a> Engine<'a> {
             );
             self.transport_fallback = true;
             match self.run_backend(acct).await {
+                // The router's shutdown cut the harness reply: answered as
+                // is, never sent again over HTTP OAuth.
+                Ok(o) if self.shut_down() => return o,
                 Ok(Outcome::Client(_)) | Err(_) => {
                     self.transport_fallback = false;
+                    self.harness_attempt = false;
                     self.state
                         .terse_oauth_memo
                         .evict(&acct.id, &self.plan.model);
@@ -6239,10 +6372,16 @@ impl<'a> Engine<'a> {
                         );
                         self.transport_fallback = true;
                         match self.run_backend(acct).await {
+                            // The router's shutdown cut the harness reply: answered
+                            // as is, never judged as the original 429.
+                            Ok(o) if self.shut_down() => return o,
                             // The harness refusing the request's shape or declining
                             // it must not end failover or skip the account unlocked:
                             // treat it as the original 429 below, which records it.
-                            Ok(Outcome::Client(_)) | Err(_) => self.transport_fallback = false,
+                            Ok(Outcome::Client(_)) | Err(_) => {
+                                self.transport_fallback = false;
+                                self.harness_attempt = false;
+                            }
                             Ok(o) => {
                                 // The harness took over (whatever it answered): no
                                 // lock for the 429, but the refusal stays visible.
@@ -6336,6 +6475,9 @@ impl<'a> Engine<'a> {
     /// (`ExecError::Unsupported`) kept apart as `Err` so the terse-429
     /// fallback can treat it as the original 429.
     async fn run_backend(&mut self, acct: &'a AccountConfig) -> Result<Outcome, String> {
+        // From here this attempt's failures are the harness's (also when an
+        // HTTP OAuth attempt falls back to it).
+        self.harness_attempt = true;
         let key = account_key(&acct.id);
         // A harness never takes file ids or a passthrough-only part; the
         // prompt build decides every other part (by the caps the harness
@@ -7450,6 +7592,8 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
         speed_slot: None,
         request_deadline,
         attempt_clock: parking_lot::Mutex::new(None),
+        cut_by_shutdown: std::sync::Arc::new(AtomicBool::new(false)),
+        harness_attempt: false,
     };
     let mut last = String::from("no eligible target");
     // Attempts made and the last target tried, for the deadline's log line.
@@ -7657,6 +7801,10 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
                         // Not even a sticky retry once the deadline passed.
                         if engine.deadline_passed() {
                             break 'tiers;
+                        }
+                        // No new attempt in an exiting process.
+                        if engine.shut_down() {
+                            return shutdown_cut_response(client);
                         }
                         let attempt_at = state.router.now();
                         engine.transient_failure.store(false, Ordering::Relaxed);
@@ -7887,6 +8035,10 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
                             continue;
                         }
                     };
+                    // No new attempt in an exiting process.
+                    if engine.shut_down() {
+                        return shutdown_cut_response(client);
+                    }
                     attempted += 1;
                     engine.begin_attempt();
                     tries += 1;
@@ -7985,6 +8137,11 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
                 }
             }
         }
+    }
+    // The router's shutdown cut the last attempt: the client retries on the
+    // process that serves now, never an all-targets-failed answer.
+    if engine.shut_down() {
+        return shutdown_cut_response(client);
     }
     // The request deadline passed with nothing sent: the router's own
     // retryable 504, never the answer of whatever ran out of time.
