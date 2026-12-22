@@ -367,3 +367,88 @@ async fn a_real_upstream_error_while_stopping_keeps_its_verdict() {
             .is_some_and(|l| l.kind == LockKind::Transient)
     );
 }
+
+/// While the process is stopping, an HTTP upstream's failure keeps its own
+/// verdict even when its text reads like a harness death: the stopping rule
+/// is for harness attempts only, never for an upstream's words.
+#[tokio::test]
+async fn an_http_failure_while_stopping_keeps_its_verdict_whatever_it_says() {
+    for said in ["upstream harness exited", "write: broken pipe"] {
+        let (ra, rb) = (Recorder::default(), Recorder::default());
+        let a = {
+            let ra = ra.clone();
+            spawn(axum::Router::new().route(
+                "/v1/chat/completions",
+                axum::routing::post(move |h: axum::http::HeaderMap, b: axum::body::Bytes| {
+                    let ra = ra.clone();
+                    async move {
+                        ra.record(&h, &b);
+                        json_resp(502, json!({"error": {"message": said}}))
+                    }
+                }),
+            ))
+            .await
+        };
+        let b = {
+            let rb = rb.clone();
+            spawn(axum::Router::new().route(
+                "/v1/chat/completions",
+                axum::routing::post(move |h: axum::http::HeaderMap, b: axum::body::Bytes| {
+                    let rb = rb.clone();
+                    async move {
+                        rb.record(&h, &b);
+                        json_resp(
+                            200,
+                            json!({"id": "c1", "object": "chat.completion", "model": "gpt-x",
+                                    "choices": [{"index": 0, "finish_reason": "stop",
+                                        "message": {"role": "assistant", "content": "whole"}}],
+                                    "usage": {"prompt_tokens": 1, "completion_tokens": 1}}),
+                        )
+                    }
+                }),
+            ))
+            .await
+        };
+        let h = Harness::new(&format!(
+            r#"
+            [[api_providers]]
+            id = "a"
+            dialect = "openai_chat"
+            base_url = "{a}/v1"
+            [[api_providers]]
+            id = "b"
+            dialect = "openai_chat"
+            base_url = "{b}/v1"
+            [[models]]
+            model = "gpt-x"
+            [[models.tiers]]
+            target = {{ kind = "api_provider_pool", providers = ["a"] }}
+            [[models.tiers]]
+            target = {{ kind = "api_provider_pool", providers = ["b"] }}
+            "#
+        ));
+        h.state.shutdown.mark_stopping();
+        let (s, _, body) = h
+            .post(
+                "/v1/chat/completions",
+                json!({"model": "gpt-x", "stream": false,
+                    "messages": [{"role": "user", "content": "hi"}]}),
+            )
+            .await;
+        let out = text(&body);
+        assert_eq!(s, 200, "{said}: {out}");
+        assert!(out.contains("whole"), "{said}: {out}");
+        assert!(ra.count() >= 1 && rb.count() == 1, "{said}");
+        let rows = h.db.recent_errors(10).unwrap();
+        assert!(
+            rows.iter()
+                .any(|r| r.provenance == ErrorProvenance::Upstream
+                    && r.target.as_deref().is_some_and(|t| t.contains(":a"))),
+            "{said}: {rows:?}"
+        );
+        assert!(
+            rows.iter().all(|r| r.kind != SHUTDOWN_CUT_KIND),
+            "{said}: {rows:?}"
+        );
+    }
+}

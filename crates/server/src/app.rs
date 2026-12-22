@@ -1516,6 +1516,8 @@ impl StopMark {
     fn stop(&self) {
         use std::sync::atomic::Ordering;
         self.seen.store(true, Ordering::SeqCst);
+        // Store, then load: the fence keeps `watch` from missing both sides.
+        std::sync::atomic::fence(Ordering::SeqCst);
         if let Some(f) = self.flag.get() {
             f.mark_stopping();
         }
@@ -1525,6 +1527,8 @@ impl StopMark {
     fn watch(&self, flag: &pill_router_core::shutdown::ShutdownFlag) {
         use std::sync::atomic::Ordering;
         let _ = self.flag.set(flag.clone());
+        // Store, then load: the fence keeps `stop` from missing both sides.
+        std::sync::atomic::fence(Ordering::SeqCst);
         if self.seen.load(Ordering::SeqCst)
             && let Some(f) = self.flag.get()
         {

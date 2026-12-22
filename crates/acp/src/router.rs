@@ -1997,7 +1997,7 @@ impl AcpRouter {
     ) -> bool {
         // The router's own shutdown cut the call: no lock, no upstream row,
         // and (for the caller) no other account in the exiting process.
-        if self.harness.shutdown_flag().cuts(&e.message) {
+        if self.harness.shutdown_flag().cuts_harness(&e.message) {
             self.note_shutdown_cut(session, &e.message);
             *session.last_error.lock() = Some(Failure::Other(HARNESS_SHUTDOWN_MSG.into()));
             return true;
@@ -2029,7 +2029,7 @@ impl AcpRouter {
     }
 
     /// The router's shutdown cut a call of `session` (see
-    /// [`pill_router_core::shutdown::ShutdownFlag::cuts`]): one local row
+    /// [`pill_router_core::shutdown::ShutdownFlag::cuts_harness`]): one local row
     /// naming no account for a native session. A pinned session's caller (the
     /// proxy) records its own.
     fn note_shutdown_cut(&self, session: &RoutedSession, message: &str) {
@@ -3012,7 +3012,7 @@ impl AcpRouter {
                     }
                     Ok(v)
                 }
-                Err(e) if self.harness.shutdown_flag().cuts(&e.message) => {
+                Err(e) if self.harness.shutdown_flag().cuts_harness(&e.message) => {
                     // The router's own shutdown cut the turn: no verdict on
                     // the account.
                     self.note_shutdown_cut(session, &e.message);

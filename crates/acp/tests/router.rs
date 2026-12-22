@@ -3898,13 +3898,7 @@ async fn a_native_turn_cut_by_the_shutdown_blames_no_account() {
 #[cfg(unix)]
 #[tokio::test]
 async fn a_harness_killed_with_the_router_stop_blames_no_account() {
-    let pids = tempfile::tempdir().unwrap();
-    let pidfile = pids.path().join("harness.pid");
-    let mut cfg = common::base_config("strict_priority");
-    for b in cfg.harness.binaries.values_mut() {
-        b.args = vec!["--mock-ag-pidfile".into(), pidfile.display().to_string()];
-    }
-    let e = common::env_with(cfg);
+    let (e, _pids, pidfile) = env_with_pidfile();
     e.set_mode("a1", "hang");
     let mut c = Client::new(e.router.clone());
     let (sid, _) = c.new_session().await;
@@ -3957,5 +3951,59 @@ fn assert_cut_blames_no_account(e: &common::Env) {
     assert_eq!(cut.len(), 1, "{rows:?}");
     assert_eq!(cut[0].provenance, ErrorProvenance::Local);
     assert_eq!(cut[0].target, None);
+    assert!(e.pool.locks().get("acct:a1", e.pool.now()).is_none());
+}
+
+/// An env whose harnesses write their pid to the returned file (the temp
+/// dir holding it lives as long as the second value is kept).
+fn env_with_pidfile() -> (common::Env, tempfile::TempDir, std::path::PathBuf) {
+    let pids = tempfile::tempdir().unwrap();
+    let pidfile = pids.path().join("harness.pid");
+    let mut cfg = common::base_config("strict_priority");
+    for b in cfg.harness.binaries.values_mut() {
+        b.args = vec!["--mock-ag-pidfile".into(), pidfile.display().to_string()];
+    }
+    (common::env_with(cfg), pids, pidfile)
+}
+
+/// A harness that crashed while idle, with no stop in sight, is dead at
+/// once for new turns: one arriving while its pending calls (none here) wait
+/// out the stop window starts a fresh harness (the session's next
+/// candidate), with no upstream row and no lock.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_turn_right_after_an_idle_harness_crash_starts_a_fresh_harness() {
+    let (e, _pids, pidfile) = env_with_pidfile();
+    let mut c = Client::new(e.router.clone());
+    let (sid, _) = c.new_session().await;
+    c.prompt(&sid, "first").await.unwrap();
+    let log = e
+        .home(SubscriptionProvider::ClaudeCode, "a1")
+        .join("mock-methods.log");
+    assert_eq!(common::count_of(&log, "initialize"), 1);
+    let pid = std::fs::read_to_string(&pidfile).unwrap();
+    let status = std::process::Command::new("kill")
+        .args(["-KILL", pid.trim()])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    // Inside the 250 ms window the dead harness's reader waits for a stop.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let r = c.prompt(&sid, "second").await.unwrap();
+    assert_eq!(r["stopReason"], "end_turn");
+    // A second harness started (on whichever account the session moved to).
+    let a2_log = e
+        .home(SubscriptionProvider::ClaudeCode, "a2")
+        .join("mock-methods.log");
+    assert_eq!(
+        common::count_of(&log, "initialize") + common::count_of(&a2_log, "initialize"),
+        2
+    );
+    let rows = e.db.recent_errors(20).unwrap();
+    assert!(
+        rows.iter()
+            .all(|r| r.provenance != pill_router_core::usage::ErrorProvenance::Upstream),
+        "{rows:?}"
+    );
     assert!(e.pool.locks().get("acct:a1", e.pool.now()).is_none());
 }

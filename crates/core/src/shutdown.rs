@@ -8,7 +8,7 @@
 //!   (systemd's `KillMode=control-group`) also signals every harness at once,
 //!   long before the router stops them itself, so while it is set a harness
 //!   that dies ([`is_harness_death`]) was most likely stopped with the
-//!   router: see [`ShutdownFlag::cuts`].
+//!   router: see [`ShutdownFlag::cuts_harness`].
 //! - **cut** ([`ShutdownFlag::set`], implies stopping): the router itself is
 //!   tearing down in-flight upstream work (the harness processes) at the end
 //!   of a drain: on a stop, at a hot swap's drain deadline, or when the new
@@ -44,14 +44,14 @@ pub const STOP_RACE: Duration = Duration::from_millis(250);
 
 /// Failure texts that mean a harness process went away (rather than an
 /// upstream answer): the harness layer's own words for a dead, exited or
-/// stopped harness, and a broken pipe to it.
-const HARNESS_DEATH: [&str; 6] = [
+/// stopped harness. Only ever read for a harness attempt's failure (see
+/// [`ShutdownFlag::cuts_harness`]), never for an HTTP upstream's text.
+const HARNESS_DEATH: [&str; 5] = [
     HARNESS_SHUTDOWN_MSG,
     "harness exited",
     "harness is not running",
     "harness stdin closed",
     "harness dropped the request",
-    "broken pipe",
 ];
 
 /// Whether `msg` says a harness process went away (see [`HARNESS_DEATH`]).
@@ -100,11 +100,13 @@ impl ShutdownFlag {
         self.0.stopping.load(Ordering::SeqCst)
     }
 
-    /// Whether the failure `msg` is the router's own shutdown cutting the
-    /// request: the router stopped its harnesses, or a harness died
-    /// ([`is_harness_death`]) while the process is stopping. A real upstream
-    /// error keeps its verdict while stopping.
-    pub fn cuts(&self, msg: &str) -> bool {
+    /// Whether a harness (ACP) attempt's failure `msg` is the router's own
+    /// shutdown cutting the request: the router stopped its harnesses, or the
+    /// harness died ([`is_harness_death`]) while the process is stopping. A
+    /// real upstream error keeps its verdict while stopping. An HTTP
+    /// upstream's failure is a cut only once [`Self::is_set`]: its text is
+    /// the upstream's, never read here.
+    pub fn cuts_harness(&self, msg: &str) -> bool {
         self.is_set() || (self.is_stopping() && is_harness_death(msg))
     }
 
@@ -145,23 +147,27 @@ mod tests {
     #[test]
     fn a_stop_explains_harness_deaths_only() {
         let f = ShutdownFlag::new();
-        assert!(!f.cuts("harness exited"));
+        assert!(!f.cuts_harness("harness exited"));
         f.mark_stopping();
         for death in [
             "harness exited",
             "transient: harness stopped for shutdown",
             "harness is not running",
             "harness stdin closed",
+        ] {
+            assert!(f.cuts_harness(death), "{death}");
+        }
+        for real in [
+            "upstream overloaded",
+            "rate limited",
+            "prompt is too long",
             "write failed: Broken pipe (os error 32)",
         ] {
-            assert!(f.cuts(death), "{death}");
-        }
-        for real in ["upstream overloaded", "rate limited", "prompt is too long"] {
-            assert!(!f.cuts(real), "{real}");
+            assert!(!f.cuts_harness(real), "{real}");
         }
         f.set();
         assert!(
-            f.cuts("upstream overloaded"),
+            f.cuts_harness("upstream overloaded"),
             "the router's own stop cuts everything"
         );
     }

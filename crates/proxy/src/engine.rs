@@ -1232,6 +1232,19 @@ fn note_shutdown_cut(
     );
 }
 
+/// Whether a failure `msg` is the router's own shutdown: always once it
+/// stopped its harnesses; while it is only stopping, for a `harness`
+/// attempt's death alone (see
+/// [`ShutdownFlag::cuts_harness`](pill_router_core::shutdown::ShutdownFlag::cuts_harness)).
+/// An HTTP upstream's text is never read for it.
+fn shutdown_cuts(state: &ProxyState, harness: bool, msg: &str) -> bool {
+    if harness {
+        state.shutdown.cuts_harness(msg)
+    } else {
+        state.shutdown.is_set()
+    }
+}
+
 /// The answer to a request the router's shutdown cut before any byte of it
 /// went out: a retryable `503` that closes the connection, so the client
 /// retries on the process that serves now.
@@ -3216,6 +3229,8 @@ struct Settle {
     /// The request's "cut by the router's shutdown" mark (see
     /// [`note_shutdown_cut`]).
     cut_by_shutdown: std::sync::Arc<AtomicBool>,
+    /// The stream comes from a harness (see [`Engine::cut_by_shutdown_msg`]).
+    harness: bool,
     settled: bool,
 }
 
@@ -3256,7 +3271,7 @@ impl Settle {
             return;
         }
         // The router's own shutdown cut the stream: no verdict on the target.
-        if self.state.shutdown.cuts(msg) {
+        if shutdown_cuts(&self.state, self.harness, msg) {
             note_shutdown_cut(
                 &self.state,
                 self.caller,
@@ -3496,6 +3511,10 @@ struct Engine<'a> {
     /// [`note_shutdown_cut`]): nothing more is tried. Shared with each
     /// committed attempt's [`Settle`].
     cut_by_shutdown: std::sync::Arc<AtomicBool>,
+    /// The current attempt runs on a harness (ACP): a harness death while
+    /// the process is stopping is then the router's shutdown (see
+    /// [`Self::cut_by_shutdown_msg`]). Never for an HTTP upstream's text.
+    harness_attempt: bool,
 }
 
 impl<'a> Engine<'a> {
@@ -3572,6 +3591,7 @@ impl<'a> Engine<'a> {
         *self.attempt_clock.lock() = None;
         self.headers_hard_locked.store(false, Ordering::Relaxed);
         self.turn_state = None;
+        self.harness_attempt = false;
     }
 
     /// The upstream turn-state to return to the client on commit, recorded
@@ -4132,6 +4152,12 @@ impl<'a> Engine<'a> {
         self.state.shutdown.is_set() || self.cut_by_shutdown.load(Ordering::SeqCst)
     }
 
+    /// Whether the current attempt's failure `msg` is the router's shutdown
+    /// (see [`shutdown_cuts`]).
+    fn cut_by_shutdown_msg(&self, msg: &str) -> bool {
+        shutdown_cuts(self.state, self.harness_attempt, msg)
+    }
+
     /// [`note_shutdown_cut`] for this request.
     fn note_shutdown_cut(&self, msg: &str) {
         note_shutdown_cut(
@@ -4268,7 +4294,7 @@ impl<'a> Engine<'a> {
         msg: &str,
     ) {
         // The router's own shutdown cut the attempt: not the target's fault.
-        if self.state.shutdown.cuts(msg) {
+        if self.cut_by_shutdown_msg(msg) {
             self.note_shutdown_cut(msg);
             return;
         }
@@ -4407,7 +4433,7 @@ impl<'a> Engine<'a> {
         text: &str,
     ) -> Outcome {
         // As in [`Self::reject`]: the router's shutdown is no search failure.
-        if self.state.shutdown.cuts(text) {
+        if self.cut_by_shutdown_msg(text) {
             self.note_shutdown_cut(text);
             return Outcome::Next(SHUTDOWN_CUT_MSG.to_string());
         }
@@ -4578,6 +4604,7 @@ impl<'a> Engine<'a> {
             typed,
             search_lock: self.is_search().then(|| search_lock_key(t)),
             cut_by_shutdown: self.cut_by_shutdown.clone(),
+            harness: self.harness_attempt,
             settled: false,
         };
         let producer = committed_family(t, &buffered);
@@ -6438,6 +6465,9 @@ impl<'a> Engine<'a> {
     /// (`ExecError::Unsupported`) kept apart as `Err` so the terse-429
     /// fallback can treat it as the original 429.
     async fn run_backend(&mut self, acct: &'a AccountConfig) -> Result<Outcome, String> {
+        // From here this attempt's failures are the harness's (also when an
+        // HTTP OAuth attempt falls back to it).
+        self.harness_attempt = true;
         let key = account_key(&acct.id);
         // A harness never takes file ids or a passthrough-only part; the
         // prompt build decides every other part (by the caps the harness
@@ -7553,6 +7583,7 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
         request_deadline,
         attempt_clock: parking_lot::Mutex::new(None),
         cut_by_shutdown: std::sync::Arc::new(AtomicBool::new(false)),
+        harness_attempt: false,
     };
     let mut last = String::from("no eligible target");
     // Attempts made and the last target tried, for the deadline's log line.

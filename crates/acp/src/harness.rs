@@ -775,11 +775,14 @@ impl Shared {
     /// stop. So, unless the router is known to be stopping already, this
     /// waits up to [`STOP_RACE`] for that mark first. Only a harness that
     /// died unasked pays the wait (one the router stops is no longer alive).
+    ///
+    /// The harness is marked dead before the wait: new turns never reach it
+    /// (they start a fresh harness, or fail with "harness is not running"),
+    /// only the calls it already had wait for the verdict.
     async fn fail_all_on_death(&self, why: &str) {
+        let unasked = self.alive.swap(false, Ordering::SeqCst);
         let stopping = match self.shutdown.get() {
-            Some(flag) if self.alive.load(Ordering::SeqCst) => {
-                flag.stopping_within(STOP_RACE).await
-            }
+            Some(flag) if unasked => flag.stopping_within(STOP_RACE).await,
             _ => false,
         };
         self.fail_all(if stopping { HARNESS_SHUTDOWN_MSG } else { why });
