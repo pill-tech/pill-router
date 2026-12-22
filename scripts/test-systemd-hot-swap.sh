@@ -249,12 +249,18 @@ pass "stop mid-drain: inactive in ${took}s, result $result"
 # a long-lived process in the harness's process group (as a harness's helpers
 # would), then runs the mock-acp-harness fixture. No router test hook needed:
 # the config's [harness.binaries] override, as the integration tests use.
+# The account has no credential, so health would flag it broken (SIGNIN) and
+# routing would skip it: [health] only flags here, and probes nothing.
 cat >"$WORK/harness.sh" <<'EOF'
 #!/bin/sh
 /bin/sleep 86399 </dev/null >/dev/null 2>&1 &
 exec /usr/local/bin/mock-acp-harness "$@"
 EOF
 cat >>"$WORK/pill-router.toml" <<'EOF'
+
+[health]
+enforce = false
+probe = false
 
 [harness.binaries.claude_code]
 path = "/srv/pr/harness.sh"
