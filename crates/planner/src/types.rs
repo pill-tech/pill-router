@@ -69,12 +69,21 @@ pub struct PlannerInput {
     /// in the pool goes instead.
     pub refused_grants: BTreeMap<String, Refusal>,
     /// Accounts with a reset (automatic or manual) not yet confirmed by a
-    /// fresh quota poll. A pool any of them serves gets no new pick until
-    /// then; other pools are not held up.
-    pub awaiting_recheck: BTreeSet<String>,
+    /// fresh quota poll (account id -> the hold). A pool any of them serves
+    /// gets no new pick until then; other pools are not held up.
+    pub awaiting_recheck: BTreeMap<String, RecheckHold>,
     /// Providers whose redeem endpoint is being skipped until this time (it
     /// answered "not available"): their pools get no pick until then.
     pub redeem_cooldowns: BTreeMap<SubscriptionProvider, DateTime<Utc>>,
+}
+
+/// A reset on an account that waits for the account's next quota poll.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecheckHold {
+    /// The hold ends by then even without a poll.
+    pub until: DateTime<Utc>,
+    /// The provider gave no clear answer: only a poll releases it early.
+    pub unclear: bool,
 }
 
 /// How the provider answered the last try on a grant left out of picks.
@@ -129,7 +138,7 @@ impl PlannerInput {
             health_excluded: BTreeSet::new(),
             estimates: None,
             refused_grants: BTreeMap::new(),
-            awaiting_recheck: BTreeSet::new(),
+            awaiting_recheck: BTreeMap::new(),
             redeem_cooldowns: BTreeMap::new(),
         }
     }

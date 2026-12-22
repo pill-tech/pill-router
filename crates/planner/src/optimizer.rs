@@ -55,8 +55,6 @@ use crate::simulator::{
 };
 use crate::types::*;
 
-/// `requires_limit` grants expiring within this window get a reach-limit hint.
-pub const REACH_LIMIT_WINDOW_HOURS: i64 = 72;
 /// An account is "freshly reset" when more than this share of its week is ahead.
 pub const FRESH_RESET_AHEAD: f64 = 0.75;
 
@@ -492,7 +490,7 @@ enum PoolHold {
     Cooling(DateTime<Utc>),
     /// This account's last reset waits for its quota to be polled again:
     /// it may already have refilled the pool.
-    Recheck(String),
+    Recheck(String, RecheckHold),
 }
 
 /// What holds pool `key` back right now, if anything: its provider's
@@ -503,15 +501,15 @@ fn pool_hold(input: &PlannerInput, world: &World, key: &StreamKey) -> Option<Poo
     if let Some(until) = input.redeem_cooldowns.get(&key.provider) {
         return Some(PoolHold::Cooling(*until));
     }
+    // The pool waits for every such account: name the one it waits on
+    // longest.
     world
         .accounts
         .iter()
-        .find(|a| {
-            a.provider == key.provider
-                && input.awaiting_recheck.contains(&a.id)
-                && a.lane_for(&key.scope).is_some()
-        })
-        .map(|a| PoolHold::Recheck(a.id.clone()))
+        .filter(|a| a.provider == key.provider && a.lane_for(&key.scope).is_some())
+        .filter_map(|a| input.awaiting_recheck.get(&a.id).map(|h| (a, *h)))
+        .max_by(|(a, x), (b, y)| x.until.cmp(&y.until).then_with(|| b.id.cmp(&a.id)))
+        .map(|(a, h)| PoolHold::Recheck(a.id.clone(), h))
 }
 
 /// A pool's stable id: `claude_code`, `claude_code:fable`.
@@ -670,8 +668,15 @@ fn recommendations(
                     // The pool is out and this is its pick, but nothing is
                     // tried until the hold lifts.
                     let (at, why) = match hold {
-                        PoolHold::Recheck(other) => (
-                            now + Duration::seconds(jit::RECHECK_FLOOR_SECS),
+                        PoolHold::Recheck(other, h) if h.unclear => (
+                            h.until,
+                            format!(
+                                "Next: {pool} ran out, but the provider gave no clear answer about the reset on `{other}`; this waits for `{other}`'s next quota check (by {} at the latest). If {pool} is still out then, this account goes ({limit}limit refills in {refills}).",
+                                fmt_t(h.until)
+                            ),
+                        ),
+                        PoolHold::Recheck(other, h) => (
+                            h.until,
                             format!(
                                 "Next: {pool} ran out, but `{other}` was just reset and waits to be checked again; if {pool} is still out then, this account goes ({limit}limit refills in {refills})."
                             ),
@@ -1020,26 +1025,25 @@ fn routing_hints(
                     });
             }
         }
-        if g.requires_limit {
-            let (_, at_limit) = recoverable(acct, g);
-            let expiring_soon = g
-                .expires_at
-                .is_some_and(|e| e > now && e - now <= Duration::hours(REACH_LIMIT_WINDOW_HOURS));
-            let planned_later = best[gi].is_some_and(|h| h > 0);
-            if !at_limit && (expiring_soon || planned_later) && g.expires_at.is_none_or(|e| e > now)
-            {
-                hints.push(RoutingHint {
-                    account_id: acct.id.clone(),
-                    kind: RoutingHintKind::ReachLimitForExpiringGrant,
-                    weight: 2.0,
-                    expires_at: now + ttl,
-                    reason: format!(
-                        "A grant on `{}` only redeems at the limit and expires {}; concentrating traffic there gets it eligible in time.",
-                        acct.id,
-                        g.expires_at.map(fmt_t).unwrap_or_else(|| "soon".into())
-                    ),
-                });
-            }
+        // A `requires_limit` grant the just-in-time plan spends later (its
+        // pool runs out then): steer traffic there so it is at its limit in
+        // time. Expiry alone never triggers it: a grant never needed lapses.
+        if g.requires_limit
+            && let Some(h) = best[gi].filter(|h| *h > 0)
+            && !recoverable(acct, g).1
+            && g.expires_at.is_none_or(|e| e > now)
+        {
+            hints.push(RoutingHint {
+                account_id: acct.id.clone(),
+                kind: RoutingHintKind::ReachLimitForExpiringGrant,
+                weight: 2.0,
+                expires_at: now + ttl,
+                reason: format!(
+                    "A reset on `{}` only works at the limit, and the forecast needs it {}; concentrating traffic there gets it ready in time.",
+                    acct.id,
+                    fmt_t(world.t(h))
+                ),
+            });
         }
     }
     hints
