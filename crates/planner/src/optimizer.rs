@@ -1074,12 +1074,24 @@ impl ThreadBudget {
     fn take(&self, want: usize) -> Lease<'_> {
         let mut got = 0;
         if want > 0 {
-            let _ =
-                self.left
-                    .fetch_update(AtomicOrdering::AcqRel, AtomicOrdering::Acquire, |left| {
-                        got = want.min(left);
-                        Some(left - got)
-                    });
+            // A CAS loop rather than `fetch_update`, which newer toolchains
+            // deprecate in favor of `try_update` (newer than our MSRV).
+            let mut left = self.left.load(AtomicOrdering::Acquire);
+            loop {
+                let g = want.min(left);
+                match self.left.compare_exchange_weak(
+                    left,
+                    left - g,
+                    AtomicOrdering::AcqRel,
+                    AtomicOrdering::Acquire,
+                ) {
+                    Ok(_) => {
+                        got = g;
+                        break;
+                    }
+                    Err(cur) => left = cur,
+                }
+            }
         }
         Lease { budget: self, got }
     }
