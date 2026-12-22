@@ -352,18 +352,23 @@ fresh_swap() {
 # OLD's exit). Sets NOTICED_MS (state or MainPID moved), UP_MS and RESTARTED
 # (NRestarts up and a new MainPID active/running, i.e. past READY), N0, N1 and
 # EXITS0. Returns 0 when the unit was back within BOUND s.
+# With KILLED_AT_MS set, the caller has already checked MainPID, read N0 and
+# EXITS0, and killed PID at that time (ms since the epoch); only the watch runs.
 crash_watch() {
 	local label="$1" pid="$2" bound_ms=$(($3 * 1000)) watch_ms=$(($4 * 1000)) old="${5:-}"
 	local t0 now props k v a s m n r cur last=""
-	[ "$(main_pid)" = "$pid" ] || fail "$label: MainPID is $(main_pid), not the swapped-in $pid"
-	N0="$(restarts)"
-	EXITS0="$(exits_logged)"
-	ZOMBIE_SEEN=""
 	NOTICED_MS=""
 	UP_MS=""
 	RESTARTED=""
-	t0="$(now_ms)"
-	ctr kill -9 "$pid"
+	if [ -n "${KILLED_AT_MS:-}" ]; then
+		t0="$KILLED_AT_MS"
+	else
+		[ "$(main_pid)" = "$pid" ] || fail "$label: MainPID is $(main_pid), not the swapped-in $pid"
+		N0="$(restarts)"
+		EXITS0="$(exits_logged)"
+		t0="$(now_ms)"
+		ctr kill -9 "$pid"
+	fi
 	while :; do
 		now=$(($(now_ms) - t0))
 		props="$(ctr systemctl show -p ActiveState -p SubState -p MainPID -p NRestarts -p Result pill-router)"
@@ -378,13 +383,6 @@ crash_watch() {
 			esac
 		done <<<"$props"
 		cur="$a/$s MainPID=$m NRestarts=$n Result=$r"
-		# With ZOMBIE_CHECK=1: how the killed PID looks while OLD still runs
-		# (a zombie of OLD's that nobody reaped, once it has had time to be).
-		if [ "${ZOMBIE_CHECK:-0}" = 1 ] && [ -z "$ZOMBIE_SEEN" ] && [ -n "$old" ] && [ "$now" -ge 500 ] && alive "$old"; then
-			ZOMBIE_SEEN="$(ctr ps -o stat=,ppid= -p "$pid" || echo gone)"
-			ZOMBIE_SEEN="$(printf '%s' "$ZOMBIE_SEEN" | tr -s ' ')"
-			printf '     | %s: +%sms killed %s while old %s still runs: stat,ppid =%s\n' "$label" "$now" "$pid" "$old" "$ZOMBIE_SEEN"
-		fi
 		if [ -n "$old" ] && ! alive "$old"; then
 			printf '     | %s: +%sms old process %s exited\n' "$label" "$now" "$old"
 			old=""
@@ -514,13 +512,18 @@ ctr rm -f /etc/systemd/system/pill-router.service.d/always.conf
 ctr systemctl daemon-reload
 
 # 7c. A crash after the drain, before the old process exits (the debug hook
-#     PILL_ROUTER_TEST_EXIT_DELAY_MS holds it 4 s past "old drained", where
+#     PILL_ROUTER_TEST_EXIT_DELAY_MS holds it 8 s past "old drained", where
 #     its harness shutdown would otherwise take milliseconds to seconds). The
 #     old process no longer watches the new one there and must not reap it
 #     either: the killed process stays its zombie until it exits, is then
 #     re-parented to systemd, and systemd restarts on its SIGKILL status
-#     (Restart=on-failure), within 15 s.
-printf 'PILL_ROUTER_LOG=info\nPILL_ROUTER_TEST_EXIT_DELAY_MS=4000\n' >"$WORK/env"
+#     (Restart=on-failure), within 20 s (the rest of the 8 s hold, RestartSec=5,
+#     then startup: ~13 s on boat.dev).
+#     The checks inside the hold (old drained and alive, new its child and
+#     MainPID, the kill, 0.5 s, old still alive, the killed one's stat and
+#     ppid) run in one shell in the container: a docker exec each could
+#     outlast the hold on a busy host and leave nothing to check.
+printf 'PILL_ROUTER_LOG=info\nPILL_ROUTER_TEST_EXIT_DELAY_MS=8000\n' >"$WORK/env"
 docker cp "$WORK/env" "$NAME:/srv/pr/env"
 EXIT_LINE="$KILLED_LINE"
 label="crash after the drain"
@@ -530,24 +533,39 @@ old7c="$(main_pid)"
 out="$(router upgrade 2>&1)" || fail "$label: upgrade failed: $out"
 new7c="$(main_pid)"
 [ "$new7c" != "$old7c" ] || fail "$label: MainPID did not move ($old7c)"
-drained=""
-for _ in $(seq 100); do
-	j="$(ctr journalctl -u pill-router --no-pager -o cat | sed 's/\x1b\[[0-9;]*m//g')"
-	case "$j" in *"upgrade: old drained old_pid=$old7c "*) drained=1 && break ;; esac
+# Prints `killed MS NRESTARTS EXITS STAT PPID` (STAT,PPID of the killed
+# process 0.5 s on, `gone` if reaped), else what failed.
+# shellcheck disable=SC2016 # expanded by the shell in the container
+hold_check='old=$1 new=$2 line=$3 i=0
+while :; do
+	j=$(journalctl -u pill-router --no-pager -o cat | sed "s/\x1b\[[0-9;]*m//g")
+	case "$j" in *"upgrade: old drained old_pid=$old "*) break ;; esac
+	i=$((i + 1))
+	[ "$i" -lt 100 ] || { echo "old process $old never logged old drained"; exit 0; }
 	sleep 0.1
 done
-[ -n "$drained" ] || fail "$label: old process $old7c never logged 'old drained'"
-alive "$old7c" || fail "$label: old process $old7c exited before the hold"
-ppid="$(ppid_of "$new7c")" || fail "$label: no ppid for $new7c"
-[ "$ppid" = "$old7c" ] || fail "$label: $new7c has ppid $ppid, not the held old process $old7c"
-printf '     | %s: swapped %s -> %s; old drained, held; new ppid %s\n' "$label" "$old7c" "$new7c" "$ppid"
-ZOMBIE_CHECK=1
-crash_watch "$label" "$new7c" 15 30 "$old7c" || fail "$label: not back within 15 s (seen at +${NOTICED_MS:-never}ms, up at +${UP_MS:-never}ms)"
-ZOMBIE_CHECK=0
-case "$ZOMBIE_SEEN" in " Z"*" $old7c" | "Z"*" $old7c") ;; *)
-	fail "$label: killed $new7c was not left a zombie of $old7c while it ran: '$ZOMBIE_SEEN'"
-	;;
-esac
+kill -0 "$old" 2>/dev/null || { echo "old process $old exited before the hold"; exit 0; }
+p=$(ps -o ppid= -p "$new" | tr -d " ")
+[ "$p" = "$old" ] || { echo "$new has ppid ${p:-none}, not the held old process $old"; exit 0; }
+m=$(systemctl show -p MainPID --value pill-router)
+[ "$m" = "$new" ] || { echo "MainPID is $m, not the swapped-in $new"; exit 0; }
+n=$(systemctl show -p NRestarts --value pill-router)
+e=$(journalctl -u pill-router --no-pager -o cat | grep -cF "$line" || true)
+t=$(date +%s%3N)
+kill -9 "$new"
+sleep 0.5
+kill -0 "$old" 2>/dev/null || { echo "old process $old exited within 0.5 s of the kill, before the check"; exit 0; }
+z=$(ps -o stat=,ppid= -p "$new") || z=gone
+echo killed "$t" "$n" "$e" $z'
+held="$(ctr sh -c "$hold_check" sh "$old7c" "$new7c" "$KILLED_LINE")" || fail "$label: the check in the hold failed: $held"
+case "$held" in killed\ *) ;; *) fail "$label: $held" ;; esac
+read -r _ KILLED_AT_MS N0 EXITS0 zstat zppid <<<"$held"
+printf '     | %s: swapped %s -> %s; old drained, held; new ppid %s; killed %s: stat,ppid = %s %s at +500ms\n' \
+	"$label" "$old7c" "$new7c" "$old7c" "$new7c" "$zstat" "${zppid:-}"
+case "$zstat" in Z*) ;; *) zppid="" ;; esac
+[ "${zppid:-}" = "$old7c" ] || fail "$label: killed $new7c was not left a zombie of $old7c while it ran: '$zstat ${zppid:-}'"
+crash_watch "$label" "$new7c" 20 30 "$old7c" || fail "$label: not back within 20 s (seen at +${NOTICED_MS:-never}ms, up at +${UP_MS:-never}ms)"
+KILLED_AT_MS=""
 restarted_ok "$label" "$new7c"
 pass "$label: kill -9 $new7c (ppid $old7c, held after its drain): a zombie until $old7c exited, restarted as $RESTARTED, serving +${UP_MS}ms"
 printf 'PILL_ROUTER_LOG=info\n' >"$WORK/env"

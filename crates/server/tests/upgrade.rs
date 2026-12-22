@@ -1308,9 +1308,13 @@ async fn an_unconfirmed_main_pid_in_a_service_is_never_committed_to() {
         .wait_ok(probes.ok_now(), 3, Duration::from_secs(30))
         .await;
     let (ok, failures) = probes.finish().await;
-    assert!(failures.is_empty(), "{failures:#?}\n{}", site.log_text());
-    // Every probe matters (none failed); the floor only shows they ran.
-    assert!(ok >= 6, "too few probes ran: {ok}");
+    // Every probe matters: none may fail. (That they ran is shown by the two
+    // `wait_ok` calls above, 3 answered each.)
+    assert!(
+        failures.is_empty(),
+        "{failures:#?} ({ok} ok)\n{}",
+        site.log_text()
+    );
     assert!(site.first.as_mut().unwrap().try_wait().unwrap().is_none());
     assert_eq!(site.pid(), Some(old));
     assert_eq!(site.recorded_addr().as_deref(), Some(recorded.as_str()));
@@ -1334,12 +1338,21 @@ async fn swap_mid_drain(
     // A ~15 s stream, so even a slow debug upgrade under load commits while
     // the old process still serves it; the upgrade starts only once the
     // upstream answers it (the old process has it in flight).
-    let slow = tokio::spawn(async move {
+    let mut slow = tokio::spawn(async move {
         let client = reqwest::Client::new();
         chat(&client, addr, "gpt-long").await
     });
     let until = Instant::now() + Duration::from_secs(30);
     while site.long_started.load(Ordering::SeqCst) == 0 {
+        // A request that failed before the upstream saw it: its own error,
+        // not a 30 s wait that hides it.
+        if slow.is_finished() {
+            let r = (&mut slow).await;
+            panic!(
+                "the stream ended before it reached the upstream: {r:?}\n{}",
+                site.log_text()
+            );
+        }
         assert!(
             Instant::now() < until,
             "the stream never reached the upstream\n{}",
