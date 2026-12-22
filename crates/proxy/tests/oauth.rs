@@ -1249,6 +1249,9 @@ enum AcpReply {
     Transient,
     ClientError,
     Unsupported,
+    /// Some text, then a stop reaches the router (its stopping mark is set)
+    /// and the harness dies with it.
+    DiesWhileStopping,
 }
 
 /// Harness backend that records which accounts it served and answers as told.
@@ -1256,6 +1259,8 @@ enum AcpReply {
 struct AcpBackend {
     reply: Arc<Mutex<AcpReply>>,
     calls: Arc<Mutex<Vec<String>>>,
+    /// The router's shutdown marks, for [`AcpReply::DiesWhileStopping`].
+    shutdown: Arc<std::sync::OnceLock<pill_router_core::shutdown::ShutdownFlag>>,
 }
 
 impl AcpBackend {
@@ -1263,6 +1268,7 @@ impl AcpBackend {
         Self {
             reply: Arc::new(Mutex::new(reply)),
             calls: Arc::default(),
+            shutdown: Arc::default(),
         }
     }
 
@@ -1297,6 +1303,27 @@ impl SubscriptionBackend for AcpBackend {
                         text: "You've hit your limit".into(),
                     }),
                     Err(ExecError::RateLimited { retry_at: None }),
+                ];
+                Ok(futures::stream::iter(evs).boxed())
+            }
+            AcpReply::DiesWhileStopping => {
+                self.shutdown
+                    .get()
+                    .expect("shutdown marks wired")
+                    .mark_stopping();
+                let evs: Vec<Result<StreamEvent, ExecError>> = vec![
+                    Ok(StreamEvent::MessageStart {
+                        id: None,
+                        model: None,
+                    }),
+                    Ok(StreamEvent::TextDelta {
+                        text: "half".into(),
+                    }),
+                    // How the ACP backend maps a harness that died mid-turn.
+                    Ok(StreamEvent::Error {
+                        kind: pill_router_proxy::ErrorKind::Transient,
+                        message: "harness exited".into(),
+                    }),
                 ];
                 Ok(futures::stream::iter(evs).boxed())
             }
@@ -2471,4 +2498,46 @@ async fn claude_oauth_translation_keeps_one_call_per_turn() {
         "{up}"
     );
     assert!(up.get("parallel_tool_calls").is_none(), "{up}");
+}
+
+/// A Claude Code account on the HTTP OAuth to harness fallback whose harness
+/// dies with a stop: the drained non-streaming reply is the router's own
+/// shutdown cut. It is answered with the shutdown's 503, never sent again
+/// over HTTP OAuth and never judged as the account's 429.
+#[tokio::test]
+async fn a_harness_fallback_cut_by_a_stop_is_the_shutdown_503() {
+    for memo in [true, false] {
+        let (anthropic, oauth_rec) = anthropic_terse_429_mock(Vec::new()).await;
+        let backend = AcpBackend::new(AcpReply::DiesWhileStopping);
+        let h = claude_oauth_harness(&anthropic, false, None, Some(backend.clone()));
+        backend.shutdown.set(h.state.shutdown.clone()).unwrap();
+        if memo {
+            // A recent terse 429: the harness is tried first.
+            h.state
+                .terse_oauth_memo
+                .record("cc", "claude-haiku-5-5", h.state.router.now());
+        }
+        let (status, hd, body) = h.post("/v1/messages", haiku_request(false)).await;
+        let text = String::from_utf8_lossy(&body).to_string();
+        assert_eq!(status, 503, "memo={memo}: {text}");
+        assert_eq!(hd["retry-after"], "1", "memo={memo}");
+        assert_eq!(backend.calls(), ["cc"], "memo={memo}");
+        // The memo path never reaches HTTP OAuth; the 429 path did once,
+        // before the harness, and never again after it.
+        assert_eq!(oauth_rec.count(), usize::from(!memo), "memo={memo}");
+        let rows = h.db.recent_errors(20).unwrap();
+        assert!(
+            rows.iter()
+                .all(|r| r.provenance != ErrorProvenance::Upstream),
+            "memo={memo}: {rows:?}"
+        );
+        assert!(
+            rows.iter().any(|r| r.kind == "shutdown_cut"),
+            "memo={memo}: {rows:?}"
+        );
+        assert!(
+            h.router.locks().get("acct:cc", h.router.now()).is_none(),
+            "memo={memo}"
+        );
+    }
 }

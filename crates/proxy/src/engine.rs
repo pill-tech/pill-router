@@ -5861,8 +5861,12 @@ impl<'a> Engine<'a> {
             );
             self.transport_fallback = true;
             match self.run_backend(acct).await {
+                // The router's shutdown cut the harness reply: answered as
+                // is, never sent again over HTTP OAuth.
+                Ok(o) if self.shut_down() => return o,
                 Ok(Outcome::Client(_)) | Err(_) => {
                     self.transport_fallback = false;
+                    self.harness_attempt = false;
                     self.state
                         .terse_oauth_memo
                         .evict(&acct.id, &self.plan.model);
@@ -6368,10 +6372,16 @@ impl<'a> Engine<'a> {
                         );
                         self.transport_fallback = true;
                         match self.run_backend(acct).await {
+                            // The router's shutdown cut the harness reply: answered
+                            // as is, never judged as the original 429.
+                            Ok(o) if self.shut_down() => return o,
                             // The harness refusing the request's shape or declining
                             // it must not end failover or skip the account unlocked:
                             // treat it as the original 429 below, which records it.
-                            Ok(Outcome::Client(_)) | Err(_) => self.transport_fallback = false,
+                            Ok(Outcome::Client(_)) | Err(_) => {
+                                self.transport_fallback = false;
+                                self.harness_attempt = false;
+                            }
                             Ok(o) => {
                                 // The harness took over (whatever it answered): no
                                 // lock for the 429, but the refusal stays visible.
