@@ -1131,37 +1131,44 @@ impl Running {
                 // its own drain, this process takes the main PID back from
                 // the healthy grandchild and exits non-zero: the unit
                 // restarts (a short outage, never a dead unit).
-                let mut child_gone = false;
+                // `watching` ends at the first answer of `wait()`; `reaped`
+                // only when that answer was an exit status (the child is
+                // gone), never on a failed wait.
+                let mut watching = true;
+                let mut reaped = false;
                 let all = loop {
                     tokio::select! {
                         // The drain first: a stop that arrives with the
                         // child's exit is seen before that exit is judged.
                         biased;
                         all = &mut drain => break all,
-                        status = child.wait(), if !child_gone => {
-                            child_gone = true;
-                            let stop_now = stopping
-                                || stop_seen.load(std::sync::atomic::Ordering::SeqCst);
-                            let crashed = match &status {
-                                Ok(s) => handover::crashed_while_draining(s, stop_now),
-                                // Not seen dying: the drain goes on as before.
+                        status = child.wait(), if watching => {
+                            watching = false;
+                            match status {
+                                Ok(status) => {
+                                    reaped = true;
+                                    let stop_now = stopping
+                                        || stop_seen.load(std::sync::atomic::Ordering::SeqCst);
+                                    if let Some(why) = handover::crashed_while_draining(&status, stop_now) {
+                                        take_main_pid_back(pid, new_pid, &why).await;
+                                        self.services.harness.shutdown().await;
+                                        return Swap::ChildDied(why);
+                                    }
+                                    tracing::info!(old_pid = pid, new_pid, %status, "upgrade: the new process exited while this one drains; draining on");
+                                }
+                                // Not seen exiting, so not reaped either: the
+                                // drain goes on, and the child is left below.
                                 Err(e) => {
                                     tracing::warn!(old_pid = pid, new_pid, error = %e, "upgrade: cannot watch the new process; draining on");
-                                    None
                                 }
-                            };
-                            if let Some(why) = crashed {
-                                take_main_pid_back(pid, new_pid, &why).await;
-                                self.services.harness.shutdown().await;
-                                return Swap::ChildDied(why);
                             }
-                            tracing::info!(old_pid = pid, new_pid, status = ?status, "upgrade: the new process exited while this one drains; draining on");
                         }
                     }
                 };
-                if !child_gone {
-                    // Nothing watches the new process from here to this
-                    // process's exit (harness shutdown takes up to seconds).
+                if !reaped {
+                    // Not reaped (still running, or a failed wait): nothing
+                    // watches the new process from here to this process's
+                    // exit (harness shutdown takes up to seconds).
                     // Dropping tokio's `Child` would reap it, or queue it as
                     // an orphan the runtime reaps, so a death in that window
                     // would again be this process's to see, not systemd's.
