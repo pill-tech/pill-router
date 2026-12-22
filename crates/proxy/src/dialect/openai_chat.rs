@@ -129,12 +129,12 @@ pub fn parse_request(body: &Value) -> Result<CanonicalRequest, String> {
                     Role::User
                 };
                 let mut parts = Vec::new();
-                if let Some(rc) = m
-                    .get("reasoning_content")
-                    .or_else(|| m.get("reasoning"))
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                {
+                // Thinking: the first non-empty string of
+                // `reasoning_content`, `reasoning`, as the response decoder
+                // reads them ([`plain_reasoning`]). A `reasoning_content` of
+                // `null` or `""` falls through to `reasoning`; a key that is
+                // not a string is marked passthrough only by the scan.
+                if let Some(rc) = plain_reasoning(m) {
                     parts.push(ContentPart::Thinking {
                         text: rc.to_string(),
                         signature: None,
@@ -186,6 +186,11 @@ pub fn parse_request(body: &Value) -> Result<CanonicalRequest, String> {
                 if r == Role::Assistant {
                     parts.extend(super::refusal_text(m).map(|text| ContentPart::Text { text }));
                 }
+                // Each entry as a function call. One that is not (a
+                // `custom` call, a missing `function` or `name`, a
+                // non-string `arguments`) is marked passthrough only by
+                // the scan ([`super::is_uncanonical_chat_tool_call`]), so
+                // it never crosses wires as an empty-named call.
                 for tc in m
                     .get("tool_calls")
                     .and_then(Value::as_array)
@@ -601,6 +606,19 @@ fn image_event(img: &Value) -> Option<StreamEvent> {
     }
 }
 
+/// A non-empty string at `v`.
+fn non_empty(v: Option<&Value>) -> Option<&str> {
+    v.and_then(Value::as_str).filter(|s| !s.is_empty())
+}
+
+/// The plain reasoning of a chat `message` or `delta`: the first non-empty
+/// string of `reasoning_content`, `reasoning`. Shared by the request parse
+/// and the response decoder ([`reasoning_events`]); upstreams that send
+/// both mirror one text, so `reasoning_content` wins.
+fn plain_reasoning(m: &Value) -> Option<&str> {
+    non_empty(m.get("reasoning_content")).or_else(|| non_empty(m.get("reasoning")))
+}
+
 /// Reasoning carried by a Chat Completions `delta` or `message`.
 ///
 /// The plain `reasoning_content` / `reasoning` string wins; the structured
@@ -614,11 +632,7 @@ fn image_event(img: &Value) -> Option<StreamEvent> {
 /// signed empty part, which must stay an empty completion, as it does for
 /// native Gemini. Readable text counts whatever the `format`.
 fn reasoning_events(m: &Value, out: &mut Vec<StreamEvent>) {
-    fn non_empty(v: Option<&Value>) -> Option<&str> {
-        v.and_then(Value::as_str).filter(|s| !s.is_empty())
-    }
-    let plain = non_empty(m.get("reasoning_content")).or_else(|| non_empty(m.get("reasoning")));
-    if let Some(r) = plain {
+    if let Some(r) = plain_reasoning(m) {
         out.push(StreamEvent::ThinkingDelta {
             text: r.to_string(),
         });

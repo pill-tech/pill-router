@@ -560,8 +560,15 @@ pub struct MediaShape {
     ///   `content` that is not a string, an array or null, and a message
     ///   whose `role` is a string other than `system`, `developer`, `user`,
     ///   `assistant` or `tool` ([`is_canonical_chat_role`]: legacy
-    ///   `function`, an unknown or future role), and a message of any role
-    ///   with a non-blank `text` of its own, which the parse never reads.
+    ///   `function`, an unknown or future role), a message of any role
+    ///   with a non-blank `text` of its own, which the parse never reads,
+    ///   or a non-null `audio` or message-level `function_call`; in a
+    ///   `user` or `assistant` message, a `reasoning_content` or
+    ///   `reasoning` that is present and not a string, a `tool_calls` that
+    ///   is neither an array nor null, and a `tool_calls` entry that is not
+    ///   a function call ([`is_uncanonical_chat_tool_call`]); in a
+    ///   `system`, `developer` or `tool` message, a `reasoning_content` or
+    ///   `reasoning` with words, and a `tool_calls` other than null or `[]`.
     /// - Anthropic: blocks of a message's content, of a `tool_result`'s
     ///   content or of the `system` with none
     ///   ([`is_uncanonical_anthropic_part`]: server tool, MCP, code
@@ -701,8 +708,14 @@ pub fn media_kinds(client: ApiDialect, body: &Value) -> MediaSet {
 ///   a `user` or `assistant` `content` that is not a string, an array or
 ///   null, a string `role` other than `system`, `developer`, `user`,
 ///   `assistant` or `tool`, [`is_canonical_chat_role`], a message's own
-///   non-blank `text`, and a text part with a non-string `text`,
-///   [`has_unread_text`]); a `tools` entry off
+///   non-blank `text`, a non-null `audio` or message-level
+///   `function_call`, a text part with a non-string `text`,
+///   [`has_unread_text`], a `user` or `assistant` `reasoning_content` or
+///   `reasoning` that is not a string or null, `tool_calls` that is not an
+///   array or null, or `tool_calls` entry off
+///   [`is_uncanonical_chat_tool_call`]'s allow-list, and a `system`,
+///   `developer` or `tool` message's `reasoning_content` or `reasoning`
+///   with words or `tool_calls` other than null or `[]`); a `tools` entry off
 ///   [`is_uncanonical_chat_tool`]'s allow-list, a `tool_choice` off
 ///   [`is_uncanonical_chat_tool_choice`]'s, a `tools` that is neither an
 ///   array nor null, a legacy `functions` other than null or `[]`, a
@@ -816,14 +829,36 @@ pub fn scan_media(client: ApiDialect, body: &Value) -> MediaShape {
                 // The parse reads a message's `content` only, of any role:
                 // a non-blank `text` of its own would be lost.
                 s.wire_items |= has_words(m.get("text"));
+                // Nor does it read an assistant's `audio` (a reference to
+                // audio the issuing API stored) or a legacy message-level
+                // `function_call`, of any role. Null is not marked: the
+                // SDKs echo an assistant message back with both null.
+                s.wire_items |= present(m, "audio") || present(m, "function_call");
                 let system = matches!(role, Some("system" | "developer"));
                 let nested = system || role == Some("tool");
+                let tool_calls = m.get("tool_calls").filter(|t| !t.is_null());
                 let within = if nested {
-                    // The parser keeps only the text of these.
+                    // The parser keeps only the text of these (and a
+                    // `tool`'s `tool_call_id`): reasoning with words, or
+                    // any `tool_calls` but `[]`, would be lost.
+                    s.wire_items |=
+                        has_words(m.get("reasoning_content")) || has_words(m.get("reasoning"));
+                    s.wire_items |=
+                        tool_calls.is_some_and(|t| t.as_array().is_none_or(|a| !a.is_empty()));
                     ChatContent::Flattened
                 } else {
                     // `user`, `assistant`, and any role read as `user`.
                     s.wire_items |= is_unreadable_content(m.get("content"));
+                    // The parser reads the first non-empty string of
+                    // `reasoning_content`, `reasoning` as thinking: either
+                    // key that is not a string would be lost.
+                    s.wire_items |= has_unread_source(m, "reasoning_content")
+                        || has_unread_source(m, "reasoning");
+                    // A `tool_calls` that is not an array, or an entry
+                    // that is not a function call, would parse as nothing
+                    // or as an empty-named call.
+                    s.wire_items |= tool_calls.is_some_and(|t| !t.is_array())
+                        || arr(tool_calls).any(is_uncanonical_chat_tool_call);
                     ChatContent::Message
                 };
                 for part in arr(m.get("content")) {
@@ -1497,6 +1532,29 @@ pub(crate) fn is_uncanonical_chat_tool(tool: &Value) -> bool {
         && tool
             .get("function")
             .is_some_and(|f| f.is_object() && str_at(f, "name").is_some()))
+}
+
+/// Whether entry `tc` of a chat message's `tool_calls` array has no
+/// canonical form: a default-deny allow-list, as [`is_uncanonical_chat_tool`].
+/// Only an object whose `type` is missing, null or `"function"`, whose
+/// `function` is an object with a string `name`, and whose
+/// `function.arguments` is missing, null or a string has one (the parser's
+/// [`crate::canonical::ContentPart::ToolUse`]); every other entry is one: a
+/// `custom` call, any other or non-string `type`, an entry that is not an
+/// object, a missing or non-object `function`, a non-string `name`, and an
+/// `arguments` that is an object, a number or any other non-string value.
+/// The parser would read them as an empty-named call or with `{}` input;
+/// [`scan_media`] marks [`MediaShape::wire_items`] by it for a chat client.
+pub(crate) fn is_uncanonical_chat_tool_call(tc: &Value) -> bool {
+    let typed = tc.get("type").is_some_and(|t| !t.is_null());
+    !(tc.is_object()
+        && (!typed || str_at(tc, "type") == Some("function"))
+        && tc.get("function").is_some_and(|f| {
+            f.is_object()
+                && str_at(f, "name").is_some()
+                && f.get("arguments")
+                    .is_none_or(|a| a.is_null() || a.is_string())
+        }))
 }
 
 /// Whether a chat request's `tool_choice` has no canonical form: a
