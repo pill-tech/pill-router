@@ -592,7 +592,7 @@ impl ControlPlane {
         if self.router.resolve_route(&cfg, &model).is_none() {
             return Err(ControlError::NotFound(format!("model `{model}`")));
         }
-        // Calibration only: the preview needs no runway, so no beam search.
+        // Calibration only: the preview needs no runway, so no planner pass.
         let input = self.calibrated_input(None)?;
         let (world, calibration) = pill_router_planner::build_world(&input);
         let usage = self

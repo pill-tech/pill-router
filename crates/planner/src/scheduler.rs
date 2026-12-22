@@ -5,9 +5,11 @@
 //! quota poll, and soon after [`AutoConsumeScheduler::nudge`] is called (a
 //! hard quota lock, or a request turned away for lack of capacity): right
 //! away, or once [`NUDGE_MIN_GAP_SECS`] have passed since the last pass
-//! started. Each pass spends at most one grant per pool; after one, that
-//! pool's next waits until the account's quota was polled again or
-//! [`RECHECK_FLOOR_SECS`] passed.
+//! started. Each pass spends at most one grant per pool; after one (or a
+//! manual spend), every pool that account serves waits until its quota was
+//! polled again or [`RECHECK_FLOOR_SECS`] passed. After an unclear answer
+//! it waits for the poll alone, at most [`UNCLEAR_HOLD_MAX_SECS`]. While a
+//! provider's redeem endpoint cools down, its pools get no try at all.
 
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
@@ -26,8 +28,8 @@ use crate::calibration::{
     CalibrationHistory, CalibrationSample, active_segment_readings, derive_samples,
     repeats_in_active_segment,
 };
-use crate::executor::{RedemptionExecutor, recent_auto_redemptions, recently_refused_grants};
-use crate::jit::RECHECK_FLOOR_SECS;
+use crate::executor::{LedgerHolds, RedemptionExecutor, ledger_holds};
+use crate::jit::{RECHECK_FLOOR_SECS, UNCLEAR_HOLD_MAX_SECS};
 use crate::optimizer::plan;
 use crate::types::{PlannerInput, ResetPlan};
 
@@ -56,6 +58,32 @@ async fn plan_blocking(input: PlannerInput) -> CoreResult<(PlannerInput, ResetPl
     })
     .await
     .map_err(|e| CoreError::Io(std::io::Error::other(format!("planner pass failed: {e}"))))
+}
+
+/// A reset on an account that holds the pools it serves until the account
+/// is polled again after `at`, or the hold runs out: [`RECHECK_FLOOR_SECS`]
+/// after a confirmed reset, [`UNCLEAR_HOLD_MAX_SECS`] after one the provider
+/// gave no clear answer to (no floor: it may have gone through, and only a
+/// fresh reading tells).
+#[derive(Debug, Clone, Copy)]
+struct Hold {
+    at: DateTime<Utc>,
+    unclear: bool,
+}
+
+impl Hold {
+    fn new(at: DateTime<Utc>, unclear: bool) -> Self {
+        Self { at, unclear }
+    }
+
+    fn until(&self) -> DateTime<Utc> {
+        self.at
+            + Duration::seconds(if self.unclear {
+                UNCLEAR_HOLD_MAX_SECS
+            } else {
+                RECHECK_FLOOR_SECS
+            })
+    }
 }
 
 /// Result of one scheduler pass.
@@ -164,11 +192,12 @@ pub struct AutoConsumeScheduler {
     latest: RwLock<Option<ResetPlan>>,
     /// Single flight: interval ticks, post-poll passes and manual spends never overlap.
     run_lock: tokio::sync::Mutex<()>,
-    /// Recent automatic redemptions: account id -> when. A pool such an
-    /// account serves gets no new pick until the account was polled again
-    /// (or [`RECHECK_FLOOR_SECS`] passed); other pools go on. `None` until
-    /// the first pass seeds it from the ledger (a restart forgets nothing).
-    last_auto: Mutex<Option<BTreeMap<String, DateTime<Utc>>>>,
+    /// Recent resets, automatic or manual: account id -> hold. A pool such
+    /// an account serves gets no new pick until the account was polled
+    /// again (or the hold ran out); other pools go on. `None` until the next
+    /// pass seeds it from the ledger: at startup (a restart forgets nothing)
+    /// and after a manual spend.
+    holds: Mutex<Option<BTreeMap<String, Hold>>>,
     /// Wakes the interval loop for a pass right away.
     wake: tokio::sync::Notify,
 }
@@ -195,7 +224,7 @@ impl AutoConsumeScheduler {
             calibration,
             latest: RwLock::new(None),
             run_lock: tokio::sync::Mutex::new(()),
-            last_auto: Mutex::new(None),
+            holds: Mutex::new(None),
             wake: tokio::sync::Notify::new(),
         }
     }
@@ -217,7 +246,13 @@ impl AutoConsumeScheduler {
         trigger: &str,
     ) -> CoreResult<RedemptionRecord> {
         let _flight = self.run_lock.lock().await;
-        self.executor.redeem(account, grant, trigger).await
+        let r = self.executor.redeem(account, grant, trigger).await?;
+        // A manual reset moves its account like an automatic one: the next
+        // pass re-reads the holds from the ledger, this row included.
+        if r.status != RedemptionStatus::Rejected {
+            *self.holds.lock() = None;
+        }
+        Ok(r)
     }
 
     pub fn latest_plan(&self) -> Option<ResetPlan> {
@@ -234,10 +269,7 @@ impl AutoConsumeScheduler {
     async fn prepared_input(&self, now: DateTime<Utc>) -> CoreResult<PlannerInput> {
         let mut input = self.source.planner_input(now).await?;
         self.calibration.augment(&mut input, now);
-        match recently_refused_grants(self.executor.db()) {
-            Ok(refused) => input.refused_grants.extend(refused),
-            Err(e) => tracing::warn!(error = %e, "could not read refused resets"),
-        }
+        self.apply_holds(&mut input, now);
         Ok(input)
     }
 
@@ -249,46 +281,40 @@ impl AutoConsumeScheduler {
         self.wake.notify_one();
     }
 
-    /// Seed the re-check gate from the ledger once, at the first pass: an
-    /// automatic reset spent just before a restart still holds its pool.
-    fn seed_last_auto(&self, now: DateTime<Utc>) {
-        let mut last = self.last_auto.lock();
-        if last.is_some() {
-            return;
-        }
-        let recent = recent_auto_redemptions(self.executor.db()).unwrap_or_else(|e| {
+    /// Fill what holds picks back on `input` (one ledger read): grants the
+    /// provider refused or left unclear recently
+    /// ([`PlannerInput::refused_grants`]), accounts whose last reset still
+    /// waits for a fresh poll ([`PlannerInput::awaiting_recheck`]), and
+    /// providers whose redeem endpoint is cooling down
+    /// ([`PlannerInput::redeem_cooldowns`]). The view paths call it too, so
+    /// what they show matches what a pass would do.
+    pub fn apply_holds(&self, input: &mut PlannerInput, now: DateTime<Utc>) {
+        let ledger = ledger_holds(self.executor.db()).unwrap_or_else(|e| {
             tracing::warn!(error = %e, "could not read recent resets");
-            Vec::new()
+            LedgerHolds::default()
         });
-        *last = Some(
-            recent
-                .into_iter()
-                .map(|(account, ago)| (account, now - ago))
-                .collect(),
-        );
-    }
-
-    /// Accounts whose last automatic redemption still waits for a fresh
-    /// quota poll (or [`RECHECK_FLOOR_SECS`]); entries past it are dropped.
-    fn awaiting_recheck(
-        &self,
-        input: &PlannerInput,
-        now: DateTime<Utc>,
-    ) -> std::collections::BTreeSet<String> {
-        let mut last = self.last_auto.lock();
-        let Some(map) = last.as_mut() else {
-            return Default::default();
-        };
-        map.retain(|_, at| now < *at + Duration::seconds(RECHECK_FLOOR_SECS));
-        map.iter()
-            .filter(|(account, at)| {
+        input.refused_grants.extend(ledger.refused);
+        let mut holds = self.holds.lock();
+        let map = holds.get_or_insert_with(|| {
+            ledger
+                .recent
+                .iter()
+                .map(|s| (s.account_id.clone(), Hold::new(now - s.age, s.unclear)))
+                .collect()
+        });
+        map.retain(|_, h| now < h.until());
+        input.awaiting_recheck = map
+            .iter()
+            .filter(|(account, h)| {
                 !input
                     .quotas
                     .iter()
-                    .any(|q| q.account_id == **account && q.updated_at > **at)
+                    .any(|q| q.account_id == **account && q.updated_at > h.at)
             })
             .map(|(account, _)| account.clone())
-            .collect()
+            .collect();
+        drop(holds);
+        input.redeem_cooldowns = self.executor.redeem_cooldowns(now);
     }
 
     /// One pass: plan, publish hints, spend the just-in-time pick if one is
@@ -296,9 +322,7 @@ impl AutoConsumeScheduler {
     /// instead of running concurrently.
     pub async fn run_once(&self, now: DateTime<Utc>) -> CoreResult<SchedulerRun> {
         let _flight = self.run_lock.lock().await;
-        let mut input = self.prepared_input(now).await?;
-        self.seed_last_auto(now);
-        input.awaiting_recheck = self.awaiting_recheck(&input, now);
+        let input = self.prepared_input(now).await?;
         let (input, p) = plan_blocking(input).await?;
         if let Some(h) = &self.hints {
             h.publish(p.routing_hints.clone());
@@ -308,10 +332,12 @@ impl AutoConsumeScheduler {
             .execute_due(&p, &input.accounts, &input.grants, &input.policy, now)
             .await;
         // A refused attempt changed nothing upstream: its pool is not held.
-        if let Some(map) = self.last_auto.lock().as_mut() {
+        // An unclear one may have gone through: held until a real re-poll.
+        if let Some(map) = self.holds.lock().as_mut() {
             for r in &redemptions {
                 if r.status != RedemptionStatus::Rejected {
-                    map.insert(r.account_id.clone(), now);
+                    let unclear = r.status == RedemptionStatus::Ambiguous;
+                    map.insert(r.account_id.clone(), Hold::new(now, unclear));
                 }
             }
         }

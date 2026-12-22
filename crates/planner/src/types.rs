@@ -63,15 +63,27 @@ pub struct PlannerInput {
     /// set only on the inputs of view paths (overview, forecast, reset
     /// preview), never on the one auto-consume and routing hints plan from.
     pub estimates: Option<TeamEstimates>,
-    /// Grants left out of every just-in-time pick: the provider refused an
-    /// attempt on them, or gave no clear answer, within the last
-    /// [`crate::jit::REFUSED_COOLDOWN_MINUTES`]. The next candidate in the
-    /// pool goes instead.
-    pub refused_grants: BTreeSet<String>,
-    /// Accounts with an automatic reset not yet confirmed by a fresh quota
-    /// poll (or [`crate::jit::RECHECK_FLOOR_SECS`]). A pool any of them
-    /// serves gets no new pick until then; other pools are not held up.
+    /// Grants left out of every just-in-time pick (grant id -> how): the
+    /// provider refused an attempt on them, or gave no clear answer, within
+    /// the last [`crate::jit::REFUSED_COOLDOWN_MINUTES`]. The next candidate
+    /// in the pool goes instead.
+    pub refused_grants: BTreeMap<String, Refusal>,
+    /// Accounts with a reset (automatic or manual) not yet confirmed by a
+    /// fresh quota poll. A pool any of them serves gets no new pick until
+    /// then; other pools are not held up.
     pub awaiting_recheck: BTreeSet<String>,
+    /// Providers whose redeem endpoint is being skipped until this time (it
+    /// answered "not available"): their pools get no pick until then.
+    pub redeem_cooldowns: BTreeMap<SubscriptionProvider, DateTime<Utc>>,
+}
+
+/// How the provider answered the last try on a grant left out of picks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    /// It turned the reset down.
+    Rejected,
+    /// It gave no clear answer: the reset may have gone through.
+    Unclear,
 }
 
 /// A hard lock on one (account, model) pair.
@@ -116,8 +128,9 @@ impl PlannerInput {
             routing_priorities: BTreeMap::new(),
             health_excluded: BTreeSet::new(),
             estimates: None,
-            refused_grants: BTreeSet::new(),
+            refused_grants: BTreeMap::new(),
             awaiting_recheck: BTreeSet::new(),
+            redeem_cooldowns: BTreeMap::new(),
         }
     }
 

@@ -3,8 +3,8 @@
 //! what-if).
 //!
 //! A full pass (calibrated input plus [`plan_run`]: the hourly simulations
-//! behind the forecast and the just-in-time reset policy) takes seconds on
-//! a large fleet, so it is reused for up to
+//! behind the forecast and the just-in-time reset policy) takes a few
+//! hundred milliseconds on a large fleet, so it is reused for up to
 //! [`PLAN_CACHE_SECS`], keyed on what changes its result (view or planning
 //! input and horizon hours; clamped as the planner clamps them, so values
 //! past the limits share one pass). Callers asking at the same time wait on one

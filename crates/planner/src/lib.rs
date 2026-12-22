@@ -33,7 +33,9 @@ pub use demand::{
     StreamKey, clamp_horizon_days, observed_burn_usd_per_hour, quota_observed_rates,
     quota_observed_rates_with_history,
 };
-pub use executor::{RedemptionExecutor, recent_auto_redemptions, recently_refused_grants};
+pub use executor::{
+    LedgerHolds, RecentSpend, RedemptionExecutor, ledger_holds, recently_refused_grants,
+};
 pub use forecast::{
     AccountSwimlane, ApiProviderSpend, DetailedForecast, ForecastEventKind, ForecastOptions,
     ForecastUnlock, ForecastWhatIf, HourOutcome, HourPoint, LaneState, PaidApiForecast,

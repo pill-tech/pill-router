@@ -927,6 +927,292 @@ async fn m3_a_restart_remembers_the_last_automatic_reset() {
     assert_eq!(mock.calls(), vec![gid("b")]);
 }
 
+// ---------------------------------------------------------------- an unclear answer (P2-A)
+
+/// Every account's quota freshly polled at `t`.
+fn polled(mut i: PlannerInput, t: DateTime<Utc>) -> PlannerInput {
+    for q in &mut i.quotas {
+        q.updated_at = t;
+    }
+    i
+}
+
+#[tokio::test]
+async fn p2_a_an_unclear_answer_holds_its_pools_until_a_real_poll() {
+    let (sched, mock, source) = scheduler(all_blocked());
+    mock.unclear.lock().push(gid("a"));
+    let first = sched.run_once(now()).await.unwrap();
+    assert_eq!(first.redemptions[0].grant_id, gid("a"));
+    assert_eq!(
+        first.redemptions[0].status,
+        pill_router_core::storage::RedemptionStatus::Ambiguous
+    );
+    // No poll yet: past the 2-minute floor, nothing else goes. `a`'s
+    // reset may have gone through.
+    for secs in [120, 180] {
+        let run = sched
+            .run_once(now() + Duration::seconds(secs))
+            .await
+            .unwrap();
+        assert!(
+            run.redemptions.is_empty(),
+            "+{secs}s: {:?}",
+            run.redemptions
+        );
+        let r = rec(&run.plan, &gid("a"));
+        assert!(
+            r.reason.contains("gave no clear answer") && !r.reason.contains("turned"),
+            "{}",
+            r.reason
+        );
+    }
+    // A poll that still shows `a` spent: it did not go through, so `b` goes.
+    let t = now() + Duration::seconds(200);
+    *source.input.lock() = polled(all_blocked(), t);
+    let run = sched.run_once(t).await.unwrap();
+    assert_eq!(run.redemptions.len(), 1, "{:?}", run.plan.due_now);
+    assert_eq!(run.redemptions[0].grant_id, gid("b"));
+    assert_eq!(mock.calls(), vec![gid("a"), gid("b")]);
+
+    // A poll that shows `a` refilled: it went through, nothing more.
+    let (sched, mock, source) = scheduler(all_blocked());
+    mock.unclear.lock().push(gid("a"));
+    sched.run_once(now()).await.unwrap();
+    let mut i = all_blocked();
+    i.quotas[0] = quota("a", (0.0, 300), (0.0, 7 * 24 * 60));
+    *source.input.lock() = polled(i, t);
+    let run = sched.run_once(t).await.unwrap();
+    assert!(run.redemptions.is_empty(), "{:?}", run.redemptions);
+    assert_eq!(mock.calls(), vec![gid("a")]);
+}
+
+// ---------------------------------------------------------------- J4 before borrowing (M-b)
+
+/// `q` with a scoped Fable lane at `pct`, refilling in `hours`.
+fn with_fable(mut q: AccountQuota, pct: f64, hours: i64) -> AccountQuota {
+    let mut fable = QuotaBucket::new(
+        BucketKey::scoped(BucketKind::ScopedWeekly, "fable"),
+        pct,
+        Some(now() + Duration::hours(hours)),
+    );
+    fable.allowance_of_weekly = Some(0.5);
+    q.upsert_bucket(fable);
+    q
+}
+
+/// A Fable launch reset on `acct` that clears its 5h window and Fable week.
+fn fable_reset(acct: &str) -> BankedGrant {
+    let mut g = full_reset(acct);
+    g.id = fable_gid(acct);
+    g.label = "New model launch: one Fable reset".into();
+    g.scope = GrantScope::Scoped("fable".into());
+    g.clears = vec![GrantClears::FiveHour, GrantClears::ScopedWeekly];
+    g
+}
+
+/// `usd_per_hour` of Fable use over the last week, on no account here.
+fn fable_usage(usd_per_hour: f64) -> Vec<UsageRollup> {
+    (1..=168)
+        .map(|h| UsageRollup {
+            hour: now() - Duration::hours(h),
+            model: "claude-fable-5-2".into(),
+            target: "acct:elsewhere".into(),
+            requests: 1,
+            api_equiv_usd: usd_per_hour,
+            ..Default::default()
+        })
+        .collect()
+}
+
+#[test]
+fn m_b_a_weekly_block_goes_before_a_pools_own_five_hour_grant() {
+    // Fable is out: `p`'s Fable week is spent (back in 100h), `q` is held
+    // only by its 5h window (back in 3h). `p` holds a full reset (borrowed
+    // from the whole provider), `q` its own Fable reset. J4: the weekly
+    // block first, so `p`.
+    let mut i = PlannerInput::new(now());
+    i.accounts.push(account("p", "pro"));
+    i.quotas.push(with_fable(
+        quota("p", (0.0, 180), (40.0, 130 * 60)),
+        100.0,
+        100,
+    ));
+    i.grants.push(full_reset("p"));
+    i.accounts.push(account("q", "pro"));
+    i.quotas.push(with_fable(
+        quota("q", (100.0, 180), (40.0, 130 * 60)),
+        0.0,
+        130,
+    ));
+    i.grants.push(fable_reset("q"));
+    i.usage = fable_usage(2.0);
+    i.api_fallback_by_provider.insert(CC, false);
+    let p = plan(&i);
+    assert_eq!(
+        due_in(&p, "claude_code:fable"),
+        Some(gid("p").as_str()),
+        "{}",
+        describe(&p)
+    );
+}
+
+// ---------------------------------------------------------------- a cooling endpoint (M-c)
+
+#[tokio::test]
+async fn m_c_a_cooling_endpoint_holds_its_pools_and_logs_nothing() {
+    let (sched, mock, _) = scheduler(all_blocked());
+    *mock.cooling.lock() = Some(std::time::Duration::from_secs(6 * 3600));
+    for secs in [0, 15, 30] {
+        let run = sched
+            .run_once(now() + Duration::seconds(secs))
+            .await
+            .unwrap();
+        assert!(run.redemptions.is_empty(), "{:?}", run.redemptions);
+        assert!(run.plan.due_now.is_empty(), "{:?}", run.plan.due_now);
+        let r = rec(&run.plan, &gid("a"));
+        assert!(
+            r.reason.contains("reset service is unavailable until"),
+            "{}",
+            r.reason
+        );
+    }
+    assert!(mock.calls().is_empty());
+    assert!(
+        sched
+            .executor()
+            .db()
+            .list_redemptions(10)
+            .unwrap()
+            .is_empty(),
+        "no attempt rows while cooling down"
+    );
+    // The endpoint is back: the pick goes.
+    *mock.cooling.lock() = None;
+    let run = sched.run_once(now() + Duration::seconds(45)).await.unwrap();
+    assert_eq!(run.redemptions.len(), 1);
+    assert_eq!(run.redemptions[0].grant_id, gid("a"));
+}
+
+// ---------------------------------------------------------------- a manual spend (M-d)
+
+#[tokio::test]
+async fn m_d_a_manual_spend_holds_its_pools_until_the_recheck() {
+    let manual_on_c = || async {
+        let (sched, mock, source) = scheduler(all_blocked());
+        let i = all_blocked();
+        let c = i.accounts.iter().find(|a| a.id == "c").unwrap().clone();
+        let g = i
+            .grants
+            .iter()
+            .find(|g| g.account_id == "c")
+            .unwrap()
+            .clone();
+        sched.redeem_exclusive(&c, &g, "manual").await.unwrap();
+        let mut after = all_blocked();
+        after.grants.retain(|g| g.account_id != "c");
+        *source.input.lock() = after.clone();
+        (sched, mock, source, after)
+    };
+    // Not polled again: no automatic spend, through the floor's end.
+    let (sched, mock, source, after) = manual_on_c().await;
+    let t = now() + Duration::seconds(1);
+    let run = sched.run_once(t).await.unwrap();
+    assert!(run.redemptions.is_empty(), "{:?}", run.redemptions);
+    // `c` re-polled (still showing its 5h window full): `a` goes.
+    let t2 = t + Duration::seconds(30);
+    *source.input.lock() = polled(after, t2);
+    let run = sched.run_once(t2).await.unwrap();
+    assert_eq!(run.redemptions.len(), 1, "{:?}", run.plan.due_now);
+    assert_eq!(run.redemptions[0].grant_id, gid("a"));
+    assert_eq!(mock.calls(), vec![gid("c"), gid("a")]);
+
+    // Never re-polled: `a` goes once the floor has passed.
+    let (sched, mock, _, _) = manual_on_c().await;
+    let run = sched.run_once(t).await.unwrap();
+    assert!(run.redemptions.is_empty(), "{:?}", run.redemptions);
+    let run = sched
+        .run_once(t + Duration::seconds(jit::RECHECK_FLOOR_SECS + 1))
+        .await
+        .unwrap();
+    assert_eq!(run.redemptions.len(), 1, "{:?}", run.plan.due_now);
+    assert_eq!(mock.calls(), vec![gid("c"), gid("a")]);
+}
+
+// ---------------------------------------------------------------- Claude holds Fable (M-f, M-e)
+
+/// Claude is out: `a`'s week and Fable week are spent (back in 100h) and it
+/// holds a full reset; `c` is held by its 5h window (back in 3h), its Fable
+/// week spent (back in 120h), and holds its own Fable reset. Claude and
+/// Fable are both in use.
+fn claude_and_fable_out() -> PlannerInput {
+    let mut i = PlannerInput::new(now());
+    i.accounts.push(account("a", "pro"));
+    i.quotas.push(with_fable(
+        quota("a", (0.0, 180), (100.0, 100 * 60)),
+        100.0,
+        100,
+    ));
+    i.grants.push(full_reset("a"));
+    i.accounts.push(account("c", "pro"));
+    i.quotas.push(with_fable(
+        quota("c", (100.0, 180), (40.0, 130 * 60)),
+        100.0,
+        120,
+    ));
+    i.grants.push(fable_reset("c"));
+    i.usage = usage(2.0);
+    i.usage.extend(fable_usage(2.0));
+    i.api_fallback_by_provider.insert(CC, false);
+    i
+}
+
+#[tokio::test]
+async fn m_f_a_pending_claude_full_reset_holds_fable_on_the_same_account() {
+    let (sched, mock, source) = scheduler(claude_and_fable_out());
+    // Claude's pick, `a`: its full reset clears Fable on `a` too, so Fable
+    // needs nothing more.
+    let run = sched.run_once(now()).await.unwrap();
+    let spent: Vec<&str> = run
+        .redemptions
+        .iter()
+        .map(|r| r.grant_id.as_str())
+        .collect();
+    assert_eq!(spent, vec![gid("a").as_str()], "{:?}", run.plan.due_now);
+    // Before `a` is polled again its stale reading shows Fable still out,
+    // and `c`'s Fable reset would be the pick: it waits for `a`'s re-check.
+    let mut after = claude_and_fable_out();
+    after.grants.retain(|g| g.account_id != "a");
+    *source.input.lock() = after.clone();
+    let t = now() + Duration::seconds(20);
+    let run = sched.run_once(t).await.unwrap();
+    assert!(run.redemptions.is_empty(), "{:?}", run.redemptions);
+    assert!(run.plan.due_now.is_empty(), "{:?}", run.plan.due_now);
+    let r = rec(&run.plan, &fable_gid("c"));
+    assert!(
+        r.reason
+            .contains("`a` was just reset and waits to be checked again")
+            && !r.reason.starts_with("Used now"),
+        "{}",
+        r.reason
+    );
+    // `a` re-polled and Fable really is still out on it: `c`'s goes.
+    let t2 = now() + Duration::seconds(60);
+    *source.input.lock() = polled(after, t2);
+    let run = sched.run_once(t2).await.unwrap();
+    let spent: Vec<&str> = run
+        .redemptions
+        .iter()
+        .map(|r| r.grant_id.as_str())
+        .collect();
+    assert_eq!(
+        spent,
+        vec![fable_gid("c").as_str()],
+        "{:?}",
+        run.plan.due_now
+    );
+    assert_eq!(mock.calls(), vec![gid("a"), fable_gid("c")]);
+}
+
 // ---------------------------------------------------------------- nudges (P1-1)
 
 fn secs(s: f64) -> std::time::Duration {
@@ -1020,6 +1306,10 @@ struct Redeemer {
     calls: Mutex<Vec<String>>,
     /// Grant ids the provider turns down.
     reject: Mutex<Vec<String>>,
+    /// Grant ids the provider gives no clear answer for.
+    unclear: Mutex<Vec<String>>,
+    /// The redeem endpoint is cooling down for this long.
+    cooling: Mutex<Option<std::time::Duration>>,
 }
 
 impl Redeemer {
@@ -1042,9 +1332,18 @@ impl GrantRedeemer for Redeemer {
                 reason: "not allowed".into(),
             };
         }
+        if self.unclear.lock().contains(&grant.id) {
+            return RedeemOutcome::Ambiguous {
+                reason: "timed out".into(),
+            };
+        }
         RedeemOutcome::Redeemed {
             detail: "ok".into(),
         }
+    }
+
+    fn cooling_down(&self) -> Option<std::time::Duration> {
+        *self.cooling.lock()
     }
 }
 
@@ -1065,6 +1364,8 @@ fn scheduler_on(
     let mock = Arc::new(Redeemer {
         calls: Mutex::new(Vec::new()),
         reject: Mutex::new(Vec::new()),
+        unclear: Mutex::new(Vec::new()),
+        cooling: Mutex::new(None),
     });
     let exec = Arc::new(
         RedemptionExecutor::new(db)

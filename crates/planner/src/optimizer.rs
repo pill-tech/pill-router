@@ -409,7 +409,7 @@ pub fn plan_run(input: &PlannerInput) -> PlanRun {
     let forecast = forecast(&world, &baseline, &best_sim);
     let calibration_out = tier_calibration(input, &calibration);
     let summary = summary(&runway, &recommendations, &value);
-    let due_now = due_now(&world, &redemptions, &policy, &input.awaiting_recheck);
+    let due_now = due_now(input, &world, &redemptions, &policy);
     tracing::debug!(
         target: "pill_router::timing",
         phase = "plan_run",
@@ -453,18 +453,11 @@ pub fn plan_run(input: &PlannerInput) -> PlanRun {
 /// account's last reset may already have refilled it. Pools on other
 /// accounts (another provider) are never held up.
 fn due_now(
+    input: &PlannerInput,
     world: &World,
     redemptions: &[JitRedemption],
     policy: &JitPolicy,
-    awaiting_recheck: &BTreeSet<String>,
 ) -> Vec<DuePick> {
-    let waits = |pool: &StreamKey| {
-        world.accounts.iter().any(|a| {
-            a.provider == pool.provider
-                && awaiting_recheck.contains(&a.id)
-                && a.lane_for(&pool.scope).is_some()
-        })
-    };
     let mut firsts: Vec<&JitRedemption> = redemptions
         .iter()
         .filter(|r| r.hour == 0 && r.out_now)
@@ -477,7 +470,9 @@ fn due_now(
             continue;
         }
         seen.push(&r.pool);
-        if policy.modes.get(r.grant_index) != Some(&EffectiveConsume::Auto) || waits(&r.pool) {
+        if policy.modes.get(r.grant_index) != Some(&EffectiveConsume::Auto)
+            || pool_hold(input, world, &r.pool).is_some()
+        {
             continue;
         }
         let g = &world.grants[r.grant_index];
@@ -488,6 +483,35 @@ fn due_now(
         });
     }
     out
+}
+
+/// Why a pool that ran out gets no pick right now.
+#[derive(Debug, Clone, PartialEq)]
+enum PoolHold {
+    /// The provider's redeem endpoint is cooling down until then.
+    Cooling(DateTime<Utc>),
+    /// This account's last reset waits for its quota to be polled again:
+    /// it may already have refilled the pool.
+    Recheck(String),
+}
+
+/// What holds pool `key` back right now, if anything: its provider's
+/// redeem endpoint cooling down, or an account it draws on awaiting its
+/// re-check after a reset (any pool that account serves: a full reset
+/// also clears its scoped weeks).
+fn pool_hold(input: &PlannerInput, world: &World, key: &StreamKey) -> Option<PoolHold> {
+    if let Some(until) = input.redeem_cooldowns.get(&key.provider) {
+        return Some(PoolHold::Cooling(*until));
+    }
+    world
+        .accounts
+        .iter()
+        .find(|a| {
+            a.provider == key.provider
+                && input.awaiting_recheck.contains(&a.id)
+                && a.lane_for(&key.scope).is_some()
+        })
+        .map(|a| PoolHold::Recheck(a.id.clone()))
 }
 
 /// A pool's stable id: `claude_code`, `claude_code:fable`.
@@ -639,7 +663,30 @@ fn recommendations(
                 let pool = pool_name(&r.pool);
                 let refills = fmt_until(world.t(h), r.refills_at);
                 let limit = if r.weekly { "" } else { "5h " };
-                let (action, at, mut reason) = if first_in_pool_now(redemptions, r) {
+                let hold = first_in_pool_now(redemptions, r)
+                    .then(|| pool_hold(input, world, &r.pool))
+                    .flatten();
+                let (action, at, mut reason) = if let Some(hold) = hold {
+                    // The pool is out and this is its pick, but nothing is
+                    // tried until the hold lifts.
+                    let (at, why) = match hold {
+                        PoolHold::Recheck(other) => (
+                            now + Duration::seconds(jit::RECHECK_FLOOR_SECS),
+                            format!(
+                                "Next: {pool} ran out, but `{other}` was just reset and waits to be checked again; if {pool} is still out then, this account goes ({limit}limit refills in {refills})."
+                            ),
+                        ),
+                        PoolHold::Cooling(until) => (
+                            until,
+                            format!(
+                                "Waiting: {pool} ran out, but {}'s reset service is unavailable until {}; this account goes first then ({limit}limit refills in {refills}).",
+                                provider_name(r.pool.provider),
+                                fmt_t(until)
+                            ),
+                        ),
+                    };
+                    (RecommendationAction::ScheduleAt(at), at, why)
+                } else if first_in_pool_now(redemptions, r) {
                     (
                         RecommendationAction::SpendNow,
                         now,
@@ -912,9 +959,13 @@ fn out_now_reason(
             "Not used: {pool} is out, but the provider allows this reset only once `{}` is at its limit.",
             acct.id
         )),
-        Err(Skip::Refused) => Some(format!(
+        Err(Skip::Refused(Refusal::Rejected)) => Some(format!(
             "Not used: the provider turned this reset down in the last {} minutes, so another one is tried first.",
             jit::REFUSED_COOLDOWN_MINUTES
+        )),
+        Err(Skip::Refused(Refusal::Unclear)) => Some(format!(
+            "Not used again yet: the provider gave no clear answer to the last try, so this waits for `{}`'s quota to show whether it went through.",
+            acct.id
         )),
         Err(Skip::TooLittle) => Some(too_little()),
         Ok(c) if c.under_floor && covered.is_none() => Some(too_little()),

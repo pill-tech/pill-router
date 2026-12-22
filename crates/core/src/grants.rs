@@ -206,6 +206,13 @@ pub trait GrantRedeemer: Send + Sync {
         grant: &BankedGrant,
         request_id: &str,
     ) -> RedeemOutcome;
+
+    /// How long the provider's redeem endpoint is still being skipped
+    /// (it answered "not available"), if it is. Nothing is sent until then,
+    /// so automatic spends wait instead of logging a refusal per try.
+    fn cooling_down(&self) -> Option<std::time::Duration> {
+        None
+    }
 }
 
 /// Fresh provider view of a grant, used to reconcile an ambiguous or

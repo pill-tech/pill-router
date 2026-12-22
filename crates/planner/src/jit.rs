@@ -22,7 +22,7 @@
 
 use chrono::{DateTime, Duration, Utc};
 use std::cmp::Ordering;
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 
 use pill_router_core::grants::{EffectiveConsume, GrantScope, ResetPolicyConfig};
 use pill_router_core::provider::SubscriptionProvider;
@@ -31,10 +31,17 @@ use crate::demand::StreamKey;
 use crate::simulator::{
     DRY_FRAC, LIMIT_FRAC, SimAccount, Window, WindowSel, World, apply_redemption, clear_targets,
 };
+use crate::types::Refusal;
 
-/// After an automatic redemption, the next one waits until that account's
-/// quota was polled again, or this many seconds passed.
+/// After a redemption, the next one in a pool its account serves waits
+/// until that account's quota was polled again, or this many seconds
+/// passed.
 pub const RECHECK_FLOOR_SECS: i64 = 120;
+
+/// After an attempt the provider gave no clear answer to (it may have gone
+/// through), the pools its account serves wait for the account's quota to
+/// be polled again: no floor, at most this many seconds.
+pub const UNCLEAR_HOLD_MAX_SECS: i64 = 15 * 60;
 
 /// A lock longer than this counts as a weekly block (J4): a 5h window
 /// would have lifted it sooner.
@@ -69,19 +76,19 @@ pub struct JitPolicy {
     /// Grant slots left out of every pick (`world.grants` order): the
     /// provider refused an attempt on the grant, or gave no clear answer,
     /// within the last [`REFUSED_COOLDOWN_MINUTES`].
-    pub refused: Vec<bool>,
+    pub refused: Vec<Option<Refusal>>,
 }
 
 impl JitPolicy {
     pub fn new(world: &World, policy: &ResetPolicyConfig) -> Self {
-        Self::with_refused(world, policy, &BTreeSet::new())
+        Self::with_refused(world, policy, &BTreeMap::new())
     }
 
-    /// [`Self::new`], leaving out the grants in `refused` (grant ids).
+    /// [`Self::new`], leaving out the grants in `refused` (by grant id).
     pub fn with_refused(
         world: &World,
         policy: &ResetPolicyConfig,
-        refused: &BTreeSet<String>,
+        refused: &BTreeMap<String, Refusal>,
     ) -> Self {
         Self {
             lead_minutes: f64::from(policy.jit_lead_minutes),
@@ -94,7 +101,7 @@ impl JitPolicy {
             refused: world
                 .grants
                 .iter()
-                .map(|g| refused.contains(&g.grant.id))
+                .map(|g| refused.get(&g.grant.id).copied())
                 .collect(),
         }
     }
@@ -290,8 +297,8 @@ pub enum Skip {
     Inactive,
     /// It does not serve this pool.
     NotInPool,
-    /// The provider refused it (or gave no clear answer) recently.
-    Refused,
+    /// The provider refused it, or gave no clear answer, recently.
+    Refused(Refusal),
     /// Its account is not blocked in this pool: it still serves.
     NotBlocked,
     /// Its account's block lifts on its own at this time, within
@@ -304,10 +311,10 @@ pub enum Skip {
 }
 
 /// J3/J4 order: auto grants (the executor spends only those) before
-/// suggestions, a pool's own grants before all-model ones borrowed from the
-/// whole provider, weekly blocks before 5h-only ones, the latest natural
-/// refill first, then the most capacity given back, then account and grant
-/// id.
+/// suggestions, weekly blocks before 5h-only ones (J4, the owner's rule),
+/// within each a pool's own grants before all-model ones borrowed from the
+/// whole provider, the latest natural refill first, then the most capacity
+/// given back, then account and grant id.
 pub fn candidate_order(world: &World, a: &Candidate, b: &Candidate) -> Ordering {
     let id = |c: &Candidate| {
         let g = &world.grants[c.grant_index];
@@ -315,8 +322,8 @@ pub fn candidate_order(world: &World, a: &Candidate, b: &Candidate) -> Ordering 
     };
     b.auto
         .cmp(&a.auto)
-        .then(a.borrowed.cmp(&b.borrowed))
         .then(b.block.weekly.cmp(&a.block.weekly))
+        .then(a.borrowed.cmp(&b.borrowed))
         .then(b.block.refills_at.cmp(&a.block.refills_at))
         .then(b.lift_usd.total_cmp(&a.lift_usd))
         .then_with(|| id(a).cmp(&id(b)))
@@ -398,8 +405,8 @@ pub fn assess(
     }
     let li = acct.lane_for(&key.scope).ok_or(Skip::NotInPool)?;
     let borrowed = pool_membership(world, gi, key, li).ok_or(Skip::NotInPool)?;
-    if policy.refused.get(gi).copied().unwrap_or(false) {
-        return Err(Skip::Refused);
+    if let Some(r) = policy.refused.get(gi).copied().flatten() {
+        return Err(Skip::Refused(r));
     }
     let block = block(acct, li, t).ok_or(Skip::NotBlocked)?;
     if block.refills_at - t <= policy.min_refill {

@@ -201,9 +201,6 @@ impl ControlPlane {
         // Broken accounts health excludes serve nothing either; capacity
         // counts them on their own.
         input.health_excluded = self.health.excluded_until(input.now).into_keys().collect();
-        // A reset the provider just turned down is left out for a while, so
-        // the forecast shows the next one in its pool going instead.
-        input.refused_grants = pill_router_planner::recently_refused_grants(&self.db)?;
         Ok(input)
     }
 
@@ -219,6 +216,16 @@ impl ControlPlane {
         let t = Instant::now();
         let now = input.now;
         self.calibration.augment(&mut input, now);
+        // What holds resets back right now (a refused or unclear try, an
+        // account awaiting its re-check, a provider cooling down), so the
+        // views show what the scheduler's next pass would do.
+        match self.scheduler.get().and_then(|s| s.upgrade()) {
+            Some(s) => s.apply_holds(&mut input, now),
+            None => {
+                input.refused_grants = pill_router_planner::recently_refused_grants(&self.db)?;
+                input.redeem_cooldowns = self.executor.redeem_cooldowns(now);
+            }
+        }
         tracing::debug!(
             target: "pill_router::timing",
             phase = "calibrated_input",
