@@ -261,10 +261,11 @@ pub(crate) fn reasoning_ids_ok(
 /// [`file_ids_ok`]; a stored prompt or conversation state only per
 /// [`responses_only_ok`]; reasoning pinned by `id` (a Responses item by
 /// `id`, an Anthropic `redacted_thinking`, or a chat client's signed or
-/// encrypted reasoning) only per
-/// [`reasoning_ids_ok`]; tool definitions with no canonical form
-/// ([`MediaShape::wire_tools`]) only on the client's wire ([`same_wire`]). Plan-time skips, `may_serve`, the `Retry-After`
-/// logic, the 400 and the capabilities all read this one rule.
+/// encrypted reasoning) only per [`reasoning_ids_ok`]; tool definitions
+/// with no canonical form ([`MediaShape::wire_tools`]) only on the
+/// client's wire ([`same_wire`]). Plan-time skips, `may_serve`, the
+/// `Retry-After` logic, the 400 and the capabilities all read this one
+/// rule.
 pub fn can_carry(
     cfg: &RouterConfig,
     caps: Option<&PromptCapsBoard>,
@@ -499,9 +500,8 @@ pub(crate) fn unsupported_modality_response(
 /// stored prompt or conversation state (whose keeper is out of service). A
 /// stored prompt or conversation state no target keeps
 /// ([`responses_only_ok`]; reasoning pinned by `id`, a Responses item by
-/// `id`, an Anthropic `redacted_thinking` or chat signed reasoning,
-/// counts as conversation state
-/// when some target refuses it,
+/// `id`, an Anthropic `redacted_thinking` or chat signed reasoning, counts
+/// as conversation state when some target refuses it,
 /// [`reasoning_ids_refused`]) is named before any kind, and so are they
 /// with no media kind at all. Content with no canonical form
 /// ([`MediaShape::wire_items`]) is named where an opaque part is, by the
@@ -523,9 +523,9 @@ pub(crate) fn uncarried(
 ) -> Uncarried {
     let keys: Vec<_> = keys.into_iter().collect();
     // Reasoning pinned by `id` (a Responses item by `id`, an Anthropic
-    // `redacted_thinking`, or chat signed reasoning) is named as the conversation state it points
-    // at only when some target refuses it ([`reasoning_ids_ok`]);
-    // else it is not what the route cannot take.
+    // `redacted_thinking`, or chat signed reasoning) is named as the
+    // conversation state it points at only when some target refuses it
+    // ([`reasoning_ids_ok`]); else it is not what the route cannot take.
     let named = MediaShape {
         state: media.state || reasoning_ids_refused(cfg, client, &keys, media),
         ..*media

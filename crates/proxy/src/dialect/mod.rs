@@ -1630,6 +1630,9 @@ fn is_non_empty_list(v: Option<&Value>) -> bool {
 ///   `reasoning.summary` or `reasoning.encrypted` (missing, null and
 ///   non-string count), or whose `text`, `summary`, `data` or `signature`
 ///   is present, not null and not a string ([`has_unread_source`]);
+///   OpenRouter's `reasoning.server_tool_call` (a server-tool record with
+///   no canonical form) is one, as an Anthropic server-tool block other
+///   than web search ([`is_web_search_block`]) is;
 /// - a `thinking_blocks` entry whose `type` is not `thinking` or
 ///   `redacted_thinking`, or whose `thinking`, `signature` or `data` is
 ///   present, not null and not a string;
