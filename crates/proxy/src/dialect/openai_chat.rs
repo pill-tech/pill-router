@@ -129,14 +129,25 @@ pub fn parse_request(body: &Value) -> Result<CanonicalRequest, String> {
                     Role::User
                 };
                 let mut parts = Vec::new();
-                // Thinking: the first non-empty string of
-                // `reasoning_content`, `reasoning`, as the response decoder
-                // reads them ([`plain_reasoning`]). A `reasoning_content` of
-                // `null` or `""` falls through to `reasoning`; a key that is
-                // not a string is marked passthrough only by the scan.
-                if let Some(rc) = plain_reasoning(m) {
+                // Thinking: the first source with text, in the order
+                // [`request_reasoning`] reads them: `reasoning_content`,
+                // `reasoning` (as the response decoder,
+                // [`plain_reasoning`]), `reasoning_text`, the
+                // `reasoning_details` text/summary ([`details_text`]), the
+                // `thinking_blocks` thinking. A lower source with text is a
+                // mirror of the higher one. A key the parse cannot read is
+                // marked passthrough only by the scan
+                // ([`super::is_uncanonical_chat_reasoning`]).
+                //
+                // Never with a signature: a chat request's origin family is
+                // OpenAI, so a client signature (a Claude or Gemini one from
+                // behind a gateway) would be kept for an OpenAI target and
+                // sent on as `encrypted_content`. A signed or encrypted
+                // payload is pinned by the scan instead
+                // ([`super::has_pinned_chat_reasoning`]).
+                if let Some(text) = request_reasoning(m) {
                     parts.push(ContentPart::Thinking {
-                        text: rc.to_string(),
+                        text,
                         signature: None,
                     });
                 }
@@ -619,6 +630,53 @@ fn plain_reasoning(m: &Value) -> Option<&str> {
     non_empty(m.get("reasoning_content")).or_else(|| non_empty(m.get("reasoning")))
 }
 
+/// The text of a chat `message`'s or `delta`'s `reasoning_details`: each
+/// entry's non-empty `text`, else its non-empty `summary`, concatenated in
+/// order (empty when there is none). Shared by the request parse
+/// ([`request_reasoning`]) and the response decoder ([`reasoning_events`]).
+fn details_text(m: &Value) -> String {
+    let mut text = String::new();
+    for e in m
+        .get("reasoning_details")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        if let Some(t) = non_empty(e.get("text")).or_else(|| non_empty(e.get("summary"))) {
+            text.push_str(t);
+        }
+    }
+    text
+}
+
+/// The reasoning text of a chat request `message`: the first source with
+/// text, in this order: [`plain_reasoning`] (`reasoning_content`, then
+/// `reasoning`); a non-empty string `reasoning_text` (GitHub Copilot);
+/// the `reasoning_details` text ([`details_text`], OpenRouter); the
+/// non-empty `thinking` strings of `thinking_blocks` entries of type
+/// `thinking`, concatenated in order (LiteLLM). Clients that send several
+/// mirror one text, so the first wins. Signatures and encrypted payloads
+/// are never read: the scan pins them
+/// ([`super::has_pinned_chat_reasoning`]).
+fn request_reasoning(m: &Value) -> Option<String> {
+    if let Some(r) = plain_reasoning(m).or_else(|| non_empty(m.get("reasoning_text"))) {
+        return Some(r.to_string());
+    }
+    let details = details_text(m);
+    if !details.is_empty() {
+        return Some(details);
+    }
+    let blocks: String = m
+        .get("thinking_blocks")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|b| b.get("type").and_then(Value::as_str) == Some("thinking"))
+        .filter_map(|b| non_empty(b.get("thinking")))
+        .collect();
+    (!blocks.is_empty()).then_some(blocks)
+}
+
 /// Reasoning carried by a Chat Completions `delta` or `message`.
 ///
 /// The plain `reasoning_content` / `reasoning` string wins; the structured
@@ -630,7 +688,8 @@ fn plain_reasoning(m: &Value) -> Option<&str> {
 /// [`StreamEvent::Progress`] marker. Gemini thought signatures (`format`
 /// `google-gemini*`) are the exception: Gemini can end an empty reply with a
 /// signed empty part, which must stay an empty completion, as it does for
-/// native Gemini. Readable text counts whatever the `format`.
+/// native Gemini. Readable text counts whatever the `format`. The text is
+/// [`details_text`], which the request parse shares.
 fn reasoning_events(m: &Value, out: &mut Vec<StreamEvent>) {
     if let Some(r) = plain_reasoning(m) {
         out.push(StreamEvent::ThinkingDelta {
@@ -638,25 +697,22 @@ fn reasoning_events(m: &Value, out: &mut Vec<StreamEvent>) {
         });
         return;
     }
-    let mut text = String::new();
-    let mut opaque = false;
-    for e in m
+    let text = details_text(m);
+    if !text.is_empty() {
+        out.push(StreamEvent::ThinkingDelta { text });
+        return;
+    }
+    // No entry has readable text, so each is looked at for a payload.
+    let opaque = m
         .get("reasoning_details")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-    {
-        if let Some(t) = non_empty(e.get("text")).or_else(|| non_empty(e.get("summary"))) {
-            text.push_str(t);
-        } else if (non_empty(e.get("data")).is_some() || non_empty(e.get("signature")).is_some())
-            && !is_gemini_format(e)
-        {
-            opaque = true;
-        }
-    }
-    if !text.is_empty() {
-        out.push(StreamEvent::ThinkingDelta { text });
-    } else if opaque {
+        .any(|e| {
+            (non_empty(e.get("data")).is_some() || non_empty(e.get("signature")).is_some())
+                && !is_gemini_format(e)
+        });
+    if opaque {
         out.push(StreamEvent::Progress);
     }
 }
