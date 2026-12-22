@@ -56,6 +56,9 @@ const BARRIER_WAIT: Duration = Duration::from_secs(5);
 /// Debug builds only: milliseconds a new process waits between `released`
 /// and its bootstrap (tests make a handover miss its deadline).
 pub const TEST_PREPARE_DELAY_ENV: &str = "PILL_ROUTER_TEST_PREPARE_DELAY_MS";
+/// Debug builds only: milliseconds an old process waits after its drain,
+/// before it exits (tests kill the new process in that window).
+pub const TEST_EXIT_DELAY_ENV: &str = "PILL_ROUTER_TEST_EXIT_DELAY_MS";
 /// Debug builds only: cgroup text read instead of `/proc/<pid>/cgroup`
 /// (tests run under whatever service runs the test runner).
 pub const TEST_CGROUP_ENV: &str = "PILL_ROUTER_TEST_CGROUP";
@@ -572,6 +575,18 @@ async fn hand_main_pid_via(path: &std::ffi::OsStr, pid: u32, wait: Duration) -> 
     Ok(())
 }
 
+/// After the commit, while the old process drains, the new process is still
+/// its child, so systemd cannot see it die. Whether the new process's exit
+/// `status` means the old one must end the service's turn: a signal or a
+/// non-zero code with no stop under way (`stopping`). Then the old process
+/// takes the main PID back and exits non-zero, and the service manager
+/// restarts the router. A clean exit (0: it stopped, or finished a hot swap
+/// of its own) or any exit during a stop changes nothing: the drain goes on.
+/// `Some` names the status for the log.
+pub fn crashed_while_draining(status: &std::process::ExitStatus, stopping: bool) -> Option<String> {
+    (!stopping && !status.success()).then(|| status.to_string())
+}
+
 /// Whether this process runs in a systemd service, where a main PID systemd
 /// has not confirmed must never be committed to: the service would stop
 /// with the old process.
@@ -806,6 +821,19 @@ pub async fn test_prepare_delay() {
         .and_then(|v| v.parse::<u64>().ok())
     {
         tracing::warn!(ms, "test hook: holding the bootstrap");
+        tokio::time::sleep(Duration::from_millis(ms)).await;
+    }
+}
+
+/// Debug builds only: wait [`TEST_EXIT_DELAY_ENV`] milliseconds after the
+/// old process drained, before it exits.
+pub async fn test_exit_delay() {
+    #[cfg(debug_assertions)]
+    if let Some(ms) = std::env::var(TEST_EXIT_DELAY_ENV)
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+    {
+        tracing::warn!(ms, "test hook: holding the exit");
         tokio::time::sleep(Duration::from_millis(ms)).await;
     }
 }
@@ -2213,5 +2241,22 @@ mod tests {
             o => panic!("{o:?}"),
         }
         assert!(hooks.db.holds_lock());
+    }
+
+    #[test]
+    fn only_an_abnormal_exit_outside_a_stop_is_a_crash_while_draining() {
+        use std::os::unix::process::ExitStatusExt;
+        let killed = std::process::ExitStatus::from_raw(9); // SIGKILL
+        let failed = std::process::ExitStatus::from_raw(1 << 8); // exit 1
+        let clean = std::process::ExitStatus::from_raw(0);
+        let crash = crashed_while_draining(&killed, false).expect("a signal is a crash");
+        assert!(crash.contains("signal: 9"), "{crash}");
+        let crash = crashed_while_draining(&failed, false).expect("a non-zero exit is a crash");
+        assert!(crash.contains("exit status: 1"), "{crash}");
+        assert_eq!(crashed_while_draining(&clean, false), None);
+        // During a stop every exit is expected (systemd stops the cgroup).
+        assert_eq!(crashed_while_draining(&killed, true), None);
+        assert_eq!(crashed_while_draining(&failed, true), None);
+        assert_eq!(crashed_while_draining(&clean, true), None);
     }
 }
