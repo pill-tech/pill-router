@@ -33,7 +33,7 @@ pub use demand::{
     StreamKey, clamp_horizon_days, observed_burn_usd_per_hour, quota_observed_rates,
     quota_observed_rates_with_history,
 };
-pub use executor::RedemptionExecutor;
+pub use executor::{RedemptionExecutor, recent_auto_redemptions, recently_refused_grants};
 pub use forecast::{
     AccountSwimlane, ApiProviderSpend, DetailedForecast, ForecastEventKind, ForecastOptions,
     ForecastUnlock, ForecastWhatIf, HourOutcome, HourPoint, LaneState, PaidApiForecast,
@@ -49,7 +49,7 @@ pub use optimizer::{
     provider_name, runway_parts,
 };
 pub use scheduler::{
-    AutoConsumeScheduler, JIT_CHECK_MAX_INTERVAL_SECS, PlannerInputSource, SchedulerRun,
-    SharedCalibration,
+    AutoConsumeScheduler, JIT_CHECK_MAX_INTERVAL_SECS, NUDGE_MIN_GAP_SECS, PlannerInputSource,
+    SchedulerRun, SharedCalibration,
 };
 pub use types::*;

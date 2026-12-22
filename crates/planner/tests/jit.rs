@@ -143,6 +143,12 @@ fn spent_now(p: &ResetPlan) -> Vec<&str> {
         .collect()
 }
 
+/// The one grant due now (one pool in these fixtures).
+fn due(p: &ResetPlan) -> Option<&str> {
+    assert!(p.due_now.len() <= 1, "{:?}", p.due_now);
+    p.due_now.first().map(|d| d.grant_id.as_str())
+}
+
 fn describe(p: &ResetPlan) -> String {
     p.recommendations
         .iter()
@@ -203,7 +209,7 @@ fn u1_car_crash_no_demand_spends_nothing_and_the_grants_lapse() {
     // Live, 31 accounts still serve: nothing is due now, whatever the
     // readings say about later.
     let plan = plan(&i);
-    assert_eq!(plan.due_now_grant_id, None, "{}", describe(&plan));
+    assert_eq!(due(&plan), None, "{}", describe(&plan));
     assert!(spent_now(&plan).is_empty(), "{}", describe(&plan));
     assert!(
         plan.recommendations
@@ -230,14 +236,14 @@ fn u7_dec21_replay_spends_nothing_while_accounts_still_serve() {
          planned={} planned_before_expiry={} first_planned_hour={:?}",
         i.accounts.len(),
         i.grants.len(),
-        p.due_now_grant_id,
+        due(p),
         spent_now(p).len(),
         at_zero,
         run.redemptions.len(),
         before_expiry,
         run.redemptions.iter().map(|r| r.hour).min(),
     );
-    assert_eq!(p.due_now_grant_id, None);
+    assert_eq!(due(p), None);
     assert!(spent_now(p).is_empty(), "{}", describe(p));
     assert_eq!(at_zero, 0, "{:?}", run.redemptions);
     // Never on an account that refills on its own within the hour.
@@ -284,12 +290,7 @@ fn all_blocked() -> PlannerInput {
 fn u2_a_run_out_pool_spends_one_reset_on_the_latest_weekly_refill() {
     let i = all_blocked();
     let p = plan(&i);
-    assert_eq!(
-        p.due_now_grant_id.as_deref(),
-        Some(gid("a").as_str()),
-        "{}",
-        describe(&p)
-    );
+    assert_eq!(due(&p), Some(gid("a").as_str()), "{}", describe(&p));
     assert_eq!(spent_now(&p), vec![gid("a").as_str()], "{}", describe(&p));
     let r = rec(&p, &gid("a"));
     assert_eq!(r.trigger, RecommendationTrigger::ShortfallRescue);
@@ -313,19 +314,19 @@ async fn u2_the_executor_spends_exactly_one_reset_per_trigger() {
 
 #[test]
 fn u3_the_next_reset_waits_for_the_pool_to_run_out_again() {
-    // `a` (back in 100h) and `b` (back in 50h) are both spent. One reset
-    // carries the pool for a while; the next goes to `b` once it runs out
-    // again, never at the same time.
+    // `a` (back in 100h) and `b` (back in 90h) are both spent. One reset
+    // carries the pool for a while (a Pro week at $2/h lasts ~60h); the
+    // next goes to `b` once it runs out again, never at the same time.
     let i = pool(
         &[
             ("a", (0.0, 180), (100.0, 100 * 60), true),
-            ("b", (0.0, 180), (100.0, 50 * 60), true),
+            ("b", (0.0, 180), (100.0, 90 * 60), true),
         ],
         2.0,
     );
     let run = plan_run(&i);
     let p = &run.plan;
-    assert_eq!(p.due_now_grant_id.as_deref(), Some(gid("a").as_str()));
+    assert_eq!(due(p), Some(gid("a").as_str()));
     let order: Vec<(String, usize)> = run
         .redemptions
         .iter()
@@ -333,20 +334,21 @@ fn u3_the_next_reset_waits_for_the_pool_to_run_out_again() {
         .collect();
     assert_eq!(order.first().map(|o| o.0.as_str()), Some(gid("a").as_str()));
     assert_eq!(order[0].1, 0);
-    if let Some((id, h)) = order.get(1) {
-        assert_eq!(id, &gid("b"), "{order:?}");
-        assert!(*h > 0, "{order:?}");
-        let r = rec(p, &gid("b"));
-        assert!(
-            matches!(r.action, RecommendationAction::ScheduleAt(t) if t > now()),
-            "{r:?}"
-        );
-        assert!(
-            r.reason.starts_with("Waits until Claude Code runs out"),
-            "{}",
-            r.reason
-        );
-    }
+    let (id, h) = order
+        .get(1)
+        .expect("a second reset once the pool runs out again");
+    assert_eq!(id, &gid("b"), "{order:?}");
+    assert!(*h > 0, "{order:?}");
+    let r = rec(p, &gid("b"));
+    assert!(
+        matches!(r.action, RecommendationAction::ScheduleAt(t) if t > now()),
+        "{r:?}"
+    );
+    assert!(
+        r.reason.starts_with("Waits until Claude Code runs out"),
+        "{}",
+        r.reason
+    );
 }
 
 #[tokio::test]
@@ -383,17 +385,58 @@ async fn u3_the_executor_looks_again_only_after_a_fresh_poll_or_two_minutes() {
     assert_eq!(mock.calls().len(), 2);
 }
 
+#[tokio::test]
+async fn u3_the_executor_spends_the_next_once_two_minutes_pass_without_a_poll() {
+    let i = pool(
+        &[
+            ("a", (0.0, 180), (100.0, 100 * 60), true),
+            ("b", (0.0, 180), (100.0, 50 * 60), true),
+        ],
+        2.0,
+    );
+    let (sched, mock, source) = scheduler(i.clone());
+    let first = sched.run_once(now()).await.unwrap();
+    assert_eq!(first.redemptions.len(), 1);
+    assert_eq!(first.redemptions[0].grant_id, gid("a"));
+    // `a`'s grant is gone; its quota is never polled again (the poll fails).
+    let mut after = i.clone();
+    after.grants.retain(|g| g.account_id != "a");
+    *source.input.lock() = after;
+    for secs in [1, 60, 119] {
+        let run = sched
+            .run_once(now() + Duration::seconds(secs))
+            .await
+            .unwrap();
+        assert!(
+            run.redemptions.is_empty(),
+            "+{secs}s: {:?}",
+            run.redemptions
+        );
+    }
+    // Two minutes on, the pool is looked at again: `b` goes.
+    let run = sched
+        .run_once(now() + Duration::seconds(jit::RECHECK_FLOOR_SECS))
+        .await
+        .unwrap();
+    assert_eq!(run.redemptions.len(), 1, "{:?}", run.redemptions);
+    assert_eq!(run.redemptions[0].grant_id, gid("b"));
+    assert_eq!(mock.calls(), vec![gid("a"), gid("b")]);
+}
+
 #[test]
 fn u3_an_account_back_within_the_hour_is_never_reset_and_the_pool_waits() {
-    let i = pool(
+    // Both refill on their own within the hour, and two fresh weeks carry
+    // the 48h horizon: no reset at all.
+    let mut i = pool(
         &[
             ("c", (0.0, 180), (100.0, 30), true),
             ("d", (0.0, 180), (100.0, 20), true),
         ],
         2.0,
     );
+    i.horizon_hours = Some(48);
     let p = plan(&i);
-    assert_eq!(p.due_now_grant_id, None, "{}", describe(&p));
+    assert_eq!(due(&p), None, "{}", describe(&p));
     assert!(spent_now(&p).is_empty(), "{}", describe(&p));
     for id in ["c", "d"] {
         let r = rec(&p, &gid(id));
@@ -404,13 +447,13 @@ fn u3_an_account_back_within_the_hour_is_never_reset_and_the_pool_waits() {
         );
     }
     let r = rec(&p, &gid("c"));
-    if r.action == RecommendationAction::Wait {
-        assert!(
-            r.reason.starts_with("Not used: `c` refills on its own at"),
-            "{}",
-            r.reason
-        );
-    }
+    assert_eq!(r.action, RecommendationAction::Wait, "{}", describe(&p));
+    assert!(
+        r.reason
+            .starts_with("Not used: `c` refills on its own at Mon 21 Dec 20:11 UTC"),
+        "{}",
+        r.reason
+    );
 }
 
 #[test]
@@ -425,12 +468,7 @@ fn u4_weekly_blocked_accounts_go_before_five_hour_ones() {
         3.0,
     );
     let p = plan(&i);
-    assert_eq!(
-        p.due_now_grant_id.as_deref(),
-        Some(gid("b").as_str()),
-        "{}",
-        describe(&p)
-    );
+    assert_eq!(due(&p), Some(gid("b").as_str()), "{}", describe(&p));
 
     // Only 5h-blocked accounts hold resets (the weekly-blocked `d` has
     // none): the latest 5h refill at least an hour out, `a`, not `c`.
@@ -445,12 +483,7 @@ fn u4_weekly_blocked_accounts_go_before_five_hour_ones() {
     let mut i = i;
     i.grants.retain(|g| g.account_id != "d");
     let p = plan(&i);
-    assert_eq!(
-        p.due_now_grant_id.as_deref(),
-        Some(gid("a").as_str()),
-        "{}",
-        describe(&p)
-    );
+    assert_eq!(due(&p), Some(gid("a").as_str()), "{}", describe(&p));
     assert!(
         rec(&p, &gid("a"))
             .reason
@@ -482,7 +515,7 @@ fn u5_a_reset_goes_once_the_pool_is_within_the_lead_time_of_running_out() {
     assert!(m < 10.0, "{m}");
     let p = plan(&fast);
     assert_eq!(
-        p.due_now_grant_id.as_deref(),
+        due(&p),
         Some(gid("a").as_str()),
         "{m} min: {}",
         describe(&p)
@@ -492,7 +525,7 @@ fn u5_a_reset_goes_once_the_pool_is_within_the_lead_time_of_running_out() {
     let m = minutes_left(&slow);
     assert!(m > 120.0, "{m}");
     let p = plan(&slow);
-    assert_eq!(p.due_now_grant_id, None, "{m} min: {}", describe(&p));
+    assert_eq!(due(&p), None, "{m} min: {}", describe(&p));
     assert!(spent_now(&p).is_empty(), "{}", describe(&p));
     let r = rec(&p, &gid("a"));
     assert!(
@@ -506,7 +539,7 @@ fn u5_a_reset_goes_once_the_pool_is_within_the_lead_time_of_running_out() {
 fn u8_forecast_and_recommendations_show_what_the_executor_spends() {
     let i = all_blocked();
     let run = plan_run(&i);
-    let due = run.plan.due_now_grant_id.clone().expect("one due now");
+    let due = due(&run.plan).expect("one due now").to_string();
     assert_eq!(spent_now(&run.plan), vec![due.as_str()]);
     let first = run
         .redemptions
@@ -534,7 +567,7 @@ async fn u9_hold_never_spends_and_a_manual_spend_still_goes_through() {
     let mut i = all_blocked();
     i.policy.per_provider.insert(CC, ConsumeMode::Hold);
     let p = plan(&i);
-    assert_eq!(p.due_now_grant_id, None);
+    assert_eq!(due(&p), None);
     for r in &p.recommendations {
         assert_eq!(r.action, RecommendationAction::Hold, "{r:?}");
         assert_eq!(r.effective_mode, EffectiveConsume::Hold);
@@ -558,7 +591,7 @@ async fn u9_hold_never_spends_and_a_manual_spend_still_goes_through() {
     let mut i = all_blocked();
     i.policy.per_provider.insert(CC, ConsumeMode::SuggestOnly);
     let p = plan(&i);
-    assert_eq!(p.due_now_grant_id, None);
+    assert_eq!(due(&p), None);
     assert_eq!(spent_now(&p), vec![gid("a").as_str()], "{}", describe(&p));
     assert!(rec(&p, &gid("a")).reason.contains("only a suggestion"));
     let (sched, mock, _) = scheduler(i);
@@ -566,10 +599,408 @@ async fn u9_hold_never_spends_and_a_manual_spend_still_goes_through() {
     assert!(mock.calls().is_empty());
 }
 
+// ---------------------------------------------------------------- the 8% floor (P2-1)
+
+/// A Pro Claude account whose week is spent (back in `week_h` hours), with
+/// its Fable lane (half the week) at `fable_pct` and a Fable launch reset
+/// that hands the Fable share back to the week.
+fn spent_week_with_fable(
+    i: &mut PlannerInput,
+    id: &str,
+    fable_pct: f64,
+    week_used: f64,
+    week_h: i64,
+) {
+    i.accounts.push(account(id, "pro"));
+    let mut q = quota(id, (0.0, 180), (week_used, week_h * 60));
+    let mut fable = QuotaBucket::new(
+        BucketKey::scoped(BucketKind::ScopedWeekly, "fable"),
+        fable_pct,
+        Some(now() + Duration::hours(week_h)),
+    );
+    fable.allowance_of_weekly = Some(0.5);
+    q.upsert_bucket(fable);
+    i.quotas.push(q);
+    let mut g = full_reset(id);
+    g.id = fable_gid(id);
+    g.label = "New model launch: one Fable reset".into();
+    g.scope = GrantScope::Scoped("fable".into());
+    g.clears = vec![GrantClears::FiveHour, GrantClears::ScopedWeekly];
+    g.gives_back_weekly = true;
+    i.grants.push(g);
+}
+
+fn fable_gid(acct: &str) -> String {
+    format!("{acct}:launch-fable")
+}
+
+/// The pick due now in pool `pool` (`claude_code`, `claude_code:fable`).
+fn due_in<'a>(p: &'a ResetPlan, pool: &str) -> Option<&'a str> {
+    p.due_now
+        .iter()
+        .find(|d| d.pool == pool)
+        .map(|d| d.grant_id.as_str())
+}
+
+#[test]
+fn p2_1_a_dry_pool_takes_a_sliver_only_when_nothing_clears_the_floor() {
+    // Claude is fully out. `x` and `y` can only hand back 2-3% of a week
+    // (their Fable lanes are nearly empty); `w` hands back 30%.
+    let base = || {
+        let mut i = PlannerInput::new(now());
+        spent_week_with_fable(&mut i, "x", 4.0, 100.0, 100);
+        spent_week_with_fable(&mut i, "y", 6.0, 100.0, 60);
+        i.usage = usage(3.0);
+        i.api_fallback_by_provider.insert(CC, false);
+        i
+    };
+    // Only slivers: the best of them goes (latest refill, `x`), still
+    // one at a time.
+    let p = plan(&base());
+    assert_eq!(
+        due_in(&p, "claude_code"),
+        Some(fable_gid("x").as_str()),
+        "{}",
+        describe(&p)
+    );
+    let r = rec(&p, &fable_gid("x"));
+    assert!(
+        r.reason.starts_with("Used now: Claude Code ran out"),
+        "{}",
+        r.reason
+    );
+
+    // `w` clears the floor: it goes, though `x` refills later.
+    let mut i = base();
+    spent_week_with_fable(&mut i, "w", 60.0, 100.0, 30);
+    let p = plan(&i);
+    assert_eq!(
+        due_in(&p, "claude_code"),
+        Some(fable_gid("w").as_str()),
+        "{}",
+        describe(&p)
+    );
+}
+
+#[test]
+fn p2_1_the_floor_stays_strict_while_the_pool_still_serves() {
+    // `z` (no reset) still serves for a few minutes: the pool is within the
+    // lead time, not out, so the slivers on `x` and `y` wait.
+    let mut i = base_nearly_out();
+    spent_week_with_fable(&mut i, "x", 4.0, 100.0, 100);
+    spent_week_with_fable(&mut i, "y", 6.0, 100.0, 60);
+    let m = minutes_left(&i);
+    assert!(m > 0.0 && m < 10.0, "{m}");
+    let p = plan(&i);
+    assert!(p.due_now.is_empty(), "{:?}\n{}", p.due_now, describe(&p));
+    // Once `z` has run dry too (within the hour), the pool is fully out and
+    // the best sliver, `x`, goes then: not now.
+    let r = rec(&p, &fable_gid("x"));
+    assert!(r.scheduled_at.is_some_and(|t| t > now()), "{r:?}");
+    assert!(
+        r.reason.starts_with("Waits until Claude Code runs out"),
+        "{}",
+        r.reason
+    );
+    // The pick itself: strict while the pool still serves, the best sliver
+    // once it is fully out.
+    let (world, _) = build_world(&i);
+    let policy = JitPolicy::new(&world, &i.policy);
+    let used = vec![None; world.grants.len()];
+    let key = StreamKey::base(CC);
+    let pick = |pool_out: bool| {
+        jit::pick(
+            &world,
+            &policy,
+            &world.accounts,
+            &key,
+            0,
+            now(),
+            &used,
+            pool_out,
+        )
+        .map(|c| world.grants[c.grant_index].grant.id.clone())
+    };
+    assert_eq!(pick(false), None);
+    assert_eq!(pick(true), Some(fable_gid("x")));
+}
+
+/// `z` (Pro, no reset) at 96% of its week, back in 100h, under $40/h. Its
+/// Fable lane is unused, so it serves Fable too (from the same 4%).
+fn base_nearly_out() -> PlannerInput {
+    let mut i = pool(&[("z", (0.0, 180), (96.0, 100 * 60), false)], 40.0);
+    let mut fable = QuotaBucket::new(
+        BucketKey::scoped(BucketKind::ScopedWeekly, "fable"),
+        0.0,
+        Some(now() + Duration::hours(100)),
+    );
+    fable.allowance_of_weekly = Some(0.5);
+    i.quotas[0].upsert_bucket(fable);
+    i
+}
+
+// ---------------------------------------------------------------- all-model grants in a scoped pool (P2-2)
+
+#[test]
+fn p2_2_a_full_reset_serves_a_dry_fable_pool_on_the_latest_fable_refill() {
+    // Fable is out on every account; their general weeks have room. Only
+    // all-model full resets are held: one goes, on the account whose Fable
+    // week refills last (`f`).
+    let mut i = PlannerInput::new(now());
+    for (id, fable_h) in [("e", 50), ("f", 120), ("g", 80)] {
+        i.accounts.push(account(id, "pro"));
+        let mut q = quota(id, (0.0, 180), (40.0, 130 * 60));
+        let mut fable = QuotaBucket::new(
+            BucketKey::scoped(BucketKind::ScopedWeekly, "fable"),
+            100.0,
+            Some(now() + Duration::hours(fable_h)),
+        );
+        fable.allowance_of_weekly = Some(0.5);
+        q.upsert_bucket(fable);
+        i.quotas.push(q);
+        i.grants.push(full_reset(id));
+    }
+    i.usage = (1..=168)
+        .map(|h| UsageRollup {
+            hour: now() - Duration::hours(h),
+            model: "claude-fable-5-2".into(),
+            target: "acct:elsewhere".into(),
+            requests: 1,
+            api_equiv_usd: 2.0,
+            ..Default::default()
+        })
+        .collect();
+    i.api_fallback_by_provider.insert(CC, false);
+    let p = plan(&i);
+    assert_eq!(
+        p.due_now_grant_ids(),
+        vec![gid("f").as_str()],
+        "{}",
+        describe(&p)
+    );
+    assert_eq!(due_in(&p, "claude_code:fable"), Some(gid("f").as_str()));
+    let r = rec(&p, &gid("f"));
+    assert!(
+        r.reason
+            .starts_with("Used now: Claude Code (Fable) ran out; this account refills last"),
+        "{}",
+        r.reason
+    );
+    for id in ["e", "g"] {
+        let r = rec(&p, &gid(id));
+        assert_ne!(r.action, RecommendationAction::SpendNow, "{}", describe(&p));
+    }
+}
+
+// ---------------------------------------------------------------- a refused reset (P2-3)
+
+#[tokio::test]
+async fn p2_3_a_refused_reset_lets_the_next_one_in_the_pool_go() {
+    let (sched, mock, _) = scheduler(all_blocked());
+    mock.reject.lock().push(gid("a"));
+    let first = sched.run_once(now()).await.unwrap();
+    assert_eq!(first.redemptions.len(), 1);
+    assert_eq!(first.redemptions[0].grant_id, gid("a"));
+    assert_eq!(
+        first.redemptions[0].status,
+        pill_router_core::storage::RedemptionStatus::Rejected
+    );
+    // The next pass (no poll in between: a refusal changed nothing) spends
+    // the next pick instead of asking for `a` again.
+    let second = sched.run_once(now() + Duration::seconds(15)).await.unwrap();
+    assert_eq!(second.redemptions.len(), 1, "{:?}", second.plan.due_now);
+    assert_eq!(second.redemptions[0].grant_id, gid("b"));
+    assert_eq!(mock.calls(), vec![gid("a"), gid("b")]);
+    let r = rec(&second.plan, &gid("a"));
+    assert!(r.reason.contains("turned this reset down"), "{}", r.reason);
+}
+
+// ---------------------------------------------------------------- one per pool (M1)
+
+const CX: SubscriptionProvider = SubscriptionProvider::Codex;
+
+/// One Codex Pro account that spent its week (back in 90h), holding a
+/// Full reset, under $1/h of Codex use.
+fn add_dry_codex(i: &mut PlannerInput) {
+    let mut a = account("cx", "pro");
+    a.provider = CX;
+    i.accounts.push(a);
+    let mut q = AccountQuota::new("cx", CX, now());
+    for (kind, (used, h)) in [
+        (BucketKind::FiveHour, (0.0, 3)),
+        (BucketKind::SevenDay, (100.0, 90)),
+    ] {
+        q.upsert_bucket(QuotaBucket::new(
+            BucketKey::new(kind),
+            used,
+            Some(now() + Duration::hours(h)),
+        ));
+    }
+    i.quotas.push(q);
+    let mut g = full_reset("cx");
+    g.id = "cx:full".into();
+    g.provider = CX;
+    g.label = "Full reset".into();
+    g.clears = vec![GrantClears::FiveHour, GrantClears::SevenDay];
+    g.restarts_week = true;
+    i.grants.push(g);
+    i.usage.extend((1..=168).map(|h| UsageRollup {
+        hour: now() - Duration::hours(h),
+        model: "gpt-6.1-terra".into(),
+        target: "acct:elsewhere-cx".into(),
+        requests: 1,
+        api_equiv_usd: 1.0,
+        ..Default::default()
+    }));
+    i.api_fallback_by_provider.insert(CX, false);
+}
+
+#[tokio::test]
+async fn m1_each_pool_that_ran_out_gets_its_own_reset() {
+    let mut i = all_blocked();
+    add_dry_codex(&mut i);
+    let p = plan(&i);
+    assert_eq!(due_in(&p, "claude_code"), Some(gid("a").as_str()));
+    assert_eq!(due_in(&p, "codex"), Some("cx:full"));
+    assert_eq!(p.due_now.len(), 2, "{:?}", p.due_now);
+
+    let (sched, mock, source) = scheduler(i.clone());
+    let run = sched.run_once(now()).await.unwrap();
+    let mut spent: Vec<String> = run.redemptions.iter().map(|r| r.grant_id.clone()).collect();
+    spent.sort();
+    assert_eq!(spent, vec![gid("a"), "cx:full".to_string()]);
+    // Neither pool gets a second one before its account is looked at again.
+    let mut after = i.clone();
+    after
+        .grants
+        .retain(|g| g.account_id != "a" && g.account_id != "cx");
+    *source.input.lock() = after;
+    let run = sched.run_once(now() + Duration::seconds(20)).await.unwrap();
+    assert!(run.redemptions.is_empty(), "{:?}", run.redemptions);
+    assert_eq!(mock.calls().len(), 2);
+}
+
+#[tokio::test]
+async fn m1_a_reset_awaiting_its_recheck_never_holds_up_another_provider() {
+    let (sched, mock, source) = scheduler(all_blocked());
+    let run = sched.run_once(now()).await.unwrap();
+    assert_eq!(run.redemptions[0].grant_id, gid("a"));
+    // Claude's reset is not confirmed yet when Codex runs out: Codex's goes.
+    let mut i = all_blocked();
+    i.grants.retain(|g| g.account_id != "a");
+    add_dry_codex(&mut i);
+    *source.input.lock() = i;
+    let run = sched.run_once(now() + Duration::seconds(20)).await.unwrap();
+    let spent: Vec<&str> = run
+        .redemptions
+        .iter()
+        .map(|r| r.grant_id.as_str())
+        .collect();
+    assert_eq!(spent, vec!["cx:full"], "{:?}", run.plan.due_now);
+    assert_eq!(mock.calls(), vec![gid("a"), "cx:full".to_string()]);
+}
+
+// ---------------------------------------------------------------- restart (M3)
+
+#[tokio::test]
+async fn m3_a_restart_remembers_the_last_automatic_reset() {
+    let db = Database::open_in_memory().unwrap();
+    let i = all_blocked();
+    let (sched, _, _) = scheduler_on(i.clone(), db.clone());
+    let run = sched.run_once(now()).await.unwrap();
+    assert_eq!(run.redemptions[0].grant_id, gid("a"));
+    drop(sched);
+    // Restarted before `a` was polled again: no second reset yet.
+    let mut after = i.clone();
+    after.grants.retain(|g| g.account_id != "a");
+    let (sched, mock, _) = scheduler_on(after, db);
+    let t = now() + Duration::seconds(5);
+    let run = sched.run_once(t).await.unwrap();
+    assert!(run.redemptions.is_empty(), "{:?}", run.redemptions);
+    // Two minutes on, `b` goes.
+    let run = sched
+        .run_once(t + Duration::seconds(jit::RECHECK_FLOOR_SECS))
+        .await
+        .unwrap();
+    assert_eq!(run.redemptions.len(), 1, "{:?}", run.plan.due_now);
+    assert_eq!(run.redemptions[0].grant_id, gid("b"));
+    assert_eq!(mock.calls(), vec![gid("b")]);
+}
+
+// ---------------------------------------------------------------- nudges (P1-1)
+
+fn secs(s: f64) -> std::time::Duration {
+    std::time::Duration::from_secs_f64(s)
+}
+
+/// A running scheduler loop (60 s ticks) on an empty fleet.
+fn running() -> (
+    Arc<AutoConsumeScheduler>,
+    Arc<Source>,
+    tokio::sync::watch::Sender<bool>,
+    tokio::task::JoinHandle<()>,
+) {
+    let (sched, _, source) = scheduler(PlannerInput::new(now()));
+    let sched = Arc::new(sched);
+    let (stop, rx) = tokio::sync::watch::channel(false);
+    let handle = sched.clone().spawn_until(secs(60.0), rx);
+    (sched, source, stop, handle)
+}
+
+#[tokio::test(start_paused = true)]
+async fn p1_1_a_storm_of_nudges_runs_at_most_two_passes() {
+    let t0 = tokio::time::Instant::now();
+    let (sched, source, stop, handle) = running();
+    // The first tick's pass, then quiet until 30 s.
+    tokio::time::sleep_until(t0 + secs(30.0)).await;
+    assert_eq!(source.starts.lock().len(), 1);
+    // 100 nudges within one second.
+    for _ in 0..100 {
+        sched.nudge();
+        tokio::time::sleep(secs(0.01)).await;
+    }
+    tokio::time::sleep_until(t0 + secs(55.0)).await;
+    let starts: Vec<tokio::time::Instant> = source.starts.lock()[1..].to_vec();
+    assert!(
+        (1..=2).contains(&starts.len()),
+        "{:?}",
+        starts.iter().map(|s| *s - t0).collect::<Vec<_>>()
+    );
+    if let [a, b] = starts[..] {
+        assert!(b - a >= secs(15.0), "{:?}", b - a);
+    }
+    stop.send(true).unwrap();
+    handle.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn p1_1_a_nudge_inside_the_gap_is_deferred_to_its_end() {
+    let t0 = tokio::time::Instant::now();
+    let (sched, source, stop, handle) = running();
+    tokio::time::sleep_until(t0 + secs(5.0)).await;
+    let first = source.starts.lock().clone();
+    assert_eq!(first.len(), 1);
+    sched.nudge();
+    tokio::time::sleep_until(t0 + secs(40.0)).await;
+    let starts = source.starts.lock().clone();
+    assert_eq!(
+        starts.len(),
+        2,
+        "{:?}",
+        starts.iter().map(|s| *s - t0).collect::<Vec<_>>()
+    );
+    let gap = starts[1] - starts[0];
+    assert!(gap >= secs(15.0) && gap <= secs(16.0), "{gap:?}");
+    stop.send(true).unwrap();
+    handle.await.unwrap();
+}
+
 // ---------------------------------------------------------------- harness
 
 struct Source {
     input: Mutex<PlannerInput>,
+    /// When each pass asked for its input (the pass starts).
+    starts: Mutex<Vec<tokio::time::Instant>>,
 }
 
 #[async_trait]
@@ -578,6 +1009,7 @@ impl PlannerInputSource for Source {
         &self,
         now: DateTime<Utc>,
     ) -> pill_router_core::CoreResult<PlannerInput> {
+        self.starts.lock().push(tokio::time::Instant::now());
         let mut i = self.input.lock().clone();
         i.now = now;
         Ok(i)
@@ -586,6 +1018,8 @@ impl PlannerInputSource for Source {
 
 struct Redeemer {
     calls: Mutex<Vec<String>>,
+    /// Grant ids the provider turns down.
+    reject: Mutex<Vec<String>>,
 }
 
 impl Redeemer {
@@ -603,6 +1037,11 @@ impl GrantRedeemer for Redeemer {
         _request_id: &str,
     ) -> RedeemOutcome {
         self.calls.lock().push(grant.id.clone());
+        if self.reject.lock().contains(&grant.id) {
+            return RedeemOutcome::Rejected {
+                reason: "not allowed".into(),
+            };
+        }
         RedeemOutcome::Redeemed {
             detail: "ok".into(),
         }
@@ -610,15 +1049,27 @@ impl GrantRedeemer for Redeemer {
 }
 
 fn scheduler(i: PlannerInput) -> (AutoConsumeScheduler, Arc<Redeemer>, Arc<Source>) {
+    scheduler_on(i, Database::open_in_memory().unwrap())
+}
+
+/// [`scheduler`] on the ledger `db`: as after a restart, when `db` is one
+/// an earlier scheduler used.
+fn scheduler_on(
+    i: PlannerInput,
+    db: Database,
+) -> (AutoConsumeScheduler, Arc<Redeemer>, Arc<Source>) {
     let source = Arc::new(Source {
         input: Mutex::new(i),
+        starts: Mutex::new(Vec::new()),
     });
     let mock = Arc::new(Redeemer {
         calls: Mutex::new(Vec::new()),
+        reject: Mutex::new(Vec::new()),
     });
     let exec = Arc::new(
-        RedemptionExecutor::new(Database::open_in_memory().unwrap())
-            .with_redeemer(CC, mock.clone()),
+        RedemptionExecutor::new(db)
+            .with_redeemer(CC, mock.clone())
+            .with_redeemer(CX, mock.clone()),
     );
     (
         AutoConsumeScheduler::new(source.clone(), exec, None),

@@ -2254,6 +2254,8 @@ fn a_grant_an_hour_before_its_natural_reset_is_not_wasted() {
 
 #[test]
 fn a_nearly_empty_fable_lane_is_not_spent() {
+    // Half of a 1% Fable lane handed back leaves the week at 99.5%: the
+    // account still could not serve, so the reset helps nothing.
     let i = fable_fleet(&[("a", 1.0, 120)], 6.0, 4.0);
     let plan = plan(&i);
     let r = rec(&plan, "a:launch-fable");
@@ -2266,6 +2268,29 @@ fn a_nearly_empty_fable_lane_is_not_spent() {
         "{}",
         r.reason
     );
+}
+
+#[test]
+fn a_small_fable_lane_is_spent_only_once_nothing_else_can_serve() {
+    // Claude is fully out and the only reset hands back 5% of the week
+    // (half of a 10% Fable lane), under the 8% floor: a sliver beats
+    // nothing, so it goes (P2-1).
+    let i = fable_fleet(&[("a", 10.0, 120)], 6.0, 4.0);
+    let plan = plan(&i);
+    let r = rec(&plan, "a:launch-fable");
+    assert_eq!(r.action, RecommendationAction::SpendNow, "{}", r.reason);
+    // A reset that clears the floor goes first, though the sliver's
+    // account refills later.
+    let i = fable_fleet(&[("a", 10.0, 120), ("b", 60.0, 60)], 6.0, 4.0);
+    let plan = pill_router_planner::plan(&i);
+    assert_eq!(
+        rec(&plan, "b:launch-fable").action,
+        RecommendationAction::SpendNow,
+        "{:?}",
+        plan.recommendations
+    );
+    let r = rec(&plan, "a:launch-fable");
+    assert_ne!(r.scheduled_at, Some(now()), "{r:?}");
 }
 
 #[test]
@@ -2590,7 +2615,7 @@ fn locked_stale_fable(fable_pct: f64) -> PlannerInput {
 #[test]
 fn a_reset_on_a_locked_account_restores_only_what_it_hands_back() {
     use pill_router_planner::simulator::apply_redemption;
-    for (pct, spend) in [(10.0, false), (32.0, true)] {
+    for pct in [10.0, 32.0] {
         let i = locked_stale_fable(pct);
         let (world, _) = build_world(&i);
         let mut acct = world.accounts[0].clone();
@@ -2611,18 +2636,17 @@ fn a_reset_on_a_locked_account_restores_only_what_it_hands_back() {
         let e = redemption_at(&i, "l:launch-fable", 0);
         assert!(e.weekly_usable_usd <= e.weekly_giveback_usd + 1e-6, "{e:?}");
 
-        // A 10% lane (5% of the week) is not worth a reset now, even though
-        // the account is locked and the pool starved; a 32% lane is spent
-        // now. (The 10% one may still go later, once the pool runs out again
-        // with its lane fuller.)
+        // The account is locked and the pool starved, with no other reset:
+        // a 10% lane (5% of the week, under the 8% floor) is spent now as
+        // the only thing that helps (P2-1), and so is a 32% lane.
         let plan = plan(&i);
         let r = rec(&plan, "l:launch-fable");
-        if spend {
-            assert_eq!(r.action, RecommendationAction::SpendNow, "{}", r.reason);
-        } else {
-            assert_ne!(r.scheduled_at, Some(now()), "{}", r.reason);
-            assert_ne!(r.action, RecommendationAction::SpendNow, "{}", r.reason);
-        }
+        assert_eq!(
+            r.action,
+            RecommendationAction::SpendNow,
+            "{pct}%: {}",
+            r.reason
+        );
     }
 }
 

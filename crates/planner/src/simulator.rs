@@ -1125,7 +1125,7 @@ impl World {
                 if !(out_now || short) {
                     break;
                 }
-                let Some(c) = jit::pick(self, policy, accounts, key, h, t, used) else {
+                let Some(c) = jit::pick(self, policy, accounts, key, h, t, used, pool.out()) else {
                     break;
                 };
                 let gi = c.grant_index;

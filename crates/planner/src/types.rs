@@ -63,6 +63,15 @@ pub struct PlannerInput {
     /// set only on the inputs of view paths (overview, forecast, reset
     /// preview), never on the one auto-consume and routing hints plan from.
     pub estimates: Option<TeamEstimates>,
+    /// Grants left out of every just-in-time pick: the provider refused an
+    /// attempt on them, or gave no clear answer, within the last
+    /// [`crate::jit::REFUSED_COOLDOWN_MINUTES`]. The next candidate in the
+    /// pool goes instead.
+    pub refused_grants: BTreeSet<String>,
+    /// Accounts with an automatic reset not yet confirmed by a fresh quota
+    /// poll (or [`crate::jit::RECHECK_FLOOR_SECS`]). A pool any of them
+    /// serves gets no new pick until then; other pools are not held up.
+    pub awaiting_recheck: BTreeSet<String>,
 }
 
 /// A hard lock on one (account, model) pair.
@@ -107,6 +116,8 @@ impl PlannerInput {
             routing_priorities: BTreeMap::new(),
             health_excluded: BTreeSet::new(),
             estimates: None,
+            refused_grants: BTreeSet::new(),
+            awaiting_recheck: BTreeSet::new(),
         }
     }
 
@@ -400,11 +411,27 @@ pub struct ResetPlan {
     pub value: ValueBreakdown,
     pub calibration: Vec<TierCalibration>,
     pub summary: String,
-    /// The grant the executor spends right now under the just-in-time
-    /// policy: one pool ran out (or will within the lead time) and this is
-    /// its pick. At most one per plan; the next waits for a fresh look.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub due_now_grant_id: Option<String>,
+    /// The grants the executor spends right now under the just-in-time
+    /// policy: at most one per pool that ran out (or will within the lead
+    /// time), its first pick. The next in that pool waits for a fresh look.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub due_now: Vec<DuePick>,
+}
+
+impl ResetPlan {
+    /// The grant ids in [`Self::due_now`], in pool order.
+    pub fn due_now_grant_ids(&self) -> Vec<&str> {
+        self.due_now.iter().map(|d| d.grant_id.as_str()).collect()
+    }
+}
+
+/// A grant due now in one pool.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DuePick {
+    /// The pool that ran out: `claude_code`, `claude_code:fable`, ...
+    pub pool: String,
+    pub grant_id: String,
+    pub account_id: String,
 }
 
 #[cfg(test)]

@@ -22,6 +22,7 @@
 
 use chrono::{DateTime, Duration, Utc};
 use std::cmp::Ordering;
+use std::collections::BTreeSet;
 
 use pill_router_core::grants::{EffectiveConsume, GrantScope, ResetPolicyConfig};
 use pill_router_core::provider::SubscriptionProvider;
@@ -46,8 +47,14 @@ pub const MIN_LIFT_USD: f64 = 0.5;
 /// A reset on a weekly-blocked account must give back at least this share
 /// of the account's weekly capacity: one that restores a sliver (a nearly
 /// empty model lane handing back a few percent) would be gone again within
-/// the hour, and the grant is worth more on another account later.
+/// the hour, and the grant is worth more on another account later. The
+/// floor gives way only when a pool has fully run out and no candidate
+/// clears it: a sliver then beats nothing.
 pub const MIN_LIFT_WEEK_SHARE: f64 = 0.08;
+
+/// A grant the provider refused (or gave no clear answer for) is left out
+/// of every pick for this long, so the next candidate in its pool goes.
+pub const REFUSED_COOLDOWN_MINUTES: i64 = 30;
 
 /// What the just-in-time policy needs beyond the world.
 #[derive(Debug, Clone)]
@@ -59,10 +66,23 @@ pub struct JitPolicy {
     /// Each grant slot's effective mode (`world.grants` order). Held
     /// grants are never spent; auto grants go before suggest-only ones.
     pub modes: Vec<EffectiveConsume>,
+    /// Grant slots left out of every pick (`world.grants` order): the
+    /// provider refused an attempt on the grant, or gave no clear answer,
+    /// within the last [`REFUSED_COOLDOWN_MINUTES`].
+    pub refused: Vec<bool>,
 }
 
 impl JitPolicy {
     pub fn new(world: &World, policy: &ResetPolicyConfig) -> Self {
+        Self::with_refused(world, policy, &BTreeSet::new())
+    }
+
+    /// [`Self::new`], leaving out the grants in `refused` (grant ids).
+    pub fn with_refused(
+        world: &World,
+        policy: &ResetPolicyConfig,
+        refused: &BTreeSet<String>,
+    ) -> Self {
         Self {
             lead_minutes: f64::from(policy.jit_lead_minutes),
             min_refill: Duration::minutes(i64::from(policy.jit_min_refill_minutes)),
@@ -70,6 +90,11 @@ impl JitPolicy {
                 .grants
                 .iter()
                 .map(|g| policy.effective(g.grant.provider, &g.grant.id))
+                .collect(),
+            refused: world
+                .grants
+                .iter()
+                .map(|g| refused.contains(&g.grant.id))
                 .collect(),
         }
     }
@@ -239,15 +264,50 @@ pub fn block(acct: &SimAccount, li: usize, t: DateTime<Utc>) -> Option<Block> {
 pub struct Candidate {
     pub grant_index: usize,
     pub auto: bool,
+    /// An all-model grant serving a scoped pool (e.g. a full Claude reset
+    /// for Fable): it goes after the pool's own scoped grants.
+    pub borrowed: bool,
     pub block: Block,
     /// Serving capacity the redemption gives the pool on its account.
     pub lift_usd: f64,
+    /// It gives back less than [`MIN_LIFT_WEEK_SHARE`] of the account's
+    /// week: picked only when the pool is fully out and nothing clears it.
+    pub under_floor: bool,
+}
+
+/// Why a grant slot is not a candidate in a pool.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Skip {
+    /// Held by the reset policy.
+    Held,
+    /// Already spent in this run (or a later use before the one before it).
+    Spent,
+    /// The provider does not let it be used now; `until` when known.
+    NotUsableNow { until: Option<DateTime<Utc>> },
+    /// It cannot be used before this time.
+    StartsLater(DateTime<Utc>),
+    /// Its account is disabled, resting, broken or needs sign-in.
+    Inactive,
+    /// It does not serve this pool.
+    NotInPool,
+    /// The provider refused it (or gave no clear answer) recently.
+    Refused,
+    /// Its account is not blocked in this pool: it still serves.
+    NotBlocked,
+    /// Its account's block lifts on its own at this time, within
+    /// `jit_min_refill_minutes`: the pool waits for it.
+    RefillsSoon(DateTime<Utc>),
+    /// The provider allows it only once the account is at its limit.
+    NeedsLimit,
+    /// It would not let the account serve the pool again.
+    TooLittle,
 }
 
 /// J3/J4 order: auto grants (the executor spends only those) before
-/// suggestions, weekly blocks before 5h-only ones, the latest natural
-/// refill first, then the most capacity given back, then account and
-/// grant id.
+/// suggestions, a pool's own grants before all-model ones borrowed from the
+/// whole provider, weekly blocks before 5h-only ones, the latest natural
+/// refill first, then the most capacity given back, then account and grant
+/// id.
 pub fn candidate_order(world: &World, a: &Candidate, b: &Candidate) -> Ordering {
     let id = |c: &Candidate| {
         let g = &world.grants[c.grant_index];
@@ -255,21 +315,29 @@ pub fn candidate_order(world: &World, a: &Candidate, b: &Candidate) -> Ordering 
     };
     b.auto
         .cmp(&a.auto)
+        .then(a.borrowed.cmp(&b.borrowed))
         .then(b.block.weekly.cmp(&a.block.weekly))
         .then(b.block.refills_at.cmp(&a.block.refills_at))
         .then(b.lift_usd.total_cmp(&a.lift_usd))
         .then_with(|| id(a).cmp(&id(b)))
 }
 
-/// Whether grant slot `gi` belongs to pool `key`: an all-model grant to
-/// its provider's general demand (or, on Antigravity, to every lane it
-/// clears), a scoped grant to a pool whose lane it clears on its account,
-/// and to the general demand too when it gives its use back to the base
-/// week.
-fn in_pool(world: &World, gi: usize, key: &StreamKey, li: usize) -> bool {
+/// How grant slot `gi` belongs to pool `key` (lane `li` on its account):
+/// `Some(false)` as one of the pool's own grants, `Some(true)` as an
+/// all-model grant borrowed by a scoped pool, `None` not at all.
+///
+/// - An all-model grant serves its provider's general demand. It also
+///   serves a scoped pool whose weekly limit it clears on the account (a
+///   full Claude reset lifts a spent Fable week), after the pool's own
+///   scoped grants. On Antigravity the pools are its lanes, and an
+///   all-model grant serves each lane it clears as its own.
+/// - A scoped grant serves a pool whose weekly limit it clears, and the
+///   general demand too when it hands its model's use back to the base
+///   week.
+fn pool_membership(world: &World, gi: usize, key: &StreamKey, li: usize) -> Option<bool> {
     let g = &world.grants[gi];
     if g.grant.provider != key.provider {
-        return false;
+        return None;
     }
     let acct = &world.accounts[g.account_index];
     let clears_lane = |week_only: bool| {
@@ -277,24 +345,21 @@ fn in_pool(world: &World, gi: usize, key: &StreamKey, li: usize) -> bool {
             .iter()
             .any(|(l, sel)| *l == li && (!week_only || *sel == WindowSel::Week))
     };
+    let antigravity = key.provider == SubscriptionProvider::Antigravity;
     match (&g.grant.scope, &key.scope) {
-        (GrantScope::AllModels, None) => true,
-        // Antigravity pools are its lanes: an all-model grant serves each
-        // lane it clears.
-        (GrantScope::AllModels, Some(_)) => {
-            key.provider == SubscriptionProvider::Antigravity && clears_lane(false)
-        }
-        (GrantScope::Scoped(_), Some(_)) => clears_lane(true),
-        // A scoped grant that hands its model's use back to the base week
-        // lifts a drained base week too.
-        (GrantScope::Scoped(_), None) => g.grant.gives_back_weekly,
+        (GrantScope::AllModels, None) => Some(false),
+        (GrantScope::AllModels, Some(_)) if antigravity => clears_lane(false).then_some(false),
+        (GrantScope::AllModels, Some(_)) => clears_lane(true).then_some(true),
+        (GrantScope::Scoped(_), Some(_)) => clears_lane(true).then_some(false),
+        (GrantScope::Scoped(_), None) => g.grant.gives_back_weekly.then_some(false),
     }
 }
 
 /// Grant slot `gi` as a candidate in pool `key` at hour `h` (`t`), with
 /// `accounts` as they stand; `used` holds the hour each slot was spent.
+/// Otherwise why it is not one.
 #[allow(clippy::too_many_arguments)]
-fn candidate(
+pub fn assess(
     world: &World,
     policy: &JitPolicy,
     accounts: &[SimAccount],
@@ -303,62 +368,83 @@ fn candidate(
     h: usize,
     t: DateTime<Utc>,
     used: &[Option<usize>],
-) -> Option<Candidate> {
+) -> Result<Candidate, Skip> {
     let g = &world.grants[gi];
-    let mode = policy.modes.get(gi).copied()?;
-    if mode == EffectiveConsume::Hold || used[gi].is_some() {
-        return None;
+    let mode = policy.modes.get(gi).copied().ok_or(Skip::Held)?;
+    if mode == EffectiveConsume::Hold {
+        return Err(Skip::Held);
+    }
+    if used[gi].is_some() {
+        return Err(Skip::Spent);
     }
     // A later use only after the one before it, in an earlier hour.
     if g.slot > 0 && !(gi > 0 && used[gi - 1].is_some_and(|p| p < h)) {
-        return None;
+        return Err(Skip::Spent);
     }
-    if !g.grant.redeemable_at(t) || (h == 0 && !g.grant.usable_now) {
-        return None;
+    if !g.grant.redeemable_at(t) {
+        if let Some(s) = g.grant.starts_at.filter(|s| t < *s) {
+            return Err(Skip::StartsLater(s));
+        }
+        return Err(Skip::NotUsableNow {
+            until: g.grant.cooldown_until.filter(|c| t < *c),
+        });
+    }
+    if h == 0 && !g.grant.usable_now {
+        return Err(Skip::NotUsableNow { until: None });
     }
     let acct = &accounts[g.account_index];
     if !acct.active {
-        return None;
+        return Err(Skip::Inactive);
     }
-    let li = acct.lane_for(&key.scope)?;
-    if !in_pool(world, gi, key, li) {
-        return None;
+    let li = acct.lane_for(&key.scope).ok_or(Skip::NotInPool)?;
+    let borrowed = pool_membership(world, gi, key, li).ok_or(Skip::NotInPool)?;
+    if policy.refused.get(gi).copied().unwrap_or(false) {
+        return Err(Skip::Refused);
     }
-    let block = block(acct, li, t)?;
+    let block = block(acct, li, t).ok_or(Skip::NotBlocked)?;
     if block.refills_at - t <= policy.min_refill {
-        return None;
+        return Err(Skip::RefillsSoon(block.refills_at));
     }
     let mut after = acct.clone();
     if !apply_redemption(&mut after, &g.grant, t, h == 0).applied {
-        return None;
+        return Err(if g.grant.requires_limit {
+            Skip::NeedsLimit
+        } else {
+            Skip::NotUsableNow { until: None }
+        });
     }
     // It must let the account serve the pool now, and give back enough: a
     // weekly block is judged by the weekly room it restores (a 5h window
     // caps what it serves this hour, not what it is worth), a 5h block by
     // what the account can serve again.
     if serving_usd(&after, li) < MIN_LIFT_USD {
-        return None;
+        return Err(Skip::TooLittle);
     }
     let lift_usd = if block.weekly {
         week_room(&after, li) - week_room(acct, li)
     } else {
         serving_usd(&after, li) - serving_usd(acct, li)
     };
-    let floor = if block.weekly {
-        MIN_LIFT_USD.max(MIN_LIFT_WEEK_SHARE * acct.cap_7d_usd)
-    } else {
-        MIN_LIFT_USD
-    };
-    (lift_usd >= floor).then_some(Candidate {
+    if lift_usd < MIN_LIFT_USD {
+        return Err(Skip::TooLittle);
+    }
+    let under_floor = block.weekly && lift_usd < MIN_LIFT_WEEK_SHARE * acct.cap_7d_usd;
+    Ok(Candidate {
         grant_index: gi,
         auto: mode == EffectiveConsume::Auto,
+        borrowed,
         block,
         lift_usd,
+        under_floor,
     })
 }
 
 /// The grant slot the policy spends next in pool `key` at hour `h`, if
-/// any (see the module docs).
+/// any (see the module docs). `pool_out`: no account in the pool can
+/// serve. The [`MIN_LIFT_WEEK_SHARE`] floor holds while any candidate
+/// clears it, and always while the pool still serves (the lead time);
+/// once the pool is fully out and none clears it, the best one under it
+/// goes.
 #[allow(clippy::too_many_arguments)]
 pub fn pick(
     world: &World,
@@ -368,9 +454,15 @@ pub fn pick(
     h: usize,
     t: DateTime<Utc>,
     used: &[Option<usize>],
+    pool_out: bool,
 ) -> Option<Candidate> {
-    (0..world.grants.len())
-        .filter_map(|gi| candidate(world, policy, accounts, key, gi, h, t, used))
+    let candidates: Vec<Candidate> = (0..world.grants.len())
+        .filter_map(|gi| assess(world, policy, accounts, key, gi, h, t, used).ok())
+        .collect();
+    let floor_holds = !pool_out || candidates.iter().any(|c| !c.under_floor);
+    candidates
+        .into_iter()
+        .filter(|c| !(floor_holds && c.under_floor))
         .min_by(|a, b| candidate_order(world, a, b))
 }
 

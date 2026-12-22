@@ -11,8 +11,8 @@
 //!
 //! [`plan_run`] simulates the policy hour by hour from the live state, so
 //! the recommendations, runway and forecast show what the executor will
-//! do; the executor spends the plan's [`ResetPlan::due_now_grant_id`], the
-//! policy's pick right now, and nothing else.
+//! do; the executor spends the plan's [`ResetPlan::due_now`], the
+//! policy's pick right now in each pool that ran out, and nothing else.
 //!
 //! Each redemption is reported against the do-nothing baseline:
 //!
@@ -47,7 +47,7 @@ use crate::calibration::{
 use crate::capacity::in_antigravity_lane;
 use crate::demand::{DemandProfile, StreamKey, quota_observed_rates_with_history};
 use crate::forecast::{antigravity_lane_streams, group_series};
-use crate::jit::{self, JitPolicy, JitRedemption};
+use crate::jit::{self, JitPolicy, JitRedemption, Skip};
 use crate::model_locks::{model_lockouts, plan_excluded_accounts, with_model_lockouts};
 use crate::simulator::{
     ProviderSeries, Schedule, SimAccount, SimResult, Window, World, attach_grants,
@@ -377,7 +377,7 @@ pub fn plan_run(input: &PlannerInput) -> PlanRun {
     let obj = Objective::new(&world, &baseline, &input.config);
     let baseline_ms = ms(t);
     let t = Instant::now();
-    let policy = JitPolicy::new(&world, &input.policy);
+    let policy = JitPolicy::with_refused(&world, &input.policy, &input.refused_grants);
     let (best_sim, redemptions) = world.simulate_jit(&policy, false);
     let mut schedule = world.empty_schedule();
     for r in &redemptions {
@@ -409,8 +409,7 @@ pub fn plan_run(input: &PlannerInput) -> PlanRun {
     let forecast = forecast(&world, &baseline, &best_sim);
     let calibration_out = tier_calibration(input, &calibration);
     let summary = summary(&runway, &recommendations, &value);
-    let due_now_grant_id =
-        due_now(&redemptions, &policy).map(|gi| world.grants[gi].grant.id.clone());
+    let due_now = due_now(&world, &redemptions, &policy, &input.awaiting_recheck);
     tracing::debug!(
         target: "pill_router::timing",
         phase = "plan_run",
@@ -434,7 +433,7 @@ pub fn plan_run(input: &PlannerInput) -> PlanRun {
         value,
         calibration: calibration_out,
         summary,
-        due_now_grant_id,
+        due_now,
     };
     PlanRun {
         plan,
@@ -446,20 +445,57 @@ pub fn plan_run(input: &PlannerInput) -> PlanRun {
     }
 }
 
-/// The grant slot the executor spends right now: the policy's first pick
-/// at hour 0 in a pool that is out (or within the lead time), when it is an
-/// auto grant. One per trigger: the next waits for the pool to be checked
-/// again once this one is confirmed.
-fn due_now(redemptions: &[JitRedemption], policy: &JitPolicy) -> Option<usize> {
-    redemptions
-        .iter()
-        .filter(|r| {
-            r.hour == 0
-                && r.out_now
-                && policy.modes.get(r.grant_index) == Some(&EffectiveConsume::Auto)
+/// The grants the executor spends right now: in each pool that is out
+/// (or within the lead time) at hour 0, the policy's first pick, when it is
+/// an auto grant. One per pool per trigger: the next in that pool waits
+/// until the pool is looked at again once this one is confirmed. A pool
+/// that an account in `awaiting_recheck` serves gets none yet: that
+/// account's last reset may already have refilled it. Pools on other
+/// accounts (another provider) are never held up.
+fn due_now(
+    world: &World,
+    redemptions: &[JitRedemption],
+    policy: &JitPolicy,
+    awaiting_recheck: &BTreeSet<String>,
+) -> Vec<DuePick> {
+    let waits = |pool: &StreamKey| {
+        world.accounts.iter().any(|a| {
+            a.provider == pool.provider
+                && awaiting_recheck.contains(&a.id)
+                && a.lane_for(&pool.scope).is_some()
         })
-        .min_by_key(|r| r.order)
-        .map(|r| r.grant_index)
+    };
+    let mut firsts: Vec<&JitRedemption> = redemptions
+        .iter()
+        .filter(|r| r.hour == 0 && r.out_now)
+        .collect();
+    firsts.sort_by_key(|r| r.order);
+    let mut out: Vec<DuePick> = Vec::new();
+    let mut seen: Vec<&StreamKey> = Vec::new();
+    for r in firsts {
+        if seen.contains(&&r.pool) {
+            continue;
+        }
+        seen.push(&r.pool);
+        if policy.modes.get(r.grant_index) != Some(&EffectiveConsume::Auto) || waits(&r.pool) {
+            continue;
+        }
+        let g = &world.grants[r.grant_index];
+        out.push(DuePick {
+            pool: pool_id(&r.pool),
+            grant_id: g.grant.id.clone(),
+            account_id: world.accounts[g.account_index].id.clone(),
+        });
+    }
+    out
+}
+
+/// A pool's stable id: `claude_code`, `claude_code:fable`.
+fn pool_id(key: &StreamKey) -> String {
+    match &key.scope {
+        None => key.provider.as_str().to_string(),
+        Some(s) => format!("{}:{s}", key.provider.as_str()),
+    }
 }
 
 /// Calibration of every plan tier `input` has accounts on (5h, then 7d).
@@ -784,37 +820,29 @@ fn wait_reason(
         .filter(|e| *e <= world.t(world.hours))
         .map(|e| format!(" If it is never needed it lapses unused {}.", fmt_t(e)))
         .unwrap_or_default();
-    // The pool is out right now, but this account's block lifts on its own
-    // soon: the pool waits for it.
+    // A pool this grant serves is out right now (or within the lead time),
+    // yet it is not spent: say why, in the policy's own terms. Its own pool
+    // first, then the others it can serve: the general demand for a scoped
+    // grant that hands its use back to the week, scoped pools for an
+    // all-model grant.
     if let Some(start) = trace.and_then(|tr| tr.first()) {
-        let state = &start[ai];
-        let lanes = jit::pool_lanes(start, &key);
-        if let Some(li) = state.lane_for(&key.scope)
-            && jit::pool_state(world, start, &lanes, &key, now).out_within(policy.lead_minutes)
-        {
-            let covered = redemptions
-                .iter()
-                .filter(|r| r.hour == 0 && r.pool == key && r.out_now)
-                .min_by_key(|r| r.order)
-                .map(|r| &world.accounts[world.grants[r.grant_index].account_index].id);
-            match (jit::block(state, li, now), covered) {
-                (Some(b), _) if b.refills_at - now <= policy.min_refill => {
-                    return format!(
-                        "Not used: `{}` refills on its own at {}.",
-                        acct.id,
-                        fmt_t(b.refills_at)
-                    );
-                }
-                (_, Some(other)) => {
-                    return format!("Not needed now: the reset on `{other}` covers {pool}.");
-                }
-                (Some(_), None) => {
-                    return format!(
-                        "Not used: {pool} is out, but resetting `{}` would give back too little to be worth a reset.",
-                        acct.id
-                    );
-                }
-                (None, None) => {}
+        let mut keys = vec![key.clone()];
+        keys.extend(
+            world
+                .demand
+                .streams
+                .keys()
+                .filter(|k| k.provider == g.provider && **k != key)
+                .filter(|k| match (&g.scope, &k.scope) {
+                    (GrantScope::AllModels, Some(_)) => true,
+                    (GrantScope::Scoped(_), None) => g.gives_back_weekly,
+                    _ => false,
+                })
+                .cloned(),
+        );
+        for key in &keys {
+            if let Some(why) = out_now_reason(world, policy, start, key, gi, now, redemptions) {
+                return why;
             }
         }
     }
@@ -831,6 +859,74 @@ fn wait_reason(
     format!(
         "Waits until {pool} runs out, then resets the account that refills last; the forecast does not need this one.{lapses}"
     )
+}
+
+/// Why grant slot `gi` is not spent now in pool `key`, when that pool is
+/// out (or within the lead time) at the start (`start`, at `now`).
+fn out_now_reason(
+    world: &World,
+    policy: &JitPolicy,
+    start: &[SimAccount],
+    key: &StreamKey,
+    gi: usize,
+    now: DateTime<Utc>,
+    redemptions: &[JitRedemption],
+) -> Option<String> {
+    let acct = &start[world.grants[gi].account_index];
+    acct.lane_for(&key.scope)?;
+    let lanes = jit::pool_lanes(start, key);
+    if !jit::pool_state(world, start, &lanes, key, now).out_within(policy.lead_minutes) {
+        return None;
+    }
+    let pool = pool_name(key);
+    let covered = redemptions
+        .iter()
+        .filter(|r| r.hour == 0 && r.pool == *key && r.out_now)
+        .min_by_key(|r| r.order)
+        .map(|r| &world.accounts[world.grants[r.grant_index].account_index].id);
+    let used = vec![None; world.grants.len()];
+    let too_little = || {
+        format!(
+            "Not used: {pool} is out, but resetting `{}` would give back too little to be worth a reset.",
+            acct.id
+        )
+    };
+    match jit::assess(world, policy, start, key, gi, 0, now, &used) {
+        Err(Skip::RefillsSoon(at)) => Some(format!(
+            "Not used: `{}` refills on its own at {}.",
+            acct.id,
+            fmt_t(at)
+        )),
+        Err(Skip::NotUsableNow { until: Some(at) }) => Some(format!(
+            "Not used: {pool} is out, but this reset cannot be used until {}.",
+            fmt_t(at)
+        )),
+        Err(Skip::NotUsableNow { until: None }) => Some(format!(
+            "Not used: {pool} is out, but the provider does not let this reset be used right now."
+        )),
+        Err(Skip::StartsLater(at)) => Some(format!(
+            "Not used: {pool} is out, but this reset only starts {}.",
+            fmt_t(at)
+        )),
+        Err(Skip::NeedsLimit) => Some(format!(
+            "Not used: {pool} is out, but the provider allows this reset only once `{}` is at its limit.",
+            acct.id
+        )),
+        Err(Skip::Refused) => Some(format!(
+            "Not used: the provider turned this reset down in the last {} minutes, so another one is tried first.",
+            jit::REFUSED_COOLDOWN_MINUTES
+        )),
+        Err(Skip::TooLittle) => Some(too_little()),
+        Ok(c) if c.under_floor && covered.is_none() => Some(too_little()),
+        Ok(_) | Err(Skip::NotBlocked) => covered.map(|other| {
+            if *other == acct.id {
+                format!("Not needed now: another reset on `{other}` covers {pool}.")
+            } else {
+                format!("Not needed now: the reset on `{other}` covers {pool}.")
+            }
+        }),
+        Err(Skip::Held | Skip::Spent | Skip::Inactive | Skip::NotInPool) => None,
+    }
 }
 
 fn routing_hints(

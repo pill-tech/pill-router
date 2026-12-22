@@ -13,8 +13,8 @@
 //! - concurrent calls for one grant are serialized by a per-grant async mutex,
 //!   so two triggers racing on the same grant produce exactly one upstream call.
 
-use chrono::{DateTime, Utc};
-use std::collections::HashMap;
+use chrono::{DateTime, Duration, Utc};
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use pill_router_core::account_health::HealthBoard;
@@ -30,6 +30,7 @@ use pill_router_core::provider::SubscriptionProvider;
 use pill_router_core::routing::PriorityBoard;
 use pill_router_core::storage::{Database, RedemptionClaim, RedemptionRecord, RedemptionStatus};
 
+use crate::jit::{RECHECK_FLOOR_SECS, REFUSED_COOLDOWN_MINUTES};
 use crate::optimizer::auto_due;
 use crate::types::ResetPlan;
 
@@ -313,11 +314,11 @@ impl RedemptionExecutor {
             .ok_or_else(|| CoreError::NotFound(format!("redemption {request_id}")))
     }
 
-    /// Spend the plan's just-in-time pick
-    /// ([`ResetPlan::due_now_grant_id`]) when it still resolves to `Auto`
-    /// under the live policy: at most one grant per pass, so the pool is
-    /// looked at again before another is spent. Suggest-only and held
-    /// grants are never spent here.
+    /// Spend the plan's just-in-time picks ([`ResetPlan::due_now`]), each
+    /// when it still resolves to `Auto` under the live policy: at most one
+    /// grant per pool per pass, so the pool is looked at again before
+    /// another is spent in it. Suggest-only and held grants are never spent
+    /// here.
     pub async fn execute_due(
         &self,
         plan: &ResetPlan,
@@ -327,37 +328,86 @@ impl RedemptionExecutor {
         now: DateTime<Utc>,
     ) -> Vec<RedemptionRecord> {
         let mut out = Vec::new();
-        let Some(rec) = plan
-            .due_now_grant_id
-            .as_deref()
-            .and_then(|id| plan.recommendations.iter().find(|r| r.grant_id == id))
-        else {
-            return out;
-        };
-        // Re-resolve against the live policy: a pause after planning wins.
-        let mut rec = rec.clone();
-        rec.effective_mode = policy.effective(rec.provider, &rec.grant_id);
-        if !auto_due(&rec, now) {
-            return out;
-        }
-        let (Some(account), Some(grant)) = (
-            accounts.iter().find(|a| a.id == rec.account_id),
-            grants.iter().find(|g| g.id == rec.grant_id),
-        ) else {
-            return out;
-        };
-        // Disabled or resting: its quota is not to be used, so a reset
-        // spent on it now would be wasted.
-        if !account.enabled || self.resting(&account.id) {
-            return out;
-        }
-        match self.redeem(account, grant, "auto").await {
-            Ok(r) => out.push(r),
-            Err(e) => tracing::warn!(grant = %grant.id, error = %e, "auto redemption failed"),
+        for due in &plan.due_now {
+            let Some(rec) = plan
+                .recommendations
+                .iter()
+                .find(|r| r.grant_id == due.grant_id)
+            else {
+                continue;
+            };
+            // Re-resolve against the live policy: a pause after planning wins.
+            let mut rec = rec.clone();
+            rec.effective_mode = policy.effective(rec.provider, &rec.grant_id);
+            if !auto_due(&rec, now) {
+                continue;
+            }
+            let (Some(account), Some(grant)) = (
+                accounts.iter().find(|a| a.id == rec.account_id),
+                grants.iter().find(|g| g.id == rec.grant_id),
+            ) else {
+                continue;
+            };
+            // Disabled or resting: its quota is not to be used, so a reset
+            // spent on it now would be wasted.
+            if !account.enabled || self.resting(&account.id) {
+                continue;
+            }
+            match self.redeem(account, grant, "auto").await {
+                Ok(r) => out.push(r),
+                Err(e) => tracing::warn!(grant = %grant.id, error = %e, "auto redemption failed"),
+            }
         }
         out
     }
 }
+
+/// How long ago `at` (a ledger time, wall clock) was.
+fn age(at: DateTime<Utc>) -> Duration {
+    (Utc::now() - at).max(Duration::zero())
+}
+
+/// Grants with a `rejected` or `ambiguous` attempt in the last
+/// [`REFUSED_COOLDOWN_MINUTES`]: the just-in-time pick leaves them out
+/// ([`crate::types::PlannerInput::refused_grants`]), so one grant the
+/// provider keeps turning down never holds up the rest of its pool.
+pub fn recently_refused_grants(db: &Database) -> CoreResult<BTreeSet<String>> {
+    let window = Duration::minutes(REFUSED_COOLDOWN_MINUTES);
+    Ok(db
+        .list_redemptions(RECENT_REDEMPTIONS)?
+        .into_iter()
+        .filter(|r| {
+            matches!(
+                r.status,
+                RedemptionStatus::Rejected | RedemptionStatus::Ambiguous
+            ) && age(r.updated_at) < window
+        })
+        .map(|r| r.grant_id)
+        .collect())
+}
+
+/// Automatic redemptions that went through (or may have) in the last
+/// [`RECHECK_FLOOR_SECS`]: account id and how long ago, newest per
+/// account. The scheduler seeds its re-check gate from them at startup.
+pub fn recent_auto_redemptions(db: &Database) -> CoreResult<Vec<(String, Duration)>> {
+    let floor = Duration::seconds(RECHECK_FLOOR_SECS);
+    let mut out: Vec<(String, Duration)> = Vec::new();
+    for r in db.list_redemptions(RECENT_REDEMPTIONS)? {
+        let a = age(r.updated_at);
+        if r.trigger != "auto" || r.status == RedemptionStatus::Rejected || a >= floor {
+            continue;
+        }
+        match out.iter_mut().find(|(id, _)| *id == r.account_id) {
+            Some(e) => e.1 = e.1.min(a),
+            None => out.push((r.account_id, a)),
+        }
+    }
+    Ok(out)
+}
+
+/// How many of the newest ledger rows the look-backs above read: far more
+/// than are written in their windows.
+const RECENT_REDEMPTIONS: usize = 512;
 
 #[cfg(test)]
 mod tests {

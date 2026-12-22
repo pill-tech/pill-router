@@ -643,7 +643,10 @@ pub struct PlannerConfig {
     pub beam_width: usize,
     /// Value of one recovered working hour (USD) in the objective.
     pub value_per_hour_usd: f64,
-    /// Paid API spillover (USD) per day tolerated before a shortfall rescue triggers.
+    /// Paid API spillover (USD) per provider-day that still counts as
+    /// working hours kept in the value report (the work went on, on the
+    /// fallback). It no longer gates a reset: resets are spent just in time
+    /// when a pool runs out, paid fallback or not.
     pub fallback_threshold_usd: f64,
     pub interval_secs: u64,
 }

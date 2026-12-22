@@ -201,6 +201,9 @@ impl ControlPlane {
         // Broken accounts health excludes serve nothing either; capacity
         // counts them on their own.
         input.health_excluded = self.health.excluded_until(input.now).into_keys().collect();
+        // A reset the provider just turned down is left out for a while, so
+        // the forecast shows the next one in its pool going instead.
+        input.refused_grants = pill_router_planner::recently_refused_grants(&self.db)?;
         Ok(input)
     }
 
