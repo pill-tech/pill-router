@@ -262,8 +262,7 @@ fn guard_g3_function_tool_calls_are_unmarked() {
     // `parse_args` as before.
     let empty = with_calls(json!([{"id": "c1", "function": {"name": "f", "arguments": ""}}]));
     assert_unmarked(&empty);
-    assert_eq!(calls(&empty).len(), 1);
-    assert_eq!(calls(&empty)[0].0, "f");
+    assert_eq!(calls(&empty), [("f".to_string(), json!({}))], "{empty}");
     for tc in [Value::Null, json!([])] {
         assert_unmarked(&json!({"model": "m", "messages": [
             {"role": "user", "content": "q"},

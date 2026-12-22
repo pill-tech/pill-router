@@ -210,6 +210,15 @@ pub fn responses_only_ok(cfg: &RouterConfig, key: &str, media: &MediaShape) -> b
 ///   passthrough Anthropic API provider get it verbatim; every other
 ///   family (an ACP harness too) drops it as any foreign reasoning, the
 ///   family-bound rule.
+/// - A chat client's signed or encrypted reasoning
+///   ([`crate::dialect::has_pinned_chat_reasoning`]): the same rule on the
+///   chat wire. Every target but a chat API provider that rebuilds the
+///   body (`inline_remote_images`, not [`passes_through`]): the chat
+///   rebuild drops all thinking, so the upstream would get the turn
+///   without the reasoning it needs. A passthrough chat API provider gets
+///   it verbatim; every other family (Codex HTTP OAuth and a rebuilding
+///   Responses provider included: a translation, for this client) drops it
+///   as any foreign reasoning.
 ///
 /// Plan time ([`can_carry`]) and attempt time (the engine's safety net)
 /// both read this one rule; the Claude Code terse-429 harness fallback
@@ -223,7 +232,10 @@ pub(crate) fn reasoning_ids_ok(
     if !media.reasoning_ids {
         return true;
     }
-    if client == ApiDialect::AnthropicMessages {
+    if matches!(
+        client,
+        ApiDialect::AnthropicMessages | ApiDialect::OpenaiChat
+    ) {
         return !key
             .strip_prefix("api:")
             .and_then(|id| cfg.api_provider(id))
@@ -248,7 +260,8 @@ pub(crate) fn reasoning_ids_ok(
 /// same-dialect passthrough (ruling W2-R2); file ids only per
 /// [`file_ids_ok`]; a stored prompt or conversation state only per
 /// [`responses_only_ok`]; reasoning pinned by `id` (a Responses item by
-/// `id`, or an Anthropic `redacted_thinking`) only per
+/// `id`, an Anthropic `redacted_thinking`, or a chat client's signed or
+/// encrypted reasoning) only per
 /// [`reasoning_ids_ok`]; tool definitions with no canonical form
 /// ([`MediaShape::wire_tools`]) only on the client's wire ([`same_wire`]). Plan-time skips, `may_serve`, the `Retry-After`
 /// logic, the 400 and the capabilities all read this one rule.
@@ -280,9 +293,10 @@ pub fn can_carry(
 /// form ([`MediaShape::wire_tools`]), and every kind verified for the harness
 /// transport and allowed by the capabilities it advertised (unknown caps:
 /// none beyond text and images). Reasoning pinned by `id` (a Responses
-/// item by `id`, or an Anthropic `redacted_thinking`,
-/// [`MediaShape::reasoning_ids`]) never stops it: the harness gets it as
-/// thinking, or drops it (`redacted_thinking`), like any translation.
+/// item by `id`, an Anthropic `redacted_thinking`, or a chat client's
+/// signed or encrypted reasoning, [`MediaShape::reasoning_ids`]) never
+/// stops it: the harness gets it as thinking, or drops it (a
+/// `redacted_thinking`, a chat payload), like any translation.
 pub(crate) fn harness_can_take(
     cfg: &RouterConfig,
     caps: Option<&PromptCapsBoard>,
@@ -390,8 +404,9 @@ pub(crate) fn wire_items_and_tools_noun(client: ApiDialect) -> &'static str {
 }
 
 /// Whether some target of `keys` refuses the request's reasoning pinned
-/// by `id` (a Responses item by `id`, or an Anthropic
-/// `redacted_thinking`: [`MediaShape::reasoning_ids`], per
+/// by `id` (a Responses item by `id`, an Anthropic `redacted_thinking`,
+/// or a chat client's signed or encrypted reasoning:
+/// [`MediaShape::reasoning_ids`], per
 /// [`reasoning_ids_ok`]): only
 /// then do the 400 and the 503 name it as the conversation state it points
 /// at. Where every target takes it, it is not what stops the request.
@@ -484,7 +499,8 @@ pub(crate) fn unsupported_modality_response(
 /// stored prompt or conversation state (whose keeper is out of service). A
 /// stored prompt or conversation state no target keeps
 /// ([`responses_only_ok`]; reasoning pinned by `id`, a Responses item by
-/// `id` or an Anthropic `redacted_thinking`, counts as conversation state
+/// `id`, an Anthropic `redacted_thinking` or chat signed reasoning,
+/// counts as conversation state
 /// when some target refuses it,
 /// [`reasoning_ids_refused`]) is named before any kind, and so are they
 /// with no media kind at all. Content with no canonical form
@@ -506,8 +522,8 @@ pub(crate) fn uncarried(
     media: &MediaShape,
 ) -> Uncarried {
     let keys: Vec<_> = keys.into_iter().collect();
-    // Reasoning pinned by `id` (a Responses item by `id`, or an Anthropic
-    // `redacted_thinking`) is named as the conversation state it points
+    // Reasoning pinned by `id` (a Responses item by `id`, an Anthropic
+    // `redacted_thinking`, or chat signed reasoning) is named as the conversation state it points
     // at only when some target refuses it ([`reasoning_ids_ok`]);
     // else it is not what the route cannot take.
     let named = MediaShape {
@@ -664,6 +680,12 @@ transforms = { inline_remote_images = true }
 id = "chat"
 dialect = "openai_chat"
 base_url = "http://127.0.0.1:9"
+
+[[api_providers]]
+id = "chat-inline"
+dialect = "openai_chat"
+base_url = "http://127.0.0.1:9"
+transforms = { inline_remote_images = true }
 
 [[api_providers]]
 id = "resp"
@@ -1134,6 +1156,58 @@ target = { kind = "api_provider_pool", providers = ["anth", "anth-inline", "chat
         ));
         assert_eq!(
             uncarried(&cfg, None, "m", a, ["api:anth-inline"], &ri),
+            Uncarried::ResponsesOnly("conversation state")
+        );
+    }
+
+    /// Default-deny follow-ups 4 (F7): a chat client's signed or encrypted
+    /// reasoning (the same [`MediaShape::reasoning_ids`] bit) is refused
+    /// only by a chat API provider that rebuilds the body
+    /// (`inline_remote_images`): that rebuild drops all thinking. A
+    /// passthrough chat provider gets it verbatim; every other target
+    /// (Codex HTTP OAuth and a rebuilding Responses provider included: a
+    /// translation, for this client) drops it as foreign reasoning.
+    #[test]
+    fn chat_pinned_reasoning_is_refused_by_a_chat_rebuild_only() {
+        let cfg = RouterConfig::parse(CFG).unwrap();
+        let c = ApiDialect::OpenaiChat;
+        let ri = MediaShape {
+            reasoning_ids: true,
+            ..MediaShape::default()
+        };
+        for key in [
+            "api:chat",
+            "api:anth",
+            "api:resp",
+            "api:resp-inline",
+            "acct:cx-oauth",
+            "acct:cc-oauth",
+            "acct:cc-acp",
+            "acct:ag",
+        ] {
+            assert!(reasoning_ids_ok(&cfg, c, key, &ri), "{key}");
+        }
+        assert!(!reasoning_ids_ok(&cfg, c, "api:chat-inline", &ri));
+        assert!(reasoning_ids_ok(
+            &cfg,
+            c,
+            "api:chat-inline",
+            &MediaShape::default()
+        ));
+        assert!(reasoning_ids_refused(
+            &cfg,
+            c,
+            ["api:chat", "api:chat-inline"],
+            &ri
+        ));
+        assert!(!reasoning_ids_refused(
+            &cfg,
+            c,
+            ["api:chat", "api:resp-inline", "acct:cx-oauth"],
+            &ri
+        ));
+        assert_eq!(
+            uncarried(&cfg, None, "m", c, ["api:chat-inline"], &ri),
             Uncarried::ResponsesOnly("conversation state")
         );
     }

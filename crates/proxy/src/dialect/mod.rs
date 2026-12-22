@@ -505,8 +505,10 @@ pub struct MediaShape {
     /// Responses API provider only: [`Self::passthrough_only`], and
     /// [`Self::state`] too.
     pub state_items: bool,
-    /// Set by a Responses reasoning item by `id`, or by an Anthropic
-    /// client's non-empty `redacted_thinking` ([`is_redacted_reasoning`]).
+    /// Set by a Responses reasoning item by `id`, by an Anthropic
+    /// client's non-empty `redacted_thinking` ([`is_redacted_reasoning`]),
+    /// or by a chat client's signed or encrypted reasoning
+    /// ([`has_pinned_chat_reasoning`]).
     ///
     /// - Responses: a `reasoning` input item by `id` with no
     ///   `encrypted_content` ([`is_reasoning_by_id`]; the router's own
@@ -522,6 +524,16 @@ pub struct MediaShape {
     ///   needs. Claude Code HTTP OAuth and a passthrough Anthropic API
     ///   provider get it verbatim, and every other family (an ACP harness
     ///   too) drops it as any foreign reasoning.
+    /// - chat: a `user` or `assistant` message's `reasoning_details` entry
+    ///   with a non-empty `data` or `signature`, a `thinking_blocks`
+    ///   `thinking` with a non-empty `signature` or `redacted_thinking`
+    ///   with a non-empty `data`, or a non-empty `reasoning_opaque`
+    ///   ([`has_pinned_chat_reasoning`]). The parse reads the text beside
+    ///   it, never the payload, so only a chat API provider that rebuilds
+    ///   the body (`inline_remote_images`) cannot take it: its rebuild
+    ///   drops all thinking. A passthrough chat API provider gets it
+    ///   verbatim, and every other family (an ACP harness too) drops it as
+    ///   any foreign reasoning.
     ///
     /// Not conversation state, unless some target of the route refuses it
     /// ([`crate::media::reasoning_ids_ok`],
@@ -568,7 +580,18 @@ pub struct MediaShape {
     ///   is neither an array nor null, and a `tool_calls` entry that is not
     ///   a function call ([`is_uncanonical_chat_tool_call`]); in a
     ///   `system`, `developer` or `tool` message, a `reasoning_content` or
-    ///   `reasoning` with words, and a `tool_calls` other than null or `[]`.
+    ///   `reasoning` with words, and a `tool_calls` other than null or `[]`;
+    ///   in a `user` or `assistant` message, structured reasoning the parse
+    ///   cannot read ([`is_uncanonical_chat_reasoning`]: a
+    ///   `reasoning_details` or `thinking_blocks` that is not an array or
+    ///   null, an entry that is not an object or whose `type` is off its
+    ///   allow-list, an entry's non-string `text`, `summary`, `data`,
+    ///   `signature` or `thinking`, a non-string `reasoning_text` or
+    ///   `reasoning_opaque`); in a `system`, `developer` or `tool` message, a
+    ///   `reasoning_details` or `thinking_blocks` other than null or `[]`,
+    ///   and a `reasoning_text` or `reasoning_opaque` with words; a
+    ///   message-level `refusal` that is not a string or null on an
+    ///   `assistant`, and one with words on any other role.
     /// - Anthropic: blocks of a message's content, of a `tool_result`'s
     ///   content or of the `system` with none
     ///   ([`is_uncanonical_anthropic_part`]: server tool, MCP, code
@@ -636,7 +659,8 @@ pub type MediaScan = MediaShape;
 impl MediaShape {
     /// Whether the request carries any media at all (a file id, an opaque
     /// part, a stored prompt, conversation state, reasoning pinned by `id`
-    /// (a Responses item by `id`, or an Anthropic `redacted_thinking`), an
+    /// (a Responses item by `id`, an Anthropic `redacted_thinking`, or a
+    /// chat client's signed or encrypted reasoning), an
     /// input item or content part with no canonical form or a tool
     /// definition with none counts).
     pub fn is_empty(&self) -> bool {
@@ -712,10 +736,16 @@ pub fn media_kinds(client: ApiDialect, body: &Value) -> MediaSet {
 ///   `function_call`, a text part with a non-string `text`,
 ///   [`has_unread_text`], a `user` or `assistant` `reasoning_content` or
 ///   `reasoning` that is not a string or null, `tool_calls` that is not an
-///   array or null, or `tool_calls` entry off
-///   [`is_uncanonical_chat_tool_call`]'s allow-list, and a `system`,
-///   `developer` or `tool` message's `reasoning_content` or `reasoning`
-///   with words or `tool_calls` other than null or `[]`); a `tools` entry off
+///   array or null, or a `tool_calls` entry off
+///   [`is_uncanonical_chat_tool_call`]'s allow-list, structured reasoning
+///   off [`is_uncanonical_chat_reasoning`]'s, and an assistant `refusal`
+///   that is not a string or null, and a `system`, `developer` or `tool`
+///   message's `reasoning_content`, `reasoning`, `reasoning_text` or
+///   `reasoning_opaque` with words, `tool_calls`, `reasoning_details` or
+///   `thinking_blocks` other than null or `[]`, and any other role's
+///   `refusal` with words; a `user` or `assistant` message's signed or
+///   encrypted reasoning, [`has_pinned_chat_reasoning`], marks
+///   [`MediaShape::reasoning_ids`]); a `tools` entry off
 ///   [`is_uncanonical_chat_tool`]'s allow-list, a `tool_choice` off
 ///   [`is_uncanonical_chat_tool_choice`]'s, a `tools` that is neither an
 ///   array nor null, a legacy `functions` other than null or `[]`, a
@@ -845,6 +875,16 @@ pub fn scan_media(client: ApiDialect, body: &Value) -> MediaShape {
                         has_words(m.get("reasoning_content")) || has_words(m.get("reasoning"));
                     s.wire_items |=
                         tool_calls.is_some_and(|t| t.as_array().is_none_or(|a| !a.is_empty()));
+                    // Nor any structured reasoning (`reasoning_details`,
+                    // `thinking_blocks` other than null or `[]`, a
+                    // `reasoning_text` or `reasoning_opaque` with words), nor
+                    // a `refusal` with words.
+                    s.wire_items |= ["reasoning_details", "thinking_blocks"]
+                        .into_iter()
+                        .any(|k| is_non_empty_list(m.get(k)))
+                        || has_words(m.get("reasoning_text"))
+                        || has_words(m.get("reasoning_opaque"))
+                        || has_words(m.get("refusal"));
                     ChatContent::Flattened
                 } else {
                     // `user`, `assistant`, and any role read as `user`.
@@ -859,6 +899,19 @@ pub fn scan_media(client: ApiDialect, body: &Value) -> MediaShape {
                     // or as an empty-named call.
                     s.wire_items |= tool_calls.is_some_and(|t| !t.is_array())
                         || arr(tool_calls).any(is_uncanonical_chat_tool_call);
+                    // Structured reasoning: its text is read, a signed or
+                    // encrypted payload is pinned, and a shape the parse
+                    // cannot read would be lost.
+                    s.wire_items |= is_uncanonical_chat_reasoning(m);
+                    s.reasoning_ids |= has_pinned_chat_reasoning(m);
+                    // The parser reads a message-level `refusal` on an
+                    // assistant only, as a string; on any other role it
+                    // is never read.
+                    s.wire_items |= if role == Some("assistant") {
+                        has_unread_source(m, "refusal")
+                    } else {
+                        has_words(m.get("refusal"))
+                    };
                     ChatContent::Message
                 };
                 for part in arr(m.get("content")) {
@@ -1555,6 +1608,77 @@ pub(crate) fn is_uncanonical_chat_tool_call(tc: &Value) -> bool {
                 && f.get("arguments")
                     .is_none_or(|a| a.is_null() || a.is_string())
         }))
+}
+
+/// Whether `v` is present and neither null nor `[]` (any other value, an
+/// object or a string too, counts).
+fn is_non_empty_list(v: Option<&Value>) -> bool {
+    v.is_some_and(|v| !(v.is_null() || v.as_array().is_some_and(Vec::is_empty)))
+}
+
+/// Whether a chat `user` / `assistant` message `m` (or one with a missing or
+/// non-string role) holds structured reasoning the parse cannot read: a
+/// default-deny allow-list, as [`is_uncanonical_chat_tool_call`]. The parse
+/// reads the text of `reasoning_text`, of `reasoning_details` entries
+/// (`text`, else `summary`) and of `thinking_blocks` entries of type
+/// `thinking`; [`has_pinned_chat_reasoning`] pins their signed or encrypted
+/// payloads. Every other shape is one:
+///
+/// - a `reasoning_details` or `thinking_blocks` that is present and not an
+///   array, or an entry of either that is not an object;
+/// - a `reasoning_details` entry whose `type` is not `reasoning.text`,
+///   `reasoning.summary` or `reasoning.encrypted` (missing, null and
+///   non-string count), or whose `text`, `summary`, `data` or `signature`
+///   is present, not null and not a string ([`has_unread_source`]);
+/// - a `thinking_blocks` entry whose `type` is not `thinking` or
+///   `redacted_thinking`, or whose `thinking`, `signature` or `data` is
+///   present, not null and not a string;
+/// - a `reasoning_text` or `reasoning_opaque` that is present, not null and
+///   not a string.
+///
+/// Entry metadata (`id`, `index`, `format`) is neither read nor marked.
+/// [`scan_media`] marks [`MediaShape::wire_items`] by it for a chat client.
+pub(crate) fn is_uncanonical_chat_reasoning(m: &Value) -> bool {
+    let unread = |key: &str, types: &[&str], fields: &[&str]| {
+        let list = m.get(key).filter(|v| !v.is_null());
+        list.is_some_and(|v| !v.is_array())
+            || arr(list).any(|e| {
+                !e.is_object()
+                    || str_at(e, "type").is_none_or(|t| !types.contains(&t))
+                    || fields.iter().any(|f| has_unread_source(e, f))
+            })
+    };
+    unread(
+        "reasoning_details",
+        &["reasoning.text", "reasoning.summary", "reasoning.encrypted"],
+        &["text", "summary", "data", "signature"],
+    ) || unread(
+        "thinking_blocks",
+        &["thinking", "redacted_thinking"],
+        &["thinking", "signature", "data"],
+    ) || has_unread_source(m, "reasoning_text")
+        || has_unread_source(m, "reasoning_opaque")
+}
+
+/// Whether a chat `user` / `assistant` message `m` (or one with a missing
+/// or non-string role) holds reasoning the parse has no form for, a signed
+/// or encrypted payload, which marks [`MediaShape::reasoning_ids`] as an
+/// Anthropic `redacted_thinking` does ([`is_redacted_reasoning`]): a
+/// `reasoning_details` entry with a non-empty string `data` or `signature`
+/// (a Gemini `format` too: its thought signature is what a same-wire
+/// upstream needs), a `thinking_blocks` entry of type `thinking` with a
+/// non-empty string `signature` or a `redacted_thinking` with a non-empty
+/// string `data`, or a non-empty string `reasoning_opaque`. The parse reads
+/// the text beside it, never the payload (a chat request's thinking is
+/// never signed). Its target rule is [`crate::media::reasoning_ids_ok`].
+pub(crate) fn has_pinned_chat_reasoning(m: &Value) -> bool {
+    let filled = |e: &Value, k: &str| str_at(e, k).is_some_and(|v| !v.is_empty());
+    arr(m.get("reasoning_details")).any(|e| filled(e, "data") || filled(e, "signature"))
+        || arr(m.get("thinking_blocks")).any(|b| {
+            (str_at(b, "type") == Some("thinking") && filled(b, "signature"))
+                || is_redacted_reasoning(b)
+        })
+        || filled(m, "reasoning_opaque")
 }
 
 /// Whether a chat request's `tool_choice` has no canonical form: a
