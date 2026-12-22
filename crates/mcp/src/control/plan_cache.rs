@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Instant;
 
-use pill_router_planner::{MAX_HORIZON_HOURS, PlanRun, PlannerInput, plan_run};
+use pill_router_planner::{MAX_HORIZON_HOURS, PlanRun, PlannerInput, clamp_horizon_days, plan_run};
 
 use super::planning::ms;
 use super::{ControlError, ControlPlane};
@@ -32,9 +32,6 @@ pub const PLAN_CACHE_SECS: i64 = 30;
 
 /// Most passes kept at once (one per [`PlanKey`]).
 pub const PLAN_CACHE_MAX_SLOTS: usize = 8;
-
-/// Longest `horizon_days` override `planner_input` takes.
-const MAX_HORIZON_DAYS: u32 = 30;
 
 /// What a cached pass was planned from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -63,13 +60,13 @@ impl PlanKey {
         horizon_hours: None,
     };
 
-    /// The same pass under one key: `days` clamped to `1..=30` as
-    /// `planner_input` clamps it, `horizon_hours` to `1..=720` as the
-    /// planner does.
+    /// The same pass under one key: `days` clamped with
+    /// [`clamp_horizon_days`] as `planner_input` clamps it, `horizon_hours`
+    /// to `1..=`[`MAX_HORIZON_HOURS`] as the planner does.
     pub fn normalized(self) -> PlanKey {
         PlanKey {
             view: self.view,
-            days: self.days.map(|d| d.clamp(1, MAX_HORIZON_DAYS)),
+            days: self.days.map(clamp_horizon_days),
             horizon_hours: self.horizon_hours.map(|h| h.clamp(1, MAX_HORIZON_HOURS)),
         }
     }
@@ -212,6 +209,21 @@ fn copy_err(e: &ControlError) -> ControlError {
     }
 }
 
+/// A pass's result once its blocking task ends. A panicked (or cancelled)
+/// pass is logged here and answered with a fixed message, so its panic
+/// payload never reaches a caller.
+fn pass_outcome(r: Result<Result<CachedPlan, ControlError>, tokio::task::JoinError>) -> PlanResult {
+    match r {
+        Ok(r) => r.map(Arc::new).map_err(Arc::new),
+        Err(e) => {
+            tracing::error!(error = %e, "planner pass failed");
+            Err(Arc::new(ControlError::Internal(
+                "planner pass failed".into(),
+            )))
+        }
+    }
+}
+
 impl ControlPlane {
     /// The shared planner pass for `key` (see the module docs).
     pub async fn cached_plan(&self, key: PlanKey) -> Result<Arc<CachedPlan>, ControlError> {
@@ -228,15 +240,7 @@ impl ControlPlane {
                 // Started now, not on first poll: a caller that goes away
                 // never stops the pass the others wait on.
                 let pass = tokio::task::spawn_blocking(move || owner.compute_plan(key));
-                async move {
-                    match pass.await {
-                        Ok(r) => r.map(Arc::new).map_err(Arc::new),
-                        Err(e) => Err(Arc::new(ControlError::Internal(format!(
-                            "planner pass failed: {e}"
-                        )))),
-                    }
-                }
-                .boxed()
+                async move { pass_outcome(pass.await) }.boxed()
             },
         );
         let out = plan.clone().await;
@@ -304,6 +308,23 @@ mod tests {
 
     fn t0() -> DateTime<Utc> {
         "2026-12-21T20:00:00Z".parse().unwrap()
+    }
+
+    /// A panicked pass is a fixed internal error: the panic payload is
+    /// logged, never returned.
+    #[tokio::test]
+    async fn a_panicked_pass_answers_a_fixed_message() {
+        let pass = tokio::task::spawn_blocking(|| -> Result<CachedPlan, ControlError> {
+            panic!("payload that must stay in the log")
+        });
+        let Err(e) = pass_outcome(pass.await) else {
+            panic!("a panicked pass is an error");
+        };
+        assert!(
+            matches!(&*e, ControlError::Internal(m) if m == "planner pass failed"),
+            "{e:?}"
+        );
+        assert!(!e.to_string().contains("payload"), "{e}");
     }
 
     #[test]

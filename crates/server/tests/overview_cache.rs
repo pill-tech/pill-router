@@ -404,8 +404,9 @@ async fn what_if_forecasts_bypass_the_shared_pass() {
     assert_eq!(computes(&h) - base, 3);
 }
 
-/// Horizons past the limits share the clamped pass, and however many
-/// horizons callers ask for, the cache keeps a bounded number of passes.
+/// Horizons past the limits share the clamped pass (30 days and 720 hours
+/// are one horizon, so one pass), and however many horizons callers ask
+/// for, the cache keeps a bounded number of passes.
 #[tokio::test]
 async fn crafted_horizons_never_grow_the_cache() {
     let h = harness().await;
@@ -426,8 +427,8 @@ async fn crafted_horizons_never_grow_the_cache() {
     }
     assert_eq!(
         computes(&h) - base,
-        2,
-        "hours past 720 plan the 720-hour pass"
+        1,
+        "hours past 720 plan the 720-hour pass, the 30-day one"
     );
     for days in 1..=20 {
         send(&h.app, get(&format!("/api/forecast?days={days}"), &[])).await;
@@ -489,4 +490,87 @@ async fn capacity_reads_live_quota_over_the_shared_pass() {
     set_five(0.0);
     assert_eq!(usable(&overview(&h).await), json!(50.0));
     assert_eq!(computes(&h), passes, "the pass is reused");
+}
+
+/// A forecast of the configured horizon reuses the overview's pass, and
+/// any other horizon has one pass of its own, whichever of `days` and
+/// `horizon_hours` names it. This proves the pass is shared; that the body
+/// matches what a pass of its own would plan is proven in the planner
+/// (`explicit_horizon_hours_plans_like_the_configured_horizon` in
+/// `crates/planner/tests/fleet_perf.rs`).
+#[tokio::test]
+async fn the_configured_horizon_forecast_shares_the_overview_pass() {
+    let h = harness().await;
+    seed(&h);
+    let days = h.services.control.config.current().planner.horizon_days;
+    assert_ne!(days, 7, "the plain forecast's 7 days must differ");
+    assert_ne!(days, 3);
+    let hours = days as usize * 24;
+    let base = computes(&h);
+    // Cold: the forecast starts the pass the overview then reads.
+    let first = send(
+        &h.app,
+        get(&format!("/api/forecast?horizon_hours={hours}"), &[]),
+    )
+    .await;
+    assert_eq!(first.status, 200, "{}", first.text);
+    assert!(first.body["what_if"].is_null(), "{}", first.text);
+    assert_eq!(first.body["horizon_hours"], json!(hours), "{}", first.text);
+    overview(&h).await;
+    assert_eq!(computes(&h) - base, 1, "forecast and overview: one pass");
+    for q in [
+        format!("?days={days}"),
+        format!("?days={days}&horizon_hours={hours}"),
+        format!("?days=3&horizon_hours={hours}"),
+    ] {
+        let r = send(&h.app, get(&format!("/api/forecast{q}"), &[])).await;
+        assert_eq!(r.status, 200, "{q}: {}", r.text);
+        assert_eq!(r.text, first.text, "{q}: read from the same pass");
+    }
+    assert_eq!(computes(&h) - base, 1, "every spelling reads the same pass");
+    // Any other horizon keeps its own pass, shared by its spellings: a
+    // plain forecast is 7 days, and `days` is inert next to an explicit
+    // horizon.
+    let plain = send(&h.app, get("/api/forecast", &[])).await;
+    assert_eq!(plain.status, 200, "{}", plain.text);
+    assert_eq!(plain.body["horizon_hours"], json!(7 * 24), "{}", plain.text);
+    assert_eq!(computes(&h) - base, 2, "the plain forecast: its own pass");
+    for q in ["?days=3&horizon_hours=168", "?horizon_hours=168", "?days=7"] {
+        let r = send(&h.app, get(&format!("/api/forecast{q}"), &[])).await;
+        assert_eq!(r.status, 200, "{q}: {}", r.text);
+        assert_eq!(r.text, plain.text, "{q}: read from the same pass");
+    }
+    assert_eq!(computes(&h) - base, 2, "every 168 h spelling: one pass");
+    let other = send(
+        &h.app,
+        get(&format!("/api/forecast?horizon_hours={}", hours - 1), &[]),
+    )
+    .await;
+    assert_eq!(other.status, 200, "{}", other.text);
+    assert_eq!(
+        other.body["horizon_hours"],
+        json!(hours - 1),
+        "{}",
+        other.text
+    );
+    assert_eq!(computes(&h) - base, 3);
+}
+
+/// `days` past the limit: the cache key and the planner input clamp it to
+/// the same planner-wide maximum.
+#[tokio::test]
+async fn cache_key_and_planner_input_clamp_days_alike() {
+    use pill_router_mcp::control::PlanKey;
+    use pill_router_planner::MAX_HORIZON_DAYS;
+    let h = harness().await;
+    let key = PlanKey {
+        view: true,
+        days: Some(45),
+        horizon_hours: None,
+    }
+    .normalized();
+    let input = h.services.control.planner_input(Some(45)).unwrap();
+    assert_eq!(key.days, Some(input.config.horizon_days));
+    assert_eq!(input.config.horizon_days, MAX_HORIZON_DAYS);
+    assert_eq!(MAX_HORIZON_DAYS, 30);
 }
