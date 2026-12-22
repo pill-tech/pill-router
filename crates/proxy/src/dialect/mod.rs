@@ -693,7 +693,8 @@ pub fn media_kinds(client: ApiDialect, body: &Value) -> MediaSet {
 ///
 /// - chat: `image_url`, `input_audio`, `file`, `video_url` (a `tool`,
 ///   `system` or `developer` message's parts are nested; an image in the
-///   latter two marks [`MediaShape::system_images`]; a part type off
+///   latter two marks [`MediaShape::system_images`]; one with a blank or
+///   missing source marks [`MediaShape::opaque`]; a part type off
 ///   [`is_uncanonical_chat_part`]'s allow-list for its message's role, in
 ///   any message, marks [`MediaShape::wire_items`], and so do a `refusal`
 ///   part with a non-blank `text` ([`is_refusal_with_unread_text`]),
@@ -710,7 +711,8 @@ pub fn media_kinds(client: ApiDialect, body: &Value) -> MediaSet {
 /// - responses: `input_image`, `input_file`, `input_audio` (inside a
 ///   `function_call_output`'s `output`, a `system` / `developer` message
 ///   or a non-string `instructions`: nested, and an image in the latter
-///   two marks [`MediaShape::system_images`]; a stored prompt's `prompt.variables`
+///   two marks [`MediaShape::system_images`]; one with a blank or missing
+///   source marks [`MediaShape::opaque`]; a stored prompt's `prompt.variables`
 ///   values, or arrays of them: nested and opaque, and the `prompt` itself
 ///   marks the shape a [`MediaShape::template`]; a `previous_response_id`
 ///   or `conversation` marks it [`MediaShape::state`], and so does an input
@@ -727,8 +729,8 @@ pub fn media_kinds(client: ApiDialect, body: &Value) -> MediaSet {
 ///   `developer`, [`is_canonical_responses_role`])
 /// - anthropic: `image`, `document` (inside a `tool_result` or the
 ///   top-level `system`: nested; an image in the latter marks
-///   [`MediaShape::system_images`], and an image with no `source` anywhere
-///   marks [`MediaShape::opaque`]); a block type off
+///   [`MediaShape::system_images`], and an image with no `source` or a
+///   blank payload, anywhere, marks [`MediaShape::opaque`]); a block type off
 ///   [`is_uncanonical_anthropic_part`]'s allow-list for where it is (a
 ///   message's content, a `tool_result`'s or the `system`) marks
 ///   [`MediaShape::wire_items`], and so do a message `content` that is
@@ -756,9 +758,13 @@ pub fn media_kinds(client: ApiDialect, body: &Value) -> MediaSet {
 /// extension, else as a plain `file`; a file container (chat `file`,
 /// Responses `input_file`) or an Anthropic `document` is never `image`
 /// ([`never_image`]): an image-typed one counts as `file`, and Anthropic
-/// text and content documents are `file` too. File ids are noted by provider; an
-/// Anthropic `content` document, an image given by file id and an
-/// Anthropic `image` with no `source` (anywhere) are opaque.
+/// text and content documents are `file` too. File ids are noted by
+/// provider. The parts [`MediaShape::opaque`] lists are opaque: an
+/// Anthropic `content` document, an image given by file id, and media
+/// whose source the parser reads is blank or missing (an Anthropic
+/// `image` with no `source` or a blank payload, anywhere; a chat
+/// `image_url`, `video_url`, `input_audio` or `file`, and a Responses
+/// `input_image`, `input_file` or `input_audio`, with a blank source).
 /// Any other part (text, tool use, `search_result`, ...) is no media
 /// kind.
 pub fn scan_media(client: ApiDialect, body: &Value) -> MediaShape {

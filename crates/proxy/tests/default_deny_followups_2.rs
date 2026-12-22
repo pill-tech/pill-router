@@ -4,8 +4,8 @@
 //! item's `content` words are read as thinking, and unreadable ones are
 //! passthrough only (P4); the writers drop blank text where a wire
 //! rejects it, never a whole user turn (P5); and the chat parse holds a
-//! tool-result image past a quiet assistant message inside a tool run
-//! (P6). Dialect-level tests on the public API, so they run unchanged
+//! tool-result image past a quiet assistant message, or a message that
+//! adds no part, inside a tool run (P6). Dialect-level tests on the public API, so they run unchanged
 //! against the code before the change: each fails there, but the ones
 //! named guards, which pass on both.
 
@@ -416,6 +416,47 @@ fn guard_chat_user_whitespace_and_lone_empty_text_are_sent() {
     );
 }
 
+/// P5: a chat user turn of a tool result and empty text sends only the
+/// `tool` message, with no `user` message of `""`.
+#[test]
+fn a_chat_user_turn_drops_empty_text_beside_a_tool_result() {
+    let built = build(
+        C,
+        vec![
+            msg(Role::User, vec![text("q")]),
+            msg(Role::Assistant, vec![tool_use("c1")]),
+            msg(Role::User, vec![tool_result("c1"), text("")]),
+        ],
+    );
+    assert_eq!(
+        &sent(&built)[2..],
+        [json!({"role": "tool", "tool_call_id": "c1", "content": "r"})],
+        "{built}"
+    );
+}
+
+/// Guard: whitespace text beside a tool result is still sent, as a
+/// `user` message after the `tool` message.
+#[test]
+fn guard_chat_user_whitespace_beside_a_tool_result_is_sent() {
+    let built = build(
+        C,
+        vec![
+            msg(Role::User, vec![text("q")]),
+            msg(Role::Assistant, vec![tool_use("c1")]),
+            msg(Role::User, vec![tool_result("c1"), text(" ")]),
+        ],
+    );
+    assert_eq!(
+        &sent(&built)[2..],
+        [
+            json!({"role": "tool", "tool_call_id": "c1", "content": "r"}),
+            json!({"role": "user", "content": " "}),
+        ],
+        "{built}"
+    );
+}
+
 /// The block types of the user turns after the first assistant turn of
 /// Anthropic body `built` (Anthropic joins consecutive user turns).
 fn user_types_after_calls(built: &Value) -> Vec<&str> {
@@ -545,14 +586,52 @@ fn a_chat_tool_image_waits_past_an_empty_assistant_message() {
     }
 }
 
-/// P6: an assistant message of only empty text parts or only
-/// `reasoning_content` is held past as well: the image follows the second
+/// P6: a user message that adds no part (`content` of `""`, `null` or
+/// `[]`) between the `tool` messages that answer one turn is transparent
+/// too: the image follows both results, `user[tr c1, tr c2, image]`, and
+/// the Anthropic build joins them into one valid user turn. Before, it
+/// placed the image before the second result.
+#[test]
+fn a_chat_tool_image_waits_past_a_user_message_that_adds_nothing() {
+    for between in [
+        json!({"role": "user", "content": ""}),
+        json!({"role": "user", "content": null}),
+        json!({"role": "user", "content": []}),
+    ] {
+        let body = chat_run(between);
+        let req = parse_request(C, &body).unwrap();
+        assert_eq!(req.messages.len(), 3, "{body}");
+        assert_eq!(
+            shape_after_calls(&req),
+            ["user:tr_c1", "user:tr_c2", "user:image"],
+            "{body}"
+        );
+        let built = build_request(A, &req, "up").unwrap();
+        let roles: Vec<&str> = sent(&built)
+            .iter()
+            .map(|m| m["role"].as_str().unwrap())
+            .collect();
+        assert_eq!(roles, ["user", "assistant", "user"], "{built}");
+        assert_eq!(
+            user_types_after_calls(&built),
+            ["tool_result", "tool_result", "image"],
+            "{built}"
+        );
+    }
+}
+
+/// P6: an assistant message of only empty text parts, of only
+/// whitespace text, or of only `reasoning_content` is held past as well: the image follows the second
 /// result.
 #[test]
 fn a_chat_tool_image_waits_past_a_quiet_assistant_message() {
     for (between, quiet) in [
         (
             json!({"role": "assistant", "content": [{"type": "text", "text": ""}]}),
+            "assistant:text",
+        ),
+        (
+            json!({"role": "assistant", "content": " "}),
             "assistant:text",
         ),
         (

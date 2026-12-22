@@ -21,9 +21,9 @@
 //! wire must keep it and never break a tool turn.
 //!
 //! A chat client's messages are swept the same way ([`CTok`]): tool
-//! calls, `tool` messages, text, and assistant messages that add only
-//! thinking or blank text, or nothing, with each `tool` message in turn
-//! holding an `image_url`.
+//! calls, `tool` messages, text, assistant messages that add only
+//! thinking or blank text, or nothing, and user messages that add
+//! nothing, with each `tool` message in turn holding an `image_url`.
 //!
 //! - Anthropic: after merging consecutive same-role messages (the server
 //!   does), every assistant `tool_use` is answered by `tool_result` blocks
@@ -766,6 +766,10 @@ enum CTok {
     /// An assistant message of only whitespace text, which the Anthropic
     /// writer drops (the chat and Gemini writers send it).
     ABlank,
+    /// A user message with `content: ""`, which adds no part.
+    UEmpty,
+    /// A user message with `content: null`, which adds no part.
+    UNull,
 }
 
 /// The full chat alphabet.
@@ -780,6 +784,8 @@ const C_ALPHABET: &[CTok] = &[
     CTok::AReasoning,
     CTok::System,
     CTok::ABlank,
+    CTok::UEmpty,
+    CTok::UNull,
 ];
 
 /// The committed test's chat alphabet: the spec's tokens.
@@ -793,6 +799,8 @@ const C_COMMITTED: &[CTok] = &[
     CTok::ANull,
     CTok::AReasoning,
     CTok::System,
+    CTok::UEmpty,
+    CTok::UNull,
 ];
 
 /// The chat messages for `seq`, with the `tool` message at `image_at`
@@ -825,6 +833,8 @@ fn chat_messages(seq: &[CTok], image_at: Option<usize>) -> Vec<Value> {
                 }
                 CTok::System => json!({"role": "system", "content": "s"}),
                 CTok::ABlank => json!({"role": "assistant", "content": " "}),
+                CTok::UEmpty => json!({"role": "user", "content": ""}),
+                CTok::UNull => json!({"role": "user", "content": null}),
             }
         })
         .collect()
@@ -934,7 +944,8 @@ fn chat_sweep(alphabet: &[CTok], max_len: usize) -> Counts {
 /// image was placed before every assistant message, so one with empty or
 /// null content between the `tool` messages answering one turn (which
 /// adds no part) left it inside the run (`user[tr c1, image, tr c2]`), and
-/// one of only thinking, which the Anthropic writer drops, did the same.
+/// one of only thinking, which the Anthropic writer drops, did the same,
+/// as did a user message that adds no part (`content` of `""` or `null`).
 #[test]
 fn a_chat_tool_image_never_breaks_a_tool_turn() {
     let c = chat_sweep(C_COMMITTED, 5);

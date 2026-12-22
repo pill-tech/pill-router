@@ -51,6 +51,13 @@ enum Msg {
 }
 
 impl Msg {
+    /// A message of any role that adds no part (a user `content` of `""`,
+    /// `null` or `[]`, say): transparent to the held tool images, as a
+    /// `system` / `developer` message is.
+    fn adds_nothing(&self) -> bool {
+        matches!(self, Msg::Turn(_, parts) if parts.is_empty())
+    }
+
     /// An assistant message that adds only thinking or blank text, or
     /// nothing (no tool calls, refusal words or media).
     fn quiet(&self) -> bool {
@@ -80,11 +87,11 @@ pub fn parse_request(body: &Value) -> Result<CanonicalRequest, String> {
     // messages ends and placed after it, in source order, in the same user
     // turn (with parallel calls, N images follow N results, and that order
     // is the only link from an image to its call). A `system` /
-    // `developer` message adds no part and never places them. Nor does a
-    // quiet assistant message (one that adds only thinking or blank text,
+    // `developer` message, or any message that adds no part, never places
+    // them. Nor does a quiet assistant message (one that adds only thinking or blank text,
     // or nothing: no tool calls, refusal or media) whose next message
-    // adding a part (past `system` / `developer` messages and further
-    // quiet ones) is a `tool` message: most writers drop that thinking,
+    // adding a part (past `system` / `developer` messages, ones that add
+    // no part and further quiet ones) is a `tool` message: most writers drop that thinking,
     // and the Anthropic writer drops that blank text (chat and Gemini drop
     // empty text), joining the results around it into one turn, as the
     // Anthropic and Responses parses hold them. Pass 1 parses each message
@@ -208,14 +215,14 @@ pub fn parse_request(body: &Value) -> Result<CanonicalRequest, String> {
         });
     }
     // Per message, whether the next message from it on that adds a part,
-    // past `system` / `developer` and quiet ones, is a `tool` message (one
-    // backward pass, so the lookahead stays linear).
+    // past `system` / `developer`, partless and quiet ones, is a `tool`
+    // message (one backward pass, so the lookahead stays linear).
     let mut run_goes_on = vec![false; parsed.len()];
     let mut next = false;
     for (i, m) in parsed.iter().enumerate().rev() {
         match m {
             Msg::System(_) => {}
-            m if m.quiet() => {}
+            m if m.adds_nothing() || m.quiet() => {}
             Msg::Tool(..) => next = true,
             Msg::Turn(..) => next = false,
         }
@@ -230,6 +237,8 @@ pub fn parse_request(body: &Value) -> Result<CanonicalRequest, String> {
                 push_part(&mut messages, Role::User, result);
                 held.extend(images);
             }
+            // Adds nothing, so places nothing.
+            Msg::Turn(_, parts) if parts.is_empty() => {}
             Msg::Turn(r, parts) => {
                 if !holds {
                     for p in held.drain(..) {
