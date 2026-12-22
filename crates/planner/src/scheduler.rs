@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration as StdDuration;
 
 use pill_router_core::config::AccountConfig;
-use pill_router_core::error::CoreResult;
+use pill_router_core::error::{CoreError, CoreResult};
 use pill_router_core::grants::BankedGrant;
 use pill_router_core::routing::HintBoard;
 use pill_router_core::storage::RedemptionRecord;
@@ -24,6 +24,18 @@ use crate::types::{PlannerInput, ResetPlan};
 #[async_trait]
 pub trait PlannerInputSource: Send + Sync {
     async fn planner_input(&self, now: DateTime<Utc>) -> CoreResult<PlannerInput>;
+}
+
+/// Run [`plan`] on the blocking pool, never on an async worker: a pass
+/// takes seconds on a large fleet. Hands `input` back with the plan; a
+/// panicked pass is an internal error (`Io`), never a panic here.
+async fn plan_blocking(input: PlannerInput) -> CoreResult<(PlannerInput, ResetPlan)> {
+    tokio::task::spawn_blocking(move || {
+        let p = plan(&input);
+        (input, p)
+    })
+    .await
+    .map_err(|e| CoreError::Io(std::io::Error::other(format!("planner pass failed: {e}"))))
 }
 
 /// Result of one scheduler pass.
@@ -186,7 +198,8 @@ impl AutoConsumeScheduler {
     /// Plan without spending anything (for previews and `resets_plan`).
     pub async fn preview(&self, now: DateTime<Utc>) -> CoreResult<ResetPlan> {
         let input = self.prepared_input(now).await?;
-        Ok(plan(&input))
+        let (_, p) = plan_blocking(input).await?;
+        Ok(p)
     }
 
     async fn prepared_input(&self, now: DateTime<Utc>) -> CoreResult<PlannerInput> {
@@ -200,7 +213,7 @@ impl AutoConsumeScheduler {
     pub async fn run_once(&self, now: DateTime<Utc>) -> CoreResult<SchedulerRun> {
         let _flight = self.run_lock.lock().await;
         let input = self.prepared_input(now).await?;
-        let p = plan(&input);
+        let (input, p) = plan_blocking(input).await?;
         if let Some(h) = &self.hints {
             h.publish(p.routing_hints.clone());
         }

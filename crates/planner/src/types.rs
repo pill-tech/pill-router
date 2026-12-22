@@ -75,8 +75,8 @@ pub struct ModelLock {
     pub plan_excluded: bool,
 }
 
-/// Longest simulated horizon, in hours (30 days).
-pub const MAX_HORIZON_HOURS: usize = 720;
+/// Longest simulated horizon, in hours ([`crate::demand::MAX_HORIZON_DAYS`]).
+pub const MAX_HORIZON_HOURS: usize = crate::demand::MAX_HORIZON_DAYS as usize * 24;
 
 impl PlannerInput {
     /// The horizon this input simulates, in hours.

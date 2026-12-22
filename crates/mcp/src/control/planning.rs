@@ -168,7 +168,7 @@ impl ControlPlane {
         input.policy = cfg.reset_policy.clone();
         input.config = cfg.planner.clone();
         if let Some(d) = horizon_days {
-            input.config.horizon_days = d.clamp(1, 30);
+            input.config.horizon_days = pill_router_planner::clamp_horizon_days(d);
         }
         // Explicit and discovered routes (M8). A discovered subscription
         // route never carries an API tier (subscription wins), so a model a

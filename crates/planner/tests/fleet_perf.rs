@@ -238,6 +238,39 @@ fn edge_fleet_planner_output_matches_the_golden_fingerprint() {
     check_golden("fleet_edge.fnv", edge_shape(), edge);
 }
 
+/// An explicit `horizon_hours` overrides `horizon_days`: a pass planned
+/// for the configured horizon (the control plane's view pass) and one
+/// planned with another `horizon_days` but the same `horizon_hours` (the
+/// forecast's legacy `days`) give the same plan and forecast, so the
+/// control plane serves such a forecast from the view pass.
+#[test]
+fn explicit_horizon_hours_plans_like_the_configured_horizon() {
+    for (shape, tweak) in [(small(), plain as Tweak), (edge_shape(), edge as Tweak)] {
+        let configured = calibrated(shape, tweak, 14);
+        let mut explicit = calibrated(shape, tweak, 7);
+        explicit.horizon_hours = Some(14 * 24);
+        let (a, b) = (plan_run(&configured), plan_run(&explicit));
+        assert_eq!(
+            serde_json::to_string(&a.plan).unwrap(),
+            serde_json::to_string(&b.plan).unwrap(),
+            "plan differs"
+        );
+        let opts = ForecastOptions::default();
+        assert_eq!(
+            serde_json::to_string(&build_detailed_forecast_from_run(
+                &configured,
+                &a,
+                &[],
+                &opts
+            ))
+            .unwrap(),
+            serde_json::to_string(&build_detailed_forecast_from_run(&explicit, &b, &[], &opts))
+                .unwrap(),
+            "forecast differs"
+        );
+    }
+}
+
 /// The edge fleet takes the paths it is there for (so its golden covers
 /// them): a live rescue in the dry Codex pool, a grant with later uses,
 /// and every policy.

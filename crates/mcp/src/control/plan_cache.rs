@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Instant;
 
-use pill_router_planner::{MAX_HORIZON_HOURS, PlanRun, PlannerInput, plan_run};
+use pill_router_planner::{MAX_HORIZON_HOURS, PlanRun, PlannerInput, clamp_horizon_days, plan_run};
 
 use super::planning::ms;
 use super::{ControlError, ControlPlane};
@@ -32,9 +32,6 @@ pub const PLAN_CACHE_SECS: i64 = 30;
 
 /// Most passes kept at once (one per [`PlanKey`]).
 pub const PLAN_CACHE_MAX_SLOTS: usize = 8;
-
-/// Longest `horizon_days` override `planner_input` takes.
-const MAX_HORIZON_DAYS: u32 = 30;
 
 /// What a cached pass was planned from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -63,13 +60,13 @@ impl PlanKey {
         horizon_hours: None,
     };
 
-    /// The same pass under one key: `days` clamped to `1..=30` as
-    /// `planner_input` clamps it, `horizon_hours` to `1..=720` as the
-    /// planner does.
+    /// The same pass under one key: `days` clamped with
+    /// [`clamp_horizon_days`] as `planner_input` clamps it, `horizon_hours`
+    /// to `1..=`[`MAX_HORIZON_HOURS`] as the planner does.
     pub fn normalized(self) -> PlanKey {
         PlanKey {
             view: self.view,
-            days: self.days.map(|d| d.clamp(1, MAX_HORIZON_DAYS)),
+            days: self.days.map(clamp_horizon_days),
             horizon_hours: self.horizon_hours.map(|h| h.clamp(1, MAX_HORIZON_HOURS)),
         }
     }

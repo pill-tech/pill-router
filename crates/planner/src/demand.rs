@@ -37,6 +37,7 @@ pub const WEIGHT_24H: f64 = 0.6;
 pub const WEIGHT_7D: f64 = 0.4;
 /// Distinct non-zero hours needed before an hour-of-day shape is trusted.
 pub const MIN_SHAPE_HOURS: usize = 24;
+/// Longest planning horizon, in days: the one clamp every caller uses.
 pub const MAX_HORIZON_DAYS: u32 = 30;
 /// Recorded value explaining at least this share of what a window's used
 /// share is worth means the router meters that account; below it, the
@@ -108,6 +109,7 @@ pub struct DemandProfile {
     pub streams: BTreeMap<StreamKey, StreamDemand>,
 }
 
+/// `days` clamped to `1..=`[`MAX_HORIZON_DAYS`].
 pub fn clamp_horizon_days(days: u32) -> u32 {
     days.clamp(1, MAX_HORIZON_DAYS)
 }

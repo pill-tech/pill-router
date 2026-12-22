@@ -23,7 +23,8 @@ use pill_router_core::usage::{UsageRollup, UsageTotals, floor_hour};
 use pill_router_planner::{
     AccountCapacity, AccountState, ApiProviderSpend, Calibration, FamilyShares, ForecastOptions,
     ModelLock, PlannerInput, PoolCapacitySnapshot, RunwaySummary, build_detailed_forecast,
-    build_detailed_forecast_from_run, compute_capacity_with_demand, provider_name,
+    build_detailed_forecast_from_run, clamp_horizon_days, compute_capacity_with_demand,
+    provider_name,
 };
 
 use pill_router_proxy::SkipReason;
@@ -964,13 +965,20 @@ impl ControlPlane {
             build_detailed_forecast(&input, &spend, &opts)
         } else {
             // `planner_input` clamps a `days` override the same way.
-            let input_days = days.map_or(self.config.current().planner.horizon_days, |d| {
-                d.clamp(1, 30)
-            });
-            let key = PlanKey {
-                view: true,
-                days,
-                horizon_hours: Some(horizon(input_days)),
+            let configured = self.config.current().planner.horizon_days;
+            let hours = horizon(clamp_horizon_days(days.unwrap_or(configured)));
+            // The planner plans `hours` whatever `days` says (an explicit
+            // horizon overrides it), so the configured horizon is the
+            // overview's pass: the forecast and the overview share one
+            // cold pass, with the same body.
+            let key = if hours == clamp_horizon_days(configured) as usize * 24 {
+                PlanKey::VIEW
+            } else {
+                PlanKey {
+                    view: true,
+                    days,
+                    horizon_hours: Some(hours),
+                }
             };
             let cached = self.cached_plan(key).await?;
             let t = std::time::Instant::now();

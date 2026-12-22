@@ -28,8 +28,9 @@ pub use capacity::{
     compute_capacity_with_demand, compute_capacity_with_priorities, in_antigravity_lane,
 };
 pub use demand::{
-    DemandProfile, FamilyShares, MAX_DEMAND_MULTIPLIER, MIN_DEMAND_MULTIPLIER, StreamKey,
-    observed_burn_usd_per_hour, quota_observed_rates, quota_observed_rates_with_history,
+    DemandProfile, FamilyShares, MAX_DEMAND_MULTIPLIER, MAX_HORIZON_DAYS, MIN_DEMAND_MULTIPLIER,
+    StreamKey, clamp_horizon_days, observed_burn_usd_per_hour, quota_observed_rates,
+    quota_observed_rates_with_history,
 };
 pub use executor::RedemptionExecutor;
 pub use forecast::{
