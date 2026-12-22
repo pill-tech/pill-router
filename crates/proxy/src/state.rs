@@ -11,6 +11,7 @@ use pill_router_core::routing::{
     LockKind, ModelPoolRouter, PlannedTierKind, QuotaLock, RoutePlan,
     TRANSIENT_ESCALATION_THRESHOLD, account_key,
 };
+use pill_router_core::shutdown::ShutdownFlag;
 use pill_router_core::signatures::ThoughtSignatureStore;
 use pill_router_core::usage::{ErrorEvent, ErrorProvenance, UsageLedger};
 use pill_router_core::{ConfigStore, CredentialRefresher, Database, SharedClock, Vault};
@@ -565,6 +566,9 @@ pub struct ProxyInner {
     pub rate_limits: RateLimitApplier,
     pub inflight: InFlight,
     pub clock: SharedClock,
+    /// Set once the router tears down in-flight upstream work to exit (see
+    /// [`ShutdownFlag`]): failures are then its own, never the upstream's.
+    pub shutdown: ShutdownFlag,
     /// Pairs whose HTTP OAuth was just refused with a terse 429 (see [`TerseOAuthMemo`]).
     pub terse_oauth_memo: TerseOAuthMemo,
     /// Which Codex account issued each turn-state token (see [`TurnStateMemo`]).
@@ -625,6 +629,9 @@ pub struct ProxyDeps {
     pub fetcher: Option<ImageFetcher>,
     /// Single-flight OAuth refresher for the opt-in HTTP OAuth executors.
     pub refresher: Option<Arc<dyn CredentialRefresher>>,
+    /// The shutdown mark shared with whatever stops in-flight upstream work
+    /// (the harness manager). Defaults to a mark of its own.
+    pub shutdown: Option<ShutdownFlag>,
 }
 
 impl ProxyDeps {
@@ -647,6 +654,7 @@ impl ProxyDeps {
             http: None,
             fetcher: None,
             refresher: None,
+            shutdown: None,
         }
     }
 }
@@ -681,6 +689,7 @@ impl ProxyState {
             rate_limits: RateLimitApplier::new(),
             inflight: InFlight::default(),
             clock: d.clock,
+            shutdown: d.shutdown.unwrap_or_default(),
             terse_oauth_memo: TerseOAuthMemo::default(),
             turn_state_memo: TurnStateMemo::default(),
             effort_clamp_memo: EffortClampMemo::default(),

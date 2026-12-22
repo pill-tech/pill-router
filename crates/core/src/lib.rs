@@ -20,6 +20,7 @@ pub mod provider;
 pub mod quota;
 pub mod routing;
 pub mod secret;
+pub mod shutdown;
 pub mod signatures;
 pub mod storage;
 pub mod team_estimate;

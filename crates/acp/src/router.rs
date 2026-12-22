@@ -38,6 +38,7 @@ use pill_router_core::routing::{
     SessionGuard, SessionKey, SessionKeySource, TRANSIENT_ESCALATION_THRESHOLD, account_key,
     account_model_key, skip_is_harness_rejection,
 };
+use pill_router_core::shutdown::HARNESS_SHUTDOWN_MSG;
 use pill_router_core::usage::{ErrorEvent, ErrorProvenance, UsageRecord};
 use pill_router_core::usage_study::{
     LedgerKind, NewLedgerEntry, SOURCE_DATA_PLANE, quoted_error_field,
@@ -466,12 +467,13 @@ fn note_model_rejected(
 /// that says nothing about the model. A harness that is no longer alive
 /// never answered for the model, whatever the error says.
 fn is_harness_answer(e: &RpcError, child: &AcpChild) -> bool {
-    const LOCAL: [&str; 5] = [
+    const LOCAL: [&str; 6] = [
         "harness did not answer",
         "harness is not running",
         "harness stdin closed",
         "harness dropped the request",
         "harness exited",
+        HARNESS_SHUTDOWN_MSG,
     ];
     child.is_alive() && !LOCAL.iter().any(|p| e.message.starts_with(p))
 }
@@ -1993,6 +1995,11 @@ impl AcpRouter {
         kind: Option<LockKind>,
         client_message: Option<String>,
     ) {
+        // The router's own shutdown cut the call: no lock, no upstream row.
+        if self.harness.shutdown_flag().is_set() {
+            *session.last_error.lock() = Some(Failure::Other(HARNESS_SHUTDOWN_MSG.into()));
+            return;
+        }
         let failure = match kind {
             Some(kind) => {
                 if !session.pinned {
@@ -2302,6 +2309,11 @@ impl AcpRouter {
             let cfg = self.config.current();
             if first_tried.is_none() {
                 first_tried = Some(account.id.clone());
+            }
+            // The router is shutting down: no harness starts, and no other
+            // account is tried in the exiting process.
+            if self.harness.shutdown_flag().is_set() {
+                return Err(AcpError::Harness(HARNESS_SHUTDOWN_MSG.into()));
             }
             let guard = match self.harness.acquire_session_child(&account).await {
                 Ok(g) => g,
