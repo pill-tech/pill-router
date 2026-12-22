@@ -192,12 +192,13 @@ fn f4_unreadable_structured_reasoning_is_passthrough_only() {
             "reasoning_details",
             json!([{"type": "reasoning.encrypted", "data": 5}]),
         ),
-        // OpenRouter's server-tool record has no canonical form: off the
-        // allow-list on purpose, so widening it is a deliberate choice.
+        // OpenRouter's server-tool record has no canonical form, unlike
+        // Anthropic web search, which is translated as text (W1-W3): off
+        // the allow-list on purpose, so widening it is a deliberate choice.
         (
             "reasoning_details",
-            json!([{"type": "reasoning.server_tool_call", "tool_name": "web_search",
-                "arguments": "{}", "result": "r"}]),
+            json!([{"type": "reasoning.server_tool_call",
+                "tool_name": "openrouter:web_search", "arguments": "{}", "result": "r"}]),
         ),
         ("thinking_blocks", json!({})),
         ("thinking_blocks", json!([{"type": "tool_use"}])),
