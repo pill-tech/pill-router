@@ -21,7 +21,6 @@ use pill_router_core::routing::RoutingPriority;
 use pill_router_planner::fixture::{
     FleetShape, fixture_now, fleet, fleet_accounts, fleet_history, fleet_with,
 };
-use pill_router_planner::optimizer::{Objective, beam_search, candidate_hours};
 use pill_router_planner::*;
 
 /// 64-bit FNV-1a: a dependency-free fingerprint of the output bytes.
@@ -199,26 +198,21 @@ fn fingerprint(shape: FleetShape, tweak: Tweak) -> String {
 }
 
 /// Compares (or with `PILL_GOLDEN_WRITE` writes) `tests/golden/{name}`:
-/// searched on one thread and on several, the output is the same. The
-/// thread count is this call's own ([`with_search_threads`]), so tests
-/// running beside it never change it.
+/// planned twice, the output is the same.
 fn check_golden(name: &str, shape: FleetShape, tweak: Tweak) {
     let path = format!("{}/tests/golden/{name}", env!("CARGO_MANIFEST_DIR"));
-    let got = with_search_threads(1, || fingerprint(shape, tweak));
+    let got = fingerprint(shape, tweak);
     if std::env::var_os("PILL_GOLDEN_WRITE").is_some() {
         std::fs::create_dir_all(std::path::Path::new(&path).parent().unwrap()).unwrap();
         std::fs::write(&path, &got).unwrap();
         return;
     }
     let want = std::fs::read_to_string(&path).expect("golden file");
+    assert_eq!(got, want, "planner output changed for fixture {name}");
     assert_eq!(
-        got, want,
-        "planner output changed for fixture {name} (1 thread)"
-    );
-    let got = with_search_threads(4, || fingerprint(shape, tweak));
-    assert_eq!(
-        got, want,
-        "planner output changed for fixture {name} (4 threads)"
+        fingerprint(shape, tweak),
+        want,
+        "planner output for fixture {name} differs between two passes"
     );
 }
 
@@ -351,52 +345,15 @@ fn fleet_planner_phase_timings() {
         let t = Instant::now();
         let baseline = world.simulate(&world.empty_schedule(), true);
         let baseline_ms = ms(t);
+        drop(baseline);
         let t = Instant::now();
         let plain = world.simulate(&world.empty_schedule(), false);
         let plain_ms = ms(t);
         drop(plain);
-        let obj = Objective::new(&world, &baseline, &i.config);
         let t = Instant::now();
-        let candidates: Vec<Vec<usize>> = (0..world.grants.len())
-            .map(|gi| candidate_hours(&world, &baseline, &obj, gi, &i.config))
-            .collect();
-        let candidates_ms = ms(t);
-        let modes: Vec<EffectiveConsume> = world
-            .grants
-            .iter()
-            .map(|g| i.policy.effective(g.grant.provider, &g.grant.id))
-            .collect();
-        let auto: Vec<bool> = modes.iter().map(|m| *m == EffectiveConsume::Auto).collect();
-        let suggest: Vec<bool> = modes
-            .iter()
-            .map(|m| *m == EffectiveConsume::SuggestOnly)
-            .collect();
-        let t = Instant::now();
-        let (auto_best, _) = beam_search(
-            &world,
-            &obj,
-            &candidates,
-            &auto,
-            i.config.beam_width,
-            None,
-            &i.config,
-        );
-        let beam_auto_ms = ms(t);
-        let t = Instant::now();
-        let _ = beam_search(
-            &world,
-            &obj,
-            &candidates,
-            &suggest,
-            i.config.beam_width,
-            Some(auto_best),
-            &i.config,
-        );
-        let beam_suggest_ms = ms(t);
-
-        let t = Instant::now();
-        let _ = with_search_threads(1, || plan_run(&i));
-        let plan_run_1t_ms = ms(t);
+        let policy = JitPolicy::new(&world, &i.policy);
+        let (_, redemptions) = world.simulate_jit(&policy, false);
+        let jit_ms = ms(t);
         let t = Instant::now();
         let run = plan_run(&i);
         let plan_run_ms = ms(t);
@@ -415,14 +372,13 @@ fn fleet_planner_phase_timings() {
             "fleet_timing days={days} accounts={} grants={} usage_rows={} samples={} \
              fixture_ms={fixture_ms:.1} augment_ms={augment_ms:.1} build_world_ms={world_ms:.1} \
              baseline_traced_ms={baseline_ms:.1} simulate_plain_ms={plain_ms:.1} \
-             candidates_ms={candidates_ms:.1} beam_auto_ms={beam_auto_ms:.1} \
-             beam_suggest_ms={beam_suggest_ms:.1} plan_run_1t_ms={plan_run_1t_ms:.1} \
-             plan_run_ms={plan_run_ms:.1} threads={} capacity_ms={capacity_ms:.1}",
+             jit_ms={jit_ms:.1} redemptions={} plan_run_ms={plan_run_ms:.1} \
+             capacity_ms={capacity_ms:.1}",
             i.accounts.len(),
             i.grants.len(),
             i.usage.len(),
             i.calibration_samples.len(),
-            default_search_threads(),
+            redemptions.len(),
         );
     }
 }

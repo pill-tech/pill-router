@@ -96,9 +96,15 @@ max_warm_sessions_per_account = 12
 
 [planner]
 horizon_days = 14
+# Ignored: kept so older config files still load. Resets are spent just
+# in time (see [reset_policy] jit_lead_minutes).
 beam_width = 24
 value_per_hour_usd = 5.0
+# Paid API spill per day (USD) that still counts as working hours kept in
+# the forecast's value report. It no longer holds back a reset.
 fallback_threshold_usd = 1.0
+# Seconds between reset checks, clamped to 30-60. A check also runs after
+# every quota poll and when a pool runs out.
 interval_secs = 300
 
 # Account health: flags accounts that look fine but never (or no longer)
@@ -144,6 +150,12 @@ interval_secs = 300
 # Banked-reset auto-consume is ON by default.
 [reset_policy]
 auto_consume_enabled = true
+# Banked resets are spent just in time: only when a pool has run out (or will
+# within `jit_lead_minutes` at the current burn rate), one at a time, on the
+# blocked account that refills last. An account that refills on its own
+# within `jit_min_refill_minutes` is never reset; the pool waits for it.
+# jit_lead_minutes = 10
+# jit_min_refill_minutes = 60
 # per_provider = { codex = "suggest_only" }
 # per_grant = { "some-grant-id" = "hold" }
 

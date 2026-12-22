@@ -1198,6 +1198,9 @@ fn record_error(
     if let Err(e) = state.ledger.record_error(&ev) {
         tracing::warn!(error = %e, "failed to record error event");
     }
+    if kind == "no_capacity" {
+        state.capacity_miss();
+    }
 }
 
 // ---------------------------------------------------------------- sources

@@ -18,7 +18,7 @@ use pill_router_acp::{
 use pill_router_core::grants::{BankedGrant, GrantStateProbe};
 use pill_router_core::quota::AccountQuota;
 use pill_router_core::routing::{
-    LockKind, ModelPoolRouter, QuotaLock, account_key, account_model_key,
+    LockChange, LockKind, LockObserver, ModelPoolRouter, QuotaLock, account_key, account_model_key,
 };
 use pill_router_core::{
     AccountConfig, ConfigStore, CredentialRefresher, Database, MasterKey, RouterConfig,
@@ -99,6 +99,21 @@ impl PostPollHook for PlanAfterPoll {
     async fn after_poll(&self) {
         if let Err(e) = self.scheduler.run_once(self.clock.now()).await {
             tracing::warn!(error = %e, "planner pass after poll failed");
+        }
+    }
+}
+
+/// Wakes the reset check when a hard quota lock is installed: the pool the
+/// account served may have just run out.
+struct NudgeOnHardLock(std::sync::Weak<AutoConsumeScheduler>);
+
+impl LockObserver for NudgeOnHardLock {
+    fn on_change(&self, change: LockChange<'_>) {
+        if let LockChange::Installed { lock, .. } = change
+            && lock.kind == LockKind::Hard
+            && let Some(s) = self.0.upgrade()
+        {
+            s.nudge();
         }
     }
 }
@@ -486,6 +501,19 @@ pub fn bootstrap(
         calibration,
     ));
     let _ = control.scheduler.set(Arc::downgrade(&scheduler));
+    // Banked resets are spent just in time: a hard quota lock may have just
+    // emptied a pool, and a request turned away for lack of capacity says
+    // one is out. Either wakes the reset check now, not at its next tick.
+    pool.locks()
+        .add_observer(Arc::new(NudgeOnHardLock(Arc::downgrade(&scheduler))));
+    {
+        let scheduler = Arc::downgrade(&scheduler);
+        proxy.set_capacity_miss_hook(Arc::new(move || {
+            if let Some(s) = scheduler.upgrade() {
+                s.nudge();
+            }
+        }));
+    }
     poller.set_hook(Arc::new(PlanAfterPoll {
         scheduler: scheduler.clone(),
         clock: clock.clone(),
@@ -1173,10 +1201,18 @@ impl Background {
         if cfg.pollers.enabled {
             tasks.push(services.catalog_sync.clone().spawn(stop_rx.clone()));
         }
-        tasks.push(services.scheduler.clone().spawn_until(
-            Duration::from_secs(cfg.planner.interval_secs.max(30)),
-            stop_rx.clone(),
-        ));
+        // The just-in-time reset check runs at least every minute (and on
+        // every quota poll, hard lock and capacity miss).
+        tasks.push(
+            services.scheduler.clone().spawn_until(
+                Duration::from_secs(
+                    cfg.planner
+                        .interval_secs
+                        .clamp(30, pill_router_planner::JIT_CHECK_MAX_INTERVAL_SECS),
+                ),
+                stop_rx.clone(),
+            ),
+        );
         // Account health: evaluated every `[health] interval_secs`; automatic
         // probes follow `[health] probe`.
         tasks.push(services.control.health.clone().spawn(stop_rx.clone()));

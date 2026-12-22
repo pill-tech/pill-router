@@ -13,8 +13,8 @@
 //! - concurrent calls for one grant are serialized by a per-grant async mutex,
 //!   so two triggers racing on the same grant produce exactly one upstream call.
 
-use chrono::{DateTime, Utc};
-use std::collections::HashMap;
+use chrono::{DateTime, Duration, Utc};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use pill_router_core::account_health::HealthBoard;
@@ -30,8 +30,9 @@ use pill_router_core::provider::SubscriptionProvider;
 use pill_router_core::routing::PriorityBoard;
 use pill_router_core::storage::{Database, RedemptionClaim, RedemptionRecord, RedemptionStatus};
 
+use crate::jit::{RECHECK_FLOOR_SECS, REFUSED_COOLDOWN_MINUTES, UNCLEAR_HOLD_MAX_SECS};
 use crate::optimizer::auto_due;
-use crate::types::ResetPlan;
+use crate::types::{Refusal, ResetPlan};
 
 pub const RECONCILED_DETAIL: &str = "reconciled from provider state";
 
@@ -114,6 +115,30 @@ impl RedemptionExecutor {
 
     pub fn db(&self) -> &Database {
         &self.db
+    }
+
+    /// Providers whose redeem endpoint is being skipped, and until when
+    /// (it answered "not available"): nothing is sent to them meanwhile.
+    pub fn redeem_cooldowns(
+        &self,
+        now: DateTime<Utc>,
+    ) -> BTreeMap<SubscriptionProvider, DateTime<Utc>> {
+        self.redeemers
+            .iter()
+            .filter_map(|(p, r)| {
+                let left = r.cooling_down()?;
+                Some((
+                    *p,
+                    now + Duration::from_std(left).unwrap_or(Duration::zero()),
+                ))
+            })
+            .collect()
+    }
+
+    fn cooling_down(&self, provider: SubscriptionProvider) -> bool {
+        self.redeemers
+            .get(&provider)
+            .is_some_and(|r| r.cooling_down().is_some())
     }
 
     fn grant_lock(&self, grant_id: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -313,8 +338,11 @@ impl RedemptionExecutor {
             .ok_or_else(|| CoreError::NotFound(format!("redemption {request_id}")))
     }
 
-    /// Execute every recommendation that is due now and resolves to `Auto`.
-    /// Suggest-only and held grants are never spent here.
+    /// Spend the plan's just-in-time picks ([`ResetPlan::due_now`]), each
+    /// when it still resolves to `Auto` under the live policy: at most one
+    /// grant per pool per pass, so the pool is looked at again before
+    /// another is spent in it. Suggest-only and held grants are never spent
+    /// here.
     pub async fn execute_due(
         &self,
         plan: &ResetPlan,
@@ -324,7 +352,14 @@ impl RedemptionExecutor {
         now: DateTime<Utc>,
     ) -> Vec<RedemptionRecord> {
         let mut out = Vec::new();
-        for rec in &plan.recommendations {
+        for due in &plan.due_now {
+            let Some(rec) = plan
+                .recommendations
+                .iter()
+                .find(|r| r.grant_id == due.grant_id)
+            else {
+                continue;
+            };
             // Re-resolve against the live policy: a pause after planning wins.
             let mut rec = rec.clone();
             rec.effective_mode = policy.effective(rec.provider, &rec.grant_id);
@@ -338,8 +373,9 @@ impl RedemptionExecutor {
                 continue;
             };
             // Disabled or resting: its quota is not to be used, so a reset
-            // spent on it now would be wasted.
-            if !account.enabled || self.resting(&account.id) {
+            // spent on it now would be wasted. A provider whose endpoint is
+            // cooling down gets no try (and no refusal logged) until then.
+            if !account.enabled || self.resting(&account.id) || self.cooling_down(grant.provider) {
                 continue;
             }
             match self.redeem(account, grant, "auto").await {
@@ -350,6 +386,82 @@ impl RedemptionExecutor {
         out
     }
 }
+
+/// How long ago `at` (a ledger time, wall clock) was.
+fn age(at: DateTime<Utc>) -> Duration {
+    (Utc::now() - at).max(Duration::zero())
+}
+
+/// A recent reset (automatic or manual) that went through, or may have.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecentSpend {
+    pub account_id: String,
+    /// How long ago the attempt ended (wall clock).
+    pub age: Duration,
+    /// The provider gave no clear answer: it may have gone through.
+    pub unclear: bool,
+}
+
+/// What the redemption ledger holds back right now, read once per pass.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LedgerHolds {
+    /// Grants with a `rejected` or `ambiguous` attempt in the last
+    /// [`REFUSED_COOLDOWN_MINUTES`]: the just-in-time pick leaves them out
+    /// ([`crate::types::PlannerInput::refused_grants`]), so one grant the
+    /// provider keeps turning down never holds up the rest of its pool.
+    pub refused: BTreeMap<String, Refusal>,
+    /// Resets that may still be waiting for their account's re-check, the
+    /// newest per account: a confirmed one from the last
+    /// [`RECHECK_FLOOR_SECS`], an unclear one from the last
+    /// [`UNCLEAR_HOLD_MAX_SECS`]. The scheduler seeds its holds from them at
+    /// startup, and again after a manual spend.
+    pub recent: Vec<RecentSpend>,
+}
+
+/// Read [`LedgerHolds`] from the newest ledger rows.
+pub fn ledger_holds(db: &Database) -> CoreResult<LedgerHolds> {
+    let refused_window = Duration::minutes(REFUSED_COOLDOWN_MINUTES);
+    let mut out = LedgerHolds::default();
+    // Newest first: the latest attempt on a grant names how it went.
+    for r in db.list_redemptions(RECENT_REDEMPTIONS)? {
+        let a = age(r.updated_at);
+        let unclear = r.status == RedemptionStatus::Ambiguous;
+        if (unclear || r.status == RedemptionStatus::Rejected) && a < refused_window {
+            out.refused.entry(r.grant_id.clone()).or_insert(if unclear {
+                Refusal::Unclear
+            } else {
+                Refusal::Rejected
+            });
+        }
+        let hold = Duration::seconds(if unclear {
+            UNCLEAR_HOLD_MAX_SECS
+        } else {
+            RECHECK_FLOOR_SECS
+        });
+        if !matches!(r.trigger.as_str(), "auto" | "manual")
+            || r.status == RedemptionStatus::Rejected
+            || a >= hold
+            || out.recent.iter().any(|s| s.account_id == r.account_id)
+        {
+            continue;
+        }
+        out.recent.push(RecentSpend {
+            account_id: r.account_id,
+            age: a,
+            unclear,
+        });
+    }
+    Ok(out)
+}
+
+/// The grants [`ledger_holds`] leaves out of picks.
+pub fn recently_refused_grants(db: &Database) -> CoreResult<BTreeMap<String, Refusal>> {
+    Ok(ledger_holds(db)?.refused)
+}
+
+/// How many of the newest ledger rows the look-backs above read: far more
+/// than are written in their windows.
+const RECENT_REDEMPTIONS: usize = 512;
 
 #[cfg(test)]
 mod tests {

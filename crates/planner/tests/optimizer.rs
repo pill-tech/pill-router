@@ -132,7 +132,7 @@ fn shortfall_rescue_spends_now_when_weekly_runs_dry() {
     assert!(r.api_usd_saved > 90.0);
     assert_eq!(r.forfeited_refill_usd, 0.0);
     assert!(
-        r.reason.contains("runs out of weekly capacity"),
+        r.reason.starts_with("Used now: Claude Code ran out"),
         "{}",
         r.reason
     );
@@ -151,61 +151,32 @@ fn shortfall_rescue_spends_now_when_weekly_runs_dry() {
 }
 
 #[test]
-fn five_hour_blip_does_not_trigger_a_reset() {
+fn a_five_hour_block_is_lifted_only_once_the_pool_is_out_and_not_within_the_hour() {
+    // The only account's 5h window is full for 3 more hours with most of its
+    // week left: no weekly-blocked account holds a reset, so the 5h block
+    // is lifted (owner rule J4).
     let p = SubscriptionProvider::ClaudeCode;
     let i = input(
         vec![account("a", p)],
-        // 5h exhausted for 3 more hours, weekly only 20% used
         vec![quota("a", p, (100.0, 3), (20.0, 120))],
         vec![grant("g", "a", p)],
         flat_usage("acct:a", "claude-opus-5-5", 0.1),
     );
     let plan = plan(&i);
     let r = rec(&plan, "g");
+    assert_eq!(r.action, RecommendationAction::SpendNow, "{}", r.reason);
+    assert!(r.reason.contains("5h limit refills last"), "{}", r.reason);
+    // Back within the hour: the pool waits for it.
+    let mut soon = i.clone();
+    soon.quotas = vec![quota("a", p, (100.0, 1), (20.0, 120))];
+    let plan = pill_router_planner::plan(&soon);
+    let r = rec(&plan, "g");
     assert_eq!(r.action, RecommendationAction::Wait, "{}", r.reason);
-    assert!(!r.reason.is_empty());
-    // the blip is real (subscriptions dry for 3h) but stays under the paid-API threshold
-    assert!(plan.runway[0].days_runway < 1.0);
     assert!(
-        plan.recommendations
-            .iter()
-            .all(|r| r.action == RecommendationAction::Wait)
+        r.reason.starts_with("Not used: `a` refills on its own"),
+        "{}",
+        r.reason
     );
-}
-
-#[test]
-fn five_hour_dip_is_a_rescue_candidate_only_above_the_paid_api_threshold() {
-    use pill_router_planner::optimizer::{Objective, candidate_hours};
-    let p = SubscriptionProvider::ClaudeCode;
-    let build = |threshold: f64| {
-        let mut acct = account("a", p);
-        acct.plan_tier = "max_20x".into(); // weekly capacity never runs dry here
-        let mut i = input(
-            vec![acct],
-            vec![quota("a", p, (100.0, 4), (20.0, 120))],
-            vec![grant("g", "a", p)],
-            flat_usage("acct:a", "claude-opus-5-5", 2.0),
-        );
-        i.config.fallback_threshold_usd = threshold;
-        i
-    };
-    for (threshold, expect_candidate) in [(1.0, true), (100.0, false)] {
-        let i = build(threshold);
-        let (world, _) = build_world(&i);
-        let baseline = world.simulate(&world.empty_schedule(), true);
-        let obj = Objective::new(&world, &baseline, &i.config);
-        let c = candidate_hours(&world, &baseline, &obj, 0, &i.config);
-        // the 4h dip spills $8 onto paid API
-        assert_eq!(
-            c.contains(&0),
-            expect_candidate,
-            "threshold {threshold}: {c:?}"
-        );
-        if !expect_candidate {
-            assert!(c.is_empty(), "{c:?}");
-            assert_eq!(rec(&plan(&i), "g").action, RecommendationAction::Wait);
-        }
-    }
 }
 
 #[test]
@@ -262,24 +233,14 @@ fn anthropic_keeps_clock_openai_restart_is_penalized() {
     assert!(ra.net_value_usd > 0.0);
     let po = plan(&openai);
     let ro = rec(&po, "g");
-    // Restarting the week now would forfeit most of tomorrow's refill: never spent now.
-    match ro.action {
-        RecommendationAction::Wait => {
-            assert!(ro.reason.contains("natural refill"), "{}", ro.reason)
-        }
-        RecommendationAction::ScheduleAt(t) => {
-            assert!(t > now());
-            assert!(
-                ro.forfeited_refill_usd < vo.forfeited_natural_refill_usd,
-                "{ro:?}"
-            );
-            assert!(ro.reason.contains("natural refill"), "{}", ro.reason);
-        }
-        other => panic!(
-            "OpenAI credit must not be spent now: {other:?} {}",
-            ro.reason
-        ),
-    }
+    // Just in time: the pool is out now and this is its only account, so
+    // the week is restarted now, and the refill it gives up is reported.
+    assert_eq!(ro.action, RecommendationAction::SpendNow, "{}", ro.reason);
+    assert!(
+        (ro.forfeited_refill_usd - vo.forfeited_natural_refill_usd).abs() < 1e-6,
+        "{ro:?}"
+    );
+    assert!(ro.reason.contains("natural refill"), "{}", ro.reason);
 }
 
 #[test]
@@ -307,7 +268,10 @@ fn openai_credit_redeemed_right_after_natural_reset_is_not_penalized() {
 }
 
 #[test]
-fn expiry_harvest_schedules_before_lapse_and_never_at_zero_value() {
+fn an_expiring_grant_is_never_spent_while_the_account_still_serves() {
+    // Just in time: a grant lapsing in 48h on an account with 40% of its
+    // week left is not spent early to "harvest" it. It goes only once the
+    // pool runs out, and lapses if it never does.
     let p = SubscriptionProvider::ClaudeCode;
     let mut g = grant("g", "a", p);
     g.clears = vec![GrantClears::SevenDay];
@@ -320,20 +284,26 @@ fn expiry_harvest_schedules_before_lapse_and_never_at_zero_value() {
     );
     let plan = plan(&i);
     let r = rec(&plan, "g");
+    assert!(
+        !matches!(
+            r.action,
+            RecommendationAction::SpendNow | RecommendationAction::Harvest
+        ),
+        "{r:?}"
+    );
     match r.action {
         RecommendationAction::ScheduleAt(t) => {
-            assert!(t < g.expires_at.unwrap());
+            assert!(t > now() && t < g.expires_at.unwrap(), "{t}");
             assert!(
-                t >= now() + Duration::hours(40),
-                "harvest at the highest usage, got {t}"
+                r.reason.starts_with("Waits until Claude Code runs out"),
+                "{}",
+                r.reason
             );
         }
-        other => panic!("expected ScheduleAt, got {other:?}: {}", r.reason),
+        _ => assert!(r.reason.contains("lapses unused"), "{}", r.reason),
     }
-    assert_eq!(r.trigger, RecommendationTrigger::ExpiryHarvest);
-    assert!(r.reason.contains("harvests"), "{}", r.reason);
 
-    // expiring within the hour: harvest now
+    // Expiring within the hour, with the account still serving: not spent.
     let mut g2 = g.clone();
     g2.expires_at = Some(now() + Duration::minutes(30));
     let mut i2 = i.clone();
@@ -341,12 +311,12 @@ fn expiry_harvest_schedules_before_lapse_and_never_at_zero_value() {
     let p2 = pill_router_planner::plan(&i2);
     assert_eq!(
         rec(&p2, "g").action,
-        RecommendationAction::Harvest,
+        RecommendationAction::Wait,
         "{}",
         rec(&p2, "g").reason
     );
 
-    // nothing to recover: never spend at zero value
+    // Nothing used: never spent.
     let mut i3 = i.clone();
     i3.quotas = vec![quota("a", p, (0.0, 3), (0.0, 120))];
     i3.usage.clear();
@@ -727,79 +697,6 @@ fn plan_is_deterministic_and_serializable() {
 }
 
 // ---------------------------------------------------------------- fix round 1
-
-#[test]
-fn pro_tier_five_hour_dip_never_auto_spends_a_weekly_reset() {
-    // Pro: 5h window exhausted for 4 more hours, weekly only 20% used, $0.6/h.
-    // The dip spills ~$2.40 onto paid API; a weekly reset must not be spent on it.
-    let p = SubscriptionProvider::ClaudeCode;
-    let i = input(
-        vec![account("a", p)],
-        vec![quota("a", p, (100.0, 4), (20.0, 120))],
-        vec![grant("g", "a", p)],
-        flat_usage("acct:a", "claude-opus-5-5", 0.6),
-    );
-    let plan = plan(&i);
-    let r = rec(&plan, "g");
-    assert_eq!(r.action, RecommendationAction::Wait, "{}", r.reason);
-    assert!(
-        plan.recommendations
-            .iter()
-            .all(|r| !auto_due(r, now()) && r.scheduled_at.is_none()),
-        "{:?}",
-        plan.recommendations
-    );
-    // The same weekly reset is still spent when the week genuinely runs dry.
-    let dry = input(
-        vec![account("a", p)],
-        vec![quota("a", p, (0.0, 4), (100.0, 96))],
-        vec![grant("g", "a", p)],
-        flat_usage("acct:a", "claude-opus-5-5", 0.6),
-    );
-    assert_eq!(
-        rec(&pill_router_planner::plan(&dry), "g").action,
-        RecommendationAction::SpendNow
-    );
-}
-
-#[test]
-fn pro_tier_five_hour_dip_with_busy_week_does_not_spend_a_reset() {
-    // Pro: 5h window full for 4 more hours, weekly 70% used and resetting in
-    // 40h, $0.6/h. The dip spills ~$2.40 onto paid API, above the $1/day
-    // threshold, but the week never runs dry: the weekly capacity a reset
-    // would clear refills for free in 40h, and the fallback keeps work going.
-    let p = SubscriptionProvider::ClaudeCode;
-    let i = input(
-        vec![account("a", p)],
-        vec![quota("a", p, (100.0, 4), (70.0, 40))],
-        vec![grant("g", "a", p)],
-        flat_usage("acct:a", "claude-opus-5-5", 0.6),
-    );
-    let plan = plan(&i);
-    let r = rec(&plan, "g");
-    assert_ne!(r.action, RecommendationAction::SpendNow, "{}", r.reason);
-    assert_eq!(r.action, RecommendationAction::Wait, "{}", r.reason);
-    assert!(!auto_due(r, now()), "{r:?}");
-
-    // Spending now is worth only the avoided spill, and the cleared weekly
-    // capacity demand cannot use before the natural reset is not credited.
-    let v = evaluate_schedule(&i, &[("g", 0)]);
-    assert_eq!(v.recovered_hours_value_usd, 0.0, "{v:?}");
-    assert!(v.avoided_api_fallback_usd < 3.0, "{v:?}");
-    assert!(v.net_value_usd < 0.0, "{v:?}");
-    let (world, _) = build_world(&i);
-    let s = world.simulate(&vec![Some(0)], false);
-    let e = &s.events[0];
-    assert!(e.applied);
-    assert!(e.recovered_usd > 90.0, "{e:?}");
-    assert!(e.usable_usd < 3.0, "only the 5h dip is used: {e:?}");
-
-    // Without a paid fallback the dip hours are real lost work again.
-    let mut no_api = i.clone();
-    no_api.api_fallback_available = false;
-    let v = evaluate_schedule(&no_api, &[("g", 0)]);
-    assert!(v.recovered_hours_value_usd > 0.0, "{v:?}");
-}
 
 #[test]
 fn fallback_covered_hours_below_threshold_are_not_lost_hours() {
@@ -2264,13 +2161,12 @@ fn drained_week_with_a_full_fable_lane_spends_the_fable_reset_now() {
             r.reason
         );
         assert!(
-            r.reason.contains("runs out of weekly capacity"),
+            r.reason.starts_with("Used now: Claude Code ran out"),
             "{}",
             r.reason
         );
         assert!(
-            r.reason
-                .contains("clears Fable usage and restores ~49% of the weekly limit"),
+            r.reason.contains("hands back ~49% of the weekly limit"),
             "{}",
             r.reason
         );
@@ -2321,12 +2217,15 @@ fn the_fullest_fable_lane_is_spent_first() {
         1.2,
     );
     let plan = pill_router_planner::plan(&two);
-    assert_eq!(
-        scheduled(&plan),
-        vec!["a98", "b60"],
-        "{:?}",
-        plan.recommendations
-    );
+    // The next reset goes once the pool runs out again: the fuller lane
+    // left, never both at once.
+    let sched = scheduled(&plan);
+    assert!(sched.contains(&"b60"), "{:?}", plan.recommendations);
+    let at = |id: &str| rec(&plan, &format!("{id}:launch-fable")).scheduled_at;
+    assert!(at("b60") > at("a98"), "{:?}", plan.recommendations);
+    if let Some(c) = at("c41") {
+        assert!(Some(c) > at("b60"), "{:?}", plan.recommendations);
+    }
     assert_eq!(
         rec(&plan, "a98:launch-fable").action,
         RecommendationAction::SpendNow
@@ -2355,13 +2254,43 @@ fn a_grant_an_hour_before_its_natural_reset_is_not_wasted() {
 
 #[test]
 fn a_nearly_empty_fable_lane_is_not_spent() {
+    // Half of a 1% Fable lane handed back leaves the week at 99.5%: the
+    // account still could not serve, so the reset helps nothing.
     let i = fable_fleet(&[("a", 1.0, 120)], 6.0, 4.0);
     let plan = plan(&i);
     let r = rec(&plan, "a:launch-fable");
     assert_eq!(r.action, RecommendationAction::Wait, "{}", r.reason);
     assert!(r.scheduled_at.is_none(), "{r:?}");
     // The pool is out now: the reason says so plainly.
-    assert!(r.reason.starts_with("Capacity is out now"), "{}", r.reason);
+    assert!(
+        r.reason
+            .contains("is out, but resetting `a` would give back too little"),
+        "{}",
+        r.reason
+    );
+}
+
+#[test]
+fn a_small_fable_lane_is_spent_only_once_nothing_else_can_serve() {
+    // Claude is fully out and the only reset hands back 5% of the week
+    // (half of a 10% Fable lane), under the 8% floor: a sliver beats
+    // nothing, so it goes (P2-1).
+    let i = fable_fleet(&[("a", 10.0, 120)], 6.0, 4.0);
+    let plan = plan(&i);
+    let r = rec(&plan, "a:launch-fable");
+    assert_eq!(r.action, RecommendationAction::SpendNow, "{}", r.reason);
+    // A reset that clears the floor goes first, though the sliver's
+    // account refills later.
+    let i = fable_fleet(&[("a", 10.0, 120), ("b", 60.0, 60)], 6.0, 4.0);
+    let plan = pill_router_planner::plan(&i);
+    assert_eq!(
+        rec(&plan, "b:launch-fable").action,
+        RecommendationAction::SpendNow,
+        "{:?}",
+        plan.recommendations
+    );
+    let r = rec(&plan, "a:launch-fable");
+    assert_ne!(r.scheduled_at, Some(now()), "{r:?}");
 }
 
 #[test]
@@ -2657,106 +2586,6 @@ fn the_weekly_reason_names_the_weekly_give_back_not_the_cleared_five_hour_window
     );
 }
 
-#[test]
-fn a_live_rescue_is_never_deferred_for_a_bigger_fill_later() {
-    use pill_router_planner::optimizer::{Objective, candidate_hours};
-    // 20% of a Max 20x Fable lane, the week back in 12h and heavy demand
-    // after it: holding the grant for the next drained week (a full Fable
-    // lane) scores higher on the discounted search than rescuing now.
-    let mut i = fable_fleet(&[("a", 20.0, 12)], 30.0, 15.0);
-    i.api_fallback_by_provider.insert(CC, false);
-    let (world, _) = build_world(&i);
-    let baseline = world.simulate(&world.empty_schedule(), true);
-    assert_eq!(baseline.providers[&CC].dry.first(), Some(&true));
-    let obj = Objective::new(&world, &baseline, &i.config);
-    let search_at = |h: usize| {
-        let (_, sim) = obj.evaluate(&vec![Some(h)]);
-        obj.search_score(&sim)
-    };
-    let now_score = search_at(0);
-    let (later, later_score) = candidate_hours(&world, &baseline, &obj, 0, &i.config)
-        .into_iter()
-        .filter(|h| *h > 0)
-        .map(|h| (h, search_at(h)))
-        .max_by(|a, b| a.1.total_cmp(&b.1))
-        .expect("a later rescue candidate");
-    assert!(
-        later_score > now_score + 1.0,
-        "the later hour {later} must win the plain search: {later_score} vs {now_score}"
-    );
-
-    // The pool is starved now: the grant is spent now all the same.
-    let plan = plan(&i);
-    let r = rec(&plan, "a:launch-fable");
-    assert_eq!(r.action, RecommendationAction::SpendNow, "{}", r.reason);
-    assert!(r.net_value_usd > 0.0, "{r:?}");
-    assert_no_paid_api_claims(r);
-}
-
-#[test]
-fn an_expiring_grant_is_not_spent_early_on_a_brief_five_hour_dip() {
-    // A Pro account whose 5h window is full for 2h while 70% of its week is
-    // left: the grant lapses in 5 days, and its best use is once the week
-    // drains (around hour 86), not the 2h dip now. Live rescue never
-    // overrides the expiry harvest, with or without a paid fallback.
-    for fallback in [true, false] {
-        let mut g = grant("g", "a", CC);
-        g.expires_at = Some(now() + Duration::hours(120));
-        let mut i = input(
-            vec![account("a", CC)],
-            vec![quota("a", CC, (100.0, 2), (30.0, 150))],
-            vec![g],
-            flat_usage("acct:a", "claude-opus-5-5", 1.0),
-        );
-        i.api_fallback_by_provider.insert(CC, fallback);
-        let (world, _) = build_world(&i);
-        let baseline = world.simulate(&world.empty_schedule(), false);
-        assert_eq!(baseline.providers[&CC].dry.first(), Some(&true));
-        let plan = plan(&i);
-        let r = rec(&plan, "g");
-        match r.action {
-            RecommendationAction::ScheduleAt(t) => {
-                assert!(t >= now() + Duration::hours(60), "fallback {fallback}: {t}")
-            }
-            ref other => panic!("fallback {fallback}: {other:?}: {}", r.reason),
-        }
-    }
-}
-
-#[test]
-fn grants_enter_a_narrow_beam_by_their_weekly_worth_not_a_full_five_hour_window() {
-    // `x`'s 5h window is full and its Fable lane at 20%; `y`'s 5h window is
-    // empty and its Fable lane at 40%. Either covers the pool alone. With a
-    // single-node beam the first grant searched is the one kept, so `y`
-    // (worth more on the weekly capacity it clears) must go first.
-    let mut i = input(Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    i.config.beam_width = 1;
-    for (id, five, pct) in [("x", 100.0, 20.0), ("y", 0.0, 40.0)] {
-        let (a, mut q, g) = exhausted_fable(id, pct, 24);
-        q.upsert_bucket(QuotaBucket::new(
-            BucketKey::new(BucketKind::FiveHour),
-            five,
-            Some(now() + Duration::hours(4)),
-        ));
-        i.accounts.push(a);
-        i.quotas.push(q);
-        i.grants.push(g);
-        i.usage
-            .extend(claude_and_fable_usage(&format!("acct:{id}"), 5.0, 2.0));
-    }
-    i.api_fallback_by_provider.insert(CC, false);
-    let plan = plan(&i);
-    let y = rec(&plan, "y:launch-fable");
-    assert_eq!(y.action, RecommendationAction::SpendNow, "{}", y.reason);
-    let x = rec(&plan, "x:launch-fable");
-    assert_ne!(
-        x.action,
-        RecommendationAction::SpendNow,
-        "{:?}",
-        plan.recommendations
-    );
-}
-
 /// A Max 20x account `l` whose last reading shows 80% of its week (and 50%
 /// of its 5h window) used, with its Fable lane at `fable_pct`, but which is
 /// hard-locked for the next 100h, with $10/h of general demand.
@@ -2786,7 +2615,7 @@ fn locked_stale_fable(fable_pct: f64) -> PlannerInput {
 #[test]
 fn a_reset_on_a_locked_account_restores_only_what_it_hands_back() {
     use pill_router_planner::simulator::apply_redemption;
-    for (pct, spend) in [(10.0, false), (32.0, true)] {
+    for pct in [10.0, 32.0] {
         let i = locked_stale_fable(pct);
         let (world, _) = build_world(&i);
         let mut acct = world.accounts[0].clone();
@@ -2807,15 +2636,17 @@ fn a_reset_on_a_locked_account_restores_only_what_it_hands_back() {
         let e = redemption_at(&i, "l:launch-fable", 0);
         assert!(e.weekly_usable_usd <= e.weekly_giveback_usd + 1e-6, "{e:?}");
 
-        // A 10% lane (5% of the week) is not worth a reset, even though the
-        // account is locked and the pool starved; a 32% lane is spent now.
+        // The account is locked and the pool starved, with no other reset:
+        // a 10% lane (5% of the week, under the 8% floor) is spent now as
+        // the only thing that helps (P2-1), and so is a 32% lane.
         let plan = plan(&i);
         let r = rec(&plan, "l:launch-fable");
-        if spend {
-            assert_eq!(r.action, RecommendationAction::SpendNow, "{}", r.reason);
-        } else {
-            assert_eq!(r.action, RecommendationAction::Wait, "{}", r.reason);
-        }
+        assert_eq!(
+            r.action,
+            RecommendationAction::SpendNow,
+            "{pct}%: {}",
+            r.reason
+        );
     }
 }
 
@@ -2846,47 +2677,6 @@ fn a_dip_under_the_paid_api_threshold_is_no_live_rescue() {
         }
         ref other => panic!("{other:?}: {}", r.reason),
     }
-}
-
-#[test]
-fn a_weekly_reset_is_netted_only_against_weekly_use() {
-    use pill_router_planner::optimizer::{NONEXPIRING_WASTE_WEIGHT, OPTION_FRACTION, Objective};
-    // After the natural reset the account runs into its 5h cap: at those
-    // hours the Fable reset also clears a full 5h window whose use refills
-    // on its own and must not shrink the reset's waste.
-    let mut i = fable_fleet(&[("a", 20.0, 12)], 40.0, 30.0);
-    i.api_fallback_by_provider.insert(CC, false);
-    let (world, _) = build_world(&i);
-    let baseline = world.simulate(&world.empty_schedule(), true);
-    let obj = Objective::new(&world, &baseline, &i.config);
-    let gv = obj.grant_value[0];
-    let floor = OPTION_FRACTION * gv;
-    // The waste of a redemption netted against `used` (with the option
-    // floor every redemption pays at least).
-    let waste = |used: f64| (NONEXPIRING_WASTE_WEIGHT * (gv - used).max(0.0)).max(floor);
-    // The hour where netting the 5h window's use too would shrink the
-    // waste the most.
-    let (h, v, e) = (1..world.hours)
-        .filter_map(|h| {
-            let (v, sim) = obj.evaluate(&vec![Some(h)]);
-            let e = sim.events.into_iter().find(|e| e.applied)?;
-            Some((h, v, e))
-        })
-        .max_by(|a, b| {
-            (waste(a.2.weekly_usable_usd) - waste(a.2.usable_usd))
-                .total_cmp(&(waste(b.2.weekly_usable_usd) - waste(b.2.usable_usd)))
-        })
-        .unwrap();
-    // Some hour's 5h use is large enough to change the waste.
-    let by_week = waste(e.weekly_usable_usd);
-    assert!(
-        by_week > waste(e.usable_usd) + 1.0,
-        "hour {h}: {e:?} (grant {gv})"
-    );
-    assert!(
-        (v.unused_grant_opportunity_cost - by_week).abs() < 1e-6,
-        "hour {h}: {v:?} {e:?}"
-    );
 }
 
 #[test]
@@ -3191,7 +2981,6 @@ fn assert_rescued_now(i: &PlannerInput) {
     assert_eq!(r.action, RecommendationAction::SpendNow, "{}", r.reason);
     assert_eq!(r.trigger, RecommendationTrigger::ShortfallRescue);
     assert_eq!(r.scheduled_at, Some(now()));
-    assert!(r.net_value_usd > 0.0, "{r:?}");
 }
 
 #[test]
@@ -3299,7 +3088,7 @@ fn assert_live_restart(i: &PlannerInput, id: &str, case: &str) -> GrantRecommend
     assert_eq!(r.scheduled_at, Some(now()), "{case}");
     assert!(r.forfeited_refill_usd > 0.0, "{case}: {r:?}");
     assert!(
-        r.reason.contains("runs out of weekly capacity") && r.reason.contains("natural refill"),
+        r.reason.starts_with("Used now: Codex ran out") && r.reason.contains("natural refill"),
         "{case}: {}",
         r.reason
     );
@@ -3347,8 +3136,7 @@ fn sustained_overload_restarts_a_spent_pro_week_now() {
         let now_value = evaluate_schedule(&i, &[("pro-reset", 0)]);
         let idle_value = evaluate_schedule(&i, &[]);
         assert!(
-            now_value.net_value_usd - idle_value.net_value_usd
-                < pill_router_planner::optimizer::MIN_GAIN_USD,
+            now_value.net_value_usd - idle_value.net_value_usd < 0.5,
             "{case}: {now_value:?} vs {idle_value:?}"
         );
         let r = assert_live_restart(&i, "pro-reset", &case);
@@ -3417,62 +3205,12 @@ fn sustained_overload_restarts_a_non_expiring_week_now() {
     }
 }
 
-/// `pro-reset` is planned for after the natural refill due in `reset_h`
-/// hours, never spent now.
-fn assert_restart_after_the_refill(i: &PlannerInput, reset_h: i64, case: &str) {
-    let plan = plan(i);
-    let r = rec(&plan, "pro-reset");
-    match r.action {
-        RecommendationAction::ScheduleAt(t) => {
-            assert!(
-                t > now() + Duration::hours(reset_h),
-                "{case}: {t}: {}",
-                r.reason
-            )
-        }
-        ref other => panic!("{case}: {other:?}: {}", r.reason),
-    }
-}
-
-#[test]
-fn a_lapsing_restart_waits_for_a_better_hour_after_the_refill() {
-    // With a paid fallback, restarting once the coming refill drains avoids
-    // real paid API, which the beam ranks above restarting now.
-    let i = spent_codex_week("pro", 83, 9.0, true, true);
-    assert_restart_after_the_refill(&i, 83, "paid fallback, reset in 83h");
-    // Without one, a refill a day or two out still beats a restart now:
-    // restarting after it drains serves more work, and gives up less.
-    for reset_h in [36, 48] {
-        let i = spent_codex_week("pro", reset_h, 9.0, true, false);
-        assert_restart_after_the_refill(&i, reset_h, &format!("no fallback, reset in {reset_h}h"));
-    }
-}
-
 #[test]
 fn a_week_restart_close_to_the_natural_reset_is_not_spent_now() {
-    for reset_h in [1, 6, 12] {
-        let i = spent_codex_week("pro", reset_h, 9.0, true, false);
-        assert_not_spent_now(&i, &format!("expiring, reset in {reset_h}h"));
-    }
-    for reset_h in [1, 6, 12, 24] {
-        let i = spent_codex_week("pro", reset_h, 9.0, false, false);
-        assert_not_spent_now(&i, &format!("non-expiring, reset in {reset_h}h"));
-    }
-}
-
-#[test]
-fn a_week_restart_is_not_spent_now_on_a_brief_five_hour_dip() {
-    // A full 5h window for a few hours with 70% of the week left is no
-    // outage past a 5h window, so the discounted restart rule never applies.
+    // Back on its own within the hour: never reset, the pool waits for it.
     for expiring in [true, false] {
-        for dip_h in [2, 3, 4] {
-            let mut i = spent_codex_week("pro", 150, 9.0, expiring, false);
-            i.quotas = vec![quota("codex-pro", CODEX, (100.0, dip_h), (30.0, 150))];
-            let (world, _) = build_world(&i);
-            let baseline = world.simulate(&world.empty_schedule(), false);
-            assert_eq!(baseline.providers[&CODEX].dry.first(), Some(&true));
-            assert_not_spent_now(&i, &format!("expiring {expiring}, {dip_h}h dip"));
-        }
+        let i = spent_codex_week("pro", 1, 9.0, expiring, false);
+        assert_not_spent_now(&i, &format!("expiring {expiring}, reset in 1h"));
     }
 }
 
@@ -3547,11 +3285,10 @@ fn which_of_two_restarts_is_spent_now_never_depends_on_grant_order() {
 }
 
 #[test]
-fn a_lapsing_grant_harvested_during_a_brief_dip_stays_a_harvest() {
-    // A Claude Code reset (it keeps the reset date) lapses in 30 minutes
-    // while the 5h window is full for an hour and 40% of the week is left.
-    // Spending it now harvests what it recovers; the week is not running
-    // out, so it is never labelled a rescue.
+fn a_lapsing_grant_is_not_spent_on_a_dip_that_refills_within_the_hour() {
+    // A reset lapsing in 30 minutes while the 5h window is full for one
+    // more hour: the account is back on its own within the hour, so the
+    // pool waits for it and the grant lapses unused.
     let mut g = grant("g", "a", CC);
     g.expires_at = Some(now() + Duration::minutes(30));
     let i = input(
@@ -3560,22 +3297,11 @@ fn a_lapsing_grant_harvested_during_a_brief_dip_stays_a_harvest() {
         vec![g],
         flat_usage("acct:a", "claude-opus-5-5", 0.2),
     );
-    assert!(i.api_fallback_available);
-    let (world, _) = build_world(&i);
-    let baseline = world.simulate(&world.empty_schedule(), false);
-    assert_eq!(baseline.providers[&CC].dry.first(), Some(&true));
     let plan = plan(&i);
     let r = rec(&plan, "g");
-    assert_eq!(r.action, RecommendationAction::Harvest, "{}", r.reason);
-    assert_eq!(
-        r.trigger,
-        RecommendationTrigger::ExpiryHarvest,
-        "{}",
-        r.reason
-    );
-    assert!(r.reason.contains("harvests"), "{}", r.reason);
+    assert_eq!(r.action, RecommendationAction::Wait, "{}", r.reason);
     assert!(
-        !r.reason.contains("runs out of weekly capacity"),
+        r.reason.starts_with("Not used: `a` refills on its own"),
         "{}",
         r.reason
     );

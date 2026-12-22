@@ -327,6 +327,10 @@ fn anthropic_reply(v: &Value) -> RedeemOutcome {
 
 #[async_trait]
 impl GrantRedeemer for AnthropicRedeemer {
+    fn cooling_down(&self) -> Option<Duration> {
+        self.cooldown.active()
+    }
+
     async fn redeem(
         &self,
         account: &AccountConfig,
@@ -435,6 +439,10 @@ fn openai_reply(v: &Value) -> RedeemOutcome {
 
 #[async_trait]
 impl GrantRedeemer for OpenAiRedeemer {
+    fn cooling_down(&self) -> Option<Duration> {
+        self.cooldown.active()
+    }
+
     async fn redeem(
         &self,
         account: &AccountConfig,

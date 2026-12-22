@@ -1,9 +1,9 @@
 //! pill-router planner: capacity calibration, demand forecasting, a multi-account
-//! hourly simulator and the horizon beam-search banked-reset optimizer.
+//! hourly simulator and the just-in-time banked-reset policy ([`jit`]).
 //!
 //! Entry point: [`plan`]. Spending is done by [`RedemptionExecutor`], which is
 //! idempotent per grant; [`AutoConsumeScheduler`] ties planning, routing hints
-//! and auto-consume together on an interval.
+//! and auto-consume together on an interval and when a pool runs dry.
 
 pub mod calibration;
 pub mod capacity;
@@ -12,6 +12,7 @@ pub mod executor;
 #[cfg(feature = "fixture")]
 pub mod fixture;
 pub mod forecast;
+pub mod jit;
 pub mod model_locks;
 pub mod optimizer;
 pub mod scheduler;
@@ -32,20 +33,25 @@ pub use demand::{
     StreamKey, clamp_horizon_days, observed_burn_usd_per_hour, quota_observed_rates,
     quota_observed_rates_with_history,
 };
-pub use executor::RedemptionExecutor;
+pub use executor::{
+    LedgerHolds, RecentSpend, RedemptionExecutor, ledger_holds, recently_refused_grants,
+};
 pub use forecast::{
     AccountSwimlane, ApiProviderSpend, DetailedForecast, ForecastEventKind, ForecastOptions,
     ForecastUnlock, ForecastWhatIf, HourOutcome, HourPoint, LaneState, PaidApiForecast,
     ResetPreview, SwimlaneEvent, SwimlaneSegment, WasteRisk, WhatIfDelta, build_detailed_forecast,
     build_detailed_forecast_from_run, hour_outcome, preview_reset_grant,
 };
+pub use jit::{JitPolicy, JitRedemption};
 pub use model_locks::{
     LOCKOUT_DEMAND_COVERAGE, ModelLockout, demanded_model_weights, model_lockouts,
 };
 pub use optimizer::{
-    DEFAULT_MAX_SEARCH_THREADS, PlanRun, auto_due, build_world, default_search_threads,
-    evaluate_schedule, lane_display_name, plan, plan_run, provider_name, runway_parts,
-    with_search_threads,
+    PlanRun, auto_due, build_world, evaluate_schedule, lane_display_name, plan, plan_run,
+    provider_name, runway_parts,
 };
-pub use scheduler::{AutoConsumeScheduler, PlannerInputSource, SchedulerRun, SharedCalibration};
+pub use scheduler::{
+    AutoConsumeScheduler, JIT_CHECK_MAX_INTERVAL_SECS, NUDGE_MIN_GAP_SECS, PlannerInputSource,
+    SchedulerRun, SharedCalibration,
+};
 pub use types::*;

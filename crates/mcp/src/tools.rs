@@ -203,7 +203,7 @@ pub const TOOLS: &[ToolDef] = &[
     },
     ToolDef {
         name: "resets_plan",
-        description: "Banked-reset optimizer output: recommendations, explanations, expiry harvest alerts and routing hints.",
+        description: "Banked-reset plan: recommendations, explanations and routing hints.",
         admin: false,
         schema: empty,
     },
