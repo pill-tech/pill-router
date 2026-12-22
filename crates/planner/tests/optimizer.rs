@@ -346,7 +346,9 @@ fn reset_prep_hints_for_both_kinds() {
         vec![grant("gx", "x", codex), limit_grant],
         [
             flat_usage("acct:x", "gpt-6-astra", 0.5),
-            flat_usage("acct:c", "claude-opus-5-5", 0.5),
+            // `c`'s $60 left runs out in ~40h, before its week comes back
+            // (100h): the just-in-time plan spends `gl` then.
+            flat_usage("acct:c", "claude-opus-5-5", 1.5),
         ]
         .concat(),
     );
@@ -365,6 +367,29 @@ fn reset_prep_hints_for_both_kinds() {
         .expect("reach-limit hint");
     assert_eq!(reach.account_id, "c");
     assert!(reach.expires_at > now());
+    assert!(
+        reach.reason.contains("the forecast needs it"),
+        "{}",
+        reach.reason
+    );
+
+    // Expiring alone no longer steers traffic: at $0.5/h `c` never runs
+    // out before its week comes back, so `gl` is never needed and lapses.
+    let mut idle = i.clone();
+    idle.usage = [
+        flat_usage("acct:x", "gpt-6-astra", 0.5),
+        flat_usage("acct:c", "claude-opus-5-5", 0.5),
+    ]
+    .concat();
+    let p_idle = pill_router_planner::plan(&idle);
+    assert!(
+        p_idle
+            .routing_hints
+            .iter()
+            .all(|h| h.kind != RoutingHintKind::ReachLimitForExpiringGrant),
+        "{:?}",
+        p_idle.routing_hints
+    );
 
     // a Hold on the grant suppresses its hint
     let mut held = i.clone();

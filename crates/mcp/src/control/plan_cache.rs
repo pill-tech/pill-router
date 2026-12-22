@@ -11,8 +11,11 @@
 //! pass (single flight), which runs on the blocking pool, never on an async
 //! worker. A config change (its revision), a change to the stored grants or
 //! redemptions ([`pill_router_core::storage::Database::grants_revision`]:
-//! a poll's grant save, a spend tried or done) or an operator write
-//! ([`PlanCache::invalidate`]) starts a new pass. At most
+//! a poll's grant save, a spend tried, refused or done), a hold that lifts
+//! or starts without a ledger write (an account's re-check, a provider's
+//! redeem cooldown:
+//! [`pill_router_planner::AutoConsumeScheduler::hold_signature`]) or an
+//! operator write ([`PlanCache::invalidate`]) starts a new pass. At most
 //! [`PLAN_CACHE_MAX_SLOTS`] passes are kept; stale ones go first, then the
 //! oldest. What-if forecasts and the reset preview never read it.
 
@@ -82,9 +85,9 @@ pub struct CachedPlan {
 type PlanResult = Result<Arc<CachedPlan>, Arc<ControlError>>;
 type SharedPlan = Shared<BoxFuture<'static, PlanResult>>;
 
-/// What a pass was planned from beside its key: the config revision and
-/// the stored grants revision.
-pub type PlanRevision = (u64, u64);
+/// What a pass was planned from beside its key: the config revision, the
+/// stored grants revision and the reset holds' signature.
+pub type PlanRevision = (u64, u64, u64);
 
 struct Slot {
     revision: PlanRevision,
@@ -235,7 +238,11 @@ impl ControlPlane {
         let wait = Instant::now();
         let plan = self.plan_cache.get_or_start(
             key,
-            (self.config.revision(), self.db.grants_revision()),
+            (
+                self.config.revision(),
+                self.db.grants_revision(),
+                self.hold_signature(),
+            ),
             self.clock.now(),
             move || {
                 // Started now, not on first poll: a caller that goes away
@@ -258,7 +265,16 @@ impl ControlPlane {
         })
     }
 
-    /// One planner pass for `key`, now (blocking: seconds on a large fleet).
+    /// The scheduler's [`pill_router_planner::AutoConsumeScheduler::hold_signature`]
+    /// for the live quotas (0 without a scheduler).
+    fn hold_signature(&self) -> u64 {
+        self.scheduler.get().and_then(Weak::upgrade).map_or(0, |s| {
+            s.hold_signature(&self.router.quotas().snapshot(), self.clock.now())
+        })
+    }
+
+    /// One planner pass for `key`, now (blocking: a few hundred
+    /// milliseconds on a large fleet).
     fn compute_plan(&self, key: PlanKey) -> Result<CachedPlan, ControlError> {
         self.plan_cache.computes.fetch_add(1, Ordering::SeqCst);
         let t = Instant::now();
@@ -334,10 +350,12 @@ mod tests {
         let started = Cell::new(0);
         for days in (30..400).chain([u32::MAX]) {
             for hours in [720, 721, 5_000, usize::MAX] {
-                drop(cache.get_or_start(forecast(days, hours), (0, 0), t0(), || {
-                    started.set(started.get() + 1);
-                    idle()
-                }));
+                drop(
+                    cache.get_or_start(forecast(days, hours), (0, 0, 0), t0(), || {
+                        started.set(started.get() + 1);
+                        idle()
+                    }),
+                );
             }
         }
         assert_eq!(started.get(), 1, "one pass for every clamped key");
@@ -351,10 +369,12 @@ mod tests {
         let mut started = 0;
         for days in 1..=30 {
             for hours in [1, 24, 36, 168, 336, 720] {
-                drop(cache.get_or_start(forecast(days, hours), (0, 0), t0(), || {
-                    started += 1;
-                    idle()
-                }));
+                drop(
+                    cache.get_or_start(forecast(days, hours), (0, 0, 0), t0(), || {
+                        started += 1;
+                        idle()
+                    }),
+                );
                 assert!(cache.slots() <= PLAN_CACHE_MAX_SLOTS);
             }
         }
@@ -367,9 +387,9 @@ mod tests {
         let cache = PlanCache::default();
         let at = |s: i64| t0() + Duration::seconds(s);
         for d in 1..=PLAN_CACHE_MAX_SLOTS as u32 {
-            drop(cache.get_or_start(forecast(d, 24), (0, 0), at(i64::from(d)), idle));
+            drop(cache.get_or_start(forecast(d, 24), (0, 0, 0), at(i64::from(d)), idle));
         }
-        drop(cache.get_or_start(forecast(20, 24), (0, 0), at(10), idle));
+        drop(cache.get_or_start(forecast(20, 24), (0, 0, 0), at(10), idle));
         assert_eq!(cache.slots(), PLAN_CACHE_MAX_SLOTS);
         let kept = |d: u32| cache.lock().slots.contains_key(&forecast(d, 24));
         assert!(!kept(1), "the oldest went");
@@ -380,22 +400,29 @@ mod tests {
     #[test]
     fn stale_passes_go_when_a_new_one_starts() {
         let cache = PlanCache::default();
-        drop(cache.get_or_start(PlanKey::VIEW, (0, 0), t0(), idle));
-        drop(cache.get_or_start(PlanKey::PLAN, (0, 0), t0(), idle));
+        drop(cache.get_or_start(PlanKey::VIEW, (0, 0, 0), t0(), idle));
+        drop(cache.get_or_start(PlanKey::PLAN, (0, 0, 0), t0(), idle));
         // Past the reuse window: both are expired once another starts.
         let later = t0() + Duration::seconds(PLAN_CACHE_SECS);
-        drop(cache.get_or_start(forecast(7, 168), (0, 0), later, idle));
+        drop(cache.get_or_start(forecast(7, 168), (0, 0, 0), later, idle));
         assert_eq!(cache.slots(), 1, "expired passes dropped on insert");
         // A new grants revision makes the kept one stale too.
         let mut started = false;
-        drop(cache.get_or_start(forecast(7, 168), (0, 1), later, || {
+        drop(cache.get_or_start(forecast(7, 168), (0, 1, 0), later, || {
             started = true;
             idle()
         }));
         assert!(started, "a new revision plans afresh");
-        drop(cache.get_or_start(PlanKey::VIEW, (0, 1), later, idle));
+        drop(cache.get_or_start(PlanKey::VIEW, (0, 1, 0), later, idle));
         assert_eq!(cache.slots(), 2);
-        drop(cache.get_or_start(PlanKey::PLAN, (1, 1), later, idle));
+        drop(cache.get_or_start(PlanKey::PLAN, (1, 1, 0), later, idle));
         assert_eq!(cache.slots(), 1, "a new config revision drops the rest");
+        // A hold that lifts (or a new one) plans afresh too.
+        let mut started = false;
+        drop(cache.get_or_start(PlanKey::PLAN, (1, 1, 7), later, || {
+            started = true;
+            idle()
+        }));
+        assert!(started, "a changed hold signature plans afresh");
     }
 }

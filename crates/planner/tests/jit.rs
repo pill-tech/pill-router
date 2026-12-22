@@ -413,9 +413,10 @@ async fn u3_the_executor_spends_the_next_once_two_minutes_pass_without_a_poll() 
             run.redemptions
         );
     }
-    // Two minutes on, the pool is looked at again: `b` goes.
+    // Two minutes after the reset ended, the pool is looked at again: `b`
+    // goes.
     let run = sched
-        .run_once(now() + Duration::seconds(jit::RECHECK_FLOOR_SECS))
+        .run_once(now() + Duration::seconds(jit::RECHECK_FLOOR_SECS + 1))
         .await
         .unwrap();
     assert_eq!(run.redemptions.len(), 1, "{:?}", run.redemptions);
@@ -965,6 +966,20 @@ async fn p2_a_an_unclear_answer_holds_its_pools_until_a_real_poll() {
             "{}",
             r.reason
         );
+        // The next pick, `b`, shows the real wait: `a`'s next quota check,
+        // 15 minutes at the latest (O-3).
+        let r = rec(&run.plan, &gid("b"));
+        assert!(
+            r.reason
+                .contains("the provider gave no clear answer about the reset on `a`"),
+            "{}",
+            r.reason
+        );
+        let wait = r.scheduled_at.expect("scheduled") - now();
+        assert!(
+            wait >= Duration::minutes(15) && wait < Duration::minutes(16),
+            "{wait:?}"
+        );
     }
     // A poll that still shows `a` spent: it did not go through, so `b` goes.
     let t = now() + Duration::seconds(200);
@@ -984,6 +999,108 @@ async fn p2_a_an_unclear_answer_holds_its_pools_until_a_real_poll() {
     let run = sched.run_once(t).await.unwrap();
     assert!(run.redemptions.is_empty(), "{:?}", run.redemptions);
     assert_eq!(mock.calls(), vec![gid("a")]);
+}
+
+// ---------------------------------------------------------------- hardening (O-1, O-2, O-5)
+
+#[tokio::test]
+async fn o1_a_poll_stored_during_a_slow_unclear_call_does_not_release_the_hold() {
+    let (sched, mock, source) = scheduler(all_blocked());
+    mock.unclear.lock().push(gid("a"));
+    *mock.delay.lock() = Some(std::time::Duration::from_millis(400));
+    // While `a`'s call hangs, a poll of `a` taken before the reset landed
+    // upstream is stored (100 ms into the pass).
+    let polled_during_call = polled(all_blocked(), now() + Duration::milliseconds(100));
+    let store = {
+        let source = source.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            *source.input.lock() = polled_during_call;
+        })
+    };
+    let first = sched.run_once(now()).await.unwrap();
+    store.await.unwrap();
+    assert_eq!(first.redemptions[0].grant_id, gid("a"));
+    // That poll predates the end of the call: `a` stays held, so `b` waits.
+    let run = sched.run_once(now() + Duration::seconds(5)).await.unwrap();
+    assert!(run.redemptions.is_empty(), "{:?}", run.redemptions);
+    // A poll after the call ends releases it.
+    let t = now() + Duration::seconds(30);
+    *source.input.lock() = polled(all_blocked(), t);
+    let run = sched.run_once(t).await.unwrap();
+    assert_eq!(run.redemptions.len(), 1, "{:?}", run.plan.due_now);
+    assert_eq!(run.redemptions[0].grant_id, gid("b"));
+}
+
+#[tokio::test]
+async fn o2_a_manual_spend_after_a_pass_holds_its_pools_at_once() {
+    // A pass while `c` still serves: nothing to do.
+    let serving = pool(
+        &[
+            ("a", (0.0, 180), (100.0, 100 * 60), true),
+            ("b", (0.0, 180), (100.0, 30 * 60), true),
+            ("c", (0.0, 180), (40.0, 120 * 60), true),
+        ],
+        3.0,
+    );
+    let (sched, mock, source) = scheduler(serving);
+    assert!(sched.run_once(now()).await.unwrap().redemptions.is_empty());
+    // `c` runs dry and the operator spends its reset by hand.
+    let i = all_blocked();
+    let c = i.accounts.iter().find(|a| a.id == "c").unwrap().clone();
+    let g = i
+        .grants
+        .iter()
+        .find(|g| g.account_id == "c")
+        .unwrap()
+        .clone();
+    sched.redeem_exclusive(&c, &g, "manual").await.unwrap();
+    let mut after = all_blocked();
+    after.grants.retain(|g| g.account_id != "c");
+    *source.input.lock() = after.clone();
+    // The next pass sees the pool out on stale readings: it waits for `c`.
+    let t = now() + Duration::seconds(5);
+    let run = sched.run_once(t).await.unwrap();
+    assert!(run.redemptions.is_empty(), "{:?}", run.redemptions);
+    // `c` re-polled: `a` goes.
+    let t2 = now() + Duration::seconds(30);
+    *source.input.lock() = polled(after, t2);
+    let run = sched.run_once(t2).await.unwrap();
+    assert_eq!(run.redemptions.len(), 1, "{:?}", run.plan.due_now);
+    assert_eq!(run.redemptions[0].grant_id, gid("a"));
+    assert_eq!(mock.calls(), vec![gid("c"), gid("a")]);
+}
+
+#[tokio::test]
+async fn o5_a_restart_keeps_an_unclear_hold_for_fifteen_minutes() {
+    let db = Database::open_in_memory().unwrap();
+    let (sched, mock, _) = scheduler_on(all_blocked(), db.clone());
+    mock.unclear.lock().push(gid("a"));
+    let run = sched.run_once(now()).await.unwrap();
+    assert_eq!(
+        run.redemptions[0].status,
+        pill_router_core::storage::RedemptionStatus::Ambiguous
+    );
+    drop(sched);
+    // Restarted, `a` never polled: no reset past the 2-minute floor...
+    let (sched, mock, _) = scheduler_on(all_blocked(), db);
+    let t = now() + Duration::seconds(5);
+    for secs in [0, 180, 14 * 60] {
+        let run = sched.run_once(t + Duration::seconds(secs)).await.unwrap();
+        assert!(
+            run.redemptions.is_empty(),
+            "+{secs}s: {:?}",
+            run.redemptions
+        );
+    }
+    // ...until the 15-minute cap: then `b` goes (`a`'s grant stays out).
+    let run = sched
+        .run_once(t + Duration::seconds(jit::UNCLEAR_HOLD_MAX_SECS + 1))
+        .await
+        .unwrap();
+    assert_eq!(run.redemptions.len(), 1, "{:?}", run.plan.due_now);
+    assert_eq!(run.redemptions[0].grant_id, gid("b"));
+    assert_eq!(mock.calls(), vec![gid("b")]);
 }
 
 // ---------------------------------------------------------------- J4 before borrowing (M-b)
@@ -1310,6 +1427,8 @@ struct Redeemer {
     unclear: Mutex<Vec<String>>,
     /// The redeem endpoint is cooling down for this long.
     cooling: Mutex<Option<std::time::Duration>>,
+    /// Each call takes this long.
+    delay: Mutex<Option<std::time::Duration>>,
 }
 
 impl Redeemer {
@@ -1327,6 +1446,10 @@ impl GrantRedeemer for Redeemer {
         _request_id: &str,
     ) -> RedeemOutcome {
         self.calls.lock().push(grant.id.clone());
+        let delay = *self.delay.lock();
+        if let Some(d) = delay {
+            tokio::time::sleep(d).await;
+        }
         if self.reject.lock().contains(&grant.id) {
             return RedeemOutcome::Rejected {
                 reason: "not allowed".into(),
@@ -1366,6 +1489,7 @@ fn scheduler_on(
         reject: Mutex::new(Vec::new()),
         unclear: Mutex::new(Vec::new()),
         cooling: Mutex::new(None),
+        delay: Mutex::new(None),
     });
     let exec = Arc::new(
         RedemptionExecutor::new(db)
