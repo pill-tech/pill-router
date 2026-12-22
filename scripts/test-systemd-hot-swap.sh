@@ -532,8 +532,7 @@ new7c="$(main_pid)"
 [ "$new7c" != "$old7c" ] || fail "$label: MainPID did not move ($old7c)"
 drained=""
 for _ in $(seq 100); do
-	j="$(ctr journalctl -u pill-router --no-pager -o cat)"
-	j="$(sed 's/\x1b\[[0-9;]*m//g' <<<"$j")"
+	j="$(ctr journalctl -u pill-router --no-pager -o cat | sed 's/\x1b\[[0-9;]*m//g')"
 	case "$j" in *"upgrade: old drained old_pid=$old7c "*) drained=1 && break ;; esac
 	sleep 0.1
 done
