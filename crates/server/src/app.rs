@@ -984,6 +984,7 @@ impl Running {
         #[cfg(unix)]
         let exec = crate::handover::ExecPlan::current();
         signals.set_data_dir(&self.data_dir);
+        signals.set_stop_mark(self.services.harness.shutdown_flag());
         while let SignalEvent::Upgrade = signals.next().await {
             #[cfg(unix)]
             {
@@ -1491,6 +1492,61 @@ struct Signals {
     data_dir: Arc<parking_lot::Mutex<Option<PathBuf>>>,
     #[cfg(unix)]
     task: tokio::task::JoinHandle<()>,
+    /// Marks the services' shutdown flag "stopping" the moment a stop
+    /// arrives, whatever this process is busy with (see [`Self::set_stop_mark`]).
+    #[cfg(unix)]
+    stop_mark: StopMark,
+    #[cfg(unix)]
+    stop_task: tokio::task::JoinHandle<()>,
+}
+
+/// The "stopping" mark (`pill_router_core::shutdown`) as the signal task
+/// sees it: set on the first `SIGTERM` or `SIGINT`, by its own task, so a
+/// stop is marked even while the serve loop is busy (a drain, an upgrade).
+#[cfg(unix)]
+#[derive(Clone, Default)]
+struct StopMark {
+    seen: Arc<std::sync::atomic::AtomicBool>,
+    flag: Arc<std::sync::OnceLock<pill_router_core::shutdown::ShutdownFlag>>,
+}
+
+#[cfg(unix)]
+impl StopMark {
+    /// A stop arrived: mark the flag (once it is known).
+    fn stop(&self) {
+        use std::sync::atomic::Ordering;
+        self.seen.store(true, Ordering::SeqCst);
+        if let Some(f) = self.flag.get() {
+            f.mark_stopping();
+        }
+    }
+
+    /// The flag to mark; marked at once if a stop came before it was known.
+    fn watch(&self, flag: &pill_router_core::shutdown::ShutdownFlag) {
+        use std::sync::atomic::Ordering;
+        let _ = self.flag.set(flag.clone());
+        if self.seen.load(Ordering::SeqCst)
+            && let Some(f) = self.flag.get()
+        {
+            f.mark_stopping();
+        }
+    }
+
+    /// Listen for stops on their own task (a second listener per signal:
+    /// every listener of a signal is woken).
+    fn spawn(&self) -> anyhow::Result<tokio::task::JoinHandle<()>> {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut term = signal(SignalKind::terminate())?;
+        let mut int = signal(SignalKind::interrupt())?;
+        let mark = self.clone();
+        Ok(tokio::spawn(async move {
+            tokio::select! {
+                _ = term.recv() => {}
+                _ = int.recv() => {}
+            }
+            mark.stop();
+        }))
+    }
 }
 
 impl Signals {
@@ -1526,6 +1582,8 @@ impl Signals {
                     }
                 })
             };
+            let stop_mark = StopMark::default();
+            let stop_task = stop_mark.spawn()?;
             Ok(Signals {
                 term,
                 int,
@@ -1534,10 +1592,21 @@ impl Signals {
                 busy,
                 data_dir,
                 task,
+                stop_mark,
+                stop_task,
             })
         }
         #[cfg(not(unix))]
         Ok(Signals {})
+    }
+
+    /// The services' shutdown flag, marked "stopping" as soon as a stop
+    /// arrives (or at once, if one already did).
+    fn set_stop_mark(&self, flag: &pill_router_core::shutdown::ShutdownFlag) {
+        #[cfg(unix)]
+        self.stop_mark.watch(flag);
+        #[cfg(not(unix))]
+        let _ = flag;
     }
 
     fn set_data_dir(&self, dir: &Path) {
@@ -1598,6 +1667,7 @@ impl Signals {
 impl Drop for Signals {
     fn drop(&mut self) {
         self.task.abort();
+        self.stop_task.abort();
     }
 }
 
@@ -2188,10 +2258,6 @@ mod tests {
         String::from_utf8_lossy(&got).to_string()
     }
 
-    /// While draining, every ordinary response closes its connection, but a
-    /// WebSocket handshake on a connection the old process already holds
-    /// still answers `101` with `Connection: upgrade` (a `close` there fails
-    /// the client's handshake).
     /// A front with one request still running at `/slow` (10 s), and the
     /// client task holding it.
     async fn busy_front() -> (Front, tokio::task::JoinHandle<()>) {
@@ -2290,6 +2356,10 @@ mod tests {
         held.abort();
     }
 
+    /// While draining, every ordinary response closes its connection, but a
+    /// WebSocket handshake on a connection the old process already holds
+    /// still answers `101` with `Connection: upgrade` (a `close` there fails
+    /// the client's handshake).
     #[tokio::test]
     async fn a_websocket_upgrade_on_a_held_connection_survives_the_drain() {
         use axum::extract::ws::WebSocketUpgrade;

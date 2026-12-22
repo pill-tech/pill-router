@@ -3,8 +3,10 @@
 //! upstream: one local `shutdown_cut` row naming no target, no lock, streak,
 //! breaker or unbind, and no failover in the exiting process. A
 //! non-streaming client, which got no byte yet, is answered a retryable
-//! `503`. The same harness failure with no shutdown keeps today's upstream
-//! verdict and failover.
+//! `503`. While the process is stopping (a stop signal reached it), a harness
+//! that dies counts the same; a real upstream error keeps its verdict. The
+//! same harness failure with no shutdown keeps today's upstream verdict and
+//! failover.
 
 mod common;
 
@@ -37,6 +39,9 @@ struct CutHarness {
     shutdown: bool,
     /// The harness goes away before any output (the turn fails to start).
     before_output: bool,
+    /// A stop reaches the process (the mark is set, the router has not
+    /// stopped its harnesses), then the turn fails with this text.
+    stopping: Option<&'static str>,
     flag: Arc<OnceLock<ShutdownFlag>>,
     calls: Arc<Mutex<Vec<String>>>,
 }
@@ -69,10 +74,13 @@ impl SubscriptionBackend for CutHarness {
             self.flag.get().expect("flag wired").set();
             return Err(ExecError::Transient(HARNESS_SHUTDOWN_MSG.into()));
         }
-        let (shutdown, flag) = (self.shutdown, self.flag.clone());
+        let (shutdown, stopping, flag) = (self.shutdown, self.stopping, self.flag.clone());
         let head = futures::stream::iter(vec![start, delta("half")]);
         let cut = futures::stream::once(async move {
-            let message = if shutdown {
+            let message = if let Some(m) = stopping {
+                flag.get().expect("flag wired").mark_stopping();
+                m
+            } else if shutdown {
                 flag.get().expect("flag wired").set();
                 HARNESS_SHUTDOWN_MSG
             } else {
@@ -92,6 +100,13 @@ fn harness(shutdown: bool) -> (Harness, Arc<Mutex<Vec<String>>>) {
     harness_with(shutdown, false, 2)
 }
 
+/// [`harness`] where a stop reaches the process mid-turn and the turn then
+/// fails with `message`.
+fn harness_stopping(message: &'static str) -> (Harness, Arc<Mutex<Vec<String>>>) {
+    let (h, calls, _) = build(false, false, Some(message), 2);
+    (h, calls)
+}
+
 /// [`harness`], `before_output` as [`CutHarness`] says, with `accounts`
 /// accounts (`acct-1`, then `acct-2`).
 fn harness_with(
@@ -99,6 +114,16 @@ fn harness_with(
     before_output: bool,
     accounts: usize,
 ) -> (Harness, Arc<Mutex<Vec<String>>>) {
+    let (h, calls, _) = build(shutdown, before_output, None, accounts);
+    (h, calls)
+}
+
+fn build(
+    shutdown: bool,
+    before_output: bool,
+    stopping: Option<&'static str>,
+    accounts: usize,
+) -> (Harness, Arc<Mutex<Vec<String>>>, ShutdownFlag) {
     let calls: Arc<Mutex<Vec<String>>> = Arc::default();
     let flag: Arc<OnceLock<ShutdownFlag>> = Arc::default();
     let mut toml = String::new();
@@ -122,6 +147,7 @@ fn harness_with(
             backend: Some(Arc::new(CutHarness {
                 shutdown,
                 before_output,
+                stopping,
                 flag: flag.clone(),
                 calls: calls.clone(),
             })),
@@ -129,7 +155,8 @@ fn harness_with(
         },
     );
     flag.set(h.state.shutdown.clone()).unwrap();
-    (h, calls)
+    let shutdown = h.state.shutdown.clone();
+    (h, calls, shutdown)
 }
 
 fn chat_req(stream: bool) -> Value {
@@ -159,6 +186,11 @@ fn assert_no_blame(h: &Harness) {
 
 /// Exactly one error row: the local, target-free shutdown cut.
 fn assert_one_shutdown_row(h: &Harness) {
+    assert_one_cut_row(h, HARNESS_SHUTDOWN_MSG);
+}
+
+/// Exactly one error row: a local, target-free shutdown cut saying `msg`.
+fn assert_one_cut_row(h: &Harness, msg: &str) {
     let rows = h.db.recent_errors(10).unwrap();
     assert_eq!(rows.len(), 1, "{rows:?}");
     let r = &rows[0];
@@ -166,7 +198,7 @@ fn assert_one_shutdown_row(h: &Harness) {
     assert_eq!(r.kind, SHUTDOWN_CUT_KIND, "{r:?}");
     assert_eq!(r.target, None, "{r:?}");
     assert_eq!(r.status, None, "{r:?}");
-    assert!(r.message.contains(HARNESS_SHUTDOWN_MSG), "{r:?}");
+    assert!(r.message.contains(msg), "{r:?}");
 }
 
 #[tokio::test]
@@ -279,4 +311,59 @@ async fn harness_exit_without_shutdown_keeps_the_upstream_verdict() {
             .is_some_and(|l| l.kind == LockKind::Transient)
     );
     assert_eq!(bound(&h).as_deref(), Some("acct:acct-2"));
+}
+
+/// A service stop signals the router and its harnesses together: a harness
+/// that dies while the process is stopping (before the router stops its
+/// harnesses itself) is the router's shutdown too.
+#[tokio::test]
+async fn a_harness_death_while_stopping_is_a_local_503_without_failover() {
+    let (h, calls) = harness_stopping(HARNESS_EXITED);
+    let (s, headers, body) = h
+        .post_with(
+            "/v1/chat/completions",
+            chat_req(false),
+            &[("x-session-id", SESSION)],
+        )
+        .await;
+    let out = text(&body);
+    assert_eq!(s, 503, "{out}");
+    assert_eq!(headers["retry-after"], "1");
+    assert_eq!(calls_of(&calls), ["acct-1"]);
+    assert_one_cut_row(&h, HARNESS_EXITED);
+    assert_no_blame(&h);
+    // Stopping never refuses work on its own.
+    assert!(!h.state.shutdown.is_set());
+}
+
+/// While stopping, a real upstream error keeps its verdict and its failover.
+#[tokio::test]
+async fn a_real_upstream_error_while_stopping_keeps_its_verdict() {
+    let (h, calls) = harness_stopping("upstream overloaded");
+    let (s, _, body) = h
+        .post_with(
+            "/v1/chat/completions",
+            chat_req(false),
+            &[("x-session-id", SESSION)],
+        )
+        .await;
+    let out = text(&body);
+    assert_eq!(s, 200, "{out}");
+    assert!(out.contains("whole"), "{out}");
+    assert_eq!(calls_of(&calls), ["acct-1", "acct-2"]);
+    let rows = h.db.recent_errors(10).unwrap();
+    assert!(
+        rows.iter()
+            .any(|r| r.provenance == ErrorProvenance::Upstream
+                && r.kind == "mid_stream_error"
+                && r.target.as_deref() == Some("acct:acct-1")),
+        "{rows:?}"
+    );
+    assert!(rows.iter().all(|r| r.kind != SHUTDOWN_CUT_KIND), "{rows:?}");
+    assert!(
+        h.router
+            .locks()
+            .get("acct:acct-1", h.router.now())
+            .is_some_and(|l| l.kind == LockKind::Transient)
+    );
 }

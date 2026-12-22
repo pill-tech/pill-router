@@ -1205,9 +1205,10 @@ fn record_error(
 }
 
 /// Record that the router's own shutdown cut this request (see
-/// [`ShutdownFlag`](pill_router_core::shutdown::ShutdownFlag)): one local
-/// [`SHUTDOWN_CUT_KIND`] row per request (`noted` guards it), naming no
-/// target. Nothing else: no lock, streak, breaker, health or session change.
+/// [`ShutdownFlag::cuts`](pill_router_core::shutdown::ShutdownFlag::cuts)):
+/// one local [`SHUTDOWN_CUT_KIND`] row per request (`noted`, the request's
+/// "cut" mark, guards it), naming no target. Nothing else: no lock, streak,
+/// breaker, health or session change.
 fn note_shutdown_cut(
     state: &ProxyState,
     caller: ErrorCaller,
@@ -3212,8 +3213,9 @@ struct Settle {
     /// Web search: the target's search-only lock key. Its verdict touches
     /// that key alone (see [`Engine::search_failure`]).
     search_lock: Option<String>,
-    /// The request's "shutdown cut recorded" mark (see [`note_shutdown_cut`]).
-    shutdown_noted: std::sync::Arc<AtomicBool>,
+    /// The request's "cut by the router's shutdown" mark (see
+    /// [`note_shutdown_cut`]).
+    cut_by_shutdown: std::sync::Arc<AtomicBool>,
     settled: bool,
 }
 
@@ -3254,12 +3256,12 @@ impl Settle {
             return;
         }
         // The router's own shutdown cut the stream: no verdict on the target.
-        if self.state.shutdown.is_set() {
+        if self.state.shutdown.cuts(msg) {
             note_shutdown_cut(
                 &self.state,
                 self.caller,
                 &self.model,
-                &self.shutdown_noted,
+                &self.cut_by_shutdown,
                 msg,
             );
             return;
@@ -3490,9 +3492,10 @@ struct Engine<'a> {
     request_deadline: Option<tokio::time::Instant>,
     /// The current attempt's latest first-progress wait.
     attempt_clock: parking_lot::Mutex<Option<AttemptClock>>,
-    /// The router's shutdown cut this request and it was recorded (see
-    /// [`note_shutdown_cut`]); shared with each committed attempt's [`Settle`].
-    shutdown_noted: std::sync::Arc<AtomicBool>,
+    /// The router's shutdown cut this request, and that was recorded (see
+    /// [`note_shutdown_cut`]): nothing more is tried. Shared with each
+    /// committed attempt's [`Settle`].
+    cut_by_shutdown: std::sync::Arc<AtomicBool>,
 }
 
 impl<'a> Engine<'a> {
@@ -4123,13 +4126,19 @@ impl<'a> Engine<'a> {
         );
     }
 
+    /// Nothing more is tried for this request: the router stopped its
+    /// harnesses, or its shutdown already cut this request.
+    fn shut_down(&self) -> bool {
+        self.state.shutdown.is_set() || self.cut_by_shutdown.load(Ordering::SeqCst)
+    }
+
     /// [`note_shutdown_cut`] for this request.
     fn note_shutdown_cut(&self, msg: &str) {
         note_shutdown_cut(
             self.state,
             self.ctx.error_caller,
             &self.plan.model,
-            &self.shutdown_noted,
+            &self.cut_by_shutdown,
             msg,
         );
     }
@@ -4259,7 +4268,7 @@ impl<'a> Engine<'a> {
         msg: &str,
     ) {
         // The router's own shutdown cut the attempt: not the target's fault.
-        if self.state.shutdown.is_set() {
+        if self.state.shutdown.cuts(msg) {
             self.note_shutdown_cut(msg);
             return;
         }
@@ -4398,7 +4407,7 @@ impl<'a> Engine<'a> {
         text: &str,
     ) -> Outcome {
         // As in [`Self::reject`]: the router's shutdown is no search failure.
-        if self.state.shutdown.is_set() {
+        if self.state.shutdown.cuts(text) {
             self.note_shutdown_cut(text);
             return Outcome::Next(SHUTDOWN_CUT_MSG.to_string());
         }
@@ -4568,7 +4577,7 @@ impl<'a> Engine<'a> {
             sent_at,
             typed,
             search_lock: self.is_search().then(|| search_lock_key(t)),
-            shutdown_noted: self.shutdown_noted.clone(),
+            cut_by_shutdown: self.cut_by_shutdown.clone(),
             settled: false,
         };
         let producer = committed_family(t, &buffered);
@@ -4805,10 +4814,13 @@ impl<'a> Engine<'a> {
                 if let Some((kind, code, msg)) = drained_failover(&drained) {
                     settle.penalize(kind, code, &msg);
                     // The router's own shutdown cut it: no failover in an
-                    // exiting process. The client is told to retry.
-                    if state.shutdown.is_set() {
+                    // exiting process. The client is told to retry; nothing
+                    // answered it, so it is no served request (spent usage
+                    // is still recorded).
+                    if self.shut_down() {
+                        tracker.failed_over = true;
                         drop(tracker);
-                        return Outcome::Done(shutdown_cut_response(client));
+                        return Outcome::Client(shutdown_cut_response(client));
                     }
                     self.note_failed_attempt(kind, None);
                     self.note_attempt_fail(attempt_fail_reason(kind, None));
@@ -7540,7 +7552,7 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
         speed_slot: None,
         request_deadline,
         attempt_clock: parking_lot::Mutex::new(None),
-        shutdown_noted: std::sync::Arc::new(AtomicBool::new(false)),
+        cut_by_shutdown: std::sync::Arc::new(AtomicBool::new(false)),
     };
     let mut last = String::from("no eligible target");
     // Attempts made and the last target tried, for the deadline's log line.
@@ -7750,7 +7762,7 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
                             break 'tiers;
                         }
                         // No new attempt in an exiting process.
-                        if state.shutdown.is_set() {
+                        if engine.shut_down() {
                             return shutdown_cut_response(client);
                         }
                         let attempt_at = state.router.now();
@@ -7983,7 +7995,7 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
                         }
                     };
                     // No new attempt in an exiting process.
-                    if state.shutdown.is_set() {
+                    if engine.shut_down() {
                         return shutdown_cut_response(client);
                     }
                     attempted += 1;
@@ -8087,7 +8099,7 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
     }
     // The router's shutdown cut the last attempt: the client retries on the
     // process that serves now, never an all-targets-failed answer.
-    if state.shutdown.is_set() {
+    if engine.shut_down() {
         return shutdown_cut_response(client);
     }
     // The request deadline passed with nothing sent: the router's own

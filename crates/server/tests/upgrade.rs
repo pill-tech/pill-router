@@ -411,6 +411,7 @@ probe = false
 
 [harness.binaries.claude_code]
 path = {bin:?}
+args = ["--mock-ag-pidfile", {pidfile:?}]
 
 [[accounts]]
 id = "cc-1"
@@ -422,6 +423,7 @@ model = "claude-opus-5-5"
 target = {{ kind = "subscription_pool", provider = "claude_code" }}
 "#,
             bin = common::mock_bin(),
+            pidfile = site.dir.path().join("harness.pid").display().to_string(),
         );
         std::fs::write(&site.config, text).unwrap();
         site
@@ -1554,4 +1556,67 @@ async fn a_stop_during_a_long_swap_drain_ends_it_within_the_stop_drain() {
         .unwrap_or_else(|| panic!("no old drained line\n{log}"));
     assert!(drained.contains(r#"deadline="stop""#), "{drained}");
     eprintln!("stop mid swap drain: old gone {took:?} after TERM");
+}
+
+/// A service stop signals the router and its harnesses together, and the
+/// harness may die first. Its turn is the router's shutdown all the same: a
+/// retryable 503 for the unsent non-streaming reply, no upstream row, no
+/// failover, no second harness.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_that_kills_the_harness_first_is_still_a_shutdown_cut() {
+    let mut site = Site::harness(120, 30).await;
+    std::fs::write(site.harness_home().join("mock-mode"), "hang").unwrap();
+    let (router, addr) = site.start().await;
+    let turn = harness_turn(addr);
+    site.wait_prompt().await;
+    let harness: u32 = std::fs::read_to_string(site.dir.path().join("harness.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    // What a unit stop does to the whole cgroup, harness first.
+    kill(harness, "-TERM");
+    kill(router, "-TERM");
+    let (status, retry, body) = turn.await.unwrap();
+    assert_eq!(status, 503, "{body}\n{}", site.log_text());
+    assert_eq!(retry.as_deref(), Some("1"));
+    assert!(body.contains("pill-router is restarting"), "{body}");
+    assert!(
+        site.wait_gone(router, Duration::from_secs(40)).await,
+        "the router still runs\n{}",
+        site.log_text()
+    );
+    let log = site.plain_log();
+    assert!(!log.contains("failing over"), "{log}");
+    // One harness only: nothing was started after the stop.
+    let methods =
+        std::fs::read_to_string(site.harness_home().join("mock-methods.log")).unwrap_or_default();
+    assert_eq!(
+        methods.lines().filter(|l| *l == "initialize").count(),
+        1,
+        "{methods}"
+    );
+    // The error log, read through a router started again.
+    let mut again = site.spawn();
+    let again_pid = again.id();
+    let addr = site.wait_serving(|p| p == again_pid).await;
+    let errors: Value = reqwest::get(format!("http://{addr}/api/errors"))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let rows = errors["errors"].as_array().cloned().unwrap_or_default();
+    assert!(
+        rows.iter().all(|e| e["provenance"] != "upstream"),
+        "{errors}"
+    );
+    let cut: Vec<_> = rows
+        .iter()
+        .filter(|e| e["kind"] == "shutdown_cut")
+        .collect();
+    assert_eq!(cut.len(), 1, "{errors}");
+    assert!(cut[0]["target"].is_null(), "{errors}");
+    let _ = again.kill();
+    let _ = again.wait();
 }

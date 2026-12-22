@@ -3859,3 +3859,103 @@ async fn a_claude_code_offer_stores_only_full_ids_and_aliases_still_lift_exclusi
     // `opus` was offered: the exclusion of the model it serves is lifted.
     assert!(e.pool.locks().get(&key, e.pool.now()).is_none());
 }
+
+/// A native `/acp` session (not pinned) whose turn the router's own shutdown
+/// cuts: no upstream row and no lock on the account, one local
+/// `shutdown_cut` row naming no account.
+#[tokio::test]
+async fn a_native_turn_cut_by_the_shutdown_blames_no_account() {
+    let e = env("strict_priority");
+    e.set_mode("a1", "hang");
+    let mut c = Client::new(e.router.clone());
+    let (sid, _) = c.new_session().await;
+    let turn = tokio::spawn(async move { c.prompt(&sid, "x").await });
+    let log = e
+        .home(SubscriptionProvider::ClaudeCode, "a1")
+        .join("mock-methods.log");
+    common::wait_until("the turn reaching the harness", || {
+        common::count_of(&log, "session/prompt") > 0
+    })
+    .await;
+    e.harness.shutdown().await;
+    let err = tokio::time::timeout(Duration::from_secs(10), turn)
+        .await
+        .expect("the turn ends with the shutdown")
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        err.message
+            .contains(pill_router_core::shutdown::HARNESS_SHUTDOWN_MSG),
+        "{err:?}"
+    );
+    assert_cut_blames_no_account(&e);
+}
+
+/// A service stop signals the router and its harnesses together: a harness
+/// killed from outside while the stop is marked (here it dies first, and the
+/// mark comes 50 ms later) cuts its native turn like the router's own
+/// shutdown, and no other account is tried.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_harness_killed_with_the_router_stop_blames_no_account() {
+    let pids = tempfile::tempdir().unwrap();
+    let pidfile = pids.path().join("harness.pid");
+    let mut cfg = common::base_config("strict_priority");
+    for b in cfg.harness.binaries.values_mut() {
+        b.args = vec!["--mock-ag-pidfile".into(), pidfile.display().to_string()];
+    }
+    let e = common::env_with(cfg);
+    e.set_mode("a1", "hang");
+    let mut c = Client::new(e.router.clone());
+    let (sid, _) = c.new_session().await;
+    let turn = tokio::spawn(async move { c.prompt(&sid, "x").await });
+    let log = e
+        .home(SubscriptionProvider::ClaudeCode, "a1")
+        .join("mock-methods.log");
+    common::wait_until("the turn reaching the harness", || {
+        common::count_of(&log, "session/prompt") > 0
+    })
+    .await;
+    let pid = std::fs::read_to_string(&pidfile).unwrap();
+    let status = std::process::Command::new("kill")
+        .args(["-TERM", pid.trim()])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    e.harness.shutdown_flag().mark_stopping();
+    let err = tokio::time::timeout(Duration::from_secs(10), turn)
+        .await
+        .expect("the turn ends with the harness")
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        err.message
+            .contains(pill_router_core::shutdown::HARNESS_SHUTDOWN_MSG),
+        "{err:?}"
+    );
+    assert_cut_blames_no_account(&e);
+    // No other account was tried, and nothing refuses work yet.
+    let a2_log = e
+        .home(SubscriptionProvider::ClaudeCode, "a2")
+        .join("mock-methods.log");
+    assert_eq!(common::count_of(&a2_log, "session/new"), 0);
+    assert!(!e.harness.shutdown_flag().is_set());
+}
+
+/// No upstream row and no lock on `a1`; one local, account-free
+/// `shutdown_cut` row.
+fn assert_cut_blames_no_account(e: &common::Env) {
+    use pill_router_core::usage::ErrorProvenance;
+    let rows = e.db.recent_errors(20).unwrap();
+    assert!(
+        rows.iter()
+            .all(|r| r.provenance != ErrorProvenance::Upstream),
+        "{rows:?}"
+    );
+    let cut: Vec<_> = rows.iter().filter(|r| r.kind == "shutdown_cut").collect();
+    assert_eq!(cut.len(), 1, "{rows:?}");
+    assert_eq!(cut[0].provenance, ErrorProvenance::Local);
+    assert_eq!(cut[0].target, None);
+    assert!(e.pool.locks().get("acct:a1", e.pool.now()).is_none());
+}
