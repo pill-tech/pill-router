@@ -106,8 +106,12 @@ fn invalid(msg: impl Into<String>) -> Response {
     err(ControlError::Invalid(msg.into()))
 }
 
-fn internal(e: impl std::fmt::Display) -> Response {
-    err(ControlError::Internal(format!("usage study: {e}")))
+/// A read task that did not finish (it panicked or was cancelled). The
+/// [`tokio::task::JoinError`], panic payload included, goes to the log only;
+/// the caller gets a fixed message.
+fn task_failed(e: tokio::task::JoinError) -> ControlError {
+    tracing::error!(error = %e, "usage study read failed");
+    ControlError::Internal("usage study read failed".into())
 }
 
 pub async fn usage_history(
@@ -147,7 +151,7 @@ pub async fn usage_history(
     match built {
         Ok(Ok(h)) => ok(serde_json::to_value(h).unwrap_or(Value::Null)),
         Ok(Err(e)) => err(ControlError::from(e)),
-        Err(e) => internal(e),
+        Err(e) => err(task_failed(e)),
     }
 }
 
@@ -169,6 +173,27 @@ pub async fn study_summary(State(s): State<AdminState>, Query(q): Query<SummaryQ
     match built {
         Ok(Ok(v)) => ok(serde_json::to_value(v).unwrap_or_else(|_| json!({}))),
         Ok(Err(e)) => err(ControlError::from(e)),
-        Err(e) => internal(e),
+        Err(e) => err(task_failed(e)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_panicked_read_answers_a_fixed_message() {
+        let read = tokio::task::spawn_blocking(|| -> CoreResult<()> {
+            panic!("payload that must stay in the log")
+        });
+        let Err(e) = read.await else {
+            panic!("a panicked read is an error");
+        };
+        let e = task_failed(e);
+        assert!(
+            matches!(&e, ControlError::Internal(m) if m == "usage study read failed"),
+            "{e:?}"
+        );
+        assert!(!e.to_string().contains("payload"), "{e}");
     }
 }

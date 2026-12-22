@@ -5,8 +5,8 @@
 //! A full pass (calibrated input plus [`plan_run`]: a beam search over every
 //! banked grant) takes seconds on a large fleet, so it is reused for up to
 //! [`PLAN_CACHE_SECS`], keyed on what changes its result (view or planning
-//! input, days, horizon; clamped as the planner clamps them, so values past
-//! the limits share one pass). Callers asking at the same time wait on one
+//! input and horizon hours; clamped as the planner clamps them, so values
+//! past the limits share one pass). Callers asking at the same time wait on one
 //! pass (single flight), which runs on the blocking pool, never on an async
 //! worker. A config change (its revision), a change to the stored grants or
 //! redemptions ([`pill_router_core::storage::Database::grants_revision`]:
