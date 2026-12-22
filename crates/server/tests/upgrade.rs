@@ -21,47 +21,59 @@ use std::time::{Duration, Instant};
 const BIN: &str = env!("CARGO_BIN_EXE_pill-router");
 const SLOW_CHUNKS: usize = 20;
 const SLOW_EVERY: Duration = Duration::from_millis(250);
+/// `gpt-long`: [`LONG_CHUNKS`] chunks [`SLOW_EVERY`] apart (~15 s), well
+/// past a slow debug upgrade under load, inside `drain_timeout_secs`.
+const LONG_CHUNKS: usize = 60;
 
 /// A mock OpenAI-compatible upstream that streams: `gpt-slow` sends
-/// [`SLOW_CHUNKS`] chunks [`SLOW_EVERY`] apart (~5 s), `gpt-fast` three
-/// chunks at once.
-async fn streaming_upstream() -> SocketAddr {
+/// [`SLOW_CHUNKS`] chunks [`SLOW_EVERY`] apart (~5 s), `gpt-long`
+/// [`LONG_CHUNKS`] (~15 s), `gpt-fast` three chunks at once. The counter
+/// counts the `gpt-long` requests it has started answering.
+async fn streaming_upstream() -> (SocketAddr, Arc<AtomicUsize>) {
+    let long_started = Arc::new(AtomicUsize::new(0));
+    let started = long_started.clone();
     let app = Router::new().route(
         "/v1/chat/completions",
-        post(|axum::Json(body): axum::Json<Value>| async move {
-            let model = body["model"].as_str().unwrap_or_default().to_string();
-            let (n, every) = if model == "gpt-slow" {
-                (SLOW_CHUNKS, SLOW_EVERY)
-            } else {
-                (3, Duration::ZERO)
-            };
-            let stream = futures::stream::unfold(0usize, move |i| {
-                let model = model.clone();
-                async move {
-                    if i > n {
-                        return None;
+        post(move |axum::Json(body): axum::Json<Value>| {
+            let started = started.clone();
+            async move {
+                let model = body["model"].as_str().unwrap_or_default().to_string();
+                let (n, every) = match model.as_str() {
+                    "gpt-slow" => (SLOW_CHUNKS, SLOW_EVERY),
+                    "gpt-long" => {
+                        started.fetch_add(1, Ordering::SeqCst);
+                        (LONG_CHUNKS, SLOW_EVERY)
                     }
-                    if i > 0 && !every.is_zero() {
-                        tokio::time::sleep(every).await;
+                    _ => (3, Duration::ZERO),
+                };
+                let stream = futures::stream::unfold(0usize, move |i| {
+                    let model = model.clone();
+                    async move {
+                        if i > n {
+                            return None;
+                        }
+                        if i > 0 && !every.is_zero() {
+                            tokio::time::sleep(every).await;
+                        }
+                        let frame = if i == n {
+                            "data: [DONE]\n\n".to_string()
+                        } else {
+                            let chunk = json!({
+                                "id": "chatcmpl-up",
+                                "object": "chat.completion.chunk",
+                                "model": model,
+                                "choices": [{"index": 0, "delta": {"content": format!("c{i} ")}, "finish_reason": null}]
+                            });
+                            format!("data: {chunk}\n\n")
+                        };
+                        Some((Ok::<_, std::io::Error>(frame), i + 1))
                     }
-                    let frame = if i == n {
-                        "data: [DONE]\n\n".to_string()
-                    } else {
-                        let chunk = json!({
-                            "id": "chatcmpl-up",
-                            "object": "chat.completion.chunk",
-                            "model": model,
-                            "choices": [{"index": 0, "delta": {"content": format!("c{i} ")}, "finish_reason": null}]
-                        });
-                        format!("data: {chunk}\n\n")
-                    };
-                    Some((Ok::<_, std::io::Error>(frame), i + 1))
-                }
-            });
-            Response::builder()
-                .header("content-type", "text/event-stream")
-                .body(Body::from_stream(stream))
-                .unwrap()
+                });
+                Response::builder()
+                    .header("content-type", "text/event-stream")
+                    .body(Body::from_stream(stream))
+                    .unwrap()
+            }
         }),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -69,7 +81,7 @@ async fn streaming_upstream() -> SocketAddr {
     tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
     });
-    addr
+    (addr, long_started)
 }
 
 fn config_text(data: &Path, upstream: SocketAddr, bind: &str) -> String {
@@ -99,6 +111,11 @@ target = {{ kind = "api_provider_pool", providers = ["mock"] }}
 
 [[models]]
 model = "gpt-fast"
+[[models.tiers]]
+target = {{ kind = "api_provider_pool", providers = ["mock"] }}
+
+[[models]]
+model = "gpt-long"
 [[models.tiers]]
 target = {{ kind = "api_provider_pool", providers = ["mock"] }}
 "#,
@@ -200,6 +217,8 @@ struct Site {
     notify: NotifyLog,
     /// Extra variables for the first router (its upgrades inherit them).
     env: Vec<(String, String)>,
+    /// `gpt-long` streams the upstream has started.
+    long_started: Arc<AtomicUsize>,
 }
 
 impl Site {
@@ -208,7 +227,7 @@ impl Site {
     }
 
     async fn with_bind(bind: &str) -> Site {
-        let upstream = streaming_upstream().await;
+        let (upstream, long_started) = streaming_upstream().await;
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().join("data");
         let config = dir.path().join("pill-router.toml");
@@ -224,6 +243,7 @@ impl Site {
             first: None,
             notify,
             env: Vec::new(),
+            long_started,
         }
     }
 
@@ -432,6 +452,24 @@ impl Probes {
             ok,
             failures,
             tasks,
+        }
+    }
+
+    /// Successful probes so far.
+    fn ok_now(&self) -> usize {
+        self.ok.load(Ordering::SeqCst)
+    }
+
+    /// Wait (up to `within`) until `n` more probes than `since` succeeded.
+    async fn wait_ok(&self, since: usize, n: usize, within: Duration) {
+        let until = Instant::now() + within;
+        while self.ok_now() < since + n {
+            assert!(
+                Instant::now() < until,
+                "probes did not get {n} answers within {within:?}: {:?}",
+                self.failures.lock()
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
 
@@ -1044,6 +1082,10 @@ async fn a_bind_change_is_refused_and_the_guard_follows_the_served_socket() {
     assert!(alive(new));
 }
 
+/// What the old process logs once taking the main PID back gave up (here:
+/// the stuck notify socket never answers its `BARRIER=1`, 5 s).
+const TAKE_BACK_GAVE_UP: &str = "upgrade: could not take the service's main process back";
+
 /// Under a systemd service whose manager never confirms the new main PID
 /// (a stuck notify socket: `MAINPID=` is sent, `BARRIER=1` never answered),
 /// the old process never commits: systemd would stop the unit with it, the
@@ -1064,11 +1106,13 @@ async fn an_unconfirmed_main_pid_in_a_service_is_never_committed_to() {
     let (old, addr) = site.start().await;
     let recorded = site.recorded_addr().unwrap();
     let probes = Probes::start(addr);
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    probes.wait_ok(0, 3, Duration::from_secs(30)).await;
 
     // Once the aborted new process is gone, the old one resumes; it accepts
     // again before taking the main PID back, which waits on the same stuck
-    // socket (up to 5 s): a request sent right then is answered at once.
+    // socket (5 s) and then logs that it gave up. A request sent right then
+    // is answered before that line: the order, not a latency bound, is the
+    // claim (a loaded runner can be slow, never 5 s slow to accept).
     let private = site.data.join("private");
     let after_abort = async {
         let until = Instant::now() + Duration::from_secs(60);
@@ -1108,21 +1152,36 @@ async fn an_unconfirmed_main_pid_in_a_service_is_never_committed_to() {
             .unwrap();
         let sent = Instant::now();
         let r = fresh.get(format!("http://{addr}/healthz")).send().await;
+        let latency = sent.elapsed();
+        // Read right after the answer: the take-back must still be waiting.
+        let gave_up_before = site.log_text().contains(TAKE_BACK_GAVE_UP);
         (
-            sent.elapsed(),
+            latency,
             r.map(|r| r.status()).map_err(|e| e.to_string()),
+            gave_up_before,
         )
     };
-    let (out, (latency, healthz)) = tokio::join!(site.upgrade(&[]), after_abort);
+    let (out, (latency, healthz, gave_up_before)) = tokio::join!(site.upgrade(&[]), after_abort);
     assert!(
         healthz.as_ref().is_ok_and(|s| s.is_success()),
         "{healthz:?}"
     );
     assert!(
-        latency < Duration::from_secs(1),
-        "healthz after the abort took {latency:?}: accepting waited for the main PID\n{}",
+        !gave_up_before,
+        "healthz after the abort ({latency:?}) was answered only after the main-PID take-back gave up: accepting waited for it\n{}",
         site.log_text()
     );
+    // And the take-back did wait on the stuck socket (the order above is
+    // not vacuous).
+    let until = Instant::now() + Duration::from_secs(30);
+    while !site.log_text().contains(TAKE_BACK_GAVE_UP) {
+        assert!(
+            Instant::now() < until,
+            "the old process never logged {TAKE_BACK_GAVE_UP:?}\n{}",
+            site.log_text()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     assert!(!out.status.success(), "{}", text(&out));
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("did not confirm"), "{}", text(&out));
@@ -1139,10 +1198,14 @@ async fn an_unconfirmed_main_pid_in_a_service_is_never_committed_to() {
         .and_then(|p| p.parse().ok())
         .unwrap_or_else(|| panic!("no new PID in {stdout}"));
 
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    // The resumed old process answers the probes again.
+    probes
+        .wait_ok(probes.ok_now(), 3, Duration::from_secs(30))
+        .await;
     let (ok, failures) = probes.finish().await;
     assert!(failures.is_empty(), "{failures:#?}\n{}", site.log_text());
-    assert!(ok > 20, "too few probes ran: {ok}");
+    // Every probe matters (none failed); the floor only shows they ran.
+    assert!(ok >= 6, "too few probes ran: {ok}");
     assert!(site.first.as_mut().unwrap().try_wait().unwrap().is_none());
     assert_eq!(site.pid(), Some(old));
     assert_eq!(site.recorded_addr().as_deref(), Some(recorded.as_str()));
@@ -1157,14 +1220,28 @@ async fn an_unconfirmed_main_pid_in_a_service_is_never_committed_to() {
     assert!(body.contains("[DONE]"));
 }
 
-/// Hot swap while a stream keeps the old process draining; returns the old
-/// and new PIDs and the stream.
+/// Hot swap while a `gpt-long` stream keeps the old process draining;
+/// returns the old and new PIDs and the stream.
 async fn swap_mid_drain(
     site: &mut Site,
 ) -> (u32, u32, tokio::task::JoinHandle<Result<String, String>>) {
     let (old, addr) = site.start().await;
-    let slow = slow_stream(addr);
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // A ~15 s stream, so even a slow debug upgrade under load commits while
+    // the old process still serves it; the upgrade starts only once the
+    // upstream answers it (the old process has it in flight).
+    let slow = tokio::spawn(async move {
+        let client = reqwest::Client::new();
+        chat(&client, addr, "gpt-long").await
+    });
+    let until = Instant::now() + Duration::from_secs(30);
+    while site.long_started.load(Ordering::SeqCst) == 0 {
+        assert!(
+            Instant::now() < until,
+            "the stream never reached the upstream\n{}",
+            site.log_text()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     let out = site.upgrade(&[]).await;
     assert!(out.status.success(), "{}\n{}", text(&out), site.log_text());
     let new = site.pid().unwrap();
