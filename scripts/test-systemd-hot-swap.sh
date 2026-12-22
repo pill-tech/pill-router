@@ -517,7 +517,8 @@ ctr systemctl daemon-reload
 #     old process no longer watches the new one there and must not reap it
 #     either: the killed process stays its zombie until it exits, is then
 #     re-parented to systemd, and systemd restarts on its SIGKILL status
-#     (Restart=on-failure), within 15 s.
+#     (Restart=on-failure), within 20 s (the rest of the 8 s hold, RestartSec=5,
+#     then startup: ~13 s on boat.dev).
 #     The checks inside the hold (old drained and alive, new its child and
 #     MainPID, the kill, 0.5 s, old still alive, the killed one's stat and
 #     ppid) run in one shell in the container: a docker exec each could
@@ -563,7 +564,7 @@ printf '     | %s: swapped %s -> %s; old drained, held; new ppid %s; killed %s: 
 	"$label" "$old7c" "$new7c" "$old7c" "$new7c" "$zstat" "${zppid:-}"
 case "$zstat" in Z*) ;; *) zppid="" ;; esac
 [ "${zppid:-}" = "$old7c" ] || fail "$label: killed $new7c was not left a zombie of $old7c while it ran: '$zstat ${zppid:-}'"
-crash_watch "$label" "$new7c" 15 30 "$old7c" || fail "$label: not back within 15 s (seen at +${NOTICED_MS:-never}ms, up at +${UP_MS:-never}ms)"
+crash_watch "$label" "$new7c" 20 30 "$old7c" || fail "$label: not back within 20 s (seen at +${NOTICED_MS:-never}ms, up at +${UP_MS:-never}ms)"
 KILLED_AT_MS=""
 restarted_ok "$label" "$new7c"
 pass "$label: kill -9 $new7c (ppid $old7c, held after its drain): a zombie until $old7c exited, restarted as $RESTARTED, serving +${UP_MS}ms"
