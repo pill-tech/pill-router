@@ -209,6 +209,21 @@ fn copy_err(e: &ControlError) -> ControlError {
     }
 }
 
+/// A pass's result once its blocking task ends. A panicked (or cancelled)
+/// pass is logged here and answered with a fixed message, so its panic
+/// payload never reaches a caller.
+fn pass_outcome(r: Result<Result<CachedPlan, ControlError>, tokio::task::JoinError>) -> PlanResult {
+    match r {
+        Ok(r) => r.map(Arc::new).map_err(Arc::new),
+        Err(e) => {
+            tracing::error!(error = %e, "planner pass failed");
+            Err(Arc::new(ControlError::Internal(
+                "planner pass failed".into(),
+            )))
+        }
+    }
+}
+
 impl ControlPlane {
     /// The shared planner pass for `key` (see the module docs).
     pub async fn cached_plan(&self, key: PlanKey) -> Result<Arc<CachedPlan>, ControlError> {
@@ -225,15 +240,7 @@ impl ControlPlane {
                 // Started now, not on first poll: a caller that goes away
                 // never stops the pass the others wait on.
                 let pass = tokio::task::spawn_blocking(move || owner.compute_plan(key));
-                async move {
-                    match pass.await {
-                        Ok(r) => r.map(Arc::new).map_err(Arc::new),
-                        Err(e) => Err(Arc::new(ControlError::Internal(format!(
-                            "planner pass failed: {e}"
-                        )))),
-                    }
-                }
-                .boxed()
+                async move { pass_outcome(pass.await) }.boxed()
             },
         );
         let out = plan.clone().await;
@@ -301,6 +308,23 @@ mod tests {
 
     fn t0() -> DateTime<Utc> {
         "2026-12-21T20:00:00Z".parse().unwrap()
+    }
+
+    /// A panicked pass is a fixed internal error: the panic payload is
+    /// logged, never returned.
+    #[tokio::test]
+    async fn a_panicked_pass_answers_a_fixed_message() {
+        let pass = tokio::task::spawn_blocking(|| -> Result<CachedPlan, ControlError> {
+            panic!("payload that must stay in the log")
+        });
+        let Err(e) = pass_outcome(pass.await) else {
+            panic!("a panicked pass is an error");
+        };
+        assert!(
+            matches!(&*e, ControlError::Internal(m) if m == "planner pass failed"),
+            "{e:?}"
+        );
+        assert!(!e.to_string().contains("payload"), "{e}");
     }
 
     #[test]

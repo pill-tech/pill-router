@@ -259,7 +259,9 @@ impl AutoConsumeScheduler {
     }
 
     /// Run a pass every `interval` forever, until the returned handle is
-    /// aborted (a pass in progress is cut off with it).
+    /// aborted. After an abort, a pass in progress keeps planning on the
+    /// blocking pool, but its result is dropped: nothing is published or
+    /// redeemed, and `latest` is not written.
     pub fn spawn(self: Arc<Self>, interval: StdDuration) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(interval);

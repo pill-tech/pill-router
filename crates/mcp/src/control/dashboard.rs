@@ -968,19 +968,26 @@ impl ControlPlane {
             let configured = self.config.current().planner.horizon_days;
             let hours = horizon(clamp_horizon_days(days.unwrap_or(configured)));
             // The planner plans `hours` whatever `days` says (an explicit
-            // horizon overrides it), so the configured horizon is the
-            // overview's pass: the forecast and the overview share one
-            // cold pass, with the same body.
-            let key = if hours == clamp_horizon_days(configured) as usize * 24 {
-                PlanKey::VIEW
-            } else {
-                PlanKey {
-                    view: true,
-                    days,
-                    horizon_hours: Some(hours),
-                }
+            // horizon overrides it), so `days` stays out of the key: every
+            // spelling of one horizon shares a pass, and the configured
+            // horizon is the overview's pass.
+            let explicit = PlanKey {
+                view: true,
+                days: None,
+                horizon_hours: Some(hours),
             };
-            let cached = self.cached_plan(key).await?;
+            let cached = if hours == clamp_horizon_days(configured) as usize * 24 {
+                let view = self.cached_plan(PlanKey::VIEW).await?;
+                // `horizon_days` may have changed since it was read above:
+                // an explicit horizon is always honored.
+                if view.run.world.hours == hours {
+                    view
+                } else {
+                    self.cached_plan(explicit).await?
+                }
+            } else {
+                self.cached_plan(explicit).await?
+            };
             let t = std::time::Instant::now();
             let input = &cached.input;
             let spend = self.api_provider_spend(&input.usage, input.now);
