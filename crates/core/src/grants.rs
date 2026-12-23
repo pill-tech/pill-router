@@ -195,6 +195,12 @@ pub enum RedeemOutcome {
     Ambiguous { reason: String },
 }
 
+/// The longest one [`GrantRedeemer::redeem`] call may run. The requests it
+/// makes add up to 210 s at most (two token renewals and an organization
+/// lookup of 30 s each, two tries of 60 s), and it may wait for another
+/// renewal of the same token. A call cut off here counts as unclear.
+pub const REDEEM_CALL_MAX: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
 /// Implemented by provider-specific grant redeemers (Anthropic, OpenAI...).
 #[async_trait]
 pub trait GrantRedeemer: Send + Sync {

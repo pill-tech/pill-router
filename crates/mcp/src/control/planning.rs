@@ -552,10 +552,18 @@ impl ControlPlane {
         // Share the scheduler's single-flight lock so a manual spend never
         // overlaps an auto-consume pass for the same grant.
         let scheduler = self.scheduler.get().and_then(Weak::upgrade);
-        let rec = match scheduler {
-            Some(s) => s.redeem_exclusive(account, &grant, "manual").await,
-            None => self.executor.redeem(account, &grant, "manual").await,
-        };
+        let executor = self.executor.clone();
+        let account = account.clone();
+        // In its own task: a client that disconnects drops this request, and
+        // a call already sent must still be recorded and held.
+        let rec = tokio::spawn(async move {
+            match scheduler {
+                Some(s) => s.redeem_exclusive(&account, &grant, "manual").await,
+                None => executor.redeem(&account, &grant, "manual").await,
+            }
+        })
+        .await
+        .map_err(|e| ControlError::Internal(format!("the reset was cut off: {e}")))?;
         // Tried or done, the grant's state may have moved: plan afresh.
         self.plan_cache.invalidate();
         Ok(json!({ "redemption": rec? }))

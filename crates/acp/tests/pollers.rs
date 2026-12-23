@@ -2228,9 +2228,36 @@ async fn a_poll_replaces_a_reset_the_router_guessed() {
     let read = team_poll(20.0, 40.0);
     apply_poll_result(&e.pool, &e.db, &a, &read).unwrap();
     let mut expected = read.buckets[0].clone();
+    assert!(five().requested_at.is_some_and(|t| t >= now));
     expected.requested_at = five().requested_at;
     assert_eq!(five(), expected);
     assert!(!five().reset_guessed);
+}
+
+/// Polls dated later than now, from before the clock was set back, keep no
+/// new one out: live or stored.
+#[tokio::test]
+async fn polls_still_apply_after_the_clock_was_set_back() {
+    use pill_router_acp::pollers::apply_poll_result_at;
+    let (e, _) = setup().await;
+    let a = account("ag1", SubscriptionProvider::Antigravity);
+    let t0 = chrono::Utc::now();
+    let clock = pill_router_core::ManualClock::new(t0);
+    let pool = pill_router_core::routing::ModelPoolRouter::new(Arc::new(clock.clone()));
+    let used = |week, at| {
+        apply_poll_result_at(&pool, &e.db, &a, &team_poll(0.0, week), Some(at)).unwrap();
+        let live = pool.quotas().get("ag1").unwrap().buckets;
+        [live, e.db.load_buckets("ag1").unwrap()].map(|buckets| {
+            let week = |b: &&pill_router_core::quota::QuotaBucket| {
+                b.key.kind == BucketKind::FamilySevenDay && b.used_pct < 100.0
+            };
+            buckets.iter().find(week).unwrap().used_pct
+        })
+    };
+    assert_eq!(used(90.0, t0), [90.0, 90.0]);
+    let back = t0 - chrono::Duration::minutes(10);
+    clock.set(back);
+    assert_eq!(used(25.0, back), [25.0, 25.0]);
 }
 
 /// The wait a plan exclusion puts on a heal: 5 hours, spelled out here so a

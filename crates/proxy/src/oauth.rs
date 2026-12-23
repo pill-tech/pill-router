@@ -6,8 +6,8 @@ use http::HeaderMap;
 use parking_lot::Mutex;
 use pill_router_core::config::PollerConfig;
 use pill_router_core::quota::{
-    AccountQuota, BucketKey, BucketKind, QuotaBucket, UsageWindow, file_usage_windows,
-    is_non_model_scope_suffix, scoped_weekly_codename_family,
+    BucketKey, BucketKind, QuotaBucket, UsageWindow, file_usage_windows, is_non_model_scope_suffix,
+    scoped_weekly_codename_family,
 };
 use pill_router_core::routing::{LockKind, ModelPoolRouter, QuotaLock, account_key};
 use pill_router_core::{
@@ -802,6 +802,10 @@ pub struct RateLimitOutcome {
     /// before and the lock's end, so the caller can tell whether it is news
     /// (see [`crate::ProxyState::apply_oauth_rate_limits`]).
     pub account_lock: Option<AccountHardLock>,
+    /// The rejection was out of date: the window it is about was read by a
+    /// request sent later and shows room, so nothing was locked and nothing
+    /// may be locked for this reply.
+    pub late_rejection: bool,
 }
 
 /// A whole-account hard lock a rate-limit rejection installed (or kept).
@@ -814,7 +818,9 @@ pub struct AccountHardLock {
 }
 
 /// Applies header-derived quota state with a per-account monotonic guard: data
-/// from a request sent before the most recently applied one is ignored.
+/// from a request sent before the most recently applied one is ignored, and
+/// so is what it says about a window that a request sent later (a poll, say)
+/// already read.
 #[derive(Debug, Default)]
 pub struct RateLimitApplier {
     last_applied: Mutex<HashMap<String, DateTime<Utc>>>,
@@ -867,7 +873,10 @@ impl RateLimitApplier {
     /// rejection naming no model scope is treated the same way when
     /// [`infer_scoped_weekly_rejection`] finds the requested `model`'s scoped
     /// weekly bucket and no sign that the account's general windows are out.
-    /// Any other rejection locks the whole account until its reset.
+    /// Any other rejection locks the whole account until its reset, unless
+    /// it is out of date ([`RateLimitOutcome::late_rejection`]): a request
+    /// sent before a banked reset may be refused only after it, and must not
+    /// make the account look out again.
     ///
     /// Never reports success: a response can carry `allowed` headers and still
     /// fail (a 5xx, or a 200 whose stream then errors). On the request path
@@ -924,6 +933,19 @@ impl RateLimitApplier {
                 "model-scoped rate limit rejected; only that model family is paused on this account"
             );
             out.scoped_rejection = Some(scope.clone());
+        } else if rl.rejected()
+            && refused_windows(rl).is_some_and(|refused| {
+                router.quotas().get(&account.id).is_some_and(|q| {
+                    q.shows_room_since(&refused, sent_at.min(router.now()), router.now())
+                })
+            })
+        {
+            tracing::info!(
+                account = %account.id,
+                representative_claim = rl.representative_claim.as_deref().unwrap_or(""),
+                "unified rate limit rejected a request sent before the account's quota was last read; it shows room, so the account is not paused"
+            );
+            out.late_rejection = true;
         } else if rl.rejected() {
             // A rejection is always fresh information about *now*.
             let window = match rl.representative_claim.as_deref() {
@@ -959,8 +981,10 @@ impl RateLimitApplier {
         }
         {
             let mut g = self.last_applied.lock();
+            // One dated in the future (the clock was set back) blocks nothing.
             if let Some(prev) = g.get(&account.id)
                 && sent_at < *prev
+                && *prev <= router.now()
             {
                 return out;
             }
@@ -968,38 +992,63 @@ impl RateLimitApplier {
         }
         out.applied = true;
         let now = router.now();
-        let mut q = router
-            .quotas()
-            .get(&account.id)
-            .unwrap_or_else(|| AccountQuota::new(account.id.clone(), account.provider, now));
-        for (kind, w) in [
-            (BucketKind::FiveHour, &rl.five_hour),
-            (BucketKind::SevenDay, &rl.seven_day),
-        ] {
-            if let Some(w) = w {
+        let sent_at = sent_at.min(now);
+        let quotas = router.quotas();
+        quotas.update(&account.id, account.provider, now, |q| {
+            for (kind, w) in [
+                (BucketKind::FiveHour, &rl.five_hour),
+                (BucketKind::SevenDay, &rl.seven_day),
+            ] {
                 let k = BucketKey::new(kind);
-                let mut b = q
-                    .bucket(&k)
-                    .cloned()
-                    .unwrap_or_else(|| QuotaBucket::new(k.clone(), 0.0, None));
-                b.used_pct = (w.utilization * 100.0).clamp(0.0, 100.0);
-                b.mark_read(sent_at.min(now));
-                if w.reset.is_some() {
-                    b.resets_at = w.reset;
-                    b.reset_guessed = false;
+                if let Some(w) = w
+                    && !q.knows_newer(&k, sent_at, now)
+                {
+                    let mut b = q
+                        .bucket(&k)
+                        .cloned()
+                        .unwrap_or_else(|| QuotaBucket::new(k, 0.0, None));
+                    b.used_pct = (w.utilization * 100.0).clamp(0.0, 100.0);
+                    b.mark_read(sent_at);
+                    if w.reset.is_some() {
+                        b.resets_at = w.reset;
+                        b.reset_guessed = false;
+                    }
+                    q.upsert_bucket(b);
                 }
-                q.upsert_bucket(b);
             }
-        }
-        q.mark_polled(now);
-        router.quotas().upsert(q);
+            q.mark_polled(now);
+        });
         out
+    }
+}
+
+/// The general windows a rejected snapshot is about: the one its claim
+/// names, else those it reports full. Empty when it says neither. `None` for
+/// a claim about another allowance, which no general window speaks for.
+fn refused_windows(rl: &UnifiedRateLimit) -> Option<Vec<BucketKind>> {
+    let claim = rl.representative_claim.as_deref().map(str::trim);
+    match claim.map(str::to_ascii_lowercase).as_deref() {
+        Some("five_hour" | "5h") => Some(vec![BucketKind::FiveHour]),
+        Some("seven_day" | "7d") => Some(vec![BucketKind::SevenDay]),
+        None | Some("") => {
+            let full = |w: &Option<WindowStatus>| w.as_ref().is_some_and(|w| w.utilization >= 1.0);
+            let mut windows = Vec::new();
+            if full(&rl.five_hour) {
+                windows.push(BucketKind::FiveHour);
+            }
+            if full(&rl.seven_day) {
+                windows.push(BucketKind::SevenDay);
+            }
+            Some(windows)
+        }
+        Some(_) => None,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pill_router_core::quota::AccountQuota;
     use serde_json::json;
 
     #[test]

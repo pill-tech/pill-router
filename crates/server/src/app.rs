@@ -1351,6 +1351,13 @@ impl Background {
         let cfg = config.current();
         let (stop, stop_rx) = watch::channel(false);
         let mut tasks = Vec::new();
+        // An account just reset is polled at once, not at the next interval.
+        // First: it must be listening before a pass can tell of a reset.
+        tasks.push(crate::recheck::spawn(
+            services,
+            crate::recheck::RECHECK_TRIES,
+            stop_rx.clone(),
+        ));
         if cfg.pollers.enabled {
             tasks.push(services.poller.clone().spawn(stop_rx.clone()));
         }
@@ -1374,12 +1381,6 @@ impl Background {
                 stop_rx.clone(),
             ),
         );
-        // An account just reset is polled at once, not at the next interval.
-        tasks.push(crate::recheck::spawn(
-            services,
-            crate::recheck::RECHECK_TRIES,
-            stop_rx.clone(),
-        ));
         // Account health: evaluated every `[health] interval_secs`; automatic
         // probes follow `[health] probe`.
         tasks.push(services.control.health.clone().spawn(stop_rx.clone()));

@@ -993,13 +993,15 @@ async fn a_reset_cut_off_by_a_restart_is_checked_before_it_is_sent_again() {
             .with_redeemer(CC, mock.clone())
             .with_probe(check.clone());
         let sched = AutoConsumeScheduler::new(source.clone(), Arc::new(exec), None);
-        // Held past the two minutes of a confirmed reset.
-        for secs in [0, 180] {
+        // Held past the two minutes of a confirmed reset, and by a reading
+        // that still shows it out while the call may still have run.
+        for secs in [0, 180, 300] {
             let t = now() + Duration::seconds(secs);
+            *source.input.lock() = polled(all_blocked(), t);
             let run = sched.run_once(t).await.unwrap();
             assert!(run.redemptions.is_empty(), "{:?}", run.redemptions);
         }
-        let t = now() + Duration::seconds(200);
+        let t = now() + Duration::seconds(400);
         *source.input.lock() = polled(all_blocked(), t);
         let run = sched.run_once(t).await.unwrap();
         let ids: Vec<_> = run.redemptions.iter().map(|r| &r.request_id).collect();
@@ -1096,8 +1098,13 @@ async fn o1_a_poll_stored_during_a_slow_unclear_call_does_not_release_the_hold()
     // That poll predates the end of the call: `a` stays held, so `b` waits.
     let run = sched.run_once(now() + Duration::seconds(5)).await.unwrap();
     assert!(run.redemptions.is_empty(), "{:?}", run.redemptions);
-    // A poll after the call ends releases it.
+    // Nor does a full one right after it: the provider may be late.
     let t = now() + Duration::seconds(30);
+    *source.input.lock() = polled(all_blocked(), t);
+    let run = sched.run_once(t).await.unwrap();
+    assert!(run.redemptions.is_empty(), "{:?}", run.redemptions);
+    // A minute after the call ended, a full one releases it.
+    let t = now() + Duration::seconds(60);
     *source.input.lock() = polled(all_blocked(), t);
     let run = sched.run_once(t).await.unwrap();
     assert_eq!(run.redemptions.len(), 1, "{:?}", run.plan.due_now);

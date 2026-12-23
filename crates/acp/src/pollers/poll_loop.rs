@@ -10,7 +10,7 @@ use pill_router_core::ClientFamily;
 use pill_router_core::config::AccountConfig;
 use pill_router_core::events::note_signin_transition;
 use pill_router_core::grants::BankedGrant;
-use pill_router_core::quota::{AccountQuota, BucketKind, QuotaBucket, is_plan_not_included};
+use pill_router_core::quota::{BucketKind, QuotaBucket, is_plan_not_included};
 use pill_router_core::routing::{LockKind, ModelPoolRouter, account_key};
 use pill_router_core::usage::{ErrorEvent, ErrorProvenance};
 use pill_router_core::usage_study::{QuotaSample, QuotaSource};
@@ -133,7 +133,9 @@ pub fn apply_poll_result(
 
 /// [`apply_poll_result`] for a poll sent at `poll_started_at`. Its windows
 /// count as asked for then, live and stored: numbers sent for before a
-/// banked reset ended never pass for a reading after it.
+/// banked reset ended never pass for a reading after it, and never replace a
+/// window read by a request sent later, nor bring back one that a poll sent
+/// later no longer reported ([`pill_router_core::quota::AccountQuota::take_poll`]).
 ///
 /// An active poll that answered cleanly (no sign-in, validation or other
 /// problem) is ground truth about the account's quota: when it reports at
@@ -231,54 +233,47 @@ pub fn apply_poll_result_at(
     };
     if r.needs_signin {
         // Keep the last known buckets but stop routing to the account.
-        let mut q = pool
-            .quotas()
-            .get(&account.id)
-            .unwrap_or_else(|| AccountQuota::new(&account.id, account.provider, now));
-        q.needs_signin = true;
-        q.mark_polled(now);
-        pool.quotas().upsert(q);
+        pool.quotas()
+            .update(&account.id, account.provider, now, |q| {
+                q.needs_signin = true;
+                q.mark_polled(now);
+            });
     } else if r.passive {
         // No live quota source: keep harness-observed buckets, refresh flags only.
-        let mut q = pool
+        let blocked = pool
             .quotas()
             .get(&account.id)
-            .unwrap_or_else(|| AccountQuota::new(&account.id, account.provider, now));
+            .is_some_and(|q| q.needs_signin);
         // A block set only because Google had no project ends once a poll
         // finds it (the DB is read only here, for a blocked account).
-        if q.needs_signin && !(has_project && no_project_block(db, account)?) {
+        let still_blocked = blocked && !(has_project && no_project_block(db, account)?);
+        pool.quotas()
+            .update(&account.id, account.provider, now, |q| {
+                q.needs_signin = still_blocked;
+                q.validation_required = validation_required;
+                q.mark_polled(now);
+            });
+        if still_blocked {
             // A passive poll cannot tell whether a rejected credential works
             // again: keep the account out of routing (and its DB status and
             // last error) until a sign-in clears the flag.
-            q.validation_required = validation_required;
-            q.mark_polled(now);
-            pool.quotas().upsert(q);
             db.ensure_account(&account.id, account.provider, &account.label)?;
             let prior = db.set_account_status_keeping_error(&account.id, "needs_signin")?;
             note_signin_transition(db, &account.id, Some(&prior), "needs_signin", now);
             return Ok("needs_signin".to_string());
         }
-        q.needs_signin = false;
-        q.validation_required = validation_required;
-        q.mark_polled(now);
-        pool.quotas().upsert(q);
     } else {
         let sent_at = poll_started_at.map_or(now, |t| t.min(now));
-        let mut buckets = r.buckets.clone();
-        // One the poll kept from storage keeps its own time.
-        for b in buckets.iter_mut().filter(|b| b.stored_at.is_none()) {
-            b.mark_read(sent_at);
-        }
-        pool.quotas().upsert(AccountQuota {
-            account_id: account.id.clone(),
-            provider: account.provider,
-            buckets,
-            validation_required,
-            needs_signin: false,
-            updated_at: now,
-            never_polled: false,
-        });
-        db.save_buckets(&account.id, &r.buckets, sent_at)?;
+        let newest = pool
+            .quotas()
+            .update(&account.id, account.provider, now, |q| {
+                q.provider = account.provider;
+                q.validation_required = validation_required;
+                q.needs_signin = false;
+                q.mark_polled(now);
+                q.take_poll(r.buckets.clone(), sent_at, now)
+            });
+        db.save_poll_buckets(&account.id, &r.buckets, sent_at, now, newest)?;
         db.save_grants(&account.id, &r.grants)?;
         record_quota_history(db, account, r, now);
         if let Some(started) =

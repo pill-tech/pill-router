@@ -12,7 +12,7 @@ use chrono::{Duration, Utc};
 use common::*;
 use futures::StreamExt;
 use pill_router_core::config::PollerConfig;
-use pill_router_core::quota::{BucketKey, BucketKind};
+use pill_router_core::quota::{AccountQuota, BucketKey, BucketKind, QuotaBucket};
 use pill_router_core::routing::{LockKind, ModelPoolRouter, SessionKeySource};
 use pill_router_core::usage::{ErrorEvent, ErrorProvenance};
 use pill_router_core::{
@@ -172,6 +172,7 @@ fn unified_headers_parse_and_monotonic_guard() {
     );
 
     // request B (sent at t0+10s) answers first with 90% 5h usage
+    clock.set(t0 + Duration::seconds(10));
     assert!(applier.apply(&router, &acct, &fresh, t0 + Duration::seconds(10)));
     // request A (sent earlier, t0) answers late with stale 10% usage: ignored
     let stale = parse_unified_headers(&hdrs(&[
@@ -252,6 +253,31 @@ fn applier_clears_only_hard_locks_outside_the_request_path() {
         .expect("transient lock survives");
     assert_eq!(lock.kind, LockKind::Transient);
     assert_eq!(router.locks().transient_streak("acct:acct"), 1);
+}
+
+/// The clock was set back: readings dated later than now keep nothing out.
+#[test]
+fn headers_still_apply_after_the_clock_was_set_back() {
+    let t0 = Utc::now();
+    let clock = ManualClock::new(t0);
+    let router = ModelPoolRouter::new(Arc::new(clock.clone()));
+    let acct = account(SubscriptionProvider::ClaudeCode, true);
+    let applier = RateLimitApplier::new();
+    let used = |pct: &str, sent_at| {
+        let rl = parse_unified_headers(&hdrs(&[
+            ("anthropic-ratelimit-unified-status", "allowed"),
+            ("anthropic-ratelimit-unified-7d-utilization", pct),
+        ]));
+        applier.apply(&router, &acct, &rl, sent_at);
+        let q = router.quotas().get("acct").unwrap();
+        q.bucket(&BucketKey::new(BucketKind::SevenDay))
+            .unwrap()
+            .used_pct
+    };
+    assert_eq!(used("0.9", t0), 90.0);
+    let back = t0 - Duration::minutes(10);
+    clock.set(back);
+    assert_eq!(used("0.25", back), 25.0);
 }
 
 fn clock_now(c: &ManualClock) -> chrono::DateTime<Utc> {
@@ -1606,6 +1632,119 @@ async fn harness_client_error_on_fallback_keeps_failover_going() {
     assert_eq!(backend.calls(), ["cc"]);
     assert_eq!(api_rec.count(), 1);
     assert_eq!(lock_kind(&h, "acct:cc"), Some(LockKind::Transient));
+}
+
+// ------------------------------------------ a refusal that comes late
+
+/// The router of a harness, filled in once it is built.
+type RouterSlot = Arc<std::sync::OnceLock<Arc<ModelPoolRouter>>>;
+
+/// While the request runs, a poll reads both windows of `id` at `used`%.
+fn read_meanwhile(router: &RouterSlot, id: &str, provider: SubscriptionProvider, used: f64) {
+    let router = router.get().unwrap();
+    let now = router.now();
+    let mut q = AccountQuota::new(id, provider, now);
+    for kind in [BucketKind::FiveHour, BucketKind::SevenDay] {
+        let resets_at = Some(now + Duration::days(1));
+        let mut b = QuotaBucket::new(BucketKey::new(kind), used, resets_at);
+        b.mark_read(now);
+        q.upsert_bucket(b);
+    }
+    router.quotas().upsert(q);
+}
+
+/// A reset came between a request and its refusal: the request moves on, the
+/// account stays free. When the reading since shows no room it is locked.
+#[tokio::test]
+async fn a_refusal_from_before_a_fresh_reading_moves_on_without_a_lock() {
+    // Claude, refused in its rate-limit headers.
+    for (used, lock) in [(5.0, None), (99.0, Some(LockKind::Hard))] {
+        let slot = RouterSlot::default();
+        let app = Router::new().route(
+            "/v1/messages",
+            post({
+                let slot = slot.clone();
+                move || async move {
+                    read_meanwhile(&slot, "cc", SubscriptionProvider::ClaudeCode, used);
+                    let mut r = json_resp(429, terse_429_body());
+                    for (k, v) in [
+                        ("status", "rejected"),
+                        ("representative-claim", "seven_day"),
+                    ] {
+                        let k = format!("anthropic-ratelimit-unified-{k}");
+                        let k: axum::http::HeaderName = k.parse().unwrap();
+                        r.headers_mut().insert(k, v.parse().unwrap());
+                    }
+                    r
+                }
+            }),
+        );
+        let (api, api_rec) = anthropic_api_mock().await;
+        let h = claude_oauth_harness(&spawn(app).await, false, Some(&api), None);
+        let _ = slot.set(h.router.clone());
+        let (status, _, _) = h.post("/v1/messages", haiku_request(false)).await;
+        assert_eq!((status.as_u16(), api_rec.count()), (200, 1), "{used}%");
+        assert_eq!(lock_kind(&h, "acct:cc"), lock, "headers, {used}%");
+    }
+    // Codex, refused in the body alone.
+    for (used, lock) in [(5.0, None), (99.0, Some(LockKind::Hard))] {
+        let slot = RouterSlot::default();
+        let (codex, _) = codex_mock_replying({
+            let slot = slot.clone();
+            move || {
+                read_meanwhile(&slot, "cx", SubscriptionProvider::Codex, used);
+                let error = json!({"type": "usage_limit_reached", "message": "limit"});
+                json_resp(429, json!({ "error": error }))
+            }
+        })
+        .await;
+        let (api, api_rec) = api_responses_mock().await;
+        let h = codex_then_api_harness(&codex, &api);
+        let _ = slot.set(h.router.clone());
+        let request = non_streaming_client_request();
+        let (status, _, _) = h.post("/v1/responses", request).await;
+        assert_eq!((status.as_u16(), api_rec.count()), (200, 1), "{used}%");
+        assert_eq!(lock_kind(&h, "acct:cx"), lock, "body, {used}%");
+    }
+}
+
+/// The same from a harness, whose turns can run for minutes.
+#[tokio::test]
+async fn a_late_harness_refusal_moves_on_without_a_lock() {
+    struct Slow(RouterSlot, f64);
+    #[async_trait]
+    impl SubscriptionBackend for Slow {
+        async fn execute(
+            &self,
+            account: &AccountConfig,
+            _req: &CanonicalRequest,
+            _ctx: &ExecContext,
+        ) -> Result<CanonicalStream, ExecError> {
+            read_meanwhile(&self.0, &account.id, account.provider, self.1);
+            Err(ExecError::QuotaExhausted { reset_at: None })
+        }
+    }
+    const TOML: &str = r#"
+        [[accounts]]
+        id = "cc"
+        provider = "claude_code"
+        [[models]]
+        model = "claude-haiku-5-5"
+        [[models.tiers]]
+        target = { kind = "subscription_pool", provider = "claude_code" }
+    "#;
+    for (used, lock) in [(5.0, None), (99.0, Some(LockKind::Hard))] {
+        let slot = RouterSlot::default();
+        let opts = HarnessOpts {
+            backend: Some(Arc::new(Slow(slot.clone(), used))),
+            clock: None,
+        };
+        let h = Harness::with(TOML, opts);
+        let _ = slot.set(h.router.clone());
+        let (status, _, _) = h.post("/v1/messages", haiku_request(false)).await;
+        assert_eq!(status, 503, "{used}%");
+        assert_eq!(lock_kind(&h, "acct:cc"), lock, "{used}%");
+    }
 }
 
 // ------------------------------------- terse 429 fallback polish (N2, N3, N4)

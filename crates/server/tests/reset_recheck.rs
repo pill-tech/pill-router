@@ -18,6 +18,7 @@ use tokio::task::JoinHandle;
 
 use pill_router::app::{Services, bootstrap};
 use pill_router::recheck;
+use pill_router_core::storage::RedemptionStatus;
 use pill_router_core::usage::UsageRecord;
 use pill_router_core::{ConfigStore, MasterKey, OAuthCredential, RouterConfig, system_clock};
 use pill_router_planner::jit::RECHECK_FLOOR_SECS;
@@ -49,9 +50,13 @@ struct Upstream {
     always_fails: bool,
     /// Polls from this one on hang until the gate opens.
     hangs_from: Option<usize>,
+    /// The next poll alone does, with the numbers as they are now.
+    next_hangs: bool,
     polls: usize,
     /// How a reset is answered.
     reset: &'static str,
+    /// A reset is answered only once the gate opens.
+    slow_reset: bool,
 }
 
 struct Provider {
@@ -68,7 +73,7 @@ async fn usage(State(p): State<Arc<Provider>>, headers: HeaderMap) -> (StatusCod
         let mut accounts = p.accounts.lock();
         let a = accounts.get_mut(&id).unwrap();
         a.polls += 1;
-        let hangs = a.hangs_from.is_some_and(|n| a.polls >= n);
+        let hangs = a.hangs_from.is_some_and(|n| a.polls >= n) || std::mem::take(&mut a.next_hangs);
         let next = a.script.pop_front();
         if a.always_fails || next == Some(Reply::Fail) {
             (None, hangs)
@@ -116,17 +121,59 @@ async fn reset(
     Json(body): Json<Value>,
 ) -> (StatusCode, Json<Value>) {
     let grant = body["grant_id"].as_str().unwrap();
-    p.resets.lock().push(format!("{id}:{grant}"));
-    let mut accounts = p.accounts.lock();
-    let a = accounts.get_mut(&id).unwrap();
-    if a.reset == "error" {
+    let (result, slow) = p.reset(&id, grant);
+    if slow {
+        let _ = p.gate.subscribe().wait_for(|open| *open).await;
+    }
+    if result == "error" {
         return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({})));
     }
-    if a.reset == "reset" {
-        a.grants.retain(|g| *g != grant);
-        a.windows = ((0.0, 5), (0.0, a.windows.1.1));
+    (StatusCode::OK, Json(json!({"result": result})))
+}
+
+impl Provider {
+    /// Note a reset request and do what it asks; how it is answered, and
+    /// whether only once the gate opens.
+    fn reset(&self, id: &str, grant: &str) -> (&'static str, bool) {
+        self.resets.lock().push(format!("{id}:{grant}"));
+        let mut accounts = self.accounts.lock();
+        let a = accounts.get_mut(id).unwrap();
+        if a.reset == "reset" {
+            a.grants.retain(|g| *g != grant);
+            a.windows = ((0.0, 5), (0.0, a.windows.1.1));
+        }
+        (a.reset, a.slow_reset)
     }
-    (StatusCode::OK, Json(json!({"result": a.reset})))
+}
+
+// Codex, for a second pool: the account `x`.
+
+async fn codex_usage(State(p): State<Arc<Provider>>) -> Json<Value> {
+    let mut accounts = p.accounts.lock();
+    let x = accounts.get_mut("x").unwrap();
+    x.polls += 1;
+    let window = |(used, hours): Window, secs: i64| {
+        let after = hours * 3600;
+        json!({"used_percent": used, "limit_window_seconds": secs, "reset_after_seconds": after})
+    };
+    Json(json!({"plan_type": "pro", "rate_limit": {
+        "primary_window": window(x.windows.0, 5 * 3600),
+        "secondary_window": window(x.windows.1, 7 * 24 * 3600)
+    }}))
+}
+
+async fn codex_credits(State(p): State<Arc<Provider>>) -> Json<Value> {
+    let grants = p.accounts.lock()["x"].grants.clone();
+    let credits: Vec<Value> = grants.iter().map(|id| json!({ "id": id })).collect();
+    Json(json!({ "credits": credits }))
+}
+
+async fn codex_reset(State(p): State<Arc<Provider>>, Json(body): Json<Value>) -> Json<Value> {
+    let (code, slow) = p.reset("x", body["credit_id"].as_str().unwrap());
+    if slow {
+        let _ = p.gate.subscribe().wait_for(|open| *open).await;
+    }
+    Json(json!({ "code": code }))
 }
 
 struct Fixture {
@@ -141,6 +188,12 @@ struct Fixture {
 /// refills last, so the planner takes it first), `c` its 5h window. Each
 /// holds a reset, was polled once, and is polled again `tries` after one.
 async fn fixture(tries: &'static [StdDuration]) -> Fixture {
+    fixture_with(tries, false).await
+}
+
+/// [`fixture`]; with `codex`, also a Codex account `x` that has spent its
+/// week and holds a reset.
+async fn fixture_with(tries: &'static [StdDuration], codex: bool) -> Fixture {
     let out = |windows| Upstream {
         windows,
         before: windows,
@@ -148,14 +201,17 @@ async fn fixture(tries: &'static [StdDuration]) -> Fixture {
         script: VecDeque::new(),
         always_fails: false,
         hangs_from: None,
+        next_hangs: false,
         polls: 0,
         reset: "reset",
+        slow_reset: false,
     };
     let p = Arc::new(Provider {
         accounts: Mutex::new(BTreeMap::from([
             ("a".to_string(), out(((0.0, 3), (100.0, 100)))),
             ("b".to_string(), out(((0.0, 3), (100.0, 30)))),
             ("c".to_string(), out(((100.0, 3), (40.0, 120)))),
+            ("x".to_string(), out(((0.0, 3), (100.0, 90)))),
         ])),
         resets: Mutex::default(),
         gate: watch::Sender::new(false),
@@ -164,6 +220,15 @@ async fn fixture(tries: &'static [StdDuration]) -> Fixture {
         .route("/api/oauth/usage", get(usage))
         .route("/api/oauth/profile", get(profile))
         .route("/api/organizations/{id}/reset_rate_limits", post(reset))
+        .route("/backend-api/wham/usage", get(codex_usage))
+        .route(
+            "/backend-api/wham/rate-limit-reset-credits",
+            get(codex_credits),
+        )
+        .route(
+            "/backend-api/wham/rate-limit-reset-credits/consume",
+            post(codex_reset),
+        )
         .with_state(p.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -178,6 +243,7 @@ data_dir = {data:?}
 [pollers]
 enabled = true
 anthropic_base_url = "http://{addr}"
+openai_base_url = "http://{addr}"
 
 [[models]]
 model = "claude-opus-5-5"
@@ -186,15 +252,24 @@ target = {{ kind = "subscription_pool", provider = "claude_code" }}
 "#,
         data = dir.path().join("data").display().to_string(),
     );
-    for id in ["a", "b", "c"] {
+    let mut ids = vec!["a", "b", "c"];
+    if codex {
+        ids.push("x");
+        text.push_str(
+            "\n[[models]]\nmodel = \"gpt-6.1-terra\"\n[[models.tiers]]\n\
+             target = { kind = \"subscription_pool\", provider = \"codex\" }\n",
+        );
+    }
+    for id in &ids {
+        let provider = if *id == "x" { "codex" } else { "claude_code" };
         text.push_str(&format!(
-            "\n[[accounts]]\nid = \"{id}\"\nprovider = \"claude_code\"\nplan_tier = \"pro\"\n"
+            "\n[[accounts]]\nid = \"{id}\"\nprovider = \"{provider}\"\nplan_tier = \"pro\"\n"
         ));
     }
     let store = ConfigStore::new(RouterConfig::parse(&text).unwrap(), None).unwrap();
     let key = MasterKey::from_bytes([7; 32]);
     let s = bootstrap(store, system_clock(), Some(key)).unwrap();
-    for id in ["a", "b", "c"] {
+    for id in &ids {
         let cred = OAuthCredential {
             access_token: format!("at-{id}").into(),
             ..Default::default()
@@ -202,10 +277,12 @@ target = {{ kind = "subscription_pool", provider = "claude_code" }}
         s.db.set_account_credential(&s.vault, id, &cred.to_secret(), None)
             .unwrap();
     }
-    for h in 1..=167 {
+    let models = ["claude-opus-5-5", "gpt-6.1-terra"];
+    let used = &models[..if codex { 2 } else { 1 }];
+    for (h, model) in (1..=167).flat_map(|h| used.iter().map(move |m| (h, *m))) {
         s.db.record_usage(&UsageRecord {
             ts: Utc::now() - Duration::hours(h),
-            model: "claude-opus-5-5".into(),
+            model: model.into(),
             target: "acct:elsewhere".into(),
             requests: 1,
             input_tokens: 0,
@@ -367,17 +444,19 @@ async fn a_newer_reset_on_the_account_starts_the_tries_again() {
     assert_eq!(f.polls("a"), 2 * TRIES.len());
 }
 
-/// The reset did not go through: `b`'s goes next.
+/// Full numbers right after an unclear answer may only be late: every try
+/// goes, and nothing else is reset. (When such a reading does settle it:
+/// `restart_holds.rs`.)
 #[tokio::test]
-async fn after_an_unclear_answer_a_poll_that_still_reads_full_ends_the_hold() {
+async fn after_an_unclear_answer_a_poll_that_still_reads_full_changes_nothing_yet() {
     let f = fixture(TRIES).await;
     f.upstream("a", |a| a.reset = "error");
     assert_eq!(f.pass(Utc::now()).await, ["a:full"]);
-    assert!(within(|| f.resets() == ["a:full", "b:full"]).await);
-    assert!(!f.held("a"));
+    assert!(within(|| f.polls("a") == TRIES.len()).await);
     all_tries().await;
-    assert_eq!(f.polls("a"), 1);
-    assert_eq!(f.resets(), ["a:full", "b:full"]);
+    assert!(f.held("a"));
+    f.pass(past_the_limit()).await;
+    assert_eq!(f.resets(), ["a:full"]);
 }
 
 #[tokio::test]
@@ -429,4 +508,177 @@ async fn a_shutdown_stops_the_tries() {
     let ended = tokio::time::timeout(StdDuration::from_secs(5), f.task).await;
     ended.unwrap().unwrap();
     assert_eq!(f.p.accounts.lock()["a"].polls, 1);
+}
+
+/// A poll of `b` was already under way when it was reset by hand. It answers
+/// with the old numbers only after the poll right after the reset.
+#[tokio::test]
+async fn a_slow_poll_from_before_the_reset_brings_no_second_one() {
+    let f = fixture(TRIES).await;
+    f.upstream("b", |b| b.next_hangs = true);
+    let poller = f.s.poller.clone();
+    let slow = tokio::spawn(async move { poller.poll_accounts(Some("b"), false).await });
+    assert!(within(|| f.polls("b") == 1).await);
+    assert_eq!(f.spend("b:full").await, "redeemed");
+    assert!(within(|| !f.held("b")).await);
+    all_tries().await;
+    f.p.gate.send_replace(true);
+    slow.await.unwrap();
+    f.pass(past_the_limit()).await;
+    assert_eq!(f.resets(), ["b:full"]);
+    let q = f.s.pool.quotas().get("b").unwrap();
+    assert!(q.buckets.iter().all(|b| b.used_pct == 0.0), "{q:?}");
+}
+
+/// A try finds the account read already and is skipped. A later answer still
+/// shows the old numbers: the next try goes.
+#[tokio::test]
+async fn a_try_that_is_not_needed_does_not_end_the_later_ones() {
+    const TRIES: &[StdDuration] = &[
+        StdDuration::from_millis(20),
+        StdDuration::from_millis(500),
+        StdDuration::from_millis(2500),
+    ];
+    let f = fixture(TRIES).await;
+    assert_eq!(f.pass(Utc::now()).await, ["a:full"]);
+    assert!(within(|| !f.held("a")).await);
+    tokio::time::sleep(StdDuration::from_millis(1000)).await;
+    assert_eq!(f.polls("a"), 1, "the second try was skipped");
+    f.upstream("a", |a| a.script.push_back(Reply::Old));
+    f.s.poller.poll_accounts(Some("a"), false).await;
+    assert!(f.held("a"));
+    assert!(within(|| f.polls("a") == 3 && !f.held("a")).await);
+}
+
+/// The browser tab is closed while the provider still works on it.
+#[tokio::test]
+async fn a_manual_reset_whose_client_leaves_is_still_held_and_polled() {
+    let f = fixture(TRIES).await;
+    f.upstream("b", |b| b.slow_reset = true);
+    tokio::select! {
+        _ = f.spend("b:full") => panic!("the provider has not answered"),
+        sent = within(|| f.resets() == ["b:full"]) => assert!(sent),
+    }
+    assert!(f.held("b"));
+    let input = f.s.control.calibrated_input(None).unwrap();
+    assert!(input.awaiting_recheck.contains_key("b"));
+    f.p.gate.send_replace(true);
+    let status = || f.s.db.list_redemptions(10).unwrap()[0].status;
+    assert!(within(|| status() == RedemptionStatus::Redeemed).await);
+    assert!(within(|| f.polls("b") > 0 && !f.held("b")).await);
+    f.pass(past_the_limit()).await;
+    assert_eq!(f.resets(), ["b:full"]);
+}
+
+/// Before the first pass a view reads the ledger while the call runs. The
+/// provider then refuses it: nothing is left to wait for.
+#[tokio::test]
+async fn a_refused_manual_reset_a_view_saw_running_holds_nothing() {
+    let f = fixture(TRIES).await;
+    f.upstream("b", |b| {
+        b.slow_reset = true;
+        b.reset = "not_limited";
+    });
+    let waiting = || {
+        let input = f.s.control.calibrated_input(None).unwrap();
+        input.awaiting_recheck.contains_key("b")
+    };
+    let view = async {
+        assert!(within(|| f.resets() == ["b:full"]).await);
+        assert!(waiting());
+        f.p.gate.send_replace(true);
+    };
+    let (status, ()) = tokio::join!(f.spend("b:full"), view);
+    assert_eq!(status, "rejected");
+    assert!(!waiting() && !f.held("b"));
+    all_tries().await;
+    assert_eq!(f.polls("b"), 0);
+}
+
+/// Claude and Codex are both out, and one of the two resets takes long. The
+/// other account is held and polled meanwhile.
+#[tokio::test]
+async fn a_reset_is_held_and_polled_while_another_pools_still_runs() {
+    let f = fixture_with(TRIES, true).await;
+    // Whichever goes first answers at once.
+    let first = {
+        let input = f.s.control.calibrated_input(None).unwrap();
+        let plan = pill_router_planner::plan(&input);
+        assert_eq!(plan.due_now.len(), 2, "{:?}", plan.due_now);
+        plan.due_now[0].account_id.clone()
+    };
+    let second = if first == "a" { "x" } else { "a" };
+    f.upstream(second, |s| s.slow_reset = true);
+    let scheduler = f.s.scheduler.clone();
+    let pass = tokio::spawn(async move { scheduler.run_once(Utc::now()).await.unwrap() });
+    assert!(within(|| f.resets().len() == 2).await);
+    assert!(within(|| f.polls(&first) > 0).await, "polled");
+    let input = f.s.control.calibrated_input(None).unwrap();
+    assert!(input.awaiting_recheck.contains_key(second), "still running");
+    assert!(!pass.is_finished());
+    f.p.gate.send_replace(true);
+    assert_eq!(pass.await.unwrap().redemptions.len(), 2);
+    assert!(within(|| f.polls(second) > 0 && !f.held(second)).await);
+    assert_eq!(f.resets().len(), 2);
+}
+
+/// The router is started again right after a reset: its first pass finds it
+/// in the ledger, and the account is polled.
+#[tokio::test]
+async fn a_restart_during_a_hold_starts_the_tries() {
+    let f = fixture(TRIES).await;
+    let id = "rdm_b:full_1";
+    f.s.db
+        .insert_redemption(id, "b:full", "b", "manual")
+        .unwrap();
+    f.s.db
+        .update_redemption(id, RedemptionStatus::Redeemed, "reset")
+        .unwrap();
+    f.p.reset("b", "full");
+    assert_eq!(f.pass(Utc::now()).await, [""; 0]);
+    assert!(within(|| f.polls("b") > 0 && !f.held("b")).await);
+    f.pass(past_the_limit()).await;
+    assert_eq!(f.resets(), ["b:full"]);
+}
+
+/// The account cannot be read, and the pass picks the grant that is already
+/// spent: nothing is sent, and the hold runs again.
+#[tokio::test]
+async fn picking_a_spent_grant_again_renews_the_hold() {
+    let f = fixture(TRIES).await;
+    f.upstream("a", |a| a.always_fails = true);
+    assert_eq!(f.pass(Utc::now()).await, ["a:full"]);
+    let again = past_the_limit();
+    assert!(!f.held_at("a", again));
+    assert_eq!(f.pass(again).await, ["a:full"]);
+    let limit = |secs| again + Duration::seconds(RECHECK_FLOOR_SECS + secs);
+    assert!(f.held_at("a", limit(-1)));
+    assert_eq!(f.pass(limit(-1)).await, [""; 0]);
+    assert!(!f.held_at("a", limit(1)));
+    assert_eq!(f.resets(), ["a:full"]);
+}
+
+/// The last reset is dated later than now: the clock was set back since. The
+/// next one is still held and polled.
+#[tokio::test]
+async fn a_reset_after_the_clock_was_set_back_starts_the_tries() {
+    let f = fixture(TRIES).await;
+    f.upstream("b", |b| b.always_fails = true);
+    let id = "rdm_b:other_1";
+    f.s.db
+        .insert_redemption(id, "b:other", "b", "manual")
+        .unwrap();
+    f.s.db
+        .update_redemption(id, RedemptionStatus::Redeemed, "reset")
+        .unwrap();
+    let later = Utc::now() + Duration::minutes(10);
+    f.s.db
+        .with(|c| c.execute("UPDATE redemptions SET updated_at=?1", [later.to_rfc3339()]))
+        .unwrap();
+    assert_eq!(f.pass(Utc::now()).await, [""; 0]);
+    assert!(within(|| f.polls("b") == TRIES.len()).await);
+    assert_eq!(f.spend("b:full").await, "redeemed");
+    all_tries().await;
+    assert!(f.polls("b") >= 2 * TRIES.len(), "{}", f.polls("b"));
+    assert!(f.held("b"));
 }

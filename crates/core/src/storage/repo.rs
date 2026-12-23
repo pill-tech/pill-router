@@ -22,7 +22,7 @@ use crate::events::{
 };
 use crate::grants::BankedGrant;
 use crate::provider::SubscriptionProvider;
-use crate::quota::{BucketKey, QuotaBucket};
+use crate::quota::{BucketKey, QuotaBucket, newer_reading};
 use crate::routing::SessionKeySource;
 use crate::routing::{AffinityChange, AffinityTable, ModelRoute, RoutingPriority};
 use crate::secret::{SecretString, redact_json, scrub_str};
@@ -824,35 +824,75 @@ impl Database {
 
     // ------------------------------------------------------------ quota buckets
 
-    /// Replace the account's stored windows with `buckets`, read by a poll
-    /// sent at `read_at`: when its answer was applied would make old numbers
-    /// look newer than a banked reset. A window that poll kept from storage
-    /// ([`QuotaBucket::stored_at`]) keeps the time it was read. Stores
-    /// nothing once the data directory was handed to a new process
-    /// ([`Database::while_owner`]): a poll the old one still had in flight
-    /// never replaces what the new one read.
+    /// [`Self::save_poll_buckets`] for the newest poll there was, as of now.
     pub fn save_buckets(
         &self,
         account_id: &str,
         buckets: &[QuotaBucket],
         read_at: DateTime<Utc>,
     ) -> CoreResult<()> {
+        self.save_poll_buckets(account_id, buckets, read_at, Utc::now(), true)
+    }
+
+    /// Replace the account's stored windows with `buckets`, read by a poll
+    /// sent at `read_at`: when its answer was applied would make old numbers
+    /// look newer than a banked reset. A window that poll kept from storage
+    /// ([`QuotaBucket::stored_at`]) keeps the time it was read.
+    ///
+    /// A stored window read later stays as it is, unless that time lies after
+    /// `now` (the clock was set back). A poll older than one stored before
+    /// (or than one applied before: `newest` false) only updates windows
+    /// still stored: it neither adds nor drops any, as in
+    /// [`crate::quota::AccountQuota::take_poll`].
+    ///
+    /// Stores nothing once the data directory was handed to a new process
+    /// ([`Database::while_owner`]): a poll the old one still had in flight
+    /// never replaces what the new one read.
+    pub fn save_poll_buckets(
+        &self,
+        account_id: &str,
+        buckets: &[QuotaBucket],
+        read_at: DateTime<Utc>,
+        now: DateTime<Utc>,
+        newest: bool,
+    ) -> CoreResult<()> {
         self.while_owner(|| self.tx(|t| {
-            t.execute("DELETE FROM quota_buckets WHERE account_id=?1", params![account_id])?;
+            let stored: std::collections::HashMap<String, Option<DateTime<Utc>>> = t
+                .prepare("SELECT bucket_key, updated_at FROM quota_buckets WHERE account_id=?1")?
+                .query_map(params![account_id], |r| Ok((r.get(0)?, parse_opt(r.get(1)?))))?
+                .collect::<rusqlite::Result<_>>()?;
+            let newest = newest && !stored.values().any(|t| newer_reading(*t, read_at, now));
+            let mut read = Vec::new();
             for b in buckets {
+                let at = b.stored_at.map_or(read_at, |t| t.min(read_at));
+                read.push((b.key.to_string(), at, b));
+            }
+            let kept = |key: &str, at| stored.get(key).is_some_and(|t| newer_reading(*t, at, now));
+            for key in stored.keys().filter(|_| newest) {
+                if !read.iter().any(|(k, at, _)| k == key && kept(k, *at)) {
+                    t.execute(
+                        "DELETE FROM quota_buckets WHERE account_id=?1 AND bucket_key=?2",
+                        params![account_id, key],
+                    )?;
+                }
+            }
+            for (key, at, b) in &read {
+                if kept(key, *at) || !newest && !stored.contains_key(key) {
+                    continue;
+                }
                 t.execute(
-                    "INSERT INTO quota_buckets(account_id, bucket_key, used_pct, resets_at, allowance_of_weekly,
+                    "INSERT OR REPLACE INTO quota_buckets(account_id, bucket_key, used_pct, resets_at, allowance_of_weekly,
                        independent, eligible, ineligible_reason, updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
                     params![
                         account_id,
-                        b.key.to_string(),
+                        key,
                         b.used_pct,
                         b.resets_at.map(ts),
                         b.allowance_of_weekly,
                         b.independent,
                         b.eligible,
                         b.ineligible_reason,
-                        ts(b.stored_at.map_or(read_at, |t| t.min(read_at)))
+                        ts(*at)
                     ],
                 )?;
             }
@@ -2451,7 +2491,8 @@ mod tests {
         assert_eq!(back[0].stored_at, Some(read_at));
         // A later poll that kept the stored window saves it with its own
         // time, beside one it read.
-        let week = QuotaBucket::new(BucketKey::new(BucketKind::SevenDay), 5.0, None);
+        let week_at = |used| QuotaBucket::new(BucketKey::new(BucketKind::SevenDay), used, None);
+        let week = week_at(5.0);
         let later = Utc::now();
         db.save_buckets("a", &[back[0].clone(), week], later)
             .unwrap();
@@ -2468,6 +2509,33 @@ mod tests {
                 (BucketKind::SevenDay, later)
             ]
         );
+        // One sent between the two changes only what was read before it, and
+        // so does one that is not the newest applied.
+        let five = QuotaBucket::new(BucketKey::new(BucketKind::FiveHour), 7.0, None);
+        let mut newer = [back[0].clone(), week_at(50.0), five];
+        newer[0].stored_at = None;
+        newer[0].used_pct = 43.0;
+        let between = later - chrono::Duration::minutes(5);
+        db.save_buckets("a", &newer, between).unwrap();
+        let stored = || {
+            let of = |b: QuotaBucket| (b.key.kind, b.used_pct);
+            let all = db.load_buckets("a").unwrap();
+            all.into_iter().map(of).collect::<Vec<_>>()
+        };
+        let kept = [
+            (BucketKind::ScopedWeekly, 43.0),
+            (BucketKind::SevenDay, 5.0),
+        ];
+        assert_eq!(stored(), kept);
+        let now = Utc::now();
+        db.save_poll_buckets("a", &newer[2..], now, now, false)
+            .unwrap();
+        assert_eq!(stored(), kept);
+        // Stored times later than now, before the clock was set back.
+        let back = read_at - chrono::Duration::minutes(5);
+        db.save_poll_buckets("a", &[week_at(1.0)], back, back, true)
+            .unwrap();
+        assert_eq!(stored(), [(BucketKind::SevenDay, 1.0)]);
 
         let g = BankedGrant {
             id: "g1".into(),

@@ -10,7 +10,9 @@
 //! window the account has was read by a request sent after the reset ended,
 //! or [`RECHECK_FLOOR_SECS`] passed. After an unclear answer (or none: the
 //! router stopped during the call) it waits for that reading at most
-//! [`UNCLEAR_HOLD_MAX_SECS`]. Every such reset is announced
+//! [`UNCLEAR_HOLD_MAX_SECS`]. The hold is there from before the provider is
+//! called, and each pass takes in resets the ledger shows that this process
+//! did not see end. Every such reset is announced
 //! ([`AutoConsumeScheduler::resets`]), so the account can be polled at once.
 //! While a provider's redeem endpoint cools down, its pools get no try at
 //! all.
@@ -24,7 +26,7 @@ use std::time::Duration as StdDuration;
 
 use pill_router_core::config::AccountConfig;
 use pill_router_core::error::{CoreError, CoreResult};
-use pill_router_core::grants::BankedGrant;
+use pill_router_core::grants::{BankedGrant, REDEEM_CALL_MAX};
 use pill_router_core::quota::{AccountQuota, QuotaBucket};
 use pill_router_core::routing::HintBoard;
 use pill_router_core::storage::{Database, RedemptionRecord, RedemptionStatus};
@@ -33,8 +35,8 @@ use crate::calibration::{
     CalibrationHistory, CalibrationSample, active_segment_readings, current_readings,
     repeats_in_active_segment,
 };
-use crate::executor::{LedgerHolds, RedemptionExecutor, ledger_holds};
-use crate::jit::{RECHECK_FLOOR_SECS, UNCLEAR_HOLD_MAX_SECS};
+use crate::executor::{LedgerHolds, RecentSpend, RedemptionExecutor, ledger_holds};
+use crate::jit::{FULL_READING_WAIT_SECS, RECHECK_FLOOR_SECS, UNCLEAR_HOLD_MAX_SECS};
 use crate::optimizer::plan;
 use crate::simulator::DRY_FRAC;
 use crate::types::{PlannerInput, RecheckHold, ResetPlan};
@@ -78,15 +80,57 @@ async fn plan_blocking(input: PlannerInput) -> CoreResult<(PlannerInput, ResetPl
 /// hold runs out: [`RECHECK_FLOOR_SECS`] after a confirmed reset,
 /// [`UNCLEAR_HOLD_MAX_SECS`] after one the provider gave no clear answer to
 /// (no floor: it may have gone through, and only a fresh reading tells).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct Hold {
     at: DateTime<Utc>,
     unclear: bool,
+    /// After an unclear answer: the latest the attempt can have ended. A
+    /// reading that still shows a full window counts only
+    /// [`FULL_READING_WAIT_SECS`] after it.
+    ended_by: DateTime<Utc>,
+    request_id: String,
+    /// How often the request was sent, up to the first try that may have
+    /// gone through: a refusal of a later one says nothing about it.
+    attempts: i64,
 }
 
 impl Hold {
-    fn new(at: DateTime<Utc>, unclear: bool) -> Self {
-        Self { at, unclear }
+    /// The hold of the attempt `r` that ended at `at`.
+    fn ended(r: &RedemptionRecord, at: DateTime<Utc>) -> Self {
+        Self {
+            at,
+            unclear: r.status == RedemptionStatus::Ambiguous,
+            ended_by: at,
+            request_id: r.request_id.clone(),
+            attempts: r.attempts,
+        }
+    }
+
+    /// The hold of the attempt `r`, sent at `at` and not answered yet.
+    fn sent(r: &RedemptionRecord, at: DateTime<Utc>) -> Self {
+        Self {
+            unclear: true,
+            ended_by: at + REDEEM_CALL,
+            ..Self::ended(r, at)
+        }
+    }
+
+    /// The hold of a reset the ledger shows, `offset` from its clock. Nobody
+    /// recorded when an unfinished one ended: it counts from its row, never
+    /// before this process `started`.
+    fn from_ledger(s: &RecentSpend, started: DateTime<Utc>, offset: Duration) -> Self {
+        let (at, ended_by) = if s.open {
+            (s.ended.max(started), (s.ended + REDEEM_CALL).max(started))
+        } else {
+            (s.ended, s.ended)
+        };
+        Self {
+            at: at + offset,
+            unclear: s.unclear,
+            ended_by: ended_by + offset,
+            request_id: s.request_id.clone(),
+            attempts: s.attempts,
+        }
     }
 
     fn until(&self) -> DateTime<Utc> {
@@ -99,6 +143,101 @@ impl Hold {
     }
 }
 
+/// [`REDEEM_CALL_MAX`] as a time difference.
+const REDEEM_CALL: Duration = Duration::seconds(REDEEM_CALL_MAX.as_secs() as i64);
+
+/// The holds, and what this process knows of the resets behind them.
+#[derive(Default)]
+struct Holds {
+    by_account: BTreeMap<String, Hold>,
+    /// The newest reset taken in per account.
+    known: BTreeMap<String, Known>,
+    /// The account this process is resetting right now: its row in the
+    /// ledger is no news.
+    trying: Option<String>,
+    /// The ledger was read at least once.
+    read: bool,
+}
+
+/// A reset as the ledger last had it: the same row changed again (another
+/// process finished it) is news.
+struct Known {
+    request_id: String,
+    updated_at: DateTime<Utc>,
+    /// Somebody listening was told.
+    announced: bool,
+}
+
+impl Holds {
+    /// Put `hold` on `account` in place of the one there. The same request
+    /// sent once more may have gone through on the earlier try.
+    fn put(&mut self, account: &str, mut hold: Hold) {
+        if let Some(h) = self.by_account.get(account)
+            && h.unclear
+            && h.request_id == hold.request_id
+        {
+            hold.attempts = hold.attempts.min(h.attempts);
+        }
+        self.by_account.insert(account.to_string(), hold);
+    }
+
+    /// Note a reset taken in. False when it is not newer than the one known.
+    fn learn(&mut self, account: &str, request_id: &str, updated_at: DateTime<Utc>) -> bool {
+        if self
+            .known
+            .get(account)
+            .is_some_and(|k| k.updated_at >= updated_at)
+        {
+            return false;
+        }
+        let known = Known {
+            request_id: request_id.to_string(),
+            updated_at,
+            announced: false,
+        };
+        self.known.insert(account.to_string(), known);
+        true
+    }
+
+    /// Lift the holds of attempts the ledger now says were refused.
+    fn drop_rejected(&mut self, rejected: &BTreeMap<String, i64>) {
+        let known = &mut self.known;
+        self.by_account.retain(|account, h| {
+            // A row not sent yet when it was taken in was sent once since.
+            let refused = h.unclear
+                && rejected
+                    .get(&h.request_id)
+                    .is_some_and(|sent| *sent <= h.attempts.max(1));
+            if refused
+                && known
+                    .get(account)
+                    .is_some_and(|k| k.request_id == h.request_id)
+            {
+                // An earlier reset on the account counts again.
+                known.remove(account);
+            }
+            !refused
+        });
+    }
+}
+
+/// Marks the account being reset until dropped, also when the pass is cut
+/// off: its row is then taken in like another process's.
+struct Trying<'a>(&'a Mutex<Holds>);
+
+impl<'a> Trying<'a> {
+    fn new(holds: &'a Mutex<Holds>, account_id: &str) -> Self {
+        holds.lock().trying = Some(account_id.to_string());
+        Self(holds)
+    }
+}
+
+impl Drop for Trying<'_> {
+    fn drop(&mut self) {
+        self.0.lock().trying = None;
+    }
+}
+
 /// Whether `quota` settles the reset behind `hold`: each window counts from
 /// when its reading was asked for, across a restart too, and an account
 /// without any window was not read at all ([`AccountQuota::read_after`]).
@@ -107,11 +246,17 @@ impl Hold {
 /// being late, so it settles nothing. Any window counts, not only those the
 /// grant clears: which ones those are is partly inferred, and after a
 /// restart the grant may no longer be listed. At worst the wait lasts to its
-/// time limit. After an unclear answer a full window does settle it: the
-/// reset did not go through.
+/// time limit. After an unclear answer a full window does settle it once
+/// the provider had time to show the reset ([`FULL_READING_WAIT_SECS`]): it
+/// did not go through.
 fn settled(hold: &Hold, quota: &AccountQuota, now: DateTime<Utc>) -> bool {
     let full = |b: &QuotaBucket| b.eligible && b.used_at(now) / 100.0 >= DRY_FRAC;
-    quota.read_after(hold.at) && (hold.unclear || !quota.buckets.iter().any(full))
+    if quota.buckets.iter().any(full) {
+        let from = hold.ended_by + Duration::seconds(FULL_READING_WAIT_SECS);
+        hold.unclear && quota.read_after(from)
+    } else {
+        quota.read_after(hold.at)
+    }
 }
 
 /// The accounts in `holds` whose quota does not settle their reset yet
@@ -412,16 +557,17 @@ pub struct AutoConsumeScheduler {
     run_lock: tokio::sync::Mutex<()>,
     /// Recent resets, automatic or manual: account id -> hold. A pool such
     /// an account serves gets no new pick until the account's quota was read
-    /// again (or the hold ran out); other pools go on. `None` until the first
-    /// pass or view seeds it from the ledger (a restart forgets nothing).
-    holds: Mutex<Option<BTreeMap<String, Hold>>>,
+    /// again (or the hold ran out); other pools go on. Every pass and view
+    /// takes in what the ledger has that this process does not know, so a
+    /// restart forgets nothing.
+    holds: Mutex<Holds>,
     /// When this scheduler was made (wall clock): a reset the process before
     /// it left unfinished may have ended as late as this.
     started: DateTime<Utc>,
     /// The pass clock minus the wall clock at the last pass: the ledger
     /// keeps wall-clock times, the holds keep the pass clock's (the same in
-    /// production; tests plan at fixed times).
-    clock_offset: Mutex<Duration>,
+    /// production; tests plan at fixed times). `None` before the first pass.
+    clock_offset: Mutex<Option<Duration>>,
     resets: tokio::sync::broadcast::Sender<ResetEnded>,
     /// Wakes the interval loop for a pass right away.
     wake: tokio::sync::Notify,
@@ -449,9 +595,9 @@ impl AutoConsumeScheduler {
             calibration,
             latest: RwLock::new(None),
             run_lock: tokio::sync::Mutex::new(()),
-            holds: Mutex::new(None),
+            holds: Mutex::default(),
             started: Utc::now(),
-            clock_offset: Mutex::new(Duration::zero()),
+            clock_offset: Mutex::new(None),
             resets: tokio::sync::broadcast::Sender::new(RESETS_BUFFERED),
             wake: tokio::sync::Notify::new(),
         }
@@ -474,16 +620,48 @@ impl AutoConsumeScheduler {
         trigger: &str,
     ) -> CoreResult<RedemptionRecord> {
         let _flight = self.run_lock.lock().await;
-        let r = self.executor.redeem(account, grant, trigger).await?;
-        // A manual reset holds its account's pools like an automatic one.
-        // Before the first pass there is nothing to add to: that pass seeds
-        // the holds from the ledger, this row included.
-        self.hold_after(&r, None);
+        // What a refusal goes back to: also before the first pass.
+        self.take_in(self.offset());
+        self.attempt(account, grant, trigger, None).await
+    }
+
+    /// Redeem `grant` with its account held from right before the provider
+    /// is called: whoever drops this call, and whatever a view plans
+    /// meanwhile, the reset may go through. The result then replaces that
+    /// hold ([`Self::hold_after`]). `pass_now`: the pass clock when called
+    /// from a pass. Only under `run_lock`.
+    async fn attempt(
+        &self,
+        account: &AccountConfig,
+        grant: &BankedGrant,
+        trigger: &str,
+        pass_now: Option<DateTime<Utc>>,
+    ) -> CoreResult<RedemptionRecord> {
+        let _trying = Trying::new(&self.holds, &account.id);
+        // Once the call is sent: the hold there was before it, if any.
+        let before: Mutex<Option<Option<Hold>>> = Mutex::new(None);
+        let sending = |r: &RedemptionRecord| {
+            let mut holds = self.holds.lock();
+            *before.lock() = Some(holds.by_account.get(&r.account_id).cloned());
+            holds.put(&r.account_id, Hold::sent(r, Utc::now() + self.offset()));
+        };
+        // On an error after the call was sent nobody knows how it ended: the
+        // hold stays as it is.
+        let r = self
+            .executor
+            .redeem_noting(account, grant, trigger, &sending)
+            .await?;
+        self.hold_after(&r, pass_now, before.into_inner());
         Ok(r)
     }
 
-    /// Every reset from now on that went through or may have, as it ends.
+    /// Every reset from now on that went through or may have, as it ends or
+    /// as a pass finds it in the ledger. A new listener is also told of those
+    /// that may still be waiting for a fresh reading: the one before it may
+    /// have been stopped in the middle of its polls.
     pub fn resets(&self) -> tokio::sync::broadcast::Receiver<ResetEnded> {
+        let mut holds = self.holds.lock();
+        holds.known.values_mut().for_each(|k| k.announced = false);
         self.resets.subscribe()
     }
 
@@ -497,12 +675,12 @@ impl AutoConsumeScheduler {
         quota: Option<&AccountQuota>,
         now: DateTime<Utc>,
     ) -> bool {
-        match self.holds.lock().as_ref() {
-            None => true,
-            Some(map) => map
+        let holds = self.holds.lock();
+        !holds.read
+            || holds
+                .by_account
                 .get(account_id)
-                .is_some_and(|h| now < h.until() && !quota.is_some_and(|q| settled(h, q, now))),
-        }
+                .is_some_and(|h| now < h.until() && !quota.is_some_and(|q| settled(h, q, now)))
     }
 
     pub fn latest_plan(&self) -> Option<ResetPlan> {
@@ -539,33 +717,80 @@ impl AutoConsumeScheduler {
     /// ([`PlannerInput::redeem_cooldowns`]). The view paths call it too, so
     /// what they show matches what a pass would do.
     pub fn apply_holds(&self, input: &mut PlannerInput, now: DateTime<Utc>) {
-        let ledger = ledger_holds(self.executor.db()).unwrap_or_else(|e| {
-            tracing::warn!(error = %e, "could not read recent resets");
-            LedgerHolds::default()
-        });
         let offset = clock_offset(now);
-        *self.clock_offset.lock() = offset;
-        input.refused_grants.extend(ledger.refused);
+        if self.clock_offset.lock().replace(offset).is_none() {
+            // A manual reset before the first pass was dated by the wall
+            // clock.
+            for h in self.holds.lock().by_account.values_mut() {
+                h.at += offset;
+                h.ended_by += offset;
+            }
+        }
+        input.refused_grants.extend(self.take_in(offset).refused);
         let mut holds = self.holds.lock();
-        let map = holds.get_or_insert_with(|| {
-            ledger
-                .recent
-                .iter()
-                .map(|s| {
-                    // Nobody recorded when an unfinished one ended.
-                    let ended = if s.open {
-                        s.ended.max(self.started)
-                    } else {
-                        s.ended
-                    };
-                    (s.account_id.clone(), Hold::new(ended + offset, s.unclear))
-                })
-                .collect()
-        });
-        map.retain(|_, h| now < h.until());
-        input.awaiting_recheck = awaiting(map, &input.quotas, now);
+        holds.by_account.retain(|_, h| now < h.until());
+        input.awaiting_recheck = awaiting(&holds.by_account, &input.quotas, now);
         drop(holds);
         input.redeem_cooldowns = self.executor.redeem_cooldowns(now);
+    }
+
+    fn offset(&self) -> Duration {
+        self.clock_offset.lock().unwrap_or_default()
+    }
+
+    /// Read the ledger and take in what this process does not know: a reset
+    /// from before a restart, one another process made (a manual one in a
+    /// draining router) or finished since, one a stopped pass left behind.
+    /// Each is held and announced once per change of its row. One that turned
+    /// out refused no longer holds anything. Returns what was read (nothing
+    /// when the ledger could not be: the next pass tries again).
+    fn take_in(&self, offset: Duration) -> LedgerHolds {
+        // Read under the lock: an attempt that ends meanwhile is not taken
+        // in as it was before.
+        let mut holds = self.holds.lock();
+        let ledger = match ledger_holds(self.executor.db()) {
+            Ok(l) => l,
+            Err(e) => {
+                tracing::warn!(error = %e, "could not read recent resets");
+                return LedgerHolds::default();
+            }
+        };
+        holds.read = true;
+        holds.drop_rejected(&ledger.rejected);
+        for s in &ledger.recent {
+            let account = s.account_id.as_str();
+            if holds.trying.as_deref() == Some(account) {
+                continue;
+            }
+            if holds.learn(account, &s.request_id, s.updated_at) {
+                holds.put(account, Hold::from_ledger(s, self.started, offset));
+            }
+            self.announce(&mut holds, account, &s.request_id, s.updated_at);
+        }
+        ledger
+    }
+
+    /// Tell the listeners of the reset known on `account`, if it is this one
+    /// and they were not told yet. Without a listener it stays due, and the
+    /// next pass tries again.
+    fn announce(
+        &self,
+        holds: &mut Holds,
+        account: &str,
+        request_id: &str,
+        updated_at: DateTime<Utc>,
+    ) {
+        if let Some(k) = holds.known.get_mut(account)
+            && !k.announced
+            && k.request_id == request_id
+            && k.updated_at == updated_at
+        {
+            let reset = ResetEnded {
+                account_id: account.to_string(),
+                at: updated_at,
+            };
+            k.announced = self.resets.send(reset).is_ok();
+        }
     }
 
     /// A fingerprint of the holds that change without a ledger write, at
@@ -579,13 +804,8 @@ impl AutoConsumeScheduler {
     pub fn hold_signature(&self, quotas: &[AccountQuota], now: DateTime<Utc>) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        if let Some(map) = self.holds.lock().as_ref() {
-            let live: BTreeMap<String, Hold> = map
-                .iter()
-                .filter(|(_, hold)| now < hold.until())
-                .map(|(a, hold)| (a.clone(), *hold))
-                .collect();
-            for (account, hold) in awaiting(&live, quotas, now) {
+        for (account, hold) in awaiting(&self.holds.lock().by_account, quotas, now) {
+            if now < hold.until {
                 account.hash(&mut h);
                 hold.unclear.hash(&mut h);
                 hold.until.timestamp().hash(&mut h);
@@ -601,25 +821,33 @@ impl AutoConsumeScheduler {
     /// (or may have): from when the attempt ended, so a poll sent while the
     /// call was still running never releases it. `pass_now`: the pass
     /// clock when called from a pass. A refused attempt changed nothing
-    /// upstream and holds nothing. Announces the others
-    /// ([`Self::resets`]), which never waits for a listener.
-    fn hold_after(&self, r: &RedemptionRecord, pass_now: Option<DateTime<Utc>>) {
+    /// upstream: the hold from `before` the call is back, if there was one.
+    /// Announces the others ([`Self::resets`]), which never waits for a
+    /// listener. `before` is `None` when nothing was sent.
+    fn hold_after(
+        &self,
+        r: &RedemptionRecord,
+        pass_now: Option<DateTime<Utc>>,
+        before: Option<Option<Hold>>,
+    ) {
+        let mut holds = self.holds.lock();
+        let account = r.account_id.as_str();
         if r.status == RedemptionStatus::Rejected {
+            match before.flatten() {
+                Some(h) => holds.by_account.insert(account.to_string(), h),
+                None => holds.by_account.remove(account),
+            };
             return;
         }
-        let ended = r.updated_at + *self.clock_offset.lock();
+        let ended = r.updated_at + self.offset();
         let at = pass_now.map_or(ended, |now| ended.max(now));
-        if let Some(map) = self.holds.lock().as_mut() {
-            map.insert(
-                r.account_id.clone(),
-                Hold::new(at, r.status == RedemptionStatus::Ambiguous),
-            );
+        holds.put(account, Hold::ended(r, at));
+        if before.is_some() {
+            // News whatever its time says: the clock may have been set back.
+            holds.known.remove(account);
         }
-        // Nobody listening is fine: the regular polls go on.
-        let _ = self.resets.send(ResetEnded {
-            account_id: r.account_id.clone(),
-            at: r.updated_at,
-        });
+        holds.learn(account, &r.request_id, r.updated_at);
+        self.announce(&mut holds, account, &r.request_id, r.updated_at);
     }
 
     /// Save the calibration samples of `accounts` that changed, on the
@@ -637,8 +865,9 @@ impl AutoConsumeScheduler {
     }
 
     /// One pass: plan, publish hints, save changed calibration samples,
-    /// spend the just-in-time pick if one is due (at most one). Overlapping
-    /// calls wait for the running pass instead of running concurrently.
+    /// spend the just-in-time picks that are due (at most one per pool).
+    /// Overlapping calls wait for the running pass instead of running
+    /// concurrently.
     pub async fn run_once(&self, now: DateTime<Utc>) -> CoreResult<SchedulerRun> {
         let _flight = self.run_lock.lock().await;
         let input = self.prepared_input(now).await?;
@@ -650,14 +879,21 @@ impl AutoConsumeScheduler {
         if let Some(h) = &self.hints {
             h.publish(p.routing_hints.clone());
         }
-        let redemptions = self
-            .executor
-            .execute_due(&p, &input.accounts, &input.grants, &input.policy, now)
-            .await;
-        // A refused attempt changed nothing upstream: its pool is not held.
-        // An unclear one may have gone through: held until a real re-poll.
-        for r in &redemptions {
-            self.hold_after(r, Some(now));
+        // Each reset is held and announced as it ends, not after the last
+        // pool's call, which may take minutes.
+        let mut redemptions = Vec::new();
+        for due in &p.due_now {
+            let (accounts, grants) = (&input.accounts, &input.grants);
+            let still = self
+                .executor
+                .still_due(due, &p, accounts, grants, &input.policy, now);
+            let Some((account, grant)) = still else {
+                continue;
+            };
+            match self.attempt(account, grant, "auto", Some(now)).await {
+                Ok(r) => redemptions.push(r),
+                Err(e) => tracing::warn!(grant = %grant.id, error = %e, "auto redemption failed"),
+            }
         }
         *self.latest.write() = Some(p.clone());
         Ok(SchedulerRun {

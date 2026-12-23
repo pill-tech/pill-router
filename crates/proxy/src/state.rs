@@ -161,7 +161,8 @@ pub struct AccountLock<'a> {
     pub until: Option<DateTime<Utc>>,
     pub reason: &'a str,
     /// When the failing request was sent (now when `None`): transient
-    /// failures are counted by send time.
+    /// failures are counted by send time, and a limit the account's quota has
+    /// since moved past locks nothing.
     pub sent_at: Option<DateTime<Utc>>,
     /// A sign-in refusal (the account is paused, not at its limit).
     pub auth: bool,
@@ -757,6 +758,11 @@ impl ProxyState {
     /// (see [`hard_lock_news`]), or a run of transient failures just reaching
     /// [`TRANSIENT_ESCALATION_THRESHOLD`]. A narrower key (an
     /// `(account, model)` pair) is locked the same way and never reported.
+    ///
+    /// A limit on the account itself, hit by a request sent before every
+    /// general window was last read, installs nothing while they all show
+    /// room ([`pill_router_core::quota::AccountQuota::shows_room_since`]):
+    /// a reset may have come in between.
     pub fn lock_account(&self, l: AccountLock<'_>) {
         self.lock_account_inner(l, false);
     }
@@ -797,6 +803,15 @@ impl ProxyState {
             observe(key);
             return;
         }
+        if !quiet && l.kind == LockKind::Hard && !l.auth && self.moved_past(l.account_id, l.sent_at)
+        {
+            tracing::info!(
+                account = %l.account_id,
+                model = %l.model,
+                "a request sent before the account's quota was last read hit a limit; it shows room, so the account is not paused"
+            );
+            return;
+        }
         let auth = l.auth && l.kind == LockKind::Hard;
         let news = {
             let mut reports = self.lock_reports.lock();
@@ -824,6 +839,15 @@ impl ProxyState {
         if let Some(until) = news {
             self.record_quota_lock_event(l.account_id, l.model, l.kind, until, auth);
         }
+    }
+
+    /// Whether a limit hit by a request sent at `sent_at`, naming no window,
+    /// is out of date for `account_id`.
+    fn moved_past(&self, account_id: &str, sent_at: Option<DateTime<Utc>>) -> bool {
+        let quota = self.router.quotas().get(account_id);
+        sent_at
+            .zip(quota)
+            .is_some_and(|(sent, q)| q.shows_room_since(&[], sent, self.router.now()))
     }
 
     /// Apply an HTTP OAuth reply's rate-limit headers to the quota graph (see

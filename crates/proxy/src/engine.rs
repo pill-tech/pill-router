@@ -3361,7 +3361,7 @@ impl Settle {
                             retry_after: None,
                             until,
                             reason: msg,
-                            sent_at: None,
+                            sent_at: Some(self.sent_at),
                             auth: false,
                         }),
                         None => router.observe_rejection(
@@ -3464,6 +3464,11 @@ struct Engine<'a> {
     /// The current HTTP OAuth reply's rate-limit headers hard-locked its
     /// account (reported once there, never again by `reject`).
     headers_hard_locked: AtomicBool,
+    /// The current HTTP OAuth reply's rate-limit headers refused it for a
+    /// limit its account has since moved past
+    /// ([`crate::oauth::RateLimitOutcome::late_rejection`]): `reject` locks
+    /// nothing for it.
+    headers_late_rejection: AtomicBool,
     /// Upstream credit failures seen by this request, across targets.
     credit: parking_lot::Mutex<CreditFailure>,
     /// SHA-256 of the session key (never the key itself), when there is one.
@@ -3604,6 +3609,7 @@ impl<'a> Engine<'a> {
         *self.attempt_fail.lock() = None;
         *self.attempt_clock.lock() = None;
         self.headers_hard_locked.store(false, Ordering::Relaxed);
+        self.headers_late_rejection.store(false, Ordering::Relaxed);
         self.turn_state = None;
         self.harness_attempt = false;
     }
@@ -4337,6 +4343,7 @@ impl<'a> Engine<'a> {
         self.note_attempt_fail(attempt_fail_reason(kind, status));
         match kind {
             ErrorKind::QuotaExhausted => match t.account {
+                Some(_) if self.headers_late_rejection.load(Ordering::Relaxed) => {}
                 Some(a) => {
                     let l = AccountLock {
                         key: &t.key,
@@ -4346,7 +4353,7 @@ impl<'a> Engine<'a> {
                         retry_after: retry,
                         until: None,
                         reason: msg,
-                        sent_at: None,
+                        sent_at: Some(sent_at),
                         auth: false,
                     };
                     // The rate-limit headers of this same reply already
@@ -6028,6 +6035,7 @@ impl<'a> Engine<'a> {
             let mut scoped_rejection: Option<String> = None;
             let mut unified: Option<UnifiedRateLimit> = None;
             self.headers_hard_locked.store(false, Ordering::Relaxed);
+            self.headers_late_rejection.store(false, Ordering::Relaxed);
             let sent_at = self.state.router.now();
             let started = tokio::time::Instant::now();
             // Cut to the request deadline, whichever comes first (each
@@ -6084,6 +6092,8 @@ impl<'a> Engine<'a> {
                 // (`Retry-After`): [`Engine::reject`] then reports nothing new.
                 self.headers_hard_locked
                     .store(applied.account_lock.is_some(), Ordering::Relaxed);
+                self.headers_late_rejection
+                    .store(applied.late_rejection, Ordering::Relaxed);
                 scoped_rejection = applied.scoped_rejection;
                 unified = Some(rl).filter(|r| !r.is_empty());
             }
@@ -6730,7 +6740,7 @@ impl<'a> Engine<'a> {
                             retry_after: None,
                             until,
                             reason: "harness quota exhausted",
-                            sent_at: None,
+                            sent_at: Some(sent_at),
                             auth: false,
                         }),
                         None => self.state.router.observe_rejection(
@@ -7580,6 +7590,7 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
         strip_usage_chunk: false,
         transient_failure: AtomicBool::new(false),
         headers_hard_locked: AtomicBool::new(false),
+        headers_late_rejection: AtomicBool::new(false),
         credit: parking_lot::Mutex::new(CreditFailure::default()),
         session_hash: ctx
             .session

@@ -314,6 +314,12 @@ impl BucketKey {
             scope: Some(scope.into()),
         }
     }
+
+    /// Whether `other` names the same window: a scope counts in any casing.
+    pub fn same_window(&self, other: &Self) -> bool {
+        let scope = |k: &Self| k.scope.as_deref().map(str::to_ascii_lowercase);
+        self.kind == other.kind && scope(self) == scope(other)
+    }
 }
 
 impl fmt::Display for BucketKey {
@@ -439,10 +445,17 @@ impl QuotaBucket {
         self.requested_at = Some(sent_at);
     }
 
+    /// When the request that read the window was sent, here or by the process
+    /// that stored it (`None`: unknown).
+    pub fn read_at(&self) -> Option<DateTime<Utc>> {
+        self.stored_at.or(self.requested_at)
+    }
+
     /// Mark the window spent after a refusal at `now`, of a request sent at
-    /// `sent_at`, that named the reset `named`, if any. A future reset already here is only ever moved later;
-    /// with neither, `guess` (the router's own) stands in and is flagged
-    /// [`Self::reset_guessed`]. Past timestamps are ignored.
+    /// `sent_at`, that named the reset `named`, if any. A future reset
+    /// already here is only ever moved later; with neither, `guess` (the
+    /// router's own) stands in and is flagged [`Self::reset_guessed`]. Past
+    /// timestamps are ignored.
     fn mark_spent(
         &mut self,
         now: DateTime<Utc>,
@@ -498,6 +511,21 @@ pub struct AccountQuota {
     /// [`Self::mark_polled`]. Live state only, never serialized.
     #[serde(skip)]
     pub never_polled: bool,
+    /// When the newest poll applied here was sent ([`Self::take_poll`]), or
+    /// the newest one storage knew. Live state only, never serialized.
+    #[serde(skip)]
+    pub polled_from: Option<DateTime<Utc>>,
+}
+
+/// Whether a reading sent for at `known` is newer than one sent for at
+/// `sent_at`. A time later than `now` (the clock was set back since) or
+/// unknown counts as old: it must never keep new readings out.
+pub(crate) fn newer_reading(
+    known: Option<DateTime<Utc>>,
+    sent_at: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> bool {
+    known.is_some_and(|t| t > sent_at && t <= now)
 }
 
 impl AccountQuota {
@@ -514,6 +542,7 @@ impl AccountQuota {
             needs_signin: false,
             updated_at: now,
             never_polled: false,
+            polled_from: None,
         }
     }
 
@@ -538,6 +567,7 @@ impl AccountQuota {
         Self {
             buckets,
             never_polled: read_at.is_none(),
+            polled_from: read_at,
             ..Self::new(account_id, provider, read_at.unwrap_or(now))
         }
     }
@@ -566,7 +596,87 @@ impl AccountQuota {
             && self
                 .buckets
                 .iter()
-                .all(|b| b.stored_at.or(b.requested_at).is_some_and(|at| at > t))
+                .all(|b| b.read_at().is_some_and(|at| at > t))
+    }
+
+    /// Whether what a request sent at `sent_at` says about window `key` is
+    /// out of date by `now`: the window was read by a request sent later, or
+    /// a poll sent later no longer reported it.
+    pub fn knows_newer(&self, key: &BucketKey, sent_at: DateTime<Utc>, now: DateTime<Utc>) -> bool {
+        let known = match self.buckets.iter().find(|b| b.key.same_window(key)) {
+            Some(b) => b.read_at(),
+            None => self.polled_from,
+        };
+        newer_reading(known, sent_at, now)
+    }
+
+    /// Take in the `windows` of a poll sent at `sent_at` that answered by
+    /// `now`. They replace the account's, but never a window read by a
+    /// request sent later. A poll older than the newest one applied only
+    /// updates windows still here: it neither adds nor drops any. A window
+    /// the poll kept from storage counts from its own time. Returns whether
+    /// no newer poll was applied before.
+    pub fn take_poll(
+        &mut self,
+        windows: Vec<QuotaBucket>,
+        sent_at: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> bool {
+        let newest = !newer_reading(self.polled_from, sent_at, now);
+        let mut next = Vec::with_capacity(windows.len());
+        for mut w in windows {
+            if w.stored_at.is_none() {
+                w.mark_read(sent_at);
+            }
+            let read_at = w.read_at().map_or(sent_at, |t| t.min(sent_at));
+            match self.buckets.iter().position(|b| b.key.same_window(&w.key)) {
+                Some(i) => {
+                    let here = self.buckets.remove(i);
+                    let keep = newer_reading(here.read_at(), read_at, now);
+                    next.push(if keep { here } else { w });
+                }
+                None if newest => next.push(w),
+                None => {}
+            }
+        }
+        self.buckets
+            .retain(|b| !newest || newer_reading(b.read_at(), sent_at, now));
+        next.append(&mut self.buckets);
+        self.buckets = next;
+        if newest {
+            self.polled_from = Some(sent_at);
+        }
+        newest
+    }
+
+    /// Whether a refusal of a request sent at `sent_at` is out of date by
+    /// `now`: every window it may be about was read by a request sent later,
+    /// and shows room (below [`SCOPED_FALLBACK_GENERAL_FULL_PCT`]). `refused`:
+    /// the general windows it names; empty when it names none, which means
+    /// all of them.
+    pub fn shows_room_since(
+        &self,
+        refused: &[BucketKind],
+        sent_at: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> bool {
+        const GENERAL: &[BucketKind] = &[
+            BucketKind::FiveHour,
+            BucketKind::SevenDay,
+            BucketKind::SpendCap,
+        ];
+        let kinds = if refused.is_empty() { GENERAL } else { refused };
+        let mut windows = self
+            .buckets
+            .iter()
+            .filter(|b| kinds.contains(&b.key.kind))
+            .peekable();
+        windows.peek().is_some()
+            && windows.all(|b| {
+                newer_reading(b.read_at(), sent_at, now)
+                    && b.eligible
+                    && b.used_at(now) < SCOPED_FALLBACK_GENERAL_FULL_PCT
+            })
     }
 
     pub fn bucket(&self, key: &BucketKey) -> Option<&QuotaBucket> {
@@ -1296,6 +1406,20 @@ impl QuotaGraph {
         self.inner.read().get(account_id).cloned()
     }
 
+    /// Change the account's quota in place (a new one, as of `now`, when the
+    /// graph does not know it), so nothing applied meanwhile is lost.
+    pub fn update<R>(
+        &self,
+        account_id: &str,
+        provider: SubscriptionProvider,
+        now: DateTime<Utc>,
+        f: impl FnOnce(&mut AccountQuota) -> R,
+    ) -> R {
+        let mut g = self.inner.write();
+        f(g.entry(account_id.to_string())
+            .or_insert_with(|| AccountQuota::new(account_id, provider, now)))
+    }
+
     pub fn remove(&self, account_id: &str) {
         self.inner.write().remove(account_id);
     }
@@ -1476,7 +1600,8 @@ impl QuotaGraph {
     }
 
     /// [`Self::mark_scoped_weekly_exhausted`] for a refusal seen at `now` of
-    /// a request sent at `sent_at`.
+    /// a request sent at `sent_at`. The bucket stays as it is when a request
+    /// sent later read it ([`AccountQuota::knows_newer`]).
     pub fn mark_scoped_weekly_refused(
         &self,
         account_id: &str,
@@ -1490,21 +1615,18 @@ impl QuotaGraph {
         let q = g
             .entry(account_id.to_string())
             .or_insert_with(|| AccountQuota::new(account_id, provider, now));
+        q.mark_polled(now);
+        let k = BucketKey::scoped(BucketKind::ScopedWeekly, scope.to_string());
+        if q.knows_newer(&k, sent_at, now) {
+            return;
+        }
         // An existing bucket for the scope in any casing is updated in place.
-        let existing = q.buckets.iter().position(|b| {
-            b.key.kind == BucketKind::ScopedWeekly
-                && b.key
-                    .scope
-                    .as_deref()
-                    .is_some_and(|s| s.eq_ignore_ascii_case(scope))
-        });
+        let existing = q.buckets.iter().position(|b| b.key.same_window(&k));
         let i = existing.unwrap_or_else(|| {
-            let k = BucketKey::scoped(BucketKind::ScopedWeekly, scope.to_string());
             q.buckets.push(QuotaBucket::new(k, 0.0, None));
             q.buckets.len() - 1
         });
         q.buckets[i].mark_spent(now, sent_at, named_reset, Some(now + Duration::hours(1)));
-        q.mark_polled(now);
     }
 }
 
@@ -1612,6 +1734,88 @@ mod tests {
         assert!(g.get("a").unwrap().read_after(t));
         g.mark_exhausted("a", &BucketKey::new(BucketKind::FiveHour), None);
         assert!(!g.get("a").unwrap().read_after(t));
+    }
+
+    /// Per window, the reading asked for last stays, whatever comes later.
+    #[test]
+    fn a_poll_never_replaces_a_window_read_by_a_later_request() {
+        let t = now();
+        let mins = |m: i64| t + Duration::minutes(m);
+        let cc = SubscriptionProvider::ClaudeCode;
+        let window = |key: &BucketKey, used| QuotaBucket::new(key.clone(), used, None);
+        let five = BucketKey::new(BucketKind::FiveHour);
+        let week = BucketKey::new(BucketKind::SevenDay);
+        let fable = BucketKey::scoped(BucketKind::ScopedWeekly, "Fable");
+        let shows = |q: &AccountQuota| {
+            let of = |b: &QuotaBucket| (b.key.to_string(), b.used_pct);
+            q.buckets.iter().map(of).collect::<Vec<_>>()
+        };
+        let row = |k: &BucketKey, used: f64| (k.to_string(), used);
+        let mut q = AccountQuota::new("a", cc, t);
+        assert!(q.take_poll(
+            vec![window(&five, 1.0), window(&week, 2.0)],
+            mins(10),
+            mins(30)
+        ));
+        // A response sent for at 20 min read the 5h window alone, a refusal
+        // the Fable one, in another casing.
+        let mut b = window(&five, 30.0);
+        b.mark_read(mins(20));
+        q.upsert_bucket(b);
+        let mut b = window(&BucketKey::scoped(BucketKind::ScopedWeekly, "fable"), 100.0);
+        b.mark_read(mins(20));
+        q.upsert_bucket(b);
+        // A poll sent at 15 min: only the week is news.
+        let poll = vec![
+            window(&five, 11.0),
+            window(&week, 12.0),
+            window(&fable, 13.0),
+        ];
+        assert!(q.take_poll(poll.clone(), mins(15), mins(30)));
+        let lower = ("scoped_weekly:fable".to_string(), 100.0);
+        assert_eq!(shows(&q), [row(&five, 30.0), row(&week, 12.0), lower]);
+        // One sent before it neither adds, drops nor updates anything.
+        assert!(!q.take_poll(vec![window(&week, 90.0)], mins(12), mins(30)));
+        assert_eq!(shows(&q).len(), 3);
+        assert_eq!(q.bucket(&week).unwrap().used_pct, 12.0);
+        // A later one replaces them all; the 5h window it no longer reports
+        // is gone, also for an answer from before it.
+        let poll = vec![window(&week, 21.0), window(&fable, 22.0)];
+        assert!(q.take_poll(poll, mins(25), mins(30)));
+        assert_eq!(shows(&q), [row(&week, 21.0), row(&fable, 22.0)]);
+        assert!(q.knows_newer(&five, mins(24), mins(30)));
+        assert!(!q.knows_newer(&five, mins(26), mins(30)));
+        // The clock was set back to 5 min: nothing here counts as newer.
+        assert!(!q.knows_newer(&week, mins(4), mins(5)));
+        assert!(q.take_poll(vec![window(&week, 3.0)], mins(4), mins(5)));
+        assert_eq!(shows(&q), [row(&week, 3.0)]);
+    }
+
+    #[test]
+    fn a_refusal_is_out_of_date_once_its_windows_show_room() {
+        let t = now();
+        let mins = |m: i64| t + Duration::minutes(m);
+        let quota = |five: f64, week: f64| {
+            let mut q = AccountQuota::new("a", SubscriptionProvider::ClaudeCode, t);
+            for (kind, used) in [(BucketKind::FiveHour, five), (BucketKind::SevenDay, week)] {
+                let mut b = QuotaBucket::new(BucketKey::new(kind), used, None);
+                b.mark_read(mins(10));
+                q.upsert_bucket(b);
+            }
+            q
+        };
+        let week = [BucketKind::SevenDay];
+        let q = quota(99.0, 98.9);
+        assert!(q.shows_room_since(&week, mins(9), mins(20)));
+        assert!(!q.shows_room_since(&week, mins(10), mins(20)), "sent after");
+        assert!(
+            !q.shows_room_since(&week, mins(1), mins(5)),
+            "clock set back"
+        );
+        assert!(!q.shows_room_since(&[], mins(9), mins(20)), "5h is full");
+        assert!(quota(5.0, 5.0).shows_room_since(&[], mins(9), mins(20)));
+        let unread = AccountQuota::new("a", SubscriptionProvider::ClaudeCode, t);
+        assert!(!unread.shows_room_since(&[], mins(9), mins(20)));
     }
 
     #[test]

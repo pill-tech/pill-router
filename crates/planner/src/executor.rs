@@ -24,7 +24,7 @@ use pill_router_core::events::{
     ActivityEventKind, NewActivityEvent, ResetOutcome, summary_reset_redeemed,
 };
 use pill_router_core::grants::{
-    BankedGrant, GrantRedeemer, GrantStateProbe, RedeemOutcome, ResetPolicyConfig,
+    BankedGrant, GrantRedeemer, GrantStateProbe, REDEEM_CALL_MAX, RedeemOutcome, ResetPolicyConfig,
 };
 use pill_router_core::provider::SubscriptionProvider;
 use pill_router_core::routing::PriorityBoard;
@@ -32,7 +32,7 @@ use pill_router_core::storage::{Database, RedemptionClaim, RedemptionRecord, Red
 
 use crate::jit::{RECHECK_FLOOR_SECS, REFUSED_COOLDOWN_MINUTES, UNCLEAR_HOLD_MAX_SECS};
 use crate::optimizer::auto_due;
-use crate::types::{Refusal, ResetPlan};
+use crate::types::{DuePick, Refusal, ResetPlan};
 
 pub const RECONCILED_DETAIL: &str = "reconciled from provider state";
 
@@ -164,6 +164,19 @@ impl RedemptionExecutor {
         grant: &BankedGrant,
         trigger: &str,
     ) -> CoreResult<RedemptionRecord> {
+        self.redeem_noting(account, grant, trigger, &|_| ()).await
+    }
+
+    /// [`Self::redeem`], calling `sending` with the attempt right before the
+    /// provider is asked to redeem. Not called when nothing is sent: the
+    /// attempt was already confirmed, or it failed before that.
+    pub async fn redeem_noting(
+        &self,
+        account: &AccountConfig,
+        grant: &BankedGrant,
+        trigger: &str,
+        sending: &(dyn Fn(&RedemptionRecord) + Send + Sync),
+    ) -> CoreResult<RedemptionRecord> {
         if grant.account_id != account.id {
             return Err(CoreError::Invalid(format!(
                 "grant `{}` belongs to account `{}`, not `{}`",
@@ -180,7 +193,7 @@ impl RedemptionExecutor {
         let lock = self.grant_lock(&grant.id);
         let out = {
             let _guard = lock.lock().await;
-            self.redeem_locked(account, grant, trigger, redeemer.as_ref())
+            self.redeem_locked(account, grant, trigger, redeemer.as_ref(), sending)
                 .await
         };
         self.release_grant_lock(&grant.id, lock);
@@ -193,6 +206,7 @@ impl RedemptionExecutor {
         grant: &BankedGrant,
         trigger: &str,
         redeemer: &dyn GrantRedeemer,
+        sending: &(dyn Fn(&RedemptionRecord) + Send + Sync),
     ) -> CoreResult<RedemptionRecord> {
         let claim = self
             .db
@@ -238,7 +252,18 @@ impl RedemptionExecutor {
             // Confirmed meanwhile: a redeemed row is final.
             return self.reload(&record.request_id);
         }
-        let outcome = redeemer.redeem(account, grant, &record.request_id).await;
+        let record = RedemptionRecord {
+            status: RedemptionStatus::InFlight,
+            attempts: record.attempts + 1,
+            ..record
+        };
+        sending(&record);
+        let call = redeemer.redeem(account, grant, &record.request_id);
+        let outcome = tokio::time::timeout(REDEEM_CALL_MAX, call)
+            .await
+            .unwrap_or_else(|_| RedeemOutcome::Ambiguous {
+                reason: format!("no answer within {}s", REDEEM_CALL_MAX.as_secs()),
+            });
         let (status, detail) = match outcome {
             RedeemOutcome::Redeemed { detail } => (RedemptionStatus::Redeemed, detail),
             RedeemOutcome::Rejected { reason } => (RedemptionStatus::Rejected, reason),
@@ -353,37 +378,48 @@ impl RedemptionExecutor {
     ) -> Vec<RedemptionRecord> {
         let mut out = Vec::new();
         for due in &plan.due_now {
-            let Some(rec) = plan
-                .recommendations
-                .iter()
-                .find(|r| r.grant_id == due.grant_id)
+            let Some((account, grant)) = self.still_due(due, plan, accounts, grants, policy, now)
             else {
                 continue;
             };
-            // Re-resolve against the live policy: a pause after planning wins.
-            let mut rec = rec.clone();
-            rec.effective_mode = policy.effective(rec.provider, &rec.grant_id);
-            if !auto_due(&rec, now) {
-                continue;
-            }
-            let (Some(account), Some(grant)) = (
-                accounts.iter().find(|a| a.id == rec.account_id),
-                grants.iter().find(|g| g.id == rec.grant_id),
-            ) else {
-                continue;
-            };
-            // Disabled or resting: its quota is not to be used, so a reset
-            // spent on it now would be wasted. A provider whose endpoint is
-            // cooling down gets no try (and no refusal logged) until then.
-            if !account.enabled || self.resting(&account.id) || self.cooling_down(grant.provider) {
-                continue;
-            }
             match self.redeem(account, grant, "auto").await {
                 Ok(r) => out.push(r),
                 Err(e) => tracing::warn!(grant = %grant.id, error = %e, "auto redemption failed"),
             }
         }
         out
+    }
+
+    /// The account and grant of the pick `due`, while it may be spent
+    /// automatically ([`Self::execute_due`]). Checked right before each
+    /// spend: the one before it may have taken minutes.
+    pub fn still_due<'a>(
+        &self,
+        due: &DuePick,
+        plan: &ResetPlan,
+        accounts: &'a [AccountConfig],
+        grants: &'a [BankedGrant],
+        policy: &ResetPolicyConfig,
+        now: DateTime<Utc>,
+    ) -> Option<(&'a AccountConfig, &'a BankedGrant)> {
+        // Re-resolve against the live policy: a pause after planning wins.
+        let mut rec = plan
+            .recommendations
+            .iter()
+            .find(|r| r.grant_id == due.grant_id)?
+            .clone();
+        rec.effective_mode = policy.effective(rec.provider, &rec.grant_id);
+        if !auto_due(&rec, now) {
+            return None;
+        }
+        let account = accounts.iter().find(|a| a.id == rec.account_id)?;
+        let grant = grants.iter().find(|g| g.id == rec.grant_id)?;
+        // Disabled or resting: its quota is not to be used, so a reset
+        // spent on it now would be wasted. A provider whose endpoint is
+        // cooling down gets no try (and no refusal logged) until then.
+        let usable =
+            account.enabled && !self.resting(&account.id) && !self.cooling_down(grant.provider);
+        usable.then_some((account, grant))
     }
 }
 
@@ -396,6 +432,11 @@ fn age(at: DateTime<Utc>) -> Duration {
 #[derive(Debug, Clone, PartialEq)]
 pub struct RecentSpend {
     pub account_id: String,
+    pub request_id: String,
+    /// How often it was sent, this time included.
+    pub attempts: i64,
+    /// The row's last change, as the ledger has it.
+    pub updated_at: DateTime<Utc>,
     /// When the attempt ended (wall clock).
     pub ended: DateTime<Utc>,
     /// The provider gave no clear answer: it may have gone through.
@@ -415,17 +456,21 @@ pub struct LedgerHolds {
     /// provider keeps turning down never holds up the rest of its pool.
     pub refused: BTreeMap<String, Refusal>,
     /// Resets that may still be waiting for their account's re-check, the
-    /// newest per account: a confirmed one from the last
+    /// last to change per account: a confirmed one from the last
     /// [`RECHECK_FLOOR_SECS`], an unclear or unfinished one from the last
-    /// [`UNCLEAR_HOLD_MAX_SECS`]. The scheduler seeds its holds from them
-    /// once, at startup.
+    /// [`UNCLEAR_HOLD_MAX_SECS`]. The scheduler takes in the ones it does not
+    /// know on every pass.
     pub recent: Vec<RecentSpend>,
+    /// Attempts the provider turned down (request id -> how often it was
+    /// sent by then).
+    pub rejected: BTreeMap<String, i64>,
 }
 
 /// Read [`LedgerHolds`] from the newest ledger rows.
 pub fn ledger_holds(db: &Database) -> CoreResult<LedgerHolds> {
     let refused_window = Duration::minutes(REFUSED_COOLDOWN_MINUTES);
     let mut out = LedgerHolds::default();
+    let mut recent: BTreeMap<String, RecentSpend> = BTreeMap::new();
     // Newest first: the latest attempt on a grant names how it went.
     for r in db.list_redemptions(RECENT_REDEMPTIONS)? {
         let a = age(r.updated_at);
@@ -451,21 +496,31 @@ pub fn ledger_holds(db: &Database) -> CoreResult<LedgerHolds> {
         } else {
             RECHECK_FLOOR_SECS
         });
+        if r.status == RedemptionStatus::Rejected {
+            out.rejected.insert(r.request_id, r.attempts);
+            continue;
+        }
         if !matches!(r.trigger.as_str(), "auto" | "manual")
-            || r.status == RedemptionStatus::Rejected
             || a >= hold
-            || out.recent.iter().any(|s| s.account_id == r.account_id)
+            || recent
+                .get(&r.account_id)
+                .is_some_and(|s| s.updated_at >= r.updated_at)
         {
             continue;
         }
-        out.recent.push(RecentSpend {
-            account_id: r.account_id,
+        let spend = RecentSpend {
+            account_id: r.account_id.clone(),
+            request_id: r.request_id,
+            attempts: r.attempts,
+            updated_at: r.updated_at,
             // Never later than now, should the clock have been set back.
             ended: r.updated_at.min(Utc::now()),
             unclear,
             open,
-        });
+        };
+        recent.insert(r.account_id, spend);
     }
+    out.recent = recent.into_values().collect();
     Ok(out)
 }
 

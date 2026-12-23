@@ -83,13 +83,13 @@ pub fn spawn(
 }
 
 impl Recheck {
-    /// Whether `reset` is newer than the account's last one, which it then
-    /// replaces.
+    /// Whether `reset` is another one than the account's last, which it then
+    /// replaces. Its time may be earlier: the clock can be set back.
     fn is_new(&self, reset: &ResetEnded) -> bool {
         let mut newest = self.newest.lock();
         let new = newest
             .get(&reset.account_id)
-            .is_none_or(|at| *at < reset.at);
+            .is_none_or(|at| *at != reset.at);
         if new {
             newest.insert(reset.account_id.clone(), reset.at);
         }
@@ -125,10 +125,13 @@ impl Recheck {
                 _ = tokio::time::sleep_until(start + *after) => {}
                 _ = stop.wait_for(|s| *s) => return,
             }
-            // The first poll always goes: a pass that spent for another pool
-            // too may tell of this reset only when its hold is over.
-            if !self.current(&reset) || (n > 0 && !self.awaited(&reset)) {
+            if !self.current(&reset) {
                 return;
+            }
+            // The first poll always goes. A later one is skipped once a
+            // reading settled the reset; the ones after it look again.
+            if n > 0 && !self.awaited(&reset) {
+                continue;
             }
             self.poller.poll_now(Some(&reset.account_id)).await;
         }

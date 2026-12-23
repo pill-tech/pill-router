@@ -488,8 +488,8 @@ fn due_now(
 enum PoolHold {
     /// The provider's redeem endpoint is cooling down until then.
     Cooling(DateTime<Utc>),
-    /// This account's last reset waits for its quota to be polled again:
-    /// it may already have refilled the pool.
+    /// This account's last reset waits for a reading of its quota asked for
+    /// after it: it may already have refilled the pool.
     Recheck(String, RecheckHold),
 }
 
