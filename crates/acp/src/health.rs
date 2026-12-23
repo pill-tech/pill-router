@@ -41,7 +41,9 @@ use pill_router_core::catalog::{DiscoveredSourceKind, discovered_model_id_ok, st
 use pill_router_core::events::{
     ActivityEventKind, ActivitySeverity, NewActivityEvent, record, summary_account_health,
 };
-use pill_router_core::quota::{PLAN_NOT_INCLUDED, is_workspace_plan_tier, with_plan_exclusions};
+use pill_router_core::quota::{
+    PLAN_NOT_INCLUDED, is_plan_not_included, is_workspace_plan_tier, with_plan_exclusions,
+};
 use pill_router_core::routing::{ModelPoolRouter, ModelRoute, TierTarget, account_key};
 use pill_router_core::{AccountConfig, ConfigStore, CoreResult, Database, SubscriptionProvider};
 
@@ -330,9 +332,11 @@ impl HealthMonitor {
 
     /// `due`, or the account's provider-dated quota reset when that comes
     /// first: the latest reset among the windows that block it (spent or
-    /// ineligible), as the provider's own poll dated them. A blocking window
-    /// with no reset, and the router's own locks (a default one-hour lock
-    /// carries no provider date), never move the re-check.
+    /// ineligible), as the provider's own poll dated them. A family the plan
+    /// excludes ([`is_plan_not_included`]) never resets and blocks nothing the
+    /// account could serve, so its marker is no blocking window. A blocking
+    /// window with no reset, and the router's own locks (a default one-hour
+    /// lock carries no provider date), never move the re-check.
     fn due_or_reset(
         &self,
         account_id: &str,
@@ -346,6 +350,7 @@ impl HealthMonitor {
             .map(|q| {
                 q.buckets
                     .iter()
+                    .filter(|b| !is_plan_not_included(b))
                     .filter(|b| !b.eligible || b.used_pct >= 100.0)
                     .map(|b| b.resets_at.filter(|t| *t > now))
                     .collect()

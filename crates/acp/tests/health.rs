@@ -1641,3 +1641,144 @@ fn a_broken_account_that_is_never_probed_is_released_to_suspect() {
     assert_eq!(rec.state, HealthState::Broken);
     assert_eq!(rec.probe_due_at, Some(at("04:00")));
 }
+
+/// When a seat broken at 02:00 by ten refusals and no success is re-checked,
+/// with `buckets` as its polled quota. The plain backoff is 07:00.
+fn recheck_with(
+    acct: AccountConfig,
+    buckets: Vec<pill_router_core::quota::QuotaBucket>,
+) -> Option<DateTime<Utc>> {
+    use pill_router_core::quota::AccountQuota;
+    let id = acct.id.clone();
+    let provider = acct.provider;
+    let fx = fixture(vec![(acct, None)], |_| {});
+    fx.evaluate(at("00:00"));
+    for i in 0..10 {
+        fx.pool
+            .health()
+            .note_failure(&id, at("01:00") + Duration::minutes(i * 6));
+    }
+    let mut q = AccountQuota::new(&id, provider, at("02:00"));
+    q.buckets = buckets;
+    fx.pool.quotas().upsert(q);
+    fx.evaluate(at("02:00"));
+    let rec = fx.db.account_health(&id).unwrap().unwrap();
+    assert_eq!(
+        (rec.state, rec.reason),
+        (HealthState::Broken, Some(HealthReason::NeverServed))
+    );
+    rec.probe_due_at
+}
+
+#[test]
+fn a_family_the_plan_excludes_never_holds_back_the_recheck() {
+    use pill_router_core::quota::{BucketKey, BucketKind, QuotaBucket, plan_not_included_marker};
+    let window = |kind, family: &str, used, reset: Option<&str>| {
+        QuotaBucket::new(BucketKey::scoped(kind, family), used, reset.map(at))
+    };
+    let five = |used, reset| window(BucketKind::FamilyFiveHour, "gemini", used, reset);
+    let week = |used, reset| window(BucketKind::FamilySevenDay, "gemini", used, reset);
+    let marker = || plan_not_included_marker("claude_gpt");
+    // Ineligible for another reason: the same family, but no plan exclusion.
+    let mut blocked = window(BucketKind::FamilyFiveHour, "claude_gpt", 10.0, None);
+    blocked.eligible = false;
+    blocked.ineligible_reason = Some("VALIDATION_REQUIRED".into());
+
+    let cases = [
+        (
+            "a spent 5h window: its reset",
+            vec![five(100.0, Some("03:00")), marker()],
+            "03:00",
+        ),
+        (
+            "the marker listed first: the same",
+            vec![marker(), five(100.0, Some("03:00"))],
+            "03:00",
+        ),
+        (
+            "a spent 5h window and week: the later reset",
+            vec![
+                five(100.0, Some("03:00")),
+                week(100.0, Some("06:00")),
+                marker(),
+            ],
+            "06:00",
+        ),
+        (
+            "a week that resets after the backoff: the backoff",
+            vec![
+                five(100.0, Some("03:00")),
+                week(100.0, Some("09:00")),
+                marker(),
+            ],
+            "07:00",
+        ),
+        ("the marker alone: the backoff", vec![marker()], "07:00"),
+        (
+            "the marker and unspent windows: the backoff",
+            vec![
+                five(20.0, Some("03:00")),
+                week(40.0, Some("06:00")),
+                marker(),
+            ],
+            "07:00",
+        ),
+        (
+            "a spent window without a reset: the backoff",
+            vec![five(100.0, None), week(100.0, Some("04:00")), marker()],
+            "07:00",
+        ),
+        (
+            "a spent window whose reset has passed: the backoff",
+            vec![five(100.0, Some("01:30")), marker()],
+            "07:00",
+        ),
+        (
+            "a window blocked for another reason: the backoff",
+            vec![five(100.0, Some("03:00")), blocked, marker()],
+            "07:00",
+        ),
+        (
+            "no marker, a spent 5h window: its reset",
+            vec![five(100.0, Some("03:00")), week(40.0, Some("06:00"))],
+            "03:00",
+        ),
+        (
+            "no marker, a spent window without a reset: the backoff",
+            vec![five(100.0, None)],
+            "07:00",
+        ),
+    ];
+    for (name, buckets, want) in cases {
+        assert_eq!(recheck_with(ws("ws-m"), buckets), Some(at(want)), "{name}");
+    }
+}
+
+#[tokio::test]
+async fn a_failed_probe_rechecks_a_workspace_seat_at_its_quota_reset() {
+    use pill_router_core::quota::{
+        AccountQuota, BucketKey, BucketKind, QuotaBucket, plan_not_included_marker,
+    };
+    let fx = fixture(vec![(ws("ws-f"), Some(TENANT_B))], |_| {});
+    fx.monitor.start_epoch("ws-f", at("00:10")).unwrap();
+    fx.clock.set(at("00:10"));
+    let mut q = AccountQuota::new("ws-f", SubscriptionProvider::Antigravity, at("00:10"));
+    q.buckets = vec![
+        QuotaBucket::new(
+            BucketKey::scoped(BucketKind::FamilyFiveHour, "gemini"),
+            100.0,
+            Some(at("03:00")),
+        ),
+        plan_not_included_marker("claude_gpt"),
+    ];
+    fx.pool.quotas().upsert(q);
+    fx.prober.script.lock().push_back(false);
+    let (r, rec) = fx.monitor.probe_now("ws-f", "auto").await.unwrap();
+    assert_eq!(r.error_class, Some(ProbeErrorClass::Quota));
+    assert_eq!(
+        (rec.state, rec.reason),
+        (HealthState::Broken, Some(HealthReason::ProbeFailed))
+    );
+    // The backoff alone would be 05:10.
+    assert_eq!(rec.probe_due_at, Some(at("03:00")));
+}
