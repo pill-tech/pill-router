@@ -161,7 +161,10 @@ pub struct PollResult {
     pub quota_samples: Vec<QuotaSample>,
     /// Keys of `buckets` kept from an earlier poll rather than read now
     /// (stored windows after a failed read, a probe's preserved layout):
-    /// routed on as usual, but never written to the quota history.
+    /// routed on as usual, but never written to the quota history, and when
+    /// the plan excludes a family, a Gemini window among them keeps an
+    /// account-wide quota lock from being lifted (see
+    /// [`apply_poll_result_at`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub carried: Vec<String>,
 }

@@ -2243,6 +2243,38 @@ async fn a_team_seat_quota_lock_clears_five_hours_after_its_rejection() {
     }
 }
 
+/// Windows as Google reports them for idle Team seats: an untouched 5h
+/// window has no reset, and neither has an untouched week.
+#[tokio::test]
+async fn a_team_seat_with_idle_windows_clears_after_five_hours() {
+    use pill_router_acp::pollers::apply_poll_result_at;
+    let week_reset = chrono::Utc::now() + chrono::Duration::days(3);
+    for (what, week_used, week_resets_at) in [
+        ("an untouched week without a reset", 0.0, None),
+        ("a barely started week", 0.0084, Some(week_reset)),
+        ("a started week with a fixed reset", 25.0, Some(week_reset)),
+    ] {
+        for reason in QUOTA_LOCK_REASONS {
+            let (e, _) = setup().await;
+            let a = account("ag1", SubscriptionProvider::Antigravity);
+            let locked_at = hard_lock(&e, "ag1", reason);
+            let mut r = team_poll(0.0, week_used);
+            r.buckets[0].resets_at = None;
+            r.buckets[1].resets_at = week_resets_at;
+            apply_poll_result_at(&e.pool, &e.db, &a, &r, Some(locked_at + TEAM_WAIT - MS)).unwrap();
+            assert!(
+                e.pool.locks().get("acct:ag1", e.pool.now()).is_some(),
+                "{reason}: {what}: kept until 5h"
+            );
+            apply_poll_result_at(&e.pool, &e.db, &a, &r, Some(locked_at + TEAM_WAIT)).unwrap();
+            assert!(
+                e.pool.locks().get("acct:ag1", e.pool.now()).is_none(),
+                "{reason}: {what}: cleared after 5h"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_second_rejection_restarts_a_team_seats_five_hours() {
     use pill_router_acp::pollers::apply_poll_result_at;
@@ -2288,6 +2320,8 @@ async fn a_team_seat_without_fresh_gemini_headroom_keeps_its_quota_lock() {
         0.0,
         Some(chrono::Utc::now() + chrono::Duration::days(7)),
     );
+    let mut week_without_reset = unstarted_week.clone();
+    week_without_reset.resets_at = None;
     // An ineligible third-party window that is no plan exclusion, alone and
     // next to a marker of another key.
     let mut blocked = QuotaBucket::new(
@@ -2313,6 +2347,13 @@ async fn a_team_seat_without_fresh_gemini_headroom_keeps_its_quota_lock() {
         (
             "an unstarted weekly-only Gemini window",
             with_buckets(vec![unstarted_week, plan_not_included_marker("claude_gpt")]),
+        ),
+        (
+            "an untouched weekly-only Gemini window without a reset",
+            with_buckets(vec![
+                week_without_reset,
+                plan_not_included_marker("claude_gpt"),
+            ]),
         ),
         (
             "carried Gemini windows",

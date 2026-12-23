@@ -2939,6 +2939,67 @@ async fn a_workspace_outage_keeps_stored_windows_never_the_probes() {
     );
 }
 
+/// From Google's answer to a lifted lock: a Workspace summary with Gemini 5h
+/// and weekly buckets (untouched, so without a reset) next to the third-party
+/// group the plan excludes, read by the poller, lifts the seat's quota lock
+/// 5 hours after its rejection.
+#[tokio::test]
+async fn a_workspace_summary_with_gemini_headroom_lifts_a_quota_lock_after_five_hours() {
+    use pill_router_acp::pollers::apply_poll_result_at;
+    use pill_router_core::quota::is_plan_not_included;
+    use pill_router_core::routing::LockKind;
+    let (base, _token) = token_mock().await;
+    let (daily_base, daily) = cloud_code_mock().await;
+    let (prod_base, prod) = cloud_code_mock().await;
+    let e = ag_env(&base);
+    store(&e, "valid-at", "rt-1", expiring_in(3600));
+    write_token_file(&e, &base, "valid-at", "rt-1", expiring_in(3600));
+    set_token_project(&e, "p-ws");
+    let (ws, free) = workspace_endpoints();
+    let mut summary = workspace_daily_summary();
+    summary["groups"][0]["buckets"] = json!([
+        {"bucketId": "gemini-weekly", "window": "weekly", "remainingFraction": 1},
+        {"bucketId": "gemini-5h", "window": "5h", "remainingFraction": 1}
+    ]);
+    daily.reply(LOAD_PATH, 200, ws);
+    daily.reply(SUMMARY_PATH, 200, summary);
+    prod.reply(LOAD_PATH, 200, free);
+    prod.reply(SUMMARY_PATH, 200, starter_quota_summary());
+
+    let rejected_at = e.pool.now();
+    e.pool.locks().observe_rejection(
+        "acct:ag1",
+        LockKind::Hard,
+        rejected_at,
+        rejected_at + chrono::Duration::days(7),
+        "grant:quota_exhausted",
+    );
+    let p = summary_poller(&e, &[&daily_base, &prod_base]);
+    let r = p.poll(&account(&e), Some(&vault(&e))).await.unwrap();
+    assert_eq!(
+        bucket_keys(&r),
+        vec![
+            "family_five_hour:gemini",
+            "family_seven_day:claude_gpt",
+            "family_seven_day:gemini",
+        ],
+        "{r:?}"
+    );
+    for i in [0, 2] {
+        assert_eq!(r.buckets[i].used_pct, 0.0, "{r:?}");
+        assert_eq!(r.buckets[i].resets_at, None, "{r:?}");
+    }
+    assert!(is_plan_not_included(&r.buckets[1]), "{r:?}");
+    assert!(r.carried.is_empty(), "{r:?}");
+
+    let wait = chrono::Duration::hours(5);
+    let early = rejected_at + wait - chrono::Duration::milliseconds(1);
+    apply_poll_result_at(&e.pool, &e.db, &account(&e), &r, Some(early)).unwrap();
+    assert!(e.pool.locks().get("acct:ag1", e.pool.now()).is_some());
+    apply_poll_result_at(&e.pool, &e.db, &account(&e), &r, Some(rejected_at + wait)).unwrap();
+    assert!(e.pool.locks().get("acct:ag1", e.pool.now()).is_none());
+}
+
 /// A stored flagship window whose `gemini` sibling has reset comes back as
 /// `gemini` while Cloud Code is down. It is still a stored window, not one
 /// this poll read, so it never lifts a quota lock.

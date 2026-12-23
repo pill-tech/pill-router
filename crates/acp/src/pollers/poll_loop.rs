@@ -103,8 +103,9 @@ pub const GRANT_QUOTA_SETTLE_SECS: i64 = 60;
 /// lock's reason: one 5h window. The Gemini windows Google reports for such
 /// a plan are not proven to match the limit its requests hit, so an account
 /// refused while its windows still show headroom would otherwise be freed
-/// and refused again on every poll. This caps it at one failed try per
-/// account per 5h.
+/// and refused again on every poll. This caps it at one heal per account per
+/// 5h; requests already under way together when it is freed may each still
+/// be refused.
 pub const PLAN_EXCLUDED_HEAL_WAIT_SECS: i64 = 5 * 60 * 60;
 
 /// Whether `reason` is a [`LOCK_REASON_GRANT_QUOTA_EXHAUSTED`] lock reason:
