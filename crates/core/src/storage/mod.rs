@@ -102,9 +102,10 @@ impl Database {
     /// released while `f` runs, so what `f` writes is stored before another
     /// process can open the directory, or not at all. For state the new
     /// process of a hot swap owns from then on. A handle that never had a
-    /// lock (in memory) always owns its database. `f` must not release or
-    /// take back the lock, and this must not be called from inside
-    /// [`Self::with`] or a transaction.
+    /// lock always counts as the owner: an in-memory database, and one from
+    /// [`Self::open_read_only`], where SQLite refuses the write itself. `f`
+    /// must not release or take back the lock, and this must not be called
+    /// from inside [`Self::with`] or a transaction.
     pub fn while_owner<T>(&self, f: impl FnOnce() -> T) -> Option<T> {
         match &self.lock {
             None => Some(f()),
@@ -780,6 +781,46 @@ mod tests {
             .unwrap();
         assert!(stored.is_empty());
         assert_eq!(old.account_meta("gone", "k").unwrap(), None);
+    }
+
+    /// The handover waits for a write in progress: until it is done, the
+    /// lock is not released and no other process can open the directory.
+    #[test]
+    fn releasing_the_lock_waits_for_a_write_in_progress() {
+        use std::sync::mpsc::{RecvTimeoutError, channel};
+        use std::time::Duration;
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path()).unwrap();
+        std::thread::scope(|s| {
+            let (writing, started) = channel();
+            let (finish, finished) = channel::<()>();
+            let (released, release) = channel();
+            let db = &db;
+            let writer = s.spawn(move || {
+                db.while_owner(|| {
+                    writing.send(()).unwrap();
+                    finished.recv().unwrap();
+                })
+            });
+            started.recv().unwrap();
+            s.spawn(move || {
+                db.release_lock();
+                released.send(()).unwrap();
+            });
+            assert_eq!(
+                release.recv_timeout(Duration::from_millis(200)),
+                Err(RecvTimeoutError::Timeout)
+            );
+            assert!(matches!(
+                DataDirLock::acquire(dir.path()),
+                Err(CoreError::AlreadyRunning(_))
+            ));
+            finish.send(()).unwrap();
+            assert_eq!(writer.join().unwrap(), Some(()));
+            release.recv_timeout(Duration::from_secs(30)).unwrap();
+        });
+        assert_eq!(db.while_owner(|| ()), None);
+        DataDirLock::acquire(dir.path()).unwrap();
     }
 
     /// An immediate transaction holds the write lock from its first
