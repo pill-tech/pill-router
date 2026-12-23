@@ -16,12 +16,14 @@ use pill_router_acp::pollers::{PollResult, apply_poll_result, apply_poll_result_
 use pill_router_acp::validation::{META_VALIDATION_OBSERVED, latch_validation_required};
 use pill_router_core::grants::{BankedGrant, GrantClears, GrantScope};
 use pill_router_core::quota::{BucketKey, BucketKind, QuotaBucket};
+use pill_router_core::routing::LockKind;
 use pill_router_core::storage::RedemptionStatus;
 use pill_router_core::usage::UsageRecord;
 use pill_router_core::{
     Clock, ConfigStore, MasterKey, OAuthCredential, RouterConfig, SharedClock,
     SubscriptionProvider, system_clock,
 };
+use pill_router_mcp::control::PlanKey;
 use pill_router_planner::jit::{RECHECK_FLOOR_SECS, UNCLEAR_HOLD_MAX_SECS};
 use pill_router_proxy::oauth::{RateLimitApplier, UnifiedRateLimit, WindowStatus};
 
@@ -942,6 +944,34 @@ async fn a_late_refusal_does_not_lock_a_freshly_reset_account() {
     assert!(refuse(Utc::now()));
 }
 
+/// The views reuse their plan while nothing changed. A lock that goes ends
+/// the hold it kept, without a write: they plan again.
+#[tokio::test]
+async fn a_lock_that_goes_ends_the_hold_in_the_views() {
+    let dir = tempfile::tempdir().unwrap();
+    let (s, _) = running_after_a_reset(dir.path(), REDEEMED, spent_week(100));
+    polled_at(&s, "cc-reset", settling(), Utc::now());
+    s.pool.observe_rejection(
+        "acct:cc-reset",
+        LockKind::Hard,
+        Some(Duration::hours(1)),
+        None,
+        "unified rate limit rejected",
+    );
+    // The first look takes the reset in from the ledger.
+    assert!(held(&s));
+    let waits = async || {
+        let plan = s.control.cached_plan(PlanKey::PLAN).await.unwrap();
+        plan.input.awaiting_recheck.contains_key("cc-reset")
+    };
+    assert!(waits().await);
+    let passes = s.control.plan_cache.computes();
+    assert!(waits().await);
+    assert_eq!(s.control.plan_cache.computes(), passes, "reused");
+    s.pool.locks().clear("acct:cc-reset");
+    assert!(!waits().await);
+}
+
 // ------------------------------------------------ a reset nobody here saw end
 
 /// What the listeners were told so far.
@@ -1067,6 +1097,27 @@ async fn a_full_reading_soon_after_an_unclear_answer_settles_nothing() {
     assert!(held(&s));
     polled_at(&s, "cc-reset", settling(), after(5));
     assert!(!held(&s));
+}
+
+/// A locked account counts as full, whatever its windows read.
+#[tokio::test]
+async fn a_locked_account_settles_an_unclear_answer_only_after_45_s() {
+    for windows in [settling(), spent_week(100)] {
+        let dir = tempfile::tempdir().unwrap();
+        let s = restarted_after_a_reset(dir.path(), UNCLEAR, ago(120), ago(60));
+        answered_to(&s, refused("seven_day"), ago(120));
+        for (secs, held_after) in [(5, true), (20, true), (40, true), (50, false)] {
+            polled_at(&s, "cc-reset", windows.clone(), ago(60 - secs));
+            assert_eq!(held(&s), held_after, "+{secs}s");
+            let spent: &[&str] = if held_after {
+                &[]
+            } else {
+                &["cc-banked:reset"]
+            };
+            assert_eq!(due(&s).await, spent, "+{secs}s");
+        }
+        assert!(s.pool.locks().get("acct:cc-reset", Utc::now()).is_some());
+    }
 }
 
 /// The router stopped during the call, which may run on for 5 minutes. A

@@ -22,6 +22,7 @@ use pill_router_core::storage::RedemptionStatus;
 use pill_router_core::usage::UsageRecord;
 use pill_router_core::{ConfigStore, MasterKey, OAuthCredential, RouterConfig, system_clock};
 use pill_router_planner::jit::RECHECK_FLOOR_SECS;
+use pill_router_proxy::oauth::{UnifiedRateLimit, WindowStatus};
 
 const TRIES: &[StdDuration] = &[
     StdDuration::from_millis(20),
@@ -326,11 +327,55 @@ impl Fixture {
 
     fn held_at(&self, id: &str, now: DateTime<Utc>) -> bool {
         let q = self.s.pool.quotas().get(id);
-        self.s.scheduler.awaits_recheck(id, q.as_ref(), now)
+        let locks = self.s.control.hard_account_locks();
+        self.s.scheduler.awaits_recheck(id, q.as_ref(), &locks, now)
     }
 
     fn held(&self, id: &str) -> bool {
         self.held_at(id, Utc::now())
+    }
+
+    /// The provider refuses a request `id` was sent at `sent_at`: its week
+    /// is spent.
+    fn refuse(&self, id: &str, sent_at: DateTime<Utc>) {
+        let week = WindowStatus {
+            utilization: 1.0,
+            reset: Some(Utc::now() + Duration::hours(100)),
+        };
+        let rl = UnifiedRateLimit {
+            status: Some("rejected".into()),
+            representative_claim: Some("seven_day".into()),
+            seven_day: Some(week),
+            ..Default::default()
+        };
+        let cfg = self.s.config.current();
+        let account = cfg.account(id).unwrap();
+        self.s
+            .proxy
+            .apply_oauth_rate_limits(account, &rl, sent_at, "claude-opus-5-5");
+    }
+
+    fn locked(&self, id: &str) -> bool {
+        self.s.control.hard_account_locks().contains_key(id)
+    }
+
+    /// `a` was reset, and the poll right after it is out. A request from
+    /// before the reset is refused only now, then the poll answers with
+    /// room: `a` is left locked, by a refusal newer than the poll.
+    async fn locked_while_the_first_poll_is_out(&self, later_polls_fail: bool) {
+        let sent_at = Utc::now();
+        self.upstream("a", |a| a.hangs_from = Some(1));
+        assert_eq!(self.pass(Utc::now()).await, ["a:full"]);
+        assert!(within(|| self.polls("a") == 1).await);
+        self.refuse("a", sent_at);
+        self.upstream("a", |a| a.always_fails = later_polls_fail);
+        self.p.gate.send_replace(true);
+        let room = || {
+            let q = self.s.pool.quotas().get("a").unwrap();
+            q.buckets.iter().all(|b| b.used_pct == 0.0)
+        };
+        assert!(within(room).await);
+        assert!(self.locked("a"));
     }
 
     async fn pass(&self, now: DateTime<Utc>) -> Vec<String> {
@@ -548,6 +593,35 @@ async fn a_try_that_is_not_needed_does_not_end_the_later_ones() {
     f.s.poller.poll_accounts(Some("a"), false).await;
     assert!(f.held("a"));
     assert!(within(|| f.polls("a") == 3 && !f.held("a")).await);
+}
+
+/// The lock keeps the hold, so nothing else is reset for it. The next try
+/// clears it.
+#[tokio::test]
+async fn a_late_refusal_during_the_first_poll_brings_no_second_reset() {
+    const TRIES: &[StdDuration] = &[StdDuration::from_millis(20), StdDuration::from_millis(2500)];
+    let f = fixture(TRIES).await;
+    f.locked_while_the_first_poll_is_out(false).await;
+    assert_eq!(f.pass(Utc::now()).await, [""; 0]);
+    assert_eq!(f.resets(), ["a:full"]);
+    assert_eq!(f.polls("a"), 1);
+    assert!(f.locked("a") && f.held("a"));
+    assert!(within(|| !f.locked("a") && !f.held("a")).await);
+    assert_eq!(f.polls("a"), 2);
+    f.pass(past_the_limit()).await;
+    assert_eq!(f.resets(), ["a:full"]);
+}
+
+#[tokio::test]
+async fn a_lock_that_never_clears_holds_no_longer_than_the_limit() {
+    let f = fixture(TRIES).await;
+    f.locked_while_the_first_poll_is_out(true).await;
+    assert!(within(|| f.polls("a") == TRIES.len()).await, "every try");
+    let limit = |secs| Utc::now() + Duration::seconds(RECHECK_FLOOR_SECS + secs);
+    assert!(f.locked("a") && f.held_at("a", limit(-30)));
+    assert_eq!(f.pass(limit(-30)).await, [""; 0]);
+    assert!(!f.held_at("a", limit(1)));
+    assert_eq!(f.pass(limit(1)).await, ["b:full"]);
 }
 
 /// The browser tab is closed while the provider still works on it.

@@ -204,7 +204,7 @@ impl ControlPlane {
     /// Hard (quota-exhausted) account-wide locks active now (account id ->
     /// end): what the planner's hourly simulation holds accounts back for.
     /// Transient overload locks last seconds, so they stay out of it.
-    pub(crate) fn hard_account_locks(&self) -> BTreeMap<String, DateTime<Utc>> {
+    pub fn hard_account_locks(&self) -> BTreeMap<String, DateTime<Utc>> {
         let cfg = self.config.current();
         let now = self.clock.now();
         let mut out: BTreeMap<String, DateTime<Utc>> = cfg

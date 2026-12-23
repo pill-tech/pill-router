@@ -238,9 +238,10 @@ impl Drop for Trying<'_> {
     }
 }
 
-/// Whether `quota` settles the reset behind `hold`: each window counts from
-/// when its reading was asked for, across a restart too, and an account
-/// without any window was not read at all ([`AccountQuota::read_after`]).
+/// Whether `quota` settles the reset behind `hold`, on an account that is
+/// hard `locked` or not: each window counts from when its reading was asked
+/// for, across a restart too, and an account without any window was not read
+/// at all ([`AccountQuota::read_after`]).
 ///
 /// After a confirmed reset a window that still reads full is the provider
 /// being late, so it settles nothing. Any window counts, not only those the
@@ -249,9 +250,14 @@ impl Drop for Trying<'_> {
 /// time limit. After an unclear answer a full window does settle it once
 /// the provider had time to show the reset ([`FULL_READING_WAIT_SECS`]): it
 /// did not go through.
-fn settled(hold: &Hold, quota: &AccountQuota, now: DateTime<Utc>) -> bool {
+///
+/// A locked account counts like a full window, whatever its windows show: it
+/// serves nothing, so its pool would look out and spend another reset. The
+/// lock may come from a request sent before the reset and refused only
+/// after the poll was sent; the next poll clears it.
+fn settled(hold: &Hold, quota: &AccountQuota, locked: bool, now: DateTime<Utc>) -> bool {
     let full = |b: &QuotaBucket| b.eligible && b.used_at(now) / 100.0 >= DRY_FRAC;
-    if quota.buckets.iter().any(full) {
+    if locked || quota.buckets.iter().any(full) {
         let from = hold.ended_by + Duration::seconds(FULL_READING_WAIT_SECS);
         hold.unclear && quota.read_after(from)
     } else {
@@ -259,19 +265,27 @@ fn settled(hold: &Hold, quota: &AccountQuota, now: DateTime<Utc>) -> bool {
     }
 }
 
+/// Whether `account` is locked at `now` by `locks`, in the form of
+/// [`PlannerInput::active_locks`].
+fn is_locked(locks: &BTreeMap<String, DateTime<Utc>>, account: &str, now: DateTime<Utc>) -> bool {
+    locks.get(account).is_some_and(|until| now < *until)
+}
+
 /// The accounts in `holds` whose quota does not settle their reset yet
 /// ([`settled`]): until it does, only the time limit ends the hold.
 fn awaiting(
     holds: &BTreeMap<String, Hold>,
     quotas: &[AccountQuota],
+    locks: &BTreeMap<String, DateTime<Utc>>,
     now: DateTime<Utc>,
 ) -> BTreeMap<String, RecheckHold> {
     holds
         .iter()
         .filter(|(account, h)| {
+            let locked = is_locked(locks, account, now);
             !quotas
                 .iter()
-                .any(|q| q.account_id == **account && settled(h, q, now))
+                .any(|q| q.account_id == **account && settled(h, q, locked, now))
         })
         .map(|(account, h)| {
             (
@@ -666,21 +680,23 @@ impl AutoConsumeScheduler {
     }
 
     /// Whether the reset on `account_id` still waits for a fresh reading, at
-    /// `now` with the account's `quota` as it stands: the rule passes and
-    /// views hold its pools by. True before the first pass read the ledger,
-    /// when nobody knows yet.
+    /// `now` with the account's `quota` and the `locks` as they stand (those
+    /// of [`PlannerInput::active_locks`]): the rule passes and views hold its
+    /// pools by. True before the first pass read the ledger, when nobody
+    /// knows yet.
     pub fn awaits_recheck(
         &self,
         account_id: &str,
         quota: Option<&AccountQuota>,
+        locks: &BTreeMap<String, DateTime<Utc>>,
         now: DateTime<Utc>,
     ) -> bool {
+        let locked = is_locked(locks, account_id, now);
         let holds = self.holds.lock();
         !holds.read
-            || holds
-                .by_account
-                .get(account_id)
-                .is_some_and(|h| now < h.until() && !quota.is_some_and(|q| settled(h, q, now)))
+            || holds.by_account.get(account_id).is_some_and(|h| {
+                now < h.until() && !quota.is_some_and(|q| settled(h, q, locked, now))
+            })
     }
 
     pub fn latest_plan(&self) -> Option<ResetPlan> {
@@ -729,7 +745,8 @@ impl AutoConsumeScheduler {
         input.refused_grants.extend(self.take_in(offset).refused);
         let mut holds = self.holds.lock();
         holds.by_account.retain(|_, h| now < h.until());
-        input.awaiting_recheck = awaiting(&holds.by_account, &input.quotas, now);
+        input.awaiting_recheck =
+            awaiting(&holds.by_account, &input.quotas, &input.active_locks, now);
         drop(holds);
         input.redeem_cooldowns = self.executor.redeem_cooldowns(now);
     }
@@ -794,17 +811,23 @@ impl AutoConsumeScheduler {
     }
 
     /// A fingerprint of the holds that change without a ledger write, at
-    /// `now` with `quotas` as polled: accounts awaiting their re-check (a
-    /// poll or the clock lifts them) and providers cooling down. A view's
-    /// cached plan is reused only while it is the same, so its copy never
-    /// shows a hold that lifted. A new refusal, a spend or a new hold comes
+    /// `now` with `quotas` as polled and `locks` as in
+    /// [`PlannerInput::active_locks`]: accounts awaiting their re-check (a
+    /// poll, a lock that ends or the clock lifts them) and providers cooling
+    /// down. A view's cached plan is reused only while it is the same, so its
+    /// copy never shows a hold that lifted. A new refusal, a spend or a new hold comes
     /// with a ledger write, which bumps the grants revision anyway; a
     /// refusal ageing out shows within the cache's 30 s. Cheap: no ledger
     /// read.
-    pub fn hold_signature(&self, quotas: &[AccountQuota], now: DateTime<Utc>) -> u64 {
+    pub fn hold_signature(
+        &self,
+        quotas: &[AccountQuota],
+        locks: &BTreeMap<String, DateTime<Utc>>,
+        now: DateTime<Utc>,
+    ) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        for (account, hold) in awaiting(&self.holds.lock().by_account, quotas, now) {
+        for (account, hold) in awaiting(&self.holds.lock().by_account, quotas, locks, now) {
             if now < hold.until {
                 account.hash(&mut h);
                 hold.unclear.hash(&mut h);

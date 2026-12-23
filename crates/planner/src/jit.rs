@@ -35,7 +35,8 @@ use crate::types::Refusal;
 
 /// After a redemption, the next one in a pool its account serves waits
 /// until every quota window of that account was read by a request sent after
-/// it ended and shows room, or this many seconds passed.
+/// it ended and shows room and the account is not hard locked, or this many
+/// seconds passed.
 pub const RECHECK_FLOOR_SECS: i64 = 120;
 
 /// After an attempt the provider gave no clear answer to (it may have gone

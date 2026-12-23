@@ -20,6 +20,7 @@ use tokio::time::Instant;
 use pill_router_acp::PollerLoop;
 use pill_router_core::routing::ModelPoolRouter;
 use pill_router_core::{ConfigStore, SharedClock};
+use pill_router_mcp::ControlPlane;
 use pill_router_planner::{AutoConsumeScheduler, ResetEnded};
 
 use crate::app::Services;
@@ -41,6 +42,7 @@ struct Recheck {
     pool: Arc<ModelPoolRouter>,
     poller: Arc<PollerLoop>,
     scheduler: Arc<AutoConsumeScheduler>,
+    control: Arc<ControlPlane>,
     /// Each account's newest reset: a series of tries for an older one ends.
     newest: Arc<parking_lot::Mutex<HashMap<String, DateTime<Utc>>>>,
 }
@@ -60,6 +62,7 @@ pub fn spawn(
         pool: s.pool.clone(),
         poller: s.poller.clone(),
         scheduler: s.scheduler.clone(),
+        control: s.control.clone(),
         newest: Arc::default(),
     };
     tokio::spawn(async move {
@@ -109,8 +112,9 @@ impl Recheck {
     fn awaited(&self, reset: &ResetEnded) -> bool {
         let id = reset.account_id.as_str();
         let quota = self.pool.quotas().get(id);
+        let locks = self.control.hard_account_locks();
         self.scheduler
-            .awaits_recheck(id, quota.as_ref(), self.clock.now())
+            .awaits_recheck(id, quota.as_ref(), &locks, self.clock.now())
     }
 
     async fn run(

@@ -266,10 +266,14 @@ impl ControlPlane {
     }
 
     /// The scheduler's [`pill_router_planner::AutoConsumeScheduler::hold_signature`]
-    /// for the live quotas (0 without a scheduler).
+    /// for the live quotas and locks (0 without a scheduler).
     fn hold_signature(&self) -> u64 {
         self.scheduler.get().and_then(Weak::upgrade).map_or(0, |s| {
-            s.hold_signature(&self.router.quotas().snapshot(), self.clock.now())
+            s.hold_signature(
+                &self.router.quotas().snapshot(),
+                &self.hard_account_locks(),
+                self.clock.now(),
+            )
         })
     }
 
