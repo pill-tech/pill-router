@@ -232,7 +232,7 @@ pub fn apply_poll_result_at(
             .get(&account.id)
             .unwrap_or_else(|| AccountQuota::new(&account.id, account.provider, now));
         q.needs_signin = true;
-        q.updated_at = now;
+        q.mark_polled(now);
         pool.quotas().upsert(q);
     } else if r.passive {
         // No live quota source: keep harness-observed buckets, refresh flags only.
@@ -247,7 +247,7 @@ pub fn apply_poll_result_at(
             // again: keep the account out of routing (and its DB status and
             // last error) until a sign-in clears the flag.
             q.validation_required = validation_required;
-            q.updated_at = now;
+            q.mark_polled(now);
             pool.quotas().upsert(q);
             db.ensure_account(&account.id, account.provider, &account.label)?;
             let prior = db.set_account_status_keeping_error(&account.id, "needs_signin")?;
@@ -256,7 +256,7 @@ pub fn apply_poll_result_at(
         }
         q.needs_signin = false;
         q.validation_required = validation_required;
-        q.updated_at = now;
+        q.mark_polled(now);
         pool.quotas().upsert(q);
     } else {
         pool.quotas().upsert(AccountQuota {
@@ -266,8 +266,9 @@ pub fn apply_poll_result_at(
             validation_required,
             needs_signin: false,
             updated_at: now,
+            never_polled: false,
         });
-        db.save_buckets(&account.id, &r.buckets)?;
+        db.save_buckets(&account.id, &r.buckets, now)?;
         db.save_grants(&account.id, &r.grants)?;
         record_quota_history(db, account, r, now);
         if let Some(started) =

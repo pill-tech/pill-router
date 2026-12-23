@@ -389,6 +389,15 @@ pub struct QuotaBucket {
     /// clears it. Live state only, never serialized or stored.
     #[serde(skip)]
     pub reset_guessed: bool,
+    /// When the window was read, for one loaded from storage
+    /// ([`crate::Database::load_buckets`]: a restart, or a poll that kept a
+    /// stored window it could not read). `None` once this process has read
+    /// the window itself, as of the account's [`AccountQuota::updated_at`]:
+    /// whatever writes a new reading here clears it. The rest of the account
+    /// may be newer, so an old number is judged by this time alone. Live
+    /// state only, never serialized.
+    #[serde(skip)]
+    pub stored_at: Option<DateTime<Utc>>,
 }
 
 fn default_true() -> bool {
@@ -411,6 +420,7 @@ impl QuotaBucket {
             ineligible_reason: None,
             estimated: false,
             reset_guessed: false,
+            stored_at: None,
         }
     }
 
@@ -426,6 +436,7 @@ impl QuotaBucket {
     ) {
         let future = |t: Option<DateTime<Utc>>| t.filter(|r| *r > now);
         self.used_pct = 100.0;
+        self.stored_at = None;
         (self.resets_at, self.reset_guessed) = match (future(self.resets_at), future(named)) {
             (Some(known), Some(named)) if known > named => (Some(known), self.reset_guessed),
             (_, Some(named)) => (Some(named), false),
@@ -465,6 +476,12 @@ pub struct AccountQuota {
     #[serde(default)]
     pub needs_signin: bool,
     pub updated_at: DateTime<Utc>,
+    /// The router has no reading of this account at all, not even a stored
+    /// one: it was restored for its sign-in or verification flag alone
+    /// ([`Self::restored`]), and `updated_at` says nothing. Cleared by
+    /// [`Self::mark_polled`]. Live state only, never serialized.
+    #[serde(skip)]
+    pub never_polled: bool,
 }
 
 impl AccountQuota {
@@ -480,7 +497,55 @@ impl AccountQuota {
             validation_required: false,
             needs_signin: false,
             updated_at: now,
+            never_polled: false,
         }
+    }
+
+    /// The quota a new process starts from: `buckets` as an earlier one
+    /// stored them ([`QuotaBucket::stored_at`]), as of the latest time one of
+    /// them was read, never later than `now`. Without a stored reading the
+    /// account counts as never polled.
+    pub fn restored(
+        account_id: impl Into<String>,
+        provider: SubscriptionProvider,
+        mut buckets: Vec<QuotaBucket>,
+        now: DateTime<Utc>,
+    ) -> Self {
+        for b in &mut buckets {
+            b.stored_at = b.stored_at.map(|t| t.min(now));
+        }
+        let read_at = buckets
+            .iter()
+            .filter_map(|b| b.stored_at)
+            .max()
+            .filter(|t| *t > DateTime::UNIX_EPOCH);
+        Self {
+            buckets,
+            never_polled: read_at.is_none(),
+            ..Self::new(account_id, provider, read_at.unwrap_or(now))
+        }
+    }
+
+    /// The account was heard from at `now`: a poll answered, or a response
+    /// or refusal told a window.
+    pub fn mark_polled(&mut self, now: DateTime<Utc>) {
+        self.updated_at = now;
+        self.never_polled = false;
+    }
+
+    /// When the account was last heard from (`None`: never).
+    pub fn polled_at(&self) -> Option<DateTime<Utc>> {
+        (!self.never_polled).then_some(self.updated_at)
+    }
+
+    /// Whether the account was heard from after `t` and none of its windows
+    /// is a stored one read at or before `t`.
+    pub fn read_after(&self, t: DateTime<Utc>) -> bool {
+        self.polled_at().is_some_and(|at| at > t)
+            && self
+                .buckets
+                .iter()
+                .all(|b| b.stored_at.is_none_or(|at| at > t))
     }
 
     pub fn bucket(&self, key: &BucketKey) -> Option<&QuotaBucket> {
@@ -1242,6 +1307,7 @@ impl QuotaGraph {
             match q.bucket_mut(key) {
                 Some(b) => {
                     b.used_pct = 100.0;
+                    b.stored_at = None;
                     if resets_at.is_some() {
                         b.resets_at = resets_at;
                         b.reset_guessed = false;
@@ -1297,7 +1363,7 @@ impl QuotaGraph {
             .clone();
         q.bucket_mut(&chosen)?
             .mark_spent(now, resets_at, fallback_until);
-        q.updated_at = now;
+        q.mark_polled(now);
         Some(chosen)
     }
 
@@ -1400,7 +1466,7 @@ impl QuotaGraph {
             q.buckets.len() - 1
         });
         q.buckets[i].mark_spent(now, named_reset, Some(now + Duration::hours(1)));
-        q.updated_at = now;
+        q.mark_polled(now);
     }
 }
 
@@ -1421,6 +1487,62 @@ mod tests {
         DateTime::parse_from_rfc3339("2026-12-01T00:00:00Z")
             .unwrap()
             .with_timezone(&Utc)
+    }
+
+    /// Each window restored from storage stays an old reading until that
+    /// window itself is read again, whatever else touches the account.
+    #[test]
+    fn a_restored_window_is_old_until_it_is_read_again() {
+        let t = now();
+        let mins = |m: i64| t + Duration::minutes(m);
+        let cc = SubscriptionProvider::ClaudeCode;
+        let stored = |key: BucketKey, at| {
+            let mut b = QuotaBucket::new(key, 40.0, Some(mins(120)));
+            b.stored_at = Some(at);
+            b
+        };
+        let five = BucketKey::new(BucketKind::FiveHour);
+        let fable = BucketKey::scoped(BucketKind::ScopedWeekly, "fable");
+        let q = AccountQuota::restored(
+            "a",
+            cc,
+            vec![
+                stored(five.clone(), mins(-9)),
+                stored(fable.clone(), mins(-5)),
+            ],
+            t,
+        );
+        assert_eq!(q.polled_at(), Some(mins(-5)));
+        assert!(q.read_after(mins(-10)));
+        assert!(!q.read_after(mins(-9)) && !q.read_after(mins(-5)));
+
+        let g = QuotaGraph::new();
+        g.upsert(q);
+        let old = |key: &BucketKey| {
+            let q = g.get("a").unwrap();
+            q.bucket(key).unwrap().stored_at.is_some()
+        };
+        g.set_flags("a", Some(true), None);
+        assert!(old(&five) && old(&fable));
+        g.mark_scoped_weekly_exhausted("a", cc, "fable", t, None);
+        assert!(old(&five) && !old(&fable));
+        assert!(!g.get("a").unwrap().read_after(mins(-9)));
+        g.mark_model_exhausted("a", "claude-opus-5-5", t, Some(mins(60)), None);
+        assert!(!old(&five));
+        assert!(g.get("a").unwrap().read_after(mins(-1)));
+
+        // A time ahead of the clock counts as now, an unreadable one as none.
+        let ahead = AccountQuota::restored("a", cc, vec![stored(five.clone(), mins(9))], t);
+        assert_eq!(ahead.polled_at(), Some(t));
+        for buckets in [vec![], vec![stored(five, DateTime::UNIX_EPOCH)]] {
+            let mut q = AccountQuota::restored("a", cc, buckets, t);
+            assert_eq!(q.polled_at(), None);
+            assert!(!q.read_after(DateTime::UNIX_EPOCH));
+            q.updated_at = t;
+            assert_eq!(q.polled_at(), None, "a flag is no poll");
+            q.mark_polled(t);
+            assert_eq!(q.polled_at(), Some(t));
+        }
     }
 
     #[test]

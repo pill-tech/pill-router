@@ -396,8 +396,8 @@ fn age(at: DateTime<Utc>) -> Duration {
 #[derive(Debug, Clone, PartialEq)]
 pub struct RecentSpend {
     pub account_id: String,
-    /// How long ago the attempt ended (wall clock).
-    pub age: Duration,
+    /// When the attempt ended (wall clock).
+    pub ended: DateTime<Utc>,
     /// The provider gave no clear answer: it may have gone through.
     pub unclear: bool,
 }
@@ -447,7 +447,8 @@ pub fn ledger_holds(db: &Database) -> CoreResult<LedgerHolds> {
         }
         out.recent.push(RecentSpend {
             account_id: r.account_id,
-            age: a,
+            // Never later than now, should the clock have been set back.
+            ended: r.updated_at.min(Utc::now()),
             unclear,
         });
     }

@@ -94,7 +94,9 @@ impl Hold {
     }
 }
 
-/// The accounts in `holds` whose quota was not polled since their reset.
+/// The accounts in `holds` whose quota was not read since their reset. What a
+/// restart loaded from storage counts from when it was read, window by
+/// window ([`AccountQuota::read_after`]).
 fn awaiting(
     holds: &BTreeMap<String, Hold>,
     quotas: &[AccountQuota],
@@ -104,7 +106,7 @@ fn awaiting(
         .filter(|(account, h)| {
             !quotas
                 .iter()
-                .any(|q| q.account_id == **account && q.updated_at > h.at)
+                .any(|q| q.account_id == **account && q.read_after(h.at))
         })
         .map(|(account, h)| {
             (
@@ -116,6 +118,22 @@ fn awaiting(
             )
         })
         .collect()
+}
+
+/// The longest a pass may lag behind the `now` it was started with.
+const PASS_LAG_MAX_SECS: i64 = 60;
+
+/// `now`, a pass's clock, minus the wall clock the ledger keeps: zero in
+/// production, where both are the same clock and `now` was only read a
+/// moment ago. Taking that moment for an offset would date a reset too early
+/// and let a poll from just before it lift the hold.
+fn clock_offset(now: DateTime<Utc>) -> Duration {
+    let lag = now - Utc::now();
+    if lag.abs() <= Duration::seconds(PASS_LAG_MAX_SECS) {
+        Duration::zero()
+    } else {
+        lag
+    }
 }
 
 /// Result of one scheduler pass.
@@ -448,14 +466,15 @@ impl AutoConsumeScheduler {
             tracing::warn!(error = %e, "could not read recent resets");
             LedgerHolds::default()
         });
-        *self.clock_offset.lock() = now - Utc::now();
+        let offset = clock_offset(now);
+        *self.clock_offset.lock() = offset;
         input.refused_grants.extend(ledger.refused);
         let mut holds = self.holds.lock();
         let map = holds.get_or_insert_with(|| {
             ledger
                 .recent
                 .iter()
-                .map(|s| (s.account_id.clone(), Hold::new(now - s.age, s.unclear)))
+                .map(|s| (s.account_id.clone(), Hold::new(s.ended + offset, s.unclear)))
                 .collect()
         });
         map.retain(|_, h| now < h.until());

@@ -979,6 +979,7 @@ impl RateLimitApplier {
                     .cloned()
                     .unwrap_or_else(|| QuotaBucket::new(k.clone(), 0.0, None));
                 b.used_pct = (w.utilization * 100.0).clamp(0.0, 100.0);
+                b.stored_at = None;
                 if w.reset.is_some() {
                     b.resets_at = w.reset;
                     b.reset_guessed = false;
@@ -986,7 +987,7 @@ impl RateLimitApplier {
                 q.upsert_bucket(b);
             }
         }
-        q.updated_at = now;
+        q.mark_polled(now);
         router.quotas().upsert(q);
         out
     }

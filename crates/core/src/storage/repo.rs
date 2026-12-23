@@ -347,6 +347,7 @@ type BucketRow = (
     bool,
     bool,
     Option<String>,
+    Option<String>,
 );
 
 fn escape_like(s: &str) -> String {
@@ -822,8 +823,15 @@ impl Database {
 
     // ------------------------------------------------------------ quota buckets
 
-    pub fn save_buckets(&self, account_id: &str, buckets: &[QuotaBucket]) -> CoreResult<()> {
-        let now = ts(Utc::now());
+    /// Replace the account's stored windows with `buckets`, read by a poll at
+    /// `read_at`. A window that poll kept from storage
+    /// ([`QuotaBucket::stored_at`]) keeps the time it was read.
+    pub fn save_buckets(
+        &self,
+        account_id: &str,
+        buckets: &[QuotaBucket],
+        read_at: DateTime<Utc>,
+    ) -> CoreResult<()> {
         self.tx(|t| {
             t.execute("DELETE FROM quota_buckets WHERE account_id=?1", params![account_id])?;
             for b in buckets {
@@ -839,7 +847,7 @@ impl Database {
                         b.independent,
                         b.eligible,
                         b.ineligible_reason,
-                        now
+                        ts(b.stored_at.map_or(read_at, |t| t.min(read_at)))
                     ],
                 )?;
             }
@@ -847,19 +855,21 @@ impl Database {
         })
     }
 
+    /// The account's stored windows, each with the time it was read
+    /// ([`QuotaBucket::stored_at`]; an unreadable time counts as long ago).
     pub fn load_buckets(&self, account_id: &str) -> CoreResult<Vec<QuotaBucket>> {
         let rows: Vec<BucketRow> = self.with(|c| {
             let mut st = c.prepare(
-                "SELECT bucket_key, used_pct, resets_at, allowance_of_weekly, independent, eligible, ineligible_reason
+                "SELECT bucket_key, used_pct, resets_at, allowance_of_weekly, independent, eligible, ineligible_reason, updated_at
                  FROM quota_buckets WHERE account_id=?1 ORDER BY bucket_key",
             )?;
             let it = st.query_map(params![account_id], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?))
             })?;
             it.collect()
         })?;
         rows.into_iter()
-            .map(|(k, used, resets, allow, indep, elig, reason)| {
+            .map(|(k, used, resets, allow, indep, elig, reason, read_at)| {
                 Ok(QuotaBucket {
                     key: k.parse::<BucketKey>()?,
                     used_pct: used,
@@ -872,6 +882,7 @@ impl Database {
                     estimated: false,
                     // Only polls are stored, never the router's guesses.
                     reset_guessed: false,
+                    stored_at: Some(parse_opt(read_at).unwrap_or(DateTime::UNIX_EPOCH)),
                 })
             })
             .collect()
@@ -2425,10 +2436,31 @@ mod tests {
             Some(Utc::now()),
         );
         b.allowance_of_weekly = Some(0.3);
-        db.save_buckets("a", &[b.clone()]).unwrap();
+        let read_at = Utc::now() - chrono::Duration::hours(1);
+        db.save_buckets("a", &[b.clone()], read_at).unwrap();
         let back = db.load_buckets("a").unwrap();
         assert_eq!(back[0].key, b.key);
         assert_eq!(back[0].allowance_of_weekly, Some(0.3));
+        assert_eq!(back[0].stored_at, Some(read_at));
+        // A later poll that kept the stored window saves it with its own
+        // time, beside one it read.
+        let week = QuotaBucket::new(BucketKey::new(BucketKind::SevenDay), 5.0, None);
+        let later = Utc::now();
+        db.save_buckets("a", &[back[0].clone(), week], later)
+            .unwrap();
+        let times: Vec<_> = db
+            .load_buckets("a")
+            .unwrap()
+            .into_iter()
+            .map(|b| (b.key.kind, b.stored_at.unwrap()))
+            .collect();
+        assert_eq!(
+            times,
+            [
+                (BucketKind::ScopedWeekly, read_at),
+                (BucketKind::SevenDay, later)
+            ]
+        );
 
         let g = BankedGrant {
             id: "g1".into(),

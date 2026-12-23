@@ -3019,6 +3019,7 @@ async fn a_workspace_outage_marks_a_renamed_stored_window_as_carried() {
             ),
             plan_not_included_marker("claude_gpt"),
         ],
+        chrono::Utc::now(),
     )
     .unwrap();
     // The probe reads Gemini too; on a Workspace plan it never counts.
@@ -3080,6 +3081,7 @@ async fn a_failed_per_model_read_never_brings_back_a_stored_starter_quota() {
             0.0,
             Some(week),
         )],
+        chrono::Utc::now(),
     )
     .unwrap();
     let (ws, free) = workspace_endpoints();
@@ -3135,6 +3137,7 @@ async fn a_failed_per_model_read_never_leaves_an_untouched_flagship_window_alone
             ),
             plan_not_included_marker("claude_gpt"),
         ],
+        chrono::Utc::now(),
     )
     .unwrap();
     let (ws, free) = workspace_endpoints();
@@ -3603,6 +3606,7 @@ async fn acp_fallback_keeps_stored_weekly_windows_and_the_gemini_family() {
     let soon = chrono::Utc::now() + chrono::Duration::days(2);
     let past = chrono::Utc::now() - chrono::Duration::hours(1);
     let b = |k: &str, used: f64, at| QuotaBucket::new(k.parse().unwrap(), used, at);
+    let read_at = chrono::Utc::now() - chrono::Duration::hours(3);
     // What the last summary poll stored: Gemini's weekly limit is spent.
     e.db.save_buckets(
         "ag1",
@@ -3611,6 +3615,7 @@ async fn acp_fallback_keeps_stored_weekly_windows_and_the_gemini_family() {
             b("family_seven_day:gemini", 100.0, Some(soon)),
             b("family_seven_day:claude_gpt", 30.0, Some(past)),
         ],
+        read_at,
     )
     .unwrap();
     cc.reply(SUMMARY_PATH, 500, json!({"error": {"message": "boom"}}));
@@ -3630,6 +3635,20 @@ async fn acp_fallback_keeps_stored_weekly_windows_and_the_gemini_family() {
         .unwrap();
     let kept = week.resets_at.expect("the stored weekly reset is kept");
     assert!((kept - soon).num_seconds().abs() <= 1, "{kept} vs {soon}");
+    // Stored again, the kept week still says when it was read; the window
+    // the probe read is new.
+    let applied = e.pool.now();
+    pill_router_acp::pollers::apply_poll_result(&e.pool, &e.db, &account(&e), &r).unwrap();
+    let stored = |k: &str| {
+        let all = e.db.load_buckets("ag1").unwrap();
+        let b = all.into_iter().find(|b| b.key.to_string() == k).unwrap();
+        b.stored_at.unwrap()
+    };
+    assert_eq!(stored("family_seven_day:gemini"), read_at);
+    assert!(stored("family_five_hour:gemini") >= applied);
+    // Nor is it a reading from after a reset spent since.
+    let q = e.pool.quotas().get("ag1").unwrap();
+    assert!(!q.read_after(read_at + chrono::Duration::hours(1)));
 }
 
 #[tokio::test]

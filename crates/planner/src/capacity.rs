@@ -1150,7 +1150,7 @@ fn account_capacity(
         scoped_caps: e.scoped_caps,
         families: e.families,
         exhausted_scopes: e.exhausted_scopes,
-        updated_at: q.map(|q| q.updated_at),
+        updated_at: q.and_then(AccountQuota::polled_at),
     }
 }
 

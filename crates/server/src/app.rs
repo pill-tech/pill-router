@@ -139,7 +139,10 @@ fn seed_storage(cfg: &RouterConfig, db: &Database, vault: &Vault) -> anyhow::Res
 }
 
 /// Restore persisted quota buckets into the live graph so routing is informed
-/// before the first poll completes.
+/// before the first poll completes. They keep the time they were read: an old
+/// number is no fresh poll, so it neither lifts the hold after a reset nor
+/// counts as a new reading. An account restored for its sign-in or
+/// verification flag alone counts as never polled.
 fn restore_quotas(
     cfg: &RouterConfig,
     db: &Database,
@@ -157,8 +160,7 @@ fn restore_quotas(
         if buckets.is_empty() && status != "needs_signin" && !validation {
             continue;
         }
-        let mut q = AccountQuota::new(&a.id, a.provider, clock.now());
-        q.buckets = buckets;
+        let mut q = AccountQuota::restored(&a.id, a.provider, buckets, clock.now());
         q.needs_signin = status == "needs_signin";
         q.validation_required = validation;
         pool.quotas().upsert(q);
