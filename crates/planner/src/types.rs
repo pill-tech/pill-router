@@ -69,20 +69,22 @@ pub struct PlannerInput {
     /// in the pool goes instead.
     pub refused_grants: BTreeMap<String, Refusal>,
     /// Accounts with a reset (automatic or manual) not yet confirmed by a
-    /// fresh quota poll (account id -> the hold). A pool any of them serves
-    /// gets no new pick until then; other pools are not held up.
+    /// fresh reading of its quota (account id -> the hold). A pool any of
+    /// them serves gets no new pick until then; other pools are not held up.
     pub awaiting_recheck: BTreeMap<String, RecheckHold>,
     /// Providers whose redeem endpoint is being skipped until this time (it
     /// answered "not available"): their pools get no pick until then.
     pub redeem_cooldowns: BTreeMap<SubscriptionProvider, DateTime<Utc>>,
 }
 
-/// A reset on an account that waits for the account's next quota poll.
+/// A reset on an account that waits until every quota window the account has
+/// was read again, by requests sent after the reset ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RecheckHold {
-    /// The hold ends by then even without a poll.
+    /// The hold ends by then even without such a reading.
     pub until: DateTime<Utc>,
-    /// The provider gave no clear answer: only a poll releases it early.
+    /// The provider gave no clear answer, or the router stopped before it
+    /// came: the reset may have gone through.
     pub unclear: bool,
 }
 

@@ -768,21 +768,24 @@ pub fn infer_scoped_weekly_rejection(
     }
 }
 
-/// Mark the account's `scope` scoped weekly bucket exhausted, leaving every
-/// other bucket and the account's locks alone. See
+/// Mark the account's `scope` scoped weekly bucket exhausted after a refusal
+/// of a request sent at `sent_at`, leaving every other bucket and the
+/// account's locks alone. See
 /// [`pill_router_core::quota::QuotaGraph::mark_scoped_weekly_exhausted`].
 pub fn mark_scoped_weekly_exhausted(
     router: &ModelPoolRouter,
     account_id: &str,
     provider: SubscriptionProvider,
     scope: &str,
+    sent_at: DateTime<Utc>,
     named_reset: Option<DateTime<Utc>>,
 ) {
-    router.quotas().mark_scoped_weekly_exhausted(
+    router.quotas().mark_scoped_weekly_refused(
         account_id,
         provider,
         scope,
         router.now(),
+        sent_at,
         named_reset,
     );
 }
@@ -911,6 +914,7 @@ impl RateLimitApplier {
                 &account.id,
                 account.provider,
                 scope,
+                sent_at,
                 rl.reset.or(rl.seven_day.as_ref().and_then(|w| w.reset)),
             );
             tracing::info!(
@@ -979,7 +983,7 @@ impl RateLimitApplier {
                     .cloned()
                     .unwrap_or_else(|| QuotaBucket::new(k.clone(), 0.0, None));
                 b.used_pct = (w.utilization * 100.0).clamp(0.0, 100.0);
-                b.stored_at = None;
+                b.mark_read(sent_at.min(now));
                 if w.reset.is_some() {
                     b.resets_at = w.reset;
                     b.reset_guessed = false;

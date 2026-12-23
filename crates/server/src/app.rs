@@ -1374,6 +1374,12 @@ impl Background {
                 stop_rx.clone(),
             ),
         );
+        // An account just reset is polled at once, not at the next interval.
+        tasks.push(crate::recheck::spawn(
+            services,
+            crate::recheck::RECHECK_TRIES,
+            stop_rx.clone(),
+        ));
         // Account health: evaluated every `[health] interval_secs`; automatic
         // probes follow `[health] probe`.
         tasks.push(services.control.health.clone().spawn(stop_rx.clone()));

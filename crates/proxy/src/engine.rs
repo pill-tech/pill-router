@@ -2422,13 +2422,14 @@ impl KeyCredit {
 /// A rejected unified snapshot never reaches this fallback (the request path
 /// only calls it when `rl` is absent or not a rejection; rejected headers
 /// already decided the lock scope), so `rl` only contributes its window
-/// utilizations.
+/// utilizations. `sent_at` is when the refused request was sent.
 fn scoped_quota_fallback(
     state: &ProxyState,
     account_id: &str,
     provider: SubscriptionProvider,
     model: &str,
     rl: Option<&UnifiedRateLimit>,
+    sent_at: DateTime<Utc>,
     named_reset: Option<DateTime<Utc>>,
 ) -> Option<String> {
     if provider != SubscriptionProvider::ClaudeCode {
@@ -2444,7 +2445,14 @@ fn scoped_quota_fallback(
     if !scoped_weekly_matches_model(&scope, model) {
         return None;
     }
-    mark_scoped_weekly_exhausted(&state.router, account_id, provider, &scope, named_reset);
+    mark_scoped_weekly_exhausted(
+        &state.router,
+        account_id,
+        provider,
+        &scope,
+        sent_at,
+        named_reset,
+    );
     tracing::info!(
         account = %account_id,
         model,
@@ -3332,9 +3340,15 @@ impl Settle {
                     _ => None,
                 };
                 let scoped = match (&self.account_id, self.account_provider) {
-                    (Some(id), Some(provider)) => {
-                        scoped_quota_fallback(&self.state, id, provider, &self.model, None, until)
-                    }
+                    (Some(id), Some(provider)) => scoped_quota_fallback(
+                        &self.state,
+                        id,
+                        provider,
+                        &self.model,
+                        None,
+                        self.sent_at,
+                        until,
+                    ),
                     _ => None,
                 };
                 if scoped.is_none() {
@@ -6419,6 +6433,7 @@ impl<'a> Engine<'a> {
                             acct.provider,
                             &self.plan.model,
                             unified.as_ref(),
+                            sent_at,
                             None,
                         )
                         .is_some()
@@ -6701,6 +6716,7 @@ impl<'a> Engine<'a> {
                         a.provider,
                         &self.plan.model,
                         None,
+                        sent_at,
                         until,
                     )
                 });

@@ -6,10 +6,14 @@
 //! hard quota lock, or a request turned away for lack of capacity): right
 //! away, or once [`NUDGE_MIN_GAP_SECS`] have passed since the last pass
 //! started. Each pass spends at most one grant per pool; after one (or a
-//! manual spend), every pool that account serves waits until its quota was
-//! polled again or [`RECHECK_FLOOR_SECS`] passed. After an unclear answer
-//! it waits for the poll alone, at most [`UNCLEAR_HOLD_MAX_SECS`]. While a
-//! provider's redeem endpoint cools down, its pools get no try at all.
+//! manual spend), every pool that account serves waits until every quota
+//! window the account has was read by a request sent after the reset ended,
+//! or [`RECHECK_FLOOR_SECS`] passed. After an unclear answer (or none: the
+//! router stopped during the call) it waits for that reading at most
+//! [`UNCLEAR_HOLD_MAX_SECS`]. Every such reset is announced
+//! ([`AutoConsumeScheduler::resets`]), so the account can be polled at once.
+//! While a provider's redeem endpoint cools down, its pools get no try at
+//! all.
 
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
@@ -21,7 +25,7 @@ use std::time::Duration as StdDuration;
 use pill_router_core::config::AccountConfig;
 use pill_router_core::error::{CoreError, CoreResult};
 use pill_router_core::grants::BankedGrant;
-use pill_router_core::quota::AccountQuota;
+use pill_router_core::quota::{AccountQuota, QuotaBucket};
 use pill_router_core::routing::HintBoard;
 use pill_router_core::storage::{Database, RedemptionRecord, RedemptionStatus};
 
@@ -32,6 +36,7 @@ use crate::calibration::{
 use crate::executor::{LedgerHolds, RedemptionExecutor, ledger_holds};
 use crate::jit::{RECHECK_FLOOR_SECS, UNCLEAR_HOLD_MAX_SECS};
 use crate::optimizer::plan;
+use crate::simulator::DRY_FRAC;
 use crate::types::{PlannerInput, RecheckHold, ResetPlan};
 
 /// The longest the scheduler waits between two just-in-time checks.
@@ -68,11 +73,11 @@ async fn plan_blocking(input: PlannerInput) -> CoreResult<(PlannerInput, ResetPl
     .map_err(|e| CoreError::Io(std::io::Error::other(format!("planner pass failed: {e}"))))
 }
 
-/// A reset on an account that holds the pools it serves until the account
-/// is polled again after `at`, or the hold runs out: [`RECHECK_FLOOR_SECS`]
-/// after a confirmed reset, [`UNCLEAR_HOLD_MAX_SECS`] after one the provider
-/// gave no clear answer to (no floor: it may have gone through, and only a
-/// fresh reading tells).
+/// A reset on an account that holds the pools it serves until all the
+/// account's quota windows were read by requests sent after `at`, or the
+/// hold runs out: [`RECHECK_FLOOR_SECS`] after a confirmed reset,
+/// [`UNCLEAR_HOLD_MAX_SECS`] after one the provider gave no clear answer to
+/// (no floor: it may have gone through, and only a fresh reading tells).
 #[derive(Debug, Clone, Copy)]
 struct Hold {
     at: DateTime<Utc>,
@@ -94,20 +99,34 @@ impl Hold {
     }
 }
 
-/// The accounts in `holds` whose quota was not read since their reset. What a
-/// restart loaded from storage counts from when it was read, window by
-/// window, and an account without any window was not read at all
-/// ([`AccountQuota::read_after`]): only the time limit ends its hold.
+/// Whether `quota` settles the reset behind `hold`: each window counts from
+/// when its reading was asked for, across a restart too, and an account
+/// without any window was not read at all ([`AccountQuota::read_after`]).
+///
+/// After a confirmed reset a window that still reads full is the provider
+/// being late, so it settles nothing. Any window counts, not only those the
+/// grant clears: which ones those are is partly inferred, and after a
+/// restart the grant may no longer be listed. At worst the wait lasts to its
+/// time limit. After an unclear answer a full window does settle it: the
+/// reset did not go through.
+fn settled(hold: &Hold, quota: &AccountQuota, now: DateTime<Utc>) -> bool {
+    let full = |b: &QuotaBucket| b.eligible && b.used_at(now) / 100.0 >= DRY_FRAC;
+    quota.read_after(hold.at) && (hold.unclear || !quota.buckets.iter().any(full))
+}
+
+/// The accounts in `holds` whose quota does not settle their reset yet
+/// ([`settled`]): until it does, only the time limit ends the hold.
 fn awaiting(
     holds: &BTreeMap<String, Hold>,
     quotas: &[AccountQuota],
+    now: DateTime<Utc>,
 ) -> BTreeMap<String, RecheckHold> {
     holds
         .iter()
         .filter(|(account, h)| {
             !quotas
                 .iter()
-                .any(|q| q.account_id == **account && q.read_after(h.at))
+                .any(|q| q.account_id == **account && settled(h, q, now))
         })
         .map(|(account, h)| {
             (
@@ -125,10 +144,11 @@ fn awaiting(
 /// minutes. A pass takes `now` first and then waits its turn behind another
 /// pass or a manual reset. One reset takes up to about 4 minutes when the
 /// provider hangs (a grant check, two token renewals, an organization lookup,
-/// two 60 s tries), and a pass may spend one per pool. Too low, and a reset
-/// is dated early; too high costs nothing in production, where both clocks
-/// are the same. Only a test that plans at a fixed time needs an offset: keep
-/// that time further than this from the wall clock.
+/// two 60 s tries), so this covers two hung resets in a row, not one in each
+/// pool a pass may spend for. Too low, and a reset is dated early; too high
+/// costs nothing in production, where both clocks are the same. Only a test
+/// that plans at a fixed time needs an offset: keep that time further than
+/// this from the wall clock.
 const PASS_LAG_MAX_SECS: i64 = 10 * 60;
 
 /// `now`, a pass's clock, minus the wall clock the ledger keeps: zero in
@@ -143,6 +163,18 @@ fn clock_offset(now: DateTime<Utc>) -> Duration {
         lag
     }
 }
+
+/// A reset, automatic or manual, that went through or may have.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResetEnded {
+    pub account_id: String,
+    /// When the attempt ended (wall clock). The same time again is the same
+    /// reset: a grant already redeemed was picked once more, nothing sent.
+    pub at: DateTime<Utc>,
+}
+
+/// Resets a slow listener may fall behind by before it misses the oldest.
+const RESETS_BUFFERED: usize = 64;
 
 /// Result of one scheduler pass.
 #[derive(Debug, Clone)]
@@ -379,15 +411,18 @@ pub struct AutoConsumeScheduler {
     /// Single flight: interval ticks, post-poll passes and manual spends never overlap.
     run_lock: tokio::sync::Mutex<()>,
     /// Recent resets, automatic or manual: account id -> hold. A pool such
-    /// an account serves gets no new pick until the account was polled
-    /// again (or the hold ran out); other pools go on. `None` until the next
-    /// pass seeds it from the ledger: at startup (a restart forgets nothing)
-    /// and after a manual spend.
+    /// an account serves gets no new pick until the account's quota was read
+    /// again (or the hold ran out); other pools go on. `None` until the first
+    /// pass or view seeds it from the ledger (a restart forgets nothing).
     holds: Mutex<Option<BTreeMap<String, Hold>>>,
+    /// When this scheduler was made (wall clock): a reset the process before
+    /// it left unfinished may have ended as late as this.
+    started: DateTime<Utc>,
     /// The pass clock minus the wall clock at the last pass: the ledger
     /// keeps wall-clock times, the holds keep the pass clock's (the same in
     /// production; tests plan at fixed times).
     clock_offset: Mutex<Duration>,
+    resets: tokio::sync::broadcast::Sender<ResetEnded>,
     /// Wakes the interval loop for a pass right away.
     wake: tokio::sync::Notify,
 }
@@ -415,7 +450,9 @@ impl AutoConsumeScheduler {
             latest: RwLock::new(None),
             run_lock: tokio::sync::Mutex::new(()),
             holds: Mutex::new(None),
+            started: Utc::now(),
             clock_offset: Mutex::new(Duration::zero()),
+            resets: tokio::sync::broadcast::Sender::new(RESETS_BUFFERED),
             wake: tokio::sync::Notify::new(),
         }
     }
@@ -443,6 +480,29 @@ impl AutoConsumeScheduler {
         // the holds from the ledger, this row included.
         self.hold_after(&r, None);
         Ok(r)
+    }
+
+    /// Every reset from now on that went through or may have, as it ends.
+    pub fn resets(&self) -> tokio::sync::broadcast::Receiver<ResetEnded> {
+        self.resets.subscribe()
+    }
+
+    /// Whether the reset on `account_id` still waits for a fresh reading, at
+    /// `now` with the account's `quota` as it stands: the rule passes and
+    /// views hold its pools by. True before the first pass read the ledger,
+    /// when nobody knows yet.
+    pub fn awaits_recheck(
+        &self,
+        account_id: &str,
+        quota: Option<&AccountQuota>,
+        now: DateTime<Utc>,
+    ) -> bool {
+        match self.holds.lock().as_ref() {
+            None => true,
+            Some(map) => map
+                .get(account_id)
+                .is_some_and(|h| now < h.until() && !quota.is_some_and(|q| settled(h, q, now))),
+        }
     }
 
     pub fn latest_plan(&self) -> Option<ResetPlan> {
@@ -474,7 +534,7 @@ impl AutoConsumeScheduler {
     /// Fill what holds picks back on `input` (one ledger read): grants the
     /// provider refused or left unclear recently
     /// ([`PlannerInput::refused_grants`]), accounts whose last reset still
-    /// waits for a fresh poll ([`PlannerInput::awaiting_recheck`]), and
+    /// waits for a fresh reading ([`PlannerInput::awaiting_recheck`]), and
     /// providers whose redeem endpoint is cooling down
     /// ([`PlannerInput::redeem_cooldowns`]). The view paths call it too, so
     /// what they show matches what a pass would do.
@@ -491,11 +551,19 @@ impl AutoConsumeScheduler {
             ledger
                 .recent
                 .iter()
-                .map(|s| (s.account_id.clone(), Hold::new(s.ended + offset, s.unclear)))
+                .map(|s| {
+                    // Nobody recorded when an unfinished one ended.
+                    let ended = if s.open {
+                        s.ended.max(self.started)
+                    } else {
+                        s.ended
+                    };
+                    (s.account_id.clone(), Hold::new(ended + offset, s.unclear))
+                })
                 .collect()
         });
         map.retain(|_, h| now < h.until());
-        input.awaiting_recheck = awaiting(map, &input.quotas);
+        input.awaiting_recheck = awaiting(map, &input.quotas, now);
         drop(holds);
         input.redeem_cooldowns = self.executor.redeem_cooldowns(now);
     }
@@ -517,7 +585,7 @@ impl AutoConsumeScheduler {
                 .filter(|(_, hold)| now < hold.until())
                 .map(|(a, hold)| (a.clone(), *hold))
                 .collect();
-            for (account, hold) in awaiting(&live, quotas) {
+            for (account, hold) in awaiting(&live, quotas, now) {
                 account.hash(&mut h);
                 hold.unclear.hash(&mut h);
                 hold.until.timestamp().hash(&mut h);
@@ -530,10 +598,11 @@ impl AutoConsumeScheduler {
     }
 
     /// Hold the pools `r`'s account serves after a reset that went through
-    /// (or may have): from when the attempt ended, so a poll stored while
-    /// the call was still running never releases it. `pass_now`: the pass
+    /// (or may have): from when the attempt ended, so a poll sent while the
+    /// call was still running never releases it. `pass_now`: the pass
     /// clock when called from a pass. A refused attempt changed nothing
-    /// upstream and holds nothing.
+    /// upstream and holds nothing. Announces the others
+    /// ([`Self::resets`]), which never waits for a listener.
     fn hold_after(&self, r: &RedemptionRecord, pass_now: Option<DateTime<Utc>>) {
         if r.status == RedemptionStatus::Rejected {
             return;
@@ -546,6 +615,11 @@ impl AutoConsumeScheduler {
                 Hold::new(at, r.status == RedemptionStatus::Ambiguous),
             );
         }
+        // Nobody listening is fine: the regular polls go on.
+        let _ = self.resets.send(ResetEnded {
+            account_id: r.account_id.clone(),
+            at: r.updated_at,
+        });
     }
 
     /// Save the calibration samples of `accounts` that changed, on the

@@ -1,0 +1,136 @@
+//! Polls an account right after its banked reset.
+//!
+//! The pools a reset account serves wait for a fresh reading of its quota,
+//! but only for two minutes, and the regular poll may be further off: the
+//! next pass would then plan on the numbers from before the reset and could
+//! spend another one. So each reset that went through, or may have, starts a
+//! few polls of that account, until one settles it
+//! ([`AutoConsumeScheduler::awaits_recheck`]). The scheduler and a manual
+//! reset never wait for them.
+
+use chrono::{DateTime, Utc};
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::watch;
+use tokio::task::{JoinHandle, JoinSet};
+use tokio::time::Instant;
+
+use pill_router_acp::PollerLoop;
+use pill_router_core::routing::ModelPoolRouter;
+use pill_router_core::{ConfigStore, SharedClock};
+use pill_router_planner::{AutoConsumeScheduler, ResetEnded};
+
+use crate::app::Services;
+
+/// When an account is polled after its reset. The first tries may find the
+/// provider still reporting the old numbers; the last one leaves a slow poll
+/// time to answer within the two minutes.
+pub const RECHECK_TRIES: &[Duration] = &[
+    Duration::from_secs(5),
+    Duration::from_secs(20),
+    Duration::from_secs(50),
+    Duration::from_secs(90),
+];
+
+#[derive(Clone)]
+struct Recheck {
+    config: ConfigStore,
+    clock: SharedClock,
+    pool: Arc<ModelPoolRouter>,
+    poller: Arc<PollerLoop>,
+    scheduler: Arc<AutoConsumeScheduler>,
+    /// Each account's newest reset: a series of tries for an older one ends.
+    newest: Arc<parking_lot::Mutex<HashMap<String, DateTime<Utc>>>>,
+}
+
+/// Poll each account `tries` after a reset on it, from now until `stop`
+/// turns true. A poll already running then finishes first: the pass after it
+/// may be spending a reset.
+pub fn spawn(
+    s: &Services,
+    tries: &'static [Duration],
+    mut stop: watch::Receiver<bool>,
+) -> JoinHandle<()> {
+    let mut resets = s.scheduler.resets();
+    let recheck = Recheck {
+        config: s.config.clone(),
+        clock: s.clock.clone(),
+        pool: s.pool.clone(),
+        poller: s.poller.clone(),
+        scheduler: s.scheduler.clone(),
+        newest: Arc::default(),
+    };
+    tokio::spawn(async move {
+        let mut series = JoinSet::new();
+        loop {
+            let reset = tokio::select! {
+                _ = stop.wait_for(|s| *s) => break,
+                _ = series.join_next(), if !series.is_empty() => continue,
+                r = resets.recv() => match r {
+                    Ok(reset) => reset,
+                    Err(RecvError::Lagged(_)) => continue,
+                    Err(RecvError::Closed) => break,
+                },
+            };
+            if recheck.is_new(&reset) {
+                series.spawn(recheck.clone().run(reset, tries, stop.clone()));
+            }
+        }
+        while series.join_next().await.is_some() {}
+    })
+}
+
+impl Recheck {
+    /// Whether `reset` is newer than the account's last one, which it then
+    /// replaces.
+    fn is_new(&self, reset: &ResetEnded) -> bool {
+        let mut newest = self.newest.lock();
+        let new = newest
+            .get(&reset.account_id)
+            .is_none_or(|at| *at < reset.at);
+        if new {
+            newest.insert(reset.account_id.clone(), reset.at);
+        }
+        new
+    }
+
+    /// Whether `reset` is still the account's newest, and the account may be
+    /// polled.
+    fn current(&self, reset: &ResetEnded) -> bool {
+        let id = reset.account_id.as_str();
+        let cfg = self.config.current();
+        cfg.pollers.enabled
+            && cfg.account(id).is_some_and(|a| a.enabled)
+            && self.newest.lock().get(id) == Some(&reset.at)
+    }
+
+    fn awaited(&self, reset: &ResetEnded) -> bool {
+        let id = reset.account_id.as_str();
+        let quota = self.pool.quotas().get(id);
+        self.scheduler
+            .awaits_recheck(id, quota.as_ref(), self.clock.now())
+    }
+
+    async fn run(
+        self,
+        reset: ResetEnded,
+        tries: &'static [Duration],
+        mut stop: watch::Receiver<bool>,
+    ) {
+        let start = Instant::now();
+        for (n, after) in tries.iter().enumerate() {
+            tokio::select! {
+                _ = tokio::time::sleep_until(start + *after) => {}
+                _ = stop.wait_for(|s| *s) => return,
+            }
+            // The first poll always goes: a pass that spent for another pool
+            // too may tell of this reset only when its hold is over.
+            if !self.current(&reset) || (n > 0 && !self.awaited(&reset)) {
+                return;
+            }
+            self.poller.poll_now(Some(&reset.account_id)).await;
+        }
+    }
+}

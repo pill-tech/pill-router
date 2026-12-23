@@ -119,7 +119,9 @@ pub fn is_grant_quota_exhausted_lock(reason: &str) -> bool {
 /// Apply a poll result to the live quota graph and the database. Returns the account status.
 ///
 /// Without the poll's start time, a stale account-wide quota lock is never
-/// cleared; see [`apply_poll_result_at`].
+/// cleared and its windows count as asked for now; see
+/// [`apply_poll_result_at`]. Every poll the router itself makes knows its
+/// start time.
 pub fn apply_poll_result(
     pool: &ModelPoolRouter,
     db: &Database,
@@ -129,7 +131,9 @@ pub fn apply_poll_result(
     apply_poll_result_at(pool, db, account, r, None)
 }
 
-/// [`apply_poll_result`] for a poll sent at `poll_started_at`.
+/// [`apply_poll_result`] for a poll sent at `poll_started_at`. Its windows
+/// count as asked for then, live and stored: numbers sent for before a
+/// banked reset ended never pass for a reading after it.
 ///
 /// An active poll that answered cleanly (no sign-in, validation or other
 /// problem) is ground truth about the account's quota: when it reports at
@@ -259,16 +263,22 @@ pub fn apply_poll_result_at(
         q.mark_polled(now);
         pool.quotas().upsert(q);
     } else {
+        let sent_at = poll_started_at.map_or(now, |t| t.min(now));
+        let mut buckets = r.buckets.clone();
+        // One the poll kept from storage keeps its own time.
+        for b in buckets.iter_mut().filter(|b| b.stored_at.is_none()) {
+            b.mark_read(sent_at);
+        }
         pool.quotas().upsert(AccountQuota {
             account_id: account.id.clone(),
             provider: account.provider,
-            buckets: r.buckets.clone(),
+            buckets,
             validation_required,
             needs_signin: false,
             updated_at: now,
             never_polled: false,
         });
-        db.save_buckets(&account.id, &r.buckets, now)?;
+        db.save_buckets(&account.id, &r.buckets, sent_at)?;
         db.save_grants(&account.id, &r.grants)?;
         record_quota_history(db, account, r, now);
         if let Some(started) =
@@ -1335,7 +1345,9 @@ mod signin_alert_tests {
         assert_eq!(rows().len(), n);
         // Routing state is what the poll said, history or not.
         let q = pool.quotas().get("ws-1").unwrap();
-        assert_eq!(q.buckets, vec![window(50.0)]);
+        let mut read = window(50.0);
+        read.mark_read(pool.now() - chrono::Duration::hours(2));
+        assert_eq!(q.buckets, vec![read]);
     }
 
     #[test]

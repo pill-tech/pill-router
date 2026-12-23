@@ -400,6 +400,10 @@ pub struct RecentSpend {
     pub ended: DateTime<Utc>,
     /// The provider gave no clear answer: it may have gone through.
     pub unclear: bool,
+    /// The attempt never got to record how it ended (`pending` or
+    /// `in_flight`): still running, or cut off by a crash or a hot swap.
+    /// `ended` is then only when it started.
+    pub open: bool,
 }
 
 /// What the redemption ledger holds back right now, read once per pass.
@@ -412,9 +416,9 @@ pub struct LedgerHolds {
     pub refused: BTreeMap<String, Refusal>,
     /// Resets that may still be waiting for their account's re-check, the
     /// newest per account: a confirmed one from the last
-    /// [`RECHECK_FLOOR_SECS`], an unclear one from the last
-    /// [`UNCLEAR_HOLD_MAX_SECS`]. The scheduler seeds its holds from them at
-    /// startup, and again after a manual spend.
+    /// [`RECHECK_FLOOR_SECS`], an unclear or unfinished one from the last
+    /// [`UNCLEAR_HOLD_MAX_SECS`]. The scheduler seeds its holds from them
+    /// once, at startup.
     pub recent: Vec<RecentSpend>,
 }
 
@@ -425,13 +429,22 @@ pub fn ledger_holds(db: &Database) -> CoreResult<LedgerHolds> {
     // Newest first: the latest attempt on a grant names how it went.
     for r in db.list_redemptions(RECENT_REDEMPTIONS)? {
         let a = age(r.updated_at);
-        let unclear = r.status == RedemptionStatus::Ambiguous;
-        if (unclear || r.status == RedemptionStatus::Rejected) && a < refused_window {
-            out.refused.entry(r.grant_id.clone()).or_insert(if unclear {
-                Refusal::Unclear
-            } else {
-                Refusal::Rejected
-            });
+        let ambiguous = r.status == RedemptionStatus::Ambiguous;
+        // An unfinished attempt may have gone through too. Its grant is not
+        // refused: trying it again asks the provider first.
+        let open = matches!(
+            r.status,
+            RedemptionStatus::Pending | RedemptionStatus::InFlight
+        );
+        let unclear = ambiguous || open;
+        if (ambiguous || r.status == RedemptionStatus::Rejected) && a < refused_window {
+            out.refused
+                .entry(r.grant_id.clone())
+                .or_insert(if ambiguous {
+                    Refusal::Unclear
+                } else {
+                    Refusal::Rejected
+                });
         }
         let hold = Duration::seconds(if unclear {
             UNCLEAR_HOLD_MAX_SECS
@@ -450,6 +463,7 @@ pub fn ledger_holds(db: &Database) -> CoreResult<LedgerHolds> {
             // Never later than now, should the clock have been set back.
             ended: r.updated_at.min(Utc::now()),
             unclear,
+            open,
         });
     }
     Ok(out)

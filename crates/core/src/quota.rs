@@ -393,11 +393,19 @@ pub struct QuotaBucket {
     /// ([`crate::Database::load_buckets`]: a restart, or a poll that kept a
     /// stored window it could not read). `None` once this process has read
     /// the window itself, as of the account's [`AccountQuota::updated_at`]:
-    /// whatever writes a new reading here clears it. The rest of the account
-    /// may be newer, so an old number is judged by this time alone. Live
-    /// state only, never serialized.
+    /// whatever writes a new reading here clears it
+    /// ([`Self::mark_read`]). The rest of the account may be newer, so an old
+    /// number is judged by this time alone. Live state only, never
+    /// serialized.
     #[serde(skip)]
     pub stored_at: Option<DateTime<Utc>>,
+    /// When the request that read the window was sent, for one this process
+    /// read itself (`None`: unknown, or see [`Self::stored_at`]). The number
+    /// is at least this old, however late the answer was applied. Only the
+    /// hold after a banked reset reads it ([`AccountQuota::read_after`]).
+    /// Live state only, never serialized.
+    #[serde(skip)]
+    pub requested_at: Option<DateTime<Utc>>,
 }
 
 fn default_true() -> bool {
@@ -421,22 +429,30 @@ impl QuotaBucket {
             estimated: false,
             reset_guessed: false,
             stored_at: None,
+            requested_at: None,
         }
     }
 
-    /// Mark the window spent after a refusal at `now` that named the reset
-    /// `named`, if any. A future reset already here is only ever moved later;
+    /// This process just read the window, by a request sent at `sent_at`.
+    pub fn mark_read(&mut self, sent_at: DateTime<Utc>) {
+        self.stored_at = None;
+        self.requested_at = Some(sent_at);
+    }
+
+    /// Mark the window spent after a refusal at `now`, of a request sent at
+    /// `sent_at`, that named the reset `named`, if any. A future reset already here is only ever moved later;
     /// with neither, `guess` (the router's own) stands in and is flagged
     /// [`Self::reset_guessed`]. Past timestamps are ignored.
     fn mark_spent(
         &mut self,
         now: DateTime<Utc>,
+        sent_at: DateTime<Utc>,
         named: Option<DateTime<Utc>>,
         guess: Option<DateTime<Utc>>,
     ) {
         let future = |t: Option<DateTime<Utc>>| t.filter(|r| *r > now);
         self.used_pct = 100.0;
-        self.stored_at = None;
+        self.mark_read(sent_at.min(now));
         (self.resets_at, self.reset_guessed) = match (future(self.resets_at), future(named)) {
             (Some(known), Some(named)) if known > named => (Some(known), self.reset_guessed),
             (_, Some(named)) => (Some(named), false),
@@ -538,17 +554,19 @@ impl AccountQuota {
         (!self.never_polled).then_some(self.updated_at)
     }
 
-    /// Whether the account's quota was read after `t`: it was heard from
-    /// since, it has at least one window, and none of them is a stored one
-    /// read at or before `t`. Without a window nothing was read, whatever
-    /// else was heard (a sign-in flag, a response that names no window).
+    /// Whether the account's quota was read after `t`: it has at least one
+    /// window, and every window it has was asked for after `t`
+    /// ([`QuotaBucket::requested_at`], or [`QuotaBucket::stored_at`] for one
+    /// loaded from storage). When the answer was applied says nothing, and
+    /// neither does anything else heard about the account (a sign-in flag, a
+    /// response that names no window or only some). A window whose time is
+    /// unknown was not read after `t`.
     pub fn read_after(&self, t: DateTime<Utc>) -> bool {
-        self.polled_at().is_some_and(|at| at > t)
-            && !self.buckets.is_empty()
+        !self.buckets.is_empty()
             && self
                 .buckets
                 .iter()
-                .all(|b| b.stored_at.is_none_or(|at| at > t))
+                .all(|b| b.stored_at.or(b.requested_at).is_some_and(|at| at > t))
     }
 
     pub fn bucket(&self, key: &BucketKey) -> Option<&QuotaBucket> {
@@ -1299,6 +1317,8 @@ impl QuotaGraph {
     }
 
     /// Mark a bucket exhausted until `resets_at` (e.g. from a provider 429).
+    /// When that was asked for is not known here, so it never counts as a
+    /// reading after a banked reset.
     pub fn mark_exhausted(
         &self,
         account_id: &str,
@@ -1311,6 +1331,7 @@ impl QuotaGraph {
                 Some(b) => {
                     b.used_pct = 100.0;
                     b.stored_at = None;
+                    b.requested_at = None;
                     if resets_at.is_some() {
                         b.resets_at = resets_at;
                         b.reset_guessed = false;
@@ -1365,7 +1386,7 @@ impl QuotaGraph {
             .or_else(|| keys.first())?
             .clone();
         q.bucket_mut(&chosen)?
-            .mark_spent(now, resets_at, fallback_until);
+            .mark_spent(now, now, resets_at, fallback_until);
         q.mark_polled(now);
         Some(chosen)
     }
@@ -1451,6 +1472,20 @@ impl QuotaGraph {
         now: DateTime<Utc>,
         named_reset: Option<DateTime<Utc>>,
     ) {
+        self.mark_scoped_weekly_refused(account_id, provider, scope, now, now, named_reset);
+    }
+
+    /// [`Self::mark_scoped_weekly_exhausted`] for a refusal seen at `now` of
+    /// a request sent at `sent_at`.
+    pub fn mark_scoped_weekly_refused(
+        &self,
+        account_id: &str,
+        provider: SubscriptionProvider,
+        scope: &str,
+        now: DateTime<Utc>,
+        sent_at: DateTime<Utc>,
+        named_reset: Option<DateTime<Utc>>,
+    ) {
         let mut g = self.inner.write();
         let q = g
             .entry(account_id.to_string())
@@ -1468,7 +1503,7 @@ impl QuotaGraph {
             q.buckets.push(QuotaBucket::new(k, 0.0, None));
             q.buckets.len() - 1
         });
-        q.buckets[i].mark_spent(now, named_reset, Some(now + Duration::hours(1)));
+        q.buckets[i].mark_spent(now, sent_at, named_reset, Some(now + Duration::hours(1)));
         q.mark_polled(now);
     }
 }
@@ -1548,6 +1583,35 @@ mod tests {
             assert_eq!(q.polled_at(), Some(t));
             assert!(!q.read_after(mins(-1)), "{windows} windows, none read");
         }
+    }
+
+    /// The account was read after a moment only once every window it has was
+    /// asked for after it.
+    #[test]
+    fn an_account_is_read_after_a_moment_once_every_window_was_asked_for_later() {
+        let t = now();
+        let mins = |m: i64| t + Duration::minutes(m);
+        let cc = SubscriptionProvider::ClaudeCode;
+        let window = |kind| QuotaBucket::new(BucketKey::new(kind), 100.0, Some(mins(120)));
+        let mut q = AccountQuota::new("a", cc, mins(9));
+        assert!(!q.read_after(t), "no window");
+        q.buckets = vec![window(BucketKind::FiveHour), window(BucketKind::SevenDay)];
+        assert!(!q.read_after(t), "nobody knows when");
+        q.buckets[0].mark_read(mins(1));
+        q.buckets[1].mark_read(t);
+        assert!(!q.read_after(t), "one is not later");
+        q.buckets[1].mark_read(mins(1));
+        assert!(q.read_after(t) && !q.read_after(mins(1)));
+
+        // A refusal seen later answers a request sent before.
+        let g = QuotaGraph::new();
+        g.upsert(q);
+        g.mark_scoped_weekly_refused("a", cc, "fable", mins(5), t, None);
+        assert!(!g.get("a").unwrap().read_after(t));
+        g.mark_scoped_weekly_refused("a", cc, "fable", mins(5), mins(2), None);
+        assert!(g.get("a").unwrap().read_after(t));
+        g.mark_exhausted("a", &BucketKey::new(BucketKind::FiveHour), None);
+        assert!(!g.get("a").unwrap().read_after(t));
     }
 
     #[test]

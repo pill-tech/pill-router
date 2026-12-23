@@ -783,6 +783,30 @@ mod tests {
         assert_eq!(old.account_meta("gone", "k").unwrap(), None);
     }
 
+    /// A poll the old process still had in flight at a hot swap stores
+    /// nothing over what the new process read.
+    #[test]
+    fn quota_windows_are_stored_by_the_lock_holder_only() {
+        use crate::quota::{BucketKey, BucketKind, QuotaBucket};
+        let dir = tempfile::tempdir().unwrap();
+        let week = |used| {
+            [QuotaBucket::new(
+                BucketKey::new(BucketKind::SevenDay),
+                used,
+                None,
+            )]
+        };
+        let now = chrono::Utc::now();
+        let old = Database::open(dir.path()).unwrap();
+        old.release_lock();
+        let new = Database::open(dir.path()).unwrap();
+        new.save_buckets("a", &week(5.0), now).unwrap();
+        let before = now - chrono::Duration::seconds(9);
+        old.save_buckets("a", &week(100.0), before).unwrap();
+        let stored = new.load_buckets("a").unwrap();
+        assert_eq!((stored[0].used_pct, stored[0].stored_at), (5.0, Some(now)));
+    }
+
     /// The handover waits for a write in progress: until it is done, the
     /// lock is not released and no other process can open the directory.
     #[test]

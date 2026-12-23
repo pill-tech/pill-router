@@ -338,7 +338,8 @@ pub struct McpTokenRecord {
     pub created_at: DateTime<Utc>,
 }
 
-/// Raw `quota_buckets` row: key, used_pct, resets_at, allowance, independent, eligible, reason.
+/// Raw `quota_buckets` row: key, used_pct, resets_at, allowance, independent,
+/// eligible, reason, when the reading was requested (`updated_at`).
 type BucketRow = (
     String,
     f64,
@@ -823,16 +824,20 @@ impl Database {
 
     // ------------------------------------------------------------ quota buckets
 
-    /// Replace the account's stored windows with `buckets`, read by a poll at
-    /// `read_at`. A window that poll kept from storage
-    /// ([`QuotaBucket::stored_at`]) keeps the time it was read.
+    /// Replace the account's stored windows with `buckets`, read by a poll
+    /// sent at `read_at`: when its answer was applied would make old numbers
+    /// look newer than a banked reset. A window that poll kept from storage
+    /// ([`QuotaBucket::stored_at`]) keeps the time it was read. Stores
+    /// nothing once the data directory was handed to a new process
+    /// ([`Database::while_owner`]): a poll the old one still had in flight
+    /// never replaces what the new one read.
     pub fn save_buckets(
         &self,
         account_id: &str,
         buckets: &[QuotaBucket],
         read_at: DateTime<Utc>,
     ) -> CoreResult<()> {
-        self.tx(|t| {
+        self.while_owner(|| self.tx(|t| {
             t.execute("DELETE FROM quota_buckets WHERE account_id=?1", params![account_id])?;
             for b in buckets {
                 t.execute(
@@ -852,7 +857,8 @@ impl Database {
                 )?;
             }
             Ok(())
-        })
+        }))
+        .unwrap_or(Ok(()))
     }
 
     /// The account's stored windows, each with the time it was read
@@ -883,6 +889,7 @@ impl Database {
                     // Only polls are stored, never the router's guesses.
                     reset_guessed: false,
                     stored_at: Some(parse_opt(read_at).unwrap_or(DateTime::UNIX_EPOCH)),
+                    requested_at: None,
                 })
             })
             .collect()

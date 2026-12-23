@@ -11,7 +11,7 @@ use std::sync::Arc;
 use pill_router_core::config::AccountConfig;
 use pill_router_core::grants::{
     BankedGrant, ConsumeMode, EffectiveConsume, GrantClears, GrantRedeemer, GrantScope,
-    RedeemOutcome,
+    GrantStateProbe, RedeemOutcome,
 };
 use pill_router_core::provider::SubscriptionProvider;
 use pill_router_core::quota::{AccountQuota, BucketKey, BucketKind, QuotaBucket};
@@ -351,6 +351,13 @@ fn u3_the_next_reset_waits_for_the_pool_to_run_out_again() {
     );
 }
 
+/// An account whose reset shows, but that cannot serve: signed out since.
+fn reset_but_signed_out(id: &str) -> AccountQuota {
+    let mut q = quota(id, (0.0, 300), (0.0, 7 * 24 * 60));
+    q.needs_signin = true;
+    q
+}
+
 #[tokio::test]
 async fn u3_the_executor_looks_again_only_after_a_fresh_poll_or_two_minutes() {
     let i = pool(
@@ -372,12 +379,17 @@ async fn u3_the_executor_looks_again_only_after_a_fresh_poll_or_two_minutes() {
     let t1 = now() + Duration::seconds(30);
     let second = sched.run_once(t1).await.unwrap();
     assert!(second.redemptions.is_empty(), "{:?}", second.redemptions);
-    // A fresh poll of `a` (still spent): the pool is out again, so `b`'s
-    // reset goes now.
+    // A fresh poll of `a` that still reads spent is the provider being late:
+    // nothing goes yet.
     let t2 = now() + Duration::seconds(60);
-    for q in &mut after.quotas {
-        q.updated_at = t2;
-    }
+    after = polled(after, t2);
+    *source.input.lock() = after.clone();
+    let late = sched.run_once(t2).await.unwrap();
+    assert!(late.redemptions.is_empty(), "{:?}", late.redemptions);
+    // One that shows the reset, on an account now signed out: the pool is
+    // out again, so `b`'s reset goes now.
+    after.quotas[0] = reset_but_signed_out("a");
+    after = polled(after, t2);
     *source.input.lock() = after.clone();
     let third = sched.run_once(t2).await.unwrap();
     assert_eq!(third.redemptions.len(), 1, "{:?}", third.redemptions);
@@ -934,8 +946,68 @@ async fn m3_a_restart_remembers_the_last_automatic_reset() {
 fn polled(mut i: PlannerInput, t: DateTime<Utc>) -> PlannerInput {
     for q in &mut i.quotas {
         q.updated_at = t;
+        q.buckets.iter_mut().for_each(|b| b.mark_read(t));
     }
     i
+}
+
+/// What the provider says a grant looks like now, and how often it was asked.
+struct GrantCheck {
+    grant: Option<BankedGrant>,
+    asked: Mutex<usize>,
+}
+
+#[async_trait]
+impl GrantStateProbe for GrantCheck {
+    async fn current_grant(
+        &self,
+        _account: &AccountConfig,
+        _grant_id: &str,
+    ) -> pill_router_core::CoreResult<Option<BankedGrant>> {
+        *self.asked.lock() += 1;
+        Ok(self.grant.clone())
+    }
+}
+
+/// A reset the router stopped in the middle of is still tried again once its
+/// account was read: the provider is asked first, and it is sent only if it
+/// never went through, under the same request id.
+#[tokio::test]
+async fn a_reset_cut_off_by_a_restart_is_checked_before_it_is_sent_again() {
+    let status = pill_router_core::storage::RedemptionStatus::InFlight;
+    for (grant, sent) in [(None, vec![]), (Some(full_reset("a")), vec![gid("a")])] {
+        let db = Database::open_in_memory().unwrap();
+        let id = format!("rdm_{}_1", gid("a"));
+        db.insert_redemption(&id, &gid("a"), "a", "auto").unwrap();
+        assert!(db.update_redemption(&id, status, "").unwrap());
+        let source = Arc::new(Source {
+            input: Mutex::new(all_blocked()),
+            starts: Mutex::new(Vec::new()),
+        });
+        let mock = redeemer();
+        let check = Arc::new(GrantCheck {
+            grant,
+            asked: Mutex::new(0),
+        });
+        let exec = RedemptionExecutor::new(db.clone())
+            .with_redeemer(CC, mock.clone())
+            .with_probe(check.clone());
+        let sched = AutoConsumeScheduler::new(source.clone(), Arc::new(exec), None);
+        // Held past the two minutes of a confirmed reset.
+        for secs in [0, 180] {
+            let t = now() + Duration::seconds(secs);
+            let run = sched.run_once(t).await.unwrap();
+            assert!(run.redemptions.is_empty(), "{:?}", run.redemptions);
+        }
+        let t = now() + Duration::seconds(200);
+        *source.input.lock() = polled(all_blocked(), t);
+        let run = sched.run_once(t).await.unwrap();
+        let ids: Vec<_> = run.redemptions.iter().map(|r| &r.request_id).collect();
+        assert_eq!(ids, [&id]);
+        assert_eq!(*check.asked.lock(), 1);
+        assert_eq!(mock.calls(), sent);
+        assert_eq!(db.list_redemptions(10).unwrap().len(), 1);
+    }
 }
 
 #[tokio::test]
@@ -1043,7 +1115,9 @@ async fn o1_a_pass_over_a_minute_late_does_not_date_the_reset_early() {
     let r = sched.redeem_exclusive(&a, &g, "manual").await.unwrap();
     let ms = Duration::milliseconds(1);
     for (at, held) in [(r.updated_at - ms, true), (r.updated_at + ms, false)] {
-        let mut i = polled(all_blocked(), at);
+        let mut i = all_blocked();
+        i.quotas[0] = reset_but_signed_out("a");
+        let mut i = polled(i, at);
         sched.apply_holds(&mut i, Utc::now());
         let waits = i.awaiting_recheck.contains_key("a");
         assert_eq!(waits, held, "{}", at - r.updated_at);
@@ -1080,8 +1154,9 @@ async fn o2_a_manual_spend_after_a_pass_holds_its_pools_at_once() {
     let t = now() + Duration::seconds(5);
     let run = sched.run_once(t).await.unwrap();
     assert!(run.redemptions.is_empty(), "{:?}", run.redemptions);
-    // `c` re-polled: `a` goes.
+    // `c` re-polled, and signed out since: `a` goes.
     let t2 = now() + Duration::seconds(30);
+    after.quotas[2] = reset_but_signed_out("c");
     *source.input.lock() = polled(after, t2);
     let run = sched.run_once(t2).await.unwrap();
     assert_eq!(run.redemptions.len(), 1, "{:?}", run.plan.due_now);
@@ -1249,12 +1324,13 @@ async fn m_d_a_manual_spend_holds_its_pools_until_the_recheck() {
         (sched, mock, source, after)
     };
     // Not polled again: no automatic spend, through the floor's end.
-    let (sched, mock, source, after) = manual_on_c().await;
+    let (sched, mock, source, mut after) = manual_on_c().await;
     let t = now() + Duration::seconds(1);
     let run = sched.run_once(t).await.unwrap();
     assert!(run.redemptions.is_empty(), "{:?}", run.redemptions);
-    // `c` re-polled (still showing its 5h window full): `a` goes.
+    // `c` re-polled, and signed out since: `a` goes.
     let t2 = t + Duration::seconds(30);
+    after.quotas[2] = reset_but_signed_out("c");
     *source.input.lock() = polled(after, t2);
     let run = sched.run_once(t2).await.unwrap();
     assert_eq!(run.redemptions.len(), 1, "{:?}", run.plan.due_now);
@@ -1330,8 +1406,10 @@ async fn m_f_a_pending_claude_full_reset_holds_fable_on_the_same_account() {
         "{}",
         r.reason
     );
-    // `a` re-polled and Fable really is still out on it: `c`'s goes.
+    // `a` re-polled, and signed out since: Fable is still out, so `c`'s
+    // goes.
     let t2 = now() + Duration::seconds(60);
+    after.quotas[0] = with_fable(reset_but_signed_out("a"), 0.0, 7 * 24);
     *source.input.lock() = polled(after, t2);
     let run = sched.run_once(t2).await.unwrap();
     let spent: Vec<&str> = run
@@ -1492,6 +1570,16 @@ fn scheduler(i: PlannerInput) -> (AutoConsumeScheduler, Arc<Redeemer>, Arc<Sourc
     scheduler_on(i, Database::open_in_memory().unwrap())
 }
 
+fn redeemer() -> Arc<Redeemer> {
+    Arc::new(Redeemer {
+        calls: Mutex::new(Vec::new()),
+        reject: Mutex::new(Vec::new()),
+        unclear: Mutex::new(Vec::new()),
+        cooling: Mutex::new(None),
+        delay: Mutex::new(None),
+    })
+}
+
 /// [`scheduler`] on the ledger `db`: as after a restart, when `db` is one
 /// an earlier scheduler used.
 fn scheduler_on(
@@ -1502,13 +1590,7 @@ fn scheduler_on(
         input: Mutex::new(i),
         starts: Mutex::new(Vec::new()),
     });
-    let mock = Arc::new(Redeemer {
-        calls: Mutex::new(Vec::new()),
-        reject: Mutex::new(Vec::new()),
-        unclear: Mutex::new(Vec::new()),
-        cooling: Mutex::new(None),
-        delay: Mutex::new(None),
-    });
+    let mock = redeemer();
     let exec = Arc::new(
         RedemptionExecutor::new(db)
             .with_redeemer(CC, mock.clone())

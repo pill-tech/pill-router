@@ -13,6 +13,7 @@ pub mod handover;
 pub mod healthcheck;
 pub mod lifecycle;
 pub mod portal_bootstrap;
+pub mod recheck;
 pub mod service;
 pub mod ui;
 pub mod upgrade;

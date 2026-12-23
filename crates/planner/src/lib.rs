@@ -52,7 +52,7 @@ pub use optimizer::{
 };
 pub use scheduler::{
     AutoConsumeScheduler, CALIBRATION_RETENTION_DAYS, JIT_CHECK_MAX_INTERVAL_SECS,
-    META_CALIBRATION_SAMPLES, NUDGE_MIN_GAP_SECS, PlannerInputSource, SchedulerRun,
+    META_CALIBRATION_SAMPLES, NUDGE_MIN_GAP_SECS, PlannerInputSource, ResetEnded, SchedulerRun,
     SharedCalibration,
 };
 pub use types::*;

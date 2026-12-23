@@ -2227,7 +2227,9 @@ async fn a_poll_replaces_a_reset_the_router_guessed() {
 
     let read = team_poll(20.0, 40.0);
     apply_poll_result(&e.pool, &e.db, &a, &read).unwrap();
-    assert_eq!(five(), read.buckets[0]);
+    let mut expected = read.buckets[0].clone();
+    expected.requested_at = five().requested_at;
+    assert_eq!(five(), expected);
     assert!(!five().reset_guessed);
 }
 
