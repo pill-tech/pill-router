@@ -981,6 +981,7 @@ impl RateLimitApplier {
                 b.used_pct = (w.utilization * 100.0).clamp(0.0, 100.0);
                 if w.reset.is_some() {
                     b.resets_at = w.reset;
+                    b.reset_guessed = false;
                 }
                 q.upsert_bucket(b);
             }
@@ -1838,6 +1839,45 @@ mod tests {
         let out = RateLimitApplier::new().apply_detailed(&router, &acct, &rl, t0);
         assert!(out.scoped_rejection.is_none());
         out.account_lock.map(|l| l.until)
+    }
+
+    #[test]
+    fn a_reset_in_the_headers_replaces_the_routers_guess() {
+        let t0 = codex_now();
+        let router =
+            ModelPoolRouter::new(std::sync::Arc::new(pill_router_core::ManualClock::new(t0)));
+        let acct = AccountConfig {
+            id: "cx".into(),
+            provider: SubscriptionProvider::Codex,
+            label: String::new(),
+            enabled: true,
+            http_oauth_enabled: true,
+            plan_tier: String::new(),
+            priority: 0,
+            weight: 1,
+        };
+        let key = BucketKey::new(BucketKind::FiveHour);
+        let mut b = QuotaBucket::new(key.clone(), 100.0, at(3600));
+        b.reset_guessed = true;
+        let mut q = AccountQuota::new("cx", SubscriptionProvider::Codex, t0);
+        q.upsert_bucket(b);
+        router.quotas().upsert(q);
+        let applier = RateLimitApplier::new();
+        let apply = |reset: Option<DateTime<Utc>>, sent_at| {
+            let rl = UnifiedRateLimit {
+                five_hour: Some(WindowStatus {
+                    utilization: 0.5,
+                    reset,
+                }),
+                ..Default::default()
+            };
+            assert!(applier.apply_detailed(&router, &acct, &rl, sent_at).applied);
+            let b = router.quotas().get("cx").unwrap().bucket(&key).cloned();
+            b.map(|b| (b.used_pct, b.resets_at, b.reset_guessed))
+        };
+        // Headers without a reset leave the guess in place, still a guess.
+        assert_eq!(apply(None, t0), Some((50.0, at(3600), true)));
+        assert_eq!(apply(at(600), t0), Some((50.0, at(600), false)));
     }
 
     #[test]

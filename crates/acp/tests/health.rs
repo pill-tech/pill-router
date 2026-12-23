@@ -1648,6 +1648,16 @@ fn recheck_with(
     acct: AccountConfig,
     buckets: Vec<pill_router_core::quota::QuotaBucket>,
 ) -> Option<DateTime<Utc>> {
+    recheck_after(acct, buckets, |_, _| {})
+}
+
+/// [`recheck_with`], with `refusal` run on the account at 02:00, after the
+/// poll and before the evaluation that finds the seat broken.
+fn recheck_after(
+    acct: AccountConfig,
+    buckets: Vec<pill_router_core::quota::QuotaBucket>,
+    refusal: impl FnOnce(&Fx, &str),
+) -> Option<DateTime<Utc>> {
     use pill_router_core::quota::AccountQuota;
     let id = acct.id.clone();
     let provider = acct.provider;
@@ -1661,6 +1671,8 @@ fn recheck_with(
     let mut q = AccountQuota::new(&id, provider, at("02:00"));
     q.buckets = buckets;
     fx.pool.quotas().upsert(q);
+    fx.clock.set(at("02:00"));
+    refusal(&fx, &id);
     fx.evaluate(at("02:00"));
     let rec = fx.db.account_health(&id).unwrap().unwrap();
     assert_eq!(
@@ -1752,6 +1764,103 @@ fn a_family_the_plan_excludes_never_holds_back_the_recheck() {
     for (name, buckets, want) in cases {
         assert_eq!(recheck_with(ws("ws-m"), buckets), Some(at(want)), "{name}");
     }
+    // The marker counts by what it is, not by the account's plan: polls put
+    // it on other plans too.
+    let ultra = account("ag-m", SubscriptionProvider::Antigravity, "g1-ultra-tier");
+    assert_eq!(
+        recheck_with(ultra, vec![five(100.0, Some("03:00")), marker()]),
+        Some(at("03:00"))
+    );
+}
+
+#[test]
+fn a_refusal_moves_the_recheck_only_to_a_reset_the_provider_named() {
+    use pill_router_core::quota::{BucketKey, BucketKind, QuotaBucket, plan_not_included_marker};
+    use pill_router_core::routing::LockKind;
+    let five = |reset: Option<&str>| {
+        QuotaBucket::new(
+            BucketKey::scoped(BucketKind::FamilyFiveHour, "gemini"),
+            0.0,
+            reset.map(at),
+        )
+    };
+    let marker = || plan_not_included_marker("claude_gpt");
+    let ultra = || account("ag-r", SubscriptionProvider::Antigravity, "g1-ultra-tier");
+    // As the router answers a quota refusal: a hard lock until `lock_end`,
+    // and the window spent until the reset the refusal named, if any.
+    let refused = |named: Option<&'static str>, lock_end: &'static str| {
+        move |fx: &Fx, id: &str| {
+            fx.pool.observe_rejection(
+                &format!("acct:{id}"),
+                LockKind::Hard,
+                None,
+                Some(at(lock_end)),
+                "QUOTA_EXHAUSTED",
+            );
+            let key = fx.pool.quotas().mark_model_exhausted(
+                id,
+                "gemini-3-flash",
+                at("02:00"),
+                named.map(at),
+                Some(at(lock_end)),
+            );
+            assert_eq!(key, Some(five(None).key));
+        }
+    };
+
+    let cases = [
+        (
+            "an idle window, no reset named: the backoff, not the lock's end",
+            ws("ws-r"),
+            vec![five(None), marker()],
+            refused(None, "03:00"),
+            "07:00",
+        ),
+        (
+            "a longer retry hint: the same",
+            ws("ws-r"),
+            vec![five(None), marker()],
+            refused(None, "05:30"),
+            "07:00",
+        ),
+        (
+            "an idle window, a reset named: that reset",
+            ws("ws-r"),
+            vec![five(None), marker()],
+            refused(Some("04:00"), "04:00"),
+            "04:00",
+        ),
+        (
+            "a window the poll dated, no reset named: the poll's reset",
+            ws("ws-r"),
+            vec![five(Some("04:30")), marker()],
+            refused(None, "03:00"),
+            "04:30",
+        ),
+        (
+            "no marker, no reset named: the backoff",
+            ultra(),
+            vec![five(None)],
+            refused(None, "03:00"),
+            "07:00",
+        ),
+        (
+            "no marker, a reset named: that reset",
+            ultra(),
+            vec![five(None)],
+            refused(Some("04:00"), "04:00"),
+            "04:00",
+        ),
+    ];
+    // Every wrong case is listed, not only the first.
+    let wrong: Vec<_> = cases
+        .into_iter()
+        .filter_map(|(name, acct, buckets, refusal, want)| {
+            let got = recheck_after(acct, buckets, refusal);
+            (got != Some(at(want))).then_some((name, got))
+        })
+        .collect();
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 #[tokio::test]

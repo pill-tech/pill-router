@@ -2204,6 +2204,33 @@ fn team_poll(five_hour: f64, seven_day: f64) -> pill_router_acp::PollResult {
     }
 }
 
+#[tokio::test]
+async fn a_poll_replaces_a_reset_the_router_guessed() {
+    use pill_router_acp::pollers::apply_poll_result;
+    let (e, _) = setup().await;
+    let a = account("ag1", SubscriptionProvider::Antigravity);
+    let mut idle = team_poll(0.0, 40.0);
+    idle.buckets[0].resets_at = None;
+    apply_poll_result(&e.pool, &e.db, &a, &idle).unwrap();
+    let five = || e.pool.quotas().get("ag1").unwrap().buckets[0].clone();
+    let now = e.pool.now();
+    let guess = now + chrono::Duration::hours(1);
+    e.pool
+        .quotas()
+        .mark_model_exhausted("ag1", "gemini-3-flash", now, None, Some(guess));
+    assert_eq!(
+        (five().resets_at, five().reset_guessed),
+        (Some(guess), true)
+    );
+    // Never stored: the database keeps what the poll read.
+    assert_eq!(e.db.load_buckets("ag1").unwrap()[0].resets_at, None);
+
+    let read = team_poll(20.0, 40.0);
+    apply_poll_result(&e.pool, &e.db, &a, &read).unwrap();
+    assert_eq!(five(), read.buckets[0]);
+    assert!(!five().reset_guessed);
+}
+
 /// The wait a plan exclusion puts on a heal: 5 hours, spelled out here so a
 /// change to the constant is noticed.
 const TEAM_WAIT: chrono::Duration = chrono::Duration::hours(5);

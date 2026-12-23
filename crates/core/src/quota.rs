@@ -381,6 +381,14 @@ pub struct QuotaBucket {
     /// and nothing that learns from quota readings reads it.
     #[serde(default, skip_serializing_if = "is_false")]
     pub estimated: bool,
+    /// `resets_at` is the router's own guess, not the provider's: a refusal
+    /// named no reset, so the window was marked spent until the router tries
+    /// again ([`QuotaGraph::mark_model_exhausted`],
+    /// [`QuotaGraph::mark_scoped_weekly_exhausted`]). True exactly while
+    /// `resets_at` holds the guess: whatever writes a provider's reset there
+    /// clears it. Live state only, never serialized or stored.
+    #[serde(skip)]
+    pub reset_guessed: bool,
 }
 
 fn default_true() -> bool {
@@ -402,7 +410,31 @@ impl QuotaBucket {
             eligible: true,
             ineligible_reason: None,
             estimated: false,
+            reset_guessed: false,
         }
+    }
+
+    /// Mark the window spent after a refusal at `now` that named the reset
+    /// `named`, if any. A future reset already here is only ever moved later;
+    /// with neither, `guess` (the router's own) stands in and is flagged
+    /// [`Self::reset_guessed`]. Past timestamps are ignored.
+    fn mark_spent(
+        &mut self,
+        now: DateTime<Utc>,
+        named: Option<DateTime<Utc>>,
+        guess: Option<DateTime<Utc>>,
+    ) {
+        let future = |t: Option<DateTime<Utc>>| t.filter(|r| *r > now);
+        self.used_pct = 100.0;
+        (self.resets_at, self.reset_guessed) = match (future(self.resets_at), future(named)) {
+            (Some(known), Some(named)) if known > named => (Some(known), self.reset_guessed),
+            (_, Some(named)) => (Some(named), false),
+            (Some(known), None) => (Some(known), self.reset_guessed),
+            (None, None) => {
+                let guess = future(guess);
+                (guess, guess.is_some())
+            }
+        };
     }
 
     /// Usage as of `now`: a window whose reset has passed counts as fresh.
@@ -1212,6 +1244,7 @@ impl QuotaGraph {
                     b.used_pct = 100.0;
                     if resets_at.is_some() {
                         b.resets_at = resets_at;
+                        b.reset_guessed = false;
                     }
                 }
                 None => q
@@ -1229,8 +1262,10 @@ impl QuotaGraph {
     /// and then to any bucket the model draws from. A future reset already on
     /// the bucket is never moved earlier: `resets_at` may only extend it, and
     /// without a future reset the bucket takes `resets_at`, else
-    /// `fallback_until`. Past timestamps are ignored. Accounts the graph has
-    /// not polled (or with no bucket for `model`) are left alone.
+    /// `fallback_until`. `resets_at` is a reset the provider named;
+    /// `fallback_until` is the router's own guess and is flagged as one
+    /// ([`QuotaBucket::reset_guessed`]). Past timestamps are ignored. Accounts
+    /// the graph has not polled (or with no bucket for `model`) are left alone.
     pub fn mark_model_exhausted(
         &self,
         account_id: &str,
@@ -1260,14 +1295,8 @@ impl QuotaGraph {
             .or_else(|| keys.iter().find(|k| primary(k, !wants_weekly)))
             .or_else(|| keys.first())?
             .clone();
-        let b = q.bucket_mut(&chosen)?;
-        b.used_pct = 100.0;
-        let existing_future = b.resets_at.filter(|r| *r > now);
-        b.resets_at = match (existing_future, resets_at) {
-            (Some(existing), Some(r)) => Some(existing.max(r)),
-            (Some(existing), None) => Some(existing),
-            (None, r) => r.or(fallback_until),
-        };
+        q.bucket_mut(&chosen)?
+            .mark_spent(now, resets_at, fallback_until);
         q.updated_at = now;
         Some(chosen)
     }
@@ -1343,7 +1372,8 @@ impl QuotaGraph {
     /// updates an existing `Fable` bucket instead of adding a second one.
     ///
     /// A known future reset is kept unless `named_reset` is later; with
-    /// neither, the scope is retried in an hour. Past timestamps are ignored.
+    /// neither, the scope is retried in an hour, a guess flagged as one
+    /// ([`QuotaBucket::reset_guessed`]). Past timestamps are ignored.
     pub fn mark_scoped_weekly_exhausted(
         &self,
         account_id: &str,
@@ -1356,7 +1386,6 @@ impl QuotaGraph {
         let q = g
             .entry(account_id.to_string())
             .or_insert_with(|| AccountQuota::new(account_id, provider, now));
-        let named = named_reset.filter(|r| *r > now);
         // An existing bucket for the scope in any casing is updated in place.
         let existing = q.buckets.iter().position(|b| {
             b.key.kind == BucketKind::ScopedWeekly
@@ -1370,13 +1399,7 @@ impl QuotaGraph {
             q.buckets.push(QuotaBucket::new(k, 0.0, None));
             q.buckets.len() - 1
         });
-        let b = &mut q.buckets[i];
-        b.used_pct = 100.0;
-        let known = b.resets_at.filter(|r| *r > now);
-        b.resets_at = match (known, named) {
-            (Some(x), Some(y)) => Some(x.max(y)),
-            (x, y) => x.or(y).or(Some(now + Duration::hours(1))),
-        };
+        q.buckets[i].mark_spent(now, named_reset, Some(now + Duration::hours(1)));
         q.updated_at = now;
     }
 }
@@ -2651,6 +2674,109 @@ mod tests {
             bucket(&g, BucketKind::FamilyFiveHour, "gemini").used_pct,
             40.0
         );
+    }
+
+    #[test]
+    fn a_reset_is_flagged_as_guessed_exactly_while_it_is_the_routers_own() {
+        let five = |g: &QuotaGraph| {
+            let b = bucket(g, BucketKind::FamilyFiveHour, "gemini");
+            (b.resets_at, b.reset_guessed)
+        };
+        let mins = |m: i64| Some(now() + Duration::minutes(m));
+        let mark = |g: &QuotaGraph, named, fallback| {
+            g.mark_model_exhausted("ag", "gemini-4-neon", now(), named, fallback)
+                .unwrap();
+        };
+        let idle = || ag_graph(&[(BucketKind::FamilyFiveHour, "gemini", 0.0, None)]);
+
+        // No reset known or named: the fallback, flagged; kept by another
+        // refusal that names none, or an earlier reset than the guess.
+        let g = idle();
+        mark(&g, None, mins(60));
+        assert_eq!(five(&g), (mins(60), true));
+        mark(&g, None, mins(90));
+        assert_eq!(five(&g), (mins(60), true));
+        mark(&g, mins(30), mins(30));
+        assert_eq!(five(&g), (mins(60), true), "the later guess is kept");
+        // A later named reset replaces the guess, and stays the provider's.
+        mark(&g, mins(120), mins(120));
+        assert_eq!(five(&g), (mins(120), false));
+        mark(&g, None, mins(180));
+        assert_eq!(five(&g), (mins(120), false));
+
+        // A named reset equal to the guess is the provider's.
+        let g = idle();
+        mark(&g, None, mins(60));
+        mark(&g, mins(60), mins(60));
+        assert_eq!(five(&g), (mins(60), false));
+
+        // Named at once, or already dated by a poll: never a guess.
+        let g = idle();
+        mark(&g, mins(45), mins(45));
+        assert_eq!(five(&g), (mins(45), false));
+        let g = ag_graph(&[(BucketKind::FamilyFiveHour, "gemini", 40.0, mins(45))]);
+        mark(&g, None, mins(60));
+        assert_eq!(five(&g), (mins(45), false));
+
+        // Nothing to write: no reset, so no guess either.
+        let g = idle();
+        mark(&g, None, None);
+        assert_eq!(five(&g), (None, false));
+
+        // Marking a bucket until a reset replaces a guess; without one the
+        // guess stays.
+        let g = idle();
+        mark(&g, None, mins(60));
+        let key = BucketKey::scoped(BucketKind::FamilyFiveHour, "gemini");
+        g.mark_exhausted("ag", &key, None);
+        assert_eq!(five(&g), (mins(60), true));
+        g.mark_exhausted("ag", &key, mins(20));
+        assert_eq!(five(&g), (mins(20), false));
+
+        // Once a guess has passed, the next refusal decides again.
+        let g = idle();
+        mark(&g, None, mins(60));
+        let later = now() + Duration::hours(2);
+        g.mark_model_exhausted("ag", "gemini-4-neon", later, mins(150), mins(180));
+        assert_eq!(five(&g), (mins(150), false));
+    }
+
+    #[test]
+    fn a_scoped_weekly_default_is_flagged_as_guessed() {
+        let g = QuotaGraph::new();
+        let mark = |named| {
+            g.mark_scoped_weekly_exhausted(
+                "c",
+                SubscriptionProvider::ClaudeCode,
+                "fable",
+                now(),
+                named,
+            );
+            let b = g.get("c").unwrap().buckets[0].clone();
+            (b.resets_at, b.reset_guessed)
+        };
+        let hour = Some(now() + Duration::hours(1));
+        let days = Some(now() + Duration::days(2));
+        assert_eq!(mark(None), (hour, true));
+        assert_eq!(mark(Some(now() + Duration::minutes(5))), (hour, true));
+        assert_eq!(mark(days), (days, false));
+        assert_eq!(mark(None), (days, false));
+    }
+
+    #[test]
+    fn a_guessed_reset_never_leaves_the_live_graph() {
+        let mut b = QuotaBucket::new(
+            BucketKey::scoped(BucketKind::FamilyFiveHour, "gemini"),
+            100.0,
+            Some(now()),
+        );
+        let plain = serde_json::to_value(&b).unwrap();
+        b.reset_guessed = true;
+        let guessed = serde_json::to_value(&b).unwrap();
+        assert_eq!(guessed, plain);
+        assert!(!guessed.to_string().contains("guess"), "{guessed}");
+        let back: QuotaBucket = serde_json::from_value(guessed).unwrap();
+        assert!(!back.reset_guessed);
     }
 
     fn uw(used: f64, reset_s: i64, length_min: Option<f64>) -> Option<UsageWindow> {

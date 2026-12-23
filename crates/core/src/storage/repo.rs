@@ -839,6 +839,8 @@ impl Database {
                     ineligible_reason: reason,
                     // Estimates never enter the quota graph, so never storage.
                     estimated: false,
+                    // Only polls are stored, never the router's guesses.
+                    reset_guessed: false,
                 })
             })
             .collect()

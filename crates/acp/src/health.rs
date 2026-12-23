@@ -332,11 +332,13 @@ impl HealthMonitor {
 
     /// `due`, or the account's provider-dated quota reset when that comes
     /// first: the latest reset among the windows that block it (spent or
-    /// ineligible), as the provider's own poll dated them. A family the plan
-    /// excludes ([`is_plan_not_included`]) never resets and blocks nothing the
-    /// account could serve, so its marker is no blocking window. A blocking
-    /// window with no reset, and the router's own locks (a default one-hour
-    /// lock carries no provider date), never move the re-check.
+    /// ineligible), as the provider dated them (a poll, response headers or
+    /// a refusal that names one). A family the plan excludes
+    /// ([`is_plan_not_included`]) never resets and blocks nothing the account
+    /// could serve, so its marker is no blocking window. A blocking window
+    /// without a provider reset ahead (none known, or only the router's own
+    /// guess, `reset_guessed`) keeps `due`, and the router's own locks never
+    /// move the re-check.
     fn due_or_reset(
         &self,
         account_id: &str,
@@ -352,7 +354,7 @@ impl HealthMonitor {
                     .iter()
                     .filter(|b| !is_plan_not_included(b))
                     .filter(|b| !b.eligible || b.used_pct >= 100.0)
-                    .map(|b| b.resets_at.filter(|t| *t > now))
+                    .map(|b| b.resets_at.filter(|t| *t > now && !b.reset_guessed))
                     .collect()
             })
             .unwrap_or_default();
