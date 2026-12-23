@@ -3938,11 +3938,15 @@ impl AntigravityPoller {
                     workspace,
                     chrono::Utc::now(),
                 );
-                // Windows kept exactly as stored were not read by this probe.
+                // Windows kept exactly as stored were not read by this
+                // probe, and neither was any Gemini window of a Workspace
+                // plan (a stored `gemini_argon` one may now read `gemini`).
                 r.carried = r
                     .buckets
                     .iter()
-                    .filter(|b| prior.contains(b))
+                    .filter(|b| {
+                        prior.contains(b) || (workspace && is_gemini_family(b.key.scope.as_deref()))
+                    })
                     .map(|b| b.key.to_string())
                     .collect();
             }

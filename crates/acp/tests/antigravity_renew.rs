@@ -2939,6 +2939,59 @@ async fn a_workspace_outage_keeps_stored_windows_never_the_probes() {
     );
 }
 
+/// A stored flagship window whose `gemini` sibling has reset comes back as
+/// `gemini` while Cloud Code is down. It is still a stored window, not one
+/// this poll read, so it never lifts a quota lock.
+#[tokio::test]
+async fn a_workspace_outage_marks_a_renamed_stored_window_as_carried() {
+    use pill_router_acp::pollers::{PLAN_EXCLUDED_HEAL_WAIT_SECS, apply_poll_result_at};
+    use pill_router_core::quota::{QuotaBucket, plan_not_included_marker};
+    use pill_router_core::routing::LockKind;
+    let (e, p, daily, prod, _) = workspace_with_stored_windows().await;
+    e.db.save_buckets(
+        "ag1",
+        &[
+            QuotaBucket::new(
+                "family_five_hour:gemini_argon".parse().unwrap(),
+                40.0,
+                Some(chrono::Utc::now() + chrono::Duration::days(2)),
+            ),
+            plan_not_included_marker("claude_gpt"),
+        ],
+    )
+    .unwrap();
+    // The probe reads Gemini too; on a Workspace plan it never counts.
+    use_probe_log(&e, QUOTA_LOG, &[]);
+    let down = json!({"error": {"message": "backend"}});
+    for cc in [&daily, &prod] {
+        cc.reply(LOAD_PATH, 503, down.clone());
+        cc.reply(SUMMARY_PATH, 503, down.clone());
+        cc.reply(USER_QUOTA_PATH, 503, down.clone());
+    }
+    let r = p.poll(&account(&e), Some(&vault(&e))).await.unwrap();
+    assert_eq!(
+        bucket_keys(&r),
+        vec!["family_five_hour:gemini", "family_seven_day:claude_gpt"],
+        "{r:?}"
+    );
+    assert!((used(&r, "family_five_hour:gemini") - 40.0).abs() < 1e-9);
+    assert!(
+        r.carried.contains(&"family_five_hour:gemini".to_string()),
+        "{r:?}"
+    );
+    let rejected_at = e.pool.now();
+    e.pool.locks().observe_rejection(
+        "acct:ag1",
+        LockKind::Hard,
+        rejected_at,
+        rejected_at + chrono::Duration::days(7),
+        "grant:quota_exhausted",
+    );
+    let after = Some(rejected_at + chrono::Duration::seconds(PLAN_EXCLUDED_HEAL_WAIT_SECS + 60));
+    apply_poll_result_at(&e.pool, &e.db, &account(&e), &r, after).unwrap();
+    assert!(e.pool.locks().get("acct:ag1", e.pool.now()).is_some());
+}
+
 /// A weekly Gemini window an older router stored for a Workspace account
 /// (the free-tier Starter Quota at 0%) never comes back when the per-model
 /// read fails: the poll stays unmetered.
