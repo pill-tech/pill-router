@@ -428,6 +428,18 @@ async fn a_passive_poll_after_the_restart_counts_the_account_as_unmetered() {
     assert!(a["updated_at"].is_string(), "{a}");
 }
 
+/// A pass that waited over a minute for its turn still dates the reset by
+/// the ledger, so a poll from just before it lifts nothing.
+#[tokio::test]
+async fn a_pass_that_lags_a_minute_does_not_date_the_reset_early() {
+    let dir = tempfile::tempdir().unwrap();
+    let ended = ago(30);
+    let before = ended - Duration::seconds(1);
+    let s = restarted_after_a_reset(dir.path(), REDEEMED, before, ended);
+    assert_eq!(due_at(&s, ago(61)).await, [""; 0]);
+    assert!(held(&s));
+}
+
 /// An account restored for its flags alone: out of routing, never polled,
 /// and no release of its hold.
 #[tokio::test]

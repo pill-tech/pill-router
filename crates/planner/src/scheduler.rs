@@ -121,8 +121,15 @@ fn awaiting(
         .collect()
 }
 
-/// The longest a pass may lag behind the `now` it was started with.
-const PASS_LAG_MAX_SECS: i64 = 60;
+/// The longest a pass may lag behind the `now` it was started with: 10
+/// minutes. A pass takes `now` first and then waits its turn behind another
+/// pass or a manual reset. One reset takes up to about 4 minutes when the
+/// provider hangs (a grant check, two token renewals, an organization lookup,
+/// two 60 s tries), and a pass may spend one per pool. Too low, and a reset
+/// is dated early; too high costs nothing in production, where both clocks
+/// are the same. Only a test that plans at a fixed time needs an offset: keep
+/// that time further than this from the wall clock.
+const PASS_LAG_MAX_SECS: i64 = 10 * 60;
 
 /// `now`, a pass's clock, minus the wall clock the ledger keeps: zero in
 /// production, where both are the same clock and `now` was only read a

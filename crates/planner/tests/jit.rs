@@ -1032,6 +1032,24 @@ async fn o1_a_poll_stored_during_a_slow_unclear_call_does_not_release_the_hold()
     assert_eq!(run.redemptions[0].grant_id, gid("b"));
 }
 
+/// A pass that waited behind a redeem that timed out starts over a minute
+/// late. The reset spent after it still counts from when it ended.
+#[tokio::test]
+async fn o1_a_pass_over_a_minute_late_does_not_date_the_reset_early() {
+    let (sched, _, _) = scheduler(all_blocked());
+    let mut i = all_blocked();
+    let (a, g) = (i.accounts[0].clone(), i.grants[0].clone());
+    sched.apply_holds(&mut i, Utc::now() - Duration::seconds(61));
+    let r = sched.redeem_exclusive(&a, &g, "manual").await.unwrap();
+    let ms = Duration::milliseconds(1);
+    for (at, held) in [(r.updated_at - ms, true), (r.updated_at + ms, false)] {
+        let mut i = polled(all_blocked(), at);
+        sched.apply_holds(&mut i, Utc::now());
+        let waits = i.awaiting_recheck.contains_key("a");
+        assert_eq!(waits, held, "{}", at - r.updated_at);
+    }
+}
+
 #[tokio::test]
 async fn o2_a_manual_spend_after_a_pass_holds_its_pools_at_once() {
     // A pass while `c` still serves: nothing to do.
