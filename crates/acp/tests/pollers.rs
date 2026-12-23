@@ -2180,6 +2180,252 @@ async fn a_second_quota_rejection_restarts_the_settle_window() {
     assert!(e.pool.locks().get("acct:ag1", e.pool.now()).is_none());
 }
 
+/// A clean active poll of a Workspace Team seat: `gemini` at the given shares
+/// used of its 5h window and its week, both running, and the marker of the
+/// third-party family the plan excludes.
+fn team_poll(five_hour: f64, seven_day: f64) -> pill_router_acp::PollResult {
+    use pill_router_core::quota::{BucketKey, QuotaBucket, plan_not_included_marker};
+    let now = chrono::Utc::now();
+    pill_router_acp::PollResult {
+        buckets: vec![
+            QuotaBucket::new(
+                BucketKey::scoped(BucketKind::FamilyFiveHour, "gemini"),
+                five_hour,
+                Some(now + chrono::Duration::hours(4)),
+            ),
+            QuotaBucket::new(
+                BucketKey::scoped(BucketKind::FamilySevenDay, "gemini"),
+                seven_day,
+                Some(now + chrono::Duration::days(3)),
+            ),
+            plan_not_included_marker("claude_gpt"),
+        ],
+        ..Default::default()
+    }
+}
+
+/// The wait a plan exclusion puts on a heal: 5 hours, spelled out here so a
+/// change to the constant is noticed.
+const TEAM_WAIT: chrono::Duration = chrono::Duration::hours(5);
+const MS: chrono::Duration = chrono::Duration::milliseconds(1);
+
+/// Every account-wide quota lock a healthy poll may lift.
+const QUOTA_LOCK_REASONS: [&str; 3] = [
+    "grant:quota_exhausted",
+    "grant:quota_exhausted: Usage Limit Reached. Resets in 7d",
+    "harness quota exhausted",
+];
+
+#[tokio::test]
+async fn a_team_seat_quota_lock_clears_five_hours_after_its_rejection() {
+    use pill_router_acp::pollers::apply_poll_result_at;
+    for reason in QUOTA_LOCK_REASONS {
+        let (e, _) = setup().await;
+        let a = account("ag1", SubscriptionProvider::Antigravity);
+        let locked_at = hard_lock(&e, "ag1", reason);
+        let r = team_poll(20.0, 40.0);
+        for early in [
+            chrono::Duration::seconds(61),
+            chrono::Duration::hours(1),
+            TEAM_WAIT - MS,
+        ] {
+            apply_poll_result_at(&e.pool, &e.db, &a, &r, Some(locked_at + early)).unwrap();
+            assert!(
+                e.pool.locks().get("acct:ag1", e.pool.now()).is_some(),
+                "{reason}: kept {early} after the lock"
+            );
+        }
+        apply_poll_result_at(&e.pool, &e.db, &a, &r, Some(locked_at + TEAM_WAIT)).unwrap();
+        assert!(
+            e.pool.locks().get("acct:ag1", e.pool.now()).is_none(),
+            "{reason}: cleared after 5h"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_second_rejection_restarts_a_team_seats_five_hours() {
+    use pill_router_acp::pollers::apply_poll_result_at;
+    use pill_router_core::routing::LockKind;
+    let (e, _) = setup().await;
+    let a = account("ag1", SubscriptionProvider::Antigravity);
+    let locked_at = hard_lock(&e, "ag1", "grant:quota_exhausted");
+    let until = e.pool.locks().get("acct:ag1", e.pool.now()).unwrap().until;
+    let again = locked_at + chrono::Duration::hours(2);
+    e.pool.locks().observe_rejection(
+        "acct:ag1",
+        LockKind::Hard,
+        again,
+        until,
+        "grant:quota_exhausted",
+    );
+    let r = team_poll(20.0, 40.0);
+    for early in [locked_at + TEAM_WAIT, again + TEAM_WAIT - MS] {
+        apply_poll_result_at(&e.pool, &e.db, &a, &r, Some(early)).unwrap();
+        assert!(e.pool.locks().get("acct:ag1", e.pool.now()).is_some());
+    }
+    apply_poll_result_at(&e.pool, &e.db, &a, &r, Some(again + TEAM_WAIT)).unwrap();
+    assert!(e.pool.locks().get("acct:ag1", e.pool.now()).is_none());
+}
+
+#[tokio::test]
+async fn a_team_seat_without_fresh_gemini_headroom_keeps_its_quota_lock() {
+    use pill_router_acp::pollers::apply_poll_result_at;
+    use pill_router_core::quota::{BucketKey, QuotaBucket, plan_not_included_marker};
+    let gemini_five = "family_five_hour:gemini".to_string();
+    let gemini_week = "family_seven_day:gemini".to_string();
+    let marker = "family_seven_day:claude_gpt".to_string();
+    let carrying = |keys: &[&String]| pill_router_acp::PollResult {
+        carried: keys.iter().map(|k| k.to_string()).collect(),
+        ..team_poll(20.0, 40.0)
+    };
+    let with_buckets = |buckets| pill_router_acp::PollResult {
+        buckets,
+        ..Default::default()
+    };
+    let unstarted_week = QuotaBucket::new(
+        BucketKey::scoped(BucketKind::FamilySevenDay, "gemini"),
+        0.0,
+        Some(chrono::Utc::now() + chrono::Duration::days(7)),
+    );
+    // An ineligible third-party window that is no plan exclusion, alone and
+    // next to a marker of another key.
+    let mut blocked = QuotaBucket::new(
+        BucketKey::scoped(BucketKind::FamilySevenDay, "claude_gpt"),
+        10.0,
+        None,
+    );
+    blocked.eligible = false;
+    blocked.ineligible_reason = Some("VALIDATION_REQUIRED".into());
+    let mut blocked_no_marker = team_poll(20.0, 40.0);
+    blocked_no_marker.buckets[2] = blocked.clone();
+    let mut blocked_and_marker = team_poll(20.0, 40.0);
+    blocked.key = BucketKey::scoped(BucketKind::FamilyFiveHour, "claude_gpt");
+    blocked_and_marker.buckets.push(blocked);
+    let kept = [
+        ("a spent 5h window", team_poll(100.0, 40.0)),
+        ("a 5h window at 98%", team_poll(98.0, 40.0)),
+        ("a spent week", team_poll(20.0, 100.0)),
+        (
+            "the marker alone",
+            with_buckets(vec![plan_not_included_marker("claude_gpt")]),
+        ),
+        (
+            "an unstarted weekly-only Gemini window",
+            with_buckets(vec![unstarted_week, plan_not_included_marker("claude_gpt")]),
+        ),
+        (
+            "carried Gemini windows",
+            carrying(&[&gemini_five, &gemini_week, &marker]),
+        ),
+        ("a carried 5h window", carrying(&[&gemini_five])),
+        ("a carried week", carrying(&[&gemini_week])),
+        ("a blocked claude_gpt window", blocked_no_marker),
+        (
+            "a blocked claude_gpt window and a marker",
+            blocked_and_marker,
+        ),
+    ];
+    for reason in QUOTA_LOCK_REASONS {
+        let (e, _) = setup().await;
+        let a = account("ag1", SubscriptionProvider::Antigravity);
+        let after = Some(hard_lock(&e, "ag1", reason) + TEAM_WAIT * 2);
+        for (what, r) in &kept {
+            apply_poll_result_at(&e.pool, &e.db, &a, r, after).unwrap();
+            assert!(
+                e.pool.locks().get("acct:ag1", e.pool.now()).is_some(),
+                "{reason}: {what} must keep the lock"
+            );
+        }
+        // The same windows read by this poll clear it; a carried marker is
+        // no obstacle.
+        apply_poll_result_at(&e.pool, &e.db, &a, &carrying(&[&marker]), after).unwrap();
+        assert!(
+            e.pool.locks().get("acct:ag1", e.pool.now()).is_none(),
+            "{reason}: fresh windows clear it"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_poll_without_a_plan_exclusion_keeps_the_short_settle_window() {
+    use pill_router_acp::pollers::apply_poll_result_at;
+    for (reason, settle) in [
+        ("grant:quota_exhausted", 60),
+        ("harness quota exhausted", 0),
+    ] {
+        let settle = chrono::Duration::seconds(settle);
+        let (e, _) = setup().await;
+        let a = account("ag1", SubscriptionProvider::Antigravity);
+        let locked_at = hard_lock(&e, "ag1", reason);
+        // Without a marker, windows kept from an earlier poll count as ever.
+        let mut r = antigravity_poll(20.0, 5.0);
+        r.carried = r.buckets.iter().map(|b| b.key.to_string()).collect();
+        apply_poll_result_at(&e.pool, &e.db, &a, &r, Some(locked_at + settle - MS)).unwrap();
+        assert!(
+            e.pool.locks().get("acct:ag1", e.pool.now()).is_some(),
+            "{reason}"
+        );
+        apply_poll_result_at(&e.pool, &e.db, &a, &r, Some(locked_at + settle)).unwrap();
+        assert!(
+            e.pool.locks().get("acct:ag1", e.pool.now()).is_none(),
+            "{reason}"
+        );
+    }
+}
+
+/// A lock put back from the lease ledger after a restart keeps the time of
+/// its rejection, so the restart neither shortens nor restarts the wait.
+#[tokio::test]
+async fn a_team_seat_lock_restored_after_a_restart_heals_on_the_same_schedule() {
+    use pill_router_acp::pollers::apply_poll_result_at;
+    use pill_router_core::ManualClock;
+    use pill_router_core::routing::{LockKind, ModelPoolRouter, QuotaLock};
+    use pill_router_core::usage_study::LedgerLockRecorder;
+    let (e, _) = setup().await;
+    let a = account("ag1", SubscriptionProvider::Antigravity);
+    let rejected_at = chrono::DateTime::from_timestamp(chrono::Utc::now().timestamp(), 0).unwrap();
+    let clock = ManualClock::new(rejected_at);
+    let shared: pill_router_core::SharedClock = Arc::new(clock.clone());
+    let before = ModelPoolRouter::new(shared.clone());
+    before
+        .locks()
+        .add_observer(Arc::new(LedgerLockRecorder::new(
+            e.db.clone(),
+            shared.clone(),
+        )));
+    before.locks().observe_rejection(
+        "acct:ag1",
+        LockKind::Hard,
+        rejected_at,
+        rejected_at + chrono::Duration::days(7),
+        "grant:quota_exhausted",
+    );
+    drop(before);
+
+    clock.advance(chrono::Duration::hours(3));
+    let pool = ModelPoolRouter::new(shared.clone());
+    for l in e.db.running_hard_locks(pool.now()).unwrap() {
+        let lock = QuotaLock {
+            kind: LockKind::Hard,
+            rejected_at: l.rejected_at,
+            until: l.until,
+            reason: l.reason,
+        };
+        let target = format!("acct:{}", l.account_id);
+        assert!(pool.locks().restore(&target, lock, pool.now()));
+    }
+    let held = || pool.locks().get("acct:ag1", pool.now());
+    assert_eq!(held().expect("restored").rejected_at, rejected_at);
+    clock.advance(chrono::Duration::hours(2) - MS);
+    let r = team_poll(20.0, 40.0);
+    apply_poll_result_at(&pool, &e.db, &a, &r, Some(pool.now())).unwrap();
+    assert!(held().is_some());
+    clock.advance(MS);
+    apply_poll_result_at(&pool, &e.db, &a, &r, Some(pool.now())).unwrap();
+    assert!(held().is_none());
+}
+
 #[tokio::test]
 async fn poller_loop_clears_a_stale_quota_lock_once_the_poll_shows_headroom() {
     let (e, _) = setup().await;

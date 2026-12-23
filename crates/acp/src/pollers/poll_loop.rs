@@ -10,7 +10,7 @@ use pill_router_core::ClientFamily;
 use pill_router_core::config::AccountConfig;
 use pill_router_core::events::note_signin_transition;
 use pill_router_core::grants::BankedGrant;
-use pill_router_core::quota::{AccountQuota, BucketKind, QuotaBucket};
+use pill_router_core::quota::{AccountQuota, BucketKind, QuotaBucket, is_plan_not_included};
 use pill_router_core::routing::{LockKind, ModelPoolRouter, account_key};
 use pill_router_core::usage::{ErrorEvent, ErrorProvenance};
 use pill_router_core::usage_study::{QuotaSample, QuotaSource};
@@ -92,8 +92,20 @@ pub const LOCK_REASON_GRANT_QUOTA_EXHAUSTED: &str = "grant:quota_exhausted";
 /// moves it forward and restarts the wait) a poll must have been sent before
 /// it may clear the lock. The quota summary can lag a fresh, genuine
 /// exhaustion by a few seconds; the next regular poll still heals a stale
-/// lock.
+/// lock. A poll that carries a plan exclusion waits the longer
+/// [`PLAN_EXCLUDED_HEAL_WAIT_SECS`] instead.
 pub const GRANT_QUOTA_SETTLE_SECS: i64 = 60;
+
+/// How long after an account-wide quota lock's latest rejection (its
+/// `rejected_at`) a poll carrying a plan exclusion
+/// ([`is_plan_not_included`], a Google Workspace plan's third-party models)
+/// must have been sent before it may clear the lock, whatever the quota
+/// lock's reason: one 5h window. The Gemini windows Google reports for such
+/// a plan are not proven to match the limit its requests hit, so an account
+/// refused while its windows still show headroom would otherwise be freed
+/// and refused again on every poll. This caps it at one failed try per
+/// account per 5h.
+pub const PLAN_EXCLUDED_HEAL_WAIT_SECS: i64 = 5 * 60 * 60;
 
 /// Whether `reason` is a [`LOCK_REASON_GRANT_QUOTA_EXHAUSTED`] lock reason:
 /// exactly the reason, or the reason followed by `": <detail>"`.
@@ -131,6 +143,16 @@ pub fn apply_poll_result(
 /// broker [`LOCK_REASON_GRANT_QUOTA_EXHAUSTED`] lock clears only when its
 /// latest rejection was at least [`GRANT_QUOTA_SETTLE_SECS`] before
 /// `poll_started_at`.
+///
+/// The marker of a family the account's plan excludes
+/// ([`is_plan_not_included`], on every Google Workspace poll) is not a
+/// window that ran out, so it never keeps a lock by itself. A poll carrying
+/// one is held to more: any quota lock's latest rejection must be at least
+/// [`PLAN_EXCLUDED_HEAL_WAIT_SECS`] before `poll_started_at`, and its Gemini
+/// windows must have been read by this poll (one listed in
+/// [`PollResult::carried`] may predate the limit) and not be a week nobody
+/// has started.
+///
 /// Scoped buckets the poll reports exhausted keep their models off the
 /// account on their own. A lock installed after the poll was sent, a
 /// transient lock (and its streak), a missing-project lock and every other
@@ -250,7 +272,7 @@ pub fn apply_poll_result_at(
         if let Some(started) =
             poll_started_at.filter(|_| !validation_required && r.problem.is_none())
         {
-            clear_stale_quota_lock(pool, account, &r.buckets, started, now);
+            clear_stale_quota_lock(pool, account, r, started, now);
         }
     }
     db.ensure_account(&account.id, account.provider, &account.label)?;
@@ -343,12 +365,14 @@ fn store_plan_details(db: &Database, account_id: &str, d: &super::PlanDetails) {
 /// (after the lock's latest rejection, and for a grant broker quota lock at
 /// least [`GRANT_QUOTA_SETTLE_SECS`] after) reports at least one headroom
 /// window (for Antigravity, at least one Gemini family window) and every one
-/// eligible and below [`POLL_CLEAR_MAX_GENERAL_PCT`]. See
-/// [`apply_poll_result_at`].
+/// eligible and below [`POLL_CLEAR_MAX_GENERAL_PCT`]. Plan exclusion markers
+/// are no headroom window; a poll carrying one must have been sent at least
+/// [`PLAN_EXCLUDED_HEAL_WAIT_SECS`] after the rejection and have read its
+/// Gemini windows itself. See [`apply_poll_result_at`].
 fn clear_stale_quota_lock(
     pool: &ModelPoolRouter,
     account: &AccountConfig,
-    buckets: &[QuotaBucket],
+    r: &PollResult,
     started: DateTime<Utc>,
     now: DateTime<Utc>,
 ) {
@@ -361,18 +385,28 @@ fn clear_stale_quota_lock(
     }
     // Only quota locks heal from a poll; of the grant broker's locks, that is
     // `quota_exhausted` alone, and only once it has settled.
-    let clear_cutoff = if is_grant_quota_exhausted_lock(&lock.reason) {
-        started - chrono::Duration::seconds(GRANT_QUOTA_SETTLE_SECS)
-    } else if lock.reason.starts_with(GRANT_LOCK_REASON_PREFIX) {
+    let grant_quota_lock = is_grant_quota_exhausted_lock(&lock.reason);
+    if !grant_quota_lock && lock.reason.starts_with(GRANT_LOCK_REASON_PREFIX) {
         return;
+    }
+    let plan_excludes = r.buckets.iter().any(is_plan_not_included);
+    let wait_secs = if plan_excludes {
+        PLAN_EXCLUDED_HEAL_WAIT_SECS
+    } else if grant_quota_lock {
+        GRANT_QUOTA_SETTLE_SECS
     } else {
-        started
+        0
     };
+    let clear_cutoff = started - chrono::Duration::seconds(wait_secs);
     if lock.rejected_at > clear_cutoff {
         return;
     }
-    let windows: Vec<&QuotaBucket> = buckets
+    // A family the plan excludes is no window: its marker is always full and
+    // says nothing about the limit the request hit.
+    let windows: Vec<&QuotaBucket> = r
+        .buckets
         .iter()
+        .filter(|b| !is_plan_not_included(b))
         .filter(|b| {
             matches!(
                 b.key.kind,
@@ -390,13 +424,23 @@ fn clear_stale_quota_lock(
         || windows
             .iter()
             .any(|b| is_gemini_family(b.key.scope.as_deref()));
-    // A grant broker quota lock on Antigravity is never vouched for by a
-    // Gemini week that has not started: a weekly-only window at 0% whose
+    // On a plan with an exclusion, a Gemini window kept from an earlier poll
+    // may have been read before the limit was hit: it proves nothing.
+    if plan_excludes
+        && windows.iter().any(|b| {
+            is_gemini_family(b.key.scope.as_deref()) && r.carried.contains(&b.key.to_string())
+        })
+    {
+        return;
+    }
+    // A grant broker quota lock on Antigravity, or any quota lock of an
+    // account whose plan excludes a family, is never vouched for by a Gemini
+    // week that has not started: a weekly-only window at 0% whose
     // reset floats a full week ahead is what Google shows for quota that
     // does not meter this plan (the Starter Quota of a Workspace account),
     // never proof that the limit the request hit has lifted.
     if account.provider == SubscriptionProvider::Antigravity
-        && is_grant_quota_exhausted_lock(&lock.reason)
+        && (grant_quota_lock || plan_excludes)
         && only_unstarted_weekly_gemini(&windows, now)
     {
         return;
