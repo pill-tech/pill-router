@@ -774,16 +774,17 @@ impl CalibrationHistory {
     /// a low reading that is not such a drop (an idle fresh window) is not.
     /// Past the per-key limit the oldest reading goes, except a drop still
     /// in use and the reading just before it ([`anchors_segment`]).
-    pub fn push(&mut self, s: CalibrationSample) {
+    /// Returns whether the sample was recorded.
+    pub fn push(&mut self, s: CalibrationSample) -> bool {
         let key = (s.account_id.clone(), s.kind, s.scope.clone());
         let last = self.samples.get(&key).and_then(|q| q.back());
         let anchors = s.can_anchor()
             && last.is_some_and(|last| last.in_same_window(&s) && s.drops_below(last));
         if s.full_window_usd().is_none() && !anchors {
-            return;
+            return false;
         }
         if last.is_some_and(|last| !s.counts_after(last)) {
-            return;
+            return false;
         }
         let q = self.samples.entry(key).or_default();
         q.push_back(s);
@@ -793,6 +794,17 @@ impl CalibrationHistory {
             let i = (0..q.len()).find(|&j| !anchors_segment(q, j)).unwrap_or(0);
             q.remove(i);
         }
+        true
+    }
+
+    /// The recorded samples of `account_id`, each window kind and family in
+    /// the order they were recorded.
+    pub fn of_account(&self, account_id: &str) -> Vec<CalibrationSample> {
+        self.samples
+            .iter()
+            .filter(|((id, _, _), _)| id == account_id)
+            .flat_map(|(_, q)| q.iter().cloned())
+            .collect()
     }
 
     pub fn all(&self) -> Vec<CalibrationSample> {

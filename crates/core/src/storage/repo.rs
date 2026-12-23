@@ -605,6 +605,37 @@ impl Database {
         Ok(())
     }
 
+    /// Store `(account_id, value)` pairs under meta `key` in one transaction,
+    /// only while this handle owns the data directory
+    /// ([`Database::while_owner`]): after a hot swap handed it over, the
+    /// draining process stores nothing, so it never overwrites what the new
+    /// one stored. An account without a stored row (just removed) is left
+    /// out. Returns the accounts stored.
+    pub fn set_owned_account_meta(
+        &self,
+        key: &str,
+        values: &[(String, String)],
+    ) -> CoreResult<BTreeSet<String>> {
+        let now = ts(Utc::now());
+        self.while_owner(|| {
+            self.tx_immediate(|t| {
+                let mut st = t.prepare(
+                    "INSERT INTO account_meta(account_id, meta_key, meta_value, updated_at)
+                     SELECT ?1, ?2, ?3, ?4 WHERE EXISTS (SELECT 1 FROM accounts WHERE id=?1)
+                     ON CONFLICT(account_id, meta_key) DO UPDATE SET meta_value=excluded.meta_value, updated_at=excluded.updated_at",
+                )?;
+                let mut stored = BTreeSet::new();
+                for (id, value) in values {
+                    if st.execute(params![id, key, value, now])? > 0 {
+                        stored.insert(id.clone());
+                    }
+                }
+                Ok(stored)
+            })
+        })
+        .unwrap_or_else(|| Ok(BTreeSet::new()))
+    }
+
     pub fn account_meta(&self, account_id: &str, key: &str) -> CoreResult<Option<String>> {
         self.with(|c| {
             c.query_row(

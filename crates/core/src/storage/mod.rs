@@ -97,6 +97,24 @@ impl Database {
         self.lock.as_ref().is_some_and(|h| h.lock.lock().is_some())
     }
 
+    /// Run `f` only while this handle owns the data directory; `None` when
+    /// the lock was given up ([`Self::release_lock`]). The lock cannot be
+    /// released while `f` runs, so what `f` writes is stored before another
+    /// process can open the directory, or not at all. For state the new
+    /// process of a hot swap owns from then on. A handle that never had a
+    /// lock (in memory) always owns its database. `f` must not release or
+    /// take back the lock, and this must not be called from inside
+    /// [`Self::with`] or a transaction.
+    pub fn while_owner<T>(&self, f: impl FnOnce() -> T) -> Option<T> {
+        match &self.lock {
+            None => Some(f()),
+            Some(held) => {
+                let slot = held.lock.lock();
+                slot.is_some().then(f)
+            }
+        }
+    }
+
     /// Schema migrations this binary knows that the database in `data_dir`
     /// has not applied, read without the lock beside a running router.
     /// Empty when there is no database yet (a first start creates it).
@@ -732,6 +750,36 @@ mod tests {
         assert!(!mem.holds_lock());
         mem.release_lock();
         mem.reacquire_lock().unwrap();
+    }
+
+    /// Values the process that owns the data directory keeps: a handle that
+    /// gave its lock up writes none, and never over the new owner's.
+    #[test]
+    fn owned_account_values_are_written_by_the_lock_holder_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let value = |id: &str, v: &str| vec![(id.to_string(), v.to_string())];
+        let old = Database::open(dir.path()).unwrap();
+        old.upsert_account("a", crate::SubscriptionProvider::Codex, "", "active")
+            .unwrap();
+        let stored = old.set_owned_account_meta("k", &value("a", "1")).unwrap();
+        assert!(stored.contains("a"));
+        old.release_lock();
+        let new = Database::open(dir.path()).unwrap();
+        new.set_owned_account_meta("k", &value("a", "2")).unwrap();
+        let stored = old.set_owned_account_meta("k", &value("a", "3")).unwrap();
+        assert!(stored.is_empty());
+        assert_eq!(new.account_meta("a", "k").unwrap().as_deref(), Some("2"));
+        // The new process failed: the old one owns the directory again.
+        drop(new);
+        old.reacquire_lock().unwrap();
+        old.set_owned_account_meta("k", &value("a", "4")).unwrap();
+        assert_eq!(old.account_meta("a", "k").unwrap().as_deref(), Some("4"));
+        // Nothing is stored for an account that has no row (removed).
+        let stored = old
+            .set_owned_account_meta("k", &value("gone", "5"))
+            .unwrap();
+        assert!(stored.is_empty());
+        assert_eq!(old.account_meta("gone", "k").unwrap(), None);
     }
 
     /// An immediate transaction holds the write lock from its first

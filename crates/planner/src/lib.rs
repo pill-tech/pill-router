@@ -51,7 +51,8 @@ pub use optimizer::{
     provider_name, runway_parts,
 };
 pub use scheduler::{
-    AutoConsumeScheduler, JIT_CHECK_MAX_INTERVAL_SECS, NUDGE_MIN_GAP_SECS, PlannerInputSource,
-    SchedulerRun, SharedCalibration,
+    AutoConsumeScheduler, CALIBRATION_RETENTION_DAYS, JIT_CHECK_MAX_INTERVAL_SECS,
+    META_CALIBRATION_SAMPLES, NUDGE_MIN_GAP_SECS, PlannerInputSource, SchedulerRun,
+    SharedCalibration,
 };
 pub use types::*;

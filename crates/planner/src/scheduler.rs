@@ -14,7 +14,7 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use parking_lot::{Mutex, RwLock};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration as StdDuration;
 
@@ -23,7 +23,7 @@ use pill_router_core::error::{CoreError, CoreResult};
 use pill_router_core::grants::BankedGrant;
 use pill_router_core::quota::AccountQuota;
 use pill_router_core::routing::HintBoard;
-use pill_router_core::storage::{RedemptionRecord, RedemptionStatus};
+use pill_router_core::storage::{Database, RedemptionRecord, RedemptionStatus};
 
 use crate::calibration::{
     CalibrationHistory, CalibrationSample, active_segment_readings, derive_samples,
@@ -42,6 +42,13 @@ pub const JIT_CHECK_MAX_INTERVAL_SECS: u64 = 60;
 /// stream of turned-away requests runs one pass per gap, not one after
 /// another.
 pub const NUDGE_MIN_GAP_SECS: u64 = 15;
+
+/// `account_meta` key of an account's saved calibration samples: a JSON list
+/// of [`CalibrationSample`], each window kind and family oldest first.
+pub const META_CALIBRATION_SAMPLES: &str = "calibration_samples";
+
+/// Saved calibration samples older than this are not loaded.
+pub const CALIBRATION_RETENTION_DAYS: i64 = 30;
 
 /// Supplies fresh planner inputs (accounts, live quotas, grants, usage, policy).
 #[async_trait]
@@ -120,16 +127,62 @@ pub struct SchedulerRun {
 
 /// Calibration history shared by every planner entry point (the scheduler,
 /// `resets_plan`, `quotas_summary`, `quotas_forecast`), so they all see the
-/// same measured capacities.
+/// same measured capacities. The scheduler saves what changed on each pass
+/// ([`Self::save`]) and a new process loads it before it first plans
+/// ([`Self::restore`]), so a restart keeps the measured sizes.
 #[derive(Clone)]
 pub struct SharedCalibration {
-    inner: Arc<Mutex<CalibrationHistory>>,
+    inner: Arc<Mutex<Recorded>>,
+    /// One save at a time, so an older snapshot is never stored last.
+    /// Always taken before `inner`.
+    saving: Arc<Mutex<()>>,
+}
+
+struct Recorded {
+    history: CalibrationHistory,
+    /// Accounts whose samples changed since they were last saved.
+    unsaved: BTreeSet<String>,
+}
+
+impl Recorded {
+    fn push(&mut self, s: CalibrationSample) {
+        let account = s.account_id.clone();
+        if self.history.push(s) {
+            self.unsaved.insert(account);
+        }
+    }
+}
+
+/// The samples of one account's saved list (`saved`, in recorded order) a
+/// new process may use at `now`: its own, neither older than
+/// [`CALIBRATION_RETENTION_DAYS`] nor dated in the future. The readings of
+/// a window that follow one left out go with it: without the drop or the
+/// reading before it they would be valued against the wrong start.
+fn restorable(
+    account_id: &str,
+    saved: Vec<CalibrationSample>,
+    now: DateTime<Utc>,
+) -> Vec<CalibrationSample> {
+    let oldest = now - Duration::days(CALIBRATION_RETENTION_DAYS);
+    let mut left_out: Vec<CalibrationSample> = Vec::new();
+    let mut keep = Vec::new();
+    for s in saved.into_iter().filter(|s| s.account_id == account_id) {
+        let follows_left_out = left_out
+            .iter()
+            .any(|o| o.kind == s.kind && o.scope == s.scope && o.in_same_window(&s));
+        if follows_left_out || s.observed_at < oldest || s.observed_at > now {
+            left_out.push(s);
+        } else {
+            keep.push(s);
+        }
+    }
+    keep
 }
 
 impl std::fmt::Debug for SharedCalibration {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SharedCalibration")
-            .field("samples", &self.inner.lock().all().len())
+            .field("samples", &self.inner.lock().history.all().len())
             .finish()
     }
 }
@@ -137,8 +190,81 @@ impl std::fmt::Debug for SharedCalibration {
 impl SharedCalibration {
     pub fn new(per_key_limit: usize) -> Self {
         Self {
-            inner: Arc::new(Mutex::new(CalibrationHistory::new(per_key_limit))),
+            inner: Arc::new(Mutex::new(Recorded {
+                history: CalibrationHistory::new(per_key_limit),
+                unsaved: BTreeSet::new(),
+            })),
+            saving: Arc::new(Mutex::new(())),
         }
+    }
+
+    /// Load the samples an earlier process saved for `accounts` (the
+    /// configured ones), before anything plans. Each list is replayed
+    /// through [`CalibrationHistory::push`], so the limits and rules of live
+    /// readings hold, and a reading repeated after the restart still counts
+    /// once. A list that cannot be read is logged (never its contents) and
+    /// that account starts empty. Writes nothing. Returns how many samples
+    /// were loaded.
+    pub fn restore(
+        &self,
+        db: &Database,
+        accounts: &BTreeSet<String>,
+        now: DateTime<Utc>,
+    ) -> CoreResult<usize> {
+        let mut loaded = 0;
+        for (id, json) in db.list_account_meta_by_key(META_CALIBRATION_SAMPLES)? {
+            if !accounts.contains(&id) {
+                continue;
+            }
+            // The parse error may quote the stored text: it is not logged.
+            let Ok(saved) = serde_json::from_str::<Vec<CalibrationSample>>(&json) else {
+                tracing::warn!(account = %id, "could not read the saved quota size readings; this account starts without them");
+                continue;
+            };
+            let samples = restorable(&id, saved, now);
+            let mut inner = self.inner.lock();
+            for s in samples {
+                loaded += usize::from(inner.history.push(s));
+            }
+        }
+        Ok(loaded)
+    }
+
+    /// Save the samples of every account of `accounts` whose samples changed
+    /// since the last save; no database access when none did. Blocking: the
+    /// scheduler runs it off the async workers, and the views never call it.
+    /// The history is not locked while the database is written. What was not
+    /// stored (an error, a removed account, or a data directory handed to a
+    /// new process, see [`Database::set_owned_account_meta`]) stays due.
+    /// Returns how many accounts were stored.
+    pub fn save(&self, db: &Database, accounts: &BTreeSet<String>) -> CoreResult<usize> {
+        let _one_at_a_time = self.saving.lock();
+        let due: Vec<(String, Vec<CalibrationSample>)> = {
+            let mut inner = self.inner.lock();
+            let ids: Vec<String> = inner.unsaved.intersection(accounts).cloned().collect();
+            ids.into_iter()
+                .map(|id| {
+                    inner.unsaved.remove(&id);
+                    let samples = inner.history.of_account(&id);
+                    (id, samples)
+                })
+                .collect()
+        };
+        if due.is_empty() {
+            return Ok(0);
+        }
+        let stored = due
+            .iter()
+            .map(|(id, samples)| Ok((id.clone(), serde_json::to_string(samples)?)))
+            .collect::<CoreResult<Vec<_>>>()
+            .and_then(|values| db.set_owned_account_meta(META_CALIBRATION_SAMPLES, &values));
+        let kept = stored.as_ref().ok();
+        self.inner.lock().unsaved.extend(
+            due.into_iter()
+                .map(|(id, _)| id)
+                .filter(|id| !kept.is_some_and(|k| k.contains(id))),
+        );
+        Ok(stored?.len())
     }
 
     /// Record the current-window samples of `input` and add the *historical*
@@ -155,12 +281,12 @@ impl SharedCalibration {
                 current.extend(derive_samples(a, q, &input.usage, now));
             }
         }
-        let mut hist = self.inner.lock();
+        let mut inner = self.inner.lock();
         for s in &current {
-            hist.push(s.clone());
+            inner.push(s.clone());
         }
-        let recorded = hist.all();
-        drop(hist);
+        let recorded = inner.history.all();
+        drop(inner);
         // A repeat counts only inside the active segment of its window: after
         // a same-window drop, a reading that revisits a pre-drop utilization
         // repeats nothing before the drop.
@@ -191,15 +317,15 @@ impl SharedCalibration {
     /// Record `samples` as history (fixtures and timings only).
     #[cfg(feature = "fixture")]
     pub fn record(&self, samples: impl IntoIterator<Item = CalibrationSample>) {
-        let mut hist = self.inner.lock();
+        let mut inner = self.inner.lock();
         for s in samples {
-            hist.push(s);
+            inner.push(s);
         }
     }
 
     /// Snapshot of every recorded sample.
     pub fn samples(&self) -> Vec<CalibrationSample> {
-        self.inner.lock().all()
+        self.inner.lock().history.all()
     }
 }
 
@@ -386,13 +512,31 @@ impl AutoConsumeScheduler {
         }
     }
 
-    /// One pass: plan, publish hints, spend the just-in-time pick if one is
-    /// due (at most one). Overlapping calls wait for the running pass
-    /// instead of running concurrently.
+    /// Save the calibration samples of `accounts` that changed, on the
+    /// blocking pool. A failure is logged and tried again on the next pass;
+    /// it never fails this one.
+    async fn save_calibration(&self, accounts: BTreeSet<String>) {
+        let (calibration, db) = (self.calibration.clone(), self.executor.db().clone());
+        let saved = tokio::task::spawn_blocking(move || calibration.save(&db, &accounts)).await;
+        let error = match saved {
+            Ok(Ok(_)) => return,
+            Ok(Err(e)) => e.to_string(),
+            Err(e) => e.to_string(),
+        };
+        tracing::warn!(error = %error, "could not save the quota size readings");
+    }
+
+    /// One pass: plan, publish hints, save changed calibration samples,
+    /// spend the just-in-time pick if one is due (at most one). Overlapping
+    /// calls wait for the running pass instead of running concurrently.
     pub async fn run_once(&self, now: DateTime<Utc>) -> CoreResult<SchedulerRun> {
         let _flight = self.run_lock.lock().await;
         let input = self.prepared_input(now).await?;
-        let (input, p) = plan_blocking(input).await?;
+        // Saved while the pass plans: what a crash can lose is this pass's
+        // readings at most, and a pass takes no longer for it.
+        let save = self.save_calibration(input.accounts.iter().map(|a| a.id.clone()).collect());
+        let (planned, ()) = tokio::join!(plan_blocking(input), save);
+        let (input, p) = planned?;
         if let Some(h) = &self.hints {
             h.publish(p.routing_hints.clone());
         }

@@ -256,6 +256,24 @@ fn restore_org_refs(db: &Database, pool: &ModelPoolRouter) {
     }
 }
 
+/// Load the quota sizes the router measured before it restarted, so the
+/// first plan reads the capacity the last one did. Accounts no longer
+/// configured are left out. A failure starts without them; it is logged,
+/// never fatal.
+fn restore_calibration(
+    cfg: &RouterConfig,
+    db: &Database,
+    calibration: &SharedCalibration,
+    clock: &SharedClock,
+) {
+    let accounts = cfg.accounts.iter().map(|a| a.id.clone()).collect();
+    match calibration.restore(db, &accounts, clock.now()) {
+        Ok(0) => {}
+        Ok(n) => tracing::info!(readings = n, "restored quota size readings"),
+        Err(e) => tracing::warn!(error = %e, "could not restore the quota size readings"),
+    }
+}
+
 /// Write pending sticky session binding changes to storage.
 pub fn flush_affinity(db: &Database, pool: &ModelPoolRouter) {
     if let Err(e) = db.flush_session_affinity(pool.affinity()) {
@@ -473,7 +491,9 @@ pub fn bootstrap(
         ));
     }
 
+    // Before anything can plan: the scheduler and every view share it.
     let calibration = SharedCalibration::new(32);
+    restore_calibration(&cfg, &db, &calibration, &clock);
     let control = Arc::new(ControlPlane {
         config: config.clone(),
         db: db.clone(),
