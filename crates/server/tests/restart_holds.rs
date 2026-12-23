@@ -1099,25 +1099,55 @@ async fn a_full_reading_soon_after_an_unclear_answer_settles_nothing() {
     assert!(!held(&s));
 }
 
-/// A locked account counts as full, whatever its windows read.
+/// A locked account that still reads full settles it like an unlocked one.
 #[tokio::test]
-async fn a_locked_account_settles_an_unclear_answer_only_after_45_s() {
-    for windows in [settling(), spent_week(100)] {
-        let dir = tempfile::tempdir().unwrap();
-        let s = restarted_after_a_reset(dir.path(), UNCLEAR, ago(120), ago(60));
-        answered_to(&s, refused("seven_day"), ago(120));
-        for (secs, held_after) in [(5, true), (20, true), (40, true), (50, false)] {
-            polled_at(&s, "cc-reset", windows.clone(), ago(60 - secs));
-            assert_eq!(held(&s), held_after, "+{secs}s");
-            let spent: &[&str] = if held_after {
-                &[]
-            } else {
-                &["cc-banked:reset"]
-            };
-            assert_eq!(due(&s).await, spent, "+{secs}s");
-        }
-        assert!(s.pool.locks().get("acct:cc-reset", Utc::now()).is_some());
+async fn a_locked_account_that_reads_full_settles_an_unclear_answer_after_45_s() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = restarted_after_a_reset(dir.path(), UNCLEAR, ago(120), ago(60));
+    answered_to(&s, refused("seven_day"), ago(120));
+    for (secs, held_after) in [(5, true), (20, true), (40, true), (50, false)] {
+        polled_at(&s, "cc-reset", spent_week(100), ago(60 - secs));
+        assert_eq!(held(&s), held_after, "+{secs}s");
+        let spent: &[&str] = if held_after {
+            &[]
+        } else {
+            &["cc-banked:reset"]
+        };
+        assert_eq!(due(&s).await, spent, "+{secs}s");
     }
+    assert!(s.pool.locks().get("acct:cc-reset", Utc::now()).is_some());
+}
+
+/// The first two tries read full. While the third is out, a request from
+/// before the reset is refused and locks the account; then the try reads
+/// room. The reset went through: the lock is no reason for another one, and
+/// the next try clears it.
+#[tokio::test]
+async fn a_lock_on_an_account_with_room_never_settles_an_unclear_answer() {
+    let locked = |s: &Services| s.pool.locks().get("acct:cc-reset", Utc::now()).is_some();
+    let dir = tempfile::tempdir().unwrap();
+    let s = restarted_after_a_reset(dir.path(), UNCLEAR, ago(120), ago(60));
+    for secs in [5, 20] {
+        polled_at(&s, "cc-reset", spent_week(100), ago(60 - secs));
+    }
+    answered_to(&s, refused("seven_day"), ago(90));
+    polled_at(&s, "cc-reset", settling(), ago(10));
+    assert!(locked(&s));
+    assert!(held(&s));
+    assert_eq!(due(&s).await, [""; 0]);
+    let quota = s.pool.quotas().get("cc-reset");
+    let locks = s.control.hard_account_locks();
+    let awaits = |now| {
+        s.scheduler
+            .awaits_recheck("cc-reset", quota.as_ref(), &locks, now)
+    };
+    assert!(awaits(Utc::now()), "the next try goes");
+    // Without one, the limit still ends it, 15 min after the reset.
+    let limit = |secs| ago(60) + Duration::seconds(UNCLEAR_HOLD_MAX_SECS + secs);
+    assert!(awaits(limit(-5)) && !awaits(limit(5)));
+    polled_at(&s, "cc-reset", settling(), Utc::now());
+    assert!(!locked(&s) && !held(&s));
+    assert_eq!(due(&s).await, [""; 0]);
 }
 
 /// The router stopped during the call, which may run on for 5 minutes. A

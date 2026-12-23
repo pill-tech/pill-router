@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use pill_router::app::{Services, bootstrap, build_router};
 use pill_router_acp::antigravity_project::META_PROJECT_ID;
@@ -22,8 +23,8 @@ use pill_router_acp::{account_home, store_vault_credential};
 use pill_router_core::config::ApiAuthMode;
 use pill_router_core::quota::{AccountQuota, BucketKey, BucketKind, QuotaBucket};
 use pill_router_core::routing::{
-    LockKind, ModelRoute, RouteTier, RoutingPriority, RoutingStrategy, TierTarget, account_key,
-    account_model_key,
+    LockKind, ModelPoolRouter, ModelRoute, RouteTier, RoutingPriority, RoutingStrategy, TierTarget,
+    account_key, account_model_key,
 };
 use pill_router_core::storage::NewApiKey;
 use pill_router_core::usage_study::{LedgerKind, NewLedgerEntry, SOURCE_ROUTER};
@@ -2455,6 +2456,53 @@ async fn grant_validation_is_flagged_like_a_poll() {
             .get(&account_key("ag-a"), Utc::now())
             .is_none()
     );
+}
+
+/// Changes `id`'s quota as fast as it can, as polls do, until `done`. How
+/// many of its changes something else undid.
+fn poll_nonstop(
+    pool: Arc<ModelPoolRouter>,
+    id: &'static str,
+    done: Arc<AtomicBool>,
+) -> std::thread::JoinHandle<usize> {
+    std::thread::spawn(move || {
+        // A window no model draws on, so it never decides anything.
+        let key = BucketKey::scoped(BucketKind::ScopedWeekly, "polls");
+        let (mut last, mut lost) = (0.0, 0);
+        while !done.load(Ordering::Relaxed) {
+            pool.quotas().update(id, AG, chrono::Utc::now(), |q| {
+                let known = q.bucket(&key).map_or(0.0, |b| b.used_pct);
+                lost += usize::from(known != last);
+                last += 1e-6;
+                q.upsert_bucket(QuotaBucket::new(key.clone(), last, None));
+            });
+        }
+        lost
+    })
+}
+
+/// A poll applied while a grant flags the account is kept.
+#[tokio::test(flavor = "multi_thread")]
+async fn grant_validation_loses_no_poll() {
+    let h = harness(&["ag-a"]).await;
+    h.store_valid("ag-a");
+    h.mock.cc_reply(
+        LOAD_PATH,
+        None,
+        403,
+        json!({"error": {"code": 403, "message": "VALIDATION_REQUIRED: verify your account"}}),
+    );
+    let done = Arc::new(AtomicBool::new(false));
+    let polls = poll_nonstop(h.s.pool.clone(), "ag-a", done.clone());
+    for _ in 0..100 {
+        h.s.pool.quotas().set_flags("ag-a", None, Some(false));
+        h.s.db.set_account_status("ag-a", "active", None).unwrap();
+        let r = h.grant(json!({})).await;
+        assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{}", r.text);
+        assert!(h.s.pool.quotas().get("ag-a").unwrap().validation_required);
+    }
+    done.store(true, Ordering::Relaxed);
+    assert_eq!(polls.join().unwrap(), 0);
 }
 
 const VERIFY_BANNER: &str = "Verify your account to continue.\n\nVerify your account: https://accounts.google.com/v3/signin/continue?plt=FAKEPLTTOKEN&continue=https://developers.google.com/gemini-code-assist/auth/auth_success_gemini";

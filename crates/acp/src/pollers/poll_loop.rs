@@ -33,7 +33,9 @@ use super::{
 use crate::antigravity_project::{LOCK_REASON_NO_PROJECT, META_PROJECT_ID, NO_PROJECT_PROBLEM};
 
 /// Default per-account poll budget: one slow upstream cannot stall a pass.
-pub const DEFAULT_POLL_TIMEOUT: Duration = Duration::from_secs(25);
+/// Also how long the grant check before a repeated reset may take
+/// ([`PollerLoop::refresh_grants`]).
+pub const DEFAULT_POLL_TIMEOUT: Duration = pill_router_core::grants::GRANT_CHECK_MAX;
 /// Least per-account budget for Antigravity: it may renew the token, query
 /// the Cloud Code quota summary (renewing once more after a 401) and, when
 /// that gives nothing, fall back to an ACP probe that may cold-start the

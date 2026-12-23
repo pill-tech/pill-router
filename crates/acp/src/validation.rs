@@ -18,7 +18,6 @@
 
 use chrono::{DateTime, Utc};
 use pill_router_core::events::set_account_status_noting_signin;
-use pill_router_core::quota::AccountQuota;
 use pill_router_core::routing::ModelPoolRouter;
 use pill_router_core::{CoreResult, Database, SubscriptionProvider};
 
@@ -41,13 +40,10 @@ pub fn latch_validation_required(
     reason: &str,
     now: DateTime<Utc>,
 ) -> CoreResult<String> {
-    let mut q = pool
-        .quotas()
-        .get(account_id)
-        .unwrap_or_else(|| AccountQuota::new(account_id, provider, now));
-    q.validation_required = true;
-    q.updated_at = now;
-    pool.quotas().upsert(q);
+    pool.quotas().update(account_id, provider, now, |q| {
+        q.validation_required = true;
+        q.updated_at = now;
+    });
     let prior =
         set_account_status_noting_signin(db, account_id, "validation_required", Some(reason), now)?;
     db.set_account_meta(account_id, META_VALIDATION_OBSERVED, &now.to_rfc3339())?;
@@ -103,5 +99,47 @@ pub fn clear_validation_latch_set_by(
     match validation_latched_at(db, account_id)? {
         Some(at) if at <= cutoff => clear_validation_latch(pool, db, account_id),
         _ => Ok(false),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pill_router_core::quota::{BucketKey, BucketKind, QuotaBucket};
+    use pill_router_core::system_clock;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// A poll applied while the account is being flagged is kept.
+    #[test]
+    fn flagging_an_account_loses_no_poll() {
+        let ag = SubscriptionProvider::Antigravity;
+        let (pool, db) = (
+            ModelPoolRouter::new(system_clock()),
+            Database::open_in_memory().unwrap(),
+        );
+        db.upsert_account("a", ag, "", "active").unwrap();
+        let done = AtomicBool::new(false);
+        let lost = std::thread::scope(|s| {
+            let polls = s.spawn(|| {
+                let (mut last, mut lost) = (0.0, 0);
+                while !done.load(Ordering::Relaxed) {
+                    pool.quotas().update("a", ag, Utc::now(), |q| {
+                        let key = BucketKey::new(BucketKind::FiveHour);
+                        let known = q.bucket(&key).map_or(0.0, |b| b.used_pct);
+                        lost += usize::from(known != last);
+                        last += 1.0;
+                        q.upsert_bucket(QuotaBucket::new(key, last, None));
+                    });
+                }
+                lost
+            });
+            for _ in 0..500 {
+                latch_validation_required(&pool, &db, "a", ag, "verify", Utc::now()).unwrap();
+            }
+            done.store(true, Ordering::Relaxed);
+            polls.join().unwrap()
+        });
+        assert_eq!(lost, 0);
+        assert!(pool.quotas().get("a").unwrap().validation_required);
     }
 }

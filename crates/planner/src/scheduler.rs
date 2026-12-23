@@ -26,7 +26,7 @@ use std::time::Duration as StdDuration;
 
 use pill_router_core::config::AccountConfig;
 use pill_router_core::error::{CoreError, CoreResult};
-use pill_router_core::grants::{BankedGrant, REDEEM_CALL_MAX};
+use pill_router_core::grants::{BankedGrant, GRANT_CHECK_MAX, REDEEM_CALL_MAX};
 use pill_router_core::quota::{AccountQuota, QuotaBucket};
 use pill_router_core::routing::HintBoard;
 use pill_router_core::storage::{Database, RedemptionRecord, RedemptionStatus};
@@ -141,6 +141,13 @@ impl Hold {
                 RECHECK_FLOOR_SECS
             })
     }
+
+    /// Whether the call may still be running at `now`: nobody recorded its
+    /// end, and its time ([`REDEEM_CALL_MAX`]) is not up. Only what a plan
+    /// says depends on it.
+    fn running(&self, now: DateTime<Utc>) -> bool {
+        self.ended_by > self.at && now < self.ended_by
+    }
 }
 
 /// [`REDEEM_CALL_MAX`] as a time difference.
@@ -251,17 +258,17 @@ impl Drop for Trying<'_> {
 /// the provider had time to show the reset ([`FULL_READING_WAIT_SECS`]): it
 /// did not go through.
 ///
-/// A locked account counts like a full window, whatever its windows show: it
-/// serves nothing, so its pool would look out and spend another reset. The
-/// lock may come from a request sent before the reset and refused only
-/// after the poll was sent; the next poll clears it.
+/// A locked account whose windows all show room settles nothing, however the
+/// provider answered: it serves nothing, so its pool would look out and spend
+/// another reset. The lock may come from a request sent before the reset and
+/// refused only after the poll was sent; the next poll clears it.
 fn settled(hold: &Hold, quota: &AccountQuota, locked: bool, now: DateTime<Utc>) -> bool {
     let full = |b: &QuotaBucket| b.eligible && b.used_at(now) / 100.0 >= DRY_FRAC;
-    if locked || quota.buckets.iter().any(full) {
+    if quota.buckets.iter().any(full) {
         let from = hold.ended_by + Duration::seconds(FULL_READING_WAIT_SECS);
         hold.unclear && quota.read_after(from)
     } else {
-        quota.read_after(hold.at)
+        !locked && quota.read_after(hold.at)
     }
 }
 
@@ -293,22 +300,27 @@ fn awaiting(
                 RecheckHold {
                     until: h.until(),
                     unclear: h.unclear,
+                    running: h.running(now),
                 },
             )
         })
         .collect()
 }
 
-/// The longest a pass may lag behind the `now` it was started with: 10
-/// minutes. A pass takes `now` first and then waits its turn behind another
-/// pass or a manual reset. One reset takes up to about 4 minutes when the
-/// provider hangs (a grant check, two token renewals, an organization lookup,
-/// two 60 s tries), so this covers two hung resets in a row, not one in each
-/// pool a pass may spend for. Too low, and a reset is dated early; too high
-/// costs nothing in production, where both clocks are the same. Only a test
-/// that plans at a fixed time needs an offset: keep that time further than
-/// this from the wall clock.
-const PASS_LAG_MAX_SECS: i64 = 10 * 60;
+/// The longest a pass may lag behind the `now` it was started with: just
+/// under 13 minutes. A pass takes `now` first and then waits its turn behind
+/// another pass or a manual reset. One reset that hangs takes up to a grant
+/// check and a call cut off at its limit, so this covers two in a row, and
+/// [`PASS_LAG_SLACK_SECS`]; not one in each pool a pass may spend for. Too
+/// low, and a reset is dated early; too high costs nothing in production,
+/// where both clocks are the same. Only a test that plans at a fixed time
+/// needs an offset: keep that time further than this from the wall clock.
+const PASS_LAG_MAX_SECS: i64 =
+    2 * (GRANT_CHECK_MAX.as_secs() + REDEEM_CALL_MAX.as_secs()) as i64 + PASS_LAG_SLACK_SECS;
+
+/// What a pass does besides its resets (planning, the database) before the
+/// next one gets its turn, with room to spare.
+const PASS_LAG_SLACK_SECS: i64 = 2 * 60;
 
 /// `now`, a pass's clock, minus the wall clock the ledger keeps: zero in
 /// production, where both are the same clock and `now` was only read a
@@ -330,6 +342,13 @@ pub struct ResetEnded {
     /// When the attempt ended (wall clock). The same time again is the same
     /// reset: a grant already redeemed was picked once more, nothing sent.
     pub at: DateTime<Utc>,
+}
+
+/// A manual reset's turn ([`AutoConsumeScheduler::turn`]): while it is held
+/// no pass and no other reset runs.
+#[must_use = "the turn ends when this is dropped"]
+pub struct ResetTurn {
+    _flight: tokio::sync::OwnedMutexGuard<()>,
 }
 
 /// Resets a slow listener may fall behind by before it misses the oldest.
@@ -568,7 +587,7 @@ pub struct AutoConsumeScheduler {
     calibration: SharedCalibration,
     latest: RwLock<Option<ResetPlan>>,
     /// Single flight: interval ticks, post-poll passes and manual spends never overlap.
-    run_lock: tokio::sync::Mutex<()>,
+    run_lock: Arc<tokio::sync::Mutex<()>>,
     /// Recent resets, automatic or manual: account id -> hold. A pool such
     /// an account serves gets no new pick until the account's quota was read
     /// again (or the hold ran out); other pools go on. Every pass and view
@@ -608,7 +627,7 @@ impl AutoConsumeScheduler {
             hints,
             calibration,
             latest: RwLock::new(None),
-            run_lock: tokio::sync::Mutex::new(()),
+            run_lock: Arc::default(),
             holds: Mutex::default(),
             started: Utc::now(),
             clock_offset: Mutex::new(None),
@@ -625,15 +644,38 @@ impl AutoConsumeScheduler {
         &self.executor
     }
 
-    /// Manual spend (`reset_spend`): shares the single-flight lock with
-    /// `run_once`, so it never races an auto-consume pass.
+    /// Wait for this caller's turn to reset by hand ([`Self::redeem_in_turn`]),
+    /// behind a running pass and earlier callers. Dropping the wait gives the
+    /// place up: nothing was sent.
+    pub async fn turn(&self) -> ResetTurn {
+        ResetTurn {
+            _flight: self.run_lock.clone().lock_owned().await,
+        }
+    }
+
+    /// Manual spend: shares the single-flight lock with `run_once`, so it
+    /// never races an auto-consume pass.
     pub async fn redeem_exclusive(
         &self,
         account: &AccountConfig,
         grant: &BankedGrant,
         trigger: &str,
     ) -> CoreResult<RedemptionRecord> {
-        let _flight = self.run_lock.lock().await;
+        let turn = self.turn().await;
+        self.redeem_in_turn(turn, account, grant, trigger).await
+    }
+
+    /// [`Self::redeem_exclusive`] for a caller whose `turn` it already is,
+    /// kept until the reset ends. `reset_spend` waits in its request and runs
+    /// this in a task of its own.
+    pub async fn redeem_in_turn(
+        &self,
+        turn: ResetTurn,
+        account: &AccountConfig,
+        grant: &BankedGrant,
+        trigger: &str,
+    ) -> CoreResult<RedemptionRecord> {
+        let _turn = turn;
         // What a refusal goes back to: also before the first pass.
         self.take_in(self.offset());
         self.attempt(account, grant, trigger, None).await
@@ -813,12 +855,12 @@ impl AutoConsumeScheduler {
     /// A fingerprint of the holds that change without a ledger write, at
     /// `now` with `quotas` as polled and `locks` as in
     /// [`PlannerInput::active_locks`]: accounts awaiting their re-check (a
-    /// poll, a lock that ends or the clock lifts them) and providers cooling
-    /// down. A view's cached plan is reused only while it is the same, so its
-    /// copy never shows a hold that lifted. A new refusal, a spend or a new hold comes
-    /// with a ledger write, which bumps the grants revision anyway; a
-    /// refusal ageing out shows within the cache's 30 s. Cheap: no ledger
-    /// read.
+    /// poll, a lock that ends or the clock lifts them), whether their reset
+    /// may still be running, and providers cooling down. A view's cached plan
+    /// is reused only while it is the same, so its copy never shows a hold
+    /// that lifted. A new refusal, a spend or a new hold comes with a ledger
+    /// write, which bumps the grants revision anyway; a refusal ageing out
+    /// shows within the cache's 30 s. Cheap: no ledger read.
     pub fn hold_signature(
         &self,
         quotas: &[AccountQuota],
@@ -831,6 +873,7 @@ impl AutoConsumeScheduler {
             if now < hold.until {
                 account.hash(&mut h);
                 hold.unclear.hash(&mut h);
+                hold.running.hash(&mut h);
                 hold.until.timestamp().hash(&mut h);
             }
         }

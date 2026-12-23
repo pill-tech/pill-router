@@ -554,16 +554,21 @@ impl ControlPlane {
         let scheduler = self.scheduler.get().and_then(Weak::upgrade);
         let executor = self.executor.clone();
         let account = account.clone();
-        // In its own task: a client that disconnects drops this request, and
-        // a call already sent must still be recorded and held.
-        let rec = tokio::spawn(async move {
-            match scheduler {
-                Some(s) => s.redeem_exclusive(&account, &grant, "manual").await,
+        // A client that disconnects drops this request. While it waits for
+        // its turn that withdraws the reset: the one before it may have
+        // refilled the pool. From then on it runs in its own task, so a call
+        // already sent is still recorded and held.
+        let turn = match scheduler {
+            Some(s) => Some((s.turn().await, s)),
+            None => None,
+        };
+        let task = tokio::spawn(async move {
+            match turn {
+                Some((turn, s)) => s.redeem_in_turn(turn, &account, &grant, "manual").await,
                 None => executor.redeem(&account, &grant, "manual").await,
             }
-        })
-        .await
-        .map_err(|e| ControlError::Internal(format!("the reset was cut off: {e}")))?;
+        });
+        let rec = task.await.map_err(reset_cut_off)?;
         // Tried or done, the grant's state may have moved: plan afresh.
         self.plan_cache.invalidate();
         Ok(json!({ "redemption": rec? }))
@@ -581,9 +586,29 @@ impl ControlPlane {
     }
 }
 
+/// A reset whose task did not finish (it panicked or was cancelled). The
+/// [`tokio::task::JoinError`], panic payload included, goes to the log only;
+/// the caller gets a fixed message.
+fn reset_cut_off(e: tokio::task::JoinError) -> ControlError {
+    tracing::error!(error = %e, "manual reset failed");
+    ControlError::Internal("the reset was cut off; it may have gone through".into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A panicked reset is a fixed internal error: the panic payload is
+    /// logged, never returned.
+    #[tokio::test]
+    async fn a_panicked_reset_answers_a_fixed_message() {
+        let task = tokio::spawn(async { panic!("payload that must stay in the log") });
+        let e = task.await.map_err(reset_cut_off).unwrap_err();
+        assert!(
+            matches!(&e, ControlError::Internal(m) if m == "the reset was cut off; it may have gone through"),
+            "{e:?}"
+        );
+    }
 
     fn sub(provider: SubscriptionProvider) -> TierTarget {
         TierTarget::SubscriptionPool {

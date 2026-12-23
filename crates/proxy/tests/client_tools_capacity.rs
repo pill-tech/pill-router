@@ -19,10 +19,10 @@ use common::*;
 use pill_router_core::catalog::{DiscoveredModel, DiscoveredSourceKind};
 use pill_router_core::quota::{AccountQuota, BucketKey, BucketKind, QuotaBucket};
 use pill_router_core::routing::{
-    AffinityDecision, LockKind, SessionKey, SessionKeySource, account_model_key,
+    AffinityDecision, LockKind, ModelPoolRouter, SessionKey, SessionKeySource, account_model_key,
 };
 use pill_router_core::usage::{ErrorEvent, ErrorProvenance, UsageRecord};
-use pill_router_core::{ClientFamily, ManualClock, OAuthCredential, SubscriptionProvider};
+use pill_router_core::{ClientFamily, Clock, ManualClock, OAuthCredential, SubscriptionProvider};
 use pill_router_proxy::CreditWarningKind;
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
@@ -1475,5 +1475,106 @@ async fn acp_only_accounts_beside_a_paused_api_and_a_locked_oauth_account_is_a_5
             "{label}"
         );
         assert_eq!(rec.count(), 0, "{label}");
+    }
+}
+
+/// The Codex account of [`late_refusal`].
+const CODEX: &str = "codex-acct";
+
+/// Claude Code [`OAUTH`] refuses the request's shape, then Codex [`CODEX`]
+/// its quota: with `headers` that say so, or in the body alone. A poll sent
+/// after that request read room on Codex first, so nothing is locked.
+async fn late_refusal(headers: bool) -> (Harness, u16, HeaderMap, String) {
+    let (anthropic, _, fail) = anthropic_mock().await;
+    *fail.lock().unwrap() = Some(terse_429());
+    let clock = Arc::new(ManualClock::new(Utc::now()));
+    let polled: Arc<std::sync::OnceLock<Arc<ModelPoolRouter>>> = Arc::default();
+    let refuse = {
+        let (clock, polled) = (clock.clone(), polled.clone());
+        move || {
+            let (clock, polled) = (clock.clone(), polled.clone());
+            async move {
+                clock.advance(Duration::seconds(2));
+                let read_at = clock.now() - Duration::seconds(1);
+                let mut q = AccountQuota::new(CODEX, SubscriptionProvider::Codex, read_at);
+                for kind in [BucketKind::FiveHour, BucketKind::SevenDay] {
+                    let mut b = QuotaBucket::new(BucketKey::new(kind), 0.0, None);
+                    b.mark_read(read_at);
+                    q.upsert_bucket(b);
+                }
+                polled.get().unwrap().quotas().upsert(q);
+                let mut r = json_resp(
+                    429,
+                    json!({"error": {"type": "usage_limit_reached", "message": "limit"}}),
+                );
+                if headers {
+                    for (k, v) in [
+                        ("x-codex-secondary-used-percent", "100"),
+                        ("x-codex-secondary-window-minutes", "10080"),
+                        ("x-codex-secondary-reset-after-seconds", "7200"),
+                    ] {
+                        r.headers_mut().insert(k, v.parse().unwrap());
+                    }
+                }
+                r
+            }
+        }
+    };
+    let codex = spawn(Router::new().route("/backend-api/codex/responses", post(refuse))).await;
+    let toml = format!(
+        r#"
+        [pollers]
+        anthropic_base_url = "{anthropic}"
+        openai_base_url = "{codex}"
+        [[accounts]]
+        id = "{OAUTH}"
+        provider = "claude_code"
+        http_oauth_enabled = true
+        [[accounts]]
+        id = "{CODEX}"
+        provider = "codex"
+        http_oauth_enabled = true
+        [[models]]
+        model = "{MODEL}"
+        [[models.tiers]]
+        target = {{ kind = "subscription_pool", provider = "claude_code" }}
+        [[models.tiers]]
+        target = {{ kind = "subscription_pool", provider = "codex" }}
+        "#
+    );
+    let opts = HarnessOpts {
+        clock: Some(clock),
+        ..Default::default()
+    };
+    let h = Harness::with(&toml, opts);
+    assert!(polled.set(h.router.clone()).is_ok());
+    for (id, provider) in [
+        (OAUTH, SubscriptionProvider::ClaudeCode),
+        (CODEX, SubscriptionProvider::Codex),
+    ] {
+        h.db.upsert_account(id, provider, "", "active").unwrap();
+        store_oauth_credential_for(&h, id);
+    }
+    let (st, hd, body) = ask(&h).await;
+    (h, st, hd, body)
+}
+
+/// A refusal out of date by the time it comes locks nothing, but the account
+/// did fail for now: beside a Claude Code shape refusal the answer stays the
+/// retryable 503, never the final 400.
+#[tokio::test]
+async fn a_late_refusal_beside_a_claude_oauth_shape_refusal_is_retryable() {
+    for headers in [true, false] {
+        let (h, st, hd, body) = late_refusal(headers).await;
+        assert_all_failed_503(st, &body);
+        assert!(hd.get("x-should-retry").is_none_or(|v| v != "false"));
+        assert_eq!(
+            errors_of_kind(&h, "oauth_terse_429_unfallbackable").len(),
+            1
+        );
+        assert_eq!(errors_of_kind(&h, "quota_exhausted").len(), 1);
+        let key = format!("acct:{CODEX}");
+        let lock = h.router.locks().get(&key, h.router.now());
+        assert!(lock.is_none(), "headers {headers}: {lock:?}");
     }
 }

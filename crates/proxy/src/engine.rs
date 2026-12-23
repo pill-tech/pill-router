@@ -7871,9 +7871,18 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
                             Outcome::Client(r) => return r,
                             Outcome::Next(e) => {
                                 // A lock means the target failed (a decline
-                                // or a missing harness leaves none).
+                                // or a missing harness leaves none). So does
+                                // a limit, which may leave none either: it
+                                // paused one model family, or was out of
+                                // date ([`ProxyState::lock_account`]).
                                 other_retryable |= !claude_oauth
-                                    && state.router.locks().get(&key, state.router.now()).is_some();
+                                    && (engine.attempt_fail()
+                                        == Some(RouteSwitchReason::FailoverExhausted)
+                                        || state
+                                            .router
+                                            .locks()
+                                            .get(&key, state.router.now())
+                                            .is_some());
                                 // Declined on its only attempt (a decline
                                 // leaves no lock, so it is never retried).
                                 declined += usize::from(engine.passthrough_declined && !retried);

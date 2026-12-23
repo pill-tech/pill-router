@@ -17,13 +17,14 @@ use pill_router_acp::harness::{ANTIGRAVITY_TOKEN_FILE, AcpChild, account_home};
 use pill_router_acp::protocol::codes;
 use pill_router_acp::{AcpError, AntigravityPoller, QuotaPoller, RpcError, store_vault_credential};
 use pill_router_core::config::{AccountConfig, HarnessBinary};
-use pill_router_core::quota::AccountQuota;
-use pill_router_core::routing::RoutingPriority;
+use pill_router_core::quota::{AccountQuota, BucketKey, BucketKind, QuotaBucket};
+use pill_router_core::routing::{ModelPoolRouter, RoutingPriority};
 use pill_router_core::{OAuthCredential, RouterConfig, SubscriptionProvider};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const AG: SubscriptionProvider = SubscriptionProvider::Antigravity;
 
@@ -508,6 +509,48 @@ async fn pinned_call_whose_own_renewal_is_rejected_needs_signin_without_internal
     assert_eq!(mock.posts.lock().len(), 1, "the rejected token again");
     // The skip writes no second needs_signin row.
     assert_eq!(needs_signin_rows(&e, "ag1"), 1);
+}
+
+/// Changes `id`'s quota as fast as it can, as polls do, until `done`. How
+/// many of its changes something else undid.
+fn poll_nonstop(
+    pool: Arc<ModelPoolRouter>,
+    id: &'static str,
+    done: Arc<AtomicBool>,
+) -> std::thread::JoinHandle<usize> {
+    std::thread::spawn(move || {
+        // A window no model draws on, so it never decides anything.
+        let key = BucketKey::scoped(BucketKind::ScopedWeekly, "polls");
+        let (mut last, mut lost) = (0.0, 0);
+        while !done.load(Ordering::Relaxed) {
+            pool.quotas().update(id, AG, chrono::Utc::now(), |q| {
+                let known = q.bucket(&key).map_or(0.0, |b| b.used_pct);
+                lost += usize::from(known != last);
+                last += 1e-6;
+                q.upsert_bucket(QuotaBucket::new(key.clone(), last, None));
+            });
+        }
+        lost
+    })
+}
+
+/// A poll applied while a rejected renewal flags the account is kept.
+#[tokio::test(flavor = "multi_thread")]
+async fn flagging_a_rejected_renewal_loses_no_poll() {
+    let (e, _) = alias_env_with_a_rejected_renewal().await;
+    let done = Arc::new(AtomicBool::new(false));
+    let polls = poll_nonstop(e.pool.clone(), "ag1", done.clone());
+    for _ in 0..100 {
+        e.pool.quotas().set_flags("ag1", Some(false), None);
+        let bound = e
+            .router
+            .run_prompt_on_account_for_client("ag1", CANON, ALIAS, vec![])
+            .await;
+        assert!(bound.is_err());
+        assert!(e.pool.quotas().get("ag1").unwrap().needs_signin);
+    }
+    done.store(true, Ordering::Relaxed);
+    assert_eq!(polls.join().unwrap(), 0);
 }
 
 #[tokio::test]

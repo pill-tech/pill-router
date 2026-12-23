@@ -201,6 +201,10 @@ pub enum RedeemOutcome {
 /// renewal of the same token. A call cut off here counts as unclear.
 pub const REDEEM_CALL_MAX: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 
+/// The longest a [`GrantStateProbe`] may take before an unfinished attempt is
+/// sent again: one poll of the account.
+pub const GRANT_CHECK_MAX: std::time::Duration = std::time::Duration::from_secs(25);
+
 /// Implemented by provider-specific grant redeemers (Anthropic, OpenAI...).
 #[async_trait]
 pub trait GrantRedeemer: Send + Sync {

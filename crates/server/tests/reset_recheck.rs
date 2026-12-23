@@ -16,7 +16,7 @@ use std::time::Duration as StdDuration;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
-use pill_router::app::{Services, bootstrap};
+use pill_router::app::{Services, bootstrap, build_router};
 use pill_router::recheck;
 use pill_router_core::storage::RedemptionStatus;
 use pill_router_core::usage::UsageRecord;
@@ -383,6 +383,18 @@ impl Fixture {
         run.plan.due_now.into_iter().map(|d| d.grant_id).collect()
     }
 
+    /// A pass that is resetting `a` and gets no answer until the gate opens.
+    async fn pass_that_hangs(&self) -> JoinHandle<Vec<String>> {
+        self.upstream("a", |a| a.slow_reset = true);
+        let scheduler = self.s.scheduler.clone();
+        let pass = tokio::spawn(async move {
+            let run = scheduler.run_once(Utc::now()).await.unwrap();
+            run.redemptions.into_iter().map(|r| r.grant_id).collect()
+        });
+        assert!(within(|| self.resets() == ["a:full"]).await);
+        pass
+    }
+
     /// Reset by hand; the status it ended with.
     async fn spend(&self, grant: &str) -> String {
         let args = json!({ "grant_id": grant });
@@ -642,6 +654,66 @@ async fn a_manual_reset_whose_client_leaves_is_still_held_and_polled() {
     assert!(within(|| f.polls("b") > 0 && !f.held("b")).await);
     f.pass(past_the_limit()).await;
     assert_eq!(f.resets(), ["b:full"]);
+}
+
+/// `a`'s automatic reset hangs, and `b` is reset by hand meanwhile. The
+/// client leaves before it is `b`'s turn: `a` may refill the pool.
+#[tokio::test]
+async fn a_manual_reset_whose_client_leaves_while_it_waits_is_not_sent() {
+    let f = fixture(TRIES).await;
+    let pass = f.pass_that_hangs().await;
+    let left = tokio::time::timeout(StdDuration::from_millis(200), f.spend("b:full")).await;
+    assert!(left.is_err(), "it waits: {left:?}");
+    f.p.gate.send_replace(true);
+    assert_eq!(pass.await.unwrap(), ["a:full"]);
+    all_tries().await;
+    assert_eq!(f.resets(), ["a:full"]);
+    assert_eq!(f.s.db.list_redemptions(10).unwrap().len(), 1);
+    // Its place in the queue is free again.
+    assert_eq!(f.spend("c:full").await, "redeemed");
+}
+
+/// The same over a real connection, which the browser closes.
+#[tokio::test]
+async fn closing_the_connection_withdraws_a_waiting_manual_reset() {
+    let f = fixture(TRIES).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = build_router(&f.s);
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let post = |id: &str| {
+        let url = format!("http://{addr}/api/resets/{id}/spend");
+        reqwest::Client::new().post(url).json(&json!({}))
+    };
+    let pass = f.pass_that_hangs().await;
+    let left = post("b:full").timeout(StdDuration::from_millis(300)).send();
+    assert!(left.await.unwrap_err().is_timeout());
+    // The server notices.
+    tokio::time::sleep(StdDuration::from_millis(300)).await;
+    f.p.gate.send_replace(true);
+    assert_eq!(pass.await.unwrap(), ["a:full"]);
+    all_tries().await;
+    assert_eq!(f.resets(), ["a:full"]);
+    // One whose client stays is answered as ever.
+    let stays = post("c:full").send().await.unwrap();
+    assert_eq!(stays.status(), 200);
+    let body: Value = stays.json().await.unwrap();
+    assert_eq!(body["redemption"]["status"], "redeemed", "{body}");
+}
+
+#[tokio::test]
+async fn a_manual_reset_whose_client_waits_goes_in_its_turn() {
+    let f = fixture(TRIES).await;
+    let pass = f.pass_that_hangs().await;
+    let answer = async {
+        tokio::time::sleep(StdDuration::from_millis(200)).await;
+        assert_eq!(f.resets(), ["a:full"], "not before its turn");
+        f.p.gate.send_replace(true);
+    };
+    let (status, ()) = tokio::join!(f.spend("b:full"), answer);
+    assert_eq!(status, "redeemed");
+    assert_eq!(pass.await.unwrap(), ["a:full"]);
+    assert_eq!(f.resets(), ["a:full", "b:full"]);
 }
 
 /// Before the first pass a view reads the ledger while the call runs. The

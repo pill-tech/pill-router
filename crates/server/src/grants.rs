@@ -2129,14 +2129,10 @@ async fn grant(
             Err(ProjectRefusal::ValidationRequired(why)) => {
                 // As a poll flags it: the account is out until it is verified.
                 let now = s.pool.now();
-                let mut q = s
-                    .pool
-                    .quotas()
-                    .get(&acct.id)
-                    .unwrap_or_else(|| AccountQuota::new(&acct.id, AG, now));
-                q.validation_required = true;
-                q.updated_at = now;
-                s.pool.quotas().upsert(q);
+                s.pool.quotas().update(&acct.id, AG, now, |q| {
+                    q.validation_required = true;
+                    q.updated_at = now;
+                });
                 let _ = set_account_status_noting_signin(
                     &s.db,
                     &acct.id,

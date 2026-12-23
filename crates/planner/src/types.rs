@@ -86,6 +86,9 @@ pub struct RecheckHold {
     /// The provider gave no clear answer, or the router stopped before it
     /// came: the reset may have gone through.
     pub unclear: bool,
+    /// The reset may still be under way (then also `unclear`: there is no
+    /// answer yet).
+    pub running: bool,
 }
 
 /// How the provider answered the last try on a grant left out of picks.

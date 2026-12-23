@@ -32,7 +32,7 @@ use pill_router_core::events::{
 };
 use pill_router_core::modality::PromptCaps;
 use pill_router_core::pricing::{reference_pricing, token_cost_usd};
-use pill_router_core::quota::{AccountQuota, BucketKind, SCOPED_FALLBACK_GENERAL_FULL_PCT};
+use pill_router_core::quota::{BucketKind, SCOPED_FALLBACK_GENERAL_FULL_PCT};
 use pill_router_core::routing::{
     Candidate, HarnessRejection, LockKind, ModelPoolRouter, PlannedTierKind, RouteError,
     SessionGuard, SessionKey, SessionKeySource, TRANSIENT_ESCALATION_THRESHOLD, account_key,
@@ -2345,13 +2345,12 @@ impl AcpRouter {
                     // The credential was rejected: keep every later session
                     // off this account until it is signed in again (the
                     // planner skips accounts flagged `needs_signin`).
-                    let mut q =
-                        self.pool.quotas().get(&account.id).unwrap_or_else(|| {
-                            AccountQuota::new(&account.id, account.provider, now)
+                    self.pool
+                        .quotas()
+                        .update(&account.id, account.provider, now, |q| {
+                            q.needs_signin = true;
+                            q.updated_at = now;
                         });
-                    q.needs_signin = true;
-                    q.updated_at = now;
-                    self.pool.quotas().upsert(q);
                     let full = AcpError::NeedsSignin {
                         account_id,
                         reason: reason.clone(),

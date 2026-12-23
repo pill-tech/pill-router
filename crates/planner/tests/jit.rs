@@ -10,8 +10,8 @@ use std::sync::Arc;
 
 use pill_router_core::config::AccountConfig;
 use pill_router_core::grants::{
-    BankedGrant, ConsumeMode, EffectiveConsume, GrantClears, GrantRedeemer, GrantScope,
-    GrantStateProbe, RedeemOutcome,
+    BankedGrant, ConsumeMode, EffectiveConsume, GRANT_CHECK_MAX, GrantClears, GrantRedeemer,
+    GrantScope, GrantStateProbe, REDEEM_CALL_MAX, RedeemOutcome,
 };
 use pill_router_core::provider::SubscriptionProvider;
 use pill_router_core::quota::{AccountQuota, BucketKey, BucketKind, QuotaBucket};
@@ -1112,23 +1112,102 @@ async fn o1_a_poll_stored_during_a_slow_unclear_call_does_not_release_the_hold()
 }
 
 /// A pass that waited behind a redeem that timed out starts over a minute
-/// late. The reset spent after it still counts from when it ended.
+/// late, one behind two resets that hung to their limits more than ten. The
+/// reset spent after it still counts from when it ended.
 #[tokio::test]
 async fn o1_a_pass_over_a_minute_late_does_not_date_the_reset_early() {
-    let (sched, _, _) = scheduler(all_blocked());
-    let mut i = all_blocked();
-    let (a, g) = (i.accounts[0].clone(), i.grants[0].clone());
-    sched.apply_holds(&mut i, Utc::now() - Duration::seconds(61));
-    let r = sched.redeem_exclusive(&a, &g, "manual").await.unwrap();
-    let ms = Duration::milliseconds(1);
-    for (at, held) in [(r.updated_at - ms, true), (r.updated_at + ms, false)] {
+    let two_hung = 2 * (GRANT_CHECK_MAX + REDEEM_CALL_MAX).as_secs() as i64;
+    for late in [61, two_hung + 1] {
+        let (sched, _, _) = scheduler(all_blocked());
         let mut i = all_blocked();
-        i.quotas[0] = reset_but_signed_out("a");
-        let mut i = polled(i, at);
-        sched.apply_holds(&mut i, Utc::now());
-        let waits = i.awaiting_recheck.contains_key("a");
-        assert_eq!(waits, held, "{}", at - r.updated_at);
+        let (a, g) = (i.accounts[0].clone(), i.grants[0].clone());
+        sched.apply_holds(&mut i, Utc::now() - Duration::seconds(late));
+        let r = sched.redeem_exclusive(&a, &g, "manual").await.unwrap();
+        let ms = Duration::milliseconds(1);
+        for (at, held) in [(r.updated_at - ms, true), (r.updated_at + ms, false)] {
+            let mut i = all_blocked();
+            i.quotas[0] = reset_but_signed_out("a");
+            let mut i = polled(i, at);
+            sched.apply_holds(&mut i, Utc::now());
+            let waits = i.awaiting_recheck.contains_key("a");
+            assert_eq!(waits, held, "{late}s late: {}", at - r.updated_at);
+        }
     }
+}
+
+/// While the provider works on a reset, the plan says it is under way. Only
+/// once the call ended without an answer, or cannot run any more, does it say
+/// there was none.
+#[tokio::test(start_paused = true)]
+async fn a_reset_under_way_is_not_called_unclear() {
+    let i = all_blocked();
+    let at = |secs| now() + Duration::seconds(secs);
+    let slow = |id| {
+        let (sched, mock, _) = scheduler(all_blocked());
+        mock.unclear.lock().push(gid(id));
+        *mock.delay.lock() = Some(std::time::Duration::from_secs(60));
+        (sched, mock)
+    };
+    let sent = async |mock: &Redeemer| {
+        while mock.calls().is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    };
+    // What the next pick, `a`, says.
+    let told = async |sched: &AutoConsumeScheduler, secs| {
+        let p = sched.preview(at(secs)).await.unwrap();
+        assert_eq!(due(&p), None);
+        rec(&p, &gid("a")).reason.clone()
+    };
+
+    // `c` is reset by hand.
+    let (c, g) = (i.accounts[2].clone(), i.grants[2].clone());
+    assert_eq!((c.id.as_str(), g.account_id.as_str()), ("c", "c"));
+    let (sched, mock) = slow("c");
+    sched.preview(now()).await.unwrap();
+    let view = async {
+        sent(&mock).await;
+        told(&sched, 1).await
+    };
+    let (_, reason) = tokio::join!(sched.redeem_exclusive(&c, &g, "manual"), view);
+    assert!(
+        reason.contains("a reset on `c` is under way") && reason.contains("this account goes"),
+        "{reason}"
+    );
+    assert!(!reason.contains("answer"), "{reason}");
+    let reason = told(&sched, 2).await;
+    assert!(
+        reason.contains("gave no clear answer about the reset on `c`"),
+        "{reason}"
+    );
+
+    // `a` itself, cut off: nobody sees it end. It may run on until its time
+    // is up.
+    let (a, g) = (i.accounts[0].clone(), i.grants[0].clone());
+    let (sched, mock) = slow("a");
+    sched.preview(now()).await.unwrap();
+    tokio::select! {
+        _ = sched.redeem_exclusive(&a, &g, "manual") => panic!("not answered yet"),
+        _ = sent(&mock) => {}
+    }
+    // The first look dates the call from the ledger, by this test's clock.
+    sched.preview(now()).await.unwrap();
+    let limit = REDEEM_CALL_MAX.as_secs() as i64;
+    let (before, after) = (limit - 30, limit + 30);
+    let reason = told(&sched, before).await;
+    assert!(
+        reason.contains("a reset on `a` is under way") && !reason.contains("answer"),
+        "{reason}"
+    );
+    let reason = told(&sched, after).await;
+    assert!(
+        reason.contains("gave no clear answer about the reset on `a`"),
+        "{reason}"
+    );
+    // The views' cached plan does not outlive the change.
+    let signed = |secs| sched.hold_signature(&i.quotas, &i.active_locks, at(secs));
+    assert_eq!(signed(1), signed(before));
+    assert_ne!(signed(before), signed(after));
 }
 
 #[tokio::test]

@@ -668,6 +668,18 @@ fn recommendations(
                     // The pool is out and this is its pick, but nothing is
                     // tried until the hold lifts.
                     let (at, why) = match hold {
+                        PoolHold::Recheck(other, h) if h.running && other == acct.id => (
+                            h.until,
+                            format!(
+                                "Waiting: {pool} ran out and a reset on `{other}` is under way; once it is done, `{other}` is checked again."
+                            ),
+                        ),
+                        PoolHold::Recheck(other, h) if h.running => (
+                            h.until,
+                            format!(
+                                "Next: {pool} ran out, but a reset on `{other}` is under way; if {pool} is still out once it is done and `{other}` was checked again, this account goes ({limit}limit refills in {refills})."
+                            ),
+                        ),
                         PoolHold::Recheck(other, h) if h.unclear => (
                             h.until,
                             format!(
