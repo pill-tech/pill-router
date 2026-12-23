@@ -243,8 +243,8 @@ fn learners_never_read_an_estimated_window() {
             estimated(BucketKind::FamilySevenDay, 20.0, 100),
         ],
     );
-    assert!(!derive_samples(&a, &real, &usage, now()).is_empty());
-    assert!(derive_samples(&a, &est, &usage, now()).is_empty());
+    assert!(!derive_samples(&a, &real, &usage, &[], now()).is_empty());
+    assert!(derive_samples(&a, &est, &usage, &[], now()).is_empty());
 
     let accounts = vec![a];
     let cal = Calibration::default();

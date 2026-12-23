@@ -1466,6 +1466,7 @@ fn flat_recorded_value_over_32_readings_does_not_shrink_capacity() {
             &i.accounts[0],
             &i.quotas[0],
             &i.usage,
+            &[],
             now(),
         ));
         cal.augment(&mut i, now());

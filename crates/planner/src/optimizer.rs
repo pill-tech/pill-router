@@ -191,7 +191,7 @@ pub fn build_world(input: &PlannerInput) -> (World, Calibration) {
     let mut samples = input.calibration_samples.clone();
     for a in &input.accounts {
         if let Some(q) = input.quotas.iter().find(|q| q.account_id == a.id) {
-            for s in derive_samples(a, q, &input.usage, now) {
+            for s in derive_samples(a, q, &input.usage, &input.calibration_samples, now) {
                 // The same observation passed in as history must not count
                 // twice. Only the active segment of its window can repeat
                 // it: a snapshot that drops below the latest reading starts

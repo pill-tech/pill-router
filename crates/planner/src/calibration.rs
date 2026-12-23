@@ -163,6 +163,24 @@ pub fn active_window(
     })
 }
 
+/// [`active_window`] of `bucket`, one of `quota`'s windows, as of when it
+/// was read: the account's last poll, or the stored time of a window this
+/// process has not read itself ([`QuotaBucket::stored_at`]). A stored window
+/// counts only until its reset: the router may have been down past it, and
+/// nothing says what the window after it holds.
+pub(crate) fn quota_window(
+    quota: &AccountQuota,
+    bucket: &QuotaBucket,
+    now: DateTime<Utc>,
+) -> Option<ActiveWindow> {
+    let read_at = match bucket.stored_at {
+        Some(_) if bucket.resets_at.is_none_or(|r| r <= now) => return None,
+        Some(at) => at,
+        None => quota.updated_at,
+    };
+    active_window(bucket, read_at, now)
+}
+
 impl ActiveWindow {
     /// Window age at the snapshot, at least the kind's minimum and at most
     /// the window length.
@@ -275,6 +293,11 @@ impl CalibrationSample {
         .filter(|v| {
             *v >= MIN_CALIBRATION_NOMINAL_SHARE * nominal_window_usd(&self.tier_key, self.kind)
         })
+    }
+
+    /// Whether both readings are of one account, window kind and family.
+    pub fn same_lane(&self, other: &CalibrationSample) -> bool {
+        self.account_id == other.account_id && self.kind == other.kind && self.scope == other.scope
     }
 
     /// Whether both readings name a known window and it is the same one.
@@ -669,20 +692,47 @@ fn kept_samples(samples: &[CalibrationSample]) -> Vec<Kept<'_>> {
     out
 }
 
-/// Derive one sample per window kind from an account's live quota and its
+/// One reading of an account's quota as it stands.
+pub(crate) struct CurrentReading {
+    pub sample: CalibrationSample,
+    /// Read by an earlier process, or kept from storage by a poll that could
+    /// not read it ([`QuotaBucket::stored_at`]).
+    pub stored: bool,
+}
+
+/// The samples of an account's quota that count beside `recorded`, the
+/// readings taken before: every window this process read, and a window still
+/// as loaded from storage only while nothing is recorded for it. Live quota
+/// runs ahead of what polls store, so after a reading the stored number may
+/// be the older one, and would look like a reset.
+pub fn derive_samples(
+    account: &AccountConfig,
+    quota: &AccountQuota,
+    usage: &[UsageRollup],
+    recorded: &[CalibrationSample],
+    now: DateTime<Utc>,
+) -> Vec<CalibrationSample> {
+    current_readings(account, quota, usage, now)
+        .into_iter()
+        .filter(|r| !r.stored || !recorded.iter().any(|x| x.same_lane(&r.sample)))
+        .map(|r| r.sample)
+        .collect()
+}
+
+/// Read one sample per window kind from an account's live quota and its
 /// API-equivalent burn since the window opened (`resets_at - window length`),
-/// both as of the quota snapshot ([`active_window`]).
+/// both as of when the window was read ([`quota_window`]).
 ///
 /// Accounts with per-family windows (Antigravity) give one sample per family
 /// and window, counting the rows whose model draws from that family's bucket
 /// ([`resolve_buckets`]). Rows recorded without a value are valued at
 /// reference prices from their tokens.
-pub fn derive_samples(
+pub(crate) fn current_readings(
     account: &AccountConfig,
     quota: &AccountQuota,
     usage: &[UsageRollup],
     now: DateTime<Utc>,
-) -> Vec<CalibrationSample> {
+) -> Vec<CurrentReading> {
     let mut out = Vec::new();
     for (bucket_kind, family_kind, kind) in [
         (
@@ -713,18 +763,22 @@ pub fn derive_samples(
                 .collect();
         }
         for b in buckets {
-            let Some(w) = active_window(b, quota.updated_at, now) else {
+            let Some(w) = quota_window(quota, b, now) else {
                 continue;
             };
-            out.push(CalibrationSample {
-                account_id: account.id.clone(),
-                tier_key: tier_key(account.provider, &account.plan_tier),
-                kind,
-                scope: b.key.scope.clone(),
-                spent_usd: w.recorded_usd(account, quota, b, usage),
-                utilization_frac: b.used_pct / 100.0,
-                observed_at: now,
-                window_opened: Some(w.opened),
+            let stored = b.stored_at.is_some();
+            out.push(CurrentReading {
+                sample: CalibrationSample {
+                    account_id: account.id.clone(),
+                    tier_key: tier_key(account.provider, &account.plan_tier),
+                    kind,
+                    scope: b.key.scope.clone(),
+                    spent_usd: w.recorded_usd(account, quota, b, usage),
+                    utilization_frac: b.used_pct / 100.0,
+                    observed_at: if stored { w.at } else { now },
+                    window_opened: Some(w.opened),
+                },
+                stored,
             });
         }
     }
@@ -795,6 +849,13 @@ impl CalibrationHistory {
             q.remove(i);
         }
         true
+    }
+
+    /// Whether a sample of `s`'s account, window kind and family is recorded.
+    pub(crate) fn has_lane(&self, s: &CalibrationSample) -> bool {
+        self.samples
+            .get(&(s.account_id.clone(), s.kind, s.scope.clone()))
+            .is_some_and(|q| !q.is_empty())
     }
 
     /// The recorded samples of `account_id`, each window kind and family in
@@ -1071,7 +1132,7 @@ mod tests {
             mk(100, 999.0, "acct:a"),
             mk(2, 7.0, "acct:b"),
         ];
-        let samples = derive_samples(&acct, &q, &usage, now);
+        let samples = derive_samples(&acct, &q, &usage, &[], now);
         assert_eq!(samples.len(), 1);
         assert!((samples[0].spent_usd - 100.0).abs() < 1e-9);
         assert!((samples[0].full_window_usd().unwrap() - 400.0).abs() < 1e-9);
@@ -1116,7 +1177,7 @@ mod tests {
             ..Default::default()
         };
         let usage = vec![mk(1, "claude-sonnet-5-5"), mk(1, "gemini-4-flash")];
-        let samples = derive_samples(&acct, &q, &usage, now);
+        let samples = derive_samples(&acct, &q, &usage, &[], now);
         assert_eq!(samples.len(), 2);
         let week = samples
             .iter()

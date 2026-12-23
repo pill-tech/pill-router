@@ -30,7 +30,7 @@ use pill_router_core::usage::UsageRollup;
 use crate::calibration::{
     Calibration, CalibrationSample, MIN_CALIBRATION_NOMINAL_SHARE, MIN_OBSERVED_ELAPSED_HOURS_5H,
     MIN_OBSERVED_ELAPSED_HOURS_7D, WindowKind, active_segment_start, active_window,
-    is_segment_drop, nominal_window_usd, observation_order, same_window, tier_key,
+    is_segment_drop, nominal_window_usd, observation_order, quota_window, same_window, tier_key,
 };
 
 pub const WEIGHT_24H: f64 = 0.6;
@@ -352,7 +352,7 @@ pub fn quota_observed_rates_with_history(
                 q.buckets
                     .iter()
                     .filter(|b| !b.estimated && b.key.kind == kind && b.key.scope == scope)
-                    .find_map(|b| active_window(b, q.updated_at, now).map(|w| (b, w)))
+                    .find_map(|b| quota_window(q, b, now).map(|w| (b, w)))
             };
             let (bucket, w, cap) = match pick(week) {
                 Some((b, w)) => (b, w, cap7),
@@ -377,13 +377,16 @@ pub fn quota_observed_rates_with_history(
             // This lane's earlier readings of the same window, as taken, cut
             // to the active segment: a same-window drop (a redemption that
             // keeps the window's clock) starts a new one, and value recorded
-            // before it explains nothing after it.
+            // before it explains nothing after it. A window still as loaded
+            // from storage is judged as of when it was read: what was read
+            // later (live quota runs ahead of storage) did not precede it.
             let mut lane: Vec<&CalibrationSample> = history
                 .iter()
                 .filter(|s| {
                     s.account_id == a.id
                         && s.kind == w.kind
                         && s.scope == scope
+                        && (bucket.stored_at.is_none() || s.observed_at <= w.at)
                         && s.window_opened.is_some_and(|o| same_window(o, w.opened))
                         && s.spent_usd.is_finite()
                         && s.spent_usd >= 0.0
@@ -1002,6 +1005,58 @@ mod tests {
         ];
         assert!(quota_observed_rates(&accounts, &quotas, &both, &cal, now()).is_empty());
     }
+
+    /// A stored window is judged as of when it was read: a reset read live
+    /// after that (never stored) does not start its segment. Nor does a
+    /// stored window whose reset passed since count at all.
+    #[test]
+    fn a_window_loaded_from_storage_is_judged_as_of_when_it_was_read() {
+        let accounts = vec![acct("a", SubscriptionProvider::ClaudeCode)];
+        let cal = Calibration::default();
+        let cap7 = cal.account_capacity(&accounts[0], WindowKind::SevenDay);
+        let base = StreamKey::base(SubscriptionProvider::ClaudeCode);
+        let read_at = now() - Duration::minutes(10);
+        let resets = read_at + Duration::hours(84);
+        let quota = |resets| {
+            let mut b = QuotaBucket::new(
+                pill_router_core::quota::BucketKey::new(BucketKind::SevenDay),
+                80.0,
+                Some(resets),
+            );
+            b.stored_at = Some(read_at);
+            // The account itself changed since.
+            let mut q = AccountQuota::new("a", SubscriptionProvider::ClaudeCode, now());
+            q.upsert_bucket(b);
+            q
+        };
+        let q = quota(resets);
+        // All of it recorded, so the router meters the account.
+        let usage = vec![row(20, "claude-opus-5-5", "acct:a", 0.8 * cap7)];
+        let reading = |mins: i64, used: f64| CalibrationSample {
+            account_id: "a".into(),
+            tier_key: tier_key(SubscriptionProvider::ClaudeCode, &accounts[0].plan_tier),
+            kind: WindowKind::SevenDay,
+            scope: None,
+            spent_usd: 0.8 * cap7,
+            utilization_frac: used,
+            observed_at: read_at + Duration::minutes(mins),
+            window_opened: Some(resets - Duration::hours(168)),
+        };
+        let rates = |q: &AccountQuota, usage: &[UsageRollup], history: &[CalibrationSample]| {
+            let q = std::slice::from_ref(q);
+            quota_observed_rates_with_history(&accounts, q, usage, &cal, history, now())
+        };
+        let history = [reading(-5, 0.79), reading(5, 0.0)];
+        assert!(rates(&q, &usage, &history).is_empty());
+
+        // Unrecorded use burns over the window's age at the reading.
+        let want = 0.8 * cap7 / 84.0;
+        let got = rates(&q, &[], &[]);
+        assert!((got[&base] - want).abs() < 1e-9, "{got:?} {want}");
+        let reset_since = quota(now() - Duration::minutes(1));
+        assert!(rates(&reset_since, &[], &[]).is_empty());
+    }
+
     fn ag_quota(id: &str, buckets: Vec<QuotaBucket>) -> AccountQuota {
         let mut q = AccountQuota::new(id, SubscriptionProvider::Antigravity, now());
         for b in buckets {
@@ -1052,8 +1107,8 @@ mod tests {
             85.0,
             84.0,
         ));
-        let mut samples = derive_samples(&accounts[0], &q, &stray, now());
-        samples.extend(derive_samples(&accounts[0], &later, &stray, now()));
+        let mut samples = derive_samples(&accounts[0], &q, &stray, &[], now());
+        samples.extend(derive_samples(&accounts[0], &later, &stray, &[], now()));
         assert_eq!(samples.len(), 2);
         assert!(samples.iter().all(|s| s.full_window_usd().is_none()));
         let cal = Calibration::from_samples(&samples);
@@ -1084,7 +1139,7 @@ mod tests {
                 .is_empty()
         );
         // And it is the spend the `gemini` sample is calibrated from.
-        let samples = derive_samples(&accounts[0], &q, &usage, now());
+        let samples = derive_samples(&accounts[0], &q, &usage, &[], now());
         assert_eq!(samples.len(), 1);
         assert_eq!(samples[0].scope.as_deref(), Some("gemini"));
         assert!((samples[0].spent_usd - 30.0).abs() < 1e-9);
@@ -1102,7 +1157,7 @@ mod tests {
         assert!(
             quota_observed_rates(&accounts, std::slice::from_ref(&q), &[], &cal, now()).is_empty()
         );
-        assert!(derive_samples(&accounts[0], &q, &[], now()).is_empty());
+        assert!(derive_samples(&accounts[0], &q, &[], &[], now()).is_empty());
         // Within the 15-minute tolerance it still counts.
         let edge = bucket(BucketKind::FamilyFiveHour, Some("gemini"), 50.0, 5.2);
         assert!(observed_burn_usd_per_hour(&edge, 12.0, now()).is_some());

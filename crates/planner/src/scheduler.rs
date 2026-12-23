@@ -26,7 +26,7 @@ use pill_router_core::routing::HintBoard;
 use pill_router_core::storage::{Database, RedemptionRecord, RedemptionStatus};
 
 use crate::calibration::{
-    CalibrationHistory, CalibrationSample, active_segment_readings, derive_samples,
+    CalibrationHistory, CalibrationSample, active_segment_readings, current_readings,
     repeats_in_active_segment,
 };
 use crate::executor::{LedgerHolds, RedemptionExecutor, ledger_holds};
@@ -292,16 +292,25 @@ impl SharedCalibration {
     /// a tier `Measured` on its own). Only readings in the active segment of
     /// their window can repeat the current ones, so readings before a
     /// same-window drop stay when use after it revisits their utilization.
+    /// A window still as loaded from storage is a reading only while nothing
+    /// is recorded for it ([`crate::calibration::derive_samples`]).
     pub fn augment(&self, input: &mut PlannerInput, now: DateTime<Utc>) {
-        let mut current = Vec::new();
+        let mut readings = Vec::new();
         for a in &input.accounts {
             if let Some(q) = input.quotas.iter().find(|q| q.account_id == a.id) {
-                current.extend(derive_samples(a, q, &input.usage, now));
+                readings.extend(current_readings(a, q, &input.usage, now));
             }
         }
         let mut inner = self.inner.lock();
-        for s in &current {
-            inner.push(s.clone());
+        let mut current = Vec::new();
+        for r in readings {
+            // Looked up under the lock: a view may have recorded a live
+            // reading meanwhile.
+            if r.stored && inner.history.has_lane(&r.sample) {
+                continue;
+            }
+            inner.push(r.sample.clone());
+            current.push(r.sample);
         }
         let recorded = inner.history.all();
         drop(inner);
