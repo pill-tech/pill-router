@@ -538,10 +538,13 @@ impl AccountQuota {
         (!self.never_polled).then_some(self.updated_at)
     }
 
-    /// Whether the account was heard from after `t` and none of its windows
-    /// is a stored one read at or before `t`.
+    /// Whether the account's quota was read after `t`: it was heard from
+    /// since, it has at least one window, and none of them is a stored one
+    /// read at or before `t`. Without a window nothing was read, whatever
+    /// else was heard (a sign-in flag, a response that names no window).
     pub fn read_after(&self, t: DateTime<Utc>) -> bool {
         self.polled_at().is_some_and(|at| at > t)
+            && !self.buckets.is_empty()
             && self
                 .buckets
                 .iter()
@@ -1540,8 +1543,10 @@ mod tests {
             assert!(!q.read_after(DateTime::UNIX_EPOCH));
             q.updated_at = t;
             assert_eq!(q.polled_at(), None, "a flag is no poll");
+            let windows = q.buckets.len();
             q.mark_polled(t);
             assert_eq!(q.polled_at(), Some(t));
+            assert!(!q.read_after(mins(-1)), "{windows} windows, none read");
         }
     }
 

@@ -15,8 +15,11 @@ use pill_router_core::grants::{BankedGrant, GrantClears, GrantScope};
 use pill_router_core::quota::{BucketKey, BucketKind, QuotaBucket};
 use pill_router_core::storage::RedemptionStatus;
 use pill_router_core::usage::UsageRecord;
-use pill_router_core::{ConfigStore, MasterKey, RouterConfig, SubscriptionProvider, system_clock};
+use pill_router_core::{
+    ConfigStore, MasterKey, OAuthCredential, RouterConfig, SubscriptionProvider, system_clock,
+};
 use pill_router_planner::jit::{RECHECK_FLOOR_SECS, UNCLEAR_HOLD_MAX_SECS};
+use pill_router_proxy::oauth::{RateLimitApplier, UnifiedRateLimit, WindowStatus};
 
 const CC: SubscriptionProvider = SubscriptionProvider::ClaudeCode;
 const REDEEMED: RedemptionStatus = RedemptionStatus::Redeemed;
@@ -162,9 +165,30 @@ fn restarted_after_a_reset(
     restart(old, dir)
 }
 
+/// The same, but no window of the account was ever stored: it is restored
+/// for its status `flag` alone.
+fn restarted_without_windows(dir: &Path, status: RedemptionStatus, flag: &str) -> Services {
+    let old = start(dir);
+    a_pool_that_ran_out(&old, ago(60));
+    store(&old, "cc-reset", &[], ago(60));
+    old.db
+        .set_account_status("cc-reset", flag, Some("refused"))
+        .unwrap();
+    reset_spent(&old, status, ago(30));
+    let s = restart(old, dir);
+    let q = s.pool.quotas().get("cc-reset").unwrap();
+    assert!(q.buckets.is_empty() && q.polled_at().is_none(), "{q:?}");
+    s
+}
+
 /// The grants a pass spends now.
 async fn due(s: &Services) -> Vec<String> {
-    let run = s.scheduler.run_once(Utc::now()).await.unwrap();
+    due_at(s, Utc::now()).await
+}
+
+/// The grants a pass started at `now` spends.
+async fn due_at(s: &Services, now: DateTime<Utc>) -> Vec<String> {
+    let run = s.scheduler.run_once(now).await.unwrap();
     run.plan
         .due_now
         .iter()
@@ -177,13 +201,32 @@ fn held(s: &Services) -> bool {
     input.awaiting_recheck.contains_key("cc-reset")
 }
 
-fn polled(s: &Services, buckets: Vec<QuotaBucket>) {
+fn poll_of(s: &Services, id: &str, r: PollResult) {
     let cfg = s.config.current();
+    apply_poll_result(&s.pool, &s.db, cfg.account(id).unwrap(), &r).unwrap();
+}
+
+fn polled(s: &Services, buckets: Vec<QuotaBucket>) {
     let r = PollResult {
         buckets,
         ..Default::default()
     };
-    apply_poll_result(&s.pool, &s.db, cfg.account("cc-reset").unwrap(), &r).unwrap();
+    poll_of(s, "cc-reset", r);
+}
+
+/// A poll that could read no quota.
+fn passive() -> PollResult {
+    PollResult {
+        passive: true,
+        ..Default::default()
+    }
+}
+
+/// The rate-limit headers of a response `cc-reset` just gave.
+fn answered(s: &Services, rl: UnifiedRateLimit) {
+    let cfg = s.config.current();
+    let account = cfg.account("cc-reset").unwrap();
+    assert!(RateLimitApplier::new().apply(&s.pool, account, &rl, Utc::now()));
 }
 
 fn ago(secs: i64) -> DateTime<Utc> {
@@ -256,27 +299,133 @@ async fn the_hold_still_ends_at_its_time_limit() {
 async fn a_flag_or_one_window_does_not_release_the_hold_on_stored_windows() {
     let dir = tempfile::tempdir().unwrap();
     let s = restarted_after_a_reset(dir.path(), REDEEMED, ago(60), ago(30));
-    // A poll that could read no quota.
-    let cfg = s.config.current();
-    let r = PollResult {
-        passive: true,
-        ..Default::default()
-    };
-    apply_poll_result(&s.pool, &s.db, cfg.account("cc-reset").unwrap(), &r).unwrap();
+    poll_of(&s, "cc-reset", passive());
     assert!(held(&s));
     assert_eq!(due(&s).await, [""; 0]);
     // The 5h window alone, from a response.
-    let mut q = s.pool.quotas().get("cc-reset").unwrap();
-    q.bucket_mut(&BucketKey::new(BucketKind::FiveHour))
-        .unwrap()
-        .stored_at = None;
-    q.mark_polled(Utc::now());
-    s.pool.quotas().upsert(q);
+    answered(
+        &s,
+        UnifiedRateLimit {
+            status: Some("allowed".into()),
+            five_hour: Some(WindowStatus {
+                utilization: 0.0,
+                reset: Some(Utc::now() + Duration::hours(3)),
+            }),
+            ..Default::default()
+        },
+    );
+    let q = s.pool.quotas().get("cc-reset").unwrap();
+    let stored = |kind| q.bucket(&BucketKey::new(kind)).unwrap().stored_at.is_some();
+    assert!(!stored(BucketKind::FiveHour) && stored(BucketKind::SevenDay));
     assert!(held(&s));
     assert_eq!(due(&s).await, [""; 0]);
     // Verification asked for on a live turn.
     latch_validation_required(&s.pool, &s.db, "cc-reset", CC, "verify", Utc::now()).unwrap();
     assert!(held(&s));
+}
+
+/// With no window at all there is nothing to judge the reset by: a poll or a
+/// response that reads none leaves the account held, until one reads its
+/// windows.
+#[tokio::test]
+async fn an_account_without_windows_stays_held_until_one_is_read() {
+    let signin = || PollResult {
+        needs_signin: true,
+        ..Default::default()
+    };
+    type Touch = Box<dyn Fn(&Services)>;
+    let poll = |r: fn() -> PollResult| -> Touch { Box::new(move |s| poll_of(s, "cc-reset", r())) };
+    let cases: [(&str, &str, Touch); 4] = [
+        ("sign-in poll", "needs_signin", poll(signin)),
+        ("passive poll, signed out", "needs_signin", poll(passive)),
+        ("passive poll", "validation_required", poll(passive)),
+        (
+            "status-only response",
+            "needs_signin",
+            Box::new(|s| {
+                let status = Some("allowed".into());
+                answered(
+                    s,
+                    UnifiedRateLimit {
+                        status,
+                        ..Default::default()
+                    },
+                )
+            }),
+        ),
+    ];
+    let mut lifted = Vec::new();
+    for (name, flag, touch) in &cases {
+        for status in [REDEEMED, UNCLEAR] {
+            let dir = tempfile::tempdir().unwrap();
+            let s = restarted_without_windows(dir.path(), status, flag);
+            assert!(held(&s), "{name} {status:?}");
+            touch(&s);
+            let q = s.pool.quotas().get("cc-reset").unwrap();
+            assert!(q.polled_at().is_some(), "{name}: heard from");
+            let spent = due(&s).await;
+            if !held(&s) || !spent.is_empty() {
+                lifted.push(format!("{name} {status:?}: spends {spent:?}"));
+                continue;
+            }
+            polled(&s, spent_week(100));
+            assert!(!held(&s), "{name} {status:?}");
+            assert_eq!(due(&s).await, ["cc-banked:reset"], "{name} {status:?}");
+        }
+    }
+    assert_eq!(lifted, [""; 0]);
+}
+
+#[tokio::test]
+async fn an_account_without_windows_is_held_no_longer_than_the_time_limit() {
+    for (status, limit) in [
+        (REDEEMED, RECHECK_FLOOR_SECS),
+        (UNCLEAR, UNCLEAR_HOLD_MAX_SECS),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let s = restarted_without_windows(dir.path(), status, "needs_signin");
+        poll_of(&s, "cc-reset", passive());
+        // Read from the ledger at the real time, before the clock moves.
+        assert!(held(&s), "{status:?}");
+        // The reset ended 30 s ago.
+        due_at(&s, Utc::now() + Duration::seconds(limit - 35)).await;
+        assert!(held(&s), "{status:?}");
+        due_at(&s, Utc::now() + Duration::seconds(limit - 25)).await;
+        assert!(!held(&s), "{status:?}");
+    }
+}
+
+/// A poll that reads no window still counts as one for what the portal
+/// shows.
+#[tokio::test]
+async fn a_passive_poll_after_the_restart_counts_the_account_as_unmetered() {
+    let dir = tempfile::tempdir().unwrap();
+    let old = start(dir.path());
+    // Signed in: without a credential it would only read as signed out.
+    let cred = OAuthCredential {
+        access_token: "at-test".into(),
+        ..Default::default()
+    };
+    old.db
+        .set_account_credential(&old.vault, "ag-1", &cred.to_secret(), None)
+        .unwrap();
+    old.db
+        .set_account_status("ag-1", "validation_required", Some("verify"))
+        .unwrap();
+    let s = restart(old, dir.path());
+    let q = s.pool.quotas().get("ag-1").unwrap();
+    assert!(q.validation_required && q.polled_at().is_none(), "{q:?}");
+    poll_of(&s, "ag-1", passive());
+    let r = send(&build_router(&s), get("/api/overview", &[])).await;
+    let cap = &r.body["capacity"];
+    let of = |list: &str, key: &str, id: &str| {
+        let list = cap[list].as_array().unwrap();
+        list.iter().find(|v| v[key] == id).unwrap().clone()
+    };
+    let ag = of("providers", "provider", "antigravity");
+    assert_eq!(ag["unmetered_accounts"], 1, "{ag}");
+    let a = of("accounts", "account_id", "ag-1");
+    assert!(a["updated_at"].is_string(), "{a}");
 }
 
 /// An account restored for its flags alone: out of routing, never polled,

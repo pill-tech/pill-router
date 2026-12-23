@@ -96,7 +96,8 @@ impl Hold {
 
 /// The accounts in `holds` whose quota was not read since their reset. What a
 /// restart loaded from storage counts from when it was read, window by
-/// window ([`AccountQuota::read_after`]).
+/// window, and an account without any window was not read at all
+/// ([`AccountQuota::read_after`]): only the time limit ends its hold.
 fn awaiting(
     holds: &BTreeMap<String, Hold>,
     quotas: &[AccountQuota],
