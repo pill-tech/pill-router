@@ -621,13 +621,10 @@ fn accounts(state: &ProxyState, cfg: &RouterConfig) -> Accounts {
 /// valid. Sound itself never flags an account without one.
 async fn credential(state: &ProxyState, id: &str, deadline: Instant) -> Option<OAuthCredential> {
     if let Some(r) = state.refresher() {
-        let account = id.to_string();
-        // On its own: a refresh cut off halfway would lose the new, single-use
-        // refresh token. A deadline or a client that hangs up only stops the
-        // waiting.
-        let refresh = tokio::spawn(async move { r.fresh(&account).await });
+        // A deadline or a client that hangs up only stops the waiting: a
+        // refresh already sent ends on its own (see `CredentialRefresher`).
         let until = deadline.min(Instant::now() + LOOKUP_TIMEOUT);
-        if let Ok(Ok(Ok(c))) = tokio::time::timeout_at(until, refresh).await {
+        if let Ok(Ok(c)) = tokio::time::timeout_at(until, r.fresh(id)).await {
             return Some(c);
         }
         tracing::warn!(account = %id, "no refreshed credential for sound; trying the stored one");

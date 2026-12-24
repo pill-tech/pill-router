@@ -23,6 +23,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock, Weak};
 
+use pill_router_acp::credentials::credential_writes;
 use pill_router_acp::{CatalogSync, HarnessManager, PollerLoop, SigninManager, account_home};
 use pill_router_core::config::validate_resource_id;
 use pill_router_core::routing::ModelPoolRouter;
@@ -330,17 +331,20 @@ impl ControlPlane {
             .collect()
     }
 
-    /// Stop the account's harness and delete its isolated home.
+    /// Stop the account's harness and delete its isolated home, never in the
+    /// middle of another write to it (which would bring it back).
     pub(crate) async fn remove_account_home(&self, id: &str) {
         self.harness.stop(id).await;
-        for p in SubscriptionProvider::ALL {
-            let home = account_home(&self.data_dir, p, id);
-            if home.exists()
-                && let Err(e) = std::fs::remove_dir_all(&home)
-            {
-                tracing::warn!(account = %id, error = %e, "could not remove account home");
+        credential_writes(id, || {
+            for p in SubscriptionProvider::ALL {
+                let home = account_home(&self.data_dir, p, id);
+                if home.exists()
+                    && let Err(e) = std::fs::remove_dir_all(&home)
+                {
+                    tracing::warn!(account = %id, error = %e, "could not remove account home");
+                }
             }
-        }
+        });
     }
 }
 

@@ -27,6 +27,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::credentials::credential_writes;
 use crate::harness::{ANTIGRAVITY_TOKEN_FILE, antigravity_renew_lock};
 
 /// Account meta key holding an Antigravity account's Cloud Code project.
@@ -107,7 +108,8 @@ pub fn stored_project(db: Option<&Database>, home: &Path, account_id: &str) -> O
 /// owner-only, every other field kept). `keep_mtime` restores the file's
 /// modification time afterwards, so home/vault reconciliation (which compares
 /// it) never mistakes the merge for a harness-rotated credential. A missing
-/// or unreadable file is left alone. Returns whether the file changed.
+/// or unreadable file is left alone. Returns whether the file changed. Call
+/// it inside [`credential_writes`].
 pub(crate) fn merge_into_token_file(
     home: &Path,
     project: &str,
@@ -157,7 +159,9 @@ pub(crate) fn restore_into_token_file(
 
 /// Persist a discovered project in the account metadata (when `db` is
 /// given) and in `acp_token.json` (when the home has one), under the same
-/// per-home lock token renewals take. Only non-secret values are written.
+/// per-home lock token renewals take, then in one [`credential_writes`] step.
+/// Nothing is written for an account that was removed meanwhile. Only
+/// non-secret values are written.
 pub async fn persist_project(
     db: Option<&Database>,
     home: &Path,
@@ -167,18 +171,24 @@ pub async fn persist_project(
     let Some(project) = clean(project) else {
         return Ok(());
     };
-    if let Some(db) = db
-        && meta_project(db, account_id).as_deref() != Some(project.as_str())
-    {
-        db.set_account_meta(account_id, META_PROJECT_ID, &project)
-            .map_err(std::io::Error::other)?;
-    }
     let lock = antigravity_renew_lock(home);
     let _guard = lock.lock().await;
-    if merge_into_token_file(home, &project, true)? {
-        tracing::info!(account = %account_id, "recorded the Antigravity Cloud Code project");
-    }
-    Ok(())
+    credential_writes(account_id, || {
+        if let Some(db) = db {
+            let stored = db.get_account(account_id).map_err(std::io::Error::other)?;
+            if stored.is_none() {
+                return Ok(());
+            }
+            if meta_project(db, account_id).as_deref() != Some(project.as_str()) {
+                db.set_account_meta(account_id, META_PROJECT_ID, &project)
+                    .map_err(std::io::Error::other)?;
+            }
+        }
+        if merge_into_token_file(home, &project, true)? {
+            tracing::info!(account = %account_id, "recorded the Antigravity Cloud Code project");
+        }
+        Ok(())
+    })
 }
 
 /// The stored project, copying a metadata-only one into `acp_token.json`.

@@ -63,6 +63,7 @@ rusqlite.workspace = true
 pill-router-planner = { workspace = true, features = ["fixture"] }
 tempfile.workspace = true
 http-body-util.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

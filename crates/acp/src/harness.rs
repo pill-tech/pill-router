@@ -1691,7 +1691,13 @@ async fn renew_antigravity_token_inner(
 ) -> AcpResult<Option<OAuthCredential>> {
     let provider = SubscriptionProvider::Antigravity;
     let home = account_home(data_dir, provider, account_id);
-    create_private_dir(&home)?;
+    // A caller that outlives the account must not bring its home back.
+    credential_writes(account_id, || {
+        if db.get_account(account_id)?.is_some() {
+            create_private_dir(&home)?;
+        }
+        AcpResult::Ok(())
+    })?;
     // One renewal at a time per account home: the harness manager and the
     // quota probe share this path and must not both spend the refresh token.
     let turn = antigravity_renew_lock(&home).lock_owned().await;

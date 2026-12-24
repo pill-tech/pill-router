@@ -99,6 +99,11 @@ impl OAuthCredential {
 /// a `401`. Implementations refresh via `grant_type=refresh_token` at most once
 /// per account at a time, persist rotated tokens to the vault, and only report
 /// `needs_signin` when refresh is impossible.
+///
+/// A caller may be dropped at any time (a client that hangs up, a deadline)
+/// and needs no task of its own around the call: once an exchange is sent, its
+/// result is stored anyway, and a caller dropped while it waits for its turn
+/// sends nothing.
 #[async_trait::async_trait]
 pub trait CredentialRefresher: Send + Sync {
     /// A usable credential, refreshed first when it is expired or about to be.

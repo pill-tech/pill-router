@@ -1041,14 +1041,12 @@ async fn f4_a_clip_survives_failed_calls_and_a_busy_key() {
 struct StubRefresher {
     delay: Duration,
     token: Option<&'static str>,
-    done: Arc<AtomicUsize>,
 }
 
 #[async_trait::async_trait]
 impl CredentialRefresher for StubRefresher {
     async fn fresh(&self, _: &str) -> CoreResult<OAuthCredential> {
         tokio::time::sleep(self.delay).await;
-        self.done.fetch_add(1, Ordering::SeqCst);
         let token = self.token.ok_or(CoreError::Invalid("refused".into()))?;
         Ok(OAuthCredential {
             access_token: token.into(),
@@ -1061,15 +1059,9 @@ impl CredentialRefresher for StubRefresher {
     }
 }
 
-fn refresher(h: &Harness, delay: Duration, token: Option<&'static str>) -> Arc<AtomicUsize> {
-    let done = Arc::new(AtomicUsize::new(0));
-    let stub = StubRefresher {
-        delay,
-        token,
-        done: done.clone(),
-    };
+fn refresher(h: &Harness, delay: Duration, token: Option<&'static str>) {
+    let stub = StubRefresher { delay, token };
     h.state.set_refresher(Some(Arc::new(stub)));
-    done
 }
 
 fn expires(h: &Harness, id: &str, in_secs: i64) {
@@ -1103,34 +1095,14 @@ async fn f5_after_a_failed_refresh_only_an_unexpired_token_is_used() {
     assert_eq!(up.accounts(), ["b", "new"]);
 }
 
+/// What becomes of the refresh itself is tested against the real refresher in
+/// `crates/server/tests/sound.rs`.
 #[tokio::test]
-async fn f5_neither_a_client_nor_a_deadline_cuts_a_refresh() {
+async fn f5_a_call_out_of_time_during_a_refresh_sends_nothing() {
     let (up, h) = setup("reply_wait_secs = 1").await;
-    let finished = async |done: &AtomicUsize| {
-        for _ in 0..100 {
-            if done.load(Ordering::SeqCst) == 1 {
-                return true;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        false
-    };
-    // The client hangs up mid-refresh.
-    let done = refresher(&h, Duration::from_millis(500), Some("tok-a"));
-    let gone = tokio::time::timeout(
-        Duration::from_millis(100),
-        call(&h, "list_voices", json!({})),
-    );
-    assert!(gone.await.is_err());
-    assert_eq!(done.load(Ordering::SeqCst), 0);
-    assert!(finished(&done).await, "the refresh was cut off");
-
-    // The call's deadline passes mid-refresh.
-    let done = refresher(&h, Duration::from_secs(2), Some("tok-a"));
+    refresher(&h, Duration::from_secs(600), Some("tok-a"));
     let r = call(&h, "list_voices", json!({})).await;
     assert_eq!(state_of(&r), ("failed", "unavailable"));
-    assert_eq!(done.load(Ordering::SeqCst), 0);
-    assert!(finished(&done).await, "the refresh was cut off");
     assert_eq!(up.calls.count(), 0);
 }
 

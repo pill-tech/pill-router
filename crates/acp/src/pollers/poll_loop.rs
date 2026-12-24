@@ -31,6 +31,7 @@ use super::{
     PollError, PollResult, PollerRegistry, QuotaPoller,
 };
 use crate::antigravity_project::{LOCK_REASON_NO_PROJECT, META_PROJECT_ID, NO_PROJECT_PROBLEM};
+use crate::credentials::credential_writes;
 
 /// Default per-account poll budget: one slow upstream cannot stall a pass.
 /// Also how long the grant check before a repeated reset may take
@@ -525,15 +526,31 @@ fn no_project_block(db: &Database, account: &AccountConfig) -> CoreResult<bool> 
             .is_none())
 }
 
-/// `account` with the label it has in the live config now: a rename made
-/// while a poll was in flight must not be overwritten by the snapshot taken
-/// when the poll started. A removed account keeps its snapshot label.
-pub(crate) fn with_current_label(config: &ConfigStore, account: &AccountConfig) -> AccountConfig {
-    let mut a = account.clone();
-    if let Some(live) = config.current().account(&account.id) {
-        a.label.clone_from(&live.label);
-    }
-    a
+/// Record what a poll of `account` brought, unless the account has left the
+/// config meanwhile: then nothing is written, and this is `None`. `record`
+/// gets `account` with the label it has now: a rename made during the poll
+/// must not be overwritten by the snapshot taken when it started.
+///
+/// Both happen in one [`credential_writes`] step. A removal changes the config
+/// first and deletes in a step of its own after that, so it either is seen
+/// here or cleans up what `record` wrote. `record` must not call
+/// [`credential_writes`] itself (it is not reentrant).
+pub(crate) fn record_unless_removed<T>(
+    config: &ConfigStore,
+    account: &AccountConfig,
+    record: impl FnOnce(&AccountConfig) -> T,
+) -> Option<T> {
+    credential_writes(&account.id, || {
+        let mut live = account.clone();
+        live.label
+            .clone_from(&config.current().account(&account.id)?.label);
+        Some(record(&live))
+    })
+}
+
+/// Why nothing of a poll was recorded ([`record_unless_removed`]).
+fn removed_during_poll(account_id: &str) -> String {
+    format!("account `{account_id}` was removed during its poll")
 }
 
 /// The trimmed plan tier a poll reported, when it is non-empty and differs
@@ -954,8 +971,10 @@ impl PollerLoop {
                 "no live grant state for `{account_id}`"
             )));
         }
-        let live = with_current_label(&self.config, &account);
-        apply_poll_result_at(&self.pool, &self.db, &live, &r, Some(poll_started_at))?;
+        record_unless_removed(&self.config, &account, |live| {
+            apply_poll_result_at(&self.pool, &self.db, live, &r, Some(poll_started_at))
+        })
+        .ok_or_else(|| AcpError::Harness(removed_during_poll(account_id)))??;
         if let Some(p) = plan_tier_change(&account, r.plan_tier.as_deref()) {
             persist_plan_tiers(&self.config, vec![(account.id.clone(), p)]);
         }
@@ -989,9 +1008,7 @@ impl PollerLoop {
         // be cleared by what it reports.
         let poll_started_at = self.pool.now();
         let result = self.run_poller(&poller, account).await;
-        // Written with the label the account has now, not the snapshot.
-        let account = &with_current_label(&self.config, account);
-        match result {
+        let recorded = record_unless_removed(&self.config, account, |account| match result {
             Ok(r) => {
                 if !r.needs_signin {
                     self.record_polled_models(account, &r, poll_started_at);
@@ -1041,6 +1058,10 @@ impl PollerLoop {
                 health.status = "error".into();
                 health.error = Some(msg);
             }
+        });
+        if recorded.is_none() {
+            health.status = "error".into();
+            health.error = Some(removed_during_poll(&account.id));
         }
         health
     }
@@ -1058,18 +1079,20 @@ impl PollerLoop {
             Ok(h) => h,
             Err(_) => {
                 let msg = format!("quota poll timed out after {}s", timeout.as_secs());
-                let _ = self.db.record_error(&ErrorEvent {
-                    ts: Utc::now(),
-                    provenance: ErrorProvenance::Upstream,
-                    model: None,
-                    target: Some(account_key(&account.id)),
-                    status: None,
-                    kind: "quota_poll".into(),
-                    message: msg.clone(),
-                    client: Some(ClientFamily::Unknown),
-                    session_source: None,
+                let recorded = record_unless_removed(&self.config, account, |account| {
+                    let _ = self.db.record_error(&ErrorEvent {
+                        ts: Utc::now(),
+                        provenance: ErrorProvenance::Upstream,
+                        model: None,
+                        target: Some(account_key(&account.id)),
+                        status: None,
+                        kind: "quota_poll".into(),
+                        message: msg.clone(),
+                        client: Some(ClientFamily::Unknown),
+                        session_source: None,
+                    });
+                    let _ = self.db.set_account_status(&account.id, "error", Some(&msg));
                 });
-                let _ = self.db.set_account_status(&account.id, "error", Some(&msg));
                 AccountHealth {
                     account_id: account.id.clone(),
                     provider: account.provider,
@@ -1079,7 +1102,10 @@ impl PollerLoop {
                     buckets: Vec::new(),
                     grants: 0,
                     plan_tier: None,
-                    error: Some(msg),
+                    error: Some(match recorded {
+                        Some(()) => msg,
+                        None => removed_during_poll(&account.id),
+                    }),
                     checked_at: self.pool.now(),
                 }
             }

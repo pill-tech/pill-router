@@ -48,7 +48,7 @@ use crate::error::{AcpError, AcpResult};
 use crate::harness::{MUSE_CREDENTIAL_FILE, account_home};
 use crate::pollers::{
     META_ORG_REF, PollerRegistry, QuotaPoller, apply_poll_result_at, persist_plan_tiers,
-    plan_tier_change, with_current_label,
+    plan_tier_change, record_unless_removed,
 };
 use crate::util::create_private_dir;
 
@@ -638,7 +638,8 @@ pub struct SigninManager {
     on_signed_in: std::sync::OnceLock<SignedInHook>,
 }
 
-/// See [`SigninManager::set_on_signed_in`].
+/// See [`SigninManager::set_on_signed_in`]. Runs inside
+/// [`crate::credentials::credential_writes`], so it must not call that itself.
 pub type SignedInHook = Arc<dyn Fn(&str, chrono::DateTime<chrono::Utc>) + Send + Sync>;
 
 impl SigninManager {
@@ -1500,6 +1501,21 @@ impl SigninManager {
         })
     }
 
+    /// [`record_unless_removed`] for a sign-in, which ends with an error when
+    /// the account was removed under it.
+    fn record_signed_in<T>(
+        &self,
+        account: &AccountConfig,
+        record: impl FnOnce(&AccountConfig) -> T,
+    ) -> AcpResult<T> {
+        record_unless_removed(&self.config, account, record).ok_or_else(|| {
+            AcpError::Signin(format!(
+                "account `{}` was removed during its sign-in",
+                account.id
+            ))
+        })
+    }
+
     /// Seal the credential and probe the account. `existing` is the configured
     /// account a re-sign-in updates in place (its `http_oauth_enabled` kept as
     /// is); otherwise a new account is added with `http_oauth_enabled`.
@@ -1585,14 +1601,9 @@ impl SigninManager {
                         .or(plan);
                     // Written with the label the account has now (a rename
                     // during the probe wins over the snapshot).
-                    let live = with_current_label(&self.config, &account);
-                    status = apply_poll_result_at(
-                        &self.pool,
-                        &self.db,
-                        &live,
-                        &r,
-                        Some(poll_started_at),
-                    )?;
+                    status = self.record_signed_in(&account, |live| {
+                        apply_poll_result_at(&self.pool, &self.db, live, &r, Some(poll_started_at))
+                    })??;
                     // E.g. an Antigravity account without a Cloud Code project.
                     probe_error = r.problem.clone();
                 }
@@ -1634,14 +1645,9 @@ impl SigninManager {
                         .filter(|p| !p.is_empty())
                         .map(str::to_string)
                         .or(plan);
-                    let live = with_current_label(&self.config, &account);
-                    status = apply_poll_result_at(
-                        &self.pool,
-                        &self.db,
-                        &live,
-                        &r,
-                        Some(poll_started_at),
-                    )?;
+                    status = self.record_signed_in(&account, |live| {
+                        apply_poll_result_at(&self.pool, &self.db, live, &r, Some(poll_started_at))
+                    })??;
                 }
                 Ok(Ok(_)) => {}
                 Ok(Err(e)) => {
@@ -1651,47 +1657,53 @@ impl SigninManager {
                     tracing::debug!(account = %account_id, "workspace plan re-probe timed out");
                 }
             }
-            if status == "active" && is_unpaid_plan(plan.as_deref()) {
+            plan_tier_pending = status == "active" && is_unpaid_plan(plan.as_deref());
+        }
+        // A probe that failed recorded nothing above: this is where a removal
+        // during it is seen.
+        self.record_signed_in(&account, |_| {
+            if plan_tier_pending {
                 mark_workspace_tier_pending(&self.db, account_id, self.pool.now())?;
-                plan_tier_pending = true;
             }
-        }
-        if probe_error.is_some() || !self.pollers.contains_key(&provider) {
-            pill_router_core::events::set_account_status_noting_signin(
-                &self.db,
-                account_id,
-                &status,
-                probe_error.as_deref(),
-                self.pool.now(),
-            )?;
-        }
+            if probe_error.is_some() || !self.pollers.contains_key(&provider) {
+                pill_router_core::events::set_account_status_noting_signin(
+                    &self.db,
+                    account_id,
+                    &status,
+                    probe_error.as_deref(),
+                    self.pool.now(),
+                )?;
+            }
+            AcpResult::Ok(())
+        })??;
         // The account was created (or kept) before the probe read the plan:
         // record it now so the account list shows it straight away.
         if let Some(p) = plan_tier_change(&account, plan.as_deref()) {
             persist_plan_tiers(&self.config, vec![(account_id.to_string(), p)]);
         }
         if status == "active" {
-            if let Some(hook) = self.on_signed_in.get() {
-                hook(account_id, self.pool.now());
-            }
-            let live = with_current_label(&self.config, &account);
-            let label = if live.label.trim().is_empty() {
-                account_id
-            } else {
-                live.label.trim()
-            };
-            pill_router_core::events::record(
-                &self.db,
-                pill_router_core::events::NewActivityEvent::new(
-                    pill_router_core::events::ActivityEventKind::SigninAlert,
-                    pill_router_core::events::ActivitySeverity::Info,
-                    pill_router_core::events::summary_signed_in(label),
-                )
-                .at(self.pool.now())
-                .provider(provider.as_str())
-                .account(account_id)
-                .detail(serde_json::json!({ "status": "active", "plan_tier": plan })),
-            );
+            self.record_signed_in(&account, |live| {
+                if let Some(hook) = self.on_signed_in.get() {
+                    hook(account_id, self.pool.now());
+                }
+                let label = if live.label.trim().is_empty() {
+                    account_id
+                } else {
+                    live.label.trim()
+                };
+                pill_router_core::events::record(
+                    &self.db,
+                    pill_router_core::events::NewActivityEvent::new(
+                        pill_router_core::events::ActivityEventKind::SigninAlert,
+                        pill_router_core::events::ActivitySeverity::Info,
+                        pill_router_core::events::summary_signed_in(label),
+                    )
+                    .at(self.pool.now())
+                    .provider(provider.as_str())
+                    .account(account_id)
+                    .detail(serde_json::json!({ "status": "active", "plan_tier": plan })),
+                );
+            })?;
         }
         // Started only once the plan above is written, so a paid plan the
         // follow-up reads is never overwritten by this sign-in's free one.
@@ -1738,9 +1750,15 @@ async fn workspace_tier_retry(
     let poll_started_at = pool.now();
     match poller.poll(&account, Some(&cred)).await {
         Ok(r) => {
-            let live = with_current_label(config, &account);
-            if let Err(e) = apply_poll_result_at(pool, db, &live, &r, Some(poll_started_at)) {
-                tracing::debug!(account = %account_id, error = %e, "workspace plan follow-up could not be applied");
+            let applied = record_unless_removed(config, &account, |live| {
+                apply_poll_result_at(pool, db, live, &r, Some(poll_started_at))
+            });
+            match applied {
+                None => return false,
+                Some(Ok(_)) => {}
+                Some(Err(e)) => {
+                    tracing::debug!(account = %account_id, error = %e, "workspace plan follow-up could not be applied");
+                }
             }
             if let Some(p) = plan_tier_change(&account, r.plan_tier.as_deref()) {
                 persist_plan_tiers(config, vec![(account_id.to_string(), p)]);

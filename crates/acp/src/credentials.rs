@@ -136,7 +136,8 @@ pub(crate) fn replaced_since(
 
 /// Seal `cred` into the vault and record when it was written. A new
 /// credential also lifts an earlier renewal rejection
-/// ([`META_RENEWAL_REJECTED`]): that verdict was about the replaced one.
+/// ([`META_RENEWAL_REJECTED`]): that verdict was about the replaced one. Call
+/// it inside [`credential_writes`].
 pub fn store_vault_credential(
     db: &Database,
     vault: &Vault,
@@ -149,6 +150,8 @@ pub fn store_vault_credential(
     Ok(())
 }
 
+/// Write `cred` into the account's `home` and record when. Call it inside
+/// [`credential_writes`].
 pub(crate) fn write_home(
     db: &Database,
     provider: SubscriptionProvider,
@@ -803,6 +806,139 @@ mod tests {
             let status = db.get_account("a1").unwrap().unwrap().status;
             assert_eq!(status, "pending", "{case}");
         }
+    }
+
+    /// An Antigravity account `a1` with `old-at` in its vault and its home, and
+    /// the manager that signs it in again.
+    struct Antigravity {
+        dir: tempfile::TempDir,
+        db: Database,
+        vault: Arc<Vault>,
+        account: pill_router_core::config::AccountConfig,
+        signin: crate::signin::SigninManager,
+        home: PathBuf,
+    }
+
+    impl Antigravity {
+        const PROVIDER: SubscriptionProvider = SubscriptionProvider::Antigravity;
+
+        fn new() -> Self {
+            let cfg = pill_router_core::RouterConfig::parse(
+                "[[accounts]]\nid = \"a1\"\nprovider = \"antigravity\"",
+            )
+            .unwrap();
+            let account = cfg.account("a1").unwrap().clone();
+            let (dir, db, vault) = setup();
+            let vault = Arc::new(vault);
+            let signin = crate::signin::SigninManager::new(
+                ConfigStore::new(cfg, None).unwrap(),
+                db.clone(),
+                vault.clone(),
+                Arc::new(pill_router_core::routing::ModelPoolRouter::new(
+                    pill_router_core::system_clock(),
+                )),
+                dir.path(),
+                reqwest::Client::new(),
+                crate::signin::SigninSettings::default(),
+                Default::default(),
+            );
+            let home = account_home(dir.path(), Self::PROVIDER, "a1");
+            let this = Self {
+                dir,
+                db,
+                vault,
+                account,
+                signin,
+                home,
+            };
+            this.start_over();
+            this
+        }
+
+        fn start_over(&self) {
+            assert!(self.home.starts_with(self.dir.path()));
+            let old = cred("old-at", "old-rt", 12);
+            self.db
+                .upsert_account("a1", Self::PROVIDER, "a1", "active")
+                .unwrap();
+            self.db
+                .delete_account_meta("a1", crate::antigravity_project::META_PROJECT_ID)
+                .unwrap();
+            store_vault_credential(&self.db, &self.vault, "a1", &old).unwrap();
+            write_home(&self.db, Self::PROVIDER, "a1", &self.home, &old, None).unwrap();
+        }
+
+        fn sign_in_again(&self) {
+            let new = cred("new-at", "new-rt", 8);
+            self.signin
+                .store_signed_in(Self::PROVIDER, "a1", "a1", Some(&self.account), Some(&new))
+                .unwrap();
+        }
+
+        fn merge_project(&self) {
+            let db = Some(&self.db);
+            futures::executor::block_on(crate::antigravity_project::persist_project(
+                db, &self.home, "a1", "p-1",
+            ))
+            .unwrap();
+        }
+
+        /// The new sign-in in both copies, with the project beside it.
+        fn assert_both_are_kept(&self, case: &str) {
+            let new = cred("new-at", "new-rt", 8);
+            let v = load_vault_credential(&self.db, &self.vault, Self::PROVIDER, "a1").unwrap();
+            assert!(same_tokens(&v.unwrap(), &new), "{case}: vault");
+            let (h, _) = read_home_credential(Self::PROVIDER, &self.home).unwrap();
+            assert!(same_tokens(&h, &new), "{case}: home");
+            let project = crate::antigravity_project::token_file_project(&self.home);
+            assert_eq!(project.as_deref(), Some("p-1"), "{case}: project");
+        }
+    }
+
+    /// A sign-in and a project merge at the same moment: the merge never puts
+    /// back the credential it read before the sign-in wrote the new one.
+    #[test]
+    fn a_sign_in_beside_a_project_merge_is_kept() {
+        let ag = Antigravity::new();
+        for round in 0..200 {
+            ag.start_over();
+            let start = std::sync::Barrier::new(2);
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    start.wait();
+                    ag.sign_in_again();
+                });
+                s.spawn(|| {
+                    start.wait();
+                    ag.merge_project();
+                });
+            });
+            ag.assert_both_are_kept(&format!("round {round}"));
+        }
+    }
+
+    #[test]
+    fn a_project_merge_waits_for_its_turn() {
+        let ag = Antigravity::new();
+        let (merged, done) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            credential_writes("a1", || {
+                s.spawn(|| {
+                    ag.merge_project();
+                    merged.send(()).unwrap();
+                });
+                // Only a merge that takes no turn can end in this time.
+                let early = done.recv_timeout(std::time::Duration::from_millis(250));
+                assert!(early.is_err(), "the merge did not wait");
+                assert_eq!(
+                    crate::antigravity_project::token_file_project(&ag.home),
+                    None
+                );
+            });
+        });
+        done.recv().unwrap();
+        ag.sign_in_again();
+        ag.assert_both_are_kept("after its turn");
     }
 
     #[test]
