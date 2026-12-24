@@ -11,7 +11,8 @@
 //!   with the request's (allowlisted) `Host`, equal to the `public_url`
 //!   origin, or name an `allowed_hosts` entry. Everything else is `403`,
 //!   including WebSocket upgrades to `/acp/ws`.
-//! - **No simple requests.** `POST /mcp` must be `application/json` (`415`),
+//! - **No simple requests.** `POST /mcp` and `POST /v1/mcp/sound` must be
+//!   `application/json` (`415`),
 //!   and every state-changing `/api/*` call must be `application/json` or carry
 //!   `X-Pill-Router-CSRF`, so a `no-cors` form/`text/plain` post can never
 //!   reach an admin route.
@@ -212,7 +213,7 @@ pub async fn browser_guard(
         }
     }
     let method = req.method().clone();
-    if (path == "/mcp" || path.starts_with("/mcp/"))
+    if (path == "/mcp" || path.starts_with("/mcp/") || path == pill_router_proxy::sound::MCP_PATH)
         && method == Method::POST
         && !content_type_is_json(req.headers())
     {

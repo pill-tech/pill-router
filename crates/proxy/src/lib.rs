@@ -2,7 +2,7 @@
 //!
 //! - `/v1/messages`, `/v1/chat/completions`, `/v1/responses`,
 //!   `/v1/responses/compact`, `/v1/alpha/search`, `/v1/images/generations`,
-//!   `/v1/models`, `/v1/capabilities`
+//!   `/v1/models`, `/v1/capabilities`, `/v1/mcp/sound`, `/v1/sound/files/{id}`
 //! - custom API provider pool (failover, weighted LB, EWMA latency, lowest cost,
 //!   least active, breakers, daily/monthly spend caps)
 //! - protocol translation with thinking and family-scoped signature preservation
@@ -31,6 +31,7 @@ pub mod pool;
 pub mod prefetch;
 pub mod report;
 pub mod sniff;
+pub mod sound;
 pub mod speed;
 pub mod sse;
 pub mod state;

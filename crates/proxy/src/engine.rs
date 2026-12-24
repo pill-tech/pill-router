@@ -1175,7 +1175,7 @@ fn model_unsupported_response(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn record_error(
+pub(crate) fn record_error(
     state: &ProxyState,
     caller: ErrorCaller,
     prov: ErrorProvenance,

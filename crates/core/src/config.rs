@@ -50,6 +50,68 @@ pub struct RouterConfig {
     /// auto-consume.
     #[serde(skip_serializing_if = "EstimatesConfig::is_default")]
     pub estimates: EstimatesConfig,
+    /// Sound generation through pooled Codex accounts (`[sound]`).
+    #[serde(skip_serializing_if = "SoundConfig::is_default")]
+    pub sound: SoundConfig,
+}
+
+/// `[sound]`: the `/v1/mcp/sound` endpoint (OpenAI Sound through Codex HTTP
+/// OAuth accounts). Off by default; every field is read live.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct SoundConfig {
+    pub enabled: bool,
+    /// Longest a tool call waits before it answers `pending`.
+    pub reply_wait_secs: u64,
+    /// Longest one render may take, its background part included.
+    pub render_timeout_secs: u64,
+    /// Renders running at once, across all accounts and keys.
+    pub max_concurrent_renders: usize,
+    /// Renders remembered at once (in memory; the oldest finished one goes
+    /// first).
+    pub max_tasks: usize,
+    /// How long a render stays available after it was asked for.
+    pub task_ttl_secs: u64,
+}
+
+impl Default for SoundConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            reply_wait_secs: 90,
+            render_timeout_secs: 960,
+            max_concurrent_renders: 4,
+            max_tasks: 1000,
+            task_ttl_secs: 86_400,
+        }
+    }
+}
+
+impl SoundConfig {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn validate(&self) -> CoreResult<()> {
+        for (name, value, max) in [
+            ("reply_wait_secs", self.reply_wait_secs, 600),
+            ("render_timeout_secs", self.render_timeout_secs, 3600),
+            (
+                "max_concurrent_renders",
+                self.max_concurrent_renders as u64,
+                64,
+            ),
+            ("max_tasks", self.max_tasks as u64, 10_000),
+            ("task_ttl_secs", self.task_ttl_secs, 604_800),
+        ] {
+            if !(1..=max).contains(&value) {
+                return Err(CoreError::Config(format!(
+                    "sound.{name} must be 1..={max}, got {value}"
+                )));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// `[estimates]`: quota estimates shown where a plan reports no quota.
@@ -1262,6 +1324,7 @@ impl RouterConfig {
     pub fn validate(&self) -> CoreResult<()> {
         self.health.validate()?;
         self.estimates.validate()?;
+        self.sound.validate()?;
         let swap_drain = self.server.swap_drain_timeout_secs;
         if !(1..=MAX_SWAP_DRAIN_TIMEOUT_SECS).contains(&swap_drain) {
             return Err(CoreError::Config(format!(
@@ -1691,6 +1754,31 @@ mod tests {
             assert!(
                 err.contains("server.swap_drain_timeout_secs must be 1..=3600"),
                 "{bad}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn sound_is_off_by_default_and_bounded() {
+        let c = RouterConfig::parse("").unwrap();
+        assert!(!c.sound.enabled && c.sound.is_default());
+        assert_eq!(
+            (c.sound.reply_wait_secs, c.sound.render_timeout_secs),
+            (90, 960)
+        );
+        let on = RouterConfig::parse("[sound]\nenabled = true\n").unwrap();
+        assert!(on.sound.enabled);
+        for bad in [
+            "reply_wait_secs = 0",
+            "render_timeout_secs = 3601",
+            "max_concurrent_renders = 0",
+            "max_tasks = 10001",
+            "task_ttl_secs = 0",
+            "typo = 1",
+        ] {
+            assert!(
+                RouterConfig::parse(&format!("[sound]\n{bad}\n")).is_err(),
+                "{bad}"
             );
         }
     }

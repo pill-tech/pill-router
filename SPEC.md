@@ -15,7 +15,7 @@
 | --- | --- |
 | `crates/core` | Config, single-writer SQLite WAL + lockfile, AES-256-GCM credential vault, canonical model routes, Quota Bucket Graph, internal per-model burn ledger, session affinity store (monotonic lock guard), family-scoped thought-signature store. |
 | `crates/planner` | Capacity calibration (API-equivalent $/tier), 24h/7d hour-of-day demand model, multi-account hourly simulator, Horizon Beam-Search Reset Optimizer, reset-prep routing hints, idempotent redemption ledger. |
-| `crates/proxy` | HTTP data plane (`/v1/messages`, `/v1/responses`, `/v1/responses/compact`, `/v1/alpha/search`, `/v1/chat/completions`, `/v1/images/generations`, `/v1/models`), custom API provider pool (failover, weighted LB, EWMA latency, lowest cost, $ budget caps, circuit breakers), protocol translation, thinking/signature preservation, empty/SSE-error failover, remote image prefetch, opt-in Claude/Codex OAuth HTTP executors. |
+| `crates/proxy` | HTTP data plane (`/v1/messages`, `/v1/responses`, `/v1/responses/compact`, `/v1/alpha/search`, `/v1/chat/completions`, `/v1/images/generations`, `/v1/models`, `/v1/mcp/sound`), custom API provider pool (failover, weighted LB, EWMA latency, lowest cost, $ budget caps, circuit breakers), protocol translation, thinking/signature preservation, empty/SSE-error failover, remote image prefetch, opt-in Claude/Codex OAuth HTTP executors. |
 | `crates/acp` | ACP-first subscription router (stdio, HTTP-SSE, WebSocket ingress), isolated per-account harness homes (`claude`, `codex`, `antigravity`, `muse acp`), remote OAuth/device sign-in state machine, live quota pollers. |
 | `crates/mcp` | Hosted Streamable HTTP MCP server (`/mcp`) + local stdio bridge (`pill-router mcp-stdio`) exposing full control-plane parity with strict secret redaction. |
 | `crates/server` | `pill-router` binary, Axum server, three independent optional auth gates, hot config reload, graceful drain, hot-swap upgrades (`upgrade`: the listening socket passes to the new binary, see `crates/server/src/handover.rs`), embedded Web Portal (`rust-embed`), CLI (`serve`, `mcp-stdio`, `doctor`, `upgrade`, `version`). |
@@ -213,6 +213,7 @@ Clients request a canonical model name (e.g., `claude-opus-5-5`, `gpt-6-astra`, 
    - Computes `cache_hit_rate = cache_read_tokens / (input_tokens + cache_read_tokens + cache_write_tokens)` per model, account, provider, and overall.
 7. **Codex Web Search (`POST /v1/alpha/search`):** see below.
 8. **Codex shard affinity (Codex HTTP OAuth only):** see below.
+9. **Codex Sound (`POST /v1/mcp/sound`):** see below.
 
 ### Codex shard affinity
 
@@ -256,6 +257,21 @@ The router's own data-plane key gate runs before any routing. For a search it an
 | Key over its monthly USD cap | `503`, no `Retry-After` (the cap lifts only at the UTC month's rollover or when the operator raises it; no honest short wait exists) | `overloaded_error` |
 
 Both `503`s carry the router's own text and never the key or its spend. Every other path (`/v1/responses`, `/v1/responses/compact`, …) keeps the gate's `429 rate_limit_error` and `429 budget_exceeded`. The router's other local refusals answer as on `/v1/responses`: a key's model allowlist or the remote-subscription refusal (`403`), and an unknown model (`404`).
+
+### Codex Sound (`/v1/mcp/sound`)
+
+OpenAI's Sound feature (sound effects, music, speech) for any MCP client, through pooled Codex accounts. Off unless `[sound] enabled = true`; every `[sound]` field is read live. OpenAI offers no public Sound API: the upstream is undocumented and can change or stop without notice.
+
+- **Endpoint:** stateless MCP Streamable HTTP on the data plane, behind the same key gate, `Host`/`Origin` guard and JSON-only rule as the rest: `initialize`, `ping`, notifications (`202`), `tools/list` and `tools/call`, one message per request (no batches). Every other HTTP method is `405`. `404` while Sound is off; `403` for a key whose `allowed_models` does not list `codex-sound`, and where subscription routes are refused (an exposed bind without keys).
+- **Default deny:** the upstream endpoint also serves the account owner's own connectors (mail, code hosting, settings). Clients see five router-owned tools with closed schemas, checked before anything is sent: `generate_audio`, `extend_audio` (new speech in a stock voice; every transcript line needs `start` and `end`, since an untimed one renders silence), `get_audio_result`, `list_voices` (stock voices only) and `get_voice`. The only upstream calls ever made are `tools/call` of `sound.generate_audio`, `sound.extend_audio`, `sound.get_audio_result` and `sound.list_voices`, with arguments rebuilt from the checked fields (`get_voice` reads the cached voice list). Any other tool, argument, resource or prompt is refused with no upstream call.
+- **Result** (`structuredContent`, repeated as JSON text, plus one `resource_link`): `{"task_id": "snd_…", "status": "completed", "seconds": 1.0, "file": {"url": "https://<router>/v1/sound/files/<id>", "name": "….wav", "mime_type": "audio/wav", "size": 192044}}`. `status` is `pending`, `completed`, `failed` or `unknown`; a failure sets `isError` and `error: {code, message}` in the router's own words, with code `invalid_argument`, `blocked`, `limited`, `voice_unavailable`, `not_found`, `unavailable` or `unknown_outcome`. Upstream ids, links and error text are never passed on. The URL starts with `server.public_url`, else the host the request named.
+- **Never rendered twice:** a render moves to the next account only when there was no connection or the answer was `401`, `403` or `429`. A timeout, a reset, a `5xx` or an unreadable reply after sending is `unknown_outcome` and is never sent again; a tool error never fails over.
+- **Long renders:** a call answers within `reply_wait_secs` (`pending` when the render is not done). The render goes on in the background, also when the client hangs up, for up to `render_timeout_secs`; `get_audio_result` waits for it or picks it up.
+- **Files:** `GET /v1/sound/files/<id>` gets a fresh link through the account that made the clip and streams the WAV (`Content-Length`, attachment, `private, no-store`, `nosniff`). The link must be `https` below `oaiusercontent.com`; redirects are not followed, files over 128 MiB are refused, and no token is sent to that host.
+- **Ownership:** task and file ids are 192-bit random values bound to the API key that asked; another key's id answers exactly like an unknown one. With API auth off the id alone protects a clip. Renders are kept in memory (`max_tasks`, `task_ttl_secs`): once evicted, or after a restart or hot swap, they read `not_found`.
+- **Failures stay with Sound:** they lock at most `sound:acct:{id}` and never touch `needs_signin`, account or model locks, breakers, affinity, quota or health. Accounts are Codex with `http_oauth_enabled`, in the usual health and priority order.
+- **Records:** one usage row per finished render (model `codex-sound`, 0 tokens). The error log keeps a code (`sound_auth`, `sound_limited`, `sound_unreachable`, `sound_rejected`, `sound_unclear`) and never prompts, transcripts, links or upstream text.
+- **Discovery:** `GET /v1/capabilities` carries `"sound": {"version": 1, "mcp": "/v1/mcp/sound", "available": bool}`, left out when Sound is off or the key may not use it.
 
 ---
 

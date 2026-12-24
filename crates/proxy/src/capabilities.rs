@@ -38,6 +38,10 @@ pub struct Capabilities {
     /// Version of the grant feedback usage contract this router accepts
     /// (SPEC.md §1): callers send `usage` reports only when it is present.
     pub grant_feedback_usage: u32,
+    /// Sound generation (`/v1/mcp/sound`); omitted when it is off or the key
+    /// may not use it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sound: Option<crate::sound::SoundCapabilities>,
     pub models: Vec<ModelCapabilities>,
 }
 
@@ -704,7 +708,7 @@ fn restricted(caller: Option<&CallerIdentity>) -> bool {
 /// Enabled, not signed out, not disabled, not waiting on validation. A rate
 /// limited or quota exhausted account still counts: it is configured and
 /// comes back on its own.
-fn account_usable(state: &ProxyState, a: &AccountConfig) -> bool {
+pub(crate) fn account_usable(state: &ProxyState, a: &AccountConfig) -> bool {
     if !a.enabled {
         return false;
     }
@@ -991,6 +995,7 @@ pub fn capabilities(state: &ProxyState, caller: Option<&CallerIdentity>) -> Capa
         wires: DATA_PLANE_WIRES.to_vec(),
         grant_brokers: GrantBrokers { antigravity },
         grant_feedback_usage: GRANT_FEEDBACK_USAGE_VERSION,
+        sound: crate::sound::capabilities(state, &cfg, caller, sub_refused),
         models,
     }
 }

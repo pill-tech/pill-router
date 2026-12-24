@@ -326,6 +326,21 @@ The router sends the search to a Codex account signed in with HTTP OAuth or an O
 API provider on the model's route. A route with neither answers `400`; see
 [SPEC.md](../SPEC.md#codex-web-search-v1alphasearch) for every status.
 
+### Sound
+
+Sound effects, music and speech, when the router has `[sound] enabled = true` and a Codex account
+signed in with HTTP OAuth. Add to `~/.codex/config.toml`:
+
+```toml
+[mcp_servers.pill-router-sound]
+url = "http://127.0.0.1:8317/v1/mcp/sound"
+bearer_token_env_var = "PILL_ROUTER_API_KEY"   # leave out when the data plane is open
+tool_timeout_sec = 120
+```
+
+Keep `tool_timeout_sec` above the router's `reply_wait_secs` (90 by default): a client that gives up
+first never learns the `task_id` of its render. See [Sound](#sound-generation) for the tools.
+
 ### MCP
 
 Streamable HTTP:
@@ -712,6 +727,42 @@ requests that hold one only to an API provider marked `file_ids = true`.
 ```bash
 curl http://127.0.0.1:8317/v1/capabilities -H 'Authorization: Bearer <api-key>'
 ```
+
+<a id="sound-generation"></a>
+
+### Sound generation
+
+`/v1/mcp/sound` is an MCP server (Streamable HTTP) that makes WAV files through your Codex accounts.
+It uses the data plane's API key, not an MCP token:
+
+```json
+{
+  "mcpServers": {
+    "pill-router-sound": {
+      "type": "http",
+      "url": "http://127.0.0.1:8317/v1/mcp/sound",
+      "headers": { "Authorization": "Bearer <api-key>" }
+    }
+  }
+}
+```
+
+Leave out `headers` when the data plane is open. It is off unless the router has `[sound] enabled = true`,
+and a key limited to certain models needs `codex-sound` on its list. `/v1/capabilities` has a `sound`
+entry when your key can use it.
+
+| Tool | Use |
+| --- | --- |
+| `generate_audio` | Sound effects and music, up to 180 seconds |
+| `extend_audio` | Speech in a stock voice; each transcript line needs its own `start` and `end` |
+| `get_audio_result` | A render by `task_id`, for one that answered `pending` |
+| `list_voices`, `get_voice` | The stock voices |
+
+A finished render has `file.url`: download it with the same API key. Links last a day by default and
+end when the router restarts. When the API is open, anyone with the link can fetch the file. A
+render that answers `unknown` may still have been made, so the router does not send it again.
+
+OpenAI offers no public API for Sound, so this can stop working at any time.
 
 ### Editor agents
 

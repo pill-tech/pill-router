@@ -20,6 +20,7 @@ hex.workspace = true
 http.workspace = true
 lru.workspace = true
 parking_lot.workspace = true
+rand.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
