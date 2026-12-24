@@ -31,7 +31,7 @@ use std::sync::Arc;
 use tokio::sync::Semaphore;
 
 use pill_router_core::config::{ApiAuthMode, McpAuthMode, PortalAuthMode};
-use pill_router_core::storage::{ApiKeyRecord, McpScope};
+use pill_router_core::storage::{ApiKeyRecord, McpScope, PortalPasswordBy};
 use pill_router_core::{
     CallerIdentity, CallerPolicy, ConfigStore, CoreResult, Database, SecretString, SharedClock,
     Vault,
@@ -122,6 +122,16 @@ pub struct DeviceId(String);
 enum LoginClient {
     Address(String),
     Device(DeviceId),
+}
+
+/// What became of a new portal password
+/// ([`AuthState::change_portal_password`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PasswordChange {
+    /// Stored, which began this epoch. `signed_in`: for a live session.
+    Stored { epoch: i64, signed_in: bool },
+    /// Not stored: the request has no live session and needs one.
+    SignInRequired,
 }
 
 /// A sign-in attempt counted as failed until [`AuthState::login_succeeded`]
@@ -366,24 +376,59 @@ impl AuthState {
 
     /// Invalidate every outstanding portal session.
     pub fn logout_all(&self) -> CoreResult<i64> {
-        self.end_sessions(Database::bump_portal_session_epoch)
-    }
-
-    /// Store a new portal password hash and invalidate every outstanding
-    /// portal session with it.
-    pub fn set_portal_password_hash(&self, hash: &str) -> CoreResult<i64> {
-        self.end_sessions(|db| db.set_portal_password_and_bump_epoch(hash))
-    }
-
-    /// Run `bump`, which ends every session of the current epoch, and drop
-    /// the sign-outs it makes redundant.
-    fn end_sessions(&self, bump: impl FnOnce(&Database) -> CoreResult<i64>) -> CoreResult<i64> {
         // Held across the write: a session of the new epoch signed out right
-        // after it must not be dropped too.
+        // after it must not be dropped with the sign-outs this makes redundant.
         let mut signed_out = self.inner.signed_out.lock();
-        let epoch = bump(&self.db)?;
+        let epoch = self.db.bump_portal_session_epoch()?;
         signed_out.ids.clear();
         Ok(epoch)
+    }
+
+    /// Store a new portal password hash for the request with `headers` and
+    /// invalidate every outstanding portal session with it. [`portal_gate`]
+    /// let the request in before its password was hashed, so its rule is
+    /// checked again in the same step: a session ended meanwhile changes
+    /// nothing.
+    pub fn change_portal_password(
+        &self,
+        headers: &HeaderMap,
+        hash: &str,
+    ) -> anyhow::Result<PasswordChange> {
+        // Held from the check to the write, like in `logout_all`.
+        let mut signed_out = self.inner.signed_out.lock();
+        // Read ahead: this may need the database, which the write has to itself.
+        let session = match Self::session_from_headers(headers) {
+            Some(token) => self.read_session(&token),
+            None => Ok(None),
+        };
+        let mut signed_in = false;
+        // The write may first wait for another process, so what can change
+        // meanwhile (the portal's mode, the time) is read once it is its turn.
+        let stored = self.db.set_portal_password_by(hash, || {
+            if self.config.current().auth.portal == PortalAuthMode::None {
+                return PortalPasswordBy::Anyone;
+            }
+            match &session {
+                // The database knows every sign-out but one it could not store.
+                Ok(Some(s))
+                    if self.clock.now() < s.expires && !signed_out.ids.contains_key(&s.id_hash) =>
+                {
+                    signed_in = true;
+                    PortalPasswordBy::Session {
+                        epoch: s.epoch,
+                        id_hash: &s.id_hash,
+                    }
+                }
+                _ => PortalPasswordBy::Nobody,
+            }
+        })?;
+        let Some(epoch) = stored else {
+            // Refused for want of a session, unless it could not be read.
+            session?;
+            return Ok(PasswordChange::SignInRequired);
+        };
+        signed_out.ids.clear();
+        Ok(PasswordChange::Stored { epoch, signed_in })
     }
 
     /// Read a token signed for `domain`: `None` unless its signature
@@ -787,12 +832,17 @@ pub async fn portal_gate(
     if auth.portal_authenticated(req.headers()) {
         next.run(req).await
     } else {
-        json_error(
-            StatusCode::UNAUTHORIZED,
-            "authentication_error",
-            "sign in required",
-        )
+        sign_in_required()
     }
+}
+
+/// The answer to a request that needs a live portal session and has none.
+pub fn sign_in_required() -> Response {
+    json_error(
+        StatusCode::UNAUTHORIZED,
+        "authentication_error",
+        "sign in required",
+    )
 }
 
 /// MCP gate for `/mcp`. Always inserts an [`McpCaller`]; the MCP server fails
@@ -885,6 +935,19 @@ mod tests {
         let s = state();
         let s = AuthState::new(s.config, s.db, s.vault, Arc::new(clock.clone())).unwrap();
         (s, clock)
+    }
+
+    /// Change the password on an open portal, which asks for no session.
+    fn change_password(s: &AuthState) {
+        assert_eq!(s.config.current().auth.portal, PortalAuthMode::None);
+        let changed = s.change_portal_password(&HeaderMap::new(), "h").unwrap();
+        assert!(matches!(
+            changed,
+            PasswordChange::Stored {
+                signed_in: false,
+                ..
+            }
+        ));
     }
 
     fn stored(s: &AuthState) -> usize {
@@ -1038,7 +1101,7 @@ mod tests {
         let (b, _) = s.issue_session().unwrap();
         let (c, _) = s.issue_session().unwrap();
         s.revoke_session(&b).unwrap();
-        s.set_portal_password_hash("h").unwrap();
+        change_password(&s);
         assert_eq!((stored(&s), in_memory(&s)), (0, 0));
         assert!(!s.verify_session(&b) && !s.verify_session(&c));
 
@@ -1086,7 +1149,7 @@ mod tests {
         let s = state();
         let (tok, _) = s.issue_session().unwrap();
         s.revoke_session(&tok).unwrap();
-        // What `end_sessions` does, with a check arriving in the middle.
+        // What `logout_all` does, with a check arriving in the middle.
         let mut signed_out = s.inner.signed_out.lock();
         let check = {
             let (s, tok) = (s.clone(), tok.clone());
@@ -1127,9 +1190,238 @@ mod tests {
     fn a_session_issued_for_a_replaced_password_is_over() {
         let s = state();
         let before = s.db.portal_session_epoch().unwrap();
-        s.set_portal_password_hash("h").unwrap();
+        change_password(&s);
         let (tok, _) = s.issue_session_for(before).unwrap();
         assert!(!s.verify_session(&tok));
+    }
+
+    fn ask_for_a_password(s: &AuthState) {
+        s.config
+            .update(|c| {
+                c.auth.portal = PortalAuthMode::Password;
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn a_refused_password_change_keeps_a_sign_out_that_was_not_stored() {
+        let s = state();
+        ask_for_a_password(&s);
+        let (a, _) = s.issue_session().unwrap();
+        let (b, _) = s.issue_session().unwrap();
+        let read_only = |on: i64| {
+            s.db.with(|c| c.pragma_update(None, "query_only", on))
+                .unwrap()
+        };
+        read_only(1);
+        assert!(s.revoke_session(&a).is_err());
+        read_only(0);
+        // Another process ends the session that asks.
+        reopened(&s).revoke_session(&b).unwrap();
+        let headers = with_cookie(&format!("pr_session={b}"));
+        let refused = s.change_portal_password(&headers, "h").unwrap();
+        assert_eq!(refused, PasswordChange::SignInRequired);
+        assert_eq!(stored(&s), 1);
+        assert!(!s.verify_session(&a) && !s.verify_session(&b));
+    }
+
+    #[test]
+    fn a_password_change_needs_a_session_that_has_not_expired() {
+        let (s, clock) = with_clock();
+        ask_for_a_password(&s);
+        let (tok, expires) = s.issue_session().unwrap();
+        let headers = with_cookie(&format!("pr_session={tok}"));
+        let change = |hash| s.change_portal_password(&headers, hash).unwrap();
+        clock.set(expires);
+        assert_eq!(change("a"), PasswordChange::SignInRequired);
+        assert_eq!(s.db.portal_password_hash().unwrap(), None);
+        assert_eq!(s.db.portal_session_epoch().unwrap(), 0);
+        clock.set(expires - Duration::seconds(1));
+        assert_eq!(
+            change("a"),
+            PasswordChange::Stored {
+                epoch: 1,
+                signed_in: true
+            }
+        );
+        assert_eq!(change("b"), PasswordChange::SignInRequired);
+        assert_eq!(s.db.portal_password_hash().unwrap().as_deref(), Some("a"));
+    }
+
+    thread_local! {
+        /// Told once when this thread finds the database's write lock taken.
+        static WAITING: std::cell::RefCell<Option<std::sync::mpsc::Sender<()>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// Two processes of a hot swap on one database.
+    struct TwoProcesses {
+        s: AuthState,
+        other: AuthState,
+        clock: ManualClock,
+        _dir: tempfile::TempDir,
+    }
+
+    fn two_processes() -> TwoProcesses {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = ManualClock::new(Utc::now());
+        let config = ConfigStore::new(RouterConfig::default(), None).unwrap();
+        let vault = Arc::new(Vault::new(MasterKey::generate()));
+        let open = || {
+            let db = Database::open(dir.path()).unwrap();
+            db.release_lock();
+            AuthState::new(config.clone(), db, vault.clone(), Arc::new(clock.clone())).unwrap()
+        };
+        let (s, other) = (open(), open());
+        s.db.with(|c| {
+            c.busy_handler(Some(|_| {
+                if let Some(waiting) = WAITING.take() {
+                    waiting.send(()).unwrap();
+                }
+                std::thread::yield_now();
+                true
+            }))
+        })
+        .unwrap();
+        TwoProcesses {
+            s,
+            other,
+            clock,
+            _dir: dir,
+        }
+    }
+
+    impl TwoProcesses {
+        /// Change the password with the session `token` while the other
+        /// process holds the write lock, which does `meanwhile` once the
+        /// change waits for that lock.
+        fn change_password(
+            &self,
+            token: &str,
+            meanwhile: impl FnOnce(&rusqlite::Transaction<'_>),
+        ) -> PasswordChange {
+            let headers = with_cookie(&format!("pr_session={token}"));
+            let (waiting, waits) = std::sync::mpsc::channel();
+            std::thread::scope(|scope| {
+                let change = self.other.db.tx_immediate(|t| {
+                    let change = scope.spawn(move || {
+                        WAITING.set(Some(waiting));
+                        self.s.change_portal_password(&headers, "new").unwrap()
+                    });
+                    waits.recv().expect("the change waits for the write lock");
+                    // No sign-out of this process can come in between.
+                    assert!(self.s.inner.signed_out.try_lock().is_none());
+                    meanwhile(t);
+                    Ok(change)
+                });
+                change.unwrap().join().unwrap()
+            })
+        }
+
+        fn assert_nothing_stored(&self) {
+            assert_eq!(self.s.db.portal_password_hash().unwrap(), None);
+            assert_eq!(self.s.db.portal_session_epoch().unwrap(), 0);
+        }
+    }
+
+    #[test]
+    fn a_session_that_expires_while_its_password_change_waits_changes_nothing() {
+        let p = two_processes();
+        ask_for_a_password(&p.s);
+        let (tok, expires) = p.s.issue_session().unwrap();
+        let changed = p.change_password(&tok, |_| p.clock.set(expires));
+        assert_eq!(changed, PasswordChange::SignInRequired);
+        p.assert_nothing_stored();
+    }
+
+    #[test]
+    fn a_sign_out_pruned_while_a_password_change_waits_still_counts() {
+        let p = two_processes();
+        ask_for_a_password(&p.s);
+        let (tok, expires) = p.s.issue_session().unwrap();
+        p.other.revoke_session(&tok).unwrap();
+        let changed = p.change_password(&tok, |t| {
+            p.clock.set(expires);
+            let pruned = t.execute("DELETE FROM portal_signed_out", []).unwrap();
+            assert_eq!(pruned, 1);
+        });
+        assert_eq!(changed, PasswordChange::SignInRequired);
+        p.assert_nothing_stored();
+    }
+
+    #[test]
+    fn sign_in_turned_on_while_a_password_change_waits_asks_for_a_session() {
+        let p = two_processes();
+        let changed = p.change_password("", |_| ask_for_a_password(&p.s));
+        assert_eq!(changed, PasswordChange::SignInRequired);
+        p.assert_nothing_stored();
+
+        let p = two_processes();
+        let (tok, _) = p.s.issue_session().unwrap();
+        let changed = p.change_password(&tok, |_| ask_for_a_password(&p.s));
+        assert_eq!(
+            changed,
+            PasswordChange::Stored {
+                epoch: 1,
+                signed_in: true
+            }
+        );
+    }
+
+    #[test]
+    fn a_portal_opened_while_a_password_change_waits_asks_for_no_session() {
+        let p = two_processes();
+        ask_for_a_password(&p.s);
+        let (tok, _) = p.s.issue_session().unwrap();
+        p.other.revoke_session(&tok).unwrap();
+        // The second has no session at all, not one that ended.
+        for (token, epoch) in [(tok.as_str(), 1), ("", 2)] {
+            ask_for_a_password(&p.s);
+            let changed = p.change_password(token, |_| {
+                p.s.config
+                    .update(|c| {
+                        c.auth.portal = PortalAuthMode::None;
+                        Ok(())
+                    })
+                    .unwrap();
+            });
+            assert_eq!(
+                changed,
+                PasswordChange::Stored {
+                    epoch,
+                    signed_in: false
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn a_session_that_cannot_be_read_matters_only_if_the_portal_asks_for_one() {
+        let s = state();
+        let (tok, _) = s.issue_session().unwrap();
+        s.db.with(|c| c.execute("UPDATE portal_auth SET session_secret_ct=x'00'", []))
+            .unwrap();
+        // Has not read the signing key yet.
+        let s = reopened(&s);
+        let headers = with_cookie(&format!("pr_session={tok}"));
+        ask_for_a_password(&s);
+        assert!(s.change_portal_password(&headers, "h").is_err());
+        assert_eq!(s.db.portal_password_hash().unwrap(), None);
+        s.config
+            .update(|c| {
+                c.auth.portal = PortalAuthMode::None;
+                Ok(())
+            })
+            .unwrap();
+        let changed = s.change_portal_password(&headers, "h").unwrap();
+        assert_eq!(
+            changed,
+            PasswordChange::Stored {
+                epoch: 1,
+                signed_in: false
+            }
+        );
     }
 
     #[test]
@@ -1281,7 +1573,7 @@ mod tests {
         s.logout_all().unwrap();
         assert!(!knows(&s, &pair));
         let pair = device_pair(&s);
-        s.set_portal_password_hash("h").unwrap();
+        change_password(&s);
         assert!(!knows(&s, &pair));
 
         let pair = device_pair(&s);

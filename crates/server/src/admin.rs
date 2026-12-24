@@ -17,7 +17,9 @@ use pill_router_mcp::ControlError;
 use pill_router_mcp::control::ControlPlane;
 use pill_router_mcp::redact::redact;
 
-use crate::auth::{AuthState, DeviceId, hash_password, verify_password};
+use crate::auth::{
+    AuthState, DeviceId, PasswordChange, hash_password, sign_in_required, verify_password,
+};
 
 #[derive(Clone)]
 pub struct AdminState {
@@ -749,11 +751,15 @@ async fn auth_settings_put(
             Ok(Ok(h)) => {
                 // A new password ends every existing session and known device;
                 // the browser that set it becomes a new one.
-                let signed_in = s.auth.portal_signed_in(&headers);
-                let Ok(epoch) = s.auth.set_portal_password_hash(&h) else {
-                    return err(ControlError::Internal("could not store password".into()));
-                };
-                new_epoch = signed_in.then_some(epoch);
+                match s.auth.change_portal_password(&headers, &h) {
+                    Ok(PasswordChange::Stored { epoch, signed_in }) => {
+                        new_epoch = signed_in.then_some(epoch);
+                    }
+                    Ok(PasswordChange::SignInRequired) => return sign_in_required(),
+                    Err(_) => {
+                        return err(ControlError::Internal("could not store password".into()));
+                    }
+                }
             }
             Ok(Err(e)) => return err(ControlError::Invalid(e.to_string())),
             Err(_) => return err(ControlError::Internal("could not hash password".into())),
