@@ -1,5 +1,6 @@
 //! Single-writer SQLite (WAL) storage guarded by an exclusive data-dir lockfile.
 
+mod exit;
 mod health;
 mod lockfile;
 mod migrations;
@@ -34,6 +35,8 @@ pub struct Database {
     /// Bumped by every write that changes the stored grant set or a
     /// redemption ([`Database::grants_revision`]), shared by every clone.
     grants_rev: Arc<AtomicU64>,
+    /// What bounds the last writes of a stopping process.
+    exit: Arc<exit::Exit>,
 }
 
 /// The data-dir lock a writable [`Database`] holds. A hot-swap upgrade lets
@@ -172,6 +175,7 @@ impl Database {
             path: Some(path),
             lock: None,
             grants_rev: Arc::default(),
+            exit: Arc::default(),
         }))
     }
 
@@ -197,6 +201,7 @@ impl Database {
             path,
             lock,
             grants_rev: Arc::default(),
+            exit: Arc::default(),
         })
     }
 

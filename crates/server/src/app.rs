@@ -19,7 +19,8 @@ use pill_router_core::OutboundClient;
 use pill_router_core::grants::{BankedGrant, GrantStateProbe};
 use pill_router_core::quota::AccountQuota;
 use pill_router_core::routing::{
-    LockChange, LockKind, LockObserver, ModelPoolRouter, QuotaLock, account_key, account_model_key,
+    AffinityTable, LockChange, LockKind, LockObserver, ModelPoolRouter, QuotaLock, account_key,
+    account_model_key,
 };
 use pill_router_core::{
     AccountConfig, ConfigStore, CredentialRefresher, Database, MasterKey, RouterConfig,
@@ -1073,6 +1074,22 @@ impl Running {
         }
         tracing::info!("shutdown requested; draining in-flight streams");
         let stop_began = tokio::time::Instant::now();
+        let exit_by = stop_exit_by(stop_began, self.drain);
+        // From here on nothing this process may lose holds the exit up. A
+        // sign-in token being saved still gets its whole wait (another 5 s
+        // with the database locked), even past the budget: losing a rotated
+        // one signs the account out.
+        self.services.db.set_exit_deadline(exit_by.into_std());
+        let saver = DrainSaver::start(
+            &self.services.db,
+            Some(self.services.pool.affinity().clone()),
+            exit_by,
+        );
+        // The background work stops beside the drain, not after it.
+        let mut background = self
+            .background
+            .take()
+            .map(|bg| tokio::spawn(bg.stop(exit_by)));
         let front = std::mem::replace(&mut self.front, Front::closed());
         let conns = front.conns.clone();
         let end = front
@@ -1082,19 +1099,27 @@ impl Running {
                 std::future::pending(),
                 self.drain,
                 DrainDeadline::Stop,
+                |_, _| None,
             )
             .await;
         if !end.all {
             warn_cut_short(&self.services, &conns, end.deadline);
+        } else if let Some(bg) = background.take() {
+            // Nobody waits for an answer: a pass in progress may finish
+            // before its harness goes.
+            let _ = bg.await;
         }
-        if let Some(bg) = self.background.take() {
-            bg.stop().await;
-        }
-        flush_affinity(&self.services.db, &self.services.pool);
         self.services.harness.shutdown().await;
         // The answers to what that cut go out, inside the stop budget.
         self.finish_cut(&conns, |now| term_flush_until(stop_began, self.drain, now))
             .await;
+        // Still going only when the drain was shorter than its grace.
+        if let Some(bg) = background {
+            let _ = bg.await;
+        }
+        saver.finish().await;
+        flush_affinity(&self.services.db, &self.services.pool);
+        self.services.db.finish_exit_writes();
         drop(self.files);
         Ok(())
     }
@@ -1210,8 +1235,19 @@ impl Running {
                 let front = std::mem::replace(&mut self.front, Front::closed());
                 let conns = front.conns.clone();
                 let stop_seen = std::sync::atomic::AtomicBool::new(false);
+                let (db, stop_drain) = (self.services.db.clone(), self.drain);
+                let saver = std::sync::OnceLock::new();
+                // A stop bounds the last database writes too, from its own
+                // arrival. The bindings went with the handover: the new
+                // process has its own by now, never to be overwritten here.
+                let bound_writes = |from: tokio::time::Instant| {
+                    let exit_by = stop_exit_by(from, stop_drain);
+                    db.set_exit_deadline(exit_by.into_std());
+                    saver.get_or_init(|| DrainSaver::start(&db, None, exit_by));
+                };
                 let stop = async {
                     signals.stopped().await;
+                    bound_writes(tokio::time::Instant::now());
                     stop_seen.store(true, std::sync::atomic::Ordering::SeqCst);
                 };
                 // The swap drain (read now, so a reload applies to the next
@@ -1221,11 +1257,28 @@ impl Running {
                 let swap_drain =
                     Duration::from_secs(self.config.current().server.swap_drain_timeout_secs);
                 let drain_began = tokio::time::Instant::now();
-                let drain = if stopping {
-                    front.drain(self.drain, true, stop, self.drain, DrainDeadline::Stop)
+                if stopping {
+                    bound_writes(drain_began);
+                }
+                let (timeout, deadline) = if stopping {
+                    (self.drain, DrainDeadline::Stop)
                 } else {
-                    front.drain(swap_drain, false, stop, self.drain, DrainDeadline::Swap)
+                    (swap_drain, DrainDeadline::Swap)
                 };
+                let inflight = self.services.proxy.inflight.clone();
+                // A connection kept alive brings a last request here, however
+                // late in the drain: it gets the swap drain from its start.
+                let owed = |from: tokio::time::Instant, limit: tokio::time::Instant| {
+                    if stopping {
+                        return None;
+                    }
+                    let late = inflight.started_between(from.into_std(), limit.into_std())?;
+                    Some(Owed {
+                        requests: late.requests,
+                        until: tokio::time::Instant::from_std(late.newest) + swap_drain,
+                    })
+                };
+                let drain = front.drain(timeout, stopping, stop, self.drain, deadline, owed);
                 tokio::pin!(drain);
                 // The new process is still this one's child until this one
                 // exits: systemd cannot see it die, so this process watches.
@@ -1295,6 +1348,11 @@ impl Running {
                     (false, None) => now + CUT_ANSWER_GRACE,
                 })
                 .await;
+                // Only a stop leaves any rows.
+                if let Some(saver) = saver.get() {
+                    saver.finish().await;
+                }
+                self.services.db.finish_exit_writes();
                 tracing::info!(
                     old_pid = pid,
                     new_pid,
@@ -1324,7 +1382,8 @@ impl crate::handover::Handover for SwapHooks<'_> {
         // connections are still accepted; then stop the accept loop only:
         // open connections keep being served as before.
         if let Some(bg) = r.background.take() {
-            bg.stop().await;
+            bg.stop(tokio::time::Instant::now() + BACKGROUND_STOP_GRACE)
+                .await;
         }
         r.front.stop_accepting();
         let db = r.services.db.clone();
@@ -1438,12 +1497,14 @@ impl Background {
         Background { stop, tasks, abort }
     }
 
-    async fn stop(self) {
+    /// Stop, cutting off a pass still going after [`BACKGROUND_STOP_GRACE`],
+    /// or at `by` when that is sooner.
+    async fn stop(self, by: tokio::time::Instant) {
         let _ = self.stop.send(true);
         for t in self.abort {
             t.abort();
         }
-        let deadline = tokio::time::Instant::now() + BACKGROUND_STOP_GRACE;
+        let deadline = by.min(tokio::time::Instant::now() + BACKGROUND_STOP_GRACE);
         for mut t in self.tasks {
             if tokio::time::timeout_at(deadline, &mut t).await.is_err() {
                 t.abort();
@@ -1527,6 +1588,77 @@ fn spawn_affinity_flusher(
             flush_affinity(&db, &pool);
         }
     })
+}
+
+/// How often a draining stop writes what its requests leave behind.
+const DRAIN_SAVE_EVERY: Duration = Duration::from_secs(1);
+
+/// While a stop drains, writes what would otherwise be in memory alone until
+/// the drain is over (see [`Database::retry_exit_writes`]): the process may
+/// be killed before that, as `docker stop` does after 10 s.
+///
+/// On a thread of its own, not the runtime's: a commit can hang on a bad
+/// disk, and a runtime waits for its blocking tasks when it is dropped, but
+/// the process exits past this thread.
+struct DrainSaver {
+    stop: std::sync::mpsc::Sender<()>,
+    /// Closed once the thread is done.
+    ended: watch::Receiver<()>,
+    exit_by: tokio::time::Instant,
+}
+
+impl DrainSaver {
+    /// Try now and every [`DRAIN_SAVE_EVERY`]; `bindings` too, if this
+    /// process still owns them.
+    fn start(
+        db: &Database,
+        bindings: Option<Arc<AffinityTable>>,
+        exit_by: tokio::time::Instant,
+    ) -> DrainSaver {
+        let (stop, stopped) = std::sync::mpsc::channel();
+        let (running, ended) = watch::channel(());
+        let db = db.clone();
+        let started = std::thread::Builder::new()
+            .name("drain-saver".into())
+            .spawn(move || {
+                loop {
+                    db.retry_exit_writes(bindings.as_deref());
+                    let next = stopped.recv_timeout(DRAIN_SAVE_EVERY);
+                    if next != Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                        break;
+                    }
+                }
+                // Done once it holds the database no more.
+                drop((db, bindings));
+                drop(running);
+            });
+        if let Err(e) = started {
+            tracing::warn!(error = %e, "usage, errors and session bindings are written only after the drain");
+        }
+        DrainSaver {
+            stop,
+            ended,
+            exit_by,
+        }
+    }
+
+    /// No more tries, and the one in progress is over: the last writes come
+    /// next. Waits for that one's commit at most until the exit is due.
+    async fn finish(&self) {
+        let _ = self.stop.send(());
+        let mut ended = self.ended.clone();
+        let done = async { while ended.changed().await.is_ok() {} };
+        // Even an idle thread takes a moment to end.
+        let moment = tokio::time::Instant::now() + Duration::from_millis(250);
+        if tokio::time::timeout_at(self.exit_by.max(moment), done)
+            .await
+            .is_err()
+        {
+            tracing::warn!(
+                "the database is still writing; the last usage, errors and session bindings may be missing"
+            );
+        }
+    }
 }
 
 /// What [`Signals::next`] saw.
@@ -1866,6 +1998,10 @@ impl Front {
     /// `stop` resolves. A `stop` also cuts what is left of the wait to
     /// `stop_cap` from then (labelled [`DrainDeadline::Stop`] when that is
     /// sooner).
+    ///
+    /// At the limit idle connections close, but the drain goes on while
+    /// `owed` (asked with when the drain began and its limit) names requests
+    /// it owes more time, never past twice `timeout` nor the stop's cap.
     async fn drain(
         mut self,
         timeout: Duration,
@@ -1873,6 +2009,7 @@ impl Front {
         stop: impl std::future::Future<Output = ()>,
         stop_cap: Duration,
         deadline: DrainDeadline,
+        owed: impl Fn(tokio::time::Instant, tokio::time::Instant) -> Option<Owed>,
     ) -> DrainEnd {
         self.stop_accepting();
         for l in self.loops.drain(..) {
@@ -1891,16 +2028,45 @@ impl Front {
             deadline,
             stop_at: None,
         };
-        let mut until = tokio::time::Instant::now() + timeout;
+        let began = tokio::time::Instant::now();
+        let limit = began + timeout;
+        // The latest this drain may end, and when it ends as things stand.
+        let mut last = limit + timeout;
+        let mut until = limit;
+        let mut extended = false;
         tokio::pin!(stop);
         loop {
+            // An extension ends with the last request it is for, which no
+            // connection need tell.
+            let wake = if extended {
+                until.min(tokio::time::Instant::now() + OWED_CHECK)
+            } else {
+                until
+            };
             tokio::select! {
-                done = tokio::time::timeout_at(until, conns.wait_for(|n| *n == 0)) => {
+                done = tokio::time::timeout_at(wake, conns.wait_for(|n| *n == 0)) => {
                     if done.is_ok() {
                         end.all = true;
                         return end;
                     }
-                    break;
+                    let now = tokio::time::Instant::now();
+                    let Some(owed) = owed(began, limit).filter(|o| o.until.min(last) > now) else {
+                        break;
+                    };
+                    until = owed.until.min(last);
+                    if end.stop_at.is_some() && until == last {
+                        end.deadline = DrainDeadline::Stop;
+                    }
+                    if !extended {
+                        extended = true;
+                        closing = true;
+                        self.set_phase(ConnPhase::Closing);
+                        tracing::info!(
+                            requests = owed.requests,
+                            longest_secs = (until - now).as_secs(),
+                            "waiting for requests that started during the swap drain"
+                        );
+                    }
                 }
                 _ = &mut stop, if end.stop_at.is_none() => {
                     let now = tokio::time::Instant::now();
@@ -1909,8 +2075,9 @@ impl Front {
                         closing = true;
                         self.set_phase(ConnPhase::Closing);
                     }
-                    if now + stop_cap < until {
-                        until = now + stop_cap;
+                    last = last.min(now + stop_cap);
+                    if last < until {
+                        until = last;
                         end.deadline = DrainDeadline::Stop;
                     }
                 }
@@ -1925,6 +2092,17 @@ impl Front {
         end
     }
 }
+
+/// What a [`Front::drain`] past its limit still waits for.
+#[derive(Clone, Copy, Debug)]
+struct Owed {
+    requests: usize,
+    /// When the last of them has had its time.
+    until: tokio::time::Instant,
+}
+
+/// How often a drain past its limit looks at what it still owes.
+const OWED_CHECK: Duration = Duration::from_millis(100);
 
 /// Which deadline a drain ran to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1964,8 +2142,9 @@ const CLOSE_GRACE: Duration = Duration::from_secs(1);
 const CUT_ANSWER_GRACE: Duration = Duration::from_secs(1);
 
 /// On a stop, how far past the drain timeout (counted from the stop) the
-/// process may still spend flushing cut answers. With the default 30 s drain
-/// it never flushes past 33 s, inside a 35 s `TimeoutStopSec`.
+/// process may still spend flushing cut answers and writing its last rows.
+/// With the default 30 s drain it is gone by 33 s, inside a 35 s
+/// `TimeoutStopSec`.
 const TERM_FLUSH_SLACK: Duration = Duration::from_secs(3);
 
 /// A drain ran out of time: say so, and name what is still running.
@@ -1996,7 +2175,12 @@ fn term_flush_until(
     drain: Duration,
     now: tokio::time::Instant,
 ) -> tokio::time::Instant {
-    (now + CUT_ANSWER_GRACE).min((stop_began + drain + TERM_FLUSH_SLACK).max(now))
+    (now + CUT_ANSWER_GRACE).min(stop_exit_by(stop_began, drain).max(now))
+}
+
+/// When a process stopped at `stop_began` must be gone.
+fn stop_exit_by(stop_began: tokio::time::Instant, drain: Duration) -> tokio::time::Instant {
+    stop_began + drain + TERM_FLUSH_SLACK
 }
 
 /// One open connection in [`Front::conns`].
@@ -2395,6 +2579,7 @@ mod tests {
             stop,
             Duration::from_millis(300),
             DrainDeadline::Swap,
+            |_, _| None,
         ));
         tokio::time::sleep(Duration::from_millis(200)).await;
         tx.send(()).unwrap();
@@ -2418,6 +2603,7 @@ mod tests {
                 std::future::pending(),
                 Duration::from_secs(30),
                 DrainDeadline::Swap,
+                |_, _| None,
             )
             .await;
         assert!(!end.all);
@@ -2439,12 +2625,113 @@ mod tests {
                 async { tokio::time::sleep(Duration::from_millis(100)).await },
                 Duration::from_secs(30),
                 DrainDeadline::Swap,
+                |_, _| None,
             )
             .await;
         assert_eq!(end.deadline, DrainDeadline::Swap);
         assert!(end.stop_at.is_some());
         assert!(t.elapsed() < Duration::from_secs(4));
         held.abort();
+    }
+
+    /// Drain [`busy_front`] with a 3 s limit on a paused clock, `owed` asked
+    /// with the time since the drain began: the end, and when it came. Its
+    /// 1 s close grace is in there: the one request outlasts everything.
+    async fn drain_owing(
+        stop: impl std::future::Future<Output = ()>,
+        stop_cap: Duration,
+        owed: impl Fn(Duration) -> Option<Duration>,
+    ) -> (DrainEnd, Duration) {
+        let (front, held) = busy_front().await;
+        tokio::time::pause();
+        let mut phase = front.phase.subscribe();
+        let began = tokio::time::Instant::now();
+        let limit = Duration::from_secs(3);
+        // Nothing changes for idle connections: they close at the limit, or
+        // at a stop before it, extension or not.
+        let closing = tokio::spawn(async move {
+            phase.wait_for(|p| *p == ConnPhase::Closing).await.unwrap();
+            began.elapsed()
+        });
+        let end = front
+            .drain(
+                limit,
+                false,
+                stop,
+                stop_cap,
+                DrainDeadline::Swap,
+                |from, to| {
+                    assert_eq!(to - from, limit);
+                    owed(from.elapsed()).map(|until| Owed {
+                        requests: 1,
+                        until: from + until,
+                    })
+                },
+            )
+            .await;
+        let took = began.elapsed();
+        let closed = closing.await.unwrap();
+        assert!(closed <= limit + Duration::from_millis(5), "{closed:?}");
+        held.abort();
+        tokio::time::resume();
+        (end, took)
+    }
+
+    /// About `secs` on the paused clock (whose timers tick by the ms).
+    fn assert_about(took: Duration, secs: f64) {
+        let off = (took.as_secs_f64() - secs).abs();
+        assert!(off < 0.15, "{took:?}, not {secs} s");
+    }
+
+    #[tokio::test]
+    async fn a_drain_waits_past_its_limit_for_what_it_owes_and_no_longer() {
+        let long = Duration::from_secs(60);
+        let never = std::future::pending::<()>;
+        // A request with 1.5 s of its own time left at the limit.
+        let (end, took) = drain_owing(never(), long, |_| Some(Duration::from_millis(4500))).await;
+        assert!(!end.all);
+        assert_eq!(end.deadline, DrainDeadline::Swap);
+        assert_about(took, 4.5 + 1.0);
+    }
+
+    #[tokio::test]
+    async fn an_extended_drain_never_passes_twice_its_limit() {
+        let long = Duration::from_secs(60);
+        let (end, took) = drain_owing(std::future::pending(), long, |_| Some(long)).await;
+        assert_eq!(end.deadline, DrainDeadline::Swap);
+        assert_about(took, 6.0 + 1.0);
+    }
+
+    /// The late request ends at 3.7 s; the older one never does.
+    #[tokio::test]
+    async fn an_extended_drain_ends_with_the_last_request_it_is_for() {
+        let long = Duration::from_secs(60);
+        let owed = |at| (at < Duration::from_millis(3700)).then_some(Duration::from_secs(5));
+        let (_, took) = drain_owing(std::future::pending(), long, owed).await;
+        assert_about(took, 3.75 + 1.0);
+    }
+
+    #[tokio::test]
+    async fn a_stop_cuts_an_extended_drain_to_the_stop_cap() {
+        let stop = tokio::time::sleep;
+        let cap = Duration::from_millis(500);
+        // During the extension.
+        let at = Duration::from_millis(3500);
+        let owed = |_| Some(Duration::from_secs(60));
+        let (end, took) = drain_owing(async { stop(at).await }, cap, owed).await;
+        assert_eq!(end.deadline, DrainDeadline::Stop);
+        assert!(end.stop_at.is_some());
+        assert_about(took, 4.0 + 1.0);
+        // Before the limit: its cap, sooner than the limit, is final.
+        let at = Duration::from_millis(1000);
+        let (end, took) = drain_owing(async { stop(at).await }, cap, owed).await;
+        assert_eq!(end.deadline, DrainDeadline::Stop);
+        assert_about(took, 1.5 + 1.0);
+        // Before the limit, its cap past it: the extension runs to the cap.
+        let at = Duration::from_millis(2800);
+        let (end, took) = drain_owing(async { stop(at).await }, cap, owed).await;
+        assert_eq!(end.deadline, DrainDeadline::Stop);
+        assert_about(took, 3.3 + 1.0);
     }
 
     /// While draining, every ordinary response closes its connection, but a
@@ -2583,6 +2870,53 @@ mod tests {
             tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
             (base, provider)
         }
+    }
+
+    /// A rotated sign-in token saved as the process stops waits its turn for
+    /// the database, though the exit deadline passed long ago.
+    #[tokio::test]
+    async fn a_token_saved_during_a_stop_waits_for_the_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = RouterConfig::parse(CFG).unwrap();
+        cfg.server.data_dir = dir.path().join("data");
+        let services = bootstrap(
+            ConfigStore::new(cfg, None).unwrap(),
+            pill_router_core::system_clock(),
+            Some(MasterKey::generate()),
+        )
+        .unwrap();
+        let cred = |token: &str| pill_router_core::OAuthCredential {
+            access_token: token.into(),
+            refresh_token: Some(token.into()),
+            ..Default::default()
+        };
+        let (db, vault) = (services.db.clone(), services.vault.clone());
+        pill_router_acp::store_vault_credential(&db, &vault, "a", &cred("old")).unwrap();
+        let other = rusqlite::Connection::open(db.path().unwrap()).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        db.set_exit_deadline(std::time::Instant::now());
+        // Another last write gives up at once, and changes nothing for it.
+        flush_affinity(&db, &services.pool);
+        db.finish_exit_writes();
+        let began = std::time::Instant::now();
+        let save = std::thread::spawn(move || {
+            pill_router_acp::store_vault_credential(&db, &vault, "a", &cred("rotated"))
+        });
+        std::thread::sleep(Duration::from_secs(4));
+        assert!(!save.is_finished(), "the save did not wait");
+        other.execute_batch("ROLLBACK").unwrap();
+        save.join().unwrap().unwrap();
+        assert!(began.elapsed() >= Duration::from_secs(4));
+        let provider = pill_router_core::SubscriptionProvider::ClaudeCode;
+        let stored = pill_router_acp::credentials::load_vault_credential(
+            &services.db,
+            &services.vault,
+            provider,
+            "a",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(stored.access_token.expose(), "rotated");
     }
 
     /// A client that disconnects while its request refreshes the account's

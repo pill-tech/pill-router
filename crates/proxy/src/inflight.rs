@@ -158,6 +158,15 @@ impl Drop for RequestGuard {
     }
 }
 
+/// The requests a drain owes time past its limit (see
+/// [`InFlight::started_between`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StartedLate {
+    pub requests: usize,
+    /// When the last of them started.
+    pub newest: Instant,
+}
+
 impl InFlight {
     /// A request on `route` starts. `client_product` is the client's product
     /// token (see `handlers::client_product`); it and the hash of `session`
@@ -170,24 +179,27 @@ impl InFlight {
         client_product: Option<String>,
         caller: ErrorCaller,
     ) -> RequestGuard {
-        let entry = RequestEntry(Arc::new(Entry {
-            started: Instant::now(),
-            route,
-            session: session_tag(session),
-            client_product,
-            caller,
-            now: Mutex::new(Now {
-                model: named_model(model),
-                target: None,
-            }),
-            cut: Arc::default(),
-        }));
-        let id = {
+        let (session, model) = (session_tag(session), named_model(model));
+        let (id, entry) = {
             let mut running = self.inner.running.lock();
+            let entry = RequestEntry(Arc::new(Entry {
+                // Read under the lock: a drain at its limit then either sees
+                // this request, or it started after the limit.
+                started: Instant::now(),
+                route,
+                session,
+                client_product,
+                caller,
+                now: Mutex::new(Now {
+                    model,
+                    target: None,
+                }),
+                cut: Arc::default(),
+            }));
             let id = running.next;
             running.next += 1;
             running.entries.insert(id, entry.clone());
-            id
+            (id, entry)
         };
         RequestGuard {
             id,
@@ -209,6 +221,20 @@ impl InFlight {
             .values()
             .cloned()
             .collect()
+    }
+
+    /// The requests running now that started after `from` and before `to`;
+    /// `None` when there are none.
+    pub fn started_between(&self, from: Instant, to: Instant) -> Option<StartedLate> {
+        let running = self.inner.running.lock();
+        let started = running.entries.values().map(|r| r.0.started);
+        let late = started.filter(|at| *at > from && *at < to);
+        let (mut requests, mut newest) = (0, None);
+        for at in late {
+            requests += 1;
+            newest = newest.max(Some(at));
+        }
+        newest.map(|newest| StartedLate { requests, newest })
     }
 
     /// Wait until no request is in flight or `timeout` elapses. Returns `true` when drained.
@@ -321,5 +347,29 @@ impl ProxyState {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A request held up on its way in counts from when it is in, so a drain
+    /// that looked at its limit never missed one that started before it.
+    #[test]
+    fn a_request_starts_when_it_can_be_seen() {
+        let inflight = InFlight::default();
+        let looking = inflight.inner.running.lock();
+        std::thread::scope(|t| {
+            let entering = t.spawn(|| {
+                let caller = ErrorCaller::default();
+                inflight.enter("/v1/messages", "m", None, None, caller)
+            });
+            std::thread::sleep(Duration::from_millis(200));
+            let looked = Instant::now();
+            drop(looking);
+            let guard = entering.join().unwrap();
+            assert!(guard.entry.0.started >= looked);
+        });
     }
 }
