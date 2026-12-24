@@ -1237,7 +1237,7 @@ pub(crate) fn record_error(
 /// "cut" mark, guards it), naming no target. Nothing else: no lock, streak,
 /// breaker, health or session change. A request no failure reaches before
 /// the process exits gets its row from [`ProxyState::record_cut_requests`].
-fn note_shutdown_cut(
+pub(crate) fn note_shutdown_cut(
     state: &ProxyState,
     caller: ErrorCaller,
     model: &str,
@@ -1265,7 +1265,7 @@ fn note_shutdown_cut(
 /// attempt's death alone (see
 /// [`ShutdownFlag::cuts_harness`](pill_router_core::shutdown::ShutdownFlag::cuts_harness)).
 /// An HTTP upstream's text is never read for it.
-fn shutdown_cuts(state: &ProxyState, harness: bool, msg: &str) -> bool {
+pub(crate) fn shutdown_cuts(state: &ProxyState, harness: bool, msg: &str) -> bool {
     if harness {
         state.shutdown.cuts_harness(msg)
     } else {
@@ -1276,7 +1276,7 @@ fn shutdown_cuts(state: &ProxyState, harness: bool, msg: &str) -> bool {
 /// The answer to a request the router's shutdown cut before any byte of it
 /// went out: a retryable `503` that closes the connection, so the client
 /// retries on the process that serves now.
-fn shutdown_cut_response(client: ApiDialect) -> Response {
+pub(crate) fn shutdown_cut_response(client: ApiDialect) -> Response {
     let mut resp = error_response(
         client,
         StatusCode::SERVICE_UNAVAILABLE,

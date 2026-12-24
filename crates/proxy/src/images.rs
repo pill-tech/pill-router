@@ -20,8 +20,8 @@ use crate::dialect;
 use crate::engine::{
     DEFAULT_TRANSIENT_LOCK_SECS, RequestShape, Router503, auth_headers, cap_error_text,
     client_last_error, deadline_passed, first_output_timeout_response, json_response,
-    local_retry_after, model_unsupported_everywhere, reference_pricing, retry_hint, skipped_floor,
-    tag_router_503,
+    local_retry_after, model_unsupported_everywhere, note_shutdown_cut, reference_pricing,
+    retry_hint, shutdown_cut_response, shutdown_cuts, skipped_floor, tag_router_503,
 };
 use crate::inflight::Transport;
 use crate::pool::redact_credentials;
@@ -780,6 +780,12 @@ async fn try_provider(
     let mut last = String::new();
     let mut credit = crate::engine::KeyCredit::default();
     for (i, secret) in secrets.into_iter().enumerate() {
+        // Once the router's shutdown began, no next key either: as below,
+        // nothing is sent, so nothing is recorded for it. The caller answers
+        // the shutdown's 503, whatever the message here.
+        if i > 0 && state.shutdown.is_set() {
+            return Attempt::Next(last, credit.left_early(state, p, &upstream_model));
+        }
         // Past the request deadline, no next key: nothing is sent, so the
         // provider takes no failure, row, lock or breaker for it, and what
         // earlier keys said about credit is kept. The first key always goes
@@ -1304,10 +1310,22 @@ pub async fn handle_images(
     // answer stands past the deadline (the `422`, or the retryable `503` when
     // an earlier attempt failed retryably), never the 504.
     let mut capped = false;
+    // The router's shutdown cut a harness attempt (see `shutdown_cuts`): one
+    // local row for the request, no verdict on the account, nothing further
+    // tried, and the client retries on the process that serves now.
+    let cut_mark = entry.cut_mark();
+    let cut_answer = |msg: &str| {
+        note_shutdown_cut(state, error_caller, &plan.model, &cut_mark, msg);
+        shutdown_cut_response(ApiDialect::OpenaiChat)
+    };
     'tiers: for (tier_pos, tier) in plan.tiers.iter().enumerate() {
         match &tier.kind {
             PlannedTierKind::Api { providers } => {
                 for id in state.pool.order(providers, tier.strategy, &cfg) {
+                    // No new (possibly paid) attempt in an exiting process.
+                    if state.shutdown.is_set() {
+                        return shutdown_cut_response(ApiDialect::OpenaiChat);
+                    }
                     // Past the request deadline, no further provider starts.
                     if deadline_passed(request_deadline) {
                         break 'tiers;
@@ -1456,6 +1474,10 @@ pub async fn handle_images(
                     continue;
                 };
                 for cand in candidates {
+                    // No new attempt in an exiting process.
+                    if state.shutdown.is_set() {
+                        return shutdown_cut_response(ApiDialect::OpenaiChat);
+                    }
                     // Past the request deadline, no further harness turn.
                     if deadline_passed(request_deadline) {
                         break 'tiers;
@@ -1501,6 +1523,11 @@ pub async fn handle_images(
                     let mut stream = match backend.execute_images(acct, &req, &ctx).await {
                         Ok(s) => s,
                         Err(e) => {
+                            // Judged before anything is recorded or locked.
+                            let msg = e.to_string();
+                            if shutdown_cuts(state, true, &msg) {
+                                return cut_answer(&msg);
+                            }
                             let f = harness_error(
                                 state,
                                 error_caller,
@@ -1516,6 +1543,8 @@ pub async fn handle_images(
                     };
                     let mut images = Vec::new();
                     let mut stream_err: Option<HarnessFailure> = None;
+                    // The turn's error, when it is the router's own shutdown.
+                    let mut cut: Option<String> = None;
                     // A policy refusal, and the last stop reason.
                     let mut refused = false;
                     let mut stop: Option<String> = None;
@@ -1549,6 +1578,10 @@ pub async fn handle_images(
                                 break;
                             }
                             Ok(StreamEvent::Error { message, .. }) => {
+                                if shutdown_cuts(state, true, &message) {
+                                    cut = Some(message);
+                                    break;
+                                }
                                 // Not a limit: skip this account without a lock.
                                 upstream_error(
                                     state,
@@ -1566,6 +1599,11 @@ pub async fn handle_images(
                                 stop = token(&reason);
                             }
                             Err(e) => {
+                                let msg = e.to_string();
+                                if shutdown_cuts(state, true, &msg) {
+                                    cut = Some(msg);
+                                    break;
+                                }
                                 stream_err = Some(harness_error(
                                     state,
                                     error_caller,
@@ -1588,10 +1626,16 @@ pub async fn handle_images(
                             upstream_error(state, error_caller, &plan.model, &key, None, &msg);
                             return refusal_response("refusal");
                         }
+                        if let Some(msg) = cut {
+                            return cut_answer(&msg);
+                        }
                         // An aborted turn is a failed one, not the model's
                         // answer: no cap, and a retry may get past it.
                         if stream_err.is_none() && stop.as_deref() == Some("cancelled") {
                             let msg = "harness turn was cancelled before an image".to_string();
+                            if shutdown_cuts(state, true, &msg) {
+                                return cut_answer(&msg);
+                            }
                             upstream_error(state, error_caller, &plan.model, &key, None, &msg);
                             stream_err = Some(HarnessFailure::Failed(msg));
                         }
@@ -1604,8 +1648,12 @@ pub async fn handle_images(
                         // A turn with no image: no lock, but the burnt turn
                         // shows, and it counts toward the cap.
                         let reason = stop.unwrap_or_else(|| "empty".into());
-                        record(state, &plan.model, &key, 0, 0.0, 0.0);
                         let msg = no_image_message(&reason);
+                        // Unless the router stopped the harness under it.
+                        if shutdown_cuts(state, true, &msg) {
+                            return cut_answer(&msg);
+                        }
+                        record(state, &plan.model, &key, 0, 0.0, 0.0);
                         upstream_error(state, error_caller, &plan.model, &key, None, &msg);
                         if last.no_image(reason) {
                             capped = true;
@@ -1614,8 +1662,9 @@ pub async fn handle_images(
                         continue;
                     }
                     // Images that arrived before a late error are still served;
-                    // a limit hit on the way keeps its lock.
-                    if stream_err.is_none() {
+                    // a limit hit on the way keeps its lock, and the router's own
+                    // shutdown gets no row (the client has its answer).
+                    if stream_err.is_none() && cut.is_none() {
                         state.router.observe_success(&key, ctx.sent_at);
                     }
                     let equiv =
@@ -1625,6 +1674,12 @@ pub async fn handle_images(
                 }
             }
         }
+    }
+    // The router's shutdown began: the client retries on the process that
+    // serves now, never the 504, the 422 or the all-targets-failed answer
+    // below. Only the image-less cap keeps its answer, as past the deadline.
+    if !capped && state.shutdown.is_set() {
+        return shutdown_cut_response(ApiDialect::OpenaiChat);
     }
     // The request deadline passed with no image served: the router's own
     // retryable 504, as on the chat routes, never the answer of whatever ran
