@@ -37,7 +37,7 @@ use pill_router_core::storage::{
     AttemptEnd, Database, RedemptionClaim, RedemptionRecord, RedemptionStatus,
 };
 
-use crate::jit::{RECHECK_FLOOR_SECS, REFUSED_COOLDOWN_MINUTES, UNCLEAR_HOLD_MAX_SECS};
+use crate::jit::{REFUSED_COOLDOWN_MINUTES, UNCLEAR_HOLD_MAX_SECS};
 use crate::optimizer::auto_due;
 use crate::types::{DuePick, Refusal, ResetPlan};
 
@@ -59,8 +59,8 @@ pub struct Tried {
     /// The row as it is stored now: another process may have written it last.
     pub record: RedemptionRecord,
     /// This try got no clear answer, but the row was settled meanwhile and the
-    /// reset is tried under a new request id, so the row does not say so: this
-    /// one may have gone through all the same.
+    /// reset tried or used under a new request id, so the row does not say so:
+    /// this one may have gone through all the same.
     pub unclear_aside: bool,
 }
 
@@ -381,10 +381,15 @@ impl RedemptionExecutor {
                 status = stored.status.as_str(),
                 "grant redemption not recorded; another try's result stands"
             );
+            let unclear_aside =
+                end == AttemptEnd::Unclear && stored.status == RedemptionStatus::Rejected;
+            if unclear_aside {
+                // Nothing else says that this one may have gone through.
+                self.record_event(account, grant, &record.request_id, ended, trigger, false);
+            }
             return Ok(Tried {
-                unclear_aside: end == AttemptEnd::Unclear
-                    && stored.status == RedemptionStatus::Rejected,
                 record: stored,
+                unclear_aside,
             });
         }
         tracing::info!(
@@ -691,10 +696,9 @@ pub struct LedgerHolds {
     /// the rest of its pool.
     pub refused: BTreeMap<String, Refusal>,
     /// Resets that may still be waiting for their account's re-check, the
-    /// last to change per account: a confirmed one from the last
-    /// [`RECHECK_FLOOR_SECS`], an unclear or unfinished one from the last
-    /// [`UNCLEAR_HOLD_MAX_SECS`]. The scheduler takes in the ones it does not
-    /// know on every pass.
+    /// last to change per account, from the last [`UNCLEAR_HOLD_MAX_SECS`]:
+    /// how long one may hold at most. The scheduler takes in the ones it does
+    /// not know on every pass, and knows which account was read since.
     pub recent: Vec<RecentSpend>,
     /// `rejected` attempts: turned down, or never sent (request id -> how
     /// often it was tried by then).
@@ -732,17 +736,12 @@ pub fn ledger_holds(db: &Database) -> CoreResult<LedgerHolds> {
         let earlier = EarlierTry::noted(&r);
         let changed = earlier.map_or(r.updated_at, |e| e.at);
         let open = open || earlier.is_some_and(|e| e.open);
-        let hold = Duration::seconds(if unclear {
-            UNCLEAR_HOLD_MAX_SECS
-        } else {
-            RECHECK_FLOOR_SECS
-        });
         if r.status == RedemptionStatus::Rejected {
             out.rejected.insert(r.request_id, r.attempts);
             continue;
         }
         if !matches!(r.trigger.as_str(), "auto" | "manual")
-            || age(changed) >= hold
+            || age(changed) >= Duration::seconds(UNCLEAR_HOLD_MAX_SECS)
             || recent
                 .get(&r.account_id)
                 .is_some_and(|s| s.updated_at >= changed)

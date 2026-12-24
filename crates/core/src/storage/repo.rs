@@ -301,7 +301,8 @@ pub enum AttemptEnd {
     TurnedDown,
     /// No clear answer: it may have gone through, so the row waits for one.
     /// Not when the row was turned down meanwhile and the grant is already
-    /// tried under a new request id: a grant has one open row.
+    /// tried under a new request id (a grant has one open row), or was
+    /// redeemed under one (no later try would ever settle this row).
     Unclear,
     /// It changed nothing, which says nothing about any other attempt: only
     /// while the row is still this one's, `in_flight` with none started or
@@ -330,6 +331,35 @@ impl AttemptEnd {
 /// The columns [`redemption_row`] reads.
 const REDEMPTION_COLUMNS: &str =
     "request_id, grant_id, account_id, status, detail, attempts, trigger, created_at, updated_at";
+
+impl RedemptionRecord {
+    /// The [`redemption_scope`] of its request id. `None` for an id that
+    /// [`Database::claim_redemption`] did not make.
+    fn scope(&self) -> Option<&str> {
+        let prefix = format!("rdm_{}_", self.grant_id);
+        let count = self.request_id.strip_prefix(&prefix)?;
+        let digits = count.bytes().take_while(u8::is_ascii_digit).count();
+        (digits > 0).then(|| &self.request_id[..prefix.len() + digits])
+    }
+}
+
+/// The request id `grant_id` was redeemed under in `scope`
+/// ([`redemption_scope`]), its first or a later one, if it was.
+fn redeemed_in(
+    t: &rusqlite::Transaction<'_>,
+    grant_id: &str,
+    scope: &str,
+) -> rusqlite::Result<Option<String>> {
+    let again = format!("{}\\_r%", escape_like(scope));
+    t.query_row(
+        "SELECT request_id FROM redemptions WHERE grant_id=?1 AND status='redeemed'
+         AND (request_id=?2 OR request_id LIKE ?3 ESCAPE '\\')
+         ORDER BY created_at DESC LIMIT 1",
+        params![grant_id, scope, again],
+        |r| r.get(0),
+    )
+    .optional()
+}
 
 /// The row `request_id`, read inside the transaction `t`.
 fn redemption_in(
@@ -1736,16 +1766,7 @@ impl Database {
         let like = format!("{}\\_r%", escape_like(&scope));
         let now = ts(Utc::now());
         let (kind, request_id) = self.tx_immediate(|t| {
-            let redeemed: Option<String> = t
-                .query_row(
-                    "SELECT request_id FROM redemptions WHERE grant_id=?1 AND status='redeemed'
-                     AND (request_id=?2 OR request_id LIKE ?3 ESCAPE '\\')
-                     ORDER BY created_at DESC LIMIT 1",
-                    params![grant_id, scope, like],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            if let Some(id) = redeemed {
+            if let Some(id) = redeemed_in(t, grant_id, &scope)? {
                 return Ok((2u8, id));
             }
             let open: Option<String> = t
@@ -1833,15 +1854,20 @@ impl Database {
                 _ if row.status == RedemptionStatus::Redeemed => false,
                 AttemptEnd::Redeemed => true,
                 AttemptEnd::TurnedDown => newest,
-                AttemptEnd::Unclear => {
-                    row.status != RedemptionStatus::Rejected
-                        || !t.query_row(
-                            "SELECT EXISTS(SELECT 1 FROM redemptions WHERE grant_id=?1
-                             AND status IN ('pending','in_flight','ambiguous'))",
-                            params![row.grant_id],
-                            |r| r.get::<_, bool>(0),
-                        )?
+                AttemptEnd::Unclear if row.status == RedemptionStatus::Rejected => {
+                    let tried_again: bool = t.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM redemptions WHERE grant_id=?1
+                         AND status IN ('pending','in_flight','ambiguous'))",
+                        params![row.grant_id],
+                        |r| r.get(0),
+                    )?;
+                    let used = match row.scope() {
+                        Some(scope) => redeemed_in(t, &row.grant_id, scope)?.is_some(),
+                        None => false,
+                    };
+                    !tried_again && !used
                 }
+                AttemptEnd::Unclear => true,
                 AttemptEnd::ChangedNothing { .. } => {
                     newest && row.status == RedemptionStatus::InFlight
                 }
@@ -2615,6 +2641,11 @@ mod tests {
         db.claim_redemption("g", 1, "a", "auto").unwrap();
         let was = row();
         assert_eq!(start(), None);
+        assert!(!end(1, Unclear));
+        assert_eq!(row(), was);
+        // Nor once it was redeemed under that one: no try could settle it.
+        db.update_redemption("rdm_g_1_r1", Redeemed, "ok").unwrap();
+        assert_eq!(db.open_redemption_for_grant("g").unwrap(), None);
         assert!(!end(1, Unclear));
         assert_eq!(row(), was);
 

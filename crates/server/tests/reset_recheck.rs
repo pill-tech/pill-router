@@ -21,7 +21,7 @@ use pill_router::recheck;
 use pill_router_core::storage::RedemptionStatus;
 use pill_router_core::usage::UsageRecord;
 use pill_router_core::{ConfigStore, MasterKey, OAuthCredential, RouterConfig, system_clock};
-use pill_router_planner::jit::RECHECK_FLOOR_SECS;
+use pill_router_planner::jit::{RECHECK_FLOOR_SECS, UNCLEAR_HOLD_MAX_SECS};
 use pill_router_proxy::oauth::{UnifiedRateLimit, WindowStatus};
 
 const TRIES: &[StdDuration] = &[
@@ -454,6 +454,7 @@ async fn all_tries() {
     tokio::time::sleep(StdDuration::from_millis(600)).await;
 }
 
+/// Past the hold of a reset whose account was read since.
 fn past_the_limit() -> DateTime<Utc> {
     Utc::now() + Duration::seconds(RECHECK_FLOOR_SECS + 1)
 }
@@ -502,22 +503,50 @@ async fn a_failed_poll_and_old_numbers_are_tried_again() {
     assert_eq!(f.resets(), ["a:full"]);
 }
 
-#[tokio::test]
-async fn when_every_poll_fails_the_tries_stop_and_the_hold_ends_at_its_limit() {
+/// `a` is reset, and from then on `unreadable` cannot be read. No other reset
+/// goes until `a`'s hold ends at its time limit.
+async fn one_reset_while_unread(unreadable: &[&str]) {
     let f = fixture(TRIES).await;
-    f.upstream("a", |a| a.always_fails = true);
-    assert_eq!(f.pass(Utc::now()).await, ["a:full"]);
+    for id in unreadable {
+        f.upstream(id, |a| a.always_fails = true);
+    }
+    let sent = Utc::now();
+    assert_eq!(f.pass(sent).await, ["a:full"]);
+    let ended = Utc::now();
     assert!(within(|| f.polls("a") == TRIES.len()).await);
-    let limit = |secs| Utc::now() + Duration::seconds(RECHECK_FLOOR_SECS + secs);
-    assert!(f.held_at("a", limit(-30)));
-    assert_eq!(f.pass(limit(-30)).await, [""; 0]);
-    assert!(!f.held_at("a", limit(1)));
+    // The views name the time the passes follow.
+    let input = f.s.control.calibrated_input(None).unwrap();
+    let until = input.awaiting_recheck["a"].until;
+    let limit = Duration::seconds(UNCLEAR_HOLD_MAX_SECS);
+    assert!(sent + limit <= until && until <= ended + limit, "{until}");
+    for secs in [
+        RECHECK_FLOOR_SECS + 1,
+        2 * RECHECK_FLOOR_SECS,
+        UNCLEAR_HOLD_MAX_SECS - 1,
+    ] {
+        let at = sent + Duration::seconds(secs);
+        assert!(f.held_at("a", at), "+{secs}s");
+        assert_eq!(f.pass(at).await, [""; 0], "+{secs}s");
+    }
+    let past = ended + limit + Duration::seconds(1);
+    assert!(!f.held_at("a", past));
     // Still planning on the old numbers, the pass leaves the used reset out,
     // though it is still listed: the next one goes.
-    assert_eq!(f.pass(limit(1)).await, ["b:full"]);
+    assert_eq!(f.pass(past).await, ["b:full"]);
     all_tries().await;
     assert_eq!(f.polls("a"), TRIES.len());
     assert_eq!(f.resets(), ["a:full", "b:full"]);
+}
+
+#[tokio::test]
+async fn when_every_poll_fails_the_tries_stop_and_one_reset_goes_in_fifteen_minutes() {
+    one_reset_while_unread(&["a", "b", "c"]).await;
+}
+
+/// The others can be read: `a` may serve again for all anybody knows.
+#[tokio::test]
+async fn when_only_the_reset_account_cannot_be_read_the_others_wait_too() {
+    one_reset_while_unread(&["a"]).await;
 }
 
 #[tokio::test]
@@ -833,7 +862,7 @@ async fn a_used_reset_spent_again_does_not_renew_the_hold() {
     assert!(within(|| f.polls("a") == TRIES.len()).await);
     all_tries().await;
     assert_eq!(f.spend("a:full").await, "redeemed");
-    let limit = sent + Duration::seconds(RECHECK_FLOOR_SECS);
+    let limit = sent + Duration::seconds(UNCLEAR_HOLD_MAX_SECS + 1);
     assert!(f.held("a"));
     assert!(!f.held_at("a", limit));
     all_tries().await;

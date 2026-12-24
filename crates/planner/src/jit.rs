@@ -35,13 +35,14 @@ use crate::types::Refusal;
 
 /// After a redemption, the next one in a pool its account serves waits
 /// until every quota window of that account was read by a request sent after
-/// it ended and shows room and the account is not hard locked, or this many
-/// seconds passed.
+/// it ended and shows room and the account is not hard locked. One that was
+/// read and still reads full or locked, or that needs a new sign-in, holds
+/// the next one back for this many seconds.
 pub const RECHECK_FLOOR_SECS: i64 = 120;
 
 /// After an attempt the provider gave no clear answer to (it may have gone
-/// through), the pools its account serves wait for such a reading at most
-/// this many seconds.
+/// through), and after a confirmed one while its account was not read since,
+/// the pools its account serves wait for a reading at most this many seconds.
 pub const UNCLEAR_HOLD_MAX_SECS: i64 = 15 * 60;
 
 /// After an unclear answer, a reading that still shows a full window counts

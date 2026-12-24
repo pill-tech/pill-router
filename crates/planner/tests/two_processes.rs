@@ -357,6 +357,15 @@ fn held_in(s: &AutoConsumeScheduler, after: i64) -> bool {
     s.awaits_recheck("a", None, &Default::default(), now)
 }
 
+/// Whether `s` holds the account now for a try that may have gone through, as
+/// a pass and the views see it once they read the ledger.
+fn held_as_unclear(s: &AutoConsumeScheduler) -> bool {
+    let now = Utc::now();
+    let mut i = PlannerInput::new(now);
+    s.apply_holds(&mut i, now);
+    i.awaiting_recheck.get("a").is_some_and(|h| h.unclear)
+}
+
 /// A scheduler whose own try changed nothing keeps the account held while
 /// the other process's try is out, as one that may go through, and lifts the
 /// hold once that one was turned down.
@@ -518,12 +527,35 @@ async fn a_late_unclear_answer_leaves_a_settled_reset() {
     assert_eq!(row(&db, &judged.request_id), judged);
     let open = row(&db, &again.call.request_id);
     assert_eq!(open.status, RedemptionStatus::InFlight);
-    assert_eq!(logged(&db), ["rejected"]);
-    assert!(held_in(&scheduler, RECHECK_FLOOR_SECS + 60));
+    // The row does not say that this one may have gone through; the log does.
+    assert_eq!(logged(&db), ["rejected", "ambiguous"]);
+    assert!(held_as_unclear(&scheduler));
     assert!(!held_in(&scheduler, UNCLEAR_HOLD_MAX_SECS + 60));
 
-    // The other one is turned down too: that says nothing about this one.
+    // The other one, seen in the ledger while it was out, is turned down too:
+    // that says nothing about this one.
     again.ends(no()).await;
-    scheduler.preview(Utc::now()).await.unwrap();
-    assert!(held_in(&scheduler, RECHECK_FLOOR_SECS + 60));
+    assert!(held_as_unclear(&scheduler));
+}
+
+/// The same once the new id went through: no later try can settle the old
+/// row, so it is not opened again.
+#[tokio::test]
+async fn a_late_unclear_answer_leaves_a_reset_used_under_a_new_id() {
+    let (_dir, db, other) = opened_twice();
+    let (mut one, mut two) = (Process::new(&db), Process::new(&other));
+    let scheduler = one.scheduler().await;
+    let ends = spend(&scheduler);
+    let call = soon(one.calls.recv()).await.unwrap();
+    let first = Try { call, ends };
+    let judged = two.starts().await.ends(no()).await;
+    let used = two.starts().await.ends(redeemed()).await;
+    assert_ne!(used.request_id, judged.request_id);
+    assert_eq!(used.status, RedemptionStatus::Redeemed);
+
+    assert_eq!(first.ends(unclear()).await, judged);
+    assert_eq!(row(&db, &judged.request_id), judged);
+    assert_eq!(db.open_redemption_for_grant("a:g").unwrap(), None);
+    assert_eq!(logged(&db), ["rejected", "confirmed", "ambiguous"]);
+    assert!(held_as_unclear(&scheduler));
 }

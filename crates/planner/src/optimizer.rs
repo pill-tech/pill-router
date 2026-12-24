@@ -493,6 +493,16 @@ enum PoolHold {
     Recheck(String, RecheckHold),
 }
 
+impl PoolHold {
+    /// When it ends at the latest.
+    fn until(&self) -> DateTime<Utc> {
+        match self {
+            Self::Cooling(until) => *until,
+            Self::Recheck(_, h) => h.until,
+        }
+    }
+}
+
 /// What holds pool `key` back right now, if anything: its provider's
 /// redeem endpoint cooling down, or an account it draws on awaiting its
 /// re-check after a reset (any pool that account serves: a full reset
@@ -727,7 +737,10 @@ fn recommendations(
                         },
                     )
                 } else if h == 0 && r.out_now {
-                    let at = now + Duration::seconds(jit::RECHECK_FLOOR_SECS);
+                    // The one before it goes now, or once what holds the pool
+                    // ends; then its account is read, or two minutes pass.
+                    let before = pool_hold(input, world, &r.pool).map_or(now, |h| h.until());
+                    let at = before + Duration::seconds(jit::RECHECK_FLOOR_SECS);
                     (
                         RecommendationAction::ScheduleAt(at),
                         at,
