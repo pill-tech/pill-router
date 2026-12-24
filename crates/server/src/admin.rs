@@ -8,7 +8,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 
 use pill_router_core::config::{ApiAuthMode, McpAuthMode, PortalAuthMode};
@@ -17,7 +17,7 @@ use pill_router_mcp::ControlError;
 use pill_router_mcp::control::ControlPlane;
 use pill_router_mcp::redact::redact;
 
-use crate::auth::{AuthState, hash_password, verify_password};
+use crate::auth::{AuthState, DeviceId, hash_password, verify_password};
 
 #[derive(Clone)]
 pub struct AdminState {
@@ -600,21 +600,42 @@ struct LoginBody {
     password: String,
 }
 
+/// The address a sign-in attempt is counted against: one IPv6 client usually
+/// has a whole /64, and an IPv4-mapped address is its IPv4 address.
 fn client_ip(peer: Option<&ConnectInfo<SocketAddr>>) -> String {
-    peer.map(|c| c.0.ip().to_string())
-        .unwrap_or_else(|| "unknown".to_string())
+    match peer.map(|c| c.0.ip().to_canonical()) {
+        None => "unknown".to_string(),
+        Some(IpAddr::V4(ip)) => ip.to_string(),
+        Some(IpAddr::V6(ip)) => {
+            let net = Ipv6Addr::from_bits(ip.to_bits() & !u128::from(u64::MAX));
+            format!("{net}/64")
+        }
+    }
+}
+
+/// Make the browser that gets `r` a known device of `epoch` (`device` again,
+/// or a new one). Without the cookie it only shares the common allowance.
+fn remember_device(s: &AdminState, r: &mut Response, epoch: i64, device: Option<DeviceId>) {
+    if let Ok(cookie) = s.auth.device_cookie(epoch, device) {
+        r.headers_mut().append(header::SET_COOKIE, cookie);
+    }
 }
 
 async fn login(
     State(s): State<AdminState>,
     peer: Option<axum::extract::Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
     Json(body): Json<LoginBody>,
 ) -> Response {
-    let client = client_ip(peer.as_ref().map(|e| &e.0));
     if s.auth.config.current().auth.portal == PortalAuthMode::None {
         return ok(json!({"authenticated": true, "portal_auth": "none"}));
     }
-    let Some(attempt) = s.auth.begin_login(&client) else {
+    let device = s.auth.known_device(&headers);
+    let attempt = match &device {
+        Some(d) => s.auth.begin_device_login(d),
+        None => s.auth.begin_login(&client_ip(peer.as_ref().map(|e| &e.0))),
+    };
+    let Some(attempt) = attempt else {
         return err(ControlError::Conflict(
             "too many failed sign-ins; try again in a few minutes".into(),
         ));
@@ -655,12 +676,13 @@ async fn login(
     }
     match epoch
         .map_err(anyhow::Error::from)
-        .and_then(|e| s.auth.issue_session_for(e))
+        .and_then(|e| Ok((e, s.auth.issue_session_for(e)?)))
     {
-        Ok((token, expires)) => {
+        Ok((epoch, (token, expires))) => {
             let mut r = Json(json!({"authenticated": true, "expires_at": expires})).into_response();
             r.headers_mut()
                 .insert(header::SET_COOKIE, s.auth.session_cookie(&token, expires));
+            remember_device(&s, &mut r, epoch, device);
             r
         }
         Err(_) => err(ControlError::Internal("could not create session".into())),
@@ -685,14 +707,19 @@ async fn logout(State(s): State<AdminState>, headers: HeaderMap) -> Response {
     r
 }
 
-/// Sign out every portal session (bumps the persistent session epoch).
-async fn logout_all(State(s): State<AdminState>) -> Response {
-    if s.auth.logout_all().is_err() {
+/// Sign out every portal session (bumps the persistent session epoch). It
+/// also ends every known device, so the browser that asked becomes a new one.
+async fn logout_all(State(s): State<AdminState>, headers: HeaderMap) -> Response {
+    let signed_in = s.auth.portal_signed_in(&headers);
+    let Ok(epoch) = s.auth.logout_all() else {
         return err(ControlError::Internal("could not end sessions".into()));
-    }
+    };
     let mut r = Json(json!({"authenticated": false, "all_sessions_ended": true})).into_response();
     r.headers_mut()
         .insert(header::SET_COOKIE, AuthState::clear_cookie());
+    if signed_in {
+        remember_device(&s, &mut r, epoch, None);
+    }
     r
 }
 
@@ -713,20 +740,35 @@ struct SettingsBody {
 
 async fn auth_settings_put(
     State(s): State<AdminState>,
-    Json(body): Json<SettingsBody>,
+    headers: HeaderMap,
+    Json(mut body): Json<SettingsBody>,
 ) -> Response {
-    if let Some(pw) = body.password {
+    let mut new_epoch = None;
+    if let Some(pw) = body.password.take() {
         match s.auth.hash_off_thread(move || hash_password(&pw)).await {
             Ok(Ok(h)) => {
-                // A new password ends every existing session.
-                if s.auth.set_portal_password_hash(&h).is_err() {
+                // A new password ends every existing session and known device;
+                // the browser that set it becomes a new one.
+                let signed_in = s.auth.portal_signed_in(&headers);
+                let Ok(epoch) = s.auth.set_portal_password_hash(&h) else {
                     return err(ControlError::Internal("could not store password".into()));
-                }
+                };
+                new_epoch = signed_in.then_some(epoch);
             }
             Ok(Err(e)) => return err(ControlError::Invalid(e.to_string())),
             Err(_) => return err(ControlError::Internal("could not hash password".into())),
         }
     }
+    // The password is stored by now, even if the other settings are refused.
+    let mut r = apply_auth_settings(&s, body);
+    if let Some(epoch) = new_epoch {
+        remember_device(&s, &mut r, epoch, None);
+    }
+    r
+}
+
+/// Everything in `body` but the password.
+fn apply_auth_settings(s: &AdminState, body: SettingsBody) -> Response {
     if body.portal == Some(PortalAuthMode::Password)
         && s.auth.db.portal_password_hash().ok().flatten().is_none()
     {
@@ -753,7 +795,7 @@ async fn auth_settings_put(
         Ok(())
     });
     match r {
-        Ok(_) => ok(auth_settings_value(&s)),
+        Ok(_) => ok(auth_settings_value(s)),
         Err(e) => err(e.into()),
     }
 }
@@ -821,5 +863,28 @@ async fn mcp_delete(State(s): State<AdminState>, Path(id): Path<String>) -> Resp
         Ok(true) => ok(json!({"deleted": id})),
         Ok(false) => err(ControlError::NotFound(format!("token `{id}`"))),
         Err(e) => err(e.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sign_ins_are_counted_per_ipv4_address_or_ipv6_64() {
+        let client = |ip: &str| {
+            client_ip(Some(&ConnectInfo(
+                (ip.parse::<IpAddr>().unwrap(), 1).into(),
+            )))
+        };
+        assert_eq!(client("192.0.2.7"), "192.0.2.7");
+        assert_eq!(client("::ffff:192.0.2.7"), "192.0.2.7");
+        assert_eq!(client("2001:db8:1:2::1"), "2001:db8:1:2::/64");
+        assert_eq!(
+            client("2001:db8:1:2:ffff:ffff:ffff:ffff"),
+            "2001:db8:1:2::/64"
+        );
+        assert_eq!(client("2001:db8:1:3::1"), "2001:db8:1:3::/64");
+        assert_eq!(client_ip(None), "unknown");
     }
 }

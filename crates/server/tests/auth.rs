@@ -744,3 +744,274 @@ async fn a_start_that_cannot_read_the_sign_outs_says_so() {
     let text = format!("{e:#}");
     assert!(text.contains("stored portal sign-outs"), "{text}");
 }
+
+/// The `name=value` pair of the cookie `name` that `r` sets.
+fn set_cookie(r: &Resp, name: &str) -> Option<String> {
+    r.headers
+        .get_all("set-cookie")
+        .iter()
+        .map(|v| v.to_str().unwrap().split(';').next().unwrap())
+        .find(|pair| pair.split_once('=').unwrap().0 == name)
+        .map(str::to_string)
+}
+
+/// Sign in from the address `ip`, sending `cookie` if there is one.
+async fn login_from(h: &Harness, ip: &str, password: &str, cookie: Option<&str>) -> Resp {
+    let mut req = login_req(password);
+    let peer = std::net::SocketAddr::new(ip.parse().unwrap(), 40000);
+    req.extensions_mut()
+        .insert(axum::extract::ConnectInfo(peer));
+    if let Some(c) = cookie {
+        req.headers_mut().insert("cookie", c.parse().unwrap());
+    }
+    send(&h.app, req).await
+}
+
+const RIGHT: &str = "portal-pass-123";
+const WRONG: &str = "wrong-pass-123";
+
+/// A harness whose portal password is [`RIGHT`], hashed cheaply: these tests
+/// check it hundreds of times.
+async fn cheap_password() -> Harness {
+    use argon2::password_hash::{PasswordHasher, SaltString};
+    let h = harness().await;
+    let params = argon2::Params::new(8, 1, 1, None).unwrap();
+    let hash = argon2::Argon2::new(Default::default(), Default::default(), params)
+        .hash_password(
+            RIGHT.as_bytes(),
+            &SaltString::from_b64("c29tZXNhbHQxMjM0").unwrap(),
+        )
+        .unwrap()
+        .to_string();
+    h.services.db.set_portal_password_hash(Some(&hash)).unwrap();
+    set_modes(&h, false, true, false);
+    h
+}
+
+/// Sign in from an address no test floods; the session and device cookies.
+async fn new_browser(h: &Harness, password: &str) -> (String, String) {
+    let r = login_from(h, "198.51.100.1", password, None).await;
+    assert_eq!(r.status, 200, "{}", r.text);
+    (
+        set_cookie(&r, "pr_session").unwrap(),
+        set_cookie(&r, "pr_device").unwrap(),
+    )
+}
+
+#[tokio::test]
+async fn a_flood_from_many_addresses_locks_out_only_new_browsers() {
+    let h = cheap_password().await;
+    let (_, device) = new_browser(&h, RIGHT).await;
+    for i in 0..200 {
+        let r = login_from(&h, &format!("192.0.2.{}", i % 20), WRONG, None).await;
+        assert_eq!(r.status, 401, "{i}: {}", r.text);
+    }
+    let r = login_from(&h, "203.0.113.9", RIGHT, None).await;
+    assert_eq!(r.status, 409, "{}", r.text);
+    assert!(set_cookie(&r, "pr_device").is_none());
+    // Its own typing error is refused as one, and it can still sign in, also
+    // from an address the flood came from.
+    let r = login_from(&h, "192.0.2.1", WRONG, Some(&device)).await;
+    assert_eq!(r.status, 401, "{}", r.text);
+    assert!(set_cookie(&r, "pr_device").is_none());
+    let r = login_from(&h, "192.0.2.1", RIGHT, Some(&device)).await;
+    assert_eq!(r.status, 200, "{}", r.text);
+    // Neither cookie nor id is in the answer.
+    let id = device.rsplit('.').nth(1).unwrap();
+    assert!(!r.text.contains("pr_device") && !r.text.contains(id));
+}
+
+#[tokio::test]
+async fn a_flood_through_a_shared_address_locks_out_only_new_browsers() {
+    let h = cheap_password().await;
+    let (session, device) = new_browser(&h, RIGHT).await;
+    for _ in 0..10 {
+        assert_eq!(login_from(&h, "127.0.0.1", WRONG, None).await.status, 401);
+    }
+    let shared = |cookie| login_from(&h, "127.0.0.1", RIGHT, cookie);
+    assert_eq!(shared(None).await.status, 409);
+    // A cookie that is not a valid one is no better than none.
+    let forged = format!("{device}0");
+    let as_device = session.replace("pr_session=", "pr_device=");
+    for bad in [&forged, &as_device, &session] {
+        assert_eq!(shared(Some(bad)).await.status, 409, "{bad}");
+    }
+    // Signing out keeps the browser known, and signing in again renews the
+    // same id.
+    let r = logout(&h, Some(&format!("{session}; {device}"))).await;
+    assert_eq!(r.status, 200, "{}", r.text);
+    assert!(set_cookie(&r, "pr_device").is_none());
+    let r = shared(Some(&device)).await;
+    assert_eq!(r.status, 200, "{}", r.text);
+    let renewed = set_cookie(&r, "pr_device").unwrap();
+    let id = |pair: &str| pair.split('.').nth(2).unwrap().to_string();
+    assert_eq!(id(&renewed), id(&device));
+    // The device cookie opens nothing by itself.
+    let as_session = renewed.replace("pr_device=", "pr_session=");
+    for cookie in [&renewed, &as_session] {
+        let r = send(&h.app, get("/api/overview", &[("cookie", cookie)])).await;
+        assert_eq!(r.status, 401);
+    }
+}
+
+#[tokio::test]
+async fn a_known_device_has_its_own_limit() {
+    let h = cheap_password().await;
+    let (_, one) = new_browser(&h, RIGHT).await;
+    let (_, two) = new_browser(&h, RIGHT).await;
+    for i in 0..10 {
+        // Moving to another address does not help.
+        let r = login_from(&h, &format!("192.0.2.{i}"), WRONG, Some(&one)).await;
+        assert_eq!(r.status, 401, "{}", r.text);
+    }
+    let r = login_from(&h, "192.0.2.99", RIGHT, Some(&one)).await;
+    assert_eq!(r.status, 409, "{}", r.text);
+    let r = login_from(&h, "192.0.2.1", RIGHT, Some(&two)).await;
+    assert_eq!(r.status, 200, "{}", r.text);
+    // Nothing was counted against the address.
+    for _ in 0..10 {
+        assert_eq!(login_from(&h, "192.0.2.1", WRONG, None).await.status, 401);
+    }
+    assert_eq!(login_from(&h, "192.0.2.1", WRONG, None).await.status, 409);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn parallel_wrong_passwords_of_one_device_stay_within_its_limit() {
+    let h = std::sync::Arc::new(cheap_password().await);
+    let (_, device) = new_browser(&h, RIGHT).await;
+    let tries = (0..30).map(|_| {
+        let (h, device) = (h.clone(), device.clone());
+        tokio::spawn(async move {
+            login_from(&h, "192.0.2.1", WRONG, Some(&device))
+                .await
+                .status
+                .as_u16()
+        })
+    });
+    let mut statuses = Vec::new();
+    for t in tries.collect::<Vec<_>>() {
+        statuses.push(t.await.unwrap());
+    }
+    let count = |code: u16| statuses.iter().filter(|s| **s == code).count();
+    assert_eq!((count(401), count(409)), (10, 20), "{statuses:?}");
+}
+
+#[tokio::test]
+async fn sign_in_failures_are_shared_within_an_ipv6_64() {
+    let h = cheap_password().await;
+    for (first, second, other) in [
+        ("2001:db8:0:1::1", "2001:db8:0:1:ffff::2", "2001:db8:0:2::1"),
+        ("192.0.2.1", "::ffff:192.0.2.1", "::ffff:192.0.2.2"),
+    ] {
+        for i in 0..10 {
+            let ip = if i % 2 == 0 { first } else { second };
+            assert_eq!(login_from(&h, ip, WRONG, None).await.status, 401);
+        }
+        for ip in [first, second] {
+            assert_eq!(login_from(&h, ip, RIGHT, None).await.status, 409, "{ip}");
+        }
+        assert_eq!(login_from(&h, other, RIGHT, None).await.status, 200);
+    }
+}
+
+#[tokio::test]
+async fn ending_every_session_keeps_only_the_asking_browser_known() {
+    const NEW: &str = "another-pass-123";
+    let h = cheap_password().await;
+    for change_password in [false, true] {
+        let (session, asking) = new_browser(&h, RIGHT).await;
+        let (_, other) = new_browser(&h, RIGHT).await;
+        let cookies = format!("{session}; {asking}");
+        let headers = [("cookie", cookies.as_str())];
+        let r = if change_password {
+            let body = json!({ "password": NEW });
+            send(
+                &h.app,
+                json_req("PUT", "/api/auth/settings", body, &headers),
+            )
+            .await
+        } else {
+            send(
+                &h.app,
+                json_req("POST", "/api/auth/logout-all", json!({}), &headers),
+            )
+            .await
+        };
+        assert_eq!(r.status, 200, "{}", r.text);
+        let renewed = set_cookie(&r, "pr_device").unwrap();
+        // One address each, so the two rounds do not add up.
+        let ip = if change_password {
+            "192.0.2.1"
+        } else {
+            "192.0.2.2"
+        };
+        for _ in 0..10 {
+            assert_eq!(login_from(&h, ip, WRONG, None).await.status, 401);
+        }
+        let password = if change_password { NEW } else { RIGHT };
+        for old in [&asking, &other] {
+            let r = login_from(&h, ip, password, Some(old)).await;
+            assert_eq!(r.status, 409, "{}", r.text);
+        }
+        let r = login_from(&h, ip, password, Some(&renewed)).await;
+        assert_eq!(r.status, 200, "{}", r.text);
+    }
+}
+
+#[tokio::test]
+async fn only_a_new_password_renews_the_device_cookie() {
+    let h = cheap_password().await;
+    let (session, _) = new_browser(&h, RIGHT).await;
+    let put = |body| {
+        let r = json_req("PUT", "/api/auth/settings", body, &[("cookie", &session)]);
+        send(&h.app, r)
+    };
+    // Nothing changed: no new cookie.
+    let r = put(json!({ "password": "short" })).await;
+    assert_eq!(r.status, 400, "{}", r.text);
+    assert!(set_cookie(&r, "pr_device").is_none());
+    let r = put(json!({ "mcp_accept_api_keys": true })).await;
+    assert_eq!(r.status, 200, "{}", r.text);
+    assert!(set_cookie(&r, "pr_device").is_none());
+}
+
+#[tokio::test]
+async fn a_stored_password_renews_the_device_cookie_even_if_the_save_then_fails() {
+    let h = cheap_password().await;
+    let (session, _) = new_browser(&h, RIGHT).await;
+    // A directory in the config file's place: it can no longer be written.
+    let config = h.services.config.path().unwrap().to_path_buf();
+    std::fs::remove_file(&config).unwrap();
+    std::fs::create_dir_all(config.join("x")).unwrap();
+    let body = json!({ "password": "another-pass-123", "mcp_accept_api_keys": true });
+    let r = json_req("PUT", "/api/auth/settings", body, &[("cookie", &session)]);
+    let r = send(&h.app, r).await;
+    assert!(r.status.is_server_error(), "{}: {}", r.status, r.text);
+    let device = set_cookie(&r, "pr_device").unwrap();
+    for _ in 0..10 {
+        assert_eq!(login_from(&h, "192.0.2.1", WRONG, None).await.status, 401);
+    }
+    let r = login_from(&h, "192.0.2.1", "another-pass-123", Some(&device)).await;
+    assert_eq!(r.status, 200, "{}", r.text);
+}
+
+#[tokio::test]
+async fn an_open_portal_makes_no_known_devices() {
+    let h = cheap_password().await;
+    let (session, _) = new_browser(&h, RIGHT).await;
+    set_modes(&h, false, false, false);
+    let headers = [("cookie", session.as_str())];
+    for (method, uri, body) in [
+        ("POST", "/api/auth/login", json!({ "password": RIGHT })),
+        ("POST", "/api/auth/logout-all", json!({})),
+        (
+            "PUT",
+            "/api/auth/settings",
+            json!({ "password": "another-pass-123" }),
+        ),
+    ] {
+        let r = send(&h.app, json_req(method, uri, body, &headers)).await;
+        assert_eq!(r.status, 200, "{uri}: {}", r.text);
+        assert!(set_cookie(&r, "pr_device").is_none(), "{uri}");
+    }
+}

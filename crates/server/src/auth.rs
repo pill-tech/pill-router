@@ -39,6 +39,15 @@ use pill_router_core::{
 use pill_router_mcp::McpCaller;
 
 pub const SESSION_COOKIE: &str = "pr_session";
+/// Marks a browser that has signed in before ([`AuthState::known_device`]).
+pub const DEVICE_COOKIE: &str = "pr_device";
+/// How long a browser stays known after its last sign-in.
+pub const DEVICE_DAYS: i64 = 180;
+
+/// What a token's signature covers before its payload. A payload starts with
+/// a number, so neither kind of token can pass as the other.
+const SESSION_DOMAIN: &str = "";
+const DEVICE_DOMAIN: &str = "pill-router:device:v1:";
 
 /// Shared state for all three gates.
 #[derive(Clone)]
@@ -55,8 +64,8 @@ struct AuthInner {
     /// Locked before the database, never the other way round.
     signed_out: Mutex<SignedOut>,
     rate: Mutex<HashMap<String, VecDeque<DateTime<Utc>>>>,
-    /// Failed sign-ins per client IP (plus a global ceiling).
-    login_failures: Mutex<HashMap<String, VecDeque<DateTime<Utc>>>>,
+    /// Failed sign-ins per known device or client address.
+    login_failures: Mutex<HashMap<LoginClient, VecDeque<DateTime<Utc>>>>,
     /// The address actually bound (the CLI can override `server.bind`).
     effective_bind: Mutex<Option<String>>,
     /// Caps the password hashes running at once ([`AuthState::hash_off_thread`]).
@@ -88,7 +97,14 @@ impl SignedOut {
     }
 }
 
-/// A session token whose signature is ours and whose time is not up.
+/// A token whose signature is ours and whose time is not up.
+struct SignedToken<'a> {
+    epoch: i64,
+    expires: DateTime<Utc>,
+    id: &'a str,
+}
+
+/// A session's [`SignedToken`].
 struct SignedSession {
     epoch: i64,
     expires: DateTime<Utc>,
@@ -96,19 +112,32 @@ struct SignedSession {
     id_hash: String,
 }
 
+/// The random id of a browser that has signed in before. No `Debug`: it is
+/// never logged.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct DeviceId(String);
+
+/// Whom a sign-in attempt is counted against.
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum LoginClient {
+    Address(String),
+    Device(DeviceId),
+}
+
 /// A sign-in attempt counted as failed until [`AuthState::login_succeeded`]
 /// takes it back, so attempts still being checked count too.
 #[must_use]
-#[derive(Debug)]
 pub struct LoginAttempt {
-    client: String,
+    client: LoginClient,
     at: DateTime<Utc>,
 }
 
 /// Failed sign-ins tolerated per client IP per 5 minutes.
 pub const LOGIN_FAILURES_PER_IP: usize = 10;
-/// Failed sign-ins tolerated across all clients per 5 minutes.
+/// Failed sign-ins tolerated across all client IPs per 5 minutes.
 pub const LOGIN_FAILURES_GLOBAL: usize = 200;
+/// Failed sign-ins tolerated per known device per 5 minutes.
+pub const LOGIN_FAILURES_PER_DEVICE: usize = 10;
 /// Password hashes computed at once; further ones wait their turn.
 pub const PASSWORD_HASHES_AT_ONCE: usize = 2;
 
@@ -190,6 +219,25 @@ pub fn presented_token(headers: &HeaderMap) -> Option<String> {
         }
     }
     None
+}
+
+/// The values of every cookie called `name`, in the order sent.
+fn cookies<'a>(headers: &'a HeaderMap, name: &'a str) -> impl Iterator<Item = &'a str> {
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .filter_map(|kv| kv.trim().split_once('='))
+        .filter(move |(k, _)| *k == name)
+        .map(|(_, v)| v)
+}
+
+/// 128 random bits, hex.
+fn random_id() -> String {
+    let mut id = [0u8; 16];
+    rand::rngs::OsRng.fill_bytes(&mut id);
+    hex::encode(id)
 }
 
 fn private_flag(headers: &HeaderMap) -> bool {
@@ -298,11 +346,21 @@ impl AuthState {
         let hours = self.config.current().auth.portal_session_hours;
         let hours = if hours == 0 { 24 * 7 } else { hours };
         let expires = self.clock.now() + Duration::hours(hours as i64);
-        let mut nonce = [0u8; 16];
-        rand::rngs::OsRng.fill_bytes(&mut nonce);
-        let payload = format!("{epoch}.{}.{}", expires.timestamp(), hex::encode(nonce));
-        let mac = self.sign(&payload)?;
-        Ok((format!("{payload}.{mac}"), expires))
+        let token = self.issue_token(SESSION_DOMAIN, epoch, expires, &random_id())?;
+        Ok((token, expires))
+    }
+
+    /// `<epoch>.<expiry>.<id>.<mac>`, signed over `domain` and the payload.
+    fn issue_token(
+        &self,
+        domain: &str,
+        epoch: i64,
+        expires: DateTime<Utc>,
+        id: &str,
+    ) -> anyhow::Result<String> {
+        let payload = format!("{epoch}.{}.{id}", expires.timestamp());
+        let mac = self.sign(&format!("{domain}{payload}"))?;
+        Ok(format!("{payload}.{mac}"))
     }
 
     /// Invalidate every outstanding portal session.
@@ -327,27 +385,40 @@ impl AuthState {
         Ok(epoch)
     }
 
-    /// Read a session token: `None` unless its signature (compared in
-    /// constant time) is ours and it has not expired. The caller still
-    /// checks the epoch and the sign-outs.
-    fn read_session(&self, token: &str) -> anyhow::Result<Option<SignedSession>> {
+    /// Read a token signed for `domain`: `None` unless its signature
+    /// (compared in constant time) is ours and it has not expired. The caller
+    /// still checks the epoch.
+    fn read_token<'a>(
+        &self,
+        domain: &str,
+        token: &'a str,
+    ) -> anyhow::Result<Option<SignedToken<'a>>> {
         let key = self.session_key()?;
         let mut mac = Hmac::<Sha256>::new_from_slice(key.expose().as_bytes())
             .map_err(|e| anyhow::anyhow!("hmac: {e}"))?;
         Ok((|| {
             let (payload, mac_hex) = token.rsplit_once('.')?;
+            mac.update(domain.as_bytes());
             mac.update(payload.as_bytes());
             mac.verify_slice(&hex::decode(mac_hex).ok()?).ok()?;
             let mut fields = payload.splitn(3, '.');
             let epoch = fields.next()?.parse().ok()?;
             let expires = DateTime::from_timestamp(fields.next()?.parse().ok()?, 0)?;
-            let id_hash = hex::encode(Sha256::digest(fields.next()?));
-            (self.clock.now() < expires).then_some(SignedSession {
-                epoch,
-                expires,
-                id_hash,
-            })
+            let id = fields.next()?;
+            (self.clock.now() < expires).then_some(SignedToken { epoch, expires, id })
         })())
+    }
+
+    /// Read a session token ([`Self::read_token`]). The caller still checks
+    /// the epoch and the sign-outs.
+    fn read_session(&self, token: &str) -> anyhow::Result<Option<SignedSession>> {
+        Ok(self
+            .read_token(SESSION_DOMAIN, token)?
+            .map(|t| SignedSession {
+                epoch: t.epoch,
+                expires: t.expires,
+                id_hash: hex::encode(Sha256::digest(t.id)),
+            }))
     }
 
     /// Verify a session token: signature, expiry, epoch, sign-out.
@@ -418,11 +489,34 @@ impl AuthState {
         .await?)
     }
 
-    /// Login throttle: per client IP (10 failures / 5 min) plus a global
-    /// ceiling, so one attacker cannot lock everyone else out. `None` when
-    /// throttled; otherwise the attempt already counts as a failure, so
-    /// parallel attempts cannot pass the limit together.
+    /// The known device a request comes from: a browser that signed in before,
+    /// within [`DEVICE_DAYS`] and since the last time every session was ended.
+    /// `None` also when the current epoch cannot be read.
+    pub fn known_device(&self, headers: &HeaderMap) -> Option<DeviceId> {
+        cookies(headers, DEVICE_COOKIE).find_map(|token| {
+            let t = self.read_token(DEVICE_DOMAIN, token).ok()??;
+            let epoch = self.db.portal_session_epoch().ok()?;
+            (t.epoch == epoch).then(|| DeviceId(t.id.to_string()))
+        })
+    }
+
+    /// Login throttle for a browser that has not signed in before: per client
+    /// IP (10 failures / 5 min) plus a ceiling over all of them. A flood can
+    /// use both up and so lock out every such browser, but no known device
+    /// ([`Self::begin_device_login`]). `None` when throttled; otherwise the
+    /// attempt already counts as a failure, so parallel attempts cannot pass
+    /// the limit together.
     pub fn begin_login(&self, client: &str) -> Option<LoginAttempt> {
+        self.begin_attempt(LoginClient::Address(client.to_string()))
+    }
+
+    /// [`Self::begin_login`] for a known device: only its own failures count
+    /// (10 / 5 min), and they count against nobody else.
+    pub fn begin_device_login(&self, device: &DeviceId) -> Option<LoginAttempt> {
+        self.begin_attempt(LoginClient::Device(device.clone()))
+    }
+
+    fn begin_attempt(&self, client: LoginClient) -> Option<LoginAttempt> {
         let mut g = self.inner.login_failures.lock();
         let now = self.clock.now();
         g.retain(|_, q| {
@@ -431,16 +525,23 @@ impl AuthState {
             }
             !q.is_empty()
         });
-        let total: usize = g.values().map(VecDeque::len).sum();
-        let mine = g.get(client).map_or(0, VecDeque::len);
-        if mine >= LOGIN_FAILURES_PER_IP || total >= LOGIN_FAILURES_GLOBAL {
+        let mine = g.get(&client).map_or(0, VecDeque::len);
+        let throttled = match client {
+            LoginClient::Device(_) => mine >= LOGIN_FAILURES_PER_DEVICE,
+            LoginClient::Address(_) => {
+                let total: usize = g
+                    .iter()
+                    .filter(|(c, _)| matches!(c, LoginClient::Address(_)))
+                    .map(|(_, q)| q.len())
+                    .sum();
+                mine >= LOGIN_FAILURES_PER_IP || total >= LOGIN_FAILURES_GLOBAL
+            }
+        };
+        if throttled {
             return None;
         }
-        g.entry(client.to_string()).or_default().push_back(now);
-        Some(LoginAttempt {
-            client: client.to_string(),
-            at: now,
-        })
+        g.entry(client.clone()).or_default().push_back(now);
+        Some(LoginAttempt { client, at: now })
     }
 
     /// The attempt was no failure: stop counting it (and only it).
@@ -485,6 +586,23 @@ impl AuthState {
     }
 
     pub fn session_cookie(&self, token: &str, expires: DateTime<Utc>) -> HeaderValue {
+        self.cookie(SESSION_COOKIE, "/", token, expires)
+    }
+
+    /// The cookie that makes a browser a known device of `epoch`: `device`
+    /// again, or a new one.
+    pub fn device_cookie(
+        &self,
+        epoch: i64,
+        device: Option<DeviceId>,
+    ) -> anyhow::Result<HeaderValue> {
+        let id = device.map_or_else(random_id, |d| d.0);
+        let expires = self.clock.now() + Duration::days(DEVICE_DAYS);
+        let token = self.issue_token(DEVICE_DOMAIN, epoch, expires, &id)?;
+        Ok(self.cookie(DEVICE_COOKIE, "/api/auth", &token, expires))
+    }
+
+    fn cookie(&self, name: &str, path: &str, token: &str, expires: DateTime<Utc>) -> HeaderValue {
         let secure = self
             .config
             .current()
@@ -494,7 +612,7 @@ impl AuthState {
             .is_some_and(|u| u.starts_with("https://"));
         let max_age = (expires - self.clock.now()).num_seconds().max(0);
         let v = format!(
-            "{SESSION_COOKIE}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age}{}",
+            "{name}={token}; Path={path}; HttpOnly; SameSite=Lax; Max-Age={max_age}{}",
             if secure { "; Secure" } else { "" }
         );
         HeaderValue::from_str(&v).unwrap_or_else(|_| HeaderValue::from_static(""))
@@ -505,23 +623,25 @@ impl AuthState {
     }
 
     pub fn session_from_headers(headers: &HeaderMap) -> Option<String> {
-        headers
-            .get_all(header::COOKIE)
-            .iter()
-            .filter_map(|v| v.to_str().ok())
-            .flat_map(|v| v.split(';'))
-            .filter_map(|kv| kv.trim().split_once('='))
-            .find(|(k, _)| *k == SESSION_COOKIE)
-            .map(|(_, v)| v.to_string())
+        cookies(headers, SESSION_COOKIE).next().map(str::to_string)
     }
 
     pub fn portal_authenticated(&self, headers: &HeaderMap) -> bool {
         match self.config.current().auth.portal {
             PortalAuthMode::None => true,
-            PortalAuthMode::Password => {
-                Self::session_from_headers(headers).is_some_and(|t| self.verify_session(&t))
-            }
+            PortalAuthMode::Password => self.has_live_session(headers),
         }
+    }
+
+    /// Whether portal sign-in uses a password and the request carries a live
+    /// session (an open portal asks for none).
+    pub fn portal_signed_in(&self, headers: &HeaderMap) -> bool {
+        self.config.current().auth.portal == PortalAuthMode::Password
+            && self.has_live_session(headers)
+    }
+
+    fn has_live_session(&self, headers: &HeaderMap) -> bool {
+        Self::session_from_headers(headers).is_some_and(|t| self.verify_session(&t))
     }
 }
 
@@ -1063,6 +1183,155 @@ mod tests {
             assert!(s.begin_login(&format!("c{i}")).is_some());
         }
         assert!(s.begin_login("another").is_none());
+    }
+
+    /// Request headers with `pair` (`name=value`) among other cookies.
+    fn with_cookie(pair: &str) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        h.insert(
+            header::COOKIE,
+            HeaderValue::from_str(&format!("a=1; {pair}; b=2")).unwrap(),
+        );
+        h
+    }
+
+    /// A new known device of the current epoch, as its `name=value` cookie.
+    fn device_pair(s: &AuthState) -> String {
+        let epoch = s.db.portal_session_epoch().unwrap();
+        let cookie = s.device_cookie(epoch, None).unwrap();
+        let pair = cookie.to_str().unwrap().split(';').next().unwrap();
+        pair.to_string()
+    }
+
+    fn knows(s: &AuthState, pair: &str) -> bool {
+        s.known_device(&with_cookie(pair)).is_some()
+    }
+
+    #[test]
+    fn device_cookie_attributes() {
+        let (s, _clock) = with_clock();
+        let v = s.device_cookie(0, None).unwrap();
+        let (_, attributes) = v.to_str().unwrap().split_once(';').unwrap();
+        assert_eq!(
+            attributes,
+            " Path=/api/auth; HttpOnly; SameSite=Lax; Max-Age=15552000"
+        );
+        s.config
+            .update(|c| {
+                c.server.public_url = Some("https://router.example.com".into());
+                Ok(())
+            })
+            .unwrap();
+        let v = s.device_cookie(0, None).unwrap();
+        assert!(v.to_str().unwrap().ends_with("; Secure"));
+    }
+
+    #[test]
+    fn a_device_cookie_is_no_session_and_a_session_no_device_cookie() {
+        let s = state();
+        let pair = device_pair(&s);
+        let device = pair.strip_prefix("pr_device=").unwrap();
+        let (session, _) = s.issue_session().unwrap();
+        assert!(knows(&s, &pair) && s.verify_session(&session));
+        for token in [
+            device.to_string(),
+            format!("{DEVICE_DOMAIN}{device}"),
+            format!("0.{device}"),
+        ] {
+            assert!(!s.verify_session(&token), "{token}");
+            s.revoke_session(&token).unwrap();
+        }
+        assert_eq!((stored(&s), in_memory(&s)), (0, 0));
+        assert!(!knows(&s, &format!("pr_device={session}")));
+        assert!(!knows(&s, &format!("pr_session={device}")));
+    }
+
+    #[test]
+    fn forged_expired_and_old_device_cookies_are_unknown() {
+        let (s, clock) = with_clock();
+        let pair = device_pair(&s);
+        let token = pair.strip_prefix("pr_device=").unwrap();
+        let (payload, mac) = token.rsplit_once('.').unwrap();
+        for bad in [
+            String::new(),
+            "garbage".into(),
+            payload.to_string(),
+            format!("{payload}."),
+            format!("{payload}.{}", "0".repeat(64)),
+            format!("{payload}.{}", &mac[..62]),
+            format!("{payload}0.{mac}"),
+            format!("1{payload}.{mac}"),
+        ] {
+            assert!(!knows(&s, &format!("pr_device={bad}")), "{bad}");
+        }
+        // Signed with another router's key.
+        assert!(!knows(&state(), &pair));
+        // A bad one in front does not hide the good one.
+        assert!(knows(&s, &format!("pr_device=garbage; {pair}")));
+        // After a restart it still counts.
+        assert!(knows(&reopened(&s), &pair));
+
+        clock.advance(Duration::days(DEVICE_DAYS) - Duration::seconds(2));
+        assert!(knows(&s, &pair));
+        clock.advance(Duration::seconds(3));
+        assert!(!knows(&s, &pair));
+
+        let pair = device_pair(&s);
+        s.logout_all().unwrap();
+        assert!(!knows(&s, &pair));
+        let pair = device_pair(&s);
+        s.set_portal_password_hash("h").unwrap();
+        assert!(!knows(&s, &pair));
+
+        let pair = device_pair(&s);
+        assert!(knows(&s, &pair));
+        s.db.with(|c| c.execute_batch("ALTER TABLE portal_auth RENAME TO away"))
+            .unwrap();
+        assert!(!knows(&s, &pair), "the epoch cannot be read");
+    }
+
+    #[test]
+    fn a_renewed_device_keeps_its_id_and_gets_a_new_expiry() {
+        let (s, clock) = with_clock();
+        let first = device_pair(&s);
+        let device = s.known_device(&with_cookie(&first)).unwrap();
+        clock.advance(Duration::days(DEVICE_DAYS - 1));
+        let v = s.device_cookie(0, Some(device.clone())).unwrap();
+        let renewed = v.to_str().unwrap().split(';').next().unwrap();
+        clock.advance(Duration::days(DEVICE_DAYS - 1));
+        assert!(!knows(&s, &first));
+        assert!(s.known_device(&with_cookie(renewed)).unwrap() == device);
+    }
+
+    #[test]
+    fn known_devices_are_counted_apart() {
+        let (s, clock) = with_clock();
+        let device = |s: &AuthState| s.known_device(&with_cookie(&device_pair(s))).unwrap();
+        let (a, b) = (device(&s), device(&s));
+        // A device's failures count against nobody else, not even an address
+        // that reads like its id.
+        for _ in 0..LOGIN_FAILURES_PER_DEVICE {
+            assert!(s.begin_device_login(&a).is_some());
+        }
+        assert!(s.begin_device_login(&a).is_none());
+        assert!(s.begin_login(&a.0).is_some());
+        // Nor towards the ceiling, which stops no device.
+        for i in 1..LOGIN_FAILURES_GLOBAL {
+            assert!(s.begin_login(&format!("c{i}")).is_some());
+        }
+        assert!(s.begin_login("another").is_none());
+        for _ in 0..LOGIN_FAILURES_PER_DEVICE - 1 {
+            assert!(s.begin_device_login(&b).is_some());
+        }
+        // A success takes back only its own attempt.
+        for _ in 0..3 {
+            let ok = s.begin_device_login(&b).unwrap();
+            assert!(s.begin_device_login(&b).is_none());
+            s.login_succeeded(ok);
+        }
+        assert!(s.begin_device_login(&a).is_none());
+        clock.advance(Duration::minutes(6));
+        assert!(s.begin_device_login(&a).is_some());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
