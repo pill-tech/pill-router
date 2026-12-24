@@ -766,10 +766,15 @@ export interface Redemption {
   trigger: string
   created_at: Iso
   updated_at: Iso
-  /** The last try sent nothing. Older routers leave this and `earlier_try_at` out. */
+  /** The last try cannot have used the reset. Older routers leave this and the two fields below out. */
   not_sent?: boolean
-  /** When an unsent try followed one that may have gone through: the time of that one. */
+  /**
+   * The time of an earlier try that may have gone through, when the last one says nothing about it: that one was
+   * never sent, or the provider refused it without judging the reset.
+   */
   earlier_try_at?: Iso | null
+  /** The last try failed because the account must sign in again. Left out means no. */
+  sign_in_needed?: boolean
 }
 
 export interface ResetPlan {

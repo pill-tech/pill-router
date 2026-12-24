@@ -53,16 +53,16 @@ async function spendFirstGrant() {
 
 describe("Use reset", () => {
   test("redeemed is the only success", async () => {
-    calls = stubFetchWithDemo({ "POST /api/resets/g-cc1-weekly/spend": redemption("redeemed", "Weekly limit cleared") })
+    calls = stubFetchWithDemo({ "POST /api/resets/g-cc1-weekly/spend": redemption("redeemed", "reset") })
     await spendFirstGrant()
-    await waitFor(() => expect(toastMock).toHaveBeenCalledWith("Reset spent", { description: "Weekly limit cleared" }))
+    await waitFor(() => expect(toastMock).toHaveBeenCalledWith("Reset spent", { description: "Limit cleared" }))
     expect(toastMock.error).not.toHaveBeenCalled()
   })
 
-  test("rejected shows the provider's reason as an error", async () => {
-    calls = stubFetchWithDemo({ "POST /api/resets/g-cc1-weekly/spend": redemption("rejected", "account is not at its limit") })
+  test("rejected says why in plain words, as an error", async () => {
+    calls = stubFetchWithDemo({ "POST /api/resets/g-cc1-weekly/spend": redemption("rejected", "nothing_to_reset") })
     await spendFirstGrant()
-    await waitFor(() => expect(toastMock.error).toHaveBeenCalledWith("Reset not spent", { description: "account is not at its limit" }))
+    await waitFor(() => expect(toastMock.error).toHaveBeenCalledWith("Reset not spent", { description: "Limit not reached" }))
     expect(toastMock).not.toHaveBeenCalledWith("Reset spent", expect.anything())
   })
 
@@ -72,6 +72,18 @@ describe("Use reset", () => {
     await spendFirstGrant()
     await waitFor(() => expect(toastMock.warning).toHaveBeenCalledWith("Reset not sent", { description: "Nothing was used" }))
     // Nothing was lost, so it is no error.
+    expect(toastMock.error).not.toHaveBeenCalled()
+  })
+
+  test("a reset not sent for want of a sign-in says so", async () => {
+    const unsent = redemption("rejected", "not sent: no token").redemption
+    calls = stubFetchWithDemo({
+      "POST /api/resets/g-cc1-weekly/spend": { redemption: { ...unsent, not_sent: true, earlier_try_at: null, sign_in_needed: true } },
+    })
+    await spendFirstGrant()
+    await waitFor(() =>
+      expect(toastMock.warning).toHaveBeenCalledWith("Reset not sent", { description: "Account sign-in needed" }),
+    )
     expect(toastMock.error).not.toHaveBeenCalled()
   })
 
@@ -141,25 +153,31 @@ describe("Use reset", () => {
       row("rdm-1", "rejected", "nothing_to_reset", { not_sent: false, earlier_try_at: null }),
       row("rdm-2", "rejected", "not sent: no token", { not_sent: true, earlier_try_at: null }),
       row("rdm-3", "ambiguous", `[earlier try ended ${earlier}] not sent: no token`, { not_sent: true, earlier_try_at: earlier, trigger: "auto" }),
-      row("rdm-4", "redeemed", "Weekly limit cleared", { not_sent: false, earlier_try_at: null }),
+      row("rdm-4", "redeemed", "reset", { not_sent: false, earlier_try_at: null }),
       // An older router sends neither field.
       row("rdm-5", "rejected", "no_credit", {}),
+      row("rdm-6", "rejected", "HTTP 503: upstream down", {}),
+      row("rdm-7", "in_flight", "", {}),
+      row("rdm-8", "rejected", "not sent: no token", { not_sent: true, earlier_try_at: null, sign_in_needed: true }),
     ].map((r) => ({ ...r, created_at: started }))
     calls = stubFetchWithDemo({ "GET /api/resets": { ...base, recent_redemptions: recent } })
     render(<Resets />)
     const sec = (await screen.findByRole("heading", { name: "Recent" })).closest("section")!
-    await within(sec).findByText("Not sent")
+    await within(sec).findAllByText("Not sent")
     const rows = [...sec.querySelectorAll<HTMLElement>(".row.hist")]
     // One time per row, and only the tag of a spent reset says it was spent.
     expect(rows.map((r) => [r.querySelector(".tag")!.textContent, r.querySelector(".sub")!.textContent])).toEqual([
-      ["Rejected", "nothing_to_reset · By hand · 14m ago"],
+      ["Rejected", "Limit not reached · By hand · 14m ago"],
       ["Not sent", "Nothing was used · By hand · 14m ago"],
       ["Checking", "No clear answer yet · Auto · 14m ago"],
-      ["Spent", "Weekly limit cleared · By hand · 14m ago"],
-      ["Rejected", "no_credit · By hand · 14m ago"],
+      ["Spent", "Limit cleared · By hand · 14m ago"],
+      ["Rejected", "No banked reset left · By hand · 14m ago"],
+      ["Rejected", "Provider error 503 · By hand · 14m ago"],
+      ["In progress", "By hand · 14m ago"],
+      ["Not sent", "Account sign-in needed · By hand · 14m ago"],
     ])
-    expect(rows.map((r) => r.querySelector(".tag")!.classList.contains("tag-crit"))).toEqual([true, false, false, false, true])
-    expect(sec.textContent).not.toMatch(/\[|not sent:/)
+    expect(rows.map((r) => r.querySelector(".tag")!.classList.contains("tag-crit"))).toEqual([true, false, false, false, true, true, false, false])
+    expect(sec.textContent).not.toMatch(/\[|not sent:|_|g-cc1-weekly|upstream down/)
   })
 })
 

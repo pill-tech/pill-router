@@ -1082,6 +1082,18 @@ textarea.input {
 [data-slot="toast"] [data-slot="toast-description"] {
   opacity: 0.8;
 }
+/* The toast is inverted, so the page's muted ink would be too faint on it. This is the toast's own muted ink. */
+[data-slot="toast"] .btn-ghost {
+  color: color-mix(in srgb, var(--oninv) 70%, var(--inv));
+}
+[data-slot="toast"] .btn-ghost:hover {
+  background: color-mix(in srgb, var(--oninv) 12%, var(--inv));
+  color: var(--oninv);
+}
+[data-slot="toast"] .btn-ghost:active {
+  background: color-mix(in srgb, var(--oninv) 20%, var(--inv));
+  color: var(--oninv);
+}
 
 /* Collapsible */
 [data-slot="collapsible-trigger"] {

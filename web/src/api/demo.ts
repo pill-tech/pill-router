@@ -689,8 +689,8 @@ const state = {
   perProvider: {} as Partial<Record<Provider, ConsumeMode>>,
   perGrant: { "g-cc5-fable": "hold" } as Record<string, ConsumeMode>,
   redemptions: [
-    { request_id: "rdm-5c1e", grant_id: "g-cc3-weekly", account_id: "cc-max-3", status: "redeemed", detail: "Weekly limit cleared", attempts: 1, trigger: "auto", created_at: at(-52), updated_at: at(-52) },
-    { request_id: "rdm-4a90", grant_id: "g-codex2-restart", account_id: "codex-pro-2", status: "redeemed", detail: "Week restarted", attempts: 1, trigger: "manual", created_at: at(-131), updated_at: at(-131) },
+    { request_id: "rdm-5c1e", grant_id: "g-cc3-weekly", account_id: "cc-max-3", status: "redeemed", detail: "reset", attempts: 1, trigger: "auto", created_at: at(-52), updated_at: at(-52) },
+    { request_id: "rdm-4a90", grant_id: "g-codex2-restart", account_id: "codex-pro-2", status: "redeemed", detail: "reset", attempts: 1, trigger: "manual", created_at: at(-131), updated_at: at(-131) },
   ] as Redemption[],
   auth: { api: "api_keys", portal: "none", mcp: "bearer_tokens", mcp_accept_api_keys: false, mcp_open_admin: false, portal_password_set: true } as AuthSettings,
   signedIn: false,
@@ -2431,7 +2431,7 @@ function handle(method: string, path: string, seg: string[], q: URLSearchParams,
     if (!g.usable_now) throw invalid(`grant \`${id}\` cannot be redeemed now (paused, expired, cooling down or used)`)
     acct.grants = acct.grants.filter((x) => x.id !== id)
     for (const bk of acct.buckets) if (g.clears.some((c) => bk.key.startsWith(c))) bk.used_pct = 0
-    const rec: Redemption = { request_id: `rdm-${rid().slice(0, 4)}`, grant_id: id, account_id: acct.id, status: "redeemed", detail: `${g.label} applied`, attempts: 1, trigger: "manual", created_at: at(0), updated_at: at(0) }
+    const rec: Redemption = { request_id: `rdm-${rid().slice(0, 4)}`, grant_id: id, account_id: acct.id, status: "redeemed", detail: "reset", attempts: 1, trigger: "manual", created_at: at(0), updated_at: at(0) }
     state.redemptions.unshift(rec)
     recordEvent({ kind: "reset_redeemed", severity: "info", provider: acct.provider, account_id: acct.id, summary: `Used a banked reset on ${acct.label}` })
     return { redemption: rec }
