@@ -128,6 +128,10 @@
 //! `--mock-methods-log <file>`), each line in one write, so servers sharing
 //! the file never interleave their lines.
 //!
+//! The params of every `session/new` and the `prompt` of every
+//! `session/prompt` are appended to `mock-session-new.jsonl` and
+//! `mock-prompts.jsonl`, one JSON value per line.
+//!
 //! `initialize` writes the client's `clientCapabilities` to
 //! `mock-client-capabilities`.
 //!
@@ -657,6 +661,7 @@ fn main() {
                 send(&mut out, json!({"jsonrpc": "2.0", "id": id, "result": {}}));
             }
             "session/new" => {
+                append_line("mock-session-new.jsonl", &params.to_string());
                 if let Some(hold) = &session_hold {
                     let started = std::time::Instant::now();
                     while !hold.exists() && started.elapsed() < std::time::Duration::from_secs(120)
@@ -742,6 +747,7 @@ fn main() {
                 );
             }
             "session/prompt" => {
+                append_line("mock-prompts.jsonl", &params["prompt"].to_string());
                 let sid = params
                     .get("sessionId")
                     .and_then(Value::as_str)

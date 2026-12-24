@@ -1,13 +1,13 @@
 mod common;
 
-use common::{Client, chunk_texts, env};
+use common::{Client, Env, base_config, chunk_texts, env, env_with};
 use pill_router_acp::ConnCtx;
 use pill_router_acp::protocol::codes;
 use pill_router_acp::{Message, PromptEvent, RequestId};
 use pill_router_core::events::{ActivityEventKind, ActivitySeverity};
 use pill_router_core::quota::{AccountQuota, BucketKey, BucketKind, QuotaBucket};
 use pill_router_core::routing::{LockKind, RoutingPriority};
-use pill_router_core::{CallerIdentity, CallerPolicy, SubscriptionProvider};
+use pill_router_core::{CallerIdentity, CallerPolicy, RouterConfig, SubscriptionProvider};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::time::Duration;
@@ -4013,4 +4013,94 @@ async fn a_turn_right_after_an_idle_harness_crash_starts_a_fresh_harness() {
         "{rows:?}"
     );
     assert!(e.pool.locks().get("acct:a1", e.pool.now()).is_none());
+}
+
+/// The `session/new` params the harness of `account` received, in order.
+fn sessions_new(e: &Env, provider: SubscriptionProvider, account: &str) -> Vec<Value> {
+    std::fs::read_to_string(e.home(provider, account).join("mock-session-new.jsonl"))
+        .unwrap_or_default()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+/// Only a headless Claude Code session (and an account check) turns
+/// attachments and the transcript off; a native `/acp` session on the same
+/// account, and every other provider, is asked for as before.
+#[tokio::test]
+async fn only_headless_claude_sessions_turn_attachments_and_transcripts_off() {
+    use pill_router_acp::{ProbeModels, probe_account_with};
+    const CLAUDE: &str = "claude-opus-5-5";
+    const MUSE: &str = "muse-test";
+    let mut cfg = base_config("strict_priority");
+    let extra = RouterConfig::parse(
+        r#"
+        [[accounts]]
+        id = "m1"
+        provider = "muse"
+        [[models]]
+        model = "muse-test"
+        [[models.tiers]]
+        target = { kind = "subscription_pool", provider = "muse", accounts = ["m1"] }
+        "#,
+    )
+    .unwrap();
+    cfg.accounts.extend(extra.accounts);
+    cfg.models.extend(extra.models);
+    let e = env_with(cfg);
+    let off = json!({"options": {
+        "persistSession": false,
+        "env": {"CLAUDE_CODE_DISABLE_ATTACHMENTS": "1"}
+    }});
+    let timeout = Duration::from_secs(20);
+    for (provider, account, model, headless, unnamed) in [
+        (
+            SubscriptionProvider::ClaudeCode,
+            "a1",
+            CLAUDE,
+            json!({"model": CLAUDE, "claudeCode": off}),
+            json!({"claudeCode": off}),
+        ),
+        (
+            SubscriptionProvider::Muse,
+            "m1",
+            MUSE,
+            json!({"model": MUSE}),
+            Value::Null,
+        ),
+    ] {
+        // Headless, then a native client on the same harness process.
+        collect(
+            e.router
+                .run_prompt_on_account(account, model, text("hi"))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let mut c = Client::new(e.router.clone());
+        c.call(
+            "session/new",
+            json!({"cwd": "/tmp", "mcpServers": [], "model": model}),
+        )
+        .await
+        .unwrap();
+        // Account checks: one on a named model, one on the harness default.
+        let acct = e.config.current().account(account).cloned().unwrap();
+        for models in [
+            ProbeModels::Exact(model.into()),
+            ProbeModels::HarnessDefault,
+        ] {
+            let r = probe_account_with(&e.harness, &acct, &models, timeout).await;
+            assert!(r.ok, "{r:?}");
+        }
+        let metas: Vec<Value> = sessions_new(&e, provider, account)
+            .iter()
+            .map(|p| p["_meta"].clone())
+            .collect();
+        assert_eq!(
+            metas,
+            [headless.clone(), json!({"model": model}), headless, unnamed],
+            "{provider:?}"
+        );
+    }
 }
