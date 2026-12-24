@@ -128,6 +128,10 @@
 //! `--mock-methods-log <file>`), each line in one write, so servers sharing
 //! the file never interleave their lines.
 //!
+//! While `mock-hold` holds the name of a method, a request for it is held:
+//! logged, then dealt with (its mode read) only once the file is gone (or
+//! after two minutes).
+//!
 //! The params of every `session/new` and the `prompt` of every
 //! `session/prompt` are appended to `mock-session-new.jsonl` and
 //! `mock-prompts.jsonl`, one JSON value per line.
@@ -607,6 +611,12 @@ fn main() {
                     let _ = f.write_all(format!("{method}\n").as_bytes());
                 }
             }
+        }
+        let held = std::time::Instant::now();
+        while home_text("mock-hold").as_deref() == Some(method)
+            && held.elapsed() < std::time::Duration::from_secs(120)
+        {
+            std::thread::sleep(std::time::Duration::from_millis(5));
         }
         match method {
             "initialize" => {

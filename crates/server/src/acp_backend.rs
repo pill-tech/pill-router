@@ -13,7 +13,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
-use pill_router_acp::{AcpError, AcpRouter, PromptEvent};
+use pill_router_acp::{ACCOUNT_GONE, AcpError, AcpRouter, PromptEvent};
 use pill_router_core::AccountConfig;
 use pill_router_core::modality::PromptCaps;
 use pill_router_core::routing::{HarnessRejection, LockKind};
@@ -454,6 +454,9 @@ fn acp_exec_error(e: AcpError) -> ExecError {
         // The account is at its concurrent session limit: the proxy
         // moves to the next account without locking this one.
         e @ AcpError::AtCapacity(_) => ExecError::Busy(e.to_string()),
+        // Removed while its session was opened: nothing to lock. The error's
+        // own text names the account.
+        AcpError::AccountRemoved { .. } => ExecError::Busy(ACCOUNT_GONE.into()),
         // The harness rejected the model: scoped to (account, model).
         AcpError::ModelUnsupported(m, rejection) => ExecError::ModelUnsupported(m, rejection),
         other => ExecError::Transient(other.to_string()),
@@ -1366,6 +1369,49 @@ mod tests {
                 "{kind:?} {caps:?}"
             );
         }
+    }
+
+    /// An account removed while its session is opened: the proxy moves on
+    /// without a lock, and reads no account id.
+    #[tokio::test]
+    async fn a_removed_account_is_busy_not_failing() {
+        use pill_router_core::routing::ModelPoolRouter;
+        use pill_router_core::{
+            ConfigStore, Database, MasterKey, RouterConfig, Vault, system_clock,
+        };
+        let cfg =
+            RouterConfig::parse("[[accounts]]\nid = \"acct-7\"\nprovider = \"claude_code\"\n");
+        let account = cfg.unwrap().accounts[0].clone();
+        let dir = tempfile::tempdir().unwrap();
+        // The request was planned before the account left the config.
+        let config = ConfigStore::new(RouterConfig::default(), None).unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let harness = Arc::new(pill_router_acp::HarnessManager::new(
+            config.clone(),
+            db.clone(),
+            Arc::new(Vault::new(MasterKey::generate())),
+            dir.path(),
+        ));
+        let pool = Arc::new(ModelPoolRouter::new(system_clock()));
+        let backend = AcpBackend::new(AcpRouter::new(config, pool, db.clone(), harness));
+        let ctx = ExecContext {
+            private: false,
+            session: None,
+            sent_at: Utc::now(),
+            model: "m".into(),
+            requested_model: "m".into(),
+            speed: None,
+            speed_used: Default::default(),
+        };
+        let req = CanonicalRequest {
+            messages: vec![user(vec![text_part("hi")])],
+            ..Default::default()
+        };
+        match backend.execute(&account, &req, &ctx).await {
+            Err(e) => assert_eq!(e, ExecError::Busy(ACCOUNT_GONE.into())),
+            Ok(_) => panic!("a removed account served"),
+        }
+        assert!(db.recent_errors(10).unwrap().is_empty());
     }
 
     /// With known caps, `execute` turns an unmapped part into

@@ -3095,8 +3095,12 @@ async fn pinned_client_prompt_errors_never_name_the_account_or_canonical_model()
         .run_prompt_on_account_for_client("sub-internal-missing", CANON_SECRET, ALIAS, text("hi"))
         .await
         .unwrap_err();
-    let msg = err.to_string();
-    assert!(matches!(err, pill_router_acp::AcpError::Config(_)), "{msg}");
+    assert!(
+        matches!(err, pill_router_acp::AcpError::AccountRemoved { .. }),
+        "{err}"
+    );
+    // The error itself names the account, for the logs; a client reads this.
+    let msg = err.to_rpc().message;
     assert!(!msg.contains("sub-internal-missing"), "{msg}");
     assert_no_internal_names("unknown account", &msg);
 
