@@ -11,6 +11,9 @@ services:
     restart: unless-stopped
     # Reap zombie processes (harness child processes, derived images).
     init: true
+    # Outlasts server.drain_timeout_secs (default 30), so running requests can
+    # finish on a stop. Raise both together.
+    stop_grace_period: 40s
     ports:
       # Loopback only. Put a reverse proxy in front (and set server.public_url)
       # before exposing it further.

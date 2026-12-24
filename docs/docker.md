@@ -29,7 +29,7 @@ Or a single `docker run`:
 ```bash
 docker volume create pill-router-data
 read -rs PILL_ROUTER_PORTAL_PASSWORD && export PILL_ROUTER_PORTAL_PASSWORD
-docker run -d --name pill-router --restart unless-stopped --init \
+docker run -d --name pill-router --restart unless-stopped --init --stop-timeout 40 \
   -p 127.0.0.1:8317:8317 \
   -v pill-router-data:/data \
   -e PILL_ROUTER_PORTAL_PASSWORD \
@@ -37,7 +37,7 @@ docker run -d --name pill-router --restart unless-stopped --init \
   ghcr.io/pill-tech/pill-router:latest
 ```
 
-`--init` (`init: true` in Compose) reaps exited child processes.
+`--init` (`init: true` in Compose) reaps exited child processes. `--stop-timeout 40` (`stop_grace_period: 40s`) gives running requests time to finish on a stop (`server.drain_timeout_secs`, default 30); raise it along with `drain_timeout_secs`, or Docker kills the router mid-drain.
 
 Both publish the port on loopback only. The container listens on `0.0.0.0:8317` inside its network namespace.
 
