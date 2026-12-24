@@ -6,7 +6,8 @@
 //! - Web portal (`/api/*`): open, or Argon2id password + signed HTTP-only
 //!   SameSite=Lax session cookie.
 //! - MCP (`/mcp`): open, or bearer tokens scoped `read_only` / `admin`
-//!   (optionally accepting data-plane keys as `read_only`).
+//!   (optionally accepting data-plane keys as `read_only`, within the same
+//!   rate limit and monthly cap as on the data plane).
 //!
 //! Each gate reads only its own toggle from the live config, so turning one on
 //! or off never affects the other two.
@@ -29,7 +30,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use pill_router_core::config::{ApiAuthMode, McpAuthMode, PortalAuthMode};
-use pill_router_core::storage::McpScope;
+use pill_router_core::storage::{ApiKeyRecord, McpScope};
 use pill_router_core::{
     CallerIdentity, CallerPolicy, ConfigStore, Database, SecretString, SharedClock, Vault,
 };
@@ -82,6 +83,34 @@ fn key_error(key_id: &str, status: StatusCode, kind: &str, message: &str) -> Res
     r.extensions_mut()
         .insert(crate::grants::RejectedKey(key_id.to_string()));
     r
+}
+
+/// Why an API key's own terms refuse a request ([`AuthState::check_key`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeyRefusal {
+    Expired,
+    OverCap,
+    RateLimited,
+}
+
+impl KeyRefusal {
+    fn message(self) -> &'static str {
+        match self {
+            Self::Expired => "API key expired",
+            Self::OverCap => "API key monthly USD cap reached",
+            Self::RateLimited => "API key rate limit",
+        }
+    }
+
+    /// The HTTP answer for the refused key `key_id`.
+    fn answer(self, key_id: &str) -> Response {
+        let (status, kind) = match self {
+            Self::Expired => (StatusCode::UNAUTHORIZED, "authentication_error"),
+            Self::OverCap => (StatusCode::TOO_MANY_REQUESTS, "budget_exceeded"),
+            Self::RateLimited => (StatusCode::TOO_MANY_REQUESTS, "rate_limit_error"),
+        };
+        key_error(key_id, status, kind, self.message())
+    }
 }
 
 /// Pull a presented credential from the usual headers.
@@ -352,6 +381,25 @@ impl AuthState {
 }
 
 impl AuthState {
+    /// The key's own terms, for every gate that accepts one: expiry, monthly
+    /// cap, then rate limit. Passing takes one slot of the key's minute,
+    /// which all gates share.
+    fn check_key(&self, rec: &ApiKeyRecord) -> Result<(), KeyRefusal> {
+        let now = self.clock.now();
+        if rec.expired_at(now) {
+            return Err(KeyRefusal::Expired);
+        }
+        if rec.over_cap(now) {
+            return Err(KeyRefusal::OverCap);
+        }
+        if let Some(rpm) = rec.rate_limit_rpm.filter(|r| *r > 0)
+            && !self.rate_ok(&rec.id, rpm)
+        {
+            return Err(KeyRefusal::RateLimited);
+        }
+        Ok(())
+    }
+
     /// Shared admission check for one prompt by `caller` on `model`.
     pub fn admit(&self, caller: &CallerIdentity, model: &str) -> Result<(), String> {
         if !caller.allows(model) {
@@ -360,7 +408,6 @@ impl AuthState {
         let Some(id) = caller.api_key_id.as_deref() else {
             return Ok(());
         };
-        let now = self.clock.now();
         let rec = self
             .db
             .list_api_keys()
@@ -368,18 +415,7 @@ impl AuthState {
             .into_iter()
             .find(|k| k.id == id)
             .ok_or_else(|| "API key was revoked".to_string())?;
-        if rec.expired_at(now) {
-            return Err("API key expired".into());
-        }
-        if rec.over_cap(now) {
-            return Err("API key monthly USD cap reached".into());
-        }
-        if let Some(rpm) = rec.rate_limit_rpm.filter(|r| *r > 0)
-            && !self.rate_ok(&rec.id, rpm)
-        {
-            return Err("API key rate limit".into());
-        }
-        Ok(())
+        self.check_key(&rec).map_err(|r| r.message().to_string())
     }
 }
 
@@ -460,39 +496,17 @@ pub async fn api_gate(
                     );
                 }
             };
-            let now = auth.clock.now();
-            if rec.expired_at(now) {
-                return key_error(
-                    &rec.id,
-                    StatusCode::UNAUTHORIZED,
-                    "authentication_error",
-                    "API key expired",
-                );
-            }
-            if rec.over_cap(now) {
-                if is_search(&req) {
-                    return search_key_unavailable(&rec.id, "monthly USD cap", None);
-                }
-                return key_error(
-                    &rec.id,
-                    StatusCode::TOO_MANY_REQUESTS,
-                    "budget_exceeded",
-                    "API key monthly USD cap reached",
-                );
-            }
-            if let Some(rpm) = rec.rate_limit_rpm.filter(|r| *r > 0)
-                && !auth.rate_ok(&rec.id, rpm)
-            {
-                if is_search(&req) {
-                    let wait = auth.rate_retry_after(&rec.id);
-                    return search_key_unavailable(&rec.id, "rate limit", Some(wait));
-                }
-                return key_error(
-                    &rec.id,
-                    StatusCode::TOO_MANY_REQUESTS,
-                    "rate_limit_error",
-                    "API key rate limit",
-                );
+            if let Err(refusal) = auth.check_key(&rec) {
+                return match refusal {
+                    KeyRefusal::OverCap if is_search(&req) => {
+                        search_key_unavailable(&rec.id, "monthly USD cap", None)
+                    }
+                    KeyRefusal::RateLimited if is_search(&req) => {
+                        let wait = auth.rate_retry_after(&rec.id);
+                        search_key_unavailable(&rec.id, "rate limit", Some(wait))
+                    }
+                    refusal => refusal.answer(&rec.id),
+                };
             }
             req.extensions_mut().insert(CallerIdentity {
                 api_key_id: Some(rec.id.clone()),
@@ -545,17 +559,22 @@ pub async fn mcp_gate(
             match auth.db.verify_mcp_token(&token) {
                 Ok(Some(t)) if !t.expires_at.is_some_and(|e| auth.clock.now() >= e) => t.scope,
                 Ok(_) => {
-                    // Only unrestricted keys: control-plane read tools would
-                    // otherwise reveal models a restricted key may not use.
-                    let api_ok = cfg.auth.mcp_accept_api_keys
-                        && matches!(
-                            auth.db.verify_api_key(&token),
-                            Ok(Some(k)) if !k.expired_at(auth.clock.now()) && k.allowed_models.is_empty()
-                        );
-                    if api_ok {
-                        McpScope::ReadOnly
-                    } else {
+                    let key = cfg
+                        .auth
+                        .mcp_accept_api_keys
+                        .then(|| auth.db.verify_api_key(&token).ok().flatten())
+                        .flatten()
+                        // Only unrestricted keys: control-plane read tools
+                        // would otherwise reveal models a restricted key may
+                        // not use.
+                        .filter(|k| k.allowed_models.is_empty());
+                    let Some(key) = key else {
                         return mcp_unauthorized("invalid token");
+                    };
+                    match auth.check_key(&key) {
+                        Ok(()) => McpScope::ReadOnly,
+                        Err(KeyRefusal::Expired) => return mcp_unauthorized("invalid token"),
+                        Err(refusal) => return refusal.answer(&key.id),
                     }
                 }
                 Err(_) => return mcp_unauthorized("token lookup failed"),

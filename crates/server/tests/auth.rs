@@ -357,6 +357,65 @@ async fn open_mcp_is_read_only_when_portal_requires_password() {
     assert!(r.text.contains("account_remove"));
 }
 
+/// `/mcp` holds an accepted API key to the same limits as the data plane,
+/// counted together; MCP tokens have none.
+#[tokio::test]
+async fn api_key_limits_hold_on_mcp_and_are_shared_with_the_data_plane() {
+    let h = harness().await;
+    set_modes(&h, true, false, true);
+    h.services
+        .config
+        .update(|c| {
+            c.auth.mcp_accept_api_keys = true;
+            Ok(())
+        })
+        .unwrap();
+    let db = &h.services.db;
+    let key = |name: &str, rpm: Option<i64>, cap: Option<f64>, models: &[&str]| {
+        db.create_api_key(&NewApiKey {
+            name: name.into(),
+            rate_limit_rpm: rpm,
+            monthly_cap_usd: cap,
+            allowed_models: models.iter().map(|m| m.to_string()).collect(),
+            ..Default::default()
+        })
+        .unwrap()
+    };
+    let ping = async |token: &str| mcp(&h.app, "ping", json!({}), Some(token)).await;
+    let models = async |token: &str| send(&h.app, get("/v1/models", &[("x-api-key", token)])).await;
+
+    // One request on each side fills a limit of two, for both.
+    let (_, limited) = key("rl", Some(2), None, &[]);
+    assert_eq!(ping(limited.expose()).await.status, 200);
+    assert_eq!(models(limited.expose()).await.status, 200);
+    for r in [ping(limited.expose()).await, models(limited.expose()).await] {
+        assert_eq!(r.status, 429, "{}", r.text);
+        assert_eq!(r.body["error"]["type"], "rate_limit_error");
+    }
+
+    let (rec, capped) = key("capped", None, Some(0.5), &[]);
+    assert_eq!(ping(capped.expose()).await.status, 200);
+    db.add_api_key_spend(&rec.id, 1.0, chrono::Utc::now())
+        .unwrap();
+    for r in [ping(capped.expose()).await, models(capped.expose()).await] {
+        assert_eq!(r.status, 429, "{}", r.text);
+        assert_eq!(r.body["error"]["type"], "budget_exceeded");
+    }
+
+    // A model-restricted key is refused as before, and spends none of its
+    // minute on it.
+    let (_, narrow) = key("narrow", Some(1), None, &["gpt-test"]);
+    for _ in 0..2 {
+        assert_eq!(ping(narrow.expose()).await.status, 401);
+    }
+    assert_eq!(models(narrow.expose()).await.status, 200);
+
+    let (_, token) = db.create_mcp_token("t", McpScope::ReadOnly, None).unwrap();
+    for _ in 0..5 {
+        assert_eq!(ping(token.expose()).await.status, 200);
+    }
+}
+
 /// Codex web search never gets a `429` from the router's own key gate (older
 /// gateways read it as a lock on the turn's model): a key over its RPM or
 /// monthly cap gets `503 overloaded_error` on `/v1/alpha/search`, while

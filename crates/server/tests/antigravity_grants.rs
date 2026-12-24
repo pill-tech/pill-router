@@ -10,7 +10,7 @@ use chrono::{DateTime, Duration, Utc};
 use common::{Resp, json_req, send};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -27,7 +27,9 @@ use pill_router_core::routing::{
     account_key, account_model_key,
 };
 use pill_router_core::storage::NewApiKey;
-use pill_router_core::usage_study::{LedgerKind, NewLedgerEntry, SOURCE_ROUTER};
+use pill_router_core::usage_study::{
+    LedgerKind, NewLedgerEntry, SOURCE_GRANT, SOURCE_ROUTER, lease_id,
+};
 use pill_router_core::{
     ConfigStore, Database, MasterKey, OAuthCredential, RouterConfig, SubscriptionProvider,
     system_clock,
@@ -56,6 +58,11 @@ fn fresh_from_refresh(refresh: &str) -> String {
 
 fn fresh_of(id: &str) -> String {
     fresh_from_refresh(&refresh_of(id))
+}
+
+/// The token [`H::feedback`] reports with when a test names none.
+fn reported_token(id: &str) -> String {
+    format!("reported-access-{id}")
 }
 
 fn access_of(id: &str) -> String {
@@ -197,6 +204,8 @@ struct H {
     app: axum::Router,
     mock: TokenMock,
     base: String,
+    /// Accounts [`H::feedback`] stored a lease of.
+    reported: Mutex<HashSet<String>>,
     _dir: tempfile::TempDir,
 }
 
@@ -272,6 +281,7 @@ target = {{ kind = "subscription_pool", provider = "antigravity" }}
         app,
         mock,
         base,
+        reported: Mutex::default(),
         _dir: dir,
     }
 }
@@ -338,7 +348,35 @@ impl H {
         send(&self.app, json_req("POST", GRANT, body, &[])).await
     }
 
-    async fn feedback(&self, body: Value) -> Resp {
+    /// Store a lease of `id`'s `token` to API key `key` (`None`: the open
+    /// data plane), its token expiring at `exp`, as a grant records it.
+    fn store_lease(&self, id: &str, token: &str, key: Option<&str>, exp: DateTime<Utc>) {
+        let mut e = NewLedgerEntry::new(Utc::now(), LedgerKind::Lease, SOURCE_GRANT, id);
+        e.lease_id = Some(lease_id(token));
+        e.api_key_id = key.map(Into::into);
+        e.expires_at = Some(exp);
+        self.s.db.insert_ledger_entry(&e).unwrap();
+    }
+
+    /// Post feedback as a caller holding a lease: a report that acts and
+    /// names no `access_token` is sent with one leased for its account.
+    async fn feedback(&self, mut body: Value) -> Resp {
+        let acts = body["outcome"].as_str().is_some_and(|o| o != "usage");
+        if let Some(id) = body["account_id"].as_str().map(str::to_string)
+            && acts
+            && body.get("access_token").is_none()
+        {
+            let token = reported_token(&id);
+            if self.reported.lock().insert(id.clone()) {
+                self.store_lease(&id, &token, None, Utc::now() + Duration::hours(1));
+            }
+            body["access_token"] = json!(token);
+        }
+        self.feedback_as_is(body).await
+    }
+
+    /// Post feedback exactly as given.
+    async fn feedback_as_is(&self, body: Value) -> Resp {
         send(&self.app, json_req("POST", FEEDBACK, body, &[])).await
     }
 
@@ -959,7 +997,13 @@ async fn unauthorized_feedback_renews_or_locks() {
     let r = h.grant(json!({"session": "s"})).await;
     assert_eq!(r.body["account_id"], "ag-a");
 
-    // A stale token from someone else: nothing is spent, nothing locked.
+    // An older token of the account: nothing is spent, nothing locked.
+    h.store_lease(
+        "ag-a",
+        "not-the-current-one",
+        None,
+        Utc::now() + Duration::hours(1),
+    );
     let r = h
         .feedback(json!({"account_id": "ag-a", "outcome": "unauthorized", "access_token": "not-the-current-one", "session": "s"}))
         .await;
@@ -989,9 +1033,11 @@ async fn unauthorized_feedback_renews_or_locks() {
     let r = h.grant(json!({"session": "s"})).await;
     assert_eq!(r.body["account_id"], "ag-b");
 
-    // Without the rejected token: a short lock.
+    // The renewal fails for now: a short lock.
+    h.mock
+        .reply(&refresh_of("ag-b"), 500, json!({"error": "backend"}));
     let r = h
-        .feedback(json!({"account_id": "ag-b", "outcome": "unauthorized"}))
+        .feedback(json!({"account_id": "ag-b", "outcome": "unauthorized", "access_token": access_of("ag-b")}))
         .await;
     assert_eq!(r.body["locked"], true);
     let lock =
@@ -1202,8 +1248,11 @@ async fn feedback_is_bound_to_the_lessee() {
         ),
         (&k1, fb("ag-b", Some(&t1), Some(MODEL)), "permission_error"),
         (&k2, fb("ag-a", Some(&t1), Some(MODEL)), "permission_error"),
-        // Unrestricted key naming someone else's lease.
+        // Unrestricted key: someone else's lease, no token, a token not
+        // leased here.
         (&open, fb("ag-a", Some(&t1), None), "permission_error"),
+        (&open, fb("ag-a", None, None), "permission_error"),
+        (&open, fb("ag-a", Some("forged"), None), "permission_error"),
     ];
     for (auth, body, kind) in refused {
         let r = post_as(&h, FEEDBACK, body.clone(), auth).await;
@@ -1225,25 +1274,6 @@ async fn feedback_is_bound_to_the_lessee() {
     );
     assert_eq!(h.bound(MODEL, "s1").as_deref(), Some("acct:ag-a"));
 
-    // Unrestricted recovery without a token (or with one not leased here,
-    // e.g. after a restart) is still accepted.
-    let r = post_as(
-        &h,
-        FEEDBACK,
-        json!({"account_id": "ag-b", "outcome": "ok"}),
-        &open,
-    )
-    .await;
-    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
-    let r = post_as(
-        &h,
-        FEEDBACK,
-        json!({"account_id": "ag-b", "outcome": "ok", "access_token": "issued-before-restart"}),
-        &open,
-    )
-    .await;
-    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
-
     // The lessee reporting on its own lease.
     let r = post_as(&h, FEEDBACK, fb("ag-a", Some(&t1), Some(MODEL)), &k1).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
@@ -1254,15 +1284,24 @@ async fn feedback_is_bound_to_the_lessee() {
 }
 
 #[tokio::test]
-async fn unauthorized_without_token_renews_an_expiring_token() {
+async fn unauthorized_feedback_renews_an_expiring_or_expired_token() {
     let h = harness(&["ag-a", "ag-b", "ag-c"]).await;
+    for (id, token) in [
+        ("ag-a", "expiring-a"),
+        ("ag-b", "expired-b"),
+        ("ag-c", "expired-c"),
+    ] {
+        h.store_lease(id, token, None, Utc::now() + Duration::seconds(60));
+    }
     h.store(
         "ag-a",
         "expiring-a",
         Some(Utc::now() + Duration::seconds(60)),
     );
     let r = h
-        .feedback(json!({"account_id": "ag-a", "outcome": "unauthorized"}))
+        .feedback(
+            json!({"account_id": "ag-a", "outcome": "unauthorized", "access_token": "expiring-a"}),
+        )
         .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
     assert_eq!(r.body["locked"], false, "{}", r.text);
@@ -1275,7 +1314,9 @@ async fn unauthorized_without_token_renews_an_expiring_token() {
     // Already expired: renewed too.
     h.store("ag-b", "expired-b", Some(Utc::now() - Duration::seconds(5)));
     let r = h
-        .feedback(json!({"account_id": "ag-b", "outcome": "unauthorized"}))
+        .feedback(
+            json!({"account_id": "ag-b", "outcome": "unauthorized", "access_token": "expired-b"}),
+        )
         .await;
     assert_eq!(r.body["locked"], false, "{}", r.text);
     assert_eq!(h.mock.posts().len(), 2);
@@ -1285,7 +1326,9 @@ async fn unauthorized_without_token_renews_an_expiring_token() {
     h.mock
         .reply(&refresh_of("ag-c"), 401, json!({"error": "invalid_grant"}));
     let r = h
-        .feedback(json!({"account_id": "ag-c", "outcome": "unauthorized"}))
+        .feedback(
+            json!({"account_id": "ag-c", "outcome": "unauthorized", "access_token": "expired-c"}),
+        )
         .await;
     assert_eq!(r.body["locked"], true);
     let lock =
@@ -2706,6 +2749,7 @@ async fn validation_required_feedback_is_bound_to_the_lessee() {
         (&k1, fb("ag-b", Some(&t1), Some(MODEL)), "permission_error"),
         (&k2, fb("ag-a", Some(&t1), Some(MODEL)), "permission_error"),
         (&open, fb("ag-a", Some(&t1), None), "permission_error"),
+        (&open, fb("ag-a", None, None), "permission_error"),
     ] {
         let r = post_as(&h, FEEDBACK, body.clone(), auth).await;
         assert_eq!(r.status, StatusCode::FORBIDDEN, "{body}: {}", r.text);
@@ -2734,7 +2778,7 @@ async fn validation_required_feedback_is_bound_to_the_lessee() {
         &open,
     )
     .await;
-    assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.text);
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text);
 
     // The lessee reporting on its own lease.
     let r = post_as(&h, FEEDBACK, fb("ag-a", Some(&t1), Some(MODEL)), &k1).await;
@@ -3726,12 +3770,11 @@ async fn without_a_session_a_leased_token_tells_reports_apart() {
         assert_eq!(r.status, StatusCode::OK, "{}", r.text);
         assert_eq!(r.body["locked"], false, "{}", r.text);
     }
-    // A token that was never leased tells nothing apart: not counted.
+    // A token that was never leased is refused: not counted.
     let mut b = invalid_argument("ag-a", None);
     b["access_token"] = json!("never-leased");
     let r = h.feedback(b).await;
-    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
-    assert_eq!(r.body["locked"], false, "{}", r.text);
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text);
     assert!(model_lock(&h, "ag-a").is_none());
     // A session is a second, distinct report.
     let r = h.feedback(invalid_argument("ag-a", Some("thr-1"))).await;
@@ -3740,7 +3783,7 @@ async fn without_a_session_a_leased_token_tells_reports_apart() {
 }
 
 #[tokio::test]
-async fn reports_without_a_model_or_without_a_session_or_lease_never_count() {
+async fn reports_without_a_model_or_a_lease_never_count() {
     let h = harness(&["ag-a", "ag-b"]).await;
     h.store_valid("ag-a");
     h.store_valid("ag-b");
@@ -3753,11 +3796,10 @@ async fn reports_without_a_model_or_without_a_session_or_lease_never_count() {
         assert_eq!(r.status, StatusCode::OK, "{}", r.text);
         assert_eq!(r.body["locked"], false, "{}", r.text);
     }
-    // No session and no access token: reports cannot be told apart.
-    for _ in 0..3 {
-        let r = h.feedback(invalid_argument("ag-a", None)).await;
-        assert_eq!(r.status, StatusCode::OK, "{}", r.text);
-        assert_eq!(r.body["locked"], false, "{}", r.text);
+    // No access token: refused, whatever the session.
+    for sess in [None, Some("thr-1"), Some("thr-2")] {
+        let r = h.feedback_as_is(invalid_argument("ag-a", sess)).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text);
     }
     // None of those counted: one session alone still does not lock.
     let r = h.feedback(invalid_argument("ag-a", Some("thr-9"))).await;
@@ -3829,7 +3871,7 @@ fn kinds(rows: &[pill_router_core::usage_study::LedgerRow]) -> Vec<&'static str>
 
 #[tokio::test]
 async fn leases_and_feedback_are_ledgered_with_usage_and_raw_reason_fields() {
-    use pill_router_core::usage_study::{LedgerKind, ReportedUsage, lease_id};
+    use pill_router_core::usage_study::ReportedUsage;
     let h = harness(&["ag-a"]).await;
     h.store_valid("ag-a");
     let r = h
@@ -4562,12 +4604,14 @@ async fn a_renewed_access_token_keeps_its_leases_reports_landing() {
 }
 
 #[tokio::test]
-async fn feedback_without_a_leased_token_acts_as_before_a_re_sign_in() {
-    // Old clients name no token: there is no stamp to compare, so their
-    // reports keep acting on the account as they always have.
+async fn a_lease_from_before_a_restart_acts_whoever_signed_in_since() {
+    // The stored lease keeps no stamp of the Google account it came from:
+    // there is nothing to compare, so the report acts.
     let h = harness(&["ag-a", "ag-b"]).await;
     h.store_valid("ag-a");
     h.store_valid("ag-b");
+    let old = lease_ag_a(&h).await;
+    let restarted = build_router(&h.s);
     h.store_cred(
         "ag-a",
         &OAuthCredential {
@@ -4577,9 +4621,218 @@ async fn feedback_without_a_leased_token_acts_as_before_a_re_sign_in() {
             ..Default::default()
         },
     );
-    let r = h
-        .feedback(json!({"account_id": "ag-a", "outcome": "quota_exhausted", "model": MODEL}))
-        .await;
+    let body = json!({"account_id": "ag-a", "outcome": "quota_exhausted", "model": MODEL,
+                      "access_token": old});
+    let r = send(&restarted, json_req("POST", FEEDBACK, body, &[])).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["locked"], true, "{}", r.text);
+}
+
+/// Every outcome that changes an account's state.
+const ACTING: [&str; 6] = [
+    "rate_limited",
+    "quota_exhausted",
+    "unauthorized",
+    "validation_required",
+    "invalid_argument",
+    "ok",
+];
+
+/// Neither locked, paused for [`MODEL`], flagged nor bound to a change.
+fn assert_untouched(h: &H, id: &str) {
+    let locks = h.s.pool.locks();
+    assert!(
+        locks.get(&account_key(id), Utc::now()).is_none(),
+        "{id} locked"
+    );
+    assert!(model_lock(h, id).is_none(), "{id} paused");
+    assert!(
+        h.s.pool
+            .quotas()
+            .get(id)
+            .is_none_or(|q| !q.validation_required && !q.needs_signin),
+        "{id} flagged"
+    );
+    assert_ne!(
+        h.s.db.get_account(id).unwrap().unwrap().status,
+        "validation_required",
+        "{id}"
+    );
+}
+
+#[tokio::test]
+async fn reports_that_act_need_a_lease_and_leave_no_trace_without_one() {
+    let (cap, _guard) = LogCapture::start();
+    let h = harness(&["ag-a"]).await;
+    h.store_valid("ag-a");
+    // Expired past the grace period: proof no more.
+    h.store_lease(
+        "ag-a",
+        "long-expired",
+        None,
+        Utc::now() - Duration::minutes(11),
+    );
+    let rows = ledger(&h, "ag-a").len();
+    let report = |outcome: &str, token: Option<&str>| {
+        let mut b = json!({"account_id": "ag-a", "outcome": outcome, "model": MODEL,
+                           "session": "thr-1", "retry_after_secs": 3600,
+                           "reason": BANNER_31M, "report_id": format!("rep-{outcome}"),
+                           "usage": {"input": 3}});
+        if let Some(t) = token {
+            b["access_token"] = json!(t);
+        }
+        b
+    };
+    // The open data plane, then an unrestricted key.
+    let mut key: Option<String> = None;
+    for _ in 0..2 {
+        let headers: Vec<(&str, &str)> =
+            key.iter().map(|k| ("authorization", k.as_str())).collect();
+        for token in [None, Some(""), Some("never-leased"), Some("long-expired")] {
+            for outcome in ACTING {
+                let body = report(outcome, token);
+                let r = send(&h.app, json_req("POST", FEEDBACK, body, &headers)).await;
+                assert_eq!(r.status, StatusCode::FORBIDDEN, "{outcome}: {}", r.text);
+                assert_eq!(r.body["error"]["type"], "permission_error", "{outcome}");
+            }
+        }
+        // One log line however many are refused.
+        let lines = cap.lines("feedback rejected");
+        assert_eq!(lines.len(), 1 + usize::from(key.is_some()), "{lines:#?}");
+        if key.is_none() {
+            api_keys_on(&h);
+            key = Some(api_key(&h, "open", &[], None));
+        }
+    }
+    assert_untouched(&h, "ag-a");
+    assert!(h.mock.posts().is_empty(), "a token was renewed");
+    assert_eq!(
+        ledger(&h, "ag-a").len(),
+        rows,
+        "a refused report left a row"
+    );
+
+    // The same reports as record-only `usage` are kept, and still do nothing.
+    let key = key.unwrap();
+    for (i, token) in [None, Some("never-leased"), Some("long-expired")]
+        .into_iter()
+        .enumerate()
+    {
+        let mut body = report("usage", token);
+        body["report_id"] = json!(format!("rep-usage-{i}"));
+        let r = post_as(&h, FEEDBACK, body, &key).await;
+        assert_eq!(r.status, StatusCode::OK, "{token:?}: {}", r.text);
+        assert_eq!(r.body["locked"], false, "{token:?}");
+        assert_eq!(ledger(&h, "ag-a").len(), rows + i + 1, "{token:?}");
+    }
+    assert_untouched(&h, "ag-a");
+}
+
+#[tokio::test]
+async fn a_lease_keeps_proving_its_reports_after_a_restart() {
+    let h = harness(&["ag-a", "ag-b"]).await;
+    h.store_valid("ag-a");
+    h.store_valid("ag-b");
+    api_keys_on(&h);
+    let k1 = api_key(&h, "k1", &[], None);
+    let k2 = api_key(&h, "k2", &[], None);
+    let narrow = api_key(&h, "narrow", &[MODEL], None);
+    let id_of = |name: &str| {
+        let keys = h.s.db.list_api_keys().unwrap();
+        keys.into_iter().find(|k| k.name == name).unwrap().id
+    };
+    let r = post_as(&h, GRANT, json!({"model": MODEL}), &k1).await;
+    assert_eq!(r.body["account_id"], "ag-a", "{}", r.text);
+    let token = r.body["access_token"].as_str().unwrap().to_string();
+    let now = Utc::now();
+    h.store_lease(
+        "ag-b",
+        "in-grace",
+        Some(&id_of("narrow")),
+        now - Duration::minutes(9),
+    );
+    h.store_lease(
+        "ag-b",
+        "expired",
+        Some(&id_of("narrow")),
+        now - Duration::minutes(11),
+    );
+
+    // Same storage, nothing in memory.
+    let restarted = build_router(&h.s);
+    let report = async |account: &str, token: &str, key: Option<&str>| {
+        let headers: Vec<(&str, &str)> = key.iter().map(|k| ("authorization", *k)).collect();
+        let body = json!({"account_id": account, "outcome": "quota_exhausted", "model": MODEL,
+                          "retry_after_secs": 900, "access_token": token});
+        send(&restarted, json_req("POST", FEEDBACK, body, &headers)).await
+    };
+    for (what, account, token, key) in [
+        ("another key", "ag-a", token.as_str(), &k2),
+        ("another account", "ag-b", token.as_str(), &k1),
+        ("another token", "ag-a", "never-leased", &k1),
+        ("an expired lease", "ag-b", "expired", &narrow),
+    ] {
+        let r = report(account, token, Some(key)).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{what}: {}", r.text);
+        assert_eq!(r.body["error"]["type"], "permission_error", "{what}");
+    }
+    assert_untouched(&h, "ag-a");
+    assert_untouched(&h, "ag-b");
+
+    for (account, token, key) in [("ag-a", token.as_str(), &k1), ("ag-b", "in-grace", &narrow)] {
+        let r = report(account, token, Some(key)).await;
+        assert_eq!(r.status, StatusCode::OK, "{account}: {}", r.text);
+        assert_eq!(r.body["locked"], true, "{account}: {}", r.text);
+        let fb = ledger(&h, account)
+            .into_iter()
+            .rev()
+            .find(|r| r.entry.kind == LedgerKind::Feedback)
+            .unwrap()
+            .entry;
+        assert_eq!(fb.lease_known, Some(true), "{account}");
+    }
+
+    // The open data plane is a caller of its own: a key's lease is no proof
+    // there, its own lease is.
+    for id in ["ag-a", "ag-b"] {
+        h.s.pool.locks().clear(&account_key(id));
+    }
+    h.s.config
+        .update(|c| {
+            c.auth.api = ApiAuthMode::None;
+            Ok(())
+        })
+        .unwrap();
+    h.store_lease("ag-a", "open-lease", None, now + Duration::hours(1));
+    let r = report("ag-a", &token, None).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text);
+    let r = report("ag-a", "open-lease", None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["locked"], true, "{}", r.text);
+}
+
+#[tokio::test]
+async fn every_lessee_of_a_shared_token_may_report_on_it() {
+    let h = harness(&["ag-a"]).await;
+    h.store_valid("ag-a");
+    api_keys_on(&h);
+    let k1 = api_key(&h, "k1", &[], None);
+    let k2 = api_key(&h, "k2", &[], None);
+    let k3 = api_key(&h, "k3", &[], None);
+    let mut tokens = Vec::new();
+    for key in [&k1, &k2] {
+        let r = post_as(&h, GRANT, json!({"model": MODEL}), key).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+        tokens.push(r.body["access_token"].as_str().unwrap().to_string());
+    }
+    assert_eq!(tokens[0], tokens[1]);
+    let report = json!({"account_id": "ag-a", "outcome": "rate_limited",
+                        "access_token": tokens[0]});
+    let r = post_as(&h, FEEDBACK, report.clone(), &k3).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text);
+    assert_untouched(&h, "ag-a");
+    // The first lessee, though the token went to another caller since.
+    let r = post_as(&h, FEEDBACK, report, &k1).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
     assert_eq!(r.body["locked"], true, "{}", r.text);
 }
@@ -4854,7 +5107,7 @@ async fn feedback_rejections_log_one_redacted_line_per_key_and_status() {
     // 403: the lease is ag-a's.
     let foreign = json!({"account_id": "ag-b", "outcome": "rate_limited", "access_token": token});
     // 404: no such account.
-    let unknown = json!({"account_id": "ag-nope", "outcome": "ok"});
+    let unknown = json!({"account_id": "ag-nope", "outcome": "usage"});
     for (body, want) in [
         (&bad_outcome, StatusCode::BAD_REQUEST),
         (&echoed, StatusCode::BAD_REQUEST),
@@ -5305,10 +5558,11 @@ async fn until_asked(h: &H, call: impl Future<Output = Resp>) {
 /// the exchange under way alone.
 #[tokio::test]
 async fn a_lease_dropped_while_it_waits_for_its_turn_renews_nothing() {
-    let refused = json!({"account_id": "ag-a", "outcome": "unauthorized"});
+    let refused = json!({"account_id": "ag-a", "outcome": "unauthorized", "access_token": "old-a"});
     for queued in [None, Some(refused)] {
         let h = harness(&["ag-a"]).await;
         h.store("ag-a", "old-a", Some(Utc::now() + Duration::seconds(60)));
+        h.store_lease("ag-a", "old-a", None, Utc::now() + Duration::seconds(60));
         // Every renewal that is sent fails, so none spares the next one.
         h.mock
             .reply(&refresh_of("ag-a"), 503, json!({"error": "unavailable"}));

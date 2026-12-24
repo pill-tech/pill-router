@@ -17,17 +17,29 @@
 //! Such reports must name the `model` and carry the caller's stable
 //! per-thread `session` to be counted correctly: without a session they fall
 //! back, best effort, to the leased token (shared by every session on the
-//! account's current token), and with neither they do not count. A
-//! `quota_exhausted` outcome, or a `reason` carrying Antigravity's "Usage
-//! Limit Reached" banner, hard-locks the account until the reported reset (at
-//! most 7 days) and marks the model's quota window spent. A
+//! account's current token). A `quota_exhausted` outcome, or a `reason`
+//! carrying Antigravity's "Usage Limit Reached" banner, hard-locks the
+//! account until the reported reset (at most 7 days) and marks the model's
+//! quota window spent. A
 //! `validation_required` outcome, or a `reason` carrying Antigravity's
 //! "Verify your account to continue." banner, flags the account
 //! `validation_required` (as a quota poll does) until it is verified; links
-//! in a `reason` are kept without their query strings (sign-in tokens). Every issued token is remembered (as a SHA-256
-//! digest, never in plaintext) in a bounded in-memory [`LeaseLedger`], so
-//! feedback naming a leased token can only come from the caller it was leased
-//! to.
+//! in a `reason` are kept without their query strings (sign-in tokens).
+//!
+//! Every issued token is remembered (as a digest, never in plaintext) in a
+//! bounded in-memory [`LeaseLedger`] and as a `lease` row of the usage study
+//! ledger.
+//!
+//! Every outcome but the record-only `usage` changes an account's state, so
+//! it acts only with proof that this caller leased this account: the report
+//! names an `access_token` leased to the caller (its API key, or none while
+//! the data plane is open) for that account, still valid or expired within
+//! `LEASE_GRACE_SECS`. The in-memory ledger proves it, else the stored
+//! `lease` row does, so leases handed out before a restart (or an upgrade in
+//! place), or whose token has since been leased to another caller as well,
+//! keep reporting. Without proof the answer is 403: nothing changes and no
+//! ledger row is written. `usage` needs no token; one naming a token the
+//! in-memory ledger knows must still come from a caller it was leased to.
 //!
 //! Every lease also remembers a non-reversible, in-memory stamp of the
 //! Google account its token came from ([`CredentialStamp`]: the account's
@@ -40,8 +52,8 @@
 //! ledger row and changes nothing. With a known identity, signing the same
 //! Google account in again, or a renewal that rotates the refresh token,
 //! keeps its leases' reports landing; without one, both count as another
-//! sign-in. Feedback with no leased token (older clients) has no stamp to
-//! compare and acts as before.
+//! sign-in. A lease proven only by its stored row (a restart in between) has
+//! no stamp to compare: its reports act.
 //!
 //! The feedback response's `locked` is true while any lock holds the account,
 //! or the account for the reported `model`, whatever the outcome reported and
@@ -59,7 +71,7 @@
 //! enforces each API key's expiry, monthly cap and per-minute rate limit) and
 //! the subscription refusal ([`crate::guard::subscription_refusal`]). A
 //! model-restricted API key must name an allowed model that an Antigravity
-//! tier serves, and may only report feedback for tokens it leased itself.
+//! tier serves.
 
 use axum::Router;
 use axum::body::Bytes;
@@ -100,7 +112,7 @@ use pill_router_core::usage_study::{
     ReportedUsage, SOURCE_GRANT, lease_id, quoted_error_field, sanitize_text, session_digest,
 };
 use pill_router_core::{
-    CallerIdentity, ConfigStore, Database, OAuthCredential, REDACTED, RouterConfig,
+    CallerIdentity, ConfigStore, CoreResult, Database, OAuthCredential, REDACTED, RouterConfig,
     SubscriptionProvider, Vault,
 };
 use pill_router_proxy::engine::{Router503, tag_router_503};
@@ -129,6 +141,10 @@ pub const MAX_FIELD_BYTES: usize = 256;
 pub const LEASE_LEDGER_CAP: usize = 4096;
 /// A lease is remembered this long past its token's expiry (late feedback).
 const LEASE_GRACE_SECS: i64 = 600;
+/// How far back a stored `lease` row is looked up. Google's access tokens
+/// live an hour (half a day at most), so an older row is past its expiry and
+/// grace; this keeps the lookup to a day of one account's rows.
+const LEASE_LOOKBACK_SECS: i64 = 24 * 3600;
 /// Lock on an account whose token could not be made fresh.
 const TOKEN_UNAVAILABLE_LOCK_SECS: i64 = 60;
 /// `rate_limited` feedback without `retry_after_secs`.
@@ -490,7 +506,7 @@ struct InvalidArgumentEntry {
 /// counting: one session retrying then counts once. Without one, reports fall
 /// back (best effort) to the digest of the leased token, which every session
 /// sharing the account's current token has in common and which changes when
-/// the token rotates; with neither, a report does not count.
+/// the token rotates.
 ///
 /// While a cooldown runs, further reports on that pair are dropped (no
 /// escalation inside one incident); only reports after it ends count toward
@@ -991,6 +1007,25 @@ fn credential_replaced(s: &GrantState, account_id: &str, stamp: CredentialStamp)
             false
         }
     }
+}
+
+/// Whether the stored ledger shows that `token` was leased to `api_key_id`
+/// (`None`: the open data plane) for `account_id`, under the same expiry and
+/// grace as [`LeaseLedger::lookup`].
+fn lease_on_record(
+    s: &GrantState,
+    account_id: &str,
+    token: &str,
+    api_key_id: Option<&str>,
+    now: DateTime<Utc>,
+) -> CoreResult<bool> {
+    s.db.lease_on_record(
+        account_id,
+        &lease_id(token),
+        api_key_id,
+        now - Duration::seconds(LEASE_LOOKBACK_SECS),
+        now - Duration::seconds(LEASE_GRACE_SECS),
+    )
 }
 
 /// The feedback answer's `locked`: the account, or this account for the
@@ -2325,25 +2360,6 @@ async fn renew_after_rejection(
     }
 }
 
-/// `unauthorized` feedback without the rejected token: renew when the stored
-/// token is expired, expiring within the grant skew or of unknown expiry (it
-/// was plausibly the one rejected); a token far from expiry cannot be proven
-/// stale, so the account is locked briefly instead.
-async fn renew_unnamed_rejection(s: &GrantState, account_id: &str) -> Result<(), LockKind> {
-    let stored = load_vault_credential(&s.db, &s.vault, AG, account_id)
-        .ok()
-        .flatten()
-        .filter(|c| !c.access_token.expose().is_empty());
-    let Some(stored) = stored else {
-        return Err(LockKind::Transient);
-    };
-    let horizon = s.pool.now() + Duration::seconds(GRANT_REFRESH_SKEW_SECS);
-    if stored.expires_at.is_some_and(|t| t > horizon) {
-        return Err(LockKind::Transient);
-    }
-    renew_after_rejection(s, account_id, stored.access_token.expose()).await
-}
-
 /// For quota feedback that names no model: a configured Antigravity route
 /// model standing for the one family the routes draw from on `account_id`.
 /// `None` when they draw from several (the spent one is unknown, and marking
@@ -2665,32 +2681,51 @@ async fn feedback_answer(
     if let Err(r) = admit_caller(&cfg, &caller, model.as_deref()) {
         return r;
     }
-    // Feedback naming a leased token must come from its lessee, for its
-    // account. A model-restricted key may only report on tokens it leased.
+    // Feedback naming a leased token must come from a lessee of it, for its
+    // account, and only such feedback may change anything.
     let access_token = non_empty(req.access_token);
+    let now = s.pool.now();
     let lease = access_token
         .as_deref()
-        .and_then(|t| s.leases.lock().lookup(t, s.pool.now()));
-    match &lease {
-        Some(l) if l.account_id != account_id || l.api_key_id != caller.api_key_id => {
-            return json_error(
-                StatusCode::FORBIDDEN,
-                "permission_error",
-                "this access token was not leased to this caller for this account",
-            );
-        }
-        Some(_) => {}
-        // A record-only usage report may outlive its lease (pruned after
-        // expiry, or a restart): it changes nothing, so it is kept under
-        // the account and the reporting key.
-        None if !caller.allowed_models.is_empty() && !record_only => {
-            return json_error(
-                StatusCode::FORBIDDEN,
-                "permission_error",
-                "a model-restricted API key may only report feedback with an access token it leased",
-            );
-        }
-        None => {}
+        .and_then(|t| s.leases.lock().lookup(t, now));
+    let mut proven = lease
+        .as_ref()
+        .is_some_and(|l| l.account_id == account_id && l.api_key_id == caller.api_key_id);
+    // The in-memory ledger starts empty and keeps a token's last lessee
+    // only: the stored one also knows the leases from before a restart and
+    // every lessee of a shared token. A `usage` report on a token unknown
+    // here (pruned after expiry, or a restart) needs no proof: it changes
+    // nothing, so it is kept under the account and the reporting key.
+    if !proven
+        && (lease.is_some() || !record_only)
+        && let Some(token) = access_token.as_deref()
+    {
+        let key_id = caller.api_key_id.as_deref();
+        proven = match lease_on_record(&s, &account_id, token, key_id, now) {
+            Ok(found) => found,
+            Err(e) => {
+                tracing::warn!(account = %account_id, error = %e, "feedback: could not read the lease ledger");
+                return json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "api_error",
+                    "lease lookup failed",
+                );
+            }
+        };
+    }
+    if !proven && lease.is_some() {
+        return json_error(
+            StatusCode::FORBIDDEN,
+            "permission_error",
+            "this access token was not leased to this caller for this account",
+        );
+    }
+    if !proven && !record_only {
+        return json_error(
+            StatusCode::FORBIDDEN,
+            "permission_error",
+            "this outcome needs the `access_token` of a lease of this account to this caller",
+        );
     }
     if is_antigravity(&cfg, &account_id).is_none() {
         return json_error(
@@ -2727,7 +2762,7 @@ async fn feedback_answer(
             &account_id,
         );
         e.lease_id = access_token.as_deref().map(lease_id);
-        e.lease_known = access_token.as_ref().map(|_| lease.is_some());
+        e.lease_known = access_token.as_ref().map(|_| proven);
         e.api_key_id = caller.api_key_id.clone();
         e.model = model.clone();
         e.session = session.as_deref().map(session_digest);
@@ -2955,14 +2990,14 @@ async fn feedback_answer(
             // Counted per (account, route model): one report, or one session
             // retrying, never locks; distinct sessions inside the window cool
             // the pair down. Never a quota statement. Without a route there
-            // is no pair to cool down, and without a session or leased token
-            // reports cannot be told apart, so neither counts.
+            // is no pair to cool down, so the report does not count. Without
+            // a session, reports are told apart by their leased token.
             let route_model = antigravity_route(&cfg, model.as_deref()).map(|r| r.model.clone());
             let fingerprint = session
                 .as_deref()
                 .map(|s| format!("session:{s}"))
                 .or_else(|| {
-                    lease.as_ref().and(access_token.as_deref()).map(|t| {
+                    access_token.as_deref().map(|t| {
                         let d = LeaseLedger::digest(t);
                         format!("lease:{}", hex_prefix(&d))
                     })
@@ -2996,11 +3031,9 @@ async fn feedback_answer(
             }
         }
         "unauthorized" => {
-            let renewed = match access_token.as_deref() {
-                Some(tok) => renew_after_rejection(&s, &account_id, tok).await,
-                None => renew_unnamed_rejection(&s, &account_id).await,
-            };
-            match renewed {
+            // Always sent: the token is what proved the lease.
+            let rejected = access_token.as_deref().unwrap_or_default();
+            match renew_after_rejection(&s, &account_id, rejected).await {
                 Ok(()) => {
                     tracing::info!(account = %account_id, "renewed a rejected Antigravity grant token");
                 }
