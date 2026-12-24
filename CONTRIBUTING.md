@@ -30,3 +30,5 @@ npm run build
 ```
 
 `scripts/memory-soak.py target/release/pill-router` (Linux) loads a release build with synthetic traffic and prints what memory it keeps once idle. Run it when changing the allocator, a cache, or how request bodies are held.
+
+After changing a dependency in `Cargo.lock` or `web/package-lock.json`, run `npm ci` in `web`, then `scripts/third-party-notices.py`, and commit the updated `THIRD_PARTY_NOTICES.md`. CI fails when it is out of date.
