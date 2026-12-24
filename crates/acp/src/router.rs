@@ -82,9 +82,9 @@ const PERMIT_RECHECK: Duration = Duration::from_secs(1);
 /// While waiting on several full accounts, how long one wait on the
 /// preferred account lasts before the others are tried again.
 const FULL_POLL: Duration = Duration::from_millis(250);
-/// After a one-shot prompt ends, how long its caller may take to read each
-/// of the events left: a caller that keeps reading gets all of them, one that
-/// stopped reading is given up on after this long.
+/// Once a one-shot prompt was cut or its deadline passed, how long its caller
+/// may take to read each of the events left: a caller that keeps reading gets
+/// all of them, one that stopped reading is given up on after this long.
 const TAIL_READ_GRACE: Duration = Duration::from_secs(5);
 /// Events that may be left with the end of a one-shot prompt: with fewer, the
 /// end waits with them, and a caller that was given up on keeps this many.
@@ -460,6 +460,11 @@ impl PromptEvents {
     }
 
     fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<Option<PromptEvent>> {
+        // Nothing follows the end, not even an update a timed-out turn still
+        // sent while it was being cancelled.
+        if matches!(self.end, End::Given) {
+            return Poll::Ready(None);
+        }
         // The end is sent after the last update was queued: looked at first
         // and given last, it never overtakes one.
         if let End::Awaited(rx) = &mut self.end
@@ -1056,10 +1061,10 @@ impl RoutedSession {
     }
 
     /// Mark an idle session closed if nobody will miss it: no client is
-    /// connected, and no prompt is running or waits for an answer. A prompt
-    /// that asked something holds the session until both the question and the
-    /// client's absence are older than `answer_wait`. Decided under the locks
-    /// a client or a prompt takes to come back, so none slips in between.
+    /// connected, and no prompt is running, unless that prompt asked something
+    /// and both the question and the client's absence are older than
+    /// `answer_wait`. Decided under the locks a client or a prompt takes to
+    /// come back, so none slips in between.
     fn abandon(&self, requests: &AgentRequests, max_idle: Duration, answer_wait: Duration) -> bool {
         let ob = self.outbox.lock();
         let Some(since) = ob.detached_since() else {
@@ -1069,10 +1074,10 @@ impl RoutedSession {
             return false;
         }
         let free = self.binding.try_lock();
-        let abandoned = match requests.waiting_since(self) {
-            Some(asked) => asked.elapsed() > answer_wait && since.elapsed() > answer_wait,
-            None => free.is_ok(),
-        };
+        let abandoned = free.is_ok()
+            || requests.waiting_since(self).is_some_and(|asked| {
+                asked.elapsed() > answer_wait && since.elapsed() > answer_wait
+            });
         if abandoned {
             self.closed.store(true, Ordering::SeqCst);
         }
@@ -1316,8 +1321,8 @@ impl AcpRouter {
         );
     }
 
-    /// Test hook: how long the caller of a one-shot prompt that ended may
-    /// take to read each event left (default 5s).
+    /// Test hook: how long the caller of a one-shot prompt that was cut, or
+    /// is past its deadline, may take to read each event left (default 5s).
     #[doc(hidden)]
     pub fn set_tail_read_grace(&self, grace: Duration) {
         *self.tail_grace.lock() = grace;
@@ -1745,9 +1750,10 @@ impl AcpRouter {
     }
 
     /// Drop sessions idle for longer than `max_idle` that have no connected
-    /// client and no prompt running. A prompt that asked the client something
-    /// may never get its answer, so it holds its session for [`ANSWER_WAIT`]
-    /// (or `max_idle`, if longer) and no more. Returns how many were removed.
+    /// client and no prompt running. A running prompt that asked the client
+    /// something may never get its answer, so it holds its session for
+    /// [`ANSWER_WAIT`] (or `max_idle`, if longer) and no more. Returns how
+    /// many were removed.
     pub fn prune_idle(&self, max_idle: Duration) -> usize {
         let answer_wait = max_idle.max(*self.answer_wait.lock());
         let sessions: Vec<_> = self.sessions.lock().values().cloned().collect();
@@ -3655,6 +3661,7 @@ impl AcpRouter {
         let capacity = self.tail_capacity.load(Ordering::SeqCst);
         let tail_grace = *self.tail_grace.lock();
         let limit = Duration::from_secs(self.config.current().acp.prompt_timeout_secs.max(1));
+        let deadline = tokio::time::Instant::now() + limit;
         tokio::spawn(async move {
             let mut fut = Box::pin(router.prompt_session(&session, prompt));
             let mut running = true;
@@ -3663,7 +3670,7 @@ impl AcpRouter {
                     running = false;
                     TurnResult::Ended(r)
                 }
-                _ = tokio::time::sleep(limit) => TurnResult::Ended(Err(RpcError::internal(
+                _ = tokio::time::sleep_until(deadline) => TurnResult::Ended(Err(RpcError::internal(
                     format!("prompt timed out after {}s", limit.as_secs()),
                 ))),
                 _ = watch.cut() => TurnResult::Cut,
@@ -3701,9 +3708,13 @@ impl AcpRouter {
             router.close_session(&session.id);
             drop(session);
             // A caller still reading (however slowly) gets every update and
-            // the end of the turn. One that stopped is given up on after
-            // `tail_grace`: whatever the end was, it did not get the reply.
-            match watch.room(capacity, tail_grace).await {
+            // the end of the turn. One that paused has until the prompt's
+            // deadline to go on, as if the turn still ran: what waits for it
+            // is under the queue's limit. One that stopped for good, or whose
+            // reply was cut anyway, is given up on after `tail_grace`:
+            // whatever the end was, it did not get the reply.
+            let keep_until = cut.is_none().then_some(deadline);
+            match watch.room(capacity, tail_grace, keep_until).await {
                 Room::Free => {}
                 Room::Stalled => {
                     watch.keep_first(capacity);
@@ -4700,6 +4711,22 @@ mod tests {
             assert!(Instant::now() < deadline, "not answered: {answers}");
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+    }
+
+    #[tokio::test]
+    async fn nothing_follows_the_end_of_a_one_shot_prompt() {
+        let (tx, updates) = outbound::channel(Transport::Bridge, Limits::default());
+        let (end_tx, end_rx) = oneshot::channel();
+        let mut events = PromptEvents {
+            updates,
+            end: End::Awaited(end_rx),
+        };
+        tx.push(Outgoing::parsed(json!(1))).unwrap();
+        end_tx.send(PromptEvent::CallerStalled).unwrap();
+        assert_eq!(events.recv().await, Some(PromptEvent::Update(json!(1))));
+        assert_eq!(events.recv().await, Some(PromptEvent::CallerStalled));
+        tx.push(Outgoing::parsed(json!(2))).unwrap();
+        assert_eq!(events.recv().await, None);
     }
 
     #[test]

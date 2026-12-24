@@ -88,6 +88,16 @@ fn flood(h: &Harness, count: usize, size: usize) {
     }
 }
 
+fn set_prompt_timeout(h: &Harness, secs: u64) {
+    h.services
+        .config
+        .update(|c| {
+            c.acp.prompt_timeout_secs = secs;
+            Ok(())
+        })
+        .unwrap();
+}
+
 fn request(path: &str, stream: bool) -> axum::http::Request<Body> {
     json_req(
         "POST",
@@ -147,19 +157,20 @@ fn assert_cut_short(text: &str, case: &str) {
 #[tokio::test]
 async fn a_caller_that_stalls_and_reads_again_costs_the_account_nothing() {
     for path in ["/v1/chat/completions", "/v1/messages"] {
-        for case in ["cut", "cut, after the grace", "ended, after the grace"] {
+        for case in ["cut", "cut, after the grace", "ended, past the deadline"] {
             let case = format!("{path}: {case}");
             let h = two_accounts().await;
             let acp = &h.services.acp;
-            let grace = case.ends_with("after the grace");
-            let total = if case.contains("ended") {
-                flood(&h, 100, 10);
-                100
+            let ended = case.contains("ended");
+            let grace = ended || case.ends_with("after the grace");
+            let total = 100;
+            if ended {
+                flood(&h, total, 10);
+                set_prompt_timeout(&h, 1);
             } else {
                 acp.set_queue_limits(1024 * KIB, 1024 * KIB);
-                flood(&h, 100, 64 * KIB);
-                100
-            };
+                flood(&h, total, 64 * KIB);
+            }
             if grace {
                 acp.set_tail_capacity(4);
                 acp.set_tail_read_grace(Duration::from_millis(50));
@@ -169,7 +180,7 @@ async fn a_caller_that_stalls_and_reads_again_costs_the_account_nothing() {
             assert_eq!(r.status(), StatusCode::OK, "{case}");
             wait_for_release(&h).await;
             if grace {
-                tokio::time::sleep(Duration::from_secs(1)).await;
+                tokio::time::sleep(Duration::from_secs(if ended { 3 } else { 1 })).await;
             }
             assert_no_verdict(&h, &case);
 
@@ -190,6 +201,7 @@ async fn a_caller_that_stalls_and_reads_again_costs_the_account_nothing() {
             assert_eq!(bound(&h).as_deref(), Some("acct:cc-1"), "{case}");
 
             // The next turn runs on the same account, and does credit it.
+            set_prompt_timeout(&h, 600);
             std::fs::write(home(&h, "cc-1").join("mock-mode"), "ok").unwrap();
             let r = send(&h.app, request(path, false)).await;
             assert_eq!(r.status, StatusCode::OK, "{case}: {}", r.text);
@@ -197,6 +209,37 @@ async fn a_caller_that_stalls_and_reads_again_costs_the_account_nothing() {
             let locks = h.services.pool.locks();
             assert_eq!(locks.transient_streak("acct:cc-1"), 0, "{case}");
         }
+    }
+}
+
+#[tokio::test]
+async fn a_caller_that_pauses_inside_the_deadline_gets_the_whole_reply() {
+    for (path, clean) in [
+        ("/v1/chat/completions", "[DONE]"),
+        ("/v1/messages", "message_stop"),
+    ] {
+        let h = two_accounts().await;
+        h.services.acp.set_tail_capacity(4);
+        h.services
+            .acp
+            .set_tail_read_grace(Duration::from_millis(50));
+        flood(&h, 100, 10);
+        let r = h.app.clone().oneshot(request(path, true)).await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK, "{path}");
+        // The harness is done, and its account free, during the pause.
+        wait_for_release(&h).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_no_verdict(&h, path);
+        let body = r.into_body().collect().await.unwrap().to_bytes();
+        let text = String::from_utf8_lossy(&body);
+        assert_eq!(numbers(&text), (0..100).collect::<Vec<_>>(), "{path}");
+        assert!(text.contains(clean), "{path}: no clean end");
+        assert!(!text.contains("cut short"), "{path}");
+        // It counts as the success it is.
+        let locks = h.services.pool.locks();
+        assert_eq!(locks.transient_streak("acct:cc-1"), 0, "{path}");
+        assert!(h.services.db.recent_errors(50).unwrap().is_empty());
+        assert_eq!(bound(&h).as_deref(), Some("acct:cc-1"), "{path}");
     }
 }
 

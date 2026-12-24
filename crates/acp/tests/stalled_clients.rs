@@ -626,6 +626,30 @@ async fn a_detached_turn_that_is_not_waiting_is_never_pruned() {
 }
 
 #[tokio::test]
+async fn a_question_whose_prompt_was_dropped_holds_its_session_like_any_idle_one() {
+    let e = env("strict_priority");
+    mode(&e, "permission", &[]);
+    let (tx, mut rx) = e.router.client_channel();
+    let sid = open(&e, &caller("k1"), Some(&tx)).await;
+    let turn = detached_prompt(&e, "k1", &sid);
+    assert!(is_request(&rx.recv().await.unwrap()));
+    drop(rx);
+    let idle = Duration::from_millis(1);
+    tokio::time::sleep(idle * 20).await;
+    // While its prompt runs, the question may be answered for 6 h.
+    assert_eq!(e.router.prune_idle(idle), 0);
+    // Its caller hangs up: no prompt is running anymore.
+    turn.abort();
+    assert!(turn.await.unwrap_err().is_cancelled());
+    assert_eq!(e.router.pending_agent_requests(), 1);
+    assert_eq!(e.router.prune_idle(Duration::from_secs(3600)), 0);
+    assert_eq!(e.router.prune_idle(idle), 1);
+    assert_eq!(e.router.pending_agent_requests(), 0);
+    wait_for_release(&e).await;
+    wait_until("the cancelled outcome", || outcomes(&e) == ["cancelled"]).await;
+}
+
+#[tokio::test]
 async fn a_question_an_earlier_turn_left_open_is_neither_sent_again_nor_waited_for() {
     let e = env("strict_priority");
     e.router.set_answer_wait(Duration::from_millis(1));
@@ -841,7 +865,7 @@ async fn a_stalled_bridge_caller_ends_a_turn_that_would_go_on() {
 }
 
 #[tokio::test]
-async fn a_bridge_caller_that_stalls_at_the_end_is_told_its_reply_was_cut_short() {
+async fn a_bridge_caller_that_pauses_keeps_its_reply_until_the_deadline() {
     let e = env("strict_priority");
     e.router.set_tail_capacity(4);
     e.router.set_tail_read_grace(Duration::from_millis(50));
@@ -851,9 +875,41 @@ async fn a_bridge_caller_that_stalls_at_the_end_is_told_its_reply_was_cut_short(
         .run_prompt_on_account("a1", MODEL, text("go"))
         .await
         .unwrap();
-    // The turn itself ends well, far under every limit.
+    // The account is free for others while the caller pauses.
     wait_for_release(&e).await;
     tokio::time::sleep(Duration::from_secs(1)).await;
+    let mut numbers = Vec::new();
+    let end = loop {
+        match rx.recv().await.expect("the end of the turn") {
+            PromptEvent::Update(u) => numbers.extend(number(&json!({"params": {"update": u}}))),
+            end => break end,
+        }
+    };
+    assert_eq!(numbers, all(0..100));
+    assert!(matches!(end, PromptEvent::Done { .. }), "{end:?}");
+}
+
+#[tokio::test]
+async fn a_bridge_caller_that_stalls_at_the_end_is_told_its_reply_was_cut_short() {
+    let e = env("strict_priority");
+    e.config
+        .update(|c| {
+            c.acp.prompt_timeout_secs = 1;
+            Ok(())
+        })
+        .unwrap();
+    e.router.set_tail_capacity(4);
+    e.router.set_tail_read_grace(Duration::from_millis(50));
+    flood(&e, 100, 10, "none");
+    let mut rx = e
+        .router
+        .run_prompt_on_account("a1", MODEL, text("go"))
+        .await
+        .unwrap();
+    // The turn itself ends well, far under every limit, but its caller is
+    // still not reading when the prompt's deadline passes.
+    wait_for_release(&e).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
     let mut numbers = Vec::new();
     let end = loop {
         match rx.recv().await.expect("the end of the turn") {

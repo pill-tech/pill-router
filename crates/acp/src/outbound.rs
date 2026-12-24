@@ -324,7 +324,7 @@ pub(crate) struct Watch(Arc<Shared>);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Room {
     Free,
-    /// The reader read nothing for the whole grace period.
+    /// The reader read nothing for too long.
     Stalled,
     /// The reader left.
     Gone,
@@ -537,8 +537,14 @@ impl Watch {
     }
 
     /// Wait until fewer than `slots` messages are left to read. A reader
-    /// gets `grace` for each message, however slow it is overall.
-    pub(crate) async fn room(&self, slots: usize, grace: Duration) -> Room {
+    /// gets `grace` for each message, however slow it is overall, and may
+    /// read nothing at all until `keep_until`.
+    pub(crate) async fn room(
+        &self,
+        slots: usize,
+        grace: Duration,
+        keep_until: Option<tokio::time::Instant>,
+    ) -> Room {
         let mut left = usize::MAX;
         loop {
             {
@@ -555,7 +561,9 @@ impl Watch {
                 left = st.items.len();
             }
             let read = self.until(|st| st.reader_gone || st.items.len() < left);
-            let _ = tokio::time::timeout(grace, read).await;
+            let give_up = tokio::time::Instant::now() + grace;
+            let give_up = keep_until.map_or(give_up, |t| t.max(give_up));
+            let _ = tokio::time::timeout_at(give_up, read).await;
         }
     }
 
@@ -872,7 +880,7 @@ mod tests {
             tx.push(msg(n)).unwrap();
         }
         let watch = rx.watch();
-        let (room, rx) = tokio::join!(watch.room(3, grace), async {
+        let (room, rx) = tokio::join!(watch.room(3, grace, None), async {
             for n in 0..7 {
                 tokio::time::sleep(grace * 4 / 5).await;
                 assert_eq!(rx.try_recv().unwrap()["n"], n);
@@ -881,13 +889,47 @@ mod tests {
         });
         assert_eq!(room, Room::Free);
         // Two are left. Nobody reads them.
-        assert_eq!(watch.room(2, grace).await, Room::Stalled);
+        assert_eq!(watch.room(2, grace, None).await, Room::Stalled);
         watch.keep_first(1);
         assert_eq!(tx.0.state.lock().fresh, cost_of(1));
-        assert_eq!(watch.room(2, grace).await, Room::Free);
+        assert_eq!(watch.room(2, grace, None).await, Room::Free);
         drop(rx);
-        assert_eq!(watch.room(2, grace).await, Room::Gone);
+        assert_eq!(watch.room(2, grace, None).await, Room::Gone);
         watch.reader_gone().await;
+    }
+
+    #[tokio::test]
+    async fn a_paused_reader_is_waited_for_until_the_deadline() {
+        tokio::time::pause();
+        let grace = Duration::from_secs(5);
+        let start = tokio::time::Instant::now();
+        let deadline = start + grace * 10;
+        let (tx, mut rx) = channel(Transport::Bridge, Limits::default());
+        for n in 0..4 {
+            tx.push(msg(n)).unwrap();
+        }
+        let watch = rx.watch();
+        // Long past the grace, it goes on and reads all of it.
+        let (room, mut rx) = tokio::join!(watch.room(1, grace, Some(deadline)), async {
+            tokio::time::sleep(grace * 9).await;
+            assert_eq!(drain(&mut rx), [0, 1, 2, 3]);
+            rx
+        });
+        assert_eq!(room, Room::Free);
+        // What it reads just before the deadline earns it the grace again.
+        for n in 4..7 {
+            tx.push(msg(n)).unwrap();
+        }
+        let (room, _rx) = tokio::join!(watch.room(1, grace, Some(deadline)), async {
+            tokio::time::sleep(grace * 4 / 5).await;
+            assert_eq!(rx.try_recv().unwrap()["n"], 4);
+            rx
+        });
+        assert_eq!(room, Room::Stalled);
+        let gave_up = start.elapsed();
+        let last_read = grace * 9 + grace * 4 / 5;
+        assert!(gave_up >= last_read + grace, "{gave_up:?}");
+        assert!(gave_up < last_read + grace * 2, "{gave_up:?}");
     }
 
     #[test]

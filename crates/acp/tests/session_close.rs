@@ -1039,6 +1039,13 @@ async fn a_reader_that_stops_reading_is_given_up_after_the_tail_grace() {
     let grace = Duration::from_secs(1);
     e.router.set_tail_read_grace(grace);
     e.router.set_tail_capacity(1);
+    // Until the prompt's deadline it would only be waited for.
+    e.config
+        .update(|c| {
+            c.acp.prompt_timeout_secs = 1;
+            Ok(())
+        })
+        .unwrap();
     // `ok` streams two chunks, then ends the turn.
     let mut rx = e
         .router
