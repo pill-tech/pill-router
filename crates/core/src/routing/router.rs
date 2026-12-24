@@ -14,6 +14,7 @@ use super::lock::{
 };
 use super::org::OrgBoard;
 use super::priority::PriorityBoard;
+use super::reset_lists::ResetListBoard;
 use super::session::{AffinityTable, SessionKey};
 use super::{ModelRoute, RouteTier, RoutingStrategy, TierTarget};
 use crate::account_health::{HealthBoard, account_of_key};
@@ -543,6 +544,7 @@ pub struct ModelPoolRouter {
     catalog: Arc<ModelCatalog>,
     priorities: Arc<PriorityBoard>,
     orgs: Arc<OrgBoard>,
+    reset_lists: ResetListBoard,
     health: Arc<HealthBoard>,
     prompt_caps: Arc<crate::modality::PromptCapsBoard>,
     harness_speeds: Arc<crate::catalog::HarnessSpeedBoard>,
@@ -562,6 +564,7 @@ impl ModelPoolRouter {
             catalog: Arc::new(ModelCatalog::new()),
             priorities: Arc::new(PriorityBoard::new()),
             orgs: Arc::new(OrgBoard::new()),
+            reset_lists: ResetListBoard::default(),
             health: Arc::new(HealthBoard::new()),
             prompt_caps: Arc::new(crate::modality::PromptCapsBoard::new()),
             harness_speeds: Arc::new(crate::catalog::HarnessSpeedBoard::new()),
@@ -589,6 +592,11 @@ impl ModelPoolRouter {
     /// Provider organization of each account (org-aware warm failover).
     pub fn orgs(&self) -> &Arc<OrgBoard> {
         &self.orgs
+    }
+
+    /// The accounts whose list of banked resets does not load.
+    pub fn reset_lists(&self) -> &ResetListBoard {
+        &self.reset_lists
     }
 
     /// Operator routing priorities (use first, save for last, rest).

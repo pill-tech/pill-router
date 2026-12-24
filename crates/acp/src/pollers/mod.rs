@@ -127,7 +127,8 @@ pub struct PollResult {
     pub passive: bool,
     /// The provider did not say which banked resets the account has (Codex's
     /// list, a request of its own, failed): `grants` is empty but means
-    /// nothing, and the last known ones stay. The rest of the poll counts.
+    /// nothing, and the last known ones stay for a day. The rest of the poll
+    /// counts.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub grants_unknown: bool,
     /// Non-secret provider organization / workspace id (cached in account meta).

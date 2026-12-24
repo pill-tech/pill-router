@@ -112,6 +112,10 @@ pub const GRANT_QUOTA_SETTLE_SECS: i64 = 60;
 /// be refused.
 pub const PLAN_EXCLUDED_HEAL_WAIT_SECS: i64 = 5 * 60 * 60;
 
+/// How long the banked resets last known are kept while the provider's list
+/// of them does not load ([`PollResult::grants_unknown`]).
+const KEPT_GRANTS_MAX_HOURS: i64 = 24;
+
 /// Whether `reason` is a [`LOCK_REASON_GRANT_QUOTA_EXHAUSTED`] lock reason:
 /// exactly the reason, or the reason followed by `": <detail>"`.
 pub fn is_grant_quota_exhausted_lock(reason: &str) -> bool {
@@ -278,8 +282,10 @@ pub fn apply_poll_result_at(
                 q.take_poll(r.buckets.clone(), sent_at, now)
             });
         db.save_poll_buckets(&account.id, &r.buckets, sent_at, now, newest)?;
-        // Unknown is not none: the ones last known stay.
-        if !r.grants_unknown {
+        if r.grants_unknown {
+            keep_known_grants(pool, db, account, now)?;
+        } else {
+            pool.reset_lists().forget(&account.id);
             db.save_grants(&account.id, &r.grants)?;
         }
         record_quota_history(db, account, r, now);
@@ -313,6 +319,34 @@ pub fn apply_poll_result_at(
     let prior = db.set_account_status(&account.id, status, why.as_deref())?;
     note_signin_transition(db, &account.id, Some(&prior), status, now);
     Ok(status.to_string())
+}
+
+/// A poll could not tell which banked resets `account` has. Unknown is not
+/// none, so the ones last known stay, but no longer than
+/// [`KEPT_GRANTS_MAX_HOURS`] of that without a break: the account may have
+/// none any more, and a try on one that is gone can make the provider's whole
+/// endpoint look missing.
+fn keep_known_grants(
+    pool: &ModelPoolRouter,
+    db: &Database,
+    account: &AccountConfig,
+    now: DateTime<Utc>,
+) -> CoreResult<()> {
+    let since = pool.reset_lists().failed(&account.id, now);
+    if now - since < chrono::Duration::hours(KEPT_GRANTS_MAX_HOURS) {
+        return Ok(());
+    }
+    let kept = db.count_grants(&account.id)?;
+    if kept > 0 {
+        db.save_grants(&account.id, &[])?;
+        tracing::warn!(
+            account_id = %account.id,
+            kept,
+            %since,
+            "the list of banked resets has not loaded for {KEPT_GRANTS_MAX_HOURS} hours; dropped the ones last known"
+        );
+    }
+    Ok(())
 }
 
 /// Record an active poll's readings in the usage study's quota history:

@@ -573,9 +573,12 @@ fn codex_loop(e: &common::Env) -> PollerLoop {
 #[tokio::test]
 async fn the_codex_poll_tells_an_unknown_reset_list_from_an_empty_one() {
     let (e, mock) = codex_env().await;
-    let http = OutboundClient::new(Duration::from_secs(10));
-    let p = OpenAiPoller::new(http, e.config.clone())
-        .with_reset_list_timeout(Duration::from_millis(200));
+    let poller = || {
+        let http = OutboundClient::new(Duration::from_secs(10));
+        OpenAiPoller::new(http, e.config.clone())
+    };
+    let p = poller();
+    let hurried = poller().with_reset_list_timeout(Duration::from_millis(200));
     let (a, c) = (account("cx1", SubscriptionProvider::Codex), cred("t"));
     let known = p.poll(&a, Some(&c)).await.unwrap();
     assert_eq!((known.grants.len(), known.grants_unknown), (2, false));
@@ -583,6 +586,10 @@ async fn the_codex_poll_tells_an_unknown_reset_list_from_an_empty_one() {
     replies.push(ResetList::Hangs);
     for reply in replies {
         *mock.list.lock() = reply.clone();
+        let p = match reply {
+            ResetList::Hangs => &hurried,
+            _ => &p,
+        };
         let r = p.poll(&a, Some(&c)).await.unwrap();
         assert!(r.grants_unknown && r.grants.is_empty(), "{reply:?}");
         // Nothing else of the poll differs.
@@ -658,6 +665,59 @@ async fn an_unknown_reset_list_keeps_the_known_resets() {
         let h = lp.account_health_check("cx1").await.unwrap();
         assert_eq!(h.grants, want.len(), "{body}");
     }
+}
+
+/// The resets last known are kept for a day of a list that does not load, and
+/// then dropped: the account may no longer have any.
+#[tokio::test]
+async fn kept_resets_end_after_a_day_without_a_list() {
+    use pill_router_core::ManualClock;
+    use pill_router_core::routing::ModelPoolRouter;
+    const GOOD: ResetList = ResetList::Says(200, r#"{"credits": [{"id": "rc_1"}]}"#);
+    const FAILS: ResetList = ResetList::Says(404, "{}");
+    let (e, mock) = codex_env().await;
+    let clock = ManualClock::new(chrono::Utc::now());
+    let http = OutboundClient::new(Duration::from_secs(10));
+    let lp = PollerLoop::new(
+        e.config.clone(),
+        Arc::new(ModelPoolRouter::new(Arc::new(clock.clone()))),
+        e.db.clone(),
+        e.vault.clone(),
+        PollerLoop::default_pollers(&e.config, &e.data_dir(), http, &e.db, &e.vault),
+    );
+    let day = chrono::Duration::hours(24);
+    let second = chrono::Duration::seconds(1);
+    let polled = async |list: ResetList| {
+        *mock.list.lock() = list;
+        let h = lp.account_health_check("cx1").await.unwrap();
+        assert_eq!(h.status, "active");
+        assert_eq!(h.grants, e.db.list_grants().unwrap().len());
+        h.grants
+    };
+    assert_eq!(polled(GOOD).await, 1);
+    // A day after the last good list is not a day of failures.
+    clock.advance(day);
+    assert_eq!(polled(FAILS).await, 1);
+    clock.advance(day - second);
+    assert_eq!(polled(FAILS).await, 1);
+
+    // A good one starts the count again.
+    assert_eq!(polled(GOOD).await, 1);
+    assert_eq!(polled(FAILS).await, 1);
+    clock.advance(day - second);
+    assert_eq!(polled(FAILS).await, 1);
+    clock.advance(second);
+    // The check before a repeated reset drops them too, but still has no
+    // answer: nothing is taken for used.
+    *mock.list.lock() = FAILS;
+    assert!(lp.refresh_grants("cx1").await.is_err());
+    assert_eq!(e.db.list_grants().unwrap(), []);
+    clock.advance(day);
+    assert_eq!(polled(FAILS).await, 0);
+
+    // It loads again: they are back, and kept for a day again.
+    assert_eq!(polled(GOOD).await, 1);
+    assert_eq!(polled(FAILS).await, 1);
 }
 
 #[tokio::test]

@@ -4,6 +4,7 @@ mod hints;
 mod lock;
 mod org;
 mod priority;
+mod reset_lists;
 mod router;
 mod session;
 
@@ -14,6 +15,7 @@ pub use lock::{
 };
 pub use org::{META_ORG_REF, OrgBoard};
 pub use priority::{PriorityBoard, RoutingPriority};
+pub use reset_lists::ResetListBoard;
 pub use router::{
     ACCOUNT_REFUSAL_WORDINGS, AffinityDecision, BROKEN, Candidate, HARNESS_MODEL_EXCLUDED,
     HARNESS_MODEL_EXCLUDED_SECS, HARNESS_MODEL_REJECT_LOCK_SECS, HARNESS_MODEL_REJECTED,
