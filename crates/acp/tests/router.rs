@@ -1717,6 +1717,7 @@ async fn prune_idle_skips_connected_sessions() {
     assert!(e.router.has_session(&sid));
     // Once the client goes away the idle session is pruned.
     drop(c);
+    tokio::time::sleep(Duration::from_millis(20)).await;
     assert_eq!(e.router.prune_idle(Duration::from_millis(1)), 1);
     assert!(!e.router.has_session(&sid));
 }

@@ -1060,24 +1060,37 @@ impl RoutedSession {
                 .is_some_and(ClientSink::is_ended)
     }
 
-    /// Mark an idle session closed if nobody will miss it: no client is
-    /// connected, and no prompt is running, unless that prompt asked something
-    /// and both the question and the client's absence are older than
+    /// Mark a session closed if, as of `now`, nobody will miss it: its last
+    /// client left and its last prompt ended more than `max_idle` ago. A
+    /// prompt still running keeps it, unless that prompt asked something and
+    /// both the question and the client's absence are older than
     /// `answer_wait`. Decided under the locks a client or a prompt takes to
     /// come back, so none slips in between.
-    fn abandon(&self, requests: &AgentRequests, max_idle: Duration, answer_wait: Duration) -> bool {
+    fn abandon(
+        &self,
+        requests: &AgentRequests,
+        now: Instant,
+        max_idle: Duration,
+        answer_wait: Duration,
+    ) -> bool {
+        let older = |t: Instant, limit: Duration| now.saturating_duration_since(t) > limit;
         let ob = self.outbox.lock();
         let Some(since) = ob.detached_since() else {
             return false;
         };
-        if self.last_used.lock().elapsed() <= max_idle {
+        if !older(since, max_idle) {
             return false;
         }
         let free = self.binding.try_lock();
+        // Read only now: a prompt that ended just before the lock was tried
+        // has marked the session as used by then.
+        if !older(*self.last_used.lock(), max_idle) {
+            return false;
+        }
         let abandoned = free.is_ok()
-            || requests.waiting_since(self).is_some_and(|asked| {
-                asked.elapsed() > answer_wait && since.elapsed() > answer_wait
-            });
+            || requests
+                .waiting_since(self)
+                .is_some_and(|asked| older(asked, answer_wait) && older(since, answer_wait));
         if abandoned {
             self.closed.store(true, Ordering::SeqCst);
         }
@@ -1101,6 +1114,16 @@ impl RoutedSession {
             out.push('\n');
         }
         Some(out)
+    }
+}
+
+/// Marks its session as used when dropped: at the end of a prompt, however it
+/// ends (its future may be dropped at any await).
+struct UsedUntilDrop<'a>(&'a RoutedSession);
+
+impl Drop for UsedUntilDrop<'_> {
+    fn drop(&mut self) {
+        self.0.touch();
     }
 }
 
@@ -1749,17 +1772,24 @@ impl AcpRouter {
         ids.iter().filter(|id| self.close_session(id)).count()
     }
 
-    /// Drop sessions idle for longer than `max_idle` that have no connected
-    /// client and no prompt running. A running prompt that asked the client
+    /// Drop sessions with no connected client and no prompt running, once both
+    /// the last client's leaving and the last prompt's end (however it ended)
+    /// are longer than `max_idle` ago. A running prompt that asked the client
     /// something may never get its answer, so it holds its session for
     /// [`ANSWER_WAIT`] (or `max_idle`, if longer) and no more. Returns how
     /// many were removed.
     pub fn prune_idle(&self, max_idle: Duration) -> usize {
+        self.prune_idle_at(Instant::now(), max_idle)
+    }
+
+    /// Test hook: [`AcpRouter::prune_idle`] as of `now`.
+    #[doc(hidden)]
+    pub fn prune_idle_at(&self, now: Instant, max_idle: Duration) -> usize {
         let answer_wait = max_idle.max(*self.answer_wait.lock());
         let sessions: Vec<_> = self.sessions.lock().values().cloned().collect();
         sessions
             .iter()
-            .filter(|s| s.abandon(&self.agent_requests, max_idle, answer_wait))
+            .filter(|s| s.abandon(&self.agent_requests, now, max_idle, answer_wait))
             .filter(|s| self.close_session(&s.id))
             .count()
     }
@@ -3121,6 +3151,9 @@ impl AcpRouter {
         if session.closed.load(Ordering::SeqCst) || !self.has_session(&session.id) {
             return Err(AcpError::SessionNotFound(session.id.clone()).to_rpc());
         }
+        // Declared after `slot`, so dropped before it: whoever finds the
+        // binding free (see `RoutedSession::abandon`) sees when this ended.
+        let _used = UsedUntilDrop(session);
         session.turn.fetch_add(1, Ordering::SeqCst);
         // A harness that died between turns is replaced (with history replay),
         // and so is a binding whose account was rested, or flagged for
@@ -3305,7 +3338,6 @@ impl AcpRouter {
                 }
             }
 
-            session.touch();
             let Some(result) = result else {
                 return Err(RpcError::internal("prompt aborted"));
             };
@@ -4645,36 +4677,106 @@ mod tests {
     fn a_session_is_either_abandoned_or_taken_back() {
         let none = AgentRequests::default();
         let limits = room_for(3, 10);
-        let idle = Duration::ZERO;
+        let idle = Duration::from_secs(60);
         let s = detached_session(limits);
-        std::thread::sleep(Duration::from_millis(2));
+        let later = || Instant::now() + idle * 2;
         // Taken back first: it stays, however idle it was.
         let (tx, rx) = outbound::channel(Transport::Sse, limits);
         assert!(s.reattach(&none, tx, &conn(false)));
-        assert!(!s.abandon(&none, idle, ANSWER_WAIT));
+        assert!(!s.abandon(&none, later(), idle, ANSWER_WAIT));
         // Abandoned first: no client gets it back.
         drop(rx);
-        assert!(!s.abandon(&none, Duration::from_secs(60), ANSWER_WAIT));
-        assert!(s.abandon(&none, idle, ANSWER_WAIT));
+        assert!(!s.abandon(&none, Instant::now(), idle, ANSWER_WAIT));
+        assert!(s.abandon(&none, later(), idle, ANSWER_WAIT));
         let (tx, _rx) = outbound::channel(Transport::Sse, limits);
         assert!(!s.reattach(&none, tx, &conn(false)));
     }
 
-    #[cfg(unix)]
+    /// `abandon` reads when the session was last used while it holds the
+    /// binding: read before, a prompt ending in between would go unnoticed.
+    #[test]
+    fn a_prune_takes_the_binding_before_it_reads_the_last_use() {
+        let none = AgentRequests::default();
+        let s = detached_session(room_for(3, 10));
+        let idle = Duration::from_secs(60);
+        // How far the other thread got cannot be seen without taking the
+        // binding from it, so a look that came too early is repeated, later.
+        let held = (0..12).any(|attempt| {
+            let last_used = s.last_used.lock();
+            std::thread::scope(|scope| {
+                scope.spawn(|| s.abandon(&none, Instant::now() + idle * 2, idle, ANSWER_WAIT));
+                // It holds the outbox from its start to its end, and cannot
+                // end without `last_used`.
+                while s.outbox.try_lock().is_some() {
+                    std::thread::yield_now();
+                }
+                std::thread::sleep(Duration::from_millis(1 << attempt));
+                let held = s.binding.try_lock().is_err();
+                drop(last_used);
+                held
+            })
+        });
+        assert!(held, "waits for the last use without the binding");
+    }
+
+    /// A dropped prompt marks its session as used before it frees the
+    /// binding: a prune that finds the binding free sees it.
     #[tokio::test]
-    async fn a_question_asked_as_its_session_closes_is_cancelled() {
-        use pill_router_core::{MasterKey, RouterConfig, SubscriptionProvider, Vault};
+    async fn a_dropped_prompt_marks_its_session_used_before_it_frees_the_binding() {
         let dir = tempfile::tempdir().unwrap();
+        let router = router_in(dir.path());
+        let s = detached_session(room_for(3, 10));
+        // Its bind waits for an hour.
+        s.candidates.lock().push_back(Candidate {
+            account_id: "a1".into(),
+            provider: pill_router_core::SubscriptionProvider::ClaudeCode,
+            wait_ms: Some(3_600_000),
+            remaining_pct: 100.0,
+            hint_weight: 0.0,
+            reason: String::new(),
+        });
+        let s = Arc::new(s);
+        router.sessions.lock().insert(s.id.clone(), s.clone());
+        let mut prompt = Box::pin(router.prompt_session(&s, Vec::new()));
+        assert!(futures::poll!(prompt.as_mut()).is_pending());
+        assert!(s.binding.try_lock().is_err());
+        let started = *s.last_used.lock();
+        std::thread::sleep(Duration::from_millis(2));
+
+        let last_used = s.last_used.lock();
+        std::thread::scope(|scope| {
+            scope.spawn(move || drop(prompt));
+            for _ in 0..50 {
+                std::thread::sleep(Duration::from_millis(2));
+                assert!(s.binding.try_lock().is_err(), "freed, but not marked");
+            }
+            drop(last_used);
+        });
+        assert!(s.binding.try_lock().is_ok());
+        assert!(*s.last_used.lock() > started);
+    }
+
+    /// A router without accounts that keeps its files in `dir`.
+    fn router_in(dir: &std::path::Path) -> Arc<AcpRouter> {
+        use pill_router_core::{MasterKey, RouterConfig, Vault};
         let config = ConfigStore::new(RouterConfig::default(), None).unwrap();
         let db = Database::open_in_memory().unwrap();
         let harness = Arc::new(HarnessManager::new(
             config.clone(),
             db.clone(),
             Arc::new(Vault::new(MasterKey::generate())),
-            dir.path(),
+            dir,
         ));
         let pool = Arc::new(ModelPoolRouter::new(pill_router_core::system_clock()));
-        let router = AcpRouter::new(config, pool, db, harness);
+        AcpRouter::new(config, pool, db, harness)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_question_asked_as_its_session_closes_is_cancelled() {
+        use pill_router_core::SubscriptionProvider;
+        let dir = tempfile::tempdir().unwrap();
+        let router = router_in(dir.path());
         // Writes down what it is told.
         let said = dir.path().join("said");
         let args = [

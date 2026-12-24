@@ -14,7 +14,7 @@ use pill_router_core::{CallerIdentity, SubscriptionProvider};
 use serde_json::{Value, json};
 use std::ops::Range;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpSocket, TcpStream};
 use tokio::task::JoinHandle;
@@ -643,10 +643,83 @@ async fn a_question_whose_prompt_was_dropped_holds_its_session_like_any_idle_one
     assert!(turn.await.unwrap_err().is_cancelled());
     assert_eq!(e.router.pending_agent_requests(), 1);
     assert_eq!(e.router.prune_idle(Duration::from_secs(3600)), 0);
+    tokio::time::sleep(idle * 20).await;
     assert_eq!(e.router.prune_idle(idle), 1);
     assert_eq!(e.router.pending_agent_requests(), 0);
     wait_for_release(&e).await;
     wait_until("the cancelled outcome", || outcomes(&e) == ["cancelled"]).await;
+}
+
+/// The idle limit of the tests that prune as of a later time. They pass that
+/// time in, so nothing in them depends on how fast they run.
+const IDLE: Duration = Duration::from_secs(3600);
+
+/// A prompt of `k1` on `sid` that goes on until it is cancelled, for a while.
+async fn long_prompt(e: &Env, sid: &str) -> JoinHandle<Result<Value, RpcError>> {
+    mode(e, "hang", &[]);
+    let turn = detached_prompt(e, "k1", sid);
+    wait_until("the prompt", || {
+        home_lines(e, "mock-methods.log")
+            .iter()
+            .any(|m| m == "session/prompt")
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    turn
+}
+
+/// Its caller hangs up: the prompt's future is dropped.
+async fn hang_up(turn: JoinHandle<Result<Value, RpcError>>) {
+    turn.abort();
+    assert!(turn.await.unwrap_err().is_cancelled());
+}
+
+/// `sid`, left at `left` or a little later, is kept for `IDLE` from then on
+/// and not for longer.
+async fn assert_kept_for_the_idle_time(e: &Env, sid: &str, left: Instant) {
+    assert_eq!(e.router.prune_idle_at(left + IDLE, IDLE), 0);
+    assert!(e.router.has_session(sid));
+    let later = Instant::now() + IDLE + Duration::from_millis(1);
+    assert_eq!(e.router.prune_idle_at(later, IDLE), 1);
+    assert!(!e.router.has_session(sid));
+    wait_for_release(e).await;
+}
+
+#[tokio::test]
+async fn a_long_prompt_whose_client_vanished_keeps_its_session_for_the_idle_time() {
+    let e = env("strict_priority");
+    let (tx, rx) = e.router.client_channel();
+    let sid = open(&e, &caller("k1"), Some(&tx)).await;
+    let turn = long_prompt(&e, &sid).await;
+    let left = Instant::now();
+    hang_up(turn).await;
+    drop(rx);
+    assert_kept_for_the_idle_time(&e, &sid, left).await;
+}
+
+#[tokio::test]
+async fn a_long_prompt_of_a_client_that_never_listened_keeps_its_session_as_long() {
+    let e = env("strict_priority");
+    let sid = open(&e, &caller("k1"), None).await;
+    let turn = long_prompt(&e, &sid).await;
+    let left = Instant::now();
+    hang_up(turn).await;
+    assert_kept_for_the_idle_time(&e, &sid, left).await;
+}
+
+#[tokio::test]
+async fn a_client_that_listened_on_after_its_prompt_has_the_idle_time_to_come_back() {
+    let e = env("strict_priority");
+    let (tx, rx) = e.router.client_channel();
+    let sid = open(&e, &caller("k1"), Some(&tx)).await;
+    let turn = long_prompt(&e, &sid).await;
+    hang_up(turn).await;
+    // It listens for longer than the idle time.
+    assert_eq!(e.router.prune_idle_at(Instant::now() + IDLE * 2, IDLE), 0);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let left = Instant::now();
+    drop(rx);
+    assert_kept_for_the_idle_time(&e, &sid, left).await;
 }
 
 #[tokio::test]
