@@ -13,11 +13,14 @@ without the workspace's own crates. Packages: the non-dev entries of
 web/package-lock.json that ship code, plus the build tools in BUNDLED_HELPERS.
 
 Where a license offers a choice, Apache-2.0 is used if offered, then MIT, then
-the first one in TEXTS. The Apache-2.0 text is printed once, in the hand-written
-part. All other license, copyright and notice files are printed as the package
-ships them, except files that hold only an alternative that was not chosen.
+the first one offered that is in TEXTS. The Apache-2.0 text is printed once, in
+the hand-written part. All other license, copyright and notice files are printed
+as the package ships them, except files that hold only an alternative that was
+not chosen. A file named as third-party is always printed, and never counts as
+the package's own license text.
 
-An unknown license, a missing license text or a missing package is an error.
+An unknown license, a missing or unreadable license text or a missing package is
+an error.
 """
 
 import argparse
@@ -59,7 +62,9 @@ BUNDLED_HELPERS = {
 NOT_COMPILED = {("libsqlite3-sys", "sqlcipher/LICENSE")}  # only with its sqlcipher feature
 HAND_WRITTEN = {("tikv-jemalloc-sys", "jemalloc/COPYING")}  # must be in the hand-written part
 
-LICENSE_FILE = re.compile(r"(un)?licen[cs]e|copying|copyright|notice|authors|patents", re.I)
+# Both are searched for anywhere in a file's name.
+THIRD_PARTY = re.compile(r"(third|3rd)[-_. ]?part(y|ies)", re.I)
+LICENSE_FILE = re.compile(rf"licen[cs]|copying|copyright|notice|authors|patents|{THIRD_PARTY.pattern}", re.I)
 SOURCE_SUFFIXES = {".rs", ".c", ".h", ".js", ".mjs", ".cjs", ".ts", ".map"}
 CODE_SUFFIXES = {".js", ".mjs", ".cjs", ".jsx", ".css", ".wasm"}
 
@@ -234,13 +239,20 @@ def clean(text):
     return "\n".join(lines).strip("\n")
 
 
+def read(file, name, label):
+    try:
+        return clean(file.read_text(encoding="utf-8"))
+    except UnicodeDecodeError:
+        sys.exit(f"error: {label}: {name} is not UTF-8")
+
+
 def license_files(package, label):
     """Every license, copyright and notice file of a package: [(path in the package, text)]."""
     if package.get("helper"):
         found = []
         for name, first, last in package["helper"]:
             path = package["dir"] / name
-            text = clean(path.read_text(encoding="utf-8")) if path.is_file() else ""
+            text = read(path, name, label) if path.is_file() else ""
             start = text.find(first) if first else 0
             end = text.find(last, start) + len(last) if last else len(text)
             if not text or start < 0 or end < start + len(last or ""):
@@ -250,8 +262,9 @@ def license_files(package, label):
         return found
     found = []
     for file in files_in(package["dir"]):
-        if LICENSE_FILE.match(file.name) and file.suffix.lower() not in SOURCE_SUFFIXES:
-            found.append((file.relative_to(package["dir"]).as_posix(), clean(file.read_text(encoding="utf-8"))))
+        if LICENSE_FILE.search(file.name) and file.suffix.lower() not in SOURCE_SUFFIXES:
+            name = file.relative_to(package["dir"]).as_posix()
+            found.append((name, read(file, name, label)))
     return found
 
 
@@ -283,6 +296,9 @@ def texts_to_print(package, hand_written):
                 problem(label, f"{path} changed; update its text in the hand-written part")
             continue
         ids, nothing_else = recognize(text)
+        if THIRD_PARTY.search(Path(path).name):
+            printed.append((ids, path, text))
+            continue
         seen |= ids
         covered = {"Apache-2.0"}
         if "/" not in path:
@@ -323,7 +339,8 @@ def render(hand_written):
         "the portal, it contains only small helper functions.",
         table("Package", web),
         "## License texts",
-        "Where a license above offers a choice, this project uses Apache-2.0 if it is offered, and MIT otherwise. "
+        "Where a license above offers a choice, this project uses Apache-2.0 if it is offered, then MIT, then the "
+        "first one listed that `scripts/third-party-notices.py` knows. "
         "The [Apache License, Version 2.0](#apache-license-version-20) is printed once, above. The other license "
         "and notice files follow as the packages ship them; one that several packages share is printed once.",
     ]

@@ -779,7 +779,7 @@ The packages in the Web Portal, which every release binary embeds. Of `rolldown`
 
 ## License texts
 
-Where a license above offers a choice, this project uses Apache-2.0 if it is offered, and MIT otherwise. The [Apache License, Version 2.0](#apache-license-version-20) is printed once, above. The other license and notice files follow as the packages ship them; one that several packages share is printed once.
+Where a license above offers a choice, this project uses Apache-2.0 if it is offered, then MIT, then the first one listed that `scripts/third-party-notices.py` knows. The [Apache License, Version 2.0](#apache-license-version-20) is printed once, above. The other license and notice files follow as the packages ship them; one that several packages share is printed once.
 
 ### Apache-2.0, BSD-3-Clause
 
