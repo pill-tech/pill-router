@@ -543,7 +543,8 @@ pub fn bootstrap(
         scheduler: scheduler.clone(),
         clock: clock.clone(),
     }));
-    let auth = AuthState::new(config.clone(), db.clone(), vault.clone(), clock.clone())?;
+    let auth = AuthState::new(config.clone(), db.clone(), vault.clone(), clock.clone())
+        .context("reading the stored portal sign-outs")?;
     {
         let auth = auth.clone();
         proxy.set_subscription_gate(Arc::new(move || crate::guard::subscription_refusal(&auth)));

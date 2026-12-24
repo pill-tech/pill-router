@@ -575,3 +575,46 @@ async fn changing_the_password_ends_sessions_and_their_sign_outs() {
         200
     );
 }
+
+#[tokio::test]
+async fn login_tells_a_missing_password_from_one_it_cannot_read() {
+    use pill_router::auth::LOGIN_FAILURES_PER_IP;
+    let (h, _) = signed_in().await;
+    let db = &h.services.db;
+    let run = |sql: &str| db.with(|c| c.execute_batch(sql)).unwrap();
+    // Neither answer counts as a failed sign-in.
+    run("ALTER TABLE portal_auth RENAME TO away");
+    for _ in 0..=LOGIN_FAILURES_PER_IP {
+        let r = send(&h.app, login_req("portal-pass-123")).await;
+        assert_eq!(r.status, 500, "{}", r.text);
+        assert_eq!(r.body["error"]["type"], "internal_error");
+    }
+    run("ALTER TABLE away RENAME TO portal_auth");
+    assert_eq!(send(&h.app, login_req("portal-pass-123")).await.status, 200);
+    db.set_portal_password_hash(None).unwrap();
+    for _ in 0..=LOGIN_FAILURES_PER_IP {
+        let r = send(&h.app, login_req("portal-pass-123")).await;
+        assert_eq!(r.status, 400, "{}", r.text);
+        assert!(r.text.contains("no portal password is set"), "{}", r.text);
+    }
+}
+
+#[tokio::test]
+async fn a_start_that_cannot_read_the_sign_outs_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = pill_router_core::Database::open(dir.path()).unwrap();
+    db.with(|c| c.execute_batch("DROP TABLE portal_signed_out"))
+        .unwrap();
+    drop(db);
+    let mut cfg = pill_router_core::RouterConfig::default();
+    cfg.server.data_dir = dir.path().to_path_buf();
+    let Err(e) = pill_router::app::bootstrap(
+        pill_router_core::ConfigStore::new(cfg, None).unwrap(),
+        pill_router_core::system_clock(),
+        Some(pill_router_core::MasterKey::generate()),
+    ) else {
+        panic!("started without the stored sign-outs");
+    };
+    let text = format!("{e:#}");
+    assert!(text.contains("stored portal sign-outs"), "{text}");
+}

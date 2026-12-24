@@ -1,6 +1,6 @@
 import { Component, Suspense, lazy, useState, type ReactNode } from "react"
 import { Drawer, DrawerBackdrop, DrawerContent, DrawerTitle, DrawerTrigger } from "@ui-sdk/react/drawer"
-import { isDemo, post } from "../api/client"
+import { ApiError, errorMessage, isDemo, post } from "../api/client"
 import type { Account } from "../api/types"
 import { plural } from "../lib/format"
 import { isUnhealthy } from "../lib/health"
@@ -140,7 +140,10 @@ function Foot({
               await post("/api/auth/logout")
               onSignedOut()
             } catch (e) {
-              notifyError(e)
+              // The router's own 500: the session is over, but the sign-out could not be saved.
+              // Anything else (no network, a refusal, a proxy in front) leaves this tab signed in.
+              if (e instanceof ApiError && e.status === 500 && e.kind === "internal_error") onSignedOut(errorMessage(e))
+              else notifyError(e)
             }
           }}
         >

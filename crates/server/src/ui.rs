@@ -207,6 +207,49 @@ mod tests {
         assert!(plain.contains("script-src 'self'; style-src 'self'; "));
     }
 
+    /// Counts and hashes the inline blocks its own way (backwards from each
+    /// closing tag), so a page edit [`inline_sources`] misreads fails here.
+    #[test]
+    fn every_inline_block_of_the_embedded_pages_is_in_their_policy() {
+        let mut pages = vec![("fallback.html".to_string(), FALLBACK_HTML.as_bytes().into())];
+        for name in Dist::iter().filter(|n| n.ends_with(".html")) {
+            pages.push((name.to_string(), Dist::get(&name).unwrap().data));
+        }
+        for (name, bytes) in pages {
+            let r = respond(&name, bytes.clone());
+            let page = String::from_utf8(bytes.into_owned()).unwrap();
+            let lower = page.to_ascii_lowercase();
+            let mut found = 0;
+            for (tag, directive) in [("script", "script-src "), ("style", "style-src ")] {
+                let sources = policy(&r)
+                    .split("; ")
+                    .find(|d| d.starts_with(directive))
+                    .unwrap();
+                let mut inline = 0;
+                for (close, _) in lower.match_indices(&format!("</{tag}")) {
+                    let open = lower[..close].rfind(&format!("<{tag}")).unwrap();
+                    let end = open + lower[open..close].find('>').unwrap();
+                    let attrs = &lower[open..end];
+                    // An odd quote: the `>` found was inside an attribute.
+                    assert_eq!(attrs.matches('"').count() % 2, 0, "{name}: {attrs}");
+                    if attrs.split_whitespace().any(|a| a.starts_with("src=")) {
+                        continue;
+                    }
+                    inline += 1;
+                    let digest = Sha256::digest(&page.as_bytes()[end + 1..close]);
+                    let hash = base64::engine::general_purpose::STANDARD.encode(digest);
+                    assert!(
+                        sources.contains(&format!("'sha256-{hash}'")),
+                        "{name}: {attrs}"
+                    );
+                }
+                assert_eq!(sources.matches("'sha256-").count(), inline, "{name}: {tag}");
+                found += inline;
+            }
+            assert!(found > 0, "{name}: no inline block found");
+        }
+    }
+
     #[test]
     fn only_pages_carry_the_page_policy() {
         assert!(policy(&served("index.html")).starts_with("default-src 'self'"));

@@ -195,7 +195,9 @@ impl AuthState {
         clock: SharedClock,
     ) -> CoreResult<Self> {
         let now = clock.now();
-        db.prune_portal_signed_out(now)?;
+        if let Err(e) = db.prune_portal_signed_out(now) {
+            tracing::warn!(error = %e, "expired portal sign-outs could not be pruned");
+        }
         let mut signed_out = SignedOut::default();
         signed_out.load(&db, now)?;
         Ok(Self {
@@ -318,13 +320,15 @@ impl AuthState {
         let Ok(Some(session)) = self.read_session(token) else {
             return false;
         };
+        // Before the epoch is read: ending every session clears the sign-outs,
+        // so an epoch read earlier could be checked against an emptied set.
+        let mut signed_out = self.inner.signed_out.lock();
         let Ok(state) = self.db.portal_session_state() else {
             return false;
         };
         if state.epoch != session.epoch {
             return false;
         }
-        let mut signed_out = self.inner.signed_out.lock();
         // Another process stored a sign-out since (a hot swap's old process
         // answers its open connections until it exits).
         if state.signed_out_rev > signed_out.rev
@@ -342,12 +346,12 @@ impl AuthState {
         let Some(session) = self.read_session(token)? else {
             return Ok(());
         };
+        let mut signed_out = self.inner.signed_out.lock();
         let state = self.db.portal_session_state();
         if state.as_ref().is_ok_and(|s| s.epoch != session.epoch) {
             return Ok(());
         }
         let now = self.clock.now();
-        let mut signed_out = self.inner.signed_out.lock();
         signed_out.prune(now);
         let new = signed_out
             .ids
@@ -934,6 +938,48 @@ mod tests {
         assert!(s.revoke_session(&c).is_err());
         rename("away", "portal_auth");
         assert!(!s.verify_session(&c));
+    }
+
+    #[test]
+    fn a_signed_out_session_stays_out_while_every_session_is_being_ended() {
+        let s = state();
+        let (tok, _) = s.issue_session().unwrap();
+        s.revoke_session(&tok).unwrap();
+        // What `end_sessions` does, with a check arriving in the middle.
+        let mut signed_out = s.inner.signed_out.lock();
+        let check = {
+            let (s, tok) = (s.clone(), tok.clone());
+            std::thread::spawn(move || s.verify_session(&tok))
+        };
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        s.db.bump_portal_session_epoch().unwrap();
+        signed_out.ids.clear();
+        drop(signed_out);
+        assert!(!check.join().unwrap());
+    }
+
+    #[test]
+    fn a_start_needs_the_stored_sign_outs_but_not_the_prune() {
+        let s = state();
+        let (tok, _) = s.issue_session().unwrap();
+        s.revoke_session(&tok).unwrap();
+        s.db.with(|c| c.pragma_update(None, "query_only", 1))
+            .unwrap();
+        assert!(s.db.prune_portal_signed_out(Utc::now()).is_err());
+        assert!(!reopened(&s).verify_session(&tok));
+        s.db.with(|c| c.pragma_update(None, "query_only", 0))
+            .unwrap();
+        s.db.with(|c| c.execute_batch("DROP TABLE portal_signed_out"))
+            .unwrap();
+        assert!(
+            AuthState::new(
+                s.config.clone(),
+                s.db.clone(),
+                s.vault.clone(),
+                s.clock.clone()
+            )
+            .is_err()
+        );
     }
 
     #[test]

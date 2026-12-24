@@ -623,11 +623,13 @@ async fn login(
     let epoch = s.auth.db.portal_session_epoch();
     let hash = match s.auth.db.portal_password_hash() {
         Ok(Some(h)) => h,
-        _ => {
+        // No password was checked, so the attempt is no failure either way.
+        missing => {
             s.auth.login_succeeded(attempt);
-            return err(ControlError::Invalid(
-                crate::portal_bootstrap::NO_PASSWORD_HINT.into(),
-            ));
+            return err(match missing {
+                Ok(_) => ControlError::Invalid(crate::portal_bootstrap::NO_PASSWORD_HINT.into()),
+                Err(_) => ControlError::Internal("could not read the portal password".into()),
+            });
         }
     };
     let checked = s
@@ -673,7 +675,7 @@ async fn logout(State(s): State<AdminState>, headers: HeaderMap) -> Response {
         Err(e) => {
             tracing::warn!(error = %e, "a portal sign-out could not be stored");
             err(ControlError::Internal(
-                "signed out for now, but this could not be saved; use \"Sign out everywhere\" after signing in again"
+                "Signed out for now, but this could not be saved. Sign in again and use \"Sign out everywhere\"."
                     .into(),
             ))
         }
