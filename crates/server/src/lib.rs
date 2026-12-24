@@ -4,6 +4,8 @@
 pub mod accounts_cli;
 pub mod acp_backend;
 pub mod admin;
+#[cfg(target_os = "linux")]
+mod alloc;
 pub mod app;
 pub mod auth;
 pub mod doctor;

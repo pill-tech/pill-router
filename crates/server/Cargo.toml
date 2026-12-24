@@ -51,6 +51,9 @@ uuid.workspace = true
 zeroize.workspace = true
 listenfd.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+tikv-jemallocator.workspace = true
+
 [target.'cfg(unix)'.dependencies]
 command-fds.workspace = true
 rustix = { workspace = true, features = ["stdio", "net", "pipe"] }

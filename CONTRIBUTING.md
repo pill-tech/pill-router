@@ -14,7 +14,7 @@ Contributions, bug reports, and protocol/planner improvements are welcome. For l
 
 ## Development
 
-Requirements: Rust stable (`rust-toolchain.toml`) and Node.js 22+.
+Requirements: Rust stable (`rust-toolchain.toml`), a C compiler, `make` on Linux (it builds the jemalloc allocator), and Node.js 22+.
 
 ```bash
 cargo fmt --all -- --check
@@ -28,3 +28,5 @@ npm ci
 npm run typecheck
 npm run build
 ```
+
+`scripts/memory-soak.py target/release/pill-router` (Linux) loads a release build with synthetic traffic and prints what memory it keeps once idle. Run it when changing the allocator, a cache, or how request bodies are held.

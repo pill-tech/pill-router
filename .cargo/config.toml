@@ -1,0 +1,6 @@
+# jemalloc (the allocator on Linux, `crates/server/src/alloc.rs`) is built for
+# one page size and refuses to run on a kernel with larger pages. 64 KiB covers
+# every ARM64 Linux kernel (4K, 16K and 64K pages), whatever machine builds it.
+[env]
+AARCH64_UNKNOWN_LINUX_GNU_JEMALLOC_SYS_WITH_LG_PAGE = "16"
+AARCH64_UNKNOWN_LINUX_MUSL_JEMALLOC_SYS_WITH_LG_PAGE = "16"

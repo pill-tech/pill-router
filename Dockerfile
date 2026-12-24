@@ -17,6 +17,8 @@ RUN npm run build && test -s dist/index.html
 FROM rust:${RUST_VERSION}-bookworm AS rust-builder
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
+# Build settings the binary depends on (ARM64 page size).
+COPY .cargo ./.cargo
 COPY crates ./crates
 COPY --from=web-builder /src/web/dist ./web/dist
 RUN rustc --version && cargo build --release --locked --bin pill-router \
