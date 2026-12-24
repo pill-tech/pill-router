@@ -36,7 +36,7 @@ use crate::calibration::{
     repeats_in_active_segment,
 };
 use crate::executor::{
-    LedgerHolds, RecentSpend, RedemptionExecutor, ledger_holds, only_earlier_try_counts,
+    LedgerHolds, RecentSpend, RedemptionExecutor, Tried, ledger_holds, only_earlier_try_counts,
 };
 use crate::jit::{FULL_READING_WAIT_SECS, RECHECK_FLOOR_SECS, UNCLEAR_HOLD_MAX_SECS};
 use crate::optimizer::plan;
@@ -352,7 +352,7 @@ fn clock_offset(now: DateTime<Utc>) -> Duration {
 pub struct ResetEnded {
     pub account_id: String,
     /// When the attempt ended (wall clock). The same time again is the same
-    /// reset: a grant already redeemed was picked once more, nothing sent.
+    /// reset, told once more to a new listener.
     pub at: DateTime<Utc>,
 }
 
@@ -705,7 +705,7 @@ impl AutoConsumeScheduler {
         trigger: &str,
         pass_now: Option<DateTime<Utc>>,
     ) -> CoreResult<RedemptionRecord> {
-        let _trying = Trying::new(&self.holds, &account.id);
+        let trying = Trying::new(&self.holds, &account.id);
         // Once the call is sent: the hold there was before it, if any.
         let before: Mutex<Option<Option<Hold>>> = Mutex::new(None);
         let sending = |r: &RedemptionRecord| {
@@ -715,11 +715,34 @@ impl AutoConsumeScheduler {
         };
         // On an error after the call was sent nobody knows how it ended: the
         // hold stays as it is.
-        let r = self
+        let Tried {
+            record: r,
+            unclear_aside,
+        } = self
             .executor
             .redeem_noting(account, grant, trigger, &sending)
             .await?;
-        self.hold_after(&r, pass_now, before.into_inner());
+        let Some(before) = before.into_inner() else {
+            // Nothing was sent, so this try holds nothing by itself. What the
+            // ledger has that this process does not know counts as ever: a
+            // reset the provider says was used, or another process's try.
+            drop(trying);
+            self.take_in(self.offset());
+            return Ok(r);
+        };
+        if unclear_aside {
+            // The row says nothing of this try, so only this hold does. It
+            // keeps the attempts of the one put on when it was sent.
+            let now = Utc::now() + self.offset();
+            let at = pass_now.map_or(now, |pass| now.max(pass));
+            let hold = Hold {
+                unclear: true,
+                ..Hold::ended(&r, at)
+            };
+            self.holds.lock().put(&account.id, hold);
+        } else {
+            self.hold_after(&r, pass_now, before);
+        }
         Ok(r)
     }
 
@@ -904,19 +927,19 @@ impl AutoConsumeScheduler {
     /// upstream: the hold from `before` the call is back, if there was one.
     /// So it is after one that changed nothing; when another process is still
     /// trying the same reset, the account is then held for that try. Announces
-    /// the others ([`Self::resets`]), which never waits for a listener.
-    /// `before` is `None` when nothing was sent.
+    /// the others ([`Self::resets`]), which never waits for a listener. Only
+    /// for one that was sent.
     fn hold_after(
         &self,
         r: &RedemptionRecord,
         pass_now: Option<DateTime<Utc>>,
-        before: Option<Option<Hold>>,
+        before: Option<Hold>,
     ) {
         let mut holds = self.holds.lock();
         let account = r.account_id.as_str();
         let still_out = r.status == RedemptionStatus::InFlight;
         if still_out || r.status == RedemptionStatus::Rejected || only_earlier_try_counts(r) {
-            match before.flatten() {
+            match before {
                 Some(h) => holds.by_account.insert(account.to_string(), h),
                 None => holds.by_account.remove(account),
             };
@@ -929,10 +952,8 @@ impl AutoConsumeScheduler {
         let ended = r.updated_at + self.offset();
         let at = pass_now.map_or(ended, |now| ended.max(now));
         holds.put(account, Hold::ended(r, at));
-        if before.is_some() {
-            // News whatever its time says: the clock may have been set back.
-            holds.known.remove(account);
-        }
+        // News whatever its time says: the clock may have been set back.
+        holds.known.remove(account);
         holds.learn(account, &r.request_id, r.updated_at);
         self.announce(&mut holds, account, &r.request_id, r.updated_at);
     }

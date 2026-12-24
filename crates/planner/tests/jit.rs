@@ -940,6 +940,23 @@ async fn m3_a_restart_remembers_the_last_automatic_reset() {
     assert_eq!(mock.calls(), vec![gid("b")]);
 }
 
+/// The input still lists the reset that was used: nothing is sent, and it is
+/// no new reset to wait for.
+#[tokio::test]
+async fn a_used_reset_picked_again_starts_no_hold() {
+    let i = all_blocked();
+    let (sched, mock, _) = scheduler(i.clone());
+    let run = sched.run_once(now()).await.unwrap();
+    assert_eq!(run.redemptions[0].grant_id, gid("a"));
+    let t = now() + Duration::seconds(jit::RECHECK_FLOOR_SECS + 1);
+    let run = sched.run_once(t).await.unwrap();
+    assert_eq!(run.redemptions[0].grant_id, gid("a"));
+    assert_eq!(mock.calls(), vec![gid("a")], "sent once");
+    let mut view = i;
+    sched.apply_holds(&mut view, t + Duration::seconds(1));
+    assert!(view.awaiting_recheck.is_empty());
+}
+
 // ---------------------------------------------------------------- an unclear answer (P2-A)
 
 /// Every account's quota freshly polled at `t`.
