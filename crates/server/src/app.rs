@@ -647,7 +647,26 @@ pub fn build_router(s: &Services) -> Router {
         .merge(portal)
         .fallback(ui::static_handler)
         .layer(from_fn_with_state(s.auth.clone(), guard::browser_guard))
-        .layer(tower_http::trace::TraceLayer::new_for_http())
+        .layer(tower_http::trace::TraceLayer::new_for_http().make_span_with(request_span))
+}
+
+/// The span `tower_http`'s own trace layer opens for a request (name, level,
+/// target and fields alike), without the id of a sound file: while the API is
+/// open, that id alone protects the clip.
+pub fn request_span(req: &axum::extract::Request) -> tracing::Span {
+    let path = pill_router_proxy::sound::FILES_PATH;
+    let uri = if req.uri().path().starts_with(path) {
+        format!("{path}[redacted]")
+    } else {
+        req.uri().to_string()
+    };
+    tracing::debug_span!(
+        target: "tower_http::trace::make_span",
+        "request",
+        method = %req.method(),
+        uri = %uri,
+        version = ?req.version(),
+    )
 }
 
 /// Body limit for `/api/*` and `/mcp` (control plane stays tight; the data

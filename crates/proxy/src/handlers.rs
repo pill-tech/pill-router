@@ -36,6 +36,7 @@ pub fn router(state: ProxyState) -> Router {
         .route("/v1/images/generations", post(images))
         .route("/v1/models", get(models))
         .route("/v1/capabilities", get(capabilities))
+        .merge(crate::sound::routes(limit))
         .layer(axum::extract::DefaultBodyLimit::max(limit))
         .with_state(state)
 }

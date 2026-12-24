@@ -15,7 +15,7 @@ use super::lock::{
 use super::org::OrgBoard;
 use super::priority::PriorityBoard;
 use super::session::{AffinityTable, SessionKey};
-use super::{RoutingStrategy, TierTarget};
+use super::{ModelRoute, RouteTier, RoutingStrategy, TierTarget};
 use crate::account_health::{HealthBoard, account_of_key};
 use crate::catalog::{ModelCatalog, ResolvedRoute, RouteSource, lists_model};
 use crate::clock::SharedClock;
@@ -956,9 +956,71 @@ impl ModelPoolRouter {
         session: Option<&SessionKey>,
         readonly: bool,
     ) -> Result<RoutePlan, RouteError> {
-        let ResolvedRoute { route, source } = self
+        let resolved = self
             .resolve_route(cfg, model)
             .ok_or_else(|| RouteError::UnknownModel(model.to_string()))?;
+        self.plan_resolved(cfg, resolved, session, readonly)
+    }
+
+    /// The `accounts` of `provider` that can serve now, in the order a model
+    /// route over them would try them (health, routing priority, quota,
+    /// planner hints), for a feature no model route covers. `label` stands in
+    /// for the model name. Read-only, as [`ModelPoolRouter::plan_readonly`];
+    /// empty when none can serve.
+    pub fn plan_accounts(
+        &self,
+        cfg: &RouterConfig,
+        label: &str,
+        provider: SubscriptionProvider,
+        accounts: Vec<String>,
+    ) -> Vec<String> {
+        // An empty list would mean every account of the provider.
+        if accounts.is_empty() {
+            return Vec::new();
+        }
+        let resolved = ResolvedRoute {
+            route: ModelRoute {
+                model: label.to_string(),
+                aliases: Vec::new(),
+                image_generation: false,
+                efforts: Vec::new(),
+                default_effort: None,
+                speeds: Vec::new(),
+                default_speed: None,
+                input_modalities: None,
+                tiers: vec![RouteTier {
+                    name: None,
+                    strategy: RoutingStrategy::OptimalDefault,
+                    target: TierTarget::SubscriptionPool {
+                        provider,
+                        accounts,
+                        harness_model: None,
+                    },
+                }],
+            },
+            source: RouteSource::Explicit,
+        };
+        let Ok(plan) = self.plan_resolved(cfg, resolved, None, true) else {
+            return Vec::new();
+        };
+        plan.tiers
+            .into_iter()
+            .flat_map(|t| match t.kind {
+                PlannedTierKind::Subscription { candidates, .. } => candidates,
+                PlannedTierKind::Api { .. } => Vec::new(),
+            })
+            .map(|c| c.account_id)
+            .collect()
+    }
+
+    fn plan_resolved(
+        &self,
+        cfg: &RouterConfig,
+        resolved: ResolvedRoute,
+        session: Option<&SessionKey>,
+        readonly: bool,
+    ) -> Result<RoutePlan, RouteError> {
+        let ResolvedRoute { route, source } = resolved;
         let route = &route;
         let canonical = route.model.clone();
         let now = self.clock.now();
@@ -1850,6 +1912,32 @@ mod tests {
         let plan = r.plan(&cfg(), "opus", None).unwrap();
         assert_eq!(plan.model, "claude-opus-5-5");
         assert_eq!(plan.chain(), vec!["acct:b", "acct:c", "acct:a", "api:api"]);
+    }
+
+    #[test]
+    fn plan_accounts_orders_a_pool_without_a_model_route() {
+        let (r, _) = router();
+        let c = cfg();
+        let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let cc = SubscriptionProvider::ClaudeCode;
+        // The order a model route over the same accounts would use.
+        assert_eq!(
+            r.plan_accounts(&c, "a-feature", cc, ids(&["a", "b", "c"])),
+            ids(&["b", "c", "a"])
+        );
+        // Only the accounts named; none named is none, never the whole pool.
+        assert_eq!(
+            r.plan_accounts(&c, "a-feature", cc, ids(&["a", "b"])),
+            ids(&["b", "a"])
+        );
+        assert!(r.plan_accounts(&c, "a-feature", cc, Vec::new()).is_empty());
+        // A resting or locked account is left out.
+        r.priorities().set("b", RoutingPriority::Rest);
+        r.observe_rejection("acct:c", LockKind::Hard, None, None, "limit");
+        assert_eq!(
+            r.plan_accounts(&c, "a-feature", cc, ids(&["a", "b", "c"])),
+            ids(&["a"])
+        );
     }
 
     #[test]

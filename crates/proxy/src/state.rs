@@ -581,6 +581,8 @@ pub struct ProxyInner {
     pub cache_prefixes: crate::diagnostics::CachePrefixTracker,
     /// Recent served replies' cache diagnostics, for message id lookups.
     pub cache_diag_ring: crate::cache_diag::CacheDiagRing,
+    /// Sound renders and the stock voice list (in memory only).
+    pub sound: crate::sound::Sound,
     /// Serializes [`ProxyState::lock_account`]'s (and the HTTP OAuth
     /// rate-limit path's) read, lock and re-read, so concurrent failures on
     /// one account report its lock once; holds each account key's last
@@ -696,6 +698,7 @@ impl ProxyState {
             effort_clamp_memo: EffortClampMemo::default(),
             cache_prefixes: Default::default(),
             cache_diag_ring: Default::default(),
+            sound: Default::default(),
             lock_reports: parking_lot::Mutex::new(HashMap::new()),
             switch_spells: SpillThrottle::new(),
             refresher: parking_lot::RwLock::new(d.refresher),
