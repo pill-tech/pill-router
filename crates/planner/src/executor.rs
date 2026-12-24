@@ -25,7 +25,7 @@ use pill_router_core::events::{
 };
 use pill_router_core::grants::{
     BankedGrant, GrantRedeemer, GrantStateProbe, NOT_SENT_PREFIX, REDEEM_CALL_MAX, RedeemOutcome,
-    ResetPolicyConfig, not_sent_detail,
+    ResetPolicyConfig, SIGN_IN_NEEDED_PREFIX, not_sent_detail,
 };
 use pill_router_core::provider::SubscriptionProvider;
 use pill_router_core::routing::PriorityBoard;
@@ -269,6 +269,17 @@ impl RedemptionExecutor {
             .unwrap_or_else(|_| RedeemOutcome::Ambiguous {
                 reason: format!("no answer within {}s", REDEEM_CALL_MAX.as_secs()),
             });
+        // Neither says anything about an earlier try under the request id that
+        // may have gone through: the row keeps waiting for that one's answer.
+        // Without one the row is settled, and the next try takes a new id.
+        let judged_nothing = |ended, reason: String| match earlier {
+            Some(earlier) => (
+                RedemptionStatus::Ambiguous,
+                ResetOutcome::Ambiguous,
+                earlier.note(&reason),
+            ),
+            None => (RedemptionStatus::Rejected, ended, reason),
+        };
         let (status, ended, detail) = match outcome {
             RedeemOutcome::Redeemed { detail } => {
                 (RedemptionStatus::Redeemed, ResetOutcome::Confirmed, detail)
@@ -279,20 +290,13 @@ impl RedemptionExecutor {
             RedeemOutcome::Ambiguous { reason } => {
                 (RedemptionStatus::Ambiguous, ResetOutcome::Ambiguous, reason)
             }
-            // The request id matters only to an earlier try under it that may
-            // have gone through: without one, the next try may take a new id.
-            // The marker is what later tells it from a refusal
-            // ([`never_sent`]), so it is there whatever the redeemer wrote.
+            RedeemOutcome::Refused { reason } => judged_nothing(ResetOutcome::Rejected, reason),
+            // The marker is what later tells it from a refusal ([`Unsent`]),
+            // so it is there whatever the redeemer wrote.
             RedeemOutcome::NotSent { reason } => {
                 let reason = not_sent_detail(reason);
-                match earlier {
-                    Some(earlier) => (
-                        RedemptionStatus::Ambiguous,
-                        ResetOutcome::Ambiguous,
-                        earlier.note(&reason),
-                    ),
-                    None => (RedemptionStatus::Rejected, ResetOutcome::NotSent, reason),
-                }
+                let sign_in_needed = Unsent::read(&reason).is_some_and(|u| u.sign_in_needed);
+                judged_nothing(ResetOutcome::NotSent { sign_in_needed }, reason)
             }
         };
         self.db
@@ -325,6 +329,20 @@ impl RedemptionExecutor {
             account.label.trim()
         };
         let automatic = trigger == "auto";
+        let mut detail = serde_json::json!({
+            "grant_id": grant.id,
+            "request_id": request_id,
+            "outcome": outcome.as_str(),
+            "trigger": trigger,
+            "automatic": automatic,
+            "reconciled": reconciled,
+        });
+        if let ResetOutcome::NotSent {
+            sign_in_needed: true,
+        } = outcome
+        {
+            detail["sign_in_needed"] = true.into();
+        }
         pill_router_core::events::record(
             &self.db,
             NewActivityEvent::new(
@@ -334,14 +352,7 @@ impl RedemptionExecutor {
             )
             .provider(grant.provider.as_str())
             .account(&account.id)
-            .detail(serde_json::json!({
-                "grant_id": grant.id,
-                "request_id": request_id,
-                "outcome": outcome.as_str(),
-                "trigger": trigger,
-                "automatic": automatic,
-                "reconciled": reconciled,
-            })),
+            .detail(detail),
         );
     }
 
@@ -444,9 +455,10 @@ impl RedemptionExecutor {
 }
 
 /// The last try under a request id that may have gone through, kept with an
-/// `ambiguous` row whose later tries sent nothing: those changed nothing, so
-/// what the row holds back still counts from this one. It is noted at the
-/// start of the row's detail, which an older version reads as any other text.
+/// `ambiguous` row whose later tries sent nothing or were turned away
+/// ([`RedeemOutcome::Refused`]): those changed nothing, so what the row holds
+/// back still counts from this one. It is noted at the start of the row's
+/// detail, which an older version reads as any other text.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct EarlierTry {
     /// When it ended, or only started when it is `open`.
@@ -469,8 +481,13 @@ impl EarlierTry {
         }
     }
 
-    /// The one noted with `r` when its last try sent nothing.
+    /// The one noted with `r` when its last try changed nothing.
     fn noted(r: &RedemptionRecord) -> Option<Self> {
+        Self::split(r).map(|(earlier, _)| earlier)
+    }
+
+    /// The one noted with `r`, and what its last try ended as.
+    fn split(r: &RedemptionRecord) -> Option<(Self, &str)> {
         if r.status != RedemptionStatus::Ambiguous {
             return None;
         }
@@ -478,12 +495,12 @@ impl EarlierTry {
             Some(rest) => (false, rest),
             None => (true, r.detail.strip_prefix(EARLIER_STARTED)?),
         };
-        let (at, _) = rest.split_once(']')?;
+        let (at, last) = rest.split_once("] ")?;
         let at = DateTime::parse_from_rfc3339(at).ok()?.with_timezone(&Utc);
-        Some(Self { at, open })
+        Some((Self { at, open }, last))
     }
 
-    /// The detail of a row whose last try sent nothing because of `reason`.
+    /// The detail of a row whose last try changed nothing because of `reason`.
     fn note(&self, reason: &str) -> String {
         let prefix = if self.open {
             EARLIER_STARTED
@@ -494,34 +511,61 @@ impl EarlierTry {
     }
 }
 
-/// Whether the last try of `r` sent nothing while an earlier one may have
+/// Whether the last try of `r` changed nothing while an earlier one may have
 /// gone through: that one's hold stands as it was.
 pub(crate) fn only_earlier_try_counts(r: &RedemptionRecord) -> bool {
     EarlierTry::noted(r).is_some()
 }
 
-/// Whether `r` was never sent, so the provider had no say in how it ended.
-fn never_sent(r: &RedemptionRecord) -> bool {
-    r.status == RedemptionStatus::Rejected && r.detail.starts_with(NOT_SENT_PREFIX)
+/// A last try that sent nothing, or was not taken for want of a valid
+/// sign-in: the provider never judged the reset.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Unsent {
+    /// The account needed to be signed in again.
+    sign_in_needed: bool,
+}
+
+impl Unsent {
+    /// The last try of `r`, if it was one.
+    fn of(r: &RedemptionRecord) -> Option<Self> {
+        match r.status {
+            RedemptionStatus::Rejected => Self::read(&r.detail),
+            RedemptionStatus::Ambiguous => Self::read(EarlierTry::split(r)?.1),
+            _ => None,
+        }
+    }
+
+    /// Read from what a try ended as ([`not_sent_detail`]).
+    fn read(ended: &str) -> Option<Self> {
+        let why = ended.strip_prefix(NOT_SENT_PREFIX)?;
+        Some(Self {
+            sign_in_needed: why.starts_with(SIGN_IN_NEEDED_PREFIX),
+        })
+    }
 }
 
 /// What a ledger row says about its last try beyond its status, for the
 /// views: they never have to read the detail themselves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct LastTry {
-    /// The last try sent nothing.
+    /// The last try sent nothing (or the provider did not take the account's
+    /// sign-in). False when the provider turned it away otherwise.
     pub not_sent: bool,
-    /// Then the try before it that may have gone through, if there was one:
-    /// when it ended, or started when nobody recorded its end.
+    /// Then because the account needed to be signed in again.
+    pub sign_in_needed: bool,
+    /// When the last try changed nothing, sent or not: the try before it that
+    /// may have gone through, if there was one. When it ended, or started when
+    /// nobody recorded its end.
     pub earlier_try_at: Option<DateTime<Utc>>,
 }
 
 impl LastTry {
     pub fn of(r: &RedemptionRecord) -> Self {
-        let earlier_try_at = EarlierTry::noted(r).map(|e| e.at);
+        let unsent = Unsent::of(r);
         Self {
-            not_sent: earlier_try_at.is_some() || never_sent(r),
-            earlier_try_at,
+            not_sent: unsent.is_some(),
+            sign_in_needed: unsent.is_some_and(|u| u.sign_in_needed),
+            earlier_try_at: EarlierTry::noted(r).map(|e| e.at),
         }
     }
 }
@@ -538,7 +582,7 @@ pub struct RecentSpend {
     pub request_id: String,
     /// How often it was sent, this time included.
     pub attempts: i64,
-    /// The row's last change, as the ledger has it. Tries that sent nothing
+    /// The row's last change, as the ledger has it. Tries that changed nothing
     /// after one that may have gone through are left out.
     pub updated_at: DateTime<Utc>,
     /// When the attempt ended (wall clock).
@@ -590,15 +634,15 @@ pub fn ledger_holds(db: &Database) -> CoreResult<LedgerHolds> {
         if (ambiguous || r.status == RedemptionStatus::Rejected) && a < refused_window {
             out.refused
                 .entry(r.grant_id.clone())
-                .or_insert(if ambiguous {
-                    Refusal::Unclear
-                } else if never_sent(&r) {
-                    Refusal::NotSent
-                } else {
-                    Refusal::Rejected
+                .or_insert(match Unsent::of(&r) {
+                    _ if ambiguous => Refusal::Unclear,
+                    None => Refusal::Rejected,
+                    Some(u) if u.sign_in_needed => Refusal::SignInNeeded,
+                    Some(_) => Refusal::NotSent,
                 });
         }
-        // What it holds back counts from the last try that sent anything.
+        // What it holds back counts from the last try that may have gone
+        // through.
         let earlier = EarlierTry::noted(&r);
         let changed = earlier.map_or(r.updated_at, |e| e.at);
         let open = open || earlier.is_some_and(|e| e.open);
@@ -669,21 +713,38 @@ mod tests {
             created_at: Utc::now(),
             updated_at: Utc::now(),
         };
-        let unsent = LastTry {
-            not_sent: true,
-            earlier_try_at: None,
-        };
-        let r = row(RedemptionStatus::Rejected, "not sent: no token");
-        assert_eq!(LastTry::of(&r), unsent);
-        // The second is how a try during a cooldown was stored before it was
-        // marked: it reads as it always did.
+        for (detail, sign_in_needed) in [
+            ("not sent: no token", false),
+            ("not sent: sign-in needed: no token", true),
+            ("not sent: x: sign-in needed: y", false),
+        ] {
+            let r = row(RedemptionStatus::Rejected, detail);
+            let want = LastTry {
+                not_sent: true,
+                sign_in_needed,
+                earlier_try_at: None,
+            };
+            assert_eq!(LastTry::of(&r), want, "{detail}");
+        }
+        // The second to fourth are how a try during a cooldown and a refused
+        // sign-in were stored before they were marked: they read as they
+        // always did.
         for (status, detail) in [
             (RedemptionStatus::Rejected, "no_credit"),
             (
                 RedemptionStatus::Rejected,
                 "redeem endpoint unavailable; cooling down for 9s",
             ),
+            (
+                RedemptionStatus::Rejected,
+                "credential rejected (HTTP 401/403)",
+            ),
+            (
+                RedemptionStatus::Rejected,
+                "needs_signin: account `a`: refresh rejected (HTTP 400): invalid_grant",
+            ),
             (RedemptionStatus::Rejected, "HTTP 400: not sent: x"),
+            (RedemptionStatus::Rejected, "sign-in needed: x"),
             (RedemptionStatus::Ambiguous, "not sent: no token"),
             (RedemptionStatus::Redeemed, "not sent: no token"),
         ] {
@@ -715,9 +776,23 @@ mod tests {
                 &earlier.note("not sent: [x] y"),
             );
             assert_eq!(EarlierTry::noted(&r), Some(earlier));
-            // Another try that sends nothing goes on from the same one.
+            // Another try that changes nothing goes on from the same one.
             assert_eq!(EarlierTry::of(&r), Some(earlier));
             assert!(r.detail.ends_with("] not sent: [x] y"), "{}", r.detail);
+            // What the last try did is read behind the note.
+            for (last, not_sent, sign_in_needed) in [
+                ("not sent: [x] y", true, false),
+                ("not sent: sign-in needed: y", true, true),
+                ("HTTP 404: not sent: y", false, false),
+            ] {
+                let r = row(RedemptionStatus::Ambiguous, &earlier.note(last));
+                let want = LastTry {
+                    not_sent,
+                    sign_in_needed,
+                    earlier_try_at: Some(at),
+                };
+                assert_eq!(LastTry::of(&r), want, "{last}");
+            }
             // Only while the row still waits for an answer.
             let r = row(RedemptionStatus::Rejected, &r.detail);
             assert_eq!((EarlierTry::noted(&r), EarlierTry::of(&r)), (None, None));

@@ -11,7 +11,7 @@ use std::sync::Arc;
 use pill_router_core::config::AccountConfig;
 use pill_router_core::grants::{
     BankedGrant, ConsumeMode, EffectiveConsume, GRANT_CHECK_MAX, GrantClears, GrantRedeemer,
-    GrantScope, GrantStateProbe, REDEEM_CALL_MAX, RedeemOutcome,
+    GrantScope, GrantStateProbe, REDEEM_CALL_MAX, RedeemOutcome, sign_in_needed_detail,
 };
 use pill_router_core::provider::SubscriptionProvider;
 use pill_router_core::quota::{AccountQuota, BucketKey, BucketKind, QuotaBucket};
@@ -1337,15 +1337,20 @@ async fn resets_that_cannot_be_sent_never_hold_up_a_working_one() {
 /// Only the words differ.
 #[tokio::test]
 async fn an_unsent_reset_differs_from_a_refused_one_only_in_words() {
-    const REFUSED: &str = "Not used: the provider turned this reset down in the last 30 minutes, so another one is tried first.";
-    const UNSENT: &str = "Not used: this reset could not be sent to the provider, so another one is tried first for up to 30 minutes.";
+    const REFUSED: &str = "Not used: the provider turned this reset down in the last 30 minutes, so it is left out for now.";
+    const UNSENT: &str = "Not used: this reset could not be sent to the provider in the last 30 minutes, so it is left out for now.";
+    let signed_out = |id| {
+        format!(
+            "Not used: this reset could not be sent in the last 30 minutes because `{id}` needed a new sign-in, so it is left out for now."
+        )
+    };
+    type Broken = fn(&Redeemer) -> &Mutex<Vec<String>>;
     // What each pass did and left behind, and what its plan said of `a`.
-    let passes = async |unsent: bool, restarts: bool| {
+    let passes = async |broken: Broken, restarts: bool| {
         let db = Database::open_in_memory().unwrap();
         let start = || {
             let (sched, mock, _) = scheduler_on(all_blocked(), db.clone());
-            let broken = if unsent { &mock.unsent } else { &mock.reject };
-            *broken.lock() = vec![gid("a"), gid("b")];
+            *broken(&mock).lock() = vec![gid("a"), gid("b")];
             (sched, mock)
         };
         let (mut sched, mut mock) = start();
@@ -1357,7 +1362,9 @@ async fn an_unsent_reset_differs_from_a_refused_one_only_in_words() {
                 if r.grant_id == gid("a") {
                     told.push(r.reason.clone());
                 }
-                r.reason = r.reason.replace(UNSENT, REFUSED);
+                for unsent in [UNSENT, &signed_out("a"), &signed_out("b")] {
+                    r.reason = r.reason.replace(unsent, REFUSED);
+                }
                 // The wait after a reset counts from when its call ended, by
                 // the wall clock: a few milliseconds more or less each run.
                 if let Some(at) = &mut r.scheduled_at {
@@ -1394,43 +1401,62 @@ async fn an_unsent_reset_differs_from_a_refused_one_only_in_words() {
         (told, seen)
     };
     for restarts in [false, true] {
-        let (refused, unsent) = (passes(false, restarts).await, passes(true, restarts).await);
-        assert_eq!(refused.1.len(), unsent.1.len());
-        for (pass, (r, u)) in refused.1.iter().zip(&unsent.1).enumerate() {
-            let which = format!("pass {pass}, restarts: {restarts}");
-            assert_eq!((&r.1, &r.2, &r.3), (&u.1, &u.2, &u.3), "{which}");
-            assert_eq!(r.0.recommendations, u.0.recommendations, "{which}");
-            assert!(r.0 == u.0, "{which}: the rest of the plan");
-        }
-        assert_eq!(unsent.1.last().unwrap().1.len(), 3, "a, b, then c");
+        let refused = passes(|m| &m.reject, restarts).await;
         // Pass 1 picks `a`; the next ones say why it is left out.
         assert_eq!(refused.0[1], REFUSED);
-        assert_eq!(unsent.0[1], UNSENT);
+        let others: [(Broken, String); 3] = [
+            (|m| &m.unsent, UNSENT.into()),
+            (|m| &m.signed_out, signed_out("a")),
+            (|m| &m.refuse, REFUSED.into()),
+        ];
+        for (broken, says) in others {
+            let other = passes(broken, restarts).await;
+            assert_eq!(other.0[1], says);
+            assert_eq!(refused.1.len(), other.1.len());
+            for (pass, (r, o)) in refused.1.iter().zip(&other.1).enumerate() {
+                let which = format!("{says} pass {pass}, restarts: {restarts}");
+                assert_eq!((&r.1, &r.2, &r.3), (&o.1, &o.2, &o.3), "{which}");
+                assert_eq!(r.0.recommendations, o.0.recommendations, "{which}");
+                assert!(r.0 == o.0, "{which}: the rest of the plan");
+            }
+            assert_eq!(other.1.last().unwrap().1.len(), 3, "a, b, then c");
+        }
     }
 }
 
 /// The plan's word on a reset, before and after a restart: turned down, never
-/// sent, or never sent again after a try without a clear answer.
+/// sent, or tried again to no avail after a try without a clear answer.
 #[tokio::test]
 async fn the_plan_tells_an_unsent_reset_from_a_refused_and_an_unclear_one() {
     let i = all_blocked();
     let (a, g) = (i.accounts[0].clone(), i.grants[0].clone());
+    let down = "turned this reset down";
+    let unsent = "could not be sent to the provider";
+    let signed_out = "because `a` needed a new sign-in";
+    let unclear = "Not used again yet: the provider gave no clear answer when this reset was tried, so this waits for `a`'s quota to show whether it went through.";
+    // The tries, the plan's word, then what the row says of the last try: not
+    // sent, sign-in needed, and whether an earlier one may have gone through.
     let cases = [
+        (["reject"].as_slice(), down, (false, false, false)),
+        (&["refuse"], down, (false, false, false)),
+        (&["unsent"], unsent, (true, false, false)),
+        (&["signed_out"], signed_out, (true, true, false)),
+        (&["unclear", "unsent"], unclear, (true, false, true)),
+        (&["unclear", "signed_out"], unclear, (true, true, true)),
+        (&["unclear", "refuse"], unclear, (false, false, true)),
+        // Only the last try counts, and the provider's no settles the row.
         (
-            ["reject"].as_slice(),
-            "turned this reset down",
-            false,
-            false,
+            &["unclear", "signed_out", "refuse"],
+            unclear,
+            (false, false, true),
         ),
         (
-            &["unsent"],
-            "could not be sent to the provider",
-            true,
-            false,
+            &["unclear", "refuse", "reject"],
+            down,
+            (false, false, false),
         ),
-        (&["unclear", "unsent"], "gave no clear answer", true, true),
     ];
-    for (tries, says, not_sent, earlier) in cases {
+    for (tries, says, want) in cases {
         let db = Database::open_in_memory().unwrap();
         let (sched, mock, _) = scheduler_on(i.clone(), db.clone());
         sched.preview(now()).await.unwrap();
@@ -1439,6 +1465,8 @@ async fn the_plan_tells_an_unsent_reset_from_a_refused_and_an_unclear_one() {
                 ("reject", &mock.reject),
                 ("unclear", &mock.unclear),
                 ("unsent", &mock.unsent),
+                ("signed_out", &mock.signed_out),
+                ("refuse", &mock.refuse),
             ] {
                 *list.lock() = Vec::from_iter((name == *how).then(|| gid("a")));
             }
@@ -1446,16 +1474,50 @@ async fn the_plan_tells_an_unsent_reset_from_a_refused_and_an_unclear_one() {
         }
         let row = db.list_redemptions(10).unwrap().remove(0);
         let last = LastTry::of(&row);
-        assert_eq!(last.not_sent, not_sent, "{tries:?}");
-        assert_eq!(last.earlier_try_at.is_some(), earlier, "{tries:?}");
+        let got = (
+            last.not_sent,
+            last.sign_in_needed,
+            last.earlier_try_at.is_some(),
+        );
+        assert_eq!(got, want, "{tries:?}");
         let (restarted, _, _) = scheduler_on(i.clone(), db.clone());
         for s in [&sched, &restarted] {
             let p = s.preview(now()).await.unwrap();
             let reason = &rec(&p, &gid("a")).reason;
             assert!(reason.contains(says), "{tries:?}: {reason}");
             assert!(!reason.contains("not sent:"), "{reason}");
+            assert!(!reason.contains("HTTP"), "{reason}");
         }
     }
+}
+
+/// The views' cached plan is planned afresh when a hold only turns out to be
+/// known from the ledger alone: the plan may word it differently.
+#[tokio::test]
+async fn the_view_cache_key_tells_a_hold_from_the_ledger_apart() {
+    // The wall clock, so that both schedulers date the hold alike.
+    let t = Utc::now();
+    let mut i = PlannerInput::new(t);
+    i.accounts.push(account("a", "pro"));
+    let (a, g) = (i.accounts[0].clone(), full_reset("a"));
+    let db = Database::open_in_memory().unwrap();
+    let (own, mock, _) = scheduler_on(i.clone(), db.clone());
+    own.preview(t).await.unwrap();
+    mock.unclear.lock().push(gid("a"));
+    own.redeem_exclusive(&a, &g, "manual").await.unwrap();
+    let (restarted, _, _) = scheduler_on(i.clone(), db);
+    let seen = |s: &AutoConsumeScheduler| {
+        let mut i = i.clone();
+        s.apply_holds(&mut i, t);
+        let hold = i.awaiting_recheck["a"];
+        (hold, s.hold_signature(&i.quotas, &i.active_locks, t))
+    };
+    let ((own, own_key), (ledger, ledger_key)) = (seen(&own), seen(&restarted));
+    assert!(!own.from_ledger && ledger.from_ledger);
+    // Nothing else differs.
+    let from_ledger = true;
+    assert_eq!(RecheckHold { from_ledger, ..own }, ledger);
+    assert_ne!(own_key, ledger_key);
 }
 
 /// An unfinished try this process only knows from the ledger may have been
@@ -1490,10 +1552,10 @@ fn held_by(db: &Database) -> Option<RecentSpend> {
     recent.pop().map(|s| RecentSpend { attempts: 0, ..s })
 }
 
-/// An unclear reset, then tries of it that send nothing: the first hold ends
+/// An unclear reset, then tries of it that change nothing: the first hold ends
 /// when it would have, and the request id stays.
 #[tokio::test]
-async fn tries_that_send_nothing_leave_an_unclear_ones_hold_alone() {
+async fn tries_that_change_nothing_leave_an_unclear_ones_hold_alone() {
     let minutes = |m| now() + Duration::minutes(m);
     let i = all_blocked();
     let (a, g) = (i.accounts[0].clone(), i.grants[0].clone());
@@ -1505,13 +1567,21 @@ async fn tries_that_send_nothing_leave_an_unclear_ones_hold_alone() {
     let held = held_by(&db);
     assert!(held.is_some());
     mock.unclear.lock().clear();
-    mock.unsent.lock().push(gid("a"));
-    for m in [5, 14] {
+    // Not sent, the sign-in refused, then turned away.
+    for (m, list, says) in [
+        (5, &mock.unsent, "] not sent: no token"),
+        (9, &mock.signed_out, "] not sent: sign-in needed: no token"),
+        (14, &mock.refuse, "] HTTP 403"),
+    ] {
+        for l in [&mock.unsent, &mock.signed_out, &mock.refuse] {
+            l.lock().clear();
+        }
+        list.lock().push(gid("a"));
         let run = sched.run_once(minutes(m)).await.unwrap();
         assert!(run.redemptions.is_empty(), "{:?}", run.redemptions);
         let r = sched.redeem_exclusive(&a, &g, "manual").await.unwrap();
         assert_eq!((&r.request_id, r.status), (&first.request_id, UNCLEAR));
-        assert!(r.detail.ends_with("not sent: no token"), "{}", r.detail);
+        assert!(r.detail.ends_with(says), "{}", r.detail);
         assert_eq!(held_by(&db), held, "+{m} min");
     }
     let run = sched.run_once(minutes(14)).await.unwrap();
@@ -1909,6 +1979,10 @@ struct Redeemer {
     unclear: Mutex<Vec<String>>,
     /// Grant ids whose request is never sent.
     unsent: Mutex<Vec<String>>,
+    /// Grant ids whose account needs to be signed in again.
+    signed_out: Mutex<Vec<String>>,
+    /// Grant ids whose request the provider turns away unjudged.
+    refuse: Mutex<Vec<String>>,
     /// The redeem endpoint is cooling down for this long.
     cooling: Mutex<Option<std::time::Duration>>,
     /// Each call takes this long.
@@ -1950,6 +2024,16 @@ impl GrantRedeemer for Redeemer {
                 reason: "no token".into(),
             };
         }
+        if self.signed_out.lock().contains(&grant.id) {
+            return RedeemOutcome::NotSent {
+                reason: sign_in_needed_detail("no token"),
+            };
+        }
+        if self.refuse.lock().contains(&grant.id) {
+            return RedeemOutcome::Refused {
+                reason: "HTTP 403".into(),
+            };
+        }
         RedeemOutcome::Redeemed {
             detail: "ok".into(),
         }
@@ -1970,6 +2054,8 @@ fn redeemer() -> Arc<Redeemer> {
         reject: Mutex::new(Vec::new()),
         unclear: Mutex::new(Vec::new()),
         unsent: Mutex::new(Vec::new()),
+        signed_out: Mutex::new(Vec::new()),
+        refuse: Mutex::new(Vec::new()),
         cooling: Mutex::new(None),
         delay: Mutex::new(None),
     })

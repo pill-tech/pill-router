@@ -902,7 +902,7 @@ impl AutoConsumeScheduler {
     /// call was still running never releases it. `pass_now`: the pass
     /// clock when called from a pass. A refused attempt changed nothing
     /// upstream: the hold from `before` the call is back, if there was one.
-    /// So it is after one that sent nothing. Announces the others
+    /// So it is after one that changed nothing. Announces the others
     /// ([`Self::resets`]), which never waits for a listener. `before` is
     /// `None` when nothing was sent.
     fn hold_after(

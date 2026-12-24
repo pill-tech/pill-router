@@ -9,7 +9,7 @@ use std::sync::Arc;
 use pill_router_core::config::AccountConfig;
 use pill_router_core::grants::{
     BankedGrant, ConsumeMode, EffectiveConsume, GrantClears, GrantRedeemer, GrantScope,
-    GrantStateProbe, RedeemOutcome,
+    GrantStateProbe, RedeemOutcome, sign_in_needed_detail,
 };
 use pill_router_core::provider::SubscriptionProvider;
 use pill_router_core::quota::{AccountQuota, BucketKey, BucketKind, QuotaBucket};
@@ -705,6 +705,66 @@ async fn an_unsent_reset_is_logged_as_not_sent() {
         assert_eq!(e.severity, ActivitySeverity::Warn);
         assert!(!e.detail.as_ref().unwrap().to_string().contains("token"));
     }
+}
+
+/// One that could not be sent for want of a sign-in says so, in the router's
+/// own words.
+#[tokio::test]
+async fn a_reset_that_needs_a_sign_in_is_logged_as_such() {
+    use pill_router_core::events::{ActivityQuery, ActivitySeverity};
+    let p = SubscriptionProvider::Codex;
+    let mut acct = account("a", p);
+    acct.label = "Work".into();
+    let mock = MockRedeemer::new(vec![RedeemOutcome::NotSent {
+        reason: sign_in_needed_detail("invalid_grant"),
+    }]);
+    let db = Database::open_in_memory().unwrap();
+    let exec = RedemptionExecutor::new(db.clone()).with_redeemer(p, mock);
+    let r = exec.redeem(&acct, &grant("g", "a", p), "auto").await;
+    assert_eq!(r.unwrap().status, RedemptionStatus::Rejected);
+    let ev = db.query_activity_events(&ActivityQuery::default());
+    let e = ev.unwrap().events.remove(0);
+    assert_eq!(e.severity, ActivitySeverity::Warn);
+    assert_eq!(
+        e.summary,
+        "A banked reset on Work could not be sent because the account needs to be signed in again; nothing was used"
+    );
+    let detail = e.detail.unwrap();
+    assert_eq!(detail["outcome"], "not_sent");
+    assert_eq!(detail["sign_in_needed"], true);
+    assert!(!detail.to_string().contains("invalid_grant"));
+}
+
+/// A call the provider turned away without judging the reset leaves the row
+/// and the event of a rejected one, when no earlier try may have gone through.
+#[tokio::test]
+async fn a_first_try_that_is_refused_reads_like_a_rejected_one() {
+    use pill_router_core::events::{ActivityQuery, ActivitySeverity};
+    let p = SubscriptionProvider::Codex;
+    let (acct, g) = (account("a", p), grant("g", "a", p));
+    let mut seen = Vec::new();
+    let reason = || "HTTP 403".to_string();
+    for outcome in [
+        RedeemOutcome::Rejected { reason: reason() },
+        RedeemOutcome::Refused { reason: reason() },
+    ] {
+        let db = Database::open_in_memory().unwrap();
+        let mock = MockRedeemer::new(vec![outcome]);
+        let exec = RedemptionExecutor::new(db.clone()).with_redeemer(p, mock.clone());
+        let r = exec.redeem(&acct, &g, "auto").await.unwrap();
+        let ev = db.query_activity_events(&ActivityQuery::default());
+        let e = ev.unwrap().events.remove(0);
+        assert_eq!(r.status, RedemptionStatus::Rejected);
+        assert_eq!(e.severity, ActivitySeverity::Error);
+        assert!(e.summary.ends_with("was turned down by the provider"));
+        // The next try takes a new id.
+        exec.redeem(&acct, &g, "auto").await.unwrap();
+        let calls = mock.calls();
+        assert_ne!(calls[0], calls[1]);
+        let row = (r.request_id, r.status, r.detail, r.attempts);
+        seen.push((row, e.severity, e.summary, e.detail, calls));
+    }
+    assert_eq!(seen[0], seen[1]);
 }
 
 struct StaticSource(PlannerInput);
