@@ -986,15 +986,20 @@ fn out_now_reason(
             acct.id
         )),
         Err(Skip::Refused(Refusal::Rejected)) => Some(format!(
-            "Not used: the provider turned this reset down in the last {} minutes, so another one is tried first.",
+            "Not used: the provider turned this reset down in the last {} minutes, so it is left out for now.",
             jit::REFUSED_COOLDOWN_MINUTES
         )),
         Err(Skip::Refused(Refusal::NotSent)) => Some(format!(
-            "Not used: this reset could not be sent to the provider, so another one is tried first for up to {} minutes.",
+            "Not used: this reset could not be sent to the provider in the last {} minutes, so it is left out for now.",
             jit::REFUSED_COOLDOWN_MINUTES
         )),
+        Err(Skip::Refused(Refusal::SignInNeeded)) => Some(format!(
+            "Not used: this reset could not be sent in the last {} minutes because `{}` needed a new sign-in, so it is left out for now.",
+            jit::REFUSED_COOLDOWN_MINUTES,
+            acct.id
+        )),
         Err(Skip::Refused(Refusal::Unclear)) => Some(format!(
-            "Not used again yet: the provider gave no clear answer to the last try, so this waits for `{}`'s quota to show whether it went through.",
+            "Not used again yet: the provider gave no clear answer when this reset was tried, so this waits for `{}`'s quota to show whether it went through.",
             acct.id
         )),
         Err(Skip::TooLittle) => Some(too_little()),

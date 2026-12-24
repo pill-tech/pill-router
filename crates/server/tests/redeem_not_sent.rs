@@ -1,6 +1,6 @@
-//! A redemption that fails before it is sent keeps its request id when an
-//! earlier try under it may have been applied, unless the provider, or what
-//! is stored here, gave a clear no. A first try just ends as rejected.
+//! A redemption that fails before it is sent, or that the provider turns away
+//! without judging it, keeps its request id when an earlier try under it may
+//! have been applied. A first try just ends as rejected.
 
 mod common;
 
@@ -8,19 +8,25 @@ use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::routing::{get, post};
-use chrono::{Duration, Utc};
+use chrono::{DateTime, Duration, Utc};
 use common::*;
 use parking_lot::Mutex;
 use pill_router_acp::pollers::{AnthropicRedeemer, OpenAiRedeemer};
 use pill_router_acp::{OAuthRefresher, SigninSettingsSource};
 use pill_router_core::config::{AccountConfig, SigninProviderConfig};
 use pill_router_core::grants::{
-    BankedGrant, GrantClears, GrantRedeemer, GrantScope, NOT_SENT_PREFIX,
+    BankedGrant, GrantClears, GrantRedeemer, GrantScope, GrantStateProbe, NOT_SENT_PREFIX,
+    RedeemOutcome, SIGN_IN_NEEDED_PREFIX,
 };
 use pill_router_core::netguard::OutboundClient;
-use pill_router_core::storage::RedemptionStatus;
-use pill_router_core::{OAuthCredential, SubscriptionProvider};
-use pill_router_planner::{LastTry, RedemptionExecutor};
+use pill_router_core::storage::{RedemptionRecord, RedemptionStatus};
+use pill_router_core::{
+    CoreError, CoreResult, CredentialRefresher, OAuthCredential, SubscriptionProvider,
+};
+use pill_router_planner::{
+    AutoConsumeScheduler, LastTry, PlannerInput, PlannerInputSource, RedemptionExecutor,
+    ledger_holds,
+};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -81,10 +87,64 @@ const PROVIDERS: [SubscriptionProvider; 2] = [
     SubscriptionProvider::Codex,
 ];
 
+/// Shows the reset as still there, and notes how many redemptions were sent
+/// each time it was asked.
+struct Probe {
+    up: Arc<Upstream>,
+    grant: BankedGrant,
+    asked: Mutex<Vec<usize>>,
+}
+
+#[async_trait::async_trait]
+impl GrantStateProbe for Probe {
+    async fn current_grant(&self, _: &AccountConfig, _: &str) -> CoreResult<Option<BankedGrant>> {
+        self.asked.lock().push(self.up.redeems.lock().len());
+        Ok(Some(self.grant.clone()))
+    }
+}
+
+/// A fleet with nothing to plan: only the ledger matters.
+struct Empty;
+
+#[async_trait::async_trait]
+impl PlannerInputSource for Empty {
+    async fn planner_input(&self, now: DateTime<Utc>) -> CoreResult<PlannerInput> {
+        Ok(PlannerInput::new(now))
+    }
+}
+
+fn http() -> OutboundClient {
+    OutboundClient::new(std::time::Duration::from_secs(5))
+}
+
+fn redeemer(
+    h: &Harness,
+    provider: SubscriptionProvider,
+    refresher: Option<Arc<dyn CredentialRefresher>>,
+) -> Arc<dyn GrantRedeemer> {
+    let s = &h.services;
+    let (config, db, vault) = (s.config.clone(), s.db.clone(), s.vault.clone());
+    if provider == SubscriptionProvider::ClaudeCode {
+        let r = AnthropicRedeemer::new(http(), config, db, vault);
+        Arc::new(match refresher {
+            Some(f) => r.with_refresher(f),
+            None => r,
+        })
+    } else {
+        let r = OpenAiRedeemer::new(http(), config, db, vault);
+        Arc::new(match refresher {
+            Some(f) => r.with_refresher(f),
+            None => r,
+        })
+    }
+}
+
 struct Case {
     h: Harness,
     up: Arc<Upstream>,
     base: String,
+    redeemer: Arc<dyn GrantRedeemer>,
+    probe: Arc<Probe>,
     executor: RedemptionExecutor,
     account: AccountConfig,
     grant: BankedGrant,
@@ -106,23 +166,15 @@ impl Case {
         };
         let s = &h.services;
         s.db.upsert_account("acct", provider, "", "active").unwrap();
-        let http = OutboundClient::new(std::time::Duration::from_secs(5));
-        let (config, db, vault) = (s.config.clone(), s.db.clone(), s.vault.clone());
         let refresher = Arc::new(OAuthRefresher::new(
-            config.clone(),
-            db.clone(),
-            vault.clone(),
+            s.config.clone(),
+            s.db.clone(),
+            s.vault.clone(),
             s.config.current().server.data_dir.clone(),
-            http.clone(),
+            http(),
             SigninSettingsSource::ConfigOnly,
         ));
-        let redeemer: Arc<dyn GrantRedeemer> = match provider {
-            SubscriptionProvider::ClaudeCode => {
-                Arc::new(AnthropicRedeemer::new(http, config, db, vault).with_refresher(refresher))
-            }
-            _ => Arc::new(OpenAiRedeemer::new(http, config, db, vault).with_refresher(refresher)),
-        };
-        let executor = RedemptionExecutor::new(s.db.clone()).with_redeemer(provider, redeemer);
+        let redeemer = redeemer(&h, provider, Some(refresher));
         let grant = BankedGrant {
             id: "acct:g1".into(),
             account_id: "acct".into(),
@@ -141,10 +193,20 @@ impl Case {
             unavailable_reason: None,
             resets_left: 1,
         };
+        let probe = Arc::new(Probe {
+            up: up.clone(),
+            grant: grant.clone(),
+            asked: Mutex::default(),
+        });
+        let executor = RedemptionExecutor::new(s.db.clone())
+            .with_redeemer(provider, redeemer.clone())
+            .with_probe(probe.clone());
         let c = Self {
             h,
             up,
             base,
+            redeemer,
+            probe,
             executor,
             account,
             grant,
@@ -194,13 +256,44 @@ impl Case {
         });
     }
 
+    fn no_credential(&self) {
+        let clear = "UPDATE accounts SET credential_ct=NULL WHERE id='acct'";
+        let db = &self.h.services.db;
+        db.with(|t| t.execute(clear, [])).unwrap();
+    }
+
+    /// The provider refuses to renew the token.
+    fn refuse_renewal(&self) {
+        *self.up.token.lock() = (400, json!({"error": "invalid_grant"}));
+    }
+
     async fn redeem(&self) -> (String, RedemptionStatus) {
-        let r = self
-            .executor
-            .redeem(&self.account, &self.grant, "manual")
-            .await
-            .unwrap();
+        let r = self.redeem_row().await;
         (r.request_id, r.status)
+    }
+
+    async fn redeem_row(&self) -> RedemptionRecord {
+        let r = self.executor.redeem(&self.account, &self.grant, "manual");
+        r.await.unwrap()
+    }
+
+    /// Go on with a new executor on the same database, as after a restart.
+    fn restart(&mut self) {
+        self.executor = RedemptionExecutor::new(self.h.services.db.clone())
+            .with_redeemer(self.account.provider, self.redeemer.clone())
+            .with_probe(self.probe.clone());
+    }
+
+    /// Whether a scheduler started now on the same database holds the
+    /// account until its quota was read again.
+    async fn held_after_restart(&self) -> bool {
+        let db = self.h.services.db.clone();
+        let exec = Arc::new(RedemptionExecutor::new(db));
+        let sched = AutoConsumeScheduler::new(Arc::new(Empty), exec, None);
+        let now = Utc::now();
+        // The first pass reads the ledger.
+        sched.preview(now).await.unwrap();
+        sched.awaits_recheck("acct", None, &Default::default(), now)
     }
 
     fn redeems(&self) -> usize {
@@ -279,67 +372,124 @@ async fn recent(c: &Case) -> Vec<Value> {
 /// The resets API says what the last try did beside the stored row, which
 /// stays as it is.
 #[tokio::test]
-async fn the_api_tells_an_unsent_try_from_a_refused_one() {
+async fn the_api_tells_what_the_last_try_did() {
     for provider in PROVIDERS {
         let mut c = Case::new(provider).await;
-        // Never sent.
-        c.credential(true);
-        c.token_url(REFUSED);
-        c.redeem().await;
-        // Turned down.
-        c.credential(false);
-        c.grant.id = "acct:g2".into();
-        *c.up.redeem.lock() = (400, json!({}));
-        c.redeem().await;
-        // No clear answer, then not sent.
-        c.grant.id = "acct:g3".into();
-        *c.up.redeem.lock() = (503, json!({}));
-        c.redeem().await;
-        let before = recent(&c).await.remove(0);
-        assert_eq!(before["not_sent"], false);
-        assert_eq!(before["earlier_try_at"], Value::Null);
-        c.credential(true);
-        c.redeem().await;
+        let token = format!("{}/oauth/token", c.base);
+        let good = c.up.token.lock().clone();
+        let unsent = |c: &Case| {
+            c.credential(true);
+            c.token_url(REFUSED);
+        };
+        let signed_out = |c: &Case| {
+            c.credential(true);
+            c.refuse_renewal();
+        };
+        let turned_away = |c: &Case| *c.up.redeem.lock() = (403, json!({}));
+        type Way<'a> = &'a dyn Fn(&Case);
+        // Whether an unclear try came first, how the last one failed, and
+        // what the row says of it: not sent, sign-in needed.
+        let cases: [(bool, Way, bool, bool); 6] = [
+            (false, &unsent, true, false),
+            (false, &signed_out, true, true),
+            (false, &turned_away, false, false),
+            (true, &unsent, true, false),
+            (true, &signed_out, true, true),
+            (true, &turned_away, false, false),
+        ];
+        for (n, (earlier, fail, not_sent, sign_in_needed)) in cases.into_iter().enumerate() {
+            let what = format!("{provider} {n}");
+            c.grant.id = format!("acct:g{n}");
+            c.token_url(&token);
+            *c.up.token.lock() = good.clone();
+            c.credential(false);
+            *c.up.redeem.lock() = (503, json!({}));
+            let mut earlier_at = Value::Null;
+            if earlier {
+                c.redeem().await;
+                let row = recent(&c).await.remove(0);
+                assert_eq!(row["status"], "ambiguous", "{what}");
+                assert_eq!(row["not_sent"], false, "{what}");
+                assert_eq!(row["sign_in_needed"], false, "{what}");
+                assert_eq!(row["earlier_try_at"], Value::Null, "{what}");
+                earlier_at = row["updated_at"].clone();
+            }
+            fail(&c);
+            c.redeem().await;
 
-        let rows = recent(&c).await;
-        let ids: Vec<_> = rows.iter().map(|r| r["grant_id"].clone()).collect();
-        assert_eq!(ids, ["acct:g3", "acct:g2", "acct:g1"]);
+            let rows = recent(&c).await;
+            assert_eq!(rows.len(), n + 1);
+            let (row, id) = (&rows[0], c.grant.id.as_str());
+            assert_eq!(row["grant_id"], id, "{what}");
+            let status = if earlier { "ambiguous" } else { "rejected" };
+            assert_eq!(row["status"], status, "{what}");
+            assert_eq!(row["not_sent"], not_sent, "{what}");
+            assert_eq!(row["sign_in_needed"], sign_in_needed, "{what}");
+            let at = |v: &Value| v.as_str().map(|t| t.parse::<DateTime<Utc>>().unwrap());
+            assert_eq!(at(&row["earlier_try_at"]), at(&earlier_at), "{what}");
+        }
         let stored = c.h.services.db.list_redemptions(10).unwrap();
-        for (row, stored) in rows.iter().zip(&stored) {
+        for (row, stored) in recent(&c).await.iter().zip(&stored) {
             let stored = serde_json::to_value(stored).unwrap();
             for (key, value) in stored.as_object().unwrap() {
                 assert_eq!(&row[key], value, "{key}");
             }
         }
-        assert_eq!(rows[0]["status"], "ambiguous");
-        assert_eq!(rows[0]["not_sent"], true);
-        let at = |v: &Value| chrono::DateTime::parse_from_rfc3339(v.as_str().unwrap()).unwrap();
-        assert_eq!(at(&rows[0]["earlier_try_at"]), at(&before["updated_at"]));
-        for (row, not_sent) in [(&rows[1], false), (&rows[2], true)] {
-            assert_eq!(row["status"], "rejected");
-            assert_eq!(row["not_sent"], not_sent, "{row}");
-            assert_eq!(row["earlier_try_at"], Value::Null);
-        }
     }
 }
 
-/// The answer to a reset by hand has the same two fields.
+/// The answer to a reset by hand has the same fields, from the API and MCP.
 #[tokio::test]
-async fn a_reset_by_hand_says_that_it_was_not_sent() {
+async fn a_reset_by_hand_says_what_the_try_did() {
     let c = Case::new(SubscriptionProvider::ClaudeCode).await;
     c.edit(|cfg| cfg.accounts.push(c.account.clone()));
-    let grants = [c.grant.clone()];
+    let mut second = c.grant.clone();
+    second.id = "acct:g2".into();
+    let grants = [c.grant.clone(), second];
     c.h.services.db.save_grants("acct", &grants).unwrap();
+    let spend = async |id: &str| {
+        let req = json_req("POST", &format!("/api/resets/{id}/spend"), json!({}), &[]);
+        let r = send(&c.h.app, req).await;
+        assert_eq!(r.status, 200, "{}", r.text);
+        r.body["redemption"].clone()
+    };
+    // Never sent.
     c.credential(true);
     c.token_url(REFUSED);
-    let req = json_req("POST", "/api/resets/acct:g1/spend", json!({}), &[]);
-    let r = send(&c.h.app, req).await;
-    assert_eq!(r.status, 200, "{}", r.text);
-    let row = &r.body["redemption"];
+    let row = spend("acct:g1").await;
     assert_eq!(row["status"], "rejected", "{row}");
     assert_eq!(row["not_sent"], true, "{row}");
+    assert_eq!(row["sign_in_needed"], false, "{row}");
     assert_eq!(row["earlier_try_at"], Value::Null, "{row}");
     assert_eq!(c.redeems(), 0);
+
+    // No clear answer, then not sent.
+    c.credential(false);
+    let first = spend("acct:g2").await;
+    assert_eq!(first["status"], "ambiguous", "{first}");
+    assert_eq!(first["not_sent"], false, "{first}");
+    assert_eq!(c.redeems(), 1);
+    c.credential(true);
+    let row = spend("acct:g2").await;
+    assert_eq!(row["request_id"], first["request_id"]);
+    assert_eq!(row["status"], "ambiguous", "{row}");
+    assert_eq!(row["not_sent"], true, "{row}");
+    assert_eq!(row["sign_in_needed"], false, "{row}");
+    let at = |v: &Value| v.as_str().unwrap().parse::<DateTime<Utc>>().unwrap();
+    assert_eq!(at(&row["earlier_try_at"]), at(&first["updated_at"]));
+
+    // The tool says the same, here of a refused sign-in.
+    c.token_url(&format!("{}/oauth/token", c.base));
+    c.refuse_renewal();
+    let args = json!({"name": "reset_spend", "arguments": {"grant_id": "acct:g2"}});
+    let m = mcp(&c.h.app, "tools/call", args, None).await;
+    let row = &m.body["result"]["structuredContent"]["redemption"];
+    assert_eq!(row["request_id"], first["request_id"], "{}", m.text);
+    assert_eq!(row["status"], "ambiguous", "{row}");
+    assert_eq!(row["not_sent"], true, "{row}");
+    assert_eq!(row["sign_in_needed"], true, "{row}");
+    assert_eq!(at(&row["earlier_try_at"]), at(&first["updated_at"]));
+    assert_eq!(c.redeems(), 1);
 }
 
 /// The newest row is not stored like one that was not sent.
@@ -350,16 +500,17 @@ fn never_reads_as_unsent(c: &Case, what: &str) {
 }
 
 /// Whatever words a provider picks, a reset it turned down is never stored
-/// like one that was not sent.
+/// like one that was not sent, nor one that was not sent like one that needs
+/// a sign-in.
 #[tokio::test]
 async fn no_answer_of_a_provider_reads_as_not_sent() {
-    let says = format!("{NOT_SENT_PREFIX}x");
+    let says = format!("{NOT_SENT_PREFIX}{SIGN_IN_NEEDED_PREFIX}x");
     let flat = json!({
         "result": says, "code": says, "message": says, "detail": says, "error": says,
     });
     let nested = json!({"error": {"message": says, "type": says}});
     for provider in PROVIDERS {
-        for status in [200, 400, 401, 402, 403, 404, 405, 422, 501] {
+        for status in [200, 400, 402, 403, 404, 405, 422, 501] {
             for body in [&flat, &nested, &json!(says)] {
                 let c = Case::new(provider).await;
                 *c.up.redeem.lock() = (status, body.clone());
@@ -368,20 +519,18 @@ async fn no_answer_of_a_provider_reads_as_not_sent() {
                 never_reads_as_unsent(&c, &format!("{provider} {status} {body}"));
             }
         }
-        // A clear no to the renewal of the token.
+        // No clear answer to the renewal of the token.
         let c = Case::new(provider).await;
         c.credential(true);
-        let body = json!({"error": "invalid_grant", "error_description": says});
-        *c.up.token.lock() = (400, body);
-        assert_eq!(c.redeem().await.1, RedemptionStatus::Rejected);
-        never_reads_as_unsent(&c, &format!("{provider} renewal"));
+        *c.up.token.lock() = (503, flat.clone());
+        assert!(!LastTry::of(&c.redeem_row().await).sign_in_needed);
     }
-    // A clear no to the organization lookup.
-    for status in [401, 403] {
+    // A no to the organization lookup.
+    for status in [401, 403, 503] {
         let c = Case::new(SubscriptionProvider::ClaudeCode).await;
         *c.up.profile.lock() = (status, flat.clone());
-        assert_eq!(c.redeem().await.1, RedemptionStatus::Rejected);
-        never_reads_as_unsent(&c, &format!("lookup {status}"));
+        let last = LastTry::of(&c.redeem_row().await);
+        assert!(last.not_sent && !last.sign_in_needed, "lookup {status}");
     }
 }
 
@@ -418,30 +567,26 @@ async fn a_failed_refresh_after_a_401_keeps_the_request_id() {
         c.token_url(REFUSED);
         let got = c.redeem().await;
         assert_eq!(got, (id.clone(), RedemptionStatus::Ambiguous), "{provider}");
-        // A refresh token the provider refuses is a clear no.
+        // Nor does a refresh token the provider refuses say anything about
+        // the first try.
         c.token_url(&format!("{}/oauth/token", c.base));
-        *c.up.token.lock() = (400, json!({"error": "invalid_grant"}));
-        assert_eq!(
-            c.redeem().await,
-            (id, RedemptionStatus::Rejected),
-            "{provider}"
-        );
+        c.refuse_renewal();
+        let got = c.redeem().await;
+        assert_eq!(got, (id, RedemptionStatus::Ambiguous), "{provider}");
     }
 }
 
 #[tokio::test]
-async fn a_clear_no_before_sending_is_rejected() {
+async fn a_first_try_without_a_sign_in_is_rejected() {
     for provider in PROVIDERS {
         let c = Case::new(provider).await;
         c.credential(true);
-        *c.up.token.lock() = (400, json!({"error": "invalid_grant"}));
+        c.refuse_renewal();
         assert_eq!(c.redeem().await.1, RedemptionStatus::Rejected, "{provider}");
         assert_eq!(c.redeems(), 0);
 
         let c = Case::new(provider).await;
-        let s = &c.h.services;
-        s.db.with(|t| t.execute("UPDATE accounts SET credential_ct=NULL WHERE id='acct'", []))
-            .unwrap();
+        c.no_credential();
         assert_eq!(c.redeem().await.1, RedemptionStatus::Rejected, "{provider}");
         assert_eq!(c.redeems(), 0);
     }
@@ -480,8 +625,229 @@ async fn an_organization_lookup_without_an_answer_keeps_the_request_id() {
         let got = try_with(url, reply).await;
         assert_eq!(got, (id.clone(), RedemptionStatus::Ambiguous), "{url}");
     }
-    // An account without an organization has nothing to redeem.
-    let got = try_with(&base, &(200, json!({"account": {}}))).await;
-    assert_eq!(got, (id, RedemptionStatus::Rejected));
+    // A no, or an account without an organization, says nothing about the
+    // first try either.
+    for reply in [(401, json!({})), (200, json!({"account": {}}))] {
+        let got = try_with(&base, &reply).await;
+        assert_eq!(got, (id.clone(), RedemptionStatus::Ambiguous));
+    }
     assert_eq!(c.redeems(), 1);
+}
+
+/// A try without a clear answer, then one that fails because the sign-in is
+/// refused: that says nothing about the first. It is not forgotten, so the
+/// next try is the same request to the provider, not a second reset.
+#[tokio::test]
+async fn a_refused_sign_in_never_hides_an_earlier_unclear_try() {
+    for provider in PROVIDERS {
+        for after_401 in [false, true] {
+            let what = format!("{provider}, after a 401: {after_401}");
+            let mut c = Case::new(provider).await;
+            let first = c.redeem_row().await;
+            assert_eq!(first.status, RedemptionStatus::Ambiguous, "{what}");
+            assert!(c.held_after_restart().await, "{what}");
+
+            // The renewal of the token is refused.
+            let good = c.up.token.lock().clone();
+            c.refuse_renewal();
+            if after_401 {
+                *c.up.redeem.lock() = (401, json!({}));
+            } else {
+                c.credential(true);
+            }
+            let second = c.redeem_row().await;
+            let sent = c.redeems();
+            assert_eq!(sent, if after_401 { 2 } else { 1 }, "{what}");
+            assert_eq!(second.request_id, first.request_id, "{what}");
+            assert_eq!(second.status, RedemptionStatus::Ambiguous, "{what}");
+            let last = LastTry::of(&second);
+            assert_eq!(last.earlier_try_at, Some(first.updated_at), "{what}");
+            // What it holds back counts from the first try, after a restart
+            // too.
+            let held = ledger_holds(&c.h.services.db).unwrap().recent;
+            assert_eq!(held.len(), 1, "{what}");
+            assert_eq!(held[0].updated_at, first.updated_at, "{what}");
+            assert!(c.held_after_restart().await, "{what}");
+            c.restart();
+
+            // Signed in again.
+            *c.up.token.lock() = good;
+            c.credential(false);
+            let ok = json!({"result": "already_used", "code": "already_redeemed"});
+            *c.up.redeem.lock() = (200, ok);
+            let third = c.redeem_row().await;
+            assert_eq!(third.request_id, first.request_id, "{what}");
+            assert_eq!(third.status, RedemptionStatus::Redeemed, "{what}");
+            // The provider was asked before each retry, and got one id.
+            assert_eq!(*c.probe.asked.lock(), [1, sent], "{what}");
+            let ids = c.up.redeems.lock().clone();
+            assert_eq!(ids.len(), sent + 1, "{what}");
+            assert!(ids.iter().all(|id| *id == ids[0]), "{what}: {ids:?}");
+        }
+    }
+}
+
+/// A try without a clear answer, then one the provider turns away: that did
+/// not judge the first either. Without a first one the row is settled.
+#[tokio::test]
+async fn a_call_turned_away_never_hides_an_earlier_unclear_try() {
+    for provider in PROVIDERS {
+        // 403 stays after the renewal of the token.
+        for status in [403, 404, 400] {
+            let what = format!("{provider} {status}");
+            let mut c = Case::new(provider).await;
+            let first = c.redeem_row().await;
+            *c.up.redeem.lock() = (status, json!({}));
+            let second = c.redeem_row().await;
+            let sent = c.redeems();
+            assert_eq!(sent, if status == 403 { 3 } else { 2 }, "{what}");
+            assert_eq!(second.request_id, first.request_id, "{what}");
+            assert_eq!(second.status, RedemptionStatus::Ambiguous, "{what}");
+            let want = LastTry {
+                earlier_try_at: Some(first.updated_at),
+                ..Default::default()
+            };
+            assert_eq!(LastTry::of(&second), want, "{what}");
+            let held = ledger_holds(&c.h.services.db).unwrap().recent;
+            assert_eq!(held[0].updated_at, first.updated_at, "{what}");
+            assert!(c.held_after_restart().await, "{what}");
+
+            c.grant.id = "acct:g2".into();
+            if status == 404 {
+                // Cooling down: not even sent.
+                continue;
+            }
+            let other = c.redeem_row().await;
+            assert_eq!(other.status, RedemptionStatus::Rejected, "{what}");
+            assert_eq!(LastTry::of(&other), LastTry::default(), "{what}");
+        }
+    }
+}
+
+/// Fails every time, like the real one does for an account that is gone, or
+/// one whose credential is never renewed here.
+struct NoRefresh {
+    /// Only renewals fail.
+    credential: Option<OAuthCredential>,
+    error: fn(String) -> CoreError,
+}
+
+#[async_trait::async_trait]
+impl CredentialRefresher for NoRefresh {
+    async fn fresh(&self, id: &str) -> CoreResult<OAuthCredential> {
+        self.credential.clone().ok_or((self.error)(id.into()))
+    }
+
+    async fn refresh_after_unauthorized(&self, id: &str, _: &str) -> CoreResult<OAuthCredential> {
+        Err((self.error)(id.into()))
+    }
+}
+
+/// How `c`'s reset ends with `redeemer`.
+async fn ends(c: &Case, redeemer: &dyn GrantRedeemer) -> &'static str {
+    match redeemer.redeem(&c.account, &c.grant, "r-1").await {
+        RedeemOutcome::Redeemed { .. } => "redeemed",
+        RedeemOutcome::Ambiguous { .. } => "unclear",
+        RedeemOutcome::Rejected { .. } => "rejected",
+        RedeemOutcome::Refused { reason } => {
+            assert!(!reason.starts_with(NOT_SENT_PREFIX), "{reason}");
+            "refused"
+        }
+        RedeemOutcome::NotSent { reason } => {
+            let why = reason.strip_prefix(NOT_SENT_PREFIX).expect(&reason);
+            if why.starts_with(SIGN_IN_NEEDED_PREFIX) {
+                "sign-in needed"
+            } else {
+                "not sent"
+            }
+        }
+    }
+}
+
+/// What each failure counts as.
+#[tokio::test]
+async fn only_a_judged_reset_is_rejected() {
+    for provider in PROVIDERS {
+        // No stored credential, with and without a refresher.
+        let c = Case::new(provider).await;
+        let plain = redeemer(&c.h, provider, None);
+        c.no_credential();
+        assert_eq!(ends(&c, &*c.redeemer).await, "sign-in needed");
+        assert_eq!(ends(&c, &*plain).await, "sign-in needed");
+        // Its renewal is refused before the request.
+        for status in [400, 401, 403] {
+            c.credential(true);
+            *c.up.token.lock() = (status, json!({"error": "invalid_grant"}));
+            assert_eq!(ends(&c, &*c.redeemer).await, "sign-in needed", "{status}");
+        }
+        assert_eq!(c.redeems(), 0);
+
+        for (status, stays) in [(401, "sign-in needed"), (403, "refused")] {
+            let c = Case::new(provider).await;
+            let plain = redeemer(&c.h, provider, None);
+            *c.up.redeem.lock() = (status, json!({}));
+            // Refused again with the renewed token, or nothing renews it.
+            assert_eq!(ends(&c, &*c.redeemer).await, stays, "{provider} {status}");
+            assert_eq!(c.redeems(), 2);
+            assert_eq!(ends(&c, &*plain).await, stays, "{provider} {status}");
+            assert_eq!(c.redeems(), 3);
+            // The renewal is refused after it.
+            c.credential(false);
+            c.refuse_renewal();
+            let got = ends(&c, &*c.redeemer).await;
+            assert_eq!(got, "sign-in needed", "{provider} {status}");
+        }
+
+        // The account is gone, or its credential is never renewed here.
+        for error in [CoreError::NotFound, CoreError::Compliance] {
+            let c = Case::new(provider).await;
+            *c.up.redeem.lock() = (401, json!({}));
+            let credential = OAuthCredential {
+                access_token: "at".into(),
+                ..Default::default()
+            };
+            for (credential, sent) in [(None, 0), (Some(credential), 1)] {
+                let refresher = Arc::new(NoRefresh { credential, error });
+                let r = redeemer(&c.h, provider, Some(refresher));
+                assert_eq!(ends(&c, &*r).await, "not sent", "{provider}");
+                assert_eq!(c.redeems(), sent);
+            }
+        }
+
+        // The provider turns the call away; a missing endpoint is skipped
+        // for a while.
+        for status in [400, 402, 404, 405, 410, 422, 501] {
+            let c = Case::new(provider).await;
+            *c.up.redeem.lock() = (status, json!({}));
+            assert_eq!(ends(&c, &*c.redeemer).await, "refused", "{status}");
+            let gone = matches!(status, 404 | 405 | 501);
+            assert_eq!(c.redeemer.cooling_down().is_some(), gone, "{status}");
+        }
+
+        // It judged the reset.
+        let (key, verdicts) = match provider {
+            SubscriptionProvider::ClaudeCode => (
+                "result",
+                ["not_limited", "ineligible", "cooldown"].as_slice(),
+            ),
+            _ => ("code", ["nothing_to_reset", "no_credit"].as_slice()),
+        };
+        let c = Case::new(provider).await;
+        for verdict in verdicts {
+            *c.up.redeem.lock() = (200, json!({key: verdict}));
+            assert_eq!(ends(&c, &*c.redeemer).await, "rejected", "{verdict}");
+        }
+    }
+
+    // The organization lookup is refused, or finds none.
+    for reply in [
+        (401, json!({})),
+        (403, json!({})),
+        (200, json!({"account": {}})),
+    ] {
+        let c = Case::new(SubscriptionProvider::ClaudeCode).await;
+        *c.up.profile.lock() = reply.clone();
+        assert_eq!(ends(&c, &*c.redeemer).await, "not sent", "{reply:?}");
+        assert_eq!(c.redeems(), 0);
+    }
 }

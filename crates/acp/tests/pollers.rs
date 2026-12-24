@@ -744,10 +744,10 @@ async fn anthropic_redeemer_uses_org_reset_endpoint_and_maps_results() {
         ar.redeem(&a1, &g("busy"), "r4").await,
         RedeemOutcome::Ambiguous { .. }
     ));
-    // 404: rejected, then the provider cools down without further POSTs.
+    // 404: refused, then the provider cools down without further POSTs.
     assert!(matches!(
         ar.redeem(&a1, &g("gone"), "r5").await,
-        RedeemOutcome::Rejected { .. }
+        RedeemOutcome::Refused { .. }
     ));
     let posts = seen.redeem_posts.load(Ordering::SeqCst);
     assert!(matches!(
@@ -756,7 +756,7 @@ async fn anthropic_redeemer_uses_org_reset_endpoint_and_maps_results() {
     ));
     assert_eq!(seen.redeem_posts.load(Ordering::SeqCst), posts);
 
-    // No credential => rejected without a network call (by a redeemer that
+    // No credential => not sent, no network call (by a redeemer that
     // is not cooling down).
     let fresh = AnthropicRedeemer::new(
         OutboundClient::new(Duration::from_secs(10)),
@@ -771,7 +771,7 @@ async fn anthropic_redeemer_uses_org_reset_endpoint_and_maps_results() {
             "req-5",
         )
         .await;
-    assert!(matches!(o, RedeemOutcome::Rejected { .. }), "{o:?}");
+    assert!(matches!(o, RedeemOutcome::NotSent { .. }), "{o:?}");
     assert_eq!(seen.redeem_posts.load(Ordering::SeqCst), posts);
 }
 
@@ -812,13 +812,14 @@ async fn openai_redeemer_consumes_with_deterministic_uuid_and_maps_codes() {
         ("none", "rejected"),
         ("boom", "ambiguous"),
         ("slow", "ambiguous"),
-        ("gone", "rejected"),
+        ("gone", "refused"),
     ] {
         let got = match or.redeem(&cx, &g(raw), &format!("r-{raw}")).await {
             RedeemOutcome::Redeemed { .. } => "redeemed",
             RedeemOutcome::Rejected { .. } => "rejected",
             RedeemOutcome::Ambiguous { .. } => "ambiguous",
             RedeemOutcome::NotSent { .. } => "not sent",
+            RedeemOutcome::Refused { .. } => "refused",
         };
         assert_eq!(got, want, "{raw}");
     }

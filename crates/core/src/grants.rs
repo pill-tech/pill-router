@@ -189,20 +189,33 @@ impl ResetPolicyConfig {
 pub enum RedeemOutcome {
     /// Provider confirmed the redemption.
     Redeemed { detail: String },
-    /// Provider refused (not at limit, expired, already used...). Safe to retry later.
+    /// The provider judged this request id and said no (not at limit, nothing
+    /// to reset...). That settles every try under it; the next one takes a
+    /// new id.
     Rejected { reason: String },
     /// Transport failure / unknown result. Must retry with the *same* request id.
     Ambiguous { reason: String },
     /// This call cannot have redeemed anything: it failed before the request,
-    /// or the request was refused as unauthorized. It says nothing about an
-    /// earlier try under the same request id.
+    /// or the provider did not take the account's sign-in. It says nothing
+    /// about an earlier try under the same request id. When the account needs
+    /// signing in again, the reason is a [`sign_in_needed_detail`].
     NotSent { reason: String },
+    /// The provider turned the call away without judging the request id
+    /// (forbidden, no such endpoint, a malformed request). Nothing was
+    /// redeemed, and like [`Self::NotSent`] it says nothing about an earlier
+    /// try under the same request id.
+    Refused { reason: String },
 }
 
-/// How the stored detail of a redemption that was never sent starts. With
-/// the status `rejected` it tells such a try from one the provider turned
-/// down, so no reason for [`RedeemOutcome::Rejected`] may start with it.
+/// How a try that sent nothing starts in the stored detail of a redemption
+/// (after the note of an earlier try, if there is one). It tells such a try
+/// from one the provider turned down, so no reason for
+/// [`RedeemOutcome::Rejected`] or [`RedeemOutcome::Refused`] may start with it.
 pub const NOT_SENT_PREFIX: &str = "not sent: ";
+
+/// Comes right after [`NOT_SENT_PREFIX`] when nothing was sent because the
+/// account needs to be signed in again.
+pub const SIGN_IN_NEEDED_PREFIX: &str = "sign-in needed: ";
 
 /// `why` with [`NOT_SENT_PREFIX`] in front, unless it is there already.
 pub fn not_sent_detail(why: impl std::fmt::Display) -> String {
@@ -212,6 +225,12 @@ pub fn not_sent_detail(why: impl std::fmt::Display) -> String {
     } else {
         format!("{NOT_SENT_PREFIX}{why}")
     }
+}
+
+/// `why` as the detail of a try that sent nothing because the account needs
+/// to be signed in again.
+pub fn sign_in_needed_detail(why: impl std::fmt::Display) -> String {
+    not_sent_detail(format!("{SIGN_IN_NEEDED_PREFIX}{why}"))
 }
 
 /// The longest one [`GrantRedeemer::redeem`] call may run. The requests it
@@ -312,6 +331,9 @@ mod tests {
     fn a_not_sent_detail_is_marked_once() {
         let marked = not_sent_detail("no token");
         assert_eq!(marked, "not sent: no token");
+        assert_eq!(not_sent_detail(&marked), marked);
+        let marked = sign_in_needed_detail("no token");
+        assert_eq!(marked, "not sent: sign-in needed: no token");
         assert_eq!(not_sent_detail(&marked), marked);
     }
 

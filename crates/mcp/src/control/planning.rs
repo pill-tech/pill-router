@@ -31,6 +31,7 @@ struct RedemptionView {
     #[serde(flatten)]
     record: RedemptionRecord,
     not_sent: bool,
+    sign_in_needed: bool,
     earlier_try_at: Option<DateTime<Utc>>,
 }
 
@@ -38,11 +39,13 @@ impl From<RedemptionRecord> for RedemptionView {
     fn from(record: RedemptionRecord) -> Self {
         let LastTry {
             not_sent,
+            sign_in_needed,
             earlier_try_at,
         } = LastTry::of(&record);
         Self {
             record,
             not_sent,
+            sign_in_needed,
             earlier_try_at,
         }
     }

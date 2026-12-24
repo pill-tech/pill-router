@@ -22,20 +22,27 @@
 //! **Transport mapping (both).** 408 / 409 / 425 / 429 / 5xx and transport
 //! errors are *ambiguous*: the request may have been applied, so the caller
 //! retries with the same request id (after re-polling). 404 / 405 / 501 mean
-//! the endpoint is not available: rejected, and the provider enters a cooldown
-//! so auto-consume does not keep hitting it. Other 4xx are rejected. A 401 / 403
-//! triggers one credential refresh and a retry with the same request id.
+//! the endpoint is not available: *refused*, and the provider enters a cooldown
+//! so auto-consume does not keep hitting it. Other 4xx are refused too. A
+//! 401 / 403 triggers one credential refresh and a retry with the same request
+//! id; a 403 that stays is refused, a 401 that stays is *not sent*.
 //!
-//! **Before the request (both).** A token refresh or organization lookup that
-//! fails for want of a clear answer is *not sent*, as is any try while the
-//! endpoint cools down: nothing was redeemed now, but an earlier attempt
-//! under this request id may have been applied. Only a clear no is rejected:
-//! no usable credential, or no organization.
+//! **Not sent (both).** Whatever fails before the request: the credential,
+//! its refresh, the organization lookup, or an endpoint that cools down. When
+//! there is no credential, its refresh is refused, or the provider answers 401
+//! to a fresh one, the reason says that the account needs to be signed in again
+//! ([`sign_in_needed_detail`]).
+//!
+//! Refused and not sent alike redeemed nothing now, but an earlier attempt
+//! under this request id may have been applied. Only a `result` or `code` that
+//! says no judges the request id, so only that is *rejected*.
 
 use async_trait::async_trait;
 use parking_lot::Mutex;
 use pill_router_core::config::AccountConfig;
-use pill_router_core::grants::{BankedGrant, GrantRedeemer, RedeemOutcome, not_sent_detail};
+use pill_router_core::grants::{
+    BankedGrant, GrantRedeemer, RedeemOutcome, not_sent_detail, sign_in_needed_detail,
+};
 use pill_router_core::netguard::{Destination, OutboundClient, Refusal, error_text};
 use pill_router_core::routing::OrgBoard;
 use pill_router_core::{
@@ -128,27 +135,39 @@ impl Cooldown {
 
 enum Reply {
     Json(Value),
-    Unauthorized,
+    /// 401 or 403.
+    Unauthorized(u16),
     Outcome(RedeemOutcome),
 }
 
-/// A redemption that failed before it was sent, with no clear no (see the
-/// module docs).
+/// A redemption that failed before it was sent (see the module docs).
 fn not_sent(why: impl std::fmt::Display) -> RedeemOutcome {
     RedeemOutcome::NotSent {
         reason: not_sent_detail(why),
     }
 }
 
+/// [`not_sent`], because the account needs to be signed in again.
+fn sign_in_needed(why: impl std::fmt::Display) -> RedeemOutcome {
+    RedeemOutcome::NotSent {
+        reason: sign_in_needed_detail(why),
+    }
+}
+
 /// What failing to get a credential makes of a redemption.
 fn no_credential(e: CoreError) -> RedeemOutcome {
     match e {
-        CoreError::NoCredential(_) | CoreError::NotFound(_) | CoreError::Compliance(_) => {
-            RedeemOutcome::Rejected {
-                reason: e.to_string(),
-            }
-        }
+        CoreError::NoCredential(_) => sign_in_needed(e),
         e => not_sent(e),
+    }
+}
+
+/// What a 401 or 403 that no fresh credential helped makes of a redemption.
+fn unauthorized(status: u16) -> RedeemOutcome {
+    let reason = format!("credential rejected (HTTP {status})");
+    match status {
+        401 => sign_in_needed(reason),
+        _ => RedeemOutcome::Refused { reason },
     }
 }
 
@@ -174,17 +193,17 @@ async fn post(rb: reqwest::RequestBuilder, cooldown: &Cooldown) -> Reply {
                 reason: format!("HTTP {status} with an unreadable body"),
             }),
         },
-        401 | 403 => Reply::Unauthorized,
+        401 | 403 => Reply::Unauthorized(status),
         404 | 405 | 501 => {
             cooldown.trip();
-            Reply::Outcome(RedeemOutcome::Rejected {
+            Reply::Outcome(RedeemOutcome::Refused {
                 reason: format!("redeem endpoint unavailable ({}); cooling down", summary()),
             })
         }
         408 | 409 | 425 | 429 | 500..=599 => {
             Reply::Outcome(RedeemOutcome::Ambiguous { reason: summary() })
         }
-        _ => Reply::Outcome(RedeemOutcome::Rejected { reason: summary() }),
+        _ => Reply::Outcome(RedeemOutcome::Refused { reason: summary() }),
     }
 }
 
@@ -206,29 +225,25 @@ impl Creds {
         }
         match load_vault_credential(&self.db, &self.vault, provider, account_id) {
             Ok(Some(c)) => Ok(c),
-            Ok(None) => Err(RedeemOutcome::Rejected {
-                reason: "account has no stored credential".into(),
-            }),
+            Ok(None) => Err(sign_in_needed("account has no stored credential")),
             Err(e) => Err(no_credential(e)),
         }
     }
 
-    /// The credential to try again with after a 401, else what the attempt
-    /// ends as.
-    async fn after_401(
+    /// The credential to try again with after `status`, a 401 or 403, else
+    /// what the redemption ends as.
+    async fn after_unauthorized(
         &self,
         account_id: &str,
         rejected: &OAuthCredential,
-    ) -> Result<OAuthCredential, Reply> {
+        status: u16,
+    ) -> Result<OAuthCredential, RedeemOutcome> {
         let Some(r) = &self.refresher else {
-            return Err(Reply::Unauthorized);
+            return Err(unauthorized(status));
         };
         r.refresh_after_unauthorized(account_id, rejected.access_token.expose())
             .await
-            .map_err(|e| match no_credential(e) {
-                RedeemOutcome::Rejected { .. } => Reply::Unauthorized,
-                not_sent => Reply::Outcome(not_sent),
-            })
+            .map_err(no_credential)
     }
 }
 
@@ -310,18 +325,14 @@ impl AnthropicRedeemer {
             .map_err(|e| not_sent(format!("profile lookup failed: {}", error_text(e))))?;
         if !resp.status().is_success() {
             let reason = format!("profile lookup failed (HTTP {})", resp.status());
-            return Err(match resp.status().as_u16() {
-                401 | 403 => RedeemOutcome::Rejected { reason },
-                _ => not_sent(reason),
-            });
+            return Err(not_sent(reason));
         }
         let v: Value = resp
             .json()
             .await
             .map_err(|_| not_sent("profile response was not JSON"))?;
-        let org = super::parse_anthropic_org_uuid(&v).ok_or_else(|| RedeemOutcome::Rejected {
-            reason: "profile has no organization uuid".into(),
-        })?;
+        let org = super::parse_anthropic_org_uuid(&v)
+            .ok_or_else(|| not_sent("profile has no organization uuid"))?;
         unless_removed(&self.config, account_id, |_| {
             let _ = self
                 .creds
@@ -403,18 +414,19 @@ impl GrantRedeemer for AnthropicRedeemer {
         };
         let raw = raw_grant_id(&account.id, &grant.id);
         let reply = match self.attempt(&cred, &org, raw, request_id).await {
-            Reply::Unauthorized => match self.creds.after_401(&account.id, &cred).await {
-                Ok(fresh) => self.attempt(&fresh, &org, raw, request_id).await,
-                Err(reply) => reply,
-            },
+            Reply::Unauthorized(status) => {
+                let fresh = self.creds.after_unauthorized(&account.id, &cred, status);
+                match fresh.await {
+                    Ok(fresh) => self.attempt(&fresh, &org, raw, request_id).await,
+                    Err(o) => return o,
+                }
+            }
             r => r,
         };
         match reply {
             Reply::Json(v) => anthropic_reply(&v),
             Reply::Outcome(o) => o,
-            Reply::Unauthorized => RedeemOutcome::Rejected {
-                reason: "credential rejected (HTTP 401/403)".into(),
-            },
+            Reply::Unauthorized(status) => unauthorized(status),
         }
     }
 }
@@ -515,18 +527,19 @@ impl GrantRedeemer for OpenAiRedeemer {
             .unwrap_or_else(|| account.id.clone());
         let raw = raw_grant_id(&account.id, &grant.id);
         let reply = match self.attempt(&cred, &workspace, raw, request_id).await {
-            Reply::Unauthorized => match self.creds.after_401(&account.id, &cred).await {
-                Ok(fresh) => self.attempt(&fresh, &workspace, raw, request_id).await,
-                Err(reply) => reply,
-            },
+            Reply::Unauthorized(status) => {
+                let fresh = self.creds.after_unauthorized(&account.id, &cred, status);
+                match fresh.await {
+                    Ok(fresh) => self.attempt(&fresh, &workspace, raw, request_id).await,
+                    Err(o) => return o,
+                }
+            }
             r => r,
         };
         match reply {
             Reply::Json(v) => openai_reply(&v),
             Reply::Outcome(o) => o,
-            Reply::Unauthorized => RedeemOutcome::Rejected {
-                reason: "credential rejected (HTTP 401/403)".into(),
-            },
+            Reply::Unauthorized(status) => unauthorized(status),
         }
     }
 }

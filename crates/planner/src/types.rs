@@ -101,9 +101,12 @@ pub enum Refusal {
     Rejected,
     /// It gave no clear answer: the reset may have gone through.
     Unclear,
-    /// It was never asked: the try could not be sent. Left out just like a
-    /// `Rejected` one; only what a plan says differs.
+    /// It never judged the reset: the try could not be sent. Left out just
+    /// like a `Rejected` one; only what a plan says differs.
     NotSent,
+    /// [`Self::NotSent`], because the account needed to be signed in again.
+    /// Signing in does not end it sooner.
+    SignInNeeded,
 }
 
 /// A hard lock on one (account, model) pair.

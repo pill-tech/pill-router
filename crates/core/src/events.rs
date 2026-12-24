@@ -482,9 +482,12 @@ pub enum ResetOutcome {
     Confirmed,
     Rejected,
     Ambiguous,
-    /// It never reached the provider, and no earlier try may have gone
-    /// through.
-    NotSent,
+    /// It was not sent, or not taken for want of a valid sign-in, and no
+    /// earlier try may have gone through.
+    NotSent {
+        /// The account needs to be signed in again.
+        sign_in_needed: bool,
+    },
 }
 
 impl ResetOutcome {
@@ -493,7 +496,7 @@ impl ResetOutcome {
             ResetOutcome::Confirmed => "confirmed",
             ResetOutcome::Rejected => "rejected",
             ResetOutcome::Ambiguous => "ambiguous",
-            ResetOutcome::NotSent => "not_sent",
+            ResetOutcome::NotSent { .. } => "not_sent",
         }
     }
 
@@ -501,7 +504,7 @@ impl ResetOutcome {
         match self {
             ResetOutcome::Confirmed => ActivitySeverity::Info,
             ResetOutcome::Rejected => ActivitySeverity::Error,
-            ResetOutcome::Ambiguous | ResetOutcome::NotSent => ActivitySeverity::Warn,
+            ResetOutcome::Ambiguous | ResetOutcome::NotSent { .. } => ActivitySeverity::Warn,
         }
     }
 }
@@ -521,8 +524,16 @@ pub fn summary_reset_redeemed(label: &str, outcome: ResetOutcome, automatic: boo
             "A banked reset on {} may not have gone through; it will be checked again",
             trimmed(label)
         ),
-        ResetOutcome::NotSent => format!(
+        ResetOutcome::NotSent {
+            sign_in_needed: false,
+        } => format!(
             "A banked reset on {} could not be sent, so nothing was used",
+            trimmed(label)
+        ),
+        ResetOutcome::NotSent {
+            sign_in_needed: true,
+        } => format!(
+            "A banked reset on {} could not be sent because the account needs to be signed in again; nothing was used",
             trimmed(label)
         ),
     }
@@ -726,6 +737,7 @@ mod tests {
 
     #[test]
     fn summaries_are_plain_english() {
+        let not_sent = |sign_in_needed| ResetOutcome::NotSent { sign_in_needed };
         let all = [
             summary_account_switch("claude-opus-5-5", "Work", "Personal"),
             summary_quota_lock("Work", "claude-opus-5-5", Some(t(3600)), t(0)),
@@ -736,7 +748,8 @@ mod tests {
             summary_reset_redeemed("Work", ResetOutcome::Confirmed, true),
             summary_reset_redeemed("Work", ResetOutcome::Rejected, false),
             summary_reset_redeemed("Work", ResetOutcome::Ambiguous, false),
-            summary_reset_redeemed("Work", ResetOutcome::NotSent, false),
+            summary_reset_redeemed("Work", not_sent(false), false),
+            summary_reset_redeemed("Work", not_sent(true), false),
             summary_paid_api_spill("claude-opus-5-5", "Mock"),
             summary_signin_needed("Work", false),
             summary_signin_needed("Work", true),
