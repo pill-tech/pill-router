@@ -10,7 +10,7 @@ use pill_router_acp::HomeWork;
 use pill_router_core::catalog::{DiscoveredSourceKind, RouteSource};
 use pill_router_core::config::{
     AccountConfig, ApiProviderConfig, ApiProviderDiscoveryConfig, BreakerConfig, ParamTransforms,
-    Pricing, validate_resource_id,
+    Pricing, check_provider_url, validate_resource_id,
 };
 use pill_router_core::events::{
     ActivityEventKind, ActivitySeverity, NewActivityEvent, summary_enabled_changed,
@@ -888,6 +888,7 @@ impl ControlPlane {
             "pricing": p.pricing,
             "breaker": p.breaker,
             "discovery": p.discovery,
+            "network": p.network,
             "keys": keys.iter().map(|k| json!({"id": k.id, "hint": k.hint})).collect::<Vec<_>>(),
         }))
     }
@@ -963,7 +964,11 @@ impl ControlPlane {
         if u.api_keys.iter().any(SecretString::is_empty) {
             return Err(ControlError::Invalid("api key must not be empty".into()));
         }
+        let url = check_provider_url(&u.id, &u.base_url)?;
+        // Looked up before the config write lock is taken.
+        let network = self.proxy.http.provider_network(&url).await;
         let id = u.id.clone();
+        let mut was = None;
         self.config.update(|c| {
             let existing = c.api_providers.iter().position(|p| p.id == u.id);
             // Checked under the config write lock, so two adds of one ID (or
@@ -997,8 +1002,10 @@ impl ControlPlane {
                     discovery: ApiProviderDiscoveryConfig::default(),
                     input_modalities: BTreeMap::new(),
                     file_ids: false,
+                    network: None,
                 },
             };
+            was = p.network.replace(network);
             p.dialect = u.dialect;
             p.base_url = u.base_url.clone();
             if let Some(n) = &u.name {
@@ -1043,6 +1050,9 @@ impl ControlPlane {
             }
             Ok(())
         })?;
+        if was != Some(network) {
+            tracing::info!(provider = %id, from = ?was, to = ?network, "API provider network mark set");
+        }
         let cfg = self.config.current();
         let p = cfg
             .api_provider(&id)

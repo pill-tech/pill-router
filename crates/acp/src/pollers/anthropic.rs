@@ -21,6 +21,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use pill_router_core::config::AccountConfig;
 use pill_router_core::grants::{BankedGrant, GrantClears, GrantScope};
+use pill_router_core::netguard::{Destination, OutboundClient, error_text};
 use pill_router_core::quota::{
     BucketKey, BucketKind, QuotaBucket, is_non_model_scope_suffix, scoped_weekly_matches_text,
 };
@@ -449,14 +450,14 @@ fn surface_ineligible(v: &Value) -> bool {
 }
 
 pub struct AnthropicPoller {
-    http: reqwest::Client,
+    http: OutboundClient,
     config: ConfigStore,
     /// Last "surface" warning per account (throttles the log line).
     surface_warned: parking_lot::Mutex<std::collections::HashMap<String, std::time::Instant>>,
 }
 
 impl AnthropicPoller {
-    pub fn new(http: reqwest::Client, config: ConfigStore) -> Self {
+    pub fn new(http: OutboundClient, config: ConfigStore) -> Self {
         Self {
             http,
             config,
@@ -464,12 +465,20 @@ impl AnthropicPoller {
         }
     }
 
-    fn get(&self, url: String, token: &str, user_agent: &str) -> reqwest::RequestBuilder {
-        self.http
-            .get(url)
+    fn get(
+        &self,
+        url: String,
+        token: &str,
+        user_agent: &str,
+    ) -> Result<reqwest::RequestBuilder, PollError> {
+        let rb = self
+            .http
+            .get(Destination::Account, url)
+            .map_err(|why| PollError::Transport(why.to_string()))?
             .bearer_auth(token)
             .header("anthropic-beta", ANTHROPIC_OAUTH_BETA)
-            .header("user-agent", user_agent)
+            .header("user-agent", user_agent);
+        Ok(rb)
     }
 
     /// Log (at most hourly per account) that banked resets are hidden because
@@ -518,9 +527,8 @@ impl QuotaPoller for AnthropicPoller {
         let cfg = self.config.current();
         let base = cfg
             .pollers
-            .anthropic_base_url
-            .trim_end_matches('/')
-            .to_string();
+            .anthropic_base()
+            .map_err(|e| PollError::Transport(e.to_string()))?;
         let ua = anthropic_user_agent(&cfg.pollers);
         let token = cred.access_token.expose();
         let resp = self
@@ -528,10 +536,10 @@ impl QuotaPoller for AnthropicPoller {
                 format!("{base}/api/oauth/usage?cedar_ember=1&skip_spend=1"),
                 token,
                 &ua,
-            )
+            )?
             .send()
             .await
-            .map_err(|e| PollError::Transport(e.to_string()))?;
+            .map_err(|e| PollError::Transport(error_text(&e)))?;
         if matches!(resp.status().as_u16(), 401 | 403) {
             return Ok(PollResult::unauthorized());
         }
@@ -548,7 +556,7 @@ impl QuotaPoller for AnthropicPoller {
         }
         // Profile is best-effort: a failure there must not hide live quota.
         if let Ok(resp) = self
-            .get(format!("{base}/api/oauth/profile"), token, &ua)
+            .get(format!("{base}/api/oauth/profile"), token, &ua)?
             .send()
             .await
             && resp.status().is_success()

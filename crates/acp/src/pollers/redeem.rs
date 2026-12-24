@@ -30,6 +30,7 @@ use async_trait::async_trait;
 use parking_lot::Mutex;
 use pill_router_core::config::AccountConfig;
 use pill_router_core::grants::{BankedGrant, GrantRedeemer, RedeemOutcome};
+use pill_router_core::netguard::{Destination, OutboundClient, Refusal, error_text};
 use pill_router_core::routing::OrgBoard;
 use pill_router_core::{
     ConfigStore, CredentialRefresher, Database, OAuthCredential, SubscriptionProvider, Vault,
@@ -124,12 +125,24 @@ enum Reply {
     Outcome(RedeemOutcome),
 }
 
+/// A redemption refused before anything was sent. Never `Rejected`: this may
+/// be the retry of an attempt with no clear answer, which must keep its
+/// request id (a rejected one gets a new id next time).
+fn not_sent(why: impl std::fmt::Display) -> RedeemOutcome {
+    RedeemOutcome::Ambiguous {
+        reason: format!("not sent: {why}"),
+    }
+}
+
 async fn post(rb: reqwest::RequestBuilder, cooldown: &Cooldown) -> Reply {
     let resp = match rb.timeout(Duration::from_secs(60)).send().await {
         Ok(r) => r,
         Err(e) => {
-            return Reply::Outcome(RedeemOutcome::Ambiguous {
-                reason: format!("transport error: {e}"),
+            return Reply::Outcome(match Refusal::find(&e) {
+                Some(why) => not_sent(why),
+                None => RedeemOutcome::Ambiguous {
+                    reason: format!("transport error: {e}"),
+                },
             });
         }
     };
@@ -203,7 +216,7 @@ fn cooldown_outcome(left: Duration) -> RedeemOutcome {
 }
 
 pub struct AnthropicRedeemer {
-    http: reqwest::Client,
+    http: OutboundClient,
     config: ConfigStore,
     creds: Creds,
     cooldown: Cooldown,
@@ -213,12 +226,7 @@ pub struct AnthropicRedeemer {
 }
 
 impl AnthropicRedeemer {
-    pub fn new(
-        http: reqwest::Client,
-        config: ConfigStore,
-        db: Database,
-        vault: Arc<Vault>,
-    ) -> Self {
+    pub fn new(http: OutboundClient, config: ConfigStore, db: Database, vault: Arc<Vault>) -> Self {
         Self {
             http,
             config,
@@ -244,13 +252,10 @@ impl AnthropicRedeemer {
         self
     }
 
-    fn base(&self) -> String {
-        self.config
-            .current()
-            .pollers
-            .anthropic_base_url
-            .trim_end_matches('/')
-            .to_string()
+    fn base(&self) -> Result<String, String> {
+        let cfg = self.config.current();
+        let base = cfg.pollers.anthropic_base().map_err(|e| e.to_string())?;
+        Ok(base.to_string())
     }
 
     /// Organization uuid: account meta cache, else `GET /api/oauth/profile`.
@@ -260,7 +265,11 @@ impl AnthropicRedeemer {
         }
         let resp = self
             .http
-            .get(format!("{}{ANTHROPIC_PROFILE_PATH}", self.base()))
+            .get(
+                Destination::Account,
+                format!("{}{ANTHROPIC_PROFILE_PATH}", self.base()?),
+            )
+            .map_err(|why| format!("profile lookup refused: {why}"))?
             .bearer_auth(cred.access_token.expose())
             .header("anthropic-beta", ANTHROPIC_OAUTH_BETA)
             .header(
@@ -270,7 +279,7 @@ impl AnthropicRedeemer {
             .timeout(Duration::from_secs(30))
             .send()
             .await
-            .map_err(|e| format!("profile lookup failed: {e}"))?;
+            .map_err(|e| format!("profile lookup failed: {}", error_text(&e)))?;
         if !resp.status().is_success() {
             return Err(format!("profile lookup failed (HTTP {})", resp.status()));
         }
@@ -300,9 +309,17 @@ impl AnthropicRedeemer {
         request_id: &str,
     ) -> Reply {
         let wire_id = anthropic_redeem_request_id(org, raw_grant, request_id);
-        let rb = self
-            .http
-            .post(format!("{}{}", self.base(), anthropic_redeem_path(org)))
+        let built = self.base().and_then(|base| {
+            let url = format!("{base}{}", anthropic_redeem_path(org));
+            self.http
+                .post(Destination::Account, url)
+                .map_err(|why| why.to_string())
+        });
+        let rb = match built {
+            Ok(rb) => rb,
+            Err(why) => return Reply::Outcome(not_sent(why)),
+        };
+        let rb = rb
             .bearer_auth(cred.access_token.expose())
             .header("anthropic-beta", ANTHROPIC_OAUTH_BETA)
             .header(
@@ -370,19 +387,14 @@ impl GrantRedeemer for AnthropicRedeemer {
 }
 
 pub struct OpenAiRedeemer {
-    http: reqwest::Client,
+    http: OutboundClient,
     config: ConfigStore,
     creds: Creds,
     cooldown: Cooldown,
 }
 
 impl OpenAiRedeemer {
-    pub fn new(
-        http: reqwest::Client,
-        config: ConfigStore,
-        db: Database,
-        vault: Arc<Vault>,
-    ) -> Self {
+    pub fn new(http: OutboundClient, config: ConfigStore, db: Database, vault: Arc<Vault>) -> Self {
         Self {
             http,
             config,
@@ -407,17 +419,22 @@ impl OpenAiRedeemer {
         raw_grant: &str,
         request_id: &str,
     ) -> Reply {
-        let base = self
-            .config
-            .current()
+        let cfg = self.config.current();
+        let built = cfg
             .pollers
-            .openai_base_url
-            .trim_end_matches('/')
-            .to_string();
+            .openai_base()
+            .map_err(|e| e.to_string())
+            .and_then(|base| {
+                self.http
+                    .post(Destination::Account, format!("{base}{OPENAI_REDEEM_PATH}"))
+                    .map_err(|why| why.to_string())
+            });
+        let rb = match built {
+            Ok(rb) => rb,
+            Err(why) => return Reply::Outcome(not_sent(why)),
+        };
         let redeem_id = openai_redeem_request_id(workspace, raw_grant, request_id);
-        let mut rb = self
-            .http
-            .post(format!("{base}{OPENAI_REDEEM_PATH}"))
+        let mut rb = rb
             .bearer_auth(cred.access_token.expose())
             .header("idempotency-key", redeem_id.to_string())
             .json(&json!({

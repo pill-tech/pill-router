@@ -33,6 +33,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use futures::StreamExt;
+use pill_router_core::Destination;
 use pill_router_core::routing::{LockKind, account_key};
 use pill_router_core::usage::{ErrorProvenance, UsageRecord};
 use pill_router_core::{
@@ -1280,7 +1281,7 @@ async fn open_clip(
     }
     // The shared client follows no redirect and adds no header of its own:
     // the link is its own permission, so no token goes to that host.
-    let sent = state.http.get(link).send();
+    let sent = state.http.get(Destination::Any, link).ok()?.send();
     let resp = tokio::time::timeout(LOOKUP_TIMEOUT, sent)
         .await
         .ok()?

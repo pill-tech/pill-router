@@ -19,12 +19,13 @@ use pill_router_acp::{AcpError, AntigravityPoller, QuotaPoller, RpcError, store_
 use pill_router_core::config::{AccountConfig, HarnessBinary};
 use pill_router_core::quota::{AccountQuota, BucketKey, BucketKind, QuotaBucket};
 use pill_router_core::routing::{ModelPoolRouter, RoutingPriority};
-use pill_router_core::{OAuthCredential, RouterConfig, SubscriptionProvider};
+use pill_router_core::{OAuthCredential, OutboundClient, RouterConfig, SubscriptionProvider};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 const AG: SubscriptionProvider = SubscriptionProvider::Antigravity;
 
@@ -814,7 +815,7 @@ async fn rejected_renewal_takes_the_account_out_of_routing_until_signin() {
         PollerLoop::default_pollers(
             &e.config,
             &e.data_dir(),
-            reqwest::Client::new(),
+            OutboundClient::new(Duration::from_secs(10)),
             &e.db,
             &e.vault,
         ),
@@ -1057,7 +1058,7 @@ async fn harness_left_on_an_old_token_is_retired_once_a_later_renewal_lands() {
             &e.config,
             &e.db,
             &e.vault,
-            &reqwest::Client::new(),
+            &OutboundClient::new(Duration::from_secs(10)),
             &e.data_dir(),
             "a1",
         )
@@ -1151,7 +1152,7 @@ async fn harness_is_retired_after_a_router_renewal(first_after: FirstAfterRenewa
         &e.config,
         &e.db,
         &e.vault,
-        &reqwest::Client::new(),
+        &OutboundClient::new(Duration::from_secs(10)),
         &e.data_dir(),
         "a1",
         GRANT_RENEWAL_SKEW_SECS,
@@ -1714,7 +1715,11 @@ fn probe_poller(e: &Env) -> AntigravityPoller {
         })
         .unwrap();
     AntigravityPoller::new(e.config.clone(), e.data_dir())
-        .with_token_renewal(e.db.clone(), e.vault.clone(), reqwest::Client::new())
+        .with_token_renewal(
+            e.db.clone(),
+            e.vault.clone(),
+            OutboundClient::new(Duration::from_secs(10)),
+        )
         .with_quota_endpoints(vec![])
 }
 
@@ -1811,7 +1816,7 @@ fn poll_loop(e: &Env) -> pill_router_acp::PollerLoop {
         PollerLoop::default_pollers(
             &e.config,
             &e.data_dir(),
-            reqwest::Client::new(),
+            OutboundClient::new(Duration::from_secs(10)),
             &e.db,
             &e.vault,
         ),
@@ -1993,7 +1998,11 @@ fn walkdir_files(dir: &std::path::Path) -> Vec<PathBuf> {
 /// An Antigravity poller with token renewal, using the binary as configured.
 fn probe_poller_keep_args(e: &Env) -> AntigravityPoller {
     AntigravityPoller::new(e.config.clone(), e.data_dir())
-        .with_token_renewal(e.db.clone(), e.vault.clone(), reqwest::Client::new())
+        .with_token_renewal(
+            e.db.clone(),
+            e.vault.clone(),
+            OutboundClient::new(Duration::from_secs(10)),
+        )
         .with_quota_endpoints(vec![])
 }
 
@@ -2102,7 +2111,7 @@ async fn resignin_clears_a_rejected_renewal_and_resumes_probing() {
     settings.antigravity.client_id = Some("cfg-id".into());
     settings.antigravity.client_secret = Some("cfg-secret".into());
     settings.antigravity.token_format = TokenFormat::Form;
-    let http = reqwest::Client::new();
+    let http = OutboundClient::new(Duration::from_secs(10));
     let pollers = pill_router_acp::PollerLoop::default_pollers(
         &e.config,
         &e.data_dir(),
@@ -2280,7 +2289,11 @@ fn weekly_spent_summary(claude_weekly_left: f64) -> Value {
 
 fn summary_poller(e: &Env, endpoints: &[&str]) -> AntigravityPoller {
     AntigravityPoller::new(e.config.clone(), e.data_dir())
-        .with_token_renewal(e.db.clone(), e.vault.clone(), reqwest::Client::new())
+        .with_token_renewal(
+            e.db.clone(),
+            e.vault.clone(),
+            OutboundClient::new(Duration::from_secs(10)),
+        )
         .with_quota_endpoints(endpoints.iter().map(|s| s.to_string()).collect())
 }
 
@@ -3765,7 +3778,7 @@ fn signin_manager(e: &Env, base: &str) -> pill_router_acp::SigninManager {
     settings.antigravity.client_id = Some("cfg-id".into());
     settings.antigravity.client_secret = Some("cfg-secret".into());
     settings.antigravity.token_format = TokenFormat::Form;
-    let http = reqwest::Client::new();
+    let http = OutboundClient::new(Duration::from_secs(10));
     let pollers = pill_router_acp::PollerLoop::default_pollers(
         &e.config,
         &e.data_dir(),
@@ -4019,7 +4032,7 @@ fn not_onboarded() -> Value {
 async fn discover(e: &Env, endpoints: &[&str]) -> ProjectLookup {
     let endpoints: Vec<String> = endpoints.iter().map(|s| s.to_string()).collect();
     discover_antigravity_project(
-        &reqwest::Client::new(),
+        &OutboundClient::new(Duration::from_secs(10)),
         &e.config,
         &endpoints,
         "tok",
@@ -4200,7 +4213,7 @@ async fn accounts_onboarding_cannot_help_are_never_onboarded() {
 
 fn discovery(e: &Env, cc_base: &str, deadline_ms: u64) -> ProjectDiscovery {
     ProjectDiscovery::new(
-        reqwest::Client::new(),
+        OutboundClient::new(Duration::from_secs(10)),
         e.config.clone(),
         Some(e.db.clone()),
         e.data_dir(),
@@ -4789,8 +4802,12 @@ use pill_router_acp::signin::WorkspaceTierRetry;
 const PREMIUM: &str = "ws-gemini-teams-premium-tier";
 const WS_DOMAIN: &str = "workspace.example.invalid";
 /// The callback Google redirects a Workspace account to (`hd=` names its domain).
-const WS_CALLBACK: &str =
-    "http://localhost:51121/oauth-callback?code=agcode&hd=workspace.example.invalid";
+fn ws_callback(auth_url: &str) -> String {
+    let (_, state) = auth_url.rsplit_once("&state=").unwrap();
+    format!(
+        "http://localhost:51121/oauth-callback?state={state}&code=agcode&hd=workspace.example.invalid"
+    )
+}
 /// An id token payload `{"email": "person@workspace.example.invalid",
 /// "hd": "workspace.example.invalid", "sub": "sub-ws-1"}` (unsigned: only
 /// non-secret claims are read).
@@ -4886,7 +4903,10 @@ async fn a_workspace_signin_rereads_a_free_plan_once_before_answering() {
         background: vec![],
     });
     let s = m.start_signin(AG, "Workspace").await.unwrap();
-    let r = m.complete_signin(&s.flow_id, WS_CALLBACK).await.unwrap();
+    let r = m
+        .complete_signin(&s.flow_id, &ws_callback(&s.auth_url))
+        .await
+        .unwrap();
     assert_eq!(r.status, "active", "{r:?}");
     assert_eq!(r.plan_tier.as_deref(), Some(PREMIUM), "{r:?}");
     assert!(!r.plan_tier_pending, "{r:?}");
@@ -4917,7 +4937,10 @@ async fn a_workspace_plan_still_free_is_pending_until_a_background_poll_reads_it
         background: vec![ms(300), ms(600)],
     });
     let s = m.start_signin(AG, "Workspace").await.unwrap();
-    let r = m.complete_signin(&s.flow_id, WS_CALLBACK).await.unwrap();
+    let r = m
+        .complete_signin(&s.flow_id, &ws_callback(&s.auth_url))
+        .await
+        .unwrap();
     assert_eq!(r.status, "active", "{r:?}");
     assert_eq!(r.plan_tier.as_deref(), Some("free-tier"), "{r:?}");
     assert!(r.plan_tier_pending, "{r:?}");
@@ -4947,7 +4970,10 @@ async fn a_workspace_pending_plan_ends_after_the_last_background_poll() {
         background: vec![ms(100), ms(200)],
     });
     let s = m.start_signin(AG, "Workspace").await.unwrap();
-    let r = m.complete_signin(&s.flow_id, WS_CALLBACK).await.unwrap();
+    let r = m
+        .complete_signin(&s.flow_id, &ws_callback(&s.auth_url))
+        .await
+        .unwrap();
     assert!(r.plan_tier_pending, "{r:?}");
     eventually(|| meta(&e, "ag-workspace", META_WORKSPACE_TIER_PENDING).is_none()).await;
     // First probe, the re-read, then the two background polls.
@@ -4970,7 +4996,10 @@ async fn a_background_plan_poll_stops_for_a_disabled_account() {
         background: vec![ms(300), ms(400)],
     });
     let s = m.start_signin(AG, "Workspace").await.unwrap();
-    let r = m.complete_signin(&s.flow_id, WS_CALLBACK).await.unwrap();
+    let r = m
+        .complete_signin(&s.flow_id, &ws_callback(&s.auth_url))
+        .await
+        .unwrap();
     assert!(r.plan_tier_pending, "{r:?}");
     e.config
         .update(|c| {

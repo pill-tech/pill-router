@@ -17,10 +17,11 @@ use common::{
 use pill_router_acp::antigravity_project::META_PROJECT_ID;
 use pill_router_acp::{AntigravityPoller, QuotaPoller, store_vault_credential};
 use pill_router_core::config::HarnessBinary;
-use pill_router_core::{OAuthCredential, RouterConfig, SubscriptionProvider};
+use pill_router_core::{OAuthCredential, OutboundClient, RouterConfig, SubscriptionProvider};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 const AG: SubscriptionProvider = SubscriptionProvider::Antigravity;
 
@@ -214,7 +215,11 @@ fn catalog_sync_with(e: &Env, poller: AntigravityPoller) -> pill_router_acp::Cat
 
 fn probe_only_poller(e: &Env) -> AntigravityPoller {
     AntigravityPoller::new(e.config.clone(), e.data_dir())
-        .with_token_renewal(e.db.clone(), e.vault.clone(), reqwest::Client::new())
+        .with_token_renewal(
+            e.db.clone(),
+            e.vault.clone(),
+            OutboundClient::new(Duration::from_secs(10)),
+        )
         .with_quota_endpoints(vec![])
 }
 

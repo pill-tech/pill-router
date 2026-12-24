@@ -84,6 +84,7 @@ use pill_router_core::catalog::{
 use pill_router_core::config::{
     ANTHROPIC_API_VERSION, AccountConfig, ApiProviderConfig, PollerConfig, api_auth_headers,
 };
+use pill_router_core::netguard::{Destination, OutboundClient, Refusal};
 use pill_router_core::routing::ModelPoolRouter;
 use pill_router_core::{
     ApiDialect, ConfigStore, Database, OAuthCredential, RouterConfig, SubscriptionProvider, Vault,
@@ -130,18 +131,6 @@ pub const PREVIEW_TTL: Duration = Duration::from_secs(300);
 pub const PREVIEW_CACHE_MAX: usize = 64;
 /// Most models one preview returns (the rest are left out, `truncated`).
 pub const PREVIEW_MAX_MODELS: usize = 5000;
-
-/// The discovery HTTP client: never follows redirects (a list endpoint
-/// cannot bounce the request, with its credential, to another host) and
-/// ignores ambient proxy environment variables.
-fn discovery_client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .connect_timeout(CONNECT_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::none())
-        .no_proxy()
-        .build()
-        .expect("discovery http client")
-}
 
 /// What a refresh covers: every source (`None`s), one kind, or one source.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -341,7 +330,7 @@ pub struct CatalogSync {
     db: Database,
     pool: Arc<ModelPoolRouter>,
     vault: Arc<Vault>,
-    http: reqwest::Client,
+    http: OutboundClient,
     poller: Arc<PollerLoop>,
     last_refresh: Mutex<Option<DateTime<Utc>>>,
     /// One HTTP listing at a time (background and manual alike).
@@ -363,8 +352,7 @@ pub struct CatalogSync {
 }
 
 impl CatalogSync {
-    /// The service, with its own no-redirect, no-proxy client (see the
-    /// module docs): callers cannot hand it a laxer one.
+    /// The service, with a guarded client of its own ([`OutboundClient`]).
     pub fn new(
         config: ConfigStore,
         db: Database,
@@ -377,7 +365,7 @@ impl CatalogSync {
             db,
             pool,
             vault,
-            http: discovery_client(),
+            http: OutboundClient::new(CONNECT_TIMEOUT),
             poller,
             last_refresh: Mutex::new(None),
             http_pass: tokio::sync::Mutex::new(()),
@@ -388,6 +376,12 @@ impl CatalogSync {
             acp_source_timeout: Mutex::new(ACP_SOURCE_TIMEOUT),
             preview_cache: Mutex::new(PreviewCache::default()),
         }
+    }
+
+    /// List models through `http` instead (one that looks names up elsewhere).
+    pub fn with_http(mut self, http: OutboundClient) -> Self {
+        self.http = http;
+        self
     }
 
     /// Per-source budget (tests shorten it).
@@ -854,11 +848,15 @@ impl CatalogSync {
     ) -> Result<Value, FetchError> {
         let rb = match a.provider {
             SubscriptionProvider::Codex => {
-                let base = cfg.pollers.openai_base_url.trim_end_matches('/');
+                let base = cfg.pollers.openai_base().map_err(FetchError::other)?;
                 let version = codex_client_version(&cfg.pollers);
                 let mut rb = self
                     .http
-                    .get(format!("{base}/backend-api/codex/models"))
+                    .get(
+                        Destination::Account,
+                        format!("{base}/backend-api/codex/models"),
+                    )
+                    .map_err(FetchError::other)?
                     .query(&[("client_version", version.as_str())])
                     .bearer_auth(cred.access_token.expose())
                     .header("user-agent", format!("codex_cli_rs/{version}"))
@@ -871,9 +869,10 @@ impl CatalogSync {
                 rb
             }
             SubscriptionProvider::ClaudeCode => {
-                let base = cfg.pollers.anthropic_base_url.trim_end_matches('/');
+                let base = cfg.pollers.anthropic_base().map_err(FetchError::other)?;
                 self.http
-                    .get(format!("{base}/v1/models"))
+                    .get(Destination::Account, format!("{base}/v1/models"))
+                    .map_err(FetchError::other)?
                     .query(&[("limit", "1000")])
                     .bearer_auth(cred.access_token.expose())
                     .header("anthropic-version", ANTHROPIC_API_VERSION)
@@ -897,6 +896,11 @@ impl CatalogSync {
     /// custom header instead), custom headers replacing same-named ones.
     async fn list_api(&self, p: &ApiProviderConfig) -> Result<Vec<DiscoveredEntry>, String> {
         let target = discovery_url(p)?;
+        // Refused here, before the key is read, when it can be.
+        let mut rb = self
+            .http
+            .get(p.destination(), target)
+            .map_err(|why| why.to_string())?;
         // `target` passed the host lock in `discovery_url`; only now is a
         // key read.
         let keys = self
@@ -904,7 +908,6 @@ impl CatalogSync {
             .api_provider_key_secrets(&self.vault, &p.id)
             .map_err(|_| "could not read the provider key".to_string())?;
         let key = keys.first().map(|(_, k)| k.expose());
-        let mut rb = self.http.get(target);
         for (k, v) in api_auth_headers(p, key, None) {
             rb = rb.header(k, v);
         }
@@ -1085,6 +1088,10 @@ enum FetchError {
 }
 
 impl FetchError {
+    fn other(e: impl std::fmt::Display) -> Self {
+        FetchError::Other(e.to_string())
+    }
+
     fn into_message(self) -> String {
         match self {
             FetchError::Unauthorized => "credential was rejected".to_string(),
@@ -1141,7 +1148,9 @@ pub fn codex_client_version(cfg: &PollerConfig) -> String {
 /// A transport failure in words, without the URL (which is configured and
 /// may be private) or anything else from the request.
 fn transport_message(e: &reqwest::Error) -> String {
-    if e.is_timeout() {
+    if let Some(why) = Refusal::find(e) {
+        why.to_string()
+    } else if e.is_timeout() {
         "request timed out".into()
     } else if e.is_connect() {
         "could not connect".into()

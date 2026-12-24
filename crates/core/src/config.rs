@@ -13,6 +13,7 @@ use tokio::sync::watch;
 use crate::catalog::glob_match;
 use crate::error::{CoreError, CoreResult};
 use crate::grants::ResetPolicyConfig;
+use crate::netguard::{Destination, Refusal, is_loopback_host};
 use crate::provider::{ApiDialect, SubscriptionProvider};
 use crate::routing::{ModelRoute, RouteTier, TierTarget};
 use crate::secret::SecretString;
@@ -642,16 +643,22 @@ impl SigninConfig {
         }
     }
 
-    /// `(provider key, secret)` for every configured client secret.
-    fn client_secrets(&self) -> Vec<(&'static str, &SecretString)> {
+    /// `(provider key, overrides)` of every configured provider.
+    fn providers(&self) -> impl Iterator<Item = (&'static str, &SigninProviderConfig)> {
         [
             ("claude_code", &self.claude_code),
             ("codex", &self.codex),
             ("antigravity", &self.antigravity),
         ]
         .into_iter()
-        .filter_map(|(k, p)| p.as_ref().and_then(|p| p.secret()).map(|s| (k, s)))
-        .collect()
+        .filter_map(|(k, p)| p.as_ref().map(|p| (k, p)))
+    }
+
+    /// `(provider key, secret)` for every configured client secret.
+    fn client_secrets(&self) -> Vec<(&'static str, &SecretString)> {
+        self.providers()
+            .filter_map(|(k, p)| p.secret().map(|s| (k, s)))
+            .collect()
     }
 }
 
@@ -1040,6 +1047,42 @@ pub struct ApiProviderConfig {
     /// issued the ids. Default `false`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub file_ids: bool,
+    /// Which network the provider's address was on when it was last saved
+    /// (set by the save, never by its caller). A `public` provider is refused
+    /// once its name leads to a local address, until it is saved again.
+    /// Unset (written by hand, or saved before the mark existed): not held
+    /// to either.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_network"
+    )]
+    pub network: Option<ProviderNetwork>,
+}
+
+/// See [`ApiProviderConfig::network`].
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ProviderNetwork {
+    /// This machine, a private network or a tailnet.
+    Local,
+    Public,
+}
+
+/// A mark that is neither word reads as `public`, the stricter one: it must
+/// not keep the router from starting.
+fn deserialize_network<'de, D>(d: D) -> Result<Option<ProviderNetwork>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Option::<serde_json::Value>::deserialize(d)?;
+    Ok(raw.filter(|v| !v.is_null()).map(|v| {
+        if v.as_str() == Some("local") {
+            ProviderNetwork::Local
+        } else {
+            ProviderNetwork::Public
+        }
+    }))
 }
 
 fn is_false(b: &bool) -> bool {
@@ -1047,6 +1090,14 @@ fn is_false(b: &bool) -> bool {
 }
 
 impl ApiProviderConfig {
+    /// What a request to this provider may reach.
+    pub fn destination(&self) -> Destination {
+        match self.network {
+            Some(ProviderNetwork::Public) => Destination::PublicOnly,
+            Some(ProviderNetwork::Local) | None => Destination::Any,
+        }
+    }
+
     pub fn upstream_model<'a>(&'a self, canonical: &'a str) -> &'a str {
         self.model_aliases
             .get(canonical)
@@ -1123,38 +1174,75 @@ fn default_retry_statuses() -> Vec<u16> {
     vec![408, 429, 500, 502, 503, 504, 529]
 }
 
-/// `pollers.antigravity_quota_base_url` (blank = unset): the account's
-/// OAuth token is sent there, so it must be `https://`, or `http://` to a
-/// loopback host only (local mocks), with no query string or fragment.
-fn validate_quota_base_url(raw: &str) -> CoreResult<()> {
-    const NAME: &str = "pollers.antigravity_quota_base_url";
-    if raw.is_empty() {
-        return Ok(());
-    }
-    let url = url::Url::parse(raw)
-        .map_err(|e| CoreError::Config(format!("{NAME} is not a valid URL: {e}")))?;
-    let loopback = match url.host() {
-        Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
-        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
-        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
-        None => false,
-    };
+/// A URL that gets account tokens or sign-in codes: `https://`, or `http://`
+/// to a loopback host only (local mocks). Paths are appended to a `base`
+/// URL, so it must have no query string or fragment.
+fn validate_account_url(name: &str, raw: &str, base: bool) -> Result<(), String> {
+    let url = url::Url::parse(raw).map_err(|e| format!("{name} is not a valid URL: {e}"))?;
+    let loopback = url.host().is_some_and(|h| is_loopback_host(&h));
     match url.scheme() {
         "https" if url.host().is_some() => {}
         "http" if loopback => {}
         "http" => {
-            return Err(CoreError::Config(format!(
-                "{NAME} must be https:// (http:// is only allowed for localhost, 127.0.0.1 or ::1)"
-            )));
+            return Err(format!(
+                "{name} must be https:// (http:// is only allowed for localhost, 127.0.0.1 or ::1)"
+            ));
         }
-        _ => return Err(CoreError::Config(format!("{NAME} must be https://"))),
+        _ => return Err(format!("{name} must be https://")),
     }
-    if url.query().is_some() || url.fragment().is_some() {
-        return Err(CoreError::Config(format!(
-            "{NAME} must not have a query string or fragment"
-        )));
+    if base && (url.query().is_some() || url.fragment().is_some()) {
+        return Err(format!("{name} must not have a query string or fragment"));
     }
     Ok(())
+}
+
+const ANTHROPIC_BASE: &str = "pollers.anthropic_base_url";
+const OPENAI_BASE: &str = "pollers.openai_base_url";
+const QUOTA_BASE: &str = "pollers.antigravity_quota_base_url";
+
+impl PollerConfig {
+    /// `anthropic_base_url` without a trailing slash, or why no account
+    /// token may be sent there.
+    pub fn anthropic_base(&self) -> CoreResult<&str> {
+        validate_account_url(ANTHROPIC_BASE, &self.anthropic_base_url, true)
+            .map_err(CoreError::Config)?;
+        Ok(self.anthropic_base_url.trim().trim_end_matches('/'))
+    }
+
+    /// `antigravity_quota_base_url`, unless unset or blank.
+    fn quota_base(&self) -> Option<&str> {
+        self.antigravity_quota_base_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+    }
+
+    /// As [`Self::anthropic_base`], of `openai_base_url`.
+    pub fn openai_base(&self) -> CoreResult<&str> {
+        validate_account_url(OPENAI_BASE, &self.openai_base_url, true)
+            .map_err(CoreError::Config)?;
+        Ok(self.openai_base_url.trim().trim_end_matches('/'))
+    }
+}
+
+/// Parse the `base_url` of API provider `id` for a save: an http(s) URL with
+/// a host, without a user name or password, whose host is not a never-allowed
+/// address (see [`crate::netguard`]). No name is looked up.
+pub fn check_provider_url(id: &str, raw: &str) -> CoreResult<url::Url> {
+    Destination::Any
+        .check(raw)
+        .map_err(|why| CoreError::Config(provider_url_problem(id, why)))
+}
+
+fn provider_url_problem(id: &str, why: Refusal) -> String {
+    format!("api provider `{id}` base_url: {why}")
+}
+
+/// A stored URL that requests are refused to.
+struct UrlProblem<'a> {
+    field: String,
+    value: &'a str,
+    why: String,
 }
 
 /// Validate an id that is used as a filesystem path component (account homes)
@@ -1177,6 +1265,77 @@ pub fn validate_resource_id(kind: &str, id: &str) -> CoreResult<()> {
 }
 
 impl RouterConfig {
+    /// URLs no request will be sent to. Not part of [`Self::validate`]: a
+    /// stored one is warned about when the config is loaded and refused when
+    /// it is used, but never keeps the router from starting.
+    fn url_problems(&self) -> Vec<UrlProblem<'_>> {
+        let mut out = Vec::new();
+        for p in &self.api_providers {
+            if let Err(why) = Destination::Any.check(&p.base_url) {
+                out.push(UrlProblem {
+                    field: format!("api provider `{}` base_url", p.id),
+                    value: &p.base_url,
+                    why: provider_url_problem(&p.id, why),
+                });
+            }
+        }
+        let pollers = &self.pollers;
+        let mut account_urls = vec![
+            (
+                ANTHROPIC_BASE.to_string(),
+                pollers.anthropic_base_url.as_str(),
+                true,
+            ),
+            (
+                OPENAI_BASE.to_string(),
+                pollers.openai_base_url.as_str(),
+                true,
+            ),
+        ];
+        account_urls.extend(
+            pollers
+                .quota_base()
+                .map(|u| (QUOTA_BASE.to_string(), u, true)),
+        );
+        for (provider, c) in self.signin.providers() {
+            // Blank keeps the built-in one.
+            if let Some(u) = c.token_url.as_deref().filter(|u| !u.trim().is_empty()) {
+                account_urls.push((format!("signin.{provider}.token_url"), u, false));
+            }
+        }
+        for (field, value, base) in account_urls {
+            let checked = validate_account_url(&field, value, base).and_then(|()| {
+                let checked = Destination::Account.check(value);
+                checked.map_err(|why| format!("{field}: {why}")).map(drop)
+            });
+            if let Err(why) = checked {
+                out.push(UrlProblem { field, value, why });
+            }
+        }
+        out
+    }
+
+    /// Name each stored URL that will be refused when it is used.
+    fn warn_url_problems(&self) {
+        for p in self.url_problems() {
+            tracing::warn!(field = %p.field, "{}; requests to it are refused", p.why);
+        }
+    }
+
+    /// Refuse a URL problem `before` did not have already.
+    fn check_edited_urls(&self, before: &RouterConfig) -> CoreResult<()> {
+        let known = before.url_problems();
+        let new = self.url_problems().into_iter().find(|p| {
+            !known
+                .iter()
+                .any(|k| k.field == p.field && k.value == p.value)
+        });
+        match new {
+            Some(p) => Err(CoreError::Config(p.why)),
+            None => Ok(()),
+        }
+    }
+
     /// Parse TOML or JSON (auto-detected by leading `{`).
     pub fn parse(text: &str) -> CoreResult<Self> {
         let cfg: RouterConfig = if text.trim_start().starts_with('{') {
@@ -1419,8 +1578,8 @@ impl RouterConfig {
                 )));
             }
         }
-        if let Some(url) = &self.pollers.antigravity_quota_base_url {
-            validate_quota_base_url(url.trim())?;
+        if let Some(url) = self.pollers.quota_base() {
+            validate_account_url(QUOTA_BASE, url, true).map_err(CoreError::Config)?;
         }
         if self.server.max_body_bytes < 1024 {
             return Err(CoreError::Config(
@@ -1568,6 +1727,7 @@ pub struct ConfigStore {
 impl ConfigStore {
     pub fn new(config: RouterConfig, path: Option<PathBuf>) -> CoreResult<Self> {
         config.validate()?;
+        config.warn_url_problems();
         let (tx, _rx) = watch::channel(Arc::new(config));
         Ok(Self {
             tx: Arc::new(tx),
@@ -1610,6 +1770,7 @@ impl ConfigStore {
     pub fn replace(&self, config: RouterConfig) -> CoreResult<()> {
         let _g = self.write_lock.lock();
         config.validate()?;
+        config.warn_url_problems();
         self.publish_locked(Arc::new(config));
         Ok(())
     }
@@ -1624,6 +1785,7 @@ impl ConfigStore {
         let mut next = (*self.current()).clone();
         f(&mut next)?;
         next.validate()?;
+        next.check_edited_urls(&self.current())?;
         let next = Arc::new(next);
         self.persist_locked(&next)?;
         self.publish_locked(next.clone());
@@ -1639,6 +1801,7 @@ impl ConfigStore {
             .as_ref()
             .ok_or_else(|| CoreError::Config("config store has no backing file".into()))?;
         let cfg = Arc::new(RouterConfig::load(path)?);
+        cfg.warn_url_problems();
         self.publish_locked(cfg.clone());
         Ok(cfg)
     }
@@ -1936,6 +2099,161 @@ mod tests {
         assert_eq!(cfg.pollers.codex_client_version.as_deref(), Some("0.180.0"));
         assert!(RouterConfig::parse("[pollers]\ncodex_client_version = \"0.1?x\"\n").is_err());
         assert_eq!(PollerConfig::default().codex_client_version, None);
+    }
+
+    /// A config whose URLs no request will be sent to.
+    const BAD_URLS: &str = r#"
+        [pollers]
+        anthropic_base_url = "http://usage.example.test"
+        openai_base_url = "https://169.254.169.254"
+        [signin.codex]
+        token_url = "http://192.168.1.10/token"
+        [[api_providers]]
+        id = "userinfo"
+        dialect = "openai_chat"
+        base_url = "https://user:pass@api.example.test/v1"
+        [[api_providers]]
+        id = "literal"
+        dialect = "openai_chat"
+        base_url = "http://[::ffff:169.254.169.254]/v1"
+    "#;
+
+    #[test]
+    fn stored_bad_urls_load_and_only_an_edit_of_them_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c.toml");
+        std::fs::write(&path, BAD_URLS).unwrap();
+        let store = ConfigStore::load(&path).unwrap();
+        let fields = |c: &RouterConfig| -> Vec<String> {
+            c.url_problems().into_iter().map(|p| p.field).collect()
+        };
+        assert_eq!(
+            fields(&store.current()),
+            [
+                "api provider `userinfo` base_url",
+                "api provider `literal` base_url",
+                "pollers.anthropic_base_url",
+                "pollers.openai_base_url",
+                "signin.codex.token_url",
+            ]
+        );
+        // No reason repeats a URL, which may hold a password.
+        for p in store.current().url_problems() {
+            assert!(p.why.starts_with(&p.field), "{}", p.why);
+            assert!(
+                !p.why.contains("pass@") && !p.why.contains("169.254"),
+                "{}",
+                p.why
+            );
+        }
+        // Account tokens go nowhere meanwhile.
+        assert!(store.current().pollers.anthropic_base().is_err());
+
+        // Any other edit still works, before and after a reload.
+        for weight in [2, 3] {
+            store
+                .update(|c| {
+                    c.api_providers[0].weight = weight;
+                    Ok(())
+                })
+                .unwrap();
+            store.reload().unwrap();
+        }
+        // Another bad value, in place of a bad one or a good one, is refused.
+        type Edit = fn(&mut RouterConfig);
+        let edits: [(&str, Edit); 6] = [
+            ("api provider `literal` base_url", |c| {
+                c.api_providers[1].base_url = "http://169.254.169.254/v1".into();
+            }),
+            ("api provider `userinfo` base_url", |c| {
+                c.api_providers[0].base_url = "https://".into();
+            }),
+            ("pollers.anthropic_base_url", |c| {
+                c.pollers.anthropic_base_url = "https://usage.example.test/?a=b".into();
+            }),
+            ("pollers.openai_base_url", |c| {
+                c.pollers.openai_base_url = "http://192.168.1.10".into();
+            }),
+            ("pollers.antigravity_quota_base_url", |c| {
+                c.pollers.antigravity_quota_base_url = Some("https://[fe80::1]".into());
+            }),
+            ("signin.codex.token_url", |c| {
+                c.signin.codex.as_mut().unwrap().token_url = Some("ftp://h.example/t".into());
+            }),
+        ];
+        for (field, edit) in edits {
+            let before = std::fs::read(&path).unwrap();
+            let err = store
+                .update(|c| {
+                    edit(c);
+                    Ok(())
+                })
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(field), "{field}: {err}");
+            assert_eq!(std::fs::read(&path).unwrap(), before, "{field}");
+        }
+        // Good ones are taken.
+        store
+            .update(|c| {
+                c.pollers.anthropic_base_url = "http://127.0.0.1:9".into();
+                c.pollers.openai_base_url = "https://192.168.1.10/".into();
+                c.signin.codex.as_mut().unwrap().token_url =
+                    Some("https://sso.example.test/token?tenant=1".into());
+                c.api_providers[0].base_url = "http://192.168.1.10:8000/v1".into();
+                c.api_providers[1].base_url = "http://100.64.0.1/v1".into();
+                Ok(())
+            })
+            .unwrap();
+        let cfg = store.current();
+        assert!(cfg.url_problems().is_empty());
+        assert_eq!(cfg.pollers.openai_base().unwrap(), "https://192.168.1.10");
+    }
+
+    #[test]
+    fn a_provider_network_mark_is_optional_and_never_stops_a_load() {
+        let load = |line: &str| {
+            RouterConfig::parse(&format!(
+                "[[api_providers]]\nid = \"p\"\ndialect = \"openai_chat\"\n\
+                 base_url = \"https://api.example.test/v1\"\n{line}\n"
+            ))
+            .unwrap()
+        };
+        for (line, mark, to) in [
+            ("", None, Destination::Any),
+            (
+                "network = \"local\"",
+                Some(ProviderNetwork::Local),
+                Destination::Any,
+            ),
+            (
+                "network = \"public\"",
+                Some(ProviderNetwork::Public),
+                Destination::PublicOnly,
+            ),
+            // Not a mark this version knows: the stricter one.
+            (
+                "network = \"else\"",
+                Some(ProviderNetwork::Public),
+                Destination::PublicOnly,
+            ),
+            (
+                "network = 1",
+                Some(ProviderNetwork::Public),
+                Destination::PublicOnly,
+            ),
+            // Fields a version does not know are ignored, so an older one
+            // loads a config with the mark.
+            ("not_a_field = true", None, Destination::Any),
+        ] {
+            let cfg = load(line);
+            let p = &cfg.api_providers[0];
+            assert_eq!((p.network, p.destination()), (mark, to), "{line}");
+            let text = cfg.to_toml().unwrap();
+            assert_eq!(text.contains("network"), mark.is_some(), "{text}");
+            let again = RouterConfig::parse(&text).unwrap();
+            assert_eq!(again.api_providers[0].network, mark, "{line}");
+        }
     }
 
     #[test]

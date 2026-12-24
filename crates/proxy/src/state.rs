@@ -2,6 +2,7 @@
 
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use pill_router_core::ErrorCaller;
+use pill_router_core::OutboundClient;
 use pill_router_core::config::{AccountConfig, ApiProviderConfig};
 use pill_router_core::events::{
     ActivityEventKind, ActivitySeverity, NewActivityEvent, SpillThrottle, is_duplicate_hard_lock,
@@ -515,7 +516,7 @@ pub struct ProxyInner {
     pub signatures: Arc<ThoughtSignatureStore>,
     pub pool: Arc<ApiProviderPool>,
     pub backend: Option<Arc<dyn SubscriptionBackend>>,
-    pub http: reqwest::Client,
+    pub http: OutboundClient,
     pub fetcher: ImageFetcher,
     pub rate_limits: RateLimitApplier,
     pub inflight: InFlight,
@@ -580,8 +581,8 @@ pub struct ProxyDeps {
     /// Defaults to a 4096-entry store persisted in `db`.
     pub signatures: Option<Arc<ThoughtSignatureStore>>,
     pub backend: Option<Arc<dyn SubscriptionBackend>>,
-    /// Defaults to [`crate::build_http_client`] with a 10s connect timeout.
-    pub http: Option<reqwest::Client>,
+    /// Defaults to a client with a 10s connect timeout.
+    pub http: Option<OutboundClient>,
     pub fetcher: Option<ImageFetcher>,
     /// Single-flight OAuth refresher for the opt-in HTTP OAuth executors.
     pub refresher: Option<Arc<dyn CredentialRefresher>>,
@@ -623,7 +624,7 @@ impl ProxyState {
             .unwrap_or_else(|| Arc::new(ThoughtSignatureStore::new(4096, Some(d.db.clone()))));
         let http = d
             .http
-            .unwrap_or_else(|| crate::build_http_client(Duration::from_secs(10)));
+            .unwrap_or_else(|| OutboundClient::new(Duration::from_secs(10)));
         let pool = Arc::new(ApiProviderPool::new(
             d.db.clone(),
             d.vault.clone(),

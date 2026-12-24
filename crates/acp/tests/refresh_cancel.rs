@@ -26,6 +26,7 @@ use pill_router_acp::{
     AcpError, AcpResult, OAuthRefresher, SigninManager, SigninSettings,
     renew_expiring_antigravity_token, renew_rejected_antigravity_token, store_vault_credential,
 };
+use pill_router_core::OutboundClient;
 use pill_router_core::config::HarnessBinary;
 use pill_router_core::{
     CoreResult, CredentialRefresher, OAuthCredential, RouterConfig, SubscriptionProvider,
@@ -235,7 +236,7 @@ fn refresher(e: &Env, ep: &Endpoint) -> OAuthRefresher {
         e.db.clone(),
         e.vault.clone(),
         e.data_dir(),
-        reqwest::Client::new(),
+        OutboundClient::new(Duration::from_secs(10)),
         settings(ep),
     )
 }
@@ -473,7 +474,7 @@ const RENEWALS: [Renewal; 3] = [Renewal::Bind, Renewal::Expiring, Renewal::Refus
 
 impl Renewal {
     async fn run(self, e: &Env) -> AcpResult<Option<OAuthCredential>> {
-        let (http, dir) = (reqwest::Client::new(), e.data_dir());
+        let (http, dir) = (OutboundClient::new(Duration::from_secs(10)), e.data_dir());
         match self {
             Renewal::Bind => {
                 let account = e.config.current().account(ID).cloned().unwrap();
@@ -672,7 +673,7 @@ impl Way {
                 let _ = rf.refresh_after_unauthorized(ID, "another-token").await;
             }
             Way::Antigravity(_) => {
-                let (http, dir) = (reqwest::Client::new(), e.data_dir());
+                let (http, dir) = (OutboundClient::new(Duration::from_secs(10)), e.data_dir());
                 let _ = renew_rejected_antigravity_token(
                     &e.config,
                     &e.db,
@@ -696,7 +697,7 @@ async fn sign_in_again(e: &Env, ep: &Endpoint, provider: SubscriptionProvider) {
         e.vault.clone(),
         e.pool.clone(),
         e.data_dir(),
-        reqwest::Client::new(),
+        OutboundClient::new(Duration::from_secs(10)),
         settings(ep),
         Default::default(),
     )

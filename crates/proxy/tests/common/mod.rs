@@ -9,7 +9,9 @@ use bytes::Bytes;
 use http_body_util::BodyExt;
 use parking_lot::Mutex;
 use pill_router_core::routing::ModelPoolRouter;
-use pill_router_core::{ConfigStore, Database, MasterKey, RouterConfig, SharedClock, Vault};
+use pill_router_core::{
+    ConfigStore, Database, MasterKey, OutboundClient, RouterConfig, SharedClock, Vault,
+};
 use pill_router_proxy::{ImageFetcher, ProxyDeps, ProxyState, SubscriptionBackend};
 use serde_json::Value;
 use std::sync::Arc;
@@ -100,6 +102,11 @@ impl Harness {
     }
 
     pub fn with(toml: &str, opts: HarnessOpts) -> Self {
+        Self::with_http(toml, opts, None)
+    }
+
+    /// [`Self::with`], sending upstream requests through `http`.
+    pub fn with_http(toml: &str, opts: HarnessOpts, http: Option<OutboundClient>) -> Self {
         let cfg = RouterConfig::parse(toml).expect("config");
         let config = ConfigStore::new(cfg, None).unwrap();
         let db = Database::open_in_memory().unwrap();
@@ -108,6 +115,7 @@ impl Harness {
         let router = Arc::new(ModelPoolRouter::new(clock.clone()));
         let mut deps = ProxyDeps::new(config, router.clone(), db.clone(), vault.clone(), clock);
         deps.backend = opts.backend;
+        deps.http = http;
         deps.fetcher = Some(ImageFetcher {
             allow_private: true,
             ..Default::default()

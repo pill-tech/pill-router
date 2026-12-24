@@ -83,6 +83,7 @@ use pill_router_acp::pollers::{
     GRANT_PROJECT_DEADLINE, ProjectDiscovery, ProjectLookup, antigravity_cloud_code_enabled,
 };
 use pill_router_acp::{AcpError, HarnessManager, account_home};
+use pill_router_core::OutboundClient;
 use pill_router_core::catalog::{RouteSource, effort_base};
 use pill_router_core::config::AccountConfig;
 use pill_router_core::events::{
@@ -294,7 +295,7 @@ pub struct GrantState {
     pub auth: AuthState,
     pub leases: Arc<Mutex<LeaseLedger>>,
     /// Cloud Code project discovery (`loadCodeAssist` / `onboardUser`).
-    pub http: reqwest::Client,
+    pub http: OutboundClient,
     /// Accounts whose project could not be resolved for now (see
     /// [`PROJECT_RETRY_SECS`]).
     pub project_retry: Arc<Mutex<ProjectRetry>>,

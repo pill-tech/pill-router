@@ -5,8 +5,9 @@
 //!    code (Muse, via the official CLI's `login` in the account's home; it takes
 //!    no arguments and starts the device flow itself).
 //! 2. `complete_signin(flow_id, input)` accepts the pasted callback URL, the bare
-//!    code, or `code#state`; validates `state`; exchanges the code; seals the
-//!    resulting credential in the vault; adds the account to the live config
+//!    code, or `code#state`; validates `state` (only a bare code may lack it);
+//!    exchanges the code; seals the resulting credential in the vault; adds the
+//!    account to the live config
 //!    (`http_oauth_enabled` as the caller chose at start, else the provider's
 //!    [`SubscriptionProvider::new_account_http_oauth_default`]: on for Claude
 //!    Code, off for the rest, so the compliance invariant holds);
@@ -25,6 +26,7 @@
 use base64::Engine;
 use chrono::{DateTime, Duration, Utc};
 use pill_router_core::config::{AccountConfig, SigninConfig, SigninProviderConfig};
+use pill_router_core::netguard::{Destination, OutboundClient, error_text};
 use pill_router_core::routing::{ModelPoolRouter, account_key};
 use pill_router_core::{
     ConfigStore, CoreError, Database, OAuthCredential, SecretString, SubscriptionProvider, Vault,
@@ -516,6 +518,13 @@ pub fn pkce_challenge(verifier: &str) -> String {
     b64url(&Sha256::digest(verifier.as_bytes()))
 }
 
+/// Whether pasted sign-in input is a callback URL or query string, which
+/// always carry the `state` of their sign-in, and not only the code.
+fn is_callback(input: &str) -> bool {
+    let s = input.trim();
+    s.starts_with("http://") || s.starts_with("https://") || s.contains("code=")
+}
+
 /// Split pasted sign-in input into `(code, state)`.
 pub fn parse_callback_input(input: &str) -> AcpResult<(String, Option<String>)> {
     let s = input.trim();
@@ -660,7 +669,7 @@ pub struct SigninManager {
     vault: Arc<Vault>,
     pool: Arc<ModelPoolRouter>,
     data_dir: PathBuf,
-    http: reqwest::Client,
+    http: OutboundClient,
     settings: SigninSettingsSource,
     pollers: PollerRegistry,
     flows: tokio::sync::Mutex<HashMap<String, Flow>>,
@@ -683,7 +692,7 @@ impl SigninManager {
         vault: Arc<Vault>,
         pool: Arc<ModelPoolRouter>,
         data_dir: impl Into<PathBuf>,
-        http: reqwest::Client,
+        http: OutboundClient,
         settings: impl Into<SigninSettingsSource>,
         pollers: PollerRegistry,
     ) -> Self {
@@ -1138,11 +1147,18 @@ impl SigninManager {
                         return Err(e);
                     }
                 };
-                if got_state.as_deref().is_some_and(|s| s != state) {
+                let refused = match got_state.as_deref() {
+                    Some(s) if s == state => None,
+                    Some(_) => Some("state mismatch: this code belongs to a different sign-in"),
+                    // Some providers show only a code.
+                    None if !is_callback(input) => None,
+                    None => Some(
+                        "this address has no `state`: paste the whole address, or only the code",
+                    ),
+                };
+                if let Some(why) = refused {
                     self.keep_flow(flow_id, flow).await?;
-                    return Err(AcpError::Signin(
-                        "state mismatch: this code belongs to a different sign-in".into(),
-                    ));
+                    return Err(AcpError::Signin(why.into()));
                 }
                 let mut cred = self.exchange(endpoints, &code, state, verifier).await?;
                 let hosted_domain = self.identify(flow.provider, &mut cred, input).await;
@@ -1264,7 +1280,8 @@ impl SigninManager {
         }
         let rb = self
             .http
-            .post(&ep.token_url)
+            .post(Destination::Account, &ep.token_url)
+            .map_err(|why| AcpError::Signin(format!("token exchange refused: {why}")))?
             .header("accept", "application/json");
         let rb = match ep.token_format {
             TokenFormat::Json => {
@@ -1280,7 +1297,7 @@ impl SigninManager {
         let resp = rb
             .send()
             .await
-            .map_err(|e| AcpError::Signin(format!("token exchange failed: {e}")))?;
+            .map_err(|e| AcpError::Signin(format!("token exchange failed: {}", error_text(&e))))?;
         let status = resp.status();
         let text = resp.text().await.unwrap_or_default();
         if !status.is_success() {
@@ -1386,7 +1403,8 @@ impl SigninManager {
     async fn userinfo(&self, token: &str) -> Option<(Option<String>, Option<String>)> {
         let resp = self
             .http
-            .get(&self.userinfo_url)
+            .get(Destination::Account, &self.userinfo_url)
+            .ok()?
             .bearer_auth(token)
             .header("accept", "application/json")
             .timeout(USERINFO_TIMEOUT)
@@ -1960,7 +1978,7 @@ mod tests {
             Arc::new(Vault::new(pill_router_core::MasterKey::generate())),
             Arc::new(ModelPoolRouter::new(pill_router_core::system_clock())),
             data,
-            reqwest::Client::new(),
+            OutboundClient::new(crate::catalog_sync::CONNECT_TIMEOUT),
             SigninSettings {
                 // Of `sh`: leaves a file outside the account's home.
                 muse_login_args: vec!["-c".into(), format!("touch '{}/ran'", data.display())],

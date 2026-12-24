@@ -269,10 +269,7 @@ pub fn oauth_target(
                 beta.push_str(b);
             }
             Ok(OAuthTarget {
-                url: format!(
-                    "{}/v1/messages",
-                    pollers.anthropic_base_url.trim_end_matches('/')
-                ),
+                url: format!("{}/v1/messages", pollers.anthropic_base()?),
                 dialect: ApiDialect::AnthropicMessages,
                 headers: vec![
                     ("authorization".into(), bearer),
@@ -289,7 +286,7 @@ pub fn oauth_target(
             Ok(OAuthTarget {
                 url: format!(
                     "{}/backend-api/codex{}",
-                    pollers.openai_base_url.trim_end_matches('/'),
+                    pollers.openai_base()?,
                     route.suffix()
                 ),
                 dialect: ApiDialect::OpenaiResponses,

@@ -64,6 +64,7 @@
 use async_trait::async_trait;
 use pill_router_core::catalog::DiscoveredEntry;
 use pill_router_core::config::{AccountConfig, find_on_path};
+use pill_router_core::netguard::{Destination, OutboundClient, error_text};
 use pill_router_core::provider::antigravity_family;
 use pill_router_core::quota::{
     ANTIGRAVITY_CLAUDE_GPT, AccountQuota, BucketKey, BucketKind, QuotaBucket, VALIDATION_REQUIRED,
@@ -1304,13 +1305,13 @@ const PROBE_UNPACK_DIR: &str = "tmp/ag-unpack";
 struct Renewal {
     db: Database,
     vault: Arc<Vault>,
-    http: reqwest::Client,
+    http: OutboundClient,
 }
 
 pub struct AntigravityPoller {
     config: ConfigStore,
     data_dir: PathBuf,
-    http: reqwest::Client,
+    http: OutboundClient,
     /// Cloud Code base URLs (`None`: `pollers.antigravity_quota_base_url`,
     /// else [`ANTIGRAVITY_QUOTA_ENDPOINTS`]; empty: no quota summary).
     quota_endpoints: Option<Vec<String>>,
@@ -1348,7 +1349,7 @@ impl AntigravityPoller {
         Self {
             config,
             data_dir,
-            http: reqwest::Client::new(),
+            http: OutboundClient::new(crate::catalog_sync::CONNECT_TIMEOUT),
             quota_endpoints: None,
             timeout: Duration::from_secs(30),
             probe_timeout: ANTIGRAVITY_PROBE_TIMEOUT,
@@ -1421,7 +1422,7 @@ impl AntigravityPoller {
         mut self,
         db: Database,
         vault: Arc<Vault>,
-        http: reqwest::Client,
+        http: OutboundClient,
     ) -> Self {
         self.http = http.clone();
         self.renewal = Some(Renewal { db, vault, http });
@@ -2511,7 +2512,7 @@ pub fn antigravity_cloud_code_enabled(config: &ConfigStore) -> bool {
 
 /// One Cloud Code call with the Antigravity hub headers.
 async fn cloud_code_post(
-    http: &reqwest::Client,
+    http: &OutboundClient,
     config: &ConfigStore,
     base: &str,
     path: &str,
@@ -2520,8 +2521,11 @@ async fn cloud_code_post(
 ) -> CloudCodeAnswer {
     let ua = antigravity_user_agent(&config.current().pollers);
     let version = antigravity_client_version(&ua);
-    let resp = match http
-        .post(format!("{base}{path}"))
+    let rb = match http.post(Destination::Account, format!("{base}{path}")) {
+        Ok(rb) => rb,
+        Err(why) => return CloudCodeAnswer::Failed(format!("transport: {why}")),
+    };
+    let resp = match rb
         .timeout(QUOTA_HTTP_TIMEOUT)
         .bearer_auth(token)
         .header(reqwest::header::USER_AGENT, ua)
@@ -2533,7 +2537,10 @@ async fn cloud_code_post(
         .await
     {
         Ok(r) => r,
-        Err(e) => return CloudCodeAnswer::Failed(format!("transport: {}", e.without_url())),
+        Err(e) => {
+            let e = error_text(&e.without_url());
+            return CloudCodeAnswer::Failed(format!("transport: {e}"));
+        }
     };
     let status = resp.status().as_u16();
     let text = resp.text().await.unwrap_or_default();
@@ -2556,7 +2563,7 @@ async fn cloud_code_post(
 /// once: the first endpoint (in order) that answers or flags validation
 /// wins; otherwise a 401 anywhere means the token was refused.
 async fn load_code_assist(
-    http: &reqwest::Client,
+    http: &OutboundClient,
     config: &ConfigStore,
     endpoints: &[String],
     token: &str,
@@ -2568,7 +2575,7 @@ async fn load_code_assist(
 /// `loadCodeAssist` asked of every endpoint at once (answers in endpoint
 /// order).
 async fn load_code_assist_answers(
-    http: &reqwest::Client,
+    http: &OutboundClient,
     config: &ConfigStore,
     endpoints: &[String],
     token: &str,
@@ -2642,7 +2649,7 @@ fn code_assist_from(endpoints: &[String], answers: &[CloudCodeAnswer]) -> CodeAs
 /// never at once; the next one only after the previous failed outright
 /// before accepting the request. A definitive refusal (a 4xx) is final.
 async fn onboard_user(
-    http: &reqwest::Client,
+    http: &OutboundClient,
     config: &ConfigStore,
     endpoints: &[String],
     token: &str,
@@ -2707,7 +2714,7 @@ async fn onboard_user(
 /// The project a `loadCodeAssist` answer leads to: the one it names, else
 /// one onboarding sets up for a managed tier.
 async fn project_from_assist(
-    http: &reqwest::Client,
+    http: &OutboundClient,
     config: &ConfigStore,
     endpoints: &[String],
     token: &str,
@@ -2739,7 +2746,7 @@ async fn project_from_assist(
 /// `pollers.antigravity_quota_summary` off it makes no call and answers
 /// [`ProjectLookup::Disabled`].
 pub async fn discover_antigravity_project(
-    http: &reqwest::Client,
+    http: &OutboundClient,
     config: &ConfigStore,
     endpoints: &[String],
     token: &str,
@@ -2772,7 +2779,7 @@ pub const POLL_PROJECT_DEADLINE: Duration = Duration::from_secs(25);
 /// a finished onboarding: the task persists it), with a bounded wait.
 #[derive(Clone)]
 pub struct ProjectDiscovery {
-    http: reqwest::Client,
+    http: OutboundClient,
     config: ConfigStore,
     db: Option<Database>,
     data_dir: PathBuf,
@@ -2784,7 +2791,7 @@ pub struct ProjectDiscovery {
 impl ProjectDiscovery {
     /// `db` keeps the project in the account meta (and reads it back).
     pub fn new(
-        http: reqwest::Client,
+        http: OutboundClient,
         config: ConfigStore,
         db: Option<Database>,
         data_dir: impl Into<PathBuf>,
@@ -6015,7 +6022,7 @@ mod tests {
         let cfg = ConfigStore::new(Default::default(), None).unwrap();
         assert!(antigravity_cloud_code_enabled(&cfg));
         let d = ProjectDiscovery::new(
-            reqwest::Client::new(),
+            OutboundClient::new(crate::catalog_sync::CONNECT_TIMEOUT),
             cfg.clone(),
             None,
             data.path(),

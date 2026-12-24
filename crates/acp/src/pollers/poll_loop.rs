@@ -7,6 +7,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use parking_lot::Mutex;
 use pill_router_core::ClientFamily;
+use pill_router_core::OutboundClient;
 use pill_router_core::config::AccountConfig;
 use pill_router_core::events::note_signin_transition;
 use pill_router_core::grants::BankedGrant;
@@ -763,7 +764,7 @@ impl PollerLoop {
     pub fn default_pollers(
         config: &ConfigStore,
         data_dir: &Path,
-        http: reqwest::Client,
+        http: OutboundClient,
         db: &Database,
         vault: &Arc<Vault>,
     ) -> PollerRegistry {
