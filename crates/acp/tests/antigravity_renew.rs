@@ -442,7 +442,7 @@ async fn needs_signin_reaches_alias_clients_without_internal_names() {
             private: false,
         },
     );
-    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, _rx) = e.router.client_channel();
     let msg = pill_router_acp::Message::request(
         pill_router_acp::RequestId::Num(1),
         "session/new",

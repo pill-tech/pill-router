@@ -16,6 +16,7 @@ pub mod credentials;
 pub mod error;
 pub mod harness;
 pub mod health;
+mod outbound;
 pub mod pollers;
 pub mod probe;
 pub mod process;
@@ -41,6 +42,7 @@ pub use harness::{
     HarnessMetrics, account_home, renew_expiring_antigravity_token,
     renew_expiring_antigravity_token_with_skew, renew_rejected_antigravity_token,
 };
+pub use outbound::{ClientQueue, ClientSink};
 pub use pollers::{
     AccountHealth, AnthropicPoller, AnthropicRedeemer, AntigravityPoller, ListedModels, MusePoller,
     OpenAiPoller, OpenAiRedeemer, PollError, PollResult, PollerLoop, PollerRegistry, PostPollHook,
@@ -51,7 +53,7 @@ pub use probe::{
     probe_account_with,
 };
 pub use protocol::{Message, RequestId, RpcError};
-pub use router::{AcpRouter, ClientSink, ConnCtx, PromptEvent, ScratchDir, SessionInfo};
+pub use router::{AcpRouter, ConnCtx, PromptEvent, ScratchDir, SessionInfo};
 pub use signin::{
     SigninEndpoints, SigninKind, SigninManager, SigninProviderStatus, SigninResult, SigninSettings,
     SigninSettingsSource, SigninStart,

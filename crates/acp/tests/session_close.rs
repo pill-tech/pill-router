@@ -148,13 +148,13 @@ struct Conn {
     e_router: Arc<pill_router_acp::AcpRouter>,
     ctx: ConnCtx,
     tx: pill_router_acp::ClientSink,
-    _rx: tokio::sync::mpsc::UnboundedReceiver<Value>,
+    _rx: pill_router_acp::ClientQueue,
     next: i64,
 }
 
 impl Conn {
     fn new(e: &Env, key: &str) -> Self {
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, rx) = e.router.client_channel();
         Self {
             e_router: e.router.clone(),
             ctx: caller(key),

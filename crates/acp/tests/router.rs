@@ -1593,7 +1593,7 @@ async fn call_as(
 #[tokio::test]
 async fn caller_policy_model_allowlist_and_session_ownership() {
     let e = env("strict_priority");
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = e.router.client_channel();
     // Model allowlist on the key.
     let narrow = caller("k-narrow", &["other-model"]);
     let err = call_as(
@@ -1637,7 +1637,7 @@ async fn caller_policy_model_allowlist_and_session_ownership() {
         .await
         .unwrap_err();
     assert_eq!(err.code, codes::SESSION_NOT_FOUND);
-    while rx.try_recv().is_ok() {}
+    while rx.try_recv().is_some() {}
 
     // Interactive prompts are recorded in the usage ledger.
     let usage =
@@ -1655,7 +1655,7 @@ async fn agent_requests_are_bound_to_their_connection_and_purged_on_close() {
     let e = env("strict_priority");
     e.set_mode("a1", "permission");
     let owner = caller("k1", &[]);
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = e.router.client_channel();
     let r = call_as(
         &e,
         &owner,
@@ -2652,7 +2652,7 @@ fn alias_no_capacity_env() -> common::Env {
 #[tokio::test]
 async fn session_new_no_capacity_echoes_the_alias_never_the_canonical_name() {
     let e = alias_no_capacity_env();
-    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, _rx) = e.router.client_channel();
     let narrow = caller("k-alias", &["public-acp-alias", "public-api-alias"]);
     for alias in ["public-acp-alias", "public-api-alias"] {
         let err = call_as(
@@ -2752,7 +2752,7 @@ fn new_session_params(model: Option<&str>) -> Value {
 #[tokio::test]
 async fn alias_only_key_opens_and_prompts_sessions_by_its_alias() {
     let e = alias_env();
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = e.router.client_channel();
     let narrow = caller("k-alias", &[ALIAS]);
 
     for model in [Some(ALIAS), None] {
@@ -2777,7 +2777,7 @@ async fn alias_only_key_opens_and_prompts_sessions_by_its_alias() {
         .unwrap_or_else(|err| panic!("{model:?}: {err:?}"));
         assert_eq!(p["stopReason"], "end_turn");
         let mut msgs = Vec::new();
-        while let Ok(m) = rx.try_recv() {
+        while let Some(m) = rx.try_recv() {
             msgs.push(m);
         }
         let texts = chunk_texts(&msgs);
@@ -2858,7 +2858,7 @@ async fn default_model_skips_aliases_shadowed_by_another_route() {
         assert_eq!(cfg.route(shadowed).unwrap().model, "api-canon");
     }
     assert_eq!(cfg.route(ALIAS).unwrap().model, CANON_SECRET);
-    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, _rx) = e.router.client_channel();
 
     // The shadowed names lead to the API-only route: skipped, so the
     // default is the first allowed name that reaches its own route.
@@ -2910,7 +2910,7 @@ async fn rebind_with_no_account_left_names_the_alias_never_the_canonical_name() 
             Ok(())
         })
         .unwrap();
-    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, _rx) = e.router.client_channel();
     let narrow = caller("k-alias", &[ALIAS]);
     let r = call_as(
         &e,
@@ -2944,7 +2944,7 @@ async fn rebind_with_no_account_left_names_the_alias_never_the_canonical_name() 
 #[tokio::test]
 async fn default_model_for_a_key_without_any_subscription_model_is_forbidden() {
     let e = alias_env();
-    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, _rx) = e.router.client_channel();
     let narrow = caller("k-other", &["some-other-model"]);
     let err = call_as(&e, &narrow, &tx, "session/new", new_session_params(None))
         .await
@@ -2980,7 +2980,7 @@ async fn alias_session_quota_exhaustion_names_only_the_alias() {
     for id in INTERNAL_IDS {
         e.set_mode(id, "quota_new");
     }
-    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, _rx) = e.router.client_channel();
     let narrow = caller("k-alias", &[ALIAS]);
     let err = call_as(
         &e,
@@ -3023,7 +3023,7 @@ async fn alias_session_rejected_harness_model_never_names_the_harness_model() {
                 std::fs::write(home.join("mock-set-model-error"), code.to_string()).unwrap();
             }
         }
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, _rx) = e.router.client_channel();
         let narrow = caller("k-alias", &[ALIAS]);
         let err = call_as(
             &e,
@@ -3284,7 +3284,7 @@ async fn default_model_includes_discovered_routes_and_honours_restricted_keys() 
     assert_eq!(e.router.sessions()[0].model, "claude-found-1");
 
     // A restricted key that may not use it is refused without naming it.
-    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, _rx) = e.router.client_channel();
     let new = json!({"cwd": "/tmp", "mcpServers": []});
     let err = call_as(
         &e,
@@ -3621,7 +3621,7 @@ async fn a_notice_for_a_dead_sink_is_never_replayed_to_the_next_client() {
     .await
     .unwrap();
     let (sid, _) = a.new_session().await;
-    let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let (_tx, rx) = e.router.client_channel();
     drop(std::mem::replace(&mut a.rx, rx));
     // The harness sends its notice (and its reply) with no live sink.
     a.prompt(&sid, "first").await.unwrap();

@@ -16,6 +16,13 @@
 //!   milliseconds as `$HOME/mock-slow-ms` says).
 //! - `burst`: streams the chunks `b0`, `b1`, ... at once (as many as
 //!   `$HOME/mock-burst-count` says, default 100), then `end_turn`.
+//! - `flood`: streams `$HOME/mock-burst-count` chunks (default 100) at once,
+//!   each its number in six digits, a space and `x` as many times as
+//!   `$HOME/mock-burst-size` says (default 40), then `end_turn`. With
+//!   `$HOME/mock-flood-ask` it also asks the client
+//!   `session/request_permission` before the chunks (`first`), after them
+//!   (`last`) or both (`both`), waits for each answer once all is sent, and
+//!   streams the outcomes like `permission`.
 //! - `permission`: asks the client `session/request_permission` and echoes the outcome.
 //! - `hang`: answers `session/prompt` only when the turn is cancelled
 //!   (`session/cancel`), with `stopReason: cancelled` (timeout tests).
@@ -61,6 +68,9 @@
 //! The banners reset "in 3 days, 59 minutes" unless `$HOME/mock-banner-reset`
 //! names another duration (e.g. `45 minutes`). Usage-limit errors carry
 //! `resetsAt` 2030-01-01 unless `$HOME/mock-quota-resets-at` names another.
+//!
+//! The outcome of every permission request is also appended to
+//! `$HOME/mock-permission-outcomes`.
 //!
 //! Prompt-text markers (any mode that streams normally):
 //! - `__permission__`: sends `session/request_permission` to the client and only
@@ -261,6 +271,50 @@ fn chunk(out: &mut impl Write, sid: &str, text: &str) {
             "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}}
         }}),
     );
+}
+
+/// The trimmed text of a file in the home, if it exists.
+fn home_text(name: &str) -> Option<String> {
+    let text = std::fs::read_to_string(home().join(name)).ok()?;
+    Some(text.trim().to_string())
+}
+
+fn home_number(name: &str, default: usize) -> usize {
+    home_text(name)
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
+
+fn ask_permission(out: &mut impl Write, sid: &str, id: i64) {
+    send(
+        out,
+        json!({"jsonrpc": "2.0", "id": id, "method": "session/request_permission", "params": {
+            "sessionId": sid,
+            "toolCall": {"toolCallId": "t1", "title": "write file"},
+            "options": [{"optionId": "allow", "name": "Allow", "kind": "allow_once"}]
+        }}),
+    );
+}
+
+/// Wait for the client's answer to permission request `id`.
+fn await_permission(lines: &mut impl Iterator<Item = std::io::Result<String>>, id: i64) -> String {
+    let mut outcome = String::from("none");
+    while let Some(Ok(l)) = lines.next() {
+        let Ok(r) = serde_json::from_str::<Value>(&l) else {
+            continue;
+        };
+        if r.get("id") == Some(&json!(id)) && r.get("method").is_none() {
+            outcome = r
+                .pointer("/result/outcome/optionId")
+                .or_else(|| r.pointer("/result/outcome/outcome"))
+                .and_then(Value::as_str)
+                .unwrap_or("error")
+                .to_string();
+            break;
+        }
+    }
+    append_line("mock-permission-outcomes", &outcome);
+    outcome
 }
 
 /// `claude-agent-acp` turning fast mode off: its notice (a `notice` update
@@ -815,12 +869,34 @@ fn main() {
                         );
                     }
                     "burst" => {
-                        let n: usize = std::fs::read_to_string(home().join("mock-burst-count"))
-                            .ok()
-                            .and_then(|v| v.trim().parse().ok())
-                            .unwrap_or(100);
-                        for i in 0..n {
+                        for i in 0..home_number("mock-burst-count", 100) {
                             chunk(&mut out, &sid, &format!("b{i}"));
+                        }
+                        send(
+                            &mut out,
+                            json!({"jsonrpc": "2.0", "id": id, "result": {"stopReason": "end_turn"}}),
+                        );
+                    }
+                    "flood" => {
+                        let ask = home_text("mock-flood-ask").unwrap_or_default();
+                        let pad = "x".repeat(home_number("mock-burst-size", 40));
+                        let mut asked = Vec::new();
+                        if matches!(ask.as_str(), "first" | "both") {
+                            next_req += 1;
+                            ask_permission(&mut out, &sid, next_req);
+                            asked.push(next_req);
+                        }
+                        for i in 0..home_number("mock-burst-count", 100) {
+                            chunk(&mut out, &sid, &format!("{i:06} {pad}"));
+                        }
+                        if matches!(ask.as_str(), "last" | "both") {
+                            next_req += 1;
+                            ask_permission(&mut out, &sid, next_req);
+                            asked.push(next_req);
+                        }
+                        for request in asked {
+                            let outcome = await_permission(&mut lines, request);
+                            chunk(&mut out, &sid, &format!("permission: {outcome}"));
                         }
                         send(
                             &mut out,
@@ -862,30 +938,8 @@ fn main() {
                     "permission" | "permission_marker" => {
                         let marker = mode == "permission_marker";
                         next_req += 1;
-                        send(
-                            &mut out,
-                            json!({"jsonrpc": "2.0", "id": next_req, "method": "session/request_permission", "params": {
-                                "sessionId": sid,
-                                "toolCall": {"toolCallId": "t1", "title": "write file"},
-                                "options": [{"optionId": "allow", "name": "Allow", "kind": "allow_once"}]
-                            }}),
-                        );
-                        let mut outcome = String::from("none");
-                        // Wait for the client's answer to our request.
-                        while let Some(Ok(l)) = lines.next() {
-                            let Ok(r) = serde_json::from_str::<Value>(&l) else {
-                                continue;
-                            };
-                            if r.get("id") == Some(&json!(next_req)) && r.get("method").is_none() {
-                                outcome = r
-                                    .pointer("/result/outcome/optionId")
-                                    .or_else(|| r.pointer("/result/outcome/outcome"))
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("error")
-                                    .to_string();
-                                break;
-                            }
-                        }
+                        ask_permission(&mut out, &sid, next_req);
+                        let outcome = await_permission(&mut lines, next_req);
                         if marker {
                             chunk(&mut out, &sid, &format!("permission:{outcome}"));
                         } else {

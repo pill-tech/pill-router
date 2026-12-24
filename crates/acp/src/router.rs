@@ -15,12 +15,14 @@
 //!   session gets a fresh `0700` scratch directory outside `data_dir`
 //!   (removed when the session closes). With `acp.allow_client_cwd = true` a
 //!   client `cwd` is canonicalized and refused if it is inside `data_dir`.
-//! - Agent->client requests are keyed by `(connection, request id)`, so one
-//!   connection can never answer another session's permission prompt, and they
-//!   are cancelled when their session or connection goes away.
+//! - An agent->client request is answered only by the connection that owns its
+//!   session, so one connection can never answer another session's permission
+//!   prompt. A session that moves to another connection takes its unanswered
+//!   requests along, and they are cancelled when it is closed.
 //! - Every prompt is admitted through the configured [`CallerPolicy`] (model
 //!   allowlist, per-key rate limit, monthly cap) and recorded in the usage ledger.
 
+use axum::extract::ws::Utf8Bytes;
 use chrono::{DateTime, Utc};
 use parking_lot::Mutex;
 use pill_router_core::ClientFamily;
@@ -46,7 +48,7 @@ use pill_router_core::usage_study::{
 use pill_router_core::{CallerIdentity, CallerPolicy, ConfigStore, Database, SubscriptionProvider};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
@@ -58,16 +60,13 @@ use crate::error::{AcpError, AcpResult, quota_rpc};
 use crate::harness::{
     AcpChild, ChildEvent, ChildSessionGuard, HarnessManager, prompt_capabilities,
 };
+use crate::outbound::{self, ClientQueue, ClientSink, Limits, Outgoing, Refused, Tag, Transport};
 use crate::protocol::{
     HARNESS_VALIDATION_SUMMARY, Message, PROTOCOL_VERSION, RequestId, RpcError, codes,
     harness_quota_banner, harness_validation_banner, is_harness_quota_banner, is_visible_update,
     methods, parse_harness_quota_reset, quota_signal_masking,
 };
 
-/// Outbound channel to one client connection (stdio, WebSocket, SSE).
-pub type ClientSink = mpsc::UnboundedSender<Value>;
-
-const BACKLOG_LIMIT: usize = 10_000;
 const SESSION_NEW_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long a new session waits for a slot on its last candidate account
 /// (see `acp.max_concurrent_sessions_per_account`); earlier candidates that
@@ -519,10 +518,150 @@ struct Gate {
     speed_watch: bool,
 }
 
-#[derive(Default)]
+/// A session's way to its client: the attached connection's queue, or what
+/// waits for the next one.
 struct Outbox {
     sink: Option<ClientSink>,
-    backlog: VecDeque<Value>,
+    backlog: VecDeque<Outgoing>,
+    backlog_bytes: usize,
+    backlog_limit: usize,
+    /// Updates dropped from the backlog since the client detached.
+    dropped: u64,
+    /// When the session lost its client (while `sink` is `None`).
+    detached_at: Instant,
+}
+
+impl Outbox {
+    fn new(sink: Option<ClientSink>, backlog_limit: usize) -> Self {
+        Self {
+            sink,
+            backlog: VecDeque::new(),
+            backlog_bytes: 0,
+            backlog_limit,
+            dropped: 0,
+            detached_at: Instant::now(),
+        }
+    }
+
+    /// Queue `m` for the attached client, or keep it for the next one.
+    /// Never closes a session: that locks every outbox. A connection over
+    /// its limit is only marked, and its own task closes its sessions.
+    fn deliver(&mut self, m: Outgoing) {
+        let Some(sink) = &self.sink else {
+            return self.keep(m);
+        };
+        let m = match sink.push(m) {
+            Ok(()) => return,
+            // The connection is closing, and this session with it.
+            Err(Refused::Ended) => return,
+            Err(Refused::Over(_)) if sink.transport() != Transport::Sse => return,
+            Err(Refused::Over(m)) => {
+                tracing::warn!(
+                    transport = sink.transport().as_str(),
+                    sessions = 1,
+                    queued_bytes = sink.cut_bytes().unwrap_or_default(),
+                    "detached a client that stopped reading"
+                );
+                m
+            }
+            Err(Refused::Closed(m)) => m,
+        };
+        self.detach();
+        self.keep(m);
+    }
+
+    /// Let go of the client. What an event stream was not handed yet goes
+    /// back to the front of the backlog.
+    fn detach(&mut self) {
+        let Some(sink) = self.sink.take() else {
+            return;
+        };
+        let mut items = sink.take_back();
+        self.detached_at = sink.closed_at().unwrap_or_else(Instant::now);
+        items.retain(|m| m.tag != Tag::Notice);
+        items.append(&mut self.backlog);
+        self.set_backlog(items);
+    }
+
+    fn set_backlog(&mut self, items: VecDeque<Outgoing>) {
+        self.backlog_bytes = items.iter().map(Outgoing::cost).sum();
+        self.backlog = items;
+        self.trim();
+    }
+
+    fn keep(&mut self, m: Outgoing) {
+        if m.tag == Tag::Notice {
+            return;
+        }
+        self.backlog_bytes += m.cost();
+        self.backlog.push_back(m);
+        self.trim();
+    }
+
+    /// Drop the oldest messages past the limit (never the only one). An
+    /// agent->client request dropped here is sent again at the re-attach.
+    fn trim(&mut self) {
+        while self.backlog_bytes > self.backlog_limit && self.backlog.len() > 1 {
+            let Some(m) = self.backlog.pop_front() else {
+                break;
+            };
+            self.backlog_bytes -= m.cost();
+            if m.tag != Tag::Plain {
+                continue;
+            }
+            if self.dropped == 0 {
+                tracing::warn!(
+                    backlog_bytes = self.backlog_bytes,
+                    "no client is reading this session: dropping its oldest updates"
+                );
+            }
+            self.dropped += 1;
+        }
+    }
+
+    /// Hand `sink` everything kept, then every request of `pending` that was
+    /// not part of it. A kept request that is no longer pending is left out.
+    fn attach(&mut self, sink: &ClientSink, mut pending: Vec<(u64, Utf8Bytes)>) {
+        let mut items = std::mem::take(&mut self.backlog);
+        items.retain(|m| match m.tag {
+            Tag::Request(n) => match pending.iter().position(|(p, _)| *p == n) {
+                Some(i) => {
+                    pending.remove(i);
+                    true
+                }
+                None => false,
+            },
+            _ => true,
+        });
+        items.extend(
+            pending
+                .into_iter()
+                .map(|(n, text)| Outgoing::shared(text, Tag::Request(n))),
+        );
+        match sink.replay(items) {
+            Ok(()) => {
+                self.backlog_bytes = 0;
+                self.sink = Some(sink.clone());
+                if self.dropped > 0 {
+                    tracing::info!(
+                        dropped = self.dropped,
+                        "a client re-attached after updates were dropped"
+                    );
+                    self.dropped = 0;
+                }
+            }
+            // Gone already: still detached.
+            Err(items) => self.set_backlog(items),
+        }
+    }
+
+    /// Since when no client reads this session (`None`: one does).
+    fn detached_since(&self) -> Option<Instant> {
+        match &self.sink {
+            Some(sink) => sink.closed_at(),
+            None => Some(self.detached_at),
+        }
+    }
 }
 
 /// Admission of concurrent harness sessions on one account.
@@ -721,6 +860,11 @@ struct RoutedSession {
     history: Mutex<Vec<(String, String)>>,
     /// Assistant text streamed during the current turn.
     turn_text: Mutex<String>,
+    /// Counts this session's turns, so a request left over from an earlier
+    /// one does not make the current turn look like it waits for an answer.
+    turn: AtomicU64,
+    /// Set once the session was closed (its requests were cancelled then).
+    closed: AtomicBool,
     _scratch: Option<ScratchDir>,
 }
 
@@ -744,52 +888,46 @@ impl RoutedSession {
                 .is_some_and(|f| f.load(Ordering::SeqCst))
     }
 
-    fn emit(&self, v: Value) {
-        let mut ob = self.outbox.lock();
-        if let Some(sink) = &ob.sink {
-            match sink.send(v) {
-                Ok(()) => return,
-                Err(mpsc::error::SendError(v)) => {
-                    ob.sink = None;
-                    ob.backlog.push_back(v);
-                }
-            }
+    /// Send a harness notification to the client, or keep it for the next.
+    fn emit(&self, method: &str, mut params: Value) {
+        let m = if self.headless {
+            // The HTTP bridge reads the updates alone, as values.
+            let update = (method == methods::SESSION_UPDATE)
+                .then(|| params.as_object_mut()?.remove("update"))
+                .flatten();
+            let Some(update) = update else { return };
+            Outgoing::parsed(update)
         } else {
-            ob.backlog.push_back(v);
-        }
-        while ob.backlog.len() > BACKLOG_LIMIT {
-            ob.backlog.pop_front();
-        }
+            Outgoing::call(None, method, &params, Tag::Plain)
+        };
+        self.outbox.lock().deliver(m);
     }
 
     /// Send a `notice` update only to a live sink whose owner connection
     /// takes notices, decided under the outbox lock (so a re-attach never
     /// slips in between); never backlogged, so nothing decided for one
     /// connection is replayed to another.
-    fn emit_notice(&self, v: Value) {
+    fn emit_notice(&self, method: &str, params: &Value) {
         let mut ob = self.outbox.lock();
-        if !self.takes_notices() {
-            return;
-        }
-        if let Some(sink) = &ob.sink
-            && sink.send(v).is_err()
-        {
-            ob.sink = None;
+        if self.takes_notices() {
+            ob.deliver(Outgoing::call(None, method, params, Tag::Notice));
         }
     }
 
     /// `ctx`'s connection takes over this session with `sink`: owner first,
-    /// then the backlog flushed to it, both under the outbox lock (a notice
-    /// is decided on the new owner's opt-in from then on).
-    fn reattach(&self, sink: ClientSink, ctx: &ConnCtx) {
+    /// then the backlog and the unanswered `requests` flushed to it, all
+    /// under the outbox lock (a notice is decided on the new owner's opt-in
+    /// from then on, and a new request goes to the new owner). `false` when
+    /// the session is closing with its connection, or `sink` was cut off.
+    fn reattach(&self, requests: &AgentRequests, sink: ClientSink, ctx: &ConnCtx) -> bool {
         let mut ob = self.outbox.lock();
-        self.set_owner(ctx);
-        while let Some(v) = ob.backlog.pop_front() {
-            if sink.send(v).is_err() {
-                return;
-            }
+        if sink.is_ended() || ob.sink.as_ref().is_some_and(ClientSink::is_ended) {
+            return false;
         }
-        ob.sink = Some(sink);
+        ob.detach();
+        self.set_owner(ctx);
+        ob.attach(&sink, requests.messages_of(&self.id));
+        ob.sink.is_some() || !sink.is_ended()
     }
 
     fn touch(&self) {
@@ -812,15 +950,19 @@ impl RoutedSession {
         self.current.lock().as_ref().map(|(_, _, a)| a.clone())
     }
 
-    /// Whether a client is connected (open sink) or a prompt is running.
-    fn is_active(&self) -> bool {
-        let connected = self
-            .outbox
-            .lock()
-            .sink
-            .as_ref()
-            .is_some_and(|s| !s.is_closed());
-        connected || self.binding.try_lock().is_err()
+    /// Whether a client is connected.
+    fn is_attached(&self) -> bool {
+        self.outbox.lock().detached_since().is_none()
+    }
+
+    /// Whether an idle session may be dropped: no client is connected, and no
+    /// prompt is running, unless that prompt is `waiting` for a client that
+    /// has been gone for longer than `max_idle`.
+    fn is_abandoned(&self, waiting: bool, max_idle: Duration) -> bool {
+        let Some(since) = self.outbox.lock().detached_since() else {
+            return false;
+        };
+        self.binding.try_lock().is_ok() || (waiting && since.elapsed() > max_idle)
     }
 
     /// Transcript of earlier turns for replay into a fresh harness session.
@@ -844,9 +986,81 @@ impl RoutedSession {
 }
 
 struct PendingAgentRequest {
+    /// The number in its client-facing id, in the order they were asked.
+    number: u64,
     session_id: String,
+    session: Weak<RoutedSession>,
     child: Weak<AcpChild>,
     child_id: RequestId,
+    /// The request as sent to the client: sent again to one that re-attaches.
+    message: Utf8Bytes,
+    asked_at: Instant,
+    /// The session's turn that asked.
+    turn: u64,
+}
+
+/// Agent->client requests awaiting a client's answer, by client-facing id.
+/// Only the connection that owns the session then may answer one. Lock order:
+/// a session's `outbox`, then this, then the session's `owner_conn`.
+#[derive(Default)]
+struct AgentRequests(Mutex<HashMap<String, PendingAgentRequest>>);
+
+impl AgentRequests {
+    /// Remove and return request `id` if connection `conn_id` may answer it.
+    fn answered_by(&self, conn_id: &str, id: &str) -> Option<PendingAgentRequest> {
+        let mut g = self.0.lock();
+        let session = g.get(id)?.session.upgrade()?;
+        let owned = *session.owner_conn.lock() == conn_id;
+        owned.then(|| g.remove(id)).flatten()
+    }
+
+    /// The unanswered requests of `session_id`, oldest first. One whose
+    /// harness is gone has nobody left to tell.
+    fn messages_of(&self, session_id: &str) -> Vec<(u64, Utf8Bytes)> {
+        let mut out: Vec<_> = self
+            .0
+            .lock()
+            .values()
+            .filter(|p| p.session_id == session_id)
+            .filter(|p| p.child.upgrade().is_some_and(|c| c.is_alive()))
+            .map(|p| (p.number, p.message.clone()))
+            .collect();
+        out.sort_unstable_by_key(|(n, _)| *n);
+        out
+    }
+
+    /// Sessions whose current turn has waited longer than `max` for an answer.
+    fn waiting_longer_than(&self, max: Duration) -> HashSet<String> {
+        self.0
+            .lock()
+            .values()
+            .filter(|p| p.asked_at.elapsed() > max)
+            .filter(|p| {
+                p.session
+                    .upgrade()
+                    .is_some_and(|s| s.turn.load(Ordering::SeqCst) == p.turn)
+            })
+            .map(|p| p.session_id.clone())
+            .collect()
+    }
+
+    /// Cancel (answer) every pending request of `session_id`.
+    fn purge(&self, session_id: &str) {
+        let purged: Vec<PendingAgentRequest> = {
+            let mut g = self.0.lock();
+            let keys: Vec<_> = g
+                .iter()
+                .filter(|(_, p)| p.session_id == session_id)
+                .map(|(k, _)| k.clone())
+                .collect();
+            keys.into_iter().filter_map(|k| g.remove(&k)).collect()
+        };
+        for p in purged {
+            if let Some(child) = p.child.upgrade() {
+                child.respond(p.child_id, Ok(cancelled_outcome()));
+            }
+        }
+    }
 }
 
 /// Session summary for observability (no secrets).
@@ -863,8 +1077,7 @@ pub struct AcpRouter {
     db: Database,
     harness: Arc<HarnessManager>,
     sessions: Mutex<HashMap<String, Arc<RoutedSession>>>,
-    /// `(connection id, client-facing request id)` -> harness request.
-    agent_requests: Mutex<HashMap<(String, String), PendingAgentRequest>>,
+    agent_requests: AgentRequests,
     next_agent_req: AtomicU64,
     policy: Mutex<Option<Arc<dyn CallerPolicy>>>,
     /// Per-account admission of concurrent harness sessions.
@@ -873,6 +1086,8 @@ pub struct AcpRouter {
     tail_grace: Mutex<Duration>,
     /// Event buffer of a one-shot prompt ([`STREAM_CAPACITY`]).
     stream_capacity: AtomicUsize,
+    /// Bytes a connection may leave unread and a detached session may keep.
+    limits: Mutex<Limits>,
     /// How long a harness may take to select a model
     /// ([`SESSION_NEW_TIMEOUT`]).
     model_select_timeout: Mutex<Duration>,
@@ -897,12 +1112,13 @@ impl AcpRouter {
             db,
             harness,
             sessions: Mutex::new(HashMap::new()),
-            agent_requests: Mutex::new(HashMap::new()),
+            agent_requests: AgentRequests::default(),
             next_agent_req: AtomicU64::new(1),
             policy: Mutex::new(None),
             gates: Mutex::new(HashMap::new()),
             tail_grace: Mutex::new(TAIL_SEND_GRACE),
             stream_capacity: AtomicUsize::new(STREAM_CAPACITY),
+            limits: Mutex::new(Limits::default()),
             model_select_timeout: Mutex::new(SESSION_NEW_TIMEOUT),
             model_captures: Mutex::new(HashMap::new()),
             lock_notes: Mutex::new(()),
@@ -1002,6 +1218,25 @@ impl AcpRouter {
     pub fn set_stream_capacity(&self, capacity: usize) {
         self.stream_capacity
             .store(capacity.max(1), Ordering::SeqCst);
+    }
+
+    /// Test hook: how many bytes a new connection may leave unread (default
+    /// 64 MiB), and a new session may keep without a client (default 128 MiB).
+    #[doc(hidden)]
+    pub fn set_queue_limits(&self, queue: usize, backlog: usize) {
+        *self.limits.lock() = Limits { queue, backlog };
+    }
+
+    /// The queue of a new client connection.
+    pub(crate) fn channel(&self, transport: Transport) -> (ClientSink, ClientQueue) {
+        outbound::channel(transport, *self.limits.lock())
+    }
+
+    /// The queue of an in-process client, for [`AcpRouter::handle_with`]. A
+    /// client that leaves too much unread is cut off: its queue ends, and
+    /// [`AcpRouter::close_sessions_for`] then drops its sessions.
+    pub fn client_channel(&self) -> (ClientSink, ClientQueue) {
+        self.channel(Transport::Stdio)
     }
 
     /// Harness sessions holding a concurrency slot across every account
@@ -1214,6 +1449,12 @@ impl AcpRouter {
                     )
                     .await
                     .map_err(|e| e.to_rpc())?;
+                // The connection ended while the session opened: nobody
+                // would ever learn its id, or close it.
+                if sink.is_some_and(ClientSink::is_ended) {
+                    self.close_session(&session.id);
+                    return Err(RpcError::internal("the connection closed"));
+                }
                 // A model-restricted key never learns internal account ids.
                 let meta = if ctx.caller.allowed_models.is_empty() {
                     json!({"model": session.requested_model, "accountId": session.account_id()})
@@ -1238,16 +1479,11 @@ impl AcpRouter {
                     .owned_session(sid, ctx)
                     .ok_or_else(|| AcpError::SessionNotFound(sid.to_string()).to_rpc())?;
                 self.admit(&ctx.caller, &session.requested_model)?;
-                if let Some(s) = sink {
-                    let attached = session
-                        .outbox
-                        .lock()
-                        .sink
-                        .as_ref()
-                        .is_some_and(|x| !x.is_closed());
-                    if !attached {
-                        session.reattach(s.clone(), ctx);
-                    }
+                if let Some(s) = sink
+                    && !session.is_attached()
+                    && !session.reattach(&self.agent_requests, s.clone(), ctx)
+                {
+                    return Err(AcpError::SessionNotFound(sid.to_string()).to_rpc());
                 }
                 self.prompt_session(&session, prompt).await
             }
@@ -1293,15 +1529,16 @@ impl AcpRouter {
     }
 
     /// Route an agent->client response back to the harness that asked, but only
-    /// when it comes from the connection the request was sent to.
+    /// when it comes from the connection that owns the session now.
     pub fn handle_client_response_from(
         &self,
         ctx: &ConnCtx,
         id: &RequestId,
         result: Result<Value, RpcError>,
     ) {
-        let key = (ctx.conn_id.clone(), id.to_string());
-        let pending = self.agent_requests.lock().remove(&key);
+        let pending = self
+            .agent_requests
+            .answered_by(&ctx.conn_id, &id.to_string());
         if let Some(p) = pending
             && let Some(child) = p.child.upgrade()
         {
@@ -1311,35 +1548,14 @@ impl AcpRouter {
 
     /// Number of agent->client requests awaiting a client answer.
     pub fn pending_agent_requests(&self) -> usize {
-        self.agent_requests.lock().len()
-    }
-
-    /// Cancel (answer) every pending agent request of `session_id`.
-    fn purge_agent_requests(&self, session_id: &str) {
-        let purged: Vec<PendingAgentRequest> = {
-            let mut g = self.agent_requests.lock();
-            let keys: Vec<_> = g
-                .iter()
-                .filter(|(_, p)| p.session_id == session_id)
-                .map(|(k, _)| k.clone())
-                .collect();
-            keys.into_iter().filter_map(|k| g.remove(&k)).collect()
-        };
-        for p in purged {
-            if let Some(child) = p.child.upgrade() {
-                child.respond(p.child_id, Ok(cancelled_outcome()));
-            }
-        }
+        self.agent_requests.0.lock().len()
     }
 
     /// Attach a client sink for a session owned by `ctx`'s caller; the session's
     /// agent->client requests then go to `ctx`'s connection.
     pub fn attach_owned(&self, session_id: &str, sink: ClientSink, ctx: &ConnCtx) -> bool {
         match self.owned_session(session_id, ctx) {
-            Some(s) => {
-                s.reattach(sink, ctx);
-                true
-            }
+            Some(s) => s.reattach(&self.agent_requests, sink, ctx),
             None => false,
         }
     }
@@ -1365,7 +1581,11 @@ impl AcpRouter {
     /// session is closed once the session is released.
     pub fn close_session(&self, session_id: &str) -> bool {
         let removed = self.sessions.lock().remove(session_id);
-        self.purge_agent_requests(session_id);
+        if let Some(s) = &removed {
+            // Before the purge: a request registered after it sees this.
+            s.closed.store(true, Ordering::SeqCst);
+        }
+        self.agent_requests.purge(session_id);
         if let Some(s) = &removed
             && s.binding.try_lock().is_err()
         {
@@ -1396,13 +1616,20 @@ impl AcpRouter {
     }
 
     /// Drop sessions idle for longer than `max_idle` that have no connected
-    /// client and no prompt running. Returns how many were removed.
+    /// client and no prompt running. A prompt that asked the client something
+    /// does not count as running once both the question and the client's
+    /// absence are older than `max_idle`: nobody may ever answer. Returns how
+    /// many were removed.
     pub fn prune_idle(&self, max_idle: Duration) -> usize {
+        let waiting = self.agent_requests.waiting_longer_than(max_idle);
         let ids: Vec<String> = self
             .sessions
             .lock()
             .values()
-            .filter(|s| s.last_used.lock().elapsed() > max_idle && !s.is_active())
+            .filter(|s| {
+                s.last_used.lock().elapsed() > max_idle
+                    && s.is_abandoned(waiting.contains(&s.id), max_idle)
+            })
             .map(|s| s.id.clone())
             .collect();
         ids.iter().filter(|id| self.close_session(id)).count()
@@ -1550,10 +1777,7 @@ impl AcpRouter {
             binding: tokio::sync::Mutex::new(None),
             current: Mutex::new(None),
             served_by: Mutex::new(None),
-            outbox: Mutex::new(Outbox {
-                sink: opts.sink,
-                backlog: VecDeque::new(),
-            }),
+            outbox: Mutex::new(Outbox::new(opts.sink, self.limits.lock().backlog)),
             last_used: Mutex::new(Instant::now()),
             last_error: Mutex::new(None),
             owner_conn: Mutex::new(opts.owner_conn),
@@ -1564,6 +1788,8 @@ impl AcpRouter {
             speed_used: Mutex::new(None),
             history: Mutex::new(Vec::new()),
             turn_text: Mutex::new(String::new()),
+            turn: AtomicU64::new(0),
+            closed: AtomicBool::new(false),
             _scratch: opts.scratch,
         });
         {
@@ -2766,6 +2992,7 @@ impl AcpRouter {
         if !self.has_session(&session.id) {
             return Err(AcpError::SessionNotFound(session.id.clone()).to_rpc());
         }
+        session.turn.fetch_add(1, Ordering::SeqCst);
         // A harness that died between turns is replaced (with history replay),
         // and so is a binding whose account was rested, or flagged for
         // account verification (e.g. by another session's turn), since: such
@@ -3096,7 +3323,7 @@ impl AcpRouter {
             source: SessionKeySource::AcpSessionId,
             field: "session_hint".into(),
         });
-        let (sink_tx, sink_rx) = mpsc::unbounded_channel::<Value>();
+        let (sink_tx, sink_rx) = self.channel(Transport::Bridge);
         let (cwd, scratch) = self.session_workdir(None)?;
         let session = self
             .create_session(
@@ -3247,7 +3474,7 @@ impl AcpRouter {
         model: &str,
         requested_model: &str,
         speed: Option<&'static str>,
-    ) -> AcpResult<(Arc<RoutedSession>, mpsc::UnboundedReceiver<Value>)> {
+    ) -> AcpResult<(Arc<RoutedSession>, ClientQueue)> {
         let cfg = self.config.current();
         let account = cfg
             .account(account_id)
@@ -3263,7 +3490,7 @@ impl AcpRouter {
             hint_weight: 0.0,
             reason: "pinned by caller".into(),
         };
-        let (sink_tx, sink_rx) = mpsc::unbounded_channel::<Value>();
+        let (sink_tx, sink_rx) = self.channel(Transport::Bridge);
         let (cwd, scratch) = self.session_workdir(None)?;
         let session = self
             .open_session(
@@ -3289,11 +3516,13 @@ impl AcpRouter {
         Ok((session, sink_rx))
     }
 
-    /// Drive one prompt on an ephemeral session, converting its notifications to events.
+    /// Drive one prompt on an ephemeral session, converting its updates to
+    /// events. A caller that leaves too much unread ends the turn like one
+    /// that outlasts the prompt's deadline.
     fn stream_session(
         self: &Arc<Self>,
         session: Arc<RoutedSession>,
-        mut sink_rx: mpsc::UnboundedReceiver<Value>,
+        mut sink_rx: ClientQueue,
         prompt: Vec<Value>,
     ) -> mpsc::Receiver<PromptEvent> {
         let (tx, rx) = mpsc::channel(self.stream_capacity.load(Ordering::SeqCst).max(1));
@@ -3307,7 +3536,10 @@ impl AcpRouter {
             tokio::pin!(deadline);
             let timed_out =
                 || RpcError::internal(format!("prompt timed out after {}s", limit.as_secs()));
+            let cut = sink_rx.cut_signal();
             let mut caller_gone = false;
+            // The update a full caller had no room for when the turn was cut.
+            let mut held = None;
             let result = loop {
                 tokio::select! {
                     r = &mut fut => break r,
@@ -3315,30 +3547,54 @@ impl AcpRouter {
                         router.cancel(&session.id);
                         break Err(timed_out());
                     }
+                    _ = cut.wait() => {
+                        router.cancel(&session.id);
+                        break Err(caller_stalled());
+                    }
                     _ = tx.closed() => {
                         caller_gone = true;
                         router.cancel(&session.id);
                         break Err(RpcError::internal("the caller went away"));
                     }
-                    Some(v) = sink_rx.recv() => {
-                        if let Some(u) = update_of(&v) {
-                            // A caller that stops reading cannot hold the
-                            // session past the prompt's deadline.
-                            match tokio::time::timeout_at(deadline_at, tx.send(PromptEvent::Update(u))).await {
-                                Ok(Ok(())) => {}
-                                Ok(Err(_)) => {
-                                    caller_gone = true;
-                                    router.cancel(&session.id);
-                                    break Err(RpcError::internal("the caller went away"));
-                                }
-                                Err(_) => {
-                                    router.cancel(&session.id);
-                                    break Err(timed_out());
-                                }
+                    Some(u) = sink_rx.recv() => {
+                        // A caller that stops reading cannot hold the
+                        // session past the prompt's deadline, or make it
+                        // queue more than its limit.
+                        let room = tokio::select! {
+                            r = tokio::time::timeout_at(deadline_at, tx.reserve()) => {
+                                r.map_err(|_| timed_out())
+                            }
+                            _ = cut.wait() => Err(caller_stalled()),
+                        };
+                        match room {
+                            Ok(Ok(permit)) => permit.send(PromptEvent::Update(u)),
+                            Ok(Err(_)) => {
+                                caller_gone = true;
+                                router.cancel(&session.id);
+                                break Err(RpcError::internal("the caller went away"));
+                            }
+                            Err(e) => {
+                                held = Some(u);
+                                router.cancel(&session.id);
+                                break Err(e);
                             }
                         }
                     }
                 }
+            };
+            // The turn may have ended just as its output was cut off: its
+            // updates are incomplete, so it did not succeed.
+            let result = match cut.cut_bytes() {
+                Some(queued_bytes) => {
+                    tracing::warn!(
+                        transport = Transport::Bridge.as_str(),
+                        sessions = 1,
+                        queued_bytes,
+                        "ended the turn of a caller that stopped reading"
+                    );
+                    result.and_then(|_| Err(caller_stalled()))
+                }
+                None => result,
             };
             // Stop waiting on an abandoned turn: this releases the session's
             // binding (its harness session is then closed).
@@ -3369,10 +3625,8 @@ impl AcpRouter {
             // the turn, one that stopped reading is given up on after
             // `tail_grace`.
             let mut deliver = true;
-            while let Ok(v) = sink_rx.try_recv() {
-                if let Some(u) = update_of(&v)
-                    && !send_within(&tx, PromptEvent::Update(u), tail_grace).await
-                {
+            while let Some(u) = held.take().or_else(|| sink_rx.try_recv()) {
+                if !send_within(&tx, PromptEvent::Update(u), tail_grace).await {
                     deliver = false;
                     break;
                 }
@@ -3400,24 +3654,42 @@ impl AcpRouter {
         rx
     }
 
-    fn register_agent_request(
+    /// Send a harness request to `session`'s client under a client-facing id
+    /// of the router's own, to be answered by whichever connection owns the
+    /// session then.
+    fn send_agent_request(
         &self,
-        session: &RoutedSession,
+        session: &Arc<RoutedSession>,
         child: &Arc<AcpChild>,
-        id: RequestId,
-    ) -> RequestId {
-        let n = self.next_agent_req.fetch_add(1, Ordering::SeqCst);
-        let client_id = format!("pr-req-{n}");
-        let conn = session.owner_conn.lock().clone();
-        self.agent_requests.lock().insert(
-            (conn, client_id.clone()),
-            PendingAgentRequest {
-                session_id: session.id.clone(),
-                child: Arc::downgrade(child),
-                child_id: id,
-            },
-        );
-        RequestId::Str(client_id)
+        child_id: RequestId,
+        method: &str,
+        params: Value,
+    ) {
+        let number = self.next_agent_req.fetch_add(1, Ordering::SeqCst);
+        let id = format!("pr-req-{number}");
+        let m = Outgoing::call(Some(&id), method, &params, Tag::Request(number));
+        {
+            // Registered and sent in one step: a re-attach sees both or none.
+            let mut ob = session.outbox.lock();
+            self.agent_requests.0.lock().insert(
+                id,
+                PendingAgentRequest {
+                    number,
+                    session_id: session.id.clone(),
+                    session: Arc::downgrade(session),
+                    child: Arc::downgrade(child),
+                    child_id,
+                    message: m.message(),
+                    asked_at: Instant::now(),
+                    turn: session.turn.load(Ordering::SeqCst),
+                },
+            );
+            ob.deliver(m);
+        }
+        if session.closed.load(Ordering::SeqCst) {
+            // Closed meanwhile: its requests were cancelled before this one.
+            self.agent_requests.purge(&session.id);
+        }
     }
 }
 
@@ -3511,16 +3783,16 @@ fn headless_answer(method: &str) -> Result<Value, RpcError> {
     }
 }
 
+/// The end of a one-shot prompt whose caller left too much of it unread. It
+/// says nothing about the account, so it must never read as a limit.
+fn caller_stalled() -> RpcError {
+    RpcError::internal("the caller stopped reading the reply")
+}
+
 /// Send `ev` to a one-shot prompt's caller, waiting at most `grace` for
 /// room in its channel. Whether it was sent.
 async fn send_within(tx: &mpsc::Sender<PromptEvent>, ev: PromptEvent, grace: Duration) -> bool {
     matches!(tokio::time::timeout(grace, tx.send(ev)).await, Ok(Ok(())))
-}
-
-fn update_of(notification: &Value) -> Option<Value> {
-    (notification.get("method").and_then(Value::as_str) == Some(methods::SESSION_UPDATE))
-        .then(|| notification.pointer("/params/update").cloned())
-        .flatten()
 }
 
 /// A candidate that binds `account` again (after its harness was retired).
@@ -3727,7 +3999,11 @@ async fn forward_events(
             }
             ChildEvent::Notification { method, mut params } => {
                 if method == methods::SESSION_UPDATE {
-                    let update = params.get("update").cloned().unwrap_or(Value::Null);
+                    // Taken out while it is looked at, and put back to be sent.
+                    let update = params
+                        .get_mut("update")
+                        .map(Value::take)
+                        .unwrap_or_default();
                     let provider = child.provider();
                     let mut st = gate.state.lock();
                     if st.quota_msg.is_some() || (st.validation && !st.committed) {
@@ -3740,8 +4016,9 @@ async fn forward_events(
                         // sent on only to a client that declared notices.
                         drop(st);
                         log_notice(&gate.account_id, &sess.model, &update);
+                        params["update"] = update;
                         params["sessionId"] = json!(sess.id);
-                        sess.emit_notice(Message::notification(&method, params).to_value());
+                        sess.emit_notice(&method, &params);
                         continue;
                     }
                     if gate.speed_watch
@@ -3800,9 +4077,12 @@ async fn forward_events(
                             tt.push_str(t);
                         }
                     }
+                    if let Some(slot) = params.get_mut("update") {
+                        *slot = update;
+                    }
                 }
                 params["sessionId"] = json!(sess.id);
-                sess.emit(Message::notification(&method, params).to_value());
+                sess.emit(&method, params);
             }
             ChildEvent::Request {
                 id,
@@ -3819,9 +4099,8 @@ async fn forward_events(
                 let Some(router) = router.upgrade() else {
                     break;
                 };
-                let client_id = router.register_agent_request(&sess, &child, id);
                 params["sessionId"] = json!(sess.id);
-                sess.emit(Message::request(client_id, &method, params).to_value());
+                router.send_agent_request(&sess, &child, id, &method, params);
             }
         }
     }
@@ -3973,10 +4252,7 @@ mod tests {
             binding: tokio::sync::Mutex::new(None),
             current: Mutex::new(None),
             served_by: Mutex::new(None),
-            outbox: Mutex::new(Outbox {
-                sink,
-                backlog: VecDeque::new(),
-            }),
+            outbox: Mutex::new(Outbox::new(sink, Limits::default().backlog)),
             last_used: Mutex::new(Instant::now()),
             last_error: Mutex::new(None),
             owner_conn: Mutex::new(owner.conn_id.clone()),
@@ -3987,6 +4263,8 @@ mod tests {
             speed_used: Mutex::new(None),
             history: Mutex::new(Vec::new()),
             turn_text: Mutex::new(String::new()),
+            turn: AtomicU64::new(0),
+            closed: AtomicBool::new(false),
             _scratch: None,
         }
     }
@@ -4006,8 +4284,16 @@ mod tests {
             "update": {"sessionUpdate": kind, "title": "Fast mode turned off"}}})
     }
 
-    fn drain(rx: &mut mpsc::UnboundedReceiver<Value>) -> Vec<String> {
-        std::iter::from_fn(|| rx.try_recv().ok())
+    fn emit(s: &RoutedSession, kind: &str) {
+        s.emit("session/update", update(kind)["params"].take());
+    }
+
+    fn notice(s: &RoutedSession) {
+        s.emit_notice("session/update", &update("notice")["params"]);
+    }
+
+    fn drain(rx: &mut ClientQueue) -> Vec<String> {
+        std::iter::from_fn(|| rx.try_recv())
             .map(|m| {
                 m["params"]["update"]["sessionUpdate"]
                     .as_str()
@@ -4022,28 +4308,28 @@ mod tests {
         // The declared owner's writer died before its reader noticed: the
         // sink is gone but the connection (and its opt-in) still lives.
         let a = conn(true);
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = outbound::channel(Transport::Ws, Limits::default());
         let s = session_owned_by(&a, Some(tx));
         drop(rx);
         assert!(s.takes_notices());
-        s.emit_notice(update("notice"));
-        s.emit(update("agent_message_chunk"));
+        notice(&s);
+        emit(&s, "agent_message_chunk");
         assert_eq!(s.outbox.lock().backlog.len(), 1, "only the chunk waits");
         // An undeclared connection's `session/prompt` takes it over: the
         // backlog reaches it, the notice never does.
         let b = conn(false);
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        s.reattach(tx, &b);
+        let (tx, mut rx) = outbound::channel(Transport::Ws, Limits::default());
+        s.reattach(&AgentRequests::default(), tx, &b);
         assert_eq!(drain(&mut rx), ["agent_message_chunk"]);
         assert_eq!(*s.owner_conn.lock(), b.conn_id);
         // Nor would a declared one get it replayed.
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = outbound::channel(Transport::Ws, Limits::default());
         let s = session_owned_by(&a, Some(tx));
         drop(rx);
-        s.emit_notice(update("notice"));
+        notice(&s);
         let c = conn(true);
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        s.reattach(tx, &c);
+        let (tx, mut rx) = outbound::channel(Transport::Ws, Limits::default());
+        s.reattach(&AgentRequests::default(), tx, &c);
         assert!(drain(&mut rx).is_empty());
         drop(a);
     }
@@ -4052,31 +4338,160 @@ mod tests {
     fn a_reattached_session_decides_notices_on_the_new_owners_opt_in() {
         // Declared old owner, undeclared new one: no notice.
         let a = conn(true);
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = outbound::channel(Transport::Ws, Limits::default());
         let s = session_owned_by(&a, Some(tx));
         drop(rx);
         let b = conn(false);
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        s.reattach(tx, &b);
+        let (tx, mut rx) = outbound::channel(Transport::Ws, Limits::default());
+        s.reattach(&AgentRequests::default(), tx, &b);
         assert!(!s.takes_notices());
-        s.emit_notice(update("notice"));
-        s.emit(update("agent_message_chunk"));
+        notice(&s);
+        emit(&s, "agent_message_chunk");
         assert_eq!(drain(&mut rx), ["agent_message_chunk"]);
         // Undeclared old owner, declared new one: the notice goes through.
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = outbound::channel(Transport::Ws, Limits::default());
         let s = session_owned_by(&b, Some(tx));
         drop(rx);
-        s.emit_notice(update("notice"));
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        s.reattach(tx, &a);
+        notice(&s);
+        let (tx, mut rx) = outbound::channel(Transport::Ws, Limits::default());
+        s.reattach(&AgentRequests::default(), tx, &a);
         assert!(s.takes_notices());
-        s.emit_notice(update("notice"));
+        notice(&s);
         assert_eq!(drain(&mut rx), ["notice"]);
         // With no live sink, a notice is dropped, never backlogged.
         drop(rx);
-        s.emit_notice(update("notice"));
+        notice(&s);
         assert!(s.outbox.lock().sink.is_none());
         assert!(s.outbox.lock().backlog.is_empty());
+    }
+
+    /// Numbered updates, each of the same size.
+    fn numbered(s: &RoutedSession, range: std::ops::Range<usize>) {
+        for n in range {
+            s.emit("session/update", json!({"n": format!("{n:03}")}));
+        }
+    }
+
+    fn numbers(rx: &mut ClientQueue) -> Vec<usize> {
+        std::iter::from_fn(|| rx.try_recv())
+            .map(|m| m["params"]["n"].as_str().unwrap().parse().unwrap())
+            .collect()
+    }
+
+    /// Room for `queue` waiting updates, and `backlog` with no client.
+    fn room_for(queue: usize, backlog: usize) -> Limits {
+        let one = json!({"n": "000"});
+        let cost = Outgoing::call(None, "session/update", &one, Tag::Plain).cost();
+        Limits {
+            queue: queue * cost,
+            backlog: backlog * cost,
+        }
+    }
+
+    fn detached_session(limits: Limits) -> RoutedSession {
+        let s = session_owned_by(&conn(false), None);
+        *s.outbox.lock() = Outbox::new(None, limits.backlog);
+        s
+    }
+
+    #[test]
+    fn a_replay_larger_than_the_queue_limit_does_not_cut_the_client() {
+        for transport in [Transport::Sse, Transport::Ws] {
+            let limits = room_for(3, 10);
+            let s = detached_session(limits);
+            numbered(&s, 0..9);
+            let (tx, mut rx) = outbound::channel(transport, limits);
+            assert!(s.reattach(&AgentRequests::default(), tx, &conn(false)));
+            numbered(&s, 9..10);
+            assert!(s.is_attached());
+            assert_eq!(numbers(&mut rx), (0..10).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn a_client_that_stalls_again_after_a_replay_is_cut_again() {
+        let limits = room_for(3, 10);
+        let none = AgentRequests::default();
+        // An event stream: everything it left goes back, up to the backlog.
+        let s = detached_session(limits);
+        numbered(&s, 0..9);
+        let (tx, mut stalled) = outbound::channel(Transport::Sse, limits);
+        s.reattach(&none, tx, &conn(false));
+        assert_eq!(stalled.try_recv().unwrap()["params"]["n"], "000");
+        numbered(&s, 9..13);
+        assert!(!s.is_attached());
+        assert!(stalled.try_recv().is_none());
+        numbered(&s, 13..15);
+        assert_eq!(s.outbox.lock().dropped, 4);
+        let (tx, mut rx) = outbound::channel(Transport::Sse, limits);
+        s.reattach(&none, tx, &conn(false));
+        assert_eq!(s.outbox.lock().dropped, 0);
+        assert_eq!(numbers(&mut rx), (5..15).collect::<Vec<_>>());
+        // A connection: it ends, and the session stays with it to be closed.
+        let s = detached_session(limits);
+        numbered(&s, 0..9);
+        let (tx, mut rx) = outbound::channel(Transport::Ws, limits);
+        s.reattach(&none, tx.clone(), &conn(false));
+        numbered(&s, 9..14);
+        assert!(tx.cut_bytes().is_some());
+        assert!(rx.try_recv().is_none());
+        assert!(s.outbox.lock().sink.is_some());
+        assert!(s.outbox.lock().backlog.is_empty());
+        // Nobody takes it over meanwhile: its updates are gone.
+        let (tx, _rx) = outbound::channel(Transport::Sse, limits);
+        assert!(!s.reattach(&none, tx, &conn(false)));
+    }
+
+    #[test]
+    fn a_stalled_connection_replayed_to_from_many_sessions_is_cut() {
+        let limits = room_for(3, 10);
+        let ctx = conn(false);
+        let (tx, _rx) = outbound::channel(Transport::Ws, limits);
+        let taken = (0..9)
+            .take_while(|_| {
+                let s = detached_session(limits);
+                numbered(&s, 0..4);
+                s.reattach(&AgentRequests::default(), tx.clone(), &ctx) && !tx.is_ended()
+            })
+            .count();
+        // 12 waiting, two of them past the exemption; 16 are too many.
+        assert_eq!(taken, 3);
+        assert!(tx.cut_bytes().is_some());
+    }
+
+    #[test]
+    fn a_stalled_event_stream_is_detached_and_loses_nothing() {
+        for ends in ["cut", "drops", "replaced"] {
+            let limits = room_for(if ends == "cut" { 5 } else { 100 }, 100);
+            let none = AgentRequests::default();
+            let (tx, mut old) = outbound::channel(Transport::Sse, limits);
+            // Its connection lives on, and takes notices.
+            let owner = conn(true);
+            let s = session_owned_by(&owner, Some(tx));
+            numbered(&s, 0..2);
+            assert_eq!(old.try_recv().unwrap()["params"]["n"], "000");
+            // Read by nobody from here on. A notice is not kept.
+            s.emit_notice("session/update", &json!({"n": "999"}));
+            numbered(&s, 2..8);
+            let mut old = Some(old);
+            match ends {
+                "cut" => assert!(!s.is_attached()),
+                "drops" => drop(old.take()),
+                _ => assert!(s.is_attached()),
+            }
+            numbered(&s, 8..9);
+            let (tx, mut rx) = outbound::channel(Transport::Sse, limits);
+            assert!(s.reattach(&none, tx, &conn(true)));
+            numbered(&s, 9..10);
+            assert_eq!(numbers(&mut rx), (1..10).collect::<Vec<_>>(), "{ends}");
+            assert!(old.is_none_or(|mut q| q.try_recv().is_none()), "{ends}");
+        }
+    }
+
+    #[test]
+    fn the_stalled_caller_error_is_not_a_limit() {
+        let s = session_owned_by(&conn(false), None);
+        assert_eq!(s.limit_kind(&caller_stalled(), None), None);
     }
 
     #[test]
