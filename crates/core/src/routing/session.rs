@@ -372,6 +372,11 @@ impl AffinityTable {
         self.inner.lock().persist = true;
     }
 
+    /// Whether [`AffinityTable::take_changes`] has any to give.
+    pub fn has_changes(&self) -> bool {
+        !self.inner.lock().dirty.is_empty()
+    }
+
     /// Drain the changes since the last call, coalesced per binding.
     pub fn take_changes(&self) -> Vec<AffinityChange> {
         let mut g = self.inner.lock();

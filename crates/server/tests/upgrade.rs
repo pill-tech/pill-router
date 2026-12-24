@@ -6,7 +6,7 @@
 //! (`server.swap_drain_timeout_secs`) a slow harness reply finishes in, the
 //! retryable `503` for one it cuts, and a stop that cuts a long swap drain
 //! short; the log lines and `shutdown_cut` rows of the requests still running
-//! as a process exits.
+//! as a process exits; what a process killed as it drains leaves behind.
 #![cfg(unix)]
 
 mod common;
@@ -38,7 +38,8 @@ const LONG_CHUNKS: usize = 60;
 /// streams one chunk and never ends, `gpt-hang-json` never answers, and each
 /// `gpt-gate-*` answers once it gets a permit of the gate, first come first
 /// served. The counter counts the requests for any but `gpt-slow` and
-/// `gpt-fast` it has got. `gpt-hang-paid` is `gpt-hang` on a priced provider.
+/// `gpt-fast` it has got. `gpt-hang-paid` and `gpt-gate-paid` are on a priced
+/// provider.
 /// Listing the models (a catalogue pass) counts too and never answers.
 async fn streaming_upstream() -> (SocketAddr, Arc<AtomicUsize>, Arc<Semaphore>) {
     let held = Arc::new(AtomicUsize::new(0));
@@ -65,7 +66,8 @@ async fn streaming_upstream() -> (SocketAddr, Arc<AtomicUsize>, Arc<Semaphore>) 
                     let reply = json!({
                         "id": "chatcmpl-up", "object": "chat.completion", "model": model,
                         "choices": [{"index": 0, "finish_reason": "stop",
-                                     "message": {"role": "assistant", "content": "let through"}}]
+                                     "message": {"role": "assistant", "content": "let through"}}],
+                        "usage": {"prompt_tokens": 1000, "completion_tokens": 1000, "total_tokens": 2000}
                     });
                     return axum::Json(reply).into_response();
                 }
@@ -1978,8 +1980,8 @@ const STOP_SLACK: Duration = Duration::from_millis(3000 + 1500);
 type Answer = tokio::task::JoinHandle<Option<(u16, String, Instant)>>;
 
 impl Site {
-    /// [`Site::harness`] that asks for API keys, with `gpt-hang-paid` on a
-    /// priced provider.
+    /// [`Site::harness`] that asks for API keys, with `gpt-hang-paid` and
+    /// `gpt-gate-paid` on a priced provider.
     async fn paid(swap_drain_secs: u64, drain_secs: u64) -> Site {
         let site = Site::harness(swap_drain_secs, drain_secs).await;
         let text = std::fs::read_to_string(&site.config).unwrap();
@@ -2004,6 +2006,11 @@ output_per_mtok = 1000.0
 
 [[models]]
 model = "gpt-hang-paid"
+[[models.tiers]]
+target = {{ kind = "api_provider_pool", providers = ["paid"] }}
+
+[[models]]
+model = "gpt-gate-paid"
 [[models.tiers]]
 target = {{ kind = "api_provider_pool", providers = ["paid"] }}
 "#
@@ -2035,32 +2042,14 @@ target = {{ kind = "api_provider_pool", providers = ["paid"] }}
     /// until all of them run.
     async fn hang_streams(&self, addr: SocketAddr, streams: usize) -> (Vec<Answer>, Answer) {
         let key = self.api_key(addr).await;
-        let ask = |model: &'static str, stream: bool, session: String| {
-            let key = key.clone();
-            tokio::spawn(async move {
-                let r = reqwest::Client::new()
-                    .post(format!("http://{addr}/v1/chat/completions"))
-                    .timeout(Duration::from_secs(120))
-                    .bearer_auth(key)
-                    .header("x-session-id", session)
-                    .json(&json!({"model": model, "stream": stream,
-                                  "messages": [{"role": "user", "content": "hi"}]}))
-                    .send()
-                    .await
-                    .ok()?;
-                let status = r.status().as_u16();
-                let body = r.text().await.ok()?;
-                Some((status, body, Instant::now()))
-            })
-        };
         let hung = (0..streams)
             .map(|n| {
                 let model = ["gpt-hang", "gpt-hang-paid"][n % 2];
-                ask(model, true, format!("s{n}"))
+                ask(addr, &key, model, true, format!("s{n}"))
             })
             .collect();
         self.wait_held(streams).await;
-        let turn = ask("claude-opus-5-5", false, "turn".into());
+        let turn = ask(addr, &key, "claude-opus-5-5", false, "turn".into());
         self.wait_prompt().await;
         (hung, turn)
     }
@@ -2072,6 +2061,26 @@ target = {{ kind = "api_provider_pool", providers = ["paid"] }}
         db.busy_timeout(Duration::from_secs(20)).unwrap();
         db
     }
+}
+
+/// One request with an API key and a session of its own.
+fn ask(addr: SocketAddr, key: &str, model: &'static str, stream: bool, session: String) -> Answer {
+    let key = key.to_string();
+    tokio::spawn(async move {
+        let r = reqwest::Client::new()
+            .post(format!("http://{addr}/v1/chat/completions"))
+            .timeout(Duration::from_secs(120))
+            .bearer_auth(key)
+            .header("x-session-id", session)
+            .json(&json!({"model": model, "stream": stream,
+                          "messages": [{"role": "user", "content": "hi"}]}))
+            .send()
+            .await
+            .ok()?;
+        let status = r.status().as_u16();
+        let body = r.text().await.ok()?;
+        Some((status, body, Instant::now()))
+    })
 }
 
 /// The cut turn's client got its retryable answer, and each cut stream's
@@ -2227,6 +2236,91 @@ async fn a_stop_keeps_every_row_once_the_database_is_free_again() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stop_mid_swap_keeps_every_row_once_the_database_is_free_again() {
     a_stop_keeps_every_row(true).await;
+}
+
+/// Which router process a stop reaches, and what else goes on, in
+/// [`a_kill_during_a_stops_drain`].
+#[derive(Clone, Copy, PartialEq)]
+enum Killed {
+    /// Another process holds the database for the stop's first second.
+    Locked,
+    Free,
+    /// [`Killed::Locked`], in the old process of a hot swap.
+    LockedMidSwap,
+}
+
+/// A request finishes as a stop drains and another stream runs on; well
+/// before the drain is over the process is killed (`docker stop` does so
+/// after 10 s). What the request left is in the database.
+async fn a_kill_during_a_stops_drain(case: Killed) {
+    let mut site = Site::paid(60, 30).await;
+    let (router, addr) = site.start().await;
+    let key = site.api_key(addr).await;
+    let _hung = ask(addr, &key, "gpt-hang", true, "s0".into());
+    // Its session is bound as the upstream answers: only during the stop.
+    let paid = ask(addr, &key, "gpt-gate-paid", false, "s1".into());
+    site.wait_held(2).await;
+    if case == Killed::LockedMidSwap {
+        let out = site.upgrade(&[]).await;
+        assert!(out.status.success(), "{}\n{}", text(&out), site.log_text());
+    }
+    let db = site.other_writer();
+    if case != Killed::Free {
+        db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    }
+    let stopped = Instant::now();
+    kill(router, "-TERM");
+    // The router has seen it, and made its first try, by then.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    site.gate.add_permits(1);
+    let (status, body, _) = tokio::time::timeout(Duration::from_secs(5), paid)
+        .await
+        .expect("no answer waits for the database")
+        .unwrap()
+        .unwrap_or_else(|| panic!("cut\n{}", site.log_text()));
+    assert_eq!(status, 200, "{body}\n{}", site.log_text());
+    if case != Killed::Free {
+        tokio::time::sleep(Duration::from_secs(1).saturating_sub(stopped.elapsed())).await;
+        db.execute_batch("ROLLBACK").unwrap();
+    }
+    tokio::time::sleep(Duration::from_secs(4).saturating_sub(stopped.elapsed())).await;
+    assert!(alive(router), "it was not draining\n{}", site.log_text());
+    kill(router, "-KILL");
+    assert!(site.wait_gone(router, Duration::from_secs(10)).await);
+
+    let log = site.plain_log();
+    let count = |sql: &str| -> f64 { db.query_row(sql, [], |r| r.get(0)).unwrap() };
+    let usage = "SELECT CAST(TOTAL(requests) AS REAL) FROM usage_rollups";
+    assert_eq!(count(usage), 1.0, "{log}");
+    // 2,000 tokens at $1,000 per million.
+    let spent = count("SELECT TOTAL(spent_usd) FROM api_keys");
+    assert!((spent - 2.0).abs() < 1e-6, "{spent}\n{log}");
+    let bound = "SELECT CAST(COUNT(*) AS REAL) FROM session_affinity WHERE model = 'gpt-gate-paid'";
+    // The old process of a swap no longer owns the bindings.
+    let ours = if case == Killed::LockedMidSwap {
+        0.0
+    } else {
+        1.0
+    };
+    assert_eq!(count(bound), ours, "{log}");
+    // A try that finds the database in use is no news.
+    let warned = |l: &&str| l.contains(" WARN ") && l.contains("database is locked");
+    assert_eq!(log.lines().find(warned), None, "{log}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_kill_during_a_stops_drain_loses_nothing_the_lock_held_back() {
+    a_kill_during_a_stops_drain(Killed::Locked).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_kill_during_a_stops_drain_keeps_the_latest_bindings() {
+    a_kill_during_a_stops_drain(Killed::Free).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_kill_during_a_stop_mid_swap_keeps_the_rows_and_leaves_the_bindings() {
+    a_kill_during_a_stops_drain(Killed::LockedMidSwap).await;
 }
 
 /// A catalogue pass the upstream never answers is still going when the stop

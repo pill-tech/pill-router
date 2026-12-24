@@ -468,6 +468,24 @@ pub(super) fn add_spend(
     Ok(())
 }
 
+/// Write the binding changes `table` collected, in one transaction. They are
+/// taken and, on an error, put back while this holds the connection, so of
+/// two flushes the later one never writes the older state of a binding.
+pub(super) fn write_bindings(
+    c: &mut rusqlite::Connection,
+    table: &AffinityTable,
+) -> rusqlite::Result<usize> {
+    let changes = table.take_changes();
+    let written = c.transaction().and_then(|tx| {
+        apply_affinity(&tx, &changes)?;
+        tx.commit()
+    });
+    if written.is_err() {
+        table.requeue(&changes);
+    }
+    written.map(|()| changes.len())
+}
+
 fn apply_affinity(c: &rusqlite::Connection, changes: &[AffinityChange]) -> rusqlite::Result<()> {
     for ch in changes {
         match ch {
@@ -1157,7 +1175,8 @@ impl Database {
 
     pub fn record_usage(&self, rec: &UsageRecord) -> CoreResult<()> {
         if let Some(until) = self.exit_wait() {
-            return self.write_exiting(ExitWrite::Usage(rec.clone()), until);
+            self.write_exiting(ExitWrite::Usage(rec.clone()), until);
+            return Ok(());
         }
         self.with(|c| add_usage(c, rec))
     }
@@ -1292,21 +1311,6 @@ impl Database {
         })? > 0)
     }
 
-    /// Write a batch of binding changes in one transaction.
-    pub fn apply_session_affinity_changes(&self, changes: &[AffinityChange]) -> CoreResult<()> {
-        if changes.is_empty() {
-            return Ok(());
-        }
-        match self.exit_wait() {
-            Some(until) => Ok(self.write_by(until, |c| {
-                let tx = c.transaction()?;
-                apply_affinity(&tx, changes)?;
-                tx.commit()
-            })?),
-            None => self.tx(|tx| apply_affinity(tx, changes)),
-        }
-    }
-
     /// Bindings used at or after `since`.
     pub fn load_session_affinity(
         &self,
@@ -1353,12 +1357,13 @@ impl Database {
     /// Returns how many were written. On error the changes go back into the
     /// table, so the next flush retries them (no upsert or removal is lost).
     pub fn flush_session_affinity(&self, table: &AffinityTable) -> CoreResult<usize> {
-        let changes = table.take_changes();
-        if let Err(e) = self.apply_session_affinity_changes(&changes) {
-            table.requeue(&changes);
-            return Err(e);
+        if !table.has_changes() {
+            return Ok(0);
         }
-        Ok(changes.len())
+        Ok(match self.exit_wait() {
+            Some(until) => self.write_by(until, |c| write_bindings(c, table)),
+            None => write_bindings(&mut self.conn.lock(), table),
+        }?)
     }
 
     /// Delete bindings last used before `older_than`.
@@ -1837,7 +1842,8 @@ impl Database {
                 usd,
                 at: now,
             };
-            return self.write_exiting(row, until);
+            self.write_exiting(row, until);
+            return Ok(());
         }
         self.with(|c| add_spend(c, id, usd, now))
     }
@@ -2292,7 +2298,8 @@ impl Database {
 
     pub fn record_error(&self, e: &ErrorEvent) -> CoreResult<()> {
         if let Some(until) = self.exit_wait() {
-            return self.write_exiting(ExitWrite::Error(e.clone()), until);
+            self.write_exiting(ExitWrite::Error(e.clone()), until);
+            return Ok(());
         }
         self.with(|c| insert_error(c, e))
     }

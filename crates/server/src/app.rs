@@ -19,7 +19,8 @@ use pill_router_core::OutboundClient;
 use pill_router_core::grants::{BankedGrant, GrantStateProbe};
 use pill_router_core::quota::AccountQuota;
 use pill_router_core::routing::{
-    LockChange, LockKind, LockObserver, ModelPoolRouter, QuotaLock, account_key, account_model_key,
+    AffinityTable, LockChange, LockKind, LockObserver, ModelPoolRouter, QuotaLock, account_key,
+    account_model_key,
 };
 use pill_router_core::{
     AccountConfig, ConfigStore, CredentialRefresher, Database, MasterKey, RouterConfig,
@@ -1079,6 +1080,11 @@ impl Running {
         // with the database locked), even past the budget: losing a rotated
         // one signs the account out.
         self.services.db.set_exit_deadline(exit_by.into_std());
+        let saver = DrainSaver::start(
+            &self.services.db,
+            Some(self.services.pool.affinity().clone()),
+            exit_by,
+        );
         // The background work stops beside the drain, not after it.
         let mut background = self
             .background
@@ -1111,6 +1117,7 @@ impl Running {
         if let Some(bg) = background {
             let _ = bg.await;
         }
+        saver.finish().await;
         flush_affinity(&self.services.db, &self.services.pool);
         self.services.db.finish_exit_writes();
         drop(self.files);
@@ -1229,10 +1236,14 @@ impl Running {
                 let conns = front.conns.clone();
                 let stop_seen = std::sync::atomic::AtomicBool::new(false);
                 let (db, stop_drain) = (self.services.db.clone(), self.drain);
+                let saver = std::sync::OnceLock::new();
                 // A stop bounds the last database writes too, from its own
-                // arrival.
+                // arrival. The bindings went with the handover: the new
+                // process has its own by now, never to be overwritten here.
                 let bound_writes = |from: tokio::time::Instant| {
-                    db.set_exit_deadline(stop_exit_by(from, stop_drain).into_std());
+                    let exit_by = stop_exit_by(from, stop_drain);
+                    db.set_exit_deadline(exit_by.into_std());
+                    saver.get_or_init(|| DrainSaver::start(&db, None, exit_by));
                 };
                 let stop = async {
                     signals.stopped().await;
@@ -1337,7 +1348,10 @@ impl Running {
                     (false, None) => now + CUT_ANSWER_GRACE,
                 })
                 .await;
-                // Only a stop leaves any. The bindings went with the handover.
+                // Only a stop leaves any rows.
+                if let Some(saver) = saver.get() {
+                    saver.finish().await;
+                }
                 self.services.db.finish_exit_writes();
                 tracing::info!(
                     old_pid = pid,
@@ -1574,6 +1588,77 @@ fn spawn_affinity_flusher(
             flush_affinity(&db, &pool);
         }
     })
+}
+
+/// How often a draining stop writes what its requests leave behind.
+const DRAIN_SAVE_EVERY: Duration = Duration::from_secs(1);
+
+/// While a stop drains, writes what would otherwise be in memory alone until
+/// the drain is over (see [`Database::retry_exit_writes`]): the process may
+/// be killed before that, as `docker stop` does after 10 s.
+///
+/// On a thread of its own, not the runtime's: a commit can hang on a bad
+/// disk, and a runtime waits for its blocking tasks when it is dropped, but
+/// the process exits past this thread.
+struct DrainSaver {
+    stop: std::sync::mpsc::Sender<()>,
+    /// Closed once the thread is done.
+    ended: watch::Receiver<()>,
+    exit_by: tokio::time::Instant,
+}
+
+impl DrainSaver {
+    /// Try now and every [`DRAIN_SAVE_EVERY`]; `bindings` too, if this
+    /// process still owns them.
+    fn start(
+        db: &Database,
+        bindings: Option<Arc<AffinityTable>>,
+        exit_by: tokio::time::Instant,
+    ) -> DrainSaver {
+        let (stop, stopped) = std::sync::mpsc::channel();
+        let (running, ended) = watch::channel(());
+        let db = db.clone();
+        let started = std::thread::Builder::new()
+            .name("drain-saver".into())
+            .spawn(move || {
+                loop {
+                    db.retry_exit_writes(bindings.as_deref());
+                    let next = stopped.recv_timeout(DRAIN_SAVE_EVERY);
+                    if next != Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                        break;
+                    }
+                }
+                // Done once it holds the database no more.
+                drop((db, bindings));
+                drop(running);
+            });
+        if let Err(e) = started {
+            tracing::warn!(error = %e, "usage, errors and session bindings are written only after the drain");
+        }
+        DrainSaver {
+            stop,
+            ended,
+            exit_by,
+        }
+    }
+
+    /// No more tries, and the one in progress is over: the last writes come
+    /// next. Waits for that one's commit at most until the exit is due.
+    async fn finish(&self) {
+        let _ = self.stop.send(());
+        let mut ended = self.ended.clone();
+        let done = async { while ended.changed().await.is_ok() {} };
+        // Even an idle thread takes a moment to end.
+        let moment = tokio::time::Instant::now() + Duration::from_millis(250);
+        if tokio::time::timeout_at(self.exit_by.max(moment), done)
+            .await
+            .is_err()
+        {
+            tracing::warn!(
+                "the database is still writing; the last usage, errors and session bindings may be missing"
+            );
+        }
+    }
 }
 
 /// What [`Signals::next`] saw.
