@@ -1603,7 +1603,12 @@ async fn a_harness_decline_moves_the_entry_back_to_http() {
                 })
             });
             let (status, _, _) = h.post("/v1/messages", haiku_request(false)).await;
-            assert_eq!(status, 503, "memo: {memo}");
+            // A decline ends in the 429; a refused request in its own 400.
+            let expected = match decline {
+                AcpReply::ClientError => 400,
+                _ => 503,
+            };
+            assert_eq!(status, expected, "memo: {memo}");
             assert_eq!((oauth_rec.count(), backend.calls().len()), (1, 1));
             let (during, entry) = entry.lock().unwrap().take().expect("the harness was asked");
             let on = |t| Some(("acct:cc".to_string(), t));
@@ -1712,15 +1717,15 @@ async fn harness_client_error_on_fallback_keeps_failover_going() {
     let h = claude_oauth_harness(&anthropic, false, Some(&api), Some(backend.clone()));
     let (status, _, body) = h.post("/v1/messages", haiku_request(false)).await;
     let text = String::from_utf8_lossy(&body).to_string();
-    // Not the harness's 400: the original 429 locks the account briefly and
-    // the API tier answers.
+    // Not the harness's 400 while the API tier can answer. The request is at
+    // fault, not the account: no lock.
     assert_eq!(status, 200, "{text}");
     let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(v["content"][0]["text"], "via api", "{text}");
     assert_eq!(oauth_rec.count(), 1);
     assert_eq!(backend.calls(), ["cc"]);
     assert_eq!(api_rec.count(), 1);
-    assert_eq!(lock_kind(&h, "acct:cc"), Some(LockKind::Transient));
+    assert_eq!(lock_kind(&h, "acct:cc"), None);
 }
 
 // ------------------------------------------ a refusal that comes late
@@ -1979,6 +1984,7 @@ async fn harness_client_error_on_fallback_records_the_429_once() {
         .filter(|e| e.target.as_deref() == Some("acct:cc"))
         .collect();
     assert_eq!(cc.len(), 1, "{cc:?}");
+    assert_eq!(cc[0].kind, "oauth_terse_429_unfallbackable", "{cc:?}");
     assert_eq!(cc[0].status, Some(429), "{cc:?}");
     assert_eq!(errors_of_kind(&h, "oauth_terse_429_fallback"), 0);
     assert!(!memo_active(&h));
@@ -2125,7 +2131,11 @@ async fn http_oauth_success_clears_the_memo_only_for_tool_less_requests() {
 
 #[tokio::test]
 async fn memoized_bypass_declined_by_the_harness_evicts_and_uses_http_oauth() {
-    for decline in [AcpReply::Unsupported, AcpReply::ClientError] {
+    for (decline, lock) in [
+        (AcpReply::Unsupported, Some(LockKind::Transient)),
+        // The request is at fault, not the account.
+        (AcpReply::ClientError, None),
+    ] {
         // HTTP OAuth works again: it serves the request.
         let (anthropic, oauth_rec, ok) = anthropic_oauth_switch_mock().await;
         let backend = AcpBackend::new(AcpReply::Text);
@@ -2140,7 +2150,8 @@ async fn memoized_bypass_declined_by_the_harness_evicts_and_uses_http_oauth() {
         assert_eq!(lock_kind(&h, "acct:cc"), None);
 
         // HTTP OAuth still refused: the original 429 locks the account briefly
-        // and failover moves on, without asking the harness a second time.
+        // (after a decline) and failover moves on, without asking the harness
+        // a second time.
         let (anthropic, oauth_rec, _) = anthropic_oauth_switch_mock().await;
         let (api, api_rec) = anthropic_api_mock().await;
         let backend = AcpBackend::new(AcpReply::Text);
@@ -2151,7 +2162,7 @@ async fn memoized_bypass_declined_by_the_harness_evicts_and_uses_http_oauth() {
         assert_eq!((oauth_rec.count(), backend.calls().len()), (2, 2));
         assert_eq!(api_rec.count(), 1);
         assert!(!memo_active(&h));
-        assert_eq!(lock_kind(&h, "acct:cc"), Some(LockKind::Transient));
+        assert_eq!(lock_kind(&h, "acct:cc"), lock);
     }
 }
 

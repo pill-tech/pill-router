@@ -26,7 +26,7 @@ use axum::extract::ws::Utf8Bytes;
 use chrono::{DateTime, Utc};
 use parking_lot::Mutex;
 use pill_router_core::ClientFamily;
-use pill_router_core::catalog::{HARNESS_SPEED_REFUSAL_SECS, RouteSource};
+use pill_router_core::catalog::{DiscoveredEntry, HARNESS_SPEED_REFUSAL_SECS, RouteSource};
 use pill_router_core::config::AccountConfig;
 use pill_router_core::events::{
     ActivityEventKind, ActivitySeverity, NewActivityEvent, is_duplicate_hard_lock,
@@ -58,7 +58,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
-use crate::error::{AcpError, AcpResult, quota_rpc};
+use crate::error::{AccountWork, AcpError, AcpResult, quota_rpc};
 use crate::harness::{
     AcpChild, ChildEvent, ChildSessionGuard, HarnessManager, prompt_capabilities,
 };
@@ -70,6 +70,7 @@ use crate::protocol::{
     harness_quota_banner, harness_validation_banner, is_harness_quota_banner, is_visible_update,
     methods, parse_harness_quota_reset, quota_signal_masking,
 };
+use crate::removal::unless_removed;
 
 const SESSION_NEW_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long a new session waits for a slot on its last candidate account
@@ -1095,6 +1096,14 @@ impl RoutedSession {
                 .is_some_and(ClientSink::is_ended)
     }
 
+    /// [`AcpError::SessionNotFound`] once the session is closed.
+    fn refuse_if_closed(&self) -> AcpResult<()> {
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(AcpError::SessionNotFound(self.id.clone()));
+        }
+        Ok(())
+    }
+
     /// Mark a session closed if, as of `now`, nobody will miss it: its last
     /// client left and its last prompt ended more than `max_idle` ago. A
     /// prompt still running keeps it, unless that prompt asked something and
@@ -1102,6 +1111,10 @@ impl RoutedSession {
     /// `answer_wait`, whatever is queued behind it. Decided under the outbox
     /// lock, which a client takes to come back and a prompt to start, so none
     /// slips in between.
+    ///
+    /// A client that times out and retries keeps its session, and with it the
+    /// account slot, for as long as it goes on: it is using the session, even
+    /// if every turn waits for an answer that never comes.
     fn abandon(
         &self,
         requests: &AgentRequests,
@@ -1319,6 +1332,7 @@ impl AcpRouter {
     /// A recorded offer also lifts the account's learned exclusions of the
     /// models it offers that predate `asked_at` (when `session/new` was
     /// sent; see [`ModelPoolRouter::lift_listed_exclusions`]).
+    /// Nothing is kept for an account that has left the config.
     pub fn capture_session_models(
         &self,
         account: &AccountConfig,
@@ -1339,6 +1353,21 @@ impl AcpRouter {
             m.efforts.hash(&mut h);
         }
         let digest = h.finish();
+        // In the account's turn: a removal deletes what was written before it.
+        unless_removed(&self.config, &account.id, |_| {
+            self.store_session_models(account, models, digest, asked_at);
+        });
+    }
+
+    /// [`AcpRouter::capture_session_models`] for a configured account, whose
+    /// offer has this `digest`.
+    fn store_session_models(
+        &self,
+        account: &AccountConfig,
+        models: Vec<DiscoveredEntry>,
+        digest: u64,
+        asked_at: DateTime<Utc>,
+    ) {
         let now = Instant::now();
         {
             let mut seen = self.model_captures.lock();
@@ -1821,6 +1850,10 @@ impl AcpRouter {
     /// Test hook: [`AcpRouter::prune_idle`] as of `now`.
     #[doc(hidden)]
     pub fn prune_idle_at(&self, now: Instant, max_idle: Duration) -> usize {
+        let cfg = self.config.current();
+        self.model_captures
+            .lock()
+            .retain(|id, _| cfg.account(id).is_some());
         let answer_wait = max_idle.max(*self.answer_wait.lock());
         let sessions: Vec<_> = self.sessions.lock().values().cloned().collect();
         sessions
@@ -2408,6 +2441,9 @@ impl AcpRouter {
     ///
     /// `client_message` replaces the harness text in what the client may later
     /// see; the operator record always keeps the full message.
+    ///
+    /// `Ok`: the next candidate may be tried. `Err`: the bind ends here, as
+    /// the router is shutting down, or as [`AcpRouter::skip_removed`] says.
     fn note_failure(
         &self,
         session: &RoutedSession,
@@ -2416,14 +2452,56 @@ impl AcpRouter {
         e: &RpcError,
         kind: Option<LockKind>,
         client_message: Option<String>,
-    ) -> bool {
+    ) -> AcpResult<()> {
         // The router's own shutdown cut the call: no lock, no upstream row,
         // and (for the caller) no other account in the exiting process.
         if self.harness.shutdown_flag().cuts_harness(&e.message) {
             self.note_shutdown_cut(session, &e.message);
             *session.last_error.lock() = Some(Failure::Other(HARNESS_SHUTDOWN_MSG.into()));
-            return true;
+            return Err(AcpError::Harness(HARNESS_SHUTDOWN_MSG.into()));
         }
+        self.unless_account_removed(session, account_id, || {
+            self.record_failure(session, account_id, what, e, kind, client_message);
+        })
+    }
+
+    /// Record a failure of `account_id` with `note`, in the account's turn,
+    /// unless it has left the config: then it is nobody's failure, see
+    /// [`AcpRouter::skip_removed`].
+    fn unless_account_removed(
+        &self,
+        session: &RoutedSession,
+        account_id: &str,
+        note: impl FnOnce(),
+    ) -> AcpResult<()> {
+        match unless_removed(&self.config, account_id, |_| note()) {
+            Some(()) => Ok(()),
+            None => Self::skip_removed(session, account_id),
+        }
+    }
+
+    /// `account_id` left the config while `session` was being bound to it: no
+    /// error row, no lock and no `last_error`. `Ok`: a native session goes on
+    /// to its next candidate. A pinned one has none:
+    /// [`AcpError::AccountRemoved`], for its caller to move on.
+    fn skip_removed(session: &RoutedSession, account_id: &str) -> AcpResult<()> {
+        tracing::debug!(account = %account_id, "account removed while a session was bound to it");
+        if session.pinned {
+            return Err(AcpError::removed(account_id, AccountWork::HarnessStart));
+        }
+        Ok(())
+    }
+
+    /// [`AcpRouter::note_failure`] for an account that is still there.
+    fn record_failure(
+        &self,
+        session: &RoutedSession,
+        account_id: &str,
+        what: &str,
+        e: &RpcError,
+        kind: Option<LockKind>,
+        client_message: Option<String>,
+    ) {
         let failure = match kind {
             Some(kind) => {
                 if !session.pinned {
@@ -2447,7 +2525,6 @@ impl AcpRouter {
             }
         };
         *session.last_error.lock() = Some(failure);
-        false
     }
 
     /// The router's shutdown cut a call of `session` (see
@@ -2507,7 +2584,7 @@ impl AcpRouter {
     /// became disabled, flagged or locked meanwhile are dropped (checked at
     /// least every [`PERMIT_RECHECK`]). `None` when no slot freed up in time
     /// (with a `session_limit` record), or when every candidate was dropped
-    /// (not a capacity problem: nothing is recorded).
+    /// or the session was closed (not a capacity problem: nothing is recorded).
     async fn wait_for_full(
         &self,
         session: &RoutedSession,
@@ -2518,6 +2595,9 @@ impl AcpRouter {
         }
         let deadline = tokio::time::Instant::now() + PERMIT_WAIT;
         loop {
+            if session.closed.load(Ordering::SeqCst) {
+                return None;
+            }
             let cfg = self.config.current();
             let now = self.pool.now();
             deferred.retain(|c| {
@@ -2624,7 +2704,8 @@ impl AcpRouter {
             .is_some_and(|q| q.needs_signin)
     }
 
-    /// Bind the session to the next usable candidate account.
+    /// Bind the session to the next usable candidate account. A session that
+    /// was closed meanwhile starts nothing: [`AcpError::SessionNotFound`].
     async fn bind_next(self: &Arc<Self>, session: &Arc<RoutedSession>) -> AcpResult<Binding> {
         self.bind_next_with_permit(session, None).await
     }
@@ -2691,6 +2772,7 @@ impl AcpRouter {
                     }
                     let cfg = self.config.current();
                     let Some(account) = cfg.account(&cand.account_id).cloned() else {
+                        Self::skip_removed(session, &cand.account_id)?;
                         continue;
                     };
                     // Disabled or rested since the session was planned.
@@ -2746,7 +2828,10 @@ impl AcpRouter {
                     drop(reuse);
                     match self.wait_for_full(session, &mut deferred_full).await {
                         Some(found) => found,
-                        None => return Err(Self::bind_error(session)),
+                        None => {
+                            session.refuse_if_closed()?;
+                            return Err(Self::bind_error(session));
+                        }
                     }
                 }
             };
@@ -2761,47 +2846,58 @@ impl AcpRouter {
             if self.harness.shutdown_flag().is_set() {
                 return Err(AcpError::Harness(HARNESS_SHUTDOWN_MSG.into()));
             }
+            // The waits above can take long.
+            session.refuse_if_closed()?;
             let guard = match self.harness.acquire_session_child(&account).await {
                 Ok(g) => g,
+                Err(AcpError::AccountRemoved { account_id, .. }) => {
+                    Self::skip_removed(session, &account_id)?;
+                    continue;
+                }
                 Err(AcpError::NeedsSignin { account_id, reason }) => {
-                    // The credential was rejected: keep every later session
-                    // off this account until it is signed in again (the
-                    // planner skips accounts flagged `needs_signin`).
-                    self.pool
-                        .quotas()
-                        .update(&account.id, account.provider, now, |q| {
-                            q.needs_signin = true;
-                            q.updated_at = now;
-                        });
                     let full = AcpError::NeedsSignin {
                         account_id,
                         reason: reason.clone(),
                     }
                     .to_string();
-                    self.record_error(
-                        &session.model,
-                        &key,
-                        "needs_signin",
-                        ErrorProvenance::Local,
-                        &full,
-                    );
-                    // The client sees the reason, never the internal account id.
-                    *session.last_error.lock() =
-                        Some(Failure::Other(format!("account needs sign-in: {reason}")));
+                    self.unless_account_removed(session, &account.id, || {
+                        // The credential was rejected: keep every later
+                        // session off this account until it is signed in again
+                        // (the planner skips accounts flagged `needs_signin`).
+                        self.pool
+                            .quotas()
+                            .update(&account.id, account.provider, now, |q| {
+                                q.needs_signin = true;
+                                q.updated_at = now;
+                            });
+                        self.record_error(
+                            &session.model,
+                            &key,
+                            "needs_signin",
+                            ErrorProvenance::Local,
+                            &full,
+                        );
+                        // The client sees the reason, never the internal
+                        // account id.
+                        *session.last_error.lock() =
+                            Some(Failure::Other(format!("account needs sign-in: {reason}")));
+                    })?;
                     continue;
                 }
                 Err(e) => {
                     let msg = e.to_string();
-                    self.record_error(
-                        &session.model,
-                        &key,
-                        "harness_spawn",
-                        ErrorProvenance::Local,
-                        &msg,
-                    );
-                    // The client never sees server paths or OS errors.
-                    *session.last_error.lock() =
-                        Some(Failure::Other("harness failed to start".into()));
+                    self.unless_account_removed(session, &account.id, || {
+                        self.record_error(
+                            &session.model,
+                            &key,
+                            "harness_spawn",
+                            ErrorProvenance::Local,
+                            &msg,
+                        );
+                        // The client never sees server paths or OS errors.
+                        *session.last_error.lock() =
+                            Some(Failure::Other("harness failed to start".into()));
+                    })?;
                     continue;
                 }
             };
@@ -2815,10 +2911,13 @@ impl AcpRouter {
                 child: child.clone(),
                 guard: Some(guard),
                 child_sid: None,
-                opening: true,
+                opening: false,
                 cancel_first: false,
                 permit: Some(permit),
             };
+            // So can a harness start.
+            session.refuse_if_closed()?;
+            lease.opening = true;
             // When the harness was asked: a model exclusion its offer would
             // lift must be older than the offer.
             let asked_at = self.pool.now();
@@ -2862,22 +2961,22 @@ impl AcpRouter {
                     }
                     None => {
                         let msg = "harness session/new returned no sessionId".to_string();
-                        self.record_error(
-                            &session.model,
-                            &key,
-                            "protocol",
-                            ErrorProvenance::Upstream,
-                            &msg,
-                        );
-                        *session.last_error.lock() = Some(Failure::Other(msg));
+                        self.unless_account_removed(session, &account.id, || {
+                            self.record_error(
+                                &session.model,
+                                &key,
+                                "protocol",
+                                ErrorProvenance::Upstream,
+                                &msg,
+                            );
+                            *session.last_error.lock() = Some(Failure::Other(msg.clone()));
+                        })?;
                         continue;
                     }
                 },
                 Err(e) => {
                     let kind = session.limit_kind(&e, None);
-                    if self.note_failure(session, &account.id, "session_new", &e, kind, None) {
-                        return Err(AcpError::Harness(HARNESS_SHUTDOWN_MSG.into()));
-                    }
+                    self.note_failure(session, &account.id, "session_new", &e, kind, None)?;
                     continue;
                 }
             };
@@ -2888,6 +2987,11 @@ impl AcpRouter {
                 // A dynamic name nobody routes any more: never run the
                 // harness's default model under it.
                 None if session.dynamic_route => {
+                    // A removed account takes the models it listed with it.
+                    if self.config.current().account(&account.id).is_none() {
+                        Self::skip_removed(session, &account.id)?;
+                        continue;
+                    }
                     return Err(AcpError::UnknownModel(session.requested_model.clone()));
                 }
                 None => None,
@@ -2897,10 +3001,12 @@ impl AcpRouter {
                     // skips it. (An explicit route without `harness_model`
                     // runs the harness's own choice, as configured.)
                     None if r.source != RouteSource::Explicit => {
-                        *session.last_error.lock() = Some(Failure::Other(format!(
-                            "model `{}` is no longer routed to this account",
-                            session.requested_model
-                        )));
+                        self.unless_account_removed(session, &account.id, || {
+                            *session.last_error.lock() = Some(Failure::Other(format!(
+                                "model `{}` is no longer routed to this account",
+                                session.requested_model
+                            )));
+                        })?;
                         continue;
                     }
                     hm => hm,
@@ -3021,36 +3127,37 @@ impl AcpRouter {
                         // The harness answered: this account cannot run this
                         // model. Only the (account, model) pair is affected;
                         // the account keeps serving every other model.
-                        self.record_error(
-                            &session.model,
-                            &key,
-                            "set_model",
-                            ErrorProvenance::Upstream,
-                            &e.message,
-                        );
-                        if !session.pinned {
-                            // An account that cannot use the model at all
-                            // (a learned exclusion) is kept off it for a
-                            // day; any other refusal for a few minutes.
-                            let (lock_for, reason) = rejection.lock();
-                            self.pool.observe_rejection(
-                                &account_model_key(&account.id, &session.model),
-                                LockKind::Hard,
-                                Some(lock_for),
-                                None,
-                                reason,
+                        self.unless_account_removed(session, &account.id, || {
+                            self.record_error(
+                                &session.model,
+                                &key,
+                                "set_model",
+                                ErrorProvenance::Upstream,
+                                &e.message,
                             );
-                        }
-                        note_model_rejected(
-                            session,
-                            client.unwrap_or_else(|| {
-                                format!("harness rejected model `{}`", session.requested_model)
-                            }),
-                            rejection,
-                        );
-                    } else if self.note_failure(session, &account.id, "set_model", &e, kind, client)
-                    {
-                        return Err(AcpError::Harness(HARNESS_SHUTDOWN_MSG.into()));
+                            if !session.pinned {
+                                // An account that cannot use the model at all
+                                // (a learned exclusion) is kept off it for a
+                                // day; any other refusal for a few minutes.
+                                let (lock_for, reason) = rejection.lock();
+                                self.pool.observe_rejection(
+                                    &account_model_key(&account.id, &session.model),
+                                    LockKind::Hard,
+                                    Some(lock_for),
+                                    None,
+                                    reason,
+                                );
+                            }
+                            note_model_rejected(
+                                session,
+                                client.unwrap_or_else(|| {
+                                    format!("harness rejected model `{}`", session.requested_model)
+                                }),
+                                rejection,
+                            );
+                        })?;
+                    } else {
+                        self.note_failure(session, &account.id, "set_model", &e, kind, client)?;
                     }
                     continue;
                 }
@@ -3114,16 +3221,14 @@ impl AcpRouter {
                         // No answer (timeout, lost harness): the set may
                         // still land, so the session's speed is unknown.
                         Err(e) => {
-                            if self.note_failure(
+                            self.note_failure(
                                 session,
                                 &account.id,
                                 "set_speed",
                                 &e,
                                 None,
                                 Some("harness failed to set the requested speed".into()),
-                            ) {
-                                return Err(AcpError::Harness(HARNESS_SHUTDOWN_MSG.into()));
-                            }
+                            )?;
                             continue;
                         }
                     }
@@ -3190,6 +3295,9 @@ impl AcpRouter {
         // Waiting here does not count as use: the prompt that runs may wait
         // for an answer that never comes.
         let mut slot = session.binding.lock().await;
+        // Read before the outbox is locked: `close_sessions_for` takes the
+        // outboxes while it holds the session map, so reading the map under
+        // the outbox lock can deadlock with it.
         let registered = self.has_session(&session.id);
         {
             // In one step for `RoutedSession::abandon`: it closes the session
@@ -3251,6 +3359,12 @@ impl AcpRouter {
                         .map_err(|e| e.to_rpc())?,
                 );
             }
+            // Closed while it was bound: the turn is not sent.
+            if let Err(e) = session.refuse_if_closed() {
+                *slot = None;
+                *session.current.lock() = None;
+                return Err(e.to_rpc());
+            }
             session.turn_text.lock().clear();
             let (
                 result,
@@ -3296,10 +3410,21 @@ impl AcpRouter {
                     None,
                 );
                 tokio::pin!(req);
+                // The first poll queues the prompt. A close from now on finds
+                // it queued; one before may have sent its `session/cancel`
+                // ahead of it, so it is sent again (twice does no harm).
+                let queued = futures::poll!(req.as_mut());
+                if session.closed.load(Ordering::SeqCst) {
+                    b.child
+                        .notify(methods::SESSION_CANCEL, json!({"sessionId": b.child_sid}));
+                }
                 let mut quota_early = false;
-                let result = tokio::select! {
-                    r = &mut req => Some(r),
-                    _ = b.gate.quota.notified() => { quota_early = true; None }
+                let result = match queued {
+                    Poll::Ready(r) => Some(r),
+                    Poll::Pending => tokio::select! {
+                        r = &mut req => Some(r),
+                        _ = b.gate.quota.notified() => { quota_early = true; None }
+                    },
                 };
                 if quota_early {
                     // Stop the doomed turn; its output was withheld from the client.
@@ -3690,7 +3815,7 @@ impl AcpRouter {
         let cfg = self.config.current();
         let account = cfg
             .account(account_id)
-            .ok_or_else(|| AcpError::Config("subscription account is not configured".into()))?;
+            .ok_or_else(|| AcpError::removed(account_id, AccountWork::HarnessStart))?;
         if !account.enabled {
             return Err(AcpError::NoCapacity(requested_model.to_string()));
         }
@@ -4876,19 +5001,27 @@ mod tests {
         let binding = s.binding.try_lock().unwrap();
         // Holds the prune up in the middle of its decision.
         let requests = router.agent_requests.0.lock();
+        let (pruned_tx, pruned_rx) = std::sync::mpsc::channel();
         let (deciding, pruned, refused) = std::thread::scope(|scope| {
             let prune = scope.spawn(|| s.abandon(&router.agent_requests, later, idle, ANSWER_WAIT));
             let deciding = holds_outbox(&s, deadline);
             std::thread::sleep(Duration::from_millis(20));
             drop(binding);
-            let prompt = scope.spawn(|| {
+            let (router, s, runtime) = (&router, &s, &runtime);
+            let prompt = scope.spawn(move || {
                 let _runtime = runtime.enter();
-                let mut prompt = std::pin::pin!(router.prompt_session(&s, Vec::new()));
+                let mut prompt = std::pin::pin!(router.prompt_session(s, Vec::new()));
                 let mut cx = Context::from_waker(std::task::Waker::noop());
-                match prompt.as_mut().poll(&mut cx) {
+                let mut refused = || match prompt.as_mut().poll(&mut cx) {
                     Poll::Ready(r) => Some(r.unwrap_err()),
                     Poll::Pending => None,
-                }
+                };
+                // A prune that was slow to try the binding holds it now: the
+                // prompt gets it once the prune has ended.
+                refused().or_else(|| {
+                    let _ = pruned_rx.recv();
+                    refused()
+                })
             });
             // One that does not wait for the prune is done well before.
             for _ in 0..50 {
@@ -4898,7 +5031,10 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(2));
             }
             drop(requests);
-            (deciding, prune.join().unwrap(), prompt.join().unwrap())
+            let pruned = prune.join();
+            // A prompt refused at once is not there to hear it.
+            let _ = pruned_tx.send(());
+            (deciding, pruned.unwrap(), prompt.join().unwrap())
         });
         assert!(deciding, "decides without the outbox");
         assert!(pruned, "the question is old, and nothing was used since");
@@ -4911,10 +5047,72 @@ mod tests {
         assert_eq!(s.turn.load(Ordering::SeqCst), turn);
     }
 
+    /// A session closed while its bind waits on a locked account does not go on
+    /// to start that account's harness.
+    #[tokio::test]
+    async fn a_session_closed_during_a_wait_starts_no_harness() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = pill_router_core::RouterConfig::parse(
+            r#"
+            [harness.binaries.claude_code]
+            path = "/nonexistent/acp-harness"
+            [[accounts]]
+            id = "a1"
+            provider = "claude_code"
+            "#,
+        );
+        let router = router_with(config.unwrap(), dir.path());
+        for close in [false, true] {
+            let s = session_that_never_binds(&router);
+            s.candidates.lock()[0].wait_ms = Some(20);
+            let mut prompt = Box::pin(router.prompt_session(&s, Vec::new()));
+            assert!(futures::poll!(prompt.as_mut()).is_pending());
+            if close {
+                assert!(router.close_session(&s.id));
+            }
+            let e = prompt.await.unwrap_err();
+            let unknown = AcpError::SessionNotFound(s.id.clone()).to_rpc();
+            assert_eq!(e.message == unknown.message, close, "{e:?}");
+            // The start that failed for want of a binary is the open one's.
+            assert_eq!(router.db.recent_errors(10).unwrap().len(), 1);
+        }
+    }
+
+    /// An account that left the config between a request's plan and its bind.
+    #[tokio::test]
+    async fn a_bind_of_an_account_already_removed_blames_nobody() {
+        let dir = tempfile::tempdir().unwrap();
+        let router = router_in(dir.path());
+        for pinned in [false, true] {
+            let mut s = detached_session(room_for(3, 10));
+            s.pinned = pinned;
+            s.candidates
+                .lock()
+                .push_back(session_that_never_binds(&router).candidates.lock()[0].clone());
+            s.candidates.lock()[0].wait_ms = None;
+            let Err(e) = router.bind_next(&Arc::new(s)).await else {
+                panic!("bound");
+            };
+            if pinned {
+                assert!(matches!(e, AcpError::AccountRemoved { .. }), "{e:?}");
+            } else {
+                assert!(matches!(e, AcpError::NoCapacity(_)), "{e:?}");
+            }
+            assert!(router.db.recent_errors(10).unwrap().is_empty());
+        }
+    }
+
     /// A router without accounts that keeps its files in `dir`.
     fn router_in(dir: &std::path::Path) -> Arc<AcpRouter> {
-        use pill_router_core::{MasterKey, RouterConfig, Vault};
-        let config = ConfigStore::new(RouterConfig::default(), None).unwrap();
+        router_with(pill_router_core::RouterConfig::default(), dir)
+    }
+
+    fn router_with(
+        config: pill_router_core::RouterConfig,
+        dir: &std::path::Path,
+    ) -> Arc<AcpRouter> {
+        use pill_router_core::{MasterKey, Vault};
+        let config = ConfigStore::new(config, None).unwrap();
         let db = Database::open_in_memory().unwrap();
         let harness = Arc::new(HarnessManager::new(
             config.clone(),

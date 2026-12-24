@@ -1946,12 +1946,21 @@ enum Outcome {
     },
     /// Anthropic refused a Claude Code account's raw HTTP OAuth transport
     /// with its terse 429 on a request the ACP harness cannot take over
-    /// (client-side `tools`, compaction, or a body that does not parse to the
-    /// neutral form). Not the account's fault: it is neither locked nor
-    /// counted as a failure, and every other Claude Code HTTP OAuth account
-    /// would refuse the same request, so failover skips them.
-    /// The string is a short fixed reason, never upstream text.
-    OAuthTransportRefused(String),
+    /// (client-side `tools`, compaction, a body that does not parse to the
+    /// neutral form) or refused as invalid. Not the account's fault: it is
+    /// neither locked nor counted as a failure, and every other Claude Code
+    /// HTTP OAuth account would refuse the same request, so failover skips
+    /// them.
+    /// `reason` is short and fixed, never upstream text. `answer` is what the
+    /// harness path said of the request, when it was asked and refused it:
+    /// the client's reply if nothing else serves the request.
+    OAuthTransportRefused {
+        reason: String,
+        answer: Option<Response>,
+    },
+    /// The caller stopped reading its reply: answered as it is, with no
+    /// verdict on the target and no other target tried.
+    CallerStalled(Response),
     /// The target would get the request through a translation or a harness
     /// that cannot carry its non-image media (the translate-time safety
     /// net behind the plan-time media filter): a `media_unsupported` skip
@@ -5918,6 +5927,8 @@ impl<'a> Engine<'a> {
         // model while its harness served it: skip the doomed HTTP round trip.
         // The harness declining sends the request down the normal path.
         let mut harness_declined = false;
+        // Its answer when it was the request that it could not take.
+        let mut harness_answer = None;
         if harness_ok
             && self.state.terse_oauth_memo.is_active(
                 &acct.id,
@@ -5936,13 +5947,16 @@ impl<'a> Engine<'a> {
                 // The router's shutdown cut the harness reply: answered as
                 // is, never sent again over HTTP OAuth.
                 Ok(o) if self.shut_down() => return o,
-                Ok(Outcome::Client(_)) | Err(_) => {
+                r @ (Ok(Outcome::Client(_)) | Err(_)) => {
                     self.transport_fallback = false;
                     self.trying(&key, Transport::Http);
                     self.state
                         .terse_oauth_memo
                         .evict(&acct.id, &self.plan.model);
                     harness_declined = true;
+                    if let Ok(Outcome::Client(answer)) = r {
+                        harness_answer = Some(answer);
+                    }
                 }
                 Ok(o) => return o,
             }
@@ -6424,7 +6438,24 @@ impl<'a> Engine<'a> {
                                 &self.media,
                             ))
                     {
-                        return self.oauth_transport_refused(acct, &target, client_tools, compact);
+                        return self.oauth_transport_refused(
+                            acct,
+                            &target,
+                            client_tools,
+                            compact,
+                            None,
+                        );
+                    }
+                    // The harness, asked first, already refused the request
+                    // itself: as above, and it is not asked again.
+                    if terse && harness_answer.is_some() {
+                        return self.oauth_transport_refused(
+                            acct,
+                            &target,
+                            client_tools,
+                            compact,
+                            harness_answer,
+                        );
                     }
                     // Past the request deadline the harness is not tried
                     // (nothing may start then), and the 429 still refused
@@ -6452,10 +6483,26 @@ impl<'a> Engine<'a> {
                             // The router's shutdown cut the harness reply: answered
                             // as is, never judged as the original 429.
                             Ok(o) if self.shut_down() => return o,
-                            // The harness refusing the request's shape or declining
-                            // it must not end failover or skip the account unlocked:
-                            // treat it as the original 429 below, which records it.
-                            Ok(Outcome::Client(_)) | Err(_) => {
+                            // The request itself is at fault (an image that is
+                            // not base64, a file that cannot be fetched), not the
+                            // account: no harness can take it, so it is refused
+                            // like the shapes above. Another tier may still serve
+                            // it (an API provider fetches its own URLs).
+                            Ok(Outcome::Client(answer)) => {
+                                self.transport_fallback = false;
+                                self.trying(&target.key, Transport::Http);
+                                return self.oauth_transport_refused(
+                                    acct,
+                                    &target,
+                                    client_tools,
+                                    compact,
+                                    Some(answer),
+                                );
+                            }
+                            // The harness declining the request must not skip the
+                            // account unlocked: treat it as the original 429
+                            // below, which records it.
+                            Err(_) => {
                                 self.transport_fallback = false;
                                 self.trying(&target.key, Transport::Http);
                             }
@@ -6521,6 +6568,7 @@ impl<'a> Engine<'a> {
         target: &Target<'_>,
         client_tools: bool,
         compact: bool,
+        answer: Option<Response>,
     ) -> Outcome {
         record_error(
             self.state,
@@ -6540,7 +6588,10 @@ impl<'a> Engine<'a> {
             "Anthropic HTTP OAuth returned terse 429 on a request the ACP harness cannot take; \
              skipping Claude HTTP OAuth accounts without locking"
         );
-        Outcome::OAuthTransportRefused(OAUTH_TRANSPORT_REFUSED.to_string())
+        Outcome::OAuthTransportRefused {
+            reason: OAUTH_TRANSPORT_REFUSED.to_string(),
+            answer,
+        }
     }
 
     async fn attempt_backend(&mut self, acct: &'a AccountConfig) -> Outcome {
@@ -6735,7 +6786,7 @@ impl<'a> Engine<'a> {
                 if kind == ErrorKind::CallerStalled {
                     // The caller's doing, on any target: answered, with no
                     // verdict on this one.
-                    return Ok(Outcome::Client(error_response(
+                    return Ok(Outcome::CallerStalled(error_response(
                         self.client(),
                         stream_error_status(kind),
                         "api_error",
@@ -7039,6 +7090,15 @@ fn lock_wait_fits(
     ms <= budget_ms && deadline.is_none_or(|d| wake < d)
 }
 
+/// Whether `outcome` is the client's reply, whatever it says: nothing moves
+/// on from it.
+fn answers(outcome: &Outcome) -> bool {
+    matches!(
+        outcome,
+        Outcome::Done(_) | Outcome::Client(_) | Outcome::CallerStalled(_)
+    )
+}
+
 /// Whether a failed subscription attempt failed for the account's own
 /// reasons, so the request moving on is an account switch: it was locked,
 /// refused the model, ran empty, or failed in a way the attempt noted. A
@@ -7050,7 +7110,8 @@ fn account_fault(outcome: &Outcome, attempt_fail: Option<RouteSwitchReason>) -> 
     match outcome {
         Outcome::Done(_)
         | Outcome::Client(_)
-        | Outcome::OAuthTransportRefused(_)
+        | Outcome::CallerStalled(_)
+        | Outcome::OAuthTransportRefused { .. }
         | Outcome::MediaUnsupported => false,
         Outcome::ModelUnsupported { .. } | Outcome::Empty(_) => true,
         Outcome::Next(_) => attempt_fail.is_some_and(|r| r != RouteSwitchReason::FailoverBusy),
@@ -7732,12 +7793,20 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
     // Anthropic refused this request's shape over Claude Code HTTP OAuth
     // (terse 429, no harness fallback): the other such accounts are skipped.
     let mut claude_oauth_transport_refused = false;
+    // What the harness said of the request, when it was asked and refused it.
+    let mut harness_answer: Option<Response> = None;
     // A target other than a Claude Code HTTP OAuth account failed for now
     // (it was locked, ran empty, or was skipped as out of service), so a
     // retry may succeed: a refused request then still ends in a retryable
     // 503, never a 400. An API provider the pool refused with no retry time
-    // at all (paused by a $0 spend cap) does not count.
+    // at all (paused by a $0 spend cap) does not count. An account only a
+    // harness serves that was locked and never asked is noted apart, in
+    // `harness_only_locked`; one that was asked and then failed counts here.
     let mut other_retryable = false;
+    // An account only a harness serves stayed locked past the wait budget
+    // and was never asked. A retry may reach it, unless a harness refused
+    // the request itself, before or after: this one would refuse it alike.
+    let mut harness_only_locked = false;
     // The subscription account this request moves off, for the account
     // switch event: the session's account that could not serve, else the
     // first subscription account that failed here for its own reasons (see
@@ -7855,7 +7924,11 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
                                     account_retry_at(state, acct, &plan.model)
                                 },
                             );
-                            other_retryable |= !claude_oauth;
+                            if via_oauth {
+                                other_retryable |= !claude_oauth;
+                            } else {
+                                harness_only_locked = true;
+                            }
                             continue;
                         }
                     }
@@ -7915,7 +7988,7 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
                         } else {
                             engine.attempt_backend(acct).await
                         };
-                        if is_sticky && !matches!(outcome, Outcome::Done(_) | Outcome::Client(_)) {
+                        if is_sticky && !answers(&outcome) {
                             let fallback = match outcome {
                                 Outcome::ModelUnsupported { .. } => {
                                     RouteSwitchReason::FailoverHardLock
@@ -7940,7 +8013,13 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
                                 }
                                 return r;
                             }
-                            Outcome::Client(r) => return r,
+                            // A harness that cannot take the request either,
+                            // after one refused it: the next tier may.
+                            Outcome::Client(_) if !via_oauth && harness_answer.is_some() => {
+                                retry.note(RetryAt::Never);
+                                break;
+                            }
+                            Outcome::Client(r) | Outcome::CallerStalled(r) => return r,
                             Outcome::Next(e) => {
                                 // A lock means the target failed (a decline
                                 // or a missing harness leaves none). So does
@@ -7970,10 +8049,11 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
                                 break;
                             }
                             // Never waited out or retried on this account.
-                            Outcome::OAuthTransportRefused(e) => {
+                            Outcome::OAuthTransportRefused { reason, answer } => {
                                 claude_oauth_transport_refused = true;
+                                harness_answer = answer;
                                 retry.note(RetryAt::Never);
-                                last = e;
+                                last = reason;
                                 break;
                             }
                             // Not a blip: never retried on this account.
@@ -8152,7 +8232,7 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
                     tries += 1;
                     last_target = Some(api_key(&id));
                     let outcome = engine.attempt_api(p, admission).await;
-                    if is_sticky && !matches!(outcome, Outcome::Done(_) | Outcome::Client(_)) {
+                    if is_sticky && !answers(&outcome) {
                         let fallback = if matches!(outcome, Outcome::MediaUnsupported) {
                             RouteSwitchReason::FailoverMediaUnsupported
                         } else {
@@ -8167,7 +8247,7 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
                             }
                             return r;
                         }
-                        Outcome::Client(r) => return r,
+                        Outcome::Client(r) | Outcome::CallerStalled(r) => return r,
                         Outcome::Next(e) => {
                             other_retryable = true;
                             declined += usize::from(engine.passthrough_declined);
@@ -8207,13 +8287,13 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
                             }
                         }
                         // Only Claude Code HTTP OAuth reports this.
-                        Outcome::OAuthTransportRefused(e) => {
+                        Outcome::OAuthTransportRefused { reason, .. } => {
                             if cfg!(debug_assertions) {
                                 unreachable!("API providers never report a transport refusal");
                             }
                             other_retryable = true;
                             retry.note(RetryAt::Unknown);
-                            last = e;
+                            last = reason;
                         }
                         Outcome::Empty(e) => {
                             other_retryable = true;
@@ -8344,9 +8424,12 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
     // brings it back ([`can_run_client_tools`] leaves it out), nor is one
     // that cannot take the request's media ([`media::can_carry`]). A retry
     // would only be refused again: a non-retryable 400. The refusal itself is
-    // already recorded, so nothing more is.
+    // already recorded, so nothing more is. When the harness was asked too,
+    // its answer says what is wrong with the request; an account only a
+    // harness serves that was merely locked is then no reason to retry.
     if claude_oauth_transport_refused
         && !other_retryable
+        && !(harness_only_locked && harness_answer.is_none())
         && !tool_capable_skips(&cfg, &skipped, &chain)
             .iter()
             .any(|(key, _)| {
@@ -8354,7 +8437,8 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
                     && media::can_carry(&cfg, caps, &plan.model, client, key, &media)
             })
     {
-        return oauth_transport_refused_response(client, &ctx.model, client_tools);
+        return harness_answer
+            .unwrap_or_else(|| oauth_transport_refused_response(client, &ctx.model, client_tools));
     }
     // Client-side tools only an ACP harness candidate was left to refuse:
     // a 400 only when no target that could run them is merely out of

@@ -37,7 +37,7 @@ pub use credentials::{
     OAuthRefresher, reconcile_home_credential, reconcile_home_credential_with,
     store_vault_credential,
 };
-pub use error::{AccountWork, AcpError, AcpResult};
+pub use error::{ACCOUNT_GONE, AccountWork, AcpError, AcpResult};
 pub use harness::{
     AcpChild, ChildEvent, ChildSessionGuard, CloseOutcome, HarnessAccountMetrics, HarnessManager,
     HarnessMetrics, account_home, renew_expiring_antigravity_token,

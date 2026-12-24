@@ -52,10 +52,10 @@ pub enum AcpError {
     Config(String),
     #[error("sign-in error: {0}")]
     Signin(String),
-    /// The account left the config while this worked on it. Not a sign-in
-    /// problem of the account. The router still treats a harness start that
-    /// ends with it like any other failed start: an error row, and through the
-    /// proxy a short lock.
+    /// The account left the config while this worked on it: nobody's failure.
+    /// The router writes no error row and no lock for it; a session goes on to
+    /// its next account, and a pinned one hands this to its caller. The text
+    /// names the account, so it is never shown to a client.
     #[error("{}account `{account_id}` was removed during its {during}", .during.prefix())]
     AccountRemoved {
         account_id: String,
@@ -66,6 +66,9 @@ pub enum AcpError {
     #[error(transparent)]
     Core(#[from] CoreError),
 }
+
+/// What a client is told of an [`AcpError::AccountRemoved`].
+pub const ACCOUNT_GONE: &str = "the subscription account is no longer configured";
 
 /// What an account was removed during ([`AcpError::AccountRemoved`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -121,6 +124,7 @@ impl AcpError {
             }
             AcpError::Rpc(e) => e.clone(),
             AcpError::NeedsSignin { .. } => RpcError::internal(self.to_string()),
+            AcpError::AccountRemoved { .. } => RpcError::new(codes::NO_CAPACITY, ACCOUNT_GONE),
             _ => RpcError::internal(self.to_string()),
         }
     }
@@ -140,3 +144,21 @@ pub fn quota_rpc(
 }
 
 pub type AcpResult<T> = Result<T, AcpError>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_client_never_reads_which_account_was_removed() {
+        for during in [
+            AccountWork::Signin,
+            AccountWork::Poll,
+            AccountWork::HarnessStart,
+        ] {
+            let e = AcpError::removed("acct-7", during);
+            assert!(e.to_string().contains("acct-7"));
+            assert_eq!(e.to_rpc().message, ACCOUNT_GONE);
+        }
+    }
+}

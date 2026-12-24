@@ -575,13 +575,13 @@ async fn bridge_on_a_disabled_or_unknown_account_never_names_it() {
     };
     let mut account = h.services.config.current().account("cc-1").unwrap().clone();
 
-    // Unknown to the live config.
+    // Unknown to the live config: removed, so there is nothing to lock.
     account.id = "cc-1-gone".into();
     let Err(err) = backend.execute(&account, &req, &ctx).await else {
         panic!("an unknown account must fail");
     };
     let msg = err.to_string();
-    assert!(matches!(err, ExecError::Transient(_)), "{msg}");
+    assert!(matches!(err, ExecError::Busy(_)), "{msg}");
     assert!(!msg.contains("cc-1-gone"), "{msg}");
     assert_no_internal_names("unknown account", &msg);
 
