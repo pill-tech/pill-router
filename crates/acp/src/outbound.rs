@@ -8,7 +8,7 @@
 //! - WebSocket and stdio: the connection ends, and its sessions with it.
 //! - Event stream (SSE): the stream is detached and its session goes on. The
 //!   router takes the undelivered messages back ([`ClientSink::take_back`]).
-//! - HTTP bridge: the turn is cancelled; what was queued is still delivered.
+//! - HTTP bridge: the turn is cancelled; what was queued can still be read.
 //!
 //! The queue is shared state rather than a channel, because the reading half
 //! of an event stream belongs to the HTTP server, which does not poll it
@@ -21,7 +21,7 @@ use serde_json::Value;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 
 /// Bytes one connection may have waiting. One harness line may be 32 MiB
@@ -211,8 +211,7 @@ fn heap_size(v: &Value) -> usize {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
     Open,
-    /// The router ended it: past its limit, taken back, or its connection
-    /// is closing.
+    /// The router ended it: past its limit, or taken back.
     Ended,
     /// The reading half went away on its own.
     Closed,
@@ -230,6 +229,10 @@ struct State {
     over: Option<usize>,
     /// When the phase left [`Phase::Open`].
     closed_at: Option<Instant>,
+    /// The connection takes no more sessions (see [`ClientSink::finish`]).
+    finishing: bool,
+    /// The reading half was dropped, whatever the phase was then.
+    reader_gone: bool,
     reader: Option<Waker>,
 }
 
@@ -253,6 +256,14 @@ impl State {
         self.leave(Phase::Ended);
     }
 
+    fn uncount(&mut self, m: &Outgoing) {
+        if m.replayed {
+            self.replayed -= m.cost();
+        } else {
+            self.fresh -= m.cost();
+        }
+    }
+
     fn take(&mut self) -> VecDeque<Outgoing> {
         self.fresh = 0;
         self.replayed = 0;
@@ -261,11 +272,7 @@ impl State {
 
     fn pop(&mut self) -> Option<Outgoing> {
         let m = self.items.pop_front()?;
-        if m.replayed {
-            self.replayed -= m.cost();
-        } else {
-            self.fresh -= m.cost();
-        }
+        self.uncount(&m);
         if self.items.is_empty() && self.items.capacity() > KEEP_CAPACITY {
             self.items = VecDeque::new();
         }
@@ -277,8 +284,9 @@ struct Shared {
     transport: Transport,
     limits: Limits,
     state: Mutex<State>,
-    /// Signalled when the limit is passed.
-    cut: Notify,
+    /// Signalled when the limit is passed or the reader leaves, and as the
+    /// bridge's caller reads.
+    changed: Notify,
 }
 
 impl Shared {
@@ -309,8 +317,18 @@ pub struct ClientSink(Arc<Shared>);
 /// Reading half of one client connection's queue.
 pub struct ClientQueue(Arc<Shared>);
 
-/// Resolves once the queue's limit was passed.
-pub(crate) struct CutSignal(Arc<Shared>);
+/// Watches a queue without holding either half of it.
+pub(crate) struct Watch(Arc<Shared>);
+
+/// How waiting for a reader to catch up went (see [`Watch::room`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Room {
+    Free,
+    /// The reader read nothing for the whole grace period.
+    Stalled,
+    /// The reader left.
+    Gone,
+}
 
 pub(crate) fn channel(transport: Transport, limits: Limits) -> (ClientSink, ClientQueue) {
     let shared = Arc::new(Shared {
@@ -324,9 +342,11 @@ pub(crate) fn channel(transport: Transport, limits: Limits) -> (ClientSink, Clie
             phase: Phase::Open,
             over: None,
             closed_at: None,
+            finishing: false,
+            reader_gone: false,
             reader: None,
         }),
-        cut: Notify::new(),
+        changed: Notify::new(),
     });
     (ClientSink(shared.clone()), ClientQueue(shared))
 }
@@ -379,7 +399,7 @@ impl ClientSink {
                 Transport::Sse | Transport::Bridge => VecDeque::new(),
             };
             self.0.wake_reader(st);
-            self.0.cut.notify_waiters();
+            self.0.changed.notify_waiters();
             drop(freed);
             return Err(Refused::Over(m));
         }
@@ -422,7 +442,7 @@ impl ClientSink {
             st.cut();
             let freed = st.take();
             self.0.wake_reader(st);
-            self.0.cut.notify_waiters();
+            self.0.changed.notify_waiters();
             drop(freed);
             return Ok(());
         }
@@ -447,19 +467,17 @@ impl ClientSink {
         items
     }
 
-    /// The connection is over: nothing more is queued.
-    pub(crate) fn end(&self) {
-        let mut st = self.0.state.lock();
-        st.leave(Phase::Ended);
-        let freed = st.take();
-        self.0.wake_reader(st);
-        drop(freed);
+    /// The connection takes no more sessions, and those it has are closed
+    /// next. What is queued can still be read.
+    pub(crate) fn finish(&self) {
+        self.0.state.lock().finishing = true;
     }
 
-    /// Whether the router ended this connection (its sessions are closed
-    /// with it, never moved to another one).
+    /// Whether the router ended this connection, or is about to (its
+    /// sessions are closed with it, never moved to another one).
     pub(crate) fn is_ended(&self) -> bool {
-        self.0.state.lock().phase == Phase::Ended
+        let st = self.0.state.lock();
+        st.finishing || st.phase == Phase::Ended
     }
 
     /// Whether nobody reads this queue anymore.
@@ -480,8 +498,8 @@ impl ClientSink {
         self.0.transport
     }
 
-    pub(crate) fn cut_signal(&self) -> CutSignal {
-        CutSignal(self.0.clone())
+    pub(crate) fn watch(&self) -> Watch {
+        Watch(self.0.clone())
     }
 
     pub(crate) fn same_channel(&self, other: &Self) -> bool {
@@ -489,22 +507,71 @@ impl ClientSink {
     }
 }
 
-impl CutSignal {
+impl Watch {
     pub(crate) fn cut_bytes(&self) -> Option<usize> {
         self.0.state.lock().over
     }
 
-    pub(crate) async fn wait(&self) {
+    /// Resolves once `ready` holds.
+    async fn until(&self, ready: impl Fn(&State) -> bool) {
         loop {
-            // Registered before the check, so a cut in between is not missed.
-            let cut = self.0.cut.notified();
-            tokio::pin!(cut);
-            cut.as_mut().enable();
-            if self.cut_bytes().is_some() {
+            // Registered before the check, so no change in between is missed.
+            let changed = self.0.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if ready(&self.0.state.lock()) {
                 return;
             }
-            cut.await;
+            changed.await;
         }
+    }
+
+    /// Resolves once the queue's limit was passed.
+    pub(crate) async fn cut(&self) {
+        self.until(|st| st.over.is_some()).await;
+    }
+
+    /// Resolves once the reading half is gone.
+    pub(crate) async fn reader_gone(&self) {
+        self.until(|st| st.reader_gone).await;
+    }
+
+    /// Wait until fewer than `slots` messages are left to read. A reader
+    /// gets `grace` for each message, however slow it is overall.
+    pub(crate) async fn room(&self, slots: usize, grace: Duration) -> Room {
+        let mut left = usize::MAX;
+        loop {
+            {
+                let st = self.0.state.lock();
+                if st.reader_gone {
+                    return Room::Gone;
+                }
+                if st.items.len() < slots {
+                    return Room::Free;
+                }
+                if st.items.len() >= left {
+                    return Room::Stalled;
+                }
+                left = st.items.len();
+            }
+            let read = self.until(|st| st.reader_gone || st.items.len() < left);
+            let _ = tokio::time::timeout(grace, read).await;
+        }
+    }
+
+    /// Drop all but the first `n` messages waiting.
+    pub(crate) fn keep_first(&self, n: usize) {
+        let mut freed = VecDeque::new();
+        let mut st = self.0.state.lock();
+        if st.items.len() > n {
+            freed = st.items.split_off(n);
+            st.items.shrink_to_fit();
+        }
+        for m in &freed {
+            st.uncount(m);
+        }
+        drop(st);
+        drop(freed);
     }
 }
 
@@ -516,6 +583,10 @@ impl ClientQueue {
             return Poll::Ready(None);
         }
         if let Some(m) = st.pop() {
+            drop(st);
+            if self.0.transport == Transport::Bridge {
+                self.0.changed.notify_waiters();
+            }
             return Poll::Ready(Some(m));
         }
         if st.phase != Phase::Open || st.senders == 0 {
@@ -529,6 +600,10 @@ impl ClientQueue {
         self.poll_next(cx).map(|m| m.map(Outgoing::into_text))
     }
 
+    pub(crate) fn poll_value(&self, cx: &mut Context<'_>) -> Poll<Option<Value>> {
+        self.poll_next(cx).map(|m| m.map(Outgoing::into_value))
+    }
+
     pub(crate) async fn recv_text(&mut self) -> Option<Utf8Bytes> {
         std::future::poll_fn(|cx| self.poll_text(cx)).await
     }
@@ -536,22 +611,20 @@ impl ClientQueue {
     /// The next message; `None` once the connection is over and (unless it
     /// was cut off) everything was read.
     pub async fn recv(&mut self) -> Option<Value> {
-        std::future::poll_fn(|cx| self.poll_next(cx))
-            .await
-            .map(Outgoing::into_value)
+        std::future::poll_fn(|cx| self.poll_value(cx)).await
     }
 
     /// The next message, if one is waiting.
     pub fn try_recv(&mut self) -> Option<Value> {
         let mut cx = Context::from_waker(Waker::noop());
-        match self.poll_next(&mut cx) {
-            Poll::Ready(m) => m.map(Outgoing::into_value),
+        match self.poll_value(&mut cx) {
+            Poll::Ready(m) => m,
             Poll::Pending => None,
         }
     }
 
-    pub(crate) fn cut_signal(&self) -> CutSignal {
-        CutSignal(self.0.clone())
+    pub(crate) fn watch(&self) -> Watch {
+        Watch(self.0.clone())
     }
 }
 
@@ -559,12 +632,14 @@ impl Drop for ClientQueue {
     fn drop(&mut self) {
         let mut st = self.0.state.lock();
         st.leave(Phase::Closed);
+        st.reader_gone = true;
         // An event stream's messages stay for its session to take back.
         let freed = match self.0.transport {
             Transport::Sse => VecDeque::new(),
             _ => st.take(),
         };
         drop(st);
+        self.0.changed.notify_waiters();
         drop(freed);
     }
 }
@@ -762,8 +837,8 @@ mod tests {
     #[tokio::test]
     async fn readers_and_cut_waiters_are_woken() {
         let (tx, mut rx) = channel(Transport::Ws, room_for(1));
-        let cut = tx.cut_signal();
-        let waiter = tokio::spawn(async move { cut.wait().await });
+        let cut = tx.watch();
+        let waiter = tokio::spawn(async move { cut.cut().await });
         let reader = tokio::spawn(async move {
             let first = rx.recv().await;
             (first, rx)
@@ -786,6 +861,33 @@ mod tests {
         tokio::task::yield_now().await;
         drop(tx2);
         assert!(end.await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_slow_reader_gets_the_grace_for_every_message() {
+        tokio::time::pause();
+        let grace = Duration::from_secs(5);
+        let (tx, mut rx) = channel(Transport::Bridge, Limits::default());
+        for n in 0..9 {
+            tx.push(msg(n)).unwrap();
+        }
+        let watch = rx.watch();
+        let (room, rx) = tokio::join!(watch.room(3, grace), async {
+            for n in 0..7 {
+                tokio::time::sleep(grace * 4 / 5).await;
+                assert_eq!(rx.try_recv().unwrap()["n"], n);
+            }
+            rx
+        });
+        assert_eq!(room, Room::Free);
+        // Two are left. Nobody reads them.
+        assert_eq!(watch.room(2, grace).await, Room::Stalled);
+        watch.keep_first(1);
+        assert_eq!(tx.0.state.lock().fresh, cost_of(1));
+        assert_eq!(watch.room(2, grace).await, Room::Free);
+        drop(rx);
+        assert_eq!(watch.room(2, grace).await, Room::Gone);
+        watch.reader_gone().await;
     }
 
     #[test]

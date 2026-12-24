@@ -567,6 +567,7 @@ async fn a_detached_turn_waiting_for_an_answer_is_pruned_when_idle() {
     let turn = detached_prompt(&e, "k1", &sid);
     assert!(is_request(&rx.recv().await.unwrap()));
     let idle = Duration::from_millis(1);
+    e.router.set_answer_wait(idle);
     tokio::time::sleep(idle * 20).await;
     // A connected client may take as long as it likes, and one that left
     // has the whole idle time to come back.
@@ -574,6 +575,10 @@ async fn a_detached_turn_waiting_for_an_answer_is_pruned_when_idle() {
     drop(rx);
     assert_eq!(e.router.prune_idle(Duration::from_secs(3600)), 0);
     tokio::time::sleep(idle * 20).await;
+    // However soon idle sessions go, a question may be answered for 6 h.
+    e.router.set_answer_wait(Duration::from_secs(6 * 3600));
+    assert_eq!(e.router.prune_idle(idle), 0);
+    e.router.set_answer_wait(idle);
     assert_eq!(e.router.prune_idle(idle), 1);
     assert!(!e.router.has_session(&sid));
     assert_eq!(e.router.pending_agent_requests(), 0);
@@ -599,6 +604,118 @@ async fn a_detached_turn_that_is_not_waiting_is_never_pruned() {
     assert!(e.router.has_session(&sid));
     e.router.cancel(&sid);
     assert_eq!(turn.await.unwrap().unwrap()["stopReason"], "cancelled");
+}
+
+#[tokio::test]
+async fn a_question_an_earlier_turn_left_open_is_neither_sent_again_nor_waited_for() {
+    let e = env("strict_priority");
+    e.router.set_answer_wait(Duration::from_millis(1));
+    mode(&e, "permission", &[]);
+    let ctx = caller("k1");
+    let (tx, mut rx) = e.router.client_channel();
+    let sid = open(&e, &ctx, Some(&tx)).await;
+    let turn = detached_prompt(&e, "k1", &sid);
+    let asked = rx.recv().await.unwrap();
+    assert!(is_request(&asked));
+    // The turn is cancelled, and ends without its answer.
+    e.router.cancel(&sid);
+    turn.await.unwrap().unwrap();
+    assert_eq!(outcomes(&e), ["turn-cancelled"]);
+    while rx.try_recv().is_some() {}
+    drop(rx);
+    let (tx, mut rx) = e.router.client_channel();
+    assert!(e.router.attach_owned(&sid, tx, &ctx));
+    assert!(rx.try_recv().is_none(), "asked again");
+    drop(rx);
+    // Nor does the next turn, which asked nothing, seem to wait for it.
+    mode(&e, "hang", &[]);
+    let turn = detached_prompt(&e, "k1", &sid);
+    wait_until("the second prompt", || {
+        home_lines(&e, "mock-methods.log")
+            .iter()
+            .filter(|m| *m == "session/prompt")
+            .count()
+            == 2
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(e.router.prune_idle(Duration::from_millis(1)), 0);
+    e.router.cancel(&sid);
+    assert_eq!(turn.await.unwrap().unwrap()["stopReason"], "cancelled");
+}
+
+/// An environment whose `session/new` is answered once the returned file
+/// exists, so that a connection can end first.
+fn held_session_env() -> (Env, std::path::PathBuf) {
+    let release = std::env::temp_dir().join(format!("release-{}", uuid::Uuid::new_v4()));
+    let mut cfg = common::base_config("strict_priority");
+    for binary in cfg.harness.binaries.values_mut() {
+        binary.args = vec!["--mock-ag-hold".into(), release.display().to_string()];
+    }
+    (common::env_with(cfg), release)
+}
+
+async fn wait_for_held_session(e: &Env) {
+    wait_until("session/new", || {
+        home_lines(e, "mock-methods.log")
+            .iter()
+            .any(|m| m == "session/new")
+    })
+    .await;
+}
+
+/// The session a gone connection had asked for was opened, and closed.
+async fn assert_opened_and_closed(e: &Env, release: &std::path::Path) {
+    std::fs::write(release, "").unwrap();
+    wait_until("the late session closed", || {
+        home_lines(e, "mock-closed-sessions") == ["mock-1"]
+    })
+    .await;
+    wait_for_release(e).await;
+    std::fs::remove_file(release).unwrap();
+}
+
+#[tokio::test]
+async fn a_session_that_opens_after_its_websocket_closed_is_closed_again() {
+    let (e, release) = held_session_env();
+    let base = serve(http_router(e.router.clone())).await;
+    let mut ws = Ws::connect(&base).await;
+    assert!(ws.send(request(2, "session/new", new_params())).await);
+    wait_for_held_session(&e).await;
+    ws.0.close(None).await.unwrap();
+    // The server's end is gone too: it is done with this connection.
+    while let Some(Ok(_)) = ws.0.next().await {}
+    assert_opened_and_closed(&e, &release).await;
+}
+
+#[tokio::test]
+async fn a_session_that_opens_after_stdio_ended_is_closed_again() {
+    for ends in ["eof", "failed write"] {
+        let (e, release) = held_session_env();
+        let (mut to_router, from_client) = tokio::io::duplex(KIB);
+        let (to_client, from_router) = tokio::io::duplex(KIB);
+        let server = tokio::spawn(run_stdio(e.router.clone(), from_client, to_client));
+        let line = format!("{}\n", request(1, "session/new", new_params()));
+        to_router.write_all(line.as_bytes()).await.unwrap();
+        wait_for_held_session(&e).await;
+        if ends == "eof" {
+            drop(to_router);
+            // Let it see the end; what is in flight is still answered.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(!server.is_finished());
+            assert_opened_and_closed(&e, &release).await;
+            let answer = BufReader::new(from_router).lines().next_line().await;
+            let answer: Value = serde_json::from_str(&answer.unwrap().unwrap()).unwrap();
+            assert!(answer["error"].is_object(), "{answer}");
+            server.await.unwrap().unwrap();
+        } else {
+            drop(from_router);
+            let line = format!("{}\n", request(2, "initialize", json!({})));
+            to_router.write_all(line.as_bytes()).await.unwrap();
+            server.await.unwrap().unwrap();
+            assert_opened_and_closed(&e, &release).await;
+        }
+    }
 }
 
 #[tokio::test]
@@ -642,8 +759,6 @@ fn text(t: &str) -> Vec<Value> {
 async fn a_stalled_bridge_caller_ends_its_turn_and_nothing_else() {
     let e = env("strict_priority");
     e.router.set_queue_limits(MIB, 64 * MIB);
-    e.router.set_stream_capacity(1);
-    e.router.set_tail_send_grace(Duration::from_secs(60));
     for pinned in [true, false] {
         flood(&e, FLOOD, 64 * KIB, "none");
         let mut rx = if pinned {
@@ -657,7 +772,7 @@ async fn a_stalled_bridge_caller_ends_its_turn_and_nothing_else() {
         // The caller reads nothing, yet everything the turn held is freed.
         wait_for_release(&e).await;
         // Reading again, it gets what was queued, without a gap, then an
-        // error that blames no account.
+        // end that blames no account.
         let mut numbers = Vec::new();
         let end = loop {
             match rx.recv().await.expect("the end of the turn") {
@@ -669,18 +784,7 @@ async fn a_stalled_bridge_caller_ends_its_turn_and_nothing_else() {
         };
         assert!(!numbers.is_empty() && numbers.len() < FLOOD);
         assert_eq!(numbers, all(0..numbers.len()));
-        match end {
-            PromptEvent::Error {
-                quota,
-                lock_kind,
-                resets_at,
-                message,
-            } => {
-                assert!(!quota && lock_kind.is_none() && resets_at.is_none());
-                assert!(message.contains("stopped reading"), "{message}");
-            }
-            other => panic!("{other:?}"),
-        }
+        assert_eq!(end, PromptEvent::CallerStalled);
         assert!(rx.recv().await.is_none());
         // The account was not locked: the next prompt runs on it.
         mode(&e, "ok", &[]);
@@ -694,4 +798,73 @@ async fn a_stalled_bridge_caller_ends_its_turn_and_nothing_else() {
             other => panic!("{other:?}"),
         }
     }
+}
+
+#[tokio::test]
+async fn a_stalled_bridge_caller_ends_a_turn_that_would_go_on() {
+    let e = env("strict_priority");
+    e.router.set_queue_limits(MIB, 64 * MIB);
+    flood(&e, FLOOD, 64 * KIB, "none");
+    mode(&e, "flood", &[("mock-flood-hang", String::new())]);
+    let _unread = e
+        .router
+        .run_prompt_on_account("a1", MODEL, text("go"))
+        .await
+        .unwrap();
+    // Long before the prompt's deadline (10 minutes).
+    wait_for_release(&e).await;
+    wait_until("the cancel", || {
+        home_lines(&e, "mock-methods.log")
+            .iter()
+            .any(|m| m == "session/cancel")
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_bridge_caller_that_stalls_at_the_end_is_told_its_reply_was_cut_short() {
+    let e = env("strict_priority");
+    e.router.set_tail_capacity(4);
+    e.router.set_tail_read_grace(Duration::from_millis(50));
+    flood(&e, 100, 10, "none");
+    let mut rx = e
+        .router
+        .run_prompt_on_account("a1", MODEL, text("go"))
+        .await
+        .unwrap();
+    // The turn itself ends well, far under every limit.
+    wait_for_release(&e).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let mut numbers = Vec::new();
+    let end = loop {
+        match rx.recv().await.expect("the end of the turn") {
+            PromptEvent::Update(u) => numbers.extend(number(&json!({"params": {"update": u}}))),
+            end => break end,
+        }
+    };
+    assert_eq!(numbers, all(0..4), "the first ones are kept");
+    assert_eq!(end, PromptEvent::CallerStalled);
+    assert!(rx.recv().await.is_none());
+}
+
+#[tokio::test]
+async fn everything_the_bridge_holds_for_a_caller_counts_towards_its_limit() {
+    let e = env("strict_priority");
+    e.router.set_queue_limits(8 * MIB, 64 * MIB);
+    flood(&e, 40, MIB, "none");
+    let mut rx = e
+        .router
+        .run_prompt_on_account("a1", MODEL, text("go"))
+        .await
+        .unwrap();
+    wait_for_release(&e).await;
+    let mut updates = 0;
+    while let Some(ev) = rx.recv().await {
+        match ev {
+            PromptEvent::Update(_) => updates += 1,
+            end => assert_eq!(end, PromptEvent::CallerStalled),
+        }
+    }
+    // Large updates, few enough for any limit on their number.
+    assert_eq!(updates, 7);
 }

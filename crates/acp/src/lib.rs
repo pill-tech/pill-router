@@ -53,7 +53,7 @@ pub use probe::{
     probe_account_with,
 };
 pub use protocol::{Message, RequestId, RpcError};
-pub use router::{AcpRouter, ConnCtx, PromptEvent, ScratchDir, SessionInfo};
+pub use router::{AcpRouter, ConnCtx, PromptEvent, PromptEvents, ScratchDir, SessionInfo};
 pub use signin::{
     SigninEndpoints, SigninKind, SigninManager, SigninProviderStatus, SigninResult, SigninSettings,
     SigninSettingsSource, SigninStart,

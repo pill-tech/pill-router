@@ -749,6 +749,7 @@ async fn antigravity_quota_banner_is_withheld_from_the_http_bridge() {
             }
             PromptEvent::Done { account_id, .. } => done = Some(account_id),
             PromptEvent::Error { message, .. } => panic!("unexpected error: {message}"),
+            PromptEvent::CallerStalled => panic!("the caller read everything"),
         }
     }
     assert_eq!(done.as_deref(), Some("a2"));
@@ -940,6 +941,7 @@ async fn antigravity_validation_banner_unbinds_affinity_on_the_http_bridge() {
             }
             PromptEvent::Done { account_id, .. } => done = Some(account_id),
             PromptEvent::Error { message, .. } => panic!("unexpected error: {message}"),
+            PromptEvent::CallerStalled => panic!("the caller read everything"),
         }
     }
     assert_eq!(done.as_deref(), Some("a2"));
@@ -998,7 +1000,9 @@ async fn pinned_antigravity_validation_banner_is_a_clean_error() {
                 let raw = u.to_string();
                 assert!(!raw.contains(MOCK_PLT), "{raw}");
             }
-            PromptEvent::Done { .. } => panic!("pinned turn should fail"),
+            PromptEvent::Done { .. } | PromptEvent::CallerStalled => {
+                panic!("pinned turn should fail")
+            }
             PromptEvent::Error {
                 message,
                 quota,
@@ -1051,13 +1055,14 @@ async fn antigravity_validation_banner_after_output_moves_the_next_turn() {
 }
 
 /// Drain a bridge prompt: `Ok(account)` when it finished, else its error.
-async fn drain_prompt(mut rx: tokio::sync::mpsc::Receiver<PromptEvent>) -> Result<String, String> {
+async fn drain_prompt(mut rx: pill_router_acp::PromptEvents) -> Result<String, String> {
     let mut out = Err("no end".to_string());
     while let Some(ev) = rx.recv().await {
         match ev {
             PromptEvent::Update(_) => {}
             PromptEvent::Done { account_id, .. } => out = Ok(account_id),
             PromptEvent::Error { message, .. } => out = Err(message),
+            PromptEvent::CallerStalled => out = Err("caller stalled".into()),
         }
     }
     out
@@ -1341,7 +1346,7 @@ async fn run_prompt_on_account_is_pinned_and_never_fails_over() {
     let e = env("strict_priority");
     e.set_mode("a1", "quota");
 
-    let collect = |mut rx: tokio::sync::mpsc::Receiver<PromptEvent>| async move {
+    let collect = |mut rx: pill_router_acp::PromptEvents| async move {
         let mut v = Vec::new();
         while let Some(ev) = rx.recv().await {
             v.push(ev);
@@ -1397,7 +1402,7 @@ async fn run_prompt_on_account_is_pinned_and_never_fails_over() {
     );
 }
 
-async fn collect(mut rx: tokio::sync::mpsc::Receiver<PromptEvent>) -> Vec<PromptEvent> {
+async fn collect(mut rx: pill_router_acp::PromptEvents) -> Vec<PromptEvent> {
     let mut v = Vec::new();
     while let Some(ev) = rx.recv().await {
         v.push(ev);
@@ -3777,6 +3782,7 @@ async fn a_notice_before_a_quota_error_still_fails_over() {
             PromptEvent::Update(u) => assert_ne!(u["sessionUpdate"], "notice", "{u}"),
             PromptEvent::Done { account_id, .. } => done = Some(account_id),
             PromptEvent::Error { message, .. } => panic!("unexpected error: {message}"),
+            PromptEvent::CallerStalled => panic!("the caller read everything"),
         }
     }
     assert_eq!(done.as_deref(), Some("a2"));

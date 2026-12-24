@@ -59,7 +59,6 @@ tempfile = "3"
 thiserror = "2"
 tikv-jemallocator = { version = "0.7", features = ["background_threads"] }
 tokio = { version = "1", features = ["full"] }
-tokio-stream = { version = "0.1", features = ["sync"] }
 tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
 toml = "0.8"
 tower = { version = "0.5", features = ["util"] }

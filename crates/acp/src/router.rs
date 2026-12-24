@@ -48,19 +48,23 @@ use pill_router_core::usage_study::{
 use pill_router_core::{CallerIdentity, CallerPolicy, ConfigStore, Database, SubscriptionProvider};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use crate::error::{AcpError, AcpResult, quota_rpc};
 use crate::harness::{
     AcpChild, ChildEvent, ChildSessionGuard, HarnessManager, prompt_capabilities,
 };
-use crate::outbound::{self, ClientQueue, ClientSink, Limits, Outgoing, Refused, Tag, Transport};
+use crate::outbound::{
+    self, ClientQueue, ClientSink, Limits, Outgoing, Refused, Room, Tag, Transport,
+};
 use crate::protocol::{
     HARNESS_VALIDATION_SUMMARY, Message, PROTOCOL_VERSION, RequestId, RpcError, codes,
     harness_quota_banner, harness_validation_banner, is_harness_quota_banner, is_visible_update,
@@ -78,12 +82,16 @@ const PERMIT_RECHECK: Duration = Duration::from_secs(1);
 /// While waiting on several full accounts, how long one wait on the
 /// preferred account lasts before the others are tried again.
 const FULL_POLL: Duration = Duration::from_millis(250);
-/// After a one-shot prompt ends, how long each of its remaining events may
-/// wait for room in the caller's channel: a caller that keeps reading gets
-/// all of them, one that stopped reading is given up on after this long.
-const TAIL_SEND_GRACE: Duration = Duration::from_secs(5);
-/// Events of a one-shot prompt buffered for a caller that reads slowly.
-const STREAM_CAPACITY: usize = 256;
+/// After a one-shot prompt ends, how long its caller may take to read each
+/// of the events left: a caller that keeps reading gets all of them, one that
+/// stopped reading is given up on after this long.
+const TAIL_READ_GRACE: Duration = Duration::from_secs(5);
+/// Events that may be left with the end of a one-shot prompt: with fewer, the
+/// end waits with them, and a caller that was given up on keeps this many.
+const TAIL_CAPACITY: usize = 256;
+/// How long a turn that asked its client something waits for a client to come
+/// back and answer, however soon idle sessions are dropped otherwise.
+const ANSWER_WAIT: Duration = Duration::from_secs(6 * 3600);
 /// Least time between two passive model captures of one account that list
 /// the same models (a changed list is recorded at once).
 const MODEL_CAPTURE_EVERY: Duration = Duration::from_secs(600);
@@ -422,6 +430,74 @@ pub enum PromptEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         resets_at: Option<DateTime<Utc>>,
     },
+    /// The caller left so much of the reply unread, or left it for so long,
+    /// that the router gave up on it: the updates before this are not the
+    /// whole reply. Says nothing about the account, which must neither be
+    /// locked nor credited for it.
+    CallerStalled,
+}
+
+/// The events of a one-shot prompt, ending with one that says how it ended.
+///
+/// The updates are read straight from the turn's byte-limited queue, and the
+/// end travels beside it, so it arrives however full that queue got. Dropping
+/// this cancels the turn.
+pub struct PromptEvents {
+    updates: ClientQueue,
+    end: End,
+}
+
+enum End {
+    Awaited(oneshot::Receiver<PromptEvent>),
+    Known(PromptEvent),
+    Given,
+}
+
+impl PromptEvents {
+    /// The next event; `None` after the end of the turn.
+    pub async fn recv(&mut self) -> Option<PromptEvent> {
+        std::future::poll_fn(|cx| self.poll_recv(cx)).await
+    }
+
+    fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<Option<PromptEvent>> {
+        // The end is sent after the last update was queued: looked at first
+        // and given last, it never overtakes one.
+        if let End::Awaited(rx) = &mut self.end
+            && let Poll::Ready(end) = Pin::new(rx).poll(cx)
+        {
+            self.end = End::Known(end.unwrap_or_else(|_| PromptEvent::Error {
+                quota: false,
+                message: "the turn ended unexpectedly".into(),
+                lock_kind: None,
+                resets_at: None,
+            }));
+        }
+        if let Poll::Ready(Some(update)) = self.updates.poll_value(cx) {
+            return Poll::Ready(Some(PromptEvent::Update(update)));
+        }
+        match std::mem::replace(&mut self.end, End::Given) {
+            End::Known(end) => Poll::Ready(Some(end)),
+            End::Given => Poll::Ready(None),
+            awaited => {
+                self.end = awaited;
+                Poll::Pending
+            }
+        }
+    }
+}
+
+impl std::fmt::Debug for PromptEvents {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PromptEvents").finish_non_exhaustive()
+    }
+}
+
+impl futures::Stream for PromptEvents {
+    type Item = PromptEvent;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<PromptEvent>> {
+        self.poll_recv(cx)
+    }
 }
 
 /// Why the last candidate of a session could not be used.
@@ -601,6 +677,7 @@ impl Outbox {
     /// Drop the oldest messages past the limit (never the only one). An
     /// agent->client request dropped here is sent again at the re-attach.
     fn trim(&mut self) {
+        let backlog_bytes = self.backlog_bytes;
         while self.backlog_bytes > self.backlog_limit && self.backlog.len() > 1 {
             let Some(m) = self.backlog.pop_front() else {
                 break;
@@ -611,7 +688,7 @@ impl Outbox {
             }
             if self.dropped == 0 {
                 tracing::warn!(
-                    backlog_bytes = self.backlog_bytes,
+                    backlog_bytes,
                     "no client is reading this session: dropping its oldest updates"
                 );
             }
@@ -621,6 +698,7 @@ impl Outbox {
 
     /// Hand `sink` everything kept, then every request of `pending` that was
     /// not part of it. A kept request that is no longer pending is left out.
+    /// `sink` may end here, cut off by what it already had waiting.
     fn attach(&mut self, sink: &ClientSink, mut pending: Vec<(u64, Utf8Bytes)>) {
         let mut items = std::mem::take(&mut self.backlog);
         items.retain(|m| match m.tag {
@@ -633,6 +711,7 @@ impl Outbox {
             },
             _ => true,
         });
+        let kept = items.len();
         items.extend(
             pending
                 .into_iter()
@@ -650,8 +729,12 @@ impl Outbox {
                     self.dropped = 0;
                 }
             }
-            // Gone already: still detached.
-            Err(items) => self.set_backlog(items),
+            // Gone already: still detached. The requests sent again are
+            // pending all the same, and not part of the backlog.
+            Err(mut items) => {
+                items.truncate(kept);
+                self.set_backlog(items);
+            }
         }
     }
 
@@ -860,8 +943,8 @@ struct RoutedSession {
     history: Mutex<Vec<(String, String)>>,
     /// Assistant text streamed during the current turn.
     turn_text: Mutex<String>,
-    /// Counts this session's turns, so a request left over from an earlier
-    /// one does not make the current turn look like it waits for an answer.
+    /// Changes as a turn starts and as it ends, so a request a turn left
+    /// open is told from one that is still waited for.
     turn: AtomicU64,
     /// Set once the session was closed (its requests were cancelled then).
     closed: AtomicBool,
@@ -918,16 +1001,22 @@ impl RoutedSession {
     /// then the backlog and the unanswered `requests` flushed to it, all
     /// under the outbox lock (a notice is decided on the new owner's opt-in
     /// from then on, and a new request goes to the new owner). `false` when
-    /// the session is closing with its connection, or `sink` was cut off.
+    /// the session is closing (with its connection, or as abandoned) or
+    /// `sink` is no longer read; a client attached before then stays, unless
+    /// `sink` was only cut off by the flush.
     fn reattach(&self, requests: &AgentRequests, sink: ClientSink, ctx: &ConnCtx) -> bool {
         let mut ob = self.outbox.lock();
-        if sink.is_ended() || ob.sink.as_ref().is_some_and(ClientSink::is_ended) {
+        if sink.is_closed()
+            || sink.is_ended()
+            || ob.sink.as_ref().is_some_and(ClientSink::is_ended)
+            || self.closed.load(Ordering::SeqCst)
+        {
             return false;
         }
         ob.detach();
         self.set_owner(ctx);
-        ob.attach(&sink, requests.messages_of(&self.id));
-        ob.sink.is_some() || !sink.is_ended()
+        ob.attach(&sink, requests.messages_of(self));
+        !sink.is_closed()
     }
 
     fn touch(&self) {
@@ -955,14 +1044,39 @@ impl RoutedSession {
         self.outbox.lock().detached_since().is_none()
     }
 
-    /// Whether an idle session may be dropped: no client is connected, and no
-    /// prompt is running, unless that prompt is `waiting` for a client that
-    /// has been gone for longer than `max_idle`.
-    fn is_abandoned(&self, waiting: bool, max_idle: Duration) -> bool {
-        let Some(since) = self.outbox.lock().detached_since() else {
+    /// Whether the session is closed, or will be with its connection.
+    fn is_closing(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+            || self
+                .outbox
+                .lock()
+                .sink
+                .as_ref()
+                .is_some_and(ClientSink::is_ended)
+    }
+
+    /// Mark an idle session closed if nobody will miss it: no client is
+    /// connected, and no prompt is running or waits for an answer. A prompt
+    /// that asked something holds the session until both the question and the
+    /// client's absence are older than `answer_wait`. Decided under the locks
+    /// a client or a prompt takes to come back, so none slips in between.
+    fn abandon(&self, requests: &AgentRequests, max_idle: Duration, answer_wait: Duration) -> bool {
+        let ob = self.outbox.lock();
+        let Some(since) = ob.detached_since() else {
             return false;
         };
-        self.binding.try_lock().is_ok() || (waiting && since.elapsed() > max_idle)
+        if self.last_used.lock().elapsed() <= max_idle {
+            return false;
+        }
+        let free = self.binding.try_lock();
+        let abandoned = match requests.waiting_since(self) {
+            Some(asked) => asked.elapsed() > answer_wait && since.elapsed() > answer_wait,
+            None => free.is_ok(),
+        };
+        if abandoned {
+            self.closed.store(true, Ordering::SeqCst);
+        }
+        abandoned
     }
 
     /// Transcript of earlier turns for replay into a fresh harness session.
@@ -1014,34 +1128,34 @@ impl AgentRequests {
         owned.then(|| g.remove(id)).flatten()
     }
 
-    /// The unanswered requests of `session_id`, oldest first. One whose
-    /// harness is gone has nobody left to tell.
-    fn messages_of(&self, session_id: &str) -> Vec<(u64, Utf8Bytes)> {
-        let mut out: Vec<_> = self
-            .0
+    /// What `session`'s current turn asked and still waits for, by number.
+    /// Not a question an earlier turn left open, nor one whose harness is
+    /// gone: nobody waits for those answers.
+    fn open_of<T>(
+        &self,
+        session: &RoutedSession,
+        take: impl Fn(&PendingAgentRequest) -> T,
+    ) -> Vec<T> {
+        let turn = session.turn.load(Ordering::SeqCst);
+        self.0
             .lock()
             .values()
-            .filter(|p| p.session_id == session_id)
+            .filter(|p| p.session_id == session.id && p.turn == turn)
             .filter(|p| p.child.upgrade().is_some_and(|c| c.is_alive()))
-            .map(|p| (p.number, p.message.clone()))
-            .collect();
+            .map(take)
+            .collect()
+    }
+
+    /// The requests to send to a client that re-attaches, oldest first.
+    fn messages_of(&self, session: &RoutedSession) -> Vec<(u64, Utf8Bytes)> {
+        let mut out = self.open_of(session, |p| (p.number, p.message.clone()));
         out.sort_unstable_by_key(|(n, _)| *n);
         out
     }
 
-    /// Sessions whose current turn has waited longer than `max` for an answer.
-    fn waiting_longer_than(&self, max: Duration) -> HashSet<String> {
-        self.0
-            .lock()
-            .values()
-            .filter(|p| p.asked_at.elapsed() > max)
-            .filter(|p| {
-                p.session
-                    .upgrade()
-                    .is_some_and(|s| s.turn.load(Ordering::SeqCst) == p.turn)
-            })
-            .map(|p| p.session_id.clone())
-            .collect()
+    /// Since when `session`'s current turn waits for an answer.
+    fn waiting_since(&self, session: &RoutedSession) -> Option<Instant> {
+        self.open_of(session, |p| p.asked_at).into_iter().min()
     }
 
     /// Cancel (answer) every pending request of `session_id`.
@@ -1082,10 +1196,12 @@ pub struct AcpRouter {
     policy: Mutex<Option<Arc<dyn CallerPolicy>>>,
     /// Per-account admission of concurrent harness sessions.
     gates: Mutex<HashMap<String, Arc<AccountGate>>>,
-    /// Per-event stall timeout after a one-shot prompt ends ([`TAIL_SEND_GRACE`]).
+    /// Per-event stall timeout after a one-shot prompt ends ([`TAIL_READ_GRACE`]).
     tail_grace: Mutex<Duration>,
-    /// Event buffer of a one-shot prompt ([`STREAM_CAPACITY`]).
-    stream_capacity: AtomicUsize,
+    /// Events left with the end of a one-shot prompt ([`TAIL_CAPACITY`]).
+    tail_capacity: AtomicUsize,
+    /// How long a turn waits for a client to answer ([`ANSWER_WAIT`]).
+    answer_wait: Mutex<Duration>,
     /// Bytes a connection may leave unread and a detached session may keep.
     limits: Mutex<Limits>,
     /// How long a harness may take to select a model
@@ -1116,8 +1232,9 @@ impl AcpRouter {
             next_agent_req: AtomicU64::new(1),
             policy: Mutex::new(None),
             gates: Mutex::new(HashMap::new()),
-            tail_grace: Mutex::new(TAIL_SEND_GRACE),
-            stream_capacity: AtomicUsize::new(STREAM_CAPACITY),
+            tail_grace: Mutex::new(TAIL_READ_GRACE),
+            tail_capacity: AtomicUsize::new(TAIL_CAPACITY),
+            answer_wait: Mutex::new(ANSWER_WAIT),
             limits: Mutex::new(Limits::default()),
             model_select_timeout: Mutex::new(SESSION_NEW_TIMEOUT),
             model_captures: Mutex::new(HashMap::new()),
@@ -1199,11 +1316,18 @@ impl AcpRouter {
         );
     }
 
-    /// Test hook: how long each event left after a one-shot prompt ends may
-    /// wait for a caller that is slow to read (default 5s).
+    /// Test hook: how long the caller of a one-shot prompt that ended may
+    /// take to read each event left (default 5s).
     #[doc(hidden)]
-    pub fn set_tail_send_grace(&self, grace: Duration) {
+    pub fn set_tail_read_grace(&self, grace: Duration) {
         *self.tail_grace.lock() = grace;
+    }
+
+    /// Test hook: how long a detached turn waits for a client to answer what
+    /// it asked (default 6h).
+    #[doc(hidden)]
+    pub fn set_answer_wait(&self, wait: Duration) {
+        *self.answer_wait.lock() = wait;
     }
 
     /// Test hook: how long a harness may take to select a model (default 60s).
@@ -1212,12 +1336,12 @@ impl AcpRouter {
         *self.model_select_timeout.lock() = timeout;
     }
 
-    /// Test hook: how many events of a one-shot prompt are buffered for a
-    /// caller that is slow to read (default 256, at least 1).
+    /// Test hook: how many events may be left, its end included, for a
+    /// one-shot prompt to end without waiting for its caller (default 256,
+    /// at least 1).
     #[doc(hidden)]
-    pub fn set_stream_capacity(&self, capacity: usize) {
-        self.stream_capacity
-            .store(capacity.max(1), Ordering::SeqCst);
+    pub fn set_tail_capacity(&self, capacity: usize) {
+        self.tail_capacity.store(capacity.max(1), Ordering::SeqCst);
     }
 
     /// Test hook: how many bytes a new connection may leave unread (default
@@ -1482,6 +1606,9 @@ impl AcpRouter {
                 if let Some(s) = sink
                     && !session.is_attached()
                     && !session.reattach(&self.agent_requests, s.clone(), ctx)
+                    // An in-process client that reads nothing anymore may
+                    // still prompt: the turn runs detached.
+                    && (s.is_ended() || !s.is_closed() || session.is_closing())
                 {
                     return Err(AcpError::SessionNotFound(sid.to_string()).to_rpc());
                 }
@@ -1582,7 +1709,9 @@ impl AcpRouter {
     pub fn close_session(&self, session_id: &str) -> bool {
         let removed = self.sessions.lock().remove(session_id);
         if let Some(s) = &removed {
-            // Before the purge: a request registered after it sees this.
+            // Before the purge: a request registered after it sees this. And
+            // under the outbox lock: no client re-attaches to it from now on.
+            let _ob = s.outbox.lock();
             s.closed.store(true, Ordering::SeqCst);
         }
         self.agent_requests.purge(session_id);
@@ -1617,22 +1746,16 @@ impl AcpRouter {
 
     /// Drop sessions idle for longer than `max_idle` that have no connected
     /// client and no prompt running. A prompt that asked the client something
-    /// does not count as running once both the question and the client's
-    /// absence are older than `max_idle`: nobody may ever answer. Returns how
-    /// many were removed.
+    /// may never get its answer, so it holds its session for [`ANSWER_WAIT`]
+    /// (or `max_idle`, if longer) and no more. Returns how many were removed.
     pub fn prune_idle(&self, max_idle: Duration) -> usize {
-        let waiting = self.agent_requests.waiting_longer_than(max_idle);
-        let ids: Vec<String> = self
-            .sessions
-            .lock()
-            .values()
-            .filter(|s| {
-                s.last_used.lock().elapsed() > max_idle
-                    && s.is_abandoned(waiting.contains(&s.id), max_idle)
-            })
-            .map(|s| s.id.clone())
-            .collect();
-        ids.iter().filter(|id| self.close_session(id)).count()
+        let answer_wait = max_idle.max(*self.answer_wait.lock());
+        let sessions: Vec<_> = self.sessions.lock().values().cloned().collect();
+        sessions
+            .iter()
+            .filter(|s| s.abandon(&self.agent_requests, max_idle, answer_wait))
+            .filter(|s| self.close_session(&s.id))
+            .count()
     }
 
     /// Model for a `session/new` that names none: the first subscription-backed
@@ -2989,7 +3112,7 @@ impl AcpRouter {
         let user_text = crate::protocol::content_text(&prompt);
         let mut slot = session.binding.lock().await;
         // Closed while this turn waited for the binding: never start it.
-        if !self.has_session(&session.id) {
+        if session.closed.load(Ordering::SeqCst) || !self.has_session(&session.id) {
             return Err(AcpError::SessionNotFound(session.id.clone()).to_rpc());
         }
         session.turn.fetch_add(1, Ordering::SeqCst);
@@ -3098,6 +3221,8 @@ impl AcpRouter {
                 }
                 // Make sure every update sent before the response reached the client first.
                 let _ = b.child.flush(&b.child_sid).await;
+                // Whatever the turn asked, it no longer waits for an answer.
+                session.turn.fetch_add(1, Ordering::SeqCst);
                 let mut st = b.gate.state.lock();
                 st.active = false;
                 (
@@ -3317,7 +3442,7 @@ impl AcpRouter {
         model: &str,
         session_hint: Option<&str>,
         prompt: Vec<Value>,
-    ) -> AcpResult<mpsc::Receiver<PromptEvent>> {
+    ) -> AcpResult<PromptEvents> {
         let key = session_hint.map(|h| SessionKey {
             value: h.to_string(),
             source: SessionKeySource::AcpSessionId,
@@ -3363,7 +3488,7 @@ impl AcpRouter {
         account_id: &str,
         model: &str,
         prompt: Vec<Value>,
-    ) -> AcpResult<mpsc::Receiver<PromptEvent>> {
+    ) -> AcpResult<PromptEvents> {
         self.run_prompt_on_account_for_client(account_id, model, model, prompt)
             .await
     }
@@ -3378,7 +3503,7 @@ impl AcpRouter {
         model: &str,
         requested_model: &str,
         prompt: Vec<Value>,
-    ) -> AcpResult<mpsc::Receiver<PromptEvent>> {
+    ) -> AcpResult<PromptEvents> {
         self.run_prompt_on_account_at_speed(account_id, model, requested_model, None, prompt)
             .await
             .map(|(rx, _)| rx)
@@ -3395,7 +3520,7 @@ impl AcpRouter {
         requested_model: &str,
         speed: Option<&'static str>,
         prompt: Vec<Value>,
-    ) -> AcpResult<(mpsc::Receiver<PromptEvent>, Option<&'static str>)> {
+    ) -> AcpResult<(PromptEvents, Option<&'static str>)> {
         let (session, sink_rx) = self
             .open_pinned_session(account_id, model, requested_model, speed)
             .await?;
@@ -3415,7 +3540,7 @@ impl AcpRouter {
         model: &str,
         requested_model: &str,
         build: impl FnOnce(PromptCaps) -> Result<Vec<Value>, E>,
-    ) -> AcpResult<Result<mpsc::Receiver<PromptEvent>, E>> {
+    ) -> AcpResult<Result<PromptEvents, E>> {
         Ok(self
             .run_built_prompt_on_account_at_speed(account_id, model, requested_model, None, build)
             .await?
@@ -3431,7 +3556,7 @@ impl AcpRouter {
         requested_model: &str,
         speed: Option<&'static str>,
         build: impl FnOnce(PromptCaps) -> Result<Vec<Value>, E>,
-    ) -> AcpResult<Result<(mpsc::Receiver<PromptEvent>, Option<&'static str>), E>> {
+    ) -> AcpResult<Result<(PromptEvents, Option<&'static str>), E>> {
         let (session, sink_rx) = self
             .open_pinned_session(account_id, model, requested_model, speed)
             .await?;
@@ -3516,142 +3641,82 @@ impl AcpRouter {
         Ok((session, sink_rx))
     }
 
-    /// Drive one prompt on an ephemeral session, converting its updates to
-    /// events. A caller that leaves too much unread ends the turn like one
-    /// that outlasts the prompt's deadline.
+    /// Drive one prompt on an ephemeral session. Its caller reads the updates
+    /// straight from the session's queue `updates`.
     fn stream_session(
         self: &Arc<Self>,
         session: Arc<RoutedSession>,
-        mut sink_rx: ClientQueue,
+        updates: ClientQueue,
         prompt: Vec<Value>,
-    ) -> mpsc::Receiver<PromptEvent> {
-        let (tx, rx) = mpsc::channel(self.stream_capacity.load(Ordering::SeqCst).max(1));
+    ) -> PromptEvents {
+        let watch = updates.watch();
+        let (end_tx, end_rx) = oneshot::channel();
         let router = self.clone();
+        let capacity = self.tail_capacity.load(Ordering::SeqCst);
         let tail_grace = *self.tail_grace.lock();
         let limit = Duration::from_secs(self.config.current().acp.prompt_timeout_secs.max(1));
         tokio::spawn(async move {
             let mut fut = Box::pin(router.prompt_session(&session, prompt));
-            let deadline_at = tokio::time::Instant::now() + limit;
-            let deadline = tokio::time::sleep_until(deadline_at);
-            tokio::pin!(deadline);
-            let timed_out =
-                || RpcError::internal(format!("prompt timed out after {}s", limit.as_secs()));
-            let cut = sink_rx.cut_signal();
-            let mut caller_gone = false;
-            // The update a full caller had no room for when the turn was cut.
-            let mut held = None;
-            let result = loop {
-                tokio::select! {
-                    r = &mut fut => break r,
-                    _ = &mut deadline => {
-                        router.cancel(&session.id);
-                        break Err(timed_out());
-                    }
-                    _ = cut.wait() => {
-                        router.cancel(&session.id);
-                        break Err(caller_stalled());
-                    }
-                    _ = tx.closed() => {
-                        caller_gone = true;
-                        router.cancel(&session.id);
-                        break Err(RpcError::internal("the caller went away"));
-                    }
-                    Some(u) = sink_rx.recv() => {
-                        // A caller that stops reading cannot hold the
-                        // session past the prompt's deadline, or make it
-                        // queue more than its limit.
-                        let room = tokio::select! {
-                            r = tokio::time::timeout_at(deadline_at, tx.reserve()) => {
-                                r.map_err(|_| timed_out())
-                            }
-                            _ = cut.wait() => Err(caller_stalled()),
-                        };
-                        match room {
-                            Ok(Ok(permit)) => permit.send(PromptEvent::Update(u)),
-                            Ok(Err(_)) => {
-                                caller_gone = true;
-                                router.cancel(&session.id);
-                                break Err(RpcError::internal("the caller went away"));
-                            }
-                            Err(e) => {
-                                held = Some(u);
-                                router.cancel(&session.id);
-                                break Err(e);
-                            }
-                        }
-                    }
+            let mut running = true;
+            let result = tokio::select! {
+                r = &mut fut => {
+                    running = false;
+                    TurnResult::Ended(r)
                 }
+                _ = tokio::time::sleep(limit) => TurnResult::Ended(Err(RpcError::internal(
+                    format!("prompt timed out after {}s", limit.as_secs()),
+                ))),
+                _ = watch.cut() => TurnResult::Cut,
+                _ = watch.reader_gone() => TurnResult::Unread,
             };
-            // The turn may have ended just as its output was cut off: its
-            // updates are incomplete, so it did not succeed.
-            let result = match cut.cut_bytes() {
-                Some(queued_bytes) => {
-                    tracing::warn!(
-                        transport = Transport::Bridge.as_str(),
-                        sessions = 1,
-                        queued_bytes,
-                        "ended the turn of a caller that stopped reading"
-                    );
-                    result.and_then(|_| Err(caller_stalled()))
-                }
-                None => result,
-            };
+            if running {
+                router.cancel(&session.id);
+            }
+            let cut = watch.cut_bytes();
+            if let Some(queued_bytes) = cut {
+                tracing::warn!(
+                    transport = Transport::Bridge.as_str(),
+                    sessions = 1,
+                    queued_bytes,
+                    "ended the turn of a caller that stopped reading"
+                );
+            }
             // Stop waiting on an abandoned turn: this releases the session's
             // binding (its harness session is then closed).
             drop(fut);
             // The turn is over: release its harness session, concurrency slot
             // and registry entry now, however slowly the caller reads what is
             // left. Every update sent before the turn's answer is already in
-            // `sink_rx` (the turn flushed them); a timed-out turn is cancelled
+            // the queue (the turn flushed them); a timed-out turn is cancelled
             // before it is closed, and its forwarder stops.
             let account_id = session.account_id().unwrap_or_default();
             let binding = session.binding.lock().await.take();
-            // An error that merely echoes a client-chosen model name is not
-            // a limit (the bridge would lock the account for it).
-            let lock_kind = result.as_ref().err().and_then(|e| {
-                let hm = binding
-                    .as_ref()
-                    .and_then(|b| b.gate.harness_model.as_deref());
-                session.limit_kind(e, hm)
-            });
+            let harness_model = binding.as_ref().and_then(|b| b.gate.harness_model.clone());
             drop(binding);
+            let mut end = result.end(cut.is_some(), account_id, |e| {
+                // An error that merely echoes a client-chosen model name is
+                // not a limit (the bridge would lock the account for it).
+                session.limit_kind(e, harness_model.as_deref())
+            });
             router.close_session(&session.id);
             drop(session);
-            if caller_gone {
-                return;
-            }
-            // The rest goes out with a stall timeout per event: a caller
-            // still reading (however slowly) gets every event and the end of
-            // the turn, one that stopped reading is given up on after
-            // `tail_grace`.
-            let mut deliver = true;
-            while let Some(u) = held.take().or_else(|| sink_rx.try_recv()) {
-                if !send_within(&tx, PromptEvent::Update(u), tail_grace).await {
-                    deliver = false;
-                    break;
+            // A caller still reading (however slowly) gets every update and
+            // the end of the turn. One that stopped is given up on after
+            // `tail_grace`: whatever the end was, it did not get the reply.
+            match watch.room(capacity, tail_grace).await {
+                Room::Free => {}
+                Room::Stalled => {
+                    watch.keep_first(capacity);
+                    end = PromptEvent::CallerStalled;
                 }
+                Room::Gone => return,
             }
-            let ev = match result {
-                Ok(v) => PromptEvent::Done {
-                    stop_reason: v
-                        .get("stopReason")
-                        .and_then(Value::as_str)
-                        .unwrap_or("end_turn")
-                        .to_string(),
-                    account_id,
-                },
-                Err(e) => PromptEvent::Error {
-                    quota: lock_kind.is_some(),
-                    lock_kind,
-                    resets_at: e.resets_at(),
-                    message: e.message,
-                },
-            };
-            if deliver {
-                send_within(&tx, ev, tail_grace).await;
-            }
+            let _ = end_tx.send(end);
         });
-        rx
+        PromptEvents {
+            updates,
+            end: End::Awaited(end_rx),
+        }
     }
 
     /// Send a harness request to `session`'s client under a client-facing id
@@ -3783,16 +3848,49 @@ fn headless_answer(method: &str) -> Result<Value, RpcError> {
     }
 }
 
-/// The end of a one-shot prompt whose caller left too much of it unread. It
-/// says nothing about the account, so it must never read as a limit.
-fn caller_stalled() -> RpcError {
-    RpcError::internal("the caller stopped reading the reply")
+/// How the turn of a one-shot prompt came to its end.
+enum TurnResult {
+    /// The harness answered, or the prompt's deadline passed.
+    Ended(Result<Value, RpcError>),
+    /// Its caller left too much unread.
+    Cut,
+    /// Its caller went away.
+    Unread,
 }
 
-/// Send `ev` to a one-shot prompt's caller, waiting at most `grace` for
-/// room in its channel. Whether it was sent.
-async fn send_within(tx: &mpsc::Sender<PromptEvent>, ev: PromptEvent, grace: Duration) -> bool {
-    matches!(tokio::time::timeout(grace, tx.send(ev)).await, Ok(Ok(())))
+impl TurnResult {
+    /// The event that tells the caller. `cut`: some updates were lost to the
+    /// queue's limit, so a turn that succeeded just then did not deliver its
+    /// reply. A turn that failed by itself keeps its error.
+    fn end(
+        self,
+        cut: bool,
+        account_id: String,
+        limit_kind: impl FnOnce(&RpcError) -> Option<LockKind>,
+    ) -> PromptEvent {
+        match self {
+            TurnResult::Ended(Err(e)) => {
+                let lock_kind = limit_kind(&e);
+                PromptEvent::Error {
+                    quota: lock_kind.is_some(),
+                    lock_kind,
+                    resets_at: e.resets_at(),
+                    message: e.message,
+                }
+            }
+            TurnResult::Ended(Ok(v)) if !cut => PromptEvent::Done {
+                stop_reason: v
+                    .get("stopReason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("end_turn")
+                    .to_string(),
+                account_id,
+            },
+            TurnResult::Ended(Ok(_)) | TurnResult::Cut | TurnResult::Unread => {
+                PromptEvent::CallerStalled
+            }
+        }
+    }
 }
 
 /// A candidate that binds `account` again (after its harness was retired).
@@ -4489,9 +4587,142 @@ mod tests {
     }
 
     #[test]
-    fn the_stalled_caller_error_is_not_a_limit() {
-        let s = session_owned_by(&conn(false), None);
-        assert_eq!(s.limit_kind(&caller_stalled(), None), None);
+    fn a_client_that_is_gone_takes_no_session_from_another() {
+        let limits = room_for(3, 10);
+        let none = AgentRequests::default();
+        let (tx, mut rx) = outbound::channel(Transport::Sse, limits);
+        let owner = conn(false);
+        let s = session_owned_by(&owner, Some(tx));
+        numbered(&s, 0..2);
+        let (gone, unread) = outbound::channel(Transport::Ws, limits);
+        drop(unread);
+        assert!(!s.reattach(&none, gone, &conn(false)));
+        assert_eq!(*s.owner_conn.lock(), owner.conn_id);
+        numbered(&s, 2..3);
+        assert_eq!(numbers(&mut rx), [0, 1, 2]);
+        // One its own replay cuts off gets the session closed with it.
+        let (busy, _unread) = outbound::channel(Transport::Ws, limits);
+        for _ in 0..3 {
+            let other = detached_session(limits);
+            numbered(&other, 0..4);
+            assert!(other.reattach(&none, busy.clone(), &conn(false)));
+        }
+        numbered(&s, 3..7);
+        assert!(!s.is_attached());
+        assert!(!s.reattach(&none, busy.clone(), &conn(false)));
+        assert!(s.is_closing());
+    }
+
+    #[test]
+    fn a_refused_replay_adds_nothing_to_the_backlog() {
+        let mut ob = Outbox::new(None, usize::MAX);
+        ob.keep(Outgoing::text(&json!({"n": 1}), Tag::Plain));
+        ob.keep(Outgoing::text(&json!({"n": 2}), Tag::Request(7)));
+        let before = ob.backlog_bytes;
+        let (gone, unread) = outbound::channel(Transport::Sse, Limits::default());
+        drop(unread);
+        let pending = vec![
+            (3, "other".to_string().into()),
+            (7, "same".to_string().into()),
+        ];
+        ob.attach(&gone, pending);
+        assert!(ob.sink.is_none());
+        assert_eq!((ob.backlog.len(), ob.backlog_bytes), (2, before));
+    }
+
+    #[test]
+    fn a_session_is_either_abandoned_or_taken_back() {
+        let none = AgentRequests::default();
+        let limits = room_for(3, 10);
+        let idle = Duration::ZERO;
+        let s = detached_session(limits);
+        std::thread::sleep(Duration::from_millis(2));
+        // Taken back first: it stays, however idle it was.
+        let (tx, rx) = outbound::channel(Transport::Sse, limits);
+        assert!(s.reattach(&none, tx, &conn(false)));
+        assert!(!s.abandon(&none, idle, ANSWER_WAIT));
+        // Abandoned first: no client gets it back.
+        drop(rx);
+        assert!(!s.abandon(&none, Duration::from_secs(60), ANSWER_WAIT));
+        assert!(s.abandon(&none, idle, ANSWER_WAIT));
+        let (tx, _rx) = outbound::channel(Transport::Sse, limits);
+        assert!(!s.reattach(&none, tx, &conn(false)));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_question_asked_as_its_session_closes_is_cancelled() {
+        use pill_router_core::{MasterKey, RouterConfig, SubscriptionProvider, Vault};
+        let dir = tempfile::tempdir().unwrap();
+        let config = ConfigStore::new(RouterConfig::default(), None).unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let harness = Arc::new(HarnessManager::new(
+            config.clone(),
+            db.clone(),
+            Arc::new(Vault::new(MasterKey::generate())),
+            dir.path(),
+        ));
+        let pool = Arc::new(ModelPoolRouter::new(pill_router_core::system_clock()));
+        let router = AcpRouter::new(config, pool, db, harness);
+        // Writes down what it is told.
+        let said = dir.path().join("said");
+        let args = [
+            "-c".into(),
+            "cat > \"$0\"".into(),
+            said.display().to_string(),
+        ];
+        let provider = SubscriptionProvider::ClaudeCode;
+        let child =
+            Arc::new(AcpChild::spawn("a1", provider, dir.path(), "/bin/sh", &args).unwrap());
+        let ask = |s: &Arc<RoutedSession>, id| {
+            let method = methods::REQUEST_PERMISSION;
+            router.send_agent_request(s, &child, RequestId::Num(id), method, json!({}));
+        };
+        let s = Arc::new(detached_session(room_for(3, 10)));
+        ask(&s, 1);
+        assert_eq!(router.pending_agent_requests(), 1);
+        // The session was closed, and its questions cancelled, since the
+        // harness sent this one.
+        router.agent_requests.purge(&s.id);
+        s.closed.store(true, Ordering::SeqCst);
+        ask(&s, 2);
+        assert_eq!(router.pending_agent_requests(), 0);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let answers = std::fs::read_to_string(&said).unwrap_or_default();
+            if answers.lines().count() == 2 {
+                assert!(
+                    answers.lines().all(|l| l.contains("cancelled")),
+                    "{answers}"
+                );
+                break;
+            }
+            assert!(Instant::now() < deadline, "not answered: {answers}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[test]
+    fn a_turn_that_lost_updates_did_not_succeed() {
+        let end = |r: Result<Value, RpcError>, cut| {
+            TurnResult::Ended(r).end(cut, "a1".into(), |e| e.lock_kind())
+        };
+        let ok = || Ok(json!({"stopReason": "end_turn"}));
+        assert_eq!(
+            end(ok(), false),
+            PromptEvent::Done {
+                stop_reason: "end_turn".into(),
+                account_id: "a1".into()
+            }
+        );
+        assert_eq!(end(ok(), true), PromptEvent::CallerStalled);
+        // The harness's own failure stays one.
+        for cut in [false, true] {
+            assert!(matches!(
+                end(Err(quota_rpc("usage limit", LockKind::Hard, None)), cut),
+                PromptEvent::Error { quota: true, .. }
+            ));
+        }
     }
 
     #[test]

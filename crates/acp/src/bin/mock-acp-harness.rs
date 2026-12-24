@@ -22,7 +22,9 @@
 //!   `$HOME/mock-flood-ask` it also asks the client
 //!   `session/request_permission` before the chunks (`first`), after them
 //!   (`last`) or both (`both`), waits for each answer once all is sent, and
-//!   streams the outcomes like `permission`.
+//!   streams the outcomes like `permission`. With `$HOME/mock-flood-exit`
+//!   the harness process exits after the chunks instead; with
+//!   `$HOME/mock-flood-hang` it then goes on like `hang`.
 //! - `permission`: asks the client `session/request_permission` and echoes the outcome.
 //! - `hang`: answers `session/prompt` only when the turn is cancelled
 //!   (`session/cancel`), with `stopReason: cancelled` (timeout tests).
@@ -70,7 +72,8 @@
 //! `resetsAt` 2030-01-01 unless `$HOME/mock-quota-resets-at` names another.
 //!
 //! The outcome of every permission request is also appended to
-//! `$HOME/mock-permission-outcomes`.
+//! `$HOME/mock-permission-outcomes` (`turn-cancelled` when `session/cancel`
+//! ended the turn before an answer came).
 //!
 //! Prompt-text markers (any mode that streams normally):
 //! - `__permission__`: sends `session/request_permission` to the client and only
@@ -296,13 +299,18 @@ fn ask_permission(out: &mut impl Write, sid: &str, id: i64) {
     );
 }
 
-/// Wait for the client's answer to permission request `id`.
+/// Wait for the client's answer to permission request `id`, or for the turn
+/// to be cancelled.
 fn await_permission(lines: &mut impl Iterator<Item = std::io::Result<String>>, id: i64) -> String {
     let mut outcome = String::from("none");
     while let Some(Ok(l)) = lines.next() {
         let Ok(r) = serde_json::from_str::<Value>(&l) else {
             continue;
         };
+        if r.get("method") == Some(&json!("session/cancel")) {
+            outcome = "turn-cancelled".into();
+            break;
+        }
         if r.get("id") == Some(&json!(id)) && r.get("method").is_none() {
             outcome = r
                 .pointer("/result/outcome/optionId")
@@ -888,6 +896,13 @@ fn main() {
                         }
                         for i in 0..home_number("mock-burst-count", 100) {
                             chunk(&mut out, &sid, &format!("{i:06} {pad}"));
+                        }
+                        if flag_file("mock-flood-exit") {
+                            std::process::exit(1);
+                        }
+                        if flag_file("mock-flood-hang") {
+                            hung.insert(sid, id);
+                            continue;
                         }
                         if matches!(ask.as_str(), "last" | "both") {
                             next_req += 1;

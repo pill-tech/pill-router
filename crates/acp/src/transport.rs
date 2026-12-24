@@ -12,7 +12,7 @@ use futures::{SinkExt, StreamExt};
 use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, BufWriter};
 
 use crate::error::{AcpError, AcpResult};
 use crate::outbound::{ClientSink, Transport};
@@ -50,15 +50,21 @@ fn handle_frame(router: &Arc<AcpRouter>, text: &str, out: &ClientSink, ctx: &Arc
 /// Close a finished connection's sessions, saying so if it was cut off for
 /// leaving too much unread.
 fn close_connection(router: &AcpRouter, out: &ClientSink) {
+    // First, so a session opening right now finds its connection gone.
+    out.finish();
     let sessions = router.close_sessions_for(out);
     if let Some(queued_bytes) = out.cut_bytes() {
-        tracing::warn!(
-            transport = out.transport().as_str(),
-            sessions,
-            queued_bytes,
-            "disconnected a client that stopped reading"
-        );
+        note_disconnected(out.transport(), sessions, queued_bytes);
     }
+}
+
+fn note_disconnected(transport: Transport, sessions: usize, queued_bytes: usize) {
+    tracing::warn!(
+        transport = transport.as_str(),
+        sessions,
+        queued_bytes,
+        "disconnected a client that stopped reading"
+    );
 }
 
 /// Serve ACP over a byte stream pair (stdin/stdout or in-memory pipes).
@@ -70,14 +76,15 @@ where
     W: AsyncWrite + Unpin + Send + 'static,
 {
     let (out, mut queue) = router.channel(Transport::Stdio);
-    let cut = out.cut_signal();
+    let watch = out.watch();
     let ctx = Arc::new(ConnCtx::local());
     let write = async {
-        let mut w = writer;
+        let mut w = BufWriter::new(writer);
         while let Some(text) = queue.recv_text().await {
-            let mut line = String::from(text.as_str());
-            line.push('\n');
-            if w.write_all(line.as_bytes()).await.is_err() || w.flush().await.is_err() {
+            if w.write_all(text.as_str().as_bytes()).await.is_err()
+                || w.write_all(b"\n").await.is_err()
+                || w.flush().await.is_err()
+            {
                 break;
             }
         }
@@ -94,7 +101,7 @@ where
     let ended = tokio::select! {
         r = read => Some(r),
         _ = &mut write => None,
-        _ = cut.wait() => Some(stalled()),
+        _ = watch.cut() => Some(stalled()),
     };
     // The connection is gone: its sessions (which hold sink clones) go with it.
     close_connection(&router, &out);
@@ -103,7 +110,11 @@ where
         // In-flight requests hold sender clones; the writer drains until they finish.
         Some(Ok(())) => tokio::select! {
             _ = write => Ok(()),
-            _ = cut.wait() => stalled(),
+            _ = watch.cut() => {
+                let queued_bytes = watch.cut_bytes().unwrap_or_default();
+                note_disconnected(Transport::Stdio, 0, queued_bytes);
+                stalled()
+            }
         },
         Some(Err(e)) => Err(e),
         None => Ok(()),
@@ -180,7 +191,7 @@ async fn ws_upgrade(
 async fn serve_ws(router: Arc<AcpRouter>, socket: WebSocket, ctx: Arc<ConnCtx>) {
     let (mut sender, mut receiver) = socket.split();
     let (out, mut queue) = router.channel(Transport::Ws);
-    let cut = out.cut_signal();
+    let watch = out.watch();
     let write = async {
         while let Some(text) = queue.recv_text().await {
             if sender.send(WsMessage::Text(text)).await.is_err() {
@@ -207,10 +218,8 @@ async fn serve_ws(router: Arc<AcpRouter>, socket: WebSocket, ctx: Arc<ConnCtx>) 
     tokio::select! {
         _ = read => {}
         _ = write => {}
-        _ = cut.wait() => {}
+        _ = watch.cut() => {}
     }
-    // Ended first, so a session opening right now finds its connection gone.
-    out.end();
     close_connection(&router, &out);
 }
 
