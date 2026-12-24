@@ -252,6 +252,30 @@ pub fn headless_mode_select(session_new: &Value) -> Option<HeadlessModeSelect> {
 pub fn headless_mode(session_new: &Value) -> Option<&'static str> {
     headless_mode_select(session_new).map(|m| m.mode())
 }
+
+/// The `_meta` of a `session/new` nobody works in: a headless routed session
+/// or a probe, one prompt and then closed. `model` as every session names it.
+///
+/// Claude Code also gets its own options for the session. Its attachments
+/// are off, so an `@path` in the prompt stays text instead of putting that
+/// host file in the model's context, and the session is not persisted, so
+/// no transcript stays in the account home. They are set here and not in the
+/// harness environment or its `settings.json`, which native `/acp` sessions
+/// on the same process and home share.
+pub(crate) fn headless_session_meta(provider: SubscriptionProvider, model: Option<&str>) -> Value {
+    let mut meta = json!({});
+    if let Some(m) = model {
+        meta["model"] = json!(m);
+    }
+    if provider == SubscriptionProvider::ClaudeCode {
+        meta["claudeCode"] = json!({"options": {
+            "persistSession": false,
+            "env": {"CLAUDE_CODE_DISABLE_ATTACHMENTS": "1"},
+        }});
+    }
+    meta
+}
+
 /// Largest transcript replayed into a fresh harness session after failover.
 pub const MAX_REPLAY_BYTES: usize = 256 * 1024;
 /// Assistant text kept per turn for replay.
@@ -2798,6 +2822,11 @@ impl AcpRouter {
             // When the harness was asked: a model exclusion its offer would
             // lift must be older than the offer.
             let asked_at = self.pool.now();
+            let meta = if session.headless {
+                headless_session_meta(account.provider, Some(&session.model))
+            } else {
+                json!({"model": session.model})
+            };
             let created = tokio::time::timeout(
                 SESSION_NEW_TIMEOUT,
                 child.request(
@@ -2806,7 +2835,7 @@ impl AcpRouter {
                         "cwd": session.cwd,
                         "mcpServers": session.mcp_servers,
                         "model": session.model,
-                        "_meta": {"model": session.model},
+                        "_meta": meta,
                     }),
                     None,
                 ),

@@ -16,7 +16,7 @@
 //!   outside the data directory, picks the harness's read-only mode when
 //!   one is advertised, and refuses every agent->client request (permission
 //!   prompts are cancelled, file access is denied), so it can never hang on
-//!   a question nobody answers.
+//!   a question nobody answers. A Claude Code probe leaves no transcript.
 //!
 //! Which model runs is a [`ProbeModels`]: the harness default, one exact
 //! model, or an ordered candidate list. When the harness default itself is
@@ -67,7 +67,7 @@ use crate::protocol::{
 };
 use crate::router::{
     HeadlessModeSelect, ModelSelect, ScratchDir, config_option, config_option_values,
-    headless_mode_select, model_select_explicit,
+    headless_mode_select, headless_session_meta, model_select_explicit,
 };
 
 /// What the probe asks the model.
@@ -391,7 +391,10 @@ async fn run_turn(
         let mut params = json!({"cwd": cwd, "mcpServers": []});
         if let Some(m) = &model {
             params["model"] = json!(m);
-            params["_meta"] = json!({"model": m});
+        }
+        let meta = headless_session_meta(account.provider, model.as_deref());
+        if meta.as_object().is_some_and(|m| !m.is_empty()) {
+            params["_meta"] = meta;
         }
         lease.opening = true;
         let created = child.request(methods::SESSION_NEW, params, None).await;

@@ -49,6 +49,12 @@ impl AcpBackend {
 /// A Responses stored prompt or conversation state has no ACP form:
 /// [`BuildError::Invalid`], before any harness work (the router never
 /// plans a harness for one).
+///
+/// Harnesses read commands from the prompt they are given (Claude Code from
+/// the last text block, `codex-acp` from the first), so no block may start
+/// like one: see [`label_command_like`]. An image link reaches the model as
+/// a text block of its own, and one starting with `/` names nothing that
+/// could be fetched: [`BuildError::Invalid`].
 pub fn to_acp_prompt(req: &CanonicalRequest, caps: PromptCaps) -> Result<Vec<Value>, BuildError> {
     if let Some(m) = dialect::responses_only_refusal(req) {
         return Err(BuildError::Invalid(m.into()));
@@ -81,6 +87,11 @@ pub fn to_acp_prompt(req: &CanonicalRequest, caps: PromptCaps) -> Result<Vec<Val
                     match source {
                         ImageSource::Base64 { media_type, data } => blocks
                             .push(json!({"type": "image", "mimeType": media_type, "data": data})),
+                        ImageSource::Url { url } if starts_like_command(url) => {
+                            return Err(BuildError::Invalid(
+                                "an image URL must be absolute or a data URL".into(),
+                            ));
+                        }
                         ImageSource::Url { url } => blocks
                             .push(json!({"type": "resource_link", "uri": url, "name": "image"})),
                     }
@@ -124,7 +135,62 @@ pub fn to_acp_prompt(req: &CanonicalRequest, caps: PromptCaps) -> Result<Vec<Val
     if !text.trim().is_empty() || blocks.is_empty() {
         blocks.push(json!({"type": "text", "text": text}));
     }
+    label_command_like(&mut blocks);
     Ok(blocks)
+}
+
+/// The line put in front of a text block that would start with a command,
+/// in the style of the `[tool result]` labels.
+const TEXT_LABEL: &str = "[text]\n";
+
+/// Put [`TEXT_LABEL`] in front of every text block a harness could take for
+/// a command, inside the same block (a separate block would not stop it).
+/// What the caller wrote is unchanged, and so is every other block.
+fn label_command_like(blocks: &mut [Value]) {
+    for b in blocks {
+        if b["type"] == "text"
+            && let Some(t) = b["text"].as_str()
+            && starts_like_command(t)
+        {
+            b["text"] = json!(format!("{TEXT_LABEL}{t}"));
+        }
+    }
+}
+
+/// Whether the first visible character of `text` is `/`. What comes before
+/// it is skipped more widely than any harness trims: `str::trim_start`
+/// keeps U+FEFF, which JavaScript's `trim()` drops.
+fn starts_like_command(text: &str) -> bool {
+    text.chars()
+        .find(|c| !(c.is_whitespace() || c.is_control() || is_format_char(*c)))
+        == Some('/')
+}
+
+/// Unicode general category Cf: characters that show nothing of their own
+/// (zero-width, direction marks, U+FEFF, soft hyphen, tags).
+fn is_format_char(c: char) -> bool {
+    matches!(c,
+        '\u{ad}'
+        | '\u{600}'..='\u{605}'
+        | '\u{61c}'
+        | '\u{6dd}'
+        | '\u{70f}'
+        | '\u{890}'..='\u{891}'
+        | '\u{8e2}'
+        | '\u{180e}'
+        | '\u{200b}'..='\u{200f}'
+        | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}'
+        | '\u{feff}'
+        | '\u{fff9}'..='\u{fffb}'
+        | '\u{110bd}'
+        | '\u{110cd}'
+        | '\u{13430}'..='\u{1343f}'
+        | '\u{1bca0}'..='\u{1bca3}'
+        | '\u{1d173}'..='\u{1d17a}'
+        | '\u{e0001}'
+        | '\u{e0020}'..='\u{e007f}'
+    )
 }
 
 /// A usable image MIME type (`image/<subtype>`), lowercased; anything else
@@ -544,6 +610,167 @@ mod tests {
         assert!(all.contains("be brief") && all.contains("<assistant>") && all.contains("hello"));
         assert!(!all.contains("secret reasoning"));
         assert!(blocks.iter().any(|b| b["type"] == "image"));
+    }
+
+    fn user(content: Vec<ContentPart>) -> CanonMessage {
+        CanonMessage {
+            role: Role::User,
+            content,
+        }
+    }
+
+    fn text_part(t: &str) -> ContentPart {
+        ContentPart::Text { text: t.into() }
+    }
+
+    fn png() -> ContentPart {
+        ContentPart::Image {
+            source: ImageSource::Base64 {
+                media_type: "image/png".into(),
+                data: "AAAA".into(),
+            },
+        }
+    }
+
+    fn prompt_of(system: Option<&str>, messages: Vec<CanonMessage>) -> Vec<Value> {
+        let req = CanonicalRequest {
+            system: system.map(Into::into),
+            messages,
+            ..Default::default()
+        };
+        to_acp_prompt(&req, PromptCaps::default()).unwrap()
+    }
+
+    #[test]
+    fn a_text_block_never_starts_with_a_command() {
+        let image = json!({"type": "image", "mimeType": "image/png", "data": "AAAA"});
+        for lead in [
+            "",
+            " ",
+            "\n\t ",
+            "\u{feff}",
+            "\u{200b}\u{2060}",
+            "\u{0}\u{1b}",
+            "\u{a0}\u{2028}",
+            "\u{202e} \u{feff}\n",
+            "\u{ad}\u{e0020}",
+        ] {
+            let cmd = format!("{lead}/model x");
+            let labelled = json!({"type": "text", "text": format!("[text]\n{cmd}\n")});
+            assert_eq!(
+                prompt_of(None, vec![user(vec![text_part(&cmd)])]),
+                std::slice::from_ref(&labelled),
+                "{lead:?}"
+            );
+            // After an image; and before one, where a harness reading the
+            // first block looks.
+            assert_eq!(
+                prompt_of(None, vec![user(vec![png(), text_part(&cmd)])]),
+                [image.clone(), labelled.clone()],
+                "{lead:?}"
+            );
+            assert_eq!(
+                prompt_of(
+                    None,
+                    vec![user(vec![text_part(&cmd), png(), text_part(&cmd)])]
+                ),
+                [labelled.clone(), image.clone(), labelled],
+                "{lead:?}"
+            );
+            // A later turn's block, cut in two by its image.
+            assert_eq!(
+                prompt_of(
+                    None,
+                    vec![
+                        user(vec![text_part("look")]),
+                        user(vec![png(), text_part(&cmd)])
+                    ]
+                ),
+                [
+                    json!({"type": "text", "text": "<user>\nlook\n</user>\n<user>\n"}),
+                    image.clone(),
+                    json!({"type": "text", "text": format!("[text]\n{cmd}\n</user>\n")}),
+                ],
+                "{lead:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_question_starting_with_a_path_only_gains_the_label() {
+        assert_eq!(
+            prompt_of(
+                None,
+                vec![user(vec![text_part("/etc/hosts - what is this?")])]
+            ),
+            [json!({"type": "text", "text": "[text]\n/etc/hosts - what is this?\n"})]
+        );
+    }
+
+    #[test]
+    fn ordinary_prompts_are_unchanged() {
+        for t in [
+            "what is in /etc/hosts?",
+            "either/or",
+            "see @/etc/hosts and @scope/pkg, or mail a@b.test",
+            "@/etc/hosts",
+            "#!/bin/sh\n/usr/bin/true\n",
+            "```\n/model x\n```",
+            "text\n/model x",
+            "\u{feff}hello",
+            "  indented",
+            "-/model x",
+            "\u{2044}model x",
+            "",
+        ] {
+            assert_eq!(
+                prompt_of(None, vec![user(vec![text_part(t)])]),
+                [json!({"type": "text", "text": format!("{t}\n")})],
+                "{t:?}"
+            );
+        }
+        // A system prompt or an earlier turn already leads the block.
+        assert_eq!(
+            prompt_of(Some("/be brief"), vec![user(vec![text_part("/model x")])]),
+            [json!({"type": "text", "text": "<system>\n/be brief\n</system>\n\n/model x\n"})]
+        );
+        assert_eq!(
+            prompt_of(
+                None,
+                vec![
+                    user(vec![text_part("hi")]),
+                    user(vec![text_part("/model x")])
+                ]
+            ),
+            [json!({"type": "text", "text": "<user>\nhi\n</user>\n<user>\n/model x\n</user>\n"})]
+        );
+    }
+
+    #[test]
+    fn an_image_link_that_would_read_as_a_command_is_refused() {
+        let link = |url: &str| CanonicalRequest {
+            messages: vec![user(vec![
+                text_part("look"),
+                ContentPart::Image {
+                    source: ImageSource::Url { url: url.into() },
+                },
+            ])],
+            ..Default::default()
+        };
+        for url in ["/model x", " \n/plugin list", "\u{feff}/mcp"] {
+            assert!(
+                matches!(
+                    to_acp_prompt(&link(url), PromptCaps::default()),
+                    Err(BuildError::Invalid(_))
+                ),
+                "{url:?}"
+            );
+        }
+        let url = "https://x.test/a.png";
+        assert_eq!(
+            to_acp_prompt(&link(url), PromptCaps::default()).unwrap()[1],
+            json!({"type": "resource_link", "uri": url, "name": "image"})
+        );
     }
 
     #[test]
