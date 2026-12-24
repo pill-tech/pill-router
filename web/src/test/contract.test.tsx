@@ -66,6 +66,13 @@ describe("Use reset", () => {
     expect(toastMock).not.toHaveBeenCalledWith("Reset spent", expect.anything())
   })
 
+  test("a reset that was never sent says so, without the router's own note", async () => {
+    const unsent = redemption("rejected", "not sent: no token").redemption
+    calls = stubFetchWithDemo({ "POST /api/resets/g-cc1-weekly/spend": { redemption: { ...unsent, not_sent: true, earlier_try_at: null } } })
+    await spendFirstGrant()
+    await waitFor(() => expect(toastMock.error).toHaveBeenCalledWith("Reset not spent", { description: "Could not be sent to the provider" }))
+  })
+
   test("ambiguous asks to retry after the next poll", async () => {
     calls = stubFetchWithDemo({ "POST /api/resets/g-cc1-weekly/spend": redemption("ambiguous", "upstream timed out") })
     await spendFirstGrant()
@@ -117,6 +124,37 @@ describe("Use reset", () => {
       expect(tag).toHaveClass(cls!)
       if (cls !== "tag-crit") expect(tag).not.toHaveClass("tag-crit")
     }
+  })
+
+  test("history tells an unsent reset from one the provider turned down", async () => {
+    const base = await demoFetch<Record<string, unknown>>("GET", "/api/resets")
+    const earlier = new Date(Date.now() - 12 * 60_000).toISOString()
+    const row = (id: string, status: Redemption["status"], detail: string, more: Partial<Redemption>): Redemption => ({
+      ...redemption(status, detail).redemption,
+      request_id: id,
+      ...more,
+    })
+    const recent = [
+      row("rdm-1", "rejected", "nothing_to_reset", { not_sent: false, earlier_try_at: null }),
+      row("rdm-2", "rejected", "not sent: no token", { not_sent: true, earlier_try_at: null }),
+      row("rdm-3", "ambiguous", `[earlier try ended ${earlier}] not sent: no token`, { not_sent: true, earlier_try_at: earlier }),
+      // An older router sends neither field.
+      row("rdm-4", "rejected", "no_credit", {}),
+    ]
+    calls = stubFetchWithDemo({ "GET /api/resets": { ...base, recent_redemptions: recent } })
+    render(<Resets />)
+    const sec = (await screen.findByRole("heading", { name: "Recent" })).closest("section")!
+    await within(sec).findByText("Not sent")
+    const rows = [...sec.querySelectorAll<HTMLElement>(".row.hist")]
+    const shown = rows.map((r) => [r.querySelector(".tag")!.textContent, r.querySelector(".sub")!.textContent!.split(" · ")[0]])
+    expect(shown).toEqual([
+      ["Rejected", "nothing_to_reset"],
+      ["Not sent", "Could not be sent to the provider"],
+      ["Checking", "No clear answer to the try 12m ago"],
+      ["Rejected", "no_credit"],
+    ])
+    expect(rows.map((r) => r.querySelector(".tag")!.classList.contains("tag-crit"))).toEqual([true, false, false, true])
+    expect(sec.textContent).not.toMatch(/\[|not sent:/)
   })
 })
 

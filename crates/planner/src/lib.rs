@@ -34,7 +34,7 @@ pub use demand::{
     quota_observed_rates_with_history,
 };
 pub use executor::{
-    LedgerHolds, RecentSpend, RedemptionExecutor, ledger_holds, recently_refused_grants,
+    LastTry, LedgerHolds, RecentSpend, RedemptionExecutor, ledger_holds, recently_refused_grants,
 };
 pub use forecast::{
     AccountSwimlane, ApiProviderSpend, DetailedForecast, ForecastEventKind, ForecastOptions,

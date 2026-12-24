@@ -766,6 +766,10 @@ export interface Redemption {
   trigger: string
   created_at: Iso
   updated_at: Iso
+  /** The last try sent nothing. Older routers leave this and `earlier_try_at` out. */
+  not_sent?: boolean
+  /** When an unsent try followed one that may have gone through: the time of that one. */
+  earlier_try_at?: Iso | null
 }
 
 export interface ResetPlan {

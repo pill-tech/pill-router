@@ -667,17 +667,26 @@ fn recommendations(
                 let (action, at, mut reason) = if let Some(hold) = hold {
                     // The pool is out and this is its pick, but nothing is
                     // tried until the hold lifts.
+                    let under_way = |h: &RecheckHold| {
+                        if h.from_ledger {
+                            "may still be under way"
+                        } else {
+                            "is under way"
+                        }
+                    };
                     let (at, why) = match hold {
                         PoolHold::Recheck(other, h) if h.running && other == acct.id => (
                             h.until,
                             format!(
-                                "Waiting: {pool} ran out and a reset on `{other}` is under way; once it is done, `{other}` is checked again."
+                                "Waiting: {pool} ran out and a reset on `{other}` {}; once it is done, `{other}` is checked again.",
+                                under_way(&h)
                             ),
                         ),
                         PoolHold::Recheck(other, h) if h.running => (
                             h.until,
                             format!(
-                                "Next: {pool} ran out, but a reset on `{other}` is under way; if {pool} is still out once it is done and `{other}` was checked again, this account goes ({limit}limit refills in {refills})."
+                                "Next: {pool} ran out, but a reset on `{other}` {}; if {pool} is still out once it is done and `{other}` was checked again, this account goes ({limit}limit refills in {refills}).",
+                                under_way(&h)
                             ),
                         ),
                         PoolHold::Recheck(other, h) if h.unclear => (
@@ -978,6 +987,10 @@ fn out_now_reason(
         )),
         Err(Skip::Refused(Refusal::Rejected)) => Some(format!(
             "Not used: the provider turned this reset down in the last {} minutes, so another one is tried first.",
+            jit::REFUSED_COOLDOWN_MINUTES
+        )),
+        Err(Skip::Refused(Refusal::NotSent)) => Some(format!(
+            "Not used: the last try could not be sent to the provider, so another one is tried first for up to {} minutes.",
             jit::REFUSED_COOLDOWN_MINUTES
         )),
         Err(Skip::Refused(Refusal::Unclear)) => Some(format!(

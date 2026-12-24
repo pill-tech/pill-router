@@ -1,6 +1,6 @@
 //! Quotas, forecast and banked-reset operations (planner-backed).
 
-use chrono::Duration;
+use chrono::{DateTime, Duration, Utc};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::sync::Weak;
@@ -9,9 +9,10 @@ use std::time::Instant;
 use pill_router_core::SubscriptionProvider;
 use pill_router_core::config::RouterConfig;
 use pill_router_core::routing::{PlannedTierKind, TierTarget, account_key};
+use pill_router_core::storage::RedemptionRecord;
 use pill_router_core::usage::UsageTotals;
 use pill_router_planner::{
-    ForecastOptions, MAX_DEMAND_MULTIPLIER, MIN_DEMAND_MULTIPLIER, PlannerInput,
+    ForecastOptions, LastTry, MAX_DEMAND_MULTIPLIER, MIN_DEMAND_MULTIPLIER, PlannerInput,
     preview_reset_grant, runway_parts,
 };
 use pill_router_proxy::pool::CreditWarningKind;
@@ -21,6 +22,30 @@ use super::{ControlError, ControlPlane, PlanKey, arg, opt_arg};
 /// Milliseconds since `t` (debug timings).
 pub(crate) fn ms(t: Instant) -> f64 {
     t.elapsed().as_secs_f64() * 1000.0
+}
+
+/// A ledger row as the API shows it: the stored fields as they are, and what
+/// the planner reads in them about the last try ([`LastTry`]).
+#[derive(serde::Serialize)]
+struct RedemptionView {
+    #[serde(flatten)]
+    record: RedemptionRecord,
+    not_sent: bool,
+    earlier_try_at: Option<DateTime<Utc>>,
+}
+
+impl From<RedemptionRecord> for RedemptionView {
+    fn from(record: RedemptionRecord) -> Self {
+        let LastTry {
+            not_sent,
+            earlier_try_at,
+        } = LastTry::of(&record);
+        Self {
+            record,
+            not_sent,
+            earlier_try_at,
+        }
+    }
 }
 
 /// Whether some route sends `provider`'s subscription spill on to a paid API
@@ -512,11 +537,13 @@ impl ControlPlane {
         // and reused briefly (`cached_plan`).
         let cached = self.cached_plan(PlanKey::PLAN).await?;
         let cfg = self.config.current();
+        let recent = self.db.list_redemptions(20)?.into_iter();
+        let recent: Vec<RedemptionView> = recent.map(Into::into).collect();
         Ok(json!({
             "auto_consume_enabled": cfg.reset_policy.auto_consume_enabled,
             "policy": cfg.reset_policy,
             "plan": cached.run.plan,
-            "recent_redemptions": self.db.list_redemptions(20)?,
+            "recent_redemptions": recent,
         }))
     }
 
@@ -571,7 +598,7 @@ impl ControlPlane {
         let rec = task.await.map_err(reset_cut_off)?;
         // Tried or done, the grant's state may have moved: plan afresh.
         self.plan_cache.invalidate();
-        Ok(json!({ "redemption": rec? }))
+        Ok(json!({ "redemption": RedemptionView::from(rec?) }))
     }
 
     /// Dry run of redeeming `grant_id` now: the forecast without and with it

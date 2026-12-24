@@ -14,11 +14,13 @@ use parking_lot::Mutex;
 use pill_router_acp::pollers::{AnthropicRedeemer, OpenAiRedeemer};
 use pill_router_acp::{OAuthRefresher, SigninSettingsSource};
 use pill_router_core::config::{AccountConfig, SigninProviderConfig};
-use pill_router_core::grants::{BankedGrant, GrantClears, GrantRedeemer, GrantScope};
+use pill_router_core::grants::{
+    BankedGrant, GrantClears, GrantRedeemer, GrantScope, NOT_SENT_PREFIX,
+};
 use pill_router_core::netguard::OutboundClient;
 use pill_router_core::storage::RedemptionStatus;
 use pill_router_core::{OAuthCredential, SubscriptionProvider};
-use pill_router_planner::RedemptionExecutor;
+use pill_router_planner::{LastTry, RedemptionExecutor};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -262,6 +264,127 @@ async fn a_first_try_that_is_not_sent_is_rejected() {
     }
 }
 
+/// The recent resets as the portal and MCP get them, newest first.
+async fn recent(c: &Case) -> Vec<Value> {
+    let r = send(&c.h.app, common::get("/api/resets", &[])).await;
+    assert_eq!(r.status, 200, "{}", r.text);
+    let args = json!({"name": "resets_plan", "arguments": {}});
+    let m = mcp(&c.h.app, "tools/call", args, None).await;
+    let rows = &r.body["recent_redemptions"];
+    let tool = &m.body["result"]["structuredContent"];
+    assert_eq!(&tool["recent_redemptions"], rows);
+    rows.as_array().unwrap().clone()
+}
+
+/// The resets API says what the last try did beside the stored row, which
+/// stays as it is.
+#[tokio::test]
+async fn the_api_tells_an_unsent_try_from_a_refused_one() {
+    for provider in PROVIDERS {
+        let mut c = Case::new(provider).await;
+        // Never sent.
+        c.credential(true);
+        c.token_url(REFUSED);
+        c.redeem().await;
+        // Turned down.
+        c.credential(false);
+        c.grant.id = "acct:g2".into();
+        *c.up.redeem.lock() = (400, json!({}));
+        c.redeem().await;
+        // No clear answer, then not sent.
+        c.grant.id = "acct:g3".into();
+        *c.up.redeem.lock() = (503, json!({}));
+        c.redeem().await;
+        let before = recent(&c).await.remove(0);
+        assert_eq!(before["not_sent"], false);
+        assert_eq!(before["earlier_try_at"], Value::Null);
+        c.credential(true);
+        c.redeem().await;
+
+        let rows = recent(&c).await;
+        let ids: Vec<_> = rows.iter().map(|r| r["grant_id"].clone()).collect();
+        assert_eq!(ids, ["acct:g3", "acct:g2", "acct:g1"]);
+        let stored = c.h.services.db.list_redemptions(10).unwrap();
+        for (row, stored) in rows.iter().zip(&stored) {
+            let stored = serde_json::to_value(stored).unwrap();
+            for (key, value) in stored.as_object().unwrap() {
+                assert_eq!(&row[key], value, "{key}");
+            }
+        }
+        assert_eq!(rows[0]["status"], "ambiguous");
+        assert_eq!(rows[0]["not_sent"], true);
+        let at = |v: &Value| chrono::DateTime::parse_from_rfc3339(v.as_str().unwrap()).unwrap();
+        assert_eq!(at(&rows[0]["earlier_try_at"]), at(&before["updated_at"]));
+        for (row, not_sent) in [(&rows[1], false), (&rows[2], true)] {
+            assert_eq!(row["status"], "rejected");
+            assert_eq!(row["not_sent"], not_sent, "{row}");
+            assert_eq!(row["earlier_try_at"], Value::Null);
+        }
+    }
+}
+
+/// The answer to a reset by hand has the same two fields.
+#[tokio::test]
+async fn a_reset_by_hand_says_that_it_was_not_sent() {
+    let c = Case::new(SubscriptionProvider::ClaudeCode).await;
+    c.edit(|cfg| cfg.accounts.push(c.account.clone()));
+    let grants = [c.grant.clone()];
+    c.h.services.db.save_grants("acct", &grants).unwrap();
+    c.credential(true);
+    c.token_url(REFUSED);
+    let req = json_req("POST", "/api/resets/acct:g1/spend", json!({}), &[]);
+    let r = send(&c.h.app, req).await;
+    assert_eq!(r.status, 200, "{}", r.text);
+    let row = &r.body["redemption"];
+    assert_eq!(row["status"], "rejected", "{row}");
+    assert_eq!(row["not_sent"], true, "{row}");
+    assert_eq!(row["earlier_try_at"], Value::Null, "{row}");
+    assert_eq!(c.redeems(), 0);
+}
+
+/// The newest row is not stored like one that was not sent.
+fn never_reads_as_unsent(c: &Case, what: &str) {
+    let row = c.h.services.db.list_redemptions(1).unwrap().remove(0);
+    assert!(!row.detail.starts_with(NOT_SENT_PREFIX), "{what}: {row:?}");
+    assert_eq!(LastTry::of(&row), LastTry::default(), "{what}: {row:?}");
+}
+
+/// Whatever words a provider picks, a reset it turned down is never stored
+/// like one that was not sent.
+#[tokio::test]
+async fn no_answer_of_a_provider_reads_as_not_sent() {
+    let says = format!("{NOT_SENT_PREFIX}x");
+    let flat = json!({
+        "result": says, "code": says, "message": says, "detail": says, "error": says,
+    });
+    let nested = json!({"error": {"message": says, "type": says}});
+    for provider in PROVIDERS {
+        for status in [200, 400, 401, 402, 403, 404, 405, 422, 501] {
+            for body in [&flat, &nested, &json!(says)] {
+                let c = Case::new(provider).await;
+                *c.up.redeem.lock() = (status, body.clone());
+                c.redeem().await;
+                assert!(c.redeems() > 0);
+                never_reads_as_unsent(&c, &format!("{provider} {status} {body}"));
+            }
+        }
+        // A clear no to the renewal of the token.
+        let c = Case::new(provider).await;
+        c.credential(true);
+        let body = json!({"error": "invalid_grant", "error_description": says});
+        *c.up.token.lock() = (400, body);
+        assert_eq!(c.redeem().await.1, RedemptionStatus::Rejected);
+        never_reads_as_unsent(&c, &format!("{provider} renewal"));
+    }
+    // A clear no to the organization lookup.
+    for status in [401, 403] {
+        let c = Case::new(SubscriptionProvider::ClaudeCode).await;
+        *c.up.profile.lock() = (status, flat.clone());
+        assert_eq!(c.redeem().await.1, RedemptionStatus::Rejected);
+        never_reads_as_unsent(&c, &format!("lookup {status}"));
+    }
+}
+
 #[tokio::test]
 async fn a_try_while_the_endpoint_cools_down_is_not_sent() {
     for provider in PROVIDERS {
@@ -281,6 +404,8 @@ async fn a_try_while_the_endpoint_cools_down_is_not_sent() {
         c.grant.id = "acct:g3".into();
         assert_eq!(c.redeem().await.1, RedemptionStatus::Rejected);
         assert_eq!(c.redeems(), 2, "{provider}: nothing more was sent");
+        let row = c.h.services.db.list_redemptions(1).unwrap().remove(0);
+        assert!(LastTry::of(&row).not_sent, "{provider}: {row:?}");
     }
 }
 

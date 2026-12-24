@@ -24,7 +24,8 @@ use pill_router_core::events::{
     ActivityEventKind, NewActivityEvent, ResetOutcome, summary_reset_redeemed,
 };
 use pill_router_core::grants::{
-    BankedGrant, GrantRedeemer, GrantStateProbe, REDEEM_CALL_MAX, RedeemOutcome, ResetPolicyConfig,
+    BankedGrant, GrantRedeemer, GrantStateProbe, NOT_SENT_PREFIX, REDEEM_CALL_MAX, RedeemOutcome,
+    ResetPolicyConfig, not_sent_detail,
 };
 use pill_router_core::provider::SubscriptionProvider;
 use pill_router_core::routing::PriorityBoard;
@@ -240,7 +241,7 @@ impl RedemptionExecutor {
                         account,
                         grant,
                         &r.request_id,
-                        RedemptionStatus::Redeemed,
+                        ResetOutcome::Confirmed,
                         original,
                         true,
                     );
@@ -268,16 +269,31 @@ impl RedemptionExecutor {
             .unwrap_or_else(|_| RedeemOutcome::Ambiguous {
                 reason: format!("no answer within {}s", REDEEM_CALL_MAX.as_secs()),
             });
-        let (status, detail) = match outcome {
-            RedeemOutcome::Redeemed { detail } => (RedemptionStatus::Redeemed, detail),
-            RedeemOutcome::Rejected { reason } => (RedemptionStatus::Rejected, reason),
-            RedeemOutcome::Ambiguous { reason } => (RedemptionStatus::Ambiguous, reason),
+        let (status, ended, detail) = match outcome {
+            RedeemOutcome::Redeemed { detail } => {
+                (RedemptionStatus::Redeemed, ResetOutcome::Confirmed, detail)
+            }
+            RedeemOutcome::Rejected { reason } => {
+                (RedemptionStatus::Rejected, ResetOutcome::Rejected, reason)
+            }
+            RedeemOutcome::Ambiguous { reason } => {
+                (RedemptionStatus::Ambiguous, ResetOutcome::Ambiguous, reason)
+            }
             // The request id matters only to an earlier try under it that may
             // have gone through: without one, the next try may take a new id.
-            RedeemOutcome::NotSent { reason } => match earlier {
-                Some(earlier) => (RedemptionStatus::Ambiguous, earlier.note(&reason)),
-                None => (RedemptionStatus::Rejected, reason),
-            },
+            // The marker is what later tells it from a refusal
+            // ([`never_sent`]), so it is there whatever the redeemer wrote.
+            RedeemOutcome::NotSent { reason } => {
+                let reason = not_sent_detail(reason);
+                match earlier {
+                    Some(earlier) => (
+                        RedemptionStatus::Ambiguous,
+                        ResetOutcome::Ambiguous,
+                        earlier.note(&reason),
+                    ),
+                    None => (RedemptionStatus::Rejected, ResetOutcome::NotSent, reason),
+                }
+            }
         };
         self.db
             .update_redemption(&record.request_id, status, &detail)?;
@@ -288,27 +304,21 @@ impl RedemptionExecutor {
             status = status.as_str(),
             "grant redemption"
         );
-        self.record_event(account, grant, &record.request_id, status, trigger, false);
+        self.record_event(account, grant, &record.request_id, ended, trigger, false);
         self.reload(&record.request_id)
     }
 
-    /// A `reset_redeemed` activity event for an attempt that ended in
-    /// `status`. The provider's own wording is never copied into it.
+    /// A `reset_redeemed` activity event for an attempt that ended as
+    /// `outcome`. The provider's own wording is never copied into it.
     fn record_event(
         &self,
         account: &AccountConfig,
         grant: &BankedGrant,
         request_id: &str,
-        status: RedemptionStatus,
+        outcome: ResetOutcome,
         trigger: &str,
         reconciled: bool,
     ) {
-        let outcome = match status {
-            RedemptionStatus::Redeemed => ResetOutcome::Confirmed,
-            RedemptionStatus::Rejected => ResetOutcome::Rejected,
-            RedemptionStatus::Ambiguous => ResetOutcome::Ambiguous,
-            RedemptionStatus::Pending | RedemptionStatus::InFlight => return,
-        };
         let label = if account.label.trim().is_empty() {
             account.id.as_str()
         } else {
@@ -490,6 +500,32 @@ pub(crate) fn only_earlier_try_counts(r: &RedemptionRecord) -> bool {
     EarlierTry::noted(r).is_some()
 }
 
+/// Whether `r` was never sent, so the provider had no say in how it ended.
+fn never_sent(r: &RedemptionRecord) -> bool {
+    r.status == RedemptionStatus::Rejected && r.detail.starts_with(NOT_SENT_PREFIX)
+}
+
+/// What a ledger row says about its last try beyond its status, for the
+/// views: they never have to read the detail themselves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct LastTry {
+    /// The last try sent nothing.
+    pub not_sent: bool,
+    /// Then the try before it that may have gone through, if there was one:
+    /// when it ended, or started when nobody recorded its end.
+    pub earlier_try_at: Option<DateTime<Utc>>,
+}
+
+impl LastTry {
+    pub fn of(r: &RedemptionRecord) -> Self {
+        let earlier_try_at = EarlierTry::noted(r).map(|e| e.at);
+        Self {
+            not_sent: earlier_try_at.is_some() || never_sent(r),
+            earlier_try_at,
+        }
+    }
+}
+
 /// How long ago `at` (a ledger time, wall clock) was.
 fn age(at: DateTime<Utc>) -> Duration {
     (Utc::now() - at).max(Duration::zero())
@@ -521,7 +557,8 @@ pub struct LedgerHolds {
     /// Grants with a `rejected` or `ambiguous` attempt in the last
     /// [`REFUSED_COOLDOWN_MINUTES`]: the just-in-time pick leaves them out
     /// ([`crate::types::PlannerInput::refused_grants`]), so one grant the
-    /// provider keeps turning down never holds up the rest of its pool.
+    /// provider keeps turning down, or that cannot be sent, never holds up
+    /// the rest of its pool.
     pub refused: BTreeMap<String, Refusal>,
     /// Resets that may still be waiting for their account's re-check, the
     /// last to change per account: a confirmed one from the last
@@ -529,8 +566,8 @@ pub struct LedgerHolds {
     /// [`UNCLEAR_HOLD_MAX_SECS`]. The scheduler takes in the ones it does not
     /// know on every pass.
     pub recent: Vec<RecentSpend>,
-    /// Attempts the provider turned down (request id -> how often it was
-    /// sent by then).
+    /// `rejected` attempts: turned down, or never sent (request id -> how
+    /// often it was tried by then).
     pub rejected: BTreeMap<String, i64>,
 }
 
@@ -555,6 +592,8 @@ pub fn ledger_holds(db: &Database) -> CoreResult<LedgerHolds> {
                 .entry(r.grant_id.clone())
                 .or_insert(if ambiguous {
                     Refusal::Unclear
+                } else if never_sent(&r) {
+                    Refusal::NotSent
                 } else {
                     Refusal::Rejected
                 });
@@ -615,6 +654,42 @@ mod tests {
         assert_eq!(scope_count("rdm_g_1_2_r3", "g_1"), Some(2));
         assert_eq!(scope_count("rdm_g_12", "g"), Some(12));
         assert_eq!(scope_count("other", "g"), None);
+    }
+
+    #[test]
+    fn only_a_marked_rejected_row_was_never_sent() {
+        let row = |status, detail: &str| RedemptionRecord {
+            request_id: "rdm_g_1".into(),
+            grant_id: "g".into(),
+            account_id: "a".into(),
+            status,
+            detail: detail.into(),
+            attempts: 1,
+            trigger: "auto".into(),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        let unsent = LastTry {
+            not_sent: true,
+            earlier_try_at: None,
+        };
+        let r = row(RedemptionStatus::Rejected, "not sent: no token");
+        assert_eq!(LastTry::of(&r), unsent);
+        // The second is how a try during a cooldown was stored before it was
+        // marked: it reads as it always did.
+        for (status, detail) in [
+            (RedemptionStatus::Rejected, "no_credit"),
+            (
+                RedemptionStatus::Rejected,
+                "redeem endpoint unavailable; cooling down for 9s",
+            ),
+            (RedemptionStatus::Rejected, "HTTP 400: not sent: x"),
+            (RedemptionStatus::Ambiguous, "not sent: no token"),
+            (RedemptionStatus::Redeemed, "not sent: no token"),
+        ] {
+            let r = row(status, detail);
+            assert_eq!(LastTry::of(&r), LastTry::default(), "{detail}");
+        }
     }
 
     #[test]

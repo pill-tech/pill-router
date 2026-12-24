@@ -94,6 +94,9 @@ struct Hold {
     /// How often the request was sent, up to the first try that may have
     /// gone through: a refusal of a later one says nothing about it.
     attempts: i64,
+    /// Taken in from the ledger ([`Self::from_ledger`]). Only what a plan
+    /// says depends on it.
+    from_ledger: bool,
 }
 
 impl Hold {
@@ -105,6 +108,7 @@ impl Hold {
             ended_by: at,
             request_id: r.request_id.clone(),
             attempts: r.attempts,
+            from_ledger: false,
         }
     }
 
@@ -132,6 +136,7 @@ impl Hold {
             ended_by: ended_by + offset,
             request_id: s.request_id.clone(),
             attempts: s.attempts,
+            from_ledger: true,
         }
     }
 
@@ -263,7 +268,11 @@ impl Drop for Trying<'_> {
 /// A locked account whose windows all show room settles nothing, however the
 /// provider answered: it serves nothing, so its pool would look out and spend
 /// another reset. The lock may come from a request sent before the reset and
-/// refused only after the poll was sent; the next poll clears it.
+/// refused only after the poll was sent. The next poll usually clears it, but
+/// not always: an account that health keeps out counts as locked until health
+/// lets it back in, and a poll lifts a quota lock only once the windows it
+/// goes by read under 98 %, while a window counts as full here from 99 %. The
+/// hold may then last to its time limit.
 fn settled(hold: &Hold, quota: &AccountQuota, locked: bool, now: DateTime<Utc>) -> bool {
     let full = |b: &QuotaBucket| b.eligible && b.used_at(now) / 100.0 >= DRY_FRAC;
     if quota.buckets.iter().any(full) {
@@ -303,6 +312,7 @@ fn awaiting(
                     until: h.until(),
                     unclear: h.unclear,
                     running: h.running(now),
+                    from_ledger: h.from_ledger,
                 },
             )
         })
@@ -858,11 +868,12 @@ impl AutoConsumeScheduler {
     /// `now` with `quotas` as polled and `locks` as in
     /// [`PlannerInput::active_locks`]: accounts awaiting their re-check (a
     /// poll, a lock that ends or the clock lifts them), whether their reset
-    /// may still be running, and providers cooling down. A view's cached plan
-    /// is reused only while it is the same, so its copy never shows a hold
-    /// that lifted. A new refusal, a spend or a new hold comes with a ledger
-    /// write, which bumps the grants revision anyway; a refusal ageing out
-    /// shows within the cache's 30 s. Cheap: no ledger read.
+    /// may still be running and is known from the ledger alone, and providers
+    /// cooling down. A view's cached plan is reused only while it is the
+    /// same, so its copy never shows a hold that lifted. A new refusal, a
+    /// spend or a new hold comes with a ledger write, which bumps the grants
+    /// revision anyway; a refusal ageing out shows within the cache's 30 s.
+    /// Cheap: no ledger read.
     pub fn hold_signature(
         &self,
         quotas: &[AccountQuota],
@@ -876,6 +887,7 @@ impl AutoConsumeScheduler {
                 account.hash(&mut h);
                 hold.unclear.hash(&mut h);
                 hold.running.hash(&mut h);
+                hold.from_ledger.hash(&mut h);
                 hold.until.timestamp().hash(&mut h);
             }
         }
@@ -890,8 +902,9 @@ impl AutoConsumeScheduler {
     /// call was still running never releases it. `pass_now`: the pass
     /// clock when called from a pass. A refused attempt changed nothing
     /// upstream: the hold from `before` the call is back, if there was one.
-    /// So it is after one that sent nothing. Announces the others ([`Self::resets`]), which never waits for a
-    /// listener. `before` is `None` when nothing was sent.
+    /// So it is after one that sent nothing. Announces the others
+    /// ([`Self::resets`]), which never waits for a listener. `before` is
+    /// `None` when nothing was sent.
     fn hold_after(
         &self,
         r: &RedemptionRecord,

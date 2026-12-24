@@ -89,15 +89,21 @@ pub struct RecheckHold {
     /// The reset may still be under way (then also `unclear`: there is no
     /// answer yet).
     pub running: bool,
+    /// Known from the ledger alone: this process did not see the reset end,
+    /// so one still `running` may as well have been cut off.
+    pub from_ledger: bool,
 }
 
-/// How the provider answered the last try on a grant left out of picks.
+/// How the last try on a grant left out of picks ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refusal {
     /// It turned the reset down.
     Rejected,
     /// It gave no clear answer: the reset may have gone through.
     Unclear,
+    /// It was never asked: the try could not be sent. Left out just like a
+    /// `Rejected` one; only what a plan says differs.
+    NotSent,
 }
 
 /// A hard lock on one (account, model) pair.

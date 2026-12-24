@@ -35,7 +35,7 @@
 use async_trait::async_trait;
 use parking_lot::Mutex;
 use pill_router_core::config::AccountConfig;
-use pill_router_core::grants::{BankedGrant, GrantRedeemer, RedeemOutcome};
+use pill_router_core::grants::{BankedGrant, GrantRedeemer, RedeemOutcome, not_sent_detail};
 use pill_router_core::netguard::{Destination, OutboundClient, Refusal, error_text};
 use pill_router_core::routing::OrgBoard;
 use pill_router_core::{
@@ -136,7 +136,7 @@ enum Reply {
 /// module docs).
 fn not_sent(why: impl std::fmt::Display) -> RedeemOutcome {
     RedeemOutcome::NotSent {
-        reason: format!("not sent: {why}"),
+        reason: not_sent_detail(why),
     }
 }
 
@@ -233,12 +233,10 @@ impl Creds {
 }
 
 fn cooldown_outcome(left: Duration) -> RedeemOutcome {
-    RedeemOutcome::NotSent {
-        reason: format!(
-            "redeem endpoint unavailable; cooling down for {}s",
-            left.as_secs()
-        ),
-    }
+    not_sent(format!(
+        "redeem endpoint unavailable; cooling down for {}s",
+        left.as_secs()
+    ))
 }
 
 pub struct AnthropicRedeemer {
