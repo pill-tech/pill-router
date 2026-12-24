@@ -62,31 +62,16 @@ pub fn create_private_dir(dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Write `bytes` to `path` with owner-only (0600) permissions, atomically.
+/// Write `bytes` to `path` with owner-only (0600) permissions, atomically,
+/// making its directory private too.
 pub fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         create_private_dir(parent)?;
     }
-    let tmp = path.with_extension("tmp-write");
-    {
-        use std::io::Write;
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut f = opts.open(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
-    }
-    std::fs::rename(&tmp, path)
+    pill_router_core::layout::write_private_file(path, bytes).map_err(|e| match e {
+        pill_router_core::CoreError::Io(e) => e,
+        e => std::io::Error::other(e),
+    })
 }
 
 #[cfg(test)]
@@ -124,5 +109,25 @@ mod tests {
                 & 0o777,
             0o700
         );
+        // Nothing else is left next to it.
+        assert_eq!(std::fs::read_dir(p.parent().unwrap()).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_beside_the_file_is_not_written_through() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let d = tempfile::tempdir().unwrap();
+        let other = d.path().join("other");
+        std::fs::write(&other, b"kept").unwrap();
+        let p = d.path().join("home/token.json");
+        create_private_dir(p.parent().unwrap()).unwrap();
+        symlink(&other, p.with_extension("tmp-write")).unwrap();
+        write_private_file(&p, b"new").unwrap();
+        assert_eq!(std::fs::read(&other).unwrap(), b"kept");
+        assert_eq!(std::fs::read(&p).unwrap(), b"new");
+        let meta = std::fs::symlink_metadata(&p).unwrap();
+        assert!(meta.is_file());
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
     }
 }
