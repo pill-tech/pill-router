@@ -30,6 +30,9 @@ pub struct McpServer {
     control: Arc<ControlPlane>,
 }
 
+/// Most messages one JSON-RPC batch may hold; a longer batch is refused whole.
+pub const MAX_BATCH: usize = 16;
+
 const INSTRUCTIONS: &str = "pill-router control plane. Start with quotas_summary for runway, \
 accounts_list for sign-in health, resets_plan for banked resets, and route_test to see how a model routes.";
 
@@ -161,6 +164,15 @@ async fn handle_post(
                         Value::Null,
                         INVALID_REQUEST,
                         "empty batch",
+                    ))
+                    .unwrap_or_default(),
+                )
+            } else if items.len() > MAX_BATCH {
+                Some(
+                    serde_json::to_value(RpcResponse::err(
+                        Value::Null,
+                        INVALID_REQUEST,
+                        format!("a batch may hold at most {MAX_BATCH} messages"),
                     ))
                     .unwrap_or_default(),
                 )

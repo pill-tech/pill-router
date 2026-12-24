@@ -283,6 +283,9 @@ CREATE INDEX idx_activity_events_kind_ts ON activity_events(kind, ts);
 CREATE INDEX idx_activity_events_account_ts ON activity_events(account_id, ts);
 "#,
     ),
+    // `lease_ledger` below is more than a study record: its `lease` rows also
+    // prove whose lease grant feedback is about after a restart
+    // (`Database::lease_on_record`), so keep it after the study ends.
     (
         7,
         r#"
@@ -440,7 +443,9 @@ pub(crate) const USAGE_STUDY_VERSION: i64 = 7;
 /// Undo [`USAGE_STUDY_VERSION`]: no other table references the two, so
 /// dropping them (and the version row) restores the earlier schema exactly;
 /// the next start re-creates them empty. Account health reads
-/// `lease_ledger`, so its evidence restarts empty too.
+/// `lease_ledger`, so its evidence restarts empty too, and its `lease` rows
+/// prove whose lease grant feedback is about, so feedback on leases from
+/// before a restart is refused, except `usage`.
 pub(crate) const USAGE_STUDY_DOWN: &str = r#"
 DROP TABLE IF EXISTS quota_history;
 DROP TABLE IF EXISTS lease_ledger;

@@ -680,3 +680,42 @@ async fn stdio_bridge_round_trips_against_a_live_server() {
     assert!(lines[1]["result"]["structuredContent"]["models"].is_array());
     assert_eq!(lines[2]["error"]["code"], -32700);
 }
+
+#[tokio::test]
+async fn a_batch_over_the_limit_is_refused_whole() {
+    let h = harness().await;
+    let enabled = || {
+        let cfg = h.services.config.current();
+        cfg.accounts
+            .iter()
+            .find(|a| a.id == "cc-1")
+            .unwrap()
+            .enabled
+    };
+    assert!(enabled());
+    // The first message would switch the account off.
+    let batch = |len: usize| {
+        let mut items = vec![json!({
+            "jsonrpc": "2.0", "id": 0, "method": "tools/call",
+            "params": {"name": "account_toggle",
+                       "arguments": {"account_id": "cc-1", "enabled": false}}
+        })];
+        items.extend((1..len).map(|id| json!({"jsonrpc": "2.0", "id": id, "method": "ping"})));
+        json_req("POST", "/mcp", Value::Array(items), &[])
+    };
+    let r = send(&h.app, batch(17)).await;
+    assert!(r.body.is_object(), "one answer, not a batch: {}", r.text);
+    assert_eq!(r.body["error"]["code"], -32600, "{}", r.text);
+    assert_eq!(r.body["id"], Value::Null);
+    assert!(enabled(), "a message of the refused batch ran");
+
+    let r = send(&h.app, batch(16)).await;
+    let answers = r.body.as_array().unwrap();
+    assert_eq!(answers.len(), 16);
+    assert!(
+        answers.iter().all(|a| a["result"].is_object()),
+        "{}",
+        r.text
+    );
+    assert!(!enabled(), "{}", r.text);
+}

@@ -12,8 +12,8 @@ use crate::usage_study::{
     INTERVAL_FUTURE_SKEW_SECS, LEASE_LEDGER_MAX_ROWS, LEDGER_FIELD_MAX, LEDGER_TEXT_MAX,
     LedgerKind, LedgerRow, MAX_SAMPLES_PER_POLL, NewLedgerEntry, QUOTA_HISTORY_COMPACT_AFTER_DAYS,
     QUOTA_HISTORY_HEARTBEAT_SECS, QUOTA_HISTORY_MAX_ROWS, QuotaHistoryRow, QuotaSample,
-    QuotaSource, ReportedUsage, SOURCE_ROUTER, USAGE_STUDY_RETENTION_DAYS, parse_ts_text,
-    sanitize_field, sanitize_text_known, truncate_chars, ts_text,
+    QuotaSource, ReportedUsage, SOURCE_GRANT, SOURCE_ROUTER, USAGE_STUDY_RETENTION_DAYS,
+    parse_ts_text, sanitize_field, sanitize_text_known, truncate_chars, ts_text,
 };
 
 /// What one compaction pass removed.
@@ -288,6 +288,38 @@ impl Database {
                 ],
             )?;
             Ok((n > 0).then(|| c.last_insert_rowid()))
+        })
+    }
+
+    /// Whether a grant lease named `lease_id` ([`crate::usage_study::lease_id`])
+    /// of `account_id` went out to `api_key_id` (exactly; `None` is the open
+    /// data plane) at or after `since`, on a token expiring after
+    /// `expires_after`.
+    pub fn lease_on_record(
+        &self,
+        account_id: &str,
+        lease_id: &str,
+        api_key_id: Option<&str>,
+        since: DateTime<Utc>,
+        expires_after: DateTime<Utc>,
+    ) -> CoreResult<bool> {
+        // Both times are fixed-width RFC 3339 UTC: they compare as text.
+        self.with(|c| {
+            c.query_row(
+                "SELECT EXISTS(
+                   SELECT 1 FROM lease_ledger
+                   WHERE account_id=?1 AND ts >= ?2 AND kind='lease' AND source=?3
+                     AND lease_id=?4 AND api_key_id IS ?5 AND expires_at > ?6)",
+                params![
+                    account_id,
+                    ts_text(since),
+                    SOURCE_GRANT,
+                    lease_id,
+                    api_key_id,
+                    ts_text(expires_after),
+                ],
+                |r| r.get(0),
+            )
         })
     }
 
@@ -574,7 +606,10 @@ impl Database {
     }
 
     /// Undo the usage study migration (drop both tables and their version
-    /// row). The next [`Database::open`] re-creates them empty.
+    /// row). The next [`Database::open`] re-creates them empty. The `lease`
+    /// rows also prove leases ([`Database::lease_on_record`]): without them,
+    /// feedback on a lease the running router did not hand out is refused,
+    /// except `usage`.
     pub fn revert_usage_study(&self) -> CoreResult<()> {
         self.with(|c| c.execute_batch(USAGE_STUDY_DOWN))
     }
@@ -698,6 +733,45 @@ mod tests {
         e.lease_id = Some(lease_id("tok"));
         e.model = Some("gemini-4-carbon".into());
         e
+    }
+
+    #[test]
+    fn a_lease_on_record_matches_token_account_key_and_expiry() {
+        let db = Database::open_in_memory().unwrap();
+        let at = t("2026-12-16T10:00:00Z");
+        let hour = Duration::hours(1);
+        let lease = |tok: &str, key: Option<&str>| {
+            let mut e = NewLedgerEntry::new(at, LedgerKind::Lease, SOURCE_GRANT, "ws-1");
+            e.lease_id = Some(lease_id(tok));
+            e.api_key_id = key.map(Into::into);
+            e.expires_at = Some(at + hour);
+            e
+        };
+        db.insert_ledger_entry(&lease("tok", Some("key_a")))
+            .unwrap();
+        db.insert_ledger_entry(&lease("tok-open", None)).unwrap();
+        // A report naming a token is no lease of it.
+        let mut reported = feedback(at, "usage", None);
+        reported.lease_id = Some(lease_id("reported"));
+        reported.expires_at = Some(at + hour);
+        db.insert_ledger_entry(&reported).unwrap();
+
+        let on = |acct: &str, tok: &str, key: Option<&str>, since, expires_after| {
+            db.lease_on_record(acct, &lease_id(tok), key, since, expires_after)
+                .unwrap()
+        };
+        assert!(on("ws-1", "tok", Some("key_a"), at, at));
+        assert!(on("ws-1", "tok-open", None, at, at));
+        // Another token, account or key, and no key against a key's lease.
+        assert!(!on("ws-1", "other", Some("key_a"), at, at));
+        assert!(!on("ws-2", "tok", Some("key_a"), at, at));
+        assert!(!on("ws-1", "tok", Some("key_b"), at, at));
+        assert!(!on("ws-1", "tok", None, at, at));
+        assert!(!on("ws-1", "tok-open", Some("key_a"), at, at));
+        assert!(!on("ws-1", "reported", None, at, at));
+        // Past its expiry, or leased before the period asked about.
+        assert!(!on("ws-1", "tok", Some("key_a"), at, at + hour));
+        assert!(!on("ws-1", "tok", Some("key_a"), at + hour, at));
     }
 
     #[test]
