@@ -85,13 +85,10 @@ fn key_error(key_id: &str, status: StatusCode, kind: &str, message: &str) -> Res
     r
 }
 
-/// The answer when an API key could not be looked up in the database.
-fn key_lookup_failed() -> Response {
-    json_error(
-        StatusCode::INTERNAL_SERVER_ERROR,
-        "api_error",
-        "key lookup failed",
-    )
+/// The answer when the database could not look up a presented API key or MCP
+/// token: it may well be valid, so never a 401.
+fn lookup_failed(message: &str) -> Response {
+    json_error(StatusCode::INTERNAL_SERVER_ERROR, "api_error", message)
 }
 
 /// Why an API key's own terms refuse a request ([`AuthState::check_key`]).
@@ -497,7 +494,7 @@ pub async fn api_gate(
                         "invalid API key",
                     );
                 }
-                Err(_) => return key_lookup_failed(),
+                Err(_) => return lookup_failed("key lookup failed"),
             };
             if let Err(refusal) = auth.check_key(&rec) {
                 return match refusal {
@@ -565,7 +562,7 @@ pub async fn mcp_gate(
                     let key = if cfg.auth.mcp_accept_api_keys {
                         match auth.db.verify_api_key(&token) {
                             Ok(key) => key,
-                            Err(_) => return key_lookup_failed(),
+                            Err(_) => return lookup_failed("key lookup failed"),
                         }
                     } else {
                         None
@@ -581,7 +578,7 @@ pub async fn mcp_gate(
                         Err(refusal) => return refusal.answer(&key.id),
                     }
                 }
-                Err(_) => return mcp_unauthorized("token lookup failed"),
+                Err(_) => return lookup_failed("token lookup failed"),
             }
         }
     };

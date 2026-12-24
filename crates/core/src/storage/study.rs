@@ -608,7 +608,8 @@ impl Database {
     /// Undo the usage study migration (drop both tables and their version
     /// row). The next [`Database::open`] re-creates them empty. The `lease`
     /// rows also prove leases ([`Database::lease_on_record`]): without them,
-    /// feedback on a lease the running router did not hand out is refused.
+    /// feedback on a lease the running router did not hand out is refused,
+    /// except `usage`.
     pub fn revert_usage_study(&self) -> CoreResult<()> {
         self.with(|c| c.execute_batch(USAGE_STUDY_DOWN))
     }

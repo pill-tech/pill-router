@@ -38,9 +38,10 @@
 //! token went out to, proves it, else the stored `lease` row does, so leases
 //! handed out before a restart (or an upgrade in place) keep reporting. A
 //! grant whose row could not be stored still goes out, with a warning: its
-//! reports act until a restart, and are refused after it. Without proof the answer is 403: nothing changes and no
-//! ledger row is written. `usage` needs no token; one naming a token the
-//! in-memory ledger knows must still come from a caller it was leased to.
+//! reports act until a restart, and all but `usage` are refused after it.
+//! Without proof the answer is 403: nothing changes and no ledger row is
+//! written. `usage` needs no token; one naming a token the in-memory ledger
+//! knows must still come from a caller it was leased to.
 //!
 //! Every lease also remembers a non-reversible, in-memory stamp of the
 //! Google account its token came from ([`CredentialStamp`]: the account's
@@ -2258,7 +2259,7 @@ async fn grant(
                     account = %acct.id,
                     api_key_id = caller.api_key_id.as_deref().unwrap_or("-"),
                     error = %err,
-                    "Antigravity grant: lease not stored; this caller's feedback on it will be refused after a restart"
+                    "Antigravity grant: lease not stored; this caller's reports on it, except `usage`, will be refused after a restart"
                 );
             }
         }

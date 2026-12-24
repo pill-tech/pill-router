@@ -454,6 +454,35 @@ async fn a_failed_key_lookup_is_500_on_mcp_and_the_data_plane() {
     assert_eq!(r.status, 200, "{}", r.text);
 }
 
+/// Only a token that was looked up and found wanting is refused as invalid.
+#[tokio::test]
+async fn a_failed_mcp_token_lookup_is_500_and_a_bad_token_401() {
+    let h = harness().await;
+    set_modes(&h, false, false, true);
+    let db = &h.services.db;
+    let (_, token) = db.create_mcp_token("t", McpScope::Admin, None).unwrap();
+    let past = chrono::Utc::now() - chrono::Duration::hours(1);
+    let (_, expired) = db
+        .create_mcp_token("old", McpScope::Admin, Some(past))
+        .unwrap();
+    for bad in ["prm-unknown", expired.expose()] {
+        let r = mcp(&h.app, "ping", json!({}), Some(bad)).await;
+        assert_eq!(r.status, 401, "{}", r.text);
+        assert_eq!(r.body["error"]["type"], "authentication_error");
+        assert_eq!(r.headers["www-authenticate"], "Bearer");
+    }
+    let r = mcp(&h.app, "ping", json!({}), Some(token.expose())).await;
+    assert_eq!(r.status, 200, "{}", r.text);
+
+    db.with(|c| c.execute_batch("DROP TABLE mcp_tokens"))
+        .unwrap();
+    let r = mcp(&h.app, "ping", json!({}), Some(token.expose())).await;
+    assert_eq!(r.status, 500, "{}", r.text);
+    assert_eq!(r.body["error"]["type"], "api_error");
+    assert!(r.headers.get("www-authenticate").is_none());
+    assert!(!r.text.contains(token.expose()), "{}", r.text);
+}
+
 /// Codex web search never gets a `429` from the router's own key gate (older
 /// gateways read it as a lock on the turn's model): a key over its RPM or
 /// monthly cap gets `503 overloaded_error` on `/v1/alpha/search`, while
