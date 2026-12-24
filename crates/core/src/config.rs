@@ -1545,6 +1545,22 @@ impl RouterConfig {
                     )));
                 }
             }
+            // A NaN, infinite or negative price makes recorded spend wrong, so
+            // the spend caps would not hold. `0` is a free or unpriced provider.
+            for (field, price) in [
+                ("input_per_mtok", p.pricing.input_per_mtok),
+                ("output_per_mtok", p.pricing.output_per_mtok),
+                ("cache_read_per_mtok", p.pricing.cache_read_per_mtok),
+                ("cache_write_per_mtok", p.pricing.cache_write_per_mtok),
+                ("per_image", p.pricing.per_image),
+            ] {
+                if !price.is_finite() || price < 0.0 {
+                    return Err(CoreError::Config(format!(
+                        "api provider `{}` pricing.{field} must be a finite number >= 0",
+                        p.id
+                    )));
+                }
+            }
             if p.weight == 0 {
                 return Err(CoreError::Config(format!(
                     "api provider `{}` weight must be > 0",
@@ -2368,6 +2384,101 @@ mod tests {
         assert!(!reloaded.reset_policy.auto_consume_enabled);
         let json = serde_json::to_string(&reloaded).unwrap();
         assert!(RouterConfig::parse(&json).is_ok());
+    }
+
+    const PRICE_FIELDS: [&str; 5] = [
+        "input_per_mtok",
+        "output_per_mtok",
+        "cache_read_per_mtok",
+        "cache_write_per_mtok",
+        "per_image",
+    ];
+
+    /// Two providers: `ok` has no prices, `priced` has `pricing`.
+    fn with_pricing(pricing: &str) -> CoreResult<RouterConfig> {
+        RouterConfig::parse(&format!(
+            r#"
+            [[api_providers]]
+            id = "ok"
+            dialect = "openai_chat"
+            base_url = "https://example.invalid/v1"
+
+            [[api_providers]]
+            id = "priced"
+            dialect = "openai_chat"
+            base_url = "https://example.invalid/v1"
+            {pricing}
+            "#
+        ))
+    }
+
+    #[test]
+    fn a_price_that_is_not_a_finite_number_from_zero_up_is_refused() {
+        for field in PRICE_FIELDS {
+            for bad in ["nan", "inf", "-inf", "-1.0"] {
+                let err = with_pricing(&format!("[api_providers.pricing]\n{field} = {bad}"))
+                    .expect_err(&format!("{field} = {bad}"))
+                    .to_string();
+                let want =
+                    format!("api provider `priced` pricing.{field} must be a finite number >= 0");
+                assert!(err.contains(&want), "{field} = {bad}: {err}");
+            }
+        }
+    }
+
+    #[test]
+    fn zero_and_unset_prices_load() {
+        for zero in ["0.0", "-0.0"] {
+            for field in PRICE_FIELDS {
+                let cfg = with_pricing(&format!("[api_providers.pricing]\n{field} = {zero}"));
+                assert!(cfg.is_ok(), "{field} = {zero}: {cfg:?}");
+            }
+        }
+        for unset in ["", "[api_providers.pricing]"] {
+            let cfg = with_pricing(unset).unwrap();
+            assert_eq!(cfg.api_providers[1].pricing, Pricing::default());
+        }
+        let example = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../pill-router.example.toml"
+        ));
+        let cfg = RouterConfig::parse(example).unwrap();
+        assert!(
+            cfg.api_providers
+                .iter()
+                .any(|p| p.pricing.input_per_mtok > 0.0)
+        );
+    }
+
+    #[test]
+    fn an_update_to_a_bad_price_changes_neither_the_live_config_nor_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c.toml");
+        let store = ConfigStore::new(sample(), Some(path.clone())).unwrap();
+        store
+            .update(|c| {
+                c.api_providers[0].pricing.input_per_mtok = 3.0;
+                Ok(())
+            })
+            .unwrap();
+        let (live, file) = (store.current(), std::fs::read_to_string(&path).unwrap());
+        let revision = store.revision();
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0] {
+            let err = store
+                .update(|c| {
+                    c.api_providers[0].pricing.input_per_mtok = bad;
+                    Ok(())
+                })
+                .expect_err(&format!("{bad}"))
+                .to_string();
+            assert!(
+                err.contains("api provider `api-a` pricing.input_per_mtok"),
+                "{bad}: {err}"
+            );
+            assert_eq!(store.current(), live, "{bad}");
+            assert_eq!(store.revision(), revision, "{bad}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), file, "{bad}");
+        }
     }
 
     #[test]
