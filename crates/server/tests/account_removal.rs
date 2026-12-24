@@ -207,6 +207,17 @@ async fn a_removal_deletes_the_home_only_in_its_turn() {
     assert!(!home(&h).exists());
 }
 
+/// A client still connected to the old process of a hot swap may ask it.
+#[tokio::test]
+async fn a_removal_asked_of_a_process_that_handed_over_deletes_the_home_too() {
+    let h = harness().await;
+    write_token_file(&h);
+    h.services.config.set_handed_over(true);
+    remove(&h).await;
+    assert!(h.services.db.get_account(ID).unwrap().is_none());
+    assert!(!home(&h).exists());
+}
+
 // ------------------------------------------------------ the home stays deleted
 
 /// A project lookup and a token renewal that end after the removal.

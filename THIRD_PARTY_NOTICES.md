@@ -524,7 +524,7 @@ limitations under the License.
 
 ## Rust crates
 
-The 233 crates the release binaries are built from, for Linux and macOS together. A few are used on one system only, or only while compiling.
+The 234 crates the release binaries are built from, for Linux and macOS together. A few are used on one system only, or only while compiling.
 
 | Crate | Version | License | Source |
 | --- | --- | --- | --- |
@@ -685,6 +685,7 @@ The 233 crates the release binaries are built from, for Linux and macOS together
 | serde | 1.0.229 | MIT OR Apache-2.0 | <https://github.com/serde-rs/serde> |
 | serde_core | 1.0.229 | MIT OR Apache-2.0 | <https://github.com/serde-rs/serde> |
 | serde_derive | 1.0.229 | MIT OR Apache-2.0 | <https://github.com/serde-rs/serde> |
+| serde_ignored | 0.1.14 | MIT OR Apache-2.0 | <https://github.com/dtolnay/serde-ignored> |
 | serde_json | 1.0.154 | MIT OR Apache-2.0 | <https://github.com/serde-rs/json> |
 | serde_path_to_error | 0.1.20 | MIT OR Apache-2.0 | <https://github.com/dtolnay/path-to-error> |
 | serde_spanned | 0.6.9 | MIT OR Apache-2.0 | <https://github.com/toml-rs/toml> |

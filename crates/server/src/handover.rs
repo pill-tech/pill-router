@@ -22,6 +22,12 @@
 //!    its PID and address, says `READY=1` to systemd and `serving` to the
 //!    old process, which drains its in-flight requests and exits.
 //!
+//! The old process follows the config file until it exits: whoever is still
+//! connected to it is held to the rules saved since, and a setting it saves
+//! undoes none of them. Where its version cannot read the file, it saves
+//! nothing and refuses `/api/*`, `/mcp` and `/acp*`
+//! ([`pill_router_core::ConfigStore::follow_after_handover`]).
+//!
 //! Before `commit` the new process exits on `abort`, a closed channel or
 //! `SIGTERM`, having accepted nothing and recorded nothing; the old one
 //! takes its lock back, rewrites its files, restarts its background work

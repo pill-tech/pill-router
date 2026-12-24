@@ -405,7 +405,9 @@ impl AuthState {
         // The write may first wait for another process, so what can change
         // meanwhile (the portal's mode, the time) is read once it is its turn.
         let stored = self.db.set_portal_password_by(hash, || {
-            if self.config.current().auth.portal == PortalAuthMode::None {
+            // After a hot swap the other process may have changed the mode.
+            let known = self.config.follow_after_handover().is_ok();
+            if known && self.config.current().auth.portal == PortalAuthMode::None {
                 return PortalPasswordBy::Anyone;
             }
             match &session {
@@ -1353,6 +1355,8 @@ mod tests {
     #[test]
     fn sign_in_turned_on_while_a_password_change_waits_asks_for_a_session() {
         let p = two_processes();
+        // Reads the signing key, so the change waits at the password write.
+        p.s.issue_session().unwrap();
         let changed = p.change_password("", |_| ask_for_a_password(&p.s));
         assert_eq!(changed, PasswordChange::SignInRequired);
         p.assert_nothing_stored();
@@ -1367,6 +1371,23 @@ mod tests {
                 signed_in: true
             }
         );
+    }
+
+    /// The same after a hot swap, with the change made by the new process.
+    #[test]
+    fn a_handed_over_process_reads_the_portals_mode_from_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c.toml");
+        for changed in ["portal = \"password\"", "portal = \"unheard-of\""] {
+            std::fs::write(&path, "[auth]\nportal = \"none\"\n").unwrap();
+            let mut s = state();
+            s.config = ConfigStore::load(&path).unwrap();
+            s.config.set_handed_over(true);
+            std::fs::write(&path, format!("[auth]\n{changed}\n")).unwrap();
+            let got = s.change_portal_password(&HeaderMap::new(), "h").unwrap();
+            assert_eq!(got, PasswordChange::SignInRequired, "{changed}");
+            assert_eq!(s.db.portal_password_hash().unwrap(), None);
+        }
     }
 
     #[test]

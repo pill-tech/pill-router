@@ -67,7 +67,29 @@ pub struct HomeWork(Option<Home>);
 
 impl HomeWork {
     pub fn new(config: &ConfigStore, db: &Database, data_dir: &Path, account_id: &str) -> Self {
-        *IN_USE.lock().entry(key(data_dir, account_id)).or_default() += 1;
+        Self::begin(config, db, data_dir, account_id, false)
+    }
+
+    /// [`HomeWork::new`] for the removal of the account itself. After a hot
+    /// swap only this has the old process delete a home; until it is over, so
+    /// does all other work there.
+    pub fn removal(config: &ConfigStore, db: &Database, data_dir: &Path, account_id: &str) -> Self {
+        Self::begin(config, db, data_dir, account_id, true)
+    }
+
+    fn begin(
+        config: &ConfigStore,
+        db: &Database,
+        data_dir: &Path,
+        account_id: &str,
+        removal: bool,
+    ) -> Self {
+        {
+            let mut in_use = IN_USE.lock();
+            let works = in_use.entry(key(data_dir, account_id)).or_default();
+            works.count += 1;
+            works.removal |= removal;
+        }
         Self(Some(Home {
             config: config.clone(),
             db: db.clone(),
@@ -103,9 +125,17 @@ impl Drop for HomeWork {
     }
 }
 
-type InUse = Mutex<HashMap<(PathBuf, String), usize>>;
+type InUse = Mutex<HashMap<(PathBuf, String), Works>>;
 
-/// How many [`HomeWork`]s an account has, cleanup included.
+/// The [`HomeWork`]s of an account, cleanup included.
+#[derive(Default)]
+struct Works {
+    count: usize,
+    /// One of them was the account's removal.
+    removal: bool,
+}
+
+/// The accounts with any.
 static IN_USE: LazyLock<InUse> = LazyLock::new(InUse::default);
 
 fn key(data_dir: &Path, account_id: &str) -> (PathBuf, String) {
@@ -131,6 +161,16 @@ struct Home {
 
 impl Home {
     fn removed(&self) -> bool {
+        // After a hot swap the homes are the new process's: a sign-in there
+        // may use this one again before the config or storage says so. Only a
+        // removal asked of this process is still its own to finish.
+        if self.config.handed_over() {
+            let in_use = IN_USE.lock();
+            let works = in_use.get(&key(&self.data_dir, &self.account_id));
+            if !works.is_some_and(|w| w.removal) {
+                return false;
+            }
+        }
         if configured(&self.config, &self.account_id) {
             return false;
         }
@@ -168,8 +208,8 @@ impl Drop for Home {
         // Only now may a new account get the id.
         let mut in_use = IN_USE.lock();
         if let Entry::Occupied(mut n) = in_use.entry(key(&self.data_dir, &self.account_id)) {
-            *n.get_mut() -= 1;
-            if *n.get() == 0 {
+            n.get_mut().count -= 1;
+            if n.get().count == 0 {
                 n.remove();
             }
         }
@@ -264,6 +304,31 @@ mod tests {
         db.delete_account("unless-1").unwrap();
         drop(work());
         assert!(!home.exists());
+    }
+
+    /// A sign-in in the new process may use the home again already, but for a
+    /// removal asked of this one nobody else deletes it.
+    #[test]
+    fn a_process_that_handed_over_deletes_a_home_only_for_its_own_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let (config, db) = (config(), Database::open_in_memory().unwrap());
+        let home = account_home(dir.path(), SubscriptionProvider::Codex, "unless-1");
+        std::fs::create_dir_all(&home).unwrap();
+        config.set_handed_over(true);
+        remove(&config);
+        drop(HomeWork::new(&config, &db, dir.path(), "unless-1"));
+        assert!(home.exists());
+        // Work that outlives the removal may have written the home again.
+        let late = HomeWork::new(&config, &db, dir.path(), "unless-1");
+        drop(HomeWork::removal(&config, &db, dir.path(), "unless-1"));
+        assert!(!home.exists());
+        std::fs::create_dir_all(&home).unwrap();
+        drop(late);
+        assert!(!home.exists());
+        // Over: the next work is late work again.
+        std::fs::create_dir_all(&home).unwrap();
+        drop(HomeWork::new(&config, &db, dir.path(), "unless-1"));
+        assert!(home.exists());
     }
 
     /// Added again while the cleanup waits for its turn.

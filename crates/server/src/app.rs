@@ -907,6 +907,9 @@ impl Prepared {
             data_dir,
             drain,
         } = self;
+        // Until the process exits, also while it only drains: a client still
+        // connected to it is held to the rules as they are by then.
+        spawn_config_watcher(config.clone(), Duration::from_secs(2));
         let background = Background::start(&services, &config);
         // A plan change lifts the account's learned model exclusions.
         spawn_plan_change_watch(&config, services.pool.clone());
@@ -1122,6 +1125,20 @@ impl Running {
         self.services.db.finish_exit_writes();
         drop(self.files);
         Ok(())
+    }
+
+    /// The new process is the router now, or (`false`) no longer.
+    #[cfg(unix)]
+    fn set_handed_over(&self, handed_over: bool) {
+        // The new process saves settings from here on.
+        self.config.set_handed_over(handed_over);
+        // Every response closes its connection, so clients reconnect (to the
+        // new process) between requests, never mid-one.
+        self.front.set_phase(if handed_over {
+            ConnPhase::Draining
+        } else {
+            ConnPhase::Open
+        });
     }
 
     /// The last steps before the exit, once the harnesses are stopped: the
@@ -1407,9 +1424,7 @@ impl crate::handover::Handover for SwapHooks<'_> {
             }
             tracing::warn!(new_pid, error = %e, "upgrade: the notify socket did not confirm the new main process; going on (not a systemd service)");
         }
-        // From here on every response closes its connection, so clients
-        // reconnect (to the new process) between requests, never mid-one.
-        self.running.front.set_phase(ConnPhase::Draining);
+        self.running.set_handed_over(true);
         Ok(())
     }
 
@@ -1418,7 +1433,7 @@ impl crate::handover::Handover for SwapHooks<'_> {
         crate::handover::relock(&r.services.db).await;
         r.files.rewrite();
         if committed {
-            r.front.set_phase(ConnPhase::Open);
+            r.set_handed_over(false);
         }
         if !stopping {
             // Accept again before taking the main PID back: that waits on
@@ -1447,8 +1462,6 @@ struct Background {
     stop: watch::Sender<bool>,
     /// Stop between passes.
     tasks: Vec<tokio::task::JoinHandle<()>>,
-    /// Safe to cut off at once.
-    abort: Vec<tokio::task::JoinHandle<()>>,
 }
 
 impl Background {
@@ -1491,19 +1504,13 @@ impl Background {
         tasks.push(services.control.health.clone().spawn(stop_rx.clone()));
         tasks.push(spawn_maintenance(services, config, stop_rx.clone()));
         tasks.push(spawn_affinity_flusher(services, stop_rx));
-        let abort = spawn_config_watcher(config.clone(), Duration::from_secs(2))
-            .into_iter()
-            .collect();
-        Background { stop, tasks, abort }
+        Background { stop, tasks }
     }
 
     /// Stop, cutting off a pass still going after [`BACKGROUND_STOP_GRACE`],
     /// or at `by` when that is sooner.
     async fn stop(self, by: tokio::time::Instant) {
         let _ = self.stop.send(true);
-        for t in self.abort {
-            t.abort();
-        }
         let deadline = by.min(tokio::time::Instant::now() + BACKGROUND_STOP_GRACE);
         for mut t in self.tasks {
             if tokio::time::timeout_at(deadline, &mut t).await.is_err() {

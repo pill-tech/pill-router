@@ -493,7 +493,7 @@ impl ControlPlane {
         }
         // Before the account leaves the config: its id is not given to a new
         // account until its home is gone.
-        let home = HomeWork::new(&self.config, &self.db, &self.data_dir, &id);
+        let home = HomeWork::removal(&self.config, &self.db, &self.data_dir, &id);
         let mut existed = false;
         self.config.update(|c| {
             let before = c.accounts.len();
