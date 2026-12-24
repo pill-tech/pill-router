@@ -416,6 +416,44 @@ async fn api_key_limits_hold_on_mcp_and_are_shared_with_the_data_plane() {
     }
 }
 
+/// An API key that cannot be looked up is no wrong key: `/mcp` answers as the
+/// data plane does.
+#[tokio::test]
+async fn a_failed_key_lookup_is_500_on_mcp_and_the_data_plane() {
+    let h = harness().await;
+    set_modes(&h, true, false, true);
+    let db = &h.services.db;
+    let (_, key) = db
+        .create_api_key(&NewApiKey {
+            name: "k".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let (_, token) = db.create_mcp_token("t", McpScope::ReadOnly, None).unwrap();
+    db.with(|c| c.execute_batch("DROP TABLE api_keys")).unwrap();
+    // Keys not accepted on `/mcp`: none is looked up.
+    let r = mcp(&h.app, "ping", json!({}), Some(key.expose())).await;
+    assert_eq!(r.status, 401, "{}", r.text);
+    h.services
+        .config
+        .update(|c| {
+            c.auth.mcp_accept_api_keys = true;
+            Ok(())
+        })
+        .unwrap();
+    for r in [
+        mcp(&h.app, "ping", json!({}), Some(key.expose())).await,
+        send(&h.app, get("/v1/models", &[("x-api-key", key.expose())])).await,
+    ] {
+        assert_eq!(r.status, 500, "{}", r.text);
+        assert_eq!(r.body["error"]["type"], "api_error");
+        assert!(!r.text.contains(key.expose()), "{}", r.text);
+    }
+    // MCP tokens do not depend on it.
+    let r = mcp(&h.app, "ping", json!({}), Some(token.expose())).await;
+    assert_eq!(r.status, 200, "{}", r.text);
+}
+
 /// Codex web search never gets a `429` from the router's own key gate (older
 /// gateways read it as a lock on the turn's model): a key over its RPM or
 /// monthly cap gets `503 overloaded_error` on `/v1/alpha/search`, while

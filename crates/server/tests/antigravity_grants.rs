@@ -4837,6 +4837,154 @@ async fn every_lessee_of_a_shared_token_may_report_on_it() {
     assert_eq!(r.body["locked"], true, "{}", r.text);
 }
 
+/// Lease rows that cannot be stored cost no grant and, while the router runs,
+/// no caller its reports.
+#[tokio::test]
+async fn unstored_leases_still_prove_every_callers_reports() {
+    let (cap, _guard) = LogCapture::start();
+    let h = harness(&["ag-a"]).await;
+    h.store_valid("ag-a");
+    api_keys_on(&h);
+    let k1 = api_key(&h, "k1", &[], None);
+    let k2 = api_key(&h, "k2", &[], None);
+    let k3 = api_key(&h, "k3", &[], None);
+    h.s.db
+        .with(|c| {
+            c.execute_batch(
+                "CREATE TRIGGER no_leases BEFORE INSERT ON lease_ledger WHEN NEW.kind='lease'
+                 BEGIN SELECT RAISE(ABORT, 'no room'); END",
+            )
+        })
+        .unwrap();
+    let mut token = String::new();
+    for key in [&k1, &k2] {
+        let r = post_as(&h, GRANT, json!({"model": MODEL}), key).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+        token = r.body["access_token"].as_str().unwrap().to_string();
+    }
+    assert!(ledger(&h, "ag-a").is_empty(), "no lease row");
+    let lines = cap.lines("lease not stored");
+    assert_eq!(lines.len(), 2, "{lines:#?}");
+    for l in &lines {
+        assert!(l.contains(" WARN "), "{l}");
+        assert!(l.contains("refused after a restart"), "{l}");
+        assert!(!l.contains(&token) && !l.contains(&lease_id(&token)), "{l}");
+    }
+
+    let report = |outcome: &str| {
+        json!({"account_id": "ag-a", "outcome": outcome, "access_token": token,
+               "retry_after_secs": 300, "usage": {"input": 1}})
+    };
+    for outcome in ["rate_limited", "usage"] {
+        let r = post_as(&h, FEEDBACK, report(outcome), &k3).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{outcome}: {}", r.text);
+        assert_eq!(r.body["error"]["type"], "permission_error", "{outcome}");
+    }
+    assert_untouched(&h, "ag-a");
+    for (name, key) in [("first", &k1), ("last", &k2)] {
+        let r = post_as(&h, FEEDBACK, report("usage"), key).await;
+        assert_eq!(r.status, StatusCode::OK, "{name}: {}", r.text);
+        assert_eq!(r.body["locked"], false, "{name}: {}", r.text);
+        let r = post_as(&h, FEEDBACK, report("rate_limited"), key).await;
+        assert_eq!(r.status, StatusCode::OK, "{name}: {}", r.text);
+        assert_eq!(r.body["locked"], true, "{name}: {}", r.text);
+        h.s.pool.locks().clear(&account_key("ag-a"));
+    }
+    let known: Vec<_> = ledger(&h, "ag-a")
+        .into_iter()
+        .filter(|r| r.entry.kind == LedgerKind::Feedback)
+        .map(|r| r.entry.lease_known)
+        .collect();
+    assert_eq!(known, [Some(true); 4]);
+    assert!(!cap.text().contains(&token), "token logged");
+
+    // The proof was in memory only: a restart ends it.
+    let restarted = build_router(&h.s);
+    let req = json_req(
+        "POST",
+        FEEDBACK,
+        report("rate_limited"),
+        &[("authorization", &k1)],
+    );
+    let r = send(&restarted, req).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text);
+    assert_untouched(&h, "ag-a");
+}
+
+#[tokio::test]
+async fn a_shared_tokens_reports_follow_each_lease_own_sign_in() {
+    let h = harness(&["ag-a", "ag-b"]).await;
+    h.store_valid("ag-b");
+    api_keys_on(&h);
+    let k1 = api_key(&h, "k1", &[], None);
+    let k2 = api_key(&h, "k2", &[], None);
+    h.s.db
+        .set_account_meta("ag-a", META_PROJECT_ID, "proj-123")
+        .unwrap();
+    // One token, leased while the account held one Google account, then
+    // another.
+    for (key, identity) in [(&k1, "x@example.com"), (&k2, "y@example.com")] {
+        store_identity(&h, "ag-a", "access-shared", "refresh-s", Some(identity));
+        let body = json!({"model": MODEL, "exclude_accounts": ["ag-b"]});
+        let r = post_as(&h, GRANT, body, key).await;
+        assert_eq!(r.body["access_token"], "access-shared", "{}", r.text);
+    }
+    let report = json!({"account_id": "ag-a", "outcome": "rate_limited",
+                        "access_token": "access-shared"});
+    for (key, locked) in [(&k1, false), (&k2, true)] {
+        let r = post_as(&h, FEEDBACK, report.clone(), key).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+        assert_eq!(r.body["locked"], locked, "{}", r.text);
+    }
+}
+
+#[tokio::test]
+async fn a_failed_lease_lookup_is_500_and_changes_nothing() {
+    let (cap, _guard) = LogCapture::start();
+    let h = harness(&["ag-a"]).await;
+    h.store_valid("ag-a");
+    let leased = lease_ag_a(&h).await;
+    h.s.db
+        .with(|c| c.execute_batch("DROP TABLE lease_ledger"))
+        .unwrap();
+    // Caller text where the account belongs, holding the token itself.
+    let token = "ya29.unknown-token-0123456789";
+    let account = format!("ag-x\nforged=1 {token}");
+    for account in ["ag-a", account.as_str()] {
+        for outcome in ACTING {
+            let body = json!({"account_id": account, "outcome": outcome, "model": MODEL,
+                              "session": "thr-1", "access_token": token});
+            let r = h.feedback_as_is(body).await;
+            assert_eq!(
+                r.status,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "{outcome}: {}",
+                r.text
+            );
+            assert_eq!(r.body["error"]["type"], "api_error", "{outcome}");
+        }
+    }
+    assert_untouched(&h, "ag-a");
+    assert!(h.mock.posts().is_empty(), "a token was renewed");
+    // One line per account, its text scrubbed and on one line.
+    let lines = cap.lines("could not read the lease ledger");
+    assert_eq!(lines.len(), 2, "{lines:#?}");
+    let all = cap.text();
+    assert!(!all.contains(token), "token logged:\n{all}");
+    assert!(
+        !all.lines().any(|l| l.starts_with("forged=1")),
+        "forged line:\n{all}"
+    );
+
+    // A lease still in memory needs no lookup, nor does `usage`.
+    let r = h
+        .feedback_as_is(json!({"account_id": "ag-a", "outcome": "usage", "access_token": token}))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let r = quota_exhausted_on(&h, &leased).await;
+    assert_eq!(r.body["locked"], true, "{}", r.text);
+}
+
 /// Store `id`'s credential for Google account `identity` (`account_ref`),
 /// valid for an hour.
 fn store_identity(h: &H, id: &str, access: &str, refresh: &str, identity: Option<&str>) {

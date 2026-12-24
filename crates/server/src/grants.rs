@@ -34,10 +34,11 @@
 //! it acts only with proof that this caller leased this account: the report
 //! names an `access_token` leased to the caller (its API key, or none while
 //! the data plane is open) for that account, still valid or expired within
-//! `LEASE_GRACE_SECS`. The in-memory ledger proves it, else the stored
-//! `lease` row does, so leases handed out before a restart (or an upgrade in
-//! place), or whose token has since been leased to another caller as well,
-//! keep reporting. Without proof the answer is 403: nothing changes and no
+//! `LEASE_GRACE_SECS`. The in-memory ledger, which knows every caller a
+//! token went out to, proves it, else the stored `lease` row does, so leases
+//! handed out before a restart (or an upgrade in place) keep reporting. A
+//! grant whose row could not be stored still goes out, with a warning: its
+//! reports act until a restart, and are refused after it. Without proof the answer is 403: nothing changes and no
 //! ledger row is written. `usage` needs no token; one naming a token the
 //! in-memory ledger knows must still come from a caller it was leased to.
 //!
@@ -137,7 +138,8 @@ pub const GRANT_REFRESH_SKEW_SECS: i64 = 900;
 const RENEW_HEADROOM_SECS: i64 = 120;
 /// Longest `model`, `session`, `account_id` or excluded account id accepted.
 pub const MAX_FIELD_BYTES: usize = 256;
-/// Most leases the ledger remembers (oldest expiry evicted first).
+/// Most leases the ledger remembers, over all tokens and callers (oldest
+/// expiry evicted first).
 pub const LEASE_LEDGER_CAP: usize = 4096;
 /// A lease is remembered this long past its token's expiry (late feedback).
 const LEASE_GRACE_SECS: i64 = 600;
@@ -205,6 +207,13 @@ pub struct LeaseRecord {
     pub credential: CredentialStamp,
 }
 
+impl LeaseRecord {
+    /// Whether this is a lease of `account_id` to `api_key_id`.
+    fn is_of(&self, account_id: &str, api_key_id: Option<&str>) -> bool {
+        self.account_id == account_id && self.api_key_id.as_deref() == api_key_id
+    }
+}
+
 /// A non-reversible, in-memory fingerprint of the Google account a lease
 /// was issued from: its sign-in identity (`account_ref`, the OIDC email,
 /// else `sub`, which sign-in also uses to tell a re-sign-in of the same
@@ -236,13 +245,27 @@ impl std::fmt::Debug for CredentialStamp {
     }
 }
 
-/// Bounded in-memory map `sha256(access_token) -> lease`. Plaintext tokens
-/// are never stored. Expired leases (past a grace period) are pruned lazily;
-/// at capacity the lease expiring first is evicted.
+/// Bounded in-memory map `sha256(access_token) -> leases`, one per caller
+/// (account and API key) the token went out to. Plaintext tokens are never
+/// stored. Expired leases (past a grace period) are pruned lazily; at
+/// capacity, counted over all leases, the one expiring first is evicted.
 #[derive(Debug)]
 pub struct LeaseLedger {
     cap: usize,
-    leases: HashMap<[u8; 32], LeaseRecord>,
+    /// Never holds an empty list.
+    leases: HashMap<[u8; 32], Vec<LeaseRecord>>,
+}
+
+/// What [`LeaseLedger::lookup`] knows of a token.
+#[derive(Debug, Clone, PartialEq)]
+pub enum LeaseMatch {
+    /// Leased to the caller asking, for the account it names.
+    Held(LeaseRecord),
+    /// Known only as leased to other callers or for other accounts, with the
+    /// stamp of the credential it came from.
+    Others(CredentialStamp),
+    /// Not known here.
+    Unknown,
 }
 
 impl LeaseLedger {
@@ -264,34 +287,76 @@ impl LeaseLedger {
 
     fn prune(&mut self, now: DateTime<Utc>) {
         let grace = Duration::seconds(LEASE_GRACE_SECS);
-        self.leases.retain(|_, r| r.expires_at + grace > now);
+        self.leases.retain(|_, held| {
+            held.retain(|r| r.expires_at + grace > now);
+            !held.is_empty()
+        });
     }
 
-    /// Remember that `token` was leased as `lease`.
+    /// Forget the lease expiring first.
+    fn evict(&mut self) {
+        let first = self
+            .leases
+            .iter()
+            .flat_map(|(k, held)| {
+                held.iter()
+                    .enumerate()
+                    .map(move |(i, r)| (r.expires_at, *k, i))
+            })
+            .min();
+        if let Some((_, key, i)) = first
+            && let Some(held) = self.leases.get_mut(&key)
+        {
+            held.swap_remove(i);
+            if held.is_empty() {
+                self.leases.remove(&key);
+            }
+        }
+    }
+
+    /// Remember that `token` was leased as `lease`, next to its leases to
+    /// other callers; the same caller's earlier lease of it is replaced.
     pub fn record(&mut self, token: &str, lease: LeaseRecord, now: DateTime<Utc>) {
         self.prune(now);
         let key = Self::digest(token);
-        if !self.leases.contains_key(&key)
-            && self.leases.len() >= self.cap
-            && let Some(oldest) = self
-                .leases
-                .iter()
-                .min_by_key(|(_, r)| r.expires_at)
-                .map(|(k, _)| *k)
-        {
-            self.leases.remove(&oldest);
+        if let Some(own) = self.leases.get_mut(&key).and_then(|held| {
+            held.iter_mut()
+                .find(|r| r.is_of(&lease.account_id, lease.api_key_id.as_deref()))
+        }) {
+            *own = lease;
+            return;
         }
-        self.leases.insert(key, lease);
+        if self.len() >= self.cap {
+            self.evict();
+        }
+        self.leases.entry(key).or_default().push(lease);
     }
 
-    /// The live lease of `token`, if it was issued here.
-    pub fn lookup(&mut self, token: &str, now: DateTime<Utc>) -> Option<LeaseRecord> {
+    /// The live lease of `token` on `account_id` to `api_key_id`, or whether
+    /// it is known as leased otherwise.
+    pub fn lookup(
+        &mut self,
+        token: &str,
+        account_id: &str,
+        api_key_id: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> LeaseMatch {
         self.prune(now);
-        self.leases.get(&Self::digest(token)).cloned()
+        let Some(held) = self.leases.get(&Self::digest(token)) else {
+            return LeaseMatch::Unknown;
+        };
+        match held.iter().find(|r| r.is_of(account_id, api_key_id)) {
+            Some(own) => LeaseMatch::Held(own.clone()),
+            // Any of them would do: a token comes from one sign-in.
+            None => held
+                .last()
+                .map_or(LeaseMatch::Unknown, |r| LeaseMatch::Others(r.credential)),
+        }
     }
 
+    /// Leases remembered, over all tokens.
     pub fn len(&self) -> usize {
-        self.leases.len()
+        self.leases.values().map(Vec::len).sum()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -361,6 +426,8 @@ enum LogLine {
     Rejected(u16),
     /// `repeated feedback report_id ignored`.
     RepeatedReport,
+    /// `feedback: could not read the lease ledger`.
+    LeaseLookup,
 }
 
 /// (API key id, account, line) of a feedback log window.
@@ -468,6 +535,12 @@ fn admit_feedback_line(
                 api_key_id,
                 suppressed = n,
                 "repeated feedback report_ids suppressed"
+            ),
+            LogLine::LeaseLookup => tracing::warn!(
+                account,
+                api_key_id,
+                suppressed = n,
+                "failed lease ledger reads suppressed"
             ),
         }
     }
@@ -2178,7 +2251,16 @@ async fn grant(
             e.node = node.clone();
             e.expires_at = Some(expires_at);
             e.api_key_id = caller.api_key_id.clone();
-            ledger_write(&s, &e);
+            // The row also proves the lease after a restart; the grant goes
+            // out without it all the same.
+            if let Err(err) = s.db.insert_ledger_entry(&e) {
+                tracing::warn!(
+                    account = %acct.id,
+                    api_key_id = caller.api_key_id.as_deref().unwrap_or("-"),
+                    error = %err,
+                    "Antigravity grant: lease not stored; this caller's feedback on it will be refused after a restart"
+                );
+            }
         }
         let meta = token_file_meta(&s, &acct.id);
         let mut out = Map::new();
@@ -2685,26 +2767,42 @@ async fn feedback_answer(
     // account, and only such feedback may change anything.
     let access_token = non_empty(req.access_token);
     let now = s.pool.now();
-    let lease = access_token
-        .as_deref()
-        .and_then(|t| s.leases.lock().lookup(t, now));
-    let mut proven = lease
-        .as_ref()
-        .is_some_and(|l| l.account_id == account_id && l.api_key_id == caller.api_key_id);
-    // The in-memory ledger starts empty and keeps a token's last lessee
-    // only: the stored one also knows the leases from before a restart and
-    // every lessee of a shared token. A `usage` report on a token unknown
-    // here (pruned after expiry, or a restart) needs no proof: it changes
-    // nothing, so it is kept under the account and the reporting key.
+    let key_id = caller.api_key_id.as_deref();
+    let known = access_token.as_deref().map_or(LeaseMatch::Unknown, |t| {
+        s.leases.lock().lookup(t, &account_id, key_id, now)
+    });
+    let mut proven = matches!(known, LeaseMatch::Held(_));
+    let others_only = matches!(known, LeaseMatch::Others(_));
+    // The in-memory ledger starts empty and is bounded: the stored one also
+    // knows the leases from before a restart and the evicted ones. A `usage`
+    // report on a token unknown here (pruned after expiry, or a restart)
+    // needs no proof: it changes nothing, so it is kept under the account
+    // and the reporting key.
     if !proven
-        && (lease.is_some() || !record_only)
+        && (others_only || !record_only)
         && let Some(token) = access_token.as_deref()
     {
-        let key_id = caller.api_key_id.as_deref();
         proven = match lease_on_record(&s, &account_id, token, key_id, now) {
             Ok(found) => found,
             Err(e) => {
-                tracing::warn!(account = %account_id, error = %e, "feedback: could not read the lease ledger");
+                // The account is only what the caller sent: scrubbed.
+                let account = log_text(&account_id, Some(token), LEDGER_FIELD_MAX);
+                let key = (
+                    caller.api_key_id.clone(),
+                    account
+                        .clone()
+                        .map_or(LogAccount::Unknown, LogAccount::Named),
+                    LogLine::LeaseLookup,
+                );
+                if let Some((_, suppressed)) = admit_feedback_line(&s.feedback_log, key, now) {
+                    tracing::warn!(
+                        account = account.as_deref().unwrap_or("-"),
+                        api_key_id = key_id.unwrap_or("-"),
+                        error = %e,
+                        suppressed,
+                        "feedback: could not read the lease ledger"
+                    );
+                }
                 return json_error(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "api_error",
@@ -2713,7 +2811,7 @@ async fn feedback_answer(
             }
         };
     }
-    if !proven && lease.is_some() {
+    if !proven && others_only {
         return json_error(
             StatusCode::FORBIDDEN,
             "permission_error",
@@ -2739,10 +2837,13 @@ async fn feedback_answer(
     // says nothing about the account now: only record-only `usage` lands.
     // Even `ok` does not, as it would lift the new sign-in's verification
     // flag. The answer is the same whatever the account's state.
+    let stamp = match known {
+        LeaseMatch::Held(l) => Some(l.credential),
+        LeaseMatch::Others(stamp) => Some(stamp),
+        LeaseMatch::Unknown => None,
+    };
     if outcome != OUTCOME_USAGE
-        && lease
-            .as_ref()
-            .is_some_and(|l| credential_replaced(&s, &account_id, l.credential))
+        && stamp.is_some_and(|stamp| credential_replaced(&s, &account_id, stamp))
     {
         tracing::debug!(account = %account_id, "feedback on another sign-in's token ignored");
         return (
@@ -3652,18 +3753,34 @@ mod tests {
             now,
         );
         assert_eq!(
-            l.lookup("tok-1", now),
-            Some(lease("ag-a", Some("k1"), now + Duration::hours(1)))
+            l.lookup("tok-1", "ag-a", Some("k1"), now),
+            LeaseMatch::Held(lease("ag-a", Some("k1"), now + Duration::hours(1)))
         );
-        assert_eq!(l.lookup("tok-2", now), None);
+        assert_eq!(
+            l.lookup("tok-2", "ag-a", Some("k1"), now),
+            LeaseMatch::Unknown
+        );
         // Plaintext tokens are never kept.
         assert!(!format!("{l:?}").contains("tok-1"));
         // Remembered through the grace period after expiry, then pruned.
         let later = now + Duration::hours(1) + Duration::seconds(LEASE_GRACE_SECS - 1);
-        assert!(l.lookup("tok-1", later).is_some());
+        assert!(held(&mut l, "tok-1", "ag-a", Some("k1"), later));
         let gone = now + Duration::hours(1) + Duration::seconds(LEASE_GRACE_SECS + 1);
-        assert!(l.lookup("tok-1", gone).is_none());
+        assert_eq!(
+            l.lookup("tok-1", "ag-a", Some("k1"), gone),
+            LeaseMatch::Unknown
+        );
         assert!(l.is_empty());
+    }
+
+    fn held(
+        l: &mut LeaseLedger,
+        token: &str,
+        account: &str,
+        key: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> bool {
+        matches!(l.lookup(token, account, key, now), LeaseMatch::Held(_))
     }
 
     #[test]
@@ -3679,14 +3796,63 @@ mod tests {
         }
         l.record("t3", lease("ag", None, now + Duration::minutes(40)), now);
         assert_eq!(l.len(), 3);
-        assert!(l.lookup("t1", now).is_none(), "soonest expiry evicted");
+        assert!(
+            !held(&mut l, "t1", "ag", None, now),
+            "soonest expiry evicted"
+        );
         for t in ["t0", "t2", "t3"] {
-            assert!(l.lookup(t, now).is_some(), "{t}");
+            assert!(held(&mut l, t, "ag", None, now), "{t}");
         }
-        // Re-recording an existing token never evicts another.
+        // Re-recording an existing lease never evicts another.
         l.record("t3", lease("ag", None, now + Duration::minutes(45)), now);
         assert_eq!(l.len(), 3);
-        assert!(l.lookup("t0", now).is_some());
+        assert!(held(&mut l, "t0", "ag", None, now));
+    }
+
+    #[test]
+    fn ledger_keeps_every_caller_of_a_token_within_one_bound() {
+        let now = Utc::now();
+        let mut l = LeaseLedger::new(3);
+        let stamped = |key: Option<&str>, mins: i64, stamp: u64| LeaseRecord {
+            credential: CredentialStamp(stamp),
+            ..lease("ag", key, now + Duration::minutes(mins))
+        };
+        l.record("shared", stamped(Some("k1"), 10, 1), now);
+        l.record("shared", stamped(Some("k2"), 20, 2), now);
+        l.record("shared", stamped(None, 30, 3), now);
+        // Each caller finds its own lease, with its own stamp.
+        for (key, mins, stamp) in [(Some("k1"), 10, 1), (Some("k2"), 20, 2), (None, 30, 3)] {
+            assert_eq!(
+                l.lookup("shared", "ag", key, now),
+                LeaseMatch::Held(stamped(key, mins, stamp)),
+                "{key:?}"
+            );
+        }
+        // Another caller, or the same for another account, does not.
+        for (account, key) in [("ag", Some("k3")), ("ag-2", Some("k1"))] {
+            assert!(
+                matches!(l.lookup("shared", account, key, now), LeaseMatch::Others(_)),
+                "{account} {key:?}"
+            );
+        }
+        // The same caller again updates its lease and evicts nothing.
+        l.record("shared", stamped(Some("k1"), 40, 4), now);
+        assert_eq!(l.len(), 3);
+        assert_eq!(
+            l.lookup("shared", "ag", Some("k1"), now),
+            LeaseMatch::Held(stamped(Some("k1"), 40, 4))
+        );
+        // The bound counts leases, not tokens: the first to expire goes, and
+        // the token's other callers stay.
+        l.record("other", stamped(Some("k1"), 50, 5), now);
+        assert_eq!(l.len(), 3);
+        assert!(!held(&mut l, "shared", "ag", Some("k2"), now));
+        assert!(held(&mut l, "shared", "ag", Some("k1"), now));
+        assert!(held(&mut l, "shared", "ag", None, now));
+        // Its last lease gone, the token is unknown.
+        let later = now + Duration::minutes(40) + Duration::seconds(LEASE_GRACE_SECS + 1);
+        assert_eq!(l.lookup("shared", "ag", None, later), LeaseMatch::Unknown);
+        assert_eq!(l.len(), 1);
     }
 
     fn at(now: DateTime<Utc>, secs: i64) -> DateTime<Utc> {

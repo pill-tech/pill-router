@@ -85,6 +85,15 @@ fn key_error(key_id: &str, status: StatusCode, kind: &str, message: &str) -> Res
     r
 }
 
+/// The answer when an API key could not be looked up in the database.
+fn key_lookup_failed() -> Response {
+    json_error(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "api_error",
+        "key lookup failed",
+    )
+}
+
 /// Why an API key's own terms refuse a request ([`AuthState::check_key`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum KeyRefusal {
@@ -488,13 +497,7 @@ pub async fn api_gate(
                         "invalid API key",
                     );
                 }
-                Err(_) => {
-                    return json_error(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "api_error",
-                        "key lookup failed",
-                    );
-                }
+                Err(_) => return key_lookup_failed(),
             };
             if let Err(refusal) = auth.check_key(&rec) {
                 return match refusal {
@@ -559,16 +562,17 @@ pub async fn mcp_gate(
             match auth.db.verify_mcp_token(&token) {
                 Ok(Some(t)) if !t.expires_at.is_some_and(|e| auth.clock.now() >= e) => t.scope,
                 Ok(_) => {
-                    let key = cfg
-                        .auth
-                        .mcp_accept_api_keys
-                        .then(|| auth.db.verify_api_key(&token).ok().flatten())
-                        .flatten()
-                        // Only unrestricted keys: control-plane read tools
-                        // would otherwise reveal models a restricted key may
-                        // not use.
-                        .filter(|k| k.allowed_models.is_empty());
-                    let Some(key) = key else {
+                    let key = if cfg.auth.mcp_accept_api_keys {
+                        match auth.db.verify_api_key(&token) {
+                            Ok(key) => key,
+                            Err(_) => return key_lookup_failed(),
+                        }
+                    } else {
+                        None
+                    };
+                    // Only unrestricted keys: control-plane read tools would
+                    // otherwise reveal models a restricted key may not use.
+                    let Some(key) = key.filter(|k| k.allowed_models.is_empty()) else {
                         return mcp_unauthorized("invalid token");
                     };
                     match auth.check_key(&key) {

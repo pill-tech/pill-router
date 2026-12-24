@@ -22,7 +22,7 @@
 
 ### Grant Feedback Usage Contract (pinned, version 1)
 
-`POST /v1/grants/antigravity/feedback` takes the optional fields below. Send them only to a router whose `GET /v1/capabilities` answers `"grant_feedback_usage"` with 1 or higher (older routers reject the `usage` outcome with a 400). Every field sits at the top level of the JSON body, next to `account_id` and `outcome`. A body with none of them is handled, and answered, exactly as before: `{"ok": true, "account_id": "...", "locked": <bool>}`, plus `"validation_required": true` when the report flagged the account for verification.
+`POST /v1/grants/antigravity/feedback` takes the optional fields below. Send them only to a router whose `GET /v1/capabilities` answers `"grant_feedback_usage"` with 1 or higher (older routers reject the `usage` outcome with a 400). Every field sits at the top level of the JSON body, next to `account_id` and `outcome`. Every outcome but `usage` requires `access_token` (below). Without the other fields, a report is handled as it was before they existed, and an accepted one is answered `{"ok": true, "account_id": "...", "locked": <bool>}`, plus `"validation_required": true` when the report flagged the account for verification.
 
 **Rules that apply to every report**, `usage` reports included:
 
@@ -30,7 +30,7 @@
 - `model` decides which model the report's tokens count under. Without it, they count under the model the lease was granted for.
 - An account the router no longer has answers 404. Drop that report; don't retry it.
 - **Every outcome but `usage` needs proof of the lease:** an `access_token` the router leased to this caller (the same API key, or no key while the data plane is open) for this `account_id`, not more than 10 minutes past its expiry. Without it the report gets a 403 `permission_error`, changes nothing and writes no ledger row. Don't retry it.
-  - Leases are stored (§10), so one handed out before a restart or an in-place upgrade still proves its reports, and every caller the same token was leased to may report on it.
+  - Leases are stored (§10), so one handed out before a restart or an in-place upgrade still proves its reports, and every caller the same token was leased to may report on it. A lease that could not be stored proves its reports only until the next restart.
 
 **Outcomes.** These are the existing `ok`, `rate_limited`, `quota_exhausted`, `unauthorized`, `validation_required` and `invalid_argument`, plus:
 
