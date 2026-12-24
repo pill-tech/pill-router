@@ -135,9 +135,31 @@ pub(crate) fn replaced_since(
     Ok(Some(stored))
 }
 
+/// Whether `cred` provably belongs to another identity (for Codex, another
+/// workspace) than the credential stored for `account_id`: both say whose
+/// they are. A stored one that is missing or cannot be read proves nothing.
+fn another_identity(
+    db: &Database,
+    vault: &Vault,
+    account_id: &str,
+    cred: &OAuthCredential,
+) -> bool {
+    let secret = db
+        .account_credential_secret(vault, account_id)
+        .ok()
+        .flatten();
+    let old = secret.and_then(|s| OAuthCredential::from_secret(&s).ok());
+    match (old.and_then(|c| c.account_ref), &cred.account_ref) {
+        (Some(old), Some(new)) => old != *new,
+        _ => false,
+    }
+}
+
 /// Seal `cred` into the vault and record when it was written. A new
 /// credential also lifts an earlier renewal rejection
-/// ([`META_RENEWAL_REJECTED`]): that verdict was about the replaced one. Call
+/// ([`META_RENEWAL_REJECTED`]): that verdict was about the replaced one. So
+/// were the banked resets stored for the account, when the new one is
+/// [`another_identity`]'s: they go too, and the next poll brings its own. Call
 /// it inside [`credential_writes`].
 pub fn store_vault_credential(
     db: &Database,
@@ -145,6 +167,9 @@ pub fn store_vault_credential(
     account_id: &str,
     cred: &OAuthCredential,
 ) -> CoreResult<()> {
+    if another_identity(db, vault, account_id, cred) {
+        db.save_grants(account_id, &[])?;
+    }
     db.set_account_credential(vault, account_id, &cred.to_secret(), cred.expires_at)?;
     db.set_account_meta(account_id, META_VAULT_WRITTEN, &Utc::now().to_rfc3339())?;
     db.delete_account_meta(account_id, META_RENEWAL_REJECTED)?;
@@ -1003,5 +1028,34 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(v.access_token.expose(), "h-at");
+    }
+
+    /// Signed in from inside the harness, as the same workspace or another:
+    /// the resets last known are only kept for the same one.
+    #[test]
+    fn another_workspaces_home_credential_drops_the_stored_resets() {
+        for (adopted, stay) in [("org", true), ("org-2", false)] {
+            let (d, db, vault) = setup();
+            let p = SubscriptionProvider::Codex;
+            store_vault_credential(&db, &vault, "a1", &cred("old-at", "old-rt", 0)).unwrap();
+            // Without an expiry in the token, the later write is the newer.
+            let before = (Utc::now() - Duration::hours(1)).to_rfc3339();
+            db.set_account_meta("a1", META_VAULT_WRITTEN, &before)
+                .unwrap();
+            let list = serde_json::json!([{"id": "rc_1"}]);
+            let grants = crate::pollers::parse_openai_credits("a1", &list).unwrap();
+            db.save_grants("a1", &grants).unwrap();
+            let new = OAuthCredential {
+                account_ref: Some(adopted.into()),
+                ..cred("new-at", "new-rt", 8)
+            };
+            materialize_credential(p, d.path(), &new).unwrap();
+            let got = reconcile_home_credential(&db, &vault, p, "a1", d.path())
+                .unwrap()
+                .unwrap();
+            assert_eq!(got.access_token.expose(), "new-at");
+            assert_eq!(got.account_ref.as_deref(), Some(adopted));
+            assert_eq!(db.list_grants().unwrap().len(), usize::from(stay));
+        }
     }
 }
