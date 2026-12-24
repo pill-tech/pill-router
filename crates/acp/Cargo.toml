@@ -38,6 +38,7 @@ uuid.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
+tracing-subscriber.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 rustix.workspace = true

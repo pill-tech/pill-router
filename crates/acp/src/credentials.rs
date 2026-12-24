@@ -45,6 +45,7 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use tracing::Instrument;
 
 use crate::harness::{account_home, materialize_credential_with, read_home_credential};
 use crate::signin::{SigninEndpoints, SigninSettingsSource, TokenFormat};
@@ -295,10 +296,12 @@ pub(crate) async fn run_to_end<T: Send + 'static>(
     turn: tokio::sync::OwnedMutexGuard<()>,
     work: impl Future<Output = T> + Send + 'static,
 ) -> Option<T> {
-    let task = tokio::spawn(async move {
+    let work = async move {
         let _turn = turn;
         work.await
-    });
+    };
+    // Its log lines keep the caller's span (a request's, for one).
+    let task = tokio::spawn(work.in_current_span());
     // The error is not passed on: it can quote the panic's message.
     task.await.ok()
 }
@@ -693,6 +696,17 @@ mod tests {
         let turn = lock.clone().lock_owned().await;
         assert_eq!(run_to_end(turn, async { 7 }).await, Some(7));
         assert!(lock.try_lock().is_ok());
+    }
+
+    #[tokio::test]
+    async fn work_runs_in_its_callers_span() {
+        let _default = tracing::subscriber::set_default(tracing_subscriber::registry());
+        let request = tracing::info_span!("request");
+        let turn = Arc::new(tokio::sync::Mutex::new(())).lock_owned().await;
+        let work = run_to_end(turn, async { tracing::Span::current().id() });
+        let within = work.instrument(request.clone()).await.unwrap();
+        assert!(within.is_some());
+        assert_eq!(within, request.id());
     }
 
     /// A sign-in, a harness start's reconciliation and an account removal may
