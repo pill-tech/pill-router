@@ -678,17 +678,20 @@ async fn f1_without_a_list_speech_is_unavailable_and_nothing_is_locked() {
     }
 }
 
+/// [`voice_list`] with its first `n` voices alone, and its `total` as it was.
+fn first_voices(n: usize) -> Value {
+    let mut list = voice_list();
+    let voices = list["structuredContent"]["voices"].as_array_mut().unwrap();
+    voices.truncate(n);
+    list
+}
+
 #[tokio::test]
-async fn f1_a_short_or_empty_list_is_a_failed_read() {
-    let mut short = voice_list();
-    short["structuredContent"]["voices"]
-        .as_array_mut()
-        .unwrap()
-        .truncate(1);
-    let mut empty = voice_list();
-    empty["structuredContent"]["voices"] = json!([]);
+async fn f1_an_empty_list_is_a_failed_read() {
+    let mut empty = first_voices(0);
+    let of_many = empty.clone();
     empty["structuredContent"]["total"] = json!(0);
-    for bad in [short, empty] {
+    for bad in [empty, of_many] {
         let (up, h) = setup("").await;
         up.list_then(as_sse(bad.clone()))
             .list_then(as_sse(bad.clone()));
@@ -701,6 +704,76 @@ async fn f1_a_short_or_empty_list_is_a_failed_read() {
         let asked = up.accounts_for(|t| t == "sound.list_voices");
         assert_eq!(asked, ["a", "b", "a", "b"]);
     }
+}
+
+#[tokio::test]
+async fn r2_a_list_shorter_than_its_total_is_used_and_kept() {
+    const WARNING: &str = "the stock voice list is shorter than its total";
+    let (log, _guard) = LogCapture::start();
+    let (up, h) = setup("").await;
+    call(&h, "list_voices", json!({})).await;
+    assert!(!log.text().contains(WARNING), "a whole list");
+
+    let (short_up, h) = setup("").await;
+    short_up.list_then(as_sse(first_voices(1)));
+    for _ in 0..2 {
+        let r = call(&h, "extend_audio", speech()).await;
+        assert_eq!(state_of(&r).0, "completed");
+    }
+    let r = call(&h, "get_voice", json!({"voice_id": "voice_bright"})).await;
+    assert_eq!(state_of(&r).1, "voice_unavailable");
+    for up in [up, short_up] {
+        assert_eq!(up.count("sound.list_voices"), 1);
+    }
+    let log = log.text();
+    let warned: Vec<&str> = log.lines().filter(|l| l.contains(WARNING)).collect();
+    assert_eq!(warned.len(), 1, "{warned:?}");
+    assert!(
+        warned[0].contains("listed=1") && warned[0].contains("total=63"),
+        "{warned:?}"
+    );
+}
+
+#[tokio::test]
+async fn r4_callers_arriving_together_share_one_read_of_the_list() {
+    let (up, h) = setup("").await;
+    let slow = Step::Wait(Duration::from_millis(500), Box::new(as_sse(voice_list())));
+    up.list_then(slow);
+    let calls = (0..5).map(|_| call(&h, "list_voices", json!({})));
+    for r in futures::future::join_all(calls).await {
+        assert_eq!(r["structuredContent"]["total"], 62);
+    }
+    assert_eq!(up.count("sound.list_voices"), 1);
+}
+
+#[tokio::test]
+async fn r4_a_caller_out_of_time_gets_the_older_list() {
+    let (up, h, clock) = setup_clock("reply_wait_secs = 20").await;
+    call(&h, "list_voices", json!({})).await;
+    clock.advance(chrono::Duration::seconds(601));
+    let newer = Box::new(as_sse(first_voices(1)));
+    up.list_then(Step::Wait(Duration::from_secs(5), newer));
+
+    let app = h.app.clone();
+    let reader = tokio::spawn(async move { call_on(&app, "list_voices", json!({})).await });
+    while up.count("sound.list_voices") < 2 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let update = h.state.config.update(|c| {
+        c.sound.reply_wait_secs = 1;
+        Ok(())
+    });
+    update.unwrap();
+    let r = call(&h, "list_voices", json!({})).await;
+    assert_eq!(r["structuredContent"]["total"], 62, "the older list");
+    assert!(!reader.is_finished(), "the read was still going on");
+
+    // It ends as if nobody had given up on it, and its list is the one kept.
+    let r = reader.await.unwrap();
+    assert_eq!(r["structuredContent"]["total"], 1);
+    let r = call(&h, "list_voices", json!({})).await;
+    assert_eq!(r["structuredContent"]["total"], 1);
+    assert_eq!(up.count("sound.list_voices"), 2);
 }
 
 #[tokio::test]
@@ -796,6 +869,68 @@ async fn f2_going_last_is_an_order_and_ends_with_a_success() {
         assert_eq!(state_of(&r), ("failed", "unavailable"));
     }
     assert_eq!(up.renders(), 7);
+}
+
+#[tokio::test]
+async fn r1_the_oldest_failure_goes_first_among_demoted_accounts() {
+    let (up, h, clock) = setup_clock("").await;
+    // `a` cannot do Sound at all; `b` fails once.
+    for code in [400, 500, 400] {
+        up.then(status(code));
+        let r = call(&h, "generate_audio", clip()).await;
+        assert_eq!(r["isError"], true, "{code}");
+        // Past the lock of a 500.
+        clock.advance(chrono::Duration::seconds(6));
+    }
+    assert_eq!(up.accounts(), ["a", "b", "a"]);
+    let r = call(&h, "generate_audio", clip()).await;
+    assert_eq!(state_of(&r).0, "completed");
+    assert_eq!(up.accounts(), ["a", "b", "a", "b"]);
+}
+
+#[tokio::test]
+async fn r3_every_demotion_is_logged_with_a_fixed_reason() {
+    let failed = json!({
+        "content": [{"type": "text", "text": format!("Task ID: {UP_ID}")}],
+        "structuredContent": {"status": "failed", "detail": UP_TEXT},
+    });
+    for (step, reason) in [
+        (status(400), "rejected"),
+        (status(404), "unsupported"),
+        (status(500), "unclear"),
+        (tool_error(json!({"error_code": "UNKNOWN"})), "no_outcome"),
+        (
+            as_sse(json!({"content": [], "structuredContent": null})),
+            "no_outcome",
+        ),
+        (
+            tool_error(json!({"error_code": "NOT_FOUND"})),
+            "unavailable",
+        ),
+        (as_sse(failed), "unavailable"),
+    ] {
+        let (log, _guard) = LogCapture::start();
+        let (up, h) = setup("").await;
+        up.then(step);
+        call(&h, "generate_audio", clip()).await;
+        // One that serves is not demoted, so it logs nothing.
+        call(&h, "generate_audio", clip()).await;
+        assert_eq!(up.accounts(), ["a", "b"], "{reason}");
+        let log = log.text();
+        let lines: Vec<&str> = log
+            .lines()
+            .filter(|l| l.contains("sound account goes last"))
+            .collect();
+        assert_eq!(lines.len(), 1, "{reason}: {lines:?}");
+        let said = format!("reason=\"{reason}\"");
+        assert!(
+            lines[0].contains("acct:a") && lines[0].contains(&said),
+            "{lines:?}"
+        );
+        for bad in [UP_TEXT, "audiogen_", "prompt-sentinel", "tok-a"] {
+            assert!(!log.contains(bad), "{bad} logged");
+        }
+    }
 }
 
 #[tokio::test]

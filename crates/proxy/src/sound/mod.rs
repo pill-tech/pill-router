@@ -188,7 +188,9 @@ impl Sound {
     }
 
     /// Put account `id` last for a while: it gave a render no verdict.
-    fn demote(&self, id: &str, now: DateTime<Utc>) {
+    /// `why` is a fixed word, never upstream text.
+    fn demote(&self, id: &str, why: &'static str, now: DateTime<Utc>) {
+        tracing::warn!(target = %account_key(id), reason = why, "sound account goes last");
         let mut g = self.demoted.lock();
         g.retain(|_, until| *until > now);
         g.insert(id.to_string(), now + ChronoDuration::seconds(DEMOTED_SECS));
@@ -608,8 +610,10 @@ fn accounts(state: &ProxyState, cfg: &RouterConfig) -> Accounts {
         None => true,
     });
     // An order only: with no other account left, a demoted one still serves.
+    // The oldest failure goes first among them, so that no account that keeps
+    // failing stays ahead of one that failed once.
     let demoted = state.sound.demoted.lock();
-    open.sort_by_key(|id| demoted.get(id).is_some_and(|until| *until > now));
+    open.sort_by_key(|id| demoted.get(id).copied().filter(|until| *until > now));
     Accounts { open, limited }
 }
 
@@ -769,10 +773,14 @@ async fn ask_pool(
         )
         .await;
         // No verdict on the request itself: the next render starts elsewhere.
-        if let Answer::Rejected { .. } | Answer::Unsupported { .. } | Answer::Unclear { .. } =
-            &answer
-        {
-            state.sound.demote(&id, state.router.now());
+        let why = match &answer {
+            Answer::Rejected { .. } => Some("rejected"),
+            Answer::Unsupported { .. } => Some("unsupported"),
+            Answer::Unclear { .. } => Some("unclear"),
+            Answer::Reply(_) | Answer::NotSent | Answer::Refused { .. } => None,
+        };
+        if let Some(why) = why {
+            state.sound.demote(&id, why, state.router.now());
         }
         match answer {
             Answer::Reply(r) => return Ok((id, r)),
@@ -842,8 +850,13 @@ async fn run_render(
         }
     }
     // As in `ask_pool`: the account answered, but settled nothing.
-    if let Verdict::Lost(_) | Verdict::Failed(ErrorCode::Unavailable) = &at {
-        state.sound.demote(&account, state.router.now());
+    let why = match &at {
+        Verdict::Lost(_) => Some("no_outcome"),
+        Verdict::Failed(ErrorCode::Unavailable) => Some("unavailable"),
+        Verdict::Done { .. } | Verdict::Open(_) | Verdict::Failed(_) => None,
+    };
+    if let Some(why) = why {
+        state.sound.demote(&account, why, state.router.now());
     }
     finish(&state, &task, at);
 }
@@ -1076,19 +1089,14 @@ async fn read_voices(
 }
 
 /// The voices in a `list_voices` reply; `None` when it failed, lists another
-/// source (the account owner's own voices), or is empty or cut short: a stock
-/// voice missing from it would read as unavailable.
+/// source (the account owner's own voices), or has no usable voice. One
+/// shorter than its `total` is used as it is, with a warning: what upstream
+/// counts there is not known.
 fn usable_voices(reply: &ToolReply) -> Option<Vec<Voice>> {
     if reply.error.is_some() || reply.structured["source"] != VOICE_SOURCE {
         return None;
     }
     let listed = reply.structured["voices"].as_array()?;
-    if reply.structured["total"]
-        .as_u64()
-        .is_some_and(|total| (listed.len() as u64) < total)
-    {
-        return None;
-    }
     let voices: Vec<Voice> = listed
         .iter()
         .filter_map(|v| {
@@ -1105,7 +1113,19 @@ fn usable_voices(reply: &ToolReply) -> Option<Vec<Voice>> {
             })
         })
         .collect();
-    (!voices.is_empty()).then_some(voices)
+    if voices.is_empty() {
+        return None;
+    }
+    if let Some(total) = reply.structured["total"].as_u64()
+        && (listed.len() as u64) < total
+    {
+        tracing::warn!(
+            listed = listed.len(),
+            total,
+            "the stock voice list is shorter than its total"
+        );
+    }
+    Some(voices)
 }
 
 async fn handle_file(
