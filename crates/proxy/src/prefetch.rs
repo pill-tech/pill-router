@@ -9,7 +9,7 @@
 
 use base64::Engine;
 use futures::StreamExt;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 use thiserror::Error;
 use url::Url;
@@ -158,74 +158,8 @@ impl PrefetchMemo {
     }
 }
 
-pub fn is_public_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => is_public_v4(v4),
-        IpAddr::V6(v6) => {
-            if let Some(v4) = v6.to_ipv4_mapped() {
-                return is_public_v4(v4);
-            }
-            let seg = v6.segments();
-            // Embedded IPv4 forms are judged by the IPv4 address they reach.
-            // NAT64 well-known prefix 64:ff9b::/96 (and local-use 64:ff9b:1::/48).
-            if seg[0] == 0x0064 && seg[1] == 0xff9b {
-                if seg[2..6] == [0, 0, 0, 0] {
-                    return is_public_v4(Ipv4Addr::new(
-                        (seg[6] >> 8) as u8,
-                        seg[6] as u8,
-                        (seg[7] >> 8) as u8,
-                        seg[7] as u8,
-                    ));
-                }
-                return false;
-            }
-            // 6to4 2002::/16 carries an IPv4 address in bits 16..48.
-            if seg[0] == 0x2002 {
-                return is_public_v4(Ipv4Addr::new(
-                    (seg[1] >> 8) as u8,
-                    seg[1] as u8,
-                    (seg[2] >> 8) as u8,
-                    seg[2] as u8,
-                ));
-            }
-            // Deprecated IPv4-compatible ::a.b.c.d.
-            if seg[0..6] == [0, 0, 0, 0, 0, 0] && !v6.is_loopback() && !v6.is_unspecified() {
-                return is_public_v4(Ipv4Addr::new(
-                    (seg[6] >> 8) as u8,
-                    seg[6] as u8,
-                    (seg[7] >> 8) as u8,
-                    seg[7] as u8,
-                ));
-            }
-            let seg0 = seg[0];
-            !(v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                || (seg0 & 0xfe00) == 0xfc00 // unique local fc00::/7
-                || (seg0 & 0xffc0) == 0xfe80 // link-local fe80::/10
-                || (seg0 & 0xffc0) == 0xfec0 // site-local fec0::/10 (deprecated)
-                || (seg0 == 0x2001 && seg[1] == 0x0db8) // documentation
-                || (seg0 == 0x2001 && seg[1] == 0x0000) // Teredo 2001::/32
-                || (seg0 == 0x0100 && seg[1..4] == [0, 0, 0])) // discard 100::/64
-                && v6 != Ipv6Addr::UNSPECIFIED
-        }
-    }
-}
-
-fn is_public_v4(ip: Ipv4Addr) -> bool {
-    let o = ip.octets();
-    !(ip.is_private()
-        || ip.is_loopback()
-        || ip.is_link_local()
-        || ip.is_unspecified()
-        || ip.is_broadcast()
-        || ip.is_multicast()
-        || ip.is_documentation()
-        || o[0] == 0
-        || (o[0] == 100 && (64..=127).contains(&o[1])) // CGNAT 100.64.0.0/10
-        || (o[0] == 192 && o[1] == 0 && o[2] == 0)
-        || o[0] >= 240)
-}
+use pill_router_core::netguard::is_never_allowed;
+pub use pill_router_core::netguard::is_public_ip;
 
 impl MediaFetcher {
     /// Validate scheme and destination, returning the vetted socket address.
@@ -252,9 +186,8 @@ impl MediaFetcher {
         if addrs.is_empty() {
             return Err(PrefetchError::Dns(host));
         }
-        if !self.allow_private
-            && let Some(bad) = addrs.iter().find(|a| !is_public_ip(a.ip()))
-        {
+        let refused = |ip| is_never_allowed(ip) || (!self.allow_private && !is_public_ip(ip));
+        if let Some(bad) = addrs.iter().find(|a| refused(a.ip())) {
             return Err(PrefetchError::PrivateAddress(bad.ip().to_string()));
         }
         Ok((url, addrs[0]))
@@ -605,6 +538,32 @@ mod tests {
         assert!(!p("::ffff:10.0.0.1"));
         assert!(!p("::10.0.0.1"));
         assert!(p("2606:4700::1111"));
+    }
+
+    #[tokio::test]
+    async fn addresses_that_are_never_allowed_are_never_fetched() {
+        for allow_private in [false, true] {
+            let f = MediaFetcher {
+                allow_private,
+                ..Default::default()
+            };
+            for host in [
+                "168.63.129.16",
+                "169.254.169.254",
+                "[::ffff:168.63.129.16]",
+                "[64:ff9b::a83f:8110]",
+                "[2606:4700::5efe:a9fe:a9fe]",
+                "[fd00:ec2::23]",
+            ] {
+                let got = f.vet(&format!("http://{host}/x.png")).await;
+                assert!(
+                    matches!(got, Err(PrefetchError::PrivateAddress(_))),
+                    "{host} {allow_private}: {got:?}"
+                );
+            }
+            let local = f.vet("http://192.168.1.10/x.png").await;
+            assert_eq!(local.is_ok(), allow_private);
+        }
     }
 
     #[test]

@@ -25,14 +25,22 @@
 //! the endpoint is not available: rejected, and the provider enters a cooldown
 //! so auto-consume does not keep hitting it. Other 4xx are rejected. A 401 / 403
 //! triggers one credential refresh and a retry with the same request id.
+//!
+//! **Before the request (both).** A token refresh or organization lookup that
+//! fails for want of a clear answer is *not sent*, as is any try while the
+//! endpoint cools down: nothing was redeemed now, but an earlier attempt
+//! under this request id may have been applied. Only a clear no is rejected:
+//! no usable credential, or no organization.
 
 use async_trait::async_trait;
 use parking_lot::Mutex;
 use pill_router_core::config::AccountConfig;
 use pill_router_core::grants::{BankedGrant, GrantRedeemer, RedeemOutcome};
+use pill_router_core::netguard::{Destination, OutboundClient, Refusal, error_text};
 use pill_router_core::routing::OrgBoard;
 use pill_router_core::{
-    ConfigStore, CredentialRefresher, Database, OAuthCredential, SubscriptionProvider, Vault,
+    ConfigStore, CoreError, CredentialRefresher, Database, OAuthCredential, SubscriptionProvider,
+    Vault,
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -124,12 +132,35 @@ enum Reply {
     Outcome(RedeemOutcome),
 }
 
+/// A redemption that failed before it was sent, with no clear no (see the
+/// module docs).
+fn not_sent(why: impl std::fmt::Display) -> RedeemOutcome {
+    RedeemOutcome::NotSent {
+        reason: format!("not sent: {why}"),
+    }
+}
+
+/// What failing to get a credential makes of a redemption.
+fn no_credential(e: CoreError) -> RedeemOutcome {
+    match e {
+        CoreError::NoCredential(_) | CoreError::NotFound(_) | CoreError::Compliance(_) => {
+            RedeemOutcome::Rejected {
+                reason: e.to_string(),
+            }
+        }
+        e => not_sent(e),
+    }
+}
+
 async fn post(rb: reqwest::RequestBuilder, cooldown: &Cooldown) -> Reply {
     let resp = match rb.timeout(Duration::from_secs(60)).send().await {
         Ok(r) => r,
         Err(e) => {
-            return Reply::Outcome(RedeemOutcome::Ambiguous {
-                reason: format!("transport error: {e}"),
+            return Reply::Outcome(match Refusal::find(&e) {
+                Some(why) => not_sent(why),
+                None => RedeemOutcome::Ambiguous {
+                    reason: format!("transport error: {}", error_text(e)),
+                },
             });
         }
     };
@@ -170,31 +201,39 @@ impl Creds {
         provider: SubscriptionProvider,
         account_id: &str,
     ) -> Result<OAuthCredential, RedeemOutcome> {
-        let reject = |reason: String| RedeemOutcome::Rejected { reason };
         if let Some(r) = &self.refresher {
-            return r.fresh(account_id).await.map_err(|e| reject(e.to_string()));
+            return r.fresh(account_id).await.map_err(no_credential);
         }
         match load_vault_credential(&self.db, &self.vault, provider, account_id) {
             Ok(Some(c)) => Ok(c),
-            Ok(None) => Err(reject("account has no stored credential".into())),
-            Err(e) => Err(reject(e.to_string())),
+            Ok(None) => Err(RedeemOutcome::Rejected {
+                reason: "account has no stored credential".into(),
+            }),
+            Err(e) => Err(no_credential(e)),
         }
     }
 
+    /// The credential to try again with after a 401, else what the attempt
+    /// ends as.
     async fn after_401(
         &self,
         account_id: &str,
         rejected: &OAuthCredential,
-    ) -> Option<OAuthCredential> {
-        let r = self.refresher.as_ref()?;
+    ) -> Result<OAuthCredential, Reply> {
+        let Some(r) = &self.refresher else {
+            return Err(Reply::Unauthorized);
+        };
         r.refresh_after_unauthorized(account_id, rejected.access_token.expose())
             .await
-            .ok()
+            .map_err(|e| match no_credential(e) {
+                RedeemOutcome::Rejected { .. } => Reply::Unauthorized,
+                not_sent => Reply::Outcome(not_sent),
+            })
     }
 }
 
 fn cooldown_outcome(left: Duration) -> RedeemOutcome {
-    RedeemOutcome::Rejected {
+    RedeemOutcome::NotSent {
         reason: format!(
             "redeem endpoint unavailable; cooling down for {}s",
             left.as_secs()
@@ -203,7 +242,7 @@ fn cooldown_outcome(left: Duration) -> RedeemOutcome {
 }
 
 pub struct AnthropicRedeemer {
-    http: reqwest::Client,
+    http: OutboundClient,
     config: ConfigStore,
     creds: Creds,
     cooldown: Cooldown,
@@ -213,12 +252,7 @@ pub struct AnthropicRedeemer {
 }
 
 impl AnthropicRedeemer {
-    pub fn new(
-        http: reqwest::Client,
-        config: ConfigStore,
-        db: Database,
-        vault: Arc<Vault>,
-    ) -> Self {
+    pub fn new(http: OutboundClient, config: ConfigStore, db: Database, vault: Arc<Vault>) -> Self {
         Self {
             http,
             config,
@@ -244,23 +278,28 @@ impl AnthropicRedeemer {
         self
     }
 
-    fn base(&self) -> String {
-        self.config
-            .current()
-            .pollers
-            .anthropic_base_url
-            .trim_end_matches('/')
-            .to_string()
+    fn base(&self) -> Result<String, String> {
+        let cfg = self.config.current();
+        let base = cfg.pollers.anthropic_base().map_err(|e| e.to_string())?;
+        Ok(base.to_string())
     }
 
     /// Organization uuid: account meta cache, else `GET /api/oauth/profile`.
-    async fn org_uuid(&self, account_id: &str, cred: &OAuthCredential) -> Result<String, String> {
+    async fn org_uuid(
+        &self,
+        account_id: &str,
+        cred: &OAuthCredential,
+    ) -> Result<String, RedeemOutcome> {
         if let Ok(Some(org)) = self.creds.db.account_meta(account_id, META_ORG_REF) {
             return Ok(org);
         }
         let resp = self
             .http
-            .get(format!("{}{ANTHROPIC_PROFILE_PATH}", self.base()))
+            .get(
+                Destination::Account,
+                format!("{}{ANTHROPIC_PROFILE_PATH}", self.base().map_err(not_sent)?),
+            )
+            .map_err(|why| not_sent(format!("profile lookup refused: {why}")))?
             .bearer_auth(cred.access_token.expose())
             .header("anthropic-beta", ANTHROPIC_OAUTH_BETA)
             .header(
@@ -270,16 +309,21 @@ impl AnthropicRedeemer {
             .timeout(Duration::from_secs(30))
             .send()
             .await
-            .map_err(|e| format!("profile lookup failed: {e}"))?;
+            .map_err(|e| not_sent(format!("profile lookup failed: {}", error_text(e))))?;
         if !resp.status().is_success() {
-            return Err(format!("profile lookup failed (HTTP {})", resp.status()));
+            let reason = format!("profile lookup failed (HTTP {})", resp.status());
+            return Err(match resp.status().as_u16() {
+                401 | 403 => RedeemOutcome::Rejected { reason },
+                _ => not_sent(reason),
+            });
         }
         let v: Value = resp
             .json()
             .await
-            .map_err(|_| "profile response was not JSON".to_string())?;
-        let org = super::parse_anthropic_org_uuid(&v)
-            .ok_or_else(|| "profile has no organization uuid".to_string())?;
+            .map_err(|_| not_sent("profile response was not JSON"))?;
+        let org = super::parse_anthropic_org_uuid(&v).ok_or_else(|| RedeemOutcome::Rejected {
+            reason: "profile has no organization uuid".into(),
+        })?;
         unless_removed(&self.config, account_id, |_| {
             let _ = self
                 .creds
@@ -300,9 +344,17 @@ impl AnthropicRedeemer {
         request_id: &str,
     ) -> Reply {
         let wire_id = anthropic_redeem_request_id(org, raw_grant, request_id);
-        let rb = self
-            .http
-            .post(format!("{}{}", self.base(), anthropic_redeem_path(org)))
+        let built = self.base().and_then(|base| {
+            let url = format!("{base}{}", anthropic_redeem_path(org));
+            self.http
+                .post(Destination::Account, url)
+                .map_err(|why| why.to_string())
+        });
+        let rb = match built {
+            Ok(rb) => rb,
+            Err(why) => return Reply::Outcome(not_sent(why)),
+        };
+        let rb = rb
             .bearer_auth(cred.access_token.expose())
             .header("anthropic-beta", ANTHROPIC_OAUTH_BETA)
             .header(
@@ -349,13 +401,13 @@ impl GrantRedeemer for AnthropicRedeemer {
         };
         let org = match self.org_uuid(&account.id, &cred).await {
             Ok(o) => o,
-            Err(reason) => return RedeemOutcome::Rejected { reason },
+            Err(o) => return o,
         };
         let raw = raw_grant_id(&account.id, &grant.id);
         let reply = match self.attempt(&cred, &org, raw, request_id).await {
             Reply::Unauthorized => match self.creds.after_401(&account.id, &cred).await {
-                Some(fresh) => self.attempt(&fresh, &org, raw, request_id).await,
-                None => Reply::Unauthorized,
+                Ok(fresh) => self.attempt(&fresh, &org, raw, request_id).await,
+                Err(reply) => reply,
             },
             r => r,
         };
@@ -370,19 +422,14 @@ impl GrantRedeemer for AnthropicRedeemer {
 }
 
 pub struct OpenAiRedeemer {
-    http: reqwest::Client,
+    http: OutboundClient,
     config: ConfigStore,
     creds: Creds,
     cooldown: Cooldown,
 }
 
 impl OpenAiRedeemer {
-    pub fn new(
-        http: reqwest::Client,
-        config: ConfigStore,
-        db: Database,
-        vault: Arc<Vault>,
-    ) -> Self {
+    pub fn new(http: OutboundClient, config: ConfigStore, db: Database, vault: Arc<Vault>) -> Self {
         Self {
             http,
             config,
@@ -407,17 +454,22 @@ impl OpenAiRedeemer {
         raw_grant: &str,
         request_id: &str,
     ) -> Reply {
-        let base = self
-            .config
-            .current()
+        let cfg = self.config.current();
+        let built = cfg
             .pollers
-            .openai_base_url
-            .trim_end_matches('/')
-            .to_string();
+            .openai_base()
+            .map_err(|e| e.to_string())
+            .and_then(|base| {
+                self.http
+                    .post(Destination::Account, format!("{base}{OPENAI_REDEEM_PATH}"))
+                    .map_err(|why| why.to_string())
+            });
+        let rb = match built {
+            Ok(rb) => rb,
+            Err(why) => return Reply::Outcome(not_sent(why)),
+        };
         let redeem_id = openai_redeem_request_id(workspace, raw_grant, request_id);
-        let mut rb = self
-            .http
-            .post(format!("{base}{OPENAI_REDEEM_PATH}"))
+        let mut rb = rb
             .bearer_auth(cred.access_token.expose())
             .header("idempotency-key", redeem_id.to_string())
             .json(&json!({
@@ -466,8 +518,8 @@ impl GrantRedeemer for OpenAiRedeemer {
         let raw = raw_grant_id(&account.id, &grant.id);
         let reply = match self.attempt(&cred, &workspace, raw, request_id).await {
             Reply::Unauthorized => match self.creds.after_401(&account.id, &cred).await {
-                Some(fresh) => self.attempt(&fresh, &workspace, raw, request_id).await,
-                None => Reply::Unauthorized,
+                Ok(fresh) => self.attempt(&fresh, &workspace, raw, request_id).await,
+                Err(reply) => reply,
             },
             r => r,
         };

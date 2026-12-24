@@ -9,6 +9,7 @@
 
 use axum::http::{HeaderMap, header};
 use futures::StreamExt;
+use pill_router_core::Destination;
 use pill_router_core::{AccountConfig, OAuthCredential, RouterConfig, SubscriptionProvider};
 use serde_json::{Value, json};
 use tokio::time::Instant;
@@ -87,19 +88,20 @@ pub(super) async fn call(
     {
         return Answer::NotSent;
     }
-    let url = format!(
-        "{}{PATH}",
-        cfg.pollers.openai_base_url.trim_end_matches('/')
-    );
+    let built = cfg.pollers.openai_base().ok().and_then(|base| {
+        let url = format!("{base}{PATH}");
+        state.http.post(Destination::Account, url).ok()
+    });
+    let Some(rb) = built else {
+        return Answer::NotSent;
+    };
     let body = json!({
         "jsonrpc": "2.0",
         "id": REQUEST_ID,
         "method": "tools/call",
         "params": {"name": tool.name(), "arguments": arguments},
     });
-    let mut rb = state
-        .http
-        .post(url)
+    let mut rb = rb
         .header(header::CONTENT_TYPE, "application/json")
         .header(header::ACCEPT, "application/json, text/event-stream")
         .header("mcp-protocol-version", PROTOCOL_VERSION)

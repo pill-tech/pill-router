@@ -193,6 +193,10 @@ pub enum RedeemOutcome {
     Rejected { reason: String },
     /// Transport failure / unknown result. Must retry with the *same* request id.
     Ambiguous { reason: String },
+    /// This call cannot have redeemed anything: it failed before the request,
+    /// or the request was refused as unauthorized. It says nothing about an
+    /// earlier try under the same request id.
+    NotSent { reason: String },
 }
 
 /// The longest one [`GrantRedeemer::redeem`] call may run. The requests it

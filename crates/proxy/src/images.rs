@@ -4,6 +4,7 @@ use axum::http::StatusCode;
 use axum::response::Response;
 use futures::StreamExt;
 use pill_router_core::config::ApiProviderConfig;
+use pill_router_core::netguard::error_text;
 use pill_router_core::routing::{
     LockKind, MODEL_UNSUPPORTED, PlannedTierKind, RetryAt, RetryFloor, RouteError, account_key,
     account_model_key, api_key, api_model_key, skip_is_harness_rejection,
@@ -800,18 +801,24 @@ async fn try_provider(
         }
         // Dialect auth + custom headers, deduplicated case-insensitively.
         let headers = auth_headers(p, secret.as_deref(), None);
-        let mut rb = state.http.post(&url).timeout(timeout).json(&req_body);
-        for (h, v) in &headers {
-            rb = rb.header(h.as_str(), v.as_str());
-        }
+        let built = state.http.post(p.destination(), &url).map(|rb| {
+            headers
+                .iter()
+                .fold(rb.timeout(timeout).json(&req_body), |rb, (h, v)| {
+                    rb.header(h.as_str(), v.as_str())
+                })
+        });
         let _inflight = state.pool.start(&p.id);
         let sent_at = state.router.now();
-        let resp = match rb.send().await {
+        let sent = match built {
+            // Never the upstream URL in the ledger (rules §4 redaction).
+            Ok(rb) => rb.send().await.map_err(error_text),
+            Err(why) => Err(why.to_string()),
+        };
+        let resp = match sent {
             Ok(r) => r,
             Err(e) => {
-                // Never the upstream URL in the ledger (rules §4 redaction).
-                let e = e.without_url().to_string();
-                state.pool.record_failure(p, &upstream_model);
+                state.pool.record_failed_send(p, &upstream_model, &e);
                 upstream_error(state, error_caller, model, &key, None, &e);
                 return Attempt::Next(e, credit.left_early(state, p, &upstream_model));
             }

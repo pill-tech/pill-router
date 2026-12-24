@@ -9,9 +9,11 @@ use common::{Env, base_config, env_with, serve};
 use parking_lot::Mutex;
 use pill_router_acp::signin::{SigninSettings, TokenFormat, pkce_challenge};
 use pill_router_acp::{AcpError, PollerLoop, SigninKind, SigninManager};
-use pill_router_core::{CoreError, OAuthCredential, SubscriptionProvider};
+use pill_router_core::netguard::{HostLookup, LookupFuture};
+use pill_router_core::{CoreError, OAuthCredential, OutboundClient, SubscriptionProvider};
 use serde_json::{Map, Value, json};
 use std::sync::Arc;
+use std::time::Duration;
 
 type Seen = Arc<Mutex<Vec<Map<String, Value>>>>;
 
@@ -86,7 +88,10 @@ async fn mock_provider() -> (String, Seen) {
 }
 
 fn manager(e: &Env, settings: SigninSettings) -> SigninManager {
-    let http = reqwest::Client::new();
+    manager_with(e, settings, OutboundClient::new(Duration::from_secs(10)))
+}
+
+fn manager_with(e: &Env, settings: SigninSettings, http: OutboundClient) -> SigninManager {
     let pollers =
         PollerLoop::default_pollers(&e.config, &e.data_dir(), http.clone(), &e.db, &e.vault);
     SigninManager::new(
@@ -302,6 +307,103 @@ async fn bare_code_and_code_hash_state_with_form_exchange() {
 }
 
 #[tokio::test]
+async fn a_pasted_address_needs_the_state_of_its_sign_in() {
+    let (e, _base, seen, settings) = setup().await;
+    let m = manager(&e, settings);
+    let start = m
+        .start_signin(SubscriptionProvider::ClaudeCode, "Work")
+        .await
+        .unwrap();
+    for input in [
+        "https://platform.claude.com/oauth/code/callback?code=c1",
+        "http://localhost:1455/auth/callback#code=c1",
+        "code=c1",
+        "?code=c1&scope=x",
+    ] {
+        let err = m.complete_signin(&start.flow_id, input).await.unwrap_err();
+        assert!(
+            matches!(err, AcpError::Signin(ref s) if s.contains("no `state`")),
+            "{input}: {err}"
+        );
+        assert_eq!(m.pending().await, 1, "{input}");
+    }
+    assert!(seen.lock().is_empty(), "no code was exchanged");
+
+    // The same flow still ends with the whole address.
+    let state = query(&start.auth_url, "state");
+    let whole = format!("code=c1&state={state}");
+    let res = m.complete_signin(&start.flow_id, &whole).await.unwrap();
+    assert_eq!(res.account_id, "cc-work");
+}
+
+/// Answers every name with these addresses.
+struct Names(Vec<std::net::IpAddr>);
+
+impl HostLookup for Names {
+    fn lookup(&self, _: &str) -> LookupFuture {
+        let ips = self.0.clone();
+        Box::pin(async move { Ok(ips) })
+    }
+}
+
+fn names(ips: &[&str]) -> OutboundClient {
+    let ips = ips.iter().map(|ip| ip.parse().unwrap()).collect();
+    OutboundClient::with_lookup(Duration::from_secs(10), Arc::new(Names(ips)))
+}
+
+#[tokio::test]
+async fn sign_in_codes_only_go_to_allowed_addresses() {
+    let (e, base, seen, mut settings) = setup().await;
+    let by_name = base.replace("127.0.0.1", "localhost");
+    let mixed: &[&str] = &["127.0.0.1", "169.254.169.254"];
+    let cases: [(String, &[&str], &str); 5] = [
+        (by_name.clone(), mixed, "never allowed"),
+        (
+            by_name.clone(),
+            &["127.0.0.1", "192.168.1.10"],
+            "must be https://",
+        ),
+        (
+            "https://169.254.169.254".into(),
+            &["127.0.0.1"],
+            "never allowed",
+        ),
+        (
+            "http://192.168.1.10".into(),
+            &["127.0.0.1"],
+            "must be https://",
+        ),
+        (
+            "http://sso.example.test".into(),
+            &["127.0.0.1"],
+            "must be https://",
+        ),
+    ];
+    for (base, ips, why) in cases {
+        settings.codex.token_url = format!("{base}/oauth/token");
+        let m = manager_with(&e, settings.clone(), names(ips));
+        let s = m.start_signin(SubscriptionProvider::Codex, "x").await;
+        let err = m
+            .complete_signin(&s.unwrap().flow_id, "code1")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(why), "{base}: {err}");
+    }
+    assert!(seen.lock().is_empty(), "no code was sent");
+
+    // The same name, once it only leads to this machine.
+    settings.codex.token_url = format!("{by_name}/oauth/token");
+    let m = manager_with(&e, settings, names(&["127.0.0.1"]));
+    let s = m
+        .start_signin(SubscriptionProvider::Codex, "x")
+        .await
+        .unwrap();
+    m.complete_signin(&s.flow_id, "code1").await.unwrap();
+    assert_eq!(seen.lock().len(), 1);
+}
+
+#[tokio::test]
 async fn antigravity_requires_client_id_and_stays_acp_only() {
     let (e, _base, seen, mut settings) = setup().await;
     let m = manager(&e, settings.clone());
@@ -405,7 +507,7 @@ async fn claude_code_defaults_build_the_current_authorize_url() {
 async fn live_signin_settings_follow_config_reloads() {
     use pill_router_acp::SigninSettingsSource;
     let (e, _base, _seen, _) = setup().await;
-    let http = reqwest::Client::new();
+    let http = OutboundClient::new(Duration::from_secs(10));
     let pollers =
         PollerLoop::default_pollers(&e.config, &e.data_dir(), http.clone(), &e.db, &e.vault);
     let m = SigninManager::new(

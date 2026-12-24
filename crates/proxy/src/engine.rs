@@ -10,6 +10,7 @@ use futures::StreamExt;
 use futures::stream::BoxStream;
 use pill_router_core::catalog::{DiscoveredSourceKind, RouteSource};
 use pill_router_core::config::{ApiProviderConfig, Pricing};
+use pill_router_core::netguard::{Destination, error_text};
 use pill_router_core::quota::{
     DISABLED, SCOPED_FALLBACK_GENERAL_FULL_PCT, scoped_weekly_matches_model,
 };
@@ -2028,6 +2029,7 @@ enum Sent {
 
 async fn send(
     state: &ProxyState,
+    to: Destination,
     url: &str,
     headers: &[(String, String)],
     body: Vec<u8>,
@@ -2040,17 +2042,17 @@ async fn send(
     if tokio::time::Instant::now() >= deadline {
         return Sent::Network(TIMEOUT_HEADERS.into());
     }
-    let mut rb = state
-        .http
-        .post(url)
-        .header("content-type", "application/json");
+    let mut rb = match state.http.post(to, url) {
+        Ok(rb) => rb.header("content-type", "application/json"),
+        Err(why) => return Sent::Network(why.to_string()),
+    };
     for (k, v) in headers {
         rb = rb.header(k.as_str(), v.as_str());
     }
     let fut = rb.body(body).send();
     let resp = match tokio::time::timeout_at(deadline, fut).await {
         Err(_) => return Sent::Network(TIMEOUT_HEADERS.into()),
-        Ok(Err(e)) => return Sent::Network(e.without_url().to_string()),
+        Ok(Err(e)) => return Sent::Network(error_text(e)),
         Ok(Ok(r)) => r,
     };
     if resp.status().is_success() {
@@ -4419,7 +4421,9 @@ impl<'a> Engine<'a> {
                 // failing upstream model, not the whole provider.
                 match (t.api, t.account) {
                     (Some(p), _) => {
-                        self.state.pool.record_failure(p, &t.upstream_model);
+                        self.state
+                            .pool
+                            .record_failed_send(p, &t.upstream_model, msg);
                         self.state.router.observe_rejection_at(
                             &api_model_key(&p.id, &t.upstream_model),
                             LockKind::Transient,
@@ -5416,6 +5420,7 @@ impl<'a> Engine<'a> {
                 let (deadline, _) = self.attempt_deadline(timeouts.first_progress);
                 let sent = send(
                     self.state,
+                    p.destination(),
                     &url,
                     &headers,
                     std::mem::take(&mut payload),
@@ -6088,6 +6093,7 @@ impl<'a> Engine<'a> {
             let (deadline, _) = self.attempt_deadline(timeouts.first_progress);
             let sent = send(
                 self.state,
+                Destination::Account,
                 &ot.url,
                 &ot.headers,
                 body_bytes.clone(),
@@ -12873,7 +12879,16 @@ mod tests {
         let url = "http://127.0.0.1:9/v1/messages";
 
         let past = tokio::time::Instant::now();
-        match send(&state, url, &headers, b"{}".to_vec(), past).await {
+        match send(
+            &state,
+            Destination::Any,
+            url,
+            &headers,
+            b"{}".to_vec(),
+            past,
+        )
+        .await
+        {
             Sent::Network(m) => assert_eq!(m, TIMEOUT_HEADERS),
             Sent::Ok(_) | Sent::Status(..) => panic!("nothing may be sent"),
         }
@@ -12881,7 +12896,16 @@ mod tests {
         // The same request with time left is polled and fails at once on
         // its own: the guard above is what kept it from being polled.
         let later = tokio::time::Instant::now() + Duration::from_secs(5);
-        match send(&state, url, &headers, b"{}".to_vec(), later).await {
+        match send(
+            &state,
+            Destination::Any,
+            url,
+            &headers,
+            b"{}".to_vec(),
+            later,
+        )
+        .await
+        {
             Sent::Network(m) => assert_ne!(m, TIMEOUT_HEADERS, "{m}"),
             Sent::Ok(_) | Sent::Status(..) => panic!("the builder must fail"),
         }

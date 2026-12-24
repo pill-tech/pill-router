@@ -211,6 +211,10 @@ impl RedemptionExecutor {
         let claim = self
             .db
             .claim_redemption(&grant.id, grant.resets_left, &account.id, trigger)?;
+        let earlier = match &claim {
+            RedemptionClaim::Open(r) => EarlierTry::of(r),
+            _ => None,
+        };
         let record = match claim {
             RedemptionClaim::AlreadyRedeemed(r) => return Ok(r),
             RedemptionClaim::New(r) => r,
@@ -268,6 +272,12 @@ impl RedemptionExecutor {
             RedeemOutcome::Redeemed { detail } => (RedemptionStatus::Redeemed, detail),
             RedeemOutcome::Rejected { reason } => (RedemptionStatus::Rejected, reason),
             RedeemOutcome::Ambiguous { reason } => (RedemptionStatus::Ambiguous, reason),
+            // The request id matters only to an earlier try under it that may
+            // have gone through: without one, the next try may take a new id.
+            RedeemOutcome::NotSent { reason } => match earlier {
+                Some(earlier) => (RedemptionStatus::Ambiguous, earlier.note(&reason)),
+                None => (RedemptionStatus::Rejected, reason),
+            },
         };
         self.db
             .update_redemption(&record.request_id, status, &detail)?;
@@ -423,6 +433,63 @@ impl RedemptionExecutor {
     }
 }
 
+/// The last try under a request id that may have gone through, kept with an
+/// `ambiguous` row whose later tries sent nothing: those changed nothing, so
+/// what the row holds back still counts from this one. It is noted at the
+/// start of the row's detail, which an older version reads as any other text.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct EarlierTry {
+    /// When it ended, or only started when it is `open`.
+    at: DateTime<Utc>,
+    /// Nobody recorded its end ([`RecentSpend::open`]).
+    open: bool,
+}
+
+const EARLIER_ENDED: &str = "[earlier try ended ";
+const EARLIER_STARTED: &str = "[earlier try started ";
+
+impl EarlierTry {
+    /// The one behind the open row `r`, if any was sent.
+    fn of(r: &RedemptionRecord) -> Option<Self> {
+        let at = r.updated_at;
+        match r.status {
+            RedemptionStatus::InFlight => Some(Self { at, open: true }),
+            RedemptionStatus::Ambiguous => Self::noted(r).or(Some(Self { at, open: false })),
+            _ => None,
+        }
+    }
+
+    /// The one noted with `r` when its last try sent nothing.
+    fn noted(r: &RedemptionRecord) -> Option<Self> {
+        if r.status != RedemptionStatus::Ambiguous {
+            return None;
+        }
+        let (open, rest) = match r.detail.strip_prefix(EARLIER_ENDED) {
+            Some(rest) => (false, rest),
+            None => (true, r.detail.strip_prefix(EARLIER_STARTED)?),
+        };
+        let (at, _) = rest.split_once(']')?;
+        let at = DateTime::parse_from_rfc3339(at).ok()?.with_timezone(&Utc);
+        Some(Self { at, open })
+    }
+
+    /// The detail of a row whose last try sent nothing because of `reason`.
+    fn note(&self, reason: &str) -> String {
+        let prefix = if self.open {
+            EARLIER_STARTED
+        } else {
+            EARLIER_ENDED
+        };
+        format!("{prefix}{}] {reason}", self.at.to_rfc3339())
+    }
+}
+
+/// Whether the last try of `r` sent nothing while an earlier one may have
+/// gone through: that one's hold stands as it was.
+pub(crate) fn only_earlier_try_counts(r: &RedemptionRecord) -> bool {
+    EarlierTry::noted(r).is_some()
+}
+
 /// How long ago `at` (a ledger time, wall clock) was.
 fn age(at: DateTime<Utc>) -> Duration {
     (Utc::now() - at).max(Duration::zero())
@@ -435,7 +502,8 @@ pub struct RecentSpend {
     pub request_id: String,
     /// How often it was sent, this time included.
     pub attempts: i64,
-    /// The row's last change, as the ledger has it.
+    /// The row's last change, as the ledger has it. Tries that sent nothing
+    /// after one that may have gone through are left out.
     pub updated_at: DateTime<Utc>,
     /// When the attempt ended (wall clock).
     pub ended: DateTime<Utc>,
@@ -491,6 +559,10 @@ pub fn ledger_holds(db: &Database) -> CoreResult<LedgerHolds> {
                     Refusal::Rejected
                 });
         }
+        // What it holds back counts from the last try that sent anything.
+        let earlier = EarlierTry::noted(&r);
+        let changed = earlier.map_or(r.updated_at, |e| e.at);
+        let open = open || earlier.is_some_and(|e| e.open);
         let hold = Duration::seconds(if unclear {
             UNCLEAR_HOLD_MAX_SECS
         } else {
@@ -501,10 +573,10 @@ pub fn ledger_holds(db: &Database) -> CoreResult<LedgerHolds> {
             continue;
         }
         if !matches!(r.trigger.as_str(), "auto" | "manual")
-            || a >= hold
+            || age(changed) >= hold
             || recent
                 .get(&r.account_id)
-                .is_some_and(|s| s.updated_at >= r.updated_at)
+                .is_some_and(|s| s.updated_at >= changed)
         {
             continue;
         }
@@ -512,9 +584,9 @@ pub fn ledger_holds(db: &Database) -> CoreResult<LedgerHolds> {
             account_id: r.account_id.clone(),
             request_id: r.request_id,
             attempts: r.attempts,
-            updated_at: r.updated_at,
+            updated_at: changed,
             // Never later than now, should the clock have been set back.
-            ended: r.updated_at.min(Utc::now()),
+            ended: changed.min(Utc::now()),
             unclear,
             open,
         };
@@ -543,5 +615,59 @@ mod tests {
         assert_eq!(scope_count("rdm_g_1_2_r3", "g_1"), Some(2));
         assert_eq!(scope_count("rdm_g_12", "g"), Some(12));
         assert_eq!(scope_count("other", "g"), None);
+    }
+
+    #[test]
+    fn an_earlier_try_is_read_back_from_its_note() {
+        let at = DateTime::parse_from_rfc3339("2026-12-24T08:09:10.123456789Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let row = |status, detail: &str| RedemptionRecord {
+            request_id: "rdm_g_1".into(),
+            grant_id: "g".into(),
+            account_id: "a".into(),
+            status,
+            detail: detail.into(),
+            attempts: 2,
+            trigger: "auto".into(),
+            created_at: at,
+            updated_at: at + Duration::minutes(5),
+        };
+        for open in [false, true] {
+            let earlier = EarlierTry { at, open };
+            let r = row(
+                RedemptionStatus::Ambiguous,
+                &earlier.note("not sent: [x] y"),
+            );
+            assert_eq!(EarlierTry::noted(&r), Some(earlier));
+            // Another try that sends nothing goes on from the same one.
+            assert_eq!(EarlierTry::of(&r), Some(earlier));
+            assert!(r.detail.ends_with("] not sent: [x] y"), "{}", r.detail);
+            // Only while the row still waits for an answer.
+            let r = row(RedemptionStatus::Rejected, &r.detail);
+            assert_eq!((EarlierTry::noted(&r), EarlierTry::of(&r)), (None, None));
+        }
+        // Without a readable note, the row's own last change counts.
+        for detail in [
+            "",
+            "HTTP 503: busy",
+            "[earlier try ended x] y",
+            "[earlier try ended ",
+        ] {
+            let r = row(RedemptionStatus::Ambiguous, detail);
+            assert_eq!(EarlierTry::noted(&r), None, "{detail}");
+            let own = EarlierTry {
+                at: r.updated_at,
+                open: false,
+            };
+            assert_eq!(EarlierTry::of(&r), Some(own), "{detail}");
+        }
+        let r = row(RedemptionStatus::InFlight, "");
+        let own = EarlierTry {
+            at: r.updated_at,
+            open: true,
+        };
+        assert_eq!(EarlierTry::of(&r), Some(own));
+        assert_eq!(EarlierTry::of(&row(RedemptionStatus::Pending, "")), None);
     }
 }

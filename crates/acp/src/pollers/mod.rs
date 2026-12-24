@@ -49,6 +49,7 @@ use async_trait::async_trait;
 use pill_router_core::catalog::DiscoveredEntry;
 use pill_router_core::config::AccountConfig;
 use pill_router_core::grants::BankedGrant;
+use pill_router_core::netguard::error_text;
 use pill_router_core::quota::{AccountQuota, QuotaBucket};
 use pill_router_core::usage_study::{QuotaSample, QuotaSource};
 use pill_router_core::{OAuthCredential, SubscriptionProvider};
@@ -309,7 +310,7 @@ pub(crate) async fn read_json(resp: reqwest::Response) -> Result<serde_json::Val
     let text = resp
         .text()
         .await
-        .map_err(|e| PollError::Transport(e.to_string()))?;
+        .map_err(|e| PollError::Transport(error_text(e)))?;
     if !status.is_success() {
         return Err(PollError::Http {
             status: status.as_u16(),

@@ -5,8 +5,9 @@
 //!    code (Muse, via the official CLI's `login` in the account's home; it takes
 //!    no arguments and starts the device flow itself).
 //! 2. `complete_signin(flow_id, input)` accepts the pasted callback URL, the bare
-//!    code, or `code#state`; validates `state`; exchanges the code; seals the
-//!    resulting credential in the vault; adds the account to the live config
+//!    code, or `code#state`; validates `state` (only a bare code may lack it);
+//!    exchanges the code; seals the resulting credential in the vault; adds the
+//!    account to the live config
 //!    (`http_oauth_enabled` as the caller chose at start, else the provider's
 //!    [`SubscriptionProvider::new_account_http_oauth_default`]: on for Claude
 //!    Code, off for the rest, so the compliance invariant holds);
@@ -25,6 +26,7 @@
 use base64::Engine;
 use chrono::{DateTime, Duration, Utc};
 use pill_router_core::config::{AccountConfig, SigninConfig, SigninProviderConfig};
+use pill_router_core::netguard::{Destination, OutboundClient, error_text};
 use pill_router_core::routing::{ModelPoolRouter, account_key};
 use pill_router_core::{
     ConfigStore, CoreError, Database, OAuthCredential, SecretString, SubscriptionProvider, Vault,
@@ -172,6 +174,19 @@ pub fn oauth_env_var(provider: SubscriptionProvider, field: &str) -> String {
         "PILL_ROUTER_{}_OAUTH_{field}",
         provider.as_str().to_ascii_uppercase()
     )
+}
+
+/// Why each token URL set in the environment would get no sign-in code or
+/// refresh token, if so: the variable is named, its value never.
+pub fn env_token_url_problems(get: impl Fn(&str) -> Option<String>) -> Vec<String> {
+    OAUTH_PROVIDERS
+        .iter()
+        .filter_map(|(provider, _)| {
+            let var = oauth_env_var(*provider, "TOKEN_URL");
+            let url = get(&var).filter(|u| !u.trim().is_empty())?;
+            pill_router_core::config::token_url_problem(&var, &url)
+        })
+        .collect()
 }
 
 impl SigninSettings {
@@ -516,6 +531,13 @@ pub fn pkce_challenge(verifier: &str) -> String {
     b64url(&Sha256::digest(verifier.as_bytes()))
 }
 
+/// Whether pasted sign-in input is a callback URL or query string, which
+/// always carry the `state` of their sign-in, and not only the code.
+fn is_callback(input: &str) -> bool {
+    let s = input.trim();
+    s.starts_with("http://") || s.starts_with("https://") || s.contains("code=")
+}
+
 /// Split pasted sign-in input into `(code, state)`.
 pub fn parse_callback_input(input: &str) -> AcpResult<(String, Option<String>)> {
     let s = input.trim();
@@ -660,7 +682,7 @@ pub struct SigninManager {
     vault: Arc<Vault>,
     pool: Arc<ModelPoolRouter>,
     data_dir: PathBuf,
-    http: reqwest::Client,
+    http: OutboundClient,
     settings: SigninSettingsSource,
     pollers: PollerRegistry,
     flows: tokio::sync::Mutex<HashMap<String, Flow>>,
@@ -683,7 +705,7 @@ impl SigninManager {
         vault: Arc<Vault>,
         pool: Arc<ModelPoolRouter>,
         data_dir: impl Into<PathBuf>,
-        http: reqwest::Client,
+        http: OutboundClient,
         settings: impl Into<SigninSettingsSource>,
         pollers: PollerRegistry,
     ) -> Self {
@@ -1138,11 +1160,18 @@ impl SigninManager {
                         return Err(e);
                     }
                 };
-                if got_state.as_deref().is_some_and(|s| s != state) {
+                let refused = match got_state.as_deref() {
+                    Some(s) if s == state => None,
+                    Some(_) => Some("state mismatch: this code belongs to a different sign-in"),
+                    // Some providers show only a code.
+                    None if !is_callback(input) => None,
+                    None => Some(
+                        "this address has no `state`: paste the whole address, or only the code",
+                    ),
+                };
+                if let Some(why) = refused {
                     self.keep_flow(flow_id, flow).await?;
-                    return Err(AcpError::Signin(
-                        "state mismatch: this code belongs to a different sign-in".into(),
-                    ));
+                    return Err(AcpError::Signin(why.into()));
                 }
                 let mut cred = self.exchange(endpoints, &code, state, verifier).await?;
                 let hosted_domain = self.identify(flow.provider, &mut cred, input).await;
@@ -1264,7 +1293,8 @@ impl SigninManager {
         }
         let rb = self
             .http
-            .post(&ep.token_url)
+            .post(Destination::Account, &ep.token_url)
+            .map_err(|why| AcpError::Signin(format!("token exchange refused: {why}")))?
             .header("accept", "application/json");
         let rb = match ep.token_format {
             TokenFormat::Json => {
@@ -1280,7 +1310,7 @@ impl SigninManager {
         let resp = rb
             .send()
             .await
-            .map_err(|e| AcpError::Signin(format!("token exchange failed: {e}")))?;
+            .map_err(|e| AcpError::Signin(format!("token exchange failed: {}", error_text(e))))?;
         let status = resp.status();
         let text = resp.text().await.unwrap_or_default();
         if !status.is_success() {
@@ -1386,7 +1416,8 @@ impl SigninManager {
     async fn userinfo(&self, token: &str) -> Option<(Option<String>, Option<String>)> {
         let resp = self
             .http
-            .get(&self.userinfo_url)
+            .get(Destination::Account, &self.userinfo_url)
+            .ok()?
             .bearer_auth(token)
             .header("accept", "application/json")
             .timeout(USERINFO_TIMEOUT)
@@ -1960,7 +1991,7 @@ mod tests {
             Arc::new(Vault::new(pill_router_core::MasterKey::generate())),
             Arc::new(ModelPoolRouter::new(pill_router_core::system_clock())),
             data,
-            reqwest::Client::new(),
+            OutboundClient::new(crate::catalog_sync::CONNECT_TIMEOUT),
             SigninSettings {
                 // Of `sh`: leaves a file outside the account's home.
                 muse_login_args: vec!["-c".into(), format!("touch '{}/ran'", data.display())],
@@ -2061,6 +2092,35 @@ mod tests {
         );
         assert!(parse_callback_input("https://x/cb?error=access_denied").is_err());
         assert!(parse_callback_input("").is_err());
+    }
+
+    #[test]
+    fn a_bad_token_url_in_the_environment_is_named_without_its_value() {
+        let problems = |url: &str| {
+            env_token_url_problems(|k| {
+                (k == "PILL_ROUTER_CODEX_OAUTH_TOKEN_URL").then(|| url.to_string())
+            })
+        };
+        for bad in [
+            "http://sso.example.test/token",
+            "https://user:hunter2@sso.example.test/token",
+            "https://169.254.169.254/token",
+            "sso.example.test",
+        ] {
+            let got = problems(bad);
+            assert_eq!(got.len(), 1, "{bad}: {got:?}");
+            assert!(got[0].starts_with("PILL_ROUTER_CODEX_OAUTH_TOKEN_URL"));
+            for part in ["example", "hunter2", "169.254"] {
+                assert!(!got[0].contains(part), "{}", got[0]);
+            }
+        }
+        for ok in [
+            "https://sso.example.test/token?a=b",
+            "http://localhost:9/t",
+            " ",
+        ] {
+            assert_eq!(problems(ok), Vec::<String>::new(), "{ok}");
+        }
     }
 
     #[test]

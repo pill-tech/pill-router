@@ -37,6 +37,7 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use parking_lot::Mutex;
+use pill_router_core::netguard::{Destination, OutboundClient, error_text};
 use pill_router_core::{
     ConfigStore, CoreError, CoreResult, CredentialRefresher, Database, OAuthCredential,
     SecretString, SubscriptionProvider, Vault,
@@ -317,7 +318,7 @@ pub struct OAuthRefresher {
     db: Database,
     vault: Arc<Vault>,
     data_dir: PathBuf,
-    http: reqwest::Client,
+    http: OutboundClient,
     settings: SigninSettingsSource,
     locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     live: Arc<Mutex<Option<LiveHarnessProbe>>>,
@@ -329,7 +330,7 @@ impl OAuthRefresher {
         db: Database,
         vault: Arc<Vault>,
         data_dir: impl Into<PathBuf>,
-        http: reqwest::Client,
+        http: OutboundClient,
         settings: impl Into<SigninSettingsSource>,
     ) -> Self {
         Self {
@@ -423,7 +424,7 @@ impl OAuthRefresher {
             load_vault_credential(&self.db, &self.vault, provider, account_id)?
         };
         cred.ok_or_else(|| {
-            CoreError::Invalid(format!(
+            CoreError::NoCredential(format!(
                 "needs_signin: account `{account_id}` has no credential"
             ))
         })
@@ -474,7 +475,8 @@ impl OAuthRefresher {
         }
         let rb = self
             .http
-            .post(&ep.token_url)
+            .post(Destination::Account, &ep.token_url)
+            .map_err(|why| CoreError::Invalid(format!("token refresh refused: {why}")))?
             .header("accept", "application/json")
             .timeout(std::time::Duration::from_secs(30));
         let rb = match ep.token_format {
@@ -490,7 +492,7 @@ impl OAuthRefresher {
         let resp = rb
             .send()
             .await
-            .map_err(|e| CoreError::Invalid(format!("token refresh failed: {e}")))?;
+            .map_err(|e| CoreError::Invalid(format!("token refresh failed: {}", error_text(e))))?;
         let status = resp.status();
         let text = resp.text().await.unwrap_or_default();
         if !status.is_success() {
@@ -588,7 +590,7 @@ impl OAuthRefresher {
                     return Ok(c);
                 }
                 self.mark_needs_signin(account_id, &why);
-                return Err(CoreError::Invalid(format!(
+                return Err(CoreError::NoCredential(format!(
                     "needs_signin: account `{account_id}`: {why}"
                 )));
             }
@@ -652,7 +654,7 @@ impl CredentialRefresher for OAuthRefresher {
         }
         if !provider.supports_http_oauth() {
             // Auth state of ACP-only providers comes from their harness.
-            return Err(CoreError::Invalid(format!(
+            return Err(CoreError::NoCredential(format!(
                 "{provider} is ACP-only; its harness refreshes its own credential"
             )));
         }
@@ -734,7 +736,7 @@ mod tests {
             db.clone(),
             vault.clone(),
             d.path(),
-            reqwest::Client::new(),
+            OutboundClient::new(crate::catalog_sync::CONNECT_TIMEOUT),
             settings.clone(),
         );
         let signin = crate::signin::SigninManager::new(
@@ -745,7 +747,7 @@ mod tests {
                 pill_router_core::system_clock(),
             )),
             d.path(),
-            reqwest::Client::new(),
+            OutboundClient::new(crate::catalog_sync::CONNECT_TIMEOUT),
             settings,
             Default::default(),
         );
@@ -838,7 +840,7 @@ mod tests {
                     pill_router_core::system_clock(),
                 )),
                 dir.path(),
-                reqwest::Client::new(),
+                OutboundClient::new(crate::catalog_sync::CONNECT_TIMEOUT),
                 crate::signin::SigninSettings::default(),
                 Default::default(),
             );

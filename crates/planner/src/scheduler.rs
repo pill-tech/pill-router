@@ -35,7 +35,9 @@ use crate::calibration::{
     CalibrationHistory, CalibrationSample, active_segment_readings, current_readings,
     repeats_in_active_segment,
 };
-use crate::executor::{LedgerHolds, RecentSpend, RedemptionExecutor, ledger_holds};
+use crate::executor::{
+    LedgerHolds, RecentSpend, RedemptionExecutor, ledger_holds, only_earlier_try_counts,
+};
 use crate::jit::{FULL_READING_WAIT_SECS, RECHECK_FLOOR_SECS, UNCLEAR_HOLD_MAX_SECS};
 use crate::optimizer::plan;
 use crate::simulator::DRY_FRAC;
@@ -888,7 +890,7 @@ impl AutoConsumeScheduler {
     /// call was still running never releases it. `pass_now`: the pass
     /// clock when called from a pass. A refused attempt changed nothing
     /// upstream: the hold from `before` the call is back, if there was one.
-    /// Announces the others ([`Self::resets`]), which never waits for a
+    /// So it is after one that sent nothing. Announces the others ([`Self::resets`]), which never waits for a
     /// listener. `before` is `None` when nothing was sent.
     fn hold_after(
         &self,
@@ -898,7 +900,7 @@ impl AutoConsumeScheduler {
     ) {
         let mut holds = self.holds.lock();
         let account = r.account_id.as_str();
-        if r.status == RedemptionStatus::Rejected {
+        if r.status == RedemptionStatus::Rejected || only_earlier_try_counts(r) {
             match before.flatten() {
                 Some(h) => holds.by_account.insert(account.to_string(), h),
                 None => holds.by_account.remove(account),

@@ -11,6 +11,7 @@
 
 use parking_lot::Mutex;
 use pill_router_core::config::AccountConfig;
+use pill_router_core::netguard::{Destination, OutboundClient, error_text};
 use pill_router_core::shutdown::{HARNESS_SHUTDOWN_MSG, STOP_RACE, ShutdownFlag};
 use pill_router_core::{ConfigStore, Database, OAuthCredential, SubscriptionProvider, Vault};
 
@@ -1613,7 +1614,7 @@ pub async fn renew_expiring_antigravity_token(
     config: &ConfigStore,
     db: &Database,
     vault: &Arc<Vault>,
-    http: &reqwest::Client,
+    http: &OutboundClient,
     data_dir: &Path,
     account_id: &str,
 ) -> AcpResult<Option<OAuthCredential>> {
@@ -1635,7 +1636,7 @@ pub async fn renew_expiring_antigravity_token_with_skew(
     config: &ConfigStore,
     db: &Database,
     vault: &Arc<Vault>,
-    http: &reqwest::Client,
+    http: &OutboundClient,
     data_dir: &Path,
     account_id: &str,
     skew_secs: i64,
@@ -1661,7 +1662,7 @@ pub async fn renew_rejected_antigravity_token(
     config: &ConfigStore,
     db: &Database,
     vault: &Arc<Vault>,
-    http: &reqwest::Client,
+    http: &OutboundClient,
     data_dir: &Path,
     account_id: &str,
     rejected: &str,
@@ -1684,7 +1685,7 @@ async fn renew_antigravity_token_inner(
     config: &ConfigStore,
     db: &Database,
     vault: &Arc<Vault>,
-    http: &reqwest::Client,
+    http: &OutboundClient,
     data_dir: &Path,
     account_id: &str,
     rejected: Option<&str>,
@@ -1760,7 +1761,7 @@ async fn renew_antigravity_token_inner(
 struct AntigravityRenewal {
     db: Database,
     vault: Arc<Vault>,
-    http: reqwest::Client,
+    http: OutboundClient,
     account_id: String,
     home: PathBuf,
     /// The `[signin.antigravity]` client.
@@ -1799,14 +1800,17 @@ async fn run_antigravity_renewal(
     if let Some(secret) = &client.client_secret {
         form.push(("client_secret", secret.expose()));
     }
-    let resp = match http
-        .post(&client.token_url)
-        .timeout(ANTIGRAVITY_RENEW_TIMEOUT)
-        .header("accept", "application/json")
-        .form(&form)
-        .send()
-        .await
-    {
+    let sent = match http.post(Destination::Account, &client.token_url) {
+        Ok(rb) => rb
+            .timeout(ANTIGRAVITY_RENEW_TIMEOUT)
+            .header("accept", "application/json")
+            .form(&form)
+            .send()
+            .await
+            .map_err(error_text),
+        Err(why) => Err(why.to_string()),
+    };
+    let resp = match sent {
         Ok(r) => r,
         Err(e) => {
             tracing::warn!(account = %account_id, error = %e, "Antigravity token renewal failed; continuing with the current token");
@@ -1953,7 +1957,7 @@ pub struct HarnessManager {
     vault: Arc<Vault>,
     data_dir: PathBuf,
     /// Pre-spawn Antigravity access-token renewal (see [`HarnessManager::child`]).
-    http: reqwest::Client,
+    http: OutboundClient,
     children: Mutex<HashMap<String, Arc<AcpChild>>>,
     /// Harnesses evicted from `children` that still serve open sessions;
     /// each ends once its last session does (see [`HarnessManager::after_session_end`]).
@@ -1981,17 +1985,12 @@ impl HarnessManager {
         vault: Arc<Vault>,
         data_dir: impl Into<PathBuf>,
     ) -> Self {
-        let http = reqwest::Client::builder()
-            .connect_timeout(ANTIGRAVITY_RENEW_TIMEOUT)
-            .timeout(ANTIGRAVITY_RENEW_TIMEOUT)
-            .build()
-            .unwrap_or_default();
         Self {
             config,
             db,
             vault,
             data_dir: data_dir.into(),
-            http,
+            http: OutboundClient::new(ANTIGRAVITY_RENEW_TIMEOUT),
             children: Mutex::new(HashMap::new()),
             draining: Mutex::new(Vec::new()),
             ending: Mutex::new(Vec::new()),

@@ -29,7 +29,7 @@ use pill_router_core::grants::GrantRedeemer;
 use pill_router_core::layout::DataLayout;
 use pill_router_core::quota::{AccountQuota, BucketKey, BucketKind, QuotaBucket};
 use pill_router_core::routing::{LockChange, LockKind, LockObserver, account_key};
-use pill_router_core::{OAuthCredential, RouterConfig, SubscriptionProvider};
+use pill_router_core::{OAuthCredential, OutboundClient, RouterConfig, SubscriptionProvider};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -462,7 +462,7 @@ fn signin_manager(
         s.vault.clone(),
         s.pool.clone(),
         s.harness.data_dir(),
-        reqwest::Client::new(),
+        OutboundClient::new(Duration::from_secs(10)),
         settings,
         pollers,
     )
@@ -547,9 +547,8 @@ async fn a_removed_account_stays_removed(caller: Caller, reply: Reply, removed: 
                 .map_err(|e| e.to_string()),
             _ => {
                 let flow = signin.start(AG, "", Some(ID)).await.unwrap();
-                let callback =
-                    "http://localhost:51121/oauth-callback?code=c&hd=workspace.example.invalid";
-                let done = signin.complete_signin(&flow.flow_id, callback).await;
+                let callback = format!("{}&hd=workspace.example.invalid", callback(&flow.auth_url));
+                let done = signin.complete_signin(&flow.flow_id, &callback).await;
                 if caller == Caller::FollowUp {
                     assert!(done.unwrap().plan_tier_pending);
                     // One handle is this task's `watched`.
@@ -1413,7 +1412,7 @@ fn muse_logins(h: &Harness, script: String) -> Arc<SigninManager> {
         s.vault.clone(),
         s.pool.clone(),
         s.harness.data_dir(),
-        reqwest::Client::new(),
+        OutboundClient::new(Duration::from_secs(10)),
         settings,
         PollerRegistry::new(),
     ))
@@ -1677,7 +1676,11 @@ fn oauth_client(base: &str) -> SigninProviderConfig {
     }
 }
 
-const CALLBACK: &str = "http://localhost:51121/oauth-callback?code=c";
+/// The callback URL that ends the sign-in begun at `auth_url`.
+fn callback(auth_url: &str) -> String {
+    let (_, state) = auth_url.rsplit_once("&state=").unwrap();
+    format!("http://localhost:51121/oauth-callback?code=c&state={state}")
+}
 
 #[tokio::test]
 async fn completing_a_sign_in_of_a_removed_account_is_never_an_upstream_error() {
@@ -1687,7 +1690,7 @@ async fn completing_a_sign_in_of_a_removed_account_is_never_an_upstream_error() 
         let (base, google) = HeldServer::start(400, json!({"error": "invalid_grant"})).await;
         update(&h, |c| c.signin.antigravity = Some(oauth_client(&base)));
         let flow = start_login(&h, json!({"provider": "antigravity", "account_id": ID})).await;
-        let complete = json!({"flow_id": flow, "input": CALLBACK});
+        let complete = json!({"flow_id": flow, "input": "c"});
         let complete = signin(h.app.clone(), "complete", complete);
         if mid_exchange {
             let complete = tokio::spawn(complete);
@@ -1719,7 +1722,7 @@ async fn a_sign_in_whose_account_was_removed_is_a_conflict() {
         c.pollers.antigravity_status_command = Some(status);
     });
     let flow = start_login(&h, json!({"provider": "antigravity", "account_id": ID})).await;
-    let complete = json!({"flow_id": flow, "input": CALLBACK});
+    let complete = json!({"flow_id": flow, "input": "c"});
     let complete = tokio::spawn(signin(h.app.clone(), "complete", complete));
     signals.seen("started").await;
     remove(&h).await;
@@ -1765,7 +1768,9 @@ async fn a_re_sign_in_stores_all_of_it_in_its_turn_or_nothing() {
         let signin = signin_manager(&h, &base, PollerRegistry::new(), Arc::default());
         let flow = signin.start(AG, "", Some(ID)).await.unwrap();
         let complete = tokio::spawn(async move {
-            let done = signin.complete_signin(&flow.flow_id, CALLBACK).await;
+            let done = signin
+                .complete_signin(&flow.flow_id, &callback(&flow.auth_url))
+                .await;
             done.map(|r| r.email).map_err(|e| e.to_string())
         });
         google.asked(1).await;
@@ -1820,7 +1825,7 @@ async fn a_sign_in_is_not_announced_for_an_account_removed_at_its_end() {
     let signin = signin_manager(&h, &base, pollers, signed_in.clone());
     let flow = signin.start(AG, "", Some(ID)).await.unwrap();
     let complete = tokio::spawn(async move {
-        let callback = format!("{CALLBACK}&hd=workspace.example.invalid");
+        let callback = format!("{}&hd=workspace.example.invalid", callback(&flow.auth_url));
         let done = signin.complete_signin(&flow.flow_id, &callback).await;
         done.map(|_| ()).map_err(|e| e.to_string())
     });
@@ -1943,7 +1948,7 @@ async fn an_organization_looked_up_after_the_removal_is_not_stored() {
         let (base, provider) = HeldServer::start(200, answer).await;
         update(&h, |c| c.pollers.anthropic_base_url = base);
         let redeemer = AnthropicRedeemer::new(
-            reqwest::Client::new(),
+            OutboundClient::new(Duration::from_secs(10)),
             s.config.clone(),
             s.db.clone(),
             s.vault.clone(),

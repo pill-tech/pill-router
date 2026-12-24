@@ -38,18 +38,6 @@ pub mod sse;
 pub mod state;
 pub mod thinking;
 
-/// Shared upstream HTTP client: never follows redirects (an upstream cannot
-/// bounce a request, with its credentials, to another host) and ignores
-/// ambient proxy environment variables.
-pub fn build_http_client(connect_timeout: std::time::Duration) -> reqwest::Client {
-    reqwest::Client::builder()
-        .connect_timeout(connect_timeout)
-        .redirect(reqwest::redirect::Policy::none())
-        .no_proxy()
-        .build()
-        .expect("http client")
-}
-
 pub use backend::{CanonicalStream, ExecContext, ExecError, SubscriptionBackend};
 pub use cache_diag::{
     CACHE_DIAG_RING_CAP, CacheDiagEntry, CacheDiagLookup, CacheDiagQuery, CacheDiagRing,

@@ -15,6 +15,7 @@ use pill_router_acp::{
     PollerLoop, PostPollHook, SigninManager, SigninSettingsSource, backfill_emails_from_vault,
     backfill_plan_tiers_from_vault, http_router,
 };
+use pill_router_core::OutboundClient;
 use pill_router_core::grants::{BankedGrant, GrantStateProbe};
 use pill_router_core::quota::AccountQuota;
 use pill_router_core::routing::{
@@ -57,7 +58,7 @@ pub struct Services {
     pub auth: AuthState,
     /// The shared upstream client (no redirects, no ambient proxy env), also
     /// used for the grant endpoint's Cloud Code project lookups.
-    pub http: reqwest::Client,
+    pub http: OutboundClient,
     /// The grant feedback's `invalid_argument` counts, kept in step with the
     /// lock table (clearing a pair's still-running lock, or a prefix over its
     /// account, forgets it).
@@ -312,6 +313,19 @@ pub fn bootstrap(
     clock: SharedClock,
     key: Option<MasterKey>,
 ) -> anyhow::Result<Services> {
+    // No redirects, no ambient proxy env, no address the destination may not
+    // reach: upstream calls go exactly where configured.
+    let http = OutboundClient::new(Duration::from_secs(10));
+    bootstrap_with(config, clock, key, http)
+}
+
+/// [`bootstrap`], sending upstream requests through `http`.
+pub fn bootstrap_with(
+    config: ConfigStore,
+    clock: SharedClock,
+    key: Option<MasterKey>,
+    http: OutboundClient,
+) -> anyhow::Result<Services> {
     let cfg = config.current();
     let data_dir = cfg.server.data_dir.clone();
     pill_router_core::layout::create_private_dir(&data_dir)
@@ -367,9 +381,6 @@ pub fn bootstrap(
         );
     }
 
-    // No redirects, no ambient proxy env: upstream calls go exactly where configured.
-    let http = pill_router_proxy::build_http_client(Duration::from_secs(10));
-
     let harness = Arc::new(
         HarnessManager::new(config.clone(), db.clone(), vault.clone(), data_dir.clone())
             .with_prompt_caps(pool.prompt_caps().clone()),
@@ -383,6 +394,10 @@ pub fn bootstrap(
         vault.clone(),
         pollers.clone(),
     ));
+    // Stored ones are named as the config loads.
+    for why in pill_router_acp::signin::env_token_url_problems(|k| std::env::var(k).ok()) {
+        tracing::warn!("{why}; requests to it are refused");
+    }
     // One single-flight token refresher shared by pollers, redeemers and the
     // opt-in HTTP OAuth executors; rotated tokens are persisted to the vault.
     let oauth_refresher = OAuthRefresher::new(
@@ -451,13 +466,16 @@ pub fn bootstrap(
             ),
     );
 
-    let catalog_sync = Arc::new(CatalogSync::new(
-        config.clone(),
-        db.clone(),
-        pool.clone(),
-        vault.clone(),
-        poller.clone(),
-    ));
+    let catalog_sync = Arc::new(
+        CatalogSync::new(
+            config.clone(),
+            db.clone(),
+            pool.clone(),
+            vault.clone(),
+            poller.clone(),
+        )
+        .with_http(http.clone()),
+    );
 
     // Account health: restored into the routing board before any request,
     // re-evaluated on its own loop (`serve`), probed through the harness.

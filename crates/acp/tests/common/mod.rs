@@ -4,6 +4,7 @@ use pill_router_acp::harness::account_home;
 use pill_router_acp::{
     AcpRouter, ClientQueue, ClientSink, HarnessManager, Message, RequestId, RpcError,
 };
+use pill_router_core::OutboundClient;
 use pill_router_core::config::HarnessBinary;
 use pill_router_core::routing::ModelPoolRouter;
 use pill_router_core::{
@@ -13,6 +14,7 @@ use pill_router_core::{
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 pub fn mock_bin() -> String {
     env!("CARGO_BIN_EXE_mock-acp-harness").to_string()
@@ -223,12 +225,16 @@ pub fn held_probe_poll_loop(e: &Env) -> pill_router_acp::PollerLoop {
     let mut pollers = PollerLoop::default_pollers(
         &e.config,
         &e.data_dir(),
-        reqwest::Client::new(),
+        OutboundClient::new(Duration::from_secs(10)),
         &e.db,
         &e.vault,
     );
     let ag = AntigravityPoller::new(e.config.clone(), e.data_dir())
-        .with_token_renewal(e.db.clone(), e.vault.clone(), reqwest::Client::new())
+        .with_token_renewal(
+            e.db.clone(),
+            e.vault.clone(),
+            OutboundClient::new(Duration::from_secs(10)),
+        )
         .with_probe_timeout(HELD_PROBE_TIMEOUT);
     pollers.insert(
         SubscriptionProvider::Antigravity,

@@ -11,6 +11,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use pill_router_core::config::AccountConfig;
 use pill_router_core::grants::BankedGrant;
+use pill_router_core::netguard::{Destination, OutboundClient, error_text};
 use pill_router_core::quota::{
     BucketKey, BucketKind, QuotaBucket, UsageWindow, file_usage_windows,
 };
@@ -107,19 +108,24 @@ pub fn parse_openai_credits(account_id: &str, v: &Value) -> Vec<BankedGrant> {
 }
 
 pub struct OpenAiPoller {
-    http: reqwest::Client,
+    http: OutboundClient,
     config: ConfigStore,
 }
 
 impl OpenAiPoller {
-    pub fn new(http: reqwest::Client, config: ConfigStore) -> Self {
+    pub fn new(http: OutboundClient, config: ConfigStore) -> Self {
         Self { http, config }
     }
 
-    fn get(&self, url: String, cred: &OAuthCredential) -> reqwest::RequestBuilder {
+    fn get(
+        &self,
+        url: String,
+        cred: &OAuthCredential,
+    ) -> Result<reqwest::RequestBuilder, PollError> {
         let mut rb = self
             .http
-            .get(url)
+            .get(Destination::Account, url)
+            .map_err(|why| PollError::Transport(why.to_string()))?
             .bearer_auth(cred.access_token.expose())
             .header(
                 "user-agent",
@@ -128,7 +134,7 @@ impl OpenAiPoller {
         if let Some(acct) = &cred.account_ref {
             rb = rb.header("chatgpt-account-id", acct);
         }
-        rb
+        Ok(rb)
     }
 }
 
@@ -150,14 +156,14 @@ impl QuotaPoller for OpenAiPoller {
             .config
             .current()
             .pollers
-            .openai_base_url
-            .trim_end_matches('/')
+            .openai_base()
+            .map_err(|e| PollError::Transport(e.to_string()))?
             .to_string();
         let resp = self
-            .get(format!("{base}/backend-api/wham/usage"), cred)
+            .get(format!("{base}/backend-api/wham/usage"), cred)?
             .send()
             .await
-            .map_err(|e| PollError::Transport(e.to_string()))?;
+            .map_err(|e| PollError::Transport(error_text(e)))?;
         if matches!(resp.status().as_u16(), 401 | 403) {
             return Ok(PollResult::unauthorized());
         }
@@ -167,7 +173,7 @@ impl QuotaPoller for OpenAiPoller {
             .get(
                 format!("{base}/backend-api/wham/rate-limit-reset-credits"),
                 cred,
-            )
+            )?
             .send()
             .await
             && resp.status().is_success()

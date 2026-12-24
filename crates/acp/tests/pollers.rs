@@ -19,10 +19,13 @@ use pill_router_core::grants::{
     BankedGrant, GrantClears, GrantRedeemer, GrantScope, RedeemOutcome,
 };
 use pill_router_core::quota::BucketKind;
-use pill_router_core::{CredentialRefresher, OAuthCredential, SubscriptionProvider};
+use pill_router_core::{
+    CredentialRefresher, OAuthCredential, OutboundClient, SubscriptionProvider,
+};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 #[derive(Default)]
 struct Seen {
@@ -256,7 +259,10 @@ fn configure(e: &common::Env, a: &pill_router_core::AccountConfig) {
 #[tokio::test]
 async fn anthropic_poller_parses_and_handles_401() {
     let (e, seen) = setup().await;
-    let p = AnthropicPoller::new(reqwest::Client::new(), e.config.clone());
+    let p = AnthropicPoller::new(
+        OutboundClient::new(Duration::from_secs(10)),
+        e.config.clone(),
+    );
     let a = account("a1", SubscriptionProvider::ClaudeCode);
     let r = p.poll(&a, Some(&cred("good"))).await.unwrap();
     assert_eq!(r.buckets.len(), 3);
@@ -289,6 +295,100 @@ async fn anthropic_poller_parses_and_handles_401() {
     assert!(p.poll(&a, None).await.unwrap().needs_signin);
 }
 
+/// Answers every name with this machine and a link-local address.
+struct Mixed;
+
+impl pill_router_core::netguard::HostLookup for Mixed {
+    fn lookup(&self, _: &str) -> pill_router_core::netguard::LookupFuture {
+        Box::pin(async {
+            Ok(vec![
+                "127.0.0.1".parse().unwrap(),
+                "169.254.169.254".parse().unwrap(),
+            ])
+        })
+    }
+}
+
+#[tokio::test]
+async fn account_tokens_only_go_to_allowed_addresses() {
+    let seen = Arc::new(Seen::default());
+    let base = mock(seen.clone()).await;
+    let by_name = base.replace("127.0.0.1", "localhost");
+    // Stored values are never refused at load: the poll is.
+    for (url, why) in [
+        (by_name.as_str(), "never allowed"),
+        ("https://169.254.169.254", "never allowed"),
+        ("http://192.168.1.10", "must be https://"),
+        ("http://usage.example.test", "must be https://"),
+        ("https://usage.example.test/?q=1", "query string"),
+    ] {
+        let mut cfg = base_config("strict_priority");
+        cfg.pollers.anthropic_base_url = url.into();
+        cfg.pollers.openai_base_url = url.into();
+        let e = env_with(cfg);
+        let http = OutboundClient::with_lookup(Duration::from_secs(10), Arc::new(Mixed));
+        let anthropic = AnthropicPoller::new(http.clone(), e.config.clone());
+        let openai = OpenAiPoller::new(http.clone(), e.config.clone());
+        for (p, provider) in [
+            (
+                &anthropic as &dyn QuotaPoller,
+                SubscriptionProvider::ClaudeCode,
+            ),
+            (&openai, SubscriptionProvider::Codex),
+        ] {
+            let err = p
+                .poll(&account("a1", provider), Some(&cred("good")))
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(why), "{url}: {err}");
+        }
+
+        // A refused redemption says so: one sent before it may have gone
+        // through.
+        e.store_credential("a1", SubscriptionProvider::ClaudeCode, "tok-a");
+        e.store_credential("cx1", SubscriptionProvider::Codex, "tok-c");
+        e.db.set_account_meta("a1", pill_router_acp::pollers::META_ORG_REF, "org-uuid-1")
+            .unwrap();
+        let (cfg, db, vault) = (e.config.clone(), e.db.clone(), e.vault.clone());
+        let anthropic =
+            AnthropicRedeemer::new(http.clone(), cfg.clone(), db.clone(), vault.clone());
+        let openai = OpenAiRedeemer::new(http.clone(), cfg.clone(), db.clone(), vault.clone());
+        for (r, id, provider) in [
+            (
+                &anthropic as &dyn GrantRedeemer,
+                "a1",
+                SubscriptionProvider::ClaudeCode,
+            ),
+            (&openai, "cx1", SubscriptionProvider::Codex),
+        ] {
+            let o = r
+                .redeem(&account(id, provider), &grant(id, "g", provider), "r-1")
+                .await;
+            assert!(
+                matches!(&o, RedeemOutcome::NotSent { reason } if reason.contains(why)),
+                "{url}: {o:?}"
+            );
+        }
+
+        // Renewing a token follows the same rule, but for the query string.
+        let mut s = pill_router_acp::SigninSettings::default();
+        s.claude_code.token_url = format!("{url}/oauth/token");
+        let rf = pill_router_acp::OAuthRefresher::new(cfg, db, vault, e.data_dir(), http, s);
+        let err = rf.refresh_after_unauthorized("a1", "tok-a").await;
+        let err = err.unwrap_err().to_string();
+        let why = if url.contains('?') {
+            "never allowed"
+        } else {
+            why
+        };
+        assert!(err.contains(why), "{url}: {err}");
+    }
+    assert!(seen.headers.lock().is_empty(), "nothing was sent");
+    assert!(seen.bodies.lock().is_empty(), "nothing was sent");
+    assert_eq!(seen.token_posts.load(Ordering::SeqCst), 0);
+}
+
 #[tokio::test]
 async fn anthropic_user_agent_can_be_overridden_in_config() {
     let (e, seen) = setup().await;
@@ -299,7 +399,10 @@ async fn anthropic_user_agent_can_be_overridden_in_config() {
             Ok(())
         })
         .unwrap();
-    let p = AnthropicPoller::new(reqwest::Client::new(), e.config.clone());
+    let p = AnthropicPoller::new(
+        OutboundClient::new(Duration::from_secs(10)),
+        e.config.clone(),
+    );
     let a = account("a1", SubscriptionProvider::ClaudeCode);
     p.poll(&a, Some(&cred("good"))).await.unwrap();
     let uas = |k: &str| -> Vec<String> {
@@ -331,7 +434,10 @@ async fn anthropic_user_agent_can_be_overridden_in_config() {
 #[tokio::test]
 async fn openai_poller_sends_account_header_and_parses_credits() {
     let (e, seen) = setup().await;
-    let p = OpenAiPoller::new(reqwest::Client::new(), e.config.clone());
+    let p = OpenAiPoller::new(
+        OutboundClient::new(Duration::from_secs(10)),
+        e.config.clone(),
+    );
     let r = p
         .poll(
             &account("cx1", SubscriptionProvider::Codex),
@@ -568,7 +674,7 @@ async fn anthropic_redeemer_uses_org_reset_endpoint_and_maps_results() {
     let (e, seen) = setup().await;
     e.store_credential("a1", SubscriptionProvider::ClaudeCode, "tok-a");
     let ar = AnthropicRedeemer::new(
-        reqwest::Client::new(),
+        OutboundClient::new(Duration::from_secs(10)),
         e.config.clone(),
         e.db.clone(),
         e.vault.clone(),
@@ -646,19 +752,27 @@ async fn anthropic_redeemer_uses_org_reset_endpoint_and_maps_results() {
     let posts = seen.redeem_posts.load(Ordering::SeqCst);
     assert!(matches!(
         ar.redeem(&a1, &g("ce_9"), "r6").await,
-        RedeemOutcome::Rejected { .. }
+        RedeemOutcome::NotSent { .. }
     ));
     assert_eq!(seen.redeem_posts.load(Ordering::SeqCst), posts);
 
-    // No credential => rejected without a network call.
-    let o = ar
+    // No credential => rejected without a network call (by a redeemer that
+    // is not cooling down).
+    let fresh = AnthropicRedeemer::new(
+        OutboundClient::new(Duration::from_secs(10)),
+        e.config.clone(),
+        e.db.clone(),
+        e.vault.clone(),
+    );
+    let o = fresh
         .redeem(
             &account("a2", SubscriptionProvider::ClaudeCode),
             &grant("a2", "x", SubscriptionProvider::ClaudeCode),
             "req-5",
         )
         .await;
-    assert!(matches!(o, RedeemOutcome::Rejected { .. }));
+    assert!(matches!(o, RedeemOutcome::Rejected { .. }), "{o:?}");
+    assert_eq!(seen.redeem_posts.load(Ordering::SeqCst), posts);
 }
 
 #[tokio::test]
@@ -666,7 +780,7 @@ async fn openai_redeemer_consumes_with_deterministic_uuid_and_maps_codes() {
     let (e, seen) = setup().await;
     e.store_credential("cx1", SubscriptionProvider::Codex, "tok-c");
     let or = OpenAiRedeemer::new(
-        reqwest::Client::new(),
+        OutboundClient::new(Duration::from_secs(10)),
         e.config.clone(),
         e.db.clone(),
         e.vault.clone(),
@@ -704,12 +818,13 @@ async fn openai_redeemer_consumes_with_deterministic_uuid_and_maps_codes() {
             RedeemOutcome::Redeemed { .. } => "redeemed",
             RedeemOutcome::Rejected { .. } => "rejected",
             RedeemOutcome::Ambiguous { .. } => "ambiguous",
+            RedeemOutcome::NotSent { .. } => "not sent",
         };
         assert_eq!(got, want, "{raw}");
     }
     // Unreachable endpoint => ambiguous (retry with the same request id).
     let or2 = OpenAiRedeemer::new(
-        reqwest::Client::new(),
+        OutboundClient::new(Duration::from_secs(10)),
         e.config.clone(),
         e.db.clone(),
         e.vault.clone(),
@@ -737,7 +852,7 @@ fn refresher(e: &common::Env, base: &str) -> Arc<pill_router_acp::OAuthRefresher
         e.db.clone(),
         e.vault.clone(),
         e.data_dir(),
-        reqwest::Client::new(),
+        OutboundClient::new(Duration::from_secs(10)),
         s,
     ))
 }
@@ -813,7 +928,7 @@ async fn refresh_rejected_during_a_poll_logs_exactly_one_signin_alert() {
     let pollers = PollerLoop::default_pollers(
         &e.config,
         &e.data_dir(),
-        reqwest::Client::new(),
+        OutboundClient::new(Duration::from_secs(10)),
         &e.db,
         &e.vault,
     );
@@ -856,7 +971,7 @@ async fn redeemer_refreshes_once_after_401_and_retries_same_request_id() {
     let base = e.config.current().pollers.anthropic_base_url.clone();
     store(&e, "a1", "stale", "rt", 3600);
     let ar = AnthropicRedeemer::new(
-        reqwest::Client::new(),
+        OutboundClient::new(Duration::from_secs(10)),
         e.config.clone(),
         e.db.clone(),
         e.vault.clone(),
@@ -906,7 +1021,7 @@ async fn poller_loop_updates_graph_db_status_and_calls_hook() {
     e.store_credential("a1", SubscriptionProvider::ClaudeCode, "good");
     e.store_credential("a2", SubscriptionProvider::ClaudeCode, "expired");
     e.store_credential("cx1", SubscriptionProvider::Codex, "good");
-    let http = reqwest::Client::new();
+    let http = OutboundClient::new(Duration::from_secs(10));
     let pollers = PollerLoop::default_pollers(&e.config, &e.data_dir(), http, &e.db, &e.vault);
     let lp = PollerLoop::new(
         e.config.clone(),
@@ -1013,7 +1128,7 @@ async fn one_slow_account_cannot_stall_a_polling_pass() {
     let mut pollers = PollerLoop::default_pollers(
         &e.config,
         &e.data_dir(),
-        reqwest::Client::new(),
+        OutboundClient::new(Duration::from_secs(10)),
         &e.db,
         &e.vault,
     );
@@ -1122,7 +1237,7 @@ async fn poll_loop_refreshes_after_401_and_retries() {
         PollerLoop::default_pollers(
             &e.config,
             &e.data_dir(),
-            reqwest::Client::new(),
+            OutboundClient::new(Duration::from_secs(10)),
             &e.db,
             &e.vault,
         ),
@@ -1169,7 +1284,7 @@ async fn acp_only_accounts_never_refresh_over_http() {
         e.db.clone(),
         e.vault.clone(),
         e.data_dir(),
-        reqwest::Client::new(),
+        OutboundClient::new(Duration::from_secs(10)),
         s,
     ));
     for (id, provider) in [
@@ -1192,7 +1307,7 @@ async fn acp_only_accounts_never_refresh_over_http() {
             PollerLoop::default_pollers(
                 &e.config,
                 &e.data_dir(),
-                reqwest::Client::new(),
+                OutboundClient::new(Duration::from_secs(10)),
                 &e.db,
                 &e.vault,
             ),
@@ -1551,10 +1666,13 @@ async fn a_failed_plan_lookup_never_downgrades_a_configured_plan() {
     store_cred_with_plan(&e, "cx1", SubscriptionProvider::Codex, "plus");
 
     let claude = Arc::new(AnthropicPoller::new(
-        reqwest::Client::new(),
+        OutboundClient::new(Duration::from_secs(10)),
         e.config.clone(),
     ));
-    let openai = Arc::new(OpenAiPoller::new(reqwest::Client::new(), e.config.clone()));
+    let openai = Arc::new(OpenAiPoller::new(
+        OutboundClient::new(Duration::from_secs(10)),
+        e.config.clone(),
+    ));
     let a1 = e.config.current().account("a1").unwrap().clone();
     let cx1 = e.config.current().account("cx1").unwrap().clone();
     let coarse = |plan: &str| OAuthCredential {
@@ -2548,7 +2666,7 @@ async fn poller_loop_clears_a_stale_quota_lock_once_the_poll_shows_headroom() {
         PollerLoop::default_pollers(
             &e.config,
             &e.data_dir(),
-            reqwest::Client::new(),
+            OutboundClient::new(Duration::from_secs(10)),
             &e.db,
             &e.vault,
         ),

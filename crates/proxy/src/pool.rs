@@ -10,7 +10,7 @@ use parking_lot::Mutex;
 use pill_router_core::catalog::glob_match;
 use pill_router_core::config::ApiProviderConfig;
 use pill_router_core::routing::{ModelRoute, RoutingStrategy, TierTarget, api_key};
-use pill_router_core::{Database, RouterConfig, SecretString, SharedClock, Vault};
+use pill_router_core::{Database, Refusal, RouterConfig, SecretString, SharedClock, Vault};
 use serde::Serialize;
 use std::borrow::Cow;
 use std::cmp::Ordering;
@@ -208,6 +208,12 @@ where
     words.join(" ")
 }
 
+/// Whether a request failed because its provider is saved as public and its
+/// address is not.
+pub fn is_not_public(why: &str) -> bool {
+    why == Refusal::NotPublic.to_string()
+}
+
 /// Circuit breaker of one upstream model on one provider. Only models that
 /// have failed have an entry; a success removes it (back to closed).
 #[derive(Debug, Clone)]
@@ -222,6 +228,11 @@ struct ModelBreaker {
     /// Consecutive out-of-credit trips, counted apart from `failures` so
     /// transient strikes never lengthen the first credit cooldown.
     credit_failures: u32,
+    /// How many of `failures` were requests refused as [`Refusal::NotPublic`],
+    /// and whether one of those opened it (see
+    /// [`ApiProviderPool::clear_not_public`]).
+    not_public: u32,
+    opened_by_not_public: bool,
     /// Last failure recorded (for eviction order when over a cap).
     touched_at: Option<DateTime<Utc>>,
 }
@@ -235,6 +246,8 @@ impl Default for ModelBreaker {
             probe_in_flight: false,
             probe_gen: 0,
             credit_failures: 0,
+            not_public: 0,
+            opened_by_not_public: false,
             touched_at: None,
         }
     }
@@ -751,6 +764,12 @@ impl ApiProviderPool {
     /// Count a failure of upstream `model`. Opens that model's breaker at the
     /// threshold (or immediately when its half-open probe fails).
     pub fn record_failure(&self, p: &ApiProviderConfig, model: &str) {
+        self.record_failed_send(p, model, "");
+    }
+
+    /// [`Self::record_failure`] of a request that failed because of `why`.
+    pub fn record_failed_send(&self, p: &ApiProviderConfig, model: &str, why: &str) {
+        let not_public = is_not_public(why);
         let now = self.now();
         let mut g = self.rt.lock();
         let rt = g.entry(p.id.clone()).or_default();
@@ -759,10 +778,12 @@ impl ApiProviderPool {
         }
         let b = rt.breakers.entry(model.to_string()).or_default();
         b.failures = b.failures.saturating_add(1);
+        b.not_public = b.not_public.saturating_add(u32::from(not_public));
         b.touched_at = Some(now);
         let threshold = p.breaker.failure_threshold.max(1);
         if b.state == BreakerState::HalfOpen || b.failures >= threshold {
             b.state = BreakerState::Open;
+            b.opened_by_not_public = not_public;
             b.open_until = Some(now + Duration::seconds(p.breaker.cooldown_secs as i64));
             b.probe_in_flight = false;
         }
@@ -803,6 +824,7 @@ impl ApiProviderPool {
         };
         let cooldown = Duration::seconds(secs);
         b.state = BreakerState::Open;
+        b.opened_by_not_public = false;
         b.open_until = Some(now + cooldown);
         b.probe_in_flight = false;
         cooldown
@@ -865,6 +887,29 @@ impl ApiProviderPool {
             rt.credit_warnings.clear();
             rt.breakers
                 .retain(|_, b| b.state == BreakerState::HalfOpen && b.probe_in_flight);
+        }
+    }
+
+    /// Take back what requests refused as [`Refusal::NotPublic`] did to
+    /// provider `p`'s breakers: it may reach local addresses now. Other
+    /// failures still count, and a breaker they had opened goes back to
+    /// letting one request probe.
+    pub fn clear_not_public(&self, p: &ApiProviderConfig) {
+        let threshold = p.breaker.failure_threshold.max(1);
+        let mut g = self.rt.lock();
+        let Some(rt) = g.get_mut(&p.id) else {
+            return;
+        };
+        for b in rt.breakers.values_mut() {
+            b.failures = b.failures.saturating_sub(std::mem::take(&mut b.not_public));
+            if std::mem::take(&mut b.opened_by_not_public) && b.state != BreakerState::Closed {
+                b.open_until = None;
+                b.state = if b.failures < threshold && b.credit_failures == 0 {
+                    BreakerState::Closed
+                } else {
+                    BreakerState::HalfOpen
+                };
+            }
         }
     }
 
@@ -1404,6 +1449,47 @@ mod tests {
         // An open breaker with no end time has none to report either.
         force_open_without_end(&pool, ID, "n");
         assert_eq!(pool.breaker_open_until(ID, "n"), None);
+    }
+
+    #[test]
+    fn clearing_refusals_keeps_every_other_failure() {
+        let (pool, clock, mut p) = pool();
+        p.breaker.failure_threshold = 3;
+        let refused = Refusal::NotPublic.to_string();
+        let fail = |m: &str, whys: &[&str]| {
+            for why in whys {
+                pool.record_failed_send(&p, m, why);
+            }
+        };
+        fail("refused", &[&refused, &refused, &refused]);
+        fail("mixed", &["down", &refused, &refused]);
+        fail("down", &["down", "down", "down"]);
+        fail("late", &[&refused, &refused, "down"]);
+        pool.trip_credit_breaker(&p, "credit", None);
+        // A probe of an already open breaker, refused.
+        fail("probed", &["down", "down", "down"]);
+        clock.advance(Duration::seconds(p.breaker.cooldown_secs as i64));
+        drop(pool.admit(&p, "probed", 0.0).unwrap());
+        fail("probed", &[&refused]);
+        assert_eq!(pool.breaker_state(ID, "probed"), BreakerState::Open);
+
+        pool.clear_not_public(&p);
+        for (m, want) in [
+            ("refused", BreakerState::Closed),
+            ("mixed", BreakerState::Closed),
+            ("down", BreakerState::Open),
+            ("late", BreakerState::Open),
+            ("credit", BreakerState::Open),
+            ("probed", BreakerState::HalfOpen),
+        ] {
+            assert_eq!(pool.breaker_state(ID, m), want, "{m}");
+        }
+        // `mixed` has one failure left of its three.
+        fail("mixed", &["down"]);
+        assert_eq!(pool.breaker_state(ID, "mixed"), BreakerState::Closed);
+        fail("mixed", &["down"]);
+        assert_eq!(pool.breaker_state(ID, "mixed"), BreakerState::Open);
+        assert!(pool.admit(&p, "refused", 0.0).is_ok());
     }
 
     #[test]

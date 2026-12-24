@@ -10,9 +10,10 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use tower::ServiceExt;
 
-use pill_router::app::{Services, bootstrap, build_router};
+use pill_router::app::{Services, bootstrap_with, build_router};
 use pill_router_core::credentials::OAuthCredential;
-use pill_router_core::{ConfigStore, MasterKey, RouterConfig, system_clock};
+use pill_router_core::netguard::{HostLookup, LookupFuture};
+use pill_router_core::{ConfigStore, MasterKey, OutboundClient, RouterConfig, system_clock};
 
 pub const PROVIDER_SECRET: &str = "sk-mock-provider-secret-0123456789";
 pub const OAUTH_ACCESS: &str = "oauth-access-secret-abcdef123456";
@@ -129,7 +130,34 @@ pub async fn with_mock(h: &Harness) -> Arc<Mutex<Option<String>>> {
     tier
 }
 
+/// Answers every name with the same addresses; none: the lookup fails.
+#[derive(Default)]
+pub struct Names(pub Mutex<Vec<std::net::IpAddr>>);
+
+impl Names {
+    pub fn set(&self, ips: &[&str]) {
+        *self.0.lock() = ips.iter().map(|ip| ip.parse().unwrap()).collect();
+    }
+}
+
+impl HostLookup for Names {
+    fn lookup(&self, _: &str) -> LookupFuture {
+        let ips = self.0.lock().clone();
+        Box::pin(async move {
+            if ips.is_empty() {
+                return Err(std::io::Error::other("no such host"));
+            }
+            Ok(ips)
+        })
+    }
+}
+
 pub async fn harness() -> Harness {
+    harness_with(Arc::new(Names::default())).await
+}
+
+/// [`harness`], with host names looked up in `names`.
+pub async fn harness_with(names: Arc<Names>) -> Harness {
     let upstream = mock_openai_upstream().await;
     let dir = tempfile::tempdir().unwrap();
     let text = format!(
@@ -185,7 +213,13 @@ target = {{ kind = "api_provider_pool", providers = ["mock"] }}
     std::fs::write(&path, &text).unwrap();
     let cfg = RouterConfig::load(&path).unwrap();
     let store = ConfigStore::new(cfg, Some(path)).unwrap();
-    let services = bootstrap(store, system_clock(), Some(MasterKey::generate())).unwrap();
+    let services = bootstrap_with(
+        store,
+        system_clock(),
+        Some(MasterKey::generate()),
+        OutboundClient::with_lookup(std::time::Duration::from_secs(10), names),
+    )
+    .unwrap();
 
     // A sealed OAuth credential that must never leak through any surface.
     let cred = OAuthCredential {

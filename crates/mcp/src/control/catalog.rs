@@ -10,7 +10,7 @@ use pill_router_acp::HomeWork;
 use pill_router_core::catalog::{DiscoveredSourceKind, RouteSource};
 use pill_router_core::config::{
     AccountConfig, ApiProviderConfig, ApiProviderDiscoveryConfig, BreakerConfig, ParamTransforms,
-    Pricing, validate_resource_id,
+    Pricing, ProviderNetwork, check_provider_url, validate_resource_id,
 };
 use pill_router_core::events::{
     ActivityEventKind, ActivitySeverity, NewActivityEvent, summary_enabled_changed,
@@ -19,10 +19,11 @@ use pill_router_core::events::{
 use pill_router_core::grants::ConsumeMode;
 use pill_router_core::harness_offer::{UnlistedHarnessModel, unlisted_harness_models};
 use pill_router_core::routing::{
-    LockKind, ModelRoute, RouteTier, RoutingPriority, account_key, account_model_key,
+    LockKind, ModelRoute, RouteTier, RoutingPriority, account_key, account_model_key, api_model_key,
 };
 use pill_router_core::usage::{ERROR_ROLLUP_MAX_HOURS, UsageTotals};
 use pill_router_core::{ApiDialect, CoreError, SecretString, SubscriptionProvider};
+use pill_router_proxy::pool::is_not_public;
 
 use super::{ControlError, ControlPlane, arg, opt_arg};
 
@@ -888,6 +889,7 @@ impl ControlPlane {
             "pricing": p.pricing,
             "breaker": p.breaker,
             "discovery": p.discovery,
+            "network": p.network,
             "keys": keys.iter().map(|k| json!({"id": k.id, "hint": k.hint})).collect::<Vec<_>>(),
         }))
     }
@@ -963,7 +965,23 @@ impl ControlPlane {
         if u.api_keys.iter().any(SecretString::is_empty) {
             return Err(ControlError::Invalid("api key must not be empty".into()));
         }
+        // Looked up before the config write lock is taken.
+        let network = match check_provider_url(&u.id, &u.base_url) {
+            Ok(url) => self.proxy.http.provider_network(&url).await,
+            Err(e) => {
+                // One stored already stays, refused when it is used, so the
+                // rest of the provider can still be edited. The update
+                // refuses it should the stored one have changed by then.
+                let cfg = self.config.current();
+                let stored = cfg.api_provider(&u.id);
+                if stored.is_none_or(|p| p.base_url != u.base_url) {
+                    return Err(e.into());
+                }
+                ProviderNetwork::Public
+            }
+        };
         let id = u.id.clone();
+        let mut was = None;
         self.config.update(|c| {
             let existing = c.api_providers.iter().position(|p| p.id == u.id);
             // Checked under the config write lock, so two adds of one ID (or
@@ -997,8 +1015,10 @@ impl ControlPlane {
                     discovery: ApiProviderDiscoveryConfig::default(),
                     input_modalities: BTreeMap::new(),
                     file_ids: false,
+                    network: None,
                 },
             };
+            was = p.network.replace(network);
             p.dialect = u.dialect;
             p.base_url = u.base_url.clone();
             if let Some(n) = &u.name {
@@ -1043,6 +1063,9 @@ impl ControlPlane {
             }
             Ok(())
         })?;
+        if was != Some(network) {
+            tracing::info!(provider = %id, from = ?was, to = ?network, "API provider network mark set");
+        }
         let cfg = self.config.current();
         let p = cfg
             .api_provider(&id)
@@ -1051,6 +1074,16 @@ impl ControlPlane {
             .upsert_api_provider_meta(&p.id, p.dialect.as_str(), &p.base_url)?;
         for key in &u.api_keys {
             self.db.add_api_provider_key(&self.vault, &id, key)?;
+        }
+        if (was, network) == (Some(ProviderNetwork::Public), ProviderNetwork::Local) {
+            // What it was refused for is allowed now: serve it at once.
+            self.proxy.pool.clear_not_public(p);
+            let locks = self.router.locks();
+            for (key, _) in locks.snapshot_prefix(&api_model_key(&id, ""), self.router.now()) {
+                locks.clear_if(&key, |l| {
+                    l.kind == LockKind::Transient && is_not_public(&l.reason)
+                });
+            }
         }
         if !u.api_keys.is_empty() {
             // New keys may have fresh credit: drop the old credit verdict.
