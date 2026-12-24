@@ -5,6 +5,7 @@
 
 set -euo pipefail
 
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 IMAGE="${1:-pill-router:test}"
 ID="pr-smoke-$$"
 NAME="$ID"
@@ -127,6 +128,13 @@ docker run --rm -v "$ID-ep-config:/config" --entrypoint sh "$IMAGE" -c 'test ! -
 	fail "version/--help must not seed /config"
 [[ "$(docker run --rm "$IMAGE" sh -c 'echo shell-ok')" == shell-ok ]] || fail "docker run IMAGE sh runs a shell"
 pass "entrypoint: utilities (version, --help, sh) run without seeding /config"
+
+# License notices ship with the binary, readable by the image's own user.
+for f in LICENSE THIRD_PARTY_NOTICES.md; do
+	docker run --rm --entrypoint cat "$IMAGE" "/usr/share/doc/pill-router/$f" >"$WORK/$f" || fail "$f is in the image"
+	cmp "$WORK/$f" "$ROOT/$f" || fail "$f matches the repository's"
+done
+pass "LICENSE and THIRD_PARTY_NOTICES.md in /usr/share/doc/pill-router, readable by uid 10001"
 
 # 1-5: first boot with a bootstrap password.
 start -e PILL_ROUTER_PORTAL_PASSWORD="$PASSWORD"

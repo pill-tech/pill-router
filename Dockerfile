@@ -41,8 +41,10 @@ RUN apt-get update \
 COPY --from=rust-builder /src/target/release/pill-router /usr/local/bin/pill-router
 COPY docker/pill-router.docker.toml /etc/pill-router/pill-router.docker.toml
 COPY docker/entrypoint.sh /usr/local/bin/docker-entrypoint.sh
+# The binary embeds third-party code and fonts whose licenses ask for their notices.
+COPY LICENSE THIRD_PARTY_NOTICES.md /usr/share/doc/pill-router/
 RUN chmod 0755 /usr/local/bin/pill-router /usr/local/bin/docker-entrypoint.sh \
-    && chmod 0644 /etc/pill-router/pill-router.docker.toml
+    && chmod 0644 /etc/pill-router/pill-router.docker.toml /usr/share/doc/pill-router/*
 
 USER 10001:10001
 WORKDIR /data

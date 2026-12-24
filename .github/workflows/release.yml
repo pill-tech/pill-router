@@ -476,6 +476,7 @@ jobs:
             install -m 0755 "x/${arch}/pill-router-${TAG}-${target}/pill-router" "ctx/linux/${arch}/pill-router"
           done
           cp docker/Dockerfile.release docker/pill-router.docker.toml docker/entrypoint.sh ctx/docker/
+          cp LICENSE THIRD_PARTY_NOTICES.md ctx/
           find ctx -type f | sort
 
       - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
@@ -544,6 +545,10 @@ jobs:
           echo "$OUT"
           [[ "$OUT" == "pill-router ${VERSION}" ]] || { echo "::error::Expected 'pill-router ${VERSION}', got '$OUT'"; exit 1; }
           [[ "$(docker run --rm --entrypoint id pill-router:smoke -u)" == "10001" ]] || { echo "::error::Image does not run as uid 10001"; exit 1; }
+          for f in LICENSE THIRD_PARTY_NOTICES.md; do
+            docker run --rm --entrypoint cat pill-router:smoke "/usr/share/doc/pill-router/$f" | cmp - "$f" ||
+              { echo "::error::Image is missing $f, or it differs from the repository's"; exit 1; }
+          done
           docker run -d --name smoke -e PILL_ROUTER_PORTAL_PASSWORD=smoke-test-password pill-router:smoke
           for _ in $(seq 1 30); do
             if docker exec smoke pill-router healthcheck; then healthy=1; break; fi
