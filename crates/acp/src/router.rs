@@ -927,6 +927,7 @@ struct RoutedSession {
     /// report a switch to another account).
     served_by: Mutex<Option<String>>,
     outbox: Mutex<Outbox>,
+    /// When the last prompt ended or, before any did, the session opened.
     last_used: Mutex<Instant>,
     last_error: Mutex<Option<Failure>>,
     /// Connection that receives this session's agent->client requests.
@@ -948,8 +949,8 @@ struct RoutedSession {
     history: Mutex<Vec<(String, String)>>,
     /// Assistant text streamed during the current turn.
     turn_text: Mutex<String>,
-    /// Changes as a turn starts and as it ends, so a request a turn left
-    /// open is told from one that is still waited for.
+    /// Changes as a turn starts (under the outbox lock) and as it ends, so a
+    /// request a turn left open is told from one that is still waited for.
     turn: AtomicU64,
     /// Set once the session was closed (its requests were cancelled then).
     closed: AtomicBool,
@@ -1028,6 +1029,16 @@ impl RoutedSession {
         *self.last_used.lock() = Instant::now();
     }
 
+    /// The session is ready: the time nobody uses it counts from now on, not
+    /// from before its harness was started.
+    fn opened(&self) {
+        let mut ob = self.outbox.lock();
+        if ob.sink.is_none() {
+            ob.detached_at = Instant::now();
+        }
+        self.touch();
+    }
+
     /// How to lock an account for harness error `e`, with every model name
     /// the client controls (requested, canonical and `harness_model`) masked
     /// out of its free text first: a harness echoing `bad-quota` is not
@@ -1064,8 +1075,9 @@ impl RoutedSession {
     /// client left and its last prompt ended more than `max_idle` ago. A
     /// prompt still running keeps it, unless that prompt asked something and
     /// both the question and the client's absence are older than
-    /// `answer_wait`. Decided under the locks a client or a prompt takes to
-    /// come back, so none slips in between.
+    /// `answer_wait`, whatever is queued behind it. Decided under the outbox
+    /// lock, which a client takes to come back and a prompt to start, so none
+    /// slips in between.
     fn abandon(
         &self,
         requests: &AgentRequests,
@@ -1975,6 +1987,7 @@ impl AcpRouter {
                 }
             }
         }
+        session.opened();
         self.sessions
             .lock()
             .insert(session.id.clone(), session.clone());
@@ -3144,17 +3157,24 @@ impl AcpRouter {
         session: &Arc<RoutedSession>,
         prompt: Vec<Value>,
     ) -> Result<Value, RpcError> {
-        session.touch();
         let user_text = crate::protocol::content_text(&prompt);
+        // Waiting here does not count as use: the prompt that runs may wait
+        // for an answer that never comes.
         let mut slot = session.binding.lock().await;
-        // Closed while this turn waited for the binding: never start it.
-        if session.closed.load(Ordering::SeqCst) || !self.has_session(&session.id) {
-            return Err(AcpError::SessionNotFound(session.id.clone()).to_rpc());
+        let registered = self.has_session(&session.id);
+        {
+            // In one step for `RoutedSession::abandon`: it closes the session
+            // before, and this turn never starts, or finds the turn started,
+            // and a question an earlier one left open no longer waited for.
+            let _ob = session.outbox.lock();
+            if !registered || session.closed.load(Ordering::SeqCst) {
+                return Err(AcpError::SessionNotFound(session.id.clone()).to_rpc());
+            }
+            session.turn.fetch_add(1, Ordering::SeqCst);
         }
         // Declared after `slot`, so dropped before it: whoever finds the
         // binding free (see `RoutedSession::abandon`) sees when this ended.
         let _used = UsedUntilDrop(session);
-        session.turn.fetch_add(1, Ordering::SeqCst);
         // A harness that died between turns is replaced (with history replay),
         // and so is a binding whose account was rested, or flagged for
         // account verification (e.g. by another session's turn), since: such
@@ -4699,6 +4719,7 @@ mod tests {
         let none = AgentRequests::default();
         let s = detached_session(room_for(3, 10));
         let idle = Duration::from_secs(60);
+        let deadline = Instant::now() + Duration::from_secs(60);
         // How far the other thread got cannot be seen without taking the
         // binding from it, so a look that came too early is repeated, later.
         let held = (0..12).any(|attempt| {
@@ -4706,17 +4727,57 @@ mod tests {
             std::thread::scope(|scope| {
                 scope.spawn(|| s.abandon(&none, Instant::now() + idle * 2, idle, ANSWER_WAIT));
                 // It holds the outbox from its start to its end, and cannot
-                // end without `last_used`.
-                while s.outbox.try_lock().is_some() {
-                    std::thread::yield_now();
-                }
+                // end without `last_used`. (No assertion before `last_used`
+                // is free: the scope would wait for the thread forever.)
+                let deciding = holds_outbox(&s, deadline);
                 std::thread::sleep(Duration::from_millis(1 << attempt));
-                let held = s.binding.try_lock().is_err();
+                let held = deciding && s.binding.try_lock().is_err();
                 drop(last_used);
                 held
             })
         });
         assert!(held, "waits for the last use without the binding");
+    }
+
+    /// Wait until another thread holds the outbox of `s`; `false` if none did
+    /// by `deadline`.
+    fn holds_outbox(s: &RoutedSession, deadline: Instant) -> bool {
+        while s.outbox.try_lock().is_some() {
+            if Instant::now() > deadline {
+                return false;
+            }
+            std::thread::yield_now();
+        }
+        true
+    }
+
+    /// A session of `router` without a client, whose next bind waits for an
+    /// hour.
+    fn session_that_never_binds(router: &AcpRouter) -> Arc<RoutedSession> {
+        let s = detached_session(room_for(3, 10));
+        s.candidates.lock().push_back(Candidate {
+            account_id: "a1".into(),
+            provider: SubscriptionProvider::ClaudeCode,
+            wait_ms: Some(3_600_000),
+            remaining_pct: 100.0,
+            hint_weight: 0.0,
+            reason: String::new(),
+        });
+        let s = Arc::new(s);
+        router.sessions.lock().insert(s.id.clone(), s.clone());
+        s
+    }
+
+    /// Notes when its session was last used as it is woken.
+    struct NotesLastUse {
+        session: Arc<RoutedSession>,
+        noted: Mutex<Option<Instant>>,
+    }
+
+    impl std::task::Wake for NotesLastUse {
+        fn wake(self: Arc<Self>) {
+            *self.noted.lock() = Some(*self.session.last_used.lock());
+        }
     }
 
     /// A dropped prompt marks its session as used before it frees the
@@ -4725,35 +4786,100 @@ mod tests {
     async fn a_dropped_prompt_marks_its_session_used_before_it_frees_the_binding() {
         let dir = tempfile::tempdir().unwrap();
         let router = router_in(dir.path());
-        let s = detached_session(room_for(3, 10));
-        // Its bind waits for an hour.
-        s.candidates.lock().push_back(Candidate {
-            account_id: "a1".into(),
-            provider: pill_router_core::SubscriptionProvider::ClaudeCode,
-            wait_ms: Some(3_600_000),
-            remaining_pct: 100.0,
-            hint_weight: 0.0,
-            reason: String::new(),
-        });
-        let s = Arc::new(s);
-        router.sessions.lock().insert(s.id.clone(), s.clone());
+        let s = session_that_never_binds(&router);
         let mut prompt = Box::pin(router.prompt_session(&s, Vec::new()));
         assert!(futures::poll!(prompt.as_mut()).is_pending());
-        assert!(s.binding.try_lock().is_err());
-        let started = *s.last_used.lock();
-        std::thread::sleep(Duration::from_millis(2));
-
-        let last_used = s.last_used.lock();
-        std::thread::scope(|scope| {
-            scope.spawn(move || drop(prompt));
-            for _ in 0..50 {
-                std::thread::sleep(Duration::from_millis(2));
-                assert!(s.binding.try_lock().is_err(), "freed, but not marked");
-            }
-            drop(last_used);
+        // The next in line for the binding is woken as it becomes free.
+        let next = Arc::new(NotesLastUse {
+            session: s.clone(),
+            noted: Mutex::new(None),
         });
-        assert!(s.binding.try_lock().is_ok());
-        assert!(*s.last_used.lock() > started);
+        let waker = std::task::Waker::from(next.clone());
+        let mut binding = Box::pin(s.binding.lock());
+        let mut cx = Context::from_waker(&waker);
+        assert!(binding.as_mut().poll(&mut cx).is_pending());
+        std::thread::sleep(Duration::from_millis(2));
+        let dropped = Instant::now();
+        assert!(next.noted.lock().is_none());
+        drop(prompt);
+        let noted = next.noted.lock().expect("the binding is free");
+        assert!(noted >= dropped, "freed, but not marked");
+    }
+
+    #[test]
+    fn a_session_is_idle_from_when_it_opened() {
+        let s = detached_session(room_for(3, 10));
+        std::thread::sleep(Duration::from_millis(2));
+        let opened = Instant::now();
+        s.opened();
+        assert!(s.outbox.lock().detached_since().unwrap() >= opened);
+        assert!(*s.last_used.lock() >= opened);
+        // A client that was there from the start still is.
+        let (tx, _rx) = outbound::channel(Transport::Ws, Limits::default());
+        let s = session_owned_by(&conn(false), Some(tx));
+        s.opened();
+        assert!(s.is_attached());
+    }
+
+    /// A question that a prompt left open as its caller hung up counts as the
+    /// current turn's until the next prompt starts. A prune that finds the
+    /// binding taken by that prompt just before may still close the session
+    /// over it: then the prompt must not start.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_prompt_never_starts_on_a_session_a_prune_is_closing() {
+        let dir = tempfile::tempdir().unwrap();
+        let router = router_in(dir.path());
+        let args = ["-c".into(), "cat >/dev/null".into()];
+        let provider = SubscriptionProvider::ClaudeCode;
+        let child =
+            Arc::new(AcpChild::spawn("a1", provider, dir.path(), "/bin/sh", &args).unwrap());
+        let s = session_that_never_binds(&router);
+        let method = methods::REQUEST_PERMISSION;
+        router.send_agent_request(&s, &child, RequestId::Num(1), method, json!({}));
+        let turn = s.turn.load(Ordering::SeqCst);
+        let idle = Duration::from_secs(60);
+        let later = Instant::now() + ANSWER_WAIT * 2;
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let runtime = tokio::runtime::Handle::current();
+
+        // Held for the prompt, which is to have it as the prune looks.
+        let binding = s.binding.try_lock().unwrap();
+        // Holds the prune up in the middle of its decision.
+        let requests = router.agent_requests.0.lock();
+        let (deciding, pruned, refused) = std::thread::scope(|scope| {
+            let prune = scope.spawn(|| s.abandon(&router.agent_requests, later, idle, ANSWER_WAIT));
+            let deciding = holds_outbox(&s, deadline);
+            std::thread::sleep(Duration::from_millis(20));
+            drop(binding);
+            let prompt = scope.spawn(|| {
+                let _runtime = runtime.enter();
+                let mut prompt = Box::pin(router.prompt_session(&s, Vec::new()));
+                let mut cx = Context::from_waker(std::task::Waker::noop());
+                match prompt.as_mut().poll(&mut cx) {
+                    Poll::Ready(r) => Some(r.unwrap_err()),
+                    Poll::Pending => None,
+                }
+            });
+            // One that does not wait for the prune is done well before.
+            for _ in 0..50 {
+                if prompt.is_finished() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            drop(requests);
+            (deciding, prune.join().unwrap(), prompt.join().unwrap())
+        });
+        assert!(deciding, "decides without the outbox");
+        assert!(pruned, "the question is old, and nothing was used since");
+        let unknown = AcpError::SessionNotFound(s.id.clone()).to_rpc();
+        let refused = refused.expect("it started");
+        assert_eq!(
+            (refused.code, refused.message),
+            (unknown.code, unknown.message)
+        );
+        assert_eq!(s.turn.load(Ordering::SeqCst), turn);
     }
 
     /// A router without accounts that keeps its files in `dir`.

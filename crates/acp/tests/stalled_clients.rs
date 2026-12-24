@@ -691,10 +691,57 @@ async fn a_long_prompt_whose_client_vanished_keeps_its_session_for_the_idle_time
     let (tx, rx) = e.router.client_channel();
     let sid = open(&e, &caller("k1"), Some(&tx)).await;
     let turn = long_prompt(&e, &sid).await;
+    // Its stream closes first, so only the prompt's end keeps the session.
+    drop(rx);
+    tokio::time::sleep(Duration::from_millis(20)).await;
     let left = Instant::now();
     hang_up(turn).await;
-    drop(rx);
     assert_kept_for_the_idle_time(&e, &sid, left).await;
+}
+
+#[tokio::test]
+async fn prompts_queued_behind_an_unanswered_question_do_not_keep_its_session() {
+    let e = env("strict_priority");
+    e.router.set_answer_wait(IDLE);
+    mode(&e, "permission", &[]);
+    let ctx = caller("k1");
+    let (tx, mut rx) = e.router.client_channel();
+    let sid = open(&e, &ctx, Some(&tx)).await;
+    let stuck = detached_prompt(&e, "k1", &sid);
+    assert!(is_request(&rx.recv().await.unwrap()));
+    drop(rx);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    // From here on, nobody but queued prompts asks for the session.
+    let vanished = Instant::now();
+    let prompt = || {
+        Box::pin(call(
+            &e.router,
+            &ctx,
+            None,
+            "session/prompt",
+            prompt_params(&sid),
+        ))
+    };
+    let mut hung_up = prompt();
+    assert!(futures::poll!(hung_up.as_mut()).is_pending());
+    drop(hung_up);
+    let mut queued = prompt();
+    assert!(futures::poll!(queued.as_mut()).is_pending());
+    // Not before the question and the client's absence are old enough.
+    assert_eq!(e.router.prune_idle(IDLE), 0);
+    assert_eq!(e.router.prune_idle_at(vanished + IDLE, IDLE), 1);
+    let refused = queued.await.unwrap_err();
+    assert!(
+        refused.message.contains("unknown session"),
+        "{}",
+        refused.message
+    );
+    stuck.await.unwrap().unwrap();
+    assert_eq!(outcomes(&e), ["cancelled"]);
+    wait_for_release(&e).await;
+    let methods = home_lines(&e, "mock-methods.log");
+    let prompts = methods.iter().filter(|m| *m == "session/prompt").count();
+    assert_eq!(prompts, 1, "a queued prompt started");
 }
 
 #[tokio::test]
@@ -778,6 +825,23 @@ async fn wait_for_held_session(e: &Env) {
             .any(|m| m == "session/new")
     })
     .await;
+}
+
+#[tokio::test]
+async fn a_session_that_was_slow_to_open_is_kept_for_the_idle_time() {
+    let (e, release) = held_session_env();
+    let router = e.router.clone();
+    let opening = tokio::spawn(async move {
+        call(&router, &caller("k1"), None, "session/new", new_params()).await
+    });
+    wait_for_held_session(&e).await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let ready = Instant::now();
+    std::fs::write(&release, "").unwrap();
+    let r = opening.await.unwrap().unwrap();
+    let sid = r["sessionId"].as_str().unwrap();
+    assert_kept_for_the_idle_time(&e, sid, ready).await;
+    std::fs::remove_file(release).unwrap();
 }
 
 /// The session a gone connection had asked for was opened, and closed.
