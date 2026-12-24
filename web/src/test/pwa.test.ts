@@ -29,6 +29,17 @@ function envWith(container: unknown, onLine = true) {
   return { win, reload, pwa: createPwa({ window: win, reload }) }
 }
 
+describe("page shell", () => {
+  // The router serves the shell with `style-src 'self'`; without this tag the UI library adds <style> elements, which that refuses.
+  test("asks the UI library for styles the page policy allows", () => {
+    const page = new DOMParser().parseFromString(indexHtml, "text/html")
+    const meta = page.head.querySelector<HTMLMetaElement>('meta[property="csp-nonce"]')
+    expect(meta).not.toBeNull()
+    expect(meta!.nonce || meta!.getAttribute("nonce") || "").toBe("")
+    expect(page.querySelectorAll("style, [style], [onclick], [onload]")).toHaveLength(0)
+  })
+})
+
 describe("PWA helper", () => {
   test("browsers without service workers, or that refuse one, keep working", async () => {
     expect(await createPwa({ navigator: {} as Navigator }).register()).toBeNull()

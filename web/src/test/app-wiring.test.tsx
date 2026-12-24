@@ -5,7 +5,7 @@ import { App } from "../App"
 import { demoFetch } from "../api/demo"
 import { Icon } from "../components/Icon"
 import { PASSWORD_CHANGED } from "../views/Access"
-import { stubFetchWithDemo, type Call } from "./fetch-demo"
+import { reply, stubFetchWithDemo, type Call } from "./fetch-demo"
 
 type Ctx = { registerTool: ReturnType<typeof vi.fn>; unregisterTool?: ReturnType<typeof vi.fn> }
 let calls: Call[]
@@ -78,6 +78,50 @@ describe("Auth boot", () => {
     expect(screen.getByText(PASSWORD_CHANGED)).toBeInTheDocument()
     expect(calls.find((c) => c.method === "PUT")?.body).toEqual({ password: "a-longer-secret" })
     await waitFor(() => expect(screen.queryByRole("navigation", { name: "Main" })).toBeNull())
+  })
+})
+
+describe("Sign out", () => {
+  const signedIn = { "GET /api/auth/status": { portal_auth: "password", authenticated: true } }
+
+  async function signOut() {
+    const user = userEvent.setup()
+    render(<App />)
+    const sidebar = await screen.findByRole("complementary", { name: "Sidebar" })
+    await user.click(within(sidebar).getByRole("button", { name: "Sign out" }))
+  }
+
+  test("a sign-out the router could not save still ends here, with its advice on the sign-in page", async () => {
+    const message = 'Signed out for now, but this could not be saved. Sign in again and use "Sign out everywhere".'
+    stubFetchWithDemo({ ...signedIn, "POST /api/auth/logout": reply(500, { error: { type: "internal_error", message } }) })
+    await signOut()
+    expect(await screen.findByRole("heading", { name: "Sign in" })).toBeInTheDocument()
+    expect(screen.getByText(message)).toBeInTheDocument()
+    expect(screen.queryByRole("navigation", { name: "Main" })).toBeNull()
+    expect(screen.queryByText("That didn't work")).toBeNull()
+  })
+
+  test.each([
+    ["a refusal", reply(403, { error: { type: "cross_origin_forbidden", message: "cross-origin request refused" } }), "cross-origin request refused"],
+    ["a gateway error from a proxy", reply(502, "Bad gateway"), "Request failed (502)"],
+    ["a proxy's own 500", reply(500, "Internal Server Error"), "Request failed (500)"],
+  ])("%s keeps the portal signed in and says so", async (_why, answer, said) => {
+    stubFetchWithDemo({ ...signedIn, "POST /api/auth/logout": answer })
+    await signOut()
+    expect(await screen.findByText(said)).toBeInTheDocument()
+    expect(screen.getByRole("navigation", { name: "Main" })).toBeInTheDocument()
+    expect(screen.queryByRole("heading", { name: "Sign in" })).toBeNull()
+  })
+
+  test("a network failure keeps the portal signed in and says so", async () => {
+    stubFetchWithDemo(signedIn)
+    const answer = globalThis.fetch
+    vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) =>
+      String(input) === "/api/auth/logout" ? Promise.reject(new TypeError("Failed to fetch")) : answer(input, init)
+    )
+    await signOut()
+    expect(await screen.findByText("Can't reach the router")).toBeInTheDocument()
+    expect(screen.getByRole("navigation", { name: "Main" })).toBeInTheDocument()
   })
 })
 

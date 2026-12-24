@@ -569,3 +569,178 @@ async fn key_limits_answer_503_to_web_search_and_429_elsewhere() {
     assert_eq!(turn_r.status, 429, "{}", turn_r.text);
     assert_eq!(turn_r.body["error"]["type"], "budget_exceeded");
 }
+
+fn login_req(password: &str) -> axum::http::Request<axum::body::Body> {
+    json_req(
+        "POST",
+        "/api/auth/login",
+        json!({ "password": password }),
+        &[],
+    )
+}
+
+/// A harness with a portal password, and the cookie of one session.
+async fn signed_in() -> (Harness, String) {
+    let h = harness().await;
+    let hash = pill_router::auth::hash_password("portal-pass-123").unwrap();
+    h.services.db.set_portal_password_hash(Some(&hash)).unwrap();
+    set_modes(&h, false, true, false);
+    let r = send(&h.app, login_req("portal-pass-123")).await;
+    assert_eq!(r.status, 200, "{}", r.text);
+    let cookie = r.headers["set-cookie"].to_str().unwrap();
+    let pair = cookie.split(';').next().unwrap().to_string();
+    (h, pair)
+}
+
+async fn logout(h: &Harness, cookie: Option<&str>) -> Resp {
+    let extra: Vec<(&str, &str)> = cookie.map(|c| ("cookie", c)).into_iter().collect();
+    send(
+        &h.app,
+        json_req("POST", "/api/auth/logout", json!({}), &extra),
+    )
+    .await
+}
+
+fn clears_cookie(r: &Resp) -> bool {
+    let v = r.headers["set-cookie"].to_str().unwrap();
+    v.starts_with("pr_session=;") && v.contains("Max-Age=0")
+}
+
+#[tokio::test]
+async fn logout_answers_the_same_for_any_cookie() {
+    let (h, pair) = signed_in().await;
+    for cookie in [
+        None,
+        Some("pr_session="),
+        Some("pr_session=0.1.a.b"),
+        Some("pr_session=garbage"),
+        Some("other=1"),
+    ] {
+        let r = logout(&h, cookie).await;
+        assert_eq!(r.status, 200, "{cookie:?}: {}", r.text);
+        assert!(clears_cookie(&r), "{cookie:?}");
+    }
+    assert!(h.services.db.portal_signed_out().unwrap().0.is_empty());
+    let r = send(&h.app, get("/api/overview", &[("cookie", &pair)])).await;
+    assert_eq!(r.status, 200, "{}", r.text);
+}
+
+#[tokio::test]
+async fn logout_that_cannot_be_stored_is_an_error_and_still_signs_out() {
+    let (h, pair) = signed_in().await;
+    let read_only = |on: i64| {
+        h.services
+            .db
+            .with(|c| c.pragma_update(None, "query_only", on))
+            .unwrap()
+    };
+    read_only(1);
+    let r = logout(&h, Some(&pair)).await;
+    read_only(0);
+    assert_eq!(r.status, 500, "{}", r.text);
+    assert_eq!(r.body["error"]["type"], "internal_error");
+    assert!(clears_cookie(&r));
+    let overview = get("/api/overview", &[("cookie", &pair)]);
+    assert_eq!(send(&h.app, overview).await.status, 401);
+    // Trying again stores it.
+    assert!(h.services.db.portal_signed_out().unwrap().0.is_empty());
+    assert_eq!(logout(&h, Some(&pair)).await.status, 200);
+    assert_eq!(h.services.db.portal_signed_out().unwrap().0.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn parallel_wrong_passwords_stay_within_the_throttle() {
+    use pill_router::auth::LOGIN_FAILURES_PER_IP;
+    let (h, _) = signed_in().await;
+    let tries = (0..LOGIN_FAILURES_PER_IP * 3).map(|_| {
+        let app = h.app.clone();
+        tokio::spawn(async move { send(&app, login_req("wrong-pass-123")).await.status })
+    });
+    let statuses: Vec<u16> = futures::future::join_all(tries)
+        .await
+        .into_iter()
+        .map(|s| s.unwrap().as_u16())
+        .collect();
+    let count = |code: u16| statuses.iter().filter(|s| **s == code).count();
+    assert_eq!(count(401), LOGIN_FAILURES_PER_IP, "{statuses:?}");
+    assert_eq!(count(409), LOGIN_FAILURES_PER_IP * 2, "{statuses:?}");
+    // The right password is throttled too.
+    let r = send(&h.app, login_req("portal-pass-123")).await;
+    assert_eq!(r.status, 409, "{}", r.text);
+}
+
+#[tokio::test]
+async fn changing_the_password_ends_sessions_and_their_sign_outs() {
+    let (h, pair) = signed_in().await;
+    let r = send(&h.app, login_req("portal-pass-123")).await;
+    let other = r.headers["set-cookie"].to_str().unwrap();
+    let other = other.split(';').next().unwrap().to_string();
+    assert_eq!(logout(&h, Some(&other)).await.status, 200);
+    assert_eq!(h.services.db.portal_signed_out().unwrap().0.len(), 1);
+
+    let put = |password: &str| {
+        json_req(
+            "PUT",
+            "/api/auth/settings",
+            json!({ "password": password }),
+            &[("cookie", &pair)],
+        )
+    };
+    let r = send(&h.app, put("short")).await;
+    assert_eq!(r.status, 400, "{}", r.text);
+    let r = send(&h.app, put("another-pass-123")).await;
+    assert_eq!(r.status, 200, "{}", r.text);
+    assert!(h.services.db.portal_signed_out().unwrap().0.is_empty());
+    for cookie in [&pair, &other] {
+        let r = send(&h.app, get("/api/overview", &[("cookie", cookie)])).await;
+        assert_eq!(r.status, 401);
+    }
+    assert_eq!(send(&h.app, login_req("portal-pass-123")).await.status, 401);
+    assert_eq!(
+        send(&h.app, login_req("another-pass-123")).await.status,
+        200
+    );
+}
+
+#[tokio::test]
+async fn login_tells_a_missing_password_from_one_it_cannot_read() {
+    use pill_router::auth::LOGIN_FAILURES_PER_IP;
+    let (h, _) = signed_in().await;
+    let db = &h.services.db;
+    let run = |sql: &str| db.with(|c| c.execute_batch(sql)).unwrap();
+    // Neither answer counts as a failed sign-in.
+    run("ALTER TABLE portal_auth RENAME TO away");
+    for _ in 0..=LOGIN_FAILURES_PER_IP {
+        let r = send(&h.app, login_req("portal-pass-123")).await;
+        assert_eq!(r.status, 500, "{}", r.text);
+        assert_eq!(r.body["error"]["type"], "internal_error");
+    }
+    run("ALTER TABLE away RENAME TO portal_auth");
+    assert_eq!(send(&h.app, login_req("portal-pass-123")).await.status, 200);
+    db.set_portal_password_hash(None).unwrap();
+    for _ in 0..=LOGIN_FAILURES_PER_IP {
+        let r = send(&h.app, login_req("portal-pass-123")).await;
+        assert_eq!(r.status, 400, "{}", r.text);
+        assert!(r.text.contains("no portal password is set"), "{}", r.text);
+    }
+}
+
+#[tokio::test]
+async fn a_start_that_cannot_read_the_sign_outs_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = pill_router_core::Database::open(dir.path()).unwrap();
+    db.with(|c| c.execute_batch("DROP TABLE portal_signed_out"))
+        .unwrap();
+    drop(db);
+    let mut cfg = pill_router_core::RouterConfig::default();
+    cfg.server.data_dir = dir.path().to_path_buf();
+    let Err(e) = pill_router::app::bootstrap(
+        pill_router_core::ConfigStore::new(cfg, None).unwrap(),
+        pill_router_core::system_clock(),
+        Some(pill_router_core::MasterKey::generate()),
+    ) else {
+        panic!("started without the stored sign-outs");
+    };
+    let text = format!("{e:#}");
+    assert!(text.contains("stored portal sign-outs"), "{text}");
+}
