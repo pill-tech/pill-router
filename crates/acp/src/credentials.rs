@@ -424,7 +424,7 @@ impl OAuthRefresher {
             load_vault_credential(&self.db, &self.vault, provider, account_id)?
         };
         cred.ok_or_else(|| {
-            CoreError::Invalid(format!(
+            CoreError::NoCredential(format!(
                 "needs_signin: account `{account_id}` has no credential"
             ))
         })
@@ -492,7 +492,7 @@ impl OAuthRefresher {
         let resp = rb
             .send()
             .await
-            .map_err(|e| CoreError::Invalid(format!("token refresh failed: {}", error_text(&e))))?;
+            .map_err(|e| CoreError::Invalid(format!("token refresh failed: {}", error_text(e))))?;
         let status = resp.status();
         let text = resp.text().await.unwrap_or_default();
         if !status.is_success() {
@@ -590,7 +590,7 @@ impl OAuthRefresher {
                     return Ok(c);
                 }
                 self.mark_needs_signin(account_id, &why);
-                return Err(CoreError::Invalid(format!(
+                return Err(CoreError::NoCredential(format!(
                     "needs_signin: account `{account_id}`: {why}"
                 )));
             }
@@ -654,7 +654,7 @@ impl CredentialRefresher for OAuthRefresher {
         }
         if !provider.supports_http_oauth() {
             // Auth state of ACP-only providers comes from their harness.
-            return Err(CoreError::Invalid(format!(
+            return Err(CoreError::NoCredential(format!(
                 "{provider} is ACP-only; its harness refreshes its own credential"
             )));
         }

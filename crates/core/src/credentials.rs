@@ -107,6 +107,8 @@ impl OAuthCredential {
 #[async_trait::async_trait]
 pub trait CredentialRefresher: Send + Sync {
     /// A usable credential, refreshed first when it is expired or about to be.
+    /// [`CoreError::NoCredential`](crate::CoreError::NoCredential) when there
+    /// is none until the account signs in; other errors may pass.
     async fn fresh(&self, account_id: &str) -> CoreResult<OAuthCredential>;
     /// Force a refresh because the provider rejected `rejected_access_token`.
     /// If another caller already rotated it, the newer credential is returned

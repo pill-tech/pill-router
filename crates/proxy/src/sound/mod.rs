@@ -1273,7 +1273,9 @@ async fn open_clip(
         tracing::warn!("sound file link is not on the expected host; refused");
         return None;
     };
+    let mut to = Destination::PublicOnly;
     if let Some(origin) = state.sound.download_origin.read().as_ref() {
+        to = Destination::Any;
         let mut local = origin.clone();
         local.set_path(link.path());
         local.set_query(link.query());
@@ -1281,7 +1283,7 @@ async fn open_clip(
     }
     // The shared client follows no redirect and adds no header of its own:
     // the link is its own permission, so no token goes to that host.
-    let sent = state.http.get(Destination::Any, link).ok()?.send();
+    let sent = state.http.get(to, link).ok()?.send();
     let resp = tokio::time::timeout(LOOKUP_TIMEOUT, sent)
         .await
         .ok()?

@@ -176,6 +176,19 @@ pub fn oauth_env_var(provider: SubscriptionProvider, field: &str) -> String {
     )
 }
 
+/// Why each token URL set in the environment would get no sign-in code or
+/// refresh token, if so: the variable is named, its value never.
+pub fn env_token_url_problems(get: impl Fn(&str) -> Option<String>) -> Vec<String> {
+    OAUTH_PROVIDERS
+        .iter()
+        .filter_map(|(provider, _)| {
+            let var = oauth_env_var(*provider, "TOKEN_URL");
+            let url = get(&var).filter(|u| !u.trim().is_empty())?;
+            pill_router_core::config::token_url_problem(&var, &url)
+        })
+        .collect()
+}
+
 impl SigninSettings {
     /// Defaults overlaid with `PILL_ROUTER_<PROVIDER>_OAUTH_<FIELD>` environment variables
     /// (`CLIENT_ID`, `CLIENT_SECRET`, `AUTHORIZE_URL`, `TOKEN_URL`, `REDIRECT_URI`, `SCOPES`).
@@ -1297,7 +1310,7 @@ impl SigninManager {
         let resp = rb
             .send()
             .await
-            .map_err(|e| AcpError::Signin(format!("token exchange failed: {}", error_text(&e))))?;
+            .map_err(|e| AcpError::Signin(format!("token exchange failed: {}", error_text(e))))?;
         let status = resp.status();
         let text = resp.text().await.unwrap_or_default();
         if !status.is_success() {
@@ -2079,6 +2092,35 @@ mod tests {
         );
         assert!(parse_callback_input("https://x/cb?error=access_denied").is_err());
         assert!(parse_callback_input("").is_err());
+    }
+
+    #[test]
+    fn a_bad_token_url_in_the_environment_is_named_without_its_value() {
+        let problems = |url: &str| {
+            env_token_url_problems(|k| {
+                (k == "PILL_ROUTER_CODEX_OAUTH_TOKEN_URL").then(|| url.to_string())
+            })
+        };
+        for bad in [
+            "http://sso.example.test/token",
+            "https://user:hunter2@sso.example.test/token",
+            "https://169.254.169.254/token",
+            "sso.example.test",
+        ] {
+            let got = problems(bad);
+            assert_eq!(got.len(), 1, "{bad}: {got:?}");
+            assert!(got[0].starts_with("PILL_ROUTER_CODEX_OAUTH_TOKEN_URL"));
+            for part in ["example", "hunter2", "169.254"] {
+                assert!(!got[0].contains(part), "{}", got[0]);
+            }
+        }
+        for ok in [
+            "https://sso.example.test/token?a=b",
+            "http://localhost:9/t",
+            " ",
+        ] {
+            assert_eq!(problems(ok), Vec::<String>::new(), "{ok}");
+        }
     }
 
     #[test]

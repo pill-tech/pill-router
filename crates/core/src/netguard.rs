@@ -30,7 +30,12 @@ const NEVER_V4: [Ipv4Addr; 2] = [
     Ipv4Addr::new(100, 100, 100, 200),
     Ipv4Addr::new(168, 63, 129, 16),
 ];
-const NEVER_V6: Ipv6Addr = Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254);
+const NEVER_V6: [Ipv6Addr; 4] = [
+    Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254),
+    Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0023),
+    Ipv6Addr::new(0xfd20, 0x00ce, 0, 0, 0, 0, 0, 0x0254),
+    Ipv6Addr::new(0xfd00, 0x00c1, 0, 0, 0, 0, 0xa9fe, 0xa9fe),
+];
 
 /// The IPv4 addresses an IPv6 address may stand for: IPv4-mapped,
 /// IPv4-compatible, IPv4-translated, NAT64 (the well-known prefix, and every
@@ -55,6 +60,11 @@ fn embedded_v4(ip: Ipv6Addr) -> Vec<Ipv4Addr> {
     out
 }
 
+/// fe80::/10
+fn is_link_local_v6(ip: Ipv6Addr) -> bool {
+    (ip.segments()[0] & 0xffc0) == 0xfe80
+}
+
 /// Addresses no request may reach, whatever the destination: link-local
 /// ones and the metadata services of cloud platforms, in any IPv6 form that
 /// embeds them.
@@ -63,16 +73,18 @@ pub fn is_never_allowed(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(ip) => v4(ip),
         IpAddr::V6(ip) => {
-            (ip.segments()[0] & 0xffc0) == 0xfe80
-                || ip == NEVER_V6
-                || embedded_v4(ip).into_iter().any(v4)
+            is_link_local_v6(ip) || NEVER_V6.contains(&ip) || embedded_v4(ip).into_iter().any(v4)
         }
     }
 }
 
-/// Whether `ip` is an address on the public internet. IPv6 addresses that
-/// embed an IPv4 one are judged by the IPv4 address they reach.
+/// Whether `ip` is an address on the public internet, never one that
+/// [`is_never_allowed`]. IPv6 addresses that embed an IPv4 one are judged by
+/// the IPv4 address they reach.
 pub fn is_public_ip(ip: IpAddr) -> bool {
+    if is_never_allowed(ip) {
+        return false;
+    }
     let v6 = match ip {
         IpAddr::V4(v4) => return is_public_v4(v4),
         IpAddr::V6(v6) => v6,
@@ -89,11 +101,12 @@ pub fn is_public_ip(ip: IpAddr) -> bool {
             !(v6.is_multicast()
                 || (s[0] == 0x0064 && s[1] == 0xff9b) // local-use NAT64 64:ff9b:1::/48
                 || (s[0] & 0xfe00) == 0xfc00 // unique local fc00::/7
-                || (s[0] & 0xffc0) == 0xfe80 // link-local fe80::/10
                 || (s[0] & 0xffc0) == 0xfec0 // site-local fec0::/10 (deprecated)
                 || (s[0] == 0x2001 && s[1] == 0x0db8) // documentation
                 || (s[0] == 0x2001 && s[1] == 0x0000) // Teredo 2001::/32
                 || (s[0] == 0x0100 && s[1..4] == [0, 0, 0])) // discard 100::/64
+                // ISATAP
+                && embedded_v4(v6).into_iter().all(is_public_v4)
         }
     }
 }
@@ -134,7 +147,7 @@ pub enum Refusal {
     #[error("the address is link-local or a cloud metadata service, which is never allowed")]
     NeverAllowed,
     #[error(
-        "This provider's address points to your own network. Save the provider again to allow it."
+        "This provider's address leads to a local address, not a public one. If that is right, save the provider again."
     )]
     NotPublic,
 }
@@ -153,9 +166,12 @@ impl Refusal {
     }
 }
 
-/// `e` in words: the [`Refusal`] behind it, else its own.
-pub fn error_text(e: &reqwest::Error) -> String {
-    Refusal::find(e).map_or_else(|| e.to_string(), |r| r.to_string())
+/// `e` in words: the [`Refusal`] behind it, else its own, without the URL.
+pub fn error_text(e: reqwest::Error) -> String {
+    match Refusal::find(&e) {
+        Some(why) => why.to_string(),
+        None => e.without_url().to_string(),
+    }
 }
 
 /// What a request may reach.
@@ -182,7 +198,7 @@ impl Destination {
             return Err(Refusal::UserInfo);
         }
         if let Some(ip) = literal(&host) {
-            self.check_addrs(&[ip])?;
+            self.reach(&url).admit(vec![ip])?;
         }
         if self == Destination::Account && url.scheme() == "http" && !is_loopback_host(&host) {
             return Err(Refusal::NotHttps);
@@ -190,15 +206,45 @@ impl Destination {
         Ok(url)
     }
 
-    /// Every address of a name must pass, not only the one used.
-    fn check_addrs(self, ips: &[IpAddr]) -> Result<(), Refusal> {
+    /// The addresses a request to `url` may be sent to.
+    fn reach(self, url: &Url) -> Reach {
+        match self {
+            Destination::Account if url.scheme() == "http" => Reach::Loopback,
+            Destination::Any | Destination::Account => Reach::Any,
+            Destination::PublicOnly => Reach::Public,
+        }
+    }
+}
+
+/// Which addresses a connection may be opened to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reach {
+    Any,
+    /// This machine only, whatever the name `localhost` leads to.
+    Loopback,
+    Public,
+}
+
+impl Reach {
+    /// The addresses among a host's `ips` to connect to. One that is not
+    /// allowed refuses them all, except that link-local IPv6 ones are left
+    /// out where local addresses are fine: names on a local network often
+    /// have one beside the address that is meant.
+    fn admit(self, mut ips: Vec<IpAddr>) -> Result<Vec<IpAddr>, Refusal> {
+        if self != Reach::Public && !ips.is_empty() {
+            ips.retain(|ip| !matches!(ip, IpAddr::V6(ip) if is_link_local_v6(*ip)));
+            if ips.is_empty() {
+                return Err(Refusal::NeverAllowed);
+            }
+        }
         if ips.iter().any(|ip| is_never_allowed(*ip)) {
             return Err(Refusal::NeverAllowed);
         }
-        if self == Destination::PublicOnly && !ips.iter().all(|ip| is_public_ip(*ip)) {
-            return Err(Refusal::NotPublic);
+        match self {
+            Reach::Loopback if !ips.iter().all(IpAddr::is_loopback) => Err(Refusal::NotHttps),
+            Reach::Public if !ips.iter().all(|ip| is_public_ip(*ip)) => Err(Refusal::NotPublic),
+            _ => Ok(ips),
         }
-        Ok(())
     }
 }
 
@@ -241,18 +287,17 @@ impl HostLookup for SystemLookup {
     }
 }
 
-/// Gives a connector only addresses its destination allows.
+/// Gives a connector only addresses in its reach.
 struct GuardedResolver {
     lookup: Arc<dyn HostLookup>,
-    to: Destination,
+    reach: Reach,
 }
 
 impl Resolve for GuardedResolver {
     fn resolve(&self, name: Name) -> Resolving {
-        let (found, to) = (self.lookup.lookup(name.as_str()), self.to);
+        let (found, reach) = (self.lookup.lookup(name.as_str()), self.reach);
         Box::pin(async move {
-            let ips = found.await?;
-            to.check_addrs(&ips)?;
+            let ips = reach.admit(found.await?)?;
             // Port 0: the connector uses the URL's.
             let addrs: Addrs = Box::new(ips.into_iter().map(|ip| SocketAddr::new(ip, 0)));
             Ok(addrs)
@@ -264,9 +309,10 @@ impl Resolve for GuardedResolver {
 /// clone.
 #[derive(Clone)]
 pub struct OutboundClient {
+    // One client per `Reach`, each with a connection pool of its own: a
+    // request must never reuse a connection opened under a looser rule.
     any: reqwest::Client,
-    /// Apart from `any`, with a connection pool of its own: a public-only
-    /// request must never reuse a connection opened without that check.
+    loopback: reqwest::Client,
     public: reqwest::Client,
     lookup: Arc<dyn HostLookup>,
 }
@@ -284,21 +330,22 @@ impl OutboundClient {
 
     /// As [`Self::new`], with names looked up by `lookup`.
     pub fn with_lookup(connect_timeout: Duration, lookup: Arc<dyn HostLookup>) -> Self {
-        let build = |to| {
+        let build = |reach| {
             reqwest::Client::builder()
                 .connect_timeout(connect_timeout)
                 .redirect(reqwest::redirect::Policy::none())
                 .no_proxy()
                 .dns_resolver(Arc::new(GuardedResolver {
                     lookup: lookup.clone(),
-                    to,
+                    reach,
                 }))
                 .build()
                 .expect("http client")
         };
         Self {
-            any: build(Destination::Any),
-            public: build(Destination::PublicOnly),
+            any: build(Reach::Any),
+            loopback: build(Reach::Loopback),
+            public: build(Reach::Public),
             lookup,
         }
     }
@@ -326,9 +373,10 @@ impl OutboundClient {
         url: &str,
     ) -> Result<reqwest::RequestBuilder, Refusal> {
         let url = to.check(url)?;
-        let client = match to {
-            Destination::Any | Destination::Account => &self.any,
-            Destination::PublicOnly => &self.public,
+        let client = match to.reach(&url) {
+            Reach::Any => &self.any,
+            Reach::Loopback => &self.loopback,
+            Reach::Public => &self.public,
         };
         Ok(client.request(method, url))
     }
@@ -378,6 +426,9 @@ mod tests {
             "fe80::1",
             "febf::1",
             "fd00:ec2::254",
+            "fd00:ec2::23",
+            "fd20:ce::254",
+            "fd00:c1::a9fe:a9fe",
             // IPv4-mapped, -compatible and -translated.
             "::ffff:169.254.169.254",
             "::169.254.169.254",
@@ -402,6 +453,7 @@ mod tests {
         ] {
             assert!(is_never_allowed(ip(s)), "{s}");
             assert!(!is_local_ip(ip(s)), "{s}");
+            assert!(!is_public_ip(ip(s)), "{s}");
         }
         for s in [
             "100.64.0.1",
@@ -421,6 +473,13 @@ mod tests {
             "::",
             "fd00::1",
             "fd00:ec2::253",
+            "fd00:ec2::22",
+            "fd00:ec2::24",
+            "fd20:ce::253",
+            "fd20:ce::255",
+            "fd20:cd::254",
+            "fd00:c1::a9fe:a9fd",
+            "fd00:c2::a9fe:a9fe",
             "fd7a:115c:a1e0::1",
             "fec0::1",
             "::ffff:127.0.0.1",
@@ -446,6 +505,11 @@ mod tests {
             "fd00::1",
             "::ffff:192.168.1.10",
             "::ffff:0:10.0.0.1",
+            "fd00:ec2::24",
+            "fd20:ce::253",
+            "fd00:c1::a9fe:a9fd",
+            "2606:4700::5efe:10.0.0.1",
+            "2606:4700::200:5efe:192.168.1.10",
         ] {
             assert!(is_local_ip(ip(s)), "{s}");
             assert!(!is_public_ip(ip(s)), "{s}");
@@ -458,6 +522,7 @@ mod tests {
             "::ffff:8.8.8.8",
             "64:ff9b::808:808",
             "2002:0808:0808::1",
+            "2606:4700::5efe:8.8.8.8",
         ] {
             assert!(is_public_ip(ip(s)), "{s}");
             assert!(!is_local_ip(ip(s)), "{s}");
@@ -581,7 +646,7 @@ mod tests {
             .unwrap_err();
         assert!(e.is_connect(), "{e:?}");
         assert_eq!(Refusal::find(&e), Some(Refusal::NotPublic));
-        assert_eq!(error_text(&e), Refusal::NotPublic.to_string());
+        assert_eq!(error_text(e), Refusal::NotPublic.to_string());
         assert_eq!(hits.load(Ordering::SeqCst), 1);
 
         // One address that is never allowed refuses the whole name.
@@ -600,6 +665,75 @@ mod tests {
             .unwrap_err();
         assert_eq!(Refusal::find(&e), Some(Refusal::NotPublic));
         assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn link_local_answers_are_left_out_where_local_ones_are_fine() {
+        let ips = |all: &[&str]| -> Vec<IpAddr> { all.iter().map(|s| ip(s)).collect() };
+        for reach in [Reach::Any, Reach::Loopback] {
+            let got = reach.admit(ips(&["fe80::1c", "127.0.0.1", "fe80::1", "::1"]));
+            assert_eq!(got, Ok(ips(&["127.0.0.1", "::1"])), "{reach:?}");
+            for refused in [
+                &["fe80::1"][..],
+                &["127.0.0.1", "169.254.169.254"],
+                &["fe80::1", "127.0.0.1", "fd00:ec2::254"],
+                &["127.0.0.1", "::ffff:169.254.0.1"],
+            ] {
+                let got = reach.admit(ips(refused));
+                assert_eq!(got, Err(Refusal::NeverAllowed), "{reach:?} {refused:?}");
+            }
+        }
+        for refused in [&["8.8.8.8", "fe80::1"][..], &["fe80::1"]] {
+            let got = Reach::Public.admit(ips(refused));
+            assert_eq!(got, Err(Refusal::NeverAllowed), "{refused:?}");
+        }
+        assert_eq!(
+            Reach::Loopback.admit(ips(&["127.0.0.1", "192.168.1.10"])),
+            Err(Refusal::NotHttps)
+        );
+        // A name with no address fails as it always did, in the connector.
+        assert_eq!(Reach::Any.admit(Vec::new()), Ok(Vec::new()));
+    }
+
+    #[tokio::test]
+    async fn plain_http_account_requests_stay_on_this_machine() {
+        let (port, hits) = server().await;
+        let url = format!("http://localhost:{port}/token");
+        // Another kind of request leaves a connection open to reuse.
+        let http = client(&["127.0.0.1", "192.168.1.10"]);
+        let r = http.get(Destination::Any, &url).unwrap().send().await;
+        assert_eq!(r.unwrap().text().await.unwrap(), "ok");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        for ips in [&["127.0.0.1", "192.168.1.10"][..], &["192.168.1.10"]] {
+            let http = if ips.len() == 2 {
+                http.clone()
+            } else {
+                client(ips)
+            };
+            let sent = http.post(Destination::Account, &url).unwrap().send().await;
+            let e = sent.unwrap_err();
+            assert_eq!(Refusal::find(&e), Some(Refusal::NotHttps), "{ips:?}");
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        let http = client(&["127.0.0.1", "fe80::1"]);
+        let r = http.post(Destination::Account, &url).unwrap().send().await;
+        assert_eq!(r.unwrap().status(), 200);
+    }
+
+    #[tokio::test]
+    async fn an_error_text_never_holds_the_url() {
+        // Nothing listens there: bound, then closed.
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        drop(l);
+        let url = format!("http://api.example.test:{port}/some/path?key=value");
+        let sent = client(&["127.0.0.1"]).get(Destination::Any, url);
+        let e = sent.unwrap().send().await.unwrap_err();
+        assert!(e.to_string().contains("example.test"), "{e}");
+        let text = error_text(e);
+        for part in ["example", &port.to_string(), "path", "key", "value"] {
+            assert!(!text.contains(part), "{text}");
+        }
     }
 
     /// Never answers.
@@ -647,6 +781,8 @@ mod tests {
             (&["8.8.8.8", "2606:4700::1111"][..], ProviderNetwork::Public),
             (&["8.8.8.8", "10.0.0.5"][..], ProviderNetwork::Local),
             (&["100.64.0.1"][..], ProviderNetwork::Local),
+            (&["192.168.1.10", "fe80::1c"][..], ProviderNetwork::Local),
+            (&["fe80::1c"][..], ProviderNetwork::Public),
             (&["169.254.169.254"][..], ProviderNetwork::Public),
             (&[][..], ProviderNetwork::Public),
         ] {

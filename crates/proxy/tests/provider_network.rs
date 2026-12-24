@@ -8,8 +8,9 @@ use axum::body::Bytes;
 use axum::http::HeaderMap;
 use axum::routing::post;
 use common::*;
-use pill_router_core::OutboundClient;
+use pill_router_core::credentials::OAuthCredential;
 use pill_router_core::netguard::{HostLookup, LookupFuture, Refusal};
+use pill_router_core::{OutboundClient, SubscriptionProvider};
 use serde_json::{Value, json};
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -127,7 +128,7 @@ async fn a_refused_provider_gets_nothing_and_the_next_one_answers() {
         (
             "http://api.example.test:{port}",
             LOCAL,
-            &["127.0.0.1", "fe80::1"],
+            &["127.0.0.1", "fd00:ec2::23"],
             &never,
         ),
         ("http://169.254.169.254:{port}", "", &[], &never),
@@ -166,7 +167,8 @@ async fn local_and_unmarked_providers_are_served_on_a_local_address() {
             let up = upstream(first.clone()).await;
             let url = up.replace("127.0.0.1", host);
             let next = upstream(second.clone()).await;
-            let h = harness(&url, mark, &next, &["127.0.0.1"]);
+            // Names on a local network often have a link-local address too.
+            let h = harness(&url, mark, &next, &["fe80::1c", "127.0.0.1"]);
             let (status, _, _) = h.post(path, body(path)).await;
             assert_eq!(status, 200, "{host} {mark} {path}");
             assert_eq!(
@@ -178,6 +180,92 @@ async fn local_and_unmarked_providers_are_served_on_a_local_address() {
                 first.last_headers()["authorization"],
                 "Bearer sk-test-first-0001"
             );
+        }
+    }
+}
+
+#[tokio::test]
+async fn account_completions_only_go_to_allowed_base_urls() {
+    let rec = Recorder::default();
+    let hit = rec.clone();
+    let app = Router::new().fallback(move |h: HeaderMap, b: Bytes| {
+        let hit = hit.clone();
+        async move {
+            hit.record(&h, &b);
+            json_resp(500, json!({}))
+        }
+    });
+    let base = spawn(app).await;
+    let port = base.rsplit_once(':').unwrap().1;
+    // The last one is allowed: the request does get to the server.
+    for (url, ips, sent) in [
+        (
+            format!("http://api.example.test:{port}"),
+            &["127.0.0.1"][..],
+            false,
+        ),
+        (format!("{base}/?q=1"), &["127.0.0.1"], false),
+        (
+            format!("http://localhost:{port}"),
+            &["127.0.0.1", "192.168.1.10"],
+            false,
+        ),
+        (
+            format!("http://localhost:{port}"),
+            &["127.0.0.1", "169.254.169.254"],
+            false,
+        ),
+        (format!("http://localhost:{port}"), &["127.0.0.1"], true),
+    ] {
+        for (id, provider, path, body) in [
+            (
+                "cc",
+                SubscriptionProvider::ClaudeCode,
+                "/v1/messages",
+                json!({"model": "m", "max_tokens": 16,
+                       "messages": [{"role": "user", "content": "hi"}]}),
+            ),
+            (
+                "cx",
+                SubscriptionProvider::Codex,
+                "/v1/responses",
+                json!({"model": "m", "input": "hi"}),
+            ),
+        ] {
+            let before = rec.count();
+            let h = Harness::with_http(
+                &format!(
+                    r#"
+                    [pollers]
+                    anthropic_base_url = "{url}"
+                    openai_base_url = "{url}"
+                    [[accounts]]
+                    id = "{id}"
+                    provider = "{provider}"
+                    http_oauth_enabled = true
+                    [[models]]
+                    model = "m"
+                    [[models.tiers]]
+                    target = {{ kind = "subscription_pool", provider = "{provider}" }}
+                    "#
+                ),
+                HarnessOpts::default(),
+                Some(OutboundClient::with_lookup(
+                    Duration::from_secs(10),
+                    Arc::new(Names(ips.iter().map(|ip| ip.parse().unwrap()).collect())),
+                )),
+            );
+            h.db.upsert_account(id, provider, "", "active").unwrap();
+            let cred = OAuthCredential {
+                access_token: "at-secret".into(),
+                ..Default::default()
+            };
+            h.db.set_account_credential(&h.vault, id, &cred.to_secret(), None)
+                .unwrap();
+            let (status, _, reply) = h.post(path, body).await;
+            let reply = String::from_utf8_lossy(&reply);
+            assert_ne!(status, 200, "{url} {id}: {reply}");
+            assert_eq!(rec.count() > before, sent, "{url} {ips:?} {id}: {reply}");
         }
     }
 }

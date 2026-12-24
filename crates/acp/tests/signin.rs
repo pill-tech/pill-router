@@ -356,8 +356,13 @@ async fn sign_in_codes_only_go_to_allowed_addresses() {
     let (e, base, seen, mut settings) = setup().await;
     let by_name = base.replace("127.0.0.1", "localhost");
     let mixed: &[&str] = &["127.0.0.1", "169.254.169.254"];
-    let cases: [(String, &[&str], &str); 4] = [
+    let cases: [(String, &[&str], &str); 5] = [
         (by_name.clone(), mixed, "never allowed"),
+        (
+            by_name.clone(),
+            &["127.0.0.1", "192.168.1.10"],
+            "must be https://",
+        ),
         (
             "https://169.254.169.254".into(),
             &["127.0.0.1"],

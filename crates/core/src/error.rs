@@ -21,6 +21,11 @@ pub enum CoreError {
     NotFound(String),
     #[error("invalid input: {0}")]
     Invalid(String),
+    /// An account has no credential to call its provider with, and trying
+    /// again changes nothing: it must sign in, or is ACP-only. Any other
+    /// failure to get one may pass.
+    #[error("invalid input: {0}")]
+    NoCredential(String),
     /// The thing being created already exists (e.g. an add-only save hit a
     /// saved ID).
     #[error("conflict: {0}")]

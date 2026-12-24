@@ -158,6 +158,7 @@ impl PrefetchMemo {
     }
 }
 
+use pill_router_core::netguard::is_never_allowed;
 pub use pill_router_core::netguard::is_public_ip;
 
 impl MediaFetcher {
@@ -185,9 +186,8 @@ impl MediaFetcher {
         if addrs.is_empty() {
             return Err(PrefetchError::Dns(host));
         }
-        if !self.allow_private
-            && let Some(bad) = addrs.iter().find(|a| !is_public_ip(a.ip()))
-        {
+        let refused = |ip| is_never_allowed(ip) || (!self.allow_private && !is_public_ip(ip));
+        if let Some(bad) = addrs.iter().find(|a| refused(a.ip())) {
             return Err(PrefetchError::PrivateAddress(bad.ip().to_string()));
         }
         Ok((url, addrs[0]))
@@ -538,6 +538,32 @@ mod tests {
         assert!(!p("::ffff:10.0.0.1"));
         assert!(!p("::10.0.0.1"));
         assert!(p("2606:4700::1111"));
+    }
+
+    #[tokio::test]
+    async fn addresses_that_are_never_allowed_are_never_fetched() {
+        for allow_private in [false, true] {
+            let f = MediaFetcher {
+                allow_private,
+                ..Default::default()
+            };
+            for host in [
+                "168.63.129.16",
+                "169.254.169.254",
+                "[::ffff:168.63.129.16]",
+                "[64:ff9b::a83f:8110]",
+                "[2606:4700::5efe:a9fe:a9fe]",
+                "[fd00:ec2::23]",
+            ] {
+                let got = f.vet(&format!("http://{host}/x.png")).await;
+                assert!(
+                    matches!(got, Err(PrefetchError::PrivateAddress(_))),
+                    "{host} {allow_private}: {got:?}"
+                );
+            }
+            let local = f.vet("http://192.168.1.10/x.png").await;
+            assert_eq!(local.is_ok(), allow_private);
+        }
     }
 
     #[test]

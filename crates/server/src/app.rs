@@ -394,6 +394,10 @@ pub fn bootstrap_with(
         vault.clone(),
         pollers.clone(),
     ));
+    // Stored ones are named as the config loads.
+    for why in pill_router_acp::signin::env_token_url_problems(|k| std::env::var(k).ok()) {
+        tracing::warn!("{why}; requests to it are refused");
+    }
     // One single-flight token refresher shared by pollers, redeemers and the
     // opt-in HTTP OAuth executors; rotated tokens are persisted to the vault.
     let oauth_refresher = OAuthRefresher::new(

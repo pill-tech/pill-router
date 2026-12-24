@@ -1196,6 +1196,21 @@ fn validate_account_url(name: &str, raw: &str, base: bool) -> Result<(), String>
     Ok(())
 }
 
+/// Why no sign-in code or refresh token would be sent to `raw`, the token
+/// URL `name` (never repeating the URL).
+pub fn token_url_problem(name: &str, raw: &str) -> Option<String> {
+    account_url_problem(name, raw, false)
+}
+
+/// Why no account token would be sent to the URL `raw` called `name`.
+fn account_url_problem(name: &str, raw: &str, base: bool) -> Option<String> {
+    let checked = validate_account_url(name, raw, base).and_then(|()| {
+        let checked = Destination::Account.check(raw);
+        checked.map_err(|why| format!("{name}: {why}"))
+    });
+    checked.err()
+}
+
 const ANTHROPIC_BASE: &str = "pollers.anthropic_base_url";
 const OPENAI_BASE: &str = "pollers.openai_base_url";
 const QUOTA_BASE: &str = "pollers.antigravity_quota_base_url";
@@ -1304,11 +1319,7 @@ impl RouterConfig {
             }
         }
         for (field, value, base) in account_urls {
-            let checked = validate_account_url(&field, value, base).and_then(|()| {
-                let checked = Destination::Account.check(value);
-                checked.map_err(|why| format!("{field}: {why}")).map(drop)
-            });
-            if let Err(why) = checked {
+            if let Some(why) = account_url_problem(&field, value, base) {
                 out.push(UrlProblem { field, value, why });
             }
         }

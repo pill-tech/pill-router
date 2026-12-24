@@ -2052,7 +2052,7 @@ async fn send(
     let fut = rb.body(body).send();
     let resp = match tokio::time::timeout_at(deadline, fut).await {
         Err(_) => return Sent::Network(TIMEOUT_HEADERS.into()),
-        Ok(Err(e)) => return Sent::Network(error_text(&e.without_url())),
+        Ok(Err(e)) => return Sent::Network(error_text(e)),
         Ok(Ok(r)) => r,
     };
     if resp.status().is_success() {
@@ -4421,7 +4421,9 @@ impl<'a> Engine<'a> {
                 // failing upstream model, not the whole provider.
                 match (t.api, t.account) {
                     (Some(p), _) => {
-                        self.state.pool.record_failure(p, &t.upstream_model);
+                        self.state
+                            .pool
+                            .record_failed_send(p, &t.upstream_model, msg);
                         self.state.router.observe_rejection_at(
                             &api_model_key(&p.id, &t.upstream_model),
                             LockKind::Transient,

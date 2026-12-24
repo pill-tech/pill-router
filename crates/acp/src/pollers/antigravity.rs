@@ -2537,10 +2537,7 @@ async fn cloud_code_post(
         .await
     {
         Ok(r) => r,
-        Err(e) => {
-            let e = error_text(&e.without_url());
-            return CloudCodeAnswer::Failed(format!("transport: {e}"));
-        }
+        Err(e) => return CloudCodeAnswer::Failed(format!("transport: {}", error_text(e))),
     };
     let status = resp.status().as_u16();
     let text = resp.text().await.unwrap_or_default();

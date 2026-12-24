@@ -1807,7 +1807,7 @@ async fn run_antigravity_renewal(
             .form(&form)
             .send()
             .await
-            .map_err(|e| error_text(&e)),
+            .map_err(error_text),
         Err(why) => Err(why.to_string()),
     };
     let resp = match sent {

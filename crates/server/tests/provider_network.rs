@@ -8,11 +8,13 @@ use axum::http::{HeaderMap, StatusCode};
 use common::*;
 use pill_router_core::ConfigStore;
 use pill_router_core::config::ProviderNetwork;
+use pill_router_core::routing::LockKind;
+use pill_router_proxy::BreakerState;
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-const OWN_NETWORK: &str = "points to your own network. Save the provider again to allow it.";
+const NOT_PUBLIC: &str = "leads to a local address, not a public one.";
 
 /// A provider on this machine that answers completions and lists one model;
 /// counts every request. Returns its port.
@@ -137,7 +139,8 @@ async fn a_public_provider_that_turns_local_is_refused_until_saved_again() {
     let url = format!("http://api.example.test:{port}/v1");
     names.set(&["8.8.8.8"]);
     let body = json!({"id": "moved", "dialect": "openai_chat", "base_url": url,
-                      "api_keys": [PROVIDER_SECRET], "discovery": {"enabled": true}});
+                      "api_keys": [PROVIDER_SECRET], "discovery": {"enabled": true},
+                      "breaker": {"failure_threshold": 1, "cooldown_secs": 600}});
     let r = send(&h.app, json_req("POST", "/api/providers", body, &[])).await;
     assert_eq!(r.body["network"], "public", "{}", r.text);
     // `both` falls over to the harness's own `mock` provider.
@@ -176,21 +179,30 @@ async fn a_public_provider_that_turns_local_is_refused_until_saved_again() {
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
     let r = chat(&h, "alone").await;
     assert_ne!(r.status, StatusCode::OK, "{}", r.text);
+    let now = h.services.pool.now();
+    let locks = || h.services.pool.locks().snapshot_prefix("api:moved:", now);
+    assert!(!locks().is_empty(), "refusals count as failed connections");
+    let pool = &h.services.proxy.pool;
+    assert_eq!(pool.breaker_state("moved", "alone"), BreakerState::Open);
+    // A lock of another cause, which saving leaves alone.
+    h.services
+        .pool
+        .observe_rejection("api:moved:other", LockKind::Transient, None, None, "429");
     // The model list, on demand and in a discovery pass.
     let r = send(&h.app, get("/api/providers/moved/models", &[])).await;
-    assert!(r.text.contains(OWN_NETWORK), "{}", r.text);
+    assert!(r.text.contains(NOT_PUBLIC), "{}", r.text);
     let call = json!({"name": "models_catalog_refresh", "arguments": {"source_id": "moved"}});
     let r = mcp(&h.app, "tools/call", call, None).await;
-    assert!(r.text.contains(OWN_NETWORK), "{}", r.text);
+    assert!(r.text.contains(NOT_PUBLIC), "{}", r.text);
     assert_eq!(hits.load(Ordering::SeqCst), 0, "nothing was sent");
 
     // Saving it again is how it is allowed.
     let r = save(&h, "moved", &url).await;
     assert_eq!(r.body["network"], "local", "{}", r.text);
+    let left: Vec<String> = locks().into_iter().map(|(key, _)| key).collect();
+    assert_eq!(left, ["api:moved:other"]);
     let r = send(&h.app, get("/api/providers/moved/models", &[])).await;
     assert_eq!(r.body["models"][0]["id"], "m", "{}", r.text);
-    // A failed connection may have locked its model for a moment.
-    h.services.pool.locks().clear_prefix("api:moved");
     let r = chat(&h, "alone").await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
     assert_eq!(hits.load(Ordering::SeqCst), 2);
@@ -215,4 +227,47 @@ async fn an_unmarked_provider_is_served_and_stays_unmarked() {
     assert_eq!(cfg.api_provider("mock").unwrap().network, None);
     let r = send(&h.app, get("/api/providers", &[])).await;
     assert!(r.body["providers"][0]["network"].is_null(), "{}", r.text);
+}
+
+#[tokio::test]
+async fn a_stored_address_that_is_refused_does_not_block_other_edits() {
+    for url in [
+        "https://user:hunter2@api.example.test/v1",
+        "http://169.254.169.254/v1",
+    ] {
+        let h = harness().await;
+        // Stored before such addresses were refused.
+        let path = h._dir.path().join("pill-router.toml");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let cfg = h.services.config.current();
+        let good = &cfg.api_provider("mock").unwrap().base_url;
+        assert!(text.contains(good.as_str()));
+        std::fs::write(&path, text.replace(good.as_str(), url)).unwrap();
+        h.services.config.reload().unwrap();
+
+        let put = |extra: Value| {
+            let mut body = json!({"dialect": "openai_chat", "base_url": url});
+            for (k, v) in extra.as_object().unwrap() {
+                body[k] = v.clone();
+            }
+            json_req("PUT", "/api/providers/mock", body, &[])
+        };
+        let r = send(&h.app, put(json!({"daily_cap_usd": 1.0}))).await;
+        assert_eq!(r.status, StatusCode::OK, "{url}: {}", r.text);
+        assert_eq!(r.body["daily_cap_usd"], 1.0);
+        assert_eq!(r.body["network"], "public", "{url}");
+        let r = send(&h.app, put(json!({"api_keys": ["sk-another-key-0002"]}))).await;
+        assert_eq!(r.status, StatusCode::OK, "{url}: {}", r.text);
+        assert_eq!(r.body["keys"].as_array().unwrap().len(), 2, "{}", r.text);
+        let r = send(&h.app, put(json!({"enabled": false}))).await;
+        assert_eq!(r.status, StatusCode::OK, "{url}: {}", r.text);
+        assert_eq!(r.body["enabled"], false);
+
+        // Another address must be a good one.
+        let r = save(&h, "mock", "http://169.254.0.1/v1").await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{url}: {}", r.text);
+        let r = save(&h, "mock", good).await;
+        assert_eq!(r.status, StatusCode::OK, "{url}: {}", r.text);
+        assert_eq!(r.body["network"], "local");
+    }
 }

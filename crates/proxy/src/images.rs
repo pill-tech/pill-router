@@ -806,13 +806,13 @@ async fn try_provider(
         let sent_at = state.router.now();
         let sent = match built {
             // Never the upstream URL in the ledger (rules §4 redaction).
-            Ok(rb) => rb.send().await.map_err(|e| error_text(&e.without_url())),
+            Ok(rb) => rb.send().await.map_err(error_text),
             Err(why) => Err(why.to_string()),
         };
         let resp = match sent {
             Ok(r) => r,
             Err(e) => {
-                state.pool.record_failure(p, &upstream_model);
+                state.pool.record_failed_send(p, &upstream_model, &e);
                 upstream_error(state, error_caller, model, &key, None, &e);
                 return Attempt::Next(e, credit.left_early(state, p, &upstream_model));
             }

@@ -163,7 +163,7 @@ impl QuotaPoller for OpenAiPoller {
             .get(format!("{base}/backend-api/wham/usage"), cred)?
             .send()
             .await
-            .map_err(|e| PollError::Transport(error_text(&e)))?;
+            .map_err(|e| PollError::Transport(error_text(e)))?;
         if matches!(resp.status().as_u16(), 401 | 403) {
             return Ok(PollResult::unauthorized());
         }
