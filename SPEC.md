@@ -323,7 +323,7 @@ A scoped grant with `gives_back_weekly` (e.g. a Fable launch reset that keeps th
 - **Global default: `auto_consume_enabled = true` (ON by default).**
 - One-click toggle to switch globally to `suggest_only` (OFF).
 - Per-provider and per-grant overrides: `inherit | auto | suggest_only | hold`.
-- **Idempotency & audit:** Every redemption generates a stable `request_id` recorded in SQLite (`redemptions` table) before calling the upstream redeem endpoint; ambiguous outcomes retry with the same `request_id`, never double-spending.
+- **Idempotency & audit:** Every redemption generates a stable `request_id` recorded in SQLite (`redemptions` table) before calling the upstream redeem endpoint; ambiguous outcomes retry with the same `request_id`, never double-spending. A try that fails before the request is sent holds nothing back; it ends `rejected`, or stays `ambiguous` under the same `request_id` when an earlier try may have gone through.
 
 ---
 

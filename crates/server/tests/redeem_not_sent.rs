@@ -1,6 +1,6 @@
-//! A redemption that fails before it is sent keeps its request id unless the
-//! provider, or what is stored here, gave a clear no: an earlier attempt
-//! under that id may have been applied.
+//! A redemption that fails before it is sent keeps its request id when an
+//! earlier try under it may have been applied, unless the provider, or what
+//! is stored here, gave a clear no. A first try just ends as rejected.
 
 mod common;
 
@@ -22,12 +22,12 @@ use pill_router_planner::RedemptionExecutor;
 use serde_json::{Value, json};
 use std::sync::Arc;
 
-/// What each endpoint answers now, and how many redemptions it was sent.
+/// What each endpoint answers now, and the id of each redemption sent.
 struct Upstream {
     token: Mutex<(u16, Value)>,
     profile: Mutex<(u16, Value)>,
     redeem: Mutex<(u16, Value)>,
-    redeems: Mutex<usize>,
+    redeems: Mutex<Vec<String>>,
 }
 
 type Up = State<Arc<Upstream>>;
@@ -37,8 +37,10 @@ fn answer(m: &Mutex<(u16, Value)>) -> (StatusCode, Json<Value>) {
     (StatusCode::from_u16(status).unwrap(), Json(body))
 }
 
-async fn redeem(State(up): Up) -> (StatusCode, Json<Value>) {
-    *up.redeems.lock() += 1;
+async fn redeem(State(up): Up, Json(body): Json<Value>) -> (StatusCode, Json<Value>) {
+    let id = body.get("request_id").or(body.get("redeem_request_id"));
+    let id = id.and_then(Value::as_str).unwrap();
+    up.redeems.lock().push(id.into());
     answer(&up.redeem)
 }
 
@@ -47,7 +49,7 @@ async fn upstream() -> (String, Arc<Upstream>) {
         token: Mutex::new((200, json!({"access_token": "at-new", "expires_in": 3600}))),
         profile: Mutex::new((200, json!({"organization": {"uuid": "org-1"}}))),
         redeem: Mutex::new((503, json!({}))),
-        redeems: Mutex::new(0),
+        redeems: Mutex::default(),
     });
     let app = axum::Router::new()
         .route(
@@ -200,7 +202,7 @@ impl Case {
     }
 
     fn redeems(&self) -> usize {
-        *self.up.redeems.lock()
+        self.up.redeems.lock().len()
     }
 }
 
@@ -239,7 +241,46 @@ async fn a_failed_token_refresh_keeps_the_request_id() {
         let ok = json!({"result": "already_used", "code": "already_redeemed"});
         *c.up.redeem.lock() = (200, ok);
         assert_eq!(c.redeem().await, (id, RedemptionStatus::Redeemed));
+        let sent = c.up.redeems.lock().clone();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0], sent[1], "{provider}: the provider knows it");
+    }
+}
+
+#[tokio::test]
+async fn a_first_try_that_is_not_sent_is_rejected() {
+    for provider in PROVIDERS {
+        let c = Case::new(provider).await;
+        c.credential(true);
+        c.token_url(REFUSED);
+        let (first, status) = c.redeem().await;
+        assert_eq!(status, RedemptionStatus::Rejected, "{provider}");
+        let (second, status) = c.redeem().await;
+        assert_eq!(status, RedemptionStatus::Rejected, "{provider}");
+        assert_ne!(first, second);
+        assert_eq!(c.redeems(), 0);
+    }
+}
+
+#[tokio::test]
+async fn a_try_while_the_endpoint_cools_down_is_not_sent() {
+    for provider in PROVIDERS {
+        let mut c = Case::new(provider).await;
+        // Sent, with no clear answer.
+        let (id, status) = c.redeem().await;
+        assert_eq!(status, RedemptionStatus::Ambiguous);
+        // Another reset finds the endpoint gone.
+        let first = c.grant.clone();
+        c.grant.id = "acct:g2".into();
+        *c.up.redeem.lock() = (404, json!({}));
+        assert_eq!(c.redeem().await.1, RedemptionStatus::Rejected);
         assert_eq!(c.redeems(), 2);
+        // The first one keeps its id; one never tried is rejected.
+        c.grant = first;
+        assert_eq!(c.redeem().await, (id, RedemptionStatus::Ambiguous));
+        c.grant.id = "acct:g3".into();
+        assert_eq!(c.redeem().await.1, RedemptionStatus::Rejected);
+        assert_eq!(c.redeems(), 2, "{provider}: nothing more was sent");
     }
 }
 
@@ -285,24 +326,37 @@ async fn a_clear_no_before_sending_is_rejected() {
 async fn an_organization_lookup_without_an_answer_keeps_the_request_id() {
     let c = Case::new(SubscriptionProvider::ClaudeCode).await;
     let good = c.up.profile.lock().clone();
-    let mut ids = Vec::new();
-    for (base, reply) in [
+    let base = c.base.clone();
+    let lookups = [
         ("http://192.168.1.10", good.clone()),
-        ("http://127.0.0.1:9", good),
-        (&c.base, (503, json!({}))),
-    ] {
+        ("http://127.0.0.1:9", good.clone()),
+        (&base, (503, json!({}))),
+    ];
+    let try_with = async |base: &str, reply: &(u16, Value)| {
         c.base_url(base);
-        *c.up.profile.lock() = reply;
-        let (id, status) = c.redeem().await;
-        assert_eq!(status, RedemptionStatus::Ambiguous, "{base}");
-        ids.push(id);
+        *c.up.profile.lock() = reply.clone();
+        c.redeem().await
+    };
+    // First tries: nothing was sent, now or before.
+    for (url, reply) in &lookups {
+        let (_, status) = try_with(url, reply).await;
+        assert_eq!(status, RedemptionStatus::Rejected, "{url}");
+    }
+    assert_eq!(c.redeems(), 0);
+
+    // Sent, with no clear answer; then the organization is looked up again.
+    let (id, status) = try_with(&base, &good).await;
+    assert_eq!((status, c.redeems()), (RedemptionStatus::Ambiguous, 1));
+    c.h.services
+        .db
+        .with(|t| t.execute("DELETE FROM account_meta WHERE account_id='acct'", []))
+        .unwrap();
+    for (url, reply) in &lookups {
+        let got = try_with(url, reply).await;
+        assert_eq!(got, (id.clone(), RedemptionStatus::Ambiguous), "{url}");
     }
     // An account without an organization has nothing to redeem.
-    *c.up.profile.lock() = (200, json!({"account": {}}));
-    let (id, status) = c.redeem().await;
-    assert_eq!(status, RedemptionStatus::Rejected);
-    ids.push(id);
-    ids.dedup();
-    assert_eq!(ids.len(), 1, "{ids:?}");
-    assert_eq!(c.redeems(), 0);
+    let got = try_with(&base, &(200, json!({"account": {}}))).await;
+    assert_eq!(got, (id, RedemptionStatus::Rejected));
+    assert_eq!(c.redeems(), 1);
 }

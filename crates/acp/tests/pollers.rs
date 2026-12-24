@@ -344,8 +344,8 @@ async fn account_tokens_only_go_to_allowed_addresses() {
             assert!(err.contains(why), "{url}: {err}");
         }
 
-        // A refused redemption keeps its request id: it may be the retry of
-        // one that was sent.
+        // A refused redemption says so: one sent before it may have gone
+        // through.
         e.store_credential("a1", SubscriptionProvider::ClaudeCode, "tok-a");
         e.store_credential("cx1", SubscriptionProvider::Codex, "tok-c");
         e.db.set_account_meta("a1", pill_router_acp::pollers::META_ORG_REF, "org-uuid-1")
@@ -366,7 +366,7 @@ async fn account_tokens_only_go_to_allowed_addresses() {
                 .redeem(&account(id, provider), &grant(id, "g", provider), "r-1")
                 .await;
             assert!(
-                matches!(&o, RedeemOutcome::Ambiguous { reason } if reason.contains(why)),
+                matches!(&o, RedeemOutcome::NotSent { reason } if reason.contains(why)),
                 "{url}: {o:?}"
             );
         }
@@ -752,19 +752,27 @@ async fn anthropic_redeemer_uses_org_reset_endpoint_and_maps_results() {
     let posts = seen.redeem_posts.load(Ordering::SeqCst);
     assert!(matches!(
         ar.redeem(&a1, &g("ce_9"), "r6").await,
-        RedeemOutcome::Rejected { .. }
+        RedeemOutcome::NotSent { .. }
     ));
     assert_eq!(seen.redeem_posts.load(Ordering::SeqCst), posts);
 
-    // No credential => rejected without a network call.
-    let o = ar
+    // No credential => rejected without a network call (by a redeemer that
+    // is not cooling down).
+    let fresh = AnthropicRedeemer::new(
+        OutboundClient::new(Duration::from_secs(10)),
+        e.config.clone(),
+        e.db.clone(),
+        e.vault.clone(),
+    );
+    let o = fresh
         .redeem(
             &account("a2", SubscriptionProvider::ClaudeCode),
             &grant("a2", "x", SubscriptionProvider::ClaudeCode),
             "req-5",
         )
         .await;
-    assert!(matches!(o, RedeemOutcome::Rejected { .. }));
+    assert!(matches!(o, RedeemOutcome::Rejected { .. }), "{o:?}");
+    assert_eq!(seen.redeem_posts.load(Ordering::SeqCst), posts);
 }
 
 #[tokio::test]
@@ -810,6 +818,7 @@ async fn openai_redeemer_consumes_with_deterministic_uuid_and_maps_codes() {
             RedeemOutcome::Redeemed { .. } => "redeemed",
             RedeemOutcome::Rejected { .. } => "rejected",
             RedeemOutcome::Ambiguous { .. } => "ambiguous",
+            RedeemOutcome::NotSent { .. } => "not sent",
         };
         assert_eq!(got, want, "{raw}");
     }

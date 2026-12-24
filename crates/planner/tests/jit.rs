@@ -15,7 +15,7 @@ use pill_router_core::grants::{
 };
 use pill_router_core::provider::SubscriptionProvider;
 use pill_router_core::quota::{AccountQuota, BucketKey, BucketKind, QuotaBucket};
-use pill_router_core::storage::Database;
+use pill_router_core::storage::{self, Database};
 use pill_router_core::usage::UsageRollup;
 use pill_router_planner::jit::{pool_lanes, pool_state};
 use pill_router_planner::*;
@@ -1282,6 +1282,162 @@ async fn o5_a_restart_keeps_an_unclear_hold_for_fifteen_minutes() {
     assert_eq!(mock.calls(), vec![gid("b")]);
 }
 
+// ---------------------------------------------------------------- a try that sent nothing
+
+const REJECTED: storage::RedemptionStatus = storage::RedemptionStatus::Rejected;
+const UNCLEAR: storage::RedemptionStatus = storage::RedemptionStatus::Ambiguous;
+
+/// Resets that cannot be sent hold nothing back, however many come first:
+/// each is tried once, then the working one goes. After a restart too.
+#[tokio::test]
+async fn resets_that_cannot_be_sent_never_hold_up_a_working_one() {
+    // Two on one account, then one each on two accounts.
+    let mut two = all_blocked();
+    let mut second = full_reset("a");
+    second.id = "a:second".into();
+    two.grants.push(second);
+    let one_account = (two, vec![gid("a"), "a:second".into()], gid("b"));
+    let two_accounts = (all_blocked(), vec![gid("a"), gid("b")], gid("c"));
+    for (input, broken, works) in [one_account, two_accounts] {
+        for restarts in [false, true] {
+            let db = Database::open_in_memory().unwrap();
+            let start = || {
+                let (sched, mock, _) = scheduler_on(input.clone(), db.clone());
+                *mock.unsent.lock() = broken.clone();
+                sched
+            };
+            let mut sched = start();
+            let mut tried = Vec::new();
+            for pass in 0..3 {
+                let t = now() + Duration::seconds(15 * pass);
+                let run = sched.run_once(t).await.unwrap();
+                assert_eq!(run.redemptions.len(), 1, "{:?}", run.plan.due_now);
+                let r = &run.redemptions[0];
+                let want = if r.grant_id == works {
+                    storage::RedemptionStatus::Redeemed
+                } else {
+                    REJECTED
+                };
+                assert_eq!(r.status, want, "{}", r.grant_id);
+                tried.push(r.grant_id.clone());
+                if restarts {
+                    drop(sched);
+                    sched = start();
+                }
+            }
+            assert_eq!(tried.pop(), Some(works.clone()), "restarts: {restarts}");
+            tried.sort();
+            assert_eq!(tried, broken);
+        }
+    }
+}
+
+/// Date the last change of the only row in `db` this long ago.
+fn age_row(db: &Database, ago: Duration) {
+    let at = (Utc::now() - ago).to_rfc3339();
+    let n = db.with(|c| c.execute("UPDATE redemptions SET updated_at=?1", [at]));
+    assert_eq!(n.unwrap(), 1);
+}
+
+/// What the ledger holds `a` by. How often it was tried is left out.
+fn held_by(db: &Database) -> Option<RecentSpend> {
+    let mut recent = ledger_holds(db).unwrap().recent;
+    assert!(recent.len() <= 1, "{recent:?}");
+    recent.pop().map(|s| RecentSpend { attempts: 0, ..s })
+}
+
+/// An unclear reset, then tries of it that send nothing: the first hold ends
+/// when it would have, and the request id stays.
+#[tokio::test]
+async fn tries_that_send_nothing_leave_an_unclear_ones_hold_alone() {
+    let minutes = |m| now() + Duration::minutes(m);
+    let i = all_blocked();
+    let (a, g) = (i.accounts[0].clone(), i.grants[0].clone());
+    let db = Database::open_in_memory().unwrap();
+    let (sched, mock, _) = scheduler_on(i, db.clone());
+    mock.unclear.lock().push(gid("a"));
+    let first = sched.run_once(now()).await.unwrap().redemptions.remove(0);
+    assert_eq!((&first.grant_id, first.status), (&gid("a"), UNCLEAR));
+    let held = held_by(&db);
+    assert!(held.is_some());
+    mock.unclear.lock().clear();
+    mock.unsent.lock().push(gid("a"));
+    for m in [5, 14] {
+        let run = sched.run_once(minutes(m)).await.unwrap();
+        assert!(run.redemptions.is_empty(), "{:?}", run.redemptions);
+        let r = sched.redeem_exclusive(&a, &g, "manual").await.unwrap();
+        assert_eq!((&r.request_id, r.status), (&first.request_id, UNCLEAR));
+        assert!(r.detail.ends_with("not sent: no token"), "{}", r.detail);
+        assert_eq!(held_by(&db), held, "+{m} min");
+    }
+    let run = sched.run_once(minutes(14)).await.unwrap();
+    assert!(run.redemptions.is_empty(), "{:?}", run.redemptions);
+    // Its 15 minutes are up: `b` goes, while `a`'s grant stays out.
+    let t = minutes(15) + Duration::seconds(5);
+    let run = sched.run_once(t).await.unwrap();
+    assert_eq!(run.redemptions.len(), 1, "{:?}", run.plan.due_now);
+    assert_eq!(run.redemptions[0].grant_id, gid("b"));
+    assert_eq!(db.list_redemptions(10).unwrap().len(), 2);
+}
+
+/// The same across a restart, for a reset without a clear answer and one the
+/// router stopped in the middle of.
+#[tokio::test]
+async fn an_unclear_ones_hold_survives_a_restart_after_tries_that_sent_nothing() {
+    let i = all_blocked();
+    let (a, g) = (i.accounts[0].clone(), i.grants[0].clone());
+    for status in [UNCLEAR, storage::RedemptionStatus::InFlight] {
+        let db = Database::open_in_memory().unwrap();
+        let id = format!("rdm_{}_1", gid("a"));
+        db.insert_redemption(&id, &gid("a"), "a", "auto").unwrap();
+        db.update_redemption(&id, status, "").unwrap();
+        age_row(&db, Duration::minutes(10));
+        let held = held_by(&db);
+        assert!(held.is_some());
+        for _ in 0..2 {
+            let (sched, mock, _) = scheduler_on(i.clone(), db.clone());
+            mock.unsent.lock().push(gid("a"));
+            let r = sched.redeem_exclusive(&a, &g, "manual").await.unwrap();
+            assert_eq!((&r.request_id, r.status), (&id, UNCLEAR));
+            assert_eq!(held_by(&db), held, "{status:?}");
+        }
+        if status != UNCLEAR {
+            // Counted from the start of each process, as without the tries.
+            continue;
+        }
+        let (sched, _, _) = scheduler_on(i.clone(), db.clone());
+        for m in [0, 4] {
+            let run = sched.run_once(now() + Duration::minutes(m)).await.unwrap();
+            assert!(run.redemptions.is_empty(), "{:?}", run.redemptions);
+        }
+        let t = now() + Duration::seconds(5 * 60 + 5);
+        let run = sched.run_once(t).await.unwrap();
+        assert_eq!(run.redemptions[0].grant_id, gid("b"));
+    }
+}
+
+/// The grant's own cooldown does start over with a try that sent nothing.
+#[tokio::test]
+async fn a_try_that_sent_nothing_starts_its_grants_cooldown_over() {
+    let i = all_blocked();
+    let (a, g) = (i.accounts[0].clone(), i.grants[0].clone());
+    let db = Database::open_in_memory().unwrap();
+    let id = format!("rdm_{}_1", gid("a"));
+    db.insert_redemption(&id, &gid("a"), "a", "auto").unwrap();
+    db.update_redemption(&id, UNCLEAR, "").unwrap();
+    age_row(&db, Duration::minutes(jit::REFUSED_COOLDOWN_MINUTES + 10));
+    assert!(ledger_holds(&db).unwrap().refused.is_empty());
+    let (sched, mock, _) = scheduler_on(i, db.clone());
+    mock.unsent.lock().push(gid("a"));
+    sched.redeem_exclusive(&a, &g, "manual").await.unwrap();
+    let ledger = ledger_holds(&db).unwrap();
+    assert!(ledger.refused.contains_key(&gid("a")));
+    assert_eq!(ledger.recent, []);
+    // Nothing holds the pool: `b` goes at once.
+    let run = sched.run_once(now()).await.unwrap();
+    assert_eq!(run.redemptions[0].grant_id, gid("b"));
+}
+
 // ---------------------------------------------------------------- J4 before borrowing (M-b)
 
 /// `q` with a scoped Fable lane at `pct`, refilling in `hours`.
@@ -1607,6 +1763,8 @@ struct Redeemer {
     reject: Mutex<Vec<String>>,
     /// Grant ids the provider gives no clear answer for.
     unclear: Mutex<Vec<String>>,
+    /// Grant ids whose request is never sent.
+    unsent: Mutex<Vec<String>>,
     /// The redeem endpoint is cooling down for this long.
     cooling: Mutex<Option<std::time::Duration>>,
     /// Each call takes this long.
@@ -1642,6 +1800,11 @@ impl GrantRedeemer for Redeemer {
                 reason: "timed out".into(),
             };
         }
+        if self.unsent.lock().contains(&grant.id) {
+            return RedeemOutcome::NotSent {
+                reason: "not sent: no token".into(),
+            };
+        }
         RedeemOutcome::Redeemed {
             detail: "ok".into(),
         }
@@ -1661,6 +1824,7 @@ fn redeemer() -> Arc<Redeemer> {
         calls: Mutex::new(Vec::new()),
         reject: Mutex::new(Vec::new()),
         unclear: Mutex::new(Vec::new()),
+        unsent: Mutex::new(Vec::new()),
         cooling: Mutex::new(None),
         delay: Mutex::new(None),
     })

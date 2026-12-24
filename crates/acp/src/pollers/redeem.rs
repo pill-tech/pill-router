@@ -27,10 +27,10 @@
 //! triggers one credential refresh and a retry with the same request id.
 //!
 //! **Before the request (both).** A token refresh or organization lookup that
-//! fails for want of a clear answer is *ambiguous* too, although nothing was
-//! sent: an earlier attempt under this request id may have been applied, and
-//! a rejected one gets a new id next time. Only a clear no is rejected: no
-//! usable credential, or no organization.
+//! fails for want of a clear answer is *not sent*, as is any try while the
+//! endpoint cools down: nothing was redeemed now, but an earlier attempt
+//! under this request id may have been applied. Only a clear no is rejected:
+//! no usable credential, or no organization.
 
 use async_trait::async_trait;
 use parking_lot::Mutex;
@@ -135,7 +135,7 @@ enum Reply {
 /// A redemption that failed before it was sent, with no clear no (see the
 /// module docs).
 fn not_sent(why: impl std::fmt::Display) -> RedeemOutcome {
-    RedeemOutcome::Ambiguous {
+    RedeemOutcome::NotSent {
         reason: format!("not sent: {why}"),
     }
 }
@@ -227,13 +227,13 @@ impl Creds {
             .await
             .map_err(|e| match no_credential(e) {
                 RedeemOutcome::Rejected { .. } => Reply::Unauthorized,
-                unclear => Reply::Outcome(unclear),
+                not_sent => Reply::Outcome(not_sent),
             })
     }
 }
 
 fn cooldown_outcome(left: Duration) -> RedeemOutcome {
-    RedeemOutcome::Rejected {
+    RedeemOutcome::NotSent {
         reason: format!(
             "redeem endpoint unavailable; cooling down for {}s",
             left.as_secs()
