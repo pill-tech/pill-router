@@ -69,7 +69,9 @@ target can serve, it returns a non-retryable `400` (`x-pill-router-error: oauth_
 `x-should-retry: false`), or a `503` if a fallback provider is only temporarily unavailable
 (with `Retry-After` and `retry-after-ms` when it is back within 5 minutes, told not to retry when
 it is back only later). An API provider paused by a $0 spend cap counts as unavailable for good,
-like a disabled one. A real quota rejection
+like a disabled one. A request the harness was asked to take and refused as invalid (an image `data:`
+URL that is not base64, a file that cannot be fetched, too much media) is treated the same way, and
+the `400` or `413` is then the harness path's own. A real quota rejection
 still locks the account and fails over. If no harness is set up, or the harness also fails, the
 usual lock and failover apply. Every `503` the router composes itself carries
 `x-pill-router-error` (`no_capacity`, `session_limit`, `compaction_unsupported` or
