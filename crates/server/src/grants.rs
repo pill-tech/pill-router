@@ -74,7 +74,6 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
-use std::future::Future;
 use std::sync::Arc;
 
 use pill_router_acp::antigravity_project::sync_stored_project;
@@ -83,7 +82,7 @@ use pill_router_acp::harness::ANTIGRAVITY_TOKEN_FILE;
 use pill_router_acp::pollers::{
     GRANT_PROJECT_DEADLINE, ProjectDiscovery, ProjectLookup, antigravity_cloud_code_enabled,
 };
-use pill_router_acp::{AcpError, AcpResult, HarnessManager, account_home};
+use pill_router_acp::{AcpError, HarnessManager, account_home};
 use pill_router_core::catalog::{RouteSource, effort_base};
 use pill_router_core::config::AccountConfig;
 use pill_router_core::events::{
@@ -1666,38 +1665,6 @@ fn candidates(
     out
 }
 
-/// Run a token renewal on its own task, so a caller disconnecting mid-request
-/// never cancels a refresh between Google's answer and its persistence.
-async fn detached<F, T>(f: F) -> AcpResult<T>
-where
-    F: Future<Output = AcpResult<T>> + Send + 'static,
-    T: Send + 'static,
-{
-    tokio::spawn(f)
-        .await
-        .unwrap_or_else(|e| Err(AcpError::Harness(format!("token renewal task failed: {e}"))))
-}
-
-/// The account's credential, renewed first when it expires within `skew_secs`.
-async fn token_with_skew(
-    h: &Arc<HarnessManager>,
-    account_id: &str,
-    skew_secs: i64,
-) -> AcpResult<Option<OAuthCredential>> {
-    let (h, id) = (h.clone(), account_id.to_string());
-    detached(async move { h.antigravity_token_with_skew(&id, skew_secs).await }).await
-}
-
-/// The account's credential, renewed when it still carries `rejected`.
-async fn token_rejected(
-    h: &Arc<HarnessManager>,
-    account_id: &str,
-    rejected: &str,
-) -> AcpResult<Option<OAuthCredential>> {
-    let (h, id, rejected) = (h.clone(), account_id.to_string(), rejected.to_string());
-    detached(async move { h.antigravity_token_rejected(&id, &rejected).await }).await
-}
-
 /// Non-secret fields of the account home's `acp_token.json`.
 struct TokenFileMeta {
     token_uri: Option<String>,
@@ -2055,7 +2022,7 @@ async fn grant(
     let mut no_project = false;
     for acct in &tried {
         let key = account_key(&acct.id);
-        let cred = match token_with_skew(&s.harness, &acct.id, skew).await {
+        let cred = match s.harness.antigravity_token_with_skew(&acct.id, skew).await {
             Ok(Some(c)) => c,
             Ok(None) => continue,
             Err(AcpError::NeedsSignin { .. }) => {
@@ -2074,7 +2041,11 @@ async fn grant(
         // No known expiry: renew once so the grant carries a real one.
         let cred = if cred.expires_at.is_none() {
             let current = cred.access_token.expose().to_string();
-            match token_rejected(&s.harness, &acct.id, &current).await {
+            match s
+                .harness
+                .antigravity_token_rejected(&acct.id, &current)
+                .await
+            {
                 Ok(Some(c)) => c,
                 Ok(None) => continue,
                 Err(AcpError::NeedsSignin { .. }) => {
@@ -2328,7 +2299,11 @@ async fn renew_after_rejection(
     account_id: &str,
     rejected: &str,
 ) -> Result<(), LockKind> {
-    match token_rejected(&s.harness, account_id, rejected).await {
+    match s
+        .harness
+        .antigravity_token_rejected(account_id, rejected)
+        .await
+    {
         Ok(Some(c)) => {
             let fresh_until = s.pool.now() + Duration::seconds(MIN_GRANT_VALIDITY_SECS);
             let access = c.access_token.expose();

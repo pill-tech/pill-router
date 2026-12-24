@@ -77,6 +77,8 @@ type CcCall = (String, String, Value);
 #[derive(Clone, Default)]
 struct TokenMock {
     posts: Arc<Mutex<Vec<String>>>,
+    /// While set, token answers wait (the request itself is recorded).
+    held: Arc<tokio::sync::watch::Sender<bool>>,
     replies: Arc<Mutex<HashMap<String, (u16, Value)>>>,
     cc_calls: Arc<Mutex<Vec<CcCall>>>,
     cc_replies: Arc<Mutex<HashMap<String, (u16, Value)>>>,
@@ -164,6 +166,8 @@ async fn token_mock() -> (String, TokenMock) {
             post(|State(m): State<TokenMock>, body: String| async move {
                 let refresh = form_field(&body, "refresh_token").unwrap_or_default();
                 m.posts.lock().push(refresh.clone());
+                let mut held = m.held.subscribe();
+                held.wait_for(|h| !*h).await.unwrap();
                 let (status, v) = m.replies.lock().get(&refresh).cloned().unwrap_or_else(|| {
                     (
                         200,
@@ -5278,5 +5282,63 @@ async fn restart_restores_running_hard_locks_from_the_ledger() {
         assert!(!h.mock.posts().contains(&refresh_of(id)), "{id} refreshed");
         let calls = h.mock.cc_calls.lock();
         assert!(calls.iter().all(|c| c.1 != access_of(id)), "{id} re-probed");
+    }
+}
+
+/// Drive `call` until the token endpoint was asked, which holds its answer.
+async fn until_asked(h: &H, call: impl Future<Output = Resp>) {
+    let asked = async {
+        while h.mock.posts().is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    };
+    tokio::select! {
+        r = call => panic!("ended before its answer: {}", r.text),
+        r = tokio::time::timeout(std::time::Duration::from_secs(60), asked) => {
+            r.expect("the token endpoint was never asked");
+        }
+    }
+}
+
+/// Leases (and feedback on a refused token) that wait for the account's
+/// renewal and give up send no renewal of their own: a live one waits for
+/// the exchange under way alone.
+#[tokio::test]
+async fn a_lease_dropped_while_it_waits_for_its_turn_renews_nothing() {
+    let refused = json!({"account_id": "ag-a", "outcome": "unauthorized"});
+    for queued in [None, Some(refused)] {
+        let h = harness(&["ag-a"]).await;
+        h.store("ag-a", "old-a", Some(Utc::now() + Duration::seconds(60)));
+        // Every renewal that is sent fails, so none spares the next one.
+        h.mock
+            .reply(&refresh_of("ag-a"), 503, json!({"error": "unavailable"}));
+        h.mock.held.send_replace(true);
+        until_asked(&h, h.grant(json!({}))).await;
+        for _ in 0..3 {
+            let waiting = async {
+                match &queued {
+                    None => h.grant(json!({})).await,
+                    Some(body) => h.feedback(body.clone()).await,
+                }
+            };
+            tokio::pin!(waiting);
+            assert!(futures::poll!(&mut waiting).is_pending(), "{queued:?}");
+        }
+        let live = h.grant(json!({}));
+        tokio::pin!(live);
+        assert!(futures::poll!(&mut live).is_pending(), "{queued:?}");
+        assert_eq!(h.mock.posts().len(), 1, "{queued:?}");
+
+        h.mock.held.send_replace(false);
+        let r = live.await;
+        assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{}", r.text);
+        // Behind whatever is still queued; it names a token nobody holds, so
+        // it sends nothing itself.
+        h.s.harness
+            .antigravity_token_rejected("ag-a", "another-token")
+            .await
+            .unwrap();
+        // The first one's and the live one's own.
+        assert_eq!(h.mock.posts().len(), 2, "{queued:?}");
     }
 }
