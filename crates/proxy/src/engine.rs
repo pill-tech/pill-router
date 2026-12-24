@@ -7798,8 +7798,14 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
     // (it was locked, ran empty, or was skipped as out of service), so a
     // retry may succeed: a refused request then still ends in a retryable
     // 503, never a 400. An API provider the pool refused with no retry time
-    // at all (paused by a $0 spend cap) does not count.
+    // at all (paused by a $0 spend cap) does not count. An account only a
+    // harness serves that was locked and never asked is noted apart, in
+    // `harness_only_locked`; one that was asked and then failed counts here.
     let mut other_retryable = false;
+    // An account only a harness serves stayed locked past the wait budget
+    // and was never asked. A retry may reach it, unless a harness refused
+    // the request itself, before or after: this one would refuse it alike.
+    let mut harness_only_locked = false;
     // The subscription account this request moves off, for the account
     // switch event: the session's account that could not serve, else the
     // first subscription account that failed here for its own reasons (see
@@ -7917,7 +7923,11 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
                                     account_retry_at(state, acct, &plan.model)
                                 },
                             );
-                            other_retryable |= !claude_oauth;
+                            if via_oauth {
+                                other_retryable |= !claude_oauth;
+                            } else {
+                                harness_only_locked = true;
+                            }
                             continue;
                         }
                     }
@@ -8414,9 +8424,11 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
     // that cannot take the request's media ([`media::can_carry`]). A retry
     // would only be refused again: a non-retryable 400. The refusal itself is
     // already recorded, so nothing more is. When the harness was asked too,
-    // its answer says what is wrong with the request.
+    // its answer says what is wrong with the request; an account only a
+    // harness serves that was merely locked is then no reason to retry.
     if claude_oauth_transport_refused
         && !other_retryable
+        && !(harness_only_locked && harness_answer.is_none())
         && !tool_capable_skips(&cfg, &skipped, &chain)
             .iter()
             .any(|(key, _)| {

@@ -7,7 +7,7 @@ mod common;
 use common::{Client, Env, count_of, env, wait_until};
 use pill_router_acp::protocol::codes;
 use pill_router_acp::{AcpError, Message, RequestId, RpcError};
-use pill_router_core::catalog::DiscoveredSourceKind;
+use pill_router_core::catalog::{DiscoveredEntry, DiscoveredSourceKind};
 use pill_router_core::config::HarnessBinary;
 use pill_router_core::routing::{LockKind, TierTarget, account_key, account_model_key};
 use pill_router_core::{RouterConfig, SubscriptionProvider};
@@ -399,6 +399,85 @@ async fn the_last_account_removed_while_a_session_binds_is_not_named() {
     assert_eq!(err.code, codes::NO_CAPACITY, "{err:?}");
     assert!(!err.message.contains("a1"), "{err:?}");
     assert_nothing_said_of_a1(&e, "the last account");
+}
+
+/// A model that no `[[models]]` route or wildcard names.
+const FOUND: &str = "found-model-1";
+
+/// `a1` listed [`FOUND`], so its provider serves it; with `also_g1` an
+/// Antigravity account did too. `a1` is held at `session/new`.
+fn found_env(also_g1: bool) -> Env {
+    let mut cfg = common::base_config("strict_priority");
+    let mut g1 = cfg.accounts[0].clone();
+    (g1.id, g1.provider) = ("g1".into(), AG);
+    cfg.accounts.push(g1);
+    let mock = HarnessBinary {
+        path: common::mock_bin(),
+        args: vec![],
+    };
+    cfg.harness.binaries.insert(AG, mock);
+    let e = common::env_with(cfg);
+    e.store_credential("g1", AG, "token-g1");
+    for id in ["a1"].into_iter().chain(also_g1.then_some("g1")) {
+        let kind = DiscoveredSourceKind::Subscription;
+        let entry = DiscoveredEntry::new(FOUND);
+        let catalog = e.pool.catalog();
+        catalog
+            .replace_discovery(&e.db, kind, id, vec![entry], e.pool.now())
+            .unwrap();
+    }
+    hold(&e, CC, "a1", "session/new");
+    e
+}
+
+/// `a1` goes with the models it listed, while its harness still answers.
+async fn remove_with_its_models(e: &Env) {
+    wait_until("the bind", || count(e, CC, "a1", "session/new") == 1).await;
+    unconfigure(e, "a1");
+    let kind = DiscoveredSourceKind::Subscription;
+    e.pool.catalog().forget_source(&e.db, kind, "a1").unwrap();
+    release(e, CC, "a1");
+}
+
+/// The model of a discovered route goes with the account that listed it, or
+/// stays with another provider's: still no failure of the removed one.
+#[tokio::test]
+async fn an_account_removed_with_its_models_while_a_session_binds_is_not_blamed() {
+    for also_g1 in [false, true] {
+        let case = format!("also g1: {also_g1}");
+        let e = found_env(also_g1);
+        let text = vec![json!({"type": "text", "text": "hi"})];
+        let (got, ()) = tokio::join!(
+            e.router.run_prompt_on_account("a1", FOUND, text),
+            remove_with_its_models(&e)
+        );
+        let err = got.expect_err("nothing runs on a removed account");
+        assert!(
+            matches!(err, AcpError::AccountRemoved { .. }),
+            "{case}: {err:?}"
+        );
+        assert_nothing_said_of_a1(&e, &case);
+        no_slot_held(&e).await;
+
+        // A native session goes on to `a2`, which the plan still held.
+        let e = found_env(also_g1);
+        let mut c = Client::new(e.router.clone());
+        let new = json!({"cwd": "/tmp", "mcpServers": [], "model": FOUND});
+        let (got, ()) = tokio::join!(c.call("session/new", new), remove_with_its_models(&e));
+        assert_eq!(count(&e, CC, "a2", "session/new"), 1, "{case}");
+        if also_g1 {
+            got.unwrap();
+            let sessions = e.router.sessions();
+            assert_eq!(sessions[0].account_id.as_deref(), Some("g1"));
+        } else {
+            // Nobody lists the model any more.
+            let err = got.unwrap_err();
+            assert!(err.message.contains("unknown model"), "{err:?}");
+            assert!(!err.message.contains("a1"), "{err:?}");
+            no_slot_held(&e).await;
+        }
+        assert_nothing_said_of_a1(&e, &case);
+    }
 }
 
 /// Models offered in `session/new`.

@@ -2987,6 +2987,11 @@ impl AcpRouter {
                 // A dynamic name nobody routes any more: never run the
                 // harness's default model under it.
                 None if session.dynamic_route => {
+                    // A removed account takes the models it listed with it.
+                    if self.config.current().account(&account.id).is_none() {
+                        Self::skip_removed(session, &account.id)?;
+                        continue;
+                    }
                     return Err(AcpError::UnknownModel(session.requested_model.clone()));
                 }
                 None => None,
@@ -2996,10 +3001,12 @@ impl AcpRouter {
                     // skips it. (An explicit route without `harness_model`
                     // runs the harness's own choice, as configured.)
                     None if r.source != RouteSource::Explicit => {
-                        *session.last_error.lock() = Some(Failure::Other(format!(
-                            "model `{}` is no longer routed to this account",
-                            session.requested_model
-                        )));
+                        self.unless_account_removed(session, &account.id, || {
+                            *session.last_error.lock() = Some(Failure::Other(format!(
+                                "model `{}` is no longer routed to this account",
+                                session.requested_model
+                            )));
+                        })?;
                         continue;
                     }
                     hm => hm,
