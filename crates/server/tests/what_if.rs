@@ -11,6 +11,7 @@ use pill_router_core::SubscriptionProvider;
 use pill_router_core::events::ActivityQuery;
 use pill_router_core::quota::{AccountQuota, BucketKey, BucketKind, QuotaBucket};
 use pill_router_core::routing::RoutingPriority;
+use pill_router_core::storage::RedemptionStatus;
 use pill_router_core::usage::UsageRecord;
 
 fn set_cc_quota(h: &Harness, used5: f64, used7: f64) {
@@ -256,6 +257,24 @@ async fn forecast_what_if_over_the_admin_api_and_mcp() {
     }
     let (err, _, t) = tool(&h, "quotas_forecast", json!({"preview_grant_id": "nope"})).await;
     assert!(err, "{t}");
+
+    // A used reset, still listed: 400, as the dry run answers.
+    let db = &h.services.db;
+    let claim = db.claim_redemption("g-1", 1, "cc-1", "manual").unwrap();
+    let id = &claim.record().request_id;
+    db.update_redemption(id, RedemptionStatus::Redeemed, "reset")
+        .unwrap();
+    let used = "grant `g-1` was already used";
+    for req in [
+        get("/api/forecast?preview_grant_id=g-1", &[]),
+        json_req("POST", "/api/resets/g-1/spend?dry_run=1", json!({}), &[]),
+    ] {
+        let r = send(&h.app, req).await;
+        assert_eq!(r.status, 400, "{}", r.text);
+        assert_eq!(r.body["error"]["message"], used, "{}", r.text);
+    }
+    let (err, _, t) = tool(&h, "quotas_forecast", json!({"preview_grant_id": "g-1"})).await;
+    assert!(err && t.contains(used), "{t}");
 }
 
 #[tokio::test]
