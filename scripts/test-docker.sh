@@ -92,7 +92,7 @@ login() { # login PASSWORD -> prints HTTP status, writes $WORK/cookie on success
 	code="$(curl -sS -o "$WORK/login.json" -D "$WORK/login.headers" -w '%{http_code}' \
 		-H 'content-type: application/json' --data "{\"password\": \"$1\"}" "$BASE/api/auth/login")"
 	if [[ "$code" == 200 ]]; then
-		sed -n 's/^[Ss]et-[Cc]ookie: \([^;]*\).*/\1/p' "$WORK/login.headers" | tr -d '\r' >"$WORK/cookie"
+		sed -n 's/^[Ss]et-[Cc]ookie: \(pr_session=[^;]*\).*/\1/p' "$WORK/login.headers" | tr -d '\r' >"$WORK/cookie"
 	fi
 	printf '%s' "$code"
 }
@@ -161,7 +161,7 @@ curl -sS "$BASE/api/auth/status" >"$WORK/status.json"
 [[ "$(login "$PASSWORD")" == 200 ]] || fail "login with bootstrap password"
 COOKIE1="$(cat "$WORK/cookie")"
 [[ "$COOKIE1" == pr_session=* ]] || fail "session cookie set (got '$COOKIE1')"
-grep -qi '^set-cookie:.*HttpOnly' "$WORK/login.headers" || fail "cookie is HttpOnly"
+grep -qi '^set-cookie: pr_session=.*HttpOnly' "$WORK/login.headers" || fail "pr_session cookie is HttpOnly"
 [[ "$(settings_status "$COOKIE1")" == 200 ]] || fail "settings with session"
 [[ "$(json_field "$WORK/settings.json" 'd["portal_password_set"]')" == True ]] || fail "portal_password_set true"
 [[ "$(json_field "$WORK/settings.json" 'd["portal"]')" == password ]] || fail "portal = password"

@@ -110,6 +110,8 @@ public_url = "https://router.example.com"   # OAuth callbacks, Secure cookies, H
 
 Requests whose `Host` header is not loopback, the `public_url` host or an `allowed_hosts` entry get `421`, which protects against DNS rebinding.
 
+Behind a proxy every request reaches the router from the proxy's address, so all browsers that have not signed in before share one allowance of 10 failed sign-ins in 5 minutes. A browser that has signed in before has its own, so wrong passwords from others do not lock it out. Limiting sign-in attempts (`POST /api/auth/login`) per client at the proxy helps keep the shared allowance free for new browsers.
+
 ## Building locally
 
 ```bash
