@@ -153,7 +153,7 @@ impl PoolState {
 
     /// Minutes the pool lasts at its burn rate (`None` without demand).
     pub fn minutes_left(&self) -> Option<f64> {
-        (self.burn_usd_per_hour > 1e-12).then(|| 60.0 * self.avail_usd / self.burn_usd_per_hour)
+        (self.burn_usd_per_hour > 1e-12).then_some(60.0 * self.avail_usd / self.burn_usd_per_hour)
     }
 
     /// Out now, or projected to run out within `lead_minutes` (J1).

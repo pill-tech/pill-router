@@ -706,7 +706,7 @@ pub fn estimate_pools(
         .map(|b| priced(&b.uses, week_ago, pricing))
         .fold((0.0, 0), |(u, t), (bu, bt)| (u + bu, t.saturating_add(bt)));
     let ratio = |(usd, tokens): (f64, u64)| {
-        (tokens > 0 && usd > 0.0 && usd.is_finite()).then(|| usd * 1_000_000.0 / tokens as f64)
+        (tokens > 0 && usd > 0.0 && usd.is_finite()).then_some(usd * 1_000_000.0 / tokens as f64)
     };
     let mut out = TeamEstimates {
         generated_at: Some(now),
@@ -724,7 +724,7 @@ pub fn estimate_pools(
             let w = w.as_ref()?;
             let rate = pool.usd_per_mtok?;
             (pool.active_seats > 0)
-                .then(|| w.budget_tokens as f64 * rate / 1_000_000.0 / pool.active_seats as f64)
+                .then_some(w.budget_tokens as f64 * rate / 1_000_000.0 / pool.active_seats as f64)
         };
         let (cap5, cap7) = (cap(&pool.short), cap(&pool.week));
         let bucket = |kind: BucketKind, w: &EstimatedWindow| {

@@ -4795,7 +4795,7 @@ mod tests {
             noted: Mutex::new(None),
         });
         let waker = std::task::Waker::from(next.clone());
-        let mut binding = Box::pin(s.binding.lock());
+        let mut binding = std::pin::pin!(s.binding.lock());
         let mut cx = Context::from_waker(&waker);
         assert!(binding.as_mut().poll(&mut cx).is_pending());
         std::thread::sleep(Duration::from_millis(2));
@@ -4854,7 +4854,7 @@ mod tests {
             drop(binding);
             let prompt = scope.spawn(|| {
                 let _runtime = runtime.enter();
-                let mut prompt = Box::pin(router.prompt_session(&s, Vec::new()));
+                let mut prompt = std::pin::pin!(router.prompt_session(&s, Vec::new()));
                 let mut cx = Context::from_waker(std::task::Waker::noop());
                 match prompt.as_mut().poll(&mut cx) {
                     Poll::Ready(r) => Some(r.unwrap_err()),

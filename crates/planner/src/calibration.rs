@@ -289,7 +289,7 @@ impl CalibrationSample {
             && self.utilization_frac <= 1.5
             && self.spent_usd > 0.0
             && self.spent_usd.is_finite())
-        .then(|| self.spent_usd / self.utilization_frac)
+        .then_some(self.spent_usd / self.utilization_frac)
         .filter(|v| {
             *v >= MIN_CALIBRATION_NOMINAL_SHARE * nominal_window_usd(&self.tier_key, self.kind)
         })
@@ -385,7 +385,7 @@ impl CalibrationSample {
                 >= eff_u
                     * MIN_CALIBRATION_NOMINAL_SHARE
                     * nominal_window_usd(&self.tier_key, self.kind))
-        .then(|| eff_spent / eff_u)
+        .then_some(eff_spent / eff_u)
     }
 }
 
