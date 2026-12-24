@@ -2441,6 +2441,203 @@ mod tests {
         assert!(r.to_ascii_lowercase().contains("connection: close"), "{r}");
     }
 
+    /// The provider behind one HTTP OAuth account: refresh tokens work once,
+    /// token answers wait for `open`, and `/v1/messages` takes only a token
+    /// it issued.
+    struct Provider {
+        exchanges: watch::Sender<usize>,
+        open: watch::Sender<bool>,
+        spent: parking_lot::Mutex<std::collections::HashSet<String>>,
+        /// The `authorization` of each request `/v1/messages` served.
+        served: parking_lot::Mutex<Vec<String>>,
+    }
+
+    impl Provider {
+        async fn start() -> (String, Arc<Provider>) {
+            use axum::http::{HeaderMap, StatusCode, header};
+            use axum::response::IntoResponse;
+            use axum::routing::post;
+            let provider = Arc::new(Provider {
+                exchanges: watch::Sender::new(0),
+                open: watch::Sender::new(false),
+                spent: Default::default(),
+                served: Default::default(),
+            });
+            let (tokens, messages) = (provider.clone(), provider.clone());
+            let app = Router::new()
+                .route(
+                    "/oauth/token",
+                    post(
+                        move |axum::Json(body): axum::Json<serde_json::Value>| async move {
+                            let refresh = body["refresh_token"].as_str().unwrap().to_string();
+                            let first_use = tokens.spent.lock().insert(refresh);
+                            tokens.exchanges.send_modify(|n| *n += 1);
+                            let mut open = tokens.open.subscribe();
+                            open.wait_for(|o| *o).await.unwrap();
+                            if !first_use {
+                                let refused = axum::Json(json!({"error": "invalid_grant"}));
+                                return (StatusCode::BAD_REQUEST, refused);
+                            }
+                            let issued = axum::Json(json!({
+                                "access_token": "new-at",
+                                "refresh_token": "new-rt",
+                                "expires_in": 3600
+                            }));
+                            (StatusCode::OK, issued)
+                        },
+                    ),
+                )
+                .route(
+                    "/v1/messages",
+                    post(move |headers: HeaderMap| async move {
+                        let auth = headers[header::AUTHORIZATION].to_str().unwrap();
+                        if auth != "Bearer new-at" {
+                            let refused = json!({"type": "error", "error": {
+                                "type": "authentication_error", "message": "token expired"}});
+                            return (StatusCode::UNAUTHORIZED, axum::Json(refused)).into_response();
+                        }
+                        messages.served.lock().push(auth.to_string());
+                        let events = [
+                            json!({"type": "message_start", "message": {"id": "msg_1",
+                                "type": "message", "role": "assistant", "content": [],
+                                "model": "claude-opus-5-5",
+                                "usage": {"input_tokens": 3, "output_tokens": 1}}}),
+                            json!({"type": "content_block_start", "index": 0,
+                                "content_block": {"type": "text", "text": ""}}),
+                            json!({"type": "content_block_delta", "index": 0,
+                                "delta": {"type": "text_delta", "text": "pong"}}),
+                            json!({"type": "content_block_stop", "index": 0}),
+                            json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"},
+                                "usage": {"output_tokens": 1}}),
+                            json!({"type": "message_stop"}),
+                        ];
+                        let sse: String = events
+                            .iter()
+                            .map(|e| {
+                                format!("event: {}\ndata: {e}\n\n", e["type"].as_str().unwrap())
+                            })
+                            .collect();
+                        ([(header::CONTENT_TYPE, "text/event-stream")], sse).into_response()
+                    }),
+                );
+            let listener = bind_listener("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            (base, provider)
+        }
+    }
+
+    /// A client that disconnects while its request refreshes the account's
+    /// token drops that request, but not the refresh: the provider has spent
+    /// the single-use refresh token, so its replacement is stored and the
+    /// next request uses it.
+    async fn disconnect_during_a_token_refresh(expires_in: i64) {
+        use tokio::io::AsyncWriteExt;
+        let (base, provider) = Provider::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = RouterConfig::parse(&format!(
+            r#"
+            [server]
+            data_dir = {data:?}
+            [pollers]
+            enabled = false
+            anthropic_base_url = "{base}"
+            [signin.claude_code]
+            token_url = "{base}/oauth/token"
+            [[accounts]]
+            id = "a"
+            provider = "claude_code"
+            http_oauth_enabled = true
+            [[models]]
+            model = "claude-opus-5-5"
+            [[models.tiers]]
+            target = {{ kind = "subscription_pool", provider = "claude_code" }}
+            "#,
+            data = dir.path().join("data").display().to_string(),
+        ))
+        .unwrap();
+        let services = bootstrap(
+            ConfigStore::new(cfg, None).unwrap(),
+            pill_router_core::system_clock(),
+            Some(MasterKey::generate()),
+        )
+        .unwrap();
+        let old = pill_router_core::OAuthCredential {
+            access_token: "old-at".into(),
+            refresh_token: Some("old-rt".into()),
+            expires_at: Some(chrono::Utc::now() + chrono::Duration::seconds(expires_in)),
+            ..Default::default()
+        };
+        pill_router_acp::store_vault_credential(&services.db, &services.vault, "a", &old).unwrap();
+        services.db.set_account_status("a", "active", None).unwrap();
+        let listener = bind_listener("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut front = Front::new(listener, build_router(&services));
+        front.accept();
+        let body = json!({"model": "claude-opus-5-5", "max_tokens": 8, "stream": true,
+            "messages": [{"role": "user", "content": "ping"}]});
+
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let text = body.to_string();
+        let request = format!(
+            "POST /v1/messages HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{text}",
+            text.len()
+        );
+        client.write_all(request.as_bytes()).await.unwrap();
+        let wait = Duration::from_secs(30);
+        let mut exchanges = provider.exchanges.subscribe();
+        tokio::time::timeout(wait, exchanges.wait_for(|n| *n == 1))
+            .await
+            .expect("no refresh was sent")
+            .unwrap();
+        drop(client);
+        // The connection's task ended, and the request it served with it.
+        let mut conns = front.conns.subscribe();
+        tokio::time::timeout(wait, conns.wait_for(|n| *n == 0))
+            .await
+            .expect("the request outlived its client")
+            .unwrap();
+        assert!(provider.served.lock().is_empty());
+
+        provider.open.send_replace(true);
+        let next = reqwest::Client::new()
+            .post(format!("http://{addr}/v1/messages"))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        let status = next.status();
+        let answer = next.text().await.unwrap();
+        assert_eq!(*provider.exchanges.borrow(), 1, "{status} {answer}");
+        assert!(status.is_success(), "{status} {answer}");
+        assert!(answer.contains("pong"), "{answer}");
+        assert_eq!(*provider.served.lock(), ["Bearer new-at"]);
+        let stored = pill_router_acp::credentials::load_vault_credential(
+            &services.db,
+            &services.vault,
+            SubscriptionProvider::ClaudeCode,
+            "a",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(stored.access_token.expose(), "new-at");
+        assert_eq!(stored.refresh_token.unwrap().expose(), "new-rt");
+        let account = services.db.get_account("a").unwrap().unwrap();
+        assert_eq!(account.status, "active");
+    }
+
+    /// An expiring token is refreshed before the request is sent.
+    #[tokio::test]
+    async fn a_client_that_disconnects_during_a_token_refresh_keeps_the_account() {
+        disconnect_during_a_token_refresh(30).await;
+    }
+
+    /// A token the provider refuses (401) is refreshed after that.
+    #[tokio::test]
+    async fn a_client_that_disconnects_during_a_refresh_after_a_401_keeps_the_account() {
+        disconnect_during_a_token_refresh(3600).await;
+    }
+
     /// Linux only: more connections than the old 128 backlog all complete
     /// their handshake while nothing accepts them.
     #[cfg(target_os = "linux")]

@@ -1604,10 +1604,13 @@ pub(crate) fn antigravity_renew_lock(home: &Path) -> Arc<tokio::sync::Mutex<()>>
 /// and fails at once. Network errors and other statuses only log: the
 /// harness is still started and may manage on its own (the reconciled
 /// credential is returned unchanged).
+///
+/// Once the renewal may have been sent it runs to its end, and is stored,
+/// even if the caller goes away (`vault` is shared with that task).
 pub async fn renew_expiring_antigravity_token(
     config: &ConfigStore,
     db: &Database,
-    vault: &Vault,
+    vault: &Arc<Vault>,
     http: &reqwest::Client,
     data_dir: &Path,
     account_id: &str,
@@ -1629,7 +1632,7 @@ pub async fn renew_expiring_antigravity_token(
 pub async fn renew_expiring_antigravity_token_with_skew(
     config: &ConfigStore,
     db: &Database,
-    vault: &Vault,
+    vault: &Arc<Vault>,
     http: &reqwest::Client,
     data_dir: &Path,
     account_id: &str,
@@ -1655,7 +1658,7 @@ pub async fn renew_expiring_antigravity_token_with_skew(
 pub async fn renew_rejected_antigravity_token(
     config: &ConfigStore,
     db: &Database,
-    vault: &Vault,
+    vault: &Arc<Vault>,
     http: &reqwest::Client,
     data_dir: &Path,
     account_id: &str,
@@ -1678,7 +1681,7 @@ pub async fn renew_rejected_antigravity_token(
 async fn renew_antigravity_token_inner(
     config: &ConfigStore,
     db: &Database,
-    vault: &Vault,
+    vault: &Arc<Vault>,
     http: &reqwest::Client,
     data_dir: &Path,
     account_id: &str,
@@ -1690,8 +1693,7 @@ async fn renew_antigravity_token_inner(
     create_private_dir(&home)?;
     // One renewal at a time per account home: the harness manager and the
     // quota probe share this path and must not both spend the refresh token.
-    let lock = antigravity_renew_lock(&home);
-    let _guard = lock.lock().await;
+    let turn = antigravity_renew_lock(&home).lock_owned().await;
     let settings = SigninSettings::from_config_and_env(&config.current().signin);
     let configured = settings.endpoints(provider);
     // Same reconciliation `prepare_home` runs: the newest of vault and home.
@@ -1701,7 +1703,7 @@ async fn renew_antigravity_token_inner(
     else {
         return Ok(None);
     };
-    let Some(refresh) = cred.refresh_token.as_ref() else {
+    let Some(refresh) = cred.refresh_token.clone() else {
         return Ok(Some(cred));
     };
     if let Some(rejected) = rejected {
@@ -1725,6 +1727,60 @@ async fn renew_antigravity_token_inner(
         );
         return Ok(Some(cred));
     };
+    let renewal = AntigravityRenewal {
+        db: db.clone(),
+        vault: vault.clone(),
+        http: http.clone(),
+        account_id: account_id.to_string(),
+        home,
+        configured: configured.cloned(),
+        client,
+        cred,
+        refresh,
+    };
+    crate::credentials::run_to_end(turn, run_antigravity_renewal(renewal))
+        .await
+        .unwrap_or_else(|| {
+            Err(AcpError::Unavailable(format!(
+                "Antigravity token renewal of account `{account_id}` ended unexpectedly"
+            )))
+        })
+}
+
+/// One Antigravity token exchange and what follows from its answer, owning
+/// everything it needs to end without its caller.
+struct AntigravityRenewal {
+    db: Database,
+    vault: Arc<Vault>,
+    http: reqwest::Client,
+    account_id: String,
+    home: PathBuf,
+    /// The `[signin.antigravity]` client.
+    configured: Option<SigninEndpoints>,
+    /// The client that issued `refresh`.
+    client: RenewClient,
+    /// The credential being renewed.
+    cred: OAuthCredential,
+    /// Its refresh token.
+    refresh: pill_router_core::SecretString,
+}
+
+/// The exchange, the vault store and the home write (or a rejection's
+/// bookkeeping), under the lock its caller took.
+async fn run_antigravity_renewal(
+    renewal: AntigravityRenewal,
+) -> AcpResult<Option<OAuthCredential>> {
+    let AntigravityRenewal {
+        db,
+        vault,
+        http,
+        account_id,
+        home,
+        configured,
+        client,
+        cred,
+        refresh,
+    } = renewal;
     let mut form: Vec<(&str, &str)> = vec![
         ("grant_type", "refresh_token"),
         ("refresh_token", refresh.expose()),
@@ -1757,8 +1813,8 @@ async fn renew_antigravity_token_inner(
                 status.as_u16()
             );
             let _ = pill_router_core::events::set_account_status_noting_signin(
-                db,
-                account_id,
+                &db,
+                &account_id,
                 "needs_signin",
                 Some(&why),
                 chrono::Utc::now(),
@@ -1766,9 +1822,9 @@ async fn renew_antigravity_token_inner(
             // The explicit verdict quota probes honour (a `needs_signin`
             // status alone may come from weaker evidence and is retried).
             let _ =
-                db.set_account_meta(account_id, crate::credentials::META_RENEWAL_REJECTED, &why);
+                db.set_account_meta(&account_id, crate::credentials::META_RENEWAL_REJECTED, &why);
             return Err(AcpError::NeedsSignin {
-                account_id: account_id.to_string(),
+                account_id,
                 reason: why,
             });
         }
@@ -1814,17 +1870,22 @@ async fn renew_antigravity_token_inner(
             .or_else(|| cred.scopes.clone()),
         email: cred.email.clone(),
     };
-    crate::credentials::store_vault_credential(db, vault, account_id, &fresh)?;
+    crate::credentials::store_vault_credential(&db, &vault, &account_id, &fresh)?;
     // Written straight into the home so the harness sees the new token
     // (and keeps the client that issued the grant, even if Google rotated
     // the refresh token); `prepare_home` then finds both copies equal.
-    let mut issuer = configured
-        .cloned()
-        .unwrap_or_else(|| SigninSettings::default().antigravity);
+    let mut issuer = configured.unwrap_or_else(|| SigninSettings::default().antigravity);
     issuer.token_url = client.token_url;
     issuer.client_id = Some(client.client_id);
     issuer.client_secret = client.client_secret;
-    crate::credentials::write_home(db, provider, account_id, &home, &fresh, Some(&issuer))?;
+    crate::credentials::write_home(
+        &db,
+        SubscriptionProvider::Antigravity,
+        &account_id,
+        &home,
+        &fresh,
+        Some(&issuer),
+    )?;
     tracing::info!(account = %account_id, "renewed the Antigravity access token");
     Ok(Some(fresh))
 }

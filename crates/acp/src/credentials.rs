@@ -13,6 +13,10 @@
 //! `grant_type=refresh_token` exchange runs per account at a time, rotated
 //! tokens are persisted to the vault (and the home) before they are returned,
 //! and the account is only marked `needs_signin` when refresh is impossible.
+//! A caller may go away at any time (a client that disconnects drops its
+//! request, refresh included), but the provider spends the refresh token as
+//! soon as it is sent: from there on the work runs on its own task and ends
+//! without the caller (see [`run_to_end`]).
 //!
 //! Antigravity and Muse are strictly ACP-only: the refresher never contacts an
 //! OAuth token endpoint for them and never marks them `needs_signin` (their
@@ -219,7 +223,30 @@ enum Exchange {
     Rejected(String),
 }
 
-/// Single-flight per-account OAuth refresher (see the module docs).
+/// Run `work` to its end on its own task, holding `turn` (the account's
+/// renewal lock) until then. Dropping the returned future abandons the
+/// result, not the work, so a rotated single-use refresh token is stored even
+/// when nobody waits for it anymore, and the next caller gets its turn only
+/// after that. `None` when the work panicked (which frees the lock too) or
+/// the runtime is shutting down.
+///
+/// Take the lock before calling this: a caller dropped while it still waits
+/// for its turn then starts nothing.
+pub(crate) async fn run_to_end<T: Send + 'static>(
+    turn: tokio::sync::OwnedMutexGuard<()>,
+    work: impl Future<Output = T> + Send + 'static,
+) -> Option<T> {
+    let task = tokio::spawn(async move {
+        let _turn = turn;
+        work.await
+    });
+    // The error is not passed on: it can quote the panic's message.
+    task.await.ok()
+}
+
+/// Single-flight per-account OAuth refresher (see the module docs). Clones
+/// share their locks.
+#[derive(Clone)]
 pub struct OAuthRefresher {
     config: ConfigStore,
     db: Database,
@@ -227,8 +254,8 @@ pub struct OAuthRefresher {
     data_dir: PathBuf,
     http: reqwest::Client,
     settings: SigninSettingsSource,
-    locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
-    live: Mutex<Option<LiveHarnessProbe>>,
+    locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    live: Arc<Mutex<Option<LiveHarnessProbe>>>,
 }
 
 impl OAuthRefresher {
@@ -247,8 +274,8 @@ impl OAuthRefresher {
             data_dir: data_dir.into(),
             http,
             settings: settings.into(),
-            locks: Mutex::new(HashMap::new()),
-            live: Mutex::new(None),
+            locks: Arc::default(),
+            live: Arc::default(),
         }
     }
 
@@ -439,6 +466,26 @@ impl OAuthRefresher {
         }))
     }
 
+    /// [`Self::refresh_locked`], run to its end even if the caller goes away.
+    async fn refresh(
+        &self,
+        turn: tokio::sync::OwnedMutexGuard<()>,
+        provider: SubscriptionProvider,
+        account_id: &str,
+        old: OAuthCredential,
+    ) -> CoreResult<OAuthCredential> {
+        let (this, id) = (self.clone(), account_id.to_string());
+        run_to_end(turn, async move {
+            this.refresh_locked(provider, &id, &old).await
+        })
+        .await
+        .unwrap_or_else(|| {
+            Err(CoreError::Invalid(format!(
+                "token refresh of account `{account_id}` ended unexpectedly"
+            )))
+        })
+    }
+
     async fn refresh_locked(
         &self,
         provider: SubscriptionProvider,
@@ -491,8 +538,7 @@ fn needs_refresh(c: &OAuthCredential, now: DateTime<Utc>) -> bool {
 impl CredentialRefresher for OAuthRefresher {
     async fn fresh(&self, account_id: &str) -> CoreResult<OAuthCredential> {
         let provider = self.provider_of(account_id)?;
-        let lock = self.lock_for(account_id);
-        let _g = lock.lock().await;
+        let turn = self.lock_for(account_id).lock_owned().await;
         let cred = self.current(provider, account_id)?;
         // ACP-only providers: the harness owns its credential lifecycle.
         if !provider.supports_http_oauth() {
@@ -506,7 +552,7 @@ impl CredentialRefresher for OAuthRefresher {
         if cred.expires_at.is_some_and(|e| e > now) && self.harness_live(account_id) {
             return Ok(cred);
         }
-        self.refresh_locked(provider, account_id, &cred).await
+        self.refresh(turn, provider, account_id, cred).await
     }
 
     async fn refresh_after_unauthorized(
@@ -515,8 +561,7 @@ impl CredentialRefresher for OAuthRefresher {
         rejected_access_token: &str,
     ) -> CoreResult<OAuthCredential> {
         let provider = self.provider_of(account_id)?;
-        let lock = self.lock_for(account_id);
-        let _g = lock.lock().await;
+        let turn = self.lock_for(account_id).lock_owned().await;
         let cred = self.current(provider, account_id)?;
         if cred.access_token.expose() != rejected_access_token {
             // Someone else already rotated it while we waited.
@@ -528,7 +573,7 @@ impl CredentialRefresher for OAuthRefresher {
                 "{provider} is ACP-only; its harness refreshes its own credential"
             )));
         }
-        self.refresh_locked(provider, account_id, &cred).await
+        self.refresh(turn, provider, account_id, cred).await
     }
 }
 
@@ -559,6 +604,18 @@ mod tests {
             account_ref: Some("org".into()),
             ..Default::default()
         }
+    }
+
+    #[tokio::test]
+    async fn work_that_panics_ends_as_none_and_frees_the_lock() {
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        let turn = lock.clone().lock_owned().await;
+        let ended: Option<()> = run_to_end(turn, async { panic!("boom") }).await;
+        assert!(ended.is_none());
+        assert!(lock.try_lock().is_ok());
+        let turn = lock.clone().lock_owned().await;
+        assert_eq!(run_to_end(turn, async { 7 }).await, Some(7));
+        assert!(lock.try_lock().is_ok());
     }
 
     #[test]
