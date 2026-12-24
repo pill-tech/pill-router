@@ -16,7 +16,10 @@
 //! A caller may go away at any time (a client that disconnects drops its
 //! request, refresh included), but the provider spends the refresh token as
 //! soon as it is sent: from there on the work runs on its own task and ends
-//! without the caller (see [`run_to_end`]).
+//! without the caller (see [`run_to_end`]). What became of the account
+//! meanwhile wins over the answer: a credential that is no longer the one sent
+//! (a sign-in replaced it, or the account was removed) is left as it is (see
+//! [`replaced_since`]).
 //!
 //! Antigravity and Muse are strictly ACP-only: the refresher never contacts an
 //! OAuth token endpoint for them and never marks them `needs_signin` (their
@@ -86,6 +89,48 @@ pub fn load_vault_credential(
         }
         _ => OAuthCredential::from_secret(&secret)?,
     }))
+}
+
+/// Run `write` while no other caller of this changes the account's stored
+/// credential or its home copy, so whoever looks at both, then writes, acts on
+/// what is there. Held only for such short local work, never for an exchange,
+/// and not reentrant. It covers this process alone.
+pub fn credential_writes<T>(account_id: &str, write: impl FnOnce() -> T) -> T {
+    static LOCKS: std::sync::LazyLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> =
+        std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+    let lock = LOCKS
+        .lock()
+        .entry(account_id.to_string())
+        .or_default()
+        .clone();
+    let _writing = lock.lock();
+    write()
+}
+
+/// What took the place of `sent`, the credential an exchange was made with,
+/// while its answer was awaited: `None` while `sent` is still the stored one,
+/// `NotFound` once the account has no credential (it was removed). Ask inside
+/// [`credential_writes`], before acting on the answer.
+pub(crate) fn replaced_since(
+    db: &Database,
+    vault: &Vault,
+    provider: SubscriptionProvider,
+    account_id: &str,
+    sent: &OAuthCredential,
+) -> CoreResult<Option<OAuthCredential>> {
+    let Some(stored) = load_vault_credential(db, vault, provider, account_id)? else {
+        return Err(CoreError::NotFound(format!(
+            "account `{account_id}`: its credential was removed during a token refresh"
+        )));
+    };
+    if same_tokens(&stored, sent) {
+        return Ok(None);
+    }
+    tracing::info!(
+        account = account_id,
+        "the credential was replaced during its token refresh; keeping the new one"
+    );
+    Ok(Some(stored))
 }
 
 /// Seal `cred` into the vault and record when it was written. A new
@@ -165,6 +210,20 @@ pub fn reconcile_home_credential(
 /// [`reconcile_home_credential`] with the effective OAuth client written into
 /// harness credential files that name it (Antigravity).
 pub fn reconcile_home_credential_with(
+    db: &Database,
+    vault: &Vault,
+    provider: SubscriptionProvider,
+    account_id: &str,
+    home: &Path,
+    oauth: Option<&SigninEndpoints>,
+) -> CoreResult<Option<OAuthCredential>> {
+    credential_writes(account_id, || {
+        reconcile_in_turn(db, vault, provider, account_id, home, oauth)
+    })
+}
+
+/// [`reconcile_home_credential_with`], inside [`credential_writes`].
+fn reconcile_in_turn(
     db: &Database,
     vault: &Vault,
     provider: SubscriptionProvider,
@@ -290,7 +349,7 @@ impl OAuthRefresher {
     }
 
     /// The harness rotated the credential on disk after `old` was read: sync
-    /// it into the vault and return it.
+    /// it into the vault and return it. Inside [`credential_writes`].
     fn rotated_on_disk(
         &self,
         provider: SubscriptionProvider,
@@ -302,7 +361,7 @@ impl OAuthRefresher {
             return None;
         }
         let settings = self.settings.resolve(&self.config);
-        match reconcile_home_credential_with(
+        match reconcile_in_turn(
             &self.db,
             &self.vault,
             provider,
@@ -492,7 +551,25 @@ impl OAuthRefresher {
         account_id: &str,
         old: &OAuthCredential,
     ) -> CoreResult<OAuthCredential> {
-        let fresh = match self.exchange(provider, old).await? {
+        let answer = self.exchange(provider, old).await?;
+        credential_writes(account_id, || {
+            self.settle(provider, account_id, old, answer)
+        })
+    }
+
+    /// Store what the exchange of `old` brought, unless `old` was replaced
+    /// meanwhile. Inside [`credential_writes`].
+    fn settle(
+        &self,
+        provider: SubscriptionProvider,
+        account_id: &str,
+        old: &OAuthCredential,
+        answer: Exchange,
+    ) -> CoreResult<OAuthCredential> {
+        if let Some(c) = replaced_since(&self.db, &self.vault, provider, account_id, old)? {
+            return Ok(c);
+        }
+        let fresh = match answer {
             Exchange::Fresh(c) => c,
             Exchange::Rejected(why) => {
                 // A harness may have used (and rotated) the single-use refresh
@@ -616,6 +693,102 @@ mod tests {
         let turn = lock.clone().lock_owned().await;
         assert_eq!(run_to_end(turn, async { 7 }).await, Some(7));
         assert!(lock.try_lock().is_ok());
+    }
+
+    /// A sign-in, a harness start's reconciliation and an account removal may
+    /// each land at the very moment a refresh stores its answer. They take
+    /// turns, so vault and home always end up with the same credential, and a
+    /// removed account with none.
+    #[test]
+    fn whoever_writes_a_credential_beside_a_refresh_is_not_undone() {
+        let provider = SubscriptionProvider::ClaudeCode;
+        let cfg = pill_router_core::RouterConfig::parse(
+            "[[accounts]]\nid = \"a1\"\nprovider = \"claude_code\"",
+        )
+        .unwrap();
+        let account = cfg.account("a1").unwrap().clone();
+        let config = ConfigStore::new(cfg, None).unwrap();
+        let (d, db, vault) = setup();
+        let vault = Arc::new(vault);
+        let home = account_home(d.path(), provider, "a1");
+        let settings = crate::signin::SigninSettings::default();
+        let rf = OAuthRefresher::new(
+            config.clone(),
+            db.clone(),
+            vault.clone(),
+            d.path(),
+            reqwest::Client::new(),
+            settings.clone(),
+        );
+        let signin = crate::signin::SigninManager::new(
+            config,
+            db.clone(),
+            vault.clone(),
+            Arc::new(pill_router_core::routing::ModelPoolRouter::new(
+                pill_router_core::system_clock(),
+            )),
+            d.path(),
+            reqwest::Client::new(),
+            settings,
+            Default::default(),
+        );
+        for round in 0..200 {
+            let (rotated, removed) = (round % 2 == 0, round % 4 >= 2);
+            // Expires last: a half-written sign-in would lose to it.
+            let old = cred("old-at", "old-rt", 12);
+            db.upsert_account("a1", provider, "a1", "active").unwrap();
+            store_vault_credential(&db, &vault, "a1", &old).unwrap();
+            write_home(&db, provider, "a1", &home, &old, None).unwrap();
+            if round % 8 >= 4 {
+                // The reconciliation has a home copy to write.
+                std::fs::remove_file(crate::harness::credential_path(provider, &home)).unwrap();
+            }
+            let answer = if rotated {
+                Exchange::Fresh(cred("late-at", "late-rt", 9))
+            } else {
+                Exchange::Rejected("refused".into())
+            };
+            let new = cred("new-at", "new-rt", 8);
+            let start = std::sync::Barrier::new(3);
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    start.wait();
+                    let _ = credential_writes("a1", || rf.settle(provider, "a1", &old, answer));
+                });
+                s.spawn(|| {
+                    start.wait();
+                    // A removal takes the home away once the row is gone; a
+                    // harness never starts on a removed account.
+                    if !removed {
+                        reconcile_home_credential(&db, &vault, provider, "a1", &home).unwrap();
+                    }
+                });
+                s.spawn(|| {
+                    start.wait();
+                    if removed {
+                        credential_writes("a1", || db.delete_account("a1")).unwrap();
+                        std::fs::remove_dir_all(&home).unwrap();
+                    } else {
+                        signin
+                            .store_signed_in(provider, "a1", "a1", Some(&account), Some(&new))
+                            .unwrap();
+                    }
+                });
+            });
+            let case = format!("round {round}, rotated {rotated}, removed {removed}");
+            let v = load_vault_credential(&db, &vault, provider, "a1").unwrap();
+            if removed {
+                assert!(v.is_none(), "{case}");
+                assert!(!home.exists(), "{case}");
+                assert_eq!(db.account_meta("a1", META_HOME_WRITTEN).unwrap(), None);
+                continue;
+            }
+            assert!(same_tokens(&v.unwrap(), &new), "{case}: vault");
+            let (h, _) = read_home_credential(provider, &home).unwrap();
+            assert!(same_tokens(&h, &new), "{case}: home");
+            let status = db.get_account("a1").unwrap().unwrap().status;
+            assert_eq!(status, "pending", "{case}");
+        }
     }
 
     #[test]

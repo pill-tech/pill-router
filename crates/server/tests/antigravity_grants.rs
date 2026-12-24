@@ -5342,3 +5342,38 @@ async fn a_lease_dropped_while_it_waits_for_its_turn_renews_nothing() {
         assert_eq!(h.mock.posts().len(), 2, "{queued:?}");
     }
 }
+
+/// An account removed while a lease renews its token stays removed, whatever
+/// the token endpoint answers.
+#[tokio::test]
+async fn an_account_removed_during_a_renewal_leaves_nothing_behind() {
+    use pill_router_acp::credentials::{
+        META_HOME_WRITTEN, META_RENEWAL_REJECTED, META_VAULT_WRITTEN,
+    };
+    for refused in [false, true] {
+        let h = harness(&["ag-a"]).await;
+        h.store("ag-a", "old-a", Some(Utc::now() + Duration::seconds(60)));
+        if refused {
+            h.mock
+                .reply(&refresh_of("ag-a"), 401, json!({"error": "invalid_grant"}));
+        }
+        h.mock.held.send_replace(true);
+        let lease = h.grant(json!({}));
+        tokio::pin!(lease);
+        until_asked(&h, &mut lease).await;
+        h.s.control
+            .account_remove(json!({"account_id": "ag-a"}))
+            .await
+            .unwrap();
+
+        h.mock.held.send_replace(false);
+        let r = lease.await;
+        assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{}", r.text);
+        assert!(h.s.db.get_account("ag-a").unwrap().is_none());
+        assert!(!h.home("ag-a").exists(), "refused {refused}");
+        for key in [META_RENEWAL_REJECTED, META_VAULT_WRITTEN, META_HOME_WRITTEN] {
+            let left = h.s.db.account_meta("ag-a", key).unwrap();
+            assert_eq!(left, None, "refused {refused}: {key}");
+        }
+    }
+}

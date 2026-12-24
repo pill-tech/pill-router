@@ -1016,7 +1016,6 @@ impl SigninManager {
                         let target = self.existing_account(flow.provider, id)?;
                         self.forget_project_of_another_identity(&target, &cred)?;
                         self.forget_org_unless_same_identity(&target, &cred)?;
-                        self.write_home_credential(&target, &cred)?;
                         self.record_account(
                             flow.provider,
                             id,
@@ -1470,6 +1469,37 @@ impl SigninManager {
         Ok(())
     }
 
+    /// Store a sign-in's row, home copy and vault copy as one step for
+    /// whoever else writes the account's credential (a token refresh that
+    /// ends now keeps what this stored). Whether `cred` is provably the
+    /// identity it replaces.
+    pub(crate) fn store_signed_in(
+        &self,
+        provider: SubscriptionProvider,
+        account_id: &str,
+        label: &str,
+        existing: Option<&AccountConfig>,
+        cred: Option<&OAuthCredential>,
+    ) -> AcpResult<bool> {
+        crate::credentials::credential_writes(account_id, || {
+            // Muse's own login wrote its home already.
+            if let (Some(account), Some(c)) = (existing, cred)
+                && provider != SubscriptionProvider::Muse
+            {
+                self.write_home_credential(account, c)?;
+            }
+            self.db
+                .upsert_account(account_id, provider, label, "pending")?;
+            let Some(c) = cred else {
+                return Ok(false);
+            };
+            // Read before the new credential replaces the old one.
+            let same_identity = existing.is_some() && self.same_identity(provider, account_id, c);
+            crate::credentials::store_vault_credential(&self.db, &self.vault, account_id, c)?;
+            Ok(same_identity)
+        })
+    }
+
     /// Seal the credential and probe the account. `existing` is the configured
     /// account a re-sign-in updates in place (its `http_oauth_enabled` kept as
     /// is); otherwise a new account is added with `http_oauth_enabled`.
@@ -1490,12 +1520,9 @@ impl SigninManager {
             label
         };
         let db_label = existing.as_ref().map_or(label, |a| a.label.as_str());
-        self.db
-            .upsert_account(account_id, provider, db_label, "pending")?;
+        let same_identity =
+            self.store_signed_in(provider, account_id, db_label, existing.as_ref(), cred)?;
         if let Some(c) = cred {
-            // Read before the new credential replaces the old one.
-            let same_identity = existing.is_some() && self.same_identity(provider, account_id, c);
-            crate::credentials::store_vault_credential(&self.db, &self.vault, account_id, c)?;
             self.record_identity(account_id, c.email.as_deref(), hosted_domain, same_identity)?;
             // A fresh sign-in is how a verified account comes back: the
             // probe below says whether it still needs verification.

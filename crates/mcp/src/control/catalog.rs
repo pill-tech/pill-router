@@ -517,7 +517,11 @@ impl ControlPlane {
                 .priority_writes
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let wiped = self.db.delete_account(&id)?;
+            // Between a token refresh's look at the credential and its
+            // writes, never in the middle: nothing it wrote is left behind.
+            let wiped = pill_router_acp::credentials::credential_writes(&id, || {
+                self.db.delete_account(&id)
+            })?;
             // Live state goes first, so a failure below never leaves the
             // removed account's priority, quota or locks behind in memory.
             self.router.priorities().remove(&id);

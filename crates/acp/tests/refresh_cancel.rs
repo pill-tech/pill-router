@@ -17,11 +17,14 @@ use axum::routing::post;
 use common::{Env, env_with, mock_bin, wait_until};
 use futures::poll;
 use parking_lot::Mutex;
-use pill_router_acp::credentials::{META_RENEWAL_REJECTED, load_vault_credential};
+use pill_router_acp::credentials::{
+    META_HOME_WRITTEN, META_RENEWAL_REJECTED, META_VAULT_WRITTEN, credential_writes,
+    load_vault_credential,
+};
 use pill_router_acp::harness::{materialize_credential, read_home_credential};
 use pill_router_acp::{
-    AcpError, AcpResult, OAuthRefresher, SigninSettings, renew_expiring_antigravity_token,
-    renew_rejected_antigravity_token, store_vault_credential,
+    AcpError, AcpResult, OAuthRefresher, SigninManager, SigninSettings,
+    renew_expiring_antigravity_token, renew_rejected_antigravity_token, store_vault_credential,
 };
 use pill_router_core::config::HarnessBinary;
 use pill_router_core::{
@@ -102,6 +105,17 @@ impl Endpoint {
 }
 
 async fn token(State(ep): State<Arc<Endpoint>>, body: String) -> (StatusCode, Json<Value>) {
+    // A sign-in's code: answered at once, and no exchange of a stored token.
+    if body.contains("authorization_code") {
+        return (
+            StatusCode::OK,
+            Json(json!({
+                "access_token": "signed-in-at",
+                "refresh_token": "signed-in-rt",
+                "expires_in": 7200
+            })),
+        );
+    }
     let refresh = match serde_json::from_str::<Value>(&body) {
         Ok(v) => v["refresh_token"].as_str().unwrap().to_string(),
         Err(_) => url::form_urlencoded::parse(body.as_bytes())
@@ -153,6 +167,17 @@ async fn drop_once_sent<T>(ep: &Endpoint, n: usize, call: impl Future<Output = T
 
 /// One account whose access token `old-at` expires in `expires_in` seconds.
 fn env_for(ep: &Endpoint, provider: SubscriptionProvider, expires_in: i64) -> Env {
+    // Codex homes hold JWTs, which these tokens are not: vault only.
+    env_with_home(ep, provider, expires_in, provider != CODEX)
+}
+
+/// [`env_for`], with or without the account's home folder.
+fn env_with_home(
+    ep: &Endpoint,
+    provider: SubscriptionProvider,
+    expires_in: i64,
+    home: bool,
+) -> Env {
     let mut cfg = RouterConfig::parse(&format!(
         r#"
         [[accounts]]
@@ -178,8 +203,7 @@ fn env_for(ep: &Endpoint, provider: SubscriptionProvider, expires_in: i64) -> En
     e.db.upsert_account(ID, provider, ID, "active").unwrap();
     let cred = credential("old-at", "old-rt", expires_in);
     store_vault_credential(&e.db, &e.vault, ID, &cred).unwrap();
-    // Codex homes hold JWTs, which these tokens are not: vault only.
-    if provider != CODEX {
+    if home {
         let home = e.home(provider, ID);
         std::fs::create_dir_all(&home).unwrap();
     }
@@ -195,19 +219,24 @@ fn credential(access: &str, refresh: &str, expires_in: i64) -> OAuthCredential {
     }
 }
 
-fn refresher(e: &Env, ep: &Endpoint) -> OAuthRefresher {
+fn settings(ep: &Endpoint) -> SigninSettings {
     let mut s = SigninSettings::default();
-    for c in [&mut s.claude_code, &mut s.codex] {
+    for c in [&mut s.claude_code, &mut s.codex, &mut s.antigravity] {
         c.token_url = ep.url();
         c.client_id = Some("cid".into());
+        c.client_secret = Some("test-client-secret".into());
     }
+    s
+}
+
+fn refresher(e: &Env, ep: &Endpoint) -> OAuthRefresher {
     OAuthRefresher::new(
         e.config.clone(),
         e.db.clone(),
         e.vault.clone(),
         e.data_dir(),
         reqwest::Client::new(),
-        s,
+        settings(ep),
     )
 }
 
@@ -588,4 +617,169 @@ async fn a_rejected_antigravity_renewal_is_recorded_after_its_caller_is_gone() {
     let e = env_for(&ep, AG, 30);
     let err = Renewal::Expiring.run(&e).await.unwrap_err();
     assert!(matches!(err, AcpError::NeedsSignin { .. }), "{err}");
+}
+
+/// Every way to a refresh, with the account it needs.
+#[derive(Clone, Copy, Debug)]
+enum Way {
+    OAuth(SubscriptionProvider, Call),
+    Antigravity(Renewal),
+}
+
+/// Each way, with and without a home folder (an Antigravity renewal makes
+/// its own).
+fn ways() -> Vec<(Way, bool)> {
+    let mut ways = Vec::new();
+    for provider in [CLAUDE, CODEX] {
+        for call in CALLS {
+            for home in [true, false] {
+                ways.push((Way::OAuth(provider, call), home));
+            }
+        }
+    }
+    ways.push((Way::Antigravity(Renewal::Expiring), true));
+    ways.push((Way::Antigravity(Renewal::Refused), true));
+    ways
+}
+
+impl Way {
+    fn provider(self) -> SubscriptionProvider {
+        match self {
+            Way::OAuth(provider, _) => provider,
+            Way::Antigravity(_) => AG,
+        }
+    }
+
+    /// The tokens the caller gets, or its error.
+    async fn run(self, e: &Env, rf: &OAuthRefresher) -> Result<(String, String), String> {
+        match self {
+            Way::OAuth(_, call) => match call.run(rf).await {
+                Ok(c) => Ok(tokens(&c)),
+                Err(e) => Err(e.to_string()),
+            },
+            Way::Antigravity(renewal) => match renewal.run(e).await {
+                Ok(c) => Ok(tokens(&c.unwrap())),
+                Err(e) => Err(e.to_string()),
+            },
+        }
+    }
+
+    /// Wait for the account's turn, so any earlier refresh has ended. Sends
+    /// nothing: the stored token is neither expiring nor the one named.
+    async fn settled(self, e: &Env, rf: &OAuthRefresher) {
+        match self {
+            Way::OAuth(..) => {
+                let _ = rf.refresh_after_unauthorized(ID, "another-token").await;
+            }
+            Way::Antigravity(_) => {
+                let (http, dir) = (reqwest::Client::new(), e.data_dir());
+                let _ = renew_rejected_antigravity_token(
+                    &e.config,
+                    &e.db,
+                    &e.vault,
+                    &http,
+                    &dir,
+                    ID,
+                    "another-token",
+                )
+                .await;
+            }
+        }
+    }
+}
+
+/// Sign the account in again, as the portal does.
+async fn sign_in_again(e: &Env, ep: &Endpoint, provider: SubscriptionProvider) {
+    let manager = SigninManager::new(
+        e.config.clone(),
+        e.db.clone(),
+        e.vault.clone(),
+        e.pool.clone(),
+        e.data_dir(),
+        reqwest::Client::new(),
+        settings(ep),
+        Default::default(),
+    )
+    .with_userinfo_url(common::CLOSED_PORT_URL);
+    let flow = manager.start(provider, "", Some(ID)).await.unwrap();
+    let done = manager
+        .complete_signin(&flow.flow_id, "code")
+        .await
+        .unwrap();
+    assert_eq!(done.status, "active");
+}
+
+/// The person signs the account in again while the old credential is being
+/// refreshed: the sign-in is what remains, whatever the old one's answer.
+#[tokio::test]
+async fn a_sign_in_during_a_refresh_is_kept() {
+    let new = pair("signed-in-at", "signed-in-rt");
+    for (reply, said) in [(Reply::Rotate, "rotated"), (Reply::Reject, "refused")] {
+        for (way, home) in ways() {
+            for stays in [true, false] {
+                let case = format!("{way:?}, home {home}, {said}, caller stays {stays}");
+                let provider = way.provider();
+                let ep = Endpoint::start(reply).await;
+                let e = env_with_home(&ep, provider, 30, home);
+                let rf = refresher(&e, &ep);
+                {
+                    let call = way.run(&e, &rf);
+                    tokio::pin!(call);
+                    tokio::select! {
+                        _ = &mut call => panic!("{case}: ended before its answer"),
+                        _ = ep.reached(1) => {}
+                    }
+                    sign_in_again(&e, &ep, provider).await;
+                    if stays {
+                        ep.answer();
+                        assert_eq!(call.await.as_ref(), Ok(&new), "{case}");
+                    }
+                }
+                ep.answer();
+                way.settled(&e, &rf).await;
+                assert_eq!(in_vault(&e, provider), new, "{case}");
+                let on_disk = home.then(|| new.clone());
+                assert_eq!(in_home(&e, provider), on_disk, "{case}");
+                assert_eq!(status(&e), "active", "{case}");
+                let marker = e.db.account_meta(ID, META_RENEWAL_REJECTED).unwrap();
+                assert_eq!(marker, None, "{case}");
+                assert_eq!(ep.exchanges(), 1, "{case}");
+            }
+        }
+    }
+}
+
+/// The account is removed while its credential is being refreshed: nothing
+/// of it comes back.
+#[tokio::test]
+async fn an_account_removed_during_a_refresh_leaves_nothing_behind() {
+    for (reply, said) in [(Reply::Rotate, "rotated"), (Reply::Reject, "refused")] {
+        for (way, home) in ways() {
+            let case = format!("{way:?}, home {home}, {said}");
+            let provider = way.provider();
+            let ep = Endpoint::start(reply).await;
+            let e = env_with_home(&ep, provider, 30, home);
+            let rf = refresher(&e, &ep);
+            let call = way.run(&e, &rf);
+            tokio::pin!(call);
+            tokio::select! {
+                _ = &mut call => panic!("{case}: ended before its answer"),
+                _ = ep.reached(1) => {}
+            }
+            assert!(credential_writes(ID, || e.db.delete_account(ID)).unwrap());
+            let dir = e.home(provider, ID);
+            if dir.exists() {
+                std::fs::remove_dir_all(&dir).unwrap();
+            }
+
+            ep.answer();
+            let err = call.await.unwrap_err();
+            assert!(!err.contains("needs_signin"), "{case}: {err}");
+            assert!(e.db.get_account(ID).unwrap().is_none(), "{case}");
+            assert!(!dir.exists(), "{case}");
+            for key in [META_RENEWAL_REJECTED, META_VAULT_WRITTEN, META_HOME_WRITTEN] {
+                assert_eq!(e.db.account_meta(ID, key).unwrap(), None, "{case}: {key}");
+            }
+        }
+    }
 }

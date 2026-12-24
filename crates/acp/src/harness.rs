@@ -25,6 +25,7 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot};
 
+use crate::credentials::{credential_writes, replaced_since};
 use crate::error::{AcpError, AcpResult};
 use crate::process::OwnedChild;
 use crate::protocol::{Message, PROTOCOL_VERSION, RequestId, RpcError, codes, methods};
@@ -1766,7 +1767,8 @@ struct AntigravityRenewal {
 }
 
 /// The exchange, the vault store and the home write (or a rejection's
-/// bookkeeping), under the lock its caller took.
+/// bookkeeping), under the lock its caller took. A credential replaced during
+/// the exchange is left as it is, and returned.
 async fn run_antigravity_renewal(
     renewal: AntigravityRenewal,
 ) -> AcpResult<Option<OAuthCredential>> {
@@ -1781,6 +1783,7 @@ async fn run_antigravity_renewal(
         cred,
         refresh,
     } = renewal;
+    let provider = SubscriptionProvider::Antigravity;
     let mut form: Vec<(&str, &str)> = vec![
         ("grant_type", "refresh_token"),
         ("refresh_token", refresh.expose()),
@@ -1812,17 +1815,29 @@ async fn run_antigravity_renewal(
                 "Antigravity token renewal rejected (HTTP {}): {summary}",
                 status.as_u16()
             );
-            let _ = pill_router_core::events::set_account_status_noting_signin(
-                &db,
-                &account_id,
-                "needs_signin",
-                Some(&why),
-                chrono::Utc::now(),
-            );
-            // The explicit verdict quota probes honour (a `needs_signin`
-            // status alone may come from weaker evidence and is retried).
-            let _ =
-                db.set_account_meta(&account_id, crate::credentials::META_RENEWAL_REJECTED, &why);
+            let replaced = credential_writes(&account_id, || {
+                let replaced = replaced_since(&db, &vault, provider, &account_id, &cred)?;
+                if replaced.is_none() {
+                    let _ = pill_router_core::events::set_account_status_noting_signin(
+                        &db,
+                        &account_id,
+                        "needs_signin",
+                        Some(&why),
+                        chrono::Utc::now(),
+                    );
+                    // The explicit verdict quota probes honour (a `needs_signin`
+                    // status alone may come from weaker evidence and is retried).
+                    let _ = db.set_account_meta(
+                        &account_id,
+                        crate::credentials::META_RENEWAL_REJECTED,
+                        &why,
+                    );
+                }
+                Ok::<_, pill_router_core::CoreError>(replaced)
+            })?;
+            if replaced.is_some() {
+                return Ok(replaced);
+            }
             return Err(AcpError::NeedsSignin {
                 account_id,
                 reason: why,
@@ -1870,7 +1885,6 @@ async fn run_antigravity_renewal(
             .or_else(|| cred.scopes.clone()),
         email: cred.email.clone(),
     };
-    crate::credentials::store_vault_credential(&db, &vault, &account_id, &fresh)?;
     // Written straight into the home so the harness sees the new token
     // (and keeps the client that issued the grant, even if Google rotated
     // the refresh token); `prepare_home` then finds both copies equal.
@@ -1878,14 +1892,24 @@ async fn run_antigravity_renewal(
     issuer.token_url = client.token_url;
     issuer.client_id = Some(client.client_id);
     issuer.client_secret = client.client_secret;
-    crate::credentials::write_home(
-        &db,
-        SubscriptionProvider::Antigravity,
-        &account_id,
-        &home,
-        &fresh,
-        Some(&issuer),
-    )?;
+    let replaced = credential_writes(&account_id, || {
+        let replaced = replaced_since(&db, &vault, provider, &account_id, &cred)?;
+        if replaced.is_none() {
+            crate::credentials::store_vault_credential(&db, &vault, &account_id, &fresh)?;
+            crate::credentials::write_home(
+                &db,
+                provider,
+                &account_id,
+                &home,
+                &fresh,
+                Some(&issuer),
+            )?;
+        }
+        Ok::<_, pill_router_core::CoreError>(replaced)
+    })?;
+    if replaced.is_some() {
+        return Ok(replaced);
+    }
     tracing::info!(account = %account_id, "renewed the Antigravity access token");
     Ok(Some(fresh))
 }
