@@ -269,6 +269,25 @@ async fn a_stalled_stdio_client_is_disconnected() {
     wait_until("the cancelled outcome", || outcomes(&e) == ["cancelled"]).await;
 }
 
+#[tokio::test]
+async fn a_stdio_client_cut_before_it_was_written_to_is_told_apart_from_a_clean_end() {
+    let e = env("strict_priority");
+    e.router.set_queue_limits(KIB, KIB);
+    // Every line is answered with an error at once, so the limit is passed
+    // before the writer gets its first turn.
+    let lines = "x\n".repeat(1000);
+    for round in 0..40 {
+        let (mut to_router, from_client) = tokio::io::duplex(4 * KIB);
+        let (to_client, _unread) = tokio::io::duplex(KIB);
+        to_router.write_all(lines.as_bytes()).await.unwrap();
+        // The client may be gone by then, or not.
+        let connected = (round % 2 == 0).then_some(to_router);
+        let ended = run_stdio(e.router.clone(), from_client, to_client).await;
+        assert!(ended.is_err(), "round {round}");
+        drop(connected);
+    }
+}
+
 /// An `/acp/events` stream read only when the test says so.
 struct Events(BufReader<TcpStream>);
 

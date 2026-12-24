@@ -48,14 +48,16 @@ fn handle_frame(router: &Arc<AcpRouter>, text: &str, out: &ClientSink, ctx: &Arc
 }
 
 /// Close a finished connection's sessions, saying so if it was cut off for
-/// leaving too much unread.
-fn close_connection(router: &AcpRouter, out: &ClientSink) {
+/// leaving too much unread. Returns whether it was.
+fn close_connection(router: &AcpRouter, out: &ClientSink) -> bool {
     // First, so a session opening right now finds its connection gone.
     out.finish();
     let sessions = router.close_sessions_for(out);
-    if let Some(queued_bytes) = out.cut_bytes() {
+    let cut = out.cut_bytes();
+    if let Some(queued_bytes) = cut {
         note_disconnected(out.transport(), sessions, queued_bytes);
     }
+    cut.is_some()
 }
 
 fn note_disconnected(transport: Transport, sessions: usize, queued_bytes: usize) {
@@ -97,28 +99,30 @@ where
         Ok(())
     };
     tokio::pin!(write);
-    let stalled = || Err(std::io::Error::other("the client stopped reading"));
     let ended = tokio::select! {
-        r = read => Some(r),
-        _ = &mut write => None,
-        _ = watch.cut() => Some(stalled()),
+        r = read => r.map(|()| true),
+        _ = &mut write => Ok(false),
+        _ = watch.cut() => Ok(false),
     };
     // The connection is gone: its sessions (which hold sink clones) go with it.
-    close_connection(&router, &out);
+    let mut cut = close_connection(&router, &out);
     drop(out);
-    match ended {
+    if matches!(ended, Ok(true)) && !cut {
         // In-flight requests hold sender clones; the writer drains until they finish.
-        Some(Ok(())) => tokio::select! {
-            _ = write => Ok(()),
-            _ = watch.cut() => {
-                let queued_bytes = watch.cut_bytes().unwrap_or_default();
-                note_disconnected(Transport::Stdio, 0, queued_bytes);
-                stalled()
-            }
-        },
-        Some(Err(e)) => Err(e),
-        None => Ok(()),
+        tokio::select! {
+            _ = write => {}
+            _ = watch.cut() => {}
+        }
+        if let Some(queued_bytes) = watch.cut_bytes() {
+            note_disconnected(Transport::Stdio, 0, queued_bytes);
+            cut = true;
+        }
     }
+    // A cut ends the writer too: which of the two was seen first says nothing.
+    if cut {
+        return Err(std::io::Error::other("the client stopped reading"));
+    }
+    ended.map(|_| ())
 }
 
 /// Axum routes: `POST /acp`, `GET /acp/events/{session_id}`, `GET /acp/ws`.
