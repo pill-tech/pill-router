@@ -5,25 +5,69 @@ import { notifyInfo, notifyOk, notifyWarn } from "../components/ui"
 import { scopeName } from "./format"
 import { invalidate } from "./resource"
 
-/** What came of a reset that never reached the provider. The tag or the title beside it says "not sent". */
+const NO_ANSWER = "No clear answer yet"
+/** Only for a reset that never reached the provider. The tag or the title beside it says "not sent". */
 const NOTHING_USED = "Nothing was used"
+const SIGN_IN = "The account needs to be signed in again"
+const NOT_AT_LIMIT = "The account was not at its limit"
+const ALREADY_USED = "Already used"
 
-/** What came of a redemption, in a few words. An unsent try's stored detail is the router's own note, never shown. */
+/** The stored codes of a reset that went through. */
+const REDEEMED = new Map([
+  ["reset", "Limit cleared"],
+  ["already_used", ALREADY_USED],
+  ["already_redeemed", ALREADY_USED],
+  ["reconciled from provider state", "Found to have gone through"],
+])
+
+/** The stored codes of a reset that was turned down. */
+const REJECTED = new Map([
+  ["not_limited", NOT_AT_LIMIT],
+  ["nothing_to_reset", NOT_AT_LIMIT],
+  ["ineligible", "The provider does not allow it for this account"],
+  ["cooldown", "Too soon after the last reset"],
+  ["no_credit", "No banked reset left"],
+  ["account has no stored credential", SIGN_IN],
+])
+
+/** A code this portal does not know, with spaces; any other text as it is. */
+const unknownDetail = (d: string) => (/^[a-z0-9_]+$/.test(d) ? d.replaceAll("_", " ").trim() : d)
+
+function rejectedNote(d: string): string {
+  if (d.startsWith("redeem endpoint unavailable")) return "The provider's reset service was not available"
+  // The router's error type may put its own words before the sign-in note.
+  if (d.startsWith("credential rejected") || /^(invalid input: )?needs_signin:/.test(d)) return SIGN_IN
+  const http = /^HTTP \d+/.exec(d)
+  if (http) return `The provider refused it (${http[0]})`
+  return REJECTED.get(d) ?? (unknownDetail(d) || "No reason given")
+}
+
+/** What came of a redemption, in a few plain words, for its row and its toast. The stored codes are the router's own. */
 export function redemptionNote(r: Redemption): string {
-  if (r.earlier_try_at) return "No clear answer yet"
-  if (r.not_sent) return NOTHING_USED
-  return r.detail || r.grant_id
+  if (r.earlier_try_at) return NO_ANSWER
+  if (r.not_sent) return r.sign_in_needed ? SIGN_IN : NOTHING_USED
+  const d = r.detail?.trim() ?? ""
+  switch (r.status) {
+    case "redeemed":
+      return REDEEMED.get(d) ?? (unknownDetail(d) || "It went through")
+    case "rejected":
+      return rejectedNote(d)
+    case "ambiguous":
+      return NO_ANSWER
+    default:
+      return "Waiting for the provider"
+  }
 }
 
 /** Tells the person what the router actually did with a spend; only `redeemed` is a success. */
 export function reportSpend(r: Redemption) {
   switch (r.status) {
     case "redeemed":
-      notifyOk("Reset spent", r.detail || undefined)
+      notifyOk("Reset spent", redemptionNote(r))
       return
     case "rejected":
-      if (r.not_sent) notifyWarn("Reset not sent", NOTHING_USED)
-      else toast.error("Reset not spent", { description: r.detail || "The provider refused it" })
+      if (r.not_sent) notifyWarn("Reset not sent", redemptionNote(r))
+      else toast.error("Reset not spent", { description: redemptionNote(r) })
       return
     case "ambiguous":
       notifyWarn("Checking with provider", "Safe to retry after the next poll")
