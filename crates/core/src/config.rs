@@ -1766,10 +1766,8 @@ pub struct ConfigStore {
 struct FileState {
     /// SHA-256 of the text last read or written (which may hold secrets).
     seen: Option<[u8; 32]>,
-    /// The settings unknown to this version in the first text read.
-    unknown_at_start: Option<BTreeSet<String>>,
-    /// The text last read has more of them.
-    unknown_since: bool,
+    /// That text has a setting this version does not know.
+    unknown: bool,
 }
 
 /// Why a process that handed over changes no settings it cannot know.
@@ -1829,8 +1827,10 @@ impl ConfigStore {
 
     /// In a process that handed over, take up what the other one changed.
     /// Fails when this one cannot know the rules in the file: it does not
-    /// load here, or has settings this version does not know. In any other
-    /// process the live config counts, and this does nothing.
+    /// load here, or has a setting this version does not know. One that was
+    /// there from the start counts too, a typo included: what it means may
+    /// have changed since, and a save here would drop it. In any other process
+    /// the live config counts, and this does nothing.
     pub fn follow_after_handover(&self) -> CoreResult<()> {
         if !self.handed_over() {
             return Ok(());
@@ -1839,7 +1839,7 @@ impl ConfigStore {
     }
 
     fn follow_locked(&self, file: &mut FileState) -> CoreResult<()> {
-        if self.refresh_locked(file).is_err() || file.unknown_since {
+        if self.refresh_locked(file).is_err() || file.unknown {
             return Err(CoreError::Conflict(HANDED_OVER.into()));
         }
         Ok(())
@@ -1932,6 +1932,9 @@ impl ConfigStore {
         let cfg = Arc::new(RouterConfig::parse(&text)?);
         file.saw(&text);
         cfg.warn_url_problems();
+        // Also with a setting this version does not know, for `/v1` after a
+        // handover: to go by the old config instead would miss every rule
+        // tightened in the part it does know.
         self.publish_locked(cfg.clone());
         Ok(cfg)
     }
@@ -1951,9 +1954,7 @@ impl ConfigStore {
 impl FileState {
     /// `text`, which loads, is what the file holds.
     fn saw(&mut self, text: &str) {
-        let unknown = unknown_settings(text);
-        self.unknown_since =
-            !unknown.is_subset(self.unknown_at_start.get_or_insert(unknown.clone()));
+        self.unknown = has_unknown_setting(text);
         self.seen = Some(digest(text));
     }
 }
@@ -1962,14 +1963,11 @@ fn digest(text: &str) -> [u8; 32] {
     Sha256::digest(text).into()
 }
 
-/// The settings in `text` that this version ignores, by their path (list
-/// positions left out, since entries move). Those inside a route tier's
-/// `target` are not found: serde reads such a table as a whole.
-fn unknown_settings(text: &str) -> BTreeSet<String> {
-    let mut unknown = BTreeSet::new();
-    let mut note = |path: serde_ignored::Path<'_>| {
-        unknown.insert(setting_path(&path));
-    };
+/// Whether `text` has a setting that this version ignores. One inside a route
+/// tier's `target` is not found: serde reads such a table as a whole.
+fn has_unknown_setting(text: &str) -> bool {
+    let mut unknown = false;
+    let mut note = |_: serde_ignored::Path<'_>| unknown = true;
     // `text` was loaded already: an error has nothing to add.
     if text.trim_start().starts_with('{') {
         let mut json = serde_json::Deserializer::from_str(text);
@@ -1979,18 +1977,6 @@ fn unknown_settings(text: &str) -> BTreeSet<String> {
         let _ = serde_ignored::deserialize::<_, _, RouterConfig>(toml, &mut note);
     }
     unknown
-}
-
-fn setting_path(path: &serde_ignored::Path<'_>) -> String {
-    use serde_ignored::Path;
-    match path {
-        Path::Root => String::new(),
-        Path::Seq { parent, .. } => format!("{}[]", setting_path(parent)),
-        Path::Map { parent, key } => format!("{}.{key}", setting_path(parent)),
-        Path::Some { parent }
-        | Path::NewtypeStruct { parent }
-        | Path::NewtypeVariant { parent } => setting_path(parent),
-    }
 }
 
 /// Render the config for its own (0600) file. `SecretString` serializes as a
@@ -2732,31 +2718,71 @@ mod tests {
         assert_eq!(file.api_providers[0].weight, 7);
     }
 
-    /// Only a setting that came since can be a newer version's.
+    /// It was there before, but may mean something else by now.
     #[test]
-    fn a_setting_unknown_from_the_start_locks_nothing() {
+    fn a_setting_unknown_from_the_start_locks_a_handed_over_store_too() {
+        let good = sample().to_toml().unwrap();
+        let with = |on: bool| good.replace("[auth]\n", &format!("[auth]\npasskeys_only = {on}\n"));
+        // No file at first: the other process writes the first one.
+        for at_start in [Some(with(false)), None] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("c.toml");
+            let store = match &at_start {
+                Some(text) => {
+                    std::fs::write(&path, text).unwrap();
+                    ConfigStore::load(&path).unwrap()
+                }
+                None => ConfigStore::new(sample(), Some(path.clone())).unwrap(),
+            };
+            store.set_handed_over(true);
+            assert_eq!(store.follow_after_handover().is_err(), at_start.is_some());
+            std::fs::write(&path, with(true)).unwrap();
+            // The first look at it, and one that finds it unchanged.
+            for _ in 0..2 {
+                assert!(store.follow_after_handover().is_err(), "{at_start:?}");
+                assert!(store.update(set_weight).is_err(), "{at_start:?}");
+            }
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), with(true));
+        }
+    }
+
+    #[test]
+    fn an_unknown_setting_locks_nothing_in_an_ordinary_store() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("c.toml");
         let text = "typo = 1\n".to_string() + &sample().to_toml().unwrap();
         std::fs::write(&path, &text).unwrap();
         let store = ConfigStore::load(&path).unwrap();
-        store.set_handed_over(true);
-        std::fs::write(&path, text + "\n# edited\n").unwrap();
         store.follow_after_handover().unwrap();
+        std::fs::write(&path, text + "\n# edited\n").unwrap();
+        assert!(store.refresh().unwrap());
+        store.follow_after_handover().unwrap();
+        assert_eq!(store.update(set_weight).unwrap().api_providers[0].weight, 7);
     }
 
     #[test]
-    fn unknown_settings_are_named_by_their_path() {
-        let toml = "a = 1\n[auth]\nb = 2\napi = \"none\"\n\
-                    [[accounts]]\nid = \"x\"\nprovider = \"codex\"\nc = [3]\n";
-        let json = r#"{"a": 1, "auth": {"b": 2, "api": "none"},
-                       "accounts": [{"id": "x", "provider": "codex", "c": [3]}]}"#;
-        for text in [toml, json] {
-            RouterConfig::parse(text).unwrap();
-            let unknown = Vec::from_iter(unknown_settings(text));
-            assert_eq!(unknown, [".a", ".accounts[].c", ".auth.b"], "{text}");
+    fn unknown_settings_are_found_wherever_they_are() {
+        for (known, unknown) in [
+            (
+                "[auth]\napi = \"none\"\n",
+                "a = 1\n[auth]\napi = \"none\"\n",
+            ),
+            (
+                "[auth]\napi = \"none\"\n",
+                "[auth]\napi = \"none\"\nb = 2\n",
+            ),
+            (
+                "[[accounts]]\nid = \"x\"\nprovider = \"codex\"\n",
+                "[[accounts]]\nid = \"x\"\nprovider = \"codex\"\nc = [3]\n",
+            ),
+            (r#"{"auth": {"api": "none"}}"#, r#"{"auth": {"b": 2}}"#),
+        ] {
+            for (text, want) in [(known, false), (unknown, true)] {
+                RouterConfig::parse(text).unwrap();
+                assert_eq!(has_unknown_setting(text), want, "{text}");
+            }
         }
-        assert!(unknown_settings(&sample().to_toml().unwrap()).is_empty());
+        assert!(!has_unknown_setting(&sample().to_toml().unwrap()));
     }
 
     /// A bad URL that came by hand is a stored one to the next update.

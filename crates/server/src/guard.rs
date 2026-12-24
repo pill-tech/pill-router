@@ -63,7 +63,7 @@ fn control_path(path: &str) -> bool {
 
 /// After a hot swap, the old process cannot tell which rules hold by now: the
 /// next connection reaches the new one.
-fn just_updated() -> Response {
+pub(crate) fn just_updated() -> Response {
     let mut r = deny(
         StatusCode::SERVICE_UNAVAILABLE,
         "router_updated",

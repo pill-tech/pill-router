@@ -132,6 +132,9 @@ pub enum PasswordChange {
     Stored { epoch: i64, signed_in: bool },
     /// Not stored: the request has no live session and needs one.
     SignInRequired,
+    /// Not stored: a hot swap made another process the router, and this one
+    /// cannot know its rules.
+    RulesUnknown,
 }
 
 /// A sign-in attempt counted as failed until [`AuthState::login_succeeded`]
@@ -388,7 +391,7 @@ impl AuthState {
     /// invalidate every outstanding portal session with it. [`portal_gate`]
     /// let the request in before its password was hashed, so its rule is
     /// checked again in the same step: a session ended meanwhile changes
-    /// nothing.
+    /// nothing. Nor does anyone where the rules cannot be known any more.
     pub fn change_portal_password(
         &self,
         headers: &HeaderMap,
@@ -402,12 +405,16 @@ impl AuthState {
             None => Ok(None),
         };
         let mut signed_in = false;
+        let mut known = true;
         // The write may first wait for another process, so what can change
         // meanwhile (the portal's mode, the time) is read once it is its turn.
         let stored = self.db.set_portal_password_by(hash, || {
             // After a hot swap the other process may have changed the mode.
-            let known = self.config.follow_after_handover().is_ok();
-            if known && self.config.current().auth.portal == PortalAuthMode::None {
+            known = self.config.follow_after_handover().is_ok();
+            if !known {
+                return PortalPasswordBy::Nobody;
+            }
+            if self.config.current().auth.portal == PortalAuthMode::None {
                 return PortalPasswordBy::Anyone;
             }
             match &session {
@@ -425,6 +432,9 @@ impl AuthState {
             }
         })?;
         let Some(epoch) = stored else {
+            if !known {
+                return Ok(PasswordChange::RulesUnknown);
+            }
             // Refused for want of a session, unless it could not be read.
             session?;
             return Ok(PasswordChange::SignInRequired);
@@ -1378,15 +1388,39 @@ mod tests {
     fn a_handed_over_process_reads_the_portals_mode_from_the_file() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("c.toml");
-        for changed in ["portal = \"password\"", "portal = \"unheard-of\""] {
-            std::fs::write(&path, "[auth]\nportal = \"none\"\n").unwrap();
+        std::fs::write(&path, "[auth]\nportal = \"none\"\n").unwrap();
+        let mut s = state();
+        s.config = ConfigStore::load(&path).unwrap();
+        s.config.set_handed_over(true);
+        std::fs::write(&path, "[auth]\nportal = \"password\"\n").unwrap();
+        let got = s.change_portal_password(&HeaderMap::new(), "h").unwrap();
+        assert_eq!(got, PasswordChange::SignInRequired);
+        assert_eq!(s.db.portal_password_hash().unwrap(), None);
+    }
+
+    /// The new process saved what this one cannot read while the password was
+    /// hashed: not even a live session changes it here.
+    #[test]
+    fn a_handed_over_process_that_cannot_know_the_rules_stores_no_password() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c.toml");
+        let rules = "[auth]\nportal = \"password\"\n";
+        for changed in [
+            "[auth]\nportal = \"unheard-of\"\n".to_string(),
+            format!("{rules}passkeys_only = true\n"),
+        ] {
+            std::fs::write(&path, rules).unwrap();
             let mut s = state();
             s.config = ConfigStore::load(&path).unwrap();
+            let (tok, _) = s.issue_session().unwrap();
+            let headers = with_cookie(&format!("pr_session={tok}"));
             s.config.set_handed_over(true);
-            std::fs::write(&path, format!("[auth]\n{changed}\n")).unwrap();
-            let got = s.change_portal_password(&HeaderMap::new(), "h").unwrap();
-            assert_eq!(got, PasswordChange::SignInRequired, "{changed}");
-            assert_eq!(s.db.portal_password_hash().unwrap(), None);
+            std::fs::write(&path, &changed).unwrap();
+            let got = s.change_portal_password(&headers, "h").unwrap();
+            assert_eq!(s.db.portal_password_hash().unwrap(), None, "{changed}");
+            assert_eq!(s.db.portal_session_epoch().unwrap(), 0, "{changed}");
+            assert_eq!(got, PasswordChange::RulesUnknown, "{changed}");
+            assert!(s.verify_session(&tok), "{changed}");
         }
     }
 

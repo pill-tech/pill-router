@@ -493,7 +493,7 @@ impl ControlPlane {
         }
         // Before the account leaves the config: its id is not given to a new
         // account until its home is gone.
-        let home = HomeWork::removal(&self.config, &self.db, &self.data_dir, &id);
+        let home = HomeWork::new(&self.config, &self.db, &self.data_dir, &id);
         let mut existed = false;
         self.config.update(|c| {
             let before = c.accounts.len();
@@ -533,6 +533,11 @@ impl ControlPlane {
             self.router.orgs().remove(&id);
             wiped
         };
+        // Neither: another process removed it first (a hot swap's new one),
+        // and may be signing it in again in this home.
+        if existed || wiped {
+            home.removed_account();
+        }
         self.router.quotas().remove(&id);
         // The prompt capabilities its harness advertised: an account
         // re-added under this id reports its own once its harness starts.

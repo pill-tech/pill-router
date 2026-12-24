@@ -2438,7 +2438,10 @@ impl Kept {
         let mut buf = [0u8; 1024];
         // The whole answer is one JSON object.
         while !got.ends_with(b"}}") {
-            let n = io.read(&mut buf).await.unwrap();
+            let n = tokio::time::timeout(Duration::from_secs(30), io.read(&mut buf))
+                .await
+                .expect("no answer")
+                .unwrap();
             assert!(n > 0, "closed after {:?}", String::from_utf8_lossy(&got));
             got.extend_from_slice(&buf[..n]);
         }
@@ -2632,9 +2635,15 @@ impl Site {
     /// Edit the config once the old process of a swap under way has let go,
     /// long after the new one read it.
     async fn edit_mid_swap(&self, args: &[&str]) -> Output {
+        self.mid_swap(args, async { self.edit_mcp("bearer_tokens") })
+            .await
+    }
+
+    /// Hot-swap, and do `then` at the time of [`Site::edit_mid_swap`].
+    async fn mid_swap(&self, args: &[&str], then: impl Future<Output = ()>) -> Output {
         let edit = async {
             self.wait_logged("upgrade: released").await;
-            self.edit_mcp("bearer_tokens");
+            then.await;
         };
         tokio::join!(self.upgrade(args), edit).0
     }
@@ -2655,7 +2664,9 @@ async fn an_edit_during_a_swap_taken_back_is_loaded_by_the_one_watcher() {
     assert_eq!(site.pid(), Some(old));
     site.wait_mcp(addr, "bearer_tokens").await;
 
-    // Each watcher answers a SIGHUP; the first to see an edit loads it.
+    // Each watcher answers a SIGHUP; the first to see an edit loads it, and
+    // logs that just after.
+    site.wait_for("reload", || site.reloads() >= 1).await;
     let before = site.reloads();
     kill(old, "-HUP");
     site.wait_for("reload", || site.reloads() > before).await;
@@ -2684,4 +2695,100 @@ async fn an_edit_during_a_swap_holds_in_the_new_process_at_once() {
         .await
         .unwrap();
     assert_eq!(r.status(), 401, "{}", site.log_text());
+}
+
+/// What the old process deletes after the new one read the config stays
+/// deleted: storage is opened by the config as it is by then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_the_old_process_deletes_during_a_swap_stays_deleted() {
+    let mut site = Site::new().await;
+    site.env
+        .push(("PILL_ROUTER_TEST_PREPARE_DELAY_MS".into(), "4000".into()));
+    // Disabled: a swap checks that every harness it needs is installed.
+    let text = std::fs::read_to_string(&site.config).unwrap();
+    let text = format!(
+        "{text}\n[[accounts]]\nid = \"gone-1\"\nprovider = \"codex\"\nenabled = false\n\
+         [[api_providers]]\nid = \"gone-2\"\ndialect = \"openai_chat\"\n\
+         base_url = \"http://127.0.0.1:9/v1\"\napi_keys = [\"sk-mock-gone-0123456789\"]\n"
+    );
+    std::fs::write(&site.config, text).unwrap();
+    let (old, addr) = site.start().await;
+    let stored = || {
+        let db = site.other_writer();
+        let count = |sql: &str| db.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+        (
+            count("SELECT COUNT(*) FROM accounts WHERE id = 'gone-1'"),
+            count("SELECT COUNT(*) FROM api_provider_keys WHERE provider_id = 'gone-2'"),
+        )
+    };
+    assert_eq!(stored(), (1, 1));
+    // Accepted by the old process; nothing new is until the new one serves.
+    let client = reqwest::Client::builder()
+        .pool_max_idle_per_host(1)
+        .build()
+        .unwrap();
+    let health = client.get(format!("http://{addr}/healthz")).send().await;
+    health.unwrap().bytes().await.unwrap();
+    let delete = async {
+        for path in ["accounts/gone-1", "providers/gone-2"] {
+            let r = client
+                .delete(format!("http://{addr}/api/{path}"))
+                .header("x-pill-router-csrf", "1")
+                .send()
+                .await
+                .unwrap();
+            let (status, body) = (r.status(), r.text().await.unwrap());
+            assert!(status.is_success(), "{path}: {status} {body}");
+        }
+        assert_eq!(stored(), (0, 0));
+        assert!(
+            !site.plain_log().contains("child prepared"),
+            "deleted too late to prove anything"
+        );
+    };
+    let out = site.mid_swap(&[], delete).await;
+    assert!(
+        out.status.success(),
+        "{}\n{}",
+        self::text(&out),
+        site.log_text()
+    );
+    assert_ne!(site.pid(), Some(old));
+    assert_eq!(stored(), (0, 0), "{}", site.log_text());
+}
+
+/// A hot swap keeps the data directory, and a config that does not load any
+/// more is as good a reason to stay with the old process.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_swap_is_given_up_when_the_config_moves_the_data_or_breaks_meanwhile() {
+    for (from, to, why) in [
+        (
+            "data_dir = ",
+            "data_dir = \"elsewhere\" # ",
+            "server.data_dir changed",
+        ),
+        ("[server]", "[server", "cannot be loaded"),
+    ] {
+        let mut site = Site::new().await;
+        site.env
+            .push(("PILL_ROUTER_TEST_PREPARE_DELAY_MS".into(), "2000".into()));
+        let (old, addr) = site.start().await;
+        let text = std::fs::read_to_string(&site.config).unwrap();
+        let edited = text.replacen(from, to, 1);
+        assert_ne!(edited, text);
+        let edit = async { std::fs::write(&site.config, edited).unwrap() };
+        let out = site.mid_swap(&[], edit).await;
+        assert!(
+            !out.status.success(),
+            "{}\n{}",
+            self::text(&out),
+            site.log_text()
+        );
+        assert!(self::text(&out).contains(why), "{}", self::text(&out));
+        assert_eq!(site.pid(), Some(old));
+        assert!(alive(old));
+        assert!(!site.dir.path().join("elsewhere").exists());
+        let answer = chat(&reqwest::Client::new(), addr, "gpt-fast").await;
+        assert!(answer.unwrap().contains("[DONE]"));
+    }
 }

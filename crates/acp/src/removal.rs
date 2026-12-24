@@ -67,29 +67,8 @@ pub struct HomeWork(Option<Home>);
 
 impl HomeWork {
     pub fn new(config: &ConfigStore, db: &Database, data_dir: &Path, account_id: &str) -> Self {
-        Self::begin(config, db, data_dir, account_id, false)
-    }
-
-    /// [`HomeWork::new`] for the removal of the account itself. After a hot
-    /// swap only this has the old process delete a home; until it is over, so
-    /// does all other work there.
-    pub fn removal(config: &ConfigStore, db: &Database, data_dir: &Path, account_id: &str) -> Self {
-        Self::begin(config, db, data_dir, account_id, true)
-    }
-
-    fn begin(
-        config: &ConfigStore,
-        db: &Database,
-        data_dir: &Path,
-        account_id: &str,
-        removal: bool,
-    ) -> Self {
-        {
-            let mut in_use = IN_USE.lock();
-            let works = in_use.entry(key(data_dir, account_id)).or_default();
-            works.count += 1;
-            works.removal |= removal;
-        }
+        let mut in_use = IN_USE.lock();
+        in_use.entry(key(data_dir, account_id)).or_default().count += 1;
         Self(Some(Home {
             config: config.clone(),
             db: db.clone(),
@@ -97,6 +76,19 @@ impl HomeWork {
             account_id: account_id.to_string(),
             delete: false,
         }))
+    }
+
+    /// This work removed the account, from the config or from storage. After a
+    /// hot swap only that has the old process delete the home, by this work or
+    /// by any other there until this one is over.
+    pub fn removed_account(&self) {
+        if let Some(home) = &self.0
+            && let Some(works) = IN_USE
+                .lock()
+                .get_mut(&key(&home.data_dir, &home.account_id))
+        {
+            works.removed = true;
+        }
     }
 
     /// Drop this, and wait until the home is dealt with.
@@ -131,8 +123,8 @@ type InUse = Mutex<HashMap<(PathBuf, String), Works>>;
 #[derive(Default)]
 struct Works {
     count: usize,
-    /// One of them was the account's removal.
-    removal: bool,
+    /// One of them removed the account ([`HomeWork::removed_account`]).
+    removed: bool,
 }
 
 /// The accounts with any.
@@ -162,12 +154,14 @@ struct Home {
 impl Home {
     fn removed(&self) -> bool {
         // After a hot swap the homes are the new process's: a sign-in there
-        // may use this one again before the config or storage says so. Only a
-        // removal asked of this process is still its own to finish.
+        // may use this one again before the config or storage says so. Only
+        // after a removal by this process is it still its own to delete. A
+        // sign-in under the same id in the new one within moments of such a
+        // removal can still lose its home: accepted, it is done again.
         if self.config.handed_over() {
             let in_use = IN_USE.lock();
             let works = in_use.get(&key(&self.data_dir, &self.account_id));
-            if !works.is_some_and(|w| w.removal) {
+            if !works.is_some_and(|w| w.removed) {
                 return false;
             }
         }
@@ -320,7 +314,9 @@ mod tests {
         assert!(home.exists());
         // Work that outlives the removal may have written the home again.
         let late = HomeWork::new(&config, &db, dir.path(), "unless-1");
-        drop(HomeWork::removal(&config, &db, dir.path(), "unless-1"));
+        let removal = HomeWork::new(&config, &db, dir.path(), "unless-1");
+        removal.removed_account();
+        drop(removal);
         assert!(!home.exists());
         std::fs::create_dir_all(&home).unwrap();
         drop(late);
