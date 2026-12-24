@@ -310,6 +310,15 @@ impl UsageLedger {
         self.db.record_error(e)
     }
 
+    /// [`Database::record_errors_by`].
+    pub fn record_errors_by(
+        &self,
+        events: &[ErrorEvent],
+        until: std::time::Instant,
+    ) -> CoreResult<()> {
+        self.db.record_errors_by(events, until)
+    }
+
     pub fn live(&self) -> &LiveMetrics {
         &self.live
     }

@@ -1275,6 +1275,8 @@ enum AcpReply {
     Transient,
     ClientError,
     Unsupported,
+    /// Never answers.
+    Hang,
     /// Some text, then a stop reaches the router (its stopping mark is set)
     /// and the harness dies with it.
     DiesWhileStopping,
@@ -1353,6 +1355,7 @@ impl SubscriptionBackend for AcpBackend {
                 ];
                 Ok(futures::stream::iter(evs).boxed())
             }
+            AcpReply::Hang => std::future::pending().await,
             AcpReply::QuotaExhausted => Err(ExecError::QuotaExhausted { reset_at: None }),
             AcpReply::Transient => Err(ExecError::Transient("harness overloaded".into())),
             AcpReply::ClientError => Err(ExecError::Client("unsupported shape".into())),
@@ -1522,6 +1525,46 @@ async fn terse_oauth_429_falls_back_to_acp_on_the_same_account_unlocked() {
     assert_eq!(backend.calls(), ["cc", "cc", "cc"]);
     // Healthy quota: the account is never locked.
     assert_eq!(lock_kind(&h, "acct:cc"), None);
+}
+
+/// The fallback's warning names the calling client by its product token,
+/// and the running request's entry follows it from HTTP to the harness.
+#[tokio::test]
+async fn the_terse_429_fallback_names_its_caller_and_moves_to_the_harness() {
+    let (anthropic, _) = anthropic_terse_429_mock(Vec::new()).await;
+    let backend = AcpBackend::new(AcpReply::Hang);
+    let h = claude_oauth_harness(&anthropic, false, None, Some(backend.clone()));
+    let (log, _guard) = LogCapture::start();
+    let request = haiku_request(false);
+    let headers = [("user-agent", "my-app/1.2 (ua-sentinel; arm64)")];
+    let running = async {
+        while backend.calls().is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        h.state.inflight.running()
+    };
+    let running = tokio::select! {
+        r = h.post_with("/v1/messages", request, &headers) => panic!("answered: {r:?}"),
+        r = running => r,
+        _ = tokio::time::sleep(std::time::Duration::from_secs(20)) => panic!("no fallback"),
+    };
+    assert_eq!(running.len(), 1);
+    assert_eq!(
+        running[0].target(),
+        Some(("acct:cc".to_string(), pill_router_proxy::Transport::Harness))
+    );
+    let log = log.text();
+    let warned: Vec<&str> = log
+        .lines()
+        .filter(|l| l.contains("falling back to ACP harness backend"))
+        .collect();
+    assert_eq!(warned.len(), 1, "{warned:?}");
+    assert!(
+        warned[0].contains(r#"client_product="my-app/1.2""#),
+        "{}",
+        warned[0]
+    );
+    assert!(!warned[0].contains("ua-sentinel"), "{}", warned[0]);
 }
 
 #[tokio::test]
