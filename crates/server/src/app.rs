@@ -1066,11 +1066,7 @@ impl Running {
             )
             .await;
         if !end.all {
-            tracing::warn!(
-                in_flight = self.services.proxy.inflight.count(),
-                deadline = end.deadline.as_str(),
-                "drain timeout reached; closing remaining streams"
-            );
+            warn_cut_short(&self.services, &conns, end.deadline);
         }
         if let Some(bg) = self.background.take() {
             bg.stop().await;
@@ -1078,10 +1074,26 @@ impl Running {
         flush_affinity(&self.services.db, &self.services.pool);
         self.services.harness.shutdown().await;
         // The answers to what that cut go out, inside the stop budget.
-        let until = term_flush_until(stop_began, self.drain, tokio::time::Instant::now());
-        flush_cut_answers(&conns, until).await;
+        self.finish_cut(&conns, |now| term_flush_until(stop_began, self.drain, now))
+            .await;
         drop(self.files);
         Ok(())
+    }
+
+    /// The last steps before the exit, once the harnesses are stopped: the
+    /// answers to the requests that cut go out, then those still running (a
+    /// direct HTTP upstream is never stopped) get their rows. `until` says
+    /// when a step starting now must end.
+    async fn finish_cut(
+        &self,
+        conns: &Arc<watch::Sender<usize>>,
+        until: impl Fn(tokio::time::Instant) -> tokio::time::Instant,
+    ) {
+        flush_cut_answers(conns, until(tokio::time::Instant::now())).await;
+        let proxy = &self.services.proxy;
+        proxy
+            .record_cut_requests(until(tokio::time::Instant::now()))
+            .await;
     }
 
     /// One hot-swap upgrade.
@@ -1223,8 +1235,9 @@ impl Running {
                                         || stop_seen.load(std::sync::atomic::Ordering::SeqCst);
                                     if let Some(why) = handover::crashed_while_draining(&status, stop_now) {
                                         take_main_pid_back(pid, new_pid, &why).await;
+                                        self.services.proxy.inflight.log_running();
                                         self.services.harness.shutdown().await;
-                                        flush_cut_answers(&conns, tokio::time::Instant::now() + CUT_ANSWER_GRACE).await;
+                                        self.finish_cut(&conns, |now| now + CUT_ANSWER_GRACE).await;
                                         return Swap::ChildDied(why);
                                     }
                                     tracing::info!(old_pid = pid, new_pid, %status, "upgrade: the new process exited while this one drains; draining on");
@@ -1251,23 +1264,18 @@ impl Running {
                     std::mem::forget(child);
                 }
                 if !end.all {
-                    tracing::warn!(
-                        in_flight = self.services.proxy.inflight.count(),
-                        deadline = end.deadline.as_str(),
-                        "drain timeout reached; closing remaining streams"
-                    );
+                    warn_cut_short(&self.services, &conns, end.deadline);
                 }
                 self.services.harness.shutdown().await;
                 // The answers to what that cut go out. With no stop, nothing
                 // times this process (systemd's main PID is the new one);
                 // after a stop, only inside the stop budget.
-                let now = tokio::time::Instant::now();
-                let until = match (stopping, end.stop_at) {
+                self.finish_cut(&conns, |now| match (stopping, end.stop_at) {
                     (true, _) => term_flush_until(drain_began, self.drain, now),
                     (false, Some(at)) => term_flush_until(at, self.drain, now),
                     (false, None) => now + CUT_ANSWER_GRACE,
-                };
-                flush_cut_answers(&conns, until).await;
+                })
+                .await;
                 tracing::info!(
                     old_pid = pid,
                     new_pid,
@@ -1933,13 +1941,25 @@ const CLOSE_GRACE: Duration = Duration::from_secs(1);
 
 /// How long the answers to requests the shutdown cut (a retryable `503`,
 /// see `pill_router_core::shutdown`) get to reach their clients before the
-/// process exits.
+/// process exits; then as long at most to record those still running.
 const CUT_ANSWER_GRACE: Duration = Duration::from_secs(1);
 
 /// On a stop, how far past the drain timeout (counted from the stop) the
 /// process may still spend flushing cut answers. With the default 30 s drain
 /// it never flushes past 33 s, inside a 35 s `TimeoutStopSec`.
 const TERM_FLUSH_SLACK: Duration = Duration::from_secs(3);
+
+/// A drain ran out of time: say so, and name what is still running.
+fn warn_cut_short(services: &Services, conns: &watch::Sender<usize>, deadline: DrainDeadline) {
+    let inflight = &services.proxy.inflight;
+    tracing::warn!(
+        in_flight = inflight.count(),
+        connections = *conns.borrow(),
+        deadline = deadline.as_str(),
+        "drain timeout reached; closing remaining streams"
+    );
+    inflight.log_running();
+}
 
 /// Wait until every open connection closed, or `until`: the cut requests'
 /// answers (each closing its connection) go out first.
@@ -1948,10 +1968,10 @@ async fn flush_cut_answers(conns: &Arc<watch::Sender<usize>>, until: tokio::time
     let _ = tokio::time::timeout_at(until, open.wait_for(|n| *n == 0)).await;
 }
 
-/// When a stop's cut-answer flush ends: [`CUT_ANSWER_GRACE`] from `now`, but
-/// never past `drain` + [`TERM_FLUSH_SLACK`] after the stop began, so the
-/// flush only spends time left in the stop budget and never adds to a stop
-/// already over it.
+/// When a stop's cut-answer flush (or the recording after it) ends:
+/// [`CUT_ANSWER_GRACE`] from `now`, but never past `drain` +
+/// [`TERM_FLUSH_SLACK`] after the stop began, so it only spends time left in
+/// the stop budget and never adds to a stop already over it.
 fn term_flush_until(
     stop_began: tokio::time::Instant,
     drain: Duration,

@@ -18,60 +18,13 @@ use pill_router_core::{ConfigStore, CredentialRefresher, Database, SharedClock, 
 use std::collections::HashMap;
 use std::ops::Deref;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
-use tokio::sync::Notify;
 
 use crate::backend::SubscriptionBackend;
+use crate::inflight::InFlight;
 use crate::oauth::{RateLimitApplier, RateLimitOutcome, UnifiedRateLimit};
 use crate::pool::ApiProviderPool;
 use crate::prefetch::ImageFetcher;
-
-/// Counts in-flight data-plane requests (including open streams) for graceful drain.
-#[derive(Clone, Default)]
-pub struct InFlight {
-    inner: Arc<(AtomicUsize, Notify)>,
-}
-
-/// Held for the life of a request/stream.
-pub struct RequestGuard {
-    inner: Arc<(AtomicUsize, Notify)>,
-}
-
-impl Drop for RequestGuard {
-    fn drop(&mut self) {
-        if self.inner.0.fetch_sub(1, Ordering::SeqCst) == 1 {
-            self.inner.1.notify_waiters();
-        }
-    }
-}
-
-impl InFlight {
-    pub fn enter(&self) -> RequestGuard {
-        self.inner.0.fetch_add(1, Ordering::SeqCst);
-        RequestGuard {
-            inner: self.inner.clone(),
-        }
-    }
-
-    pub fn count(&self) -> usize {
-        self.inner.0.load(Ordering::SeqCst)
-    }
-
-    /// Wait until no request is in flight or `timeout` elapses. Returns `true` when drained.
-    pub async fn drain(&self, timeout: Duration) -> bool {
-        let wait = async {
-            loop {
-                let notified = self.inner.1.notified();
-                if self.count() == 0 {
-                    return;
-                }
-                notified.await;
-            }
-        };
-        tokio::time::timeout(timeout, wait).await.is_ok()
-    }
-}
 
 /// How long an account remembers, per model, that Anthropic refused its raw
 /// HTTP OAuth transport with a terse 429 while its harness served the request.

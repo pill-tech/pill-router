@@ -351,6 +351,33 @@ type BucketRow = (
     Option<String>,
 );
 
+fn insert_error(c: &rusqlite::Connection, e: &ErrorEvent) -> rusqlite::Result<()> {
+    c.execute(
+        "INSERT INTO error_events(ts, provenance, model, target, status, kind, message, client, session_source) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+        params![
+            ts(e.ts),
+            e.provenance.as_str(),
+            e.model,
+            e.target,
+            e.status.map(i64::from),
+            e.kind,
+            e.message,
+            e.client.map(|f| f.as_str()),
+            e.session_source.map(|s| s.as_str()),
+        ],
+    )?;
+    Ok(())
+}
+
+/// Insert `events` in one transaction that takes the write lock up front.
+fn write_errors(c: &mut rusqlite::Connection, events: &[ErrorEvent]) -> rusqlite::Result<()> {
+    let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    for e in events {
+        insert_error(&tx, e)?;
+    }
+    tx.commit()
+}
+
 fn escape_like(s: &str) -> String {
     s.replace('\\', "\\\\")
         .replace('_', "\\_")
@@ -2161,23 +2188,28 @@ impl Database {
     // ------------------------------------------------------------ error events
 
     pub fn record_error(&self, e: &ErrorEvent) -> CoreResult<()> {
-        self.with(|c| {
-            c.execute(
-                "INSERT INTO error_events(ts, provenance, model, target, status, kind, message, client, session_source) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
-                params![
-                    ts(e.ts),
-                    e.provenance.as_str(),
-                    e.model,
-                    e.target,
-                    e.status.map(i64::from),
-                    e.kind,
-                    e.message,
-                    e.client.map(|f| f.as_str()),
-                    e.session_source.map(|s| s.as_str()),
-                ],
+        self.with(|c| insert_error(c, e))
+    }
+
+    /// Record `events`, all or none, waiting only until `until` for this
+    /// process's connection and for another writer: an exiting process must
+    /// not wait the usual busy timeout. Other writes keep theirs.
+    pub fn record_errors_by(
+        &self,
+        events: &[ErrorEvent],
+        until: std::time::Instant,
+    ) -> CoreResult<()> {
+        let Some(mut c) = self.conn.try_lock_until(until) else {
+            return Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                Some("the connection stayed in use".into()),
             )
-        })?;
-        Ok(())
+            .into());
+        };
+        c.busy_timeout(until.saturating_duration_since(std::time::Instant::now()))?;
+        let written = write_errors(&mut c, events);
+        c.busy_timeout(super::BUSY_TIMEOUT)?;
+        Ok(written?)
     }
 
     pub fn recent_errors(&self, limit: usize) -> CoreResult<Vec<ErrorEvent>> {

@@ -25,6 +25,7 @@ pub mod dialect;
 pub mod engine;
 pub mod handlers;
 pub mod images;
+pub mod inflight;
 pub mod media;
 pub mod oauth;
 pub mod pool;
@@ -59,6 +60,7 @@ pub use canonical::{
 };
 pub use capabilities::{Capabilities, capabilities};
 pub use handlers::{PRIVATE_HEADER, router};
+pub use inflight::{InFlight, RequestEntry, RequestGuard, Transport};
 pub use pool::{
     Admission, ApiProviderPool, BreakerState, CreditWarning, CreditWarningKind, ModelBreakerHealth,
     ProviderHealth, SkipReason,
@@ -69,4 +71,4 @@ pub use report::{
     route_test_summary,
 };
 pub use sniff::{BodyKind, sniff_body};
-pub use state::{AccountLock, InFlight, ProxyDeps, ProxyState};
+pub use state::{AccountLock, ProxyDeps, ProxyState};

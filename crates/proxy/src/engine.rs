@@ -40,6 +40,7 @@ use crate::diagnostics::{
 };
 use crate::dialect::openai_responses::ResponsesCollector;
 use crate::dialect::{self, Decoder, MediaShape, gemini};
+use crate::inflight::{RequestEntry, RequestGuard, Transport};
 use crate::media;
 use crate::oauth::{
     CODEX_TURN_STATE_HEADER, CodexClientHeaders, CodexRoute, UnifiedRateLimit,
@@ -56,7 +57,7 @@ use crate::pool::{
 use crate::sniff::{BodyKind, sniff_body};
 use crate::speed;
 use crate::sse::SseParser;
-use crate::state::{AccountLock, ProxyState, RequestGuard};
+use crate::state::{AccountLock, ProxyState};
 use crate::thinking;
 use crate::thinking::{
     SignatureCapture, producing_family, sanitize_passthrough_json, sanitize_signatures,
@@ -179,6 +180,17 @@ pub enum Endpoint {
 }
 
 impl Endpoint {
+    /// The path clients call it at.
+    pub fn path(&self) -> &'static str {
+        match self {
+            Endpoint::Messages => "/v1/messages",
+            Endpoint::ChatCompletions => "/v1/chat/completions",
+            Endpoint::Responses => "/v1/responses",
+            Endpoint::Compact => "/v1/responses/compact",
+            Endpoint::Search => "/v1/alpha/search",
+        }
+    }
+
     pub fn client_dialect(&self) -> ApiDialect {
         match self {
             Endpoint::Messages => ApiDialect::AnthropicMessages,
@@ -1175,7 +1187,7 @@ fn model_unsupported_response(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn record_error(
+pub(crate) fn error_event(
     state: &ProxyState,
     caller: ErrorCaller,
     prov: ErrorProvenance,
@@ -1184,8 +1196,8 @@ pub(crate) fn record_error(
     status: Option<u16>,
     kind: &str,
     msg: &str,
-) {
-    let ev = ErrorEvent {
+) -> ErrorEvent {
+    ErrorEvent {
         ts: state.clock.now(),
         provenance: prov,
         model: Some(model.to_string()),
@@ -1196,7 +1208,21 @@ pub(crate) fn record_error(
         client: None,
         session_source: None,
     }
-    .with_caller(caller);
+    .with_caller(caller)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_error(
+    state: &ProxyState,
+    caller: ErrorCaller,
+    prov: ErrorProvenance,
+    model: &str,
+    target: Option<&str>,
+    status: Option<u16>,
+    kind: &str,
+    msg: &str,
+) {
+    let ev = error_event(state, caller, prov, model, target, status, kind, msg);
     if let Err(e) = state.ledger.record_error(&ev) {
         tracing::warn!(error = %e, "failed to record error event");
     }
@@ -1209,7 +1235,8 @@ pub(crate) fn record_error(
 /// [`ShutdownFlag::cuts`](pill_router_core::shutdown::ShutdownFlag::cuts)):
 /// one local [`SHUTDOWN_CUT_KIND`] row per request (`noted`, the request's
 /// "cut" mark, guards it), naming no target. Nothing else: no lock, streak,
-/// breaker, health or session change.
+/// breaker, health or session change. A request no failure reaches before
+/// the process exits gets its row from [`ProxyState::record_cut_requests`].
 fn note_shutdown_cut(
     state: &ProxyState,
     caller: ErrorCaller,
@@ -3542,9 +3569,17 @@ struct Engine<'a> {
     /// the process is stopping is then the router's shutdown (see
     /// [`Self::cut_by_shutdown_msg`]). Never for an HTTP upstream's text.
     harness_attempt: bool,
+    /// The request's entry in [`crate::inflight::InFlight`].
+    entry: RequestEntry,
 }
 
 impl<'a> Engine<'a> {
+    /// The current attempt goes to target `key` over `transport` from here.
+    fn trying(&mut self, key: &str, transport: Transport) {
+        self.harness_attempt = transport == Transport::Harness;
+        self.entry.set_target(key, transport);
+    }
+
     /// When a first-progress wait of `budget` starting now ends: cut to the
     /// request deadline when that comes first (`clamped`). Every
     /// first-progress deadline goes through here, so a timeout of this wait
@@ -5203,6 +5238,7 @@ impl<'a> Engine<'a> {
         // `admission` (breaker probe + spend reservation) is released on every
         // path out of here unless the committed response takes ownership.
         let mut admission = Some(admission);
+        self.trying(&api_key(&p.id), Transport::Http);
         let upstream_model = p.upstream_model(&self.plan.model).to_string();
         let Some(url) = api_url(
             p,
@@ -5838,6 +5874,7 @@ impl<'a> Engine<'a> {
     /// harness backend cannot run, so it never falls back there.
     async fn attempt_oauth(&mut self, acct: &'a AccountConfig, client_tools: bool) -> Outcome {
         let key = account_key(&acct.id);
+        self.trying(&key, Transport::Http);
         // Compaction or web search: JSON passthrough no harness can take.
         let compact = self.ctx.endpoint.is_json_passthrough();
         // Only Responses accounts take a JSON passthrough. The dialect hangs
@@ -5895,7 +5932,7 @@ impl<'a> Engine<'a> {
                 Ok(o) if self.shut_down() => return o,
                 Ok(Outcome::Client(_)) | Err(_) => {
                     self.transport_fallback = false;
-                    self.harness_attempt = false;
+                    self.trying(&key, Transport::Http);
                     self.state
                         .terse_oauth_memo
                         .evict(&acct.id, &self.plan.model);
@@ -6398,6 +6435,7 @@ impl<'a> Engine<'a> {
                     }
                     if terse && harness_ok && !harness_declined {
                         tracing::warn!(
+                            client_product = self.ctx.client_product.as_deref().unwrap_or("-"),
                             account = %acct.id,
                             model = %self.plan.model,
                             "Anthropic HTTP OAuth returned terse 429; falling back to ACP harness backend"
@@ -6412,7 +6450,7 @@ impl<'a> Engine<'a> {
                             // treat it as the original 429 below, which records it.
                             Ok(Outcome::Client(_)) | Err(_) => {
                                 self.transport_fallback = false;
-                                self.harness_attempt = false;
+                                self.trying(&target.key, Transport::Http);
                             }
                             Ok(o) => {
                                 // The harness took over (whatever it answered): no
@@ -6510,8 +6548,8 @@ impl<'a> Engine<'a> {
     async fn run_backend(&mut self, acct: &'a AccountConfig) -> Result<Outcome, String> {
         // From here this attempt's failures are the harness's (also when an
         // HTTP OAuth attempt falls back to it).
-        self.harness_attempt = true;
         let key = account_key(&acct.id);
+        self.trying(&key, Transport::Harness);
         // A harness never takes file ids or a passthrough-only part; the
         // prompt build decides every other part (by the caps the harness
         // advertised).
@@ -6899,7 +6937,7 @@ fn harness_failure_scoped_to_model(
 /// A session as log lines name it: the first 12 hex characters of its
 /// key's SHA-256 (as [`log_affinity`] logs it), never the key; `-` without
 /// one.
-fn session_tag(session: Option<&SessionKey>) -> String {
+pub(crate) fn session_tag(session: Option<&SessionKey>) -> String {
     session.map_or_else(
         || "-".to_string(),
         |s| session_hash(&s.value)[..12].to_string(),
@@ -7417,7 +7455,14 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
     // The request-wide first-output deadline counts from here.
     let entered = tokio::time::Instant::now();
     let caller = ctx.error_caller;
-    let guard = state.inflight.enter();
+    let guard = state.inflight.enter(
+        ctx.endpoint.path(),
+        &ctx.model,
+        ctx.session.as_ref(),
+        ctx.client_product.clone(),
+        caller,
+    );
+    let entry = guard.entry();
     let search = ctx.endpoint == Endpoint::Search;
     let client = ctx.endpoint.client_dialect();
     // Read before the snapshot: a publish swaps the config before bumping
@@ -7591,6 +7636,7 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
             });
         }
     };
+    entry.set_model(&plan.model);
     log_affinity(&plan, ctx.session.as_ref());
     if let Some(msg) = state.plan_subscription_refusal(&plan, caller) {
         return error_response(client, StatusCode::FORBIDDEN, "permission_error", &msg);
@@ -7637,8 +7683,9 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
         speed_slot: None,
         request_deadline,
         attempt_clock: parking_lot::Mutex::new(None),
-        cut_by_shutdown: std::sync::Arc::new(AtomicBool::new(false)),
+        cut_by_shutdown: entry.cut_mark(),
         harness_attempt: false,
+        entry,
     };
     let mut last = String::from("no eligible target");
     // Attempts made and the last target tried, for the deadline's log line.

@@ -562,7 +562,13 @@ async fn models_listing_route_test_and_per_key_allowlist_and_spend() {
 #[tokio::test]
 async fn graceful_drain_waits_for_streams() {
     let h = Harness::new("");
-    let guard = h.state.inflight.enter();
+    let guard = h.state.inflight.enter(
+        "/v1/messages",
+        "m",
+        None,
+        None,
+        pill_router_core::ErrorCaller::NONE,
+    );
     assert_eq!(h.state.inflight.count(), 1);
     assert!(
         !h.state

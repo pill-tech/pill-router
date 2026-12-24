@@ -20,6 +20,10 @@ use crate::error::CoreResult;
 
 pub const DB_FILE: &str = "pill-router.db";
 
+/// How long a statement waits for another writer (the other process during a
+/// hot swap) before it fails.
+const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Shared handle to the single SQLite connection. All writes are serialized
 /// through one connection owned by the one process holding the lockfile.
 #[derive(Clone)]
@@ -161,7 +165,7 @@ impl Database {
             &path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
-        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        conn.busy_timeout(BUSY_TIMEOUT)?;
         conn.execute_batch("PRAGMA query_only=ON;")?;
         Ok(Some(Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -181,7 +185,7 @@ impl Database {
         path: Option<PathBuf>,
         lock: Option<Arc<HeldLock>>,
     ) -> CoreResult<Self> {
-        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        conn.busy_timeout(BUSY_TIMEOUT)?;
         if path.is_some() {
             let mode: String = conn.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))?;
             debug_assert_eq!(mode.to_ascii_lowercase(), "wal");
@@ -868,6 +872,48 @@ mod tests {
         })
         .unwrap();
         other.execute_batch("BEGIN IMMEDIATE; COMMIT").unwrap();
+    }
+
+    /// The last rows of an exiting process: all in one go, given up when
+    /// another writer holds the database past the deadline, and every other
+    /// write keeps its usual wait.
+    #[test]
+    fn errors_recorded_by_a_deadline_never_wait_past_it() {
+        use crate::usage::{ErrorEvent, ErrorProvenance};
+        use std::time::{Duration, Instant};
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path()).unwrap();
+        let event = |model: &str| ErrorEvent {
+            ts: chrono::Utc::now(),
+            provenance: ErrorProvenance::Local,
+            model: Some(model.into()),
+            target: None,
+            status: None,
+            kind: "shutdown_cut".into(),
+            message: "m".into(),
+            client: None,
+            session_source: None,
+        };
+        let events = [event("a"), event("b")];
+        let other = Connection::open(crate::layout::DataLayout::of(dir.path()).db_path()).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        for budget in [Duration::ZERO, Duration::from_millis(200)] {
+            let began = Instant::now();
+            let err = db.record_errors_by(&events, began + budget).unwrap_err();
+            assert!(err.to_string().contains("locked"), "{err}");
+            let took = began.elapsed();
+            assert!(took >= budget / 2, "{took:?}");
+            assert!(took < Duration::from_secs(3), "{took:?}");
+        }
+        other.execute_batch("COMMIT").unwrap();
+        assert!(db.recent_errors(10).unwrap().is_empty());
+        let wait: i64 = db
+            .with(|c| c.query_row("PRAGMA busy_timeout", [], |r| r.get(0)))
+            .unwrap();
+        assert_eq!(wait, BUSY_TIMEOUT.as_millis() as i64);
+        // A free database takes them even with no time to wait.
+        db.record_errors_by(&events, Instant::now()).unwrap();
+        assert_eq!(db.recent_errors(10).unwrap().len(), 2);
     }
 
     #[test]

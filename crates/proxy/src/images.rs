@@ -23,6 +23,7 @@ use crate::engine::{
     local_retry_after, model_unsupported_everywhere, reference_pricing, retry_hint, skipped_floor,
     tag_router_503,
 };
+use crate::inflight::Transport;
 use crate::pool::redact_credentials;
 use crate::state::{AccountLock, ProxyState};
 
@@ -1136,16 +1137,29 @@ impl LastError {
     }
 }
 
+/// The path clients call it at.
+pub const IMAGES_PATH: &str = "/v1/images/generations";
+
+/// `client_product` is the client's product token (see
+/// `handlers::client_product`), for log lines only.
 pub async fn handle_images(
     state: &ProxyState,
     body: Value,
     caller: Option<CallerIdentity>,
     private: bool,
     error_caller: ErrorCaller,
+    client_product: Option<String>,
 ) -> Response {
     // The request-wide first-output deadline counts from here.
     let entered = tokio::time::Instant::now();
-    let _guard = state.inflight.enter();
+    let guard = state.inflight.enter(
+        IMAGES_PATH,
+        body.get("model").and_then(Value::as_str).unwrap_or("-"),
+        None,
+        client_product,
+        error_caller,
+    );
+    let entry = guard.entry();
     let Some(model) = body
         .get("model")
         .and_then(Value::as_str)
@@ -1258,6 +1272,7 @@ pub async fn handle_images(
             return resp;
         }
     };
+    entry.set_model(&plan.model);
     if let Some(msg) = state.plan_subscription_refusal(&plan, error_caller) {
         return json_response(
             StatusCode::FORBIDDEN,
@@ -1347,7 +1362,9 @@ pub async fn handle_images(
                         }
                     };
                     tries += 1;
-                    last_target = Some(api_key(&p.id));
+                    let key = api_key(&p.id);
+                    entry.set_target(&key, Transport::Http);
+                    last_target = Some(key);
                     match try_provider(
                         state,
                         error_caller,
@@ -1479,6 +1496,7 @@ pub async fn handle_images(
                         speed_used: Default::default(),
                     };
                     tries += 1;
+                    entry.set_target(&key, Transport::Harness);
                     last_target = Some(key.clone());
                     let mut stream = match backend.execute_images(acct, &req, &ctx).await {
                         Ok(s) => s,

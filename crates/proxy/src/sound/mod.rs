@@ -47,6 +47,8 @@ use tokio::time::Instant;
 use url::{Host, Url};
 
 use crate::engine::{DEFAULT_TRANSIENT_LOCK_SECS, error_response, record_error};
+use crate::handlers::client_product;
+use crate::inflight::{RequestEntry, RequestGuard, Transport};
 use crate::oauth::{CodexClientHeaders, http_oauth_allowed};
 use crate::state::ProxyState;
 use args::{Call, Render};
@@ -273,8 +275,25 @@ struct Caller {
     key: Option<String>,
     /// Codex's own identity headers, when the client is Codex.
     client: CodexClientHeaders,
-    error_caller: ErrorCaller,
+    /// The call's entry among the running requests.
+    entry: RequestEntry,
     base_url: String,
+}
+
+/// Count a Sound request on `route` as running. Sound carries no session
+/// key: only the client family and its product token are known.
+fn enter(
+    state: &ProxyState,
+    route: &'static str,
+    header: impl Fn(&str) -> Option<String> + Copy,
+) -> RequestGuard {
+    state.inflight.enter(
+        route,
+        MODEL,
+        None,
+        client_product(header),
+        ErrorCaller::from_request(header, None),
+    )
 }
 
 async fn handle_mcp(
@@ -356,17 +375,17 @@ async fn handle_mcp(
                     None | Some(Value::Null) => json!({}),
                     Some(a) => a.clone(),
                 };
-                let _in_flight = state.inflight.enter();
                 let lookup = |name: &str| {
                     headers
                         .get(name)
                         .and_then(|v| v.to_str().ok())
                         .map(str::to_string)
                 };
+                let in_flight = enter(&state, MCP_PATH, lookup);
                 let caller = Caller {
                     key: identity.and_then(|c| c.api_key_id),
                     client: CodexClientHeaders::from_headers(&headers),
-                    error_caller: ErrorCaller::from_request(lookup, None),
+                    entry: in_flight.entry(),
                     base_url: base_url(&state.config.current(), &headers, &uri),
                 };
                 rpc_ok(id, call_tool(&state, caller, name, arguments).await)
@@ -450,7 +469,7 @@ async fn call_tool(state: &ProxyState, caller: Caller, name: &str, arguments: Va
                 task.clone(),
                 render,
                 caller.client,
-                caller.error_caller,
+                caller.entry,
                 slot,
             ));
             let at = task.wait(deadline).await;
@@ -658,7 +677,7 @@ async fn ask(
     cfg: &RouterConfig,
     id: &str,
     client: &CodexClientHeaders,
-    error_caller: ErrorCaller,
+    entry: &RequestEntry,
     tool: UpstreamTool,
     arguments: &Value,
     deadline: Instant,
@@ -668,10 +687,11 @@ async fn ask(
         return Answer::NotSent;
     };
     let key = account_key(id);
+    entry.set_target(&key, Transport::Http);
     let Some(cred) = credential(state, id, deadline).await else {
         record_error(
             state,
-            error_caller,
+            entry.caller(),
             ErrorProvenance::Local,
             MODEL,
             Some(&key),
@@ -734,7 +754,7 @@ async fn ask(
     tracing::warn!(target = %key, status, code = kind, "sound call failed");
     record_error(
         state,
-        error_caller,
+        entry.caller(),
         ErrorProvenance::Upstream,
         MODEL,
         Some(&key),
@@ -750,7 +770,7 @@ async fn ask_pool(
     state: &ProxyState,
     cfg: &RouterConfig,
     client: &CodexClientHeaders,
-    error_caller: ErrorCaller,
+    entry: &RequestEntry,
     tool: UpstreamTool,
     arguments: &Value,
     deadline: Instant,
@@ -762,7 +782,7 @@ async fn ask_pool(
             cfg,
             &id,
             client,
-            error_caller,
+            entry,
             tool,
             arguments,
             deadline,
@@ -803,7 +823,7 @@ async fn run_render(
     task: Arc<Task>,
     render: Render,
     client: CodexClientHeaders,
-    error_caller: ErrorCaller,
+    entry: RequestEntry,
     _slot: Slot,
 ) {
     let _end = EndOnDrop(task.clone());
@@ -813,7 +833,7 @@ async fn run_render(
         &state,
         &cfg,
         &client,
-        error_caller,
+        &entry,
         render.tool,
         &render.arguments,
         deadline,
@@ -837,7 +857,7 @@ async fn run_render(
         tokio::time::sleep_until(next).await;
         pause = (pause * 2).min(MAX_POLL);
         let limit = deadline.min(Instant::now() + LOOKUP_TIMEOUT);
-        at = look_up(&state, &cfg, &up, &client, error_caller, limit).await;
+        at = look_up(&state, &cfg, &up, &client, &entry, limit).await;
         // A lookup that failed says nothing about the render: ask again.
         if let Verdict::Lost(_) = at {
             failed_polls += 1;
@@ -917,7 +937,7 @@ async fn look_up(
     cfg: &RouterConfig,
     up: &UpstreamTask,
     client: &CodexClientHeaders,
-    error_caller: ErrorCaller,
+    entry: &RequestEntry,
     deadline: Instant,
 ) -> Verdict {
     let tool = UpstreamTool::GetAudioResult;
@@ -927,7 +947,7 @@ async fn look_up(
         cfg,
         &up.account,
         client,
-        error_caller,
+        entry,
         tool,
         &arguments,
         deadline,
@@ -986,7 +1006,7 @@ async fn ask_again(
     deadline: Instant,
 ) -> TaskState {
     let until = deadline.min(Instant::now() + LOOKUP_TIMEOUT);
-    let at = look_up(state, cfg, up, &caller.client, caller.error_caller, until).await;
+    let at = look_up(state, cfg, up, &caller.client, &caller.entry, until).await;
     // Still rendering, or no time left to find out: shown as pending, asked
     // about again next time.
     let out_of_time = matches!(at, Verdict::Lost(_)) && Instant::now() >= deadline;
@@ -1059,7 +1079,7 @@ async fn read_voices(
             cfg,
             &id,
             &caller.client,
-            caller.error_caller,
+            &caller.entry,
             UpstreamTool::ListVoices,
             &json!({"source": VOICE_SOURCE}),
             deadline.min(Instant::now() + VOICES_TIMEOUT),
@@ -1152,8 +1172,14 @@ async fn handle_file(
             "no such sound file, or it is no longer kept",
         );
     };
-    let in_flight = state.inflight.enter();
-    let Some((resp, len)) = open_clip(&state, &cfg, &at, size, &headers).await else {
+    let lookup = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string)
+    };
+    let in_flight = enter(&state, FILES_PATH, lookup);
+    let Some((resp, len)) = open_clip(&state, &cfg, &at, size, &in_flight.entry()).await else {
         return error_response(
             DIALECT,
             StatusCode::BAD_GATEWAY,
@@ -1220,20 +1246,14 @@ async fn open_clip(
     cfg: &RouterConfig,
     at: &UpstreamTask,
     size: Option<u64>,
-    headers: &HeaderMap,
+    entry: &RequestEntry,
 ) -> Option<(reqwest::Response, u64)> {
-    let lookup = |name: &str| {
-        headers
-            .get(name)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string)
-    };
     let answer = ask(
         state,
         cfg,
         &at.account,
         &CodexClientHeaders::default(),
-        ErrorCaller::from_request(lookup, None),
+        entry,
         UpstreamTool::GetAudioResult,
         &json!({"task_id": at.id}),
         Instant::now() + LOOKUP_TIMEOUT,

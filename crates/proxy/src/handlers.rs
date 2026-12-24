@@ -33,7 +33,7 @@ pub fn router(state: ProxyState) -> Router {
         .route("/v1/responses", post(responses))
         .route("/v1/responses/compact", post(compact))
         .route("/v1/alpha/search", post(search))
-        .route("/v1/images/generations", post(images))
+        .route(crate::images::IMAGES_PATH, post(images))
         .route("/v1/models", get(models))
         .route("/v1/capabilities", get(capabilities))
         .merge(crate::sound::routes(limit))
@@ -162,7 +162,7 @@ const MAX_CLIENT_PRODUCT_LEN: usize = 64;
 /// sent, or the token is longer than [`MAX_CLIENT_PRODUCT_LEN`] or holds
 /// anything but ASCII letters, digits and `._+-/` (no log injection, no
 /// free text).
-fn client_product(header: impl Fn(&str) -> Option<String>) -> Option<String> {
+pub(crate) fn client_product(header: impl Fn(&str) -> Option<String>) -> Option<String> {
     let token = |v: String| {
         let t = v.split_whitespace().next()?;
         (t.len() <= MAX_CLIENT_PRODUCT_LEN
@@ -254,7 +254,8 @@ async fn images(
     };
     // Images carry no session key: only the client family is recorded.
     let error_caller = ErrorCaller::from_request(lookup, None);
-    crate::images::handle_images(&s, value, caller, private, error_caller).await
+    let product = client_product(lookup);
+    crate::images::handle_images(&s, value, caller, private, error_caller, product).await
 }
 
 /// The routes this caller may use, with live health; never cached (it

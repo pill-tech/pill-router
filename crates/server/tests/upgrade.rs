@@ -5,14 +5,15 @@
 //! bind change, stale PID files, and `--hard`; the swap drain
 //! (`server.swap_drain_timeout_secs`) a slow harness reply finishes in, the
 //! retryable `503` for one it cuts, and a stop that cuts a long swap drain
-//! short.
+//! short; the log lines and `shutdown_cut` rows of the requests still running
+//! as a process exits.
 #![cfg(unix)]
 
 mod common;
 
 use axum::Router;
 use axum::body::Body;
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use parking_lot::Mutex;
 use serde_json::{Value, json};
@@ -22,6 +23,7 @@ use std::process::{Child, Command, Output, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
+use tokio::sync::Semaphore;
 
 const BIN: &str = env!("CARGO_BIN_EXE_pill-router");
 const SLOW_CHUNKS: usize = 20;
@@ -32,22 +34,44 @@ const LONG_CHUNKS: usize = 60;
 
 /// A mock OpenAI-compatible upstream that streams: `gpt-slow` sends
 /// [`SLOW_CHUNKS`] chunks [`SLOW_EVERY`] apart (~5 s), `gpt-long`
-/// [`LONG_CHUNKS`] (~15 s), `gpt-fast` three chunks at once. The counter
-/// counts the `gpt-long` requests it has started answering.
-async fn streaming_upstream() -> (SocketAddr, Arc<AtomicUsize>) {
-    let long_started = Arc::new(AtomicUsize::new(0));
-    let started = long_started.clone();
+/// [`LONG_CHUNKS`] (~15 s), `gpt-fast` three chunks at once. `gpt-hang`
+/// streams one chunk and never ends, `gpt-hang-json` never answers, and each
+/// `gpt-gate-*` answers once it gets a permit of the gate, first come first
+/// served. The counter counts the requests for any but `gpt-slow` and
+/// `gpt-fast` it has got.
+async fn streaming_upstream() -> (SocketAddr, Arc<AtomicUsize>, Arc<Semaphore>) {
+    let held = Arc::new(AtomicUsize::new(0));
+    let gate = Arc::new(Semaphore::new(0));
+    let (started, opened) = (held.clone(), gate.clone());
     let app = Router::new().route(
         "/v1/chat/completions",
         post(move |axum::Json(body): axum::Json<Value>| {
-            let started = started.clone();
+            let (started, opened) = (started.clone(), opened.clone());
             async move {
                 let model = body["model"].as_str().unwrap_or_default().to_string();
+                if model == "gpt-hang-json" {
+                    started.fetch_add(1, Ordering::SeqCst);
+                    std::future::pending::<()>().await;
+                }
+                if model.starts_with("gpt-gate-") {
+                    started.fetch_add(1, Ordering::SeqCst);
+                    opened.acquire().await.unwrap().forget();
+                    let reply = json!({
+                        "id": "chatcmpl-up", "object": "chat.completion", "model": model,
+                        "choices": [{"index": 0, "finish_reason": "stop",
+                                     "message": {"role": "assistant", "content": "let through"}}]
+                    });
+                    return axum::Json(reply).into_response();
+                }
                 let (n, every) = match model.as_str() {
                     "gpt-slow" => (SLOW_CHUNKS, SLOW_EVERY),
                     "gpt-long" => {
                         started.fetch_add(1, Ordering::SeqCst);
                         (LONG_CHUNKS, SLOW_EVERY)
+                    }
+                    "gpt-hang" => {
+                        started.fetch_add(1, Ordering::SeqCst);
+                        (1, Duration::MAX)
                     }
                     _ => (3, Duration::ZERO),
                 };
@@ -86,7 +110,7 @@ async fn streaming_upstream() -> (SocketAddr, Arc<AtomicUsize>) {
     tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
     });
-    (addr, long_started)
+    (addr, held, gate)
 }
 
 fn config_text(data: &Path, upstream: SocketAddr, bind: &str) -> String {
@@ -123,8 +147,19 @@ target = {{ kind = "api_provider_pool", providers = ["mock"] }}
 model = "gpt-long"
 [[models.tiers]]
 target = {{ kind = "api_provider_pool", providers = ["mock"] }}
-"#,
+{held}"#,
         data = data.display().to_string(),
+        held = [
+            "gpt-hang",
+            "gpt-hang-json",
+            "gpt-gate-early",
+            "gpt-gate-late"
+        ]
+        .map(|m| format!(
+            "\n[[models]]\nmodel = \"{m}\"\n[[models.tiers]]\n\
+             target = {{ kind = \"api_provider_pool\", providers = [\"mock\"] }}\n"
+        ))
+        .concat(),
     )
 }
 
@@ -222,8 +257,10 @@ struct Site {
     notify: NotifyLog,
     /// Extra variables for the first router (its upgrades inherit them).
     env: Vec<(String, String)>,
-    /// `gpt-long` streams the upstream has started.
-    long_started: Arc<AtomicUsize>,
+    /// Requests the upstream holds or has held (see [`streaming_upstream`]).
+    held: Arc<AtomicUsize>,
+    /// Lets one `gpt-gate-*` request answer per permit.
+    gate: Arc<Semaphore>,
 }
 
 impl Site {
@@ -232,7 +269,7 @@ impl Site {
     }
 
     async fn with_bind(bind: &str) -> Site {
-        let (upstream, long_started) = streaming_upstream().await;
+        let (upstream, held, gate) = streaming_upstream().await;
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().join("data");
         let config = dir.path().join("pill-router.toml");
@@ -248,7 +285,8 @@ impl Site {
             first: None,
             notify,
             env: Vec::new(),
-            long_started,
+            held,
+            gate,
         }
     }
 
@@ -392,9 +430,8 @@ impl Site {
 }
 
 impl Site {
-    /// A router whose `claude-opus-5-5` is served by one Claude Code account
-    /// (`cc-1`) on the mock ACP harness, with these swap and stop drains.
-    async fn harness(swap_drain_secs: u64, drain_secs: u64) -> Site {
+    /// A router with these swap and stop drains.
+    async fn drains(swap_drain_secs: u64, drain_secs: u64) -> Site {
         let site = Site::new().await;
         let text = std::fs::read_to_string(&site.config).unwrap().replace(
             "drain_timeout_secs = 30\n",
@@ -402,6 +439,15 @@ impl Site {
                 "drain_timeout_secs = {drain_secs}\nswap_drain_timeout_secs = {swap_drain_secs}\n"
             ),
         );
+        std::fs::write(&site.config, text).unwrap();
+        site
+    }
+
+    /// A router whose `claude-opus-5-5` is served by one Claude Code account
+    /// (`cc-1`) on the mock ACP harness, with these swap and stop drains.
+    async fn harness(swap_drain_secs: u64, drain_secs: u64) -> Site {
+        let site = Site::drains(swap_drain_secs, drain_secs).await;
+        let text = std::fs::read_to_string(&site.config).unwrap();
         // No credential: health only flags the account, and probes nothing.
         let text = format!(
             r#"{text}
@@ -1343,7 +1389,7 @@ async fn swap_mid_drain(
         chat(&client, addr, "gpt-long").await
     });
     let until = Instant::now() + Duration::from_secs(30);
-    while site.long_started.load(Ordering::SeqCst) == 0 {
+    while site.held.load(Ordering::SeqCst) == 0 {
         // A request that failed before the upstream saw it: its own error,
         // not a 30 s wait that hides it.
         if slow.is_finished() {
@@ -1509,6 +1555,12 @@ async fn a_reply_cut_at_the_swap_deadline_gets_a_retryable_503() {
             .any(|l| l.contains("drain timeout reached") && l.contains(r#"deadline="swap""#)),
         "{log}"
     );
+    // Named with its account while it still ran.
+    let named = site.named();
+    assert_eq!(named.len(), 1, "{log}");
+    for part in ["target=acct:cc-1", r#"transport="harness""#] {
+        assert!(named[0].contains(part), "no {part}: {}", named[0]);
+    }
     // One local row naming no account, read through the new process.
     let addr = site.wait_serving(|p| p == new).await;
     let errors: Value = reqwest::get(format!("http://{addr}/api/errors"))
@@ -1632,4 +1684,280 @@ async fn a_stop_that_kills_the_harness_first_is_still_a_shutdown_cut() {
     assert!(cut[0]["target"].is_null(), "{errors}");
     let _ = again.kill();
     let _ = again.wait();
+}
+
+/// In the prompt, the session key, the API key and the User-Agent past its
+/// product token: never in a log line or an error row.
+const SECRET: &str = "marker-sentinel";
+
+/// One request for `model` from a client that calls itself `product`:
+/// `(status, body)`, or `None` when the connection was cut.
+fn call(
+    addr: SocketAddr,
+    model: &'static str,
+    product: &'static str,
+) -> tokio::task::JoinHandle<Option<(u16, String)>> {
+    tokio::spawn(async move {
+        let r = reqwest::Client::new()
+            .post(format!("http://{addr}/v1/chat/completions"))
+            .timeout(Duration::from_secs(120))
+            .header("user-agent", format!("{product} ({SECRET}; arm64)"))
+            .header("authorization", format!("Bearer {SECRET}"))
+            .header("x-session-id", SECRET)
+            .json(&json!({"model": model, "stream": model == "gpt-hang",
+                          "messages": [{"role": "user", "content": SECRET}]}))
+            .send()
+            .await
+            .ok()?;
+        let status = r.status().as_u16();
+        Some((status, r.text().await.ok()?))
+    })
+}
+
+impl Site {
+    /// Wait until the upstream has got `n` requests it holds.
+    async fn wait_held(&self, n: usize) {
+        self.wait_for("the upstream to hold the requests", || {
+            self.held.load(Ordering::SeqCst) >= n
+        })
+        .await;
+    }
+
+    async fn wait_logged(&self, line: &str) {
+        self.wait_for(line, || self.plain_log().contains(line))
+            .await;
+    }
+
+    async fn wait_for(&self, what: &str, done: impl Fn() -> bool) {
+        let until = Instant::now() + Duration::from_secs(60);
+        while !done() {
+            assert!(Instant::now() < until, "no {what}\n{}", self.log_text());
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// The log lines naming a request still running at the end of a drain.
+    fn named(&self) -> Vec<String> {
+        let log = self.plain_log();
+        log.lines()
+            .filter(|l| l.contains("request still running at the end of the drain"))
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// The `shutdown_cut` rows, read through the router at `addr`.
+    async fn cut_rows(&self, addr: SocketAddr) -> Vec<Value> {
+        let errors: Value = reqwest::get(format!("http://{addr}/api/errors"))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(!errors.to_string().contains(SECRET), "{errors}");
+        let mut rows = errors["errors"].as_array().cloned().unwrap();
+        rows.retain(|e| e["kind"] == "shutdown_cut");
+        rows
+    }
+
+    /// Start a streaming and a non-streaming request the upstream never
+    /// ends.
+    async fn hang_two(&self, addr: SocketAddr) {
+        call(addr, "gpt-hang", "stream-app/1.0");
+        call(addr, "gpt-hang-json", "json-app/2.0");
+        self.wait_held(2).await;
+    }
+
+    /// [`Site::hang_two`]'s requests were each named once in the log and
+    /// recorded once, blaming no target, after at least `age` seconds.
+    async fn assert_two_cut(&self, addr: SocketAddr, age: u64) {
+        let log = self.plain_log();
+        assert!(!log.contains(SECRET), "{log}");
+        let named = self.named();
+        assert_eq!(named.len(), 2, "{log}");
+        let rows = self.cut_rows(addr).await;
+        assert_eq!(rows.len(), 2, "{rows:?}\n{log}");
+        for (model, product) in [
+            ("gpt-hang", "stream-app/1.0"),
+            ("gpt-hang-json", "json-app/2.0"),
+        ] {
+            let line = named
+                .iter()
+                .find(|l| l.contains(&format!("model={model} ")))
+                .unwrap_or_else(|| panic!("{model} is not named: {named:?}"));
+            for part in [
+                r#"route="/v1/chat/completions""#,
+                &format!("client_product=\"{product}\""),
+                "target=api:mock",
+                r#"transport="http""#,
+            ] {
+                assert!(line.contains(part), "no {part}: {line}");
+            }
+            let row = rows
+                .iter()
+                .find(|r| r["model"] == model)
+                .unwrap_or_else(|| panic!("{model} has no row: {rows:?}"));
+            assert_eq!(row["provenance"], "local", "{row}");
+            assert!(row["target"].is_null() && row["status"].is_null(), "{row}");
+            assert!(!row.to_string().contains(product), "{row}");
+            let secs: u64 = row["message"]
+                .as_str()
+                .and_then(|m| {
+                    m.strip_prefix(
+                        "still running when pill-router upgraded or restarted; cut off after ",
+                    )
+                })
+                .and_then(|m| m.strip_suffix(" s"))
+                .and_then(|m| m.parse().ok())
+                .unwrap_or_else(|| panic!("{row}"));
+            assert!(secs >= age, "{row}");
+        }
+    }
+}
+
+/// A direct HTTP upstream is never stopped, so a request on it still runs as
+/// the old process exits: it is named in the log and gets its row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn requests_running_at_the_swap_deadline_are_named_and_recorded() {
+    let mut site = Site::drains(2, 30).await;
+    let (old, addr) = site.start().await;
+    site.hang_two(addr).await;
+    let out = site.upgrade(&[]).await;
+    assert!(out.status.success(), "{}\n{}", text(&out), site.log_text());
+    let new = site.pid().unwrap();
+    assert!(
+        site.wait_gone(old, Duration::from_secs(20)).await,
+        "old process still running\n{}",
+        site.log_text()
+    );
+    let log = site.plain_log();
+    assert!(
+        log.lines().any(|l| l.contains("drain timeout reached")
+            && l.contains("in_flight=2")
+            && l.contains("connections=2")
+            && l.contains(r#"deadline="swap""#)),
+        "{log}"
+    );
+    let addr = site.wait_serving(|p| p == new).await;
+    site.assert_two_cut(addr, 2).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn requests_running_at_the_stop_deadline_are_named_and_recorded() {
+    let mut site = Site::drains(60, 2).await;
+    let (router, addr) = site.start().await;
+    site.hang_two(addr).await;
+    kill(router, "-TERM");
+    assert!(
+        site.wait_gone(router, Duration::from_secs(20)).await,
+        "the router still runs\n{}",
+        site.log_text()
+    );
+    let mut again = site.spawn();
+    let pid = again.id();
+    let addr = site.wait_serving(|p| p == pid).await;
+    site.assert_two_cut(addr, 2).await;
+    let _ = again.kill();
+    let _ = again.wait();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn requests_running_as_the_new_process_dies_are_named_and_recorded() {
+    let mut site = Site::drains(60, 30).await;
+    let (old, addr) = site.start().await;
+    site.hang_two(addr).await;
+    let out = site.upgrade(&[]).await;
+    assert!(out.status.success(), "{}\n{}", text(&out), site.log_text());
+    kill(site.pid().unwrap(), "-KILL");
+    assert!(
+        site.wait_gone(old, Duration::from_secs(20)).await,
+        "the old process still runs\n{}",
+        site.log_text()
+    );
+    let status = site.first.as_mut().unwrap().wait().unwrap();
+    assert!(!status.success(), "old exited {status}");
+    let mut again = site.spawn();
+    let pid = again.id();
+    let addr = site.wait_serving(|p| p == pid).await;
+    site.assert_two_cut(addr, 0).await;
+    let _ = again.kill();
+    let _ = again.wait();
+}
+
+/// One request ends inside the drain, one after its deadline while the cut
+/// answers go out: both are answered in full, and neither gets a row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_that_ends_before_the_exit_gets_no_row() {
+    let mut site = Site::drains(5, 30).await;
+    let (old, addr) = site.start().await;
+    let early = call(addr, "gpt-gate-early", "app/1");
+    site.wait_held(1).await;
+    let late = call(addr, "gpt-gate-late", "app/1");
+    site.wait_held(2).await;
+    let out = site.upgrade(&[]).await;
+    assert!(out.status.success(), "{}\n{}", text(&out), site.log_text());
+    let new = site.pid().unwrap();
+    site.gate.add_permits(1);
+    let (status, body) = early.await.unwrap().expect("a whole answer");
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("let through"), "{body}");
+    site.wait_logged("drain timeout reached").await;
+    site.gate.add_permits(1);
+    let (status, body) = late.await.unwrap().expect("a whole answer");
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("let through"), "{body}");
+    assert!(
+        site.wait_gone(old, Duration::from_secs(20)).await,
+        "old process still running\n{}",
+        site.log_text()
+    );
+    // Only the late one was still running at the deadline.
+    let named = site.named();
+    assert_eq!(named.len(), 1, "{named:?}");
+    assert!(named[0].contains("model=gpt-gate-late "), "{}", named[0]);
+    let addr = site.wait_serving(|p| p == new).await;
+    let rows = site.cut_rows(addr).await;
+    assert!(rows.is_empty(), "{rows:?}");
+}
+
+/// Another writer holds the database as the old process exits: the row is
+/// given up and the process is gone in time, not after the 5 s a write
+/// usually waits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_locked_database_never_holds_up_the_exit() {
+    let mut site = Site::drains(3, 30).await;
+    let (old, addr) = site.start().await;
+    call(addr, "gpt-hang-json", "json-app/2.0");
+    site.wait_held(1).await;
+    let out = site.upgrade(&[]).await;
+    assert!(out.status.success(), "{}\n{}", text(&out), site.log_text());
+    let new = site.pid().unwrap();
+    let db = rusqlite::Connection::open(site.data.join("private").join("pill-router.db")).unwrap();
+    db.busy_timeout(Duration::from_secs(20)).unwrap();
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    site.wait_logged("drain timeout reached").await;
+    let began = Instant::now();
+    assert!(
+        site.wait_gone(old, Duration::from_secs(20)).await,
+        "old process still running\n{}",
+        site.log_text()
+    );
+    let took = began.elapsed();
+    db.execute_batch("ROLLBACK").unwrap();
+    // 1 s for the cut answers, 1 s for the rows, and some room.
+    assert!(
+        took < Duration::from_secs(4),
+        "{took:?}\n{}",
+        site.log_text()
+    );
+    let status = site.first.as_mut().unwrap().wait().unwrap();
+    assert!(status.success(), "old exited {status}");
+    let log = site.plain_log();
+    assert!(log.contains("record the requests the exit cuts"), "{log}");
+    assert!(
+        !log.contains("recorded the requests the exit cuts"),
+        "{log}"
+    );
+    assert_eq!(site.named().len(), 1, "{log}");
+    let addr = site.wait_serving(|p| p == new).await;
+    assert!(site.cut_rows(addr).await.is_empty());
 }

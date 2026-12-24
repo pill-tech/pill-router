@@ -245,6 +245,34 @@ async fn streamed_reply_cut_by_shutdown_after_commit_blames_no_target() {
     assert_eq!(bound(&h).as_deref(), Some("acct:acct-1"));
 }
 
+/// A cut reply that recorded its row but is still being sent as the process
+/// exits: the exit's own recording leaves it at that one row.
+#[tokio::test]
+async fn a_cut_reply_still_being_sent_at_the_exit_keeps_its_one_row() {
+    let (h, _) = harness(true);
+    let req = axum::http::Request::post("/v1/chat/completions")
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(chat_req(true).to_string()))
+        .unwrap();
+    let resp = tower::ServiceExt::oneshot(h.app.clone(), req)
+        .await
+        .unwrap();
+    let mut body = resp.into_body();
+    // Read only until the row is there, never to the end of the stream.
+    while h.db.recent_errors(10).unwrap().is_empty() {
+        http_body_util::BodyExt::frame(&mut body)
+            .await
+            .expect("the stream ended without a row")
+            .unwrap();
+    }
+    assert_eq!(h.state.inflight.count(), 1, "the reply is still running");
+    let until = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    h.state.record_cut_requests(until).await;
+    assert_one_shutdown_row(&h);
+    drop(body);
+    assert_eq!(h.state.inflight.count(), 0);
+}
+
 /// The turn fails to start because the shutdown stopped its harness: the
 /// shutdown's 503, with no other account tried and, when none is left,
 /// never an all-targets-failed answer.
