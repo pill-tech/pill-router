@@ -1459,17 +1459,19 @@ impl AntigravityPoller {
             SubscriptionProvider::Antigravity,
             &account.id,
         );
-        let _work = self
-            .renewal
-            .as_ref()
-            .map(|r| HomeWork::new(&self.config, &r.db, &self.data_dir, &account.id));
-        // The command's temp folder is in the home too.
-        let mut cmd = unless_removed(&self.config, &account.id, |_| {
-            crate::util::create_private_dir(&home)?;
-            provider_command(SubscriptionProvider::Antigravity, &probe.path, &home)
+        // Dropped with the poll, which does not wait for what it may delete:
+        // the other accounts' polls run on the same task.
+        let (_work, cmd) = unless_removed(&self.config, &account.id, |_| {
+            let db = self.renewal.as_ref().map(|r| &r.db);
+            let work = db.map(|db| HomeWork::new(&self.config, db, &self.data_dir, &account.id));
+            // The command's temp folder is in the home too.
+            let cmd = crate::util::create_private_dir(&home).and_then(|()| {
+                provider_command(SubscriptionProvider::Antigravity, &probe.path, &home)
+            });
+            (work, cmd)
         })
-        .ok_or_else(|| PollError::Other(removed_during_poll(&account.id)))?
-        .map_err(|e| PollError::Other(e.to_string()))?;
+        .ok_or_else(|| PollError::Other(removed_during_poll(&account.id)))?;
+        let mut cmd = cmd.map_err(|e| PollError::Other(e.to_string()))?;
         cmd.args(&probe.args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())

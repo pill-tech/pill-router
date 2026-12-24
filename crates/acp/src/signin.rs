@@ -50,7 +50,7 @@ use crate::pollers::{
     META_ORG_REF, PollerRegistry, QuotaPoller, apply_poll_result_at, persist_plan_tiers,
     plan_tier_change, record_unless_removed,
 };
-use crate::removal::{HomeWork, configured, unless_removed};
+use crate::removal::{HomeWork, configured, in_use, unless_removed};
 use crate::util::create_private_dir;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -446,8 +446,22 @@ struct DeviceLogin {
 }
 
 impl DeviceLogin {
-    async fn end(mut self) {
-        self.child.shutdown(TERMINATE_GRACE).await;
+    /// End the command, then see to the home: to the end, even if the caller
+    /// goes away.
+    async fn end(self) {
+        let DeviceLogin { mut child, work } = self;
+        let end = async move { child.shutdown(TERMINATE_GRACE).await };
+        match work {
+            Some(work) => drop(work.after(end).await),
+            None => end.await,
+        }
+    }
+}
+
+/// See to the home a device login worked in, once its command is gone.
+async fn finish(work: Option<HomeWork>) {
+    if let Some(work) = work {
+        work.finish().await;
     }
 }
 
@@ -797,8 +811,12 @@ impl SigninManager {
             ),
             s => format!("{prefix}-{s}"),
         };
+        // A removed account's id is free once nothing works in its home any
+        // more, which could still delete it.
         let taken = |id: &str| {
-            cfg.account(id).is_some() || self.db.get_account(id).ok().flatten().is_some()
+            cfg.account(id).is_some()
+                || self.db.get_account(id).ok().flatten().is_some()
+                || in_use(&self.data_dir, id)
         };
         if !taken(&base) {
             return base;
@@ -975,18 +993,61 @@ impl SigninManager {
             .clone()
             .unwrap_or_else(|| self.new_account_id(provider, label));
         let home = account_home(&self.data_dir, provider, &account_id);
-        // Before the child, which must end first.
-        let work = target_account_id
-            .as_deref()
-            .map(|id| HomeWork::new(&self.config, &self.db, &self.data_dir, id));
-        match &target_account_id {
-            Some(id) => unless_removed(&self.config, id, |_| create_private_dir(&home))
-                .ok_or_else(|| AcpError::removed(id, AccountWork::Signin))??,
-            None => create_private_dir(&home)?,
-        }
+        let (work, made) = match &target_account_id {
+            Some(id) => unless_removed(&self.config, id, |_| {
+                let work = HomeWork::new(&self.config, &self.db, &self.data_dir, id);
+                (Some(work), create_private_dir(&home))
+            })
+            .ok_or_else(|| AcpError::removed(id, AccountWork::Signin))?,
+            None => (None, create_private_dir(&home)),
+        };
+        made?;
+        let (child, auth_url, user_code) = match self.launch_login(&home).await {
+            Ok(launched) => launched,
+            Err(e) => {
+                finish(work).await;
+                return Err(e);
+            }
+        };
+        self.keep_flow(
+            &flow_id,
+            Flow {
+                provider,
+                label: label.to_string(),
+                target_account_id,
+                http_oauth_enabled,
+                kind: FlowKind::Device {
+                    login: DeviceLogin { child, work },
+                    account_id,
+                    home,
+                },
+                expires_at,
+            },
+        )
+        .await?;
+        Ok(SigninStart {
+            flow_id,
+            provider,
+            kind: SigninKind::DeviceCode,
+            auth_url,
+            user_code,
+            expires_at,
+            instructions:
+                "Open the link, enter the code, approve, then call complete with this flow id."
+                    .into(),
+        })
+    }
+
+    /// Run Muse's own login in `home` until it prints its link: the command,
+    /// the link and the code to enter there.
+    async fn launch_login(
+        &self,
+        home: &std::path::Path,
+    ) -> AcpResult<(crate::process::OwnedChild, String, Option<String>)> {
+        let provider = SubscriptionProvider::Muse;
         let bin = self.config.current().harness.binary_for(provider);
         let mut child = crate::process::OwnedChild::new(
-            crate::harness::provider_command(provider, &bin.path, &home)?
+            crate::harness::provider_command(provider, &bin.path, home)?
                 .args(&self.settings().muse_login_args)
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
@@ -1035,33 +1096,7 @@ impl SigninManager {
         tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
         let auth_url = auth_url
             .ok_or_else(|| AcpError::Signin("device login printed no verification url".into()))?;
-        self.keep_flow(
-            &flow_id,
-            Flow {
-                provider,
-                label: label.to_string(),
-                target_account_id,
-                http_oauth_enabled,
-                kind: FlowKind::Device {
-                    login: DeviceLogin { child, work },
-                    account_id,
-                    home,
-                },
-                expires_at,
-            },
-        )
-        .await?;
-        Ok(SigninStart {
-            flow_id,
-            provider,
-            kind: SigninKind::DeviceCode,
-            auth_url,
-            user_code,
-            expires_at,
-            instructions:
-                "Open the link, enter the code, approve, then call complete with this flow id."
-                    .into(),
-        })
+        Ok((child, auth_url, user_code))
     }
 
     /// Finish a flow with the pasted callback URL / code (ignored for device flows).
@@ -1147,57 +1182,59 @@ impl SigninManager {
                 home,
             } => {
                 let wait = std::time::Duration::from_secs(self.settings().device_wait_secs);
-                let (status, _work) = match tokio::time::timeout(wait, login.child.wait()).await {
-                    Ok(s) => {
-                        // The login exited: end what is left of its process
-                        // group now, while its group id is still its own.
-                        let DeviceLogin { child, work } = login;
-                        drop(child);
-                        (s?, work)
-                    }
-                    Err(_) => {
-                        self.keep_flow(
-                            flow_id,
-                            Flow {
-                                kind: FlowKind::Device {
-                                    login,
-                                    account_id,
-                                    home,
-                                },
-                                ..flow
+                let Ok(status) = tokio::time::timeout(wait, login.child.wait()).await else {
+                    self.keep_flow(
+                        flow_id,
+                        Flow {
+                            kind: FlowKind::Device {
+                                login,
+                                account_id,
+                                home,
                             },
-                        )
-                        .await?;
-                        return Err(AcpError::Signin(
-                            "device login is still waiting for approval; try again shortly".into(),
-                        ));
-                    }
+                            ..flow
+                        },
+                    )
+                    .await?;
+                    return Err(AcpError::Signin(
+                        "device login is still waiting for approval; try again shortly".into(),
+                    ));
                 };
-                if !status.success() {
-                    return Err(AcpError::Signin(format!("device login failed ({status})")));
+                // The login exited: end what is left of its process group now,
+                // while its group id is still its own.
+                let DeviceLogin { child, work } = login;
+                drop(child);
+                let recorded = async {
+                    let status = status?;
+                    if !status.success() {
+                        return Err(AcpError::Signin(format!("device login failed ({status})")));
+                    }
+                    let cred_path = home.join(MUSE_CREDENTIAL_FILE);
+                    let cred =
+                        std::fs::read_to_string(&cred_path)
+                            .ok()
+                            .map(|text| OAuthCredential {
+                                access_token: SecretString::new(text),
+                                ..Default::default()
+                            });
+                    let target = flow
+                        .target_account_id
+                        .as_deref()
+                        .map(|id| self.existing_account(SubscriptionProvider::Muse, id))
+                        .transpose()?;
+                    self.record_account(
+                        SubscriptionProvider::Muse,
+                        &account_id,
+                        &flow.label,
+                        cred.as_ref(),
+                        target,
+                        flow.http_oauth_enabled,
+                        None,
+                    )
+                    .await
                 }
-                let cred_path = home.join(MUSE_CREDENTIAL_FILE);
-                let cred = std::fs::read_to_string(&cred_path)
-                    .ok()
-                    .map(|text| OAuthCredential {
-                        access_token: SecretString::new(text),
-                        ..Default::default()
-                    });
-                let target = flow
-                    .target_account_id
-                    .as_deref()
-                    .map(|id| self.existing_account(SubscriptionProvider::Muse, id))
-                    .transpose()?;
-                self.record_account(
-                    SubscriptionProvider::Muse,
-                    &account_id,
-                    &flow.label,
-                    cred.as_ref(),
-                    target,
-                    flow.http_oauth_enabled,
-                    None,
-                )
-                .await
+                .await;
+                finish(work).await;
+                recorded
             }
             // Only for an account added again under the removed one's id.
             FlowKind::Ended => Err(AcpError::removed(
@@ -1974,12 +2011,20 @@ mod tests {
             Ok(())
         });
         sh.unwrap();
-        let gone = Some("mu-1".to_string());
-        let start = m.start_device("flow_1".into(), "", gone, false, Utc::now());
-        let said = start.await.unwrap_err().to_string();
-        assert!(said.contains("was removed during its sign-in"), "{said}");
         let home = account_home(dir.path(), SubscriptionProvider::Muse, "mu-1");
-        assert!(!home.exists());
+        // The second time, a new account's login has got the id.
+        for taken in [false, true] {
+            if taken {
+                std::fs::create_dir_all(&home).unwrap();
+            }
+            let gone = Some("mu-1".to_string());
+            let start = m.start_device("flow_1".into(), "", gone, false, Utc::now());
+            let said = start.await.unwrap_err().to_string();
+            assert!(said.contains("was removed during its sign-in"), "{said}");
+            // Long enough for a delete in the background.
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            assert_eq!(home.exists(), taken);
+        }
         assert!(!dir.path().join("ran").exists(), "its login ran");
     }
 

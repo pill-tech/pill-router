@@ -229,12 +229,14 @@ impl QuotaPoller for MusePoller {
         _credential: Option<&OAuthCredential>,
     ) -> Result<PollResult, PollError> {
         let home = account_home(&self.data_dir, SubscriptionProvider::Muse, &account.id);
-        let _work = HomeWork::new(&self.config, &self.db, &self.data_dir, &account.id);
-        unless_removed(&self.config, &account.id, |_| {
-            crate::util::create_private_dir(&home)
+        // Dropped with the poll, which does not wait for what it may delete:
+        // the other accounts' polls run on the same task.
+        let (_work, made) = unless_removed(&self.config, &account.id, |_| {
+            let work = HomeWork::new(&self.config, &self.db, &self.data_dir, &account.id);
+            (work, crate::util::create_private_dir(&home))
         })
-        .ok_or_else(|| PollError::Other(removed_during_poll(&account.id)))?
-        .map_err(|e| PollError::Other(e.to_string()))?;
+        .ok_or_else(|| PollError::Other(removed_during_poll(&account.id)))?;
+        made.map_err(|e| PollError::Other(e.to_string()))?;
         let now = Utc::now();
         let (ok, stdout, stderr) = self.run(&home, &["usage", "--json"]).await?;
         if !ok {

@@ -16,9 +16,9 @@ use pill_router_acp::health::{HealthMonitor, Prober, TRIGGER_MANUAL};
 use pill_router_acp::pollers::PlanDetails;
 use pill_router_acp::signin::WorkspaceTierRetry;
 use pill_router_acp::{
-    AnthropicRedeemer, CatalogSync, ListedModels, ModelFilter, PollError, PollResult, PollerLoop,
-    PollerRegistry, ProbeModels, QuotaPoller, RefreshScope, SigninManager, SigninSettings,
-    account_home, store_vault_credential,
+    AcpChild, AnthropicRedeemer, CatalogSync, ListedModels, ModelFilter, PollError, PollResult,
+    PollerLoop, PollerRegistry, ProbeModels, QuotaPoller, RefreshScope, SigninManager,
+    SigninSettings, account_home, store_vault_credential,
 };
 use pill_router_core::META_ORG_REF;
 use pill_router_core::account_health::{HealthReason, HealthState, ProbeResult};
@@ -93,6 +93,13 @@ fn home(h: &Harness) -> PathBuf {
 
 fn home_of(h: &Harness, provider: SubscriptionProvider, id: &str) -> PathBuf {
     account_home(h.services.harness.data_dir(), provider, id)
+}
+
+/// Waits for a home that nobody writes to any more to be deleted: work that
+/// ends without a caller to wait for it deletes in the background.
+async fn deleted(h: &Harness, provider: SubscriptionProvider, id: &str) {
+    let home = home_of(h, provider, id);
+    wait_until("the home deleted", || !home.exists()).await;
 }
 
 fn credential() -> OAuthCredential {
@@ -713,7 +720,44 @@ async fn an_account_that_stays_has_its_poll_recorded() {
 // ---------------------------------------------- the wait for a home's deletion
 
 /// The deletion of a large home holds the account's turn for long. A poll of
-/// the removed account that ends then has nothing to wait for.
+/// the removed account that ends then has nothing to wait for, not even when
+/// its command wrote into the home again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_command_that_ends_during_the_deletion_waits_for_nothing() {
+    for (provider, id) in [(MUSE, MUSE_ID), (AG, ID)] {
+        let h = harness().await;
+        let s = h.services.clone();
+        let signals = Signals::new();
+        let script = format!("{} {WRITES} exit 1", signals.held());
+        if provider == MUSE {
+            add_muse(&h, id);
+            muse_script(&h, id, "usage", &script);
+        } else {
+            store_vault_credential(&s.db, &s.vault, id, &credential()).unwrap();
+            update(&h, |c| {
+                c.pollers.antigravity_status_command = Some(sh(script));
+            });
+        }
+        let lp = s.poller.clone();
+        let (polled, answer) = mpsc::channel();
+        tokio::spawn(async move { polled.send(lp.account_health_check(id).await.unwrap()) });
+        signals.seen("started").await;
+        Fate::Removed.befall(&h, provider, id).await;
+        let deleting = Turn::of(id);
+        signals.go();
+        // Waited for by the thread itself: one of the runtime's that is held
+        // up may be the one that keeps its time.
+        let health = answer
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap_or_else(|_| panic!("the poll by {provider} waited for the deletion"));
+        assert!(health.error.unwrap().contains("was removed"));
+        assert!(home_of(&h, provider, id).join("late/file").exists());
+        deleting.release();
+        deleted(&h, provider, id).await;
+    }
+}
+
+/// The same with nothing of its own in the home.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_poll_that_ends_during_the_deletion_waits_for_nothing() {
     let h = harness().await;
@@ -771,6 +815,21 @@ impl Signals {
         format!(
             "echo $$ > '{d}/pid'; mv '{d}/pid' '{d}/started'; \
              while [ -d '{d}' ] && [ ! -e '{d}/go' ]; do sleep 0.02; done;"
+        )
+    }
+
+    /// Shell that tells its pid as `pid`.
+    fn pid(&self) -> String {
+        let d = self.0.path().display();
+        format!("echo $$ > '{d}/p'; mv '{d}/p' '{d}/pid';")
+    }
+
+    /// Shell that runs `each` all the time, until it is killed or the test is
+    /// over.
+    fn stubborn(&self, each: &str) -> String {
+        format!(
+            "while [ -d '{}' ]; do {each} sleep 0.02; done",
+            self.0.path().display()
         )
     }
 
@@ -885,6 +944,10 @@ async fn a_cold_start(end: End, fate: Fate) {
         }
     }
     let left = fate != Fate::Removed;
+    if end == End::CallerGone {
+        ended(&pid).await;
+        deleted(&h, CC, "cc-1").await;
+    }
     assert_eq!(home.join("late/file").exists(), left, "{case}");
     assert_eq!(home.exists(), left, "{case}");
     let caps = s.pool.prompt_caps().get("cc-1").is_some();
@@ -949,32 +1012,209 @@ async fn a_refused_renewal_says_nothing_of_a_removed_account() {
 #[tokio::test]
 async fn a_harness_retired_during_a_removal_leaves_no_home() {
     for idle in [false, true] {
+        until_it_wrote(|| async move {
+            let h = harness().await;
+            let s = &h.services;
+            let signals = Signals::new();
+            let writes = format!("{} {WRITES} {}", signals.held(), signals.says("wrote"));
+            let script = format!(
+                "trap \"{}\" TERM; read -r _; {INITIALIZED} while :; do sleep 0.02; done",
+                format!("{writes} exit 0")
+                    .replace('"', "\\\"")
+                    .replace('$', "\\$")
+            );
+            update(&h, |c| {
+                c.harness.binaries.insert(CC, sh(script));
+            });
+            let child = s.harness.child(&account(&h, "cc-1")).await.unwrap();
+            let retire = retire(&h, idle, child);
+            signals.seen("started").await;
+            Fate::Removed.befall(&h, CC, "cc-1").await;
+            signals.go();
+            assert!(retire.await.unwrap());
+            assert!(!home_of(&h, CC, "cc-1").exists(), "idle: {idle}");
+            signals.at("wrote").exists()
+        })
+        .await;
+    }
+}
+
+/// Runs `round` until its script wrote into the home. One asked to end is
+/// killed after a while, on a busy machine perhaps before it wrote: such a
+/// round proves nothing.
+async fn until_it_wrote<F: Future<Output = bool>>(round: impl Fn() -> F) {
+    for _ in 0..20 {
+        if round().await {
+            return;
+        }
+    }
+    panic!("the script never got to write");
+}
+
+/// Retires the harness `child` of `cc-1`, by the idle sweep or before a turn.
+fn retire(h: &Harness, idle: bool, child: Arc<AcpChild>) -> tokio::task::JoinHandle<bool> {
+    let harness = h.services.harness.clone();
+    tokio::spawn(async move {
+        if idle {
+            harness.prune_idle_harnesses(Duration::ZERO).await == 1
+        } else {
+            harness.retire_if_idle("cc-1", &child).await
+        }
+    })
+}
+
+/// A harness that does not end when it is asked to, and writes into its home
+/// after `go`. Its pid is in `pid`.
+async fn stubborn_harness(
+    h: &Harness,
+    signals: &Signals,
+    provider: SubscriptionProvider,
+    id: &str,
+) -> Arc<AcpChild> {
+    let writes = format!(
+        "if [ -e '{}' ]; then {WRITES} {} fi;",
+        signals.at("go").display(),
+        signals.says("wrote")
+    );
+    let script = format!(
+        "trap \"{}\" TERM; {} read -r _; {INITIALIZED} {}",
+        signals.says("stopping"),
+        signals.pid(),
+        signals.stubborn(&writes)
+    );
+    update(h, |c| {
+        c.harness.binaries.insert(provider, sh(script));
+    });
+    h.services.harness.child(&account(h, id)).await.unwrap()
+}
+
+/// The client whose turn retires the harness hangs up while the harness is
+/// ending, and a session still holds it.
+#[tokio::test]
+async fn a_retired_harness_ends_before_its_home_goes_though_its_caller_left() {
+    for idle in [false, true] {
+        until_it_wrote(|| async move {
+            let h = harness().await;
+            let signals = Signals::new();
+            let held = stubborn_harness(&h, &signals, CC, "cc-1").await;
+            let pid = signals.seen("pid").await;
+            let retire = retire(&h, idle, held.clone());
+            signals.seen("stopping").await;
+            Fate::Removed.befall(&h, CC, "cc-1").await;
+            retire.abort();
+            let _ = retire.await;
+            signals.go();
+            ended(&pid).await;
+            deleted(&h, CC, "cc-1").await;
+            drop(held);
+            signals.at("wrote").exists()
+        })
+        .await;
+    }
+}
+
+/// The router's own shutdown waits for a harness that is already being ended,
+/// and is not hung up by it.
+#[tokio::test]
+async fn a_shutdown_leaves_no_harness_that_was_being_ended() {
+    for stopped in [false, true] {
         let h = harness().await;
-        let s = &h.services;
         let signals = Signals::new();
-        let script = format!(
-            "trap \"{}\" TERM; read -r _; {INITIALIZED} while :; do sleep 0.02; done",
-            format!("{} {WRITES} exit 0", signals.held())
-                .replace('"', "\\\"")
-                .replace('$', "\\$")
-        );
+        let held = stubborn_harness(&h, &signals, CC, "cc-1").await;
+        let pid = signals.seen("pid").await;
+        let ending = if stopped {
+            let harness = h.services.harness.clone();
+            tokio::spawn(async move {
+                harness.stop("cc-1").await;
+                true
+            })
+        } else {
+            retire(&h, false, held.clone())
+        };
+        signals.seen("stopping").await;
+        ending.abort();
+        let shutdown = h.services.harness.shutdown();
+        tokio::time::timeout(Duration::from_secs(60), shutdown)
+            .await
+            .expect("the shutdown hangs");
+        assert!(!runs(&pid), "stopped: {stopped}");
+        drop(held);
+    }
+}
+
+/// The client that removes the account hangs up while its login is ending.
+#[tokio::test]
+async fn a_removal_goes_on_though_its_caller_left() {
+    let h = harness().await;
+    add_muse(&h, MUSE_ID);
+    let login = Signals::new();
+    let script = format!(
+        "trap \"{}\" TERM; {} {URL} {}",
+        login.says("stopping"),
+        login.pid(),
+        login.stubborn("")
+    );
+    muse_script(&h, MUSE_ID, "login", &script);
+    start_login(&h, again()).await;
+    let signals = Signals::new();
+    let held = stubborn_harness(&h, &signals, MUSE, MUSE_ID).await;
+    let pids = [login.seen("pid").await, signals.seen("pid").await];
+    let control = h.services.control.clone();
+    let removal =
+        tokio::spawn(async move { control.account_remove(json!({"account_id": MUSE_ID})).await });
+    login.seen("stopping").await;
+    removal.abort();
+    let _ = removal.await;
+    for pid in pids {
+        ended(&pid).await;
+    }
+    assert!(h.services.harness.running().await.is_empty());
+    deleted(&h, MUSE, MUSE_ID).await;
+    drop(held);
+}
+
+/// Runs its closure once the account's row is gone and its locks are cleared,
+/// which is just before what else is known of it is deleted.
+struct OnceTheRowIsGone<F>(String, F);
+
+impl<F: Fn() + Send + Sync> LockObserver for OnceTheRowIsGone<F> {
+    fn on_change(&self, change: LockChange<'_>) {
+        if matches!(change, LockChange::PrefixCleared { prefix } if prefix == self.0) {
+            (self.1)();
+        }
+    }
+}
+
+impl<F: Fn() + Send + Sync + 'static> OnceTheRowIsGone<F> {
+    fn watch(h: &Harness, id: &str, then: F) {
+        let watch = Self(format!("{}:", account_key(id)), then);
+        h.services.pool.locks().add_observer(Arc::new(watch));
+    }
+}
+
+/// Storage fails halfway. A second removal would find no account, so this one
+/// must see to the harness and the home.
+#[tokio::test]
+async fn a_storage_error_leaves_neither_harness_nor_home() {
+    for table in ["account_health", "discovered_models"] {
+        let h = harness().await;
+        let script = format!("{INITIALIZED} cat > /dev/null");
         update(&h, |c| {
             c.harness.binaries.insert(CC, sh(script));
         });
-        let child = s.harness.child(&account(&h, "cc-1")).await.unwrap();
-        let harness = s.harness.clone();
-        let retire = tokio::spawn(async move {
-            if idle {
-                harness.prune_idle_harnesses(Duration::ZERO).await == 1
-            } else {
-                harness.retire_if_idle("cc-1", &child).await
-            }
+        let held = h.services.harness.child(&account(&h, "cc-1")).await;
+        let db = DataLayout::of(h.services.harness.data_dir()).db_path();
+        OnceTheRowIsGone::watch(&h, "cc-1", move || {
+            let db = rusqlite::Connection::open(&db).unwrap();
+            db.execute_batch(&format!("DROP TABLE {table}")).unwrap();
         });
-        signals.seen("started").await;
-        Fate::Removed.befall(&h, CC, "cc-1").await;
-        signals.go();
-        assert!(retire.await.unwrap());
-        assert!(!home_of(&h, CC, "cc-1").exists(), "idle: {idle}");
+        let removal = json!({"account_id": "cc-1"});
+        let removal = h.services.control.account_remove(removal).await;
+        let said = removal.unwrap_err().to_string();
+        assert_eq!(said, "storage operation failed", "{table}");
+        assert!(h.services.harness.running().await.is_empty(), "{table}");
+        assert!(!held.unwrap().is_alive(), "{table}");
+        assert!(!home_of(&h, CC, "cc-1").exists(), "{table}");
     }
 }
 
@@ -999,12 +1239,12 @@ async fn no_home_is_prepared_for_a_removed_account() {
     }
 }
 
-/// Adds a Muse account whose CLI is `sh`: `muse login` runs the script `login`
-/// in the account's home, `muse usage` the script `usage`.
-fn add_muse(h: &Harness) {
+/// Adds the Muse account `id`, whose CLI is `sh`: `muse login` runs the script
+/// `login` in the account's home, `muse usage` the script `usage`.
+fn add_muse(h: &Harness, id: &str) {
     update(h, |c| {
         c.accounts.push(AccountConfig {
-            id: MUSE_ID.into(),
+            id: id.into(),
             provider: MUSE,
             label: "Laptop".into(),
             enabled: true,
@@ -1020,8 +1260,7 @@ fn add_muse(h: &Harness) {
         c.harness.binaries.insert(MUSE, sh);
     });
     let db = &h.services.db;
-    db.upsert_account(MUSE_ID, MUSE, "Laptop", "active")
-        .unwrap();
+    db.upsert_account(id, MUSE, "Laptop", "active").unwrap();
 }
 
 /// The script behind `muse <command>` of account `id`.
@@ -1046,7 +1285,7 @@ async fn a_poll_by_command(provider: SubscriptionProvider, end: End, fate: Fate)
     };
     let script = format!("{} {WRITES} {then}", signals.held());
     let id = if provider == MUSE {
-        add_muse(&h);
+        add_muse(&h, MUSE_ID);
         muse_script(&h, MUSE_ID, "usage", &script);
         MUSE_ID
     } else {
@@ -1083,9 +1322,11 @@ async fn a_poll_by_command(provider: SubscriptionProvider, end: End, fate: Fate)
     }
     let home = home_of(&h, provider, id);
     let left = fate != Fate::Removed;
-    assert_eq!(home.join("late/file").exists(), left, "{case}");
-    assert_eq!(home.exists(), left, "{case}");
     ended(&pid).await;
+    if !left {
+        deleted(&h, provider, id).await;
+    }
+    assert_eq!(home.join("late/file").exists(), left, "{case}");
     if fate == Fate::Removed {
         // One that begins now has no home to run in, and makes none.
         assert!(poller.poll(&account, Some(&credential())).await.is_err());
@@ -1119,7 +1360,7 @@ async fn a_command_of_an_account_that_is_not_removed_keeps_its_home() {
 #[tokio::test]
 async fn a_poll_of_a_removed_account_makes_no_home() {
     let h = harness().await;
-    add_muse(&h);
+    add_muse(&h, MUSE_ID);
     update(&h, |c| {
         c.pollers.antigravity_status_command = Some(sh("exit 1".into()));
     });
@@ -1131,6 +1372,121 @@ async fn a_poll_of_a_removed_account_makes_no_home() {
         assert!(poller.poll(&account, Some(&credential())).await.is_err());
         assert!(!home_of(&h, provider, id).exists(), "{provider}");
     }
+}
+
+/// Work that comes too late to begin deletes nothing: the id may be a new
+/// account's by now, whose login has the home and is not stored yet.
+#[tokio::test]
+async fn work_turned_away_leaves_a_new_accounts_home_alone() {
+    let h = harness().await;
+    add_muse(&h, MUSE_ID);
+    update(&h, |c| {
+        c.pollers.antigravity_status_command = Some(sh("exit 1".into()));
+    });
+    for (provider, id) in [(MUSE, MUSE_ID), (AG, ID), (CC, "cc-1")] {
+        let account = account(&h, id);
+        Fate::Removed.befall(&h, provider, id).await;
+        let credential_file = home_of(&h, MUSE, id).join(".muse/credentials.json");
+        std::fs::create_dir_all(credential_file.parent().unwrap()).unwrap();
+        std::fs::write(&credential_file, "new").unwrap();
+        if provider != CC {
+            let poller = h.services.poller.poller(provider).unwrap();
+            assert!(poller.poll(&account, Some(&credential())).await.is_err());
+        }
+        assert!(h.services.harness.child(&account).await.is_err());
+        // Long enough for a delete in the background.
+        tokio::time::sleep(GRACE).await;
+        assert!(credential_file.exists(), "{provider}");
+    }
+}
+
+/// A sign-in manager whose `muse login` is `sh -c script`.
+fn muse_logins(h: &Harness, script: String) -> Arc<SigninManager> {
+    let settings = SigninSettings {
+        muse_login_args: vec!["-c".into(), script],
+        ..Default::default()
+    };
+    let s = &h.services;
+    Arc::new(SigninManager::new(
+        s.config.clone(),
+        s.db.clone(),
+        s.vault.clone(),
+        s.pool.clone(),
+        s.harness.data_dir(),
+        reqwest::Client::new(),
+        settings,
+        PollerRegistry::new(),
+    ))
+}
+
+const WORK_ID: &str = "muse-work";
+
+/// The old login of the account "work" is still held by its completion when
+/// the account is removed and one is added under the same name.
+#[tokio::test]
+async fn an_old_login_does_not_delete_the_home_of_a_new_account() {
+    let h = harness().await;
+    add_muse(&h, WORK_ID);
+    let (old, new) = (Signals::new(), Signals::new());
+    let script = format!(
+        "{URL} if mkdir '{}' 2>/dev/null; then {} exit 1; fi; {WRITES} {}",
+        old.at("first").display(),
+        old.held(),
+        new.says("wrote")
+    );
+    let logins = muse_logins(&h, script);
+    let flow = logins.start(MUSE, "", Some(WORK_ID)).await.unwrap();
+    old.seen("started").await;
+    let by = logins.clone();
+    let complete = tokio::spawn(async move { by.complete_signin(&flow.flow_id, "").await });
+    none_pending(&logins).await;
+    Fate::Removed.befall(&h, MUSE, WORK_ID).await;
+
+    let fresh = logins.start(MUSE, "Work", None).await.unwrap();
+    new.seen("wrote").await;
+    old.go();
+    let said = complete.await.unwrap().unwrap_err().to_string();
+    assert!(said.contains("was removed during its sign-in"), "{said}");
+    let done = logins.complete_signin(&fresh.flow_id, "").await.unwrap();
+    let id = done.account_id.as_str();
+    let file = home_of(&h, MUSE, id).join(".muse/credentials.json");
+    assert!(file.exists(), "the new account's home was deleted");
+    let s = &h.services;
+    let secret = s.db.account_credential_secret(&s.vault, id).unwrap();
+    assert!(secret.is_some(), "the new account has no credential");
+    assert_eq!(id, "muse-work-2");
+
+    // The old one is all over, so its id is free again.
+    logins.start(MUSE, "Work", None).await.unwrap();
+    assert!(home_of(&h, MUSE, WORK_ID).exists());
+}
+
+/// A new account added while the old one's removal still has its home to
+/// delete.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_id_is_taken_until_its_removal_is_through() {
+    let h = harness().await;
+    add_muse(&h, WORK_ID);
+    let logins = muse_logins(&h, format!("{URL} {WRITES} sleep 600"));
+    let (reached, removing) = mpsc::channel();
+    let (release, released) = mpsc::channel::<()>();
+    let released = Mutex::new(released);
+    OnceTheRowIsGone::watch(&h, WORK_ID, move || {
+        reached.send(()).unwrap();
+        let _ = released.lock().recv();
+    });
+    let control = h.services.control.clone();
+    let removal =
+        tokio::spawn(async move { control.account_remove(json!({"account_id": WORK_ID})).await });
+    tokio::task::spawn_blocking(move || removing.recv().unwrap())
+        .await
+        .unwrap();
+    assert!(h.services.db.get_account(WORK_ID).unwrap().is_none());
+    logins.start(MUSE, "Work", None).await.unwrap();
+    release.send(()).unwrap();
+    removal.await.unwrap().unwrap();
+    assert!(home_of(&h, MUSE, "muse-work-2").exists());
+    assert!(!home_of(&h, MUSE, WORK_ID).exists());
 }
 
 // ------------------------------------------------------------ Muse's own login
@@ -1151,6 +1507,16 @@ async fn start_login(h: &Harness, body: Value) -> String {
     v["flow_id"].as_str().unwrap().to_string()
 }
 
+/// Waits until no sign-in waits to be completed: one that is being completed
+/// is not among them.
+async fn none_pending(signin: &SigninManager) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while signin.pending().await > 0 {
+        assert!(std::time::Instant::now() < deadline, "never completed");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
 fn again() -> Value {
     json!({"provider": "muse", "account_id": MUSE_ID})
 }
@@ -1165,7 +1531,7 @@ fn assert_removed_during(answer: (u16, String), id: &str) {
 #[tokio::test]
 async fn a_removal_ends_the_login_that_waits_for_it() {
     let h = harness().await;
-    add_muse(&h);
+    add_muse(&h, MUSE_ID);
     let signals = Signals::new();
     let ends = format!("trap 'mkdir -p \"$HOME/late\"; exit 0' TERM; {URL}");
     let script = format!("{ends} {}", signals.held());
@@ -1186,7 +1552,7 @@ async fn a_removal_ends_the_login_that_waits_for_it() {
 async fn a_login_still_starting_ends_with_its_account() {
     for prints in [true, false] {
         let h = harness().await;
-        add_muse(&h);
+        add_muse(&h, MUSE_ID);
         let signals = Signals::new();
         let url = if prints { URL } else { "exit 0;" };
         let script = format!("{} {WRITES} {url} exec sleep 600", signals.held());
@@ -1210,7 +1576,7 @@ async fn a_login_held_by_its_completion_ends_with_its_account() {
         ("exec sleep 600", true),
     ] {
         let h = harness().await;
-        add_muse(&h);
+        add_muse(&h, MUSE_ID);
         let signals = Signals::new();
         let script = format!(
             "{URL} {} {WRITES} {} {then}",
@@ -1222,11 +1588,7 @@ async fn a_login_held_by_its_completion_ends_with_its_account() {
         let pid = signals.seen("started").await;
         let complete = signin(h.app.clone(), "complete", json!({"flow_id": flow}));
         let complete = tokio::spawn(complete);
-        let deadline = std::time::Instant::now() + Duration::from_secs(60);
-        while h.services.signin.pending().await > 0 {
-            assert!(std::time::Instant::now() < deadline, "never completed");
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        none_pending(&h.services.signin).await;
         Fate::Removed.befall(&h, MUSE, MUSE_ID).await;
         signals.go();
         signals.seen("wrote").await;
@@ -1249,7 +1611,7 @@ async fn a_login_held_by_its_completion_ends_with_its_account() {
 #[tokio::test]
 async fn a_new_accounts_login_is_not_touched() {
     let h = harness().await;
-    add_muse(&h);
+    add_muse(&h, MUSE_ID);
     let signals = Signals::new();
     let script = format!("{URL} {} {WRITES}", signals.held());
     muse_script(&h, "muse-new", "login", &script);

@@ -335,13 +335,18 @@ impl ControlPlane {
 
     /// Stop what runs in the account's isolated home (its harness, a device
     /// login), then delete it, never in the middle of another write to it
-    /// (which would bring it back). The account must have left the config and
-    /// storage: until then its home is kept.
-    pub(crate) async fn remove_account_home(&self, id: &str) {
-        // Deletes the home as it is dropped, even if the caller goes away.
-        let _work = HomeWork::new(&self.config, &self.db, &self.data_dir, id);
-        self.signin.end_logins_of(id).await;
-        self.harness.stop(id).await;
+    /// (which would bring it back). All of it happens even if the caller goes
+    /// away. The account must have left the config and storage: until then its
+    /// home is kept.
+    pub(crate) async fn remove_account_home(&self, id: &str, work: HomeWork) {
+        let (signin, harness) = (self.signin.clone(), self.harness.clone());
+        let account = id.to_string();
+        let removed = work.after(async move {
+            futures::join!(signin.end_logins_of(&account), harness.stop(&account));
+        });
+        if let Err(e) = removed.await {
+            tracing::warn!(account = %id, error = %e, "the removal of the account's home stopped early");
+        }
     }
 }
 

@@ -6,6 +6,7 @@ use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
+use pill_router_acp::HomeWork;
 use pill_router_core::catalog::{DiscoveredSourceKind, RouteSource};
 use pill_router_core::config::{
     AccountConfig, ApiProviderConfig, ApiProviderDiscoveryConfig, BreakerConfig, ParamTransforms,
@@ -489,6 +490,9 @@ impl ControlPlane {
         if !in_config && !in_db {
             return Err(ControlError::NotFound(format!("account `{id}`")));
         }
+        // Before the account leaves the config: its id is not given to a new
+        // account until its home is gone.
+        let home = HomeWork::new(&self.config, &self.db, &self.data_dir, &id);
         let mut existed = false;
         self.config.update(|c| {
             let before = c.accounts.len();
@@ -539,14 +543,25 @@ impl ControlPlane {
             .clear_prefix(&format!("{}:", account_key(&id)));
         // Again in the monitor's own turn: a pass or a probe that saw the
         // account may have written after the row went.
-        self.health.forget(&id)?;
+        let health = self.health.forget(&id);
         // What it discovered goes too: an account re-added under this id
         // must not inherit discoveries it never made.
-        self.router
-            .catalog()
-            .forget_source(&self.db, DiscoveredSourceKind::Subscription, &id)?;
+        let models =
+            self.router
+                .catalog()
+                .forget_source(&self.db, DiscoveredSourceKind::Subscription, &id);
         self.plan_cache.invalidate();
-        self.remove_account_home(&id).await;
+        // Whatever failed above: a second removal finds no account, so the
+        // harness and the credential in the home would stay for good.
+        self.remove_account_home(&id, home).await;
+        if let Err(e) = &health {
+            tracing::warn!(account = %id, error = %e, "could not delete the removed account's health");
+        }
+        if let Err(e) = &models {
+            tracing::warn!(account = %id, error = %e, "could not delete the removed account's discovered models");
+        }
+        health?;
+        models?;
         Ok(json!({"removed": id, "was_configured": existed, "vault_entry_wiped": wiped}))
     }
 

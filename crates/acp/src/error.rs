@@ -52,8 +52,10 @@ pub enum AcpError {
     Config(String),
     #[error("sign-in error: {0}")]
     Signin(String),
-    /// The account left the config while this worked on it: nothing was
-    /// recorded for it, and it is no reason to flag or lock anything.
+    /// The account left the config while this worked on it. Not a sign-in
+    /// problem of the account. The router still treats a harness start that
+    /// ends with it like any other failed start: an error row, and through the
+    /// proxy a short lock.
     #[error("{}account `{account_id}` was removed during its {during}", .during.prefix())]
     AccountRemoved {
         account_id: String,

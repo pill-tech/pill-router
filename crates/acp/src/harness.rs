@@ -19,7 +19,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
@@ -1958,6 +1958,10 @@ pub struct HarnessManager {
     /// Harnesses evicted from `children` that still serve open sessions;
     /// each ends once its last session does (see [`HarnessManager::after_session_end`]).
     draining: Mutex<Vec<(String, Arc<AcpChild>)>>,
+    /// Harnesses that left both lists to be ended, for
+    /// [`HarnessManager::shutdown`] alone. One gets here before it leaves the
+    /// others, or under their lock.
+    ending: Mutex<Vec<Weak<AcpChild>>>,
     /// Per-account spawn/initialize lock: one slow harness never blocks others.
     init_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Where each account's harness `promptCapabilities` are recorded once
@@ -1990,6 +1994,7 @@ impl HarnessManager {
             http,
             children: Mutex::new(HashMap::new()),
             draining: Mutex::new(Vec::new()),
+            ending: Mutex::new(Vec::new()),
             init_locks: Mutex::new(HashMap::new()),
             prompt_caps: None,
             shutdown: ShutdownFlag::new(),
@@ -2040,10 +2045,15 @@ impl HarnessManager {
     /// An account that has left the config gets no home
     /// ([`AcpError::AccountRemoved`]).
     pub fn prepare_home(&self, account: &AccountConfig) -> AcpResult<PathBuf> {
+        self.enter_home(account).map(|(_, home)| home)
+    }
+
+    /// [`HarnessManager::prepare_home`] for a process that is to run there.
+    fn enter_home(&self, account: &AccountConfig) -> AcpResult<(HomeWork, PathBuf)> {
         let home = self.home(account.provider, &account.id);
         // The live `[signin]` config + environment name the OAuth client.
         let settings = SigninSettings::from_config_and_env(&self.config.current().signin);
-        unless_removed(&self.config, &account.id, |_| {
+        let prepare = || {
             create_private_dir(&home)?;
             match account.provider {
                 SubscriptionProvider::ClaudeCode => write_claude_settings(&home, &self.data_dir)?,
@@ -2063,14 +2073,35 @@ impl HarnessManager {
                 settings.endpoints(account.provider),
             )?;
             AcpResult::Ok(())
+        };
+        let (work, prepared) = unless_removed(&self.config, &account.id, |_| {
+            (self.home_work(&account.id), prepare())
         })
-        .ok_or_else(|| AcpError::removed(&account.id, AccountWork::HarnessStart))??;
-        Ok(home)
+        .ok_or_else(|| AcpError::removed(&account.id, AccountWork::HarnessStart))?;
+        prepared?;
+        Ok((work, home))
     }
 
     /// Held while a process of the account may write into its home.
     fn home_work(&self, account_id: &str) -> HomeWork {
         HomeWork::new(&self.config, &self.db, &self.data_dir, account_id)
+    }
+
+    /// End `child`, which [`HarnessManager::stop`] does not find (any more),
+    /// then see to its home. Both happen even if the caller goes away, whoever
+    /// else still holds the harness.
+    fn end(&self, child: Arc<AcpChild>, work: HomeWork) -> tokio::task::JoinHandle<()> {
+        note_ending(&mut self.ending.lock(), &child);
+        work.after(async move { child.terminate().await })
+    }
+
+    /// [`HarnessManager::end`] for a harness that was just retired (it takes no
+    /// request any more), out of whichever list it is in.
+    async fn retire(&self, account_id: &str, child: &Arc<AcpChild>) {
+        let ended = self.end(child.clone(), self.home_work(account_id));
+        self.forget(account_id, child);
+        self.draining.lock().retain(|(_, c)| !Arc::ptr_eq(c, child));
+        let _ = ended.await;
     }
 
     /// See [`renew_expiring_antigravity_token`].
@@ -2193,14 +2224,12 @@ impl HarnessManager {
     async fn start_child(&self, account: &AccountConfig) -> AcpResult<Arc<AcpChild>> {
         let lock = self.init_lock(&account.id);
         let _guard = lock.lock().await;
-        let _work = self.home_work(&account.id);
         self.refuse_if_shutting_down()?;
         if let Some(c) = self.live(&account.id) {
             if !c.token_expiring() || !c.try_retire() {
                 return Ok(c);
             }
-            self.forget(&account.id, &c);
-            c.terminate().await;
+            self.retire(&account.id, &c).await;
             tracing::info!(account = %account.id, "retired an idle Antigravity harness for its access token");
         }
         // Taken before the renewal check: the harness's token is judged
@@ -2209,15 +2238,16 @@ impl HarnessManager {
         if account.provider == SubscriptionProvider::Antigravity {
             self.renew_expiring_antigravity_token(account).await?;
         }
-        let home = self.prepare_home(account)?;
+        let (work, home) = self.enter_home(account)?;
         let bin = self.config.current().harness.binary_for(account.provider);
-        let child = Arc::new(AcpChild::spawn(
-            &account.id,
-            account.provider,
-            &home,
-            &bin.path,
-            &bin.args,
-        )?);
+        let spawned = AcpChild::spawn(&account.id, account.provider, &home, &bin.path, &bin.args);
+        let child = match spawned {
+            Ok(child) => Arc::new(child),
+            Err(e) => {
+                work.finish().await;
+                return Err(e);
+            }
+        };
         child.watch_shutdown(self.shutdown.clone());
         if account.provider == SubscriptionProvider::Antigravity {
             child.watch_token(
@@ -2227,7 +2257,7 @@ impl HarnessManager {
         }
         if let Err(e) = child.initialize().await {
             // A failed cold start leaves no process (or helper) behind.
-            child.terminate().await;
+            let _ = self.end(child, work).await;
             return Err(e);
         }
         // Checked under the `children` lock, which `shutdown` takes after it
@@ -2249,11 +2279,12 @@ impl HarnessManager {
             (down, removed)
         };
         if shutting_down {
-            child.terminate_for_shutdown().await;
+            child.shared.fail_all(HARNESS_SHUTDOWN_MSG);
+            let _ = self.end(child, work).await;
             return Err(AcpError::Harness(HARNESS_SHUTDOWN_MSG.into()));
         }
         if removed {
-            child.terminate().await;
+            let _ = self.end(child, work).await;
             return Err(AcpError::removed(&account.id, AccountWork::HarnessStart));
         }
         Ok(child)
@@ -2319,11 +2350,7 @@ impl HarnessManager {
         if !child.try_retire_when_unused() {
             return false;
         }
-        // Out of `stop`'s sight from here on, and may write as it ends.
-        let _work = self.home_work(account_id);
-        self.forget(account_id, child);
-        self.draining.lock().retain(|(_, c)| !Arc::ptr_eq(c, child));
-        child.terminate().await;
+        self.retire(account_id, child).await;
         tracing::info!(account = %account_id, reason = why, "recycled a harness");
         true
     }
@@ -2465,10 +2492,7 @@ impl HarnessManager {
         if !child.try_retire() {
             return false;
         }
-        // Out of `stop`'s sight from here on, and may write as it ends.
-        let _work = self.home_work(account_id);
-        self.forget(account_id, child);
-        child.terminate().await;
+        self.retire(account_id, child).await;
         tracing::info!(account = %account_id, "retired an idle harness");
         true
     }
@@ -2521,10 +2545,15 @@ impl HarnessManager {
             if let Some(board) = &self.prompt_caps {
                 board.remove(account_id);
             }
-            children.remove(account_id).into_iter().collect()
+            let found = children.remove(account_id);
+            if let Some(c) = &found {
+                note_ending(&mut self.ending.lock(), c);
+            }
+            found.into_iter().collect()
         };
         self.draining.lock().retain(|(id, c)| {
             if id == account_id {
+                note_ending(&mut self.ending.lock(), c);
                 children.push(c.clone());
                 false
             } else {
@@ -2534,7 +2563,8 @@ impl HarnessManager {
         futures::future::join_all(children.iter().map(|c| c.terminate())).await;
     }
 
-    /// Stop every harness process (cached and draining), and everything they
+    /// Stop every harness process (cached, draining or already being ended,
+    /// which this then waits for), and everything they
     /// started, for the router's shutdown: the shutdown mark is set first, so
     /// the requests this cuts are known as the router's own doing (see
     /// [`ShutdownFlag`]), no harness starts after it, and the pending calls
@@ -2544,8 +2574,15 @@ impl HarnessManager {
         let mut children: Vec<Arc<AcpChild>> =
             self.children.lock().drain().map(|(_, c)| c).collect();
         children.extend(self.draining.lock().drain(..).map(|(_, c)| c));
+        children.extend(self.ending.lock().iter().filter_map(Weak::upgrade));
         futures::future::join_all(children.iter().map(|c| c.terminate_for_shutdown())).await;
     }
+}
+
+/// Add `child` to [`HarnessManager`]'s `ending`, and drop who is gone.
+fn note_ending(ending: &mut Vec<Weak<AcpChild>>, child: &Arc<AcpChild>) {
+    ending.retain(|c| c.strong_count() > 0);
+    ending.push(Arc::downgrade(child));
 }
 
 /// Whether a harness started with an access token expiring at `expires_at`
