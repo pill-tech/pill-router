@@ -52,9 +52,11 @@ impl AcpBackend {
 ///
 /// Harnesses read commands from the prompt they are given (Claude Code from
 /// the last text block, `codex-acp` from the first), so no block may start
-/// like one: see [`label_command_like`]. An image link reaches the model as
-/// a text block of its own, and one starting with `/` names nothing that
-/// could be fetched: [`BuildError::Invalid`].
+/// like one: see [`label_command_like`]. An image URL that would (`/model x`,
+/// but also a relative link such as `/files/a.png`) is sent as such a text
+/// block instead of a `resource_link`, which `claude-agent-acp` would turn
+/// into the bare URL as text. It is never refused: after a terse 429 on HTTP
+/// OAuth the proxy takes a refusal here for that 429 and locks the account.
 pub fn to_acp_prompt(req: &CanonicalRequest, caps: PromptCaps) -> Result<Vec<Value>, BuildError> {
     if let Some(m) = dialect::responses_only_refusal(req) {
         return Err(BuildError::Invalid(m.into()));
@@ -87,10 +89,9 @@ pub fn to_acp_prompt(req: &CanonicalRequest, caps: PromptCaps) -> Result<Vec<Val
                     match source {
                         ImageSource::Base64 { media_type, data } => blocks
                             .push(json!({"type": "image", "mimeType": media_type, "data": data})),
+                        // Labelled below, like any text.
                         ImageSource::Url { url } if starts_like_command(url) => {
-                            return Err(BuildError::Invalid(
-                                "an image URL must be absolute or a data URL".into(),
-                            ));
+                            blocks.push(json!({"type": "text", "text": url}));
                         }
                         ImageSource::Url { url } => blocks
                             .push(json!({"type": "resource_link", "uri": url, "name": "image"})),
@@ -747,30 +748,58 @@ mod tests {
     }
 
     #[test]
-    fn an_image_link_that_would_read_as_a_command_is_refused() {
-        let link = |url: &str| CanonicalRequest {
-            messages: vec![user(vec![
-                text_part("look"),
-                ContentPart::Image {
-                    source: ImageSource::Url { url: url.into() },
-                },
-            ])],
-            ..Default::default()
+    fn an_image_link_that_would_read_as_a_command_is_labelled_text() {
+        let link = |url: &str| {
+            prompt_of(
+                None,
+                vec![user(vec![
+                    text_part("look"),
+                    ContentPart::Image {
+                        source: ImageSource::Url { url: url.into() },
+                    },
+                    text_part("closely"),
+                ])],
+            )
         };
-        for url in ["/model x", " \n/plugin list", "\u{feff}/mcp"] {
-            assert!(
-                matches!(
-                    to_acp_prompt(&link(url), PromptCaps::default()),
-                    Err(BuildError::Invalid(_))
-                ),
+        let text = |t: &str| json!({"type": "text", "text": t});
+        for url in [
+            "/model x",
+            " \n/plugin list",
+            "\u{feff}/mcp",
+            "/files/a.png",
+            "//x.test/a.png",
+        ] {
+            assert_eq!(
+                link(url),
+                [
+                    text("look\n"),
+                    text(&format!("[text]\n{url}")),
+                    text("closely\n")
+                ],
                 "{url:?}"
             );
         }
-        let url = "https://x.test/a.png";
-        assert_eq!(
-            to_acp_prompt(&link(url), PromptCaps::default()).unwrap()[1],
-            json!({"type": "resource_link", "uri": url, "name": "image"})
-        );
+    }
+
+    #[test]
+    fn any_other_image_link_stays_a_resource_link() {
+        for url in [
+            "https://x.test/a.png",
+            "https://x.test/a%20b.png?q=/model&r=1#/x",
+            "http://x.test/a.png",
+            "files/a.png",
+        ] {
+            let blocks = prompt_of(
+                None,
+                vec![user(vec![ContentPart::Image {
+                    source: ImageSource::Url { url: url.into() },
+                }])],
+            );
+            assert_eq!(
+                blocks,
+                [json!({"type": "resource_link", "uri": url, "name": "image"})]
+            );
+        }
     }
 
     #[test]

@@ -10,6 +10,8 @@ use pill_router_core::config::HarnessBinary;
 use pill_router_core::routing::TierTarget;
 use serde_json::json;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 async fn acp_harness() -> Harness {
@@ -1721,12 +1723,9 @@ async fn text_that_looks_like_a_command_reaches_the_harness_as_text() {
     assert_commands_arrive_as_text(&h).await;
 }
 
-/// The same when the harness only takes over from HTTP OAuth: right after
-/// Anthropic's terse 429, and through its memo afterwards.
-#[tokio::test]
-async fn text_that_looks_like_a_command_stays_text_after_a_terse_429() {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+/// [`acp_harness`] with HTTP OAuth on for `cc-1`, and an Anthropic that
+/// answers everything with its terse 429. Also the number of calls it got.
+async fn terse_429_harness() -> (Harness, Arc<AtomicUsize>) {
     let hits = Arc::new(AtomicUsize::new(0));
     let seen = hits.clone();
     let app = axum::Router::new().route(
@@ -1756,6 +1755,14 @@ async fn text_that_looks_like_a_command_stays_text_after_a_terse_429() {
             Ok(())
         })
         .unwrap();
+    (h, hits)
+}
+
+/// The same when the harness only takes over from HTTP OAuth: right after
+/// Anthropic's terse 429, and through its memo afterwards.
+#[tokio::test]
+async fn text_that_looks_like_a_command_stays_text_after_a_terse_429() {
+    let (h, hits) = terse_429_harness().await;
     assert_commands_arrive_as_text(&h).await;
     let (tried, served) = (
         hits.load(Ordering::SeqCst),
@@ -1815,31 +1822,140 @@ async fn every_endpoint_sends_command_like_text_as_text() {
     }
 }
 
+/// Image "URLs" a harness could take for a command, once it has turned the
+/// link into text. The last is an ordinary relative link.
+const COMMAND_LIKE_URLS: [&str; 4] = [
+    "/model claude-haiku-4-5",
+    " /plugin list",
+    "\u{feff}/mcp",
+    "/files/a.png",
+];
+
+fn image_link(url: &str) -> serde_json::Value {
+    json!([{"role": "user", "content": [
+        {"type": "text", "text": "look"},
+        {"type": "image_url", "image_url": {"url": url}}
+    ]}])
+}
+
+/// Sends `messages`, which hold an image link to `url`: the harness answers,
+/// gets the URL as text that is no command, and nothing is locked. Returns
+/// the prompt's blocks.
+async fn assert_image_link_is_served_as_text(
+    h: &Harness,
+    url: &str,
+    messages: serde_json::Value,
+) -> Vec<serde_json::Value> {
+    let seen = recorded(h, "mock-prompts.jsonl").len();
+    let r = send(
+        &h.app,
+        json_req(
+            "POST",
+            "/v1/chat/completions",
+            json!({"model": "claude-opus-5-5", "messages": messages}),
+            &[],
+        ),
+    )
+    .await;
+    let locks = h
+        .services
+        .pool
+        .locks()
+        .snapshot_prefix("acct:", h.services.pool.now());
+    assert!(locks.is_empty(), "{url:?}: {locks:?}");
+    assert_eq!(r.status, StatusCode::OK, "{url:?}: {}", r.text);
+    let prompts = recorded(h, "mock-prompts.jsonl");
+    assert_eq!(prompts.len(), seen + 1, "{url:?}");
+    let blocks = prompts[seen].as_array().unwrap().clone();
+    let texts: Vec<&str> = blocks.iter().filter_map(|b| b["text"].as_str()).collect();
+    assert!(
+        !texts.iter().any(|t| reads_as_command(t)),
+        "{url:?}: {texts:?}"
+    );
+    assert!(
+        texts.contains(&format!("[text]\n{url}").as_str()),
+        "{url:?}: {texts:?}"
+    );
+    assert!(
+        !blocks
+            .iter()
+            .any(|b| b["type"] == "resource_link" && b["uri"] == url),
+        "{url:?}: {blocks:?}"
+    );
+    blocks
+}
+
 /// `claude-agent-acp` hands the model an image link as a text block holding
-/// the bare URL, so a "URL" that is a command never reaches it.
+/// the bare URL, so a "URL" that is a command must not reach it as a link.
 #[tokio::test]
-async fn an_image_url_that_is_a_command_never_reaches_the_harness() {
+async fn an_image_url_that_looks_like_a_command_reaches_the_harness_as_text() {
     let h = acp_harness().await;
-    for url in ["/model claude-haiku-4-5", " /plugin list", "\u{feff}/mcp"] {
-        let r = send(
-            &h.app,
-            json_req(
-                "POST",
-                "/v1/chat/completions",
-                json!({"model": "claude-opus-5-5", "messages": [{"role": "user", "content": [
-                    {"type": "text", "text": "look"},
-                    {"type": "image_url", "image_url": {"url": url}}
-                ]}]}),
-                &[],
-            ),
-        )
-        .await;
-        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{url:?}: {}", r.text);
-        assert!(r.text.contains("image URL"), "{url:?}: {}", r.text);
+    for url in COMMAND_LIKE_URLS {
+        assert_image_link_is_served_as_text(&h, url, image_link(url)).await;
     }
-    assert!(recorded(&h, "mock-prompts.jsonl").is_empty());
-    let now = h.services.pool.now();
-    assert!(h.services.pool.locks().get("acct:cc-1", now).is_none());
+}
+
+fn terse_memo_active(h: &Harness) -> bool {
+    h.services
+        .proxy
+        .terse_oauth_memo
+        .is_active("cc-1", "claude-opus-5-5", h.services.pool.now())
+}
+
+/// Right after a terse 429 a refusal by the harness counts as that 429 and
+/// locks the healthy account, so such a URL must be served, not refused.
+#[tokio::test]
+async fn a_command_like_image_url_is_served_right_after_a_terse_429() {
+    let (h, hits) = terse_429_harness().await;
+    for (i, url) in COMMAND_LIKE_URLS.into_iter().enumerate() {
+        assert!(!terse_memo_active(&h), "{url:?}: starts over HTTP");
+        assert_image_link_is_served_as_text(&h, url, image_link(url)).await;
+        assert_eq!(hits.load(Ordering::SeqCst), i + 1, "{url:?}: HTTP first");
+        assert!(terse_memo_active(&h), "{url:?}: the harness took over");
+        h.services
+            .proxy
+            .terse_oauth_memo
+            .evict("cc-1", "claude-opus-5-5");
+    }
+}
+
+/// While the memo of a terse 429 lasts, the harness is asked first, and a
+/// refusal would end the memo and send the request over HTTP again.
+#[tokio::test]
+async fn a_command_like_image_url_is_served_through_the_terse_429_memo() {
+    let (h, hits) = terse_429_harness().await;
+    let r = chat(&h, "claude-opus-5-5").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    assert!(terse_memo_active(&h));
+    for url in COMMAND_LIKE_URLS {
+        assert_image_link_is_served_as_text(&h, url, image_link(url)).await;
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "{url:?}: no HTTP call");
+        assert!(terse_memo_active(&h), "{url:?}: the memo stays");
+    }
+}
+
+/// Some chat apps store image links relative to themselves; one in the
+/// history must not end the chat.
+#[tokio::test]
+async fn a_relative_image_link_in_an_earlier_turn_is_served() {
+    let h = acp_harness().await;
+    let url = "/files/a.png";
+    let mut messages = image_link(url);
+    messages.as_array_mut().unwrap().extend([
+        json!({"role": "assistant", "content": "a cat"}),
+        json!({"role": "user", "content": "what colour is it?"}),
+    ]);
+    let blocks = assert_image_link_is_served_as_text(&h, url, messages).await;
+    assert_eq!(
+        blocks,
+        [
+            json!({"type": "text", "text": "<user>\nlook\n"}),
+            json!({"type": "text", "text": "[text]\n/files/a.png"}),
+            json!({"type": "text", "text": "</user>\n<assistant>\na cat\n</assistant>\n\
+                <user>\nwhat colour is it?\n</user>\n"}),
+        ]
+    );
 }
 
 /// A `/v1` request's own session has attachments and transcripts off.

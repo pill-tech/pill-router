@@ -322,14 +322,28 @@ async fn a_command_reaches_the_model_as_text_and_changes_nothing() {
 
 #[tokio::test]
 #[ignore = "needs the real claude-agent-acp"]
-async fn a_command_as_an_image_url_never_reaches_the_harness() {
+async fn a_command_as_an_image_url_reaches_the_model_as_text() {
     let r = real().await;
-    let (resp, reqs) = r
-        .ask(json!([text("look"), {"type": "image_url",
-            "image_url": {"url": "/model claude-haiku-4-5"}}]))
-        .await;
-    assert_eq!(resp.status, StatusCode::BAD_REQUEST, "{}", resp.text);
-    assert!(reqs.is_empty(), "{reqs:?}");
+    // The model of each request that holds `t`.
+    let models = |reqs: &[Value], t: &str| -> Vec<Value> {
+        reqs.iter()
+            .filter(|q| holds(std::slice::from_ref(*q), t))
+            .map(|q| q["model"].clone())
+            .collect()
+    };
+    let before = models(&r.answered(json!("plain question")).await, "plain question");
+    assert!(!before.is_empty());
+    for url in ["/model claude-haiku-4-5", "/mcp", "/files/a.png"] {
+        // Answered by the model, so no command took the prompt's place.
+        let reqs = r
+            .answered(json!([text("look"),
+                {"type": "image_url", "image_url": {"url": url}}]))
+            .await;
+        let used = models(&reqs, &format!("[text]\n{url}"));
+        assert_eq!(used, before, "{url}: the URL arrives, on the same model");
+    }
+    let after = models(&r.answered(json!("plain question")).await, "plain question");
+    assert_eq!(after, before, "no model switch is left behind");
 }
 
 #[tokio::test]

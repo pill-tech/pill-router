@@ -119,7 +119,7 @@ Antigravity and Muse cannot be configured for raw HTTP OAuth execution. This is 
 
 ### Headless harness sessions
 A `/v1/*` request a harness serves, and every account check, runs in its own harness session: opened, sent one prompt, closed.
-- **Prompt text:** the request is flattened into ACP content blocks. A text block whose first visible character is `/` (whitespace, control and format characters such as U+FEFF skipped) gains a `[text]` line in front, inside the same block, so no harness reads it as a command. Every other block is sent as built. An image URL that starts the same way is a `400` on this path.
+- **Prompt text:** the request is flattened into ACP content blocks. A text block whose first visible character is `/` (whitespace, control and format characters such as U+FEFF skipped) gains a `[text]` line in front, inside the same block, so no harness reads it as a command. Every other block is sent as built. An image URL that starts the same way (a relative link such as `/files/a.png` included) is sent as a text block with that label, not as a `resource_link`; it is never refused.
 - **Claude Code options:** `session/new` carries `_meta.claudeCode.options` = `{"persistSession": false, "env": {"CLAUDE_CODE_DISABLE_ATTACHMENTS": "1"}}`. An `@/path` stays text, no transcript is written, and some context Claude Code adds by itself (planning-mode instructions, on some versions the environment block) is left out. Images and PDFs in the request still arrive.
 - **Unchanged:** native `/acp` sessions, the other providers' `session/new`, and the harness's own tools, which can still read host files (`SECURITY.md`).
 
