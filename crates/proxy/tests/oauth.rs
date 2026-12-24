@@ -23,7 +23,7 @@ use pill_router_proxy::oauth::{
 };
 use pill_router_proxy::{
     CanonicalRequest, CanonicalStream, ExecContext, ExecError, StreamEvent, SubscriptionBackend,
-    Usage,
+    Transport, Usage,
 };
 use serde_json::json;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1289,7 +1289,11 @@ struct AcpBackend {
     calls: Arc<Mutex<Vec<String>>>,
     /// The router's shutdown marks, for [`AcpReply::DiesWhileStopping`].
     shutdown: Arc<std::sync::OnceLock<pill_router_core::shutdown::ShutdownFlag>>,
+    /// Runs on every call.
+    on_call: Arc<Mutex<Option<OnCall>>>,
 }
+
+type OnCall = Box<dyn Fn() + Send>;
 
 impl AcpBackend {
     fn new(reply: AcpReply) -> Self {
@@ -1297,6 +1301,7 @@ impl AcpBackend {
             reply: Arc::new(Mutex::new(reply)),
             calls: Arc::default(),
             shutdown: Arc::default(),
+            on_call: Arc::default(),
         }
     }
 
@@ -1319,6 +1324,9 @@ impl SubscriptionBackend for AcpBackend {
     ) -> Result<CanonicalStream, ExecError> {
         assert_eq!(req.model, "claude-haiku-5-5");
         self.calls.lock().unwrap().push(account.id.clone());
+        if let Some(f) = &*self.on_call.lock().unwrap() {
+            f();
+        }
         let reply = *self.reply.lock().unwrap();
         match reply {
             AcpReply::RateLimitedAfterTextOn(id) if account.id == id => {
@@ -1565,6 +1573,44 @@ async fn the_terse_429_fallback_names_its_caller_and_moves_to_the_harness() {
         warned[0]
     );
     assert!(!warned[0].contains("ua-sentinel"), "{}", warned[0]);
+}
+
+/// A harness that declines hands the account back to HTTP OAuth: the running
+/// request's entry says so, after the terse-429 fallback (the 429 then ends
+/// the attempt) and after the memo sent it to the harness first (HTTP OAuth
+/// is tried next).
+#[tokio::test]
+async fn a_harness_decline_moves_the_entry_back_to_http() {
+    for memo in [false, true] {
+        for decline in [AcpReply::Unsupported, AcpReply::ClientError] {
+            let (anthropic, oauth_rec) = anthropic_terse_429_mock(Vec::new()).await;
+            let backend = AcpBackend::new(decline);
+            let h = claude_oauth_harness(&anthropic, false, None, Some(backend.clone()));
+            if memo {
+                let now = h.router.now();
+                h.state
+                    .terse_oauth_memo
+                    .record("cc", "claude-haiku-5-5", now);
+            }
+            // Taken while the harness has the request; it outlives it.
+            let entry = Arc::new(Mutex::new(None));
+            *backend.on_call.lock().unwrap() = Some({
+                let (entry, inflight) = (entry.clone(), h.state.inflight.clone());
+                Box::new(move || {
+                    let running = inflight.running();
+                    assert_eq!(running.len(), 1);
+                    *entry.lock().unwrap() = Some((running[0].target(), running[0].clone()));
+                })
+            });
+            let (status, _, _) = h.post("/v1/messages", haiku_request(false)).await;
+            assert_eq!(status, 503, "memo: {memo}");
+            assert_eq!((oauth_rec.count(), backend.calls().len()), (1, 1));
+            let (during, entry) = entry.lock().unwrap().take().expect("the harness was asked");
+            let on = |t| Some(("acct:cc".to_string(), t));
+            assert_eq!(during, on(Transport::Harness), "memo: {memo}");
+            assert_eq!(entry.target(), on(Transport::Http), "memo: {memo}");
+        }
+    }
 }
 
 #[tokio::test]

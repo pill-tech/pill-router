@@ -907,12 +907,43 @@ mod tests {
         }
         other.execute_batch("COMMIT").unwrap();
         assert!(db.recent_errors(10).unwrap().is_empty());
-        let wait: i64 = db
-            .with(|c| c.query_row("PRAGMA busy_timeout", [], |r| r.get(0)))
-            .unwrap();
-        assert_eq!(wait, BUSY_TIMEOUT.as_millis() as i64);
+        let usual_wait = || {
+            let wait: i64 = db
+                .with(|c| c.query_row("PRAGMA busy_timeout", [], |r| r.get(0)))
+                .unwrap();
+            assert_eq!(wait, BUSY_TIMEOUT.as_millis() as i64);
+        };
+        usual_wait();
         // A free database takes them even with no time to wait.
         db.record_errors_by(&events, Instant::now()).unwrap();
+        usual_wait();
+        assert_eq!(db.recent_errors(10).unwrap().len(), 2);
+
+        // This process's own connection in use past the deadline.
+        let (held, is_held) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let holder = db.clone();
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                holder
+                    .with(|_| {
+                        held.send(()).unwrap();
+                        // Bounded, so a wait past the deadline fails the test
+                        // instead of hanging it.
+                        let _ = released.recv_timeout(Duration::from_secs(10));
+                        Ok(())
+                    })
+                    .unwrap();
+            });
+            is_held.recv().unwrap();
+            let budget = Duration::from_millis(200);
+            let began = Instant::now();
+            let err = db.record_errors_by(&events, began + budget).unwrap_err();
+            let took = began.elapsed();
+            release.send(()).unwrap();
+            assert!(err.to_string().contains("stayed in use"), "{err}");
+            assert!(took >= budget && took < Duration::from_secs(3), "{took:?}");
+        });
         assert_eq!(db.recent_errors(10).unwrap().len(), 2);
     }
 

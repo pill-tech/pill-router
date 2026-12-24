@@ -1721,6 +1721,30 @@ async fn g_a_file_streams_through_a_fresh_link_without_credentials() {
     assert_eq!(up.renders(), 1);
 }
 
+/// A file still being downloaded is a request in flight, to its last byte.
+#[tokio::test]
+async fn g_a_file_being_downloaded_is_in_flight() {
+    let (up, h) = setup("").await;
+    let path = file_path(&call(&h, "generate_audio", clip()).await);
+    assert_eq!(h.state.inflight.count(), 0);
+    let (head, tail) = WAV.split_at(5);
+    *up.chunks.lock().unwrap() = Some(vec![head.to_vec(), tail.to_vec()]);
+    let req = Request::get(&path).body(Body::empty()).unwrap();
+    let resp = h.app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), 200);
+    let mut body = resp.into_body().into_data_stream();
+    body.next().await.expect("a first chunk").unwrap();
+    let running = h.state.inflight.running();
+    assert_eq!(running.len(), 1);
+    let on = Some(("acct:a".to_string(), pill_router_proxy::Transport::Http));
+    assert_eq!(running[0].target(), on);
+    while let Some(chunk) = body.next().await {
+        chunk.unwrap();
+    }
+    drop(body);
+    assert_eq!(h.state.inflight.count(), 0);
+}
+
 #[tokio::test]
 async fn g_links_to_other_hosts_are_never_followed() {
     let (up, h) = setup("").await;
