@@ -84,7 +84,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use super::antigravity_plan::{PlanDetails, parse_plan_details, redacted_dump};
 use super::{
     ListedModels, PollError, PollResult, QuotaPoller, antigravity_client_version,
-    antigravity_user_agent, error_summary,
+    antigravity_user_agent, error_summary, removed_during_poll,
 };
 use crate::error::AcpError;
 use crate::harness::{
@@ -93,6 +93,7 @@ use crate::harness::{
     renew_expiring_antigravity_token, renew_rejected_antigravity_token, write_antigravity_settings,
 };
 use crate::protocol::{PROTOCOL_VERSION, methods};
+use crate::removal::{HomeWork, unless_removed};
 use crate::signin::SigninSettings;
 use crate::util::{first, num, parse_time};
 
@@ -1458,9 +1459,17 @@ impl AntigravityPoller {
             SubscriptionProvider::Antigravity,
             &account.id,
         );
-        crate::util::create_private_dir(&home).map_err(|e| PollError::Other(e.to_string()))?;
-        let mut cmd = provider_command(SubscriptionProvider::Antigravity, &probe.path, &home)
-            .map_err(|e| PollError::Other(e.to_string()))?;
+        let _work = self
+            .renewal
+            .as_ref()
+            .map(|r| HomeWork::new(&self.config, &r.db, &self.data_dir, &account.id));
+        // The command's temp folder is in the home too.
+        let mut cmd = unless_removed(&self.config, &account.id, |_| {
+            crate::util::create_private_dir(&home)?;
+            provider_command(SubscriptionProvider::Antigravity, &probe.path, &home)
+        })
+        .ok_or_else(|| PollError::Other(removed_during_poll(&account.id)))?
+        .map_err(|e| PollError::Other(e.to_string()))?;
         cmd.args(&probe.args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())

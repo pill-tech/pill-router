@@ -101,6 +101,7 @@ use crate::pollers::{
     ANTHROPIC_OAUTH_BETA, ANTIGRAVITY_PROBE_CONCURRENCY, ListedModels, PollError, PollerLoop,
     anthropic_user_agent,
 };
+use crate::removal::unless_removed;
 use crate::util::first;
 
 /// Sources polled at once.
@@ -590,8 +591,28 @@ impl CatalogSync {
     /// usable id (empty, or all garbage) keeps every row. A subscription
     /// account's stored list (Codex, Claude Code) lifts its learned
     /// exclusions of the models it lists, installed at or before `asked_at`
-    /// ([`ModelPoolRouter::lift_listed_exclusions`]).
+    /// ([`ModelPoolRouter::lift_listed_exclusions`]). Nothing is stored for an
+    /// account removed while it was asked.
     fn store_http(
+        &self,
+        src: &Source,
+        models: Vec<DiscoveredEntry>,
+        asked_at: DateTime<Utc>,
+    ) -> Stored {
+        match src {
+            Source::Account(a) => self.unless_removed(a, || self.store_list(src, models, asked_at)),
+            Source::Api(_) => self.store_list(src, models, asked_at),
+        }
+    }
+
+    /// `store`, unless `a` has left the config.
+    fn unless_removed(&self, a: &AccountConfig, store: impl FnOnce() -> Stored) -> Stored {
+        unless_removed(&self.config, &a.id, |_| store())
+            .unwrap_or_else(|| Err("the account was removed".to_string()))
+    }
+
+    /// [`Self::store_http`], whoever the list is for.
+    fn store_list(
         &self,
         src: &Source,
         models: Vec<DiscoveredEntry>,
@@ -680,13 +701,17 @@ impl CatalogSync {
                         Ok(r) => r,
                         Err(_) => Err(ACP_TIMED_OUT.to_string()),
                     };
-                let outcome = match listed {
-                    Ok(None) => None,
-                    Ok(Some(listed)) => {
-                        Some(self.store_listed(&a, listed, self.pool.now(), asked_at))
-                    }
-                    Err(e) => Some(Err(e)),
-                };
+                let outcome =
+                    match listed {
+                        Ok(None) => None,
+                        Ok(Some(listed)) => {
+                            let now = self.pool.now();
+                            Some(self.unless_removed(&a, || {
+                                self.store_listed(&a, listed, now, asked_at)
+                            }))
+                        }
+                        Err(e) => Some(Err(e)),
+                    };
                 match &outcome {
                     Some(Ok(_)) => {
                         self.acp_probed.lock().insert(a.id.clone(), Instant::now());

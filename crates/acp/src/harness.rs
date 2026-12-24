@@ -26,9 +26,10 @@ use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::credentials::{credential_writes, replaced_since};
-use crate::error::{AcpError, AcpResult};
+use crate::error::{AccountWork, AcpError, AcpResult};
 use crate::process::OwnedChild;
 use crate::protocol::{Message, PROTOCOL_VERSION, RequestId, RpcError, codes, methods};
+use crate::removal::{HomeWork, configured, unless_removed};
 use crate::signin::{SigninEndpoints, SigninSettings};
 use crate::util::{create_private_dir, write_private_file};
 
@@ -2035,29 +2036,41 @@ impl HarnessManager {
     /// credential file in the home is newer than the vault copy it is synced
     /// back into the vault first; the vault copy is only written into the home
     /// when the home copy is missing or strictly older.
+    ///
+    /// An account that has left the config gets no home
+    /// ([`AcpError::AccountRemoved`]).
     pub fn prepare_home(&self, account: &AccountConfig) -> AcpResult<PathBuf> {
         let home = self.home(account.provider, &account.id);
-        create_private_dir(&home)?;
-        match account.provider {
-            SubscriptionProvider::ClaudeCode => write_claude_settings(&home, &self.data_dir)?,
-            SubscriptionProvider::Codex => write_codex_config(&home)?,
-            SubscriptionProvider::Antigravity => {
-                write_antigravity_settings(&home)?;
-                create_private_dir(&home.join(ANTIGRAVITY_TMP_DIR))?;
-            }
-            SubscriptionProvider::Muse => {}
-        }
         // The live `[signin]` config + environment name the OAuth client.
         let settings = SigninSettings::from_config_and_env(&self.config.current().signin);
-        crate::credentials::reconcile_home_credential_with(
-            &self.db,
-            &self.vault,
-            account.provider,
-            &account.id,
-            &home,
-            settings.endpoints(account.provider),
-        )?;
+        unless_removed(&self.config, &account.id, |_| {
+            create_private_dir(&home)?;
+            match account.provider {
+                SubscriptionProvider::ClaudeCode => write_claude_settings(&home, &self.data_dir)?,
+                SubscriptionProvider::Codex => write_codex_config(&home)?,
+                SubscriptionProvider::Antigravity => {
+                    write_antigravity_settings(&home)?;
+                    create_private_dir(&home.join(ANTIGRAVITY_TMP_DIR))?;
+                }
+                SubscriptionProvider::Muse => {}
+            }
+            crate::credentials::reconcile_in_turn(
+                &self.db,
+                &self.vault,
+                account.provider,
+                &account.id,
+                &home,
+                settings.endpoints(account.provider),
+            )?;
+            AcpResult::Ok(())
+        })
+        .ok_or_else(|| AcpError::removed(&account.id, AccountWork::HarnessStart))??;
         Ok(home)
+    }
+
+    /// Held while a process of the account may write into its home.
+    fn home_work(&self, account_id: &str) -> HomeWork {
+        HomeWork::new(&self.config, &self.db, &self.data_dir, account_id)
     }
 
     /// See [`renew_expiring_antigravity_token`].
@@ -2155,6 +2168,10 @@ impl HarnessManager {
     /// (see [`AcpChild::token_expiring`]) is retired first and respawned on
     /// the current, renewed if need be, token; one serving a request is
     /// returned untouched, so an active turn is never killed.
+    ///
+    /// An account that leaves the config during the start ends with
+    /// [`AcpError::AccountRemoved`], whatever went wrong on the way, and
+    /// leaves neither a harness nor a home behind.
     pub async fn child(&self, account: &AccountConfig) -> AcpResult<Arc<AcpChild>> {
         // An exiting process starts no harness.
         self.refuse_if_shutting_down()?;
@@ -2163,8 +2180,20 @@ impl HarnessManager {
         {
             return Ok(c);
         }
+        self.start_child(account).await.map_err(|e| {
+            if self.shutdown.is_set() || configured(&self.config, &account.id) {
+                return e;
+            }
+            tracing::debug!(account = %account.id, error = %e, "account removed during its harness start");
+            AcpError::removed(&account.id, AccountWork::HarnessStart)
+        })
+    }
+
+    /// [`HarnessManager::child`] without a harness ready to use.
+    async fn start_child(&self, account: &AccountConfig) -> AcpResult<Arc<AcpChild>> {
         let lock = self.init_lock(&account.id);
         let _guard = lock.lock().await;
+        let _work = self.home_work(&account.id);
         self.refuse_if_shutting_down()?;
         if let Some(c) = self.live(&account.id) {
             if !c.token_expiring() || !c.try_retire() {
@@ -2201,24 +2230,31 @@ impl HarnessManager {
             child.terminate().await;
             return Err(e);
         }
-        if let Some(board) = &self.prompt_caps {
-            board.set(account.id.clone(), prompt_capabilities(&child.agent_info()));
-        }
         // Checked under the `children` lock, which `shutdown` takes after it
         // sets the mark: either that drain sees this harness, or this sees
         // the mark. A shutdown that began during the cold start already
         // stopped every harness it could see, so this one would outlive it.
-        let shutting_down = {
+        // The same goes for a removal, which takes the account out of the
+        // config before its `stop` takes this lock.
+        let (shutting_down, removed) = {
             let mut children = self.children.lock();
             let down = self.shutdown.is_set();
-            if !down {
+            let removed = !configured(&self.config, &account.id);
+            if !down && !removed {
+                if let Some(board) = &self.prompt_caps {
+                    board.set(account.id.clone(), prompt_capabilities(&child.agent_info()));
+                }
                 children.insert(account.id.clone(), child.clone());
             }
-            down
+            (down, removed)
         };
         if shutting_down {
             child.terminate_for_shutdown().await;
             return Err(AcpError::Harness(HARNESS_SHUTDOWN_MSG.into()));
+        }
+        if removed {
+            child.terminate().await;
+            return Err(AcpError::removed(&account.id, AccountWork::HarnessStart));
         }
         Ok(child)
     }
@@ -2258,17 +2294,17 @@ impl HarnessManager {
     }
 
     /// Evict `child` from the cache and keep it as draining: it takes no new
-    /// sessions and ends once its last one does.
+    /// sessions and ends once its last one does. One step under the `children`
+    /// lock, so a [`HarnessManager::stop`] beside it finds the harness in one
+    /// place or the other. Nothing takes the two locks the other way round.
     fn drain(&self, account_id: &str, child: &Arc<AcpChild>) {
+        let mut children = self.children.lock();
+        child.mark_draining();
+        if children
+            .get(account_id)
+            .is_some_and(|c| Arc::ptr_eq(c, child))
         {
-            let mut children = self.children.lock();
-            child.mark_draining();
-            if children
-                .get(account_id)
-                .is_some_and(|c| Arc::ptr_eq(c, child))
-            {
-                children.remove(account_id);
-            }
+            children.remove(account_id);
         }
         let mut draining = self.draining.lock();
         draining.retain(|(_, c)| c.is_alive());
@@ -2283,6 +2319,8 @@ impl HarnessManager {
         if !child.try_retire_when_unused() {
             return false;
         }
+        // Out of `stop`'s sight from here on, and may write as it ends.
+        let _work = self.home_work(account_id);
         self.forget(account_id, child);
         self.draining.lock().retain(|(_, c)| !Arc::ptr_eq(c, child));
         child.terminate().await;
@@ -2427,6 +2465,8 @@ impl HarnessManager {
         if !child.try_retire() {
             return false;
         }
+        // Out of `stop`'s sight from here on, and may write as it ends.
+        let _work = self.home_work(account_id);
         self.forget(account_id, child);
         child.terminate().await;
         tracing::info!(account = %account_id, "retired an idle harness");
@@ -2475,15 +2515,14 @@ impl HarnessManager {
     /// everything it started. The prompt capabilities it advertised go too:
     /// the next harness started for the account reports its own.
     pub async fn stop(&self, account_id: &str) {
-        if let Some(board) = &self.prompt_caps {
-            board.remove(account_id);
-        }
-        let mut children: Vec<Arc<AcpChild>> = self
-            .children
-            .lock()
-            .remove(account_id)
-            .into_iter()
-            .collect();
+        let mut children: Vec<Arc<AcpChild>> = {
+            let mut children = self.children.lock();
+            // Under the lock a starting harness reports its own in.
+            if let Some(board) = &self.prompt_caps {
+                board.remove(account_id);
+            }
+            children.remove(account_id).into_iter().collect()
+        };
         self.draining.lock().retain(|(id, c)| {
             if id == account_id {
                 children.push(c.clone());
@@ -3329,7 +3368,11 @@ mod tests {
         }
 
         fn manager(data: &Path, script: Option<String>) -> HarnessManager {
-            let mut cfg = RouterConfig::default();
+            let mut cfg = RouterConfig::parse(
+                "[[accounts]]\nid = \"a\"\nprovider = \"claude_code\"\n\
+                 [[accounts]]\nid = \"b\"\nprovider = \"claude_code\"",
+            )
+            .unwrap();
             if let Some(script) = script {
                 cfg.harness.binaries.insert(
                     SubscriptionProvider::ClaudeCode,
@@ -3389,6 +3432,78 @@ mod tests {
                 Duration::from_secs(5),
             )
             .await;
+        }
+
+        /// `stop` looks for a harness in `children`, then in `draining`: one on
+        /// its way from the first to the second must not be in neither.
+        #[tokio::test]
+        async fn a_harness_set_draining_is_never_out_of_sight() {
+            let dir = tempfile::tempdir().unwrap();
+            let m = Arc::new(manager(dir.path(), None));
+            let child = Arc::new(sh_child(dir.path(), "a", "cat >/dev/null"));
+            m.children.lock().insert("a".into(), child.clone());
+            let draining = m.draining.lock();
+            let drain = std::thread::spawn({
+                let (m, child) = (m.clone(), child.clone());
+                move || m.drain("a", &child)
+            });
+            // As far as it gets while `draining` is taken.
+            let until = std::time::Instant::now() + Duration::from_millis(250);
+            while std::time::Instant::now() < until {
+                if let Some(children) = m.children.try_lock() {
+                    assert!(children.contains_key("a"), "in neither place");
+                }
+                std::thread::yield_now();
+            }
+            assert!(child.is_draining());
+            drop(draining);
+            drain.join().unwrap();
+            assert!(m.children.lock().is_empty());
+            assert_eq!(m.draining_count(), 1);
+            m.stop("a").await;
+            assert_eq!(m.draining_count(), 0);
+        }
+
+        /// The account goes while its new harness waits to be reported in.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_new_harness_looks_for_its_account_as_it_is_reported_in() {
+            let dir = tempfile::tempdir().unwrap();
+            let (started, go) = (dir.path().join("started"), dir.path().join("go"));
+            let script = format!(
+                "touch '{}'; while [ ! -e '{}' ]; do sleep 0.02; done; \
+                 echo '{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{}}}}'; cat >/dev/null",
+                started.display(),
+                go.display()
+            );
+            let m = Arc::new(manager(&dir.path().join("data"), Some(script)));
+            let account = m.config.current().account("a").cloned().unwrap();
+            let start = tokio::spawn({
+                let m = m.clone();
+                async move { m.child(&account).await.map(|_| ()) }
+            });
+            while !started.exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            tokio::task::spawn_blocking({
+                let m = m.clone();
+                move || {
+                    let children = m.children.lock();
+                    std::fs::write(&go, "").unwrap();
+                    // Long enough to be answered and get to the lock.
+                    std::thread::sleep(Duration::from_millis(500));
+                    let gone = m.config.update(|c| {
+                        c.accounts.clear();
+                        Ok(())
+                    });
+                    gone.unwrap();
+                    drop(children);
+                }
+            })
+            .await
+            .unwrap();
+            let said = start.await.unwrap().unwrap_err().to_string();
+            assert!(said.contains("was removed during"), "{said}");
+            assert!(m.running().await.is_empty());
         }
 
         #[tokio::test]

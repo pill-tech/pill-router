@@ -36,7 +36,9 @@ pub use poll_loop::{
     PollerLoop, PostPollHook, apply_poll_result, apply_poll_result_at, backfill_emails_from_vault,
     backfill_plan_tiers_from_vault, is_grant_quota_exhausted_lock,
 };
-pub(crate) use poll_loop::{persist_plan_tiers, plan_tier_change, record_unless_removed};
+pub(crate) use poll_loop::{
+    persist_plan_tiers, plan_tier_change, record_unless_removed, removed_during_poll,
+};
 pub use redeem::{
     ANTHROPIC_PROFILE_PATH, AnthropicRedeemer, OPENAI_REDEEM_PATH, OpenAiRedeemer,
     REDEEM_UNAVAILABLE_COOLDOWN, anthropic_redeem_path, anthropic_redeem_request_id,

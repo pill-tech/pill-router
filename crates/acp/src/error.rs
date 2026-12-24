@@ -52,13 +52,54 @@ pub enum AcpError {
     Config(String),
     #[error("sign-in error: {0}")]
     Signin(String),
+    /// The account left the config while this worked on it: nothing was
+    /// recorded for it, and it is no reason to flag or lock anything.
+    #[error("{}account `{account_id}` was removed during its {during}", .during.prefix())]
+    AccountRemoved {
+        account_id: String,
+        during: AccountWork,
+    },
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
     #[error(transparent)]
     Core(#[from] CoreError),
 }
 
+/// What an account was removed during ([`AcpError::AccountRemoved`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccountWork {
+    Signin,
+    Poll,
+    HarnessStart,
+}
+
+impl AccountWork {
+    fn prefix(self) -> &'static str {
+        match self {
+            AccountWork::Signin => "sign-in error: ",
+            AccountWork::Poll | AccountWork::HarnessStart => "harness error: ",
+        }
+    }
+}
+
+impl std::fmt::Display for AccountWork {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            AccountWork::Signin => "sign-in",
+            AccountWork::Poll => "poll",
+            AccountWork::HarnessStart => "harness start",
+        })
+    }
+}
+
 impl AcpError {
+    pub(crate) fn removed(account_id: &str, during: AccountWork) -> Self {
+        AcpError::AccountRemoved {
+            account_id: account_id.to_string(),
+            during,
+        }
+    }
+
     pub fn to_rpc(&self) -> RpcError {
         match self {
             AcpError::NoCapacity(_) | AcpError::UnknownModel(_) => {

@@ -42,6 +42,7 @@ use super::{
     ANTHROPIC_OAUTH_BETA, META_ORG_REF, anthropic_user_agent, error_summary, raw_grant_id,
 };
 use crate::credentials::load_vault_credential;
+use crate::removal::unless_removed;
 
 pub const ANTHROPIC_PROFILE_PATH: &str = "/api/oauth/profile";
 pub const OPENAI_REDEEM_PATH: &str = "/backend-api/wham/rate-limit-reset-credits/consume";
@@ -279,13 +280,15 @@ impl AnthropicRedeemer {
             .map_err(|_| "profile response was not JSON".to_string())?;
         let org = super::parse_anthropic_org_uuid(&v)
             .ok_or_else(|| "profile has no organization uuid".to_string())?;
-        let _ = self
-            .creds
-            .db
-            .set_account_meta(account_id, META_ORG_REF, &org);
-        if let Some(orgs) = &self.orgs {
-            orgs.set(account_id, org.as_str());
-        }
+        unless_removed(&self.config, account_id, |_| {
+            let _ = self
+                .creds
+                .db
+                .set_account_meta(account_id, META_ORG_REF, &org);
+            if let Some(orgs) = &self.orgs {
+                orgs.set(account_id, org.as_str());
+            }
+        });
         Ok(org)
     }
 

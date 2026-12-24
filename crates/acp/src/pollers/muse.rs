@@ -12,13 +12,14 @@ use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use pill_router_core::config::AccountConfig;
 use pill_router_core::quota::{BucketKey, BucketKind, QuotaBucket};
-use pill_router_core::{ConfigStore, OAuthCredential, SubscriptionProvider};
+use pill_router_core::{ConfigStore, Database, OAuthCredential, SubscriptionProvider};
 use serde_json::Value;
 use std::path::PathBuf;
 use std::process::Stdio;
 
-use super::{PollError, PollResult, QuotaPoller};
+use super::{PollError, PollResult, QuotaPoller, removed_during_poll};
 use crate::harness::account_home;
+use crate::removal::{HomeWork, unless_removed};
 use crate::util::{first, num, parse_time};
 
 fn kind_of(name: &str) -> Option<BucketKind> {
@@ -160,14 +161,16 @@ pub fn parse_muse_usage_text(text: &str, now: DateTime<Utc>) -> PollResult {
 
 pub struct MusePoller {
     config: ConfigStore,
+    db: Database,
     data_dir: PathBuf,
     timeout: std::time::Duration,
 }
 
 impl MusePoller {
-    pub fn new(config: ConfigStore, data_dir: impl Into<PathBuf>) -> Self {
+    pub fn new(config: ConfigStore, db: Database, data_dir: impl Into<PathBuf>) -> Self {
         Self {
             config,
+            db,
             data_dir: data_dir.into(),
             timeout: std::time::Duration::from_secs(30),
         }
@@ -226,7 +229,12 @@ impl QuotaPoller for MusePoller {
         _credential: Option<&OAuthCredential>,
     ) -> Result<PollResult, PollError> {
         let home = account_home(&self.data_dir, SubscriptionProvider::Muse, &account.id);
-        crate::util::create_private_dir(&home).map_err(|e| PollError::Other(e.to_string()))?;
+        let _work = HomeWork::new(&self.config, &self.db, &self.data_dir, &account.id);
+        unless_removed(&self.config, &account.id, |_| {
+            crate::util::create_private_dir(&home)
+        })
+        .ok_or_else(|| PollError::Other(removed_during_poll(&account.id)))?
+        .map_err(|e| PollError::Other(e.to_string()))?;
         let now = Utc::now();
         let (ok, stdout, stderr) = self.run(&home, &["usage", "--json"]).await?;
         if !ok {

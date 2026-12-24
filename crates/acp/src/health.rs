@@ -51,6 +51,7 @@ use crate::account_identity::META_WORKSPACE_DOMAIN;
 use crate::antigravity_project::META_PROJECT_ID;
 use crate::harness::HarnessManager;
 use crate::probe::{ModelFilter, ProbeModels, distinct_bases_first, offers, probe_rank};
+use crate::removal::configured;
 
 /// A change of a non-broken account's state is written to the activity log
 /// at most this often (changes into or out of `broken` always are).
@@ -136,7 +137,9 @@ pub struct HealthMonitor {
     pool: Arc<ModelPoolRouter>,
     prober: Arc<dyn Prober>,
     /// Serializes every write of `account_health` rows (held only while
-    /// writing, never across a probe or the evidence reads).
+    /// writing, never across a probe or the evidence reads). Never take
+    /// [`crate::credentials::credential_writes`] under it: a sign-in takes the
+    /// two the other way round ([`Self::start_epoch`]).
     writes: Mutex<()>,
     inflight: Arc<Mutex<HashSet<String>>>,
     auto_slots: Arc<Semaphore>,
@@ -256,14 +259,27 @@ impl HealthMonitor {
     }
 
     /// Start a new epoch for the account (sign-in or re-enable):
-    /// `unverified`, with its probe due at once.
+    /// `unverified`, with its probe due at once. Nothing for an account that
+    /// has left the config.
     pub fn start_epoch(&self, account_id: &str, now: DateTime<Utc>) -> CoreResult<()> {
         let _w = self.writes.lock();
+        if !configured(&self.config, account_id) {
+            return Ok(());
+        }
         self.db.start_health_epoch(account_id, now)?;
         self.pool
             .health()
             .set(account_id, HealthState::Unverified, None);
         Ok(())
+    }
+
+    /// Forget an account that was removed: its row and its entry on the
+    /// board. Call it once the account has left the config. Every write here
+    /// looks at the config under the same lock, so none comes after this.
+    pub fn forget(&self, account_id: &str) -> CoreResult<()> {
+        let _w = self.writes.lock();
+        self.pool.health().remove(account_id);
+        self.db.delete_account_health(account_id)
     }
 
     /// The evidence for one enabled account.
@@ -376,9 +392,9 @@ impl HealthMonitor {
     /// real success can heal them (a new refusal breaks them again one
     /// backoff step on). Returns the released accounts.
     pub fn release_due(&self, now: DateTime<Utc>) -> CoreResult<Vec<String>> {
+        let _w = self.writes.lock();
         let cfg = self.config.current();
         let hc = &cfg.health;
-        let _w = self.writes.lock();
         let mut out = Vec::new();
         for mut rec in self.db.list_account_health()? {
             let Some(acct) = cfg.account(&rec.account_id) else {
@@ -549,9 +565,14 @@ impl HealthMonitor {
 
         // Write pass: each record is re-read under the lock and left for the
         // next pass if a probe, sign-in or re-enable changed it meanwhile.
+        // An account removed meanwhile gets none.
         let _w = self.writes.lock();
+        let live = self.config.current();
         let mut changed = Vec::new();
         for mut j in judged {
+            if live.account(&j.acct.id).is_none() {
+                continue;
+            }
             let current = match self.db.account_health(&j.acct.id) {
                 Ok(c) => c,
                 Err(e) => {
@@ -975,10 +996,18 @@ impl HealthMonitor {
         })
     }
 
-    /// Store a probe result and publish its effect.
+    /// Store a probe result and publish its effect. For an account removed
+    /// during the probe nothing is stored, published or logged: the record is
+    /// only the answer to whoever asked.
     fn apply(&self, acct: &AccountConfig, result: &ProbeResult) -> HealthRecord {
-        let hc = self.config.current().health.clone();
         let _w = self.writes.lock();
+        let cfg = self.config.current();
+        let hc = cfg.health.clone();
+        if cfg.account(&acct.id).is_none() {
+            let mut rec = HealthRecord::new(&acct.id, result.at);
+            apply_probe(&mut rec, result, &hc);
+            return rec;
+        }
         let mut rec = match self.db.account_health(&acct.id) {
             Ok(Some(r)) => r,
             Ok(None) => HealthRecord::new(&acct.id, result.at),
@@ -1017,12 +1046,12 @@ impl HealthMonitor {
     /// sign-in, under the daily cap and not already running. Each is
     /// counted towards the cap as it is picked.
     pub fn due_probes(&self, now: DateTime<Utc>) -> CoreResult<Vec<(String, &'static str)>> {
+        let _w = self.writes.lock();
         let cfg = self.config.current();
         let hc = &cfg.health;
         if !hc.probe {
             return Ok(Vec::new());
         }
-        let _w = self.writes.lock();
         let inflight = self.inflight.lock().clone();
         let mut out = Vec::new();
         for mut rec in self.db.list_account_health()? {

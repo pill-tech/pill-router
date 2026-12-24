@@ -537,6 +537,9 @@ impl ControlPlane {
         self.router
             .locks()
             .clear_prefix(&format!("{}:", account_key(&id)));
+        // Again in the monitor's own turn: a pass or a probe that saw the
+        // account may have written after the row went.
+        self.health.forget(&id)?;
         // What it discovered goes too: an account re-added under this id
         // must not inherit discoveries it never made.
         self.router

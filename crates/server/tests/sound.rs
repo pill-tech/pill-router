@@ -298,7 +298,7 @@ async fn a_call_out_of_time_during_a_refresh_keeps_the_new_token() {
     let (base, provider) = Provider::start(false).await;
     let h = codex(&base).await;
     let usual = h.services.config.current().sound.reply_wait_secs;
-    update(&h, |c| c.sound.reply_wait_secs = 1);
+    update(&h, |c| c.sound.reply_wait_secs = 5);
     let r = voices(&h).await;
     assert_eq!(r["status"], "failed", "{r}");
     assert_eq!(r["error"]["code"], "unavailable", "{r}");

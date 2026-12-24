@@ -16,7 +16,9 @@ use pill_router_acp::health::{
     HealthMonitor, ProbeRefusal, Prober, TRIGGER_MANUAL, TRIGGER_RECHECK,
 };
 use pill_router_acp::{ModelFilter, ProbeModels};
-use pill_router_core::account_health::{HealthReason, HealthState, ProbeErrorClass, ProbeResult};
+use pill_router_core::account_health::{
+    HealthReason, HealthRecord, HealthState, ProbeErrorClass, ProbeResult,
+};
 use pill_router_core::catalog::{DiscoveredEntry, DiscoveredSourceKind};
 use pill_router_core::config::RouterConfig;
 use pill_router_core::events::{ActivityEventKind, ActivityQuery};
@@ -1890,4 +1892,202 @@ async fn a_failed_probe_rechecks_a_workspace_seat_at_its_quota_reset() {
     );
     // The backoff alone would be 05:10.
     assert_eq!(rec.probe_due_at, Some(at("03:00")));
+}
+
+// ------------------------------------------------ an account that is removed
+
+/// Holds the monitor's write lock from inside: the first question whether a
+/// provider can be probed is answered only once released.
+struct HoldsWrites {
+    asked: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    release: Mutex<std::sync::mpsc::Receiver<()>>,
+    probed: tokio::sync::watch::Sender<bool>,
+    answer: tokio::sync::watch::Sender<bool>,
+}
+
+#[async_trait]
+impl Prober for HoldsWrites {
+    fn supports(&self, _provider: SubscriptionProvider) -> bool {
+        if let Some(asked) = self.asked.lock().take() {
+            asked.send(()).unwrap();
+            let _ = self.release.lock().recv();
+        }
+        true
+    }
+
+    async fn probe(
+        &self,
+        _account: &AccountConfig,
+        _models: ProbeModels,
+        _allow: ModelFilter,
+        _timeout: std::time::Duration,
+    ) -> ProbeResult {
+        self.probed.send_replace(true);
+        let mut answer = self.answer.subscribe();
+        answer.wait_for(|answer| *answer).await.unwrap();
+        ProbeResult::failed(Utc::now(), "QUOTA_EXHAUSTED", 1, None)
+    }
+}
+
+/// Who writes about `ag-x` or `cc-x`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Writer {
+    Evaluation,
+    Release,
+    DueProbes,
+    Probe,
+    Epoch,
+}
+
+/// `writer` waits for the write lock; the account leaves the config (or not);
+/// then it gets the lock.
+async fn an_account_removed_before_the_write(writer: Writer, removed: bool) {
+    let case = format!("{writer:?}, removed: {removed}");
+    let id = if writer == Writer::Release {
+        "cc-x"
+    } else {
+        "ag-x"
+    };
+    let fx = fixture(
+        vec![
+            (
+                account("ag-hold", SubscriptionProvider::Antigravity, ""),
+                None,
+            ),
+            (account("ag-x", SubscriptionProvider::Antigravity, ""), None),
+            (account("cc-x", SubscriptionProvider::ClaudeCode, ""), None),
+        ],
+        |_| {},
+    );
+    let now = at("09:00");
+    fx.clock.set(now);
+    fx.monitor.start_epoch("ag-hold", at("08:00")).unwrap();
+    match writer {
+        Writer::Evaluation => fx.failing(id, at("08:00"), 12, 30),
+        Writer::Release => {
+            let mut broken = HealthRecord::new(id, at("08:00"));
+            broken.set_state(
+                HealthState::Broken,
+                Some(HealthReason::NeverServed),
+                at("08:00"),
+            );
+            broken.probe_due_at = Some(at("08:30"));
+            fx.db.put_account_health(&broken).unwrap();
+        }
+        Writer::DueProbes => fx.monitor.start_epoch(id, at("08:00")).unwrap(),
+        Writer::Probe | Writer::Epoch => {}
+    }
+    let board = |fx: &Fx| fx.pool.health().get(id);
+    let before = (fx.db.account_health(id).unwrap(), board(&fx));
+    let (asked, holds) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel();
+    let prober = Arc::new(HoldsWrites {
+        asked: Mutex::new(None),
+        release: Mutex::new(released),
+        probed: tokio::sync::watch::Sender::new(false),
+        answer: tokio::sync::watch::Sender::new(false),
+    });
+    let monitor = Arc::new(HealthMonitor::new(
+        fx.config.clone(),
+        fx.db.clone(),
+        fx.pool.clone(),
+        prober.clone(),
+    ));
+    let probe = (writer == Writer::Probe).then(|| {
+        let monitor = monitor.clone();
+        let id = id.to_string();
+        tokio::spawn(async move { monitor.probe_now(&id, TRIGGER_MANUAL).await })
+    });
+    if probe.is_some() {
+        let mut probed = prober.probed.subscribe();
+        probed.wait_for(|probed| *probed).await.unwrap();
+    }
+    *prober.asked.lock() = Some(asked);
+    let holder = std::thread::spawn({
+        let monitor = monitor.clone();
+        move || monitor.due_probes(at("07:00")).unwrap()
+    });
+    holds.recv().unwrap();
+    let write = std::thread::spawn({
+        let (monitor, prober, id) = (monitor.clone(), prober.clone(), id.to_string());
+        move || match writer {
+            Writer::Evaluation => drop(monitor.evaluate(now).unwrap()),
+            Writer::Release => drop(monitor.release_due(now).unwrap()),
+            Writer::DueProbes => {
+                let due = monitor.due_probes(now).unwrap();
+                assert_eq!(due.iter().any(|(a, _)| *a == id), !removed);
+            }
+            Writer::Probe => drop(prober.answer.send_replace(true)),
+            Writer::Epoch => monitor.start_epoch(&id, now).unwrap(),
+        }
+    });
+    // Long enough to get to the lock.
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    if removed {
+        let gone = fx.config.update(|c| {
+            c.accounts.retain(|a| a.id != id);
+            Ok(())
+        });
+        gone.unwrap();
+    }
+    release.send(()).unwrap();
+    holder.join().unwrap();
+    write.join().unwrap_or_else(|_| panic!("{case}"));
+    if let Some(probe) = probe {
+        probe.await.unwrap().unwrap();
+    }
+    let after = fx.db.account_health(id).unwrap();
+    assert_eq!(after == before.0, removed, "{case}: {after:?}");
+    if removed {
+        assert_eq!(fx.events(id), Vec::<String>::new(), "{case}");
+        assert_eq!(board(&fx), before.1, "{case}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn health_writes_look_at_the_config_in_their_turn() {
+    for writer in [
+        Writer::Evaluation,
+        Writer::Release,
+        Writer::DueProbes,
+        Writer::Probe,
+        Writer::Epoch,
+    ] {
+        for removed in [true, false] {
+            an_account_removed_before_the_write(writer, removed).await;
+        }
+    }
+}
+
+/// Whoever writes at that moment is through first, and cleaned up after.
+#[test]
+fn a_removed_account_is_forgotten_in_its_turn() {
+    let x = account("ag-x", SubscriptionProvider::Antigravity, "");
+    let fx = fixture(vec![(x, None)], |_| {});
+    fx.monitor.start_epoch("ag-x", at("08:00")).unwrap();
+    let (asked, holds) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel();
+    let prober = Arc::new(HoldsWrites {
+        asked: Mutex::new(Some(asked)),
+        release: Mutex::new(released),
+        probed: tokio::sync::watch::Sender::new(false),
+        answer: tokio::sync::watch::Sender::new(false),
+    });
+    let (config, db, pool) = (fx.config.clone(), fx.db.clone(), fx.pool.clone());
+    let monitor = HealthMonitor::new(config, db, pool, prober);
+    std::thread::scope(|s| {
+        // Dropped if this fails, so that the writer ends too.
+        let release = release;
+        let write = s.spawn(|| monitor.due_probes(at("09:00")).unwrap());
+        holds.recv().unwrap();
+        let forget = s.spawn(|| monitor.forget("ag-x").unwrap());
+        // Only one that takes no turn can end in this time.
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        assert!(!forget.is_finished(), "it did not wait for its turn");
+        release.send(()).unwrap();
+        assert_eq!(write.join().unwrap().len(), 1);
+        forget.join().unwrap();
+    });
+    assert_eq!(fx.db.account_health("ag-x").unwrap(), None);
+    assert_eq!(fx.pool.health().state("ag-x"), HealthState::Healthy);
 }

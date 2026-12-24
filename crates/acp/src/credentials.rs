@@ -227,7 +227,7 @@ pub fn reconcile_home_credential_with(
 }
 
 /// [`reconcile_home_credential_with`], inside [`credential_writes`].
-fn reconcile_in_turn(
+pub(crate) fn reconcile_in_turn(
     db: &Database,
     vault: &Vault,
     provider: SubscriptionProvider,
@@ -787,7 +787,7 @@ mod tests {
                         std::fs::remove_dir_all(&home).unwrap();
                     } else {
                         signin
-                            .store_signed_in(provider, "a1", "a1", Some(&account), Some(&new))
+                            .store_signed_in_again(&account, Some(&new), None)
                             .unwrap();
                     }
                 });
@@ -871,7 +871,7 @@ mod tests {
         fn sign_in_again(&self) {
             let new = cred("new-at", "new-rt", 8);
             self.signin
-                .store_signed_in(Self::PROVIDER, "a1", "a1", Some(&self.account), Some(&new))
+                .store_signed_in_again(&self.account, Some(&new), None)
                 .unwrap();
         }
 

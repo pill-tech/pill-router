@@ -44,12 +44,13 @@ use crate::account_identity::{
     META_EMAIL, META_WORKSPACE_DOMAIN, META_WORKSPACE_TIER_PENDING, clean_domain, clean_email,
     clear_workspace_tier_pending, is_unpaid_plan, mark_workspace_tier_pending,
 };
-use crate::error::{AcpError, AcpResult};
-use crate::harness::{MUSE_CREDENTIAL_FILE, account_home};
+use crate::error::{AccountWork, AcpError, AcpResult};
+use crate::harness::{MUSE_CREDENTIAL_FILE, TERMINATE_GRACE, account_home};
 use crate::pollers::{
     META_ORG_REF, PollerRegistry, QuotaPoller, apply_poll_result_at, persist_plan_tiers,
     plan_tier_change, record_unless_removed,
 };
+use crate::removal::{HomeWork, configured, unless_removed};
 use crate::util::create_private_dir;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -427,10 +428,27 @@ enum FlowKind {
         endpoints: SigninEndpoints,
     },
     Device {
-        child: crate::process::OwnedChild,
+        login: DeviceLogin,
         account_id: String,
         home: PathBuf,
     },
+    /// A device login that the removal of its account ended. The flow stays,
+    /// so that completing it is answered with the missing account.
+    Ended,
+}
+
+/// A provider's own login command, running in the account's home. Dropping it
+/// ends the command, then looks at what it left there (in this order).
+struct DeviceLogin {
+    child: crate::process::OwnedChild,
+    /// A re-sign-in's; a new account's home is not there to be removed yet.
+    work: Option<HomeWork>,
+}
+
+impl DeviceLogin {
+    async fn end(mut self) {
+        self.child.shutdown(TERMINATE_GRACE).await;
+    }
 }
 
 struct Flow {
@@ -450,6 +468,7 @@ impl fmt::Debug for Flow {
         let kind = match &self.kind {
             FlowKind::Pkce { .. } => "pkce",
             FlowKind::Device { .. } => "device",
+            FlowKind::Ended => "ended",
         };
         f.debug_struct("Flow")
             .field("provider", &self.provider)
@@ -710,7 +729,62 @@ impl SigninManager {
         let now = Utc::now();
         let mut flows = self.flows.lock().await;
         flows.retain(|_, f| f.expires_at > now);
-        flows.len()
+        let waiting = |f: &&Flow| !matches!(f.kind, FlowKind::Ended);
+        flows.values().filter(waiting).count()
+    }
+
+    /// End the device logins that sign `account_id` in again, and wait for
+    /// them. Call it once the account has left the config: a login that is
+    /// not among the flows now ends itself when it would go there
+    /// ([`Self::keep_flow`]).
+    pub async fn end_logins_of(&self, account_id: &str) {
+        let logins: Vec<DeviceLogin> = {
+            let mut flows = self.flows.lock().await;
+            flows
+                .values_mut()
+                .filter(|f| f.target_account_id.as_deref() == Some(account_id))
+                .filter_map(|f| match std::mem::replace(&mut f.kind, FlowKind::Ended) {
+                    FlowKind::Device { login, .. } => Some(login),
+                    other => {
+                        f.kind = other;
+                        None
+                    }
+                })
+                .collect()
+        };
+        futures::future::join_all(logins.into_iter().map(DeviceLogin::end)).await;
+    }
+
+    /// Put `flow` among those that wait to be completed, unless the account
+    /// it signs in again has left the config. Looked at under the lock that
+    /// [`Self::end_logins_of`] takes after that change: either it finds the
+    /// flow's login, or the login ends here.
+    async fn keep_flow(&self, flow_id: &str, flow: Flow) -> AcpResult<()> {
+        let mut flows = self.flows.lock().await;
+        let removed = match &flow.target_account_id {
+            Some(id) if !configured(&self.config, id) => AcpError::removed(id, AccountWork::Signin),
+            _ => {
+                flows.insert(flow_id.to_string(), flow);
+                return Ok(());
+            }
+        };
+        drop(flows);
+        if let FlowKind::Device { login, .. } = flow.kind {
+            login.end().await;
+        }
+        Err(removed)
+    }
+
+    /// `e`, or that the account `target` was removed during the sign-in,
+    /// which is then what matters, whatever else went wrong.
+    fn or_removed(&self, target: Option<&str>, e: AcpError) -> AcpError {
+        match target {
+            Some(id) if !configured(&self.config, id) => {
+                tracing::debug!(account = %id, error = %e, "account removed during its sign-in");
+                AcpError::removed(id, AccountWork::Signin)
+            }
+            _ => e,
+        }
     }
 
     fn new_account_id(&self, provider: SubscriptionProvider, label: &str) -> String {
@@ -820,11 +894,12 @@ impl SigninManager {
                 .start_device(
                     flow_id,
                     label,
-                    target_account_id,
+                    target_account_id.clone(),
                     http_oauth_enabled,
                     expires_at,
                 )
-                .await;
+                .await
+                .map_err(|e| self.or_removed(target_account_id.as_deref(), e));
         }
         let ep = settings
             .endpoints(provider)
@@ -900,7 +975,15 @@ impl SigninManager {
             .clone()
             .unwrap_or_else(|| self.new_account_id(provider, label));
         let home = account_home(&self.data_dir, provider, &account_id);
-        create_private_dir(&home)?;
+        // Before the child, which must end first.
+        let work = target_account_id
+            .as_deref()
+            .map(|id| HomeWork::new(&self.config, &self.db, &self.data_dir, id));
+        match &target_account_id {
+            Some(id) => unless_removed(&self.config, id, |_| create_private_dir(&home))
+                .ok_or_else(|| AcpError::removed(id, AccountWork::Signin))??,
+            None => create_private_dir(&home)?,
+        }
         let bin = self.config.current().harness.binary_for(provider);
         let mut child = crate::process::OwnedChild::new(
             crate::harness::provider_command(provider, &bin.path, &home)?
@@ -952,21 +1035,22 @@ impl SigninManager {
         tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
         let auth_url = auth_url
             .ok_or_else(|| AcpError::Signin("device login printed no verification url".into()))?;
-        self.flows.lock().await.insert(
-            flow_id.clone(),
+        self.keep_flow(
+            &flow_id,
             Flow {
                 provider,
                 label: label.to_string(),
                 target_account_id,
                 http_oauth_enabled,
                 kind: FlowKind::Device {
-                    child,
+                    login: DeviceLogin { child, work },
                     account_id,
                     home,
                 },
                 expires_at,
             },
-        );
+        )
+        .await?;
         Ok(SigninStart {
             flow_id,
             provider,
@@ -981,6 +1065,9 @@ impl SigninManager {
     }
 
     /// Finish a flow with the pasted callback URL / code (ignored for device flows).
+    ///
+    /// Signing in again an account that is gone is "not found"; one removed
+    /// before this ends is [`AcpError::AccountRemoved`].
     pub async fn complete_signin(&self, flow_id: &str, input: &str) -> AcpResult<SigninResult> {
         let flow = self.flows.lock().await.remove(flow_id).ok_or_else(|| {
             AcpError::Signin(format!("unknown or finished sign-in flow `{flow_id}`"))
@@ -988,6 +1075,21 @@ impl SigninManager {
         if flow.expires_at <= Utc::now() {
             return Err(AcpError::Signin("sign-in flow expired; start again".into()));
         }
+        let target = flow.target_account_id.clone();
+        if let Some(id) = &target {
+            self.existing_account(flow.provider, id)?;
+        }
+        self.complete_flow(flow_id, flow, input)
+            .await
+            .map_err(|e| self.or_removed(target.as_deref(), e))
+    }
+
+    async fn complete_flow(
+        &self,
+        flow_id: &str,
+        flow: Flow,
+        input: &str,
+    ) -> AcpResult<SigninResult> {
         match flow.kind {
             FlowKind::Pkce {
                 ref verifier,
@@ -997,14 +1099,12 @@ impl SigninManager {
                 let (code, got_state) = match parse_callback_input(input) {
                     Ok(v) => v,
                     Err(e) => {
-                        let id = flow_id.to_string();
-                        self.flows.lock().await.insert(id, flow);
+                        self.keep_flow(flow_id, flow).await?;
                         return Err(e);
                     }
                 };
                 if got_state.as_deref().is_some_and(|s| s != state) {
-                    let id = flow_id.to_string();
-                    self.flows.lock().await.insert(id, flow);
+                    self.keep_flow(flow_id, flow).await?;
                     return Err(AcpError::Signin(
                         "state mismatch: this code belongs to a different sign-in".into(),
                     ));
@@ -1015,8 +1115,6 @@ impl SigninManager {
                 match &flow.target_account_id {
                     Some(id) => {
                         let target = self.existing_account(flow.provider, id)?;
-                        self.forget_project_of_another_identity(&target, &cred)?;
-                        self.forget_org_unless_same_identity(&target, &cred)?;
                         self.record_account(
                             flow.provider,
                             id,
@@ -1044,30 +1142,32 @@ impl SigninManager {
                 }
             }
             FlowKind::Device {
-                mut child,
+                mut login,
                 account_id,
                 home,
             } => {
                 let wait = std::time::Duration::from_secs(self.settings().device_wait_secs);
-                let status = match tokio::time::timeout(wait, child.wait()).await {
+                let (status, _work) = match tokio::time::timeout(wait, login.child.wait()).await {
                     Ok(s) => {
                         // The login exited: end what is left of its process
                         // group now, while its group id is still its own.
+                        let DeviceLogin { child, work } = login;
                         drop(child);
-                        s?
+                        (s?, work)
                     }
                     Err(_) => {
-                        self.flows.lock().await.insert(
-                            flow_id.to_string(),
+                        self.keep_flow(
+                            flow_id,
                             Flow {
                                 kind: FlowKind::Device {
-                                    child,
+                                    login,
                                     account_id,
                                     home,
                                 },
                                 ..flow
                             },
-                        );
+                        )
+                        .await?;
                         return Err(AcpError::Signin(
                             "device login is still waiting for approval; try again shortly".into(),
                         ));
@@ -1099,6 +1199,11 @@ impl SigninManager {
                 )
                 .await
             }
+            // Only for an account added again under the removed one's id.
+            FlowKind::Ended => Err(AcpError::removed(
+                flow.target_account_id.as_deref().unwrap_or_default(),
+                AccountWork::Signin,
+            )),
         }
     }
 
@@ -1470,35 +1575,85 @@ impl SigninManager {
         Ok(())
     }
 
-    /// Store a sign-in's row, home copy and vault copy as one step for
-    /// whoever else writes the account's credential (a token refresh that
-    /// ends now keeps what this stored). Whether `cred` is provably the
-    /// identity it replaces.
-    pub(crate) fn store_signed_in(
+    /// Store a new account's sign-in, as one step for whoever else writes the
+    /// account's credential.
+    fn store_signed_in(
         &self,
         provider: SubscriptionProvider,
         account_id: &str,
         label: &str,
-        existing: Option<&AccountConfig>,
         cred: Option<&OAuthCredential>,
-    ) -> AcpResult<bool> {
+        hosted_domain: Option<&str>,
+    ) -> AcpResult<()> {
         crate::credentials::credential_writes(account_id, || {
-            // Muse's own login wrote its home already.
-            if let (Some(account), Some(c)) = (existing, cred)
-                && provider != SubscriptionProvider::Muse
-            {
-                self.write_home_credential(account, c)?;
-            }
             self.db
                 .upsert_account(account_id, provider, label, "pending")?;
-            let Some(c) = cred else {
-                return Ok(false);
-            };
-            // Read before the new credential replaces the old one.
-            let same_identity = existing.is_some() && self.same_identity(provider, account_id, c);
-            crate::credentials::store_vault_credential(&self.db, &self.vault, account_id, c)?;
-            Ok(same_identity)
+            if let Some(c) = cred {
+                self.store_identity(account_id, c, hosted_domain, false)?;
+            }
+            Ok(())
         })
+    }
+
+    /// Store a re-sign-in's row, home copy, vault copy and identity, and lift
+    /// what the old credential was held back by, as one step for whoever else
+    /// writes the account's credential (a token refresh that ends now keeps
+    /// what this stored). Nothing at all once the account has left the config.
+    pub(crate) fn store_signed_in_again(
+        &self,
+        account: &AccountConfig,
+        cred: Option<&OAuthCredential>,
+        hosted_domain: Option<&str>,
+    ) -> AcpResult<()> {
+        let (id, provider) = (account.id.as_str(), account.provider);
+        self.record_signed_in(account, |live| {
+            // Muse's own login wrote its home already.
+            if let Some(c) = cred
+                && provider != SubscriptionProvider::Muse
+            {
+                // Before the home copy, which would take the project along.
+                self.forget_project_of_another_identity(live, c)?;
+                self.forget_org_unless_same_identity(live, c)?;
+                self.write_home_credential(live, c)?;
+            }
+            self.db
+                .upsert_account(id, provider, &live.label, "pending")?;
+            if let Some(c) = cred {
+                // Read before the new credential replaces the old one.
+                let same_identity = self.same_identity(provider, id, c);
+                self.store_identity(id, c, hosted_domain, same_identity)?;
+            }
+            // The fresh credential lifts the sign-in block and any quota lock.
+            self.pool.quotas().set_flags(id, Some(false), None);
+            self.pool.locks().clear(&account_key(id));
+            // A new plan may include models the old one refused, and a
+            // wildcard name cached as unknown while it refused them is
+            // asked again.
+            self.pool.clear_account_model_locks(id);
+            Ok(())
+        })?
+    }
+
+    /// The credential, whose it is, and the end of a verification latch.
+    /// Inside [`credential_writes`](crate::credentials::credential_writes).
+    fn store_identity(
+        &self,
+        account_id: &str,
+        cred: &OAuthCredential,
+        hosted_domain: Option<&str>,
+        same_identity: bool,
+    ) -> AcpResult<()> {
+        crate::credentials::store_vault_credential(&self.db, &self.vault, account_id, cred)?;
+        self.record_identity(
+            account_id,
+            cred.email.as_deref(),
+            hosted_domain,
+            same_identity,
+        )?;
+        // A fresh sign-in is how a verified account comes back: the probe
+        // after it says whether it still needs verification.
+        crate::validation::clear_validation_latch(Some(&self.pool), &self.db, account_id)?;
+        Ok(())
     }
 
     /// [`record_unless_removed`] for a sign-in, which ends with an error when
@@ -1508,15 +1663,11 @@ impl SigninManager {
         account: &AccountConfig,
         record: impl FnOnce(&AccountConfig) -> T,
     ) -> AcpResult<T> {
-        record_unless_removed(&self.config, account, record).ok_or_else(|| {
-            AcpError::Signin(format!(
-                "account `{}` was removed during its sign-in",
-                account.id
-            ))
-        })
+        record_unless_removed(&self.config, account, record)
+            .ok_or_else(|| AcpError::removed(&account.id, AccountWork::Signin))
     }
 
-    /// Seal the credential and probe the account. `existing` is the configured
+    /// Store the sign-in and probe the account. `existing` is the configured
     /// account a re-sign-in updates in place (its `http_oauth_enabled` kept as
     /// is); otherwise a new account is added with `http_oauth_enabled`.
     #[allow(clippy::too_many_arguments)]
@@ -1530,32 +1681,18 @@ impl SigninManager {
         http_oauth_enabled: bool,
         hosted_domain: Option<&str>,
     ) -> AcpResult<SigninResult> {
-        let label = if label.trim().is_empty() {
-            account_id
-        } else {
-            label
-        };
-        let db_label = existing.as_ref().map_or(label, |a| a.label.as_str());
-        let same_identity =
-            self.store_signed_in(provider, account_id, db_label, existing.as_ref(), cred)?;
-        if let Some(c) = cred {
-            self.record_identity(account_id, c.email.as_deref(), hosted_domain, same_identity)?;
-            // A fresh sign-in is how a verified account comes back: the
-            // probe below says whether it still needs verification.
-            crate::validation::clear_validation_latch(Some(&self.pool), &self.db, account_id)?;
-        }
         let account = match existing {
             Some(account) => {
-                // The fresh credential lifts the sign-in block and any quota lock.
-                self.pool.quotas().set_flags(account_id, Some(false), None);
-                self.pool.locks().clear(&account_key(account_id));
-                // A new plan may include models the old one refused, and a
-                // wildcard name cached as unknown while it refused them is
-                // asked again.
-                self.pool.clear_account_model_locks(account_id);
+                self.store_signed_in_again(&account, cred, hosted_domain)?;
                 account
             }
             None => {
+                let label = if label.trim().is_empty() {
+                    account_id
+                } else {
+                    label
+                };
+                self.store_signed_in(provider, account_id, label, cred, hosted_domain)?;
                 let plan_tier = cred.and_then(|c| c.plan_tier.clone()).unwrap_or_default();
                 let account = AccountConfig {
                     id: account_id.to_string(),
@@ -1767,7 +1904,7 @@ async fn workspace_tier_retry(
         }
         Err(e) => {
             tracing::debug!(account = %account_id, error = %e, "workspace plan follow-up poll failed");
-            true
+            configured(config, account_id)
         }
     }
 }
@@ -1775,6 +1912,76 @@ async fn workspace_tier_retry(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A manager with the Codex account `cx-1`.
+    fn manager(data: &std::path::Path) -> SigninManager {
+        let cfg = "[[accounts]]\nid = \"cx-1\"\nprovider = \"codex\"";
+        let cfg = pill_router_core::RouterConfig::parse(cfg).unwrap();
+        SigninManager::new(
+            ConfigStore::new(cfg, None).unwrap(),
+            Database::open_in_memory().unwrap(),
+            Arc::new(Vault::new(pill_router_core::MasterKey::generate())),
+            Arc::new(ModelPoolRouter::new(pill_router_core::system_clock())),
+            data,
+            reqwest::Client::new(),
+            SigninSettings {
+                // Of `sh`: leaves a file outside the account's home.
+                muse_login_args: vec!["-c".into(), format!("touch '{}/ran'", data.display())],
+                ..Default::default()
+            },
+            PollerRegistry::new(),
+        )
+    }
+
+    /// The account goes while a flow waits to be put back.
+    #[tokio::test]
+    async fn a_flow_is_kept_only_while_its_account_is_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = Arc::new(manager(dir.path()));
+        let start = m.start(SubscriptionProvider::Codex, "", Some("cx-1"));
+        let id = start.await.unwrap().flow_id;
+        let mut flows = m.flows.lock().await;
+        let flow = flows.remove(&id).unwrap();
+        let keep = tokio::spawn({
+            let m = m.clone();
+            async move { m.keep_flow("flow_1", flow).await }
+        });
+        // On this one thread: as far as the lock.
+        tokio::task::yield_now().await;
+        let gone = m.config.update(|c| {
+            c.accounts.clear();
+            Ok(())
+        });
+        gone.unwrap();
+        drop(flows);
+        let said = keep.await.unwrap().unwrap_err().to_string();
+        assert!(said.contains("was removed during its sign-in"), "{said}");
+        assert_eq!(m.pending().await, 0);
+    }
+
+    /// Removed after the sign-in looked the account up, before its login.
+    #[tokio::test]
+    async fn no_home_is_made_to_sign_a_removed_account_in_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = manager(dir.path());
+        // Never a CLI that this machine may have.
+        let sh = m.config.update(|c| {
+            let sh = pill_router_core::config::HarnessBinary {
+                path: "sh".into(),
+                args: vec![],
+            };
+            c.harness.binaries.insert(SubscriptionProvider::Muse, sh);
+            Ok(())
+        });
+        sh.unwrap();
+        let gone = Some("mu-1".to_string());
+        let start = m.start_device("flow_1".into(), "", gone, false, Utc::now());
+        let said = start.await.unwrap_err().to_string();
+        assert!(said.contains("was removed during its sign-in"), "{said}");
+        let home = account_home(dir.path(), SubscriptionProvider::Muse, "mu-1");
+        assert!(!home.exists());
+        assert!(!dir.path().join("ran").exists(), "its login ran");
+    }
 
     #[test]
     fn muse_login_is_bare() {

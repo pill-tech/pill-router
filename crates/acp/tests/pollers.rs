@@ -243,6 +243,16 @@ async fn setup() -> (common::Env, Arc<Seen>) {
     (env_with(cfg), seen)
 }
 
+/// Add `a` to the config: only a configured account gets a home.
+fn configure(e: &common::Env, a: &pill_router_core::AccountConfig) {
+    e.config
+        .update(|c| {
+            c.accounts.push(a.clone());
+            Ok(())
+        })
+        .unwrap();
+}
+
 #[tokio::test]
 async fn anthropic_poller_parses_and_handles_401() {
     let (e, seen) = setup().await;
@@ -352,6 +362,7 @@ async fn openai_poller_sends_account_header_and_parses_credits() {
 async fn antigravity_poller_uses_only_the_harness_status_probe() {
     let (e, _) = setup().await;
     let a = account("ag1", SubscriptionProvider::Antigravity);
+    configure(&e, &a);
     // No probe and no quota summary: passive (harness-observed) state, no network at all.
     let p = AntigravityPoller::new(e.config.clone(), e.data_dir()).with_quota_endpoints(vec![]);
     let r = p.poll(&a, Some(&cred("ok"))).await.unwrap();
@@ -461,6 +472,7 @@ async fn antigravity_poller_reads_quota_from_an_acp_debug_probe() {
     ));
 
     // The configured status command still takes precedence over the probe.
+    configure(&e, &a);
     e.config
         .update(|c| {
             c.pollers.antigravity_status_command = Some(HarnessBinary {
@@ -534,8 +546,9 @@ async fn poll_org_ref_reaches_storage_and_the_router_board() {
 #[tokio::test]
 async fn muse_poller_runs_cli_in_isolated_home() {
     let (e, _) = setup().await;
-    let p = MusePoller::new(e.config.clone(), e.data_dir());
+    let p = MusePoller::new(e.config.clone(), e.db.clone(), e.data_dir());
     let a = account("m1", SubscriptionProvider::Muse);
+    configure(&e, &a);
     let r = p.poll(&a, None).await.unwrap();
     assert_eq!(r.buckets.len(), 2);
     assert_eq!(r.plan_tier.as_deref(), Some("plus"));
@@ -2624,4 +2637,52 @@ async fn a_poll_listing_a_model_lifts_that_accounts_exclusion_of_it() {
     for k in kept.iter().chain([&short]) {
         assert!(held(k), "{k}: lifted");
     }
+}
+
+/// The account may go between the check's own look and the poll's.
+#[tokio::test]
+async fn a_health_check_beside_a_removal_answers() {
+    let (e, _) = setup().await;
+    let mut a = account("cx-off", SubscriptionProvider::Codex);
+    a.enabled = false;
+    let lp = pill_router_acp::PollerLoop::new(
+        e.config.clone(),
+        e.pool.clone(),
+        e.db.clone(),
+        e.vault.clone(),
+        Default::default(),
+    );
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flips = std::thread::spawn({
+        let (config, done) = (e.config.clone(), done.clone());
+        move || {
+            while !done.load(Ordering::SeqCst) {
+                let flip = config.update(|c| {
+                    let n = c.accounts.len();
+                    c.accounts.retain(|x| x.id != a.id);
+                    if c.accounts.len() == n {
+                        c.accounts.push(a.clone());
+                    }
+                    Ok(())
+                });
+                flip.unwrap();
+            }
+        }
+    });
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let mut answers = [0, 0];
+    while std::time::Instant::now() < until || answers.contains(&0) {
+        match lp.account_health_check("cx-off").await {
+            Ok(h) => {
+                assert_eq!(h.status, "disabled");
+                answers[0] += 1;
+            }
+            Err(e) => {
+                assert!(e.to_string().contains("unknown account `cx-off`"), "{e}");
+                answers[1] += 1;
+            }
+        }
+    }
+    done.store(true, Ordering::SeqCst);
+    flips.join().unwrap();
 }

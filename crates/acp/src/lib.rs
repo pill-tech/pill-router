@@ -21,6 +21,7 @@ pub mod pollers;
 pub mod probe;
 pub mod process;
 pub mod protocol;
+mod removal;
 pub mod router;
 pub mod signin;
 pub mod speed;
@@ -36,7 +37,7 @@ pub use credentials::{
     OAuthRefresher, reconcile_home_credential, reconcile_home_credential_with,
     store_vault_credential,
 };
-pub use error::{AcpError, AcpResult};
+pub use error::{AccountWork, AcpError, AcpResult};
 pub use harness::{
     AcpChild, ChildEvent, ChildSessionGuard, CloseOutcome, HarnessAccountMetrics, HarnessManager,
     HarnessMetrics, account_home, renew_expiring_antigravity_token,
@@ -53,6 +54,7 @@ pub use probe::{
     probe_account_with,
 };
 pub use protocol::{Message, RequestId, RpcError};
+pub use removal::HomeWork;
 pub use router::{AcpRouter, ConnCtx, PromptEvent, PromptEvents, ScratchDir, SessionInfo};
 pub use signin::{
     SigninEndpoints, SigninKind, SigninManager, SigninProviderStatus, SigninResult, SigninSettings,

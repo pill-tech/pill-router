@@ -23,8 +23,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock, Weak};
 
-use pill_router_acp::credentials::credential_writes;
-use pill_router_acp::{CatalogSync, HarnessManager, PollerLoop, SigninManager, account_home};
+use pill_router_acp::{CatalogSync, HarnessManager, HomeWork, PollerLoop, SigninManager};
 use pill_router_core::config::validate_resource_id;
 use pill_router_core::routing::ModelPoolRouter;
 use pill_router_core::usage::UsageLedger;
@@ -98,6 +97,9 @@ pub(crate) fn opt_arg<T: DeserializeOwned>(
 
 fn acp_err(e: pill_router_acp::AcpError) -> ControlError {
     let msg = e.to_string();
+    if matches!(e, pill_router_acp::AcpError::AccountRemoved { .. }) {
+        return ControlError::Conflict(msg);
+    }
     let lower = msg.to_ascii_lowercase();
     if lower.contains("not found") || lower.contains("unknown flow") {
         ControlError::NotFound(msg)
@@ -331,20 +333,15 @@ impl ControlPlane {
             .collect()
     }
 
-    /// Stop the account's harness and delete its isolated home, never in the
-    /// middle of another write to it (which would bring it back).
+    /// Stop what runs in the account's isolated home (its harness, a device
+    /// login), then delete it, never in the middle of another write to it
+    /// (which would bring it back). The account must have left the config and
+    /// storage: until then its home is kept.
     pub(crate) async fn remove_account_home(&self, id: &str) {
+        // Deletes the home as it is dropped, even if the caller goes away.
+        let _work = HomeWork::new(&self.config, &self.db, &self.data_dir, id);
+        self.signin.end_logins_of(id).await;
         self.harness.stop(id).await;
-        credential_writes(id, || {
-            for p in SubscriptionProvider::ALL {
-                let home = account_home(&self.data_dir, p, id);
-                if home.exists()
-                    && let Err(e) = std::fs::remove_dir_all(&home)
-                {
-                    tracing::warn!(account = %id, error = %e, "could not remove account home");
-                }
-            }
-        });
     }
 }
 

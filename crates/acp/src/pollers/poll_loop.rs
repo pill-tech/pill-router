@@ -31,7 +31,6 @@ use super::{
     PollError, PollResult, PollerRegistry, QuotaPoller,
 };
 use crate::antigravity_project::{LOCK_REASON_NO_PROJECT, META_PROJECT_ID, NO_PROJECT_PROBLEM};
-use crate::credentials::credential_writes;
 
 /// Default per-account poll budget: one slow upstream cannot stall a pass.
 /// Also how long the grant check before a repeated reset may take
@@ -44,7 +43,8 @@ pub const DEFAULT_POLL_TIMEOUT: Duration = pill_router_core::grants::GRANT_CHECK
 /// budget starts only once the account holds a probe slot, so accounts queued
 /// behind others never burn it while waiting.
 pub const ANTIGRAVITY_POLL_TIMEOUT: Duration = Duration::from_secs(120);
-use crate::error::{AcpError, AcpResult};
+use crate::error::{AccountWork, AcpError, AcpResult};
+use crate::removal::{configured, unless_removed};
 
 /// Called after every polling pass.
 #[async_trait]
@@ -531,25 +531,22 @@ fn no_project_block(db: &Database, account: &AccountConfig) -> CoreResult<bool> 
 /// gets `account` with the label it has now: a rename made during the poll
 /// must not be overwritten by the snapshot taken when it started.
 ///
-/// Both happen in one [`credential_writes`] step. A removal changes the config
-/// first and deletes in a step of its own after that, so it either is seen
-/// here or cleans up what `record` wrote. `record` must not call
-/// [`credential_writes`] itself (it is not reentrant).
+/// Both happen in one step ([`unless_removed`]), so `record` must not call
+/// [`credential_writes`](crate::credentials::credential_writes) itself.
 pub(crate) fn record_unless_removed<T>(
     config: &ConfigStore,
     account: &AccountConfig,
     record: impl FnOnce(&AccountConfig) -> T,
 ) -> Option<T> {
-    credential_writes(&account.id, || {
+    unless_removed(config, &account.id, |now| {
         let mut live = account.clone();
-        live.label
-            .clone_from(&config.current().account(&account.id)?.label);
-        Some(record(&live))
+        live.label.clone_from(&now.label);
+        record(&live)
     })
 }
 
 /// Why nothing of a poll was recorded ([`record_unless_removed`]).
-fn removed_during_poll(account_id: &str) -> String {
+pub(crate) fn removed_during_poll(account_id: &str) -> String {
     format!("account `{account_id}` was removed during its poll")
 }
 
@@ -791,7 +788,7 @@ impl PollerLoop {
         );
         reg.insert(
             SubscriptionProvider::Muse,
-            Arc::new(MusePoller::new(config.clone(), data_dir)),
+            Arc::new(MusePoller::new(config.clone(), db.clone(), data_dir)),
         );
         reg
     }
@@ -966,7 +963,11 @@ impl PollerLoop {
             .await
             .map_err(|_| AcpError::Harness(format!("poll of `{account_id}` timed out")))?
             .map_err(|e| AcpError::Harness(e.to_string()))?;
+        let removed = || AcpError::removed(account_id, AccountWork::Poll);
         if r.needs_signin || r.passive {
+            if !configured(&self.config, account_id) {
+                return Err(removed());
+            }
             return Err(AcpError::Harness(format!(
                 "no live grant state for `{account_id}`"
             )));
@@ -974,7 +975,7 @@ impl PollerLoop {
         record_unless_removed(&self.config, &account, |live| {
             apply_poll_result_at(&self.pool, &self.db, live, &r, Some(poll_started_at))
         })
-        .ok_or_else(|| AcpError::Harness(removed_during_poll(account_id)))??;
+        .ok_or_else(removed)??;
         if let Some(p) = plan_tier_change(&account, r.plan_tier.as_deref()) {
             persist_plan_tiers(&self.config, vec![(account.id.clone(), p)]);
         }
@@ -1155,15 +1156,13 @@ impl PollerLoop {
     /// Live probe of one account. Never triggers the post-poll hook, so a
     /// health check cannot silently start auto-consume.
     pub async fn account_health_check(&self, account_id: &str) -> AcpResult<AccountHealth> {
-        if self.config.current().account(account_id).is_none() {
-            return Err(AcpError::Config(format!("unknown account `{account_id}`")));
+        let unknown = || AcpError::Config(format!("unknown account `{account_id}`"));
+        if !configured(&self.config, account_id) {
+            return Err(unknown());
         }
-        Ok(self
-            .poll_accounts(Some(account_id), false)
-            .await
-            .into_iter()
-            .next()
-            .expect("one account"))
+        // None is polled if the account is removed right after that look.
+        let polled = self.poll_accounts(Some(account_id), false).await;
+        polled.into_iter().next().ok_or_else(unknown)
     }
 
     /// Run until `shutdown` flips to `true`, polling every `pollers.interval_secs`.
