@@ -990,7 +990,7 @@ fn out_now_reason(
             jit::REFUSED_COOLDOWN_MINUTES
         )),
         Err(Skip::Refused(Refusal::NotSent)) => Some(format!(
-            "Not used: the last try could not be sent to the provider, so another one is tried first for up to {} minutes.",
+            "Not used: this reset could not be sent to the provider, so another one is tried first for up to {} minutes.",
             jit::REFUSED_COOLDOWN_MINUTES
         )),
         Err(Skip::Refused(Refusal::Unclear)) => Some(format!(

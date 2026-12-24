@@ -1338,7 +1338,7 @@ async fn resets_that_cannot_be_sent_never_hold_up_a_working_one() {
 #[tokio::test]
 async fn an_unsent_reset_differs_from_a_refused_one_only_in_words() {
     const REFUSED: &str = "Not used: the provider turned this reset down in the last 30 minutes, so another one is tried first.";
-    const UNSENT: &str = "Not used: the last try could not be sent to the provider, so another one is tried first for up to 30 minutes.";
+    const UNSENT: &str = "Not used: this reset could not be sent to the provider, so another one is tried first for up to 30 minutes.";
     // What each pass did and left behind, and what its plan said of `a`.
     let passes = async |unsent: bool, restarts: bool| {
         let db = Database::open_in_memory().unwrap();

@@ -70,7 +70,9 @@ describe("Use reset", () => {
     const unsent = redemption("rejected", "not sent: no token").redemption
     calls = stubFetchWithDemo({ "POST /api/resets/g-cc1-weekly/spend": { redemption: { ...unsent, not_sent: true, earlier_try_at: null } } })
     await spendFirstGrant()
-    await waitFor(() => expect(toastMock.error).toHaveBeenCalledWith("Reset not spent", { description: "Could not be sent to the provider" }))
+    await waitFor(() => expect(toastMock.warning).toHaveBeenCalledWith("Reset not sent", { description: "Nothing was used" }))
+    // Nothing was lost, so it is no error.
+    expect(toastMock.error).not.toHaveBeenCalled()
   })
 
   test("ambiguous asks to retry after the next poll", async () => {
@@ -128,7 +130,8 @@ describe("Use reset", () => {
 
   test("history tells an unsent reset from one the provider turned down", async () => {
     const base = await demoFetch<Record<string, unknown>>("GET", "/api/resets")
-    const earlier = new Date(Date.now() - 12 * 60_000).toISOString()
+    const minsAgo = (m: number) => new Date(Date.now() - m * 60_000).toISOString()
+    const [started, earlier] = [minsAgo(14), minsAgo(12)]
     const row = (id: string, status: Redemption["status"], detail: string, more: Partial<Redemption>): Redemption => ({
       ...redemption(status, detail).redemption,
       request_id: id,
@@ -137,23 +140,25 @@ describe("Use reset", () => {
     const recent = [
       row("rdm-1", "rejected", "nothing_to_reset", { not_sent: false, earlier_try_at: null }),
       row("rdm-2", "rejected", "not sent: no token", { not_sent: true, earlier_try_at: null }),
-      row("rdm-3", "ambiguous", `[earlier try ended ${earlier}] not sent: no token`, { not_sent: true, earlier_try_at: earlier }),
+      row("rdm-3", "ambiguous", `[earlier try ended ${earlier}] not sent: no token`, { not_sent: true, earlier_try_at: earlier, trigger: "auto" }),
+      row("rdm-4", "redeemed", "Weekly limit cleared", { not_sent: false, earlier_try_at: null }),
       // An older router sends neither field.
-      row("rdm-4", "rejected", "no_credit", {}),
-    ]
+      row("rdm-5", "rejected", "no_credit", {}),
+    ].map((r) => ({ ...r, created_at: started }))
     calls = stubFetchWithDemo({ "GET /api/resets": { ...base, recent_redemptions: recent } })
     render(<Resets />)
     const sec = (await screen.findByRole("heading", { name: "Recent" })).closest("section")!
     await within(sec).findByText("Not sent")
     const rows = [...sec.querySelectorAll<HTMLElement>(".row.hist")]
-    const shown = rows.map((r) => [r.querySelector(".tag")!.textContent, r.querySelector(".sub")!.textContent!.split(" · ")[0]])
-    expect(shown).toEqual([
-      ["Rejected", "nothing_to_reset"],
-      ["Not sent", "Could not be sent to the provider"],
-      ["Checking", "No clear answer to the try 12m ago"],
-      ["Rejected", "no_credit"],
+    // One time per row, and only the tag of a spent reset says it was spent.
+    expect(rows.map((r) => [r.querySelector(".tag")!.textContent, r.querySelector(".sub")!.textContent])).toEqual([
+      ["Rejected", "nothing_to_reset · By hand · 14m ago"],
+      ["Not sent", "Nothing was used · By hand · 14m ago"],
+      ["Checking", "No clear answer yet · Auto · 14m ago"],
+      ["Spent", "Weekly limit cleared · By hand · 14m ago"],
+      ["Rejected", "no_credit · By hand · 14m ago"],
     ])
-    expect(rows.map((r) => r.querySelector(".tag")!.classList.contains("tag-crit"))).toEqual([true, false, false, true])
+    expect(rows.map((r) => r.querySelector(".tag")!.classList.contains("tag-crit"))).toEqual([true, false, false, false, true])
     expect(sec.textContent).not.toMatch(/\[|not sent:/)
   })
 })
