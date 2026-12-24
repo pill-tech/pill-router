@@ -1,10 +1,10 @@
 //! Polls an account right after its banked reset.
 //!
 //! The pools a reset account serves wait for a fresh reading of its quota,
-//! but only for two minutes, and the regular poll may be further off: the
-//! next pass would then plan on the numbers from before the reset and could
-//! spend another one. So each reset that went through, or may have, starts a
-//! few polls of that account, until one settles it
+//! and the regular poll may be minutes off: until then they get no other
+//! reset, though they may need one, and in the end the next pass would plan on
+//! the numbers from before the reset. So each reset that went through, or may
+//! have, starts a few polls of that account, until one settles it
 //! ([`AutoConsumeScheduler::awaits_recheck`]). The scheduler and a manual
 //! reset never wait for them.
 
@@ -27,7 +27,8 @@ use crate::app::Services;
 
 /// When an account is polled after its reset. The first tries may find the
 /// provider still reporting the old numbers; the last one leaves a slow poll
-/// time to answer within the two minutes.
+/// time to answer within the two minutes after which a reading ends the wait
+/// whatever it shows.
 pub const RECHECK_TRIES: &[Duration] = &[
     Duration::from_secs(5),
     Duration::from_secs(20),

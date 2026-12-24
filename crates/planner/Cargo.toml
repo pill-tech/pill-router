@@ -25,6 +25,7 @@ fixture = []
 
 [dev-dependencies]
 pill-router-planner = { path = ".", features = ["fixture"] }
+tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 
 [lints]

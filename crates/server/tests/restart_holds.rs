@@ -291,6 +291,53 @@ async fn first_pass_spends_nothing(status: RedemptionStatus, reset_ago: i64) {
 #[tokio::test]
 async fn the_first_pass_after_a_restart_spends_no_second_reset() {
     first_pass_spends_nothing(REDEEMED, 30).await;
+    // Nobody could read the account since.
+    first_pass_spends_nothing(REDEEMED, 300).await;
+    first_pass_spends_nothing(REDEEMED, 800).await;
+}
+
+/// Read again after the reset and still full, before the restart or after it:
+/// held for two minutes, or until that reading when it comes later.
+#[tokio::test]
+async fn a_confirmed_reset_read_since_is_held_for_two_minutes() {
+    for (ended, read, held_after) in [(100, 50, true), (125, 60, false), (600, 120, false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let old = start(dir.path());
+        a_pool_that_ran_out(&old, ago(ended + 30));
+        store(&old, "cc-reset", &spent_week(100), ago(read));
+        reset_spent(&old, REDEEMED, ago(ended));
+        let s = restart(old, dir.path());
+        assert_eq!(
+            held(&s),
+            held_after,
+            "ended {ended} s ago, read {read} s ago"
+        );
+        assert_eq!(due(&s).await.is_empty(), held_after);
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let s = restarted_after_a_reset(dir.path(), REDEEMED, ago(510), ago(480));
+    assert!(held(&s));
+    polled(&s, spent_week(100));
+    assert!(!held(&s));
+    assert_eq!(due(&s).await, ["cc-banked:reset"]);
+}
+
+/// Nobody can read an account that needs a new sign-in until a person acts:
+/// it is held no longer than one that was read.
+#[tokio::test]
+async fn an_account_that_needs_a_sign_in_is_held_for_two_minutes() {
+    let signed_out = || PollResult {
+        needs_signin: true,
+        ..Default::default()
+    };
+    for (ended, held_after) in [(100, true), (300, false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let s = restarted_after_a_reset(dir.path(), REDEEMED, ago(ended + 30), ago(ended));
+        assert!(held(&s), "{ended}");
+        poll_of(&s, "cc-reset", signed_out());
+        assert_eq!(held(&s), held_after, "{ended}");
+        assert_eq!(due(&s).await.is_empty(), held_after, "{ended}");
+    }
 }
 
 /// The provider gave no clear answer: held for longer.
@@ -341,10 +388,8 @@ async fn a_poll_stored_before_the_restart_counts_from_when_it_was_read() {
 
 #[tokio::test]
 async fn the_hold_still_ends_at_its_time_limit() {
-    for (status, limit) in [
-        (REDEEMED, RECHECK_FLOOR_SECS),
-        (UNCLEAR, UNCLEAR_HOLD_MAX_SECS),
-    ] {
+    let limit = UNCLEAR_HOLD_MAX_SECS;
+    for status in [REDEEMED, UNCLEAR] {
         let dir = tempfile::tempdir().unwrap();
         let s = restarted_after_a_reset(dir.path(), status, ago(limit + 60), ago(limit + 1));
         assert_eq!(due(&s).await, ["cc-banked:reset"], "{status:?}");
@@ -437,20 +482,21 @@ async fn an_account_without_windows_stays_held_until_one_is_read() {
 
 #[tokio::test]
 async fn an_account_without_windows_is_held_no_longer_than_the_time_limit() {
-    for (status, limit) in [
-        (REDEEMED, RECHECK_FLOOR_SECS),
-        (UNCLEAR, UNCLEAR_HOLD_MAX_SECS),
+    for (status, flag, limit) in [
+        (REDEEMED, "needs_signin", RECHECK_FLOOR_SECS),
+        (REDEEMED, "validation_required", UNCLEAR_HOLD_MAX_SECS),
+        (UNCLEAR, "needs_signin", UNCLEAR_HOLD_MAX_SECS),
     ] {
         let dir = tempfile::tempdir().unwrap();
-        let s = restarted_without_windows(dir.path(), status, "needs_signin");
+        let s = restarted_without_windows(dir.path(), status, flag);
         poll_of(&s, "cc-reset", passive());
         // Read from the ledger at the real time, before the clock moves.
-        assert!(held(&s), "{status:?}");
+        assert!(held(&s), "{status:?} {flag}");
         // The reset ended 30 s ago.
         due_at(&s, Utc::now() + Duration::seconds(limit - 90)).await;
-        assert!(held(&s), "{status:?}");
+        assert!(held(&s), "{status:?} {flag}");
         due_at(&s, Utc::now() + Duration::seconds(limit - 25)).await;
-        assert!(!held(&s), "{status:?}");
+        assert!(!held(&s), "{status:?} {flag}");
     }
 }
 
@@ -746,10 +792,9 @@ async fn a_window_still_full_after_a_confirmed_reset_does_not_release_the_hold()
 
 #[tokio::test]
 async fn the_hold_of_a_running_account_ends_at_its_time_limit() {
-    for (status, limit) in [
-        (REDEEMED, RECHECK_FLOOR_SECS),
-        (UNCLEAR, UNCLEAR_HOLD_MAX_SECS),
-    ] {
+    // The last poll was sent before the reset ended.
+    let limit = UNCLEAR_HOLD_MAX_SECS;
+    for status in [REDEEMED, UNCLEAR] {
         let dir = tempfile::tempdir().unwrap();
         let (s, ended) = running_after_a_reset(dir.path(), status, spent_week(100));
         polled_at(&s, "cc-reset", spent_week(100), ended);

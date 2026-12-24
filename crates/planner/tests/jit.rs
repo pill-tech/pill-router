@@ -359,7 +359,7 @@ fn reset_but_signed_out(id: &str) -> AccountQuota {
 }
 
 #[tokio::test]
-async fn u3_the_executor_looks_again_only_after_a_fresh_poll_or_two_minutes() {
+async fn u3_the_executor_looks_again_only_after_a_fresh_poll() {
     let i = pool(
         &[
             ("a", (0.0, 180), (100.0, 100 * 60), true),
@@ -398,7 +398,7 @@ async fn u3_the_executor_looks_again_only_after_a_fresh_poll_or_two_minutes() {
 }
 
 #[tokio::test]
-async fn u3_the_executor_spends_the_next_once_two_minutes_pass_without_a_poll() {
+async fn u3_the_executor_spends_the_next_once_fifteen_minutes_pass_without_a_poll() {
     let i = pool(
         &[
             ("a", (0.0, 180), (100.0, 100 * 60), true),
@@ -414,7 +414,7 @@ async fn u3_the_executor_spends_the_next_once_two_minutes_pass_without_a_poll() 
     let mut after = i.clone();
     after.grants.retain(|g| g.account_id != "a");
     *source.input.lock() = after;
-    for secs in [1, 60, 119] {
+    for secs in [1, 60, 121, 240, jit::UNCLEAR_HOLD_MAX_SECS - 5] {
         let run = sched
             .run_once(now() + Duration::seconds(secs))
             .await
@@ -425,10 +425,10 @@ async fn u3_the_executor_spends_the_next_once_two_minutes_pass_without_a_poll() 
             run.redemptions
         );
     }
-    // Two minutes after the reset ended, the pool is looked at again: `b`
+    // Fifteen minutes after the reset ended, the pool is looked at again: `b`
     // goes.
     let run = sched
-        .run_once(now() + Duration::seconds(jit::RECHECK_FLOOR_SECS + 1))
+        .run_once(now() + Duration::seconds(jit::UNCLEAR_HOLD_MAX_SECS + 1))
         .await
         .unwrap();
     assert_eq!(run.redemptions.len(), 1, "{:?}", run.redemptions);
@@ -930,14 +930,71 @@ async fn m3_a_restart_remembers_the_last_automatic_reset() {
     let t = now() + Duration::seconds(5);
     let run = sched.run_once(t).await.unwrap();
     assert!(run.redemptions.is_empty(), "{:?}", run.redemptions);
-    // Two minutes on, `b` goes.
+    // Two minutes on, `a` was still not read; after fifteen, `b` goes.
     let run = sched
         .run_once(t + Duration::seconds(jit::RECHECK_FLOOR_SECS))
+        .await
+        .unwrap();
+    assert!(run.redemptions.is_empty(), "{:?}", run.redemptions);
+    let run = sched
+        .run_once(t + Duration::seconds(jit::UNCLEAR_HOLD_MAX_SECS))
         .await
         .unwrap();
     assert_eq!(run.redemptions.len(), 1, "{:?}", run.plan.due_now);
     assert_eq!(run.redemptions[0].grant_id, gid("b"));
     assert_eq!(mock.calls(), vec![gid("b")]);
+}
+
+/// The input still lists the reset that was used: nothing is sent, and it is
+/// no new reset to wait for.
+#[tokio::test]
+async fn a_used_reset_picked_again_starts_no_hold() {
+    let i = all_blocked();
+    let (sched, mock, _) = scheduler(i.clone());
+    let run = sched.run_once(now()).await.unwrap();
+    assert_eq!(run.redemptions[0].grant_id, gid("a"));
+    let t = now() + Duration::seconds(jit::UNCLEAR_HOLD_MAX_SECS + 1);
+    let run = sched.run_once(t).await.unwrap();
+    assert_eq!(run.redemptions[0].grant_id, gid("a"));
+    assert_eq!(mock.calls(), vec![gid("a")], "sent once");
+    let mut view = i;
+    sched.apply_holds(&mut view, t + Duration::seconds(1));
+    assert!(view.awaiting_recheck.is_empty());
+}
+
+/// While the pool waits for `a` to be read, its next pick is planned for when
+/// that ends at the latest, and the one after it later still.
+#[tokio::test]
+async fn the_next_in_line_waits_for_the_one_before_it() {
+    let week = |hours: i64| (100.0, hours * 60);
+    let i = pool(
+        &[
+            ("a", (0.0, 180), week(100), true),
+            ("b", (0.0, 180), week(50), true),
+            ("c", (0.0, 180), week(30), true),
+        ],
+        // More than one account serves within the hour.
+        2000.0,
+    );
+    let (sched, _, source) = scheduler(i.clone());
+    let run = sched.run_once(now()).await.unwrap();
+    assert_eq!(run.redemptions[0].grant_id, gid("a"));
+    let mut after = i;
+    after.grants.retain(|g| g.account_id != "a");
+    *source.input.lock() = after;
+    let t = now() + Duration::seconds(200);
+    let p = sched.preview(t).await.unwrap();
+    let at = |id: &str| match rec(&p, &gid(id)).action {
+        RecommendationAction::ScheduleAt(at) => at,
+        ref other => panic!("{id}: {other:?}\n{}", describe(&p)),
+    };
+    let limit = now() + Duration::seconds(jit::UNCLEAR_HOLD_MAX_SECS);
+    assert!((at("b") - limit).num_seconds().abs() < 5, "{}", at("b"));
+    assert!(rec(&p, &gid("c")).reason.starts_with("Next in line"));
+    assert_eq!(
+        at("c"),
+        at("b") + Duration::seconds(jit::RECHECK_FLOOR_SECS)
+    );
 }
 
 // ---------------------------------------------------------------- an unclear answer (P2-A)
@@ -1793,12 +1850,12 @@ async fn m_d_a_manual_spend_holds_its_pools_until_the_recheck() {
     assert_eq!(run.redemptions[0].grant_id, gid("a"));
     assert_eq!(mock.calls(), vec![gid("c"), gid("a")]);
 
-    // Never re-polled: `a` goes once the floor has passed.
+    // Never re-polled: `a` goes once the time limit has passed.
     let (sched, mock, _, _) = manual_on_c().await;
     let run = sched.run_once(t).await.unwrap();
     assert!(run.redemptions.is_empty(), "{:?}", run.redemptions);
     let run = sched
-        .run_once(t + Duration::seconds(jit::RECHECK_FLOOR_SECS + 1))
+        .run_once(t + Duration::seconds(jit::UNCLEAR_HOLD_MAX_SECS + 1))
         .await
         .unwrap();
     assert_eq!(run.redemptions.len(), 1, "{:?}", run.plan.due_now);

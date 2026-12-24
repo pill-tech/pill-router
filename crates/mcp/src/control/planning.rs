@@ -191,7 +191,9 @@ impl ControlPlane {
         let mut input = PlannerInput::new(now);
         input.accounts = cfg.accounts.clone();
         input.quotas = self.router.quotas().snapshot();
-        input.grants = self.db.list_grants()?;
+        // A used one can never be sent again, however long it is still listed:
+        // it must not take the place of one that can.
+        input.grants = self.db.list_unused_grants()?;
         input.usage = self.db.usage_since(now - Duration::days(30))?;
         input.policy = cfg.reset_policy.clone();
         input.config = cfg.planner.clone();
@@ -519,6 +521,11 @@ impl ControlPlane {
         {
             return Err(ControlError::NotFound(format!("grant `{gid}`")));
         }
+        if let Some(gid) = &preview_grant_id
+            && !self.db.list_unused_grants()?.iter().any(|g| g.id == *gid)
+        {
+            return Err(already_used(gid));
+        }
         let what_if = ForecastOptions {
             demand_multiplier,
             offline_accounts,
@@ -610,10 +617,17 @@ impl ControlPlane {
     /// still answers, with those flags and a plain-English summary.
     fn reset_preview(&self, grant_id: &str) -> Result<Value, ControlError> {
         let input = self.view_input(None)?;
-        let preview = preview_reset_grant(&input, grant_id)
-            .ok_or_else(|| ControlError::NotFound(format!("grant `{grant_id}`")))?;
+        // It is stored, so the planner only leaves it out when it is used.
+        let preview =
+            preview_reset_grant(&input, grant_id).ok_or_else(|| already_used(grant_id))?;
         Ok(serde_json::to_value(preview)?)
     }
+}
+
+/// What a dry run says about a stored grant that was already redeemed: there
+/// is nothing left of it to simulate.
+fn already_used(grant_id: &str) -> ControlError {
+    ControlError::Invalid(format!("grant `{grant_id}` was already used"))
 }
 
 /// A reset whose task did not finish (it panicked or was cancelled). The

@@ -156,7 +156,7 @@ impl ControlPlane {
             .collect();
         let grants: Vec<Value> = self
             .db
-            .list_grants()?
+            .list_unused_grants()?
             .into_iter()
             .filter(|g| g.account_id == id)
             .map(|g| {
@@ -531,6 +531,7 @@ impl ControlPlane {
             // removed account's priority, quota or locks behind in memory.
             self.router.priorities().remove(&id);
             self.router.orgs().remove(&id);
+            self.router.reset_lists().forget(&id);
             wiped
         };
         self.router.quotas().remove(&id);

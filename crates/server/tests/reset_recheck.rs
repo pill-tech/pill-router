@@ -21,7 +21,7 @@ use pill_router::recheck;
 use pill_router_core::storage::RedemptionStatus;
 use pill_router_core::usage::UsageRecord;
 use pill_router_core::{ConfigStore, MasterKey, OAuthCredential, RouterConfig, system_clock};
-use pill_router_planner::jit::RECHECK_FLOOR_SECS;
+use pill_router_planner::jit::{RECHECK_FLOOR_SECS, UNCLEAR_HOLD_MAX_SECS};
 use pill_router_proxy::oauth::{UnifiedRateLimit, WindowStatus};
 
 const TRIES: &[StdDuration] = &[
@@ -58,12 +58,16 @@ struct Upstream {
     reset: &'static str,
     /// A reset is answered only once the gate opens.
     slow_reset: bool,
+    /// Codex: the list of resets does not load.
+    list_fails: bool,
 }
 
 struct Provider {
     accounts: Mutex<BTreeMap<String, Upstream>>,
     /// Every reset request, `account:grant`.
     resets: Mutex<Vec<String>>,
+    /// The id the provider knows each Codex one by.
+    codex_ids: Mutex<Vec<String>>,
     gate: watch::Sender<bool>,
 }
 
@@ -147,11 +151,16 @@ impl Provider {
     }
 }
 
-// Codex, for a second pool: the account `x`.
+// Codex, for a second pool: the accounts `x` and `y`.
 
-async fn codex_usage(State(p): State<Arc<Provider>>) -> Json<Value> {
+fn codex_account(headers: &HeaderMap) -> String {
+    let token = headers["authorization"].to_str().unwrap();
+    token.trim_start_matches("Bearer at-").to_string()
+}
+
+async fn codex_usage(State(p): State<Arc<Provider>>, headers: HeaderMap) -> Json<Value> {
     let mut accounts = p.accounts.lock();
-    let x = accounts.get_mut("x").unwrap();
+    let x = accounts.get_mut(&codex_account(&headers)).unwrap();
     x.polls += 1;
     let window = |(used, hours): Window, secs: i64| {
         let after = hours * 3600;
@@ -163,18 +172,37 @@ async fn codex_usage(State(p): State<Arc<Provider>>) -> Json<Value> {
     }}))
 }
 
-async fn codex_credits(State(p): State<Arc<Provider>>) -> Json<Value> {
-    let grants = p.accounts.lock()["x"].grants.clone();
-    let credits: Vec<Value> = grants.iter().map(|id| json!({ "id": id })).collect();
-    Json(json!({ "credits": credits }))
+async fn codex_credits(
+    State(p): State<Arc<Provider>>,
+    headers: HeaderMap,
+) -> (StatusCode, Json<Value>) {
+    let accounts = p.accounts.lock();
+    let x = &accounts[&codex_account(&headers)];
+    if x.list_fails {
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({})));
+    }
+    let credits: Vec<Value> = x.grants.iter().map(|id| json!({ "id": id })).collect();
+    (StatusCode::OK, Json(json!({ "credits": credits })))
 }
 
-async fn codex_reset(State(p): State<Arc<Provider>>, Json(body): Json<Value>) -> Json<Value> {
-    let (code, slow) = p.reset("x", body["credit_id"].as_str().unwrap());
+async fn codex_reset(
+    State(p): State<Arc<Provider>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> (StatusCode, Json<Value>) {
+    let id = body["redeem_request_id"].as_str().unwrap();
+    p.codex_ids.lock().push(id.into());
+    let (code, slow) = p.reset(
+        &codex_account(&headers),
+        body["credit_id"].as_str().unwrap(),
+    );
     if slow {
         let _ = p.gate.subscribe().wait_for(|open| *open).await;
     }
-    Json(json!({ "code": code }))
+    if code == "error" {
+        return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({})));
+    }
+    (StatusCode::OK, Json(json!({ "code": code })))
 }
 
 struct Fixture {
@@ -189,12 +217,12 @@ struct Fixture {
 /// refills last, so the planner takes it first), `c` its 5h window. Each
 /// holds a reset, was polled once, and is polled again `tries` after one.
 async fn fixture(tries: &'static [StdDuration]) -> Fixture {
-    fixture_with(tries, false).await
+    fixture_with(tries, &[]).await
 }
 
-/// [`fixture`]; with `codex`, also a Codex account `x` that has spent its
-/// week and holds a reset.
-async fn fixture_with(tries: &'static [StdDuration], codex: bool) -> Fixture {
+/// [`fixture`] with the Codex accounts `codex` too (`x` and `y`, which
+/// refills first): each has spent its week and holds a reset.
+async fn fixture_with(tries: &'static [StdDuration], codex: &[&'static str]) -> Fixture {
     let out = |windows| Upstream {
         windows,
         before: windows,
@@ -206,6 +234,7 @@ async fn fixture_with(tries: &'static [StdDuration], codex: bool) -> Fixture {
         polls: 0,
         reset: "reset",
         slow_reset: false,
+        list_fails: false,
     };
     let p = Arc::new(Provider {
         accounts: Mutex::new(BTreeMap::from([
@@ -213,8 +242,10 @@ async fn fixture_with(tries: &'static [StdDuration], codex: bool) -> Fixture {
             ("b".to_string(), out(((0.0, 3), (100.0, 30)))),
             ("c".to_string(), out(((100.0, 3), (40.0, 120)))),
             ("x".to_string(), out(((0.0, 3), (100.0, 90)))),
+            ("y".to_string(), out(((0.0, 3), (100.0, 40)))),
         ])),
         resets: Mutex::default(),
+        codex_ids: Mutex::default(),
         gate: watch::Sender::new(false),
     });
     let app = Router::new()
@@ -254,15 +285,19 @@ target = {{ kind = "subscription_pool", provider = "claude_code" }}
         data = dir.path().join("data").display().to_string(),
     );
     let mut ids = vec!["a", "b", "c"];
-    if codex {
-        ids.push("x");
+    if !codex.is_empty() {
+        ids.extend(codex);
         text.push_str(
             "\n[[models]]\nmodel = \"gpt-6.1-terra\"\n[[models.tiers]]\n\
              target = { kind = \"subscription_pool\", provider = \"codex\" }\n",
         );
     }
     for id in &ids {
-        let provider = if *id == "x" { "codex" } else { "claude_code" };
+        let provider = if codex.contains(id) {
+            "codex"
+        } else {
+            "claude_code"
+        };
         text.push_str(&format!(
             "\n[[accounts]]\nid = \"{id}\"\nprovider = \"{provider}\"\nplan_tier = \"pro\"\n"
         ));
@@ -279,7 +314,7 @@ target = {{ kind = "subscription_pool", provider = "claude_code" }}
             .unwrap();
     }
     let models = ["claude-opus-5-5", "gpt-6.1-terra"];
-    let used = &models[..if codex { 2 } else { 1 }];
+    let used = &models[..if codex.is_empty() { 1 } else { 2 }];
     for (h, model) in (1..=167).flat_map(|h| used.iter().map(move |m| (h, *m))) {
         s.db.record_usage(&UsageRecord {
             ts: Utc::now() - Duration::hours(h),
@@ -419,6 +454,7 @@ async fn all_tries() {
     tokio::time::sleep(StdDuration::from_millis(600)).await;
 }
 
+/// Past the hold of a reset whose account was read since.
 fn past_the_limit() -> DateTime<Utc> {
     Utc::now() + Duration::seconds(RECHECK_FLOOR_SECS + 1)
 }
@@ -467,22 +503,50 @@ async fn a_failed_poll_and_old_numbers_are_tried_again() {
     assert_eq!(f.resets(), ["a:full"]);
 }
 
-#[tokio::test]
-async fn when_every_poll_fails_the_tries_stop_and_the_hold_ends_at_its_limit() {
+/// `a` is reset, and from then on `unreadable` cannot be read. No other reset
+/// goes until `a`'s hold ends at its time limit.
+async fn one_reset_while_unread(unreadable: &[&str]) {
     let f = fixture(TRIES).await;
-    f.upstream("a", |a| a.always_fails = true);
-    assert_eq!(f.pass(Utc::now()).await, ["a:full"]);
+    for id in unreadable {
+        f.upstream(id, |a| a.always_fails = true);
+    }
+    let sent = Utc::now();
+    assert_eq!(f.pass(sent).await, ["a:full"]);
+    let ended = Utc::now();
     assert!(within(|| f.polls("a") == TRIES.len()).await);
-    let limit = |secs| Utc::now() + Duration::seconds(RECHECK_FLOOR_SECS + secs);
-    assert!(f.held_at("a", limit(-30)));
-    assert_eq!(f.pass(limit(-30)).await, [""; 0]);
-    assert!(!f.held_at("a", limit(1)));
-    // Still planning on the old numbers, the pass picks the same grant: the
-    // ledger knows it is spent, and that is no new reset to poll after.
-    assert_eq!(f.pass(limit(1)).await, ["a:full"]);
+    // The views name the time the passes follow.
+    let input = f.s.control.calibrated_input(None).unwrap();
+    let until = input.awaiting_recheck["a"].until;
+    let limit = Duration::seconds(UNCLEAR_HOLD_MAX_SECS);
+    assert!(sent + limit <= until && until <= ended + limit, "{until}");
+    for secs in [
+        RECHECK_FLOOR_SECS + 1,
+        2 * RECHECK_FLOOR_SECS,
+        UNCLEAR_HOLD_MAX_SECS - 1,
+    ] {
+        let at = sent + Duration::seconds(secs);
+        assert!(f.held_at("a", at), "+{secs}s");
+        assert_eq!(f.pass(at).await, [""; 0], "+{secs}s");
+    }
+    let past = ended + limit + Duration::seconds(1);
+    assert!(!f.held_at("a", past));
+    // Still planning on the old numbers, the pass leaves the used reset out,
+    // though it is still listed: the next one goes.
+    assert_eq!(f.pass(past).await, ["b:full"]);
     all_tries().await;
     assert_eq!(f.polls("a"), TRIES.len());
-    assert_eq!(f.resets(), ["a:full"]);
+    assert_eq!(f.resets(), ["a:full", "b:full"]);
+}
+
+#[tokio::test]
+async fn when_every_poll_fails_the_tries_stop_and_one_reset_goes_in_fifteen_minutes() {
+    one_reset_while_unread(&["a", "b", "c"]).await;
+}
+
+/// The others can be read: `a` may serve again for all anybody knows.
+#[tokio::test]
+async fn when_only_the_reset_account_cannot_be_read_the_others_wait_too() {
+    one_reset_while_unread(&["a"]).await;
 }
 
 #[tokio::test]
@@ -745,7 +809,7 @@ async fn a_refused_manual_reset_a_view_saw_running_holds_nothing() {
 /// other account is held and polled meanwhile.
 #[tokio::test]
 async fn a_reset_is_held_and_polled_while_another_pools_still_runs() {
-    let f = fixture_with(TRIES, true).await;
+    let f = fixture_with(TRIES, &["x"]).await;
     // Whichever goes first answers at once.
     let first = {
         let input = f.s.control.calibrated_input(None).unwrap();
@@ -787,21 +851,76 @@ async fn a_restart_during_a_hold_starts_the_tries() {
     assert_eq!(f.resets(), ["b:full"]);
 }
 
-/// The account cannot be read, and the pass picks the grant that is already
-/// spent: nothing is sent, and the hold runs again.
+/// The account cannot be read, so its used reset is still listed. Used again
+/// by hand, nothing is sent, and the hold does not run again.
 #[tokio::test]
-async fn picking_a_spent_grant_again_renews_the_hold() {
+async fn a_used_reset_spent_again_does_not_renew_the_hold() {
     let f = fixture(TRIES).await;
     f.upstream("a", |a| a.always_fails = true);
     assert_eq!(f.pass(Utc::now()).await, ["a:full"]);
-    let again = past_the_limit();
-    assert!(!f.held_at("a", again));
-    assert_eq!(f.pass(again).await, ["a:full"]);
-    let limit = |secs| again + Duration::seconds(RECHECK_FLOOR_SECS + secs);
-    assert!(f.held_at("a", limit(-1)));
-    assert_eq!(f.pass(limit(-1)).await, [""; 0]);
-    assert!(!f.held_at("a", limit(1)));
+    let sent = Utc::now();
+    assert!(within(|| f.polls("a") == TRIES.len()).await);
+    all_tries().await;
+    assert_eq!(f.spend("a:full").await, "redeemed");
+    let limit = sent + Duration::seconds(UNCLEAR_HOLD_MAX_SECS + 1);
+    assert!(f.held("a"));
+    assert!(!f.held_at("a", limit));
+    all_tries().await;
+    assert_eq!(f.polls("a"), TRIES.len(), "no new reset to poll after");
     assert_eq!(f.resets(), ["a:full"]);
+}
+
+/// The resets the Codex accounts sent.
+fn codex_resets(f: &Fixture) -> Vec<String> {
+    let mut all = f.resets();
+    all.retain(|r| r.starts_with(['x', 'y']));
+    all
+}
+
+/// `x` used its reset, its list of resets no longer loads, and both Codex
+/// accounts are out.
+async fn used_while_its_list_fails() -> Fixture {
+    let f = fixture_with(&[], &["x", "y"]).await;
+    f.pass(Utc::now()).await;
+    assert_eq!(codex_resets(&f), ["x:full"]);
+    f.upstream("x", |x| {
+        x.list_fails = true;
+        x.windows = x.before;
+    });
+    let h = f.s.poller.poll_accounts(Some("x"), false).await;
+    assert_eq!(h[0].status, "active");
+    let stored = f.s.db.list_grants().unwrap();
+    assert!(stored.iter().any(|g| g.id == "x:full"), "kept: unknown");
+    f
+}
+
+/// The used one is not picked again, so `y`'s goes.
+#[tokio::test]
+async fn a_used_reset_does_not_block_a_good_one_while_the_list_fails() {
+    let f = used_while_its_list_fails().await;
+    let picked = f.pass(past_the_limit()).await;
+    assert!(picked.contains(&"y:full".to_string()), "{picked:?}");
+    assert_eq!(codex_resets(&f), ["x:full", "y:full"]);
+}
+
+/// The views do not count the used one either.
+#[tokio::test]
+async fn the_views_leave_a_used_reset_out_while_the_list_fails() {
+    let f = used_while_its_list_fails().await;
+    let input = f.s.control.calibrated_input(None).unwrap();
+    let left = |id: &str| input.grants.iter().any(|g| g.id == id);
+    assert!(!left("x:full") && left("y:full"));
+    let accounts = f.s.control.accounts_list().await.unwrap();
+    let account = |id: &str| {
+        let all = accounts["accounts"].as_array().unwrap();
+        all.iter().find(|a| a["id"] == id).unwrap()["grants"].clone()
+    };
+    assert_eq!(account("x"), json!([]));
+    assert_eq!(account("y")[0]["id"], "y:full");
+    // Asked what it would bring, the answer is not that it is unknown.
+    let args = json!({"grant_id": "x:full", "dry_run": true});
+    let e = f.s.control.reset_spend(args).await.unwrap_err();
+    assert!(e.to_string().contains("already used"), "{e}");
 }
 
 /// The last reset is dated later than now: the clock was set back since. The
@@ -827,4 +946,37 @@ async fn a_reset_after_the_clock_was_set_back_starts_the_tries() {
     all_tries().await;
     assert!(f.polls("b") >= 2 * TRIES.len(), "{}", f.polls("b"));
     assert!(f.held("b"));
+}
+
+/// A Codex reset gets no clear answer, and then the list of resets does not
+/// load: nobody knows whether it was used, so it is asked for again under the
+/// same id and never taken for used.
+#[tokio::test]
+async fn a_reset_list_that_fails_does_not_confirm_an_unclear_reset() {
+    let f = fixture_with(&[], &["x"]).await;
+    let row = || f.s.db.list_redemptions(10).unwrap();
+    f.upstream("x", |x| x.reset = "error");
+    assert_eq!(f.spend("x:full").await, "ambiguous");
+    let first = row().remove(0);
+
+    f.upstream("x", |x| x.list_fails = true);
+    assert_eq!(f.spend("x:full").await, "ambiguous");
+    let rows = row();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].request_id, first.request_id);
+    assert_eq!(rows[0].attempts, 2);
+    let ids = f.p.codex_ids.lock().clone();
+    assert_eq!(ids.len(), 2);
+    assert_eq!(ids[0], ids[1]);
+    // The plan and the API still have it.
+    let grants = f.s.db.list_grants().unwrap();
+    assert!(grants.iter().any(|g| g.id == "x:full"));
+
+    // The list loads again, without the reset: it was used.
+    f.upstream("x", |x| {
+        x.list_fails = false;
+        x.grants.clear();
+    });
+    assert_eq!(f.spend("x:full").await, "redeemed");
+    assert_eq!(f.p.codex_ids.lock().len(), 2, "not sent again");
 }

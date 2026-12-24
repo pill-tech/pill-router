@@ -11,7 +11,11 @@
 //!   a [`GrantStateProbe`] is configured (a consumed grant is reconciled to
 //!   `redeemed` without resending);
 //! - concurrent calls for one grant are serialized by a per-grant async mutex,
-//!   so two triggers racing on the same grant produce exactly one upstream call.
+//!   so two triggers racing on the same grant produce exactly one upstream call;
+//! - two processes on one database (a hot swap) may still try the same row at
+//!   once, with the same request id: each records its end only as far as it
+//!   still has a say ([`AttemptEnd`]), and none is sent once the row is
+//!   settled.
 
 use chrono::{DateTime, Duration, Utc};
 use std::collections::{BTreeMap, HashMap};
@@ -29,9 +33,11 @@ use pill_router_core::grants::{
 };
 use pill_router_core::provider::SubscriptionProvider;
 use pill_router_core::routing::PriorityBoard;
-use pill_router_core::storage::{Database, RedemptionClaim, RedemptionRecord, RedemptionStatus};
+use pill_router_core::storage::{
+    AttemptEnd, Database, RedemptionClaim, RedemptionRecord, RedemptionStatus,
+};
 
-use crate::jit::{RECHECK_FLOOR_SECS, REFUSED_COOLDOWN_MINUTES, UNCLEAR_HOLD_MAX_SECS};
+use crate::jit::{REFUSED_COOLDOWN_MINUTES, UNCLEAR_HOLD_MAX_SECS};
 use crate::optimizer::auto_due;
 use crate::types::{DuePick, Refusal, ResetPlan};
 
@@ -45,6 +51,52 @@ pub struct RedemptionExecutor {
     priorities: Option<Arc<PriorityBoard>>,
     health: Option<Arc<HealthBoard>>,
     grant_locks: parking_lot::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+}
+
+/// How [`RedemptionExecutor::redeem_noting`] ended.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Tried {
+    /// The row as it is stored now: another process may have written it last.
+    pub record: RedemptionRecord,
+    /// This try got no clear answer, but the row was settled meanwhile and the
+    /// reset tried or used under a new request id, so the row does not say so:
+    /// this one may have gone through all the same.
+    pub unclear_aside: bool,
+}
+
+impl From<RedemptionRecord> for Tried {
+    fn from(record: RedemptionRecord) -> Self {
+        Self {
+            record,
+            unclear_aside: false,
+        }
+    }
+}
+
+/// How a try ended, for the log: its kind and the HTTP status, never the
+/// provider's own words.
+fn in_short(outcome: &RedeemOutcome) -> String {
+    let (kind, reason) = match outcome {
+        RedeemOutcome::Redeemed { .. } => return "went through".into(),
+        RedeemOutcome::Rejected { .. } => return "turned down".into(),
+        RedeemOutcome::Ambiguous { reason } => ("no clear answer", reason),
+        RedeemOutcome::Refused { reason } => ("turned away", reason),
+        RedeemOutcome::NotSent { reason } => {
+            let unsent = Unsent::read(&not_sent_detail(reason));
+            if unsent.is_some_and(|u| u.sign_in_needed) {
+                ("not sent, sign-in needed", reason)
+            } else {
+                ("not sent", reason)
+            }
+        }
+    };
+    let status = reason
+        .split_once("HTTP ")
+        .and_then(|(_, rest)| rest.get(..3)?.parse::<u16>().ok());
+    match status {
+        Some(status) => format!("{kind} (HTTP {status})"),
+        None => kind.into(),
+    }
 }
 
 /// The `resets_left` count encoded in a deterministic request id
@@ -165,19 +217,20 @@ impl RedemptionExecutor {
         grant: &BankedGrant,
         trigger: &str,
     ) -> CoreResult<RedemptionRecord> {
-        self.redeem_noting(account, grant, trigger, &|_| ()).await
+        let tried = self.redeem_noting(account, grant, trigger, &|_| ()).await?;
+        Ok(tried.record)
     }
 
     /// [`Self::redeem`], calling `sending` with the attempt right before the
     /// provider is asked to redeem. Not called when nothing is sent: the
-    /// attempt was already confirmed, or it failed before that.
+    /// attempt was already confirmed or settled, or it failed before that.
     pub async fn redeem_noting(
         &self,
         account: &AccountConfig,
         grant: &BankedGrant,
         trigger: &str,
         sending: &(dyn Fn(&RedemptionRecord) + Send + Sync),
-    ) -> CoreResult<RedemptionRecord> {
+    ) -> CoreResult<Tried> {
         if grant.account_id != account.id {
             return Err(CoreError::Invalid(format!(
                 "grant `{}` belongs to account `{}`, not `{}`",
@@ -208,16 +261,27 @@ impl RedemptionExecutor {
         trigger: &str,
         redeemer: &dyn GrantRedeemer,
         sending: &(dyn Fn(&RedemptionRecord) + Send + Sync),
-    ) -> CoreResult<RedemptionRecord> {
+    ) -> CoreResult<Tried> {
         let claim = self
             .db
             .claim_redemption(&grant.id, grant.resets_left, &account.id, trigger)?;
-        let earlier = match &claim {
-            RedemptionClaim::Open(r) => EarlierTry::of(r),
-            _ => None,
-        };
+        self.redeem_claimed(account, grant, trigger, redeemer, sending, claim)
+            .await
+    }
+
+    /// The rest of [`Self::redeem_locked`], once the row is claimed. Another
+    /// process may have claimed the same row, and may use it meanwhile.
+    async fn redeem_claimed(
+        &self,
+        account: &AccountConfig,
+        grant: &BankedGrant,
+        trigger: &str,
+        redeemer: &dyn GrantRedeemer,
+        sending: &(dyn Fn(&RedemptionRecord) + Send + Sync),
+        claim: RedemptionClaim,
+    ) -> CoreResult<Tried> {
         let record = match claim {
-            RedemptionClaim::AlreadyRedeemed(r) => return Ok(r),
+            RedemptionClaim::AlreadyRedeemed(r) => return Ok(r.into()),
             RedemptionClaim::New(r) => r,
             RedemptionClaim::Open(r) => {
                 if self.already_consumed(account, grant, &r).await {
@@ -245,22 +309,22 @@ impl RedemptionExecutor {
                         original,
                         true,
                     );
-                    return self.reload(&r.request_id);
+                    return Ok(self.reload(&r.request_id)?.into());
                 }
                 r
             }
         };
-        if !self
-            .db
-            .update_redemption(&record.request_id, RedemptionStatus::InFlight, "")?
-        {
-            // Confirmed meanwhile: a redeemed row is final.
-            return self.reload(&record.request_id);
-        }
+        let Some(before) = self.db.start_redemption_attempt(&record.request_id)? else {
+            // Another process settled it meanwhile, one way or the other.
+            return Ok(self.reload(&record.request_id)?.into());
+        };
+        // From the row as this try found it, not as it was claimed: another
+        // process may have tried in between, or be trying now.
+        let earlier = EarlierTry::of(&before);
         let record = RedemptionRecord {
             status: RedemptionStatus::InFlight,
-            attempts: record.attempts + 1,
-            ..record
+            attempts: before.attempts + 1,
+            ..before
         };
         sending(&record);
         let call = redeemer.redeem(account, grant, &record.request_id);
@@ -272,23 +336,25 @@ impl RedemptionExecutor {
         // Neither says anything about an earlier try under the request id that
         // may have gone through: the row keeps waiting for that one's answer.
         // Without one the row is settled, and the next try takes a new id.
-        let judged_nothing = |ended, reason: String| match earlier {
-            Some(earlier) => (
-                RedemptionStatus::Ambiguous,
-                ResetOutcome::Ambiguous,
-                earlier.note(&reason),
-            ),
-            None => (RedemptionStatus::Rejected, ended, reason),
+        let judged_nothing = |ended, reason: String| {
+            let end = AttemptEnd::ChangedNothing {
+                earlier_open: earlier.is_some(),
+            };
+            match earlier {
+                Some(earlier) => (end, ResetOutcome::Ambiguous, earlier.note(&reason)),
+                None => (end, ended, reason),
+            }
         };
-        let (status, ended, detail) = match outcome {
+        let short = in_short(&outcome);
+        let (end, ended, detail) = match outcome {
             RedeemOutcome::Redeemed { detail } => {
-                (RedemptionStatus::Redeemed, ResetOutcome::Confirmed, detail)
+                (AttemptEnd::Redeemed, ResetOutcome::Confirmed, detail)
             }
             RedeemOutcome::Rejected { reason } => {
-                (RedemptionStatus::Rejected, ResetOutcome::Rejected, reason)
+                (AttemptEnd::TurnedDown, ResetOutcome::Rejected, reason)
             }
             RedeemOutcome::Ambiguous { reason } => {
-                (RedemptionStatus::Ambiguous, ResetOutcome::Ambiguous, reason)
+                (AttemptEnd::Unclear, ResetOutcome::Ambiguous, reason)
             }
             RedeemOutcome::Refused { reason } => judged_nothing(ResetOutcome::Rejected, reason),
             // The marker is what later tells it from a refusal ([`Unsent`]),
@@ -299,17 +365,42 @@ impl RedemptionExecutor {
                 judged_nothing(ResetOutcome::NotSent { sign_in_needed }, reason)
             }
         };
-        self.db
-            .update_redemption(&record.request_id, status, &detail)?;
+        let recorded =
+            self.db
+                .end_redemption_attempt(&record.request_id, record.attempts, end, &detail)?;
+        if !recorded {
+            // Another process tried meanwhile: the row, and what the activity
+            // log says of it, are that try's.
+            let stored = self.reload(&record.request_id)?;
+            tracing::info!(
+                grant = %grant.id,
+                account = %account.id,
+                request_id = %record.request_id,
+                attempt = record.attempts,
+                ended = %short,
+                status = stored.status.as_str(),
+                "grant redemption not recorded; another try's result stands"
+            );
+            let unclear_aside =
+                end == AttemptEnd::Unclear && stored.status == RedemptionStatus::Rejected;
+            if unclear_aside {
+                // Nothing else says that this one may have gone through.
+                self.record_event(account, grant, &record.request_id, ended, trigger, false);
+            }
+            return Ok(Tried {
+                record: stored,
+                unclear_aside,
+            });
+        }
         tracing::info!(
             grant = %grant.id,
             account = %account.id,
             request_id = %record.request_id,
-            status = status.as_str(),
+            status = end.status().as_str(),
             "grant redemption"
         );
         self.record_event(account, grant, &record.request_id, ended, trigger, false);
-        self.reload(&record.request_id)
+        Ok(self.reload(&record.request_id)?.into())
     }
 
     /// A `reset_redeemed` activity event for an attempt that ended as
@@ -605,10 +696,9 @@ pub struct LedgerHolds {
     /// the rest of its pool.
     pub refused: BTreeMap<String, Refusal>,
     /// Resets that may still be waiting for their account's re-check, the
-    /// last to change per account: a confirmed one from the last
-    /// [`RECHECK_FLOOR_SECS`], an unclear or unfinished one from the last
-    /// [`UNCLEAR_HOLD_MAX_SECS`]. The scheduler takes in the ones it does not
-    /// know on every pass.
+    /// last to change per account, from the last [`UNCLEAR_HOLD_MAX_SECS`]:
+    /// how long one may hold at most. The scheduler takes in the ones it does
+    /// not know on every pass, and knows which account was read since.
     pub recent: Vec<RecentSpend>,
     /// `rejected` attempts: turned down, or never sent (request id -> how
     /// often it was tried by then).
@@ -646,17 +736,12 @@ pub fn ledger_holds(db: &Database) -> CoreResult<LedgerHolds> {
         let earlier = EarlierTry::noted(&r);
         let changed = earlier.map_or(r.updated_at, |e| e.at);
         let open = open || earlier.is_some_and(|e| e.open);
-        let hold = Duration::seconds(if unclear {
-            UNCLEAR_HOLD_MAX_SECS
-        } else {
-            RECHECK_FLOOR_SECS
-        });
         if r.status == RedemptionStatus::Rejected {
             out.rejected.insert(r.request_id, r.attempts);
             continue;
         }
         if !matches!(r.trigger.as_str(), "auto" | "manual")
-            || age(changed) >= hold
+            || age(changed) >= Duration::seconds(UNCLEAR_HOLD_MAX_SECS)
             || recent
                 .get(&r.account_id)
                 .is_some_and(|s| s.updated_at >= changed)
@@ -691,6 +776,7 @@ const RECENT_REDEMPTIONS: usize = 512;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pill_router_core::grants::{GrantClears, GrantScope};
 
     #[test]
     fn scope_count_parses_deterministic_ids() {
@@ -819,5 +905,138 @@ mod tests {
         };
         assert_eq!(EarlierTry::of(&r), Some(own));
         assert_eq!(EarlierTry::of(&row(RedemptionStatus::Pending, "")), None);
+    }
+
+    /// The provider's words, and what a credential error quotes, stay out of
+    /// the log.
+    #[test]
+    fn a_try_in_short_quotes_nobody() {
+        let refused = |r: &str| RedeemOutcome::Refused { reason: r.into() };
+        let unsent = |r: &str| RedeemOutcome::NotSent { reason: r.into() };
+        let unclear = |r: &str| RedeemOutcome::Ambiguous { reason: r.into() };
+        for (outcome, want) in [
+            (refused("HTTP 400: secret words"), "turned away (HTTP 400)"),
+            (
+                refused("redeem endpoint unavailable (HTTP 404: secret); cooling down"),
+                "turned away (HTTP 404)",
+            ),
+            (unclear("HTTP 503: secret"), "no clear answer (HTTP 503)"),
+            (unclear("code `secret`"), "no clear answer"),
+            (unclear("transport error: HTTP "), "no clear answer"),
+            (unsent("secret"), "not sent"),
+            (
+                unsent("not sent: sign-in needed: secret"),
+                "not sent, sign-in needed",
+            ),
+            (
+                RedeemOutcome::Rejected {
+                    reason: "secret".into(),
+                },
+                "turned down",
+            ),
+            (
+                RedeemOutcome::Redeemed {
+                    detail: "secret".into(),
+                },
+                "went through",
+            ),
+        ] {
+            assert_eq!(in_short(&outcome), want);
+        }
+    }
+
+    /// Answers each call with the next outcome, and notes the request ids.
+    struct Scripted {
+        outcomes: parking_lot::Mutex<Vec<RedeemOutcome>>,
+        ids: parking_lot::Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl GrantRedeemer for Scripted {
+        async fn redeem(&self, _: &AccountConfig, _: &BankedGrant, id: &str) -> RedeemOutcome {
+            self.ids.lock().push(id.into());
+            self.outcomes.lock().remove(0)
+        }
+    }
+
+    /// Two processes claim a row before either sends anything. The first gets
+    /// no clear answer, and the second, which knew of no earlier try when it
+    /// claimed the row, changes nothing: the first one is not forgotten.
+    #[tokio::test]
+    async fn a_row_claimed_twice_keeps_the_unclear_try() {
+        let account = AccountConfig {
+            id: "a".into(),
+            provider: SubscriptionProvider::Codex,
+            label: String::new(),
+            enabled: true,
+            http_oauth_enabled: false,
+            plan_tier: String::new(),
+            priority: 0,
+            weight: 1,
+        };
+        let grant = BankedGrant {
+            id: "a:g".into(),
+            account_id: "a".into(),
+            provider: SubscriptionProvider::Codex,
+            label: String::new(),
+            scope: GrantScope::AllModels,
+            clears: vec![GrantClears::SevenDay],
+            gives_back_weekly: false,
+            restarts_week: true,
+            requires_limit: false,
+            starts_at: None,
+            expires_at: None,
+            cooldown_until: None,
+            usable_now: true,
+            paused: false,
+            unavailable_reason: None,
+            resets_left: 1,
+        };
+        let reason = || "x".to_string();
+        for second in [
+            RedeemOutcome::Refused { reason: reason() },
+            RedeemOutcome::NotSent { reason: reason() },
+        ] {
+            let db = Database::open_in_memory().unwrap();
+            let (one, two) = (
+                RedemptionExecutor::new(db.clone()),
+                RedemptionExecutor::new(db.clone()),
+            );
+            let claim = || db.claim_redemption("a:g", 1, "a", "manual").unwrap();
+            let (first_claim, second_claim) = (claim(), claim());
+            assert_eq!(second_claim.record().status, RedemptionStatus::Pending);
+            let what = format!("{second:?}");
+            let r = Scripted {
+                outcomes: parking_lot::Mutex::new(vec![
+                    RedeemOutcome::Ambiguous { reason: reason() },
+                    second,
+                    RedeemOutcome::Redeemed { detail: reason() },
+                ]),
+                ids: Default::default(),
+            };
+            let first = one
+                .redeem_claimed(&account, &grant, "manual", &r, &|_| (), first_claim)
+                .await
+                .unwrap()
+                .record;
+            assert_eq!(first.status, RedemptionStatus::Ambiguous, "{what}");
+            let kept = two
+                .redeem_claimed(&account, &grant, "manual", &r, &|_| (), second_claim)
+                .await
+                .unwrap()
+                .record;
+            assert_eq!(kept.status, RedemptionStatus::Ambiguous, "{what}");
+            let last = LastTry::of(&kept);
+            assert_eq!(last.earlier_try_at, Some(first.updated_at), "{what}");
+            // The next try is the same request.
+            let done = two
+                .redeem_claimed(&account, &grant, "manual", &r, &|_| (), claim())
+                .await
+                .unwrap()
+                .record;
+            assert_eq!(done.status, RedemptionStatus::Redeemed, "{what}");
+            let ids = r.ids.lock().clone();
+            assert!(ids.iter().all(|id| *id == first.request_id), "{ids:?}");
+        }
     }
 }

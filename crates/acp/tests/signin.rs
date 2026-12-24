@@ -954,3 +954,70 @@ async fn acp_only_providers_refuse_an_http_oauth_choice_before_any_flow() {
     assert_eq!(m.pending().await, 0);
     assert_eq!(e.config.current().accounts.len(), 2);
 }
+
+/// A Codex account signed in again, while its list of resets does not load:
+/// the resets last known are another workspace's, or still its own.
+#[tokio::test]
+async fn a_sign_in_to_another_workspace_drops_the_old_resets() {
+    // Whose credential was there before (the sign-in is `acc-123`'s).
+    for (before, stay) in [
+        (Some("acc-other"), false),
+        (Some("acc-123"), true),
+        (None, true),
+    ] {
+        let seen: Seen = Arc::default();
+        let app = axum::Router::new()
+            .route("/oauth/token", post(token))
+            .route(
+                "/backend-api/wham/usage",
+                get(|| async {
+                    Json(
+                        json!({"plan_type": "pro", "rate_limit": {"primary_window": {
+                            "used_percent": 10, "limit_window_seconds": 604800,
+                            "reset_after_seconds": 100
+                        }}}),
+                    )
+                }),
+            )
+            .route(
+                "/backend-api/wham/rate-limit-reset-credits",
+                get(|| async { (StatusCode::INTERNAL_SERVER_ERROR, "{}") }),
+            )
+            .with_state(seen);
+        let base = serve(app).await;
+        let mut cfg = base_config("strict_priority");
+        cfg.pollers.openai_base_url = base.clone();
+        cfg.accounts[0].id = "cx1".into();
+        cfg.accounts[0].provider = SubscriptionProvider::Codex;
+        cfg.accounts.truncate(1);
+        cfg.models.clear();
+        let e = env_with(cfg);
+        let mut settings = SigninSettings::default();
+        settings.codex.token_url = format!("{base}/oauth/token");
+        e.db.upsert_account("cx1", SubscriptionProvider::Codex, "cx1", "active")
+            .unwrap();
+        let old = OAuthCredential {
+            access_token: "old".into(),
+            account_ref: before.map(Into::into),
+            ..Default::default()
+        };
+        e.db.set_account_credential(&e.vault, "cx1", &old.to_secret(), None)
+            .unwrap();
+        let list = json!({"credits": [{"id": "rc_1"}]});
+        let grants = pill_router_acp::pollers::parse_openai_credits("cx1", &list).unwrap();
+        e.db.save_grants("cx1", &grants).unwrap();
+
+        let m = manager(&e, settings);
+        let s = m
+            .start(SubscriptionProvider::Codex, "", Some("cx1"))
+            .await
+            .unwrap();
+        let r = m.complete_signin(&s.flow_id, "code1").await.unwrap();
+        assert_eq!(
+            (r.account_id.as_str(), r.status.as_str()),
+            ("cx1", "active")
+        );
+        let left = e.db.list_grants().unwrap();
+        assert_eq!(left, if stay { grants } else { vec![] }, "{before:?}");
+    }
+}
