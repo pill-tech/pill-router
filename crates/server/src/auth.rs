@@ -24,14 +24,16 @@ use hmac::{Hmac, Mac};
 use parking_lot::Mutex;
 use rand::RngCore;
 use serde_json::json;
-use sha2::Sha256;
-use std::collections::{HashMap, HashSet, VecDeque};
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
+use tokio::sync::Semaphore;
 
 use pill_router_core::config::{ApiAuthMode, McpAuthMode, PortalAuthMode};
 use pill_router_core::storage::McpScope;
 use pill_router_core::{
-    CallerIdentity, CallerPolicy, ConfigStore, Database, SecretString, SharedClock, Vault,
+    CallerIdentity, CallerPolicy, ConfigStore, CoreResult, Database, SecretString, SharedClock,
+    Vault,
 };
 use pill_router_mcp::McpCaller;
 
@@ -49,18 +51,65 @@ pub struct AuthState {
 
 struct AuthInner {
     session_key: Mutex<Option<SecretString>>,
-    revoked: Mutex<HashSet<String>>,
+    /// Locked before the database, never the other way round.
+    signed_out: Mutex<SignedOut>,
     rate: Mutex<HashMap<String, VecDeque<DateTime<Utc>>>>,
     /// Failed sign-ins per client IP (plus a global ceiling).
     login_failures: Mutex<HashMap<String, VecDeque<DateTime<Utc>>>>,
     /// The address actually bound (the CLI can override `server.bind`).
     effective_bind: Mutex<Option<String>>,
+    /// Caps the password hashes running at once ([`AuthState::hash_off_thread`]).
+    hashing: Arc<Semaphore>,
+}
+
+/// Sessions signed out before their expiry: the stored rows, plus any whose
+/// row could not be written.
+#[derive(Default)]
+struct SignedOut {
+    /// Digest of the session id to the session's expiry (Unix seconds).
+    ids: HashMap<String, i64>,
+    /// The stored sign-out counter `ids` is current with.
+    rev: i64,
+}
+
+impl SignedOut {
+    /// Add every stored row. Entries whose row could not be written stay.
+    fn load(&mut self, db: &Database, now: DateTime<Utc>) -> CoreResult<()> {
+        let (rows, rev) = db.portal_signed_out()?;
+        self.ids.extend(rows);
+        self.rev = rev;
+        self.prune(now);
+        Ok(())
+    }
+
+    fn prune(&mut self, now: DateTime<Utc>) {
+        self.ids.retain(|_, expires| *expires > now.timestamp());
+    }
+}
+
+/// A session token whose signature is ours and whose time is not up.
+struct SignedSession {
+    epoch: i64,
+    expires: DateTime<Utc>,
+    /// SHA-256 hex of the token's random id.
+    id_hash: String,
+}
+
+/// A sign-in attempt counted as failed until [`AuthState::login_succeeded`]
+/// takes it back, so attempts still being checked count too.
+#[must_use]
+#[derive(Debug)]
+pub struct LoginAttempt {
+    client: String,
+    at: DateTime<Utc>,
 }
 
 /// Failed sign-ins tolerated per client IP per 5 minutes.
 pub const LOGIN_FAILURES_PER_IP: usize = 10;
 /// Failed sign-ins tolerated across all clients per 5 minutes.
 pub const LOGIN_FAILURES_GLOBAL: usize = 200;
+/// Password hashes computed at once; further ones wait their turn.
+pub const PASSWORD_HASHES_AT_ONCE: usize = 2;
 
 fn json_error(status: StatusCode, kind: &str, message: &str) -> Response {
     let mut r = (
@@ -137,20 +186,32 @@ pub fn verify_password(password: &str, hash: &str) -> bool {
 }
 
 impl AuthState {
-    pub fn new(config: ConfigStore, db: Database, vault: Arc<Vault>, clock: SharedClock) -> Self {
-        Self {
+    /// Fails when the stored sign-outs cannot be read: without them a session
+    /// that was signed out would be let in again.
+    pub fn new(
+        config: ConfigStore,
+        db: Database,
+        vault: Arc<Vault>,
+        clock: SharedClock,
+    ) -> CoreResult<Self> {
+        let now = clock.now();
+        db.prune_portal_signed_out(now)?;
+        let mut signed_out = SignedOut::default();
+        signed_out.load(&db, now)?;
+        Ok(Self {
             config,
             db,
             vault,
             clock,
             inner: Arc::new(AuthInner {
                 session_key: Mutex::new(None),
-                revoked: Mutex::new(HashSet::new()),
+                signed_out: Mutex::new(signed_out),
                 rate: Mutex::new(HashMap::new()),
                 login_failures: Mutex::new(HashMap::new()),
                 effective_bind: Mutex::new(None),
+                hashing: Arc::new(Semaphore::new(PASSWORD_HASHES_AT_ONCE)),
             }),
-        }
+        })
     }
 
     fn session_key(&self) -> anyhow::Result<SecretString> {
@@ -191,95 +252,169 @@ impl AuthState {
     /// persistent session epoch is bumped on password change and logout-all,
     /// which invalidates every older token (also across restarts).
     pub fn issue_session(&self) -> anyhow::Result<(String, DateTime<Utc>)> {
+        self.issue_session_for(self.db.portal_session_epoch()?)
+    }
+
+    /// [`Self::issue_session`] for the epoch read before the password was
+    /// checked: if the password changed meanwhile, the session is already over.
+    pub fn issue_session_for(&self, epoch: i64) -> anyhow::Result<(String, DateTime<Utc>)> {
         let hours = self.config.current().auth.portal_session_hours;
         let hours = if hours == 0 { 24 * 7 } else { hours };
         let expires = self.clock.now() + Duration::hours(hours as i64);
         let mut nonce = [0u8; 16];
         rand::rngs::OsRng.fill_bytes(&mut nonce);
-        let epoch = self.db.portal_session_epoch()?;
         let payload = format!("{epoch}.{}.{}", expires.timestamp(), hex::encode(nonce));
         let mac = self.sign(&payload)?;
         Ok((format!("{payload}.{mac}"), expires))
     }
 
     /// Invalidate every outstanding portal session.
-    pub fn logout_all(&self) -> anyhow::Result<i64> {
-        let e = self.db.bump_portal_session_epoch()?;
-        self.inner.revoked.lock().clear();
-        Ok(e)
+    pub fn logout_all(&self) -> CoreResult<i64> {
+        self.end_sessions(Database::bump_portal_session_epoch)
     }
 
-    /// Verify a session token: signature (constant-time), epoch, expiry, revocation.
+    /// Store a new portal password hash and invalidate every outstanding
+    /// portal session with it.
+    pub fn set_portal_password_hash(&self, hash: &str) -> CoreResult<i64> {
+        self.end_sessions(|db| db.set_portal_password_and_bump_epoch(hash))
+    }
+
+    /// Run `bump`, which ends every session of the current epoch, and drop
+    /// the sign-outs it makes redundant.
+    fn end_sessions(&self, bump: impl FnOnce(&Database) -> CoreResult<i64>) -> CoreResult<i64> {
+        // Held across the write: a session of the new epoch signed out right
+        // after it must not be dropped too.
+        let mut signed_out = self.inner.signed_out.lock();
+        let epoch = bump(&self.db)?;
+        signed_out.ids.clear();
+        Ok(epoch)
+    }
+
+    /// Read a session token: `None` unless its signature (compared in
+    /// constant time) is ours and it has not expired. The caller still
+    /// checks the epoch and the sign-outs.
+    fn read_session(&self, token: &str) -> anyhow::Result<Option<SignedSession>> {
+        let key = self.session_key()?;
+        let mut mac = Hmac::<Sha256>::new_from_slice(key.expose().as_bytes())
+            .map_err(|e| anyhow::anyhow!("hmac: {e}"))?;
+        Ok((|| {
+            let (payload, mac_hex) = token.rsplit_once('.')?;
+            mac.update(payload.as_bytes());
+            mac.verify_slice(&hex::decode(mac_hex).ok()?).ok()?;
+            let mut fields = payload.splitn(3, '.');
+            let epoch = fields.next()?.parse().ok()?;
+            let expires = DateTime::from_timestamp(fields.next()?.parse().ok()?, 0)?;
+            let id_hash = hex::encode(Sha256::digest(fields.next()?));
+            (self.clock.now() < expires).then_some(SignedSession {
+                epoch,
+                expires,
+                id_hash,
+            })
+        })())
+    }
+
+    /// Verify a session token: signature, expiry, epoch, sign-out.
     pub fn verify_session(&self, token: &str) -> bool {
-        let mut parts = token.rsplitn(2, '.');
-        let (Some(mac_hex), Some(payload)) = (parts.next(), parts.next()) else {
+        let Ok(Some(session)) = self.read_session(token) else {
             return false;
         };
-        let Ok(key) = self.session_key() else {
+        let Ok(state) = self.db.portal_session_state() else {
             return false;
         };
-        let Ok(mut mac) = Hmac::<Sha256>::new_from_slice(key.expose().as_bytes()) else {
-            return false;
-        };
-        mac.update(payload.as_bytes());
-        let Ok(given) = hex::decode(mac_hex) else {
-            return false;
-        };
-        if mac.verify_slice(&given).is_err() {
+        if state.epoch != session.epoch {
             return false;
         }
-        let mut fields = payload.splitn(3, '.');
-        let (Some(epoch), Some(exp), Some(nonce)) = (fields.next(), fields.next(), fields.next())
-        else {
-            return false;
-        };
-        let (Ok(epoch), Ok(exp)) = (epoch.parse::<i64>(), exp.parse::<i64>()) else {
-            return false;
-        };
-        match self.db.portal_session_epoch() {
-            Ok(current) if current == epoch => {}
-            _ => return false,
-        }
-        if self.clock.now().timestamp() >= exp {
+        let mut signed_out = self.inner.signed_out.lock();
+        // Another process stored a sign-out since (a hot swap's old process
+        // answers its open connections until it exits).
+        if state.signed_out_rev > signed_out.rev
+            && signed_out.load(&self.db, self.clock.now()).is_err()
+        {
             return false;
         }
-        !self.inner.revoked.lock().contains(nonce)
+        !signed_out.ids.contains_key(&session.id_hash)
     }
 
-    pub fn revoke_session(&self, token: &str) {
-        if let Some(nonce) = token.split('.').nth(2) {
-            self.inner.revoked.lock().insert(nonce.to_string());
+    /// Sign one session out until it expires. A token that is not a live
+    /// session is ignored. On an error the session is still over in this
+    /// process, but may not be after a restart.
+    pub fn revoke_session(&self, token: &str) -> anyhow::Result<()> {
+        let Some(session) = self.read_session(token)? else {
+            return Ok(());
+        };
+        let state = self.db.portal_session_state();
+        if state.as_ref().is_ok_and(|s| s.epoch != session.epoch) {
+            return Ok(());
         }
+        let now = self.clock.now();
+        let mut signed_out = self.inner.signed_out.lock();
+        signed_out.prune(now);
+        let new = signed_out
+            .ids
+            .insert(session.id_hash.clone(), session.expires.timestamp())
+            .is_none();
+        state?;
+        let rev = self
+            .db
+            .sign_out_portal_session(&session.id_hash, session.expires, now)?;
+        // Any other step may hold another process's rows: the next check loads them.
+        if new && rev == signed_out.rev + 1 {
+            signed_out.rev = rev;
+        }
+        Ok(())
     }
 
-    fn prune_failures(&self, now: DateTime<Utc>) {
+    /// Run password hashing `work` on the blocking pool, at most
+    /// [`PASSWORD_HASHES_AT_ONCE`] at a time.
+    pub async fn hash_off_thread<T: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> anyhow::Result<T> {
+        let permit = self.inner.hashing.clone().acquire_owned().await?;
+        Ok(tokio::task::spawn_blocking(move || {
+            // Held until the hash is done, even if the caller went away.
+            let _permit = permit;
+            work()
+        })
+        .await?)
+    }
+
+    /// Login throttle: per client IP (10 failures / 5 min) plus a global
+    /// ceiling, so one attacker cannot lock everyone else out. `None` when
+    /// throttled; otherwise the attempt already counts as a failure, so
+    /// parallel attempts cannot pass the limit together.
+    pub fn begin_login(&self, client: &str) -> Option<LoginAttempt> {
         let mut g = self.inner.login_failures.lock();
+        let now = self.clock.now();
         g.retain(|_, q| {
             while q.front().is_some_and(|t| now - *t > Duration::minutes(5)) {
                 q.pop_front();
             }
             !q.is_empty()
         });
-    }
-
-    /// Login throttle: per client IP (10 failures / 5 min) plus a global
-    /// ceiling, so one attacker cannot lock everyone else out.
-    pub fn login_allowed(&self, client: &str) -> bool {
-        let now = self.clock.now();
-        self.prune_failures(now);
-        let g = self.inner.login_failures.lock();
         let total: usize = g.values().map(VecDeque::len).sum();
-        let mine = g.get(client).map(VecDeque::len).unwrap_or(0);
-        mine < LOGIN_FAILURES_PER_IP && total < LOGIN_FAILURES_GLOBAL
+        let mine = g.get(client).map_or(0, VecDeque::len);
+        if mine >= LOGIN_FAILURES_PER_IP || total >= LOGIN_FAILURES_GLOBAL {
+            return None;
+        }
+        g.entry(client.to_string()).or_default().push_back(now);
+        Some(LoginAttempt {
+            client: client.to_string(),
+            at: now,
+        })
     }
 
-    pub fn record_login_failure(&self, client: &str) {
-        self.inner
-            .login_failures
-            .lock()
-            .entry(client.to_string())
-            .or_default()
-            .push_back(self.clock.now());
+    /// The attempt was no failure: stop counting it (and only it).
+    pub fn login_succeeded(&self, attempt: LoginAttempt) {
+        let mut g = self.inner.login_failures.lock();
+        if let Some(q) = g.get_mut(&attempt.client) {
+            if let Some(i) = q.iter().rposition(|t| *t == attempt.at) {
+                q.remove(i);
+            }
+            if q.is_empty() {
+                g.remove(&attempt.client);
+            }
+        }
     }
 
     /// Fixed one-minute window per key.
@@ -576,7 +711,7 @@ fn mcp_unauthorized(msg: &str) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pill_router_core::{MasterKey, RouterConfig, system_clock};
+    use pill_router_core::{ManualClock, MasterKey, RouterConfig, system_clock};
 
     fn state() -> AuthState {
         AuthState::new(
@@ -585,6 +720,34 @@ mod tests {
             Arc::new(Vault::new(MasterKey::generate())),
             system_clock(),
         )
+        .unwrap()
+    }
+
+    /// `s` as another process (or the next start) sees it: same database,
+    /// nothing in memory.
+    fn reopened(s: &AuthState) -> AuthState {
+        AuthState::new(
+            s.config.clone(),
+            s.db.clone(),
+            s.vault.clone(),
+            s.clock.clone(),
+        )
+        .unwrap()
+    }
+
+    fn with_clock() -> (AuthState, ManualClock) {
+        let clock = ManualClock::new(Utc::now());
+        let s = state();
+        let s = AuthState::new(s.config, s.db, s.vault, Arc::new(clock.clone())).unwrap();
+        (s, clock)
+    }
+
+    fn stored(s: &AuthState) -> usize {
+        s.db.portal_signed_out().unwrap().0.len()
+    }
+
+    fn in_memory(s: &AuthState) -> usize {
+        s.inner.signed_out.lock().ids.len()
     }
 
     #[test]
@@ -604,9 +767,182 @@ mod tests {
         let mut tampered = tok.clone();
         tampered.replace_range(0..1, "9");
         assert!(!s.verify_session(&tampered));
-        s.revoke_session(&tok);
+        s.revoke_session(&tok).unwrap();
         assert!(!s.verify_session(&tok));
         assert!(!s.verify_session("garbage"));
+    }
+
+    #[test]
+    fn only_a_live_session_is_recorded_as_signed_out() {
+        let (s, clock) = with_clock();
+        let (tok, _) = s.issue_session().unwrap();
+        let (payload, mac) = tok.rsplit_once('.').unwrap();
+        let mut fields = payload.split('.');
+        let (epoch, exp) = (fields.next().unwrap(), fields.next().unwrap());
+        for i in 0..50 {
+            for bad in [
+                format!("{epoch}.{exp}.{i:032x}.{mac}"),
+                format!("{epoch}.{exp}.{i:032x}.{}", "0".repeat(64)),
+                format!("{epoch}.{exp}.{i}"),
+                format!("a.b.{i}.d"),
+                format!("..{i}."),
+                format!("{payload}.not-hex-{i}"),
+                String::new(),
+            ] {
+                s.revoke_session(&bad).unwrap();
+            }
+        }
+        assert_eq!((stored(&s), in_memory(&s)), (0, 0));
+        assert!(s.verify_session(&tok));
+
+        // Of an older epoch.
+        s.logout_all().unwrap();
+        s.revoke_session(&tok).unwrap();
+        assert_eq!((stored(&s), in_memory(&s)), (0, 0));
+
+        // Expired.
+        let (tok, _) = s.issue_session().unwrap();
+        clock.advance(Duration::days(8));
+        assert!(!s.verify_session(&tok));
+        s.revoke_session(&tok).unwrap();
+        assert_eq!((stored(&s), in_memory(&s)), (0, 0));
+
+        // A live one is recorded once, without its id.
+        let (tok, _) = s.issue_session().unwrap();
+        for _ in 0..3 {
+            s.revoke_session(&tok).unwrap();
+        }
+        assert_eq!((stored(&s), in_memory(&s)), (1, 1));
+        let (rows, _) = s.db.portal_signed_out().unwrap();
+        assert!(!tok.contains(&rows[0].0));
+    }
+
+    #[test]
+    fn a_signed_out_session_stays_out_after_the_database_is_reopened() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = Arc::new(Vault::new(MasterKey::generate()));
+        let open = || {
+            AuthState::new(
+                ConfigStore::new(RouterConfig::default(), None).unwrap(),
+                Database::open(dir.path()).unwrap(),
+                vault.clone(),
+                system_clock(),
+            )
+            .unwrap()
+        };
+        let s = open();
+        let (out, _) = s.issue_session().unwrap();
+        let (kept, _) = s.issue_session().unwrap();
+        s.revoke_session(&out).unwrap();
+        drop(s);
+        let s = open();
+        assert!(!s.verify_session(&out));
+        assert!(s.verify_session(&kept));
+    }
+
+    #[test]
+    fn a_sign_out_stored_by_another_process_is_noticed() {
+        let old = state();
+        let (a, _) = old.issue_session().unwrap();
+        let (b, _) = old.issue_session().unwrap();
+        let (c, _) = old.issue_session().unwrap();
+        // A hot swap: the new process has loaded its state, the old one still
+        // answers an open connection.
+        let new = reopened(&old);
+        assert!(new.verify_session(&a));
+        old.revoke_session(&a).unwrap();
+        assert!(!new.verify_session(&a));
+        // Also when this process signs one out before it looked.
+        old.revoke_session(&b).unwrap();
+        new.revoke_session(&c).unwrap();
+        for tok in [&a, &b, &c] {
+            assert!(!new.verify_session(tok) && !old.verify_session(tok));
+        }
+    }
+
+    #[test]
+    fn expired_sign_outs_are_pruned() {
+        let (s, clock) = with_clock();
+        let (a, _) = s.issue_session().unwrap();
+        s.revoke_session(&a).unwrap();
+        clock.advance(Duration::days(6));
+        let (b, _) = s.issue_session().unwrap();
+        s.revoke_session(&b).unwrap();
+        assert_eq!((stored(&s), in_memory(&s)), (2, 2));
+        // `a` is past its 7 days: the next insert drops it.
+        clock.advance(Duration::days(2));
+        let (c, _) = s.issue_session().unwrap();
+        s.revoke_session(&c).unwrap();
+        assert_eq!((stored(&s), in_memory(&s)), (2, 2));
+        assert!(!s.verify_session(&b) && !s.verify_session(&c));
+        // So does a start.
+        clock.advance(Duration::days(30));
+        let s = reopened(&s);
+        assert_eq!((stored(&s), in_memory(&s)), (0, 0));
+    }
+
+    #[test]
+    fn ending_every_session_clears_the_sign_outs() {
+        let s = state();
+        let (a, _) = s.issue_session().unwrap();
+        s.revoke_session(&a).unwrap();
+        s.logout_all().unwrap();
+        assert_eq!((stored(&s), in_memory(&s)), (0, 0));
+        assert!(!s.verify_session(&a));
+
+        let (b, _) = s.issue_session().unwrap();
+        let (c, _) = s.issue_session().unwrap();
+        s.revoke_session(&b).unwrap();
+        s.set_portal_password_hash("h").unwrap();
+        assert_eq!((stored(&s), in_memory(&s)), (0, 0));
+        assert!(!s.verify_session(&b) && !s.verify_session(&c));
+
+        // Sign-outs of the new epoch are kept.
+        let (d, _) = s.issue_session().unwrap();
+        s.revoke_session(&d).unwrap();
+        assert!(!s.verify_session(&d) && !reopened(&s).verify_session(&d));
+    }
+
+    #[test]
+    fn a_sign_out_that_cannot_be_stored_fails_but_still_ends_the_session() {
+        let s = state();
+        let (a, _) = s.issue_session().unwrap();
+        let (b, _) = s.issue_session().unwrap();
+        let refuse = |on: i64| {
+            s.db.with(|c| c.pragma_update(None, "query_only", on))
+                .unwrap()
+        };
+        refuse(1);
+        assert!(s.revoke_session(&a).is_err());
+        assert!(!s.verify_session(&a));
+        assert!(s.verify_session(&b));
+        refuse(0);
+        assert_eq!(stored(&s), 0);
+        // Loading other rows does not bring it back; trying again stores it.
+        reopened(&s).revoke_session(&b).unwrap();
+        assert!(!s.verify_session(&b) && !s.verify_session(&a));
+        s.revoke_session(&a).unwrap();
+        assert!(!reopened(&s).verify_session(&a));
+
+        // With the epoch unreadable too, the session is still over here.
+        let (c, _) = s.issue_session().unwrap();
+        let rename = |from: &str, to: &str| {
+            s.db.with(|conn| conn.execute_batch(&format!("ALTER TABLE {from} RENAME TO {to}")))
+                .unwrap()
+        };
+        rename("portal_auth", "away");
+        assert!(s.revoke_session(&c).is_err());
+        rename("away", "portal_auth");
+        assert!(!s.verify_session(&c));
+    }
+
+    #[test]
+    fn a_session_issued_for_a_replaced_password_is_over() {
+        let s = state();
+        let before = s.db.portal_session_epoch().unwrap();
+        s.set_portal_password_hash("h").unwrap();
+        let (tok, _) = s.issue_session_for(before).unwrap();
+        assert!(!s.verify_session(&tok));
     }
 
     #[test]
@@ -618,12 +954,7 @@ mod tests {
         s.logout_all().unwrap();
         assert!(!s.verify_session(&a) && !s.verify_session(&b));
         // A "restart" (fresh in-memory revocation list, same db) keeps them dead.
-        let restarted = AuthState::new(
-            s.config.clone(),
-            s.db.clone(),
-            s.vault.clone(),
-            s.clock.clone(),
-        );
+        let restarted = reopened(&s);
         assert!(!restarted.verify_session(&a));
         let (c, _) = restarted.issue_session().unwrap();
         assert!(restarted.verify_session(&c));
@@ -631,16 +962,61 @@ mod tests {
 
     #[test]
     fn login_throttle_is_per_ip() {
-        let s = state();
+        let (s, clock) = with_clock();
         for _ in 0..LOGIN_FAILURES_PER_IP {
-            assert!(s.login_allowed("10.0.0.1"));
-            s.record_login_failure("10.0.0.1");
+            assert!(s.begin_login("10.0.0.1").is_some());
         }
-        assert!(!s.login_allowed("10.0.0.1"));
+        assert!(s.begin_login("10.0.0.1").is_none());
         assert!(
-            s.login_allowed("10.0.0.2"),
+            s.begin_login("10.0.0.2").is_some(),
             "other clients are not locked out"
         );
+        clock.advance(Duration::minutes(6));
+        assert!(s.begin_login("10.0.0.1").is_some());
+    }
+
+    #[test]
+    fn a_successful_login_takes_back_only_its_own_attempt() {
+        let s = state();
+        for _ in 0..LOGIN_FAILURES_PER_IP - 1 {
+            assert!(s.begin_login("10.0.0.1").is_some());
+        }
+        for _ in 0..3 {
+            let ok = s.begin_login("10.0.0.1").unwrap();
+            assert!(s.begin_login("10.0.0.1").is_none());
+            s.login_succeeded(ok);
+        }
+        assert!(s.begin_login("10.0.0.1").is_some());
+        assert!(s.begin_login("10.0.0.1").is_none());
+    }
+
+    #[test]
+    fn login_throttle_has_a_global_ceiling() {
+        let s = state();
+        for i in 0..LOGIN_FAILURES_GLOBAL {
+            assert!(s.begin_login(&format!("c{i}")).is_some());
+        }
+        assert!(s.begin_login("another").is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn password_hashes_run_a_few_at_a_time() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let s = state();
+        let running = Arc::new(AtomicUsize::new(0));
+        let most = Arc::new(AtomicUsize::new(0));
+        let jobs = (0..PASSWORD_HASHES_AT_ONCE * 4).map(|_| {
+            let (running, most) = (running.clone(), most.clone());
+            s.hash_off_thread(move || {
+                most.fetch_max(running.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                running.fetch_sub(1, Ordering::SeqCst);
+            })
+        });
+        for done in futures::future::join_all(jobs).await {
+            done.unwrap();
+        }
+        assert_eq!(most.load(Ordering::SeqCst), PASSWORD_HASHES_AT_ONCE);
     }
 
     #[test]

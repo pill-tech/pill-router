@@ -36,6 +36,43 @@ fn ts(t: DateTime<Utc>) -> String {
     t.to_rfc3339()
 }
 
+/// What a portal session check compares a token against.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PortalSessionState {
+    /// Sessions of any other epoch are over.
+    pub epoch: i64,
+    /// Grows with every session signed out on its own.
+    pub signed_out_rev: i64,
+}
+
+fn read_portal_session_state(c: &rusqlite::Connection) -> rusqlite::Result<PortalSessionState> {
+    Ok(c.query_row(
+        "SELECT session_epoch, signed_out_rev FROM portal_auth WHERE id=1",
+        [],
+        |r| {
+            Ok(PortalSessionState {
+                epoch: r.get(0)?,
+                signed_out_rev: r.get(1)?,
+            })
+        },
+    )
+    .optional()?
+    .unwrap_or_default())
+}
+
+fn prune_signed_out(c: &rusqlite::Connection, now: DateTime<Utc>) -> rusqlite::Result<usize> {
+    c.execute(
+        "DELETE FROM portal_signed_out WHERE expires_at <= ?1",
+        params![now.timestamp()],
+    )
+}
+
+/// A new epoch ends every session, so none needs its own row. Returns the epoch.
+fn forget_signed_out(c: &rusqlite::Connection) -> rusqlite::Result<i64> {
+    c.execute("DELETE FROM portal_signed_out", [])?;
+    Ok(read_portal_session_state(c)?.epoch)
+}
+
 fn parse_ts(s: &str) -> Option<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(s)
         .ok()
@@ -1889,31 +1926,24 @@ impl Database {
 
     /// Current portal session epoch (embedded in every session token).
     pub fn portal_session_epoch(&self) -> CoreResult<i64> {
-        Ok(self
-            .with(|c| {
-                c.query_row(
-                    "SELECT session_epoch FROM portal_auth WHERE id=1",
-                    [],
-                    |r| r.get(0),
-                )
-                .optional()
-            })?
-            .unwrap_or(0))
+        Ok(self.portal_session_state()?.epoch)
+    }
+
+    /// The epoch and sign-out counter every session check compares, in one
+    /// single-row read.
+    pub fn portal_session_state(&self) -> CoreResult<PortalSessionState> {
+        self.with(read_portal_session_state)
     }
 
     /// Invalidate every outstanding portal session. Returns the new epoch.
     pub fn bump_portal_session_epoch(&self) -> CoreResult<i64> {
-        self.tx(|t| {
+        self.tx_immediate(|t| {
             t.execute(
                 "INSERT INTO portal_auth(id, session_epoch, updated_at) VALUES (1, 1, ?1)
                  ON CONFLICT(id) DO UPDATE SET session_epoch=session_epoch+1, updated_at=excluded.updated_at",
                 params![ts(Utc::now())],
             )?;
-            t.query_row(
-                "SELECT session_epoch FROM portal_auth WHERE id=1",
-                [],
-                |r| r.get(0),
-            )
+            forget_signed_out(t)
         })
     }
 
@@ -1921,18 +1951,60 @@ impl Database {
     /// transaction (so a crash can never leave the new password with the old
     /// sessions still valid). Returns the new epoch.
     pub fn set_portal_password_and_bump_epoch(&self, hash: &str) -> CoreResult<i64> {
-        self.tx(|t| {
+        self.tx_immediate(|t| {
             t.execute(
                 "INSERT INTO portal_auth(id, password_hash, session_epoch, updated_at) VALUES (1, ?1, 1, ?2)
                  ON CONFLICT(id) DO UPDATE SET password_hash=excluded.password_hash,
                      session_epoch=session_epoch+1, updated_at=excluded.updated_at",
                 params![hash, ts(Utc::now())],
             )?;
-            t.query_row(
-                "SELECT session_epoch FROM portal_auth WHERE id=1",
-                [],
-                |r| r.get(0),
-            )
+            forget_signed_out(t)
+        })
+    }
+
+    /// Record one portal session as signed out until it expires, and prune
+    /// the rows expired at `now`. `id_hash` is a digest of the session's id.
+    /// Returns the sign-out counter afterwards (unchanged when the session
+    /// was already recorded).
+    pub fn sign_out_portal_session(
+        &self,
+        id_hash: &str,
+        expires_at: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> CoreResult<i64> {
+        self.tx_immediate(|t| {
+            prune_signed_out(t, now)?;
+            let added = t.execute(
+                "INSERT INTO portal_signed_out(id_hash, expires_at) VALUES (?1, ?2)
+                 ON CONFLICT(id_hash) DO NOTHING",
+                params![id_hash, expires_at.timestamp()],
+            )?;
+            if added > 0 {
+                t.execute(
+                    "INSERT INTO portal_auth(id, signed_out_rev, updated_at) VALUES (1, 1, ?1)
+                     ON CONFLICT(id) DO UPDATE SET signed_out_rev=signed_out_rev+1",
+                    params![ts(Utc::now())],
+                )?;
+            }
+            Ok(read_portal_session_state(t)?.signed_out_rev)
+        })
+    }
+
+    /// Drop the signed-out sessions that expired by `now`.
+    pub fn prune_portal_signed_out(&self, now: DateTime<Utc>) -> CoreResult<usize> {
+        self.with(|c| prune_signed_out(c, now))
+    }
+
+    /// Every recorded signed-out session (`id_hash`, expiry in Unix
+    /// seconds) and the sign-out counter they were read at.
+    pub fn portal_signed_out(&self) -> CoreResult<(Vec<(String, i64)>, i64)> {
+        self.tx(|t| {
+            let rev = read_portal_session_state(t)?.signed_out_rev;
+            let mut st = t.prepare("SELECT id_hash, expires_at FROM portal_signed_out")?;
+            let rows = st
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            Ok((rows, rev))
         })
     }
 
@@ -2857,6 +2929,48 @@ mod tests {
         assert!(r.truncated);
         assert_eq!(r.rows.len(), ERROR_ROLLUP_MAX_ROWS);
         assert_eq!(r.since, at("2026-12-19T11:00:00Z"));
+    }
+
+    #[test]
+    fn signed_out_sessions_are_counted_pruned_and_cleared() {
+        let (db, _) = setup();
+        let now = Utc::now();
+        let hour = chrono::Duration::hours(1);
+        let ids = |db: &Database| {
+            let (mut rows, _) = db.portal_signed_out().unwrap();
+            rows.sort();
+            rows.into_iter().map(|(id, _)| id).collect::<Vec<_>>()
+        };
+        assert_eq!(db.sign_out_portal_session("a", now + hour, now).unwrap(), 1);
+        assert_eq!(
+            db.sign_out_portal_session("b", now + hour * 3, now)
+                .unwrap(),
+            2
+        );
+        // The same session again adds nothing.
+        assert_eq!(db.sign_out_portal_session("a", now + hour, now).unwrap(), 2);
+        assert_eq!(ids(&db), ["a", "b"]);
+        assert_eq!(db.portal_session_state().unwrap().signed_out_rev, 2);
+
+        // An insert prunes what expired; so does a prune on its own.
+        let later = now + hour * 2;
+        assert_eq!(
+            db.sign_out_portal_session("c", later + hour * 3, later)
+                .unwrap(),
+            3
+        );
+        assert_eq!(ids(&db), ["b", "c"]);
+        assert_eq!(db.prune_portal_signed_out(now + hour * 4).unwrap(), 1);
+        assert_eq!(ids(&db), ["c"]);
+
+        // A new epoch needs no rows, whichever way it came.
+        assert_eq!(db.bump_portal_session_epoch().unwrap(), 1);
+        assert!(ids(&db).is_empty());
+        db.sign_out_portal_session("d", now + hour, now).unwrap();
+        assert_eq!(db.set_portal_password_and_bump_epoch("h").unwrap(), 2);
+        assert!(ids(&db).is_empty());
+        // The counter never goes back.
+        assert_eq!(db.portal_session_state().unwrap().signed_out_rev, 4);
     }
 
     #[test]

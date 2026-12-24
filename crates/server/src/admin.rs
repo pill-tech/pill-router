@@ -121,7 +121,6 @@ pub fn protected_routes(state: AdminState) -> axum::Router {
         .route("/api/errors", get(errors))
         .route("/api/events", get(events))
         .route("/api/diagnostics/cache-recent", get(cache_recent))
-        .route("/api/auth/logout", post(logout))
         .route("/api/auth/logout-all", post(logout_all))
         .route(
             "/api/auth/settings",
@@ -134,11 +133,13 @@ pub fn protected_routes(state: AdminState) -> axum::Router {
         .with_state(state)
 }
 
-/// Routes that stay reachable without a session (status + login).
+/// Routes that stay reachable without a session: status, login, and logout,
+/// which checks the token itself and clears the cookie of a session already over.
 pub fn open_routes(state: AdminState) -> axum::Router {
     axum::Router::new()
         .route("/api/auth/status", get(auth_status))
         .route("/api/auth/login", post(login))
+        .route("/api/auth/logout", post(logout))
         .with_state(state)
 }
 
@@ -613,28 +614,47 @@ async fn login(
     if s.auth.config.current().auth.portal == PortalAuthMode::None {
         return ok(json!({"authenticated": true, "portal_auth": "none"}));
     }
-    if !s.auth.login_allowed(&client) {
+    let Some(attempt) = s.auth.begin_login(&client) else {
         return err(ControlError::Conflict(
             "too many failed sign-ins; try again in a few minutes".into(),
         ));
-    }
+    };
+    // The epoch first: a password changed after this ends the new session.
+    let epoch = s.auth.db.portal_session_epoch();
     let hash = match s.auth.db.portal_password_hash() {
         Ok(Some(h)) => h,
         _ => {
+            s.auth.login_succeeded(attempt);
             return err(ControlError::Invalid(
                 crate::portal_bootstrap::NO_PASSWORD_HINT.into(),
             ));
         }
     };
-    if !verify_password(&body.password, &hash) {
-        s.auth.record_login_failure(&client);
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(json!({"error": {"type": "authentication_error", "message": "wrong password"}})),
-        )
-            .into_response();
+    let checked = s
+        .auth
+        .hash_off_thread(move || verify_password(&body.password, &hash))
+        .await;
+    match checked {
+        Ok(true) => s.auth.login_succeeded(attempt),
+        Ok(false) => {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(
+                    json!({"error": {"type": "authentication_error", "message": "wrong password"}}),
+                ),
+            )
+                .into_response();
+        }
+        Err(_) => {
+            return err(ControlError::Internal(
+                "could not check the password".into(),
+            ));
+        }
     }
-    match s.auth.issue_session() {
+    match epoch
+        .map_err(anyhow::Error::from)
+        .and_then(|e| s.auth.issue_session_for(e))
+    {
         Ok((token, expires)) => {
             let mut r = Json(json!({"authenticated": true, "expires_at": expires})).into_response();
             r.headers_mut()
@@ -646,10 +666,18 @@ async fn login(
 }
 
 async fn logout(State(s): State<AdminState>, headers: HeaderMap) -> Response {
-    if let Some(t) = AuthState::session_from_headers(&headers) {
-        s.auth.revoke_session(&t);
-    }
-    let mut r = Json(json!({"authenticated": false})).into_response();
+    let stored =
+        AuthState::session_from_headers(&headers).map_or(Ok(()), |t| s.auth.revoke_session(&t));
+    let mut r = match stored {
+        Ok(()) => Json(json!({"authenticated": false})).into_response(),
+        Err(e) => {
+            tracing::warn!(error = %e, "a portal sign-out could not be stored");
+            err(ControlError::Internal(
+                "signed out for now, but this could not be saved; use \"Sign out everywhere\" after signing in again"
+                    .into(),
+            ))
+        }
+    };
     r.headers_mut()
         .insert(header::SET_COOKIE, AuthState::clear_cookie());
     r
@@ -685,18 +713,16 @@ async fn auth_settings_put(
     State(s): State<AdminState>,
     Json(body): Json<SettingsBody>,
 ) -> Response {
-    if let Some(pw) = &body.password {
-        match hash_password(pw) {
-            Ok(h) => {
-                if s.auth.db.set_portal_password_hash(Some(&h)).is_err() {
+    if let Some(pw) = body.password {
+        match s.auth.hash_off_thread(move || hash_password(&pw)).await {
+            Ok(Ok(h)) => {
+                // A new password ends every existing session.
+                if s.auth.set_portal_password_hash(&h).is_err() {
                     return err(ControlError::Internal("could not store password".into()));
                 }
-                // A new password ends every existing session.
-                if s.auth.logout_all().is_err() {
-                    return err(ControlError::Internal("could not end sessions".into()));
-                }
             }
-            Err(e) => return err(ControlError::Invalid(e.to_string())),
+            Ok(Err(e)) => return err(ControlError::Invalid(e.to_string())),
+            Err(_) => return err(ControlError::Internal("could not hash password".into())),
         }
     }
     if body.portal == Some(PortalAuthMode::Password)

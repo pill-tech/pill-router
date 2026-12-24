@@ -212,7 +212,17 @@ async fn security_headers_on_portal_and_api() {
             .unwrap_or_default()
             .to_string();
         assert!(csp.contains("frame-ancestors 'none'"), "{uri}: {csp}");
+        // Only pages carry the full page policy; other answers keep the short one.
+        assert_eq!(csp.contains("default-src 'self'"), uri == "/", "{csp}");
+        assert!(!csp.contains("unsafe"), "{uri}: {csp}");
     }
+    // Every client route is the same page, so it has the same policy.
+    let page = send(&h.app, get("/", &[])).await;
+    let route = send(&h.app, get("/accounts", &[])).await;
+    assert_eq!(
+        page.headers["content-security-policy"],
+        route.headers["content-security-policy"]
+    );
 }
 
 #[tokio::test]

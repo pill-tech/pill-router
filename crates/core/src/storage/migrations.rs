@@ -432,6 +432,23 @@ ALTER TABLE discovered_models ADD COLUMN speeds_json TEXT;
 ALTER TABLE discovered_models ADD COLUMN default_speed TEXT;
 "#,
     ),
+    (
+        12,
+        r#"
+-- Portal sessions signed out before they expired. `id_hash` is the SHA-256
+-- hex of the session's random id, never the id itself; `expires_at` is the
+-- session's own expiry (Unix seconds), after which the row is pruned.
+CREATE TABLE portal_signed_out (
+    id_hash TEXT PRIMARY KEY,
+    expires_at INTEGER NOT NULL
+) WITHOUT ROWID;
+CREATE INDEX idx_portal_signed_out_expires ON portal_signed_out(expires_at);
+-- Counts the rows ever added above. It sits beside the session epoch, which
+-- every session check reads, so a process notices a sign-out another one
+-- stored (the old process of a hot swap still answers open connections).
+ALTER TABLE portal_auth ADD COLUMN signed_out_rev INTEGER NOT NULL DEFAULT 0;
+"#,
+    ),
 ];
 
 /// Schema version that added the usage study tables.
