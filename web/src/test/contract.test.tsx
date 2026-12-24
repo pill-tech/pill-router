@@ -62,7 +62,7 @@ describe("Use reset", () => {
   test("rejected says why in plain words, as an error", async () => {
     calls = stubFetchWithDemo({ "POST /api/resets/g-cc1-weekly/spend": redemption("rejected", "nothing_to_reset") })
     await spendFirstGrant()
-    await waitFor(() => expect(toastMock.error).toHaveBeenCalledWith("Reset not spent", { description: "The account was not at its limit" }))
+    await waitFor(() => expect(toastMock.error).toHaveBeenCalledWith("Reset not spent", { description: "Limit not reached" }))
     expect(toastMock).not.toHaveBeenCalledWith("Reset spent", expect.anything())
   })
 
@@ -82,7 +82,7 @@ describe("Use reset", () => {
     })
     await spendFirstGrant()
     await waitFor(() =>
-      expect(toastMock.warning).toHaveBeenCalledWith("Reset not sent", { description: "The account needs to be signed in again" }),
+      expect(toastMock.warning).toHaveBeenCalledWith("Reset not sent", { description: "Account sign-in needed" }),
     )
     expect(toastMock.error).not.toHaveBeenCalled()
   })
@@ -167,14 +167,14 @@ describe("Use reset", () => {
     const rows = [...sec.querySelectorAll<HTMLElement>(".row.hist")]
     // One time per row, and only the tag of a spent reset says it was spent.
     expect(rows.map((r) => [r.querySelector(".tag")!.textContent, r.querySelector(".sub")!.textContent])).toEqual([
-      ["Rejected", "The account was not at its limit · By hand · 14m ago"],
+      ["Rejected", "Limit not reached · By hand · 14m ago"],
       ["Not sent", "Nothing was used · By hand · 14m ago"],
       ["Checking", "No clear answer yet · Auto · 14m ago"],
       ["Spent", "Limit cleared · By hand · 14m ago"],
       ["Rejected", "No banked reset left · By hand · 14m ago"],
-      ["Rejected", "The provider refused it (HTTP 503) · By hand · 14m ago"],
-      ["In progress", "Waiting for the provider · By hand · 14m ago"],
-      ["Not sent", "The account needs to be signed in again · By hand · 14m ago"],
+      ["Rejected", "Provider error 503 · By hand · 14m ago"],
+      ["In progress", "By hand · 14m ago"],
+      ["Not sent", "Account sign-in needed · By hand · 14m ago"],
     ])
     expect(rows.map((r) => r.querySelector(".tag")!.classList.contains("tag-crit"))).toEqual([true, false, false, false, true, true, false, false])
     expect(sec.textContent).not.toMatch(/\[|not sent:|_|g-cc1-weekly|upstream down/)

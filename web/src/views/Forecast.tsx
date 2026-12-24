@@ -1113,7 +1113,7 @@ export function Forecast() {
                 <span className="t">
                   <b>{accountName(r.account_id, accts)}</b>
                   <span className="sub">
-                    {redemptionNote(r)} · {r.trigger === "manual" ? "By hand" : "Auto"} · {ago(r.created_at, now)}
+                    {[redemptionNote(r), r.trigger === "manual" ? "By hand" : "Auto", ago(r.created_at, now)].filter(Boolean).join(" · ")}
                   </span>
                 </span>
                 <RedemptionTag r={r} />

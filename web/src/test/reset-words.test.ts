@@ -19,42 +19,49 @@ const make = (status: RedemptionStatus, detail: string, more: Partial<Redemption
   ...more,
 })
 
-const SIGN_IN = "The account needs to be signed in again"
-const UNAVAILABLE = "The provider's reset service was not available"
+const SIGN_IN = "Account sign-in needed"
+const UNAVAILABLE = "Resets unavailable"
 const EARLIER = "2026-12-04T09:00:00Z"
 
-const WORDS: Array<[RedemptionStatus, string, string]> = [
+const WORDS: Array<[RedemptionStatus, string, string | undefined]> = [
   ["redeemed", "reset", "Limit cleared"],
   ["redeemed", "already_used", "Already used"],
   ["redeemed", "already_redeemed", "Already used"],
-  ["redeemed", "reconciled from provider state", "Found to have gone through"],
-  ["rejected", "not_limited", "The account was not at its limit"],
-  ["rejected", "nothing_to_reset", "The account was not at its limit"],
-  ["rejected", "ineligible", "The provider does not allow it for this account"],
-  ["rejected", "cooldown", "Too soon after the last reset"],
+  ["redeemed", "reconciled from provider state", "Confirmed with provider"],
+  ["rejected", "not_limited", "Limit not reached"],
+  ["rejected", "nothing_to_reset", "Limit not reached"],
+  ["rejected", "ineligible", "Account not eligible"],
+  ["rejected", "cooldown", "Provider asked to wait"],
   ["rejected", "no_credit", "No banked reset left"],
   ["rejected", "redeem endpoint unavailable (HTTP 404: gone); cooling down", UNAVAILABLE],
+  // Older routers do not say which of the two it was. A 403 alone does not call for a sign-in.
   ["rejected", "credential rejected (HTTP 401/403)", SIGN_IN],
+  ["rejected", "credential rejected (HTTP 403)", "Provider error 403"],
+  ["rejected", "profile lookup failed (HTTP 403 Forbidden)", "Provider error 403"],
   ["rejected", "needs_signin: account `acct-1` has no credential", SIGN_IN],
   // As the router's error type writes it.
   ["rejected", "invalid input: needs_signin: account `acct-1`: refresh refused", SIGN_IN],
   ["rejected", "account has no stored credential", SIGN_IN],
-  ["rejected", "HTTP 400: {\"error\":\"private text\"}", "The provider refused it (HTTP 400)"],
-  ["rejected", "HTTP 503", "The provider refused it (HTTP 503)"],
+  ["rejected", "profile lookup failed (HTTP 401 Unauthorized)", SIGN_IN],
+  ["rejected", "profile has no organization uuid", "No organization found"],
+  ["rejected", "HTTP 400: {\"error\":\"private text\"}", "Provider error 400"],
+  ["rejected", "HTTP 503", "Provider error 503"],
   ["ambiguous", "", "No clear answer yet"],
   ["ambiguous", "HTTP 500: private text", "No clear answer yet"],
   ["ambiguous", "result `other`", "No clear answer yet"],
-  ["pending", "", "Waiting for the provider"],
-  ["pending", "reset", "Waiting for the provider"],
-  ["in_flight", "", "Waiting for the provider"],
-  ["in_flight", "HTTP 500: private text", "Waiting for the provider"],
-  // Unknown: a bare code gets spaces, any other text stays, an empty one gets a neutral phrase.
-  ["redeemed", "partly_reset_2", "partly reset 2"],
-  ["rejected", "plan_changed", "plan changed"],
-  ["rejected", "constructor", "constructor"],
+  // Nothing to add to "Queued", "In progress" and "Spent".
+  ["pending", "", undefined],
+  ["pending", "reset", undefined],
+  ["in_flight", "", undefined],
+  ["in_flight", "HTTP 500: private text", undefined],
+  // Unknown: a bare code becomes words, any other text stays.
+  ["redeemed", "partly_reset_2", "Partly reset 2"],
+  ["rejected", "plan_changed", "Plan changed"],
+  ["rejected", "constructor", "Constructor"],
   ["redeemed", "Week restarted", "Week restarted"],
   ["rejected", "Try again on Monday", "Try again on Monday"],
-  ["redeemed", "", "It went through"],
+  ["rejected", "profile lookup failed (HTTP 500 Internal Server Error)", "profile lookup failed (HTTP 500 Internal Server Error)"],
+  ["redeemed", "", undefined],
   ["rejected", "", "No reason given"],
   ["rejected", "  ", "No reason given"],
 ]
@@ -81,14 +88,14 @@ describe("redemptionNote", () => {
   })
 
   test("only a reset that was not sent says nothing was used", () => {
-    for (const [status, detail] of WORDS) expect(redemptionNote(make(status, detail))).not.toMatch(/nothing was used/i)
+    for (const [status, detail] of WORDS) expect(redemptionNote(make(status, detail)) ?? "").not.toMatch(/nothing was used/i)
   })
 })
 
 describe("reportSpend", () => {
   test.each(WORDS.filter(([s]) => s === "redeemed" || s === "rejected"))("%s, %j: the toast says what the row says", (status, detail, words) => {
     reportSpend(make(status, detail))
-    if (status === "redeemed") expect(toastMock).toHaveBeenCalledExactlyOnceWith("Reset spent", { description: words })
+    if (status === "redeemed") expect(toastMock).toHaveBeenCalledExactlyOnceWith("Reset spent", words ? { description: words } : undefined)
     else expect(toastMock.error).toHaveBeenCalledExactlyOnceWith("Reset not spent", { description: words })
   })
 })
