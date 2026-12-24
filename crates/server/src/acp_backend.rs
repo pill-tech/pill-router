@@ -11,7 +11,6 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::sync::Arc;
-use tokio_stream::wrappers::ReceiverStream;
 
 use chrono::{DateTime, Utc};
 use pill_router_acp::{AcpError, AcpRouter, PromptEvent};
@@ -268,6 +267,9 @@ pub fn map_update(update: &Value) -> Option<StreamEvent> {
     map_updates(update).into_iter().next()
 }
 
+/// What a client that left its reply unread is told once it reads again.
+const CALLER_STALLED: &str = "the reply was not read in time and was cut short; retry";
+
 /// Map one prompt's ACP events to the canonical stream (after the
 /// `MessageStart` head), with one mapper for the whole stream.
 pub fn map_prompt_events<S>(events: S, mapper: UpdateMapper) -> CanonicalStream
@@ -323,6 +325,10 @@ where
                         })],
                     }
                 }
+                PromptEvent::CallerStalled => vec![Ok(StreamEvent::Error {
+                    kind: ErrorKind::CallerStalled,
+                    message: CALLER_STALLED.into(),
+                })],
             };
             futures::stream::iter(out)
         })
@@ -413,7 +419,7 @@ impl AcpBackend {
         // cannot carry the part).
         let known = self.acp.pool().prompt_caps().get(&account.id);
         let built = to_acp_prompt(req, known.unwrap_or_default());
-        let (rx, speed_used) = match built {
+        let (events, speed_used) = match built {
             Err(BuildError::MediaUnmapped { .. }) if known.is_none() => self
                 .acp
                 .run_built_prompt_on_account_at_speed(
@@ -455,7 +461,7 @@ impl AcpBackend {
         // Code refusing fast mode) is reported at the slower speed: the
         // engine reads the slot when the reply commits.
         let slot = ctx.speed_used.clone();
-        let events = ReceiverStream::new(rx).inspect(move |ev| lower_speed_on_update(&slot, ev));
+        let events = events.inspect(move |ev| lower_speed_on_update(&slot, ev));
         let body = map_prompt_events_for(
             events,
             mapper,

@@ -9,14 +9,13 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use futures::{SinkExt, StreamExt};
-use serde_json::Value;
 use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::sync::mpsc;
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, BufWriter};
 
 use crate::error::{AcpError, AcpResult};
+use crate::outbound::{ClientSink, Transport};
 use crate::protocol::{Message, RpcError, codes};
 use crate::router::{AcpRouter, ConnCtx};
 use pill_router_core::CallerIdentity;
@@ -25,12 +24,7 @@ use pill_router_core::CallerIdentity;
 const HTTP_SESSION_IDLE: Duration = Duration::from_secs(6 * 3600);
 
 /// Process one inbound text frame from a connection-oriented transport.
-fn handle_frame(
-    router: &Arc<AcpRouter>,
-    text: &str,
-    out: &mpsc::UnboundedSender<Value>,
-    ctx: &Arc<ConnCtx>,
-) {
+fn handle_frame(router: &Arc<AcpRouter>, text: &str, out: &ClientSink, ctx: &Arc<ConnCtx>) {
     if text.trim().is_empty() {
         return;
     }
@@ -38,7 +32,7 @@ fn handle_frame(
         Ok(m) => m,
         Err(e) => {
             let resp = serde_json::json!({"jsonrpc": "2.0", "id": null, "error": e});
-            let _ = out.send(resp);
+            out.send(&resp);
             return;
         }
     };
@@ -48,40 +42,87 @@ fn handle_frame(
     // Requests run concurrently so a long prompt never blocks cancel/responses.
     tokio::spawn(async move {
         if let Some(resp) = router.handle_with(msg, Some(&out), &ctx).await {
-            let _ = out.send(resp.to_value());
+            out.send(&resp.to_value());
         }
     });
 }
 
+/// Close a finished connection's sessions, saying so if it was cut off for
+/// leaving too much unread. Returns whether it was.
+fn close_connection(router: &AcpRouter, out: &ClientSink) -> bool {
+    // First, so a session opening right now finds its connection gone.
+    out.finish();
+    let sessions = router.close_sessions_for(out);
+    let cut = out.cut_bytes();
+    if let Some(queued_bytes) = cut {
+        note_disconnected(out.transport(), sessions, queued_bytes);
+    }
+    cut.is_some()
+}
+
+fn note_disconnected(transport: Transport, sessions: usize, queued_bytes: usize) {
+    tracing::warn!(
+        transport = transport.as_str(),
+        sessions,
+        queued_bytes,
+        "disconnected a client that stopped reading"
+    );
+}
+
 /// Serve ACP over a byte stream pair (stdin/stdout or in-memory pipes).
-/// Returns when the reader reaches EOF.
+/// Returns when the reader reaches EOF, when the writer fails, or (with an
+/// error) when the client left too much output unread.
 pub async fn run_stdio<R, W>(router: Arc<AcpRouter>, reader: R, writer: W) -> std::io::Result<()>
 where
     R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin + Send + 'static,
 {
-    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Value>();
-    let writer_task = tokio::spawn(async move {
-        let mut w = writer;
-        while let Some(v) = out_rx.recv().await {
-            let mut line = v.to_string();
-            line.push('\n');
-            if w.write_all(line.as_bytes()).await.is_err() || w.flush().await.is_err() {
+    let (out, mut queue) = router.channel(Transport::Stdio);
+    let watch = out.watch();
+    let ctx = Arc::new(ConnCtx::local());
+    let write = async {
+        let mut w = BufWriter::new(writer);
+        while let Some(text) = queue.recv_text().await {
+            if w.write_all(text.as_str().as_bytes()).await.is_err()
+                || w.write_all(b"\n").await.is_err()
+                || w.flush().await.is_err()
+            {
                 break;
             }
         }
-    });
-    let ctx = Arc::new(ConnCtx::local());
-    let mut lines = BufReader::new(reader).lines();
-    while let Some(line) = lines.next_line().await? {
-        handle_frame(&router, &line, &out_tx, &ctx);
-    }
+    };
+    let read = async {
+        let mut lines = BufReader::new(reader).lines();
+        while let Some(line) = lines.next_line().await? {
+            handle_frame(&router, &line, &out, &ctx);
+        }
+        Ok(())
+    };
+    tokio::pin!(write);
+    let ended = tokio::select! {
+        r = read => r.map(|()| true),
+        _ = &mut write => Ok(false),
+        _ = watch.cut() => Ok(false),
+    };
     // The connection is gone: its sessions (which hold sink clones) go with it.
-    router.close_sessions_for(&out_tx);
-    drop(out_tx);
-    // In-flight requests hold sender clones; the writer drains until they finish.
-    let _ = writer_task.await;
-    Ok(())
+    let mut cut = close_connection(&router, &out);
+    drop(out);
+    if matches!(ended, Ok(true)) && !cut {
+        // In-flight requests hold sender clones; the writer drains until they finish.
+        tokio::select! {
+            _ = write => {}
+            _ = watch.cut() => {}
+        }
+        if let Some(queued_bytes) = watch.cut_bytes() {
+            note_disconnected(Transport::Stdio, 0, queued_bytes);
+            cut = true;
+        }
+    }
+    // A cut ends the writer too: which of the two was seen first says nothing.
+    if cut {
+        return Err(std::io::Error::other("the client stopped reading"));
+    }
+    ended.map(|_| ())
 }
 
 /// Axum routes: `POST /acp`, `GET /acp/events/{session_id}`, `GET /acp/ws`.
@@ -123,7 +164,7 @@ async fn sse_events(
     Path(session_id): Path<String>,
 ) -> Response {
     let ctx = ConnCtx::http(caller_of(caller));
-    let (tx, rx) = mpsc::unbounded_channel::<Value>();
+    let (tx, queue) = router.channel(Transport::Sse);
     if !router.attach_owned(&session_id, tx, &ctx) {
         let err = RpcError::new(
             codes::SESSION_NOT_FOUND,
@@ -135,8 +176,8 @@ async fn sse_events(
         )
             .into_response();
     }
-    let stream = tokio_stream::wrappers::UnboundedReceiverStream::new(rx)
-        .map(|v| Ok::<Event, Infallible>(Event::default().event("message").data(v.to_string())));
+    let stream = futures::stream::poll_fn(move |cx| queue.poll_text(cx))
+        .map(|t| Ok::<Event, Infallible>(Event::default().event("message").data(t.as_str())));
     Sse::new(stream)
         .keep_alive(KeepAlive::default())
         .into_response()
@@ -153,33 +194,37 @@ async fn ws_upgrade(
 
 async fn serve_ws(router: Arc<AcpRouter>, socket: WebSocket, ctx: Arc<ConnCtx>) {
     let (mut sender, mut receiver) = socket.split();
-    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Value>();
-    let writer = tokio::spawn(async move {
-        while let Some(v) = out_rx.recv().await {
-            if sender
-                .send(WsMessage::Text(v.to_string().into()))
-                .await
-                .is_err()
-            {
+    let (out, mut queue) = router.channel(Transport::Ws);
+    let watch = out.watch();
+    let write = async {
+        while let Some(text) = queue.recv_text().await {
+            if sender.send(WsMessage::Text(text)).await.is_err() {
                 break;
             }
         }
-    });
-    while let Some(Ok(frame)) = receiver.next().await {
-        match frame {
-            WsMessage::Text(t) => handle_frame(&router, t.as_str(), &out_tx, &ctx),
-            WsMessage::Binary(b) => {
-                if let Ok(t) = std::str::from_utf8(&b) {
-                    handle_frame(&router, t, &out_tx, &ctx);
+    };
+    let read = async {
+        while let Some(Ok(frame)) = receiver.next().await {
+            match frame {
+                WsMessage::Text(t) => handle_frame(&router, t.as_str(), &out, &ctx),
+                WsMessage::Binary(b) => {
+                    if let Ok(t) = std::str::from_utf8(&b) {
+                        handle_frame(&router, t, &out, &ctx);
+                    }
                 }
+                WsMessage::Close(_) => break,
+                _ => {}
             }
-            WsMessage::Close(_) => break,
-            _ => {}
         }
+    };
+    // Whichever comes first ends both halves of the socket. A client that
+    // stopped reading blocks the writer: no close frame could reach it.
+    tokio::select! {
+        _ = read => {}
+        _ = write => {}
+        _ = watch.cut() => {}
     }
-    router.close_sessions_for(&out_tx);
-    drop(out_tx);
-    writer.abort();
+    close_connection(&router, &out);
 }
 
 /// Turn a router base URL (`http://host:port`, `ws://...`, or a full `/acp/ws`

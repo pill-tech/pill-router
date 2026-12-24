@@ -524,7 +524,7 @@ limitations under the License.
 
 ## Rust crates
 
-The 234 crates the release binaries are built from, for Linux and macOS together. A few are used on one system only, or only while compiling.
+The 233 crates the release binaries are built from, for Linux and macOS together. A few are used on one system only, or only while compiling.
 
 | Crate | Version | License | Source |
 | --- | --- | --- | --- |
@@ -715,7 +715,6 @@ The 234 crates the release binaries are built from, for Linux and macOS together
 | tokio | 1.54.1 | MIT | <https://github.com/tokio-rs/tokio> |
 | tokio-macros | 2.7.2 | MIT | <https://github.com/tokio-rs/tokio> |
 | tokio-rustls | 0.26.6 | MIT OR Apache-2.0 | <https://github.com/rustls/tokio-rustls> |
-| tokio-stream | 0.1.19 | MIT | <https://github.com/tokio-rs/tokio> |
 | tokio-tungstenite | 0.26.2 | MIT | <https://github.com/snapview/tokio-tungstenite> |
 | tokio-tungstenite | 0.29.0 | MIT | <https://github.com/snapview/tokio-tungstenite> |
 | tokio-util | 0.7.20 | MIT | <https://github.com/tokio-rs/tokio> |
@@ -2294,7 +2293,7 @@ The above copyright notice and this permission notice shall be included in all c
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ```
 
-From tokio 1.54.1 (`LICENSE`), tokio-stream 0.1.19 (`LICENSE`), tokio-util 0.7.20 (`LICENSE`):
+From tokio 1.54.1 (`LICENSE`), tokio-util 0.7.20 (`LICENSE`):
 
 ```text
 MIT License

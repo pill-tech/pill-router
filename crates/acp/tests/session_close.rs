@@ -67,7 +67,7 @@ fn text(t: &str) -> Vec<Value> {
     vec![json!({"type": "text", "text": t})]
 }
 
-async fn collect(mut rx: tokio::sync::mpsc::Receiver<PromptEvent>) -> Vec<PromptEvent> {
+async fn collect(mut rx: pill_router_acp::PromptEvents) -> Vec<PromptEvent> {
     let mut v = Vec::new();
     while let Some(ev) = rx.recv().await {
         v.push(ev);
@@ -148,13 +148,13 @@ struct Conn {
     e_router: Arc<pill_router_acp::AcpRouter>,
     ctx: ConnCtx,
     tx: pill_router_acp::ClientSink,
-    _rx: tokio::sync::mpsc::UnboundedReceiver<Value>,
+    _rx: pill_router_acp::ClientQueue,
     next: i64,
 }
 
 impl Conn {
     fn new(e: &Env, key: &str) -> Self {
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, rx) = e.router.client_channel();
         Self {
             e_router: e.router.clone(),
             ctx: caller(key),
@@ -979,9 +979,9 @@ fn update_text(ev: &PromptEvent) -> Option<String> {
 async fn a_slow_but_steady_reader_gets_every_tail_event_and_the_end() {
     let e = env("strict_priority");
     let grace = Duration::from_millis(250);
-    e.router.set_tail_send_grace(grace);
-    // One buffered event: every send waits for the caller's next read.
-    e.router.set_stream_capacity(1);
+    e.router.set_tail_read_grace(grace);
+    // The end of the turn waits until the caller has read everything.
+    e.router.set_tail_capacity(1);
     e.set_mode("a1", "burst");
     let n = 80;
     std::fs::write(home(&e, "a1").join("mock-burst-count"), n.to_string()).unwrap();
@@ -1037,8 +1037,15 @@ async fn a_slow_but_steady_reader_gets_every_tail_event_and_the_end() {
 async fn a_reader_that_stops_reading_is_given_up_after_the_tail_grace() {
     let e = env("strict_priority");
     let grace = Duration::from_secs(1);
-    e.router.set_tail_send_grace(grace);
-    e.router.set_stream_capacity(1);
+    e.router.set_tail_read_grace(grace);
+    e.router.set_tail_capacity(1);
+    // Until the prompt's deadline it would only be waited for.
+    e.config
+        .update(|c| {
+            c.acp.prompt_timeout_secs = 1;
+            Ok(())
+        })
+        .unwrap();
     // `ok` streams two chunks, then ends the turn.
     let mut rx = e
         .router
@@ -1060,14 +1067,15 @@ async fn a_reader_that_stops_reading_is_given_up_after_the_tail_grace() {
     assert!(stalled.elapsed() < grace, "{:?}", stalled.elapsed());
     assert!(e.router.sessions().is_empty());
     // Past the grace the stream is given up on: what was buffered is still
-    // there, then the stream ends without the end of the turn.
+    // there, then the stream says so instead of ending like a whole reply.
     tokio::time::sleep_until((stalled + grace * 2).into()).await;
     let second = rx.recv().await.expect("buffered chunk");
     assert!(update_text(&second).unwrap().starts_with("home: "));
     let last = tokio::time::timeout(Duration::from_millis(200), rx.recv())
         .await
         .expect("the stream already ended");
-    assert!(last.is_none(), "{last:?}");
+    assert_eq!(last, Some(PromptEvent::CallerStalled));
+    assert!(rx.recv().await.is_none());
     assert_eq!(e.router.sessions_in_use("a1"), 0);
 }
 

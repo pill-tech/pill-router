@@ -1,7 +1,9 @@
 #![allow(dead_code)]
 
 use pill_router_acp::harness::account_home;
-use pill_router_acp::{AcpRouter, ClientSink, HarnessManager, Message, RequestId, RpcError};
+use pill_router_acp::{
+    AcpRouter, ClientQueue, ClientSink, HarnessManager, Message, RequestId, RpcError,
+};
 use pill_router_core::config::HarnessBinary;
 use pill_router_core::routing::ModelPoolRouter;
 use pill_router_core::{
@@ -11,7 +13,6 @@ use pill_router_core::{
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::Arc;
-use tokio::sync::mpsc;
 
 pub fn mock_bin() -> String {
     env!("CARGO_BIN_EXE_mock-acp-harness").to_string()
@@ -129,7 +130,7 @@ pub fn env(strategy: &str) -> Env {
 pub struct Client {
     pub router: Arc<AcpRouter>,
     pub tx: ClientSink,
-    pub rx: mpsc::UnboundedReceiver<Value>,
+    pub rx: ClientQueue,
     /// One connection for every call (what it declared at `initialize`
     /// holds for its later calls).
     pub ctx: pill_router_acp::ConnCtx,
@@ -138,7 +139,7 @@ pub struct Client {
 
 impl Client {
     pub fn new(router: Arc<AcpRouter>) -> Self {
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = router.client_channel();
         Self {
             router,
             tx,
@@ -179,7 +180,7 @@ impl Client {
 
     pub fn drain(&mut self) -> Vec<Value> {
         let mut out = Vec::new();
-        while let Ok(v) = self.rx.try_recv() {
+        while let Some(v) = self.rx.try_recv() {
             out.push(v);
         }
         out

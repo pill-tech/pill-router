@@ -965,6 +965,7 @@ impl SearchFailure {
             | ErrorKind::Transient
             | ErrorKind::CreditReservation
             | ErrorKind::CreditExhausted
+            | ErrorKind::CallerStalled
             | ErrorKind::Other => SearchFailure::Unavailable,
             ErrorKind::Invalid => match code {
                 // An in-body error with no status reads like a 400.
@@ -2472,6 +2473,7 @@ fn rejection_label(kind: ErrorKind) -> &'static str {
         ErrorKind::Auth => "auth",
         ErrorKind::Invalid => "invalid",
         ErrorKind::Other => "other",
+        ErrorKind::CallerStalled => "caller_stalled",
         ErrorKind::CreditReservation => "credit_reservation",
         ErrorKind::CreditExhausted => "credit_exhausted",
     }
@@ -2931,7 +2933,9 @@ fn stream_error_status(kind: ErrorKind) -> StatusCode {
     match kind {
         ErrorKind::QuotaExhausted => StatusCode::TOO_MANY_REQUESTS,
         ErrorKind::Invalid => StatusCode::BAD_REQUEST,
-        ErrorKind::Transient | ErrorKind::Auth | ErrorKind::Other => StatusCode::BAD_GATEWAY,
+        ErrorKind::Transient | ErrorKind::Auth | ErrorKind::Other | ErrorKind::CallerStalled => {
+            StatusCode::BAD_GATEWAY
+        }
         ErrorKind::CreditReservation | ErrorKind::CreditExhausted => {
             StatusCode::SERVICE_UNAVAILABLE
         }
@@ -2951,7 +2955,7 @@ pub(crate) fn assembled_response(
             ErrorKind::QuotaExhausted => "rate_limit_error",
             ErrorKind::Invalid => "invalid_request_error",
             ErrorKind::Auth => "authentication_error",
-            ErrorKind::Transient | ErrorKind::Other => "api_error",
+            ErrorKind::Transient | ErrorKind::Other | ErrorKind::CallerStalled => "api_error",
             ErrorKind::CreditReservation | ErrorKind::CreditExhausted => "overloaded_error",
         };
         let mut resp = error_response(
@@ -3180,8 +3184,9 @@ fn attempt_fail_reason(kind: ErrorKind, status: Option<StatusCode>) -> RouteSwit
 /// request may fail over: a stream cut short, or an in-stream error a retry
 /// elsewhere can get past. Returns the kind, the error-event code and the
 /// message. An invalid request fails the same everywhere, an unknown failure
-/// is no verdict on the target, and a reply too large to buffer would be on
-/// any target: those are answered, never failed over.
+/// is no verdict on the target (nor is a reply that was not read in time),
+/// and a reply too large to buffer would be on any target: those are
+/// answered, never failed over.
 fn drained_failover(d: &Drained) -> Option<(ErrorKind, &'static str, String)> {
     match d {
         Drained::Truncated => Some((
@@ -3198,7 +3203,9 @@ fn drained_failover(d: &Drained) -> Option<(ErrorKind, &'static str, String)> {
                 | ErrorKind::CreditExhausted),
                 msg,
             )) => Some((*kind, "mid_stream_error", msg.clone())),
-            Some((ErrorKind::Invalid | ErrorKind::Other, _)) | None => None,
+            Some((ErrorKind::Invalid | ErrorKind::Other | ErrorKind::CallerStalled, _)) | None => {
+                None
+            }
         },
         Drained::TooLarge => None,
     }
@@ -3273,9 +3280,10 @@ impl Settle {
 
     /// The stream failed after commit: record it and apply the same lock and
     /// breaker penalty as a rejection before commit, then drop the session's
-    /// binding to this target so its next turn fails over.
+    /// binding to this target so its next turn fails over. A reply the client
+    /// left unread settles like one it abandoned: with no verdict.
     fn penalize(&mut self, kind: ErrorKind, code: &str, msg: &str) {
-        if std::mem::replace(&mut self.settled, true) {
+        if std::mem::replace(&mut self.settled, true) || kind == ErrorKind::CallerStalled {
             return;
         }
         // The router's own shutdown cut the stream: no verdict on the target.
@@ -3435,7 +3443,7 @@ impl Settle {
             // the event is recorded above and the session moves off this target.
             ErrorKind::CreditReservation | ErrorKind::CreditExhausted => {}
             // Not the target's fault: recorded only, as in `Engine::reject`.
-            ErrorKind::Invalid | ErrorKind::Other => return,
+            ErrorKind::Invalid | ErrorKind::Other | ErrorKind::CallerStalled => return,
         }
         if let Some(s) = &self.session {
             router.unbind_if_target(&self.model, s, &self.target_key);
@@ -4432,7 +4440,7 @@ impl<'a> Engine<'a> {
             // in `attempt_api` instead.
             ErrorKind::CreditReservation | ErrorKind::CreditExhausted => {}
             // The admission guard releases an undecided half-open probe.
-            ErrorKind::Invalid | ErrorKind::Other => {}
+            ErrorKind::Invalid | ErrorKind::Other | ErrorKind::CallerStalled => {}
         }
     }
 
@@ -6678,6 +6686,16 @@ impl<'a> Engine<'a> {
                 let typed = first_err.lock().unwrap_or_else(|p| p.into_inner()).take();
                 if let Some(e) = typed {
                     return self.backend_error(&target, sent_at, e);
+                }
+                if kind == ErrorKind::CallerStalled {
+                    // The caller's doing, on any target: answered, with no
+                    // verdict on this one.
+                    return Ok(Outcome::Client(error_response(
+                        self.client(),
+                        stream_error_status(kind),
+                        "api_error",
+                        &message,
+                    )));
                 }
                 let t = if kind == ErrorKind::Transient {
                     self.harness_failure_target(&target)
@@ -9287,7 +9305,11 @@ mod tests {
                 "{kind:?}"
             );
         }
-        for kind in [ErrorKind::Invalid, ErrorKind::Other] {
+        for kind in [
+            ErrorKind::Invalid,
+            ErrorKind::Other,
+            ErrorKind::CallerStalled,
+        ] {
             assert_eq!(
                 drained_failover(&drained_with(Some(kind))),
                 None,

@@ -1249,6 +1249,48 @@ async fn image_requests_run_the_backend_image_path() {
     assert_eq!(c.api.count(), 0);
 }
 
+/// A harness whose reply was not read in time, after `images` images.
+struct StalledImageHarness {
+    images: usize,
+}
+
+#[async_trait]
+impl SubscriptionBackend for StalledImageHarness {
+    async fn execute(
+        &self,
+        _account: &AccountConfig,
+        _req: &CanonicalRequest,
+        _ctx: &ExecContext,
+    ) -> Result<CanonicalStream, ExecError> {
+        let mut events = vec![
+            Ok(StreamEvent::ImageOutput {
+                media_type: "image/png".into(),
+                data: "VE9PTA==".into(),
+            });
+            self.images
+        ];
+        events.push(Ok(StreamEvent::Error {
+            kind: ErrorKind::CallerStalled,
+            message: "not read in time".into(),
+        }));
+        Ok(futures::stream::iter(events).boxed())
+    }
+}
+
+#[tokio::test]
+async fn an_image_reply_not_read_in_time_is_no_verdict_on_the_account() {
+    for (images, status) in [(0, 502), (1, 200)] {
+        let c = subscription_case_with(Arc::new(StalledImageHarness { images }), Arc::default());
+        let c = c.await;
+        let (s, out) = generate(&c.h).await;
+        assert_eq!(s, status, "{out}");
+        assert_eq!(c.api.count(), 0, "no failover");
+        assert!(c.h.db.recent_errors(10).unwrap().is_empty());
+        let now = c.h.router.now();
+        assert!(c.h.router.locks().get("acct:ag-1", now).is_none());
+    }
+}
+
 async fn generate_n(h: &Harness, n: Option<u64>) -> (u16, Value) {
     let mut req = json!({"model": MODEL, "prompt": "a red fox"});
     if let Some(n) = n {

@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 
 use crate::backend::{ExecContext, ExecError, future_reset};
 use crate::canonical::{
-    CanonMessage, CanonicalRequest, ContentPart, ImageSource, Role, StreamEvent,
+    CanonMessage, CanonicalRequest, ContentPart, ErrorKind, ImageSource, Role, StreamEvent,
 };
 use crate::dialect;
 use crate::engine::{
@@ -1511,6 +1511,24 @@ pub async fn handle_images(
                                 if images.len() < max_images {
                                     images.push((media_type, data.trim().to_string()));
                                 }
+                            }
+                            Ok(StreamEvent::Error {
+                                kind: ErrorKind::CallerStalled,
+                                message,
+                            }) => {
+                                // The reply was not read in time: no verdict
+                                // on this account, and no other would do
+                                // better. Images already here are served.
+                                if images.is_empty() {
+                                    return err_code(
+                                        StatusCode::BAD_GATEWAY,
+                                        "api_error",
+                                        "api_error",
+                                        &message,
+                                    );
+                                }
+                                stream_err = Some(HarnessFailure::Failed(message));
+                                break;
                             }
                             Ok(StreamEvent::Error { message, .. }) => {
                                 // Not a limit: skip this account without a lock.

@@ -716,6 +716,10 @@ impl Usage {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ErrorKind {
+    /// The client left the reply unread for so long that it was cut short.
+    /// No verdict on the target: never a lock, a strike, an error row, a
+    /// success or a failover.
+    CallerStalled,
     /// Overload / capacity / brief rate limit. Retry elsewhere, lock briefly.
     Transient,
     /// Quota exhausted. Lock hard and fail over.
