@@ -769,6 +769,7 @@ async fn login_from(h: &Harness, ip: &str, password: &str, cookie: Option<&str>)
 
 const RIGHT: &str = "portal-pass-123";
 const WRONG: &str = "wrong-pass-123";
+const NEW: &str = "another-pass-123";
 
 /// A harness whose portal password is [`RIGHT`], hashed cheaply: these tests
 /// check it hundreds of times.
@@ -916,7 +917,6 @@ async fn sign_in_failures_are_shared_within_an_ipv6_64() {
 
 #[tokio::test]
 async fn ending_every_session_keeps_only_the_asking_browser_known() {
-    const NEW: &str = "another-pass-123";
     let h = cheap_password().await;
     for change_password in [false, true] {
         let (session, asking) = new_browser(&h, RIGHT).await;
@@ -1015,5 +1015,279 @@ async fn an_open_portal_makes_no_known_devices() {
         let r = send(&h.app, json_req(method, uri, body, &headers)).await;
         assert_eq!(r.status, 200, "{uri}: {}", r.text);
         assert!(set_cookie(&r, "pr_device").is_none(), "{uri}");
+    }
+}
+
+/// Holds every password hashing slot, one per sender, until it is dropped.
+async fn hold_hashing_slots(h: &Harness) -> Vec<std::sync::mpsc::Sender<()>> {
+    let mut slots = Vec::new();
+    for _ in 0..pill_router::auth::PASSWORD_HASHES_AT_ONCE {
+        let (slot, released) = std::sync::mpsc::channel();
+        let (started, running) = tokio::sync::oneshot::channel();
+        let auth = h.services.auth.clone();
+        tokio::spawn(async move {
+            auth.hash_off_thread(move || {
+                started.send(()).unwrap();
+                let _ = released.recv();
+            })
+            .await
+        });
+        running.await.unwrap();
+        slots.push(slot);
+    }
+    slots
+}
+
+type Queued = std::pin::Pin<Box<dyn Future<Output = Resp>>>;
+
+/// A change to the password `password` and to another setting, sent with
+/// `cookie`, that waits for a hashing slot (all must be held).
+fn queued_change(h: &Harness, password: &str, cookie: Option<&str>) -> Queued {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let let_in = std::sync::Arc::new(AtomicBool::new(false));
+    let (app, flag) = (h.app.clone(), let_in.clone());
+    let body = json!({ "password": password, "mcp_accept_api_keys": true }).to_string();
+    let extra: Vec<(&str, &str)> = cookie.map(|c| ("cookie", c)).into_iter().collect();
+    let mut req = json_req("PUT", "/api/auth/settings", json!(null), &extra);
+    *req.body_mut() = axum::body::Body::from_stream(futures::stream::once(async move {
+        flag.store(true, Ordering::SeqCst);
+        Ok::<_, std::convert::Infallible>(body)
+    }));
+    let mut change: Queued = Box::pin(async move { send(&app, req).await });
+    // The body is read only once the gate let the request in, and all that is
+    // waited for after that is the slot.
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(change.as_mut().poll(&mut cx).is_pending());
+    assert!(let_in.load(Ordering::SeqCst));
+    change
+}
+
+/// The stored password, epoch and sign-outs, and the other setting.
+fn portal_state(h: &Harness) -> impl PartialEq + std::fmt::Debug + use<> {
+    let db = &h.services.db;
+    (
+        db.portal_password_hash().unwrap(),
+        db.portal_session_state().unwrap(),
+        db.portal_signed_out().unwrap(),
+        h.services.config.current().auth.mcp_accept_api_keys,
+    )
+}
+
+/// `change` is refused as the gate would, and leaves everything as it was:
+/// `password` still signs in and [`NEW`] does not.
+async fn assert_refused(h: &Harness, change: Queued, password: &str) {
+    let before = portal_state(h);
+    let r = change.await;
+    let gate = send(&h.app, get("/api/overview", &[])).await;
+    assert_eq!(gate.status, 401, "{}", gate.text);
+    assert_eq!((r.status, &r.text), (gate.status, &gate.text));
+    assert!(r.headers.get("set-cookie").is_none());
+    assert_eq!(portal_state(h), before);
+    assert!(!h.services.config.current().auth.mcp_accept_api_keys);
+    assert_eq!(send(&h.app, login_req(NEW)).await.status, 401);
+    assert_eq!(send(&h.app, login_req(password)).await.status, 200);
+}
+
+/// The other process of a hot swap: its own connection to the same database
+/// and nothing of this one's memory.
+fn other_process(h: &Harness) -> pill_router::auth::AuthState {
+    let s = &h.services;
+    s.db.release_lock();
+    let db = pill_router_core::Database::open(&s.config.current().server.data_dir).unwrap();
+    pill_router::auth::AuthState::new(s.config.clone(), db, s.vault.clone(), s.clock.clone())
+        .unwrap()
+}
+
+#[tokio::test]
+async fn signing_out_everywhere_stops_a_waiting_password_change() {
+    let h = cheap_password().await;
+    let (stolen, _) = new_browser(&h, RIGHT).await;
+    let (owner, _) = new_browser(&h, RIGHT).await;
+    let slots = hold_hashing_slots(&h).await;
+    let change = queued_change(&h, NEW, Some(&stolen));
+    let all = json_req(
+        "POST",
+        "/api/auth/logout-all",
+        json!({}),
+        &[("cookie", &owner)],
+    );
+    assert_eq!(send(&h.app, all).await.status, 200);
+    drop(slots);
+    assert_refused(&h, change, RIGHT).await;
+}
+
+#[tokio::test]
+async fn signing_out_stops_that_sessions_waiting_password_change() {
+    let h = cheap_password().await;
+    let (session, _) = new_browser(&h, RIGHT).await;
+    let slots = hold_hashing_slots(&h).await;
+    let change = queued_change(&h, NEW, Some(&session));
+    assert_eq!(logout(&h, Some(&session)).await.status, 200);
+    drop(slots);
+    assert_refused(&h, change, RIGHT).await;
+}
+
+#[tokio::test]
+async fn a_password_changed_elsewhere_stops_a_waiting_change() {
+    const OWNERS: &str = "owners-pass-123";
+    let h = cheap_password().await;
+    let (stolen, _) = new_browser(&h, RIGHT).await;
+    let (owner, _) = new_browser(&h, RIGHT).await;
+    let mut slots = hold_hashing_slots(&h).await;
+    let first = queued_change(&h, OWNERS, Some(&owner));
+    let change = queued_change(&h, NEW, Some(&stolen));
+    // One slot, so the owner's goes first.
+    slots.pop();
+    let r = first.await;
+    assert_eq!(r.status, 200, "{}", r.text);
+    // So that the refused one would be seen to change it.
+    h.services
+        .config
+        .update(|c| {
+            c.auth.mcp_accept_api_keys = false;
+            Ok(())
+        })
+        .unwrap();
+    drop(slots);
+    assert_refused(&h, change, OWNERS).await;
+}
+
+#[tokio::test]
+async fn a_session_ended_by_another_process_stops_its_waiting_password_change() {
+    for everywhere in [true, false] {
+        let h = cheap_password().await;
+        let (session, _) = new_browser(&h, RIGHT).await;
+        let other = other_process(&h);
+        let slots = hold_hashing_slots(&h).await;
+        let change = queued_change(&h, NEW, Some(&session));
+        if everywhere {
+            other.logout_all().unwrap();
+        } else {
+            let token = session.strip_prefix("pr_session=").unwrap();
+            other.revoke_session(token).unwrap();
+        }
+        drop(slots);
+        assert_refused(&h, change, RIGHT).await;
+    }
+}
+
+#[tokio::test]
+async fn a_sign_out_that_could_not_be_stored_stops_a_waiting_password_change() {
+    let h = cheap_password().await;
+    let (session, _) = new_browser(&h, RIGHT).await;
+    let slots = hold_hashing_slots(&h).await;
+    let change = queued_change(&h, NEW, Some(&session));
+    let read_only = |on: i64| {
+        h.services
+            .db
+            .with(|c| c.pragma_update(None, "query_only", on))
+            .unwrap()
+    };
+    read_only(1);
+    assert_eq!(logout(&h, Some(&session)).await.status, 500);
+    read_only(0);
+    assert!(h.services.db.portal_signed_out().unwrap().0.is_empty());
+    drop(slots);
+    assert_refused(&h, change, RIGHT).await;
+}
+
+#[tokio::test]
+async fn an_undisturbed_password_change_is_stored_after_its_wait() {
+    let h = cheap_password().await;
+    let (session, _) = new_browser(&h, RIGHT).await;
+    let slots = hold_hashing_slots(&h).await;
+    let change = queued_change(&h, NEW, Some(&session));
+    drop(slots);
+    let r = change.await;
+    assert_eq!(r.status, 200, "{}", r.text);
+    assert!(set_cookie(&r, "pr_device").is_some());
+    assert!(h.services.config.current().auth.mcp_accept_api_keys);
+    let overview = get("/api/overview", &[("cookie", &session)]);
+    assert_eq!(send(&h.app, overview).await.status, 401);
+    assert_eq!(send(&h.app, login_req(RIGHT)).await.status, 401);
+    assert_eq!(send(&h.app, login_req(NEW)).await.status, 200);
+}
+
+#[tokio::test]
+async fn of_two_waiting_password_changes_of_one_session_one_is_stored() {
+    let h = cheap_password().await;
+    let (session, _) = new_browser(&h, RIGHT).await;
+    let slots = hold_hashing_slots(&h).await;
+    let passwords = [NEW, "a-third-pass-123"];
+    let changes = passwords.map(|p| queued_change(&h, p, Some(&session)));
+    drop(slots);
+    let answers = futures::future::join_all(changes).await;
+    let mut statuses: Vec<u16> = answers.iter().map(|r| r.status.as_u16()).collect();
+    for (r, password) in answers.iter().zip(passwords) {
+        let stored = r.status == 200;
+        assert_eq!(set_cookie(r, "pr_device").is_some(), stored);
+        let expected = if stored { 200 } else { 401 };
+        assert_eq!(send(&h.app, login_req(password)).await.status, expected);
+    }
+    statuses.sort();
+    assert_eq!(statuses, [200, 401]);
+    assert_eq!(h.services.db.portal_session_epoch().unwrap(), 1);
+}
+
+#[tokio::test]
+async fn a_password_change_needs_a_session_only_if_the_portal_asks_for_one_when_it_is_stored() {
+    // The first password of an open portal.
+    let h = harness().await;
+    set_modes(&h, false, false, false);
+    let slots = hold_hashing_slots(&h).await;
+    let change = queued_change(&h, NEW, None);
+    drop(slots);
+    let r = change.await;
+    assert_eq!(r.status, 200, "{}", r.text);
+    assert!(r.headers.get("set-cookie").is_none());
+    set_modes(&h, false, true, false);
+    assert_eq!(send(&h.app, login_req(NEW)).await.status, 200);
+
+    // Opened during the wait: the session no longer matters.
+    let h = cheap_password().await;
+    let (session, _) = new_browser(&h, RIGHT).await;
+    let slots = hold_hashing_slots(&h).await;
+    let change = queued_change(&h, NEW, Some(&session));
+    assert_eq!(logout(&h, Some(&session)).await.status, 200);
+    set_modes(&h, false, false, false);
+    drop(slots);
+    let r = change.await;
+    assert_eq!(r.status, 200, "{}", r.text);
+    assert!(r.headers.get("set-cookie").is_none());
+    set_modes(&h, false, true, false);
+    assert_eq!(send(&h.app, login_req(NEW)).await.status, 200);
+
+    // Closed during the wait: a session is needed now.
+    let h = cheap_password().await;
+    set_modes(&h, false, false, false);
+    let slots = hold_hashing_slots(&h).await;
+    let change = queued_change(&h, NEW, None);
+    set_modes(&h, false, true, false);
+    drop(slots);
+    assert_refused(&h, change, RIGHT).await;
+}
+
+#[tokio::test]
+async fn a_password_change_that_cannot_check_its_session_is_an_error() {
+    for table in ["portal_auth", "portal_signed_out"] {
+        let h = cheap_password().await;
+        let (session, _) = new_browser(&h, RIGHT).await;
+        let before = portal_state(&h);
+        let slots = hold_hashing_slots(&h).await;
+        let change = queued_change(&h, NEW, Some(&session));
+        let rename = |from: &str, to: &str| {
+            let sql = format!("ALTER TABLE {from} RENAME TO {to}");
+            h.services.db.with(|c| c.execute_batch(&sql)).unwrap()
+        };
+        rename(table, "away");
+        drop(slots);
+        let r = change.await;
+        rename("away", table);
+        assert_eq!(r.status, 500, "{table}: {}", r.text);
+        assert_eq!(r.body["error"]["type"], "internal_error");
+        assert!(r.headers.get("set-cookie").is_none());
+        assert_eq!(portal_state(&h), before, "{table}");
+        assert_eq!(send(&h.app, login_req(NEW)).await.status, 401);
+        assert_eq!(send(&h.app, login_req(RIGHT)).await.status, 200);
     }
 }

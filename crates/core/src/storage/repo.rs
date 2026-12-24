@@ -67,6 +67,17 @@ fn prune_signed_out(c: &rusqlite::Connection, now: DateTime<Utc>) -> rusqlite::R
     )
 }
 
+/// Store a portal password hash and end every session. Returns the new epoch.
+fn store_portal_password(c: &rusqlite::Connection, hash: &str) -> rusqlite::Result<i64> {
+    c.execute(
+        "INSERT INTO portal_auth(id, password_hash, session_epoch, updated_at) VALUES (1, ?1, 1, ?2)
+         ON CONFLICT(id) DO UPDATE SET password_hash=excluded.password_hash,
+             session_epoch=session_epoch+1, updated_at=excluded.updated_at",
+        params![hash, ts(Utc::now())],
+    )?;
+    forget_signed_out(c)
+}
+
 /// A new epoch ends every session, so none needs its own row. Returns the epoch.
 fn forget_signed_out(c: &rusqlite::Connection) -> rusqlite::Result<i64> {
     c.execute("DELETE FROM portal_signed_out", [])?;
@@ -1951,14 +1962,29 @@ impl Database {
     /// transaction (so a crash can never leave the new password with the old
     /// sessions still valid). Returns the new epoch.
     pub fn set_portal_password_and_bump_epoch(&self, hash: &str) -> CoreResult<i64> {
+        self.tx_immediate(|t| store_portal_password(t, hash))
+    }
+
+    /// [`Self::set_portal_password_and_bump_epoch`] on behalf of the session
+    /// of `epoch` with the id digest `id_hash`, checked in the same
+    /// transaction: `None`, and nothing is stored, if that session was ended
+    /// by then, also by another process. The caller checks its expiry.
+    pub fn set_portal_password_for_session(
+        &self,
+        hash: &str,
+        epoch: i64,
+        id_hash: &str,
+    ) -> CoreResult<Option<i64>> {
         self.tx_immediate(|t| {
-            t.execute(
-                "INSERT INTO portal_auth(id, password_hash, session_epoch, updated_at) VALUES (1, ?1, 1, ?2)
-                 ON CONFLICT(id) DO UPDATE SET password_hash=excluded.password_hash,
-                     session_epoch=session_epoch+1, updated_at=excluded.updated_at",
-                params![hash, ts(Utc::now())],
+            let signed_out: bool = t.query_row(
+                "SELECT EXISTS(SELECT 1 FROM portal_signed_out WHERE id_hash=?1)",
+                params![id_hash],
+                |r| r.get(0),
             )?;
-            forget_signed_out(t)
+            if signed_out || read_portal_session_state(t)?.epoch != epoch {
+                return Ok(None);
+            }
+            store_portal_password(t, hash).map(Some)
         })
     }
 
@@ -2995,6 +3021,68 @@ mod tests {
             Some("$argon2id$b")
         );
         assert_eq!(db.portal_session_epoch().unwrap(), 2);
+    }
+
+    #[test]
+    fn a_password_for_a_session_is_stored_only_while_that_session_lives() {
+        let (db, _) = setup();
+        let now = Utc::now();
+        let hour = chrono::Duration::hours(1);
+        let set = |hash, epoch, id| db.set_portal_password_for_session(hash, epoch, id).unwrap();
+        assert_eq!(set("a", 0, "one"), Some(1));
+        db.sign_out_portal_session("one", now + hour, now).unwrap();
+        for (epoch, id) in [(0, "two"), (2, "two"), (1, "one")] {
+            assert_eq!(set("b", epoch, id), None);
+        }
+        assert_eq!(db.portal_password_hash().unwrap().as_deref(), Some("a"));
+        assert_eq!(db.portal_session_epoch().unwrap(), 1);
+        assert_eq!(db.portal_signed_out().unwrap().0.len(), 1);
+        assert_eq!(set("b", 1, "two"), Some(2));
+        assert_eq!(db.portal_password_hash().unwrap().as_deref(), Some("b"));
+        assert!(db.portal_signed_out().unwrap().0.is_empty());
+    }
+
+    /// Another process ends the session after the change began and before it
+    /// gets the write lock.
+    #[test]
+    fn a_password_for_a_session_waits_for_another_process_ending_it() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static WAITING: AtomicBool = AtomicBool::new(false);
+        for end in [
+            "UPDATE portal_auth SET session_epoch=session_epoch+1",
+            "INSERT INTO portal_signed_out(id_hash, expires_at) VALUES ('one', 9999999999)",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = Database::open(dir.path()).unwrap();
+            assert_eq!(db.set_portal_password_and_bump_epoch("a").unwrap(), 1);
+            db.release_lock();
+            let other = Database::open(dir.path()).unwrap();
+            // SQLite calls this when it finds the write lock taken.
+            WAITING.store(false, Ordering::SeqCst);
+            db.with(|c| {
+                c.busy_handler(Some(|_| {
+                    WAITING.store(true, Ordering::SeqCst);
+                    std::thread::yield_now();
+                    true
+                }))
+            })
+            .unwrap();
+            let change = other
+                .tx_immediate(|t| {
+                    t.execute(end, [])?;
+                    let db = db.clone();
+                    let change = std::thread::spawn(move || {
+                        db.set_portal_password_for_session("b", 1, "one").unwrap()
+                    });
+                    while !WAITING.load(Ordering::SeqCst) && !change.is_finished() {
+                        std::thread::yield_now();
+                    }
+                    Ok(change)
+                })
+                .unwrap();
+            assert_eq!(change.join().unwrap(), None, "{end}");
+            assert_eq!(db.portal_password_hash().unwrap().as_deref(), Some("a"));
+        }
     }
 
     #[test]

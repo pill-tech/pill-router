@@ -124,6 +124,16 @@ enum LoginClient {
     Device(DeviceId),
 }
 
+/// What became of a new portal password
+/// ([`AuthState::change_portal_password`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PasswordChange {
+    /// Stored, which began this epoch. `signed_in`: for a live session.
+    Stored { epoch: i64, signed_in: bool },
+    /// Not stored: the request has no live session and needs one.
+    SignInRequired,
+}
+
 /// A sign-in attempt counted as failed until [`AuthState::login_succeeded`]
 /// takes it back, so attempts still being checked count too.
 #[must_use]
@@ -366,24 +376,51 @@ impl AuthState {
 
     /// Invalidate every outstanding portal session.
     pub fn logout_all(&self) -> CoreResult<i64> {
-        self.end_sessions(Database::bump_portal_session_epoch)
-    }
-
-    /// Store a new portal password hash and invalidate every outstanding
-    /// portal session with it.
-    pub fn set_portal_password_hash(&self, hash: &str) -> CoreResult<i64> {
-        self.end_sessions(|db| db.set_portal_password_and_bump_epoch(hash))
-    }
-
-    /// Run `bump`, which ends every session of the current epoch, and drop
-    /// the sign-outs it makes redundant.
-    fn end_sessions(&self, bump: impl FnOnce(&Database) -> CoreResult<i64>) -> CoreResult<i64> {
         // Held across the write: a session of the new epoch signed out right
-        // after it must not be dropped too.
+        // after it must not be dropped with the sign-outs this makes redundant.
         let mut signed_out = self.inner.signed_out.lock();
-        let epoch = bump(&self.db)?;
+        let epoch = self.db.bump_portal_session_epoch()?;
         signed_out.ids.clear();
         Ok(epoch)
+    }
+
+    /// Store a new portal password hash for the request with `headers` and
+    /// invalidate every outstanding portal session with it. [`portal_gate`]
+    /// let the request in before its password was hashed, so its rule is
+    /// checked again in the same step: a session ended meanwhile changes
+    /// nothing.
+    pub fn change_portal_password(
+        &self,
+        headers: &HeaderMap,
+        hash: &str,
+    ) -> anyhow::Result<PasswordChange> {
+        // Held from the check to the write, like in `logout_all`.
+        let mut signed_out = self.inner.signed_out.lock();
+        let (epoch, signed_in) = match self.config.current().auth.portal {
+            PortalAuthMode::None => (self.db.set_portal_password_and_bump_epoch(hash)?, false),
+            PortalAuthMode::Password => {
+                let session = match Self::session_from_headers(headers) {
+                    Some(token) => self.read_session(&token)?,
+                    None => None,
+                };
+                // The database knows every sign-out but one it could not store.
+                let Some(session) = session.filter(|s| !signed_out.ids.contains_key(&s.id_hash))
+                else {
+                    return Ok(PasswordChange::SignInRequired);
+                };
+                let Some(epoch) = self.db.set_portal_password_for_session(
+                    hash,
+                    session.epoch,
+                    &session.id_hash,
+                )?
+                else {
+                    return Ok(PasswordChange::SignInRequired);
+                };
+                (epoch, true)
+            }
+        };
+        signed_out.ids.clear();
+        Ok(PasswordChange::Stored { epoch, signed_in })
     }
 
     /// Read a token signed for `domain`: `None` unless its signature
@@ -787,12 +824,17 @@ pub async fn portal_gate(
     if auth.portal_authenticated(req.headers()) {
         next.run(req).await
     } else {
-        json_error(
-            StatusCode::UNAUTHORIZED,
-            "authentication_error",
-            "sign in required",
-        )
+        sign_in_required()
     }
+}
+
+/// The answer to a request that needs a live portal session and has none.
+pub fn sign_in_required() -> Response {
+    json_error(
+        StatusCode::UNAUTHORIZED,
+        "authentication_error",
+        "sign in required",
+    )
 }
 
 /// MCP gate for `/mcp`. Always inserts an [`McpCaller`]; the MCP server fails
@@ -885,6 +927,19 @@ mod tests {
         let s = state();
         let s = AuthState::new(s.config, s.db, s.vault, Arc::new(clock.clone())).unwrap();
         (s, clock)
+    }
+
+    /// Change the password on an open portal, which asks for no session.
+    fn change_password(s: &AuthState) {
+        assert_eq!(s.config.current().auth.portal, PortalAuthMode::None);
+        let changed = s.change_portal_password(&HeaderMap::new(), "h").unwrap();
+        assert!(matches!(
+            changed,
+            PasswordChange::Stored {
+                signed_in: false,
+                ..
+            }
+        ));
     }
 
     fn stored(s: &AuthState) -> usize {
@@ -1038,7 +1093,7 @@ mod tests {
         let (b, _) = s.issue_session().unwrap();
         let (c, _) = s.issue_session().unwrap();
         s.revoke_session(&b).unwrap();
-        s.set_portal_password_hash("h").unwrap();
+        change_password(&s);
         assert_eq!((stored(&s), in_memory(&s)), (0, 0));
         assert!(!s.verify_session(&b) && !s.verify_session(&c));
 
@@ -1086,7 +1141,7 @@ mod tests {
         let s = state();
         let (tok, _) = s.issue_session().unwrap();
         s.revoke_session(&tok).unwrap();
-        // What `end_sessions` does, with a check arriving in the middle.
+        // What `logout_all` does, with a check arriving in the middle.
         let mut signed_out = s.inner.signed_out.lock();
         let check = {
             let (s, tok) = (s.clone(), tok.clone());
@@ -1127,9 +1182,63 @@ mod tests {
     fn a_session_issued_for_a_replaced_password_is_over() {
         let s = state();
         let before = s.db.portal_session_epoch().unwrap();
-        s.set_portal_password_hash("h").unwrap();
+        change_password(&s);
         let (tok, _) = s.issue_session_for(before).unwrap();
         assert!(!s.verify_session(&tok));
+    }
+
+    fn ask_for_a_password(s: &AuthState) {
+        s.config
+            .update(|c| {
+                c.auth.portal = PortalAuthMode::Password;
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn a_refused_password_change_keeps_a_sign_out_that_was_not_stored() {
+        let s = state();
+        ask_for_a_password(&s);
+        let (a, _) = s.issue_session().unwrap();
+        let (b, _) = s.issue_session().unwrap();
+        let read_only = |on: i64| {
+            s.db.with(|c| c.pragma_update(None, "query_only", on))
+                .unwrap()
+        };
+        read_only(1);
+        assert!(s.revoke_session(&a).is_err());
+        read_only(0);
+        // Another process ends the session that asks.
+        reopened(&s).revoke_session(&b).unwrap();
+        let headers = with_cookie(&format!("pr_session={b}"));
+        let refused = s.change_portal_password(&headers, "h").unwrap();
+        assert_eq!(refused, PasswordChange::SignInRequired);
+        assert_eq!(stored(&s), 1);
+        assert!(!s.verify_session(&a) && !s.verify_session(&b));
+    }
+
+    #[test]
+    fn a_password_change_needs_a_session_that_has_not_expired() {
+        let (s, clock) = with_clock();
+        ask_for_a_password(&s);
+        let (tok, expires) = s.issue_session().unwrap();
+        let headers = with_cookie(&format!("pr_session={tok}"));
+        let change = |hash| s.change_portal_password(&headers, hash).unwrap();
+        clock.set(expires);
+        assert_eq!(change("a"), PasswordChange::SignInRequired);
+        assert_eq!(s.db.portal_password_hash().unwrap(), None);
+        assert_eq!(s.db.portal_session_epoch().unwrap(), 0);
+        clock.set(expires - Duration::seconds(1));
+        assert_eq!(
+            change("a"),
+            PasswordChange::Stored {
+                epoch: 1,
+                signed_in: true
+            }
+        );
+        assert_eq!(change("b"), PasswordChange::SignInRequired);
+        assert_eq!(s.db.portal_password_hash().unwrap().as_deref(), Some("a"));
     }
 
     #[test]
@@ -1281,7 +1390,7 @@ mod tests {
         s.logout_all().unwrap();
         assert!(!knows(&s, &pair));
         let pair = device_pair(&s);
-        s.set_portal_password_hash("h").unwrap();
+        change_password(&s);
         assert!(!knows(&s, &pair));
 
         let pair = device_pair(&s);
