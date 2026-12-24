@@ -652,6 +652,61 @@ async fn every_redemption_outcome_is_logged_in_plain_words() {
     }
 }
 
+/// A reset that was never sent is not logged as turned down. One that may
+/// have gone through on an earlier try still reads that way.
+#[tokio::test]
+async fn an_unsent_reset_is_logged_as_not_sent() {
+    use pill_router_core::events::{ActivityQuery, ActivitySeverity};
+    let p = SubscriptionProvider::Codex;
+    let mut acct = account("a", p);
+    acct.label = "Work".into();
+    let unsent = || RedeemOutcome::NotSent {
+        reason: "no token".into(),
+    };
+    let unclear = RedeemOutcome::Ambiguous {
+        reason: "timeout".into(),
+    };
+    let mock = MockRedeemer::new(vec![unsent(), unclear, unsent()]);
+    let db = Database::open_in_memory().unwrap();
+    let exec = RedemptionExecutor::new(db.clone()).with_redeemer(p, mock);
+    let g = grant("g", "a", p);
+    let first = exec.redeem(&acct, &g, "auto").await.unwrap();
+    assert_eq!(first.status, RedemptionStatus::Rejected);
+    assert_eq!(first.detail, "not sent: no token");
+    exec.redeem(&acct, &g, "auto").await.unwrap();
+    let last = exec.redeem(&acct, &g, "auto").await.unwrap();
+    assert_eq!(last.status, RedemptionStatus::Ambiguous);
+
+    let mut ev = db
+        .query_activity_events(&ActivityQuery::default())
+        .unwrap()
+        .events;
+    ev.reverse();
+    let told: Vec<(&str, &str)> = ev
+        .iter()
+        .map(|e| {
+            let outcome = &e.detail.as_ref().unwrap()["outcome"];
+            (outcome.as_str().unwrap(), e.summary.as_str())
+        })
+        .collect();
+    let unclear = "A banked reset on Work may not have gone through; it will be checked again";
+    assert_eq!(
+        told,
+        [
+            (
+                "not_sent",
+                "A banked reset on Work could not be sent, so nothing was used"
+            ),
+            ("ambiguous", unclear),
+            ("ambiguous", unclear),
+        ]
+    );
+    for e in &ev {
+        assert_eq!(e.severity, ActivitySeverity::Warn);
+        assert!(!e.detail.as_ref().unwrap().to_string().contains("token"));
+    }
+}
+
 struct StaticSource(PlannerInput);
 
 #[async_trait]

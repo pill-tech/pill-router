@@ -16,6 +16,7 @@ import type {
   ModelGroupCapacity,
   Provider,
   Recommendation,
+  Redemption,
   RedemptionStatus,
   ResetPolicy,
   ResetPolicyBody,
@@ -39,7 +40,7 @@ import {
   type Lane,
 } from "../lib/capacity"
 import { accountName, ago, capUsd, hours, laneName, pausedTitle, pct, plural, providerName, providerShort, scopeName, usd, when } from "../lib/format"
-import { givesBackWeekly, reportSpend, resetEffect, resetOutlook, scheduledAt, spendReset } from "../lib/resets"
+import { givesBackWeekly, redemptionNote, reportSpend, resetEffect, resetOutlook, scheduledAt, spendReset } from "../lib/resets"
 import { invalidate, useNow, useResource } from "../lib/resource"
 import { runwayLabel, runwayState, sortRunway } from "../lib/runway"
 import { providerGroups } from "./Accounts"
@@ -377,6 +378,11 @@ const STATUS_TAG: Record<RedemptionStatus, { text: string; cls: string }> = {
   ambiguous: { text: "Checking", cls: "tag tag-line" },
   in_flight: { text: "In progress", cls: "tag tag-line" },
   pending: { text: "Queued", cls: "tag tag-line" },
+}
+
+function RedemptionTag({ r }: { r: Redemption }) {
+  const t = r.not_sent && r.status === "rejected" ? { text: "Not sent", cls: "tag tag-line" } : (STATUS_TAG[r.status] ?? STATUS_TAG.pending)
+  return <span className={t.cls}>{t.text}</span>
 }
 
 function PlanRow({
@@ -1107,10 +1113,10 @@ export function Forecast() {
                 <span className="t">
                   <b>{accountName(r.account_id, accts)}</b>
                   <span className="sub">
-                    {r.detail || r.grant_id} · {r.trigger === "manual" ? "Spent by hand" : "Auto"} · {ago(r.created_at, now)}
+                    {redemptionNote(r)} · {r.trigger === "manual" ? "By hand" : "Auto"} · {ago(r.created_at, now)}
                   </span>
                 </span>
-                <span className={(STATUS_TAG[r.status] ?? STATUS_TAG.pending).cls}>{(STATUS_TAG[r.status] ?? STATUS_TAG.pending).text}</span>
+                <RedemptionTag r={r} />
               </div>
             ))}
           </div>

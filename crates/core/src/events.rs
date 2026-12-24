@@ -482,6 +482,9 @@ pub enum ResetOutcome {
     Confirmed,
     Rejected,
     Ambiguous,
+    /// It never reached the provider, and no earlier try may have gone
+    /// through.
+    NotSent,
 }
 
 impl ResetOutcome {
@@ -490,6 +493,7 @@ impl ResetOutcome {
             ResetOutcome::Confirmed => "confirmed",
             ResetOutcome::Rejected => "rejected",
             ResetOutcome::Ambiguous => "ambiguous",
+            ResetOutcome::NotSent => "not_sent",
         }
     }
 
@@ -497,7 +501,7 @@ impl ResetOutcome {
         match self {
             ResetOutcome::Confirmed => ActivitySeverity::Info,
             ResetOutcome::Rejected => ActivitySeverity::Error,
-            ResetOutcome::Ambiguous => ActivitySeverity::Warn,
+            ResetOutcome::Ambiguous | ResetOutcome::NotSent => ActivitySeverity::Warn,
         }
     }
 }
@@ -515,6 +519,10 @@ pub fn summary_reset_redeemed(label: &str, outcome: ResetOutcome, automatic: boo
         }
         ResetOutcome::Ambiguous => format!(
             "A banked reset on {} may not have gone through; it will be checked again",
+            trimmed(label)
+        ),
+        ResetOutcome::NotSent => format!(
+            "A banked reset on {} could not be sent, so nothing was used",
             trimmed(label)
         ),
     }
@@ -728,6 +736,7 @@ mod tests {
             summary_reset_redeemed("Work", ResetOutcome::Confirmed, true),
             summary_reset_redeemed("Work", ResetOutcome::Rejected, false),
             summary_reset_redeemed("Work", ResetOutcome::Ambiguous, false),
+            summary_reset_redeemed("Work", ResetOutcome::NotSent, false),
             summary_paid_api_spill("claude-opus-5-5", "Mock"),
             summary_signin_needed("Work", false),
             summary_signin_needed("Work", true),

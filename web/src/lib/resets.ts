@@ -5,6 +5,16 @@ import { notifyInfo, notifyOk, notifyWarn } from "../components/ui"
 import { scopeName } from "./format"
 import { invalidate } from "./resource"
 
+/** What came of a reset that never reached the provider. The tag or the title beside it says "not sent". */
+const NOTHING_USED = "Nothing was used"
+
+/** What came of a redemption, in a few words. An unsent try's stored detail is the router's own note, never shown. */
+export function redemptionNote(r: Redemption): string {
+  if (r.earlier_try_at) return "No clear answer yet"
+  if (r.not_sent) return NOTHING_USED
+  return r.detail || r.grant_id
+}
+
 /** Tells the person what the router actually did with a spend; only `redeemed` is a success. */
 export function reportSpend(r: Redemption) {
   switch (r.status) {
@@ -12,7 +22,8 @@ export function reportSpend(r: Redemption) {
       notifyOk("Reset spent", r.detail || undefined)
       return
     case "rejected":
-      toast.error("Reset not spent", { description: r.detail || "The provider refused it" })
+      if (r.not_sent) notifyWarn("Reset not sent", NOTHING_USED)
+      else toast.error("Reset not spent", { description: r.detail || "The provider refused it" })
       return
     case "ambiguous":
       notifyWarn("Checking with provider", "Safe to retry after the next poll")

@@ -4,7 +4,7 @@
 //! refills on its own within the hour.
 
 use async_trait::async_trait;
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Duration, DurationRound, Utc};
 use parking_lot::Mutex;
 use std::sync::Arc;
 
@@ -1196,7 +1196,7 @@ async fn a_reset_under_way_is_not_called_unclear() {
     let (before, after) = (limit - 30, limit + 30);
     let reason = told(&sched, before).await;
     assert!(
-        reason.contains("a reset on `a` is under way") && !reason.contains("answer"),
+        reason.contains("a reset on `a` may still be under way") && !reason.contains("answer"),
         "{reason}"
     );
     let reason = told(&sched, after).await;
@@ -1330,6 +1330,150 @@ async fn resets_that_cannot_be_sent_never_hold_up_a_working_one() {
             assert_eq!(tried, broken);
         }
     }
+}
+
+/// A reset that cannot be sent goes exactly like one the provider turns
+/// down: the same picks, holds and rows, pass by pass, after restarts too.
+/// Only the words differ.
+#[tokio::test]
+async fn an_unsent_reset_differs_from_a_refused_one_only_in_words() {
+    const REFUSED: &str = "Not used: the provider turned this reset down in the last 30 minutes, so another one is tried first.";
+    const UNSENT: &str = "Not used: this reset could not be sent to the provider, so another one is tried first for up to 30 minutes.";
+    // What each pass did and left behind, and what its plan said of `a`.
+    let passes = async |unsent: bool, restarts: bool| {
+        let db = Database::open_in_memory().unwrap();
+        let start = || {
+            let (sched, mock, _) = scheduler_on(all_blocked(), db.clone());
+            let broken = if unsent { &mock.unsent } else { &mock.reject };
+            *broken.lock() = vec![gid("a"), gid("b")];
+            (sched, mock)
+        };
+        let (mut sched, mut mock) = start();
+        let (mut told, mut seen) = (Vec::new(), Vec::new());
+        for pass in 0..5 {
+            let t = now() + Duration::seconds(15 * pass);
+            let mut plan = sched.run_once(t).await.unwrap().plan;
+            for r in &mut plan.recommendations {
+                if r.grant_id == gid("a") {
+                    told.push(r.reason.clone());
+                }
+                r.reason = r.reason.replace(UNSENT, REFUSED);
+                // The wait after a reset counts from when its call ended, by
+                // the wall clock: a few milliseconds more or less each run.
+                if let Some(at) = &mut r.scheduled_at {
+                    *at = at.duration_trunc(Duration::minutes(1)).unwrap();
+                }
+                if let RecommendationAction::ScheduleAt(at) = &mut r.action {
+                    *at = at.duration_trunc(Duration::minutes(1)).unwrap();
+                }
+            }
+            let rows = db.list_redemptions(10).unwrap().into_iter();
+            let rows: Vec<_> = rows
+                .map(|r| (r.request_id, r.grant_id, r.status, r.attempts, r.trigger))
+                .collect();
+            let ledger = ledger_holds(&db).unwrap();
+            let refused: Vec<String> = ledger.refused.into_keys().collect();
+            let held: Vec<(String, bool, bool)> = ledger
+                .recent
+                .into_iter()
+                .map(|s| (s.request_id, s.unclear, s.open))
+                .collect();
+            let mut after = all_blocked();
+            sched.apply_holds(&mut after, t);
+            let waits: Vec<String> = after.awaiting_recheck.into_keys().collect();
+            seen.push((
+                plan,
+                rows,
+                (refused, held, ledger.rejected, waits),
+                mock.calls(),
+            ));
+            if restarts {
+                (sched, mock) = start();
+            }
+        }
+        (told, seen)
+    };
+    for restarts in [false, true] {
+        let (refused, unsent) = (passes(false, restarts).await, passes(true, restarts).await);
+        assert_eq!(refused.1.len(), unsent.1.len());
+        for (pass, (r, u)) in refused.1.iter().zip(&unsent.1).enumerate() {
+            let which = format!("pass {pass}, restarts: {restarts}");
+            assert_eq!((&r.1, &r.2, &r.3), (&u.1, &u.2, &u.3), "{which}");
+            assert_eq!(r.0.recommendations, u.0.recommendations, "{which}");
+            assert!(r.0 == u.0, "{which}: the rest of the plan");
+        }
+        assert_eq!(unsent.1.last().unwrap().1.len(), 3, "a, b, then c");
+        // Pass 1 picks `a`; the next ones say why it is left out.
+        assert_eq!(refused.0[1], REFUSED);
+        assert_eq!(unsent.0[1], UNSENT);
+    }
+}
+
+/// The plan's word on a reset, before and after a restart: turned down, never
+/// sent, or never sent again after a try without a clear answer.
+#[tokio::test]
+async fn the_plan_tells_an_unsent_reset_from_a_refused_and_an_unclear_one() {
+    let i = all_blocked();
+    let (a, g) = (i.accounts[0].clone(), i.grants[0].clone());
+    let cases = [
+        (
+            ["reject"].as_slice(),
+            "turned this reset down",
+            false,
+            false,
+        ),
+        (
+            &["unsent"],
+            "could not be sent to the provider",
+            true,
+            false,
+        ),
+        (&["unclear", "unsent"], "gave no clear answer", true, true),
+    ];
+    for (tries, says, not_sent, earlier) in cases {
+        let db = Database::open_in_memory().unwrap();
+        let (sched, mock, _) = scheduler_on(i.clone(), db.clone());
+        sched.preview(now()).await.unwrap();
+        for how in tries {
+            for (name, list) in [
+                ("reject", &mock.reject),
+                ("unclear", &mock.unclear),
+                ("unsent", &mock.unsent),
+            ] {
+                *list.lock() = Vec::from_iter((name == *how).then(|| gid("a")));
+            }
+            sched.redeem_exclusive(&a, &g, "manual").await.unwrap();
+        }
+        let row = db.list_redemptions(10).unwrap().remove(0);
+        let last = LastTry::of(&row);
+        assert_eq!(last.not_sent, not_sent, "{tries:?}");
+        assert_eq!(last.earlier_try_at.is_some(), earlier, "{tries:?}");
+        let (restarted, _, _) = scheduler_on(i.clone(), db.clone());
+        for s in [&sched, &restarted] {
+            let p = s.preview(now()).await.unwrap();
+            let reason = &rec(&p, &gid("a")).reason;
+            assert!(reason.contains(says), "{tries:?}: {reason}");
+            assert!(!reason.contains("not sent:"), "{reason}");
+        }
+    }
+}
+
+/// An unfinished try this process only knows from the ledger may have been
+/// cut off with the process that made it.
+#[tokio::test]
+async fn an_unfinished_reset_from_the_ledger_may_still_be_under_way() {
+    let db = Database::open_in_memory().unwrap();
+    let id = format!("rdm_{}_1", gid("c"));
+    db.insert_redemption(&id, &gid("c"), "c", "auto").unwrap();
+    db.update_redemption(&id, storage::RedemptionStatus::InFlight, "")
+        .unwrap();
+    let (sched, _, _) = scheduler_on(all_blocked(), db);
+    let p = sched.preview(now()).await.unwrap();
+    let reason = &rec(&p, &gid("a")).reason;
+    assert!(
+        reason.contains("a reset on `c` may still be under way; if"),
+        "{reason}"
+    );
 }
 
 /// Date the last change of the only row in `db` this long ago.
@@ -1801,8 +1945,9 @@ impl GrantRedeemer for Redeemer {
             };
         }
         if self.unsent.lock().contains(&grant.id) {
+            // Without the marker: the executor sees to it.
             return RedeemOutcome::NotSent {
-                reason: "not sent: no token".into(),
+                reason: "no token".into(),
             };
         }
         RedeemOutcome::Redeemed {

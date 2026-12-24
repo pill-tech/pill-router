@@ -109,6 +109,15 @@ mod tests {
     use pill_router_core::system_clock;
     use std::sync::atomic::{AtomicBool, Ordering};
 
+    /// Sets the flag when dropped, so a panic ends the other thread too.
+    struct Stop<'a>(&'a AtomicBool);
+
+    impl Drop for Stop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+
     /// A poll applied while the account is being flagged is kept.
     #[test]
     fn flagging_an_account_loses_no_poll() {
@@ -120,6 +129,7 @@ mod tests {
         db.upsert_account("a", ag, "", "active").unwrap();
         let done = AtomicBool::new(false);
         let lost = std::thread::scope(|s| {
+            let stop = Stop(&done);
             let polls = s.spawn(|| {
                 let (mut last, mut lost) = (0.0, 0);
                 while !done.load(Ordering::Relaxed) {
@@ -136,7 +146,7 @@ mod tests {
             for _ in 0..500 {
                 latch_validation_required(&pool, &db, "a", ag, "verify", Utc::now()).unwrap();
             }
-            done.store(true, Ordering::Relaxed);
+            drop(stop);
             polls.join().unwrap()
         });
         assert_eq!(lost, 0);

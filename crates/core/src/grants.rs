@@ -199,6 +199,21 @@ pub enum RedeemOutcome {
     NotSent { reason: String },
 }
 
+/// How the stored detail of a redemption that was never sent starts. With
+/// the status `rejected` it tells such a try from one the provider turned
+/// down, so no reason for [`RedeemOutcome::Rejected`] may start with it.
+pub const NOT_SENT_PREFIX: &str = "not sent: ";
+
+/// `why` with [`NOT_SENT_PREFIX`] in front, unless it is there already.
+pub fn not_sent_detail(why: impl std::fmt::Display) -> String {
+    let why = why.to_string();
+    if why.starts_with(NOT_SENT_PREFIX) {
+        why
+    } else {
+        format!("{NOT_SENT_PREFIX}{why}")
+    }
+}
+
 /// The longest one [`GrantRedeemer::redeem`] call may run. The requests it
 /// makes add up to 210 s at most (two token renewals and an organization
 /// lookup of 30 s each, two tries of 60 s), and it may wait for another
@@ -291,6 +306,13 @@ mod tests {
             p.effective(SubscriptionProvider::Muse, "gx"),
             EffectiveConsume::Hold
         );
+    }
+
+    #[test]
+    fn a_not_sent_detail_is_marked_once() {
+        let marked = not_sent_detail("no token");
+        assert_eq!(marked, "not sent: no token");
+        assert_eq!(not_sent_detail(&marked), marked);
     }
 
     #[test]
