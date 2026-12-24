@@ -190,15 +190,18 @@ pub(crate) fn parse_grant(
 }
 
 /// Grants may be an array, or an object holding the array under a known key.
-pub(crate) fn grant_items(v: Option<&Value>) -> Vec<Value> {
-    match v {
-        Some(Value::Array(a)) => a.clone(),
-        Some(o @ Value::Object(_)) => first(o, &["grants", "resets", "credits", "items", "data"])
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default(),
-        _ => Vec::new(),
-    }
+fn grant_items(v: Option<&Value>) -> &[Value] {
+    v.and_then(grant_list).unwrap_or_default()
+}
+
+/// The list of grants in `v` (the list itself, or an object that holds it).
+/// `None`: there is none, not even an empty one.
+pub(crate) fn grant_list(v: &Value) -> Option<&[Value]> {
+    let list = match v {
+        Value::Object(_) => first(v, &["grants", "resets", "credits", "items", "data"])?,
+        v => v,
+    };
+    list.as_array().map(Vec::as_slice)
 }
 
 /// Parse the usage payload into buckets and banked grants.

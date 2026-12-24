@@ -902,9 +902,10 @@ impl AutoConsumeScheduler {
     /// call was still running never releases it. `pass_now`: the pass
     /// clock when called from a pass. A refused attempt changed nothing
     /// upstream: the hold from `before` the call is back, if there was one.
-    /// So it is after one that changed nothing. Announces the others
-    /// ([`Self::resets`]), which never waits for a listener. `before` is
-    /// `None` when nothing was sent.
+    /// So it is after one that changed nothing; when another process is still
+    /// trying the same reset, the account is then held for that try. Announces
+    /// the others ([`Self::resets`]), which never waits for a listener.
+    /// `before` is `None` when nothing was sent.
     fn hold_after(
         &self,
         r: &RedemptionRecord,
@@ -913,11 +914,16 @@ impl AutoConsumeScheduler {
     ) {
         let mut holds = self.holds.lock();
         let account = r.account_id.as_str();
-        if r.status == RedemptionStatus::Rejected || only_earlier_try_counts(r) {
+        let still_out = r.status == RedemptionStatus::InFlight;
+        if still_out || r.status == RedemptionStatus::Rejected || only_earlier_try_counts(r) {
             match before.flatten() {
                 Some(h) => holds.by_account.insert(account.to_string(), h),
                 None => holds.by_account.remove(account),
             };
+            if still_out {
+                // Taken in from the ledger, and announced, by the next pass.
+                holds.put(account, Hold::sent(r, r.updated_at + self.offset()));
+            }
             return;
         }
         let ended = r.updated_at + self.offset();

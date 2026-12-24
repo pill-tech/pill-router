@@ -5,7 +5,9 @@
 //! `used_percent`, `limit_window_seconds` and `reset_at` (unix) or
 //! `reset_after_seconds`. An optional `spend_control` object reports an
 //! individual spend cap. `GET {base}/backend-api/wham/rate-limit-reset-credits`
-//! lists banked reset credits; redeeming one restarts the 7d clock.
+//! lists banked reset credits; redeeming one restarts the 7d clock. When that
+//! second request fails, the resets are unknown, not none
+//! ([`PollResult::grants_unknown`]).
 
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
@@ -18,7 +20,7 @@ use pill_router_core::quota::{
 use pill_router_core::{ConfigStore, OAuthCredential, SubscriptionProvider};
 use serde_json::Value;
 
-use super::anthropic::{grant_items, now, parse_grant};
+use super::anthropic::{grant_list, now, parse_grant};
 use super::{PollError, PollResult, QuotaPoller, read_json};
 use crate::util::{first, num, parse_time};
 
@@ -95,26 +97,91 @@ pub fn parse_openai_usage(v: &Value, now: DateTime<Utc>) -> PollResult {
 }
 
 /// Parse `wham/rate-limit-reset-credits` into banked grants (`restarts_week = true`).
-pub fn parse_openai_credits(account_id: &str, v: &Value) -> Vec<BankedGrant> {
-    let items = match v {
-        Value::Array(_) => grant_items(Some(v)),
-        _ => grant_items(first(v, &["credits", "reset_credits"]).or(Some(v))),
-    };
-    items
+/// `None`: the answer holds no list, so it does not say what is banked.
+pub fn parse_openai_credits(account_id: &str, v: &Value) -> Option<Vec<BankedGrant>> {
+    let items = grant_list(first(v, &["credits", "reset_credits"]).unwrap_or(v))?;
+    let grants = items
         .iter()
         .enumerate()
         .filter_map(|(i, g)| parse_grant(account_id, SubscriptionProvider::Codex, i, g, true))
-        .collect()
+        .collect();
+    Some(grants)
 }
+
+/// The longest the reset list may take, well under what a whole poll may
+/// ([`super::DEFAULT_POLL_TIMEOUT`]): one that hangs is unknown, and the usage
+/// read before it still counts.
+const RESET_LIST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How often the "reset list did not load" warning repeats per account while
+/// it lasts.
+const RESET_LIST_WARN_EVERY: std::time::Duration = std::time::Duration::from_secs(3600);
 
 pub struct OpenAiPoller {
     http: OutboundClient,
     config: ConfigStore,
+    reset_list_timeout: std::time::Duration,
+    /// Accounts whose reset list did not load the last time, and when that
+    /// was last logged.
+    reset_list_warned: parking_lot::Mutex<std::collections::HashMap<String, std::time::Instant>>,
 }
 
 impl OpenAiPoller {
     pub fn new(http: OutboundClient, config: ConfigStore) -> Self {
-        Self { http, config }
+        Self {
+            http,
+            config,
+            reset_list_timeout: RESET_LIST_TIMEOUT,
+            reset_list_warned: Default::default(),
+        }
+    }
+
+    /// How long the reset list may take (tests shorten it).
+    pub fn with_reset_list_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.reset_list_timeout = timeout;
+        self
+    }
+
+    /// The account's banked resets, else why nobody knows them (no body, no
+    /// token).
+    async fn reset_list(
+        &self,
+        base: &str,
+        account_id: &str,
+        cred: &OAuthCredential,
+    ) -> Result<Vec<BankedGrant>, String> {
+        let url = format!("{base}/backend-api/wham/rate-limit-reset-credits");
+        let resp = self
+            .get(url, cred)
+            .map_err(|e| e.to_string())?
+            .timeout(self.reset_list_timeout)
+            .send()
+            .await
+            .map_err(error_text)?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(format!("HTTP {}", status.as_u16()));
+        }
+        let body = resp.bytes().await.map_err(error_text)?;
+        let v: Value =
+            serde_json::from_slice(&body).map_err(|_| "the answer is not JSON".to_string())?;
+        parse_openai_credits(account_id, &v).ok_or_else(|| "the answer holds no list".to_string())
+    }
+
+    /// Note that the reset list of `account_id` did not load. Whether to log
+    /// it: when it starts and then once per [`RESET_LIST_WARN_EVERY`], not on
+    /// every poll.
+    fn reset_list_warning_due(&self, account_id: &str) -> bool {
+        let now = std::time::Instant::now();
+        let mut warned = self.reset_list_warned.lock();
+        if warned
+            .get(account_id)
+            .is_some_and(|t| now.duration_since(*t) < RESET_LIST_WARN_EVERY)
+        {
+            return false;
+        }
+        warned.insert(account_id.to_string(), now);
+        true
     }
 
     fn get(
@@ -169,17 +236,21 @@ impl QuotaPoller for OpenAiPoller {
         }
         let usage = read_json(resp).await?;
         let mut r = parse_openai_usage(&usage, now());
-        if let Ok(resp) = self
-            .get(
-                format!("{base}/backend-api/wham/rate-limit-reset-credits"),
-                cred,
-            )?
-            .send()
-            .await
-            && resp.status().is_success()
-            && let Ok(v) = resp.json::<Value>().await
-        {
-            r.grants = parse_openai_credits(&account.id, &v);
+        match self.reset_list(&base, &account.id, cred).await {
+            Ok(grants) => {
+                self.reset_list_warned.lock().remove(&account.id);
+                r.grants = grants;
+            }
+            Err(why) => {
+                if self.reset_list_warning_due(&account.id) {
+                    tracing::warn!(
+                        account_id = %account.id,
+                        reason = %why,
+                        "the list of banked resets did not load; keeping the ones last known"
+                    );
+                }
+                r.grants_unknown = true;
+            }
         }
         // The credential's plan is coarser than a polled one (Claude Code
         // writes `max` for both 5x and 20x): use it only when nothing is
@@ -303,7 +374,7 @@ mod tests {
             {"id": "rc_1", "expires_at": "2030-01-01T00:00:00Z", "requires_limit": true},
             {"id": "rc_2", "status": "redeemed"}
         ]});
-        let g = parse_openai_credits("cx-1", &v);
+        let g = parse_openai_credits("cx-1", &v).unwrap();
         assert_eq!(g.len(), 2);
         assert!(g[0].restarts_week && g[0].requires_limit);
         assert_eq!(g[0].id, "cx-1:rc_1");
@@ -312,7 +383,7 @@ mod tests {
             vec![GrantClears::FiveHour, GrantClears::SevenDay]
         );
         assert!(!g[1].usable_now);
-        let arr = parse_openai_credits("cx-1", &json!([{"id": "x"}]));
+        let arr = parse_openai_credits("cx-1", &json!([{"id": "x"}])).unwrap();
         assert_eq!(arr.len(), 1);
     }
 
@@ -328,7 +399,7 @@ mod tests {
             {"id": "three_qty", "quantity": 3},
             {"id": "unknown"}
         ]});
-        let g = parse_openai_credits("cx-1", &v);
+        let g = parse_openai_credits("cx-1", &v).unwrap();
         let ids: Vec<&str> = g.iter().map(|g| g.id.as_str()).collect();
         assert_eq!(
             ids,
@@ -341,5 +412,54 @@ mod tests {
         );
         let left: Vec<u32> = g.iter().map(|g| g.resets_left).collect();
         assert_eq!(left, [1, 2, 3, 1], "a credit without a count is one reset");
+    }
+
+    #[test]
+    fn an_answer_without_a_list_is_not_an_empty_one() {
+        for v in [json!([]), json!({"credits": []}), json!({"items": []})] {
+            assert_eq!(parse_openai_credits("cx-1", &v), Some(vec![]), "{v}");
+        }
+        for v in [
+            json!(null),
+            json!({}),
+            json!({"credits": null}),
+            json!({"credits": {}}),
+            json!({"credits": 2}),
+            json!({"error": "busy"}),
+        ] {
+            assert_eq!(parse_openai_credits("cx-1", &v), None, "{v}");
+        }
+    }
+
+    #[test]
+    fn unknown_grants_are_only_serialized_when_set() {
+        let v = serde_json::to_value(PollResult::default()).unwrap();
+        assert!(v.get("grants_unknown").is_none());
+        assert!(
+            !serde_json::from_value::<PollResult>(v)
+                .unwrap()
+                .grants_unknown
+        );
+        let r = PollResult {
+            grants_unknown: true,
+            ..Default::default()
+        };
+        let v = serde_json::to_value(&r).unwrap();
+        assert_eq!(v["grants_unknown"], true);
+        assert_eq!(serde_json::from_value::<PollResult>(v).unwrap(), r);
+    }
+
+    #[test]
+    fn a_reset_list_that_keeps_failing_is_logged_once() {
+        let config = ConfigStore::new(Default::default(), None).unwrap();
+        let http = OutboundClient::new(std::time::Duration::from_secs(1));
+        let p = OpenAiPoller::new(http, config);
+        assert!(p.reset_list_warning_due("cx-1"));
+        assert!(!p.reset_list_warning_due("cx-1"));
+        assert!(p.reset_list_warning_due("cx-2"));
+        // It loaded in between: news again.
+        p.reset_list_warned.lock().remove("cx-1");
+        assert!(p.reset_list_warning_due("cx-1"));
+        assert!(!p.reset_list_warning_due("cx-2"));
     }
 }

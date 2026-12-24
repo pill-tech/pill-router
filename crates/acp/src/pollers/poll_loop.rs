@@ -278,7 +278,10 @@ pub fn apply_poll_result_at(
                 q.take_poll(r.buckets.clone(), sent_at, now)
             });
         db.save_poll_buckets(&account.id, &r.buckets, sent_at, now, newest)?;
-        db.save_grants(&account.id, &r.grants)?;
+        // Unknown is not none: the ones last known stay.
+        if !r.grants_unknown {
+            db.save_grants(&account.id, &r.grants)?;
+        }
         record_quota_history(db, account, r, now);
         if let Some(started) =
             poll_started_at.filter(|_| !validation_required && r.problem.is_none())
@@ -946,7 +949,8 @@ impl PollerLoop {
     /// Poll one account and return its fresh grants (no post-poll hook). Used
     /// by the redemption executor to reconcile an ambiguous redemption before
     /// retrying it: a grant that disappeared or whose `resets_left` dropped was
-    /// already spent upstream.
+    /// already spent upstream. An error when the poll does not say which grants
+    /// there are ([`PollResult::grants_unknown`]); the rest of it is applied.
     pub async fn refresh_grants(&self, account_id: &str) -> AcpResult<Vec<BankedGrant>> {
         let account = self
             .config
@@ -979,6 +983,11 @@ impl PollerLoop {
         .ok_or_else(removed)??;
         if let Some(p) = plan_tier_change(&account, r.plan_tier.as_deref()) {
             persist_plan_tiers(&self.config, vec![(account.id.clone(), p)]);
+        }
+        if r.grants_unknown {
+            return Err(AcpError::Harness(format!(
+                "the list of banked resets of `{account_id}` did not load"
+            )));
         }
         Ok(r.grants)
     }
@@ -1023,7 +1032,11 @@ impl PollerLoop {
                             r.validation_required || status == "validation_required";
                         health.status = status;
                         health.buckets = r.buckets;
-                        health.grants = r.grants.len();
+                        health.grants = if r.grants_unknown {
+                            self.db.count_grants(&account.id).unwrap_or(0)
+                        } else {
+                            r.grants.len()
+                        };
                         health.plan_tier = r.plan_tier;
                         health.error = r.problem;
                     }

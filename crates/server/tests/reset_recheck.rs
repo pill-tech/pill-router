@@ -58,12 +58,16 @@ struct Upstream {
     reset: &'static str,
     /// A reset is answered only once the gate opens.
     slow_reset: bool,
+    /// Codex: the list of resets does not load.
+    list_fails: bool,
 }
 
 struct Provider {
     accounts: Mutex<BTreeMap<String, Upstream>>,
     /// Every reset request, `account:grant`.
     resets: Mutex<Vec<String>>,
+    /// The id the provider knows each Codex one by.
+    codex_ids: Mutex<Vec<String>>,
     gate: watch::Sender<bool>,
 }
 
@@ -163,18 +167,30 @@ async fn codex_usage(State(p): State<Arc<Provider>>) -> Json<Value> {
     }}))
 }
 
-async fn codex_credits(State(p): State<Arc<Provider>>) -> Json<Value> {
-    let grants = p.accounts.lock()["x"].grants.clone();
-    let credits: Vec<Value> = grants.iter().map(|id| json!({ "id": id })).collect();
-    Json(json!({ "credits": credits }))
+async fn codex_credits(State(p): State<Arc<Provider>>) -> (StatusCode, Json<Value>) {
+    let accounts = p.accounts.lock();
+    let x = &accounts["x"];
+    if x.list_fails {
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({})));
+    }
+    let credits: Vec<Value> = x.grants.iter().map(|id| json!({ "id": id })).collect();
+    (StatusCode::OK, Json(json!({ "credits": credits })))
 }
 
-async fn codex_reset(State(p): State<Arc<Provider>>, Json(body): Json<Value>) -> Json<Value> {
+async fn codex_reset(
+    State(p): State<Arc<Provider>>,
+    Json(body): Json<Value>,
+) -> (StatusCode, Json<Value>) {
+    let id = body["redeem_request_id"].as_str().unwrap();
+    p.codex_ids.lock().push(id.into());
     let (code, slow) = p.reset("x", body["credit_id"].as_str().unwrap());
     if slow {
         let _ = p.gate.subscribe().wait_for(|open| *open).await;
     }
-    Json(json!({ "code": code }))
+    if code == "error" {
+        return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({})));
+    }
+    (StatusCode::OK, Json(json!({ "code": code })))
 }
 
 struct Fixture {
@@ -206,6 +222,7 @@ async fn fixture_with(tries: &'static [StdDuration], codex: bool) -> Fixture {
         polls: 0,
         reset: "reset",
         slow_reset: false,
+        list_fails: false,
     };
     let p = Arc::new(Provider {
         accounts: Mutex::new(BTreeMap::from([
@@ -215,6 +232,7 @@ async fn fixture_with(tries: &'static [StdDuration], codex: bool) -> Fixture {
             ("x".to_string(), out(((0.0, 3), (100.0, 90)))),
         ])),
         resets: Mutex::default(),
+        codex_ids: Mutex::default(),
         gate: watch::Sender::new(false),
     });
     let app = Router::new()
@@ -827,4 +845,37 @@ async fn a_reset_after_the_clock_was_set_back_starts_the_tries() {
     all_tries().await;
     assert!(f.polls("b") >= 2 * TRIES.len(), "{}", f.polls("b"));
     assert!(f.held("b"));
+}
+
+/// A Codex reset gets no clear answer, and then the list of resets does not
+/// load: nobody knows whether it was used, so it is asked for again under the
+/// same id and never taken for used.
+#[tokio::test]
+async fn a_reset_list_that_fails_does_not_confirm_an_unclear_reset() {
+    let f = fixture_with(&[], true).await;
+    let row = || f.s.db.list_redemptions(10).unwrap();
+    f.upstream("x", |x| x.reset = "error");
+    assert_eq!(f.spend("x:full").await, "ambiguous");
+    let first = row().remove(0);
+
+    f.upstream("x", |x| x.list_fails = true);
+    assert_eq!(f.spend("x:full").await, "ambiguous");
+    let rows = row();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].request_id, first.request_id);
+    assert_eq!(rows[0].attempts, 2);
+    let ids = f.p.codex_ids.lock().clone();
+    assert_eq!(ids.len(), 2);
+    assert_eq!(ids[0], ids[1]);
+    // The plan and the API still have it.
+    let grants = f.s.db.list_grants().unwrap();
+    assert!(grants.iter().any(|g| g.id == "x:full"));
+
+    // The list loads again, without the reset: it was used.
+    f.upstream("x", |x| {
+        x.list_fails = false;
+        x.grants.clear();
+    });
+    assert_eq!(f.spend("x:full").await, "redeemed");
+    assert_eq!(f.p.codex_ids.lock().len(), 2, "not sent again");
 }

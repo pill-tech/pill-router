@@ -35,6 +35,8 @@ struct Upstream {
     token: Mutex<(u16, Value)>,
     profile: Mutex<(u16, Value)>,
     redeem: Mutex<(u16, Value)>,
+    /// What the redemptions after the next one get.
+    then: Mutex<Option<(u16, Value)>>,
     redeems: Mutex<Vec<String>>,
 }
 
@@ -49,7 +51,11 @@ async fn redeem(State(up): Up, Json(body): Json<Value>) -> (StatusCode, Json<Val
     let id = body.get("request_id").or(body.get("redeem_request_id"));
     let id = id.and_then(Value::as_str).unwrap();
     up.redeems.lock().push(id.into());
-    answer(&up.redeem)
+    let now = answer(&up.redeem);
+    if let Some(then) = up.then.lock().take() {
+        *up.redeem.lock() = then;
+    }
+    now
 }
 
 async fn upstream() -> (String, Arc<Upstream>) {
@@ -57,6 +63,7 @@ async fn upstream() -> (String, Arc<Upstream>) {
         token: Mutex::new((200, json!({"access_token": "at-new", "expires_in": 3600}))),
         profile: Mutex::new((200, json!({"organization": {"uuid": "org-1"}}))),
         redeem: Mutex::new((503, json!({}))),
+        then: Mutex::default(),
         redeems: Mutex::default(),
     });
     let app = axum::Router::new()
@@ -796,6 +803,16 @@ async fn only_a_judged_reset_is_rejected() {
             c.refuse_renewal();
             let got = ends(&c, &*c.redeemer).await;
             assert_eq!(got, "sign-in needed", "{provider} {status}");
+        }
+
+        // The renewed token gets another answer: the last one counts.
+        for (first, then, ended) in [(401, 403, "refused"), (403, 401, "sign-in needed")] {
+            let c = Case::new(provider).await;
+            *c.up.redeem.lock() = (first, json!({}));
+            *c.up.then.lock() = Some((then, json!({})));
+            let got = ends(&c, &*c.redeemer).await;
+            assert_eq!(got, ended, "{provider} {first}, {then}");
+            assert_eq!(c.redeems(), 2, "{provider} {first}, {then}");
         }
 
         // The account is gone, or its credential is never renewed here.

@@ -464,6 +464,202 @@ async fn openai_poller_sends_account_header_and_parses_credits() {
     );
 }
 
+/// How the Codex mock answers for the reset list.
+#[derive(Clone, Debug)]
+enum ResetList {
+    Says(u16, &'static str),
+    /// The answer breaks off in the middle of its body.
+    BreaksOff,
+    /// Never answers.
+    Hangs,
+}
+
+/// Every way the reset list can fail to say what is banked.
+fn unknown_lists() -> Vec<ResetList> {
+    let mut all = vec![ResetList::BreaksOff];
+    // Whatever the body says.
+    let one = r#"{"credits": [{"id": "rc_9"}]}"#;
+    all.extend([302, 401, 403, 404, 429, 500, 503].map(|s| ResetList::Says(s, one)));
+    all.extend(
+        [
+            "",
+            "<html>",
+            r#"{"credits": ["#,
+            "null",
+            "3",
+            r#""none""#,
+            "{}",
+            r#"{"error": {"message": "busy"}}"#,
+            r#"{"credits": null}"#,
+            r#"{"credits": 0}"#,
+            r#"{"credits": {"available": false}}"#,
+        ]
+        .map(|body| ResetList::Says(200, body)),
+    );
+    all
+}
+
+/// A Codex account `cx1` whose usage says `used` percent, and whose reset list
+/// answers as set.
+struct CodexMock {
+    used: Mutex<f64>,
+    list: Mutex<ResetList>,
+}
+
+async fn codex_env() -> (common::Env, Arc<CodexMock>) {
+    let mock = Arc::new(CodexMock {
+        used: Mutex::new(10.0),
+        list: Mutex::new(ResetList::Says(
+            200,
+            r#"{"credits": [{"id": "rc_1"}, {"id": "rc_2"}]}"#,
+        )),
+    });
+    async fn list(State(m): State<Arc<CodexMock>>) -> axum::response::Response {
+        use axum::body::Body;
+        let (status, body) = match m.list.lock().clone() {
+            ResetList::Says(status, body) => (status, Body::from(body)),
+            ResetList::BreaksOff => {
+                let parts = [
+                    Ok(r#"{"credits": ["#),
+                    Err(std::io::Error::other("connection lost")),
+                ];
+                (200, Body::from_stream(futures::stream::iter(parts)))
+            }
+            ResetList::Hangs => (
+                200,
+                Body::from_stream(futures::stream::pending::<Result<&str, std::io::Error>>()),
+            ),
+        };
+        let mut r = axum::response::Response::new(body);
+        *r.status_mut() = StatusCode::from_u16(status).unwrap();
+        r
+    }
+    let app = axum::Router::new()
+        .route(
+            "/backend-api/wham/usage",
+            get(|State(m): State<Arc<CodexMock>>| async move {
+                Json(
+                    json!({"plan_type": "plus", "rate_limit": {"primary_window": {
+                        "used_percent": *m.used.lock(), "limit_window_seconds": 604800,
+                        "reset_after_seconds": 100
+                    }}}),
+                )
+            }),
+        )
+        .route("/backend-api/wham/rate-limit-reset-credits", get(list))
+        .with_state(mock.clone());
+    let mut cfg = base_config("strict_priority");
+    cfg.pollers.openai_base_url = serve(app).await;
+    cfg.accounts = vec![account("cx1", SubscriptionProvider::Codex)];
+    cfg.models.clear();
+    let e = env_with(cfg);
+    e.store_credential("cx1", SubscriptionProvider::Codex, "good");
+    (e, mock)
+}
+
+fn codex_loop(e: &common::Env) -> PollerLoop {
+    let http = OutboundClient::new(Duration::from_secs(10));
+    PollerLoop::new(
+        e.config.clone(),
+        e.pool.clone(),
+        e.db.clone(),
+        e.vault.clone(),
+        PollerLoop::default_pollers(&e.config, &e.data_dir(), http, &e.db, &e.vault),
+    )
+}
+
+/// The poll itself says that it does not know the resets, also when the list
+/// never comes.
+#[tokio::test]
+async fn the_codex_poll_tells_an_unknown_reset_list_from_an_empty_one() {
+    let (e, mock) = codex_env().await;
+    let http = OutboundClient::new(Duration::from_secs(10));
+    let p = OpenAiPoller::new(http, e.config.clone())
+        .with_reset_list_timeout(Duration::from_millis(200));
+    let (a, c) = (account("cx1", SubscriptionProvider::Codex), cred("t"));
+    let known = p.poll(&a, Some(&c)).await.unwrap();
+    assert_eq!((known.grants.len(), known.grants_unknown), (2, false));
+    let mut replies = unknown_lists();
+    replies.push(ResetList::Hangs);
+    for reply in replies {
+        *mock.list.lock() = reply.clone();
+        let r = p.poll(&a, Some(&c)).await.unwrap();
+        assert!(r.grants_unknown && r.grants.is_empty(), "{reply:?}");
+        // Nothing else of the poll differs.
+        let same = (&r.plan_tier, &r.org_ref, r.needs_signin, &r.problem);
+        let want = (&known.plan_tier, &known.org_ref, false, &None);
+        assert_eq!(same, want, "{reply:?}");
+        assert_eq!(r.buckets.len(), known.buckets.len(), "{reply:?}");
+    }
+    *mock.list.lock() = ResetList::Says(200, r#"{"credits": []}"#);
+    let r = p.poll(&a, Some(&c)).await.unwrap();
+    assert!(r.grants.is_empty() && !r.grants_unknown);
+}
+
+/// A reset list that fails to load is unknown, not empty: the resets last
+/// known stay, everything else of the poll counts, and the executor is not
+/// told that the resets are gone.
+#[tokio::test]
+async fn an_unknown_reset_list_keeps_the_known_resets() {
+    let (e, mock) = codex_env().await;
+    let lp = codex_loop(&e);
+    let stored = || {
+        let grants = e.db.list_grants().unwrap().into_iter();
+        grants.map(|g| g.id).collect::<Vec<_>>()
+    };
+    let used = || e.pool.quotas().get("cx1").unwrap().buckets[0].used_pct;
+    assert_eq!(lp.account_health_check("cx1").await.unwrap().grants, 2);
+    assert_eq!(stored(), ["cx1:rc_1", "cx1:rc_2"]);
+
+    for (n, reply) in unknown_lists().into_iter().enumerate() {
+        *mock.list.lock() = reply.clone();
+        let now_used = 11.0 + n as f64;
+        *mock.used.lock() = now_used;
+        let h = lp.account_health_check("cx1").await.unwrap();
+        assert_eq!(
+            (h.status.as_str(), &h.error),
+            ("active", &None),
+            "{reply:?}"
+        );
+        assert_eq!(h.grants, 2, "{reply:?}");
+        assert_eq!(h.plan_tier.as_deref(), Some("plus"), "{reply:?}");
+        assert_eq!(used(), now_used, "{reply:?}");
+        assert_eq!(stored(), ["cx1:rc_1", "cx1:rc_2"], "{reply:?}");
+
+        // The check before a repeated reset applies the poll, but has no
+        // answer about the reset.
+        *mock.used.lock() = now_used + 0.5;
+        let err = lp.refresh_grants("cx1").await.unwrap_err().to_string();
+        assert!(err.contains("cx1") && !err.contains("rc_"), "{err}");
+        assert_eq!(used(), now_used + 0.5, "{reply:?}");
+        assert_eq!(stored(), ["cx1:rc_1", "cx1:rc_2"], "{reply:?}");
+        let row = e.db.get_account("cx1").unwrap().unwrap();
+        assert_eq!((row.status.as_str(), row.last_error), ("active", None));
+    }
+
+    // Once it answers again it counts, and an empty list is empty.
+    for (body, want) in [
+        (r#"{"credits": [{"id": "rc_2"}]}"#, vec!["cx1:rc_2"]),
+        (r#"{"credits": []}"#, vec![]),
+        (r#"[{"id": "rc_3"}]"#, vec!["cx1:rc_3"]),
+        ("[]", vec![]),
+        (
+            r#"{"reset_credits": {"items": [{"id": "rc_4"}]}}"#,
+            vec!["cx1:rc_4"],
+        ),
+        // Spent resets are left out of a list that was read.
+        (r#"{"data": [{"id": "rc_4", "resets_left": 0}]}"#, vec![]),
+    ] {
+        *mock.list.lock() = ResetList::Says(200, body);
+        let grants = lp.refresh_grants("cx1").await.unwrap();
+        let ids: Vec<_> = grants.iter().map(|g| g.id.as_str()).collect();
+        assert_eq!(ids, want, "{body}");
+        assert_eq!(stored(), want, "{body}");
+        let h = lp.account_health_check("cx1").await.unwrap();
+        assert_eq!(h.grants, want.len(), "{body}");
+    }
+}
+
 #[tokio::test]
 async fn antigravity_poller_uses_only_the_harness_status_probe() {
     let (e, _) = setup().await;

@@ -290,6 +290,24 @@ pub struct RedemptionRecord {
     pub updated_at: DateTime<Utc>,
 }
 
+/// The columns [`redemption_row`] reads.
+const REDEMPTION_COLUMNS: &str =
+    "request_id, grant_id, account_id, status, detail, attempts, trigger, created_at, updated_at";
+
+fn redemption_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<RedemptionRecord> {
+    Ok(RedemptionRecord {
+        request_id: r.get(0)?,
+        grant_id: r.get(1)?,
+        account_id: r.get(2)?,
+        status: RedemptionStatus::parse(&r.get::<_, String>(3)?),
+        detail: r.get(4)?,
+        attempts: r.get(5)?,
+        trigger: r.get(6)?,
+        created_at: parse_ts(&r.get::<_, String>(7)?).unwrap_or_else(Utc::now),
+        updated_at: parse_ts(&r.get::<_, String>(8)?).unwrap_or_else(Utc::now),
+    })
+}
+
 // ---------------------------------------------------------------- api keys / mcp tokens
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1159,6 +1177,18 @@ impl Database {
         rows.iter().map(|j| Ok(serde_json::from_str(j)?)).collect()
     }
 
+    /// How many grants are stored for `account_id`.
+    pub fn count_grants(&self, account_id: &str) -> CoreResult<usize> {
+        self.with(|c| {
+            c.query_row(
+                "SELECT COUNT(*) FROM banked_grants WHERE account_id=?1",
+                params![account_id],
+                |r| r.get::<_, i64>(0),
+            )
+        })
+        .map(|n| n as usize)
+    }
+
     pub fn get_grant(&self, id: &str) -> CoreResult<Option<BankedGrant>> {
         let row: Option<String> = self.with(|c| {
             c.query_row(
@@ -1686,6 +1716,65 @@ impl Database {
         })
     }
 
+    /// Mark a redemption `in_flight`, one more attempt, right before the
+    /// provider is called. Returns the row as it was just before, read in the
+    /// same transaction: another process may have used it since it was
+    /// claimed. `None`, and nothing changed, when it is `redeemed` (final) or
+    /// not there.
+    pub fn start_redemption_attempt(
+        &self,
+        request_id: &str,
+    ) -> CoreResult<Option<RedemptionRecord>> {
+        let before = self.tx_immediate(|t| {
+            let before = t
+                .query_row(
+                    &format!(
+                        "SELECT {REDEMPTION_COLUMNS} FROM redemptions
+                         WHERE request_id=?1 AND status != 'redeemed'"
+                    ),
+                    params![request_id],
+                    redemption_row,
+                )
+                .optional()?;
+            if before.is_some() {
+                t.execute(
+                    "UPDATE redemptions SET status='in_flight', detail='', attempts=attempts+1, updated_at=?2
+                     WHERE request_id=?1",
+                    params![request_id, ts(Utc::now())],
+                )?;
+            }
+            Ok(before)
+        })?;
+        if before.is_some() {
+            self.bump_grants_revision();
+        }
+        Ok(before)
+    }
+
+    /// Record how the attempt numbered `attempt` ended, when it says nothing
+    /// about any other: only while the row is still that attempt's, `in_flight`
+    /// with no attempt started or ended by another process since. Returns
+    /// whether it was recorded.
+    pub fn end_redemption_attempt(
+        &self,
+        request_id: &str,
+        attempt: i64,
+        status: RedemptionStatus,
+        detail: &str,
+    ) -> CoreResult<bool> {
+        let n = self.with(|c| {
+            c.execute(
+                "UPDATE redemptions SET status=?3, detail=?4, updated_at=?5
+                 WHERE request_id=?1 AND attempts=?2 AND status='in_flight'",
+                params![request_id, attempt, status.as_str(), detail, ts(Utc::now())],
+            )
+        })?;
+        if n > 0 {
+            self.bump_grants_revision();
+        }
+        Ok(n > 0)
+    }
+
     /// Update a redemption's status. A `redeemed` row is final and is never
     /// overwritten. Returns whether a row changed.
     pub fn update_redemption(
@@ -1724,24 +1813,12 @@ impl Database {
         limit: usize,
     ) -> CoreResult<Vec<RedemptionRecord>> {
         let sql = format!(
-            "SELECT request_id, grant_id, account_id, status, detail, attempts, trigger, created_at, updated_at
-             FROM redemptions WHERE {clause} ORDER BY created_at DESC LIMIT {limit}"
+            "SELECT {REDEMPTION_COLUMNS} FROM redemptions
+             WHERE {clause} ORDER BY created_at DESC LIMIT {limit}"
         );
         self.with(|c| {
             let mut st = c.prepare(&sql)?;
-            let it = st.query_map(params![arg], |r| {
-                Ok(RedemptionRecord {
-                    request_id: r.get(0)?,
-                    grant_id: r.get(1)?,
-                    account_id: r.get(2)?,
-                    status: RedemptionStatus::parse(&r.get::<_, String>(3)?),
-                    detail: r.get(4)?,
-                    attempts: r.get(5)?,
-                    trigger: r.get(6)?,
-                    created_at: parse_ts(&r.get::<_, String>(7)?).unwrap_or_else(Utc::now),
-                    updated_at: parse_ts(&r.get::<_, String>(8)?).unwrap_or_else(Utc::now),
-                })
-            })?;
+            let it = st.query_map(params![arg], redemption_row)?;
             it.collect()
         })
     }
@@ -2406,6 +2483,48 @@ mod tests {
             Database::open_in_memory().unwrap(),
             Vault::new(MasterKey::generate()),
         )
+    }
+
+    #[test]
+    fn a_redemption_attempt_ends_only_its_own_row() {
+        let (db, _) = setup();
+        let end = |attempt, status| {
+            db.end_redemption_attempt("rdm_g_1", attempt, status, "x")
+                .unwrap()
+        };
+        let row = || db.get_redemption("rdm_g_1").unwrap().unwrap();
+        use RedemptionStatus::*;
+        assert_eq!(db.start_redemption_attempt("rdm_g_1").unwrap(), None);
+        db.claim_redemption("g", 1, "a", "auto").unwrap();
+        assert!(!end(0, Rejected), "not started");
+
+        // Each start hands back the row as it was right before.
+        let was = row();
+        assert_eq!(db.start_redemption_attempt("rdm_g_1").unwrap(), Some(was));
+        let was = row();
+        assert_eq!((was.status, was.attempts), (InFlight, 1));
+        assert_eq!(db.start_redemption_attempt("rdm_g_1").unwrap(), Some(was));
+
+        // Two are out: only the later one still has the row.
+        assert!(!end(1, Rejected));
+        assert_eq!((row().status, row().attempts), (InFlight, 2));
+        assert!(end(2, Rejected));
+        assert_eq!((row().status, row().detail.as_str()), (Rejected, "x"));
+
+        // Another one's answer came in while the third was out.
+        db.start_redemption_attempt("rdm_g_1").unwrap();
+        db.update_redemption("rdm_g_1", Ambiguous, "HTTP 503")
+            .unwrap();
+        assert!(!end(3, Rejected));
+        assert_eq!(row().detail, "HTTP 503");
+
+        // A redeemed row is final.
+        db.start_redemption_attempt("rdm_g_1").unwrap();
+        db.update_redemption("rdm_g_1", Redeemed, "ok").unwrap();
+        let done = row();
+        assert_eq!(db.start_redemption_attempt("rdm_g_1").unwrap(), None);
+        assert!(!end(4, Rejected));
+        assert_eq!(row(), done);
     }
 
     #[test]
