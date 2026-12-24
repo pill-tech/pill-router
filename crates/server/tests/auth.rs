@@ -998,9 +998,6 @@ async fn a_stored_password_renews_the_device_cookie_even_if_the_save_then_fails(
 #[tokio::test]
 async fn an_open_portal_makes_no_known_devices() {
     let h = cheap_password().await;
-    let (session, _) = new_browser(&h, RIGHT).await;
-    set_modes(&h, false, false, false);
-    let headers = [("cookie", session.as_str())];
     for (method, uri, body) in [
         ("POST", "/api/auth/login", json!({ "password": RIGHT })),
         ("POST", "/api/auth/logout-all", json!({})),
@@ -1010,6 +1007,11 @@ async fn an_open_portal_makes_no_known_devices() {
             json!({ "password": "another-pass-123" }),
         ),
     ] {
+        // A live session of its own for each: signing out everywhere ends them.
+        set_modes(&h, false, true, false);
+        let (session, _) = new_browser(&h, RIGHT).await;
+        set_modes(&h, false, false, false);
+        let headers = [("cookie", session.as_str())];
         let r = send(&h.app, json_req(method, uri, body, &headers)).await;
         assert_eq!(r.status, 200, "{uri}: {}", r.text);
         assert!(set_cookie(&r, "pr_device").is_none(), "{uri}");

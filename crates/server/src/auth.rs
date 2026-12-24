@@ -132,9 +132,10 @@ pub struct LoginAttempt {
     at: DateTime<Utc>,
 }
 
-/// Failed sign-ins tolerated per client IP per 5 minutes.
+/// Failed sign-ins tolerated per client address (a /64 for IPv6) per 5
+/// minutes.
 pub const LOGIN_FAILURES_PER_IP: usize = 10;
-/// Failed sign-ins tolerated across all client IPs per 5 minutes.
+/// Failed sign-ins tolerated across all client addresses per 5 minutes.
 pub const LOGIN_FAILURES_GLOBAL: usize = 200;
 /// Failed sign-ins tolerated per known device per 5 minutes.
 pub const LOGIN_FAILURES_PER_DEVICE: usize = 10;
@@ -501,11 +502,11 @@ impl AuthState {
     }
 
     /// Login throttle for a browser that has not signed in before: per client
-    /// IP (10 failures / 5 min) plus a ceiling over all of them. A flood can
-    /// use both up and so lock out every such browser, but no known device
-    /// ([`Self::begin_device_login`]). `None` when throttled; otherwise the
-    /// attempt already counts as a failure, so parallel attempts cannot pass
-    /// the limit together.
+    /// address, a /64 for IPv6 (10 failures / 5 min), plus a ceiling over all
+    /// of them. A flood can use both up and so lock out every such browser,
+    /// but no known device ([`Self::begin_device_login`]). `None` when
+    /// throttled; otherwise the attempt already counts as a failure, so
+    /// parallel attempts cannot pass the limit together.
     pub fn begin_login(&self, client: &str) -> Option<LoginAttempt> {
         self.begin_attempt(LoginClient::Address(client.to_string()))
     }
