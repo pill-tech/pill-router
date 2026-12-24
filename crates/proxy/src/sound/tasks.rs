@@ -8,9 +8,11 @@ use chrono::{DateTime, Duration, Utc};
 use parking_lot::Mutex;
 use pill_router_core::config::SoundConfig;
 use rand::RngCore;
+use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::watch;
+use tokio::time::Instant;
 
 use super::ErrorCode;
 
@@ -62,11 +64,11 @@ impl Task {
         })
     }
 
-    /// The state once the background call is over, or after `wait`.
-    pub async fn wait(&self, wait: std::time::Duration) -> TaskState {
+    /// The state once the background call is over, or at `deadline`.
+    pub async fn wait(&self, deadline: Instant) -> TaskState {
         let mut rx = self.state.subscribe();
         let over = rx.wait_for(|s| !matches!(s, TaskState::Running));
-        let _ = tokio::time::timeout(wait, over).await;
+        let _ = tokio::time::timeout_at(deadline, over).await;
         self.state()
     }
 
@@ -114,6 +116,30 @@ impl Entries {
             self.remove(&id);
         }
     }
+
+    /// Drop one task to make room for one of `owner`'s: the oldest failed
+    /// one, which has no clip to lose, else the oldest one that has ended of
+    /// the key that then holds the most. Returns whether there was one.
+    fn make_room(&mut self, owner: Option<&str>) -> bool {
+        let tasks = || self.by_id.values();
+        let failed = tasks()
+            .filter(|t| matches!(*t.state.borrow(), TaskState::Failed(_)))
+            .min_by_key(|t| t.created);
+        let victim = failed.or_else(|| {
+            let mut held: HashMap<Option<&str>, usize> = HashMap::from([(owner, 1)]);
+            for t in tasks() {
+                *held.entry(t.owner.as_deref()).or_default() += 1;
+            }
+            tasks()
+                .filter(|t| !t.running())
+                .max_by_key(|t| (held[&t.owner.as_deref()], Reverse(t.created)))
+        });
+        let Some(id) = victim.map(|t| t.id.clone()) else {
+            return false;
+        };
+        self.remove(&id);
+        true
+    }
 }
 
 #[derive(Default)]
@@ -142,8 +168,9 @@ impl TaskStore {
         Some(Slot(self.renders.clone()))
     }
 
-    /// Remember a new running task, making room by dropping the oldest
-    /// finished ones. `None` when every place is held by a running one.
+    /// Remember a new running task, making room if need be
+    /// ([`Entries::make_room`]). `None` when every place is held by a running
+    /// one.
     pub fn insert(
         &self,
         owner: Option<String>,
@@ -154,13 +181,9 @@ impl TaskStore {
         let mut g = self.entries.lock();
         g.expire(cfg, now);
         while g.by_id.len() >= cfg.max_tasks {
-            let oldest = g
-                .by_id
-                .values()
-                .filter(|t| !t.running())
-                .min_by_key(|t| t.created)
-                .map(|t| t.id.clone())?;
-            g.remove(&oldest);
+            if !g.make_room(owner.as_deref()) {
+                return None;
+            }
         }
         let task = Arc::new(Task {
             id: random_id("snd_"),
@@ -276,6 +299,58 @@ mod tests {
         assert!(s.get(&third.id, None, &c, at(63)).is_none());
         assert!(s.get(&running.id, None, &c, at(1000)).is_some());
         assert_eq!(s.entries.lock().files.len(), 1);
+    }
+
+    fn clip() -> TaskState {
+        TaskState::Done {
+            at: UpstreamTask {
+                account: "a".into(),
+                id: "audiogen_1".into(),
+            },
+            size: None,
+        }
+    }
+
+    #[test]
+    fn failed_tasks_make_room_before_any_clip() {
+        let s = TaskStore::default();
+        let (c, t0) = (cfg(3), Utc::now());
+        let mut at = (0..).map(|n| t0 + Duration::milliseconds(n));
+        let kept = s.insert(None, 1.0, &c, t0).unwrap();
+        kept.settle(clip());
+        for _ in 0..10 {
+            let t = s.insert(None, 1.0, &c, at.next().unwrap()).unwrap();
+            t.settle(done());
+        }
+        assert!(s.get(&kept.id, None, &c, t0).is_some());
+    }
+
+    #[test]
+    fn a_busy_key_drops_its_own_clips() {
+        let s = TaskStore::default();
+        let (c, t0) = (cfg(3), Utc::now());
+        let quiet = s.insert(Some("quiet".into()), 1.0, &c, t0).unwrap();
+        quiet.settle(clip());
+        let mut last = None;
+        for n in 1..10 {
+            let now = t0 + Duration::milliseconds(n);
+            let t = s.insert(Some("busy".into()), 1.0, &c, now).unwrap();
+            t.settle(clip());
+            last = Some(t);
+        }
+        assert!(s.get(&quiet.id, Some("quiet"), &c, t0).is_some());
+        assert!(s.get(&last.unwrap().id, Some("busy"), &c, t0).is_some());
+        // Even two against one place: the newcomer's own clip goes.
+        let c = cfg(2);
+        let s = TaskStore::default();
+        let quiet = s.insert(Some("quiet".into()), 1.0, &c, t0).unwrap();
+        quiet.settle(clip());
+        for n in 1..4 {
+            let now = t0 + Duration::milliseconds(n);
+            let t = s.insert(Some("busy".into()), 1.0, &c, now).unwrap();
+            t.settle(clip());
+        }
+        assert!(s.get(&quiet.id, Some("quiet"), &c, t0).is_some());
     }
 
     #[test]

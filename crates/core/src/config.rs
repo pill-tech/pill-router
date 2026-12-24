@@ -78,7 +78,8 @@ impl Default for SoundConfig {
     fn default() -> Self {
         Self {
             enabled: false,
-            reply_wait_secs: 90,
+            // Common MCP clients give up on a call after 60 s.
+            reply_wait_secs: 50,
             render_timeout_secs: 960,
             max_concurrent_renders: 4,
             max_tasks: 1000,
@@ -1764,7 +1765,7 @@ mod tests {
         assert!(!c.sound.enabled && c.sound.is_default());
         assert_eq!(
             (c.sound.reply_wait_secs, c.sound.render_timeout_secs),
-            (90, 960)
+            (50, 960)
         );
         let on = RouterConfig::parse("[sound]\nenabled = true\n").unwrap();
         assert!(on.sound.enabled);

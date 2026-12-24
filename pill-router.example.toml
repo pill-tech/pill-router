@@ -148,18 +148,18 @@ interval_secs = 300
 # [estimates.workspace_team.domains] # Workspace domain -> profile (wins over tiers)
 # "example.com" = "team-default"
 
-# Banked-reset auto-consume is ON by default.
 # Sound generation for MCP clients (/v1/mcp/sound), through Codex accounts
 # with http_oauth_enabled = true. Off unless enabled. OpenAI offers no public
 # API for it, so it can stop working without notice.
 # [sound]
 # enabled = false
-# reply_wait_secs = 90               # a longer render answers `pending` and goes on (1-600)
+# reply_wait_secs = 50               # a longer render answers `pending` and goes on (1-600); keep client timeouts above it
 # render_timeout_secs = 960          # longest one render may take (1-3600)
 # max_concurrent_renders = 4         # 1-64
 # max_tasks = 1000                   # renders remembered, in memory only (1-10000)
 # task_ttl_secs = 86400              # how long each stays available (1-604800)
 
+# Banked-reset auto-consume is ON by default.
 [reset_policy]
 auto_consume_enabled = true
 # Banked resets are spent just in time: only when a pool has run out (or will

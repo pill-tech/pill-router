@@ -9,15 +9,22 @@ use axum::response::Response;
 use axum::routing::{any, post};
 use axum::{Extension, Router};
 use common::*;
+use futures::StreamExt;
+use pill_router_core::error::CoreResult;
 use pill_router_core::quota::AccountQuota;
 use pill_router_core::routing::{RoutingPriority, account_model_key};
-use pill_router_core::{CallerIdentity, ManualClock, OAuthCredential, SubscriptionProvider};
+use pill_router_core::usage::ErrorProvenance;
+use pill_router_core::{
+    CallerIdentity, CoreError, CredentialRefresher, ManualClock, OAuthCredential,
+    SubscriptionProvider,
+};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
+use tower::ServiceExt;
 
 const MCP: &str = "/v1/mcp/sound";
 const UP_ID: &str = "audiogen_0123456789abcdef0123456789abcdef";
@@ -59,10 +66,17 @@ type FileReply = (u16, Vec<(&'static str, String)>, Vec<u8>);
 struct Up {
     calls: Recorder,
     downloads: Recorder,
+    /// Answers for renders and their lookups, in order.
     script: Arc<Mutex<VecDeque<Step>>>,
+    /// Answers for the voice list, in order.
+    lists: Arc<Mutex<VecDeque<Step>>>,
     /// Replaces the download host's answer.
     file: Arc<Mutex<Option<FileReply>>>,
     link: Arc<Mutex<Option<String>>>,
+    /// The file in these chunks, with no `Content-Length`.
+    chunks: Arc<Mutex<Option<Vec<Vec<u8>>>>>,
+    /// Hits on the target of a redirect.
+    redirected: Arc<AtomicUsize>,
 }
 
 fn rpc(result: Value) -> Value {
@@ -156,6 +170,11 @@ impl Up {
         self
     }
 
+    fn list_then(&self, s: Step) -> &Self {
+        self.lists.lock().unwrap().push_back(s);
+        self
+    }
+
     fn tool(call: &Value) -> &str {
         call["params"]["name"].as_str().unwrap_or_default()
     }
@@ -170,11 +189,20 @@ impl Up {
         self.count("sound.generate_audio") + self.count("sound.extend_audio")
     }
 
-    /// The accounts called, in order, by their tokens.
+    /// The accounts called for renders and their lookups, in order, by their
+    /// tokens.
     fn accounts(&self) -> Vec<String> {
+        self.accounts_for(|tool| tool != "sound.list_voices")
+    }
+
+    fn accounts_for(&self, wanted: impl Fn(&str) -> bool) -> Vec<String> {
         let headers = self.calls.headers.lock();
+        let bodies = self.calls.bodies.lock();
         headers
             .iter()
+            .zip(bodies.iter())
+            .filter(|(_, b)| wanted(Self::tool(b)))
+            .map(|(h, _)| h)
             .map(|h| h["authorization"].to_str().unwrap()["Bearer tok-".len()..].to_string())
             .collect()
     }
@@ -197,7 +225,9 @@ impl Up {
             let me = me.clone();
             async move {
                 me.calls.record(&h, &b);
-                let next = me.script.lock().unwrap().pop_front();
+                let listing = Up::tool(&me.calls.last_body()) == "sound.list_voices";
+                let script = if listing { &me.lists } else { &me.script };
+                let next = script.lock().unwrap().pop_front();
                 let mut step = next.unwrap_or_else(|| me.default_step(&me.calls.last_body()));
                 while let Step::Wait(d, then) = step {
                     tokio::time::sleep(d).await;
@@ -221,6 +251,14 @@ impl Up {
             let me = me.clone();
             async move {
                 me.downloads.record(&h, &b);
+                if let Some(parts) = me.chunks.lock().unwrap().clone() {
+                    let parts = parts.into_iter().map(|p| {
+                        // One frame each, so none are merged on the way.
+                        Ok::<_, std::io::Error>(Bytes::from(p))
+                    });
+                    let body = Body::from_stream(futures::stream::iter(parts));
+                    return respond(200, body, "audio/wav", &[]);
+                }
                 match me.file.lock().unwrap().clone() {
                     None => respond(200, WAV.into(), "text/html", &[]),
                     Some((status, headers, body)) => {
@@ -240,8 +278,14 @@ impl Up {
                 "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":5,\"output_tokens\":2,\"total_tokens\":7}}}\n\n",
             ))
         });
+        let redirected = self.redirected.clone();
+        let elsewhere = any(move || {
+            redirected.fetch_add(1, Ordering::SeqCst);
+            async { "" }
+        });
         spawn(
             Router::new()
+                .route("/elsewhere", elsewhere)
                 .route("/backend-api/ps/mcp", plugin)
                 .route("/backend-api/codex/responses", responses)
                 .route("/files/{*rest}", files),
@@ -289,6 +333,29 @@ async fn setup(sound: &str) -> (Up, Harness) {
     let up = Up::default();
     let base = up.spawn().await;
     (up, harness(&base, sound, HarnessOpts::default()))
+}
+
+/// [`setup`] on a clock the test moves.
+async fn setup_clock(sound: &str) -> (Up, Harness, ManualClock) {
+    let up = Up::default();
+    let base = up.spawn().await;
+    let clock = ManualClock::new(chrono::Utc::now());
+    let opts = HarnessOpts {
+        clock: Some(Arc::new(clock.clone())),
+        ..Default::default()
+    };
+    (up, harness(&base, sound, opts), clock)
+}
+
+/// Ask for render `r` until it is no longer pending.
+async fn finished(h: &Harness, r: &Value) -> Value {
+    for _ in 0..30 {
+        let r = call(h, "get_audio_result", json!({"task_id": task_id(r)})).await;
+        if state_of(&r).0 != "pending" {
+            return r;
+        }
+    }
+    panic!("still pending: {r}");
 }
 
 /// `h`'s app as API key `key` sees it.
@@ -421,6 +488,18 @@ async fn speaks_stateless_mcp() {
     for bad in [json!([one, one]), json!([]), json!("x"), json!({"id": 1})] {
         assert_eq!(h.post(MCP, bad.clone()).await.0, 400, "{bad}");
     }
+    // Neither a request (it needs an id) nor a notification (it has none).
+    for id in [Value::Null, json!({}), json!(true)] {
+        let params = json!({"name": "generate_audio", "arguments": clip()});
+        let bad = json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": params});
+        let (s, _, b) = h.post(MCP, bad).await;
+        let v: Value = serde_json::from_slice(&b).unwrap();
+        assert_eq!(
+            (s.as_u16(), &v["error"]["code"]),
+            (400, &json!(-32600)),
+            "{id}"
+        );
+    }
     for method in [Method::GET, Method::DELETE, Method::PUT] {
         let req = Request::builder()
             .method(method.clone())
@@ -542,9 +621,460 @@ async fn a_list_of_another_source_is_never_shown() {
     let (up, h) = setup("").await;
     let mut own = voice_list();
     own["structuredContent"]["source"] = json!("personal");
-    up.then(as_sse(own));
+    up.list_then(as_sse(own.clone())).list_then(as_sse(own));
     let r = call(&h, "list_voices", json!({})).await;
     assert_eq!(state_of(&r), ("failed", "unavailable"));
+}
+
+// ------------------------------------------------- F1: stock voices only
+
+fn errors(h: &Harness) -> Vec<String> {
+    let rows = h.db.recent_errors(100).unwrap();
+    rows.into_iter().map(|e| e.kind).collect()
+}
+
+#[tokio::test]
+async fn f1_speech_takes_only_a_stock_voice() {
+    let (up, h) = setup("max_concurrent_renders = 1\nmax_tasks = 1").await;
+    let kept = call(&h, "generate_audio", clip()).await;
+    let mut other = speech();
+    other["voice_id"] = json!("voice_saved_by_the_owner");
+    let r = call(&h, "extend_audio", other).await;
+    assert_eq!(state_of(&r), ("failed", "voice_unavailable"));
+    assert!(r["structuredContent"].get("task_id").is_none());
+    assert_eq!(up.renders(), 1, "no speech was sent");
+    // Nothing was stored either: the only place still holds the first clip.
+    let r = call(&h, "get_audio_result", json!({"task_id": task_id(&kept)})).await;
+    assert_eq!(state_of(&r).0, "completed");
+    let r = call(&h, "extend_audio", speech()).await;
+    assert_eq!(state_of(&r).0, "completed");
+}
+
+#[tokio::test]
+async fn f1_without_a_list_speech_is_unavailable_and_nothing_is_locked() {
+    let (up, h) = setup("").await;
+    up.list_then(status(500)).list_then(status(404));
+    let r = call(&h, "extend_audio", speech()).await;
+    assert_eq!(state_of(&r), ("failed", "unavailable"));
+    assert_eq!((up.renders(), up.count("sound.list_voices")), (0, 2));
+    assert!(h.router.locks().snapshot(h.router.now()).is_empty());
+    // The render that follows is not held back, nor is the next read.
+    assert_eq!(
+        state_of(&call(&h, "extend_audio", speech()).await).0,
+        "completed"
+    );
+    assert_eq!(up.accounts(), ["a"]);
+
+    // A limit or a refused sign-in does back Sound off.
+    for (code, kind) in [(429, "sound_limited"), (403, "sound_auth")] {
+        let (up, h) = setup("").await;
+        up.list_then(status(code));
+        assert_eq!(
+            state_of(&call(&h, "extend_audio", speech()).await).0,
+            "completed"
+        );
+        assert_eq!(errors(&h), [kind]);
+        assert_eq!(up.accounts(), ["b"], "{code}");
+    }
+}
+
+#[tokio::test]
+async fn f1_a_short_or_empty_list_is_a_failed_read() {
+    let mut short = voice_list();
+    short["structuredContent"]["voices"]
+        .as_array_mut()
+        .unwrap()
+        .truncate(1);
+    let mut empty = voice_list();
+    empty["structuredContent"]["voices"] = json!([]);
+    empty["structuredContent"]["total"] = json!(0);
+    for bad in [short, empty] {
+        let (up, h) = setup("").await;
+        up.list_then(as_sse(bad.clone()))
+            .list_then(as_sse(bad.clone()));
+        let r = call(&h, "get_voice", json!({"voice_id": "voice_calm"})).await;
+        assert_eq!(state_of(&r), ("failed", "unavailable"));
+        // Not kept, and one bad answer only moves on to the next account.
+        up.list_then(as_sse(bad));
+        let r = call(&h, "get_voice", json!({"voice_id": "voice_bright"})).await;
+        assert_eq!(r["isError"], false);
+        let asked = up.accounts_for(|t| t == "sound.list_voices");
+        assert_eq!(asked, ["a", "b", "a", "b"]);
+    }
+}
+
+#[tokio::test]
+async fn f1_an_older_list_serves_while_a_new_one_cannot_be_read() {
+    let (up, h, clock) = setup_clock("").await;
+    call(&h, "list_voices", json!({})).await;
+    clock.advance(chrono::Duration::seconds(601));
+    up.list_then(status(500)).list_then(status(500));
+    for _ in 0..2 {
+        let r = call(&h, "extend_audio", speech()).await;
+        assert_eq!(state_of(&r).0, "completed");
+    }
+    assert_eq!(up.count("sound.list_voices"), 3, "not tried again at once");
+    clock.advance(chrono::Duration::seconds(61));
+    call(&h, "extend_audio", speech()).await;
+    assert_eq!(up.count("sound.list_voices"), 4);
+}
+
+#[tokio::test]
+async fn f1_a_slow_account_gets_ten_seconds_for_the_list() {
+    let (up, h) = setup("").await;
+    let late = Step::Wait(Duration::from_secs(40), Box::new(as_sse(voice_list())));
+    up.list_then(late);
+    let began = std::time::Instant::now();
+    let r = call(&h, "extend_audio", speech()).await;
+    assert_eq!(state_of(&r).0, "completed");
+    let took = began.elapsed().as_secs();
+    assert!((9..25).contains(&took), "{took} s");
+}
+
+// ----------------------------- F2: an account that cannot do Sound goes last
+
+#[tokio::test]
+async fn f2_the_next_render_starts_on_another_account() {
+    let rpc_error = |code: i64| {
+        let e = json!({"jsonrpc": "2.0", "id": 1, "error": {"code": code, "message": UP_TEXT}});
+        Step::Http(200, e.to_string(), "application/json", vec![])
+    };
+    let unknown = || tool_error(json!({"error_code": "UNKNOWN"}));
+    let not_found = || tool_error(json!({"error_code": "NOT_FOUND"}));
+    let no_id = as_sse(json!({"content": [], "structuredContent": null}));
+    for (name, step, kind, locked) in [
+        ("400", status(400), Some("sound_rejected"), 0),
+        ("404", status(404), Some("sound_unsupported"), 300),
+        ("-32602", rpc_error(-32602), Some("sound_rejected"), 0),
+        ("-32601", rpc_error(-32601), Some("sound_unsupported"), 300),
+        ("500", status(500), Some("sound_unclear"), 5),
+        ("unknown", unknown(), Some("sound_unknown"), 0),
+        ("not found", not_found(), None, 0),
+        ("no task id", no_id, None, 0),
+    ] {
+        let (up, h, clock) = setup_clock("").await;
+        up.then(step);
+        let r = call(&h, "generate_audio", clip()).await;
+        assert_eq!(r["isError"], true, "{name}");
+        assert_eq!(up.accounts(), ["a"], "{name}: no failover in the render");
+        assert_eq!(errors(&h), kind.into_iter().collect::<Vec<_>>(), "{name}");
+        let lock = h.router.locks().get("sound:acct:a", h.router.now());
+        let left = lock.map_or(0, |l| (l.until - h.router.now()).num_seconds());
+        assert_eq!(left, locked, "{name}");
+        // Long after any lock, the next render still starts on `b` ...
+        clock.advance(chrono::Duration::seconds(1800));
+        call(&h, "generate_audio", clip()).await;
+        assert_eq!(up.accounts(), ["a", "b"], "{name}");
+        // ... until the hour is over.
+        clock.advance(chrono::Duration::seconds(1801));
+        call(&h, "generate_audio", clip()).await;
+        assert_eq!(up.accounts(), ["a", "b", "a"], "{name}");
+    }
+}
+
+#[tokio::test]
+async fn f2_going_last_is_an_order_and_ends_with_a_success() {
+    let (up, h) = setup("").await;
+    up.then(status(400));
+    call(&h, "generate_audio", clip()).await;
+    // `b` is at its limit, so the demoted `a` serves, and is first again.
+    up.then(status(429));
+    let r = call(&h, "generate_audio", clip()).await;
+    assert_eq!(state_of(&r).0, "completed");
+    assert_eq!(up.accounts(), ["a", "b", "a"]);
+    h.router.locks().clear("sound:acct:b");
+    call(&h, "generate_audio", clip()).await;
+    assert_eq!(up.accounts(), ["a", "b", "a", "a"]);
+
+    // A lone account is used however often it fails.
+    let base = up.spawn().await;
+    let h = Harness::new(&toml(&base, "", &codex("a")));
+    seed(&h, "a");
+    for _ in 0..3 {
+        up.then(status(400));
+        let r = call(&h, "generate_audio", clip()).await;
+        assert_eq!(state_of(&r), ("failed", "unavailable"));
+    }
+    assert_eq!(up.renders(), 7);
+}
+
+#[tokio::test]
+async fn f2_a_verdict_on_the_request_keeps_the_accounts_place() {
+    for (tool, error) in [
+        ("generate_audio", json!({"error_code": "INVALID_ARGUMENT"})),
+        (
+            "generate_audio",
+            json!({"error_code": "x", "error": {"code": "moderation_blocked"}}),
+        ),
+        (
+            "generate_audio",
+            json!({"error_code": "x", "error": {"code": "voice_required"}}),
+        ),
+        ("extend_audio", json!({"error_code": "NOT_FOUND"})),
+    ] {
+        let (up, h) = setup("").await;
+        up.then(tool_error(error.clone()));
+        let a = if tool == "extend_audio" {
+            speech()
+        } else {
+            clip()
+        };
+        assert_eq!(call(&h, tool, a).await["isError"], true);
+        call(&h, "generate_audio", clip()).await;
+        assert_eq!(up.accounts(), ["a", "a"], "{error}");
+    }
+}
+
+// ------------------------------------------------- F3: one deadline per call
+
+#[tokio::test]
+async fn f3_the_voice_check_and_the_wait_share_one_deadline() {
+    let (up, h) = setup("reply_wait_secs = 3").await;
+    let slow = |s: Step, ms| Step::Wait(Duration::from_millis(ms), Box::new(s));
+    up.list_then(slow(as_sse(voice_list()), 2500));
+    up.then(slow(as_sse(completed("x")), 20_000));
+    let began = std::time::Instant::now();
+    let r = call(&h, "extend_audio", speech()).await;
+    assert_eq!(state_of(&r).0, "pending");
+    // Two deadlines in a row would take 5.5 s.
+    assert!(
+        began.elapsed() < Duration::from_millis(4500),
+        "{:?}",
+        began.elapsed()
+    );
+
+    // The voice check alone cannot outlast it either.
+    let (up, h) = setup("reply_wait_secs = 1").await;
+    up.list_then(slow(as_sse(voice_list()), 20_000));
+    let began = std::time::Instant::now();
+    let r = call(&h, "extend_audio", speech()).await;
+    assert_eq!(state_of(&r), ("failed", "unavailable"));
+    assert!(
+        began.elapsed() < Duration::from_secs(4),
+        "{:?}",
+        began.elapsed()
+    );
+    assert_eq!(up.renders(), 0);
+}
+
+#[tokio::test]
+async fn f3_a_lookup_out_of_time_answers_pending() {
+    let (up, h) = setup("reply_wait_secs = 2\nrender_timeout_secs = 1").await;
+    up.then(pending());
+    let r = call(&h, "generate_audio", clip()).await;
+    assert_eq!(state_of(&r).0, "unknown");
+    let id = json!({"task_id": task_id(&r)});
+    let late = as_sse(completed("x"));
+    up.then(Step::Wait(Duration::from_secs(20), Box::new(late)));
+    let began = std::time::Instant::now();
+    let r = call(&h, "get_audio_result", id.clone()).await;
+    assert_eq!((state_of(&r).0, &r["isError"]), ("pending", &json!(false)));
+    assert!(
+        began.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        began.elapsed()
+    );
+    let r = call(&h, "get_audio_result", id).await;
+    assert_eq!(state_of(&r).0, "completed");
+}
+
+// ------------------------------------------------------------- F4: eviction
+
+#[tokio::test]
+async fn f4_a_clip_survives_failed_calls_and_a_busy_key() {
+    let (up, h) = setup("max_tasks = 3").await;
+    let (quiet, busy) = (as_key(&h, "quiet", &[]), as_key(&h, "busy", &[]));
+    let kept = call_on(&quiet, "generate_audio", clip()).await;
+    let bad = || tool_error(json!({"error_code": "INVALID_ARGUMENT"}));
+    for _ in 0..5 {
+        up.then(bad());
+        assert_eq!(
+            call_on(&busy, "generate_audio", clip()).await["isError"],
+            true
+        );
+    }
+    for _ in 0..5 {
+        let r = call_on(&busy, "generate_audio", clip()).await;
+        assert_eq!(state_of(&r).0, "completed");
+    }
+    assert_eq!(fetch(&quiet, &file_path(&kept)).await.0, 200);
+}
+
+// --------------------------------------------------------- F5: token refresh
+
+/// Fails, or takes `delay` and hands out `token`.
+struct StubRefresher {
+    delay: Duration,
+    token: Option<&'static str>,
+    done: Arc<AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl CredentialRefresher for StubRefresher {
+    async fn fresh(&self, _: &str) -> CoreResult<OAuthCredential> {
+        tokio::time::sleep(self.delay).await;
+        self.done.fetch_add(1, Ordering::SeqCst);
+        let token = self.token.ok_or(CoreError::Invalid("refused".into()))?;
+        Ok(OAuthCredential {
+            access_token: token.into(),
+            ..Default::default()
+        })
+    }
+
+    async fn refresh_after_unauthorized(&self, id: &str, _: &str) -> CoreResult<OAuthCredential> {
+        self.fresh(id).await
+    }
+}
+
+fn refresher(h: &Harness, delay: Duration, token: Option<&'static str>) -> Arc<AtomicUsize> {
+    let done = Arc::new(AtomicUsize::new(0));
+    let stub = StubRefresher {
+        delay,
+        token,
+        done: done.clone(),
+    };
+    h.state.set_refresher(Some(Arc::new(stub)));
+    done
+}
+
+fn expires(h: &Harness, id: &str, in_secs: i64) {
+    let cred = OAuthCredential {
+        access_token: format!("tok-{id}").as_str().into(),
+        expires_at: Some(h.router.now() + chrono::Duration::seconds(in_secs)),
+        ..Default::default()
+    };
+    h.db.set_account_credential(&h.vault, id, &cred.to_secret(), None)
+        .unwrap();
+}
+
+#[tokio::test]
+async fn f5_after_a_failed_refresh_only_an_unexpired_token_is_used() {
+    let (up, h) = setup("").await;
+    refresher(&h, Duration::ZERO, None);
+    expires(&h, "a", -5);
+    expires(&h, "b", 60);
+    let r = call(&h, "generate_audio", clip()).await;
+    assert_eq!(state_of(&r).0, "completed");
+    assert_eq!(up.accounts(), ["b"], "nothing sent for `a`");
+    let rows = h.db.recent_errors(10).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].kind, "sound_no_credential");
+    assert_eq!(rows[0].target.as_deref(), Some("acct:a"));
+    assert_eq!(rows[0].provenance, ErrorProvenance::Local);
+    assert!(h.router.locks().snapshot(h.router.now()).is_empty());
+
+    refresher(&h, Duration::ZERO, Some("tok-new"));
+    call(&h, "generate_audio", clip()).await;
+    assert_eq!(up.accounts(), ["b", "new"]);
+}
+
+#[tokio::test]
+async fn f5_neither_a_client_nor_a_deadline_cuts_a_refresh() {
+    let (up, h) = setup("reply_wait_secs = 1").await;
+    let finished = async |done: &AtomicUsize| {
+        for _ in 0..100 {
+            if done.load(Ordering::SeqCst) == 1 {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        false
+    };
+    // The client hangs up mid-refresh.
+    let done = refresher(&h, Duration::from_millis(500), Some("tok-a"));
+    let gone = tokio::time::timeout(
+        Duration::from_millis(100),
+        call(&h, "list_voices", json!({})),
+    );
+    assert!(gone.await.is_err());
+    assert_eq!(done.load(Ordering::SeqCst), 0);
+    assert!(finished(&done).await, "the refresh was cut off");
+
+    // The call's deadline passes mid-refresh.
+    let done = refresher(&h, Duration::from_secs(2), Some("tok-a"));
+    let r = call(&h, "list_voices", json!({})).await;
+    assert_eq!(state_of(&r), ("failed", "unavailable"));
+    assert_eq!(done.load(Ordering::SeqCst), 0);
+    assert!(finished(&done).await, "the refresh was cut off");
+    assert_eq!(up.calls.count(), 0);
+}
+
+// ---------------------------------------------------------- small fixes (M)
+
+#[tokio::test]
+async fn m2_words_for_generate_audio_point_to_extend_audio() {
+    let (up, h) = setup("").await;
+    up.then(tool_error(
+        json!({"error_code": "UNKNOWN", "error": {"code": "voice_required"}}),
+    ));
+    let r = call(&h, "generate_audio", clip()).await;
+    assert_eq!(state_of(&r), ("failed", "voice_unavailable"));
+    let said = r["structuredContent"]["error"]["message"].as_str().unwrap();
+    assert!(said.contains("extend_audio"), "{said}");
+}
+
+#[tokio::test]
+async fn m3_a_file_of_the_wrong_length_breaks_off() {
+    let (up, h) = setup("").await;
+    let path = file_path(&call(&h, "generate_audio", clip()).await);
+    let (head, tail) = WAV.split_at(5);
+    let extra = [head, tail, b"more"];
+    for (name, parts, whole) in [
+        ("exact", &extra[..2], true),
+        ("short", &extra[..1], false),
+        ("long", &extra[..3], false),
+        ("long at once", &[&[WAV, b"more"].concat()[..]][..], false),
+    ] {
+        *up.chunks.lock().unwrap() = Some(parts.iter().map(|p| p.to_vec()).collect());
+        let req = Request::get(&path).body(Body::empty()).unwrap();
+        let resp = h.app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), 200, "{name}");
+        let mut got = Vec::new();
+        let mut broke = false;
+        let mut body = resp.into_body().into_data_stream();
+        while let Some(chunk) = body.next().await {
+            match chunk {
+                Ok(c) => got.extend_from_slice(&c),
+                Err(_) => broke = true,
+            }
+        }
+        assert_eq!(broke, !whole, "{name}");
+        assert_eq!(
+            got.len() == WAV.len(),
+            whole,
+            "{name}: never whole and wrong"
+        );
+    }
+}
+
+#[tokio::test]
+async fn m4_head_on_a_file_starts_nothing() {
+    let (up, h) = setup("").await;
+    let path = file_path(&call(&h, "generate_audio", clip()).await);
+    let before = up.calls.count();
+    let req = Request::head(&path).body(Body::empty()).unwrap();
+    let (s, headers, _) = send(h.app.clone(), req).await;
+    assert_eq!(
+        (s.as_u16(), &headers["allow"]),
+        (405, &"GET".parse().unwrap())
+    );
+    assert_eq!((up.calls.count(), up.downloads.count()), (before, 0));
+}
+
+#[tokio::test]
+async fn m9_a_signed_out_account_is_neither_offered_nor_used() {
+    let (up, h) = setup("").await;
+    let codex = SubscriptionProvider::Codex;
+    h.db.upsert_account("a", codex, "", "needs_signin").unwrap();
+    call(&h, "generate_audio", clip()).await;
+    assert_eq!(up.accounts(), ["b"]);
+    h.db.upsert_account("b", codex, "", "needs_signin").unwrap();
+    let r = call(&h, "generate_audio", clip()).await;
+    assert_eq!(state_of(&r), ("failed", "unavailable"));
+    let (_, _, b) = h.get("/v1/capabilities").await;
+    let v: Value = serde_json::from_slice(&b).unwrap();
+    assert_eq!(v["sound"]["available"], false);
+    assert_eq!(up.renders(), 1);
 }
 
 #[tokio::test]
@@ -770,6 +1300,19 @@ async fn c_a_timeout_or_reset_is_never_sent_again() {
 }
 
 #[tokio::test]
+async fn c_a_redirect_is_neither_followed_nor_sent_again() {
+    for code in [302, 307, 308] {
+        let (up, h) = setup("").await;
+        let to = vec![("location", "/elsewhere")];
+        up.then(Step::Http(code, String::new(), "text/plain", to));
+        let r = call(&h, "generate_audio", clip()).await;
+        assert_eq!(state_of(&r), ("failed", "unavailable"), "{code}");
+        assert_eq!((up.renders(), up.accounts()), (1, vec!["a".to_string()]));
+        assert_eq!(up.redirected.load(Ordering::SeqCst), 0, "{code}");
+    }
+}
+
+#[tokio::test]
 async fn c_no_connection_tries_every_account() {
     let gone = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", gone.local_addr().unwrap());
@@ -838,16 +1381,20 @@ async fn c_tool_errors_and_bad_requests_never_fail_over() {
 async fn d_a_slow_render_answers_pending_and_is_picked_up() {
     let (up, h) = setup("reply_wait_secs = 1").await;
     let done = as_sse(completed("https://files.oaiusercontent.com/x"));
-    up.then(Step::Wait(Duration::from_millis(1600), Box::new(done)));
+    up.then(Step::Wait(Duration::from_secs(5), Box::new(done)));
     let began = std::time::Instant::now();
     let r = call(&h, "generate_audio", clip()).await;
-    assert!(began.elapsed() < Duration::from_millis(1500));
+    assert!(
+        began.elapsed() < Duration::from_secs(4),
+        "{:?}",
+        began.elapsed()
+    );
     assert_eq!(
         (state_of(&r), &r["isError"]),
         (("pending", ""), &json!(false))
     );
     assert!(r["structuredContent"].get("file").is_none());
-    let r = call(&h, "get_audio_result", json!({"task_id": task_id(&r)})).await;
+    let r = finished(&h, &r).await;
     assert_eq!(state_of(&r).0, "completed");
     assert_eq!((up.renders(), usage(&h).len()), (1, 1));
 }
@@ -924,6 +1471,12 @@ async fn e_failures_leave_the_account_alone() {
         ),
         ("500", status(500), "sound_unclear"),
         ("400", status(400), "sound_rejected"),
+        ("404", status(404), "sound_unsupported"),
+        (
+            "unknown",
+            tool_error(json!({"error_code": "UNKNOWN"})),
+            "sound_unknown",
+        ),
         (
             "limit",
             tool_error(json!({"error_code": "resource_exhausted"})),
@@ -995,6 +1548,7 @@ async fn e_an_account_without_a_token_is_passed_over_not_flagged() {
     let r = call(&h, "generate_audio", clip()).await;
     assert_eq!(state_of(&r).0, "completed");
     assert_eq!(up.accounts(), ["b"]);
+    assert_eq!(errors(&h), ["sound_no_credential"]);
     assert!(!h.router.quotas().get("a").unwrap().needs_signin);
 }
 
@@ -1114,21 +1668,24 @@ async fn h_nothing_private_is_logged_or_stored() {
     let r = call(&h, "generate_audio", clip()).await;
     fetch(&h.app, &file_path(&r)).await;
     call(&h, "extend_audio", speech()).await;
+    let mut stored = String::new();
     for step in [
         status(401),
         status(500),
         tool_error(json!({"error_code": "UNKNOWN"})),
         tool_error(json!({"error_code": "resource_exhausted"})),
     ] {
+        let (up, h) = setup("").await;
         up.then(step);
-        call(&h, "extend_audio", speech()).await;
+        let r = call(&h, "extend_audio", speech()).await;
+        assert_eq!(up.renders(), 1 + usize::from(state_of(&r).0 == "completed"));
+        stored += &format!("{:?}", h.db.recent_errors(100).unwrap());
     }
     *up.link.lock().unwrap() = Some(format!("https://evil.example/{SIG}"));
     fetch(&h.app, &file_path(&r)).await;
 
-    let errors = h.db.recent_errors(100).unwrap();
-    assert!(!errors.is_empty());
-    let stored = format!("{errors:?} {:?}", usage(&h));
+    stored += &format!("{:?} {:?}", h.db.recent_errors(100).unwrap(), usage(&h));
+    assert!(stored.contains("sound_auth") && stored.contains("codex-sound"));
     let log = log.text();
     assert!(log.contains("sound call failed"), "the capture works");
     for bad in [
@@ -1224,14 +1781,13 @@ async fn k_evicted_expired_and_restarted_renders_are_not_found() {
 async fn k_renders_at_once_are_capped() {
     let (up, h) = setup("max_concurrent_renders = 1\nreply_wait_secs = 1").await;
     let done = as_sse(completed("https://files.oaiusercontent.com/x"));
-    up.then(Step::Wait(Duration::from_millis(1500), Box::new(done)));
+    up.then(Step::Wait(Duration::from_secs(5), Box::new(done)));
     let first = call(&h, "generate_audio", clip()).await;
     assert_eq!(state_of(&first).0, "pending");
     let r = call(&h, "generate_audio", clip()).await;
     assert_eq!(state_of(&r), ("failed", "limited"));
     assert_eq!(up.calls.count(), 1);
-    let r = call(&h, "get_audio_result", json!({"task_id": task_id(&first)})).await;
-    assert_eq!(state_of(&r).0, "completed");
+    assert_eq!(state_of(&finished(&h, &first).await).0, "completed");
     let r = call(&h, "generate_audio", clip()).await;
     assert_eq!(state_of(&r).0, "completed", "the place is free again");
 }

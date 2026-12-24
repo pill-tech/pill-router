@@ -8,8 +8,13 @@
 //! - **Never render twice.** A render moves to the next account only when it
 //!   certainly was not taken on (no connection, or a 401, 403 or 429). Any
 //!   other failure after sending is `unknown_outcome`.
+//! - **Stock voices only.** Speech is sent only with a voice on the stock
+//!   list, never one the account owner saved.
+//! - **One deadline per tool call.** Everything a client waits for ends
+//!   within `reply_wait_secs`; renders go on in the background.
 //! - **Failures stay with Sound.** They lock `sound:acct:{id}` at most, a key
-//!   no other route, health check or quota view reads.
+//!   no other route, health check or quota view reads, and move the account
+//!   back in Sound's own order.
 //! - **No client or upstream content** (prompts, links, upstream ids, tokens,
 //!   upstream error text) is logged, stored or passed on: failures are
 //!   recorded and answered with the router's own codes.
@@ -35,6 +40,7 @@ use pill_router_core::{
 };
 use serde::Serialize;
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::Instant;
@@ -49,7 +55,8 @@ use upstream::{Answer, ToolReply, UpstreamTool};
 
 /// The endpoint, as `/v1/capabilities` names it.
 pub const MCP_PATH: &str = "/v1/mcp/sound";
-const FILES_PATH: &str = "/v1/sound/files/";
+/// Where clips are served, before the file id (a secret while the API is open).
+pub const FILES_PATH: &str = "/v1/sound/files/";
 /// What Sound is called in key allowlists, usage rows and the error log.
 pub const MODEL: &str = "codex-sound";
 
@@ -71,6 +78,10 @@ const MAX_FAILED_POLLS: u32 = 5;
 
 const VOICE_SOURCE: &str = "voicecaster";
 const VOICES_TTL_SECS: i64 = 600;
+/// How long an older list serves after a read of a newer one failed.
+const VOICES_RETRY_SECS: i64 = 60;
+/// Longest one account may take to list the voices, its token included.
+const VOICES_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_VOICE_DESCRIPTION_CHARS: usize = 500;
 
 /// Backoff of an account that refused Sound's sign-in or plan.
@@ -79,6 +90,9 @@ const AUTH_LOCK_SECS: i64 = 300;
 const LIMIT_LOCK_SECS: i64 = 60;
 const MAX_LOCK_SECS: i64 = 3600;
 const LIMITED: &str = "sound_limited";
+const AUTH: &str = "sound_auth";
+/// How long an account that gave a render no verdict goes last.
+const DEMOTED_SECS: i64 = 3600;
 
 /// Why a tool call has no clip, in the router's words.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,6 +101,8 @@ enum ErrorCode {
     Blocked,
     Limited,
     VoiceUnavailable,
+    /// Spoken words asked of `generate_audio`.
+    VoiceRequired,
     NotFound,
     Unavailable,
     UnknownOutcome,
@@ -98,7 +114,7 @@ impl ErrorCode {
             Self::InvalidArgument => "invalid_argument",
             Self::Blocked => "blocked",
             Self::Limited => "limited",
-            Self::VoiceUnavailable => "voice_unavailable",
+            Self::VoiceUnavailable | Self::VoiceRequired => "voice_unavailable",
             Self::NotFound => "not_found",
             Self::Unavailable => "unavailable",
             Self::UnknownOutcome => "unknown_outcome",
@@ -111,6 +127,9 @@ impl ErrorCode {
             Self::Blocked => "Sound declined this request under its content rules.",
             Self::Limited => "Sound is at its limit. Try again later.",
             Self::VoiceUnavailable => "That voice is not available. Pick one from list_voices.",
+            Self::VoiceRequired => {
+                "Spoken words need a voice. Use extend_audio with a voice from list_voices."
+            }
             Self::NotFound => "No such render, or it is no longer kept.",
             Self::Unavailable => "Sound is not available right now. Try again later.",
             Self::UnknownOutcome => {
@@ -134,7 +153,8 @@ struct Voice {
 }
 
 struct VoiceList {
-    read_at: DateTime<Utc>,
+    /// When to read it again.
+    due: DateTime<Utc>,
     voices: Arc<Vec<Voice>>,
 }
 
@@ -142,9 +162,12 @@ struct VoiceList {
 #[derive(Default)]
 pub struct Sound {
     tasks: TaskStore,
-    /// The stock voices. Held while they are read, so callers arriving
-    /// together share one request.
-    voices: tokio::sync::Mutex<Option<VoiceList>>,
+    voices: parking_lot::Mutex<Option<VoiceList>>,
+    /// Held while the voices are read, so callers arriving together share
+    /// one request.
+    voices_read: tokio::sync::Mutex<()>,
+    /// Accounts that go last in Sound's order, and until when.
+    demoted: parking_lot::Mutex<HashMap<String, DateTime<Utc>>>,
     download_origin: parking_lot::RwLock<Option<Url>>,
 }
 
@@ -154,6 +177,26 @@ impl Sound {
     #[doc(hidden)]
     pub fn set_download_origin(&self, origin: Url) {
         *self.download_origin.write() = Some(origin);
+    }
+
+    /// The voice list, while it needs no new read.
+    fn fresh_voices(&self, now: DateTime<Utc>) -> Option<Arc<Vec<Voice>>> {
+        let list = self.voices.lock();
+        list.as_ref()
+            .filter(|l| now < l.due)
+            .map(|l| l.voices.clone())
+    }
+
+    /// Put account `id` last for a while: it gave a render no verdict.
+    fn demote(&self, id: &str, now: DateTime<Utc>) {
+        let mut g = self.demoted.lock();
+        g.retain(|_, until| *until > now);
+        g.insert(id.to_string(), now + ChronoDuration::seconds(DEMOTED_SECS));
+    }
+
+    /// Account `id` finished a render: it takes its usual place again.
+    fn promote(&self, id: &str) {
+        self.demoted.lock().remove(id);
     }
 }
 
@@ -180,11 +223,7 @@ pub(crate) fn capabilities(
     Some(SoundCapabilities {
         version: 1,
         mcp: MCP_PATH,
-        available: !sub_refused
-            && accounts(state, cfg).open.iter().any(|id| {
-                cfg.account(id)
-                    .is_some_and(|a| crate::capabilities::account_usable(state, a))
-            }),
+        available: !sub_refused && !accounts(state, cfg).open.is_empty(),
     })
 }
 
@@ -195,7 +234,13 @@ pub(crate) fn routes(limit: usize) -> Router<ProxyState> {
         // Any other method, `GET` included, answers 405: no server-initiated
         // stream and no session to end.
         .route(MCP_PATH, post(handle_mcp).layer(limit))
-        .route("/v1/sound/files/{id}", get(handle_file))
+        // `HEAD` would run the `GET` handler: a lookup and a download for
+        // nothing.
+        .route("/v1/sound/files/{id}", get(handle_file).head(no_head))
+}
+
+async fn no_head() -> impl IntoResponse {
+    (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "GET")])
 }
 
 /// Why this caller gets no Sound at all, as an HTTP answer.
@@ -275,6 +320,9 @@ async fn handle_mcp(
     let Some(id) = id else {
         return StatusCode::ACCEPTED.into_response();
     };
+    if !(id.is_string() || id.is_number()) {
+        return bad(INVALID_REQUEST, "`id` must be a string or a number");
+    }
     let params = msg.get("params").cloned().unwrap_or(Value::Null);
     let answer = match method {
         "initialize" => {
@@ -366,13 +414,21 @@ fn base_url(cfg: &RouterConfig, headers: &HeaderMap, uri: &Uri) -> String {
 
 async fn call_tool(state: &ProxyState, caller: Caller, name: &str, arguments: Value) -> Value {
     let cfg = state.config.current();
+    // Everything below that the client waits for ends by then.
+    let deadline = Instant::now() + Duration::from_secs(cfg.sound.reply_wait_secs);
     let call = match args::parse(name, arguments) {
         Ok(c) => c,
         Err(why) => return failure(None, ErrorCode::InvalidArgument, &why),
     };
-    let reply_wait = Duration::from_secs(cfg.sound.reply_wait_secs);
     match call {
         Call::Render(render) => {
+            if let Some(voice_id) = &render.voice_id {
+                match voices(state, &cfg, &caller, deadline).await {
+                    Ok(all) if all.iter().any(|v| v.voice_id == *voice_id) => {}
+                    Ok(_) => return failed(None, ErrorCode::VoiceUnavailable),
+                    Err(_) => return failed(None, ErrorCode::Unavailable),
+                }
+            }
             let Some(slot) = state.sound.tasks.slot(cfg.sound.max_concurrent_renders) else {
                 return failed(None, ErrorCode::Limited);
             };
@@ -395,7 +451,7 @@ async fn call_tool(state: &ProxyState, caller: Caller, name: &str, arguments: Va
                 caller.error_caller,
                 slot,
             ));
-            let at = task.wait(reply_wait).await;
+            let at = task.wait(deadline).await;
             show(&task, &at, &caller.base_url)
         }
         Call::Result { task_id } => {
@@ -404,9 +460,9 @@ async fn call_tool(state: &ProxyState, caller: Caller, name: &str, arguments: Va
             let Some(task) = state.sound.tasks.get(&task_id, owner, &cfg.sound, now) else {
                 return failed(None, ErrorCode::NotFound);
             };
-            let mut at = task.wait(reply_wait).await;
+            let mut at = task.wait(deadline).await;
             if let TaskState::Unresolved(up) = &at {
-                at = ask_again(state, &cfg, &task, up, &caller, reply_wait).await;
+                at = ask_again(state, &cfg, &task, up, &caller, deadline).await;
             }
             show(&task, &at, &caller.base_url)
         }
@@ -414,7 +470,7 @@ async fn call_tool(state: &ProxyState, caller: Caller, name: &str, arguments: Va
             query,
             limit,
             offset,
-        } => match voices(state, &cfg, &caller, reply_wait).await {
+        } => match voices(state, &cfg, &caller, deadline).await {
             Ok(all) => {
                 let query = query.to_lowercase();
                 let words: Vec<&str> = query.split_whitespace().collect();
@@ -441,7 +497,7 @@ async fn call_tool(state: &ProxyState, caller: Caller, name: &str, arguments: Va
             }
             Err(code) => failed(None, code),
         },
-        Call::GetVoice { voice_id } => match voices(state, &cfg, &caller, reply_wait).await {
+        Call::GetVoice { voice_id } => match voices(state, &cfg, &caller, deadline).await {
             Ok(all) => match all.iter().find(|v| v.voice_id == voice_id) {
                 Some(v) => success(voice_json(v), None),
                 None => failed(None, ErrorCode::VoiceUnavailable),
@@ -536,6 +592,7 @@ fn accounts(state: &ProxyState, cfg: &RouterConfig) -> Accounts {
         .accounts
         .iter()
         .filter(|a| a.provider == SubscriptionProvider::Codex && http_oauth_allowed(a).is_ok())
+        .filter(|a| crate::capabilities::account_usable(state, a))
         .map(|a| a.id.clone())
         .collect();
     let mut open = state
@@ -550,30 +607,50 @@ fn accounts(state: &ProxyState, cfg: &RouterConfig) -> Accounts {
         }
         None => true,
     });
+    // An order only: with no other account left, a demoted one still serves.
+    let demoted = state.sound.demoted.lock();
+    open.sort_by_key(|id| demoted.get(id).is_some_and(|until| *until > now));
     Accounts { open, limited }
 }
 
-/// The account's token. Unlike a model request, an account without one is
-/// only passed over, never flagged.
-async fn credential(state: &ProxyState, id: &str) -> Option<OAuthCredential> {
+/// The account's token: a fresh one, else the stored one while it is still
+/// valid. Sound itself never flags an account without one.
+async fn credential(state: &ProxyState, id: &str, deadline: Instant) -> Option<OAuthCredential> {
     if let Some(r) = state.refresher() {
-        match r.fresh(id).await {
-            Ok(c) => return Some(c),
-            Err(_) => {
-                tracing::warn!(account = %id, "credential refresh failed; using stored credential");
-            }
+        let account = id.to_string();
+        // On its own: a refresh cut off halfway would lose the new, single-use
+        // refresh token. A deadline or a client that hangs up only stops the
+        // waiting.
+        let refresh = tokio::spawn(async move { r.fresh(&account).await });
+        let until = deadline.min(Instant::now() + LOOKUP_TIMEOUT);
+        if let Ok(Ok(Ok(c))) = tokio::time::timeout_at(until, refresh).await {
+            return Some(c);
         }
+        tracing::warn!(account = %id, "no refreshed credential for sound; trying the stored one");
     }
     let secret = state
         .db
         .account_credential_secret(&state.vault, id)
         .ok()??;
-    OAuthCredential::from_secret(&secret).ok()
+    OAuthCredential::from_secret(&secret)
+        .ok()
+        .filter(|c| !c.expired_at(state.clock.now()))
 }
 
-/// One call on account `id`. Its failure is recorded by code alone. With
-/// `may_lock` (a call any account could take) the outcome also sets or lifts
-/// Sound's own lock on the account.
+/// What a call is for, which decides what its failure locks.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Purpose {
+    /// Any failure backs Sound off from the account.
+    Render,
+    /// Only a limit or a refused sign-in does: a slow or broken list says
+    /// nothing about renders.
+    Voices,
+    /// About a render on this very account: nothing does.
+    Result,
+}
+
+/// One call on account `id`. Its failure is recorded by code alone, and
+/// locks at most Sound's own key on the account (see [`Purpose`]).
 #[allow(clippy::too_many_arguments)]
 async fn ask(
     state: &ProxyState,
@@ -584,23 +661,41 @@ async fn ask(
     tool: UpstreamTool,
     arguments: &Value,
     deadline: Instant,
-    may_lock: bool,
+    purpose: Purpose,
 ) -> Answer {
     let Some(acct) = cfg.account(id).filter(|a| a.enabled) else {
         return Answer::NotSent;
     };
-    let Some(cred) = credential(state, id).await else {
+    let key = account_key(id);
+    let Some(cred) = credential(state, id, deadline).await else {
+        record_error(
+            state,
+            error_caller,
+            ErrorProvenance::Local,
+            MODEL,
+            Some(&key),
+            None,
+            "sound_no_credential",
+            "no valid token for this account",
+        );
         return Answer::NotSent;
     };
+    // Out of time before anything was sent: no fault of the account's.
+    if Instant::now() >= deadline {
+        return Answer::NotSent;
+    }
     let sent_at = state.router.now();
     let answer = upstream::call(state, cfg, acct, &cred, client, tool, arguments, deadline).await;
     let (kind, status, lock_secs) = match &answer {
         Answer::Reply(r) if r.error == Some(ErrorCode::Limited) => {
             (LIMITED, None, Some(LIMIT_LOCK_SECS))
         }
-        Answer::Reply(_) => {
+        Answer::Reply(r) if r.error == Some(ErrorCode::UnknownOutcome) && !r.is_open() => {
+            ("sound_unknown", None, None)
+        }
+        Answer::Reply(r) => {
             // A lookup that works says nothing about a render limit.
-            if may_lock {
+            if purpose == Purpose::Render && r.error.is_none() {
                 state.router.observe_success(&lock_key(id), sent_at);
             }
             return answer;
@@ -613,9 +708,17 @@ async fn ask(
             let secs = retry_after.map_or(LIMIT_LOCK_SECS, |d| d.num_seconds());
             (LIMITED, Some(429), Some(secs.clamp(1, MAX_LOCK_SECS)))
         }
-        Answer::Refused { status, .. } => ("sound_auth", Some(*status), Some(AUTH_LOCK_SECS)),
+        Answer::Refused { status, .. } => (AUTH, Some(*status), Some(AUTH_LOCK_SECS)),
+        Answer::Unsupported { status } => {
+            ("sound_unsupported", Some(*status), Some(AUTH_LOCK_SECS))
+        }
         Answer::Rejected { status } => ("sound_rejected", Some(*status), None),
         Answer::Unclear { status } => ("sound_unclear", *status, Some(DEFAULT_TRANSIENT_LOCK_SECS)),
+    };
+    let may_lock = match purpose {
+        Purpose::Render => true,
+        Purpose::Voices => matches!(kind, LIMITED | AUTH),
+        Purpose::Result => false,
     };
     if let Some(secs) = lock_secs.filter(|_| may_lock) {
         state.router.observe_rejection_at(
@@ -627,7 +730,6 @@ async fn ask(
             Some(sent_at),
         );
     }
-    let key = account_key(id);
     tracing::warn!(target = %key, status, code = kind, "sound call failed");
     record_error(
         state,
@@ -642,7 +744,7 @@ async fn ask(
     answer
 }
 
-/// Call `tool` on the first account that takes it, and say which did.
+/// Send a render to the first account that takes it, and say which did.
 async fn ask_pool(
     state: &ProxyState,
     cfg: &RouterConfig,
@@ -663,15 +765,23 @@ async fn ask_pool(
             tool,
             arguments,
             deadline,
-            true,
+            Purpose::Render,
         )
         .await;
+        // No verdict on the request itself: the next render starts elsewhere.
+        if let Answer::Rejected { .. } | Answer::Unsupported { .. } | Answer::Unclear { .. } =
+            &answer
+        {
+            state.sound.demote(&id, state.router.now());
+        }
         match answer {
             Answer::Reply(r) => return Ok((id, r)),
             // Certainly not taken on: the only two ways to the next account.
             Answer::NotSent => {}
             Answer::Refused { status, .. } => limited |= status == 429,
-            Answer::Rejected { .. } => return Err(ErrorCode::Unavailable),
+            Answer::Rejected { .. } | Answer::Unsupported { .. } => {
+                return Err(ErrorCode::Unavailable);
+            }
             Answer::Unclear { .. } => return Err(ErrorCode::UnknownOutcome),
         }
     }
@@ -731,6 +841,10 @@ async fn run_render(
             failed_polls = 0;
         }
     }
+    // As in `ask_pool`: the account answered, but settled nothing.
+    if let Verdict::Lost(_) | Verdict::Failed(ErrorCode::Unavailable) = &at {
+        state.sound.demote(&account, state.router.now());
+    }
     finish(&state, &task, at);
 }
 
@@ -770,6 +884,10 @@ fn judge(account: &str, known: Option<&str>, r: ToolReply, tool: UpstreamTool) -
             (ErrorCode::NotFound, _) if tool == UpstreamTool::GenerateAudio => {
                 Verdict::Failed(ErrorCode::Unavailable)
             }
+            // It takes no voice, so the words are what it refused.
+            (ErrorCode::VoiceUnavailable, _) if tool == UpstreamTool::GenerateAudio => {
+                Verdict::Failed(ErrorCode::VoiceRequired)
+            }
             (code, _) => Verdict::Failed(code),
         };
     }
@@ -803,7 +921,7 @@ async fn look_up(
         tool,
         &arguments,
         deadline,
-        false,
+        Purpose::Result,
     )
     .await;
     let Answer::Reply(r) = answer else {
@@ -821,6 +939,7 @@ async fn look_up(
 fn finish(state: &ProxyState, task: &Task, at: Verdict) {
     match at {
         Verdict::Done { at, size } => {
+            state.sound.promote(&at.account);
             let target = account_key(&at.account);
             if task.settle(TaskState::Done { at, size }) {
                 let usage = UsageRecord {
@@ -854,94 +973,139 @@ async fn ask_again(
     task: &Task,
     up: &UpstreamTask,
     caller: &Caller,
-    wait: Duration,
+    deadline: Instant,
 ) -> TaskState {
-    let deadline = Instant::now() + wait.min(LOOKUP_TIMEOUT);
-    let at = look_up(
-        state,
-        cfg,
-        up,
-        &caller.client,
-        caller.error_caller,
-        deadline,
-    )
-    .await;
-    if let Verdict::Open(_) = at {
-        // Still rendering: shown as pending, asked about again next time.
+    let until = deadline.min(Instant::now() + LOOKUP_TIMEOUT);
+    let at = look_up(state, cfg, up, &caller.client, caller.error_caller, until).await;
+    // Still rendering, or no time left to find out: shown as pending, asked
+    // about again next time.
+    let out_of_time = matches!(at, Verdict::Lost(_)) && Instant::now() >= deadline;
+    if out_of_time || matches!(at, Verdict::Open(_)) {
         return TaskState::Running;
     }
     finish(state, task, at);
     task.state()
 }
 
-/// The stock voices, read at most once every [`VOICES_TTL_SECS`].
+/// The stock voices, read at most once every [`VOICES_TTL_SECS`]. When a new
+/// read fails, the older list goes on serving.
 async fn voices(
     state: &ProxyState,
     cfg: &RouterConfig,
     caller: &Caller,
-    wait: Duration,
+    deadline: Instant,
 ) -> Result<Arc<Vec<Voice>>, ErrorCode> {
-    let deadline = Instant::now() + wait.min(LOOKUP_TIMEOUT);
-    let Ok(mut cached) = tokio::time::timeout_at(deadline, state.sound.voices.lock()).await else {
-        return Err(ErrorCode::Unavailable);
+    let now = state.clock.now();
+    if let Some(v) = state.sound.fresh_voices(now) {
+        return Ok(v);
+    }
+    let reading = tokio::time::timeout_at(deadline, state.sound.voices_read.lock()).await;
+    let read = match &reading {
+        Err(_) => Err(ErrorCode::Unavailable),
+        Ok(_) => {
+            // Whoever held it may just have read them.
+            if let Some(v) = state.sound.fresh_voices(now) {
+                return Ok(v);
+            }
+            read_voices(state, cfg, caller, deadline).await
+        }
     };
     let now = state.clock.now();
-    if let Some(list) = cached.as_ref()
-        && now - list.read_at < ChronoDuration::seconds(VOICES_TTL_SECS)
-    {
-        return Ok(list.voices.clone());
+    let mut list = state.sound.voices.lock();
+    match (read, list.as_mut()) {
+        (Ok(voices), _) => {
+            let voices = Arc::new(voices);
+            *list = Some(VoiceList {
+                due: now + ChronoDuration::seconds(VOICES_TTL_SECS),
+                voices: voices.clone(),
+            });
+            Ok(voices)
+        }
+        (Err(_), Some(older)) => {
+            older.due = older
+                .due
+                .max(now + ChronoDuration::seconds(VOICES_RETRY_SECS));
+            Ok(older.voices.clone())
+        }
+        (Err(code), None) => Err(code),
     }
-    let (_, reply) = ask_pool(
-        state,
-        cfg,
-        &caller.client,
-        caller.error_caller,
-        UpstreamTool::ListVoices,
-        &json!({"source": VOICE_SOURCE}),
-        deadline,
-    )
-    .await
-    .map_err(|c| match c {
-        ErrorCode::Limited => ErrorCode::Limited,
-        _ => ErrorCode::Unavailable,
-    })?;
-    let list = read_voices(&reply).ok_or(match reply.error {
-        Some(ErrorCode::Limited) => ErrorCode::Limited,
-        _ => ErrorCode::Unavailable,
-    })?;
-    let voices = Arc::new(list);
-    *cached = Some(VoiceList {
-        read_at: now,
-        voices: voices.clone(),
-    });
-    Ok(voices)
 }
 
-/// The voices in a `list_voices` reply; `None` when it failed or lists
-/// another source (the account owner's own voices).
-fn read_voices(reply: &ToolReply) -> Option<Vec<Voice>> {
+/// Read the stock voices from the first account with a usable list. Reading
+/// changes nothing upstream, so any other answer moves on to the next one.
+async fn read_voices(
+    state: &ProxyState,
+    cfg: &RouterConfig,
+    caller: &Caller,
+    deadline: Instant,
+) -> Result<Vec<Voice>, ErrorCode> {
+    let Accounts { open, mut limited } = accounts(state, cfg);
+    for id in open {
+        if Instant::now() >= deadline {
+            break;
+        }
+        let answer = ask(
+            state,
+            cfg,
+            &id,
+            &caller.client,
+            caller.error_caller,
+            UpstreamTool::ListVoices,
+            &json!({"source": VOICE_SOURCE}),
+            deadline.min(Instant::now() + VOICES_TIMEOUT),
+            Purpose::Voices,
+        )
+        .await;
+        match answer {
+            Answer::Reply(r) => {
+                limited |= r.error == Some(ErrorCode::Limited);
+                if let Some(voices) = usable_voices(&r) {
+                    return Ok(voices);
+                }
+                tracing::warn!(account = %id, "unusable stock voice list; trying the next account");
+            }
+            Answer::Refused { status, .. } => limited |= status == 429,
+            _ => {}
+        }
+    }
+    Err(if limited {
+        ErrorCode::Limited
+    } else {
+        ErrorCode::Unavailable
+    })
+}
+
+/// The voices in a `list_voices` reply; `None` when it failed, lists another
+/// source (the account owner's own voices), or is empty or cut short: a stock
+/// voice missing from it would read as unavailable.
+fn usable_voices(reply: &ToolReply) -> Option<Vec<Voice>> {
     if reply.error.is_some() || reply.structured["source"] != VOICE_SOURCE {
         return None;
     }
-    let voices = reply.structured["voices"].as_array()?;
-    Some(
-        voices
-            .iter()
-            .filter_map(|v| {
-                let voice_id = v["voice_id"].as_str()?;
-                args::valid_voice_id(voice_id).then(|| Voice {
-                    voice_id: voice_id.to_string(),
-                    description: v["description"]
-                        .as_str()
-                        .unwrap_or_default()
-                        .chars()
-                        .map(|c| if c.is_control() { ' ' } else { c })
-                        .take(MAX_VOICE_DESCRIPTION_CHARS)
-                        .collect(),
-                })
+    let listed = reply.structured["voices"].as_array()?;
+    if reply.structured["total"]
+        .as_u64()
+        .is_some_and(|total| (listed.len() as u64) < total)
+    {
+        return None;
+    }
+    let voices: Vec<Voice> = listed
+        .iter()
+        .filter_map(|v| {
+            let voice_id = v["voice_id"].as_str()?;
+            args::valid_voice_id(voice_id).then(|| Voice {
+                voice_id: voice_id.to_string(),
+                description: v["description"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .chars()
+                    .map(|c| if c.is_control() { ' ' } else { c })
+                    .take(MAX_VOICE_DESCRIPTION_CHARS)
+                    .collect(),
             })
-            .collect(),
-    )
+        })
+        .collect();
+    (!voices.is_empty()).then_some(voices)
 }
 
 async fn handle_file(
@@ -984,14 +1148,28 @@ async fn handle_file(
     let body = async_stream::stream! {
         let _in_flight = in_flight;
         let mut left = len;
-        while left > 0 {
+        // The chunk that completes the file waits until the upstream has
+        // ended too: once it is sent, the client takes the file as whole.
+        let mut last = None;
+        loop {
             match tokio::time::timeout(LOOKUP_TIMEOUT, chunks.next()).await {
-                Ok(Some(Ok(c))) if c.len() as u64 <= left => {
+                Ok(Some(Ok(c))) if c.is_empty() => {}
+                Ok(Some(Ok(c))) if (c.len() as u64) < left => {
                     left -= c.len() as u64;
                     yield Ok::<Bytes, std::io::Error>(c);
                 }
+                Ok(Some(Ok(c))) if c.len() as u64 == left => {
+                    left = 0;
+                    last = Some(c);
+                }
+                Ok(None) if left == 0 => {
+                    if let Some(c) = last.take() {
+                        yield Ok(c);
+                    }
+                    return;
+                }
                 // Cut short, stalled or longer than announced: the client
-                // sees a broken download, never a short file that looks whole.
+                // sees a broken download, never a wrong file that looks whole.
                 _ => {
                     yield Err(std::io::Error::other("sound download interrupted"));
                     return;
@@ -1042,7 +1220,7 @@ async fn open_clip(
         UpstreamTool::GetAudioResult,
         &json!({"task_id": at.id}),
         Instant::now() + LOOKUP_TIMEOUT,
-        false,
+        Purpose::Result,
     )
     .await;
     let Answer::Reply(ToolReply {
@@ -1070,7 +1248,10 @@ async fn open_clip(
         .await
         .ok()?
         .ok()?;
-    let len = resp.content_length().or(wav.size).or(size)?;
+    let Some(len) = resp.content_length().or(wav.size).or(size) else {
+        tracing::warn!("sound file has no known length; refused");
+        return None;
+    };
     if resp.status() != reqwest::StatusCode::OK || len == 0 || len > MAX_FILE_BYTES {
         tracing::warn!(
             status = resp.status().as_u16(),

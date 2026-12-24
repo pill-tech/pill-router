@@ -45,6 +45,8 @@ pub(super) enum Call {
 pub(super) struct Render {
     pub tool: UpstreamTool,
     pub seconds: f64,
+    /// The voice of a speech render, still to be found on the stock list.
+    pub voice_id: Option<String>,
     pub arguments: Value,
 }
 
@@ -153,6 +155,7 @@ pub(super) fn parse(name: &str, arguments: Value) -> Result<Call, String> {
             Ok(Call::Render(Render {
                 tool: UpstreamTool::GenerateAudio,
                 seconds: a.seconds,
+                voice_id: None,
                 arguments: write(&a)?,
             }))
         }
@@ -167,6 +170,7 @@ pub(super) fn parse(name: &str, arguments: Value) -> Result<Call, String> {
                 tool: UpstreamTool::ExtendAudio,
                 seconds: a.seconds,
                 arguments: write(&a)?,
+                voice_id: Some(a.voice_id),
             }))
         }
         "get_audio_result" => {

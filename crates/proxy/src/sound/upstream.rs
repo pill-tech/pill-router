@@ -55,6 +55,10 @@ pub(super) enum Answer {
         status: u16,
         retry_after: Option<chrono::Duration>,
     },
+    /// The account has no Sound at all (404, or JSON-RPC unknown method).
+    Unsupported {
+        status: u16,
+    },
     /// Refused as malformed (another 4xx, a redirect or a JSON-RPC error).
     Rejected {
         status: u16,
@@ -133,6 +137,7 @@ pub(super) async fn call(
         408 | 409 | 425 => Answer::Unclear {
             status: Some(status),
         },
+        404 => Answer::Unsupported { status },
         300..=499 => Answer::Rejected { status },
         _ => Answer::Unclear {
             status: Some(status),
@@ -197,9 +202,10 @@ fn is_our_answer(m: &Value) -> bool {
 
 fn read_answer(m: &Value, status: u16) -> Answer {
     if let Some(e) = m.get("error") {
-        // Parse error, invalid request, unknown method, invalid params: the
+        // Unknown method, parse error, invalid request, invalid params: the
         // tool never ran. Any other code leaves that open.
         return match e.get("code").and_then(Value::as_i64) {
+            Some(-32601) => Answer::Unsupported { status },
             Some(-32700 | -32602..=-32600) => Answer::Rejected { status },
             _ => Answer::Unclear {
                 status: Some(status),
@@ -307,9 +313,7 @@ fn read_wav(b: &Value) -> Option<Wav> {
     if b["type"] != "resource_link" {
         return None;
     }
-    let wav = b["mimeType"]
-        .as_str()
-        .is_some_and(|m| m.to_ascii_lowercase().starts_with("audio/"))
+    let wav = b["mimeType"].as_str().is_some_and(is_wav_type)
         || b["name"]
             .as_str()
             .is_some_and(|n| n.to_ascii_lowercase().ends_with(".wav"));
@@ -321,8 +325,16 @@ fn read_wav(b: &Value) -> Option<Wav> {
     })
 }
 
-/// The router's own code for a tool error. The narrower `error.code` wins;
-/// the two refusals never seen live are also looked for in the text.
+fn is_wav_type(mime: &str) -> bool {
+    let base = mime.split(';').next().unwrap_or_default().trim();
+    ["audio/wav", "audio/x-wav", "audio/wave", "audio/vnd.wave"]
+        .iter()
+        .any(|w| base.eq_ignore_ascii_case(w))
+}
+
+/// The router's own code for a tool error. The narrower `error.code` wins.
+/// The two refusals never seen live are looked for in the text of a reply
+/// that has no code at all.
 fn error_code(structured: &Value, texts: &[&str]) -> ErrorCode {
     let narrow = structured["error"]["code"].as_str().unwrap_or_default();
     let broad = structured["error_code"].as_str().unwrap_or_default();
@@ -342,6 +354,9 @@ fn error_code(structured: &Value, texts: &[&str]) -> ErrorCode {
             "not_found" => return ErrorCode::NotFound,
             _ => {}
         }
+    }
+    if !(narrow.is_empty() && broad.is_empty()) {
+        return ErrorCode::UnknownOutcome;
     }
     let said = |token: &str| texts.iter().any(|t| t.to_ascii_lowercase().contains(token));
     if said("moderation_blocked") {
@@ -390,6 +405,12 @@ mod tests {
             (Value::Null, "failed: moderation_blocked", Blocked),
             (Value::Null, "resource_exhausted, wait", Limited),
             (json!({"error_code": "UNKNOWN"}), "boom", UnknownOutcome),
+            // With a code, words in the text decide nothing.
+            (
+                json!({"error_code": "UNKNOWN"}),
+                "not moderation_blocked",
+                UnknownOutcome,
+            ),
             (Value::Null, "", UnknownOutcome),
         ] {
             assert!(
@@ -414,6 +435,22 @@ mod tests {
         assert_eq!(read(&["Task ID: ag_x-1"]).as_deref(), Some("ag_x-1"));
         for bad in ["Task ID: other_1", "Task ID:", "Task ID: ag_a b", "none é"] {
             assert_eq!(read(&[bad]), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn only_a_wav_link_is_the_clip() {
+        let link = |mime: &str, name: &str| {
+            read_wav(&json!({"type": "resource_link", "mimeType": mime, "name": name})).is_some()
+        };
+        assert!(link("audio/wav", "x") && link("Audio/X-WAV; rate=48000", "x"));
+        assert!(link("application/octet-stream", "clip.WAV"));
+        for (mime, name) in [
+            ("audio/mpeg", "clip.mp3"),
+            ("audio/wavpack", "clip.wv"),
+            ("application/octet-stream", "state.dat"),
+        ] {
+            assert!(!link(mime, name), "{mime} {name}");
         }
     }
 
