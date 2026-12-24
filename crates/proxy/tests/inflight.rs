@@ -308,6 +308,38 @@ async fn the_drain_waits_for_the_last_request() {
     assert!(drained.await.unwrap());
 }
 
+/// Only what started inside the window is owed time: not a request older
+/// than the drain, nor one that came past its limit.
+#[tokio::test]
+async fn only_requests_that_started_in_the_window_are_owed_time() {
+    let h = Harness::new("");
+    let now = || {
+        // Apart from the starts on either side.
+        std::thread::sleep(Duration::from_millis(2));
+        let at = Instant::now();
+        std::thread::sleep(Duration::from_millis(2));
+        at
+    };
+    let _older = enter(&h, "m");
+    let from = now();
+    let first = enter(&h, "m");
+    let between = now();
+    let second = enter(&h, "m");
+    let to = now();
+    let _after = enter(&h, "m");
+    let owed = || h.state.inflight.started_between(from, to);
+    let late = owed().unwrap();
+    assert_eq!(late.requests, 2);
+    assert!(late.newest > between && late.newest < to);
+    drop(second);
+    let late = owed().unwrap();
+    assert_eq!(late.requests, 1);
+    assert!(late.newest > from && late.newest < between);
+    drop(first);
+    assert_eq!(owed(), None);
+    assert_eq!(h.state.inflight.count(), 2);
+}
+
 /// The one connection in use elsewhere past the budget: the rows are given
 /// up, on time and with a warning.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

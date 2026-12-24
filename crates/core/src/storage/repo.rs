@@ -13,6 +13,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 
 use super::Database;
+use super::exit::ExitWrite;
 use crate::caller::ClientFamily;
 use crate::catalog::{DiscoveredModel, DiscoveredOrigin, DiscoveredSourceKind};
 use crate::error::{CoreError, CoreResult};
@@ -388,7 +389,7 @@ type BucketRow = (
     Option<String>,
 );
 
-fn insert_error(c: &rusqlite::Connection, e: &ErrorEvent) -> rusqlite::Result<()> {
+pub(super) fn insert_error(c: &rusqlite::Connection, e: &ErrorEvent) -> rusqlite::Result<()> {
     c.execute(
         "INSERT INTO error_events(ts, provenance, model, target, status, kind, message, client, session_source) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
         params![
@@ -413,6 +414,87 @@ fn write_errors(c: &mut rusqlite::Connection, events: &[ErrorEvent]) -> rusqlite
         insert_error(&tx, e)?;
     }
     tx.commit()
+}
+
+/// Add one request to its hour's rollup.
+pub(super) fn add_usage(c: &rusqlite::Connection, rec: &UsageRecord) -> rusqlite::Result<()> {
+    let hour = ts(rec.hour());
+    c.execute(
+        "INSERT INTO usage_rollups(hour, model, target, requests, input_tokens, output_tokens, reasoning_tokens,
+           cache_read_tokens, cache_write_tokens, api_equiv_usd, actual_api_usd, bucket_delta_pct)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)
+         ON CONFLICT(hour, model, target) DO UPDATE SET
+           requests=requests+excluded.requests,
+           input_tokens=input_tokens+excluded.input_tokens,
+           output_tokens=output_tokens+excluded.output_tokens,
+           reasoning_tokens=reasoning_tokens+excluded.reasoning_tokens,
+           cache_read_tokens=cache_read_tokens+excluded.cache_read_tokens,
+           cache_write_tokens=cache_write_tokens+excluded.cache_write_tokens,
+           api_equiv_usd=api_equiv_usd+excluded.api_equiv_usd,
+           actual_api_usd=actual_api_usd+excluded.actual_api_usd,
+           bucket_delta_pct=bucket_delta_pct+excluded.bucket_delta_pct",
+        params![
+            hour,
+            rec.model,
+            rec.target,
+            rec.requests as i64,
+            rec.input_tokens as i64,
+            rec.output_tokens as i64,
+            rec.reasoning_tokens as i64,
+            rec.cache_read_tokens as i64,
+            rec.cache_write_tokens as i64,
+            rec.api_equiv_usd,
+            rec.actual_api_usd,
+            rec.bucket_delta_pct
+        ],
+    )?;
+    Ok(())
+}
+
+/// Add spend to a key's monthly counter.
+pub(super) fn add_spend(
+    c: &rusqlite::Connection,
+    key_id: &str,
+    usd: f64,
+    now: DateTime<Utc>,
+) -> rusqlite::Result<()> {
+    c.execute(
+        "UPDATE api_keys SET
+           spent_usd = CASE WHEN spent_month=?2 THEN spent_usd + ?3 ELSE ?3 END,
+           spent_month = ?2
+         WHERE id=?1",
+        params![key_id, month_key(now), usd],
+    )?;
+    Ok(())
+}
+
+fn apply_affinity(c: &rusqlite::Connection, changes: &[AffinityChange]) -> rusqlite::Result<()> {
+    for ch in changes {
+        match ch {
+            AffinityChange::Upsert {
+                model,
+                session_hash,
+                target,
+                last_used,
+            } => {
+                c.execute(
+                    "INSERT INTO session_affinity(model, session_hash, target, last_used_at) VALUES (?1,?2,?3,?4)
+                     ON CONFLICT(model, session_hash) DO UPDATE SET target=excluded.target, last_used_at=excluded.last_used_at",
+                    params![model, session_hash, target, ts_sortable(*last_used)],
+                )?;
+            }
+            AffinityChange::Remove {
+                model,
+                session_hash,
+            } => {
+                c.execute(
+                    "DELETE FROM session_affinity WHERE model=?1 AND session_hash=?2",
+                    params![model, session_hash],
+                )?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn escape_like(s: &str) -> String {
@@ -1074,39 +1156,10 @@ impl Database {
     // ------------------------------------------------------------ usage rollups
 
     pub fn record_usage(&self, rec: &UsageRecord) -> CoreResult<()> {
-        let hour = ts(rec.hour());
-        self.with(|c| {
-            c.execute(
-                "INSERT INTO usage_rollups(hour, model, target, requests, input_tokens, output_tokens, reasoning_tokens,
-                   cache_read_tokens, cache_write_tokens, api_equiv_usd, actual_api_usd, bucket_delta_pct)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)
-                 ON CONFLICT(hour, model, target) DO UPDATE SET
-                   requests=requests+excluded.requests,
-                   input_tokens=input_tokens+excluded.input_tokens,
-                   output_tokens=output_tokens+excluded.output_tokens,
-                   reasoning_tokens=reasoning_tokens+excluded.reasoning_tokens,
-                   cache_read_tokens=cache_read_tokens+excluded.cache_read_tokens,
-                   cache_write_tokens=cache_write_tokens+excluded.cache_write_tokens,
-                   api_equiv_usd=api_equiv_usd+excluded.api_equiv_usd,
-                   actual_api_usd=actual_api_usd+excluded.actual_api_usd,
-                   bucket_delta_pct=bucket_delta_pct+excluded.bucket_delta_pct",
-                params![
-                    hour,
-                    rec.model,
-                    rec.target,
-                    rec.requests as i64,
-                    rec.input_tokens as i64,
-                    rec.output_tokens as i64,
-                    rec.reasoning_tokens as i64,
-                    rec.cache_read_tokens as i64,
-                    rec.cache_write_tokens as i64,
-                    rec.api_equiv_usd,
-                    rec.actual_api_usd,
-                    rec.bucket_delta_pct
-                ],
-            )
-        })?;
-        Ok(())
+        if let Some(until) = self.exit_wait() {
+            return self.write_exiting(ExitWrite::Usage(rec.clone()), until);
+        }
+        self.with(|c| add_usage(c, rec))
     }
 
     pub fn usage_since(&self, since: DateTime<Utc>) -> CoreResult<Vec<UsageRollup>> {
@@ -1244,34 +1297,14 @@ impl Database {
         if changes.is_empty() {
             return Ok(());
         }
-        self.tx(|tx| {
-            for ch in changes {
-                match ch {
-                    AffinityChange::Upsert {
-                        model,
-                        session_hash,
-                        target,
-                        last_used,
-                    } => {
-                        tx.execute(
-                            "INSERT INTO session_affinity(model, session_hash, target, last_used_at) VALUES (?1,?2,?3,?4)
-                             ON CONFLICT(model, session_hash) DO UPDATE SET target=excluded.target, last_used_at=excluded.last_used_at",
-                            params![model, session_hash, target, ts_sortable(*last_used)],
-                        )?;
-                    }
-                    AffinityChange::Remove {
-                        model,
-                        session_hash,
-                    } => {
-                        tx.execute(
-                            "DELETE FROM session_affinity WHERE model=?1 AND session_hash=?2",
-                            params![model, session_hash],
-                        )?;
-                    }
-                }
-            }
-            Ok(())
-        })
+        match self.exit_wait() {
+            Some(until) => Ok(self.write_by(until, |c| {
+                let tx = c.transaction()?;
+                apply_affinity(&tx, changes)?;
+                tx.commit()
+            })?),
+            None => self.tx(|tx| apply_affinity(tx, changes)),
+        }
     }
 
     /// Bindings used at or after `since`.
@@ -1798,17 +1831,15 @@ impl Database {
 
     /// Add spend to a key's monthly counter (rolls over at month boundaries).
     pub fn add_api_key_spend(&self, id: &str, usd: f64, now: DateTime<Utc>) -> CoreResult<()> {
-        let month = month_key(now);
-        self.with(|c| {
-            c.execute(
-                "UPDATE api_keys SET
-                   spent_usd = CASE WHEN spent_month=?2 THEN spent_usd + ?3 ELSE ?3 END,
-                   spent_month = ?2
-                 WHERE id=?1",
-                params![id, month, usd],
-            )
-        })?;
-        Ok(())
+        if let Some(until) = self.exit_wait() {
+            let row = ExitWrite::Spend {
+                key_id: id.to_string(),
+                usd,
+                at: now,
+            };
+            return self.write_exiting(row, until);
+        }
+        self.with(|c| add_spend(c, id, usd, now))
     }
 
     // ------------------------------------------------------------ mcp tokens
@@ -2260,6 +2291,9 @@ impl Database {
     // ------------------------------------------------------------ error events
 
     pub fn record_error(&self, e: &ErrorEvent) -> CoreResult<()> {
+        if let Some(until) = self.exit_wait() {
+            return self.write_exiting(ExitWrite::Error(e.clone()), until);
+        }
         self.with(|c| insert_error(c, e))
     }
 
@@ -2271,17 +2305,7 @@ impl Database {
         events: &[ErrorEvent],
         until: std::time::Instant,
     ) -> CoreResult<()> {
-        let Some(mut c) = self.conn.try_lock_until(until) else {
-            return Err(rusqlite::Error::SqliteFailure(
-                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
-                Some("the connection stayed in use".into()),
-            )
-            .into());
-        };
-        c.busy_timeout(until.saturating_duration_since(std::time::Instant::now()))?;
-        let written = write_errors(&mut c, events);
-        c.busy_timeout(super::BUSY_TIMEOUT)?;
-        Ok(written?)
+        Ok(self.write_by(until, |c| write_errors(c, events))?)
     }
 
     pub fn recent_errors(&self, limit: usize) -> CoreResult<Vec<ErrorEvent>> {

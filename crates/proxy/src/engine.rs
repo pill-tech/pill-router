@@ -1918,8 +1918,9 @@ impl Drop for Tracker {
         }
         if let Some(k) = &self.caller_key
             && actual > 0.0
+            && let Err(e) = self.state.db.add_api_key_spend(k, actual, rec.ts)
         {
-            let _ = self.state.db.add_api_key_spend(k, actual, rec.ts);
+            tracing::warn!(error = %e, "failed to record an API key's spend");
         }
     }
 }

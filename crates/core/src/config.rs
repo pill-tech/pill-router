@@ -300,11 +300,13 @@ pub struct ServerConfig {
     /// `--hard` upgrade), and what is left of a hot swap's drain once a stop
     /// reaches the old process. Read at start.
     pub drain_timeout_secs: u64,
-    /// Max seconds the old process drains its in-flight requests after a hot
+    /// Max seconds each request gets to finish on the old process after a hot
     /// swap (`pill-router upgrade`) handed the socket over (default 120,
-    /// 1..=3600). Read when the swap commits, so a reload applies to the next
-    /// swap. A stop during the drain cuts what is left to
-    /// `drain_timeout_secs`.
+    /// 1..=3600): counted from the handover, or from its own start for a
+    /// request a kept-alive connection still brings during the drain. So the
+    /// old process can stay for up to twice as long. Read when the swap
+    /// commits, so a reload applies to the next swap. A stop during the drain
+    /// cuts what is left to `drain_timeout_secs`.
     pub swap_drain_timeout_secs: u64,
     /// Extra `Host` values (host or host:port) accepted besides loopback and
     /// the `public_url` host. Guards against DNS rebinding.

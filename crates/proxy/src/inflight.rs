@@ -158,6 +158,15 @@ impl Drop for RequestGuard {
     }
 }
 
+/// The requests a drain owes time past its limit (see
+/// [`InFlight::started_between`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StartedLate {
+    pub requests: usize,
+    /// When the last of them started.
+    pub newest: Instant,
+}
+
 impl InFlight {
     /// A request on `route` starts. `client_product` is the client's product
     /// token (see `handlers::client_product`); it and the hash of `session`
@@ -209,6 +218,20 @@ impl InFlight {
             .values()
             .cloned()
             .collect()
+    }
+
+    /// The requests running now that started after `from` and before `to`;
+    /// `None` when there are none.
+    pub fn started_between(&self, from: Instant, to: Instant) -> Option<StartedLate> {
+        let running = self.inner.running.lock();
+        let started = running.entries.values().map(|r| r.0.started);
+        let late = started.filter(|at| *at > from && *at < to);
+        let (mut requests, mut newest) = (0, None);
+        for at in late {
+            requests += 1;
+            newest = newest.max(Some(at));
+        }
+        newest.map(|newest| StartedLate { requests, newest })
     }
 
     /// Wait until no request is in flight or `timeout` elapses. Returns `true` when drained.
