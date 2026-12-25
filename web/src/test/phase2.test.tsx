@@ -39,7 +39,7 @@ import { skipReason } from "../lib/format"
 import { invalidate } from "../lib/resource"
 import { Forecast, coveredDelta, coveredHeadline, firstShort, forecastPath, paidDelta, previewHeadline, span, whatIfActive } from "../views/Forecast"
 import { Overview } from "../views/Overview"
-import { openGroups, openWallGroups, showList, stubFetchWithDemo, type Call } from "./fetch-demo"
+import { openGroups, openWallGroups, showList, stubFetchWithDemo, undoAtEnd, type Call } from "./fetch-demo"
 
 const toastMock = vi.hoisted(() => Object.assign(vi.fn(), { error: vi.fn(), warning: vi.fn(), info: vi.fn(), success: vi.fn() }))
 vi.mock("@ui-sdk/react/toast", async (orig) => ({ ...(await orig<object>()), toast: toastMock }))
@@ -327,7 +327,11 @@ describe("routing priority and resting", () => {
     expect(cap("cc-max-2").route_rank).toBe(0)
   })
 
+  // Later tests see the seed, also when one of these stops halfway.
+  const restorePriority = () => undoAtEnd(() => demoFetch("PATCH", "/api/accounts/cc-max-1", { routing_priority: "normal" }))
+
   test("the drawer sets the priority, says how it applies, and the row follows", async () => {
+    restorePriority()
     const user = userEvent.setup()
     render(<Overview />)
     // The row changes state in place: on the flat List it stays on screen when it moves to Resting.
@@ -354,7 +358,6 @@ describe("routing priority and resting", () => {
     // The change lands in the activity log.
     const ev = await demoFetch<ActivityEventsPage>("GET", "/api/events?limit=1&kind=account_control")
     expect(ev.events[0]).toMatchObject({ account_id: "cc-max-1", summary: "Claude Max #1 is resting and takes no requests" })
-    // Back to normal, so later tests see the seed.
     await user.click(within(group).getByRole("button", { name: "Normal" }))
     await waitFor(() => expect(toastMock).toHaveBeenCalledWith("Claude Max #1 is back to normal", undefined))
     expect(priorityToast("X", "use_first")).toBe("X is used first")
@@ -362,6 +365,7 @@ describe("routing priority and resting", () => {
   })
 
   test("arrow keys never change the priority: nothing is sent until a click, Space or Enter", async () => {
+    restorePriority()
     const user = userEvent.setup()
     render(<Overview />)
     await openWallGroups()
@@ -383,7 +387,6 @@ describe("routing priority and resting", () => {
     await waitFor(() => expect(within(group).getByRole("button", { name: "Save for last" })).toHaveAttribute("aria-pressed", "true"))
     await user.click(within(group).getByRole("button", { name: "Save for last" }))
     expect(patches()).toHaveLength(1)
-    // Back to normal, so later tests see the seed.
     await user.click(within(group).getByRole("button", { name: "Normal" }))
     await waitFor(() => expect(patches()).toHaveLength(2))
     await waitFor(() => expect(normal).toHaveAttribute("aria-pressed", "true"))

@@ -49,7 +49,7 @@ describe("Routes: an explicit route whose tier asks for a model no account offer
 
   test("warns on that tier only and keeps the route as it is", async () => {
     render(<Routes />)
-    const tiers = await screen.findByRole("list", { name: "Tiers for claude-opus-5-5" }, { timeout: 5000 })
+    const tiers = await screen.findByRole("list", { name: "Tiers for claude-opus-5-5" })
     const steps = within(tiers).getAllByRole("listitem")
     expect(steps).toHaveLength(route.tiers.length)
     const [first, second] = steps as [HTMLElement, HTMLElement]
@@ -68,7 +68,7 @@ describe("Routes: an explicit route whose tier asks for a model no account offer
     delete older.unlisted_harness_models
     stubFetchWithDemo({ "GET /api/models/claude-opus-5-5": older })
     render(<Routes />)
-    await screen.findByRole("list", { name: "Tiers for claude-opus-5-5" }, { timeout: 5000 })
+    await screen.findByRole("list", { name: "Tiers for claude-opus-5-5" })
     expect(screen.queryByRole("note")).toBeNull()
   })
 })

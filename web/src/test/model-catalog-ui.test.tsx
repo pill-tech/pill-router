@@ -6,7 +6,7 @@ import type { ApiProvider, CatalogRefreshSummary, ModelRoute, ModelsListResponse
 import { refreshCatalog } from "../lib/catalog"
 import { Accounts, ProviderRow, discoveryTitle } from "../views/Accounts"
 import { Routes } from "../views/Routes"
-import { reply, stubFetchWithDemo, type Call } from "./fetch-demo"
+import { reply, stubFetchWithDemo, undoAtEnd, type Call } from "./fetch-demo"
 
 const toastMock = vi.hoisted(() => Object.assign(vi.fn(), { error: vi.fn(), warning: vi.fn(), info: vi.fn(), success: vi.fn() }))
 vi.mock("@ui-sdk/react/toast", async (orig) => ({ ...(await orig<object>()), toast: toastMock }))
@@ -28,7 +28,7 @@ const without = <T extends object>(o: T, keys: string[]) => Object.fromEntries(O
 
 /** Route GETs (`/api/models/{model}`), not the list or the refresh. */
 const routeGets = () => calls.filter((c) => c.method === "GET" && /^\/api\/models\/(?!refresh$)/.test(c.url))
-const tiersOf = (model: string) => screen.findByRole("list", { name: `Tiers for ${model}` }, { timeout: 5000 })
+const tiersOf = (model: string) => screen.findByRole("list", { name: `Tiers for ${model}` })
 
 const summary = (over: Partial<CatalogRefreshSummary> = {}): CatalogRefreshSummary => ({
   enabled: true,
@@ -67,7 +67,7 @@ describe("route fetching", () => {
     )
     const user = userEvent.setup()
     render(<Routes />)
-    await screen.findByRole("radiogroup", { name: "Route source" }, { timeout: 5000 })
+    await screen.findByRole("radiogroup", { name: "Route source" })
     await user.click(screen.getByRole("radio", { name: "Discovered" }))
     await tiersOf("gpt-6.3-astra")
     await act(async () => gate.release?.())
@@ -82,7 +82,7 @@ describe("source filter", () => {
     calls = stubFetchWithDemo()
     const user = userEvent.setup()
     render(<Routes />)
-    const filter = await screen.findByRole("radiogroup", { name: "Route source" }, { timeout: 5000 })
+    const filter = await screen.findByRole("radiogroup", { name: "Route source" })
     expect(within(filter).getAllByRole("radio").map((r) => r.textContent)).toEqual(["All", "Custom", "Discovered"])
     await tiersOf("claude-opus-5-5")
     await user.click(within(filter).getByRole("radio", { name: "Discovered" }))
@@ -107,6 +107,7 @@ describe("source filter", () => {
 
 describe("discovered routes", () => {
   test("show where they came from, pin with their tiers, and never offer Delete", async () => {
+    undoAtEnd(() => demoFetch("DELETE", "/api/models/gpt-6.3-astra"))
     calls = stubFetchWithDemo()
     window.history.replaceState(null, "", "/routes?model=gpt-6.3-astra")
     const user = userEvent.setup()
@@ -131,7 +132,7 @@ describe("discovered routes", () => {
     await waitFor(() => expect(toastMock).toHaveBeenCalledWith("Route pinned", undefined))
 
     // Pinned: an explicit route now, so it can be edited and deleted.
-    const edit = await screen.findByRole("button", { name: "Edit" }, { timeout: 5000 })
+    const edit = await screen.findByRole("button", { name: "Edit" })
     expect((await demoFetch<ModelRoute>("GET", "/api/models/gpt-6.3-astra")).source).toEqual({ kind: "explicit" })
     await user.click(edit)
     await user.click(screen.getByRole("button", { name: "Delete route" }))
@@ -145,10 +146,11 @@ describe("discovered routes", () => {
   })
 
   test("pinning under the Discovered filter keeps the pinned model in view", async () => {
+    undoAtEnd(() => demoFetch("DELETE", "/api/models/gpt-6.3-astra"))
     calls = stubFetchWithDemo()
     const user = userEvent.setup()
     render(<Routes />)
-    const filter = await screen.findByRole("radiogroup", { name: "Route source" }, { timeout: 5000 })
+    const filter = await screen.findByRole("radiogroup", { name: "Route source" })
     await user.click(within(filter).getByRole("radio", { name: "Discovered" }))
     // No ?model=: the filter shows the first discovered model by fallback.
     await tiersOf("gpt-6.3-astra")
@@ -158,18 +160,18 @@ describe("discovered routes", () => {
     expect((screen.getByLabelText("Default effort") as HTMLInputElement).value).toBe("")
     await user.click(screen.getByRole("button", { name: "Save" }))
     await waitFor(() => expect(toastMock).toHaveBeenCalledWith("Route pinned", undefined))
-    await screen.findByRole("button", { name: "Edit" }, { timeout: 5000 })
+    await screen.findByRole("button", { name: "Edit" })
     expect(screen.getByRole("list", { name: "Tiers for gpt-6.3-astra" })).toBeInTheDocument()
     expect(within(filter).getByRole("radio", { name: "All" })).toBeChecked()
     expect(window.location.search).toBe("?model=gpt-6.3-astra")
-    await demoFetch("DELETE", "/api/models/gpt-6.3-astra")
   })
 
   test("creating a route under the Discovered filter shows the new route", async () => {
+    undoAtEnd(() => demoFetch("DELETE", "/api/models/kimi-k3"))
     calls = stubFetchWithDemo()
     const user = userEvent.setup()
     render(<Routes />)
-    const filter = await screen.findByRole("radiogroup", { name: "Route source" }, { timeout: 5000 })
+    const filter = await screen.findByRole("radiogroup", { name: "Route source" })
     await user.click(within(filter).getByRole("radio", { name: "Discovered" }))
     await tiersOf("gpt-6.3-astra")
     await user.click(screen.getByRole("button", { name: "New route" }))
@@ -180,7 +182,6 @@ describe("discovered routes", () => {
     await tiersOf("kimi-k3")
     expect(within(filter).getByRole("radio", { name: "All" })).toBeChecked()
     expect(window.location.search).toBe("?model=kimi-k3")
-    await demoFetch("DELETE", "/api/models/kimi-k3")
   })
 
   test("a listed model that now resolves by wildcard can be pinned, not deleted", async () => {
@@ -202,7 +203,7 @@ describe("discovered routes", () => {
     calls = stubFetchWithDemo({ "GET /api/models/claude-opus-5-5": reply(404, { error: { type: "not_found", message: "model not found" } }) })
     const user = userEvent.setup()
     render(<Routes />)
-    const alert = await screen.findByText(/Couldn't load this route/, undefined, { timeout: 5000 })
+    const alert = await screen.findByText(/Couldn't load this route/)
     const lists = () => calls.filter((c) => c.method === "GET" && c.url === "/api/models").length
     const before = lists()
     await user.click(within(alert.closest(".err") as HTMLElement).getByRole("button", { name: "Retry" }))
@@ -243,6 +244,7 @@ describe("discovered routes", () => {
   })
 
   test("New route refuses an alias a client can already call, naming it", async () => {
+    undoAtEnd(() => demoFetch("DELETE", "/api/models/kimi-k3"))
     calls = stubFetchWithDemo()
     const user = userEvent.setup()
     render(<Routes />)
@@ -263,12 +265,18 @@ describe("discovered routes", () => {
     await waitFor(() => expect(toastMock).toHaveBeenCalledWith("Route created", undefined))
     const put = calls.find((c) => c.method === "PUT")!
     expect(put.url).toBe("/api/models/kimi-k3")
-    await demoFetch("DELETE", "/api/models/kimi-k3")
   })
 })
 
 describe("efforts", () => {
+  const restoreEfforts = () =>
+    undoAtEnd(async () => {
+      const { tiers, aliases } = await demoFetch<ModelRoute>("GET", "/api/models/gpt-6-astra")
+      await demoFetch("PUT", "/api/models/gpt-6-astra", { tiers, aliases, efforts: ["low", "medium", "high"], default_effort: "medium" })
+    })
+
   test("only edited effort keys are sent; an emptied field clears", async () => {
+    restoreEfforts()
     calls = stubFetchWithDemo()
     window.history.replaceState(null, "", "/routes?model=gpt-6-astra")
     const user = userEvent.setup()
@@ -299,12 +307,10 @@ describe("efforts", () => {
     const second = calls.filter((c) => c.method === "PUT")[1]!.body as Record<string, unknown>
     expect(second.efforts).toEqual([])
     expect(second.default_effort).toBeNull()
-
-    // Put the demo back for the rest of the file.
-    await demoFetch("PUT", "/api/models/gpt-6-astra", { tiers: second.tiers, aliases: [], efforts: ["low", "medium", "high"], default_effort: "medium" })
   })
 
   test("the demo keeps left-out efforts like the router, and clears on null", async () => {
+    restoreEfforts()
     const r = await demoFetch<ModelRoute>("GET", "/api/models/gpt-6-astra")
     const kept = await demoFetch<ModelRoute>("PUT", "/api/models/gpt-6-astra", { tiers: r.tiers, aliases: r.aliases })
     expect(kept.efforts).toEqual(["low", "medium", "high"])
@@ -314,7 +320,6 @@ describe("efforts", () => {
     const cleared = await demoFetch<ModelRoute>("PUT", "/api/models/gpt-6-astra", { tiers: r.tiers, aliases: r.aliases, efforts: null })
     expect(cleared.efforts).toEqual([])
     await expect(demoFetch("PUT", "/api/models/gpt-6-astra", { tiers: r.tiers, efforts: ["low"], default_effort: "max" })).rejects.toMatchObject({ status: 400 })
-    await demoFetch("PUT", "/api/models/gpt-6-astra", { tiers: r.tiers, aliases: r.aliases, efforts: ["low", "medium", "high"], default_effort: "medium" })
     // A discovered-only model has nothing in the config to delete.
     await expect(demoFetch("DELETE", "/api/models/deepseek-v4")).rejects.toMatchObject({ status: 404 })
   })
@@ -405,7 +410,7 @@ describe("Wildcard fallbacks", () => {
   test("lists each rule with its target and kind, under the catalog status", async () => {
     calls = stubFetchWithDemo()
     render(<Routes />)
-    const h = await screen.findByRole("heading", { name: "Wildcard fallbacks" }, { timeout: 5000 })
+    const h = await screen.findByRole("heading", { name: "Wildcard fallbacks" })
     expect(h.parentElement?.textContent).toMatch(/Auto-discovery on · Refreshed /)
     const rows = within(screen.getByRole("list", { name: "Wildcard fallbacks" })).getAllByRole("listitem")
     const gpt = rows.find((r) => r.textContent?.startsWith("gpt-*"))!
@@ -421,7 +426,7 @@ describe("Wildcard fallbacks", () => {
     const list = await demoFetch<ModelsListResponse>("GET", "/api/models")
     stubFetchWithDemo({ "GET /api/models": { ...list, wildcards: [], catalog: { ...list.catalog!, enabled: false } } })
     render(<Routes />)
-    const h = await screen.findByRole("heading", { name: "Wildcard fallbacks" }, { timeout: 5000 })
+    const h = await screen.findByRole("heading", { name: "Wildcard fallbacks" })
     expect(h.parentElement?.textContent).toContain("Auto-discovery off")
     expect(screen.getByText("Wildcard fallbacks are off")).toBeInTheDocument()
   })
@@ -468,11 +473,12 @@ describe("API provider discovery", () => {
   })
 
   test("a new API can opt in with patterns and a models path", async () => {
+    undoAtEnd(() => demoFetch("DELETE", "/api/providers/together"))
     calls = stubFetchWithDemo()
     const user = userEvent.setup()
     window.history.replaceState(null, "", "/accounts")
     render(<Accounts />)
-    await screen.findByText("Anthropic API", undefined, { timeout: 5000 })
+    await screen.findByText("Anthropic API")
     await user.click(screen.getByRole("button", { name: "Add API" }))
     const dlg = await screen.findByRole("dialog")
     const sw = within(dlg).getByRole("switch", { name: "Discover models automatically" })
@@ -493,15 +499,19 @@ describe("API provider discovery", () => {
     expect(body.discovery).toEqual({ enabled: true, include: ["qwen-*", "kimi-*"], exclude: ["*-preview"], models_path: "/models" })
     const saved = (await demoFetch<{ providers: ApiProvider[] }>("GET", "/api/providers")).providers.find((p) => p.id === "together")!
     expect(saved.discovery).toEqual({ enabled: true, include: ["qwen-*", "kimi-*"], exclude: ["*-preview"], models_path: "/models" })
-    await demoFetch("DELETE", "/api/providers/together")
   })
 
   test("editing shows saved settings, and turning discovery off is saved and drops its models", async () => {
+    const restore = async () => {
+      const or = (await demoFetch<{ providers: ApiProvider[] }>("GET", "/api/providers")).providers.find((p) => p.id === "openrouter")!
+      await demoFetch("PUT", "/api/providers/openrouter", { ...or, discovery: { enabled: true, include: ["deepseek-*", "qwen-*"] } })
+    }
+    undoAtEnd(restore)
     calls = stubFetchWithDemo()
     const user = userEvent.setup()
     window.history.replaceState(null, "", "/accounts")
     render(<Accounts />)
-    await screen.findByText("OpenRouter", undefined, { timeout: 5000 })
+    await screen.findByText("OpenRouter")
     expect(screen.getByRole("button", { name: "Refresh models for OpenRouter" })).toBeInTheDocument()
     await user.click(screen.getByRole("button", { name: "Edit OpenRouter" }))
     const dlg = await screen.findByRole("dialog")
@@ -518,9 +528,8 @@ describe("API provider discovery", () => {
     const list = await demoFetch<ModelsListResponse>("GET", "/api/models")
     expect(list.models.some((m) => m.model === "deepseek-v4")).toBe(false)
     await expect(demoFetch("POST", "/api/models/refresh", { source_kind: "api_provider", source_id: "openrouter" })).rejects.toMatchObject({ status: 400 })
-    // Put the demo back so the tests stay order-independent.
-    const or = (await demoFetch<{ providers: ApiProvider[] }>("GET", "/api/providers")).providers.find((p) => p.id === "openrouter")!
-    await demoFetch("PUT", "/api/providers/openrouter", { ...or, discovery: { enabled: true, include: ["deepseek-*", "qwen-*"] } })
+    // Turning it back on brings them back.
+    await restore()
     expect((await demoFetch<ModelsListResponse>("GET", "/api/models")).models.some((m) => m.model === "deepseek-v4")).toBe(true)
   })
 })

@@ -1,3 +1,4 @@
+import { waitFor } from "@testing-library/react"
 import { describe, expect, test, vi } from "vitest"
 import { isBypassed, strategyFor } from "../sw/strategy"
 import { registerWorker, type FetchLikeEvent, type WaitEvent, type WorkerConfig, type WorkerScope } from "../sw/worker"
@@ -155,7 +156,7 @@ describe("service worker", () => {
     const h = harness(async () => new Response("fresh", { headers: { "content-type": "text/html; charset=utf-8" } }))
     const respond = h.fetchEvent("/resets", { mode: "navigate" })
     expect(await ((await respond.mock.calls[0]![0]) as Response).text()).toBe("fresh")
-    await vi.waitFor(async () => expect(await (await h.scope.caches.open("pill-router-shell-v2")).match(at("/"))).toBeDefined())
+    await waitFor(async () => expect(await (await h.scope.caches.open("pill-router-shell-v2")).match(at("/"))).toBeDefined())
   })
 
   test("hashed assets come from cache before the network", async () => {

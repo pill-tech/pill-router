@@ -1,6 +1,6 @@
 import { act, render, screen, waitFor, within } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
-import { afterEach, beforeEach, describe, expect, test, vi } from "vitest"
+import { afterEach, beforeEach, describe, expect, onTestFinished, test, vi } from "vitest"
 import { App } from "../App"
 import { demoFetch } from "../api/demo"
 import type { Account, AccountCapacity, AccountGrant, DetailedForecast, ModelGroupCapacity, OverviewResponse, QuotaBucket, Recommendation, ResetsResponse, Runway } from "../api/types"
@@ -364,6 +364,9 @@ describe("AC-2: Direction C and clean copy", () => {
 
 describe("AC-3: rows, Wall mode and the account drawer", () => {
   test("flat rows show scoped divergence only where a model group is spent", async () => {
+    // The demo dates its data once, as this file loads. Hold the clock there, or "40m ago" turns 41 after 18 s.
+    vi.useFakeTimers({ toFake: ["Date"], now: NOW })
+    onTestFinished(() => void vi.useRealTimers())
     render(<Overview />)
     const claude = await screen.findByRole("region", { name: "Claude Code" })
     await showList("Claude Code")

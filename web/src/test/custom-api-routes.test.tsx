@@ -7,7 +7,7 @@ import type { ApiProvider, ModelRoute, ProviderModel, ProviderModelsResponse } f
 import { failureWords, filterModels } from "../lib/providerModels"
 import { ProviderRow } from "../views/Accounts"
 import { Routes, upstreamBody, upstreamOf } from "../views/Routes"
-import { stubFetchWithDemo, type Call } from "./fetch-demo"
+import { stubFetchWithDemo, undoAtEnd, type Call } from "./fetch-demo"
 
 const toastMock = vi.hoisted(() => Object.assign(vi.fn(), { error: vi.fn(), warning: vi.fn(), info: vi.fn(), success: vi.fn() }))
 vi.mock("@ui-sdk/react/toast", async (orig) => ({ ...(await orig<object>()), toast: toastMock }))
@@ -31,7 +31,7 @@ const puts = () => calls.filter((c) => c.method === "PUT" && c.url.startsWith("/
 async function openFromAccounts(provider: string | null = "openrouter") {
   window.history.replaceState(null, "", provider ? `/routes?new=1&provider=${provider}` : "/routes?new=1")
   render(<Routes />)
-  return screen.findByRole("dialog", undefined, { timeout: 5000 })
+  return screen.findByRole("dialog")
 }
 
 describe("model search", () => {
@@ -102,6 +102,7 @@ describe("demo model lists", () => {
   })
 
   test("upstream models land with the route; an unknown API or an empty tier changes nothing", async () => {
+    undoAtEnd(() => demoFetch("DELETE", "/api/models/demo-flash"))
     const tiers = [{ name: null, strategy: "strict_priority", target: { kind: "api_provider_pool", providers: ["openrouter"] } }]
     await expect(demoFetch("PUT", "/api/models/demo-ghost", { tiers, provider_upstream_models: { openrouter: "x/y", ghost: "x/y" } })).rejects.toBeInstanceOf(ApiError)
     expect((await providersNow()).find((p) => p.id === "openrouter")!.model_aliases["demo-ghost"]).toBeUndefined()
@@ -118,7 +119,6 @@ describe("demo model lists", () => {
     expect((await providersNow()).find((p) => p.id === "openrouter")!.model_aliases["demo-flash"]).toBe(FLASH)
     await demoFetch("PUT", "/api/models/demo-flash", { tiers, provider_upstream_models: { openrouter: "demo-flash" } })
     expect((await providersNow()).find((p) => p.id === "openrouter")!.model_aliases["demo-flash"]).toBeUndefined()
-    await demoFetch("DELETE", "/api/models/demo-flash")
   })
 })
 
@@ -139,6 +139,11 @@ describe("Accounts: Add models", () => {
 
 describe("New route with custom APIs", () => {
   test("a typed short name maps to a different upstream model at the linked API", async () => {
+    undoAtEnd(() => demoFetch("DELETE", "/api/models/deepseek-v4.1-flash"))
+    undoAtEnd(async () => {
+      const or = (await providersNow()).find((p) => p.id === "openrouter")!
+      await demoFetch("PUT", "/api/providers/openrouter", { ...or, model_aliases: { "claude-opus-5-5": "anthropic/claude-opus-5.5" } })
+    })
     calls = stubFetchWithDemo()
     const user = userEvent.setup()
     const dlg = await openFromAccounts()
@@ -158,11 +163,10 @@ describe("New route with custom APIs", () => {
       provider_upstream_models: { openrouter: FLASH },
     })
     expect((await providersNow()).find((p) => p.id === "openrouter")!.model_aliases["deepseek-v4.1-flash"]).toBe(FLASH)
-    await demoFetch("DELETE", "/api/models/deepseek-v4.1-flash")
-    await demoFetch("PUT", "/api/providers/openrouter", { ...(await providersNow()).find((p) => p.id === "openrouter")!, model_aliases: { "claude-opus-5-5": "anthropic/claude-opus-5.5" } })
   })
 
   test("Create waits for a custom API; a typed name without picking leaves upstream models alone", async () => {
+    undoAtEnd(() => demoFetch("DELETE", "/api/models/hand-typed-1"))
     calls = stubFetchWithDemo()
     const user = userEvent.setup()
     const dlg = await openFromAccounts()
@@ -183,7 +187,6 @@ describe("New route with custom APIs", () => {
       tiers: [{ name: null, strategy: "strict_priority", target: { kind: "api_provider_pool", providers: ["anthropic-api", "openrouter"] } }],
       aliases: [],
     })
-    await demoFetch("DELETE", "/api/models/hand-typed-1")
   })
 
   test("a single enabled API is picked for you; none at all points to Accounts", async () => {
@@ -211,7 +214,7 @@ describe("editing a route in place", () => {
     calls = stubFetchWithDemo()
     const user = userEvent.setup()
     render(<Routes />)
-    await screen.findByRole("list", { name: "Tiers for claude-opus-5-5" }, { timeout: 5000 })
+    await screen.findByRole("list", { name: "Tiers for claude-opus-5-5" })
     // Read-only rows show where a differing upstream name goes.
     await waitFor(() => expect([...document.querySelectorAll(".m-up")].map((e) => e.textContent)).toEqual([
       "→ asks for anthropic.claude-opus-5-5-v1",
@@ -244,7 +247,7 @@ describe("editing a route in place", () => {
     const user = userEvent.setup()
     window.history.replaceState(null, "", "/routes?model=claude-sonnet-5-5")
     render(<Routes />)
-    await screen.findByRole("list", { name: "Tiers for claude-sonnet-5-5" }, { timeout: 5000 })
+    await screen.findByRole("list", { name: "Tiers for claude-sonnet-5-5" })
     await user.click(screen.getByRole("button", { name: "Edit" }))
     const group = screen.getByRole("group", { name: "Members of tier 2" })
     await user.click(within(group).getByRole("button", { name: "Anthropic API" }))

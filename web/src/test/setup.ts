@@ -1,6 +1,32 @@
 import "@testing-library/jest-dom/vitest"
-import { afterEach } from "vitest"
-import { cleanup } from "@testing-library/react"
+import { AsyncLocalStorage } from "node:async_hooks"
+import { afterEach, aroundEach } from "vitest"
+import { cleanup, configure, getConfig } from "@testing-library/react"
+
+// Vitest fails a test that runs out of time but cannot stop it: its code goes on, and would type and click in the
+// page of the next test. So once a test has timed out, its next wait, click or key press throws instead.
+const testSignal = new AsyncLocalStorage<AbortSignal>()
+aroundEach((runTest, { signal }) => testSignal.run(signal, runTest))
+const stopIfTimedOut = () => {
+  if (testSignal.getStore()?.aborted) throw new Error("this test has already timed out")
+}
+const { asyncWrapper, eventWrapper } = getConfig()
+
+configure({
+  // How long `findBy…` and `waitFor` wait before they give up: the 1 s default, times 10 for a slow machine, plus room.
+  // Well under `testTimeout` in vite.config.ts, so a wait that never ends still says what it waited for.
+  asyncUtilTimeout: 15_000,
+  asyncWrapper: async (cb) => {
+    stopIfTimedOut()
+    const result = await asyncWrapper(cb)
+    stopIfTimedOut()
+    return result
+  },
+  eventWrapper: (cb) => {
+    stopIfTimedOut()
+    return eventWrapper(cb)
+  },
+})
 
 HTMLElement.prototype.showPopover = function () {}
 HTMLElement.prototype.hidePopover = function () {}

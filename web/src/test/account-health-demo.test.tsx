@@ -1,6 +1,6 @@
 import { act, render, screen, waitFor, within } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
-import { afterAll, describe, expect, test, vi } from "vitest"
+import { afterAll, describe, expect, onTestFinished, test, vi } from "vitest"
 import { DEMO_VALUES, isDemo } from "../api/client"
 import { HEALTH_QA, PROBE_CALLS, SLOW_PROBE, demoFetch } from "../api/demo"
 import { ApiError } from "../api/errors"
@@ -80,16 +80,22 @@ describe("the ?demo=health QA scenario", () => {
 
   test("while the slow test turn runs, the account reads as probing and a second one answers 409", async () => {
     SLOW_PROBE.ms = 1500
+    // On a fake clock, so the requests below always land inside the 1.5 s, however slow the machine.
+    vi.useFakeTimers({ toFake: ["setTimeout"] })
+    onTestFinished(() => void vi.useRealTimers())
+    /** Let one demo request (140 ms) answer. */
+    const answered = async <T,>(request: Promise<T>) => (await Promise.all([request, vi.advanceTimersByTimeAsync(140)]))[0]
     const first = demoFetch<ProbeResult>("POST", probePath(HEALTH_QA.slow), {})
-    const mid = await account(HEALTH_QA.slow)
+    const mid = await answered(account(HEALTH_QA.slow))
     expect(mid.account_health?.probing).toBe(true)
-    const ov = await demoFetch<OverviewResponse>("GET", "/api/overview")
+    const ov = await answered(demoFetch<OverviewResponse>("GET", "/api/overview"))
     expect(ov.accounts.find((x) => x.id === HEALTH_QA.slow)!.account_health?.probing).toBe(true)
-    await expect(demoFetch("POST", probePath(HEALTH_QA.slow), {})).rejects.toMatchObject({ status: 409, message: "A test turn on this account is already running" })
+    await expect(answered(demoFetch("POST", probePath(HEALTH_QA.slow), {}))).rejects.toMatchObject({ status: 409, message: "A test turn on this account is already running" })
+    await vi.advanceTimersByTimeAsync(SLOW_PROBE.ms)
     const done = await first
     expect(done).toMatchObject({ ok: true })
     expect(done.account_health).toMatchObject({ state: "healthy", probing: false })
-    expect((await account(HEALTH_QA.slow)).account_health?.probing).toBe(false)
+    expect((await answered(account(HEALTH_QA.slow))).account_health?.probing).toBe(false)
   })
 
   test("a test turn that never reaches the router shows the drawer's plain error", async () => {

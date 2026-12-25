@@ -4,7 +4,7 @@ import { createAgent } from "@ui-sdk/react/agent"
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest"
 import { demoFetch } from "../api/demo"
 import { Accounts } from "../views/Accounts"
-import { reply, stubFetchWithDemo, type Call } from "./fetch-demo"
+import { reply, stubFetchWithDemo, undoAtEnd, type Call } from "./fetch-demo"
 
 afterEach(() => {
   cleanup()
@@ -172,6 +172,7 @@ describe("Add stays off until the saved API list is in", () => {
   }
 
   test("while the list loads, Add is off with the reason; once it loads, Add is on", async () => {
+    undoAtEnd(() => demoFetch("DELETE", "/api/providers/fresh-api"))
     const calls = stubFetchWithDemo()
     const demo = globalThis.fetch
     let release!: () => void
@@ -193,7 +194,6 @@ describe("Add stays off until the saved API list is in", () => {
     await user.click(submit)
     await waitFor(() => expect(posts(calls)).toHaveLength(1))
     expect((posts(calls)[0]!.body as Record<string, unknown>).id).toBe("fresh-api")
-    await demoFetch("DELETE", "/api/providers/fresh-api")
   })
 
   test("after a failed load, Add is off with the reason, and an agent's press is refused", async () => {
@@ -213,6 +213,7 @@ describe("Add stays off until the saved API list is in", () => {
   })
 
   test("after a failed load, closing and reopening the dialog loads the list again, and Add turns on", async () => {
+    undoAtEnd(() => demoFetch("DELETE", "/api/providers/fresh-api"))
     const calls = stubFetchWithDemo()
     const demo = globalThis.fetch
     let failing = true
@@ -239,7 +240,6 @@ describe("Add stays off until the saved API list is in", () => {
     expect(within(dlg).queryByText(REASON)).toBeNull()
     await user.click(submit)
     await waitFor(() => expect(posts(calls)).toHaveLength(1))
-    await demoFetch("DELETE", "/api/providers/fresh-api")
   })
 
   test("Edit's Save is on with no reason shown", async () => {
