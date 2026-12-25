@@ -1,0 +1,10 @@
+# breaks: npm-scripts
+on: push
+permissions:
+  contents: read
+jobs:
+  job:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - run: npm ci --no-audit

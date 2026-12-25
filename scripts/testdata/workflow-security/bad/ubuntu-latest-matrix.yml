@@ -1,0 +1,13 @@
+# breaks: ubuntu-latest
+on: push
+permissions:
+  contents: read
+jobs:
+  job:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
+    strategy:
+      matrix:
+        os: [macos-15, ubuntu-latest]
+    steps:
+      - run: 'true'

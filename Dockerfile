@@ -8,7 +8,7 @@ ARG RUST_VERSION=1.100
 FROM node:22-bookworm-slim AS web-builder
 WORKDIR /src/web
 COPY web/package.json web/package-lock.json ./
-RUN npm ci --no-audit --no-fund
+RUN npm ci --ignore-scripts --no-audit --no-fund
 COPY web/ ./
 RUN npm run build && test -s dist/index.html
 

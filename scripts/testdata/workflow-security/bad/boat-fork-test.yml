@@ -1,0 +1,12 @@
+# breaks: boat-runner
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  job:
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-24.04' || 'boat' }}
+    timeout-minutes: 5
+    steps:
+      - run: 'true'

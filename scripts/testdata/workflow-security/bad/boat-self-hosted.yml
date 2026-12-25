@@ -1,0 +1,10 @@
+# breaks: boat-runner
+on: pull_request
+permissions:
+  contents: read
+jobs:
+  job:
+    runs-on: [self-hosted, linux]
+    timeout-minutes: 5
+    steps:
+      - run: 'true'

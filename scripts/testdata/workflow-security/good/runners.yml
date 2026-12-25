@@ -1,0 +1,25 @@
+# A quoted `on`, a folded guard, and GitHub-hosted runners from a list and a matrix.
+"on": [push, pull_request]
+permissions: { contents: read }
+jobs:
+  folded:
+    runs-on: >-
+      ${{ (github.event_name != 'pull_request' ||
+      (github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.user.type != 'Bot')) && 'boat' || 'ubuntu-24.04' }}
+    timeout-minutes: 5
+    steps:
+      - run: 'true'
+  list:
+    runs-on: [ubuntu-24.04]
+    timeout-minutes: 5
+    steps:
+      - run: 'true'
+  matrix:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
+    strategy:
+      matrix:
+        os: [macos-15, ubuntu-22.04-arm]
+    steps:
+      - run: 'true'
