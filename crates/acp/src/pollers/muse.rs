@@ -96,7 +96,11 @@ fn parse_relative(s: &str) -> Option<Duration> {
         if tok.len() < 2 {
             continue;
         }
-        let (n, unit) = tok.split_at(tok.len() - 1);
+        // By character: the last one may take several bytes ("·").
+        let Some((last, _)) = tok.char_indices().next_back() else {
+            continue;
+        };
+        let (n, unit) = tok.split_at(last);
         let of = match unit {
             "d" => Duration::try_days,
             "h" => Duration::try_hours,
@@ -338,6 +342,21 @@ mod tests {
                     "{key} {secs}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn text_reset_skips_words_ending_in_a_multi_byte_character() {
+        let now = Utc::now();
+        for (text, resets) in [
+            ("3d 4h · Mon", Some(now + Duration::hours(76))),
+            ("3д 4h", Some(now + Duration::hours(4))),
+            ("3д", None),
+        ] {
+            let r = parse_muse_usage_text(&format!("Weekly: 40% used (resets in {text})"), now);
+            assert_eq!(r.buckets.len(), 1, "{text}");
+            assert_eq!(r.buckets[0].used_pct, 40.0, "{text}");
+            assert_eq!(r.buckets[0].resets_at, resets, "{text}");
         }
     }
 
