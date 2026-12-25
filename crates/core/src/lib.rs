@@ -43,3 +43,7 @@ pub use routing::META_ORG_REF;
 pub use secret::{REDACTED, SecretString};
 pub use storage::Database;
 pub use vault::{DiagnosticHasher, MasterKey, SecretKind, Vault};
+
+#[cfg(test)]
+#[path = "../../test_log.rs"]
+mod test_log;

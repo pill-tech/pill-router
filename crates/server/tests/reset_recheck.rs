@@ -30,6 +30,10 @@ use pill_router_mcp::control::PlanKey;
 use pill_router_planner::jit::{RECHECK_FLOOR_SECS, UNCLEAR_HOLD_MAX_SECS};
 use pill_router_proxy::oauth::{UnifiedRateLimit, WindowStatus};
 
+#[path = "../../test_log.rs"]
+mod test_log;
+use test_log::{PANIC_TEXT, TestLog};
+
 const TRIES: &[StdDuration] = &[
     StdDuration::from_millis(20),
     StdDuration::from_millis(60),
@@ -971,9 +975,6 @@ async fn a_pause_while_the_provider_is_asked_withdraws_the_reset() {
     assert_eq!(rows().len(), 1);
 }
 
-/// What the panics below say: as if they quoted a provider's reply.
-const PANIC_TEXT: &str = "cannot read reply {token: hunter2}";
-
 /// Panics in every poll of `a`, until it is told to stop.
 #[derive(Default)]
 struct PanickingRefresher {
@@ -1005,8 +1006,21 @@ impl CredentialRefresher for PanickingRefresher {
 /// next check that works settles it.
 #[tokio::test]
 async fn a_check_that_panics_blocks_no_reset_and_loses_none() {
+    a_check_panics(false).await;
+}
+
+/// The same when the answer is read, and storing it panics.
+#[tokio::test]
+async fn a_check_whose_storing_panics_blocks_no_reset_and_loses_none() {
+    a_check_panics(true).await;
+}
+
+/// `storing`: not the poll itself panics, but what stores its answer.
+async fn a_check_panics(storing: bool) {
+    const NOT_WRITTEN: &str = "quota history not written";
     let f = fixture_with(&[], &["x"]).await;
     let refresher = Arc::new(PanickingRefresher::default());
+    refresher.recovered.store(storing, Ordering::SeqCst);
     f.s.poller.set_refresher(refresher.clone());
     let auto = |on: bool| {
         let set = |c: &mut RouterConfig| {
@@ -1035,10 +1049,24 @@ async fn a_check_that_panics_blocks_no_reset_and_loses_none() {
         .with(|c| c.execute("UPDATE redemptions SET updated_at=?1", [ago]))
         .unwrap();
 
+    let log = if storing {
+        // A reading that differs is written to the history. That fails, and
+        // the line that says so panics.
+        f.upstream("a", |a| a.windows.0.0 = 1.0);
+        let refuse = "CREATE TRIGGER refuse BEFORE INSERT ON quota_history
+             WHEN NEW.account_id='a' BEGIN SELECT RAISE(ABORT, 'no'); END";
+        f.s.db.with(|c| c.execute_batch(refuse)).unwrap();
+        TestLog::panicking_at(NOT_WRITTEN)
+    } else {
+        TestLog::listen()
+    };
+
     let later = Utc::now() + Duration::minutes(40);
     let run = f.s.scheduler.run_once(later).await.unwrap();
     assert_eq!(run.plan.due_now_grant_ids(), ["a:full", "x:full"]);
-    assert_eq!(refresher.panics.load(Ordering::SeqCst), 1);
+    let panics = refresher.panics.load(Ordering::SeqCst) + log.lines(NOT_WRITTEN).len();
+    assert_eq!(panics, 1);
+    assert_eq!(log.lines("hunter2"), [""; 0]);
     assert_eq!(f.resets(), ["a:full", "a:full", "x:full"]);
     let ids = f.p.claude_ids.lock().clone();
     assert_eq!(ids[0], ids[1], "the same request");
@@ -1051,6 +1079,7 @@ async fn a_check_that_panics_blocks_no_reset_and_loses_none() {
     assert_eq!(row("x:full").status, RedemptionStatus::Redeemed);
 
     // The check works again and finds it used: it is not sent a third time.
+    drop(log);
     refresher.recovered.store(true, Ordering::SeqCst);
     f.upstream("a", |a| a.grants.clear());
     assert_eq!(f.spend("a:full").await, "redeemed");

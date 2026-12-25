@@ -8,8 +8,12 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::routing::get;
 use chrono::Duration;
 use parking_lot::Mutex;
-use pill_router_acp::{CatalogSync, PollerLoop, PollerRegistry, RefreshScope};
+use pill_router_acp::{
+    CatalogSync, ListedModels, PollError, PollResult, PollerLoop, PollerRegistry, QuotaPoller,
+    RefreshScope,
+};
 use pill_router_core::catalog::{DiscoveredEntry, DiscoveredSourceKind as Kind, SpeedTier};
+use pill_router_core::config::AccountConfig;
 use pill_router_core::routing::ModelPoolRouter;
 use pill_router_core::{
     ConfigStore, Database, MasterKey, OAuthCredential, RouterConfig, SubscriptionProvider, Vault,
@@ -1447,28 +1451,151 @@ impl pill_router_core::CredentialRefresher for PanickingRefresher {
     }
 }
 
-/// The background loop on paused time.
-#[tokio::test(start_paused = true)]
-async fn the_loop_outlives_a_pass_that_panics() {
-    use std::sync::atomic::Ordering::SeqCst;
-    let log = test_log::TestLog::listen();
-    let e = env("http://127.0.0.1:9", "http://127.0.0.1:9");
-    let refresher = Arc::new(PanickingRefresher::default());
+/// A catalog sync on `e` that asks `refresher` for credentials and lists
+/// through `pollers`.
+fn sync_with(
+    e: &Env,
+    refresher: Arc<PanickingRefresher>,
+    pollers: PollerRegistry,
+) -> Arc<CatalogSync> {
     let poller = Arc::new(PollerLoop::new(
         e.cfg.clone(),
         e.pool.clone(),
         e.db.clone(),
         e.vault.clone(),
-        PollerRegistry::new(),
+        pollers,
     ));
-    poller.set_refresher(refresher.clone());
-    let sync = Arc::new(CatalogSync::new(
+    poller.set_refresher(refresher);
+    Arc::new(CatalogSync::new(
         e.cfg.clone(),
         e.db.clone(),
         e.pool.clone(),
         e.vault.clone(),
         poller,
-    ));
+    ))
+}
+
+/// Panics when it lists `ag-1`. Any other account's probe is still running
+/// then, and ends after it.
+#[derive(Default)]
+struct PanickingLister {
+    panicked: Notify,
+}
+
+#[async_trait::async_trait]
+impl QuotaPoller for PanickingLister {
+    fn provider(&self) -> SubscriptionProvider {
+        SubscriptionProvider::Antigravity
+    }
+    async fn poll(
+        &self,
+        _: &AccountConfig,
+        _: Option<&OAuthCredential>,
+    ) -> Result<PollResult, PollError> {
+        Err(PollError::Other("not polled here".into()))
+    }
+    fn lists_models(&self) -> bool {
+        true
+    }
+    async fn list_models(
+        &self,
+        account: &AccountConfig,
+        _: Option<&OAuthCredential>,
+        _: Option<pill_router_core::quota::AccountQuota>,
+    ) -> Result<Option<ListedModels>, PollError> {
+        /// Tells of the panic as it unwinds.
+        struct Tells<'a>(&'a Notify);
+        impl Drop for Tells<'_> {
+            fn drop(&mut self) {
+                self.0.notify_one();
+            }
+        }
+        if account.id == "ag-1" {
+            let _tells = Tells(&self.panicked);
+            tokio::task::yield_now().await;
+            panic!("{}", test_log::PANIC_TEXT);
+        }
+        self.panicked.notified().await;
+        Ok(Some(ListedModels {
+            fetched: Some(vec![DiscoveredEntry::new("gemini-9-flash")]),
+            offered: Vec::new(),
+        }))
+    }
+}
+
+/// One list over HTTP and one probe panic: each is that source's failure, and
+/// the rest of the pass is as ever.
+#[tokio::test]
+async fn a_listing_that_panics_fails_alone() {
+    let log = test_log::TestLog::listen();
+    let seen = Arc::new(Seen::default());
+    let e = env_with(
+        &subscription_mock(seen.clone()).await,
+        &api_mock(seen).await,
+        "\n[[accounts]]\nid = \"ag-2\"\nprovider = \"antigravity\"\n",
+        &[],
+        &[],
+    );
+    let mut pollers = PollerRegistry::new();
+    let lister = Arc::new(PanickingLister::default());
+    pollers.insert(SubscriptionProvider::Antigravity, lister);
+    let sync = sync_with(&e, Arc::default(), pollers);
+    let stale = e.pool.now() - Duration::days(30);
+    let ancient = vec![DiscoveredEntry::new("ancient")];
+    e.pool
+        .catalog()
+        .replace_discovery(&e.db, Kind::ApiProvider, "quiet", ancient, stale)
+        .unwrap();
+
+    let s = sync.refresh(&RefreshScope::default()).await.unwrap();
+    let listed: Vec<&str> = s
+        .refreshed_sources
+        .iter()
+        .map(|r| r.source_id.as_str())
+        .collect();
+    assert_eq!(listed, ["ag-2", "cc-1", "good"], "{s:?}");
+    for id in ["ag-1", "cx-1"] {
+        let e = s.errors.iter().find(|e| e.source_id == id).unwrap();
+        assert_eq!(e.message, "the model listing ended unexpectedly");
+    }
+    assert_eq!(s.pruned, 1);
+    assert!(sync.last_refresh_at().is_some());
+    let mut stored: Vec<String> =
+        e.db.list_discovered_models()
+            .unwrap()
+            .into_iter()
+            .map(|r| r.source_id)
+            .collect();
+    stored.sort();
+    stored.dedup();
+    assert_eq!(stored, ["ag-2", "cc-1", "good"]);
+    assert_eq!(
+        (sync.probe_failures("ag-1"), sync.probe_failures("ag-2")),
+        (1, 0)
+    );
+
+    // As after any failed probe: the next background pass tries it again,
+    // the one after that waits.
+    for _ in 0..2 {
+        sync.refresh_background().await;
+        assert_eq!(sync.probe_failures("ag-1"), 2);
+    }
+    let ended = log.lines("a model listing ended unexpectedly");
+    assert_eq!(ended.len(), 5, "{ended:?}");
+    assert_eq!(log.lines("hunter2"), [""; 0]);
+    assert!(!format!("{s:?}").contains("hunter2"));
+}
+
+/// The background loop on paused time. What panics is the pass itself, as it
+/// notes the first failed source.
+#[tokio::test(start_paused = true)]
+async fn the_loop_outlives_a_pass_that_panics() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let log = test_log::TestLog::panicking_at("model list refresh failed");
+    let e = env("http://127.0.0.1:9", "http://127.0.0.1:9");
+    let refresher = Arc::new(PanickingRefresher::default());
+    refresher.recovered.store(true, SeqCst);
+    let sync = sync_with(&e, refresher.clone(), PollerRegistry::new());
     let every = std::time::Duration::from_secs(e.cfg.current().catalog.poll_interval_secs);
     let (stop, stopped) = tokio::sync::watch::channel(false);
     let task = sync.clone().spawn(stopped);
@@ -1485,7 +1612,7 @@ async fn the_loop_outlives_a_pass_that_panics() {
     assert_eq!(log.lines("hunter2"), [""; 0]);
     assert!(sync.last_refresh_at().is_none());
 
-    refresher.recovered.store(true, SeqCst);
+    drop(log);
     tokio::time::sleep(every).await;
     assert_eq!(asked(), 3);
     assert!(sync.last_refresh_at().is_some());

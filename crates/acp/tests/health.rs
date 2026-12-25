@@ -29,6 +29,9 @@ use pill_router_core::{
     SubscriptionProvider, Vault,
 };
 
+#[path = "../../test_log.rs"]
+mod test_log;
+
 const WS: &str = "ws-gemini-teams-premium-tier";
 /// The drained tenant, and two healthy ones of the same plan.
 const TENANT_A: &str = "tenant-a.example";
@@ -51,11 +54,16 @@ struct FakeProber {
     delay_ms: u64,
     /// A failure's error text (default: a quota error).
     fail_text: Option<&'static str>,
+    /// Every probe panics.
+    probe_panics: bool,
+    /// So does every question whether a provider can be probed.
+    supports_panics: bool,
 }
 
 #[async_trait]
 impl Prober for FakeProber {
     fn supports(&self, p: SubscriptionProvider) -> bool {
+        assert!(!self.supports_panics, "{}", test_log::PANIC_TEXT);
         self.unsupported != Some(p)
     }
 
@@ -73,6 +81,10 @@ impl Prober for FakeProber {
             .push((account.id.clone(), account.enabled, models));
         if self.delay_ms > 0 {
             tokio::time::sleep(std::time::Duration::from_millis(self.delay_ms)).await;
+        }
+        if self.probe_panics {
+            tokio::task::yield_now().await;
+            panic!("{}", test_log::PANIC_TEXT);
         }
         let pass = self.script.lock().pop_front().unwrap_or(true);
         // The monitor stamps its own clock over this.
@@ -1892,6 +1904,51 @@ async fn a_failed_probe_rechecks_a_workspace_seat_at_its_quota_reset() {
     );
     // The backoff alone would be 05:10.
     assert_eq!(rec.probe_due_at, Some(at("03:00")));
+}
+
+// ------------------------------------------------------------------- panics
+
+/// The panic's text can quote a harness's reply: only a fixed one is logged.
+#[tokio::test]
+async fn a_probe_that_panics_is_answered_and_keeps_its_text_out_of_the_log() {
+    let log = test_log::TestLog::listen();
+    let prober = FakeProber {
+        probe_panics: true,
+        ..Default::default()
+    };
+    let fx = fixture_with(vec![(ws("ws-f"), None)], prober, |_| {});
+    fx.clock.set(at("09:00"));
+    // The first one does not leave the account marked as being probed.
+    for n in 1..=2 {
+        let refused = fx.monitor.probe_now("ws-f", TRIGGER_MANUAL).await;
+        assert!(matches!(refused, Err(ProbeRefusal::Failed)), "{refused:?}");
+        let failed = log.lines("probe task failed");
+        assert_eq!(failed.len(), n, "{failed:?}");
+        for part in ["WARN", "account=ws-f", "it ended unexpectedly"] {
+            assert!(failed[n - 1].contains(part), "{failed:?}");
+        }
+    }
+    assert_eq!(log.lines("hunter2"), [""; 0]);
+}
+
+#[tokio::test]
+async fn a_health_pass_that_panics_keeps_its_text_out_of_the_log() {
+    let log = test_log::TestLog::listen();
+    let prober = FakeProber {
+        supports_panics: true,
+        ..Default::default()
+    };
+    let fx = fixture_with(vec![(ws("ws-f"), None)], prober, |_| {});
+    fx.clock.set(at("09:00"));
+    fx.monitor.start_epoch("ws-f", at("08:00")).unwrap();
+    fx.monitor.tick().await;
+    let panicked = log.lines("account health pass panicked");
+    assert_eq!(panicked.len(), 1, "{panicked:?}");
+    assert!(
+        panicked[0].contains("it ended unexpectedly"),
+        "{panicked:?}"
+    );
+    assert_eq!(log.lines("hunter2"), [""; 0]);
 }
 
 // ------------------------------------------------ an account that is removed

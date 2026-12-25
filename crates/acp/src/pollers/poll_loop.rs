@@ -1064,9 +1064,20 @@ impl PollerLoop {
     }
 
     /// Poll one account for a list of its grants that proves which were used.
-    /// A poll that panics fails like one that times out: this runs inside a
-    /// planner pass, which goes on with its other resets.
+    /// A panic in the poll or in storing it fails like a poll that times out:
+    /// this runs inside a planner pass, which goes on with its other resets.
     async fn refresh_listed(&self, account_id: &str) -> AcpResult<PollResult> {
+        let check = AssertUnwindSafe(self.poll_listed(account_id)).catch_unwind();
+        // Without the panic's own text, as in POLL_PANICKED.
+        check.await.unwrap_or_else(|_| {
+            Err(AcpError::Harness(format!(
+                "poll of `{account_id}` ended unexpectedly"
+            )))
+        })
+    }
+
+    /// [`Self::refresh_listed`], where a panic is not caught.
+    async fn poll_listed(&self, account_id: &str) -> AcpResult<PollResult> {
         let account = self
             .config
             .current()
@@ -1079,12 +1090,9 @@ impl PollerLoop {
         let timeout = self.timeout_for(account.provider);
         let _slot = self.probe_slot(account.provider).await;
         let poll_started_at = self.pool.now();
-        let poll = AssertUnwindSafe(self.run_poller(&poller, &account)).catch_unwind();
-        let r = tokio::time::timeout(timeout, poll)
+        let r = tokio::time::timeout(timeout, self.run_poller(&poller, &account))
             .await
             .map_err(|_| AcpError::Harness(format!("poll of `{account_id}` timed out")))?
-            // Without the panic's own text, as in POLL_PANICKED.
-            .map_err(|_| AcpError::Harness(format!("poll of `{account_id}` ended unexpectedly")))?
             .map_err(|e| AcpError::Harness(e.to_string()))?;
         let removed = || AcpError::removed(account_id, AccountWork::Poll);
         if r.needs_signin || r.passive {
