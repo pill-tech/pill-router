@@ -1092,6 +1092,12 @@ impl World {
     /// Hour `h` (`t`) of a just-in-time run: every pool (demand stream, in
     /// order) that cannot serve the hour gets one grant at a time, picked by
     /// [`jit::pick`], until it can or no grant is left that would help.
+    ///
+    /// Hour 0 first takes what the executor sends right now
+    /// ([`JitRedemption::due`]): one round over the pools that are out (or
+    /// within the lead time) and not held, each judged by the accounts as
+    /// they are plus only the resets of this round before it. A best pick that
+    /// is only suggested takes nothing: nobody knows whether it is ever used.
     #[allow(clippy::too_many_arguments)]
     fn jit_hour(
         &self,
@@ -1107,52 +1113,70 @@ impl World {
         out: &mut Vec<JitRedemption>,
     ) {
         let mut order = 0;
-        for (key, lanes) in self.demand.streams.keys().zip(stream_lanes) {
-            if self
-                .demand
-                .streams
-                .get(key)
-                .is_none_or(|s| s.base_usd_per_hour <= 0.0)
-            {
-                continue;
-            }
-            for _ in 0..self.grants.len() {
-                let pool = jit::pool_state(self, accounts, lanes, key, t);
-                // Hour 0 is the executor's own check; later hours act once
-                // the pool cannot cover the hour's demand.
-                let out_now = pool.out_within(policy.lead_minutes);
-                let short = pool.out() || pool.avail_usd < pool.burn_usd_per_hour;
-                if !(out_now || short) {
-                    break;
+        let rounds: &[bool] = if h == 0 { &[true, false] } else { &[false] };
+        for &due in rounds {
+            // The accounts without the suggested resets, for the hour's
+            // automatic picks that would be worth nothing then.
+            let mut unasked = if h == 0 && !due {
+                accounts.to_vec()
+            } else {
+                Vec::new()
+            };
+            for (key, lanes) in self.demand.streams.keys().zip(stream_lanes) {
+                if self
+                    .demand
+                    .streams
+                    .get(key)
+                    .is_none_or(|s| s.base_usd_per_hour <= 0.0)
+                    || (due && policy.held.contains(key))
+                {
+                    continue;
                 }
-                let Some(c) = jit::pick(self, policy, accounts, key, h, t, used, pool.out()) else {
-                    break;
-                };
-                let gi = c.grant_index;
-                if !redeem_and_track(
-                    &self.grants[gi],
-                    gi,
-                    h,
-                    t,
-                    accounts,
-                    events,
-                    cleared,
-                    groups,
-                ) {
-                    break;
+                let most = if due { 1 } else { self.grants.len() };
+                for _ in 0..most {
+                    let pool = jit::pool_state(self, accounts, lanes, key, t);
+                    // Hour 0 is the executor's own check; later hours act once
+                    // the pool cannot cover the hour's demand.
+                    let out_now = pool.out_within(policy.lead_minutes);
+                    let short = pool.out() || pool.avail_usd < pool.burn_usd_per_hour;
+                    if !(out_now || short && !due) {
+                        break;
+                    }
+                    let Some(c) = jit::pick(self, policy, accounts, key, h, t, used, pool.out())
+                    else {
+                        break;
+                    };
+                    if due && !c.auto {
+                        break;
+                    }
+                    let gi = c.grant_index;
+                    let g = &self.grants[gi];
+                    let mut needs_suggested = false;
+                    if h == 0 && !due && c.auto {
+                        needs_suggested =
+                            jit::assess(self, policy, &unasked, key, gi, h, t, used).is_err();
+                        if !needs_suggested {
+                            apply_redemption(&mut unasked[g.account_index], &g.grant, t, true);
+                        }
+                    }
+                    if !redeem_and_track(g, gi, h, t, accounts, events, cleared, groups) {
+                        break;
+                    }
+                    used[gi] = Some(h);
+                    out.push(JitRedemption {
+                        grant_index: gi,
+                        hour: h,
+                        pool: key.clone(),
+                        weekly: c.block.weekly,
+                        refills_at: c.block.refills_at,
+                        minutes_left: pool.minutes_left(),
+                        out_now: h == 0 && out_now,
+                        due,
+                        needs_suggested,
+                        order,
+                    });
+                    order += 1;
                 }
-                used[gi] = Some(h);
-                out.push(JitRedemption {
-                    grant_index: gi,
-                    hour: h,
-                    pool: key.clone(),
-                    weekly: c.block.weekly,
-                    refills_at: c.block.refills_at,
-                    minutes_left: pool.minutes_left(),
-                    out_now: h == 0 && out_now,
-                    order,
-                });
-                order += 1;
             }
         }
     }

@@ -375,7 +375,12 @@ pub fn plan_run(input: &PlannerInput) -> PlanRun {
     let obj = Objective::new(&world, &baseline, &input.config);
     let baseline_ms = ms(t);
     let t = Instant::now();
-    let policy = JitPolicy::with_refused(&world, &input.policy, &input.refused_grants);
+    let mut policy = JitPolicy::with_refused(&world, &input.policy, &input.refused_grants);
+    let pools = world.demand.streams.keys();
+    policy.held = pools
+        .filter(|k| pool_hold(input, &world, k).is_some())
+        .cloned()
+        .collect();
     let (best_sim, redemptions) = world.simulate_jit(&policy, false);
     let mut schedule = world.empty_schedule();
     for r in &redemptions {
@@ -407,7 +412,7 @@ pub fn plan_run(input: &PlannerInput) -> PlanRun {
     let forecast = forecast(&world, &baseline, &best_sim);
     let calibration_out = tier_calibration(input, &calibration);
     let summary = summary(&runway, &recommendations, &value);
-    let due_now = due_now(input, &world, &redemptions, &policy);
+    let due_now = due_now(&world, &redemptions);
     tracing::debug!(
         target: "pill_router::timing",
         phase = "plan_run",
@@ -443,44 +448,25 @@ pub fn plan_run(input: &PlannerInput) -> PlanRun {
     }
 }
 
-/// The grants the executor spends right now: in each pool that is out
-/// (or within the lead time) at hour 0, the policy's first pick, when it is
-/// an auto grant. One per pool per trigger: the next in that pool waits
-/// until the pool is looked at again once this one is confirmed. A pool
-/// that an account in `awaiting_recheck` serves gets none yet: that
-/// account's last reset may already have refilled it. Pools on other
-/// accounts (another provider) are never held up.
-fn due_now(
-    input: &PlannerInput,
-    world: &World,
-    redemptions: &[JitRedemption],
-    policy: &JitPolicy,
-) -> Vec<DuePick> {
-    let mut firsts: Vec<&JitRedemption> = redemptions
+/// The grants the executor spends right now ([`JitRedemption::due`]), in the
+/// order it sends them. One per pool per trigger: the next in that pool waits
+/// until the pool is looked at again once this one is confirmed. A pool that
+/// an account in `awaiting_recheck` serves gets none yet: that account's last
+/// reset may already have refilled it. Pools on other accounts (another
+/// provider) are never held up.
+fn due_now(world: &World, redemptions: &[JitRedemption]) -> Vec<DuePick> {
+    redemptions
         .iter()
-        .filter(|r| r.hour == 0 && r.out_now)
-        .collect();
-    firsts.sort_by_key(|r| r.order);
-    let mut out: Vec<DuePick> = Vec::new();
-    let mut seen: Vec<&StreamKey> = Vec::new();
-    for r in firsts {
-        if seen.contains(&&r.pool) {
-            continue;
-        }
-        seen.push(&r.pool);
-        if policy.modes.get(r.grant_index) != Some(&EffectiveConsume::Auto)
-            || pool_hold(input, world, &r.pool).is_some()
-        {
-            continue;
-        }
-        let g = &world.grants[r.grant_index];
-        out.push(DuePick {
-            pool: pool_id(&r.pool),
-            grant_id: g.grant.id.clone(),
-            account_id: world.accounts[g.account_index].id.clone(),
-        });
-    }
-    out
+        .filter(|r| r.due)
+        .map(|r| {
+            let g = &world.grants[r.grant_index];
+            DuePick {
+                pool: pool_id(&r.pool),
+                grant_id: g.grant.id.clone(),
+                account_id: world.accounts[g.account_index].id.clone(),
+            }
+        })
+        .collect()
 }
 
 /// Why a pool that ran out gets no pick right now.
@@ -591,13 +577,54 @@ pub(crate) fn enabled_and_signed_in(input: &PlannerInput, id: &str) -> bool {
 }
 
 /// The redemption that comes first in its pool at hour 0 among those the
-/// pool needs now: the one a trigger spends (auto or a suggestion).
+/// pool needs now: the one a trigger spends, a suggestion, or an automatic one
+/// that has to wait for another.
 fn first_in_pool_now(redemptions: &[JitRedemption], r: &JitRedemption) -> bool {
     r.hour == 0
         && r.out_now
         && !redemptions
             .iter()
             .any(|o| o.hour == 0 && o.out_now && o.pool == r.pool && o.order < r.order)
+}
+
+/// When the planned redemption `r` goes, as far as the plan can tell.
+fn goes_at(
+    input: &PlannerInput,
+    world: &World,
+    redemptions: &[JitRedemption],
+    policy: &JitPolicy,
+    r: &JitRedemption,
+) -> DateTime<Utc> {
+    let now = input.now;
+    if !(r.hour == 0 && r.out_now) {
+        // The executor spends it once the pool is within the lead time of
+        // running out: in hour 0 from the minutes it has left, later at the
+        // hour it runs out.
+        return match (r.hour, r.minutes_left) {
+            (0, Some(m)) => {
+                now + Duration::minutes((m - policy.lead_minutes).max(0.0).round() as i64)
+            }
+            _ => world.t(r.hour),
+        };
+    }
+    // A pick goes now, or once what holds the pool ends.
+    let free = pool_hold(input, world, &r.pool).map_or(now, |h| h.until());
+    let auto = |r: &JitRedemption| policy.modes[r.grant_index] == EffectiveConsume::Auto;
+    let first = first_in_pool_now(redemptions, r);
+    if first && (r.due || free > now || !auto(r)) {
+        return free;
+    }
+    // Else it waits for one before it: the pool's own, or, when it is the
+    // pool's first and still not due, the automatic one on its account that it
+    // counts on. Then that one's account is read, or two minutes pass.
+    let account = |r: &JitRedemption| world.grants[r.grant_index].account_index;
+    let before = redemptions
+        .iter()
+        .filter(|o| first && o.hour == 0 && o.order < r.order && account(o) == account(r))
+        .filter(|o| auto(o) && !o.needs_suggested)
+        .max_by_key(|o| o.order)
+        .map_or(free, |o| goes_at(input, world, redemptions, policy, o));
+    before + Duration::seconds(jit::RECHECK_FLOOR_SECS)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -677,6 +704,12 @@ fn recommendations(
                 .map(|r| (h, r))
         });
         match used {
+            Some((_, r)) if r.needs_suggested => {
+                rec.reason = format!(
+                    "Not used: it helps only after the suggested reset on `{}`.",
+                    acct.id
+                );
+            }
             Some((h, r)) => {
                 let mut without = best.clone();
                 clear_from(world, &mut without, gi);
@@ -701,9 +734,8 @@ fn recommendations(
                 let pool = pool_name(&r.pool);
                 let refills = fmt_until(world.t(h), r.refills_at);
                 let limit = if r.weekly { "" } else { "5h " };
-                let hold = first_in_pool_now(redemptions, r)
-                    .then(|| pool_hold(input, world, &r.pool))
-                    .flatten();
+                let first = first_in_pool_now(redemptions, r);
+                let hold = first.then(|| pool_hold(input, world, &r.pool)).flatten();
                 let (action, at, mut reason) = if let Some(hold) = hold {
                     // The pool is out and this is its pick, but nothing is
                     // tried until the hold lifts.
@@ -752,7 +784,7 @@ fn recommendations(
                         ),
                     };
                     (RecommendationAction::ScheduleAt(at), at, why)
-                } else if first_in_pool_now(redemptions, r) {
+                } else if r.due || first && mode != EffectiveConsume::Auto {
                     (
                         RecommendationAction::SpendNow,
                         now,
@@ -767,10 +799,7 @@ fn recommendations(
                         },
                     )
                 } else if h == 0 && r.out_now {
-                    // The one before it goes now, or once what holds the pool
-                    // ends; then its account is read, or two minutes pass.
-                    let before = pool_hold(input, world, &r.pool).map_or(now, |h| h.until());
-                    let at = before + Duration::seconds(jit::RECHECK_FLOOR_SECS);
+                    let at = goes_at(input, world, redemptions, policy, r);
                     (
                         RecommendationAction::ScheduleAt(at),
                         at,
@@ -779,17 +808,7 @@ fn recommendations(
                         ),
                     )
                 } else {
-                    // The executor spends it once the pool is within the
-                    // lead time of running out: in hour 0 from the minutes
-                    // it has left, later at the hour it runs out.
-                    let at = match (h, r.minutes_left) {
-                        (0, Some(m)) => {
-                            now + Duration::minutes(
-                                (m - policy.lead_minutes).max(0.0).round() as i64
-                            )
-                        }
-                        _ => world.t(h),
-                    };
+                    let at = goes_at(input, world, redemptions, policy, r);
                     (
                         RecommendationAction::ScheduleAt(at),
                         at,

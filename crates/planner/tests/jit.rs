@@ -22,6 +22,9 @@ use pill_router_core::usage::UsageRollup;
 use pill_router_planner::jit::{pool_lanes, pool_state};
 use pill_router_planner::*;
 
+mod common;
+use common::plan;
+
 const CC: SubscriptionProvider = SubscriptionProvider::ClaudeCode;
 const REST: RoutingPriority = RoutingPriority::Rest;
 
@@ -2688,6 +2691,34 @@ async fn a_reset_elsewhere_while_the_provider_is_asked_withdraws_this_one() {
     assert_eq!(t.row(), before);
 }
 
+/// The same request again, by another process: under way, or without a clear
+/// answer. Either is news, though the row is this one's own.
+#[tokio::test]
+async fn a_retry_elsewhere_while_the_provider_is_asked_withdraws_this_one() {
+    for ended in [false, true] {
+        let mut t = tried_before(all_blocked());
+        let before = t.row();
+        let (db, id) = (t.db.clone(), t.id.clone());
+        let elsewhere = move |_: &mut PlannerInput| {
+            let before = db.start_redemption_attempt(&id).unwrap().unwrap();
+            if ended {
+                let (attempt, end) = (before.attempts + 1, storage::AttemptEnd::Unclear);
+                let end = db.end_redemption_attempt(&id, attempt, end, "timed out");
+                assert!(end.unwrap());
+            }
+        };
+        let run = t.pass(now(), elsewhere, Ok(Some(full_reset("a")))).await;
+        assert_eq!(run.plan.due_now_grant_ids(), [gid("a")], "{ended}");
+        assert_eq!(t.mock.calls(), [""; 0], "ended: {ended}");
+        assert!(run.redemptions.is_empty(), "{:?}", run.redemptions);
+        assert_eq!(t.row().attempts, before.attempts + 1, "ended: {ended}");
+        // It holds the pool like any other, so the provider is not even asked.
+        let next = now() + Duration::seconds(5);
+        let run = t.sched.run_once(next).await.unwrap();
+        assert_eq!(run.plan.due_now, [], "ended: {ended}");
+    }
+}
+
 /// The pass sent nothing on `a`: its reset turned out used before. That one
 /// holds the pools `a` serves, as the plan did not know it.
 #[tokio::test]
@@ -2774,6 +2805,421 @@ async fn m_f_a_pending_claude_full_reset_holds_fable_on_the_same_account() {
         run.plan.due_now
     );
     assert_eq!(mock.calls(), vec![gid("a"), fable_gid("c")]);
+}
+
+// ---------------------------------------------------------------- judged as sent
+
+const AG: SubscriptionProvider = SubscriptionProvider::Antigravity;
+
+/// Why the reset picked for a pool does not go in this pass.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Waits {
+    /// Its policy is `suggest_only`.
+    Suggested,
+    /// Another one goes first in its pool.
+    SecondInPool,
+    /// The pool runs out later in the hour.
+    LaterInTheHour,
+    /// The pool waits for another account's re-check. A Claude account serves
+    /// every Claude pool, so this one is about Antigravity's two lanes.
+    Held,
+}
+
+const WAITS: [Waits; 4] = [
+    Waits::Suggested,
+    Waits::SecondInPool,
+    Waits::LaterInTheHour,
+    Waits::Held,
+];
+
+/// Claude's pick is the full reset of `a`, whose week and Fable week are spent
+/// (back in 100h), but it waits because of `why`. Fable is out everywhere.
+fn full_reset_waits(why: Waits) -> PlannerInput {
+    let mut i = PlannerInput::new(now());
+    let mut add = |id: &str, week: Reading| {
+        i.accounts.push(account(id, "pro"));
+        i.quotas
+            .push(with_fable(quota(id, (0.0, 180), week), 100.0, 100));
+    };
+    add("a", (100.0, 100 * 60));
+    match why {
+        Waits::Suggested => {}
+        // Goes first, and lasts for minutes.
+        Waits::SecondInPool => add("z", (100.0, 120 * 60)),
+        // Still serves, for less than an hour.
+        Waits::LaterInTheHour => add("z", (96.0, 100 * 60)),
+        Waits::Held => unreachable!("not on Claude"),
+    }
+    i.grants.push(full_reset("a"));
+    if why == Waits::Suggested {
+        let only = ConsumeMode::SuggestOnly;
+        i.policy.per_grant.insert(gid("a"), only);
+    }
+    if why == Waits::SecondInPool {
+        let mut first = full_reset("z");
+        first.clears = vec![GrantClears::FiveHour, GrantClears::SevenDay];
+        i.grants.push(first);
+    }
+    let busy = why == Waits::SecondInPool;
+    i.usage = usage(if busy { 100.0 } else { 10.0 });
+    i.usage.extend(fable_usage(2.0));
+    i.api_fallback_by_provider.insert(CC, false);
+    i
+}
+
+/// An Antigravity account with a 5h and a weekly reading per lane.
+fn add_lanes(i: &mut PlannerInput, id: &str, lanes: &[(&str, Reading, Reading)]) {
+    let mut a = account(id, "pro");
+    a.provider = AG;
+    i.accounts.push(a);
+    let mut q = AccountQuota::new(id, AG, now());
+    for (lane, five, week) in lanes {
+        for (kind, (used, mins)) in [
+            (BucketKind::FamilyFiveHour, *five),
+            (BucketKind::FamilySevenDay, *week),
+        ] {
+            let back = Some(now() + Duration::minutes(mins));
+            q.upsert_bucket(QuotaBucket::new(BucketKey::scoped(kind, *lane), used, back));
+        }
+    }
+    i.quotas.push(q);
+}
+
+/// A reset of `acct` on Antigravity that clears `clears`.
+fn lane_reset(id: String, acct: &str, scope: GrantScope, clears: &[GrantClears]) -> BankedGrant {
+    let mut g = full_reset(acct);
+    (g.id, g.provider, g.scope) = (id, AG, scope);
+    g.clears = clears.to_vec();
+    g
+}
+
+/// Both Antigravity lanes are out. The one before Gemini's in pool order waits
+/// for `h`, which has no Gemini lane ([`hold_h`]).
+fn lanes_out() -> PlannerInput {
+    let mut i = PlannerInput::new(now());
+    add_lanes(&mut i, "h", &[("claude_gpt", (0.0, 180), (100.0, 80 * 60))]);
+    for model in ["claude-opus-5-5", "gemini-3.5-pro"] {
+        i.usage.extend((1..=168).map(|h| UsageRollup {
+            hour: now() - Duration::hours(h),
+            model: model.into(),
+            target: "acct:h".into(),
+            requests: 1,
+            api_equiv_usd: 2.0,
+            ..Default::default()
+        }));
+    }
+    i.api_fallback_by_provider.insert(AG, false);
+    i
+}
+
+/// `h` was reset by hand, without a clear answer.
+async fn hold_h(sched: &AutoConsumeScheduler, mock: &Redeemer, i: &PlannerInput) {
+    let h = i.accounts.iter().find(|a| a.id == "h").unwrap();
+    let grant = lane_reset(
+        gid("h"),
+        "h",
+        GrantScope::AllModels,
+        &[GrantClears::SevenDay],
+    );
+    mock.unclear.lock().push(gid("h"));
+    let r = sched.redeem_exclusive(h, &grant, "manual").await.unwrap();
+    assert_eq!(r.status, UNCLEAR);
+    mock.calls.lock().clear();
+}
+
+/// `a`'s scoped reset (automatic) gives nothing back by itself: it helps only
+/// after `a`'s full one, which waits because of `why`.
+fn worth_nothing_alone(why: Waits) -> PlannerInput {
+    if why == Waits::Held {
+        let mut i = lanes_out();
+        let (out, room) = ((100.0, 180), (40.0, 100 * 60));
+        let lanes = [
+            ("claude_gpt", out, room),
+            ("gemini", out, (100.0, 100 * 60)),
+        ];
+        add_lanes(&mut i, "a", &lanes);
+        let (all, five) = (GrantScope::AllModels, [GrantClears::FiveHour]);
+        i.grants.push(lane_reset(gid("a"), "a", all, &five));
+        let gemini = GrantScope::Scoped("gemini".into());
+        let week = [GrantClears::ScopedWeekly];
+        i.grants
+            .push(lane_reset(fable_gid("a"), "a", gemini, &week));
+        return i;
+    }
+    let mut i = full_reset_waits(why);
+    i.grants[0].clears = vec![GrantClears::FiveHour, GrantClears::SevenDay];
+    i.grants.push(fable_reset("a"));
+    i
+}
+
+/// `c`'s scoped reset (automatic) is the one for the second pool. `a`'s full
+/// one would refill that pool as well, but waits because of `why`.
+fn needless_only_later(why: Waits) -> PlannerInput {
+    if why == Waits::Held {
+        let mut i = lanes_out();
+        let spent = |back: i64| ((0.0, 180), (100.0, back * 60));
+        let (a, c) = (spent(100), spent(120));
+        add_lanes(
+            &mut i,
+            "a",
+            &[("claude_gpt", a.0, a.1), ("gemini", a.0, a.1)],
+        );
+        add_lanes(&mut i, "c", &[("gemini", c.0, c.1)]);
+        let full = [GrantClears::FiveHour, GrantClears::SevenDay];
+        i.grants
+            .push(lane_reset(gid("a"), "a", GrantScope::AllModels, &full));
+        let gemini = GrantScope::Scoped("gemini".into());
+        let week = [GrantClears::FiveHour, GrantClears::ScopedWeekly];
+        i.grants
+            .push(lane_reset(fable_gid("c"), "c", gemini, &week));
+        return i;
+    }
+    let mut i = full_reset_waits(why);
+    i.accounts.push(account("c", "pro"));
+    let c = quota("c", (100.0, 180), (40.0, 130 * 60));
+    i.quotas.push(with_fable(c, 100.0, 120));
+    i.grants.push(fable_reset("c"));
+    i
+}
+
+/// One pass over `i`: the plan, and what it sent.
+async fn sent_by_a_pass(why: Waits, i: PlannerInput) -> (ResetPlan, Vec<String>) {
+    let (sched, mock, _) = scheduler(i.clone());
+    if why == Waits::Held {
+        hold_h(&sched, &mock, &i).await;
+    }
+    let run = sched.run_once(now()).await.unwrap();
+    assert_eq!(run.plan.due_now_grant_ids(), mock.calls(), "{why:?}");
+    (run.plan, mock.calls())
+}
+
+/// What goes first in the full reset's own pool.
+fn before_the_full_one(why: Waits) -> Vec<String> {
+    match why {
+        Waits::SecondInPool => vec![gid("z")],
+        _ => Vec::new(),
+    }
+}
+
+/// A reset sent for one that does not go is wasted.
+#[tokio::test]
+async fn a_reset_that_helps_only_after_one_that_waits_is_not_sent() {
+    let mut wrong = Vec::new();
+    for why in WAITS {
+        let (plan, sent) = sent_by_a_pass(why, worth_nothing_alone(why)).await;
+        if sent != before_the_full_one(why) {
+            wrong.push((why, sent));
+            continue;
+        }
+        let (full, scoped) = (rec(&plan, &gid("a")), rec(&plan, &fable_gid("a")));
+        if why == Waits::Suggested {
+            assert_eq!(full.action, RecommendationAction::SpendNow, "{full:?}");
+            assert!(full.reason.contains("only a suggestion"), "{full:?}");
+            assert_eq!(scoped.action, RecommendationAction::Wait, "{scoped:?}");
+            assert_eq!(scoped.scheduled_at, None);
+            assert_eq!(
+                scoped.reason,
+                "Not used: it helps only after the suggested reset on `a`."
+            );
+            continue;
+        }
+        // It goes in the pass after the full one, whenever that is.
+        assert!(
+            scoped
+                .reason
+                .starts_with("Next in line: used once the reset before it is confirmed"),
+            "{why:?}: {scoped:?}"
+        );
+        let full_at = full.scheduled_at.unwrap();
+        assert!(full_at > now(), "{why:?}: {full:?}");
+        let after = Duration::seconds(jit::RECHECK_FLOOR_SECS);
+        assert_eq!(scoped.scheduled_at, Some(full_at + after), "{why:?}");
+        let at = RecommendationAction::ScheduleAt(full_at + after);
+        assert_eq!(scoped.action, at, "{why:?}");
+    }
+    assert!(wrong.is_empty(), "wasted: {wrong:?}");
+}
+
+/// A pool that is out does not wait for a reset that may never come.
+#[tokio::test]
+async fn a_pool_is_not_left_dry_for_a_reset_that_waits() {
+    let mut wrong = Vec::new();
+    for why in WAITS {
+        let (plan, sent) = sent_by_a_pass(why, needless_only_later(why)).await;
+        let mut want = before_the_full_one(why);
+        want.push(fable_gid("c"));
+        if sent != want {
+            wrong.push((why, sent));
+            continue;
+        }
+        let r = rec(&plan, &fable_gid("c"));
+        assert_eq!(r.action, RecommendationAction::SpendNow, "{why:?}: {r:?}");
+        assert!(r.reason.starts_with("Used now"), "{why:?}: {r:?}");
+    }
+    assert!(wrong.is_empty(), "left dry: {wrong:?}");
+}
+
+/// The fixtures are what they say: the full reset is `a`'s pool's pick, and it
+/// waits for the reason given.
+#[test]
+fn the_reset_that_waits_does_so_for_the_reason_given() {
+    let m = |why| minutes_left(&full_reset_waits(why));
+    assert_eq!(m(Waits::Suggested), 0.0);
+    assert_eq!(m(Waits::SecondInPool), 0.0);
+    let later = m(Waits::LaterInTheHour);
+    assert!(later > 10.5 && later < 60.0, "{later}");
+}
+
+/// Its account is read after `a`'s automatic full reset went through: the
+/// Fable one is judged by that reading. Another full one that is only
+/// suggested does not count.
+#[tokio::test]
+async fn a_scoped_reset_after_the_full_one_goes_by_what_was_read() {
+    for shows in [false, true] {
+        let mut i = worth_nothing_alone(Waits::Suggested);
+        let mut other = i.grants[0].clone();
+        other.id = "a:other-full".into();
+        let only = ConsumeMode::SuggestOnly;
+        i.policy.per_grant = [(other.id.clone(), only)].into();
+        i.grants[1].starts_at = Some(now() + Duration::seconds(30));
+        i.grants.push(other);
+        let (sched, mock, source) = scheduler(i.clone());
+        sched.run_once(now()).await.unwrap();
+        assert_eq!(mock.calls(), [gid("a")]);
+
+        i.grants.remove(0);
+        if shows {
+            let week = quota("a", (0.0, 300), (0.0, 7 * 24 * 60));
+            i.quotas[0] = with_fable(week, 100.0, 100);
+        }
+        let t = now() + Duration::seconds(jit::RECHECK_FLOOR_SECS + 60);
+        *source.input.lock() = polled(i, t);
+        sched.run_once(t).await.unwrap();
+        let mut want = vec![gid("a")];
+        if shows {
+            want.push(fable_gid("a"));
+        }
+        assert_eq!(mock.calls(), want, "the reset shows: {shows}");
+    }
+}
+
+/// Pass after pass nothing is sent, stored or logged for a pick that is not
+/// due.
+#[tokio::test]
+async fn a_reset_that_is_not_due_leaves_no_trace_in_any_pass() {
+    for why in [Waits::Suggested, Waits::LaterInTheHour] {
+        let i = worth_nothing_alone(why);
+        let (sched, mock, source) = scheduler(i.clone());
+        Logged::listen();
+        for n in 0..5 {
+            let t = now() + Duration::seconds(60 * n);
+            *source.input.lock() = polled(i.clone(), t);
+            sched.run_once(t).await.unwrap();
+        }
+        assert_eq!(Logged::take(), [""; 0], "{why:?}");
+        assert_eq!(mock.calls(), [""; 0], "{why:?}");
+        let db = sched.executor().db();
+        assert_eq!(db.list_redemptions(10).unwrap(), [], "{why:?}");
+        assert_eq!(db.count_activity_events().unwrap(), 0, "{why:?}");
+    }
+}
+
+/// An automatic full reset that goes and clears Fable too still serves both
+/// pools: the Fable one is kept.
+#[tokio::test]
+async fn a_full_reset_that_goes_still_covers_both_pools() {
+    let mut i = needless_only_later(Waits::Suggested);
+    i.policy.per_grant.clear();
+    let (sched, mock, _) = scheduler(i);
+    let run = sched.run_once(now()).await.unwrap();
+    assert_eq!(mock.calls(), [gid("a")]);
+    let r = rec(&run.plan, &fable_gid("c"));
+    assert_ne!(r.action, RecommendationAction::SpendNow, "{r:?}");
+}
+
+/// Every fixture of two pools, under every policy and with any one account
+/// held: what is due is always worth it by itself, and shown as it is.
+#[test]
+fn what_is_due_is_judged_as_sent_under_every_policy() {
+    let mut fixtures = vec![two_pools_out(), claude_and_fable_out(), fable_left_out()];
+    for why in WAITS {
+        fixtures.push(worth_nothing_alone(why));
+        fixtures.push(needless_only_later(why));
+    }
+    let modes = [ConsumeMode::Auto, ConsumeMode::SuggestOnly];
+    let (mut plans, mut due) = (0, 0);
+    for i in fixtures {
+        let held = i.accounts.iter().map(|a| Some(a.id.clone()));
+        for held in held.chain([None]) {
+            for n in 0..1 << i.grants.len() {
+                let mut i = i.clone();
+                for (k, g) in i.grants.iter().enumerate() {
+                    let mode = modes[n >> k & 1];
+                    i.policy.per_grant.insert(g.id.clone(), mode);
+                }
+                i.awaiting_recheck
+                    .extend(held.iter().map(|a| (a.clone(), waiting())));
+                plans += 1;
+                due += plan(&i).due_now.len();
+            }
+        }
+    }
+    assert!(plans > 150 && due > 100, "{plans} plans, {due} due");
+}
+
+/// An account just reset, not read since.
+fn waiting() -> RecheckHold {
+    RecheckHold {
+        until: now() + Duration::minutes(15),
+        unclear: false,
+        running: false,
+        from_ledger: false,
+    }
+}
+
+thread_local! {
+    static LOGGED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Keeps what each thread logs at info or above apart. Process-wide: one set
+/// for a single test can miss a line another test's thread logged first.
+struct Logged;
+
+impl Logged {
+    fn listen() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| tracing::subscriber::set_global_default(Logged).unwrap());
+        Self::take();
+    }
+
+    /// What this thread logged since the last call.
+    fn take() -> Vec<String> {
+        LOGGED.with(|l| std::mem::take(&mut *l.borrow_mut()))
+    }
+}
+
+impl tracing::Subscriber for Logged {
+    fn enabled(&self, meta: &tracing::Metadata<'_>) -> bool {
+        *meta.level() <= tracing::Level::INFO
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        struct Text(String);
+        impl tracing::field::Visit for Text {
+            fn record_debug(&mut self, f: &tracing::field::Field, v: &dyn std::fmt::Debug) {
+                self.0 += &format!("{}={v:?} ", f.name());
+            }
+        }
+        let mut text = Text(String::new());
+        event.record(&mut text);
+        let _ = LOGGED.try_with(|l| l.borrow_mut().push(text.0));
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
 }
 
 // ---------------------------------------------------------------- nudges (P1-1)
@@ -3014,7 +3460,8 @@ fn scheduler_with(
     let mock = redeemer();
     let exec = Arc::new(
         exec.with_redeemer(CC, mock.clone())
-            .with_redeemer(CX, mock.clone()),
+            .with_redeemer(CX, mock.clone())
+            .with_redeemer(AG, mock.clone()),
     );
     (
         AutoConsumeScheduler::new(source.clone(), exec, None),

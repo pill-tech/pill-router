@@ -19,6 +19,9 @@ use pill_router_core::usage::UsageRollup;
 use pill_router_planner::simulator::RedemptionEvent;
 use pill_router_planner::*;
 
+mod common;
+use common::plan;
+
 fn now() -> DateTime<Utc> {
     DateTime::parse_from_rfc3339("2026-12-07T00:00:00Z")
         .unwrap()
@@ -169,7 +172,7 @@ fn a_five_hour_block_is_lifted_only_once_the_pool_is_out_and_not_within_the_hour
     // Back within the hour: the pool waits for it.
     let mut soon = i.clone();
     soon.quotas = vec![quota("a", p, (100.0, 1), (20.0, 120))];
-    let plan = pill_router_planner::plan(&soon);
+    let plan = common::plan(&soon);
     let r = rec(&plan, "g");
     assert_eq!(r.action, RecommendationAction::Wait, "{}", r.reason);
     assert!(
@@ -308,7 +311,7 @@ fn an_expiring_grant_is_never_spent_while_the_account_still_serves() {
     g2.expires_at = Some(now() + Duration::minutes(30));
     let mut i2 = i.clone();
     i2.grants = vec![g2];
-    let p2 = pill_router_planner::plan(&i2);
+    let p2 = common::plan(&i2);
     assert_eq!(
         rec(&p2, "g").action,
         RecommendationAction::Wait,
@@ -320,7 +323,7 @@ fn an_expiring_grant_is_never_spent_while_the_account_still_serves() {
     let mut i3 = i.clone();
     i3.quotas = vec![quota("a", p, (0.0, 3), (0.0, 120))];
     i3.usage.clear();
-    let p3 = pill_router_planner::plan(&i3);
+    let p3 = common::plan(&i3);
     assert_eq!(
         rec(&p3, "g").action,
         RecommendationAction::Wait,
@@ -381,7 +384,7 @@ fn reset_prep_hints_for_both_kinds() {
         flat_usage("acct:c", "claude-opus-5-5", 0.5),
     ]
     .concat();
-    let p_idle = pill_router_planner::plan(&idle);
+    let p_idle = common::plan(&idle);
     assert!(
         p_idle
             .routing_hints
@@ -394,7 +397,7 @@ fn reset_prep_hints_for_both_kinds() {
     // a Hold on the grant suppresses its hint
     let mut held = i.clone();
     held.policy.per_grant.insert("gl".into(), ConsumeMode::Hold);
-    let p2 = pill_router_planner::plan(&held);
+    let p2 = common::plan(&held);
     assert!(
         p2.routing_hints
             .iter()
@@ -472,7 +475,7 @@ async fn auto_consume_on_by_default_and_overrides_block_execution() {
     assert!(mock.calls().is_empty());
     let mut i_off = base.clone();
     i_off.policy = off;
-    let p_off = pill_router_planner::plan(&i_off);
+    let p_off = common::plan(&i_off);
     assert_eq!(
         rec(&p_off, "g").effective_mode,
         EffectiveConsume::SuggestOnly
@@ -921,7 +924,7 @@ fn multi_use_grant_is_used_across_two_shortfalls() {
     // A single-use grant in the same situation is used once.
     let mut single = i.clone();
     single.grants[0].resets_left = 1;
-    let p1 = pill_router_planner::plan(&single);
+    let p1 = common::plan(&single);
     assert!(rec(&p1, "g").later_uses.is_empty());
     assert!(plan.value.net_value_usd > p1.value.net_value_usd);
 }
@@ -2455,7 +2458,7 @@ fn the_fullest_fable_lane_is_spent_first() {
         4.0,
         1.2,
     );
-    let plan = pill_router_planner::plan(&two);
+    let plan = common::plan(&two);
     // The next reset goes once the pool runs out again: the fuller lane
     // left, never both at once.
     let sched = scheduled(&plan);
@@ -2521,7 +2524,7 @@ fn a_small_fable_lane_is_spent_only_once_nothing_else_can_serve() {
     // A reset that clears the floor goes first, though the sliver's
     // account refills later.
     let i = fable_fleet(&[("a", 10.0, 120), ("b", 60.0, 60)], 6.0, 4.0);
-    let plan = pill_router_planner::plan(&i);
+    let plan = common::plan(&i);
     assert_eq!(
         rec(&plan, "b:launch-fable").action,
         RecommendationAction::SpendNow,

@@ -204,7 +204,7 @@ struct Holds {
     /// The newest reset taken in per account.
     known: BTreeMap<String, Known>,
     /// The account this process is resetting right now: its rows in the
-    /// ledger are no news.
+    /// ledger are no news, except while the reset waits to be sent again.
     trying: Option<String>,
     /// The ledger was read at least once.
     read: bool,
@@ -871,13 +871,13 @@ impl AutoConsumeScheduler {
     ///
     /// The resets the pass `sent` itself (request ids) are left out. Another
     /// one on the same account is not, also when it ended before the pass's
-    /// own did and so is not the account's last. `resending`: the open request
-    /// that waits for this look ([`Self::try_take_in`]). Fails when the input
-    /// or the ledger cannot be read.
+    /// own did and so is not the account's last. `resending`: an open request
+    /// waits for this look to be sent again ([`Self::try_take_in`]). Fails when
+    /// the input or the ledger cannot be read.
     async fn look_again(
         &self,
         sent: &BTreeSet<String>,
-        resending: Option<&str>,
+        resending: bool,
     ) -> CoreResult<PlannerInput> {
         let offset = self.offset();
         let now = Utc::now() + offset;
@@ -907,7 +907,7 @@ impl AutoConsumeScheduler {
         &self,
         pass: &Pass<'_>,
         due: &DuePick,
-        resending: Option<&str>,
+        resending: bool,
     ) -> Option<(AccountConfig, BankedGrant)> {
         let live = match self.look_again(&pass.sent, resending).await {
             Ok(live) => live,
@@ -931,9 +931,9 @@ impl AutoConsumeScheduler {
     /// again once the provider was asked about an earlier try of it. `None`:
     /// it was not due any more, or nobody knows how it ended.
     async fn spend(&self, pass: &Pass<'_>, due: &DuePick) -> Option<Tried> {
-        let (account, grant) = self.still_due(pass, due, None).await?;
-        let may_resend = |id: String| -> Allowed<'_> {
-            Box::pin(async move { self.still_due(pass, due, Some(&id)).await.is_some() })
+        let (account, grant) = self.still_due(pass, due, false).await?;
+        let may_resend = || -> Allowed<'_> {
+            Box::pin(async move { self.still_due(pass, due, true).await.is_some() })
         };
         let tried = self
             .attempt(&account, &grant, "auto", Some(pass.now), Some(&may_resend))
@@ -988,7 +988,7 @@ impl AutoConsumeScheduler {
     /// [`Self::try_take_in`] for whoever goes on without the ledger: nothing
     /// was read when it could not be, and the next pass tries again.
     fn take_in(&self, offset: Duration) -> LedgerHolds {
-        self.try_take_in(offset, None).unwrap_or_else(|e| {
+        self.try_take_in(offset, false).unwrap_or_else(|e| {
             tracing::warn!(error = %e, "could not read recent resets");
             LedgerHolds::default()
         })
@@ -1000,10 +1000,11 @@ impl AutoConsumeScheduler {
     /// Each is held and announced once per change of its row. One that turned
     /// out refused no longer holds anything. Returns what was read.
     ///
-    /// The rows of the account this process is resetting are left alone.
-    /// While that reset waits to be sent again as `resending`, its request id,
-    /// only that row is: another process may have reset the account since.
-    fn try_take_in(&self, offset: Duration, resending: Option<&str>) -> CoreResult<LedgerHolds> {
+    /// The rows of the account this process is resetting are left alone, but
+    /// not while that reset waits to be sent again (`resending`): another
+    /// process may have reset the account since, or sent the same request. Its
+    /// own row is no news as long as nobody changed it.
+    fn try_take_in(&self, offset: Duration, resending: bool) -> CoreResult<LedgerHolds> {
         // Read under the lock: an attempt that ends meanwhile is not taken
         // in as it was before.
         let mut holds = self.holds.lock();
@@ -1012,9 +1013,7 @@ impl AutoConsumeScheduler {
         holds.drop_rejected(&ledger.rejected);
         for s in &ledger.recent {
             let account = s.account_id.as_str();
-            if holds.trying.as_deref() == Some(account)
-                && resending.is_none_or(|id| id == s.request_id)
-            {
+            if holds.trying.as_deref() == Some(account) && !resending {
                 continue;
             }
             if holds.learn(account, &s.request_id, s.updated_at) {

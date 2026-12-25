@@ -19,10 +19,13 @@
 //!
 //! The same rules drive the live executor (hour 0 of a plan) and the
 //! simulation behind the forecast, so the forecast shows what will happen.
+//! What the executor sends now counts only on what it sends before that in
+//! the same pass ([`JitRedemption::due`]), never on a reset that is only
+//! suggested, waits, or comes later: those are planned after it.
 
 use chrono::{DateTime, Duration, Utc};
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use pill_router_core::grants::{EffectiveConsume, GrantScope, ResetPolicyConfig};
 use pill_router_core::provider::SubscriptionProvider;
@@ -86,6 +89,10 @@ pub struct JitPolicy {
     /// provider refused an attempt on the grant, or gave no clear answer,
     /// within the last [`REFUSED_COOLDOWN_MINUTES`].
     pub refused: Vec<Option<Refusal>>,
+    /// Pools that get no reset right now, though they may be out: an account
+    /// they wait for was just reset, or their provider's endpoint is cooling
+    /// down.
+    pub held: BTreeSet<StreamKey>,
 }
 
 impl JitPolicy {
@@ -112,6 +119,7 @@ impl JitPolicy {
                 .iter()
                 .map(|g| refused.get(&g.grant.id).copied())
                 .collect(),
+            held: BTreeSet::new(),
         }
     }
 }
@@ -134,6 +142,13 @@ pub struct JitRedemption {
     /// executor spends it now. A later pick in hour 0 is spent once it is
     /// (`out_now` false: the pool runs out later in the hour).
     pub out_now: bool,
+    /// The executor sends it in this pass: the automatic pick of a pool that
+    /// is out now and not held, judged by the accounts as they are and only
+    /// the `due` ones before it. At most one per pool.
+    pub due: bool,
+    /// At hour 0: an automatic pick worth nothing unless a suggested reset
+    /// before it on its account is used, which only a person can do.
+    pub needs_suggested: bool,
     /// Position among this hour's redemptions (0 first).
     pub order: usize,
 }
