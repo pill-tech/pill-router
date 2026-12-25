@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use pill_router_core::config::{AccountConfig, PlannerConfig};
 use pill_router_core::grants::{BankedGrant, EffectiveConsume, ResetPolicyConfig};
-use pill_router_core::provider::SubscriptionProvider;
+use pill_router_core::provider::{ModelFamily, SubscriptionProvider};
 use pill_router_core::quota::{
     ANTIGRAVITY_GEMINI, AccountQuota, BucketKind, antigravity_lane_of, is_plan_not_included,
 };
@@ -159,13 +159,51 @@ impl PlannerInput {
         }
     }
 
+    /// Take the tokens and the value out of Antigravity's usage rows, and
+    /// keep the rows with their models and requests. Direct token leases are
+    /// never recorded, so the recorded value is an unknown, changing share of
+    /// what the accounts use: calibrated from it, a window would look far
+    /// smaller than it is, and demand would miss the rest. Without it the
+    /// lanes are read from their quota windows alone.
+    ///
+    /// Covers every row of a configured Antigravity account and the Gemini
+    /// rows of accounts no longer configured, which would count as
+    /// Antigravity demand.
+    pub fn leave_out_antigravity_value(&mut self) {
+        let providers: BTreeMap<&str, SubscriptionProvider> = self
+            .accounts
+            .iter()
+            .map(|a| (a.id.as_str(), a.provider))
+            .collect();
+        for r in &mut self.usage {
+            let Some(id) = r.target.strip_prefix("acct:") else {
+                continue;
+            };
+            let antigravity = match providers.get(id) {
+                Some(p) => *p == SubscriptionProvider::Antigravity,
+                None => ModelFamily::classify(&r.model) == ModelFamily::Gemini,
+            };
+            if antigravity {
+                r.input_tokens = 0;
+                r.output_tokens = 0;
+                r.reasoning_tokens = 0;
+                r.cache_read_tokens = 0;
+                r.cache_write_tokens = 0;
+                r.api_equiv_usd = 0.0;
+                r.actual_api_usd = 0.0;
+            }
+        }
+    }
+
     /// Apply estimated Workspace Team quota for display and forecasting:
     /// each estimated seat's `estimated` Gemini windows are added to its
     /// quota (a seat reporting any real Gemini window keeps it and gets no
     /// estimate), and the seats' grant-reported tokens join `usage` as
     /// hourly rollups so the Gemini lane's demand includes leased traffic
-    /// (data-plane traffic is already there). The applied seats are listed
-    /// in `estimates.applied`.
+    /// (their data-plane rows carry no value here, see
+    /// [`Self::leave_out_antigravity_value`]; that use counts in the
+    /// estimated windows alone). The applied seats are listed in
+    /// `estimates.applied`.
     ///
     /// Never call this on an input that routing, locks, health or
     /// auto-consume read.
@@ -490,6 +528,62 @@ mod tests {
             horizon_days: 14.0,
             group: None,
             estimated: false,
+        }
+    }
+
+    #[test]
+    fn only_antigravity_rows_lose_their_tokens_and_value() {
+        let account = |id: &str, provider: &str| -> AccountConfig {
+            serde_json::from_value(serde_json::json!({"id": id, "provider": provider, "label": id}))
+                .unwrap()
+        };
+        let row = |target: &str, model: &str| UsageRollup {
+            model: model.into(),
+            target: target.into(),
+            requests: 3,
+            input_tokens: 1,
+            output_tokens: 2,
+            reasoning_tokens: 3,
+            cache_read_tokens: 4,
+            cache_write_tokens: 5,
+            api_equiv_usd: 6.0,
+            actual_api_usd: 7.0,
+            bucket_delta_pct: 8.0,
+            ..Default::default()
+        };
+        let mut i = PlannerInput::new(Utc::now());
+        i.accounts = vec![
+            account("ag", "antigravity"),
+            account("cc", "claude_code"),
+            account("cx", "codex"),
+        ];
+        let cases = [
+            ("acct:ag", "gemini-4-neon", true),
+            ("acct:ag", "claude-opus-5-5", true),
+            ("acct:ag", "some-model", true),
+            ("acct:removed", "gemini-4-neon", true),
+            ("acct:removed", "claude-opus-5-5", false),
+            ("acct:cc", "claude-opus-5-5", false),
+            ("acct:cx", "gpt-6-astra", false),
+            ("api:ag", "gemini-4-neon", false),
+        ];
+        i.usage = cases.iter().map(|(t, m, _)| row(t, m)).collect();
+        i.leave_out_antigravity_value();
+        assert_eq!(i.usage.len(), cases.len());
+        for (r, (target, model, emptied)) in i.usage.iter().zip(cases) {
+            let kept = row(target, model);
+            let want = if emptied {
+                UsageRollup {
+                    model: kept.model,
+                    target: kept.target,
+                    requests: kept.requests,
+                    bucket_delta_pct: kept.bucket_delta_pct,
+                    ..Default::default()
+                }
+            } else {
+                kept
+            };
+            assert_eq!(*r, want);
         }
     }
 

@@ -195,6 +195,7 @@ impl ControlPlane {
         // it must not take the place of one that can.
         input.grants = self.db.list_unused_grants()?;
         input.usage = self.db.usage_since(now - Duration::days(30))?;
+        input.leave_out_antigravity_value();
         input.policy = cfg.reset_policy.clone();
         input.config = cfg.planner.clone();
         if let Some(d) = horizon_days {

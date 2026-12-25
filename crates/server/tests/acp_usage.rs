@@ -10,8 +10,10 @@ use pill_router_core::SubscriptionProvider;
 use pill_router_core::config::{AccountConfig, HarnessBinary};
 use pill_router_core::credentials::OAuthCredential;
 use pill_router_core::pricing::{reference_pricing, token_cost_usd};
+use pill_router_core::quota::{AccountQuota, BucketKey, BucketKind, QuotaBucket};
 use pill_router_core::routing::ModelRoute;
 use pill_router_core::usage::UsageRollup;
+use pill_router_planner::{META_CALIBRATION_SAMPLES, WindowKind};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -299,6 +301,83 @@ async fn an_antigravity_reply_cut_before_any_text_is_delivered_as_cut_short() {
         ("acct:ag-1", 1)
     );
     assert_eq!(counts(&rows[0]), ANTIGRAVITY_COUNTS);
+}
+
+/// The ledger keeps what an Antigravity turn used; the planner sees that a
+/// request was made, but neither its tokens nor its value, and learns no
+/// window size from it. A Claude Code turn just like it does count.
+#[tokio::test]
+async fn the_planner_leaves_out_what_an_antigravity_turn_is_worth() {
+    // Large enough to be a calibration reading of a window 10% used.
+    let reported = json!({"inputTokens": 900_000, "outputTokens": 90_000,
+        "cachedReadTokens": 9000, "thoughtTokens": 900});
+    let want = [900_000, 90_000, 900, 9000, 0];
+    let h = usage_harness(&["cc-1"]).await;
+    let now = chrono::Utc::now();
+    for (account, model, provider, scope) in [
+        ("cc-1", OPUS, SubscriptionProvider::ClaudeCode, None),
+        (
+            "ag-1",
+            GEMINI,
+            SubscriptionProvider::Antigravity,
+            Some("gemini"),
+        ),
+    ] {
+        write(&h, account, "mock-usage", &reported.to_string());
+        let r = ask(&h, CHAT, model, false).await;
+        assert_eq!(r.status, StatusCode::OK, "{account}: {}", r.text);
+        let mut q = AccountQuota::new(account, provider, chrono::Utc::now());
+        for (kind, family, hours) in [
+            (BucketKind::FiveHour, BucketKind::FamilyFiveHour, 5),
+            (BucketKind::SevenDay, BucketKind::FamilySevenDay, 168),
+        ] {
+            let key = match scope {
+                Some(s) => BucketKey::scoped(family, s),
+                None => BucketKey::new(kind),
+            };
+            let resets = now + chrono::Duration::hours(hours - 2);
+            q.upsert_bucket(QuotaBucket::new(key, 10.0, Some(resets)));
+        }
+        h.services.pool.quotas().upsert(q);
+    }
+    let row_of = |rows: Vec<UsageRollup>, account: &str| {
+        let target = format!("acct:{account}");
+        let mut rows = rows.into_iter().filter(|r| r.target == target);
+        let row = rows.next().unwrap();
+        assert!(rows.next().is_none(), "{account}: one row");
+        row
+    };
+    let input = h.services.control.calibrated_input(None).unwrap();
+    for (account, seen) in [("cc-1", want), ("ag-1", [0; 5])] {
+        let recorded = row_of(ledger(&h), account);
+        assert_eq!(counts(&recorded), want, "{account}");
+        assert!(recorded.api_equiv_usd > 0.0, "{account}");
+        let planned = row_of(input.usage.clone(), account);
+        assert_eq!(planned.requests, 1, "{account}");
+        assert_eq!(planned.model, recorded.model, "{account}");
+        assert_eq!(counts(&planned), seen, "{account}");
+        let value = if account == "ag-1" {
+            0.0
+        } else {
+            recorded.api_equiv_usd
+        };
+        assert_eq!(planned.api_equiv_usd, value, "{account}");
+    }
+
+    // A scheduler pass saves the readings it took.
+    let pass = h.services.scheduler.run_once(chrono::Utc::now()).await;
+    pass.unwrap();
+    let saved = |id: &str| {
+        let db = &h.services.db;
+        db.account_meta(id, META_CALIBRATION_SAMPLES).unwrap()
+    };
+    let claude = saved("cc-1").expect("the Claude Code readings");
+    assert!(claude.contains("spent_usd"), "{claude}");
+    assert_eq!(saved("ag-1"), None);
+    let mut learned = h.services.control.calibration.samples();
+    learned.retain(|s| s.kind == WindowKind::FiveHour);
+    let accounts: Vec<&str> = learned.iter().map(|s| s.account_id.as_str()).collect();
+    assert_eq!(accounts, ["cc-1"]);
 }
 
 /// What Muse counts is not known: it may count the cache inside the input

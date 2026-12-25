@@ -16,6 +16,7 @@ use pill_router_core::quota::{AccountQuota, BucketKey, BucketKind, QuotaBucket};
 use pill_router_core::routing::{HintBoard, PriorityBoard, RoutingHintKind, RoutingPriority};
 use pill_router_core::storage::{Database, RedemptionStatus};
 use pill_router_core::usage::UsageRollup;
+use pill_router_planner::calibration::nominal_window_usd;
 use pill_router_planner::simulator::RedemptionEvent;
 use pill_router_planner::*;
 
@@ -1470,6 +1471,172 @@ fn a_stray_prompt_on_a_leased_account_keeps_the_quota_runway() {
     assert!(rw.has_demand, "{}", rw.reason);
     assert!(rw.runs_dry_at.is_some(), "{}", rw.reason);
     assert!(rw.days_runway < 2.0, "{}", rw.days_runway);
+}
+
+/// Weekly Gemini share each account of [`LeasedUltras`] uses per hour in a
+/// week that runs dry before it refills, and in one that lasts.
+const HEAVY_BURN: f64 = 0.009;
+const LIGHT_BURN: f64 = 0.004;
+
+/// Three Antigravity Ultra accounts with real 5h and weekly Gemini windows,
+/// used steadily and mostly through direct leases. Their harness rows are
+/// worth 0 until `go_live`, then `share` of what the use is worth at the
+/// default window value (`share` 0: as before the harness was counted).
+#[derive(Clone, Copy)]
+struct LeasedUltras {
+    share: f64,
+    /// Weekly share each account uses per hour, until the window is full.
+    burn: f64,
+    /// How long before the go-live the first account's weekly window opened,
+    /// in hours. The others opened 6h and 12h after it.
+    open_before: i64,
+}
+
+impl LeasedUltras {
+    const ACCOUNTS: [&str; 3] = ["u1", "u2", "u3"];
+    const TIER: &str = "g1-ultra-tier";
+
+    fn go_live() -> DateTime<Utc> {
+        now()
+    }
+
+    fn first_open(&self, n: usize) -> DateTime<Utc> {
+        Self::go_live() - Duration::hours(self.open_before - 6 * n as i64)
+    }
+
+    /// The `hours` long window of account `n` that is open at `t`.
+    fn opened(&self, n: usize, hours: i64, t: DateTime<Utc>) -> DateTime<Utc> {
+        let first = self.first_open(n);
+        first + Duration::hours((t - first).num_hours().div_euclid(hours) * hours)
+    }
+
+    /// Share of its weekly window account `n` used from its open to `t`.
+    fn week_used(&self, n: usize, t: DateTime<Utc>) -> f64 {
+        let age = (t - self.opened(n, 168, t)).num_hours() as f64;
+        (self.burn * age).min(1.0)
+    }
+
+    fn quota(&self, n: usize, t: DateTime<Utc>) -> AccountQuota {
+        let tier = format!("antigravity:{}", Self::TIER);
+        let value = |kind| nominal_window_usd(&tier, kind);
+        let (week, five) = (self.opened(n, 168, t), self.opened(n, 5, t));
+        // The same use, as a share of the 5h window.
+        let since = if five < week { week } else { five };
+        let five_used = (self.week_used(n, t) - self.week_used(n, since))
+            * value(WindowKind::SevenDay)
+            / value(WindowKind::FiveHour);
+        let mut q = AccountQuota::new(Self::ACCOUNTS[n], SubscriptionProvider::Antigravity, t);
+        for (kind, used, resets) in [
+            (
+                BucketKind::FamilySevenDay,
+                self.week_used(n, t),
+                week + Duration::hours(168),
+            ),
+            (
+                BucketKind::FamilyFiveHour,
+                five_used,
+                five + Duration::hours(5),
+            ),
+        ] {
+            q.upsert_bucket(QuotaBucket::new(
+                BucketKey::scoped(kind, "gemini"),
+                used * 100.0,
+                Some(resets),
+            ));
+        }
+        q
+    }
+
+    /// The hourly harness rows of the week before `t`.
+    fn rows(&self, t: DateTime<Utc>) -> Vec<UsageRollup> {
+        let week_usd =
+            nominal_window_usd(&format!("antigravity:{}", Self::TIER), WindowKind::SevenDay);
+        let mut rows = Vec::new();
+        for n in 0..Self::ACCOUNTS.len() {
+            for h in 1..=168 {
+                let hour = t - Duration::hours(h);
+                let left = 1.0 - self.week_used(n, hour);
+                let used = self.burn.min(left);
+                let counted = self.share > 0.0 && hour >= Self::go_live();
+                let mut row = UsageRollup {
+                    hour,
+                    model: "gemini-4-neon".into(),
+                    target: format!("acct:{}", Self::ACCOUNTS[n]),
+                    requests: 1,
+                    ..Default::default()
+                };
+                if counted {
+                    row.input_tokens = 2241;
+                    row.output_tokens = 120;
+                    row.reasoning_tokens = 116;
+                    row.cache_read_tokens = 10414;
+                    row.api_equiv_usd = self.share * used * week_usd;
+                }
+                rows.push(row);
+            }
+        }
+        rows
+    }
+
+    /// The Gemini runway of a planner pass every 6h, from just before the
+    /// go-live to a day into the weekly windows opened after it, with the
+    /// readings each pass leaves the next. The input is made as the control
+    /// plane makes it.
+    fn runways(&self) -> Vec<RunwaySummary> {
+        let ag = SubscriptionProvider::Antigravity;
+        let cal = SharedCalibration::default();
+        let end = 168 + 12 - self.open_before + 24;
+        let mut out = Vec::new();
+        for h in (-4..end).step_by(6) {
+            let t = Self::go_live() + Duration::hours(h);
+            let mut i = PlannerInput::new(t);
+            i.accounts = Self::ACCOUNTS
+                .iter()
+                .map(|id| AccountConfig {
+                    plan_tier: Self::TIER.into(),
+                    ..account(id, ag)
+                })
+                .collect();
+            i.quotas = (0..Self::ACCOUNTS.len())
+                .map(|n| self.quota(n, t))
+                .collect();
+            i.usage = self.rows(t);
+            i.leave_out_antigravity_value();
+            cal.augment(&mut i, t);
+            let gemini = plan(&i)
+                .runway
+                .into_iter()
+                .find(|r| r.provider == ag && r.group.as_deref() == Some("gemini"));
+            out.push(gemini.unwrap());
+        }
+        out
+    }
+}
+
+/// Counting the harness rows of a mostly leased fleet does not touch its
+/// Gemini runway: every pass gives exactly what it gives with those rows at
+/// 0, in windows open at the go-live, in new ones and in the next ones.
+#[test]
+fn counted_harness_rows_leave_the_runway_of_leased_ultra_accounts_alone() {
+    for (burn, dry) in [(HEAVY_BURN, true), (LIGHT_BURN, false)] {
+        for open_before in [48, 0] {
+            let zero = LeasedUltras {
+                share: 0.0,
+                burn,
+                open_before,
+            };
+            let want = zero.runways();
+            assert!(want.iter().any(|r| r.has_demand));
+            assert_eq!(want.iter().any(|r| r.runs_dry_at.is_some()), dry);
+            for share in [0.03, 0.07, 0.15, 0.50] {
+                let counted = LeasedUltras { share, ..zero }.runways();
+                assert_eq!(
+                    counted, want,
+                    "{share} recorded, burn {burn}, open {open_before}h before"
+                );
+            }
+        }
+    }
 }
 
 /// Review 2, P2-A: $0.40 recorded early in the week calibrates
