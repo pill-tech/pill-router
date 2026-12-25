@@ -28,19 +28,29 @@ pub fn data_dir(config: Option<&Path>) -> anyhow::Result<PathBuf> {
     let path = config
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("pill-router.toml"));
-    if !path.exists() {
-        return Ok(pill_router_core::RouterConfig::default().server.data_dir);
+    let (dir, refused) = read_data_dir(&path)?;
+    if let Some(e) = refused {
+        eprintln!("warning: {}: {e}", path.display());
     }
-    match pill_router_core::RouterConfig::load(&path) {
-        Ok(cfg) => Ok(cfg.server.data_dir),
+    Ok(dir)
+}
+
+/// The data directory the config file at `path` names now, and why the router
+/// would reject that file, if it would.
+pub(crate) fn read_data_dir(
+    path: &Path,
+) -> anyhow::Result<(PathBuf, Option<pill_router_core::CoreError>)> {
+    if !path.exists() {
+        let default = pill_router_core::RouterConfig::default();
+        return Ok((default.server.data_dir, None));
+    }
+    match pill_router_core::RouterConfig::load(path) {
+        Ok(cfg) => Ok((cfg.server.data_dir, None)),
         Err(e) => {
-            let text = std::fs::read_to_string(&path)
+            let text = std::fs::read_to_string(path)
                 .with_context(|| format!("reading {}", path.display()))?;
-            match data_dir_from_text(&path, &text) {
-                Some(dir) => {
-                    eprintln!("warning: {}: {e}", path.display());
-                    Ok(dir)
-                }
+            match data_dir_from_text(path, &text) {
+                Some(dir) => Ok((dir, Some(e))),
                 None => {
                     Err(anyhow::anyhow!(e)).with_context(|| format!("loading {}", path.display()))
                 }
@@ -99,7 +109,7 @@ fn signal(pid: u32, sig: rustix::process::Signal) -> anyhow::Result<()> {
 /// Whether a router holds the data-dir lock now. The probe takes the lock
 /// for an instant when it is free (and lets it go); a data dir without a
 /// lock file has never run a router.
-fn lock_held(data_dir: &Path) -> anyhow::Result<bool> {
+pub(crate) fn lock_held(data_dir: &Path) -> anyhow::Result<bool> {
     use pill_router_core::storage::{DataDirLock, LOCK_FILE};
     let lock_file = data_dir.join(LOCK_FILE);
     if !lock_file.exists() {

@@ -879,6 +879,9 @@ pub trait NewProcess {
 
 /// What the old process does at each turn of a handover.
 pub trait Handover {
+    /// The new process is ready, and nothing is let go of yet. An error stops
+    /// the handover here.
+    fn check(&mut self) -> Result<(), String>;
     /// Stop accepting (the socket stays open; open connections are still
     /// served), stop background work, flush, release the data-dir lock.
     fn release(&mut self) -> impl std::future::Future<Output = ()> + Send;
@@ -967,6 +970,12 @@ pub async fn coordinate<P: NewProcess, H: Handover>(
         s.phase = Some(Phase::Ready);
         s.ready_ms = Some(ready_ms);
     });
+
+    if let Err(error) = hooks.check() {
+        let _ = control.send(&Msg::Abort).await;
+        child.stop().await;
+        return fail.outcome(status, error, false, false);
+    }
 
     // b. Stop accepting and let the lock go.
     hooks.release().await;
@@ -1874,6 +1883,9 @@ mod tests {
     }
 
     impl Handover for LockHooks {
+        fn check(&mut self) -> Result<(), String> {
+            Ok(())
+        }
         async fn release(&mut self) {
             self.log.lock().push("release".into());
             self.db.release_lock();

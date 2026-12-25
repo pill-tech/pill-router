@@ -17,6 +17,7 @@ use axum::body::Body;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use parking_lot::Mutex;
+use pill_router_core::storage::DataDirLock;
 use serde_json::{Value, json};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -273,6 +274,8 @@ struct Site {
     gate: Arc<Semaphore>,
     /// See [`Site::gated`].
     prepare_gate: Option<PathBuf>,
+    /// The router's binary, as it is started and looked up for an upgrade.
+    bin: PathBuf,
 }
 
 impl Site {
@@ -300,6 +303,7 @@ impl Site {
             held,
             gate,
             prepare_gate: None,
+            bin: BIN.into(),
         }
     }
 
@@ -309,7 +313,7 @@ impl Site {
             .append(true)
             .open(&self.log)
             .unwrap();
-        let child = clean(&mut Command::new(BIN))
+        let child = clean(&mut Command::new(&self.bin))
             .current_dir(self.dir.path())
             .arg("--config")
             .arg(&self.config)
@@ -2805,5 +2809,118 @@ async fn a_swap_is_given_up_when_the_config_moves_the_data_or_breaks_meanwhile()
         assert!(!site.dir.path().join("elsewhere").exists());
         let answer = chat(&reqwest::Client::new(), addr, "gpt-fast").await;
         assert!(answer.unwrap().contains("[DONE]"));
+    }
+}
+
+impl Site {
+    /// The config file's text with another `server.data_dir`.
+    fn with_data_dir(&self, dir: &str) -> String {
+        let text = std::fs::read_to_string(&self.config).unwrap();
+        let own = text.lines().find(|l| l.starts_with("data_dir = ")).unwrap();
+        text.replacen(own, &format!("data_dir = {dir:?}"), 1)
+    }
+
+    /// The router `old` refused to swap, or gave the swap up, before it let go
+    /// of anything, and serves on.
+    async fn assert_never_let_go(&self, old: u32, addr: SocketAddr) {
+        self.wait_for("the end of the upgrade", || {
+            let log = self.plain_log();
+            [
+                "upgrade: refused",
+                "upgrade: rolled back",
+                "upgrade: serving",
+            ]
+            .iter()
+            .any(|end| log.contains(end))
+        })
+        .await;
+        let log = self.plain_log();
+        if log.contains("new_pid=") {
+            // Its PID file would be in the new directory.
+            self.pids.lock().push(self.new_pid());
+        }
+        assert!(!log.contains("upgrade: released"), "{log}");
+        assert!(
+            log.contains("restart the router's service instead"),
+            "{log}"
+        );
+        assert_eq!(self.pid(), Some(old));
+        assert!(alive(old));
+        let answer = chat(&reqwest::Client::new(), addr, "gpt-fast").await;
+        assert!(answer.unwrap().contains("[DONE]"));
+    }
+}
+
+/// `systemctl reload` only sends the signal, so no command looks for the
+/// router in the new directory first: a swap would serve from an empty one,
+/// with no sign-ins and no record of the resets used.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reload_after_the_data_dir_changed_is_refused() {
+    let mut site = Site::new().await;
+    let (old, addr) = site.start().await;
+    std::fs::write(&site.config, site.with_data_dir("elsewhere")).unwrap();
+    kill(old, "-USR2");
+    site.assert_never_let_go(old, addr).await;
+    assert!(!site.dir.path().join("elsewhere").exists());
+    let log = site.plain_log();
+    assert!(!log.contains("upgrade: started the new process"), "{log}");
+}
+
+/// The edit comes as the new process starts, before that reads the config. It
+/// leaves a directory alone that is not there, or that no router runs on; the
+/// old process sees the rest.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_data_dir_changed_as_the_new_process_starts_is_refused() {
+    for (exists, in_use) in [(false, false), (true, false), (true, true)] {
+        let mut site = Site::new().await;
+        let elsewhere = site.dir.path().join("elsewhere");
+        if exists {
+            std::fs::create_dir(&elsewhere).unwrap();
+        }
+        let _lock = in_use.then(|| DataDirLock::acquire(&elsewhere).unwrap());
+        let entries = || std::fs::read_dir(&elsewhere).map_or(0, |dir| dir.count());
+        let before = entries();
+        // The new binary, once `bin` leads to it: it makes the edit and goes
+        // on as the real one.
+        let edited = site.dir.path().join("edited.toml");
+        std::fs::write(&edited, site.with_data_dir("elsewhere")).unwrap();
+        let next = site.dir.path().join("next.sh");
+        let script = format!("#!/bin/sh\nmv edited.toml pill-router.toml\nexec {BIN:?} \"$@\"\n");
+        std::fs::write(&next, script).unwrap();
+        std::fs::set_permissions(&next, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .unwrap();
+        site.bin = site.dir.path().join("pill-router");
+        std::os::unix::fs::symlink(BIN, &site.bin).unwrap();
+        let (old, addr) = site.start().await;
+        std::fs::remove_file(&site.bin).unwrap();
+        std::os::unix::fs::symlink(&next, &site.bin).unwrap();
+
+        kill(old, "-USR2");
+        site.assert_never_let_go(old, addr).await;
+        assert!(!edited.exists(), "the new process made no edit");
+        assert_eq!(elsewhere.exists(), exists);
+        assert_eq!(entries(), before);
+        let ready = site.plain_log().contains("upgrade: child ready");
+        assert_eq!(ready, in_use, "{}", site.log_text());
+    }
+}
+
+/// Before an upgrade and in the middle of one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_same_data_dir_written_differently_is_no_change() {
+    let mut site = Site::gated().await;
+    let (old, _) = site.start().await;
+    std::os::unix::fs::symlink(&site.data, site.dir.path().join("link")).unwrap();
+    let edit = async { std::fs::write(&site.config, site.with_data_dir("link")).unwrap() };
+    let out = site.mid_swap(edit).await;
+    assert!(out.status.success(), "{}\n{}", text(&out), site.log_text());
+    let mut last = site.pid();
+    assert_ne!(last, Some(old));
+    for dir in ["data/", "./link/../data"] {
+        std::fs::write(&site.config, site.with_data_dir(dir)).unwrap();
+        let out = site.upgrade(&[]).await;
+        assert!(out.status.success(), "{}\n{}", text(&out), site.log_text());
+        assert_ne!(site.pid(), last);
+        last = site.pid();
     }
 }
