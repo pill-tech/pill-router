@@ -15,6 +15,7 @@ use pill_router_core::team_estimate::TeamEstimates;
 use pill_router_core::usage::UsageRollup;
 
 use crate::calibration::{CalibrationSample, TierCalibration};
+use crate::demand::StreamClassifier;
 
 /// Everything the planner needs. `plan()` never reads the wall clock.
 #[derive(Debug, Clone)]
@@ -166,21 +167,21 @@ impl PlannerInput {
     /// smaller than it is, and demand would miss the rest. Without it the
     /// lanes are read from their quota windows alone.
     ///
-    /// Covers every row of a configured Antigravity account and the Gemini
-    /// rows of accounts no longer configured, which would count as
-    /// Antigravity demand.
+    /// Covers every row of a configured Antigravity account. Of an account no
+    /// longer configured it covers the rows demand would count as
+    /// Antigravity's ([`StreamClassifier`]: Claude rows while no Claude Code
+    /// account is enabled, GPT rows while no Codex one is) and the Gemini rows
+    /// always. API rows and those of other configured accounts stay as they
+    /// are.
     pub fn leave_out_antigravity_value(&mut self) {
-        let providers: BTreeMap<&str, SubscriptionProvider> = self
-            .accounts
-            .iter()
-            .map(|a| (a.id.as_str(), a.provider))
-            .collect();
+        let demand = StreamClassifier::new(&self.accounts, &[]);
         for r in &mut self.usage {
-            let Some(id) = r.target.strip_prefix("acct:") else {
+            if !r.target.starts_with("acct:") {
                 continue;
-            };
-            let antigravity = match providers.get(id) {
-                Some(p) => *p == SubscriptionProvider::Antigravity,
+            }
+            let antigravity = match demand.provider_of(&r.model, &r.target) {
+                Some(p) => p == SubscriptionProvider::Antigravity,
+                // A removed account's, with no Antigravity account enabled.
                 None => ModelFamily::classify(&r.model) == ModelFamily::Gemini,
             };
             if antigravity {
@@ -584,6 +585,53 @@ mod tests {
                 kept
             };
             assert_eq!(*r, want);
+        }
+    }
+
+    /// A removed account's rows are emptied exactly when demand would count
+    /// them as Antigravity's, and its Gemini rows always.
+    #[test]
+    fn a_removed_accounts_rows_are_emptied_when_they_would_be_antigravity_demand() {
+        let (ag, cc, cx) = (("antigravity", true), "claude_code", "codex");
+        let (claude, gpt, gemini) = ("claude-opus-5-5", "gpt-6-astra", "gemini-4-neon");
+        for (accounts, model, emptied) in [
+            (vec![ag], claude, true),
+            (vec![ag, (cc, false)], claude, true),
+            (vec![ag, (cc, true)], claude, false),
+            (vec![ag, (cx, true)], claude, true),
+            (vec![ag], gpt, true),
+            (vec![ag, (cx, false)], gpt, true),
+            (vec![ag, (cx, true)], gpt, false),
+            (vec![ag, (cc, true)], gpt, true),
+            // No Antigravity account that could take the demand.
+            (vec![("antigravity", false)], claude, false),
+            (vec![("antigravity", false)], gemini, true),
+            (vec![(cc, true)], gemini, true),
+        ] {
+            let mut i = PlannerInput::new(Utc::now());
+            i.accounts = accounts
+                .iter()
+                .map(|(provider, enabled)| {
+                    serde_json::from_value(serde_json::json!({
+                        "id": provider, "provider": provider, "label": "", "enabled": enabled,
+                    }))
+                    .unwrap()
+                })
+                .collect();
+            i.usage = ["acct:removed", "api:removed"]
+                .map(|target| UsageRollup {
+                    model: model.into(),
+                    target: target.into(),
+                    input_tokens: 1,
+                    api_equiv_usd: 6.0,
+                    ..Default::default()
+                })
+                .to_vec();
+            i.leave_out_antigravity_value();
+            let left = |n: usize| (i.usage[n].input_tokens, i.usage[n].api_equiv_usd);
+            let want = if emptied { (0, 0.0) } else { (1, 6.0) };
+            assert_eq!(left(0), want, "{model} with {accounts:?}");
+            assert_eq!(left(1), (1, 6.0), "an API row, {model} with {accounts:?}");
         }
     }
 

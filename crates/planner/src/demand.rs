@@ -195,14 +195,18 @@ impl<'a> StreamClassifier<'a> {
         }
     }
 
+    /// The provider whose demand a row counts as: its account's, else (an
+    /// API target or an account no longer configured) the one inferred from
+    /// the model among the enabled accounts' providers.
+    pub(crate) fn provider_of(&self, model: &str, target: &str) -> Option<SubscriptionProvider> {
+        target
+            .strip_prefix("acct:")
+            .and_then(|id| self.accounts.get(id).copied())
+            .or_else(|| infer_provider(model, &self.providers))
+    }
+
     pub fn classify(&self, model: &str, target: &str) -> Option<StreamKey> {
-        let provider = match target.strip_prefix("acct:") {
-            Some(id) => match self.accounts.get(id) {
-                Some(p) => *p,
-                None => infer_provider(model, &self.providers)?,
-            },
-            None => infer_provider(model, &self.providers)?,
-        };
+        let provider = self.provider_of(model, target)?;
         Some(StreamKey {
             provider,
             scope: self.scope_for(provider, model),

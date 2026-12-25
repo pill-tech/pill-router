@@ -32,6 +32,7 @@ use std::time::Duration as StdDuration;
 use pill_router_core::config::AccountConfig;
 use pill_router_core::error::{CoreError, CoreResult};
 use pill_router_core::grants::{BankedGrant, GRANT_CHECK_MAX, REDEEM_CALL_MAX};
+use pill_router_core::provider::SubscriptionProvider;
 use pill_router_core::quota::{
     AccountQuota, GENERAL_WINDOWS, POLL_CLEAR_MAX_GENERAL_PCT, QuotaBucket,
 };
@@ -471,6 +472,12 @@ impl Recorded {
 /// [`CALIBRATION_RETENTION_DAYS`] nor dated in the future. The readings of
 /// a window that follow one left out go with it: without the drop or the
 /// reading before it they would be valued against the wrong start.
+///
+/// Antigravity readings, told by their own tier key, are left out as if never
+/// saved: they were valued from an unknown share of the use, and since its
+/// recorded value stays out of the planner
+/// ([`PlannerInput::leave_out_antigravity_value`]) no new reading could ever
+/// replace a wrong size. Only a list saved by an earlier version has any.
 fn restorable(
     account_id: &str,
     saved: Vec<CalibrationSample>,
@@ -479,7 +486,10 @@ fn restorable(
     let oldest = now - Duration::days(CALIBRATION_RETENTION_DAYS);
     let mut left_out: Vec<CalibrationSample> = Vec::new();
     let mut keep = Vec::new();
-    for s in saved.into_iter().filter(|s| s.account_id == account_id) {
+    for s in saved
+        .into_iter()
+        .filter(|s| s.account_id == account_id && !is_antigravity(s))
+    {
         let follows_left_out = left_out
             .iter()
             .any(|o| o.kind == s.kind && o.scope == s.scope && o.in_same_window(&s));
@@ -490,6 +500,15 @@ fn restorable(
         }
     }
     keep
+}
+
+/// Whether `s` was read from an Antigravity account, by the provider part of
+/// its [`tier_key`](crate::calibration::tier_key): the account may have
+/// another provider by now.
+fn is_antigravity(s: &CalibrationSample) -> bool {
+    s.tier_key
+        .split_once(':')
+        .is_some_and(|(provider, _)| provider == SubscriptionProvider::Antigravity.as_str())
 }
 
 impl std::fmt::Debug for SharedCalibration {
@@ -516,8 +535,10 @@ impl SharedCalibration {
     /// through [`CalibrationHistory::push`], so the limits and rules of live
     /// readings hold, and a reading repeated after the restart still counts
     /// once. A list that cannot be read is logged (never its contents) and
-    /// that account starts empty. Writes nothing. Returns how many samples
-    /// were loaded.
+    /// that account starts empty. Antigravity readings an earlier version
+    /// saved are left out: they measured only part of the use, and no new
+    /// reading would replace them. Writes nothing, so the stored lists stay
+    /// as they are. Returns how many samples were loaded.
     pub fn restore(
         &self,
         db: &Database,
