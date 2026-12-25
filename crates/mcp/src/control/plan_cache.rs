@@ -214,13 +214,13 @@ fn copy_err(e: &ControlError) -> ControlError {
 }
 
 /// A pass's result once its blocking task ends. A panicked (or cancelled)
-/// pass is logged here and answered with a fixed message, so its panic
-/// payload never reaches a caller.
+/// pass is logged and answered with a fixed message each: the panic's text can
+/// quote a provider's reply.
 fn pass_outcome(r: Result<Result<CachedPlan, ControlError>, tokio::task::JoinError>) -> PlanResult {
     match r {
         Ok(r) => r.map(Arc::new).map_err(Arc::new),
-        Err(e) => {
-            tracing::error!(error = %e, "planner pass failed");
+        Err(_) => {
+            tracing::error!("planner pass failed: it ended unexpectedly");
             Err(Arc::new(ControlError::Internal(
                 "planner pass failed".into(),
             )))
@@ -311,6 +311,7 @@ impl ControlPlane {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_log::{PANIC_TEXT, TestLog};
     use std::cell::Cell;
 
     /// A pass that is never polled (only its slot matters here).
@@ -331,12 +332,13 @@ mod tests {
         "2026-12-21T20:00:00Z".parse().unwrap()
     }
 
-    /// A panicked pass is a fixed internal error: the panic payload is
-    /// logged, never returned.
+    /// A panicked pass is a fixed internal error and a fixed log line: the
+    /// panic's text reaches neither.
     #[tokio::test]
     async fn a_panicked_pass_answers_a_fixed_message() {
+        let log = TestLog::listen();
         let pass = tokio::task::spawn_blocking(|| -> Result<CachedPlan, ControlError> {
-            panic!("payload that must stay in the log")
+            panic!("{PANIC_TEXT}")
         });
         let Err(e) = pass_outcome(pass.await) else {
             panic!("a panicked pass is an error");
@@ -345,7 +347,8 @@ mod tests {
             matches!(&*e, ControlError::Internal(m) if m == "planner pass failed"),
             "{e:?}"
         );
-        assert!(!e.to_string().contains("payload"), "{e}");
+        assert_eq!(log.lines("planner pass failed").len(), 1);
+        assert_eq!(log.lines("hunter2"), [""; 0]);
     }
 
     #[test]
