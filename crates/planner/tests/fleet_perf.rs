@@ -15,13 +15,15 @@ use std::time::Instant;
 
 use chrono::Duration;
 use pill_router_core::SubscriptionProvider;
-use pill_router_core::grants::{ConsumeMode, EffectiveConsume};
+use pill_router_core::grants::{ConsumeMode, EffectiveConsume, GrantScope};
 use pill_router_core::quota::{BucketKind, QuotaBucket};
 use pill_router_core::routing::RoutingPriority;
 use pill_router_planner::fixture::{
     FleetShape, fixture_now, fleet, fleet_accounts, fleet_history, fleet_with,
 };
 use pill_router_planner::*;
+
+mod common;
 
 /// 64-bit FNV-1a: a dependency-free fingerprint of the output bytes.
 fn fnv(bytes: &[u8]) -> u64 {
@@ -302,6 +304,56 @@ fn edge_fleet_reaches_its_planner_paths() {
             recs.iter().any(|r| r.effective_mode == mode),
             "no grant under {mode:?}"
         );
+    }
+}
+
+/// Every account at its limits, and every third reset only suggested: each
+/// pool is out, and what is sent and what is only suggested mix.
+fn dry(i: &mut PlannerInput) {
+    let now = i.now;
+    for (n, q) in i.quotas.iter_mut().enumerate() {
+        for b in &mut q.buckets {
+            let back = now + Duration::hours(3 + n as i64 % 150);
+            *b = QuotaBucket::new(b.key.clone(), 100.0, Some(back));
+        }
+    }
+    for g in i.grants.iter().step_by(3) {
+        let only = ConsumeMode::SuggestOnly;
+        i.policy.per_grant.insert(g.id.clone(), only);
+    }
+}
+
+/// [`dry`], but full resets are only suggested and the others give nothing
+/// back to the week: none of those is worth sending by itself.
+fn only_suggestions_help(i: &mut PlannerInput) {
+    dry(i);
+    i.policy.per_grant.clear();
+    for g in &mut i.grants {
+        if g.scope == GrantScope::AllModels {
+            let only = ConsumeMode::SuggestOnly;
+            i.policy.per_grant.insert(g.id.clone(), only);
+        }
+        g.gives_back_weekly = false;
+    }
+}
+
+/// What a pass sends is what its plan shows as used now, and worth it.
+#[test]
+fn what_is_due_is_what_the_plan_shows_on_every_fleet() {
+    let full = FleetShape::default();
+    let fleets: [(FleetShape, Tweak); 9] = [
+        (small(), plain),
+        (small(), dry),
+        (small(), only_suggestions_help),
+        (edge_shape(), edge),
+        (edge_shape(), dry),
+        (edge_shape(), only_suggestions_help),
+        (full, plain),
+        (full, dry),
+        (full, only_suggestions_help),
+    ];
+    for (shape, tweak) in fleets {
+        common::plan(&calibrated(shape, tweak, 1));
     }
 }
 

@@ -59,8 +59,8 @@ pub struct RedemptionExecutor {
 /// The answer to a [`MayResend`].
 pub type Allowed<'f> = Pin<Box<dyn Future<Output = bool> + Send + 'f>>;
 
-/// Whether the reset with this request id may still be sent.
-pub type MayResend<'f> = dyn Fn(String) -> Allowed<'f> + Send + Sync + 'f;
+/// Whether the reset may still be sent.
+pub type MayResend<'f> = dyn Fn() -> Allowed<'f> + Send + Sync + 'f;
 
 /// What the caller of [`RedemptionExecutor::redeem_noting`] is asked and told
 /// on the way.
@@ -350,7 +350,7 @@ impl RedemptionExecutor {
                     return Ok(self.reload(&r.request_id)?.into());
                 }
                 if let Some(may_resend) = caller.may_resend
-                    && !may_resend(r.request_id.clone()).await
+                    && !may_resend().await
                 {
                     // Neither turned down, which would give the next try a
                     // new id, nor unclear anew, which would renew its waits.

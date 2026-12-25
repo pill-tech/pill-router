@@ -10,6 +10,9 @@ use pill_router_core::quota::{AccountQuota, BucketKey, BucketKind, QuotaBucket};
 use pill_router_core::usage::UsageRollup;
 use pill_router_planner::*;
 
+mod common;
+use common::plan;
+
 const CC: SubscriptionProvider = SubscriptionProvider::ClaudeCode;
 
 fn now() -> DateTime<Utc> {
