@@ -736,13 +736,29 @@ fn media_noun(
     }
 }
 
-/// The client 400 when no target of the route could ever take the
-/// request's media: none of the plan-skipped targets (`skipped`, except
-/// those in `remaining`, the planned chain, and any that never comes back
-/// by waiting: disabled, refusing the model, unknown, or an API provider a
-/// $0 spend cap pauses, as in [`tool_capable_skips`]) can
-/// ([`media::can_carry`]). `None` when the request has no media, or such a
-/// target exists (out of service only for now).
+/// Whether target `key` is configured but switched off: a disabled account,
+/// or an API provider that is disabled or paused by a $0 spend cap
+/// ([`paused_by_cap`]), locked or not. No wait brings it back; its operator
+/// can. An unknown target is not switched off.
+fn switched_off(cfg: &RouterConfig, key: &str) -> bool {
+    if let Some(id) = key.strip_prefix("acct:") {
+        cfg.account(id).is_some_and(|a| !a.enabled)
+    } else if let Some(id) = key.strip_prefix("api:") {
+        cfg.api_provider(id)
+            .is_some_and(|p| !p.enabled || paused_by_cap(p))
+    } else {
+        false
+    }
+}
+
+/// The client 400 when no target of the route can take the request's media
+/// ([`media::can_carry`]) now or by waiting: none of the plan-skipped
+/// targets (`skipped`, except those in `remaining`, the planned chain, and
+/// any that never comes back by waiting: switched off ([`switched_off`]),
+/// refusing the model or unknown). When a switched-off target, skipped or
+/// planned, could take them, it is the `input_modality_disabled` 400, else
+/// the `unsupported_input_modality` one. `None` when the request has no
+/// media, or a target that could take them is out of service only for now.
 #[allow(clippy::too_many_arguments)]
 fn media_unservable(
     state: &ProxyState,
@@ -777,21 +793,37 @@ fn media_unservable(
         return None;
     }
     let caps = Some(state.router.prompt_caps().as_ref());
-    let capable = skipped.iter().any(|(k, why)| {
+    let can_carry = |k: &str| media::can_carry(cfg, caps, model, client, k, media);
+    let out_for_now = skipped.iter().any(|(k, why)| {
         !remaining.contains(k)
-            && why != DISABLED
+            && !switched_off(cfg, k)
             && why != UNKNOWN_TARGET
             && !why.starts_with(MODEL_UNSUPPORTED)
-            && !k
-                .strip_prefix("api:")
-                .and_then(|id| cfg.api_provider(id))
-                .is_some_and(paused_by_cap)
-            && media::can_carry(cfg, caps, model, client, k, media)
+            && can_carry(k)
     });
-    if capable {
+    if out_for_now {
         return None;
     }
     let missing = media::uncarried(cfg, caps, model, client, keys(), media);
+    if keys().any(|k| switched_off(cfg, k) && can_carry(k)) {
+        record_error(
+            state,
+            caller,
+            ErrorProvenance::Local,
+            model,
+            None,
+            Some(400),
+            media::INPUT_MODALITY_DISABLED,
+            &format!(
+                "no target of this route that is switched on can take {}: one that can is \
+                 disabled or paused by a $0 spend cap",
+                missing.describe()
+            ),
+        );
+        return Some(media::modality_disabled_response(
+            client, requested, missing,
+        ));
+    }
     record_error(
         state,
         caller,
@@ -7635,8 +7667,8 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
                 // itself, never a 503.
                 return model_unsupported_response(state, caller, client, &ctx.model, &reason);
             }
-            // Media no passed-over target could ever take: the same 400 as
-            // when every candidate is skipped for it.
+            // Media no passed-over target could take by waiting: the same
+            // 400s as when every candidate is skipped for it.
             if let Some(r) = media_unservable(
                 state,
                 &cfg,
@@ -7770,8 +7802,9 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
     // Candidates skipped because they cannot take the request's media
     // ([`media::can_carry`], or the translate-time safety net): no lock,
     // breaker, error row, retry time or health effect, and warm affinity
-    // never overrides it. Only when every candidate is skipped so does the
-    // request get the 400 `unsupported_input_modality`.
+    // never overrides it. Only when every candidate is skipped so (or can
+    // never be admitted) does the request get a media 400
+    // ([`media_unservable`]).
     let mut media_skips = 0usize;
     // API providers the pool refused for good (paused by a $0 spend cap,
     // or disabled): like a disabled one the plan skipped, they never count

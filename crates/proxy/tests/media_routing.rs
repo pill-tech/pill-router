@@ -5,9 +5,10 @@
 //! holds the part; see `media_translation.rs`). Every other target is skipped as `media_unsupported` with
 //! no lock, breaker, error row or health effect (the target that serves
 //! binds the session as usual); when every candidate is skipped so, the
-//! client gets a 400 `unsupported_input_modality`. Never a silent drop. Too
-//! much inline media (or too large a body) is a dialect-shaped JSON 413
-//! `input_too_large`.
+//! client gets a 400 `unsupported_input_modality`, or
+//! `input_modality_disabled` when a target that could take the media is
+//! switched off. Never a silent drop. Too much inline media (or too large a
+//! body) is a dialect-shaped JSON 413 `input_too_large`.
 
 mod common;
 
@@ -21,7 +22,7 @@ use common::*;
 use futures::StreamExt;
 use parking_lot::Mutex;
 use pill_router_core::routing::LockKind;
-use pill_router_core::usage::ErrorEvent;
+use pill_router_core::usage::{ErrorEvent, ErrorProvenance};
 use pill_router_core::{AccountConfig, ManualClock};
 use pill_router_proxy::{
     CanonicalRequest, CanonicalStream, ExecContext, ExecError, StreamEvent, SubscriptionBackend,
@@ -654,18 +655,226 @@ fn reload_body_limit(e: &Env) {
         .unwrap();
 }
 
+/// The 400 when only a switched-off target could take the PDF: its own
+/// code, the exact message, not to retry, and one local row naming no
+/// target.
+fn assert_switched_off(e: &Env, st: StatusCode, hd: &HeaderMap, body: &Value) {
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"]["type"], "invalid_request_error", "{body}");
+    assert_eq!(body["error"]["code"], "input_modality_disabled", "{body}");
+    assert_eq!(
+        body["error"]["message"],
+        format!(
+            "model {MODEL} has no target switched on that can take pdf input: one that can is \
+             disabled or paused by a $0 spend cap"
+        ),
+        "{body}"
+    );
+    assert_eq!(hd["x-should-retry"], "false", "{hd:?}");
+    assert!(hd.get(header::RETRY_AFTER).is_none(), "{hd:?}");
+    assert!(hd.get("retry-after-ms").is_none(), "{hd:?}");
+    let rows = errors(&e.h);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].kind, "input_modality_disabled", "{rows:?}");
+    assert_eq!(rows[0].provenance, ErrorProvenance::Local, "{rows:?}");
+    assert_eq!(rows[0].status, Some(400), "{rows:?}");
+    assert_eq!(rows[0].target, None, "{rows:?}");
+    assert_eq!(
+        rows[0].message,
+        "no target of this route that is switched on can take pdf input: one that can is \
+         disabled or paused by a $0 spend cap"
+    );
+}
+
+/// The PDF from each client: path and body.
+fn pdf_requests() -> [(&'static str, Value); 3] {
+    let url = format!("data:application/pdf;base64,{PDF_B64}");
+    [
+        ("/v1/messages", pdf_message()),
+        (
+            "/v1/chat/completions",
+            json!({"model": MODEL, "messages": [{"role": "user", "content": [
+                {"type": "file", "file": {"file_data": url, "filename": "r.pdf"}},
+                {"type": "text", "text": "summarize"}
+            ]}]}),
+        ),
+        (
+            "/v1/responses",
+            json!({"model": MODEL, "input": [{"role": "user", "content": [
+                {"type": "input_file", "filename": "r.pdf", "file_data": url},
+                {"type": "input_text", "text": "summarize"}
+            ]}]}),
+        ),
+    ]
+}
+
+/// The ways an API provider is switched off.
+const SWITCHED_OFF: [&str; 3] = [
+    "enabled = false",
+    "daily_cap_usd = 0.0",
+    "monthly_cap_usd = 0.0",
+];
+
+/// The only provider that could take the PDF is switched off, each way,
+/// locked (the plan passes it over) or not (a $0 cap leaves it in the
+/// planned chain), beside a free harness that cannot take it: no wait
+/// brings it back, so never a 503, and the 400 says it is switched off.
 #[tokio::test]
 async fn a_cap_paused_only_capable_target_is_a_400_not_a_503() {
     let (url, rec) = anthropic_mock(false).await;
-    for cap in ["daily_cap_usd = 0.0", "monthly_cap_usd = 0.0"] {
-        let e = env(PDF_ROUTE, &[("anth", "anthropic_messages", &url, cap)], "");
-        // Locked as well, so the plan passes it over: no wait brings a
-        // provider a $0 cap pauses back, so it never makes the answer a 503.
-        lock(&e, "api:anth", 30);
-        let (st, hd, b) = e.h.post("/v1/messages", pdf_message()).await;
-        assert_unsupported_modality(st, &body_json(&b), "pdf");
-        assert!(hd.get(header::RETRY_AFTER).is_none(), "{cap}: {hd:?}");
-        assert_eq!(e.backend.calls("acp"), 0);
+    for off in SWITCHED_OFF {
+        for locked in [false, true] {
+            for (path, sent) in pdf_requests() {
+                let e = env(PDF_ROUTE, &[("anth", "anthropic_messages", &url, off)], "");
+                if locked {
+                    lock(&e, "api:anth", 30);
+                }
+                let (st, hd, b) = e.h.post(path, sent).await;
+                let body = body_json(&b);
+                assert_switched_off(&e, st, &hd, &body);
+                assert_eq!(body["type"] == "error", path == "/v1/messages", "{body}");
+                assert_eq!(e.backend.calls("acp"), 0, "{off} {locked} {path}");
+                if !locked {
+                    assert_no_side_effects(&e);
+                }
+            }
+        }
+    }
+    assert_eq!(rec.count(), 0);
+}
+
+/// Every target of the route is disabled, so the plan itself finds no
+/// capacity: the same 400, from every client.
+#[tokio::test]
+async fn a_pdf_on_a_route_with_every_target_disabled_is_the_switched_off_400() {
+    let (url, rec) = anthropic_mock(false).await;
+    for (path, sent) in pdf_requests() {
+        let e = env(
+            PDF_ROUTE,
+            &[("anth", "anthropic_messages", &url, "enabled = false")],
+            "",
+        );
+        e.h.state
+            .config
+            .update(|c| {
+                c.accounts[0].enabled = false;
+                Ok(())
+            })
+            .unwrap();
+        let (st, hd, b) = e.h.post(path, sent).await;
+        assert_switched_off(&e, st, &hd, &body_json(&b));
+        assert_eq!(e.backend.calls("acp"), 0, "{path}");
+        assert_no_side_effects(&e);
+    }
+    assert_eq!(rec.count(), 0);
+}
+
+/// A disabled account counts like a disabled provider: one signed in with
+/// HTTP OAuth beside a free harness that cannot take the PDF, and a harness
+/// verified for PDFs that is the route's only target.
+#[tokio::test]
+async fn a_disabled_account_that_could_take_the_pdf_is_switched_off() {
+    let beside_a_harness = r#"
+[subscriptions.claude_code.input_modalities]
+"claude-*" = ["text", "image", "pdf"]
+[[accounts]]
+id = "acp"
+provider = "claude_code"
+[[accounts]]
+id = "off"
+provider = "claude_code"
+http_oauth_enabled = true
+enabled = false
+"#;
+    let alone = r#"
+[subscriptions.claude_code.acp_input_modalities]
+"claude-*" = ["text", "image", "pdf"]
+[[accounts]]
+id = "off"
+provider = "claude_code"
+enabled = false
+"#;
+    for accounts in [beside_a_harness, alone] {
+        for (path, sent) in pdf_requests() {
+            let toml = format!(
+                r#"{accounts}
+[[models]]
+model = "{MODEL}"
+[[models.tiers]]
+strategy = "strict_priority"
+target = {{ kind = "subscription_pool", provider = "claude_code" }}
+"#
+            );
+            let clock = ManualClock::new(Utc::now());
+            let backend = Arc::new(Harnesses::default());
+            let h = Harness::with(
+                &toml,
+                HarnessOpts {
+                    clock: Some(Arc::new(clock.clone())),
+                    backend: Some(backend.clone()),
+                },
+            );
+            let e = Env { h, clock, backend };
+            let (st, hd, b) = e.h.post(path, sent).await;
+            assert_switched_off(&e, st, &hd, &body_json(&b));
+            assert!(e.backend.calls.lock().is_empty(), "{path}");
+            assert_no_side_effects(&e);
+        }
+    }
+}
+
+/// A locked provider that can take the PDF beside a switched-off one: the
+/// locked one comes back by waiting, so the 503 with its time stands.
+#[tokio::test]
+async fn a_locked_capable_target_beside_a_switched_off_one_is_still_a_503() {
+    let (url, rec) = anthropic_mock(false).await;
+    for off in SWITCHED_OFF {
+        let on = ("on", "anthropic_messages", url.as_str(), "");
+        let off = ("off", "anthropic_messages", url.as_str(), off);
+        for apis in [[on, off], [off, on]] {
+            let e = env(PDF_ROUTE, &apis, "");
+            lock(&e, "api:on", 30);
+            let (st, hd, b) = e.h.post("/v1/messages", pdf_message()).await;
+            let body = body_json(&b);
+            assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+            assert_eq!(hint_secs(&hd), Some(30), "{hd:?}");
+            assert_eq!(hd["x-pill-router-error"], "no_capacity", "{hd:?}");
+            assert!(hd.get("x-should-retry").is_none(), "{hd:?}");
+            let rows = errors(&e.h);
+            assert_eq!(rows.len(), 1, "{rows:?}");
+            assert_eq!(rows[0].kind, "no_capacity", "{rows:?}");
+            assert_eq!(e.backend.calls("acp"), 0);
+        }
+    }
+    assert_eq!(rec.count(), 0);
+}
+
+/// A switched-off provider that could not take the PDF either changes
+/// nothing: the `unsupported_input_modality` 400, with no retry header.
+#[tokio::test]
+async fn a_switched_off_target_that_cannot_take_the_pdf_changes_nothing() {
+    let (url, rec) = anthropic_mock(false).await;
+    for off in SWITCHED_OFF {
+        let extra = format!("{off}\ninput_modalities = {{ \"*\" = [\"text\", \"image\"] }}");
+        for (path, sent) in pdf_requests() {
+            let e = env(
+                PDF_ROUTE,
+                &[("anth", "anthropic_messages", &url, &extra)],
+                "",
+            );
+            let (st, hd, b) = e.h.post(path, sent).await;
+            assert_unsupported_modality(st, &body_json(&b), "pdf");
+            assert!(hd.get("x-should-retry").is_none(), "{hd:?}");
+            assert!(hd.get(header::RETRY_AFTER).is_none(), "{hd:?}");
+            let rows = errors(&e.h);
+            assert_eq!(rows.len(), 1, "{rows:?}");
+            assert_eq!(rows[0].kind, "unsupported_input_modality", "{rows:?}");
+            assert_eq!(
+                rows[0].message,
+                "no target of this route can take pdf input"
+            );
+            assert_no_side_effects(&e);
+        }
     }
     assert_eq!(rec.count(), 0);
 }
