@@ -21,5 +21,10 @@ jobs:
     strategy:
       matrix:
         os: [macos-15, ubuntu-22.04-arm]
+        target: [my-custom-target, '${{ github.ref_name }}']
+        include:
+          - target: boat
+          - os: macos-15-intel
+            target: self-hosted
     steps:
       - run: 'true'

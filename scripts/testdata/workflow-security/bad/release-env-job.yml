@@ -1,0 +1,12 @@
+# breaks: release-cache
+on: push
+permissions:
+  contents: read
+jobs:
+  job:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      Input_Cache-From: type=gha
+    steps:
+      - run: 'true'

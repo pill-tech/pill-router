@@ -30,6 +30,9 @@ jobs:
         with:
           cache-from: type=gha,scope=ci
           cache-to: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'type=gha,mode=max,scope=ci' || '' }}
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
+        with:
+          cache-binary: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'true' || 'false' }}
       - uses: actions/cache/restore@0000000000000000000000000000000000000000
         with:
           path: target
@@ -43,5 +46,6 @@ jobs:
       - run: |
           # npm ci is explained here
           npm ci --ignore-scripts --no-audit && npm run ci
+          npm ci --ignore-scripts=true 2>&1 | tee npm.log # quietly
           npm --prefix web \
             ci --no-fund --ignore-scripts

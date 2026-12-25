@@ -1,0 +1,14 @@
+# breaks: boat-runner
+on: pull_request
+permissions:
+  contents: read
+jobs:
+  job:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
+    strategy:
+      matrix:
+        os:
+          - group: ubuntu-24.04
+    steps:
+      - run: 'true'

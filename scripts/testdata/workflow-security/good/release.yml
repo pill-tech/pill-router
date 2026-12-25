@@ -5,6 +5,8 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+env:
+  INPUT_TAG: ${{ inputs.tag }}
 jobs:
   job:
     runs-on: boat
