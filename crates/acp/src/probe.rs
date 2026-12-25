@@ -13,10 +13,11 @@
 //! - it never reads the account's `enabled` flag, so it works on a disabled
 //!   account too (the caller decides whether to allow that);
 //! - like a headless routed session, it runs in a fresh scratch directory
-//!   outside the data directory, picks the harness's read-only mode when
-//!   one is advertised, and refuses every agent->client request (permission
-//!   prompts are cancelled, file access is denied), so it can never hang on
-//!   a question nobody answers. A Claude Code probe leaves no transcript.
+//!   outside the data directory, picks the mode a headless routed session
+//!   picks when the harness advertises it, and refuses every agent->client
+//!   request (permission prompts are cancelled, file access is denied), so
+//!   it can never hang on a question nobody answers. A Claude Code probe has
+//!   no tools and leaves no transcript.
 //!
 //! Which model runs is a [`ProbeModels`]: the harness default, one exact
 //! model, or an ordered candidate list. When the harness default itself is
@@ -73,7 +74,7 @@ use crate::router::{
 /// What the probe asks the model.
 pub const PROBE_PROMPT: &str = "Reply with the single word OK.";
 
-/// How long selecting the read-only mode may take (as for routed headless
+/// How long selecting the headless mode may take (as for routed headless
 /// sessions); a harness that does not answer just keeps its default mode.
 const MODE_SELECT_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -507,7 +508,7 @@ async fn run_turn(
 
 /// One model's turn on the probe session: select `model` (when given and
 /// the session is not known to be on it already; `on` tracks that), set
-/// the read-only mode (once per session), then run the prompt. `Err`
+/// the headless mode (once per session), then run the prompt. `Err`
 /// carries the raw error text.
 #[allow(clippy::too_many_arguments)]
 async fn attempt(
@@ -532,7 +533,7 @@ async fn attempt(
         *on = Some(m.to_string());
     }
     if !std::mem::replace(mode_set, true)
-        && let Some(mode) = headless_mode_select(created)
+        && let Some(mode) = headless_mode_select(provider, created)
     {
         let (method, params) = match mode {
             HeadlessModeSelect::SetMode(m) => (

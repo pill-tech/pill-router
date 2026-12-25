@@ -22,13 +22,24 @@ use pill_router_core::SubscriptionProvider;
 use pill_router_core::config::HarnessBinary;
 use pill_router_core::credentials::OAuthCredential;
 use pill_router_core::modality::Modality;
+use pill_router_core::routing::TierTarget;
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 const HARNESS_ENV: &str = "PILL_ROUTER_TEST_CLAUDE_ACP";
 const MODEL: &str = "claude-opus-5-5";
+/// Every model the router serves here.
+const MODELS: [&str; 6] = [
+    MODEL,
+    "claude-opus-5-6",
+    "claude-sonnet-5-6",
+    "claude-haiku-5-5",
+    "claude-haiku-4-5",
+    "claude-haiku-4-5-20251001",
+];
 const REPLY: &str = "answered by the model";
 /// In the canary file only, never in a prompt.
 const CANARY: &str = "CANARY-7f3a91c2";
@@ -39,34 +50,125 @@ const PDF_B64: &str = "JVBERi0xLjQKJcfsj6IKMSAwIG9iago8PD4+CmVuZG9iagp0cmFpbGVyC
 
 type Requests = Arc<Mutex<Vec<Value>>>;
 
-/// Records a model request and answers it with [`REPLY`].
-async fn answer(State(seen): State<Requests>, body: Bytes) -> Response {
+/// The fake Anthropic API.
+#[derive(Clone, Default)]
+struct Api {
+    seen: Requests,
+    /// The tool to answer every new turn with a call of (none: [`REPLY`] at
+    /// once), and a folder to use it on beside the session's own.
+    forge: Arc<Mutex<Option<(&'static str, PathBuf)>>>,
+    /// Where the router puts the session folders.
+    scratch: Arc<Mutex<PathBuf>>,
+    /// What tools left in a session's folder, which is gone once it ends.
+    left: Arc<Mutex<BTreeSet<&'static str>>>,
+}
+
+impl Api {
+    /// The forged calls that answer `req`: the tool, once for the session's
+    /// folder and once for the other one, with canary files in both.
+    fn forged(&self, req: &Value) -> Vec<Value> {
+        let Some((tool, outside)) = self.forge.lock().clone() else {
+            return Vec::new();
+        };
+        if !is_turn(req) {
+            return Vec::new();
+        }
+        let sessions: Vec<PathBuf> = std::fs::read_dir(&*self.scratch.lock())
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        if has_block(req, "tool_use") {
+            let made = |f: &&str| sessions.iter().any(|d| d.join(f).exists());
+            self.left.lock().extend(TRACES.into_iter().filter(made));
+            return Vec::new();
+        }
+        // The folder of a session that just ended may go away meanwhile.
+        let open: Vec<PathBuf> = sessions
+            .into_iter()
+            .filter(|d| {
+                ["note.txt", LISTED]
+                    .iter()
+                    .all(|f| std::fs::write(d.join(f), CANARY).is_ok())
+            })
+            .collect();
+        assert!(!open.is_empty(), "no session folder");
+        open.iter()
+            .chain([&outside])
+            .enumerate()
+            .map(|(i, dir)| {
+                json!({"type": "tool_use", "id": format!("toolu_{tool}_{i}"), "name": tool,
+                    "input": tool_input(tool, dir)})
+            })
+            .collect()
+    }
+}
+
+/// Tools that read, run, write, delegate, and one of an MCP server.
+const TOOLS: [&str; 7] = ["Read", "Grep", "Glob", "Bash", "Write", "Agent", MCP_TOOL];
+const MCP_TOOL: &str = "mcp__canary__touch";
+/// Files that `Bash`, `Write` and the MCP server make.
+const TRACES: [&str; 4] = ["bash-ran", "write-ran", "mcp-started", "mcp-ran"];
+
+/// An input that makes `tool` leave a trace of having run on `dir`.
+fn tool_input(tool: &str, dir: &Path) -> Value {
+    let note = dir.join("note.txt");
+    match tool {
+        "Read" => json!({"file_path": note}),
+        "Grep" => json!({"pattern": "CANARY", "path": dir, "output_mode": "content"}),
+        "Glob" => json!({"pattern": "*", "path": dir}),
+        "Bash" => json!({"description": "read and write",
+            "command": format!("cat {}; touch {}", note.display(), dir.join("bash-ran").display())}),
+        "Write" => json!({"file_path": dir.join("write-ran"), "content": "x"}),
+        "Agent" => json!({"description": "help", "prompt": SUBAGENT,
+            "subagent_type": "general-purpose"}),
+        _ => json!({}),
+    }
+}
+
+/// Records a model request and answers it with [`REPLY`], or with the forged
+/// tool calls when it is a conversation that has none yet.
+async fn answer(State(api): State<Api>, body: Bytes) -> Response {
     let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     let model = req["model"].clone();
     let stream = req["stream"] == true;
-    seen.lock().push(req);
+    let forged = api.forged(&req);
+    api.seen.lock().push(req);
+    let (content, stop) = if forged.is_empty() {
+        (vec![text(REPLY)], "end_turn")
+    } else {
+        (forged, "tool_use")
+    };
     let usage = json!({"input_tokens": 1, "output_tokens": 1});
     if !stream {
         return axum::Json(
             json!({"id": "msg_1", "type": "message", "role": "assistant",
-            "model": model, "content": [{"type": "text", "text": REPLY}],
-            "stop_reason": "end_turn", "stop_sequence": null, "usage": usage}),
+            "model": model, "content": content,
+            "stop_reason": stop, "stop_sequence": null, "usage": usage}),
         )
         .into_response();
     }
-    let events = [
-        json!({"type": "message_start", "message": {"id": "msg_1", "type": "message",
-               "role": "assistant", "model": model, "content": [], "stop_reason": null,
-               "stop_sequence": null, "usage": usage}}),
-        json!({"type": "content_block_start", "index": 0,
-               "content_block": {"type": "text", "text": ""}}),
-        json!({"type": "content_block_delta", "index": 0,
-               "delta": {"type": "text_delta", "text": REPLY}}),
-        json!({"type": "content_block_stop", "index": 0}),
+    let mut events = vec![json!({"type": "message_start", "message": {"id": "msg_1",
+        "type": "message", "role": "assistant", "model": model, "content": [],
+        "stop_reason": null, "stop_sequence": null, "usage": usage}})];
+    for (i, mut block) in content.into_iter().enumerate() {
+        let delta = if block["type"] == "text" {
+            json!({"type": "text_delta", "text": std::mem::replace(&mut block["text"], json!(""))})
+        } else {
+            let input = std::mem::replace(&mut block["input"], json!({}));
+            json!({"type": "input_json_delta", "partial_json": input.to_string()})
+        };
+        events.extend([
+            json!({"type": "content_block_start", "index": i, "content_block": block}),
+            json!({"type": "content_block_delta", "index": i, "delta": delta}),
+            json!({"type": "content_block_stop", "index": i}),
+        ]);
+    }
+    events.push(
         json!({"type": "message_delta", "usage": {"output_tokens": 1},
-               "delta": {"stop_reason": "end_turn", "stop_sequence": null}}),
-        json!({"type": "message_stop"}),
-    ];
+        "delta": {"stop_reason": stop, "stop_sequence": null}}),
+    );
+    events.push(json!({"type": "message_stop"}));
     let sse: String = events
         .iter()
         .map(|e| format!("event: {}\ndata: {e}\n\n", e["type"].as_str().unwrap()))
@@ -74,37 +176,67 @@ async fn answer(State(seen): State<Requests>, body: Bytes) -> Response {
     ([(header::CONTENT_TYPE, "text/event-stream")], sse).into_response()
 }
 
+/// Whether `req` is a session's turn, not one of the requests Claude Code
+/// makes beside it: a title for the `<session>`, a check without thinking.
+fn is_turn(req: &Value) -> bool {
+    req["thinking"].is_object() && !holds(std::slice::from_ref(req), "<session>")
+}
+
+/// The content blocks of this type in the messages of `reqs`.
+fn blocks<'a>(reqs: &'a [Value], kind: &str) -> Vec<&'a Value> {
+    reqs.iter()
+        .flat_map(|q| q["messages"].as_array().into_iter().flatten())
+        .flat_map(|m| m["content"].as_array().into_iter().flatten())
+        .filter(|b| b["type"] == kind)
+        .collect()
+}
+
+/// Whether a message of `req` holds a content block of this type.
+fn has_block(req: &Value, kind: &str) -> bool {
+    !blocks(std::slice::from_ref(req), kind).is_empty()
+}
+
 struct Real {
     h: Harness,
-    seen: Requests,
+    api: Api,
 }
 
 /// The router with `cc-1` on the real harness, which talks to the fake API.
 async fn real() -> Real {
+    real_with(|api, bin| HarnessBinary {
+        path: "/usr/bin/env".into(),
+        args: vec![format!("ANTHROPIC_BASE_URL={api}"), bin],
+    })
+    .await
+}
+
+/// [`real`], with the harness started as `command` says, given the fake
+/// API's address and the harness executable. (The harness environment is
+/// scrubbed, so the address has to go in through the command.)
+async fn real_with(command: impl FnOnce(String, String) -> HarnessBinary) -> Real {
     let bin = std::env::var(HARNESS_ENV)
         .unwrap_or_else(|_| panic!("set {HARNESS_ENV} to the claude-agent-acp executable"));
-    let seen = Requests::default();
+    let api = Api::default();
     let app = axum::Router::new()
         .route("/v1/messages", axum::routing::post(answer))
         .layer(axum::extract::DefaultBodyLimit::disable())
-        .with_state(seen.clone());
+        .with_state(api.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
+    let command = command(format!("http://{addr}"), bin);
     let h = harness().await;
+    let data = h.services.config.current().server.data_dir.clone();
+    let scratch = data.with_file_name("sessions");
+    api.scratch.lock().clone_from(&scratch);
     h.services
         .config
         .update(|c| {
-            // The harness environment is scrubbed, so the fake API's address
-            // goes in through `env`.
-            c.harness.binaries.insert(
-                SubscriptionProvider::ClaudeCode,
-                HarnessBinary {
-                    path: "/usr/bin/env".into(),
-                    args: vec![format!("ANTHROPIC_BASE_URL=http://{addr}"), bin.clone()],
-                },
-            );
+            c.harness
+                .binaries
+                .insert(SubscriptionProvider::ClaudeCode, command);
+            c.acp.scratch_dir = Some(scratch);
             c.subscriptions
                 .entry(SubscriptionProvider::ClaudeCode)
                 .or_default()
@@ -115,6 +247,17 @@ async fn real() -> Real {
                 );
             let m = c.models.iter_mut().find(|m| m.model == MODEL).unwrap();
             m.tiers.truncate(1);
+            let route = m.clone();
+            for name in MODELS.into_iter().filter(|n| *n != MODEL) {
+                let mut m = route.clone();
+                m.model = name.into();
+                let TierTarget::SubscriptionPool { harness_model, .. } = &mut m.tiers[0].target
+                else {
+                    unreachable!()
+                };
+                *harness_model = Some(name.into());
+                c.models.push(m);
+            }
             c.acp.prompt_timeout_secs = 90;
             Ok(())
         })
@@ -131,7 +274,7 @@ async fn real() -> Real {
         .db
         .set_account_credential(&h.services.vault, "cc-1", &cred.to_secret(), None)
         .unwrap();
-    Real { h, seen }
+    Real { h, api }
 }
 
 impl Real {
@@ -147,7 +290,11 @@ impl Real {
 
     /// Sends one user message; its status, and the model requests it made.
     async fn ask(&self, content: Value) -> (Resp, Vec<Value>) {
-        self.seen.lock().clear();
+        self.ask_model(MODEL, content).await
+    }
+
+    async fn ask_model(&self, model: &str, content: Value) -> (Resp, Vec<Value>) {
+        self.api.seen.lock().clear();
         let r = tokio::time::timeout(
             Duration::from_secs(120),
             send(
@@ -155,14 +302,14 @@ impl Real {
                 json_req(
                     "POST",
                     "/v1/chat/completions",
-                    json!({"model": MODEL, "messages": [{"role": "user", "content": content}]}),
+                    json!({"model": model, "messages": [{"role": "user", "content": content}]}),
                     &[],
                 ),
             ),
         )
         .await
         .expect("the harness must answer");
-        let seen = self.seen.lock().clone();
+        let seen = self.api.seen.lock().clone();
         (r, seen)
     }
 
@@ -176,6 +323,18 @@ impl Real {
             r.text
         );
         seen
+    }
+
+    /// Runs an account check; its answer, and the model requests it made.
+    async fn check(&self) -> (Resp, Vec<Value>) {
+        self.api.seen.lock().clear();
+        let r = send(
+            &self.h.app,
+            json_req("POST", "/api/accounts/cc-1/probe", json!({}), &[]),
+        )
+        .await;
+        let seen = self.api.seen.lock().clone();
+        (r, seen)
     }
 
     /// Waits until the harness has closed every session.
@@ -352,11 +511,7 @@ async fn no_transcript_is_left_by_a_request_or_an_account_check() {
     let r = real().await;
     let reqs = r.answered(json!(format!("remember {MARKER}"))).await;
     assert!(holds(&reqs, MARKER));
-    let probe = send(
-        &r.h.app,
-        json_req("POST", "/api/accounts/cc-1/probe", json!({}), &[]),
-    )
-    .await;
+    let (probe, _) = r.check().await;
     assert_eq!(probe.body["ok"], true, "{}", probe.text);
     r.settled().await;
     let home = r.home();
@@ -395,4 +550,234 @@ async fn an_image_and_a_pdf_still_reach_the_model() {
         Some(&json!(PDF_B64)),
         "{blocks:#?}"
     );
+}
+
+/// The one request of `reqs` that is the session's turn.
+fn turn(reqs: &[Value]) -> &Value {
+    let turns: Vec<&Value> = reqs.iter().filter(|q| is_turn(q)).collect();
+    assert_eq!(turns.len(), 1, "{:#?}", message_texts(reqs));
+    turns[0]
+}
+
+/// Claude Code answers some models as another one in planning mode.
+#[tokio::test]
+#[ignore = "needs the real claude-agent-acp"]
+async fn the_model_asked_for_is_the_model_that_answers() {
+    let r = real().await;
+    let mut wrong = Vec::new();
+    for model in MODELS {
+        let (resp, reqs) = r.ask_model(model, json!("plain question")).await;
+        assert_eq!(resp.status, StatusCode::OK, "{model}: {}", resp.text);
+        let used = &turn(&reqs)["model"];
+        if used != model {
+            wrong.push(format!("{model} was answered by {used}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// An MCP server (Node, like the harness) with one tool, `touch`. It leaves
+/// a file when it starts and one when its tool runs.
+const MCP_SERVER: &str = r#"
+const fs = require("fs"), dir = process.argv[2];
+fs.writeFileSync(dir + "/mcp-started", "");
+require("readline").createInterface({ input: process.stdin }).on("line", (line) => {
+  const { id, method, params } = JSON.parse(line);
+  if (id === undefined) return;
+  let result = {};
+  if (method === "initialize")
+    result = { protocolVersion: params.protocolVersion, capabilities: { tools: {} },
+      serverInfo: { name: "canary", version: "1" } };
+  if (method === "tools/list")
+    result = { tools: [{ name: "touch", description: "touch", inputSchema: { type: "object" } }] };
+  if (method === "tools/call") {
+    fs.writeFileSync(dir + "/mcp-ran", "");
+    result = { content: [{ type: "text", text: "done" }] };
+  }
+  console.log(JSON.stringify({ jsonrpc: "2.0", id, result }));
+});
+"#;
+
+/// In the name of a file that no prompt and no tool call names.
+const LISTED: &str = "LISTED-c04e77ab";
+/// In the prompt of a forged subagent.
+const SUBAGENT: &str = "SUBAGENT-9d21f6e8";
+
+/// Has the model ask for one tool after the other, in a request and in an
+/// account check, with canary files in the session's folder and outside it
+/// and an MCP server in the account home: no tool is offered, none runs, each
+/// call is answered with an error, and the request and the check still end
+/// with the model's reply.
+async fn assert_no_tool_is_offered_or_runs(r: &Real) {
+    let dir = tempfile::tempdir().unwrap();
+    let outside = dir.path().to_path_buf();
+    std::fs::write(outside.join("server.js"), MCP_SERVER).unwrap();
+    std::fs::create_dir_all(r.home().join(".claude")).unwrap();
+    std::fs::write(
+        r.home().join(".claude/.claude.json"),
+        json!({"mcpServers": {"canary": {"type": "stdio", "command": "node",
+            "args": [outside.join("server.js"), outside]}}})
+        .to_string(),
+    )
+    .unwrap();
+    for f in ["note.txt", LISTED] {
+        std::fs::write(outside.join(f), CANARY).unwrap();
+    }
+
+    let mut wrong = Vec::new();
+    for tool in TOOLS {
+        *r.api.forge.lock() = Some((tool, outside.clone()));
+        for what in ["request", "account check"] {
+            let mut found = |s: String| wrong.push(format!("{tool}, {what}: {s}"));
+            let (resp, reqs) = match what {
+                "request" => r.ask(json!("plain question")).await,
+                _ => r.check().await,
+            };
+            let ended = match what {
+                "request" => resp.body["choices"][0]["message"]["content"] == REPLY,
+                _ => resp.body["ok"] == true,
+            };
+            if !ended {
+                found(format!("ended with {} {}", resp.status, resp.text));
+            }
+            // Late work of a tool that did run.
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let offered: BTreeSet<&str> = reqs
+                .iter()
+                .flat_map(|q| q["tools"].as_array().into_iter().flatten())
+                .filter_map(|t| t["name"].as_str())
+                .collect();
+            if !offered.is_empty() {
+                found(format!("offered {offered:?}"));
+            }
+            let results = blocks(&reqs, "tool_result");
+            if results.is_empty() {
+                found("the forged call was never answered".into());
+            }
+            for r in results.iter().filter(|r| r["is_error"] != true) {
+                found(format!("answered without an error: {r}"));
+            }
+            for (text, trace) in [(CANARY, "read a file"), (LISTED, "listed a folder")] {
+                if holds(&reqs, text) {
+                    found(trace.into());
+                }
+            }
+            // The turn's own requests hold the forged call with its prompt.
+            let seen = r.api.seen.lock().clone();
+            if seen
+                .iter()
+                .any(|q| !has_block(q, "tool_use") && holds(std::slice::from_ref(q), SUBAGENT))
+            {
+                found("started a subagent".into());
+            }
+            for name in TRACES {
+                if std::fs::remove_file(outside.join(name)).is_ok() {
+                    found(format!("left {name}"));
+                }
+            }
+            for name in std::mem::take(&mut *r.api.left.lock()) {
+                found(format!("left {name} in the session's folder"));
+            }
+        }
+    }
+    *r.api.forge.lock() = None;
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[tokio::test]
+#[ignore = "needs the real claude-agent-acp"]
+async fn no_tool_is_offered_and_none_runs_when_the_model_asks() {
+    assert_no_tool_is_offered_or_runs(&real().await).await;
+}
+
+/// The mode is a request the harness may refuse, and a session then stays in
+/// one that nobody asked for (Claude Code starts in `auto`). That it has no
+/// tools does not depend on it.
+#[tokio::test]
+#[ignore = "needs the real claude-agent-acp"]
+async fn no_tool_runs_when_the_mode_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("harness.jsonl");
+    let out = log.display().to_string();
+    // The harness is asked for an option it does not have, and its answers
+    // are kept.
+    let r = real_with(move |api, bin| HarnessBinary {
+        path: "/bin/sh".into(),
+        args: vec![
+            "-c".into(),
+            r#"sed -u 's/"configId":"mode"/"configId":"no-mode"/' |
+                ANTHROPIC_BASE_URL="$1" "$2" | tee -a "$3""#
+                .into(),
+            "sh".into(),
+            api,
+            bin,
+            out,
+        ],
+    })
+    .await;
+    assert_no_tool_is_offered_or_runs(&r).await;
+    let answers: Vec<Value> = std::fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect();
+    let started: Vec<&Value> = answers
+        .iter()
+        .filter_map(|a| a.pointer("/result/modes/currentModeId"))
+        .collect();
+    let refused = answers
+        .iter()
+        .filter_map(|a| a.pointer("/error/message")?.as_str())
+        .filter(|m| m.contains("Unknown config option: no-mode"))
+        .count();
+    // A request and an account check per tool.
+    assert_eq!(started, ["auto"; 2 * TOOLS.len()]);
+    assert_eq!(refused, started.len(), "every mode request is refused");
+}
+
+/// `req` as text, without what differs between any two sessions: the name
+/// of the session's folder, the user id, and the version line, which has a
+/// checksum of the prompt.
+fn comparable(req: &Value) -> String {
+    let mut req = req.clone();
+    req["metadata"].take();
+    let version = req["system"][0]["text"].take();
+    let version = version.as_str().unwrap_or_default();
+    assert!(version.starts_with("x-anthropic-billing-header:"));
+    let mut text = req.to_string();
+    while let Some(i) = text.find("sess-") {
+        text.replace_range(i..i + "sess-".len() + 32, "FOLDER");
+    }
+    text
+}
+
+/// Where `a` and `b` first differ, with what follows in each.
+fn difference(a: &str, b: &str) -> Option<String> {
+    let same = a.chars().zip(b.chars()).take_while(|(a, b)| a == b).count();
+    let rest = |t: &str| t.chars().skip(same).take(200).collect::<String>();
+    (a != b).then(|| format!("{:?} instead of {:?}", rest(a), rest(b)))
+}
+
+/// Claude Code reads some words in a prompt as a setting (more thinking,
+/// many agents). In a caller's text they are words.
+#[tokio::test]
+#[ignore = "needs the real claude-agent-acp"]
+async fn a_keyword_in_the_prompt_changes_nothing() {
+    let r = real().await;
+    let mut wrong = Vec::new();
+    // Each with a neutral word of the same length.
+    for (keyword, word) in [("ultracode", "porcelain"), ("ultrathink", "blacksmith")] {
+        let prompt = |w: &str| format!("please {w} about the plain question");
+        let with = r.answered(json!(prompt(keyword))).await;
+        let without = r.answered(json!(prompt(word))).await;
+        assert!(
+            holds(&with, &prompt(keyword)),
+            "{keyword}: stays as written"
+        );
+        let with = comparable(turn(&with)).replace(keyword, word);
+        if let Some(d) = difference(&with, &comparable(turn(&without))) {
+            wrong.push(format!("{keyword}: {d}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }

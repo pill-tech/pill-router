@@ -84,7 +84,7 @@ The master key comes from `PILL_ROUTER_MASTER_KEY` (base64 or hex, 32 bytes), th
 
 On first start, `PILL_ROUTER_PORTAL_PASSWORD_FILE` (preferred) or `PILL_ROUTER_PORTAL_PASSWORD` sets the portal password if none is stored yet; an existing password is never overwritten.
 
-> **Subscription routes execute tools.** `/acp` and `/v1/*` requests routed to subscription accounts drive real agent harnesses that can read and write files and run commands as the router's user, so a data-plane key that reaches them is owner access to harness-readable files. Keep the router on loopback, or enable auth before binding to another address: on non-loopback binds, `/acp`, `/v1` subscription routes, an open admin API and open MCP are refused until their auth is on (or `server.allow_insecure_remote = true`). See [`SECURITY.md`](SECURITY.md).
+> **Subscription routes execute tools.** `/acp` and `/v1/*` requests routed to subscription accounts drive real agent harnesses that can read and write files and run commands as the router's user, so a data-plane key that reaches them is owner access to harness-readable files. (Only `/v1/*` requests a Claude Code harness serves run without tools.) Keep the router on loopback, or enable auth before binding to another address: on non-loopback binds, `/acp`, `/v1` subscription routes, an open admin API and open MCP are refused until their auth is on (or `server.allow_insecure_remote = true`). See [`SECURITY.md`](SECURITY.md).
 
 ## Connecting clients
 

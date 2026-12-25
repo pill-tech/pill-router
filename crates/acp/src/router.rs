@@ -97,10 +97,15 @@ const ANSWER_WAIT: Duration = Duration::from_secs(6 * 3600);
 /// the same models (a changed list is recorded at once).
 const MODEL_CAPTURE_EVERY: Duration = Duration::from_secs(600);
 const CANCEL_GRACE: Duration = Duration::from_secs(5);
-/// ACP session modes preferred for headless (HTTP bridge) sessions, in order:
-/// the read-only planning mode where advertised, else a read-only mode
-/// (`codex-acp`), else the asking default.
+/// ACP session modes preferred for headless sessions (`/v1` requests and
+/// account checks), in order: the read-only planning mode where advertised,
+/// else a read-only mode (`codex-acp`), else the asking default.
 const HEADLESS_MODES: [&str; 3] = ["plan", "read-only", "default"];
+/// The same for Claude Code, which changes the model in planning mode (Haiku
+/// 5.5 is answered by Sonnet 5.5), so that one comes last. What keeps these
+/// sessions off the host is that they have no tools ([`headless_session_meta`]),
+/// not their mode.
+const CLAUDE_HEADLESS_MODES: [&str; 3] = ["default", "read-only", "plan"];
 
 /// The `configOptions` entry of a `session/new` result for `category`
 /// (matched on `category`, else on `id`).
@@ -210,16 +215,26 @@ impl HeadlessModeSelect {
     }
 }
 
-/// The headless mode to request from a `session/new` result: the first of
-/// [`HEADLESS_MODES`] offered by a `configOptions` mode option, else listed
-/// in `modes.availableModes`. `None` (send nothing) when neither offers one
-/// or the harness already uses it.
-pub fn headless_mode_select(session_new: &Value) -> Option<HeadlessModeSelect> {
+/// The headless mode to request from a `session/new` result of `provider`'s
+/// harness: the first of [`HEADLESS_MODES`] ([`CLAUDE_HEADLESS_MODES`] for
+/// Claude Code, whatever the model) offered by a `configOptions` mode option,
+/// else listed in `modes.availableModes`. `None` (send nothing) when neither
+/// offers one or the harness already uses it.
+pub fn headless_mode_select(
+    provider: SubscriptionProvider,
+    session_new: &Value,
+) -> Option<HeadlessModeSelect> {
+    let wanted = match provider {
+        SubscriptionProvider::ClaudeCode => CLAUDE_HEADLESS_MODES,
+        SubscriptionProvider::Codex
+        | SubscriptionProvider::Antigravity
+        | SubscriptionProvider::Muse => HEADLESS_MODES,
+    };
     if let Some(opt) = config_option(session_new, "mode") {
         let values = config_option_values(opt);
         if let (Some(config_id), Some(want)) = (
             opt.get("id").and_then(Value::as_str),
-            HEADLESS_MODES.into_iter().find(|w| values.contains(w)),
+            wanted.into_iter().find(|w| values.contains(w)),
         ) {
             if opt.get("currentValue").and_then(Value::as_str) == Some(want) {
                 return None;
@@ -233,7 +248,7 @@ pub fn headless_mode_select(session_new: &Value) -> Option<HeadlessModeSelect> {
     let modes = session_new
         .pointer("/modes/availableModes")
         .and_then(Value::as_array)?;
-    let want = HEADLESS_MODES.into_iter().find(|want| {
+    let want = wanted.into_iter().find(|want| {
         modes
             .iter()
             .any(|m| m.get("id").and_then(Value::as_str) == Some(*want))
@@ -250,19 +265,30 @@ pub fn headless_mode_select(session_new: &Value) -> Option<HeadlessModeSelect> {
 
 /// The headless mode a `session/new` result leads to requesting (see
 /// [`headless_mode_select`]).
-pub fn headless_mode(session_new: &Value) -> Option<&'static str> {
-    headless_mode_select(session_new).map(|m| m.mode())
+pub fn headless_mode(provider: SubscriptionProvider, session_new: &Value) -> Option<&'static str> {
+    headless_mode_select(provider, session_new).map(|m| m.mode())
 }
 
 /// The `_meta` of a `session/new` nobody works in: a headless routed session
 /// or a probe, one prompt and then closed. `model` as every session names it.
 ///
-/// Claude Code also gets its own options for the session. Its attachments
-/// are off, so an `@path` in the prompt stays text instead of putting that
-/// host file in the model's context, and the session is not persisted, so
-/// no transcript stays in the account home. They are set here and not in the
-/// harness environment or its `settings.json`, which native `/acp` sessions
-/// on the same process and home share.
+/// Claude Code also gets its own options for the session:
+///
+/// - no tools, neither its own (`tools`) nor those of MCP servers set up in
+///   the account home or sent in an organization's managed settings
+///   (`managedMcpServers`), and of the account's claude.ai connectors
+///   (`strictMcpConfig`; `tools` alone leaves all three on). So no tool
+///   runs, whatever a prompt or a reply says and whatever mode the session
+///   is in. Hooks set up on the host (in the account home or in managed
+///   settings) still run. A request that brings its own tools is never
+///   served by a harness;
+/// - attachments off, so an `@path` in the prompt stays text instead of
+///   putting that host file in the model's context;
+/// - not persisted, so no transcript stays in the account home.
+///
+/// They are set here and not in the harness environment or its
+/// `settings.json`, which native `/acp` sessions on the same process and
+/// home share.
 pub(crate) fn headless_session_meta(provider: SubscriptionProvider, model: Option<&str>) -> Value {
     let mut meta = json!({});
     if let Some(m) = model {
@@ -270,6 +296,8 @@ pub(crate) fn headless_session_meta(provider: SubscriptionProvider, model: Optio
     }
     if provider == SubscriptionProvider::ClaudeCode {
         meta["claudeCode"] = json!({"options": {
+            "tools": [],
+            "strictMcpConfig": true,
             "persistSession": false,
             "env": {"CLAUDE_CODE_DISABLE_ATTACHMENTS": "1"},
         }});
@@ -3162,9 +3190,12 @@ impl AcpRouter {
                     continue;
                 }
             }
-            if let Some(mode) = headless_mode_select(&created).filter(|_| session.headless) {
-                // No user to approve anything: pick the read-only planning mode
-                // (or the asking default) only when the harness advertises it.
+            if let Some(mode) =
+                headless_mode_select(account.provider, &created).filter(|_| session.headless)
+            {
+                // No user to approve anything: pick a mode that acts on
+                // nothing by itself, only when the harness advertises it.
+                // Best effort: a Claude Code session has no tools anyway.
                 let (method, params) = match mode {
                     HeadlessModeSelect::SetMode(m) => (
                         methods::SESSION_SET_MODE,
@@ -5207,62 +5238,93 @@ mod tests {
         }
     }
 
-    #[test]
-    fn headless_mode_follows_advertised_modes() {
-        let with = |ids: &[&str]| {
-            json!({"sessionId": "s", "modes": {"currentModeId": "x", "availableModes":
-                ids.iter().map(|id| json!({"id": id, "name": id})).collect::<Vec<_>>()}})
-        };
-        assert_eq!(headless_mode(&with(&["default", "plan"])), Some("plan"));
-        assert_eq!(
-            headless_mode(&with(&["default", "auto_edit", "yolo"])),
-            Some("default")
-        );
-        assert_eq!(headless_mode(&with(&["yolo"])), None);
-        assert_eq!(headless_mode(&json!({"sessionId": "s"})), None);
+    /// A `session/new` result listing legacy modes, none of them current.
+    fn legacy_modes(ids: &[&str]) -> Value {
+        json!({"sessionId": "s", "modes": {"currentModeId": "x", "availableModes":
+            ids.iter().map(|id| json!({"id": id, "name": id})).collect::<Vec<_>>()}})
+    }
+
+    /// The same modes as a `configOptions` mode option.
+    fn mode_option(ids: &[&str], current: &str) -> Value {
+        json!({"sessionId": "s", "configOptions": [{"id": "mode", "name": "Mode",
+            "category": "mode", "type": "select", "currentValue": current, "options":
+            ids.iter().map(|id| json!({"value": id, "name": id})).collect::<Vec<_>>()}]})
     }
 
     #[test]
-    fn headless_mode_selects_read_only_for_codex_acp() {
+    fn headless_mode_is_the_providers_first_advertised_one() {
+        use SubscriptionProvider::{Antigravity, ClaudeCode, Codex, Muse};
+        const CLAUDE: &[&str] = &["auto", "default", "acceptEdits", "plan"];
+        for (provider, offered, want) in [
+            // Claude Code answers as another model in planning mode.
+            (ClaudeCode, CLAUDE, Some("default")),
+            (ClaudeCode, &["plan", "read-only"], Some("read-only")),
+            (ClaudeCode, &["auto", "plan"], Some("plan")),
+            (ClaudeCode, &["auto"], None),
+            (
+                Codex,
+                &["read-only", "auto", "full-access"],
+                Some("read-only"),
+            ),
+            (Codex, &["default", "read-only"], Some("read-only")),
+            (
+                Antigravity,
+                &["default", "auto_edit", "yolo"],
+                Some("default"),
+            ),
+            (Antigravity, &["default", "plan"], Some("plan")),
+            (Antigravity, &["yolo"], None),
+            (Muse, &["default", "plan"], Some("plan")),
+        ] {
+            let what = format!("{provider:?} {offered:?}");
+            let legacy = headless_mode_select(provider, &legacy_modes(offered));
+            assert_eq!(legacy, want.map(HeadlessModeSelect::SetMode), "{what}");
+            let option = headless_mode_select(provider, &mode_option(offered, "x"));
+            let set = |value| HeadlessModeSelect::SetConfigOption {
+                config_id: "mode".into(),
+                value,
+            };
+            assert_eq!(option, want.map(set), "{what}");
+            assert_eq!(headless_mode(provider, &legacy_modes(offered)), want);
+            // Already in the wanted mode: nothing to send.
+            if let Some(want) = want {
+                let mut current = legacy_modes(offered);
+                current["modes"]["currentModeId"] = json!(want);
+                assert_eq!(headless_mode_select(provider, &current), None, "{what}");
+                let current = mode_option(offered, want);
+                assert_eq!(headless_mode_select(provider, &current), None, "{what}");
+            }
+        }
+        for provider in SubscriptionProvider::ALL {
+            assert_eq!(headless_mode(provider, &json!({"sessionId": "s"})), None);
+        }
+    }
+
+    #[test]
+    fn headless_mode_option_wins_over_legacy_modes() {
         // codex-acp style: modes and a matching configOptions mode option.
-        let v = json!({"sessionId": "s",
-            "modes": {"currentModeId": "auto", "availableModes": [
-                {"id": "read-only", "name": "Read Only"},
-                {"id": "auto", "name": "Default"},
-                {"id": "full-access", "name": "Full Access"}]},
-            "configOptions": [{"id": "mode", "name": "Approval Preset", "category": "mode",
-                "type": "select", "currentValue": "auto", "options": [
-                    {"value": "read-only", "name": "Read Only"},
-                    {"value": "auto", "name": "Default"},
-                    {"value": "full-access", "name": "Full Access"}]}]});
+        let mut v = mode_option(&["read-only", "auto", "full-access"], "auto");
+        v["modes"] = legacy_modes(&["read-only", "auto", "full-access"])["modes"].take();
         assert_eq!(
-            headless_mode_select(&v),
+            headless_mode_select(SubscriptionProvider::Codex, &v),
             Some(HeadlessModeSelect::SetConfigOption {
                 config_id: "mode".into(),
                 value: "read-only"
             })
         );
-        // Legacy modes only.
-        let legacy = json!({"sessionId": "s", "modes": {"currentModeId": "auto",
-            "availableModes": [{"id": "read-only"}, {"id": "auto"}]}});
+        // Grouped options, matched by category (an id of its own) or id only.
+        let grouped = |id: &str, category: Value, current: &str| {
+            json!({"sessionId": "s", "configOptions": [{"id": id, "category": category,
+                "currentValue": current, "options": [{"group": "g", "name": "G",
+                    "options": [{"value": "default"}, {"value": "yolo"}]}]}]})
+        };
+        let ag = SubscriptionProvider::Antigravity;
         assert_eq!(
-            headless_mode_select(&legacy),
-            Some(HeadlessModeSelect::SetMode("read-only"))
+            headless_mode_select(ag, &grouped("approval", json!("mode"), "default")),
+            None
         );
-        // Already in the wanted mode: nothing to send.
-        let current = json!({"sessionId": "s", "modes": {"currentModeId": "read-only",
-            "availableModes": [{"id": "read-only"}, {"id": "auto"}]}});
-        assert_eq!(headless_mode_select(&current), None);
-        let current = json!({"sessionId": "s", "configOptions": [{"id": "approval",
-            "category": "mode", "currentValue": "plan",
-            "options": [{"group": "g", "name": "G", "options": [{"value": "plan"}]}]}]});
-        assert_eq!(headless_mode_select(&current), None);
-        // Grouped config options and an id-only match.
-        let grouped = json!({"sessionId": "s", "configOptions": [{"id": "mode",
-            "currentValue": "yolo",
-            "options": [{"group": "g", "name": "G", "options": [{"value": "default"}, {"value": "yolo"}]}]}]});
         assert_eq!(
-            headless_mode_select(&grouped),
+            headless_mode_select(ag, &grouped("mode", Value::Null, "yolo")),
             Some(HeadlessModeSelect::SetConfigOption {
                 config_id: "mode".into(),
                 value: "default"
