@@ -14,8 +14,10 @@ use pill_router_core::modality::PromptCaps;
 use pill_router_core::{ApiDialect, Modality, ModalitySet};
 use serde_json::{Value, json};
 
-use super::{BuildError, file_container_kind, file_kind, never_image, str_at};
-use crate::canonical::{ContentPart, FileProvider, MediaKind, MediaSource, normalize_media_type};
+use super::{BuildError, file_container_kind, file_kind, has_words, never_image, str_at};
+use crate::canonical::{
+    ContentPart, FileProvider, MediaKind, MediaSource, base64_data_url, normalize_media_type,
+};
 
 /// Where a media part goes: an upstream API wire or an ACP prompt (whose
 /// blocks the harness's advertised capabilities allow).
@@ -133,9 +135,9 @@ fn media(kind: Modality, source: MediaSource, filename: Option<&str>) -> Content
     }
 }
 
-/// An OpenAI `input_audio` part (`{"input_audio": {"data", "format"}}`).
-/// A blank `data` is read as empty, but the scan marks it
-/// [`super::MediaShape::opaque`] (passthrough only), on chat and Responses.
+/// A chat `input_audio` part (`{"input_audio": {"data", "format"}}`). A
+/// blank `data` is read as empty, but the scan marks it
+/// [`super::MediaShape::opaque`] (passthrough only).
 fn parse_input_audio(part: &Value) -> ContentPart {
     let a = part.get("input_audio").unwrap_or(&Value::Null);
     let data = str_at(a, "data").unwrap_or_default();
@@ -148,6 +150,58 @@ fn parse_input_audio(part: &Value) -> ContentPart {
         },
         None,
     )
+}
+
+/// The inline audio of a Responses `input_audio` part, as `(media type,
+/// base64 data)`: its `audio_url` (a base64 `data:` URL, the form the
+/// Responses API documents), else `input_audio: {data, format}` when the
+/// part names no other source. The one rule the parser and
+/// [`super::scan_media`] share: a part it gives `None` for is
+/// [`super::MediaShape::opaque`] (passthrough only). That is one with
+///
+/// - an `audio_url` that is not a base64 `data:` URL of audio with a
+///   payload (a remote URL, a value that is not a string);
+/// - raw PCM, or a `format` that is not the data URL's own type: the
+///   canonical form has no place for the sample rate raw PCM needs, so a
+///   translation would lose it;
+/// - no `audio_url` and a `file_id` (the upstream reads the id, so a
+///   `data` beside it is not what it would hear);
+/// - a blank `data` and nothing else.
+pub(crate) fn responses_audio(part: &Value) -> Option<(String, &str)> {
+    if has_words(part.get("audio_url")) {
+        let (media_type, data) = base64_data_url(str_at(part, "audio_url")?)?;
+        let format = part.get("format").filter(|f| !f.is_null());
+        let same_format = format.is_none_or(|f| {
+            str_at(f, "type").is_some_and(|t| normalize_media_type(t) == media_type)
+        });
+        let raw = matches!(media_type.as_str(), "audio/pcm" | "audio/l16");
+        let audio = Modality::from_mime(&media_type) == Modality::Audio;
+        return (audio && !raw && same_format && !data.is_empty()).then_some((media_type, data));
+    }
+    if has_words(part.get("file_id")) {
+        return None;
+    }
+    let a = part.get("input_audio")?;
+    let data = str_at(a, "data")?.trim();
+    let media_type = audio_type_of_format(str_at(a, "format").unwrap_or_default());
+    (!data.is_empty()).then_some((media_type, data))
+}
+
+/// A Responses `input_audio` part, read by [`responses_audio`]. One with no
+/// readable source keeps its `audio_url` as a URL (empty when it has none),
+/// never empty audio; the scan marks it [`super::MediaShape::opaque`], so
+/// it is never translated.
+fn parse_responses_audio(part: &Value) -> ContentPart {
+    let source = match responses_audio(part) {
+        Some((media_type, data)) => MediaSource::Base64 {
+            media_type,
+            data: data.to_string(),
+        },
+        None => MediaSource::Url {
+            url: str_at(part, "audio_url").unwrap_or_default().to_string(),
+        },
+    };
+    media(Modality::Audio, source, None)
 }
 
 /// The inline source of a file container's `file_data` (a `data:` URL, or
@@ -191,7 +245,7 @@ pub(crate) fn parse_chat_part(part: &Value) -> Option<ContentPart> {
 /// other part.
 pub(crate) fn parse_responses_part(part: &Value) -> Option<ContentPart> {
     match str_at(part, "type")? {
-        "input_audio" => Some(parse_input_audio(part)),
+        "input_audio" => Some(parse_responses_audio(part)),
         "input_file" => {
             let data = str_at(part, "file_data");
             let url = str_at(part, "file_url");
@@ -338,7 +392,9 @@ pub(crate) fn chat_part(
     }
 }
 
-/// A Responses user content part.
+/// A Responses user content part. Audio goes as an `audio_url` data URL
+/// (WAV and MP3 only, typed `audio/wav` or `audio/mpeg`): Codex refuses
+/// chat's `input_audio: {data, format}`.
 pub(crate) fn responses_part(
     kind: MediaKind,
     source: &MediaSource,
@@ -347,7 +403,8 @@ pub(crate) fn responses_part(
     match (kind, source) {
         (MediaKind::Audio, MediaSource::Base64 { media_type, data }) => {
             let format = openai_audio_format(media_type).ok_or(unmapped(kind))?;
-            Ok(json!({"type": "input_audio", "input_audio": {"data": data, "format": format}}))
+            let url = data_url(&audio_type_of_format(format), data);
+            Ok(json!({"type": "input_audio", "audio_url": url}))
         }
         (MediaKind::Pdf | MediaKind::File, MediaSource::Base64 { media_type, data }) => Ok(json!({
             "type": "input_file",
@@ -536,6 +593,7 @@ mod tests {
     const MP4: &str = "AAAAGGZ0eXBpc29t"; // "\0\0\0\x18ftypisom"
     // Second payloads, so that two parts of one body never share one.
     const WAV2: &str = "UklGRiwAAABXQVZF"; // "RIFF,\0\0\0WAVE"
+    const WAV3: &str = "UklGRjQAAABXQVZF"; // "RIFF4\0\0\0WAVE"
     const MP4_2: &str = "AAAAIGZ0eXBtcDQy"; // "\0\0\0\x20ftypmp42"
     const BLOB: &str = "AAECAwQF";
     const TXT: &str = "aGVsbG8gZG9j"; // "hello doc"
@@ -674,6 +732,15 @@ mod tests {
                 ),
                 MediaKind::Audio,
                 b64("audio/wav", WAV),
+                None,
+            ),
+            (
+                R,
+                responses(
+                    json!({"type": "input_audio", "audio_url": format!("data:audio/mpeg;base64,{WAV}")}),
+                ),
+                MediaKind::Audio,
+                b64("audio/mpeg", WAV),
                 None,
             ),
             (
@@ -1761,7 +1828,20 @@ mod tests {
             (C, Audio, b64("audio/wav", WAV), Some(WAV)),
             (C, Audio, b64("audio/mpeg", WAV), Some("mp3")),
             (C, Audio, b64("audio/ogg", WAV), None),
-            (R, Audio, b64("audio/wav", WAV), Some(WAV)),
+            (
+                R,
+                Audio,
+                b64("audio/x-wav", WAV),
+                Some("\"audio_url\":\"data:audio/wav;base64,UklG"),
+            ),
+            (
+                R,
+                Audio,
+                b64("audio/mp3", WAV),
+                Some("\"audio_url\":\"data:audio/mpeg;base64,UklG"),
+            ),
+            (R, Audio, b64("audio/ogg", WAV), None),
+            (R, Audio, url.clone(), None), // prefetch first
             (R, Audio, b64("audio/flac", WAV), None),
             (A, Audio, b64("audio/wav", WAV), None),
             (G, Audio, b64("audio/ogg", WAV), Some(WAV)),
@@ -1994,6 +2074,12 @@ mod tests {
                             "input_audio": {"data": WAV2, "format": "wav"}});
                         out.push(cp(C, a.clone(), WAV2));
                         out.push(cp(R, a, WAV2));
+                        out.push(cp(
+                            R,
+                            json!({"type": "input_audio",
+                                "audio_url": format!("data:audio/wav;base64,{WAV3}")}),
+                            WAV3,
+                        ));
                     }
                     MediaKind::Video => out.push(cp(
                         C,

@@ -474,8 +474,9 @@ pub struct MediaShape {
     /// - Responses, wherever a Responses part is scanned: an `input_image`
     ///   with no non-blank string URL, an `input_file` whose source the
     ///   parser reads (the first present of `file_data`, `file_url`,
-    ///   `file_id`) is blank or missing, or an `input_audio` with a blank
-    ///   `data`.
+    ///   `file_id`) is blank or missing, or an `input_audio` with no inline
+    ///   audio the parser reads ([`media_wire::responses_audio`]: a remote
+    ///   `audio_url`, raw PCM, a `file_id`, a blank source).
     /// - Chat, in any message's content (a `tool` message's too): an
     ///   `image_url` or `video_url` with no non-blank string URL, an
     ///   `input_audio` with a blank `data`, or a `file` whose source the
@@ -1219,14 +1220,6 @@ fn has_unread_reasoning_words(item: &Value) -> bool {
         })
 }
 
-/// An `input_audio` part's `data`, marking [`MediaShape::opaque`] when it
-/// is blank: the parser would send empty base64 ([`media_wire`]).
-fn scan_input_audio<'v>(part: &'v Value, s: &mut MediaShape) -> Option<&'v str> {
-    let data = part.get("input_audio").and_then(|a| str_at(a, "data"));
-    s.opaque |= !has_words_str(data);
-    data
-}
-
 /// Scan a chat content part (user content, or nested in a `tool` or
 /// `system` / `developer` message). A media part with no source the
 /// parser can read (a blank `image_url` / `video_url` URL, a blank
@@ -1247,7 +1240,9 @@ fn scan_chat_part(part: &Value, s: &mut MediaShape, nested: bool) {
             s.add(kind, url, nested)
         }
         Some("input_audio") => {
-            let data = scan_input_audio(part, s);
+            let data = part.get("input_audio").and_then(|a| str_at(a, "data"));
+            // The parser would send empty base64 ([`media_wire`]).
+            s.opaque |= !has_words_str(data);
             s.add(Modality::Audio, data, nested)
         }
         Some("file") => {
@@ -2175,7 +2170,20 @@ fn scan_responses_part(part: &Value, s: &mut MediaShape, nested: bool) {
             s.add(Modality::Image, url, nested)
         }
         Some("input_audio") => {
-            let data = scan_input_audio(part, s);
+            let url = str_at(part, "audio_url");
+            let payload = url
+                .and_then(crate::canonical::split_data_url)
+                .is_some_and(|(_, data)| !data.trim().is_empty());
+            if !payload && str_at(part, "file_id").is_some() {
+                // Audio by file id, beside an `audio_url` no upstream can
+                // read (blank, or remote) too: a passthrough target reads
+                // the file id.
+                s.file_ids.insert(FileProvider::Openai);
+            }
+            s.opaque |= media_wire::responses_audio(part).is_none();
+            // Both forms travel in the body as sent, so both count.
+            s.add(Modality::Audio, url, nested);
+            let data = part.get("input_audio").and_then(|a| str_at(a, "data"));
             s.add(Modality::Audio, data, nested)
         }
         Some("input_file") => {
