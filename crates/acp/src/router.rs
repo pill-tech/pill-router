@@ -284,6 +284,9 @@ pub fn headless_mode(provider: SubscriptionProvider, session_new: &Value) -> Opt
 ///   served by a harness;
 /// - attachments off, so an `@path` in the prompt stays text instead of
 ///   putting that host file in the model's context;
+/// - automatic memory off, so Claude Code does not make a memory folder for
+///   the session's working directory in the account home, where one would
+///   stay behind for every session;
 /// - not persisted, so no transcript stays in the account home.
 ///
 /// They are set here and not in the harness environment or its
@@ -299,7 +302,10 @@ pub(crate) fn headless_session_meta(provider: SubscriptionProvider, model: Optio
             "tools": [],
             "strictMcpConfig": true,
             "persistSession": false,
-            "env": {"CLAUDE_CODE_DISABLE_ATTACHMENTS": "1"},
+            "env": {
+                "CLAUDE_CODE_DISABLE_ATTACHMENTS": "1",
+                "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
+            },
         }});
     }
     meta

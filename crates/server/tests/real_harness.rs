@@ -535,6 +535,31 @@ async fn no_transcript_is_left_by_a_request_or_an_account_check() {
     );
 }
 
+/// Claude Code makes a folder there for each working directory it keeps
+/// something for, and every one of these sessions has its own.
+#[tokio::test]
+#[ignore = "needs the real claude-agent-acp"]
+async fn no_project_folder_is_left_by_a_request_or_an_account_check() {
+    let r = real().await;
+    let projects = r.home().join(".claude/projects");
+    let folders = || -> Vec<PathBuf> {
+        let entries = std::fs::read_dir(&projects).into_iter().flatten();
+        entries.map(|e| e.unwrap().path()).collect()
+    };
+    assert_eq!(folders(), Vec::<PathBuf>::new());
+    r.answered(json!("a question")).await;
+    r.settled().await;
+    let after_request = folders();
+    let (probe, _) = r.check().await;
+    assert_eq!(probe.body["ok"], true, "{}", probe.text);
+    r.settled().await;
+    let after_check = folders();
+    assert!(
+        after_request.is_empty() && after_check.is_empty(),
+        "after a request: {after_request:#?}\nafter an account check too: {after_check:#?}"
+    );
+}
+
 #[tokio::test]
 #[ignore = "needs the real claude-agent-acp"]
 async fn an_image_and_a_pdf_still_reach_the_model() {

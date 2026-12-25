@@ -4132,10 +4132,11 @@ fn sessions_new(e: &Env, provider: SubscriptionProvider, account: &str) -> Vec<V
 }
 
 /// Only a headless Claude Code session (and an account check) turns tools,
-/// attachments and the transcript off; a native `/acp` session on the same
-/// account, and every other provider, is asked for as before.
+/// attachments, automatic memory and the transcript off; a native `/acp`
+/// session on the same account, and every other provider, is asked for as
+/// before.
 #[tokio::test]
-async fn only_headless_claude_sessions_turn_tools_attachments_and_transcripts_off() {
+async fn only_headless_claude_sessions_turn_tools_attachments_memory_and_transcripts_off() {
     use pill_router_acp::{ProbeModels, probe_account_with};
     const CLAUDE: &str = "claude-opus-5-5";
     const MUSE: &str = "muse-test";
@@ -4159,7 +4160,10 @@ async fn only_headless_claude_sessions_turn_tools_attachments_and_transcripts_of
         "tools": [],
         "strictMcpConfig": true,
         "persistSession": false,
-        "env": {"CLAUDE_CODE_DISABLE_ATTACHMENTS": "1"}
+        "env": {
+            "CLAUDE_CODE_DISABLE_ATTACHMENTS": "1",
+            "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"
+        }
     }});
     let timeout = Duration::from_secs(20);
     for (provider, account, model, headless, unnamed) in [
