@@ -1,6 +1,6 @@
 //! Small shared helpers: lenient time parsing and private file/dir creation.
 
-use chrono::{DateTime, TimeZone, Utc};
+use chrono::{DateTime, Duration, TimeZone, Utc};
 use serde_json::Value;
 use std::path::Path;
 
@@ -34,6 +34,16 @@ fn unix_to_time(f: f64) -> Option<DateTime<Utc>> {
     // Values beyond year ~2286 in seconds are milliseconds.
     let secs = if f > 10_000_000_000.0 { f / 1000.0 } else { f };
     Utc.timestamp_opt(secs as i64, 0).single()
+}
+
+/// The time `secs` seconds after `now`. `None` when `secs` is not a finite
+/// number or the result is out of range: chrono's own constructors and `+`
+/// panic there, and `secs` usually comes from a provider's reply.
+pub fn secs_from(now: DateTime<Utc>, secs: f64) -> Option<DateTime<Utc>> {
+    if !secs.is_finite() {
+        return None;
+    }
+    now.checked_add_signed(Duration::try_seconds(secs as i64)?)
 }
 
 /// Read a number field that may be a JSON number or numeric string.
@@ -88,6 +98,28 @@ mod tests {
         assert_eq!(b, c);
         assert!(parse_time(&json!(null)).is_none());
         assert_eq!(num(Some(&json!("42%"))), Some(42.0));
+    }
+
+    #[test]
+    fn seconds_from_now_are_none_out_of_range() {
+        let now = Utc::now();
+        assert_eq!(secs_from(now, 90.9), Some(now + Duration::seconds(90)));
+        assert_eq!(secs_from(now, -90.0), Some(now - Duration::seconds(90)));
+        assert_eq!(secs_from(now, 0.0), Some(now));
+        // `try_seconds` takes this one; only the sum is out of range.
+        let most = (i64::MAX / 1000 - 1) as f64;
+        assert!(Duration::try_seconds(most as i64).is_some());
+        for secs in [
+            most,
+            -most,
+            1e30,
+            -1e30,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+        ] {
+            assert_eq!(secs_from(now, secs), None, "{secs}");
+        }
     }
 
     #[cfg(unix)]

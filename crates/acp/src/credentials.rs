@@ -547,8 +547,9 @@ impl OAuthRefresher {
             id_token: s("id_token")
                 .map(SecretString::new)
                 .or_else(|| old.id_token.clone()),
+            // Out of range counts as missing: a 401 then renews the token.
             expires_at: crate::util::num(v.get("expires_in"))
-                .map(|secs| Utc::now() + Duration::seconds(secs as i64)),
+                .and_then(|secs| crate::util::secs_from(Utc::now(), secs)),
             account_ref: old.account_ref.clone(),
             plan_tier: old.plan_tier.clone(),
             // A refresh response may narrow the grant; otherwise keep what we had.

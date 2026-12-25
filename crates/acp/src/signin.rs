@@ -47,7 +47,9 @@ use crate::account_identity::{
     clear_workspace_tier_pending, is_unpaid_plan, mark_workspace_tier_pending,
 };
 use crate::error::{AccountWork, AcpError, AcpResult};
-use crate::harness::{MUSE_CREDENTIAL_FILE, TERMINATE_GRACE, account_home};
+use crate::harness::{
+    DEFAULT_ACCESS_TOKEN_SECS, MUSE_CREDENTIAL_FILE, TERMINATE_GRACE, account_home,
+};
 use crate::pollers::{
     META_ORG_REF, PollerRegistry, QuotaPoller, apply_poll_result_at, persist_plan_tiers,
     plan_tier_change, record_unless_removed,
@@ -1178,7 +1180,9 @@ impl SigninManager {
                     self.keep_flow(flow_id, flow).await?;
                     return Err(AcpError::Signin(why.into()));
                 }
-                let mut cred = self.exchange(endpoints, &code, state, verifier).await?;
+                let mut cred = self
+                    .exchange(flow.provider, endpoints, &code, state, verifier)
+                    .await?;
                 let hosted_domain = self.identify(flow.provider, &mut cred, input).await;
                 let hosted_domain = hosted_domain.as_deref();
                 match &flow.target_account_id {
@@ -1280,6 +1284,7 @@ impl SigninManager {
 
     async fn exchange(
         &self,
+        provider: SubscriptionProvider,
         ep: &SigninEndpoints,
         code: &str,
         state: &str,
@@ -1363,12 +1368,21 @@ impl SigninManager {
                     .iter()
                     .find_map(|p| v.pointer(p).and_then(Value::as_str).and_then(clean_email))
             });
+        let now = Utc::now();
+        let expires_at = crate::util::num(v.get("expires_in")).and_then(|secs| {
+            // Out of range counts as missing: a 401 then renews the token.
+            // Antigravity's is renewed by its expiry alone before a harness
+            // starts, so it gets the usual lifetime instead.
+            crate::util::secs_from(now, secs).or_else(|| {
+                (provider == SubscriptionProvider::Antigravity)
+                    .then(|| now + Duration::seconds(DEFAULT_ACCESS_TOKEN_SECS))
+            })
+        });
         Ok(OAuthCredential {
             access_token: SecretString::new(access),
             refresh_token: s("refresh_token").map(SecretString::new),
             id_token: id_token.map(SecretString::new),
-            expires_at: crate::util::num(v.get("expires_in"))
-                .map(|secs| Utc::now() + Duration::seconds(secs as i64)),
+            expires_at,
             account_ref,
             plan_tier,
             scopes: OAuthCredential::parse_scope(v.get("scope").and_then(Value::as_str)),

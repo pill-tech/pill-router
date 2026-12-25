@@ -188,7 +188,7 @@ async fn token(State(s): State<Arc<Seen>>, body: String) -> (StatusCode, Json<Va
         Json(json!({
             "access_token": format!("fresh-{n}"),
             "refresh_token": format!("rotated-{n}"),
-            "expires_in": 3600
+            "expires_in": if body.contains("absurd") { json!(1e30) } else { json!(3600) }
         })),
     )
 }
@@ -1718,6 +1718,68 @@ async fn refresher_is_single_flight_and_persists_rotated_tokens() {
         e.db.get_account("a2").unwrap().unwrap().status,
         "needs_signin"
     );
+}
+
+/// The provider has spent the old refresh token by the time its answer is
+/// read, so the new pair must be stored whatever `expires_in` says.
+#[tokio::test]
+async fn a_refresh_with_an_absurd_lifetime_keeps_the_rotated_tokens() {
+    let (e, seen) = setup().await;
+    let base = e.config.current().pollers.anthropic_base_url.clone();
+    let rf = refresher(&e, &base);
+    store(&e, "a1", "old-at", "absurd-rt", 30);
+    let c = rf.fresh("a1").await.unwrap();
+    assert_eq!(c.access_token.expose(), "fresh-1");
+    // As when the provider sends no `expires_in`.
+    assert_eq!(c.expires_at, None);
+    let v = pill_router_acp::credentials::load_vault_credential(
+        &e.db,
+        &e.vault,
+        SubscriptionProvider::ClaudeCode,
+        "a1",
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(v.access_token.expose(), "fresh-1");
+    assert_eq!(v.refresh_token.unwrap().expose(), "rotated-1");
+    assert_eq!(e.db.get_account("a1").unwrap().unwrap().status, "active");
+
+    // Used as it is until the provider refuses it, then renewed.
+    rf.fresh("a1").await.unwrap();
+    assert_eq!(seen.token_posts.load(Ordering::SeqCst), 1);
+    let renewed = rf
+        .refresh_after_unauthorized("a1", "fresh-1")
+        .await
+        .unwrap();
+    assert_eq!(renewed.access_token.expose(), "fresh-2");
+    assert!(renewed.expires_at.is_some());
+}
+
+/// Every account is polled on one task: a panic in one poll would end them
+/// all until a restart.
+#[tokio::test]
+async fn an_absurd_reset_time_does_not_stop_the_other_accounts_polls() {
+    let (e, _) = setup().await;
+    e.store_credential("a1", SubscriptionProvider::ClaudeCode, "good");
+    let muse = account("m1", SubscriptionProvider::Muse);
+    configure(&e, &muse);
+    e.db.upsert_account("m1", muse.provider, "m1", "active")
+        .unwrap();
+    let home = account_home(&e.data_dir(), muse.provider, "m1");
+    std::fs::create_dir_all(&home).unwrap();
+    let lp = default_loop(&e);
+    for used in [40.0, 50.0] {
+        let usage = json!({"five_hour": {"used_percent": used, "resets_in_seconds": 1e30}});
+        std::fs::write(home.join("mock-usage.json"), usage.to_string()).unwrap();
+        let health = lp.poll_now(None).await;
+        let of = |id: &str| health.iter().find(|h| h.account_id == id).unwrap();
+        assert_eq!(of("a1").status, "active");
+        assert_eq!(of("a1").buckets.len(), 3);
+        assert_eq!(of("m1").status, "active");
+        assert_eq!(of("m1").buckets.len(), 1);
+        assert_eq!(of("m1").buckets[0].used_pct, used);
+        assert_eq!(of("m1").buckets[0].resets_at, None);
+    }
 }
 
 #[tokio::test]

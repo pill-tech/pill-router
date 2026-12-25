@@ -1537,9 +1537,9 @@ fn offers_auth_method(provider: SubscriptionProvider, init: &Value) -> bool {
 /// Connect and request timeout of the pre-spawn Antigravity token renewal.
 const ANTIGRAVITY_RENEW_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// Lifetime assumed for a renewed access token whose response omits
-/// `expires_in` (Google access tokens last one hour).
-const DEFAULT_ACCESS_TOKEN_SECS: i64 = 3600;
+/// Lifetime assumed for an Antigravity access token whose response gives no
+/// usable `expires_in` (Google access tokens last one hour).
+pub(crate) const DEFAULT_ACCESS_TOKEN_SECS: i64 = 3600;
 /// Upper bound on a reported `expires_in` (keeps the timestamp math in range).
 const MAX_ACCESS_TOKEN_SECS: f64 = 366.0 * 24.0 * 3600.0;
 

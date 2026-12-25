@@ -58,7 +58,7 @@ async fn token(
             "access_token": format!("at-{code}"),
             "refresh_token": "rt-secret-value",
             "id_token": id_token,
-            "expires_in": 3600
+            "expires_in": if code.ends_with("absurd") { json!(1e30) } else { json!(3600) }
         })),
     )
 }
@@ -401,6 +401,41 @@ async fn sign_in_codes_only_go_to_allowed_addresses() {
         .unwrap();
     m.complete_signin(&s.flow_id, "code1").await.unwrap();
     assert_eq!(seen.lock().len(), 1);
+}
+
+#[tokio::test]
+async fn a_sign_in_with_an_absurd_token_lifetime_completes() {
+    let (e, _base, _seen, mut settings) = setup().await;
+    settings.antigravity.client_id = Some("ag-client".into());
+    settings.antigravity.client_secret = Some("ag-client-secret".into());
+    let m = manager(&e, settings);
+    for (provider, code) in [
+        (SubscriptionProvider::ClaudeCode, "absurd"),
+        (SubscriptionProvider::Codex, "absurd"),
+        (SubscriptionProvider::Antigravity, "ag-absurd"),
+    ] {
+        let before = chrono::Utc::now();
+        let s = m.start_signin(provider, "far").await.unwrap();
+        let r = m.complete_signin(&s.flow_id, code).await.unwrap();
+        let after = chrono::Utc::now();
+        let secret =
+            e.db.account_credential_secret(&e.vault, &r.account_id)
+                .unwrap()
+                .unwrap();
+        let cred = OAuthCredential::from_secret(&secret).unwrap();
+        assert_eq!(cred.access_token.expose(), format!("at-{code}"));
+        assert_eq!(cred.refresh_token.unwrap().expose(), "rt-secret-value");
+        if provider == SubscriptionProvider::Antigravity {
+            // Its harness is only started on a renewed token when the expiry
+            // is known.
+            let hour = chrono::Duration::hours(1);
+            let at = cred.expires_at.unwrap();
+            assert!(before + hour <= at && at <= after + hour, "{at}");
+        } else {
+            // As when the provider sends no `expires_in`.
+            assert_eq!(cred.expires_at, None, "{provider}");
+        }
+    }
 }
 
 #[tokio::test]
