@@ -1,11 +1,10 @@
-//! Config hot reload (file mtime watch + SIGHUP) and the shutdown signal.
+//! Config hot reload (file watch + SIGHUP) and the shutdown signal.
 
-use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
-use pill_router_core::ConfigStore;
 use pill_router_core::routing::ModelPoolRouter;
+use pill_router_core::{ConfigStore, CoreResult};
 use tokio::task::JoinHandle;
 
 /// Resolves on Ctrl-C or SIGTERM.
@@ -28,16 +27,15 @@ pub async fn shutdown_signal() {
     }
 }
 
-fn mtime(path: &PathBuf) -> Option<SystemTime> {
-    std::fs::metadata(path).and_then(|m| m.modified()).ok()
-}
-
-/// Reload the config when the file changes (polled) or on SIGHUP. Invalid
-/// edits are logged and ignored; the previous config stays live.
+/// Reload the config when the file's content changes (polled) or on SIGHUP.
+/// Invalid edits are logged and ignored; the previous config stays live.
+///
+/// A change made since the store was loaded is taken up before this returns.
 pub fn spawn_config_watcher(store: ConfigStore, poll: Duration) -> Option<JoinHandle<()>> {
-    let path = store.path().map(|p| p.to_path_buf())?;
+    store.path()?;
+    let mut refused = None;
+    log_reload(store.refresh(), &mut refused);
     Some(tokio::spawn(async move {
-        let mut last = mtime(&path);
         #[cfg(unix)]
         let mut hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok();
         loop {
@@ -56,31 +54,57 @@ pub fn spawn_config_watcher(store: ConfigStore, poll: Duration) -> Option<JoinHa
                 _ = tokio::time::sleep(poll) => false,
                 _ = hup_fut => true,
             };
-            let now = mtime(&path);
-            if forced || now != last {
-                last = now;
-                match store.reload() {
-                    Ok(_) => tracing::info!("config reloaded"),
-                    Err(e) => {
-                        tracing::warn!(error = %e, "config reload rejected; keeping previous config")
-                    }
-                }
+            if forced {
+                refused = None;
+                log_reload(store.reload().map(|_| true), &mut refused);
+            } else {
+                log_reload(store.refresh(), &mut refused);
             }
         }
     }))
 }
 
+/// Log what came of a look at the file, a refusal (`refused` holds the last)
+/// only when it is a new one.
+fn log_reload(reloaded: CoreResult<bool>, refused: &mut Option<String>) {
+    match reloaded {
+        Ok(changed) => {
+            *refused = None;
+            if changed {
+                tracing::info!("config reloaded");
+            }
+        }
+        Err(e) => {
+            let e = Some(e.to_string());
+            if *refused != e {
+                tracing::warn!(
+                    error = e.as_deref(),
+                    "config reload rejected; keeping previous config"
+                );
+                *refused = e;
+            }
+        }
+    }
+}
+
 /// Lift an account's learned model exclusions whenever its plan tier
 /// changes in the live config (a poll learned a new plan, or an operator
 /// edited it): a new plan may include what the old one refused. See
-/// [`ModelPoolRouter::lift_exclusions_for_plan_changes`]. Ends with the
-/// store.
+/// [`ModelPoolRouter::lift_exclusions_for_plan_changes`]. Runs until the
+/// process exits.
+///
+/// Not in a process that handed over: the lifts go to the stored ledger, where
+/// a late one would cancel what the new process has learned since.
 pub fn spawn_plan_change_watch(store: &ConfigStore, pool: Arc<ModelPoolRouter>) -> JoinHandle<()> {
+    let store = store.clone();
     let mut rx = store.subscribe();
     let mut seen = rx.borrow_and_update().clone();
     tokio::spawn(async move {
         while rx.changed().await.is_ok() {
             let next = rx.borrow_and_update().clone();
+            if store.handed_over() {
+                continue;
+            }
             pool.lift_exclusions_for_plan_changes(&seen, &next);
             seen = next;
         }
@@ -171,6 +195,55 @@ mod tests {
             "plan change did not lift the exclusion"
         );
         assert!(locked(&account_model_key("a", "m2")));
+        watch.abort();
+    }
+
+    /// The new process of a hot swap lifts them, and the ledger is its own.
+    #[tokio::test]
+    async fn a_plan_change_after_a_handover_lifts_nothing() {
+        let accounts = "[[accounts]]\nid='a'\nprovider='antigravity'\nplan_tier='g1-pro-tier'\n";
+        let config = RouterConfig::parse(accounts).unwrap();
+        let store = ConfigStore::new(config, None).unwrap();
+        let clock: pill_router_core::SharedClock = Arc::new(ManualClock::new(chrono::Utc::now()));
+        let pool = Arc::new(ModelPoolRouter::new(clock));
+        let key = account_model_key("a", "m1");
+        let hold = Some(chrono::Duration::hours(24));
+        pool.observe_rejection(&key, LockKind::Hard, hold, None, HARNESS_MODEL_EXCLUDED);
+        let watch = spawn_plan_change_watch(&store, pool.clone());
+        let set_plan = |plan: &str| {
+            let plan = plan.to_string();
+            let set = store.update(|c| {
+                c.accounts[0].plan_tier = plan;
+                Ok(())
+            });
+            set.unwrap();
+        };
+        store.set_handed_over(true);
+        set_plan("g1-ultra-tier");
+        // One thread runs all of this: the watch has its turns here.
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        assert!(pool.locks().get(&key, pool.now()).is_some());
+        // Taken back: the next change is this process's to act on.
+        store.set_handed_over(false);
+        set_plan("g1-other-tier");
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        assert!(pool.locks().get(&key, pool.now()).is_none());
+        watch.abort();
+    }
+
+    #[tokio::test]
+    async fn the_watcher_takes_up_a_change_made_before_it_began() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c.toml");
+        std::fs::write(&path, "[affinity]\nshort_lock_wait_ms = 1000\n").unwrap();
+        let store = ConfigStore::load(&path).unwrap();
+        std::fs::write(&path, "[affinity]\nshort_lock_wait_ms = 2000\n").unwrap();
+        let watch = spawn_config_watcher(store.clone(), Duration::from_secs(3600)).unwrap();
+        assert_eq!(store.current().affinity.short_lock_wait_ms, 2000);
         watch.abort();
     }
 

@@ -534,6 +534,11 @@ impl ControlPlane {
             self.router.reset_lists().forget(&id);
             wiped
         };
+        // Neither: another process removed it first (a hot swap's new one),
+        // and may be signing it in again in this home.
+        if existed || wiped {
+            home.removed_account();
+        }
         self.router.quotas().remove(&id);
         // The prompt capabilities its harness advertised: an account
         // re-added under this id reports its own once its harness starts.

@@ -756,6 +756,7 @@ async fn auth_settings_put(
                         new_epoch = signed_in.then_some(epoch);
                     }
                     Ok(PasswordChange::SignInRequired) => return sign_in_required(),
+                    Ok(PasswordChange::RulesUnknown) => return crate::guard::just_updated(),
                     Err(_) => {
                         return err(ControlError::Internal("could not store password".into()));
                     }
