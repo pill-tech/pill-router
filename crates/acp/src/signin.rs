@@ -52,7 +52,7 @@ use crate::pollers::{
     META_ORG_REF, PollerRegistry, QuotaPoller, apply_poll_result_at, persist_plan_tiers,
     plan_tier_change, record_unless_removed,
 };
-use crate::removal::{HomeWork, configured, in_use, unless_removed};
+use crate::removal::{HomeWork, configured, create_new_home, in_use, unless_removed};
 use crate::util::create_private_dir;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1021,7 +1021,12 @@ impl SigninManager {
                 (Some(work), create_private_dir(&home))
             })
             .ok_or_else(|| AcpError::removed(id, AccountWork::Signin))?,
-            None => (None, create_private_dir(&home)),
+            None => {
+                let (home, id) = (home.clone(), account_id.clone());
+                // The sweep may be deleting a leftover in this turn.
+                let made = tokio::task::spawn_blocking(move || create_new_home(&home, &id)).await;
+                (None, made.unwrap_or_else(|e| Err(e.into())))
+            }
         };
         made?;
         let (child, auth_url, user_code) = match self.launch_login(&home).await {
