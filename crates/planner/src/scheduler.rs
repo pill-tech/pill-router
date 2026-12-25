@@ -17,6 +17,10 @@
 //! ([`AutoConsumeScheduler::resets`]), so the account can be polled at once.
 //! While a provider's redeem endpoint cools down, its pools get no try at
 //! all.
+//!
+//! A pass can take minutes, so right before each reset it reads the settings,
+//! the accounts and the ledger again. What changed meanwhile only ever stops a
+//! planned reset, never adds one, and when it cannot be read none is sent.
 
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
@@ -39,12 +43,13 @@ use crate::calibration::{
     repeats_in_active_segment,
 };
 use crate::executor::{
-    LedgerHolds, RecentSpend, RedemptionExecutor, Tried, ledger_holds, only_earlier_try_counts,
+    Allowed, Caller, LedgerHolds, MayResend, RecentSpend, RedemptionExecutor, Tried, ledger_holds,
+    only_earlier_try_counts,
 };
 use crate::jit::{FULL_READING_WAIT_SECS, RECHECK_FLOOR_SECS, UNCLEAR_HOLD_MAX_SECS};
-use crate::optimizer::plan;
+use crate::optimizer::{PlanRun, held_since, plan_run};
 use crate::simulator::DRY_FRAC;
-use crate::types::{PlannerInput, RecheckHold, ResetPlan};
+use crate::types::{DuePick, PlannerInput, RecheckHold, ResetPlan};
 
 /// The longest the scheduler waits between two just-in-time checks.
 pub const JIT_CHECK_MAX_INTERVAL_SECS: u64 = 60;
@@ -68,13 +73,13 @@ pub trait PlannerInputSource: Send + Sync {
     async fn planner_input(&self, now: DateTime<Utc>) -> CoreResult<PlannerInput>;
 }
 
-/// Run [`plan`] on the blocking pool, never on an async worker: a pass
-/// takes seconds on a large fleet. Hands `input` back with the plan; a
+/// Run [`plan_run`] on the blocking pool, never on an async worker: a pass
+/// takes seconds on a large fleet. Hands `input` back with the run; a
 /// panicked pass is an internal error (`Io`), never a panic here.
-async fn plan_blocking(input: PlannerInput) -> CoreResult<(PlannerInput, ResetPlan)> {
+async fn plan_blocking(input: PlannerInput) -> CoreResult<(PlannerInput, PlanRun)> {
     tokio::task::spawn_blocking(move || {
-        let p = plan(&input);
-        (input, p)
+        let run = plan_run(&input);
+        (input, run)
     })
     .await
     .map_err(|e| CoreError::Io(std::io::Error::other(format!("planner pass failed: {e}"))))
@@ -150,12 +155,13 @@ impl Hold {
     /// it shows, or while it needs a new sign-in: nobody can read it until a
     /// person acts.
     ///
-    /// With quota polling off no account is ever read, so every confirmed
-    /// reset is waited for as long as an unclear one. That is on purpose:
-    /// after the shorter wait each pass would spend the next reset on the
-    /// same old numbers. A disabled account is not read either; its hold
-    /// keeps its time too, for when it is enabled again, but holds no pool
-    /// until then ([`PlannerInput::awaiting_recheck`]).
+    /// With quota polling off an account is read only when somebody refreshes
+    /// it by hand, or when the headers of an answer name every window it has.
+    /// Until then a confirmed reset is waited for as long as an unclear one.
+    /// That is on purpose: after the shorter wait each pass would spend the
+    /// next reset on the same old numbers. A disabled account is not read
+    /// either; its hold keeps its time too, for when it is enabled again, but
+    /// holds no pool until then ([`PlannerInput::awaiting_recheck`]).
     fn until(&self, quota: Option<&AccountQuota>) -> DateTime<Utc> {
         let looked_at = quota.is_some_and(|q| q.needs_signin || q.read_after(self.at));
         self.at
@@ -197,8 +203,8 @@ struct Holds {
     by_account: BTreeMap<String, Hold>,
     /// The newest reset taken in per account.
     known: BTreeMap<String, Known>,
-    /// The account this process is resetting right now: its row in the
-    /// ledger is no news.
+    /// The account this process is resetting right now: its rows in the
+    /// ledger are no news.
     trying: Option<String>,
     /// The ledger was read at least once.
     read: bool,
@@ -293,8 +299,9 @@ impl Drop for Trying<'_> {
 /// grant clears: which ones those are is partly inferred, and after a
 /// restart the grant may no longer be listed. At worst the wait lasts to its
 /// time limit. After an unclear answer a full window does settle it once
-/// the provider had time to show the reset ([`FULL_READING_WAIT_SECS`]): it
-/// did not go through.
+/// the provider had time to show the reset ([`FULL_READING_WAIT_SECS`]):
+/// either it did not go through, or it does not clear that window (a spend
+/// cap, a model's own week). Waiting longer would not tell.
 ///
 /// A locked account whose windows all show room settles nothing, however the
 /// provider answered: it serves nothing, so its pool would look out and spend
@@ -303,11 +310,12 @@ impl Drop for Trying<'_> {
 ///
 /// So after an unclear answer a locked account is judged by what a poll lifts
 /// the lock by: its [`GENERAL_WINDOWS`], full from
-/// [`POLL_CLEAR_MAX_GENERAL_PCT`]. One at that or more says that the reset
-/// did not go through, and the lock stays. With all of them below it the lock
-/// is out of date, and a model's own full week says nothing: the reset may not
-/// clear that one. An account that reports no general window goes by any
-/// window.
+/// [`POLL_CLEAR_MAX_GENERAL_PCT`]. With one at that or more the lock stays, so
+/// there is nothing to wait for: either the reset did not go through, or the
+/// full window is a spend cap, which a banked reset does not clear. With all
+/// of them below it the lock is out of date, and a model's own full week says
+/// nothing: the reset may not clear that one. An account that reports no
+/// general window goes by any window.
 ///
 /// The hold still lasts to its time limit when the windows show room and no
 /// poll lifts the lock, as on an account that health keeps out: it counts as
@@ -407,6 +415,17 @@ pub struct ResetEnded {
 #[must_use = "the turn ends when this is dropped"]
 pub struct ResetTurn {
     _flight: tokio::sync::OwnedMutexGuard<()>,
+}
+
+/// A pass that planned and now sends its resets.
+struct Pass<'a> {
+    now: DateTime<Utc>,
+    run: &'a PlanRun,
+    /// Those it planned with: with a newer count one would be another reset.
+    grants: &'a [BankedGrant],
+    /// The request ids it sent so far. The plan counted on them, so they hold
+    /// back none of its later picks.
+    sent: BTreeSet<String>,
 }
 
 /// Resets a slow listener may fall behind by before it misses the oldest.
@@ -736,21 +755,24 @@ impl AutoConsumeScheduler {
         let _turn = turn;
         // What a refusal goes back to: also before the first pass.
         self.take_in(self.offset());
-        self.attempt(account, grant, trigger, None).await
+        let tried = self.attempt(account, grant, trigger, None, None).await?;
+        Ok(tried.record)
     }
 
     /// Redeem `grant` with its account held from right before the provider
     /// is called: whoever drops this call, and whatever a view plans
     /// meanwhile, the reset may go through. The result then replaces that
     /// hold ([`Self::hold_after`]). `pass_now`: the pass clock when called
-    /// from a pass. Only under `run_lock`.
+    /// from a pass. `may_resend`: [`Caller::may_resend`]. Only under
+    /// `run_lock`.
     async fn attempt(
         &self,
         account: &AccountConfig,
         grant: &BankedGrant,
         trigger: &str,
         pass_now: Option<DateTime<Utc>>,
-    ) -> CoreResult<RedemptionRecord> {
+        may_resend: Option<&MayResend<'_>>,
+    ) -> CoreResult<Tried> {
         let trying = Trying::new(&self.holds, &account.id);
         // Once the call is sent: the hold there was before it, if any.
         let before: Mutex<Option<Option<Hold>>> = Mutex::new(None);
@@ -761,22 +783,24 @@ impl AutoConsumeScheduler {
         };
         // On an error after the call was sent nobody knows how it ended: the
         // hold stays as it is.
-        let Tried {
-            record: r,
-            unclear_aside,
-        } = self
+        let caller = Caller {
+            may_resend,
+            sending: &sending,
+        };
+        let tried = self
             .executor
-            .redeem_noting(account, grant, trigger, &sending)
+            .redeem_noting(account, grant, trigger, caller)
             .await?;
+        let r = &tried.record;
         let Some(before) = before.into_inner() else {
             // Nothing was sent, so this try holds nothing by itself. What the
             // ledger has that this process does not know counts as ever: a
             // reset the provider says was used, or another process's try.
             drop(trying);
             self.take_in(self.offset());
-            return Ok(r);
+            return Ok(tried);
         };
-        if unclear_aside {
+        if tried.unclear_aside {
             // The row says nothing of this try, so it is held as if it had
             // one of its own that ended now: older rows are no news then.
             let own = RedemptionRecord {
@@ -786,9 +810,9 @@ impl AutoConsumeScheduler {
             };
             self.hold_after(&own, pass_now, before);
         } else {
-            self.hold_after(&r, pass_now, before);
+            self.hold_after(r, pass_now, before);
         }
-        Ok(r)
+        Ok(tried)
     }
 
     /// Every reset from now on that went through or may have, as it ends or
@@ -829,8 +853,8 @@ impl AutoConsumeScheduler {
     /// Plan without spending anything (for previews and `resets_plan`).
     pub async fn preview(&self, now: DateTime<Utc>) -> CoreResult<ResetPlan> {
         let input = self.prepared_input(now).await?;
-        let (_, p) = plan_blocking(input).await?;
-        Ok(p)
+        let (_, run) = plan_blocking(input).await?;
+        Ok(run.plan)
     }
 
     async fn prepared_input(&self, now: DateTime<Utc>) -> CoreResult<PlannerInput> {
@@ -838,6 +862,87 @@ impl AutoConsumeScheduler {
         self.calibration.augment(&mut input, now);
         self.apply_holds(&mut input, now);
         Ok(input)
+    }
+
+    /// The input as it is now, for a pass that already planned, with the
+    /// accounts awaiting their re-check ([`PlannerInput::awaiting_recheck`]).
+    /// By the time it is now: the pass may have started many minutes ago, and
+    /// its `now` would pass for a clock that is off ([`clock_offset`]).
+    ///
+    /// The resets the pass `sent` itself (request ids) are left out. Another
+    /// one on the same account is not, also when it ended before the pass's
+    /// own did and so is not the account's last. `resending`: the open request
+    /// that waits for this look ([`Self::try_take_in`]). Fails when the input
+    /// or the ledger cannot be read.
+    async fn look_again(
+        &self,
+        sent: &BTreeSet<String>,
+        resending: Option<&str>,
+    ) -> CoreResult<PlannerInput> {
+        let offset = self.offset();
+        let now = Utc::now() + offset;
+        let mut live = self.source.planner_input(now).await?;
+        let ledger = self.try_take_in(offset, resending)?;
+        let mut held = self.holds.lock().by_account.clone();
+        held.retain(|account, h| {
+            if !sent.contains(&h.request_id) {
+                return true;
+            }
+            let all = ledger.recent.iter().chain(&ledger.hidden);
+            let other = all
+                .filter(|s| s.account_id == *account && !sent.contains(&s.request_id))
+                .max_by_key(|s| s.updated_at);
+            if let Some(s) = other {
+                *h = Hold::from_ledger(s, self.started, offset);
+            }
+            other.is_some()
+        });
+        live.awaiting_recheck = awaiting(&held, &live.quotas, &live.active_locks, now);
+        Ok(live)
+    }
+
+    /// The account and grant of the pick `due`, if it may be sent by what is
+    /// configured and held right now. In doubt it may not.
+    async fn still_due(
+        &self,
+        pass: &Pass<'_>,
+        due: &DuePick,
+        resending: Option<&str>,
+    ) -> Option<(AccountConfig, BankedGrant)> {
+        let live = match self.look_again(&pass.sent, resending).await {
+            Ok(live) => live,
+            Err(e) => {
+                tracing::warn!(grant = %due.grant_id, error = %e, "could not check a planned reset again; not sent");
+                return None;
+            }
+        };
+        let (plan, accounts, policy) = (&pass.run.plan, &live.accounts, &live.policy);
+        let still = self
+            .executor
+            .still_due(due, plan, accounts, pass.grants, policy, pass.now)
+            .filter(|_| !held_since(pass.run, due, &live));
+        if still.is_none() {
+            tracing::info!(grant = %due.grant_id, "a planned reset is not due any more; not sent");
+        }
+        still.map(|(account, grant)| (account.clone(), grant.clone()))
+    }
+
+    /// Try the pick `due` of `pass`, if it is still due: right before, and
+    /// again once the provider was asked about an earlier try of it. `None`:
+    /// it was not due any more, or nobody knows how it ended.
+    async fn spend(&self, pass: &Pass<'_>, due: &DuePick) -> Option<Tried> {
+        let (account, grant) = self.still_due(pass, due, None).await?;
+        let may_resend = |id: String| -> Allowed<'_> {
+            Box::pin(async move { self.still_due(pass, due, Some(&id)).await.is_some() })
+        };
+        let tried = self
+            .attempt(&account, &grant, "auto", Some(pass.now), Some(&may_resend))
+            .await;
+        tried
+            .inspect_err(
+                |e| tracing::warn!(grant = %grant.id, error = %e, "auto redemption failed"),
+            )
+            .ok()
     }
 
     /// Ask the running loop ([`Self::spawn_until`], [`Self::spawn`]) for a
@@ -880,28 +985,36 @@ impl AutoConsumeScheduler {
         self.clock_offset.lock().unwrap_or_default()
     }
 
+    /// [`Self::try_take_in`] for whoever goes on without the ledger: nothing
+    /// was read when it could not be, and the next pass tries again.
+    fn take_in(&self, offset: Duration) -> LedgerHolds {
+        self.try_take_in(offset, None).unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "could not read recent resets");
+            LedgerHolds::default()
+        })
+    }
+
     /// Read the ledger and take in what this process does not know: a reset
     /// from before a restart, one another process made (a manual one in a
     /// draining router) or finished since, one a stopped pass left behind.
     /// Each is held and announced once per change of its row. One that turned
-    /// out refused no longer holds anything. Returns what was read (nothing
-    /// when the ledger could not be: the next pass tries again).
-    fn take_in(&self, offset: Duration) -> LedgerHolds {
+    /// out refused no longer holds anything. Returns what was read.
+    ///
+    /// The rows of the account this process is resetting are left alone.
+    /// While that reset waits to be sent again as `resending`, its request id,
+    /// only that row is: another process may have reset the account since.
+    fn try_take_in(&self, offset: Duration, resending: Option<&str>) -> CoreResult<LedgerHolds> {
         // Read under the lock: an attempt that ends meanwhile is not taken
         // in as it was before.
         let mut holds = self.holds.lock();
-        let ledger = match ledger_holds(self.executor.db()) {
-            Ok(l) => l,
-            Err(e) => {
-                tracing::warn!(error = %e, "could not read recent resets");
-                return LedgerHolds::default();
-            }
-        };
+        let ledger = ledger_holds(self.executor.db())?;
         holds.read = true;
         holds.drop_rejected(&ledger.rejected);
         for s in &ledger.recent {
             let account = s.account_id.as_str();
-            if holds.trying.as_deref() == Some(account) {
+            if holds.trying.as_deref() == Some(account)
+                && resending.is_none_or(|id| id == s.request_id)
+            {
                 continue;
             }
             if holds.learn(account, &s.request_id, s.updated_at) {
@@ -909,7 +1022,7 @@ impl AutoConsumeScheduler {
             }
             self.announce(&mut holds, account, &s.request_id, s.updated_at);
         }
-        ledger
+        Ok(ledger)
     }
 
     /// Tell the listeners of the reset known on `account`, if it is this one
@@ -990,7 +1103,7 @@ impl AutoConsumeScheduler {
                 None => holds.by_account.remove(account),
             };
             if still_out {
-                // Taken in from the ledger, and announced, by the next pass.
+                // Taken in from the ledger, and announced, by the next look.
                 holds.put(account, Hold::sent(r, r.updated_at + self.offset()));
             }
             return;
@@ -1029,29 +1142,46 @@ impl AutoConsumeScheduler {
         // readings at most, and a pass takes no longer for it.
         let save = self.save_calibration(input.accounts.iter().map(|a| a.id.clone()).collect());
         let (planned, ()) = tokio::join!(plan_blocking(input), save);
-        let (input, p) = planned?;
+        let (input, run) = planned?;
+        let p = &run.plan;
         if let Some(h) = &self.hints {
             h.publish(p.routing_hints.clone());
         }
         // Each reset is held and announced as it ends, not after the last
-        // pool's call, which may take minutes.
+        // pool's call, which may take minutes. So what is configured, and who
+        // is held, is read again for each. That only ever stops a pick: the
+        // next pass plans afresh.
+        let mut pass = Pass {
+            now,
+            run: &run,
+            grants: &input.grants,
+            sent: BTreeSet::new(),
+        };
         let mut redemptions = Vec::new();
+        // The accounts a pick of this pass did not go through on. Their later
+        // picks were planned as if it had, and may be worth nothing without.
+        let mut without = BTreeSet::new();
         for due in &p.due_now {
-            let (accounts, grants) = (&input.accounts, &input.grants);
-            let still = self
-                .executor
-                .still_due(due, &p, accounts, grants, &input.policy, now);
-            let Some((account, grant)) = still else {
+            if without.contains(&due.account_id) {
+                tracing::info!(grant = %due.grant_id, "a planned reset counted on one before it that did not go through; not sent");
+                continue;
+            }
+            let tried = self.spend(&pass, due).await;
+            let through = |t: &Tried| t.record.status == RedemptionStatus::Redeemed;
+            if !tried.as_ref().is_some_and(through) {
+                without.insert(due.account_id.clone());
+            }
+            let Some(tried) = tried.filter(|t| !t.withdrawn) else {
                 continue;
             };
-            match self.attempt(account, grant, "auto", Some(now)).await {
-                Ok(r) => redemptions.push(r),
-                Err(e) => tracing::warn!(grant = %grant.id, error = %e, "auto redemption failed"),
+            if tried.sent {
+                pass.sent.insert(tried.record.request_id.clone());
             }
+            redemptions.push(tried.record);
         }
-        *self.latest.write() = Some(p.clone());
+        *self.latest.write() = Some(run.plan.clone());
         Ok(SchedulerRun {
-            plan: p,
+            plan: run.plan,
             redemptions,
         })
     }

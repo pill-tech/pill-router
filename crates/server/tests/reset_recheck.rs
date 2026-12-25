@@ -314,7 +314,9 @@ target = {{ kind = "subscription_pool", provider = "claude_code" }}
             "\n[[accounts]]\nid = \"{id}\"\nprovider = \"{provider}\"\nplan_tier = \"pro\"\n"
         ));
     }
-    let store = ConfigStore::new(RouterConfig::parse(&text).unwrap(), None).unwrap();
+    let path = dir.path().join("router.toml");
+    std::fs::write(&path, text).unwrap();
+    let store = ConfigStore::load(&path).unwrap();
     let key = MasterKey::from_bytes([7; 32]);
     let s = bootstrap(store, system_clock(), Some(key)).unwrap();
     for id in &ids {
@@ -887,6 +889,113 @@ async fn a_reset_is_held_and_polled_while_another_pools_still_runs() {
     assert_eq!(pass.await.unwrap().redemptions.len(), 2);
     assert!(within(|| f.polls(second) > 0 && !f.held(second)).await);
     assert_eq!(f.resets().len(), 2);
+}
+
+/// The same two, and automatic resets are paused while the first one runs:
+/// the second is not sent, by the live config of the router itself.
+#[tokio::test]
+async fn a_pause_while_a_reset_runs_stops_the_next_pools() {
+    let f = fixture_with(TRIES, &["x"]).await;
+    for id in ["a", "x"] {
+        f.upstream(id, |a| a.slow_reset = true);
+    }
+    let scheduler = f.s.scheduler.clone();
+    let pass = tokio::spawn(async move { scheduler.run_once(Utc::now()).await.unwrap() });
+    assert!(within(|| f.resets().len() == 1).await);
+    let pause = |c: &mut RouterConfig| {
+        c.reset_policy.auto_consume_enabled = false;
+        Ok(())
+    };
+    f.s.config.update(pause).unwrap();
+    f.p.gate.send_replace(true);
+    let run = pass.await.unwrap();
+    assert_eq!(run.plan.due_now.len(), 2, "{:?}", run.plan.due_now);
+    assert_eq!(run.redemptions.len(), 1, "{:?}", run.redemptions);
+    assert_eq!(f.resets().len(), 1);
+    assert_eq!(f.s.db.list_redemptions(10).unwrap().len(), 1);
+}
+
+/// A reset without a clear answer is tried again, and resets are paused while
+/// the provider is asked about it: it is not sent, and goes out later under
+/// the same id.
+#[tokio::test]
+async fn a_pause_while_the_provider_is_asked_withdraws_the_reset() {
+    let f = fixture(&[]).await;
+    f.upstream("a", |a| a.reset = "error");
+    assert_eq!(f.spend("a:full").await, "ambiguous");
+    assert_eq!(f.pass(Utc::now()).await, [""; 0]);
+    // Its waits are over.
+    let ago = (Utc::now() - Duration::minutes(40)).to_rfc3339();
+    f.s.db
+        .with(|c| c.execute("UPDATE redemptions SET updated_at=?1", [ago]))
+        .unwrap();
+    let later = Utc::now() + Duration::minutes(40);
+    let rows = || f.s.db.list_redemptions(10).unwrap();
+    let before = rows();
+    let paused = |paused: bool| {
+        let set = |c: &mut RouterConfig| {
+            c.reset_policy.auto_consume_enabled = !paused;
+            Ok(())
+        };
+        f.s.config.update(set).unwrap();
+    };
+
+    let polls = f.polls("a");
+    f.upstream("a", |a| {
+        a.reset = "reset";
+        a.next_hangs = true;
+    });
+    let scheduler = f.s.scheduler.clone();
+    let pass = tokio::spawn(async move { scheduler.run_once(later).await.unwrap() });
+    assert!(within(|| f.polls("a") == polls + 1).await);
+    paused(true);
+    f.p.gate.send_replace(true);
+    let run = pass.await.unwrap();
+    assert_eq!(run.plan.due_now.len(), 1, "{:?}", run.plan.due_now);
+    assert!(run.redemptions.is_empty(), "{:?}", run.redemptions);
+    assert_eq!(f.resets(), ["a:full"]);
+    assert_eq!(rows(), before);
+
+    paused(false);
+    f.pass(later + Duration::seconds(5)).await;
+    assert_eq!(f.resets(), ["a:full", "a:full"]);
+    let ids = f.p.claude_ids.lock().clone();
+    assert_eq!(ids[0], ids[1]);
+    assert_eq!(rows().len(), 1);
+}
+
+/// After a hot swap the settings are the new process's. A pass that still
+/// runs in the old one goes by them, and sends nothing when it cannot load
+/// them.
+#[tokio::test]
+async fn a_handed_over_process_sends_no_reset_without_the_new_settings() {
+    let f = fixture_with(&[], &["x"]).await;
+    let path = f.s.config.path().unwrap().to_path_buf();
+    let good = std::fs::read_to_string(&path).unwrap();
+    let unknown = format!("{good}\n[auth]\nportal = \"passkey\"\n");
+    f.s.config.set_handed_over(true);
+    std::fs::write(&path, &unknown).unwrap();
+    assert!(f.s.scheduler.run_once(Utc::now()).await.is_err());
+    assert_eq!(f.resets(), [""; 0]);
+
+    let paused = format!("{good}\n[reset_policy]\nauto_consume_enabled = false\n");
+    std::fs::write(&path, paused).unwrap();
+    assert_eq!(f.pass(Utc::now()).await, [""; 0]);
+
+    // It loads, and no longer does while the first of two resets runs.
+    std::fs::write(&path, &good).unwrap();
+    for id in ["a", "x"] {
+        f.upstream(id, |a| a.slow_reset = true);
+    }
+    let scheduler = f.s.scheduler.clone();
+    let pass = tokio::spawn(async move { scheduler.run_once(Utc::now()).await.unwrap() });
+    assert!(within(|| f.resets().len() == 1).await);
+    std::fs::write(&path, &unknown).unwrap();
+    f.p.gate.send_replace(true);
+    let run = pass.await.unwrap();
+    assert_eq!(run.plan.due_now.len(), 2, "{:?}", run.plan.due_now);
+    assert_eq!(run.redemptions.len(), 1, "{:?}", run.redemptions);
+    assert_eq!(f.resets().len(), 1);
 }
 
 /// The router is started again right after a reset: its first pass finds it
