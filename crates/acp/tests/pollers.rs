@@ -7,7 +7,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post};
 use common::{base_config, env_with, mock_bin, serve};
 use parking_lot::Mutex;
-use pill_router_acp::pollers::{OPENAI_REDEEM_PATH, anthropic_redeem_request_id};
+use pill_router_acp::pollers::{GrantsRead, OPENAI_REDEEM_PATH, anthropic_redeem_request_id};
 use pill_router_acp::{
     AnthropicPoller, AntigravityPoller, MusePoller, OpenAiPoller, OpenAiRedeemer, PollerLoop,
     PostPollHook, QuotaPoller,
@@ -557,7 +557,7 @@ async fn codex_env() -> (common::Env, Arc<CodexMock>) {
     (e, mock)
 }
 
-fn codex_loop(e: &common::Env) -> PollerLoop {
+fn default_loop(e: &common::Env) -> PollerLoop {
     let http = OutboundClient::new(Duration::from_secs(10));
     PollerLoop::new(
         e.config.clone(),
@@ -581,7 +581,10 @@ async fn the_codex_poll_tells_an_unknown_reset_list_from_an_empty_one() {
     let hurried = poller().with_reset_list_timeout(Duration::from_millis(200));
     let (a, c) = (account("cx1", SubscriptionProvider::Codex), cred("t"));
     let known = p.poll(&a, Some(&c)).await.unwrap();
-    assert_eq!((known.grants.len(), known.grants_unknown), (2, false));
+    assert_eq!(
+        (known.grants.len(), known.grants_read),
+        (2, GrantsRead::Listed)
+    );
     let mut replies = unknown_lists();
     replies.push(ResetList::Hangs);
     for reply in replies {
@@ -591,7 +594,8 @@ async fn the_codex_poll_tells_an_unknown_reset_list_from_an_empty_one() {
             _ => &p,
         };
         let r = p.poll(&a, Some(&c)).await.unwrap();
-        assert!(r.grants_unknown && r.grants.is_empty(), "{reply:?}");
+        assert_eq!(r.grants_read, GrantsRead::Unknown, "{reply:?}");
+        assert!(r.grants.is_empty(), "{reply:?}");
         // Nothing else of the poll differs.
         let same = (&r.plan_tier, &r.org_ref, r.needs_signin, &r.problem);
         let want = (&known.plan_tier, &known.org_ref, false, &None);
@@ -600,7 +604,7 @@ async fn the_codex_poll_tells_an_unknown_reset_list_from_an_empty_one() {
     }
     *mock.list.lock() = ResetList::Says(200, r#"{"credits": []}"#);
     let r = p.poll(&a, Some(&c)).await.unwrap();
-    assert!(r.grants.is_empty() && !r.grants_unknown);
+    assert!(r.grants.is_empty() && r.grants_read == GrantsRead::Listed);
 }
 
 /// A reset list that fails to load is unknown, not empty: the resets last
@@ -609,7 +613,7 @@ async fn the_codex_poll_tells_an_unknown_reset_list_from_an_empty_one() {
 #[tokio::test]
 async fn an_unknown_reset_list_keeps_the_known_resets() {
     let (e, mock) = codex_env().await;
-    let lp = codex_loop(&e);
+    let lp = default_loop(&e);
     let stored = || {
         let grants = e.db.list_grants().unwrap().into_iter();
         grants.map(|g| g.id).collect::<Vec<_>>()
@@ -718,6 +722,315 @@ async fn kept_resets_end_after_a_day_without_a_list() {
     // It loads again: they are back, and kept for a day again.
     assert_eq!(polled(GOOD).await, 1);
     assert_eq!(polled(FAILS).await, 1);
+}
+
+/// A Claude account `a1` whose usage says `used` percent, with `resets` as
+/// the fields about banked resets.
+struct ClaudeMock {
+    used: Mutex<f64>,
+    resets: Mutex<Value>,
+}
+
+impl ClaudeMock {
+    /// Set what the next answers say; returns the new percentage used.
+    fn say(&self, resets: &Value) -> f64 {
+        *self.resets.lock() = resets.clone();
+        let mut used = self.used.lock();
+        *used += 0.5;
+        *used
+    }
+}
+
+async fn claude_env() -> (common::Env, Arc<ClaudeMock>) {
+    let mock = Arc::new(ClaudeMock {
+        used: Mutex::new(10.0),
+        resets: Mutex::new(claude_resets()),
+    });
+    let app = axum::Router::new()
+        .route(
+            "/api/oauth/usage",
+            get(|State(m): State<Arc<ClaudeMock>>| async move {
+                let mut body = m.resets.lock().clone();
+                body["seven_day"] = json!({"utilization": *m.used.lock()});
+                Json(body)
+            }),
+        )
+        .route(
+            "/api/oauth/profile",
+            get(|| async { Json(json!({"organization": {"rate_limit_tier": "claude_pro"}})) }),
+        )
+        .with_state(mock.clone());
+    let mut cfg = base_config("strict_priority");
+    cfg.pollers.anthropic_base_url = serve(app).await;
+    cfg.accounts = vec![account("a1", SubscriptionProvider::ClaudeCode)];
+    cfg.models.clear();
+    let e = env_with(cfg);
+    e.store_credential("a1", SubscriptionProvider::ClaudeCode, "good");
+    (e, mock)
+}
+
+/// A poll loop for `e` on `clock`.
+fn loop_at(e: &common::Env, clock: &pill_router_core::ManualClock) -> PollerLoop {
+    let http = OutboundClient::new(Duration::from_secs(10));
+    let clock = Arc::new(clock.clone());
+    PollerLoop::new(
+        e.config.clone(),
+        Arc::new(pill_router_core::routing::ModelPoolRouter::new(clock)),
+        e.db.clone(),
+        e.vault.clone(),
+        PollerLoop::default_pollers(&e.config, &e.data_dir(), http, &e.db, &e.vault),
+    )
+}
+
+/// Two banked resets, `ce_1` and `ce_2`.
+fn claude_resets() -> Value {
+    json!({"cedar_ember": {"eligible": true, "grants": [{"id": "ce_1"}, {"id": "ce_2"}]}})
+}
+
+/// The resets are hidden from this client, under every name of the field.
+fn withheld_resets() -> Vec<Value> {
+    let hidden = json!({"eligible": false, "ineligible_reason": "surface"});
+    let with = |list: Value| {
+        let mut v = hidden.clone();
+        v["grants"] = list;
+        v
+    };
+    vec![
+        json!({"cedar_ember": hidden}),
+        json!({"cedar_ember": with(json!([]))}),
+        json!({"cedar_ember": with(json!(null))}),
+        json!({"cedar_ember": with(json!([{"id": "ce_9"}]))}),
+        json!({"banked_resets": with(json!([]))}),
+        json!({"reset_grants": hidden}),
+    ]
+}
+
+/// Answers without a list of resets.
+fn missing_resets() -> Vec<Value> {
+    vec![
+        json!({}),
+        json!({"cedar_ember": null}),
+        json!({"cedar_ember": {}}),
+        json!({"cedar_ember": {"eligible": true}}),
+        json!({"cedar_ember": {"eligible": true, "grants": null}}),
+        json!({"cedar_ember": {"grants": {"available": 1}}}),
+        json!({"cedar_ember": "none"}),
+        json!({"banked_resets": {"eligible": true}}),
+        json!({"cedar_ember": {"eligible": false, "ineligible_reason": "plan"}}),
+        json!({"cedar_ember": {"eligible": false}}),
+    ]
+}
+
+/// The ids of the stored resets.
+fn stored_resets(e: &common::Env) -> Vec<String> {
+    let grants = e.db.list_grants().unwrap().into_iter();
+    grants.map(|g| g.id).collect()
+}
+
+/// Anthropic hides the resets from this client: the ones last known stay,
+/// everything else of the poll counts, and the executor is not told that they
+/// are gone.
+#[tokio::test]
+async fn withheld_claude_resets_keep_the_known_ones() {
+    let (e, mock) = claude_env().await;
+    let lp = default_loop(&e);
+    let used = || e.pool.quotas().get("a1").unwrap().buckets[0].used_pct;
+    assert_eq!(lp.account_health_check("a1").await.unwrap().grants, 2);
+    for answer in withheld_resets() {
+        let now_used = mock.say(&answer);
+        let h = lp.account_health_check("a1").await.unwrap();
+        assert_eq!((h.status.as_str(), &h.error), ("active", &None), "{answer}");
+        assert_eq!(h.grants, 2, "{answer}");
+        assert!(h.plan_tier.is_some(), "{answer}");
+        assert_eq!(used(), now_used, "{answer}");
+        assert_eq!(stored_resets(&e), ["a1:ce_1", "a1:ce_2"], "{answer}");
+
+        // The check before a repeated reset applies the poll, but has no
+        // answer about the reset.
+        let now_used = mock.say(&answer);
+        let err = lp.refresh_grants("a1").await.unwrap_err().to_string();
+        assert!(err.contains("a1") && !err.contains("ce_"), "{err}");
+        assert_eq!(used(), now_used, "{answer}");
+        assert_eq!(stored_resets(&e), ["a1:ce_1", "a1:ce_2"], "{answer}");
+    }
+}
+
+/// Withheld for a day, the resets last known go, as for a list that does not
+/// load.
+#[tokio::test]
+async fn kept_claude_resets_end_after_a_day_withheld() {
+    let (e, mock) = claude_env().await;
+    let clock = pill_router_core::ManualClock::new(chrono::Utc::now());
+    let lp = loop_at(&e, &clock);
+    let polled = async |answer: &Value| {
+        mock.say(answer);
+        lp.account_health_check("a1").await.unwrap().grants
+    };
+    let withheld = &withheld_resets()[1];
+    let second = chrono::Duration::seconds(1);
+    let day = chrono::Duration::hours(24);
+    assert_eq!(polled(&claude_resets()).await, 2);
+    assert_eq!(polled(withheld).await, 2);
+    clock.advance(day - second);
+    assert_eq!(polled(withheld).await, 2);
+    // A list starts the count again.
+    assert_eq!(polled(&claude_resets()).await, 2);
+    clock.advance(day);
+    assert_eq!(polled(withheld).await, 2);
+    clock.advance(day);
+    assert_eq!(polled(withheld).await, 0);
+    assert_eq!(stored_resets(&e), [""; 0]);
+    assert!(lp.refresh_grants("a1").await.is_err());
+}
+
+/// An answer without a list, or for an account that is not eligible, sets the
+/// stored resets as ever, but does not prove that a reset was used.
+#[tokio::test]
+async fn a_claude_answer_without_a_list_of_resets_proves_nothing() {
+    let (e, mock) = claude_env().await;
+    let lp = default_loop(&e);
+    let ineligible = |list: Value| {
+        json!({"cedar_ember": {
+            "eligible": false, "ineligible_reason": "plan", "grants": list
+        }})
+    };
+    let mut answers: Vec<_> = missing_resets().into_iter().map(|v| (v, vec![])).collect();
+    answers.push((ineligible(json!([])), vec![]));
+    answers.push((ineligible(json!([{"id": "ce_2"}])), vec!["a1:ce_2"]));
+    for (answer, want) in answers {
+        // By the regular poll, and by the check before a repeated reset.
+        mock.say(&claude_resets());
+        assert_eq!(lp.refresh_grants("a1").await.unwrap().len(), 2);
+        let now_used = mock.say(&answer);
+        let h = lp.account_health_check("a1").await.unwrap();
+        assert_eq!((h.status.as_str(), h.grants), ("active", want.len()));
+        assert_eq!(h.buckets[0].used_pct, now_used, "{answer}");
+        assert_eq!(stored_resets(&e), want, "{answer}");
+
+        mock.say(&claude_resets());
+        assert_eq!(lp.refresh_grants("a1").await.unwrap().len(), 2);
+        let now_used = mock.say(&answer);
+        assert!(lp.refresh_grants("a1").await.is_err(), "{answer}");
+        let quota = e.pool.quotas().get("a1").unwrap();
+        assert_eq!(quota.buckets[0].used_pct, now_used, "{answer}");
+        assert_eq!(stored_resets(&e), want, "{answer}");
+    }
+}
+
+/// A list says which resets there are, also when it is empty.
+#[tokio::test]
+async fn a_claude_list_of_resets_counts_also_when_empty() {
+    let (e, mock) = claude_env().await;
+    let lp = default_loop(&e);
+    for (answer, want) in [
+        (json!({"cedar_ember": {"grants": []}}), vec![]),
+        (json!({"cedar_ember": []}), vec![]),
+        (json!({"banked_resets": []}), vec![]),
+        (
+            json!({"cedar_ember": {"eligible": true, "grants": [{"id": "ce_2"}]}}),
+            vec!["a1:ce_2"],
+        ),
+        (json!({"reset_grants": [{"id": "ce_3"}]}), vec!["a1:ce_3"]),
+    ] {
+        mock.say(&claude_resets());
+        assert_eq!(lp.refresh_grants("a1").await.unwrap().len(), 2);
+        mock.say(&answer);
+        let grants = lp.refresh_grants("a1").await.unwrap();
+        let ids: Vec<_> = grants.iter().map(|g| g.id.as_str()).collect();
+        assert_eq!(ids, want, "{answer}");
+        assert_eq!(stored_resets(&e), want, "{answer}");
+    }
+}
+
+thread_local! {
+    /// What this test's thread logged, while it listens.
+    static LOGGED: std::cell::RefCell<Option<Vec<u8>>> = const { std::cell::RefCell::new(None) };
+}
+
+struct ThreadLog;
+
+impl std::io::Write for ThreadLog {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        LOGGED.with_borrow_mut(|l| {
+            if let Some(l) = l {
+                l.extend_from_slice(buf);
+            }
+        });
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Listen to what this thread logs from now on. One subscriber for the whole
+/// binary: a scoped one can miss lines another test's thread logged first.
+fn listen() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let sub = tracing_subscriber::fmt()
+            .with_writer(|| ThreadLog)
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::set_global_default(sub).unwrap();
+    });
+    LOGGED.set(Some(Vec::new()));
+}
+
+/// The lines logged since that hold `text`.
+fn logged(text: &str) -> Vec<String> {
+    let all = LOGGED.with_borrow(|l| String::from_utf8(l.clone().unwrap()).unwrap());
+    let lines = all.lines().filter(|l| l.contains(text));
+    lines.map(str::to_string).collect()
+}
+
+/// Resets dropped because the answer had no list are logged, at most once an
+/// hour per account, without saying which.
+#[tokio::test]
+async fn resets_dropped_without_a_list_are_logged_hourly() {
+    const LINE: &str = "no list of banked resets";
+    let (e, mock) = claude_env().await;
+    let clock = pill_router_core::ManualClock::new(chrono::Utc::now());
+    let lp = loop_at(&e, &clock);
+    listen();
+    let polled = async |answer: &Value| {
+        mock.say(answer);
+        lp.account_health_check("a1").await.unwrap().grants
+    };
+    let missing = json!({});
+    // Nothing stored, nothing dropped.
+    assert_eq!(polled(&missing).await, 0);
+    assert_eq!(logged(LINE), [""; 0]);
+
+    assert_eq!(polled(&claude_resets()).await, 2);
+    assert_eq!(polled(&missing).await, 0);
+    let lines = logged(LINE);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].contains("a1") && lines[0].contains("dropped=2"));
+    assert!(!lines[0].contains("ce_"), "{lines:?}");
+
+    // Also when they come and go; an hour later it is news again.
+    assert_eq!(polled(&missing).await, 0);
+    assert_eq!(polled(&claude_resets()).await, 2);
+    clock.advance(chrono::Duration::minutes(59));
+    assert_eq!(polled(&missing).await, 0);
+    assert_eq!(logged(LINE).len(), 1);
+    assert_eq!(polled(&claude_resets()).await, 2);
+    clock.advance(chrono::Duration::minutes(1));
+    assert_eq!(polled(&missing).await, 0);
+    assert_eq!(logged(LINE).len(), 2);
+
+    // An empty list, withheld resets or a list for an account that is not
+    // eligible are not that.
+    clock.advance(chrono::Duration::hours(2));
+    let ineligible = json!({"cedar_ember": {"eligible": false, "grants": []}});
+    for answer in [json!({"cedar_ember": []}), ineligible] {
+        assert_eq!(polled(&claude_resets()).await, 2);
+        assert_eq!(polled(&answer).await, 0);
+    }
+    assert_eq!(polled(&claude_resets()).await, 2);
+    assert_eq!(polled(&withheld_resets()[0]).await, 2);
+    assert_eq!(logged(LINE).len(), 2);
 }
 
 #[tokio::test]

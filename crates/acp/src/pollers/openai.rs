@@ -7,7 +7,7 @@
 //! individual spend cap. `GET {base}/backend-api/wham/rate-limit-reset-credits`
 //! lists banked reset credits; redeeming one restarts the 7d clock. When that
 //! second request fails, the resets are unknown, not none
-//! ([`PollResult::grants_unknown`]).
+//! ([`GrantsRead::Unknown`]).
 
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
@@ -21,7 +21,7 @@ use pill_router_core::{ConfigStore, OAuthCredential, SubscriptionProvider};
 use serde_json::Value;
 
 use super::anthropic::{grant_list, now, parse_grant};
-use super::{PollError, PollResult, QuotaPoller, read_json};
+use super::{GrantsRead, PollError, PollResult, QuotaPoller, read_json};
 use crate::util::{first, num, parse_time};
 
 fn parse_window(w: &Value, now: DateTime<Utc>) -> Option<UsageWindow> {
@@ -249,7 +249,7 @@ impl QuotaPoller for OpenAiPoller {
                         "the list of banked resets did not load; keeping the ones last known"
                     );
                 }
-                r.grants_unknown = true;
+                r.grants_read = GrantsRead::Unknown;
             }
         }
         // The credential's plan is coarser than a polled one (Claude Code
@@ -432,21 +432,21 @@ mod tests {
     }
 
     #[test]
-    fn unknown_grants_are_only_serialized_when_set() {
-        let v = serde_json::to_value(PollResult::default()).unwrap();
-        assert!(v.get("grants_unknown").is_none());
-        assert!(
-            !serde_json::from_value::<PollResult>(v)
-                .unwrap()
-                .grants_unknown
-        );
-        let r = PollResult {
-            grants_unknown: true,
-            ..Default::default()
-        };
-        let v = serde_json::to_value(&r).unwrap();
-        assert_eq!(v["grants_unknown"], true);
-        assert_eq!(serde_json::from_value::<PollResult>(v).unwrap(), r);
+    fn what_the_grants_are_worth_is_only_serialized_when_not_listed() {
+        for (read, text) in [
+            (GrantsRead::Listed, None),
+            (GrantsRead::Ineligible, Some("ineligible")),
+            (GrantsRead::Missing, Some("missing")),
+            (GrantsRead::Unknown, Some("unknown")),
+        ] {
+            let r = PollResult {
+                grants_read: read,
+                ..Default::default()
+            };
+            let v = serde_json::to_value(&r).unwrap();
+            assert_eq!(v.get("grants_read").and_then(Value::as_str), text);
+            assert_eq!(serde_json::from_value::<PollResult>(v).unwrap(), r);
+        }
     }
 
     #[test]

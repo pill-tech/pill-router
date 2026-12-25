@@ -28,8 +28,8 @@ use tokio::task::JoinHandle;
 
 use super::antigravity::{ANTIGRAVITY_PROBE_CONCURRENCY, is_gemini_family};
 use super::{
-    AnthropicPoller, AntigravityPoller, META_ORG_REF, META_PLAN_DETAILS, MusePoller, OpenAiPoller,
-    PollError, PollResult, PollerRegistry, QuotaPoller,
+    AnthropicPoller, AntigravityPoller, GrantsRead, META_ORG_REF, META_PLAN_DETAILS, MusePoller,
+    OpenAiPoller, PollError, PollResult, PollerRegistry, QuotaPoller,
 };
 use crate::antigravity_project::{LOCK_REASON_NO_PROJECT, META_PROJECT_ID, NO_PROJECT_PROBLEM};
 
@@ -112,8 +112,8 @@ pub const GRANT_QUOTA_SETTLE_SECS: i64 = 60;
 /// be refused.
 pub const PLAN_EXCLUDED_HEAL_WAIT_SECS: i64 = 5 * 60 * 60;
 
-/// How long the banked resets last known are kept while the provider's list
-/// of them does not load ([`PollResult::grants_unknown`]).
+/// How long the banked resets last known are kept while the provider does not
+/// say which there are ([`GrantsRead::Unknown`]).
 const KEPT_GRANTS_MAX_HOURS: i64 = 24;
 
 /// Whether `reason` is a [`LOCK_REASON_GRANT_QUOTA_EXHAUSTED`] lock reason:
@@ -282,11 +282,13 @@ pub fn apply_poll_result_at(
                 q.take_poll(r.buckets.clone(), sent_at, now)
             });
         db.save_poll_buckets(&account.id, &r.buckets, sent_at, now, newest)?;
-        if r.grants_unknown {
-            keep_known_grants(pool, db, account, now)?;
-        } else {
-            pool.reset_lists().forget(&account.id);
-            db.save_grants(&account.id, &r.grants)?;
+        match r.grants_read {
+            GrantsRead::Unknown => keep_known_grants(pool, db, account, now)?,
+            GrantsRead::Missing => drop_unlisted_grants(pool, db, account, now)?,
+            GrantsRead::Listed | GrantsRead::Ineligible => {
+                pool.reset_lists().loaded(&account.id);
+                db.save_grants(&account.id, &r.grants)?;
+            }
         }
         record_quota_history(db, account, r, now);
         if let Some(started) =
@@ -343,7 +345,31 @@ fn keep_known_grants(
             account_id = %account.id,
             kept,
             %since,
-            "the list of banked resets has not loaded for {KEPT_GRANTS_MAX_HOURS} hours; dropped the ones last known"
+            "the provider has not said which banked resets there are for {KEPT_GRANTS_MAX_HOURS} hours; dropped the ones last known"
+        );
+    }
+    Ok(())
+}
+
+/// A poll answered without a list of banked resets: `account` counts as having
+/// none. It may simply be how the provider says so, and keeping a reset that
+/// is gone could make the router try it: a 404 on that would stop every Claude
+/// reset for [`super::REDEEM_UNAVAILABLE_COOLDOWN`]. Logged when it drops any,
+/// to show how often that happens.
+fn drop_unlisted_grants(
+    pool: &ModelPoolRouter,
+    db: &Database,
+    account: &AccountConfig,
+    now: DateTime<Utc>,
+) -> CoreResult<()> {
+    pool.reset_lists().loaded(&account.id);
+    let dropped = db.count_grants(&account.id)?;
+    db.save_grants(&account.id, &[])?;
+    if dropped > 0 && pool.reset_lists().drop_log_due(&account.id, now) {
+        tracing::warn!(
+            account_id = %account.id,
+            dropped,
+            "the usage answer had no list of banked resets; dropped the ones last known"
         );
     }
     Ok(())
@@ -983,8 +1009,8 @@ impl PollerLoop {
     /// Poll one account and return its fresh grants (no post-poll hook). Used
     /// by the redemption executor to reconcile an ambiguous redemption before
     /// retrying it: a grant that disappeared or whose `resets_left` dropped was
-    /// already spent upstream. An error when the poll does not say which grants
-    /// there are ([`PollResult::grants_unknown`]); the rest of it is applied.
+    /// already spent upstream. An error when a grant missing from the
+    /// poll may still be there ([`GrantsRead::is_proof`]); the poll is applied.
     pub async fn refresh_grants(&self, account_id: &str) -> AcpResult<Vec<BankedGrant>> {
         let account = self
             .config
@@ -1018,9 +1044,9 @@ impl PollerLoop {
         if let Some(p) = plan_tier_change(&account, r.plan_tier.as_deref()) {
             persist_plan_tiers(&self.config, vec![(account.id.clone(), p)]);
         }
-        if r.grants_unknown {
+        if !r.grants_read.is_proof() {
             return Err(AcpError::Harness(format!(
-                "the list of banked resets of `{account_id}` did not load"
+                "the provider did not say which banked resets `{account_id}` has"
             )));
         }
         Ok(r.grants)
@@ -1066,7 +1092,7 @@ impl PollerLoop {
                             r.validation_required || status == "validation_required";
                         health.status = status;
                         health.buckets = r.buckets;
-                        health.grants = if r.grants_unknown {
+                        health.grants = if r.grants_read == GrantsRead::Unknown {
                             self.db.count_grants(&account.id).unwrap_or(0)
                         } else {
                             r.grants.len()
