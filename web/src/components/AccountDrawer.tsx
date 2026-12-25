@@ -74,8 +74,9 @@ export function plainError(msg: string): string {
   return m
 }
 
+/** Reasoning is left out: the output count already includes it. */
 function tokensOf(u: UsageTotals): number {
-  return u.input_tokens + u.output_tokens + u.reasoning_tokens + u.cache_read_tokens + u.cache_write_tokens
+  return u.input_tokens + u.output_tokens + u.cache_read_tokens + u.cache_write_tokens
 }
 
 export function usageLine(usage: UsageTotals | undefined, failed: boolean): string {
