@@ -737,6 +737,30 @@ impl Database {
         prior.ok_or_else(|| CoreError::NotFound(format!("account `{id}`")))
     }
 
+    /// Note that a check of `id` failed with `error`: its status becomes
+    /// `error`. A stored `needs_signin` or `validation_required` stays, with
+    /// its last error: the failure says nothing about it, and after a restart
+    /// only the stored status keeps the account out of routing.
+    pub fn set_account_check_failed(&self, id: &str, error: &str) -> CoreResult<()> {
+        let now = ts(Utc::now());
+        // One statement: each CASE sees the row as it was.
+        let n = self.with(|c| {
+            c.execute(
+                "UPDATE accounts SET
+                   status = CASE WHEN status IN ('needs_signin', 'validation_required')
+                     THEN status ELSE 'error' END,
+                   last_error = CASE WHEN status IN ('needs_signin', 'validation_required')
+                     THEN last_error ELSE ?2 END,
+                   last_checked_at=?3, updated_at=?3 WHERE id=?1",
+                params![id, error, now],
+            )
+        })?;
+        if n == 0 {
+            return Err(CoreError::NotFound(format!("account `{id}`")));
+        }
+        Ok(())
+    }
+
     /// Rename an account's stored row, leaving its status, last error,
     /// credential and check time alone. Returns `false` when no row exists yet
     /// (the config entry is the source of truth for the label).
@@ -1302,13 +1326,25 @@ impl Database {
         Ok(grants)
     }
 
-    /// The ids of the grants stored for `account_id`, also of one that cannot
-    /// be read.
-    pub fn grant_ids(&self, account_id: &str) -> CoreResult<Vec<String>> {
-        self.with(|c| {
-            let mut st = c.prepare("SELECT id FROM banked_grants WHERE account_id=?1")?;
-            st.query_map(params![account_id], |r| r.get(0))?.collect()
-        })
+    /// The ids of the grants stored for `account_id` that have not expired at
+    /// `now`, also of one that cannot be read.
+    pub fn unexpired_grant_ids(
+        &self,
+        account_id: &str,
+        now: DateTime<Utc>,
+    ) -> CoreResult<Vec<String>> {
+        let rows: Vec<(String, String)> = self.with(|c| {
+            let mut st =
+                c.prepare("SELECT id, grant_json FROM banked_grants WHERE account_id=?1")?;
+            st.query_map(params![account_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect()
+        })?;
+        let expired = |json: &str| {
+            let grant = serde_json::from_str::<BankedGrant>(json).ok();
+            grant.and_then(|g| g.expires_at).is_some_and(|e| e <= now)
+        };
+        let live = rows.into_iter().filter(|(_, json)| !expired(json));
+        Ok(live.map(|(id, _)| id).collect())
     }
 
     /// How many grants are stored for `account_id`.
@@ -2715,6 +2751,42 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_check_leaves_a_sign_in_block_and_its_reason() {
+        const LONG_AGO: &str = "2020-01-01T00:00:00+00:00";
+        let (db, _) = setup();
+        for (status, after) in [
+            ("needs_signin", ("needs_signin", Some("why"))),
+            ("validation_required", ("validation_required", Some("why"))),
+            ("active", ("error", Some("down"))),
+            ("pending", ("error", Some("down"))),
+            ("disabled", ("error", Some("down"))),
+            ("error", ("error", Some("down"))),
+        ] {
+            db.upsert_account("a", SubscriptionProvider::Codex, "Work", status)
+                .unwrap();
+            db.set_account_status("a", status, Some("why")).unwrap();
+            db.with(|c| {
+                c.execute(
+                    "UPDATE accounts SET last_checked_at=?1, updated_at=?1",
+                    params![LONG_AGO],
+                )
+            })
+            .unwrap();
+            db.set_account_check_failed("a", "down").unwrap();
+            let a = db.get_account("a").unwrap().unwrap();
+            assert_eq!((a.status.as_str(), a.last_error.as_deref()), after);
+            let long_ago = parse_ts(LONG_AGO).unwrap();
+            assert!(a.last_checked_at.unwrap() > long_ago, "{status}");
+            assert!(a.updated_at > long_ago, "{status}");
+        }
+        // A block without a reason gets none.
+        db.set_account_status("a", "needs_signin", None).unwrap();
+        db.set_account_check_failed("a", "down").unwrap();
+        assert_eq!(db.get_account("a").unwrap().unwrap().last_error, None);
+        assert!(db.set_account_check_failed("nobody", "down").is_err());
+    }
+
+    #[test]
     fn a_grant_redeemed_at_its_count_is_not_unused() {
         let (db, _) = setup();
         let grant = |id: &str, resets_left| BankedGrant {
@@ -3052,6 +3124,27 @@ mod tests {
         };
         db.save_grants("a", std::slice::from_ref(&g)).unwrap();
         assert_eq!(db.get_grant("g1").unwrap().unwrap(), g);
+
+        // One that expires at `now` has expired, as for its use.
+        let now = Utc::now();
+        let second = chrono::Duration::seconds(1);
+        for (expires_at, live) in [
+            (None, true),
+            (Some(now + second), true),
+            (Some(now), false),
+            (Some(now - second), false),
+        ] {
+            let e = BankedGrant {
+                id: "e".into(),
+                expires_at,
+                ..g.clone()
+            };
+            assert_eq!(e.redeemable_at(now), live);
+            db.save_grants("exp", &[e]).unwrap();
+            let ids = db.unexpired_grant_ids("exp", now).unwrap();
+            assert_eq!(ids.len(), usize::from(live), "{expires_at:?}");
+        }
+        db.save_grants("exp", &[]).unwrap();
 
         // The grants revision moves only when the stored set changes, and on
         // a redemption that moves on, never on the same set saved again.

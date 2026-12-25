@@ -1246,6 +1246,91 @@ async fn resets_dropped_by_an_unproven_list_are_logged_hourly() {
     assert_eq!(logged(LINE).len(), 2);
 }
 
+/// A list of Claude resets: each an id, and when it expires.
+fn expiring_resets(resets: &[(&str, Option<chrono::DateTime<chrono::Utc>>)]) -> Value {
+    let entry = |(id, at): &(&str, Option<chrono::DateTime<chrono::Utc>>)| match at {
+        Some(at) => json!({"id": id, "expires_at": at.to_rfc3339()}),
+        None => json!({"id": id}),
+    };
+    let grants: Vec<Value> = resets.iter().map(entry).collect();
+    json!({"cedar_ember": {"eligible": true, "grants": grants}})
+}
+
+/// Resets that expired are gone anyway: dropping them is not logged, nor does
+/// it hide a real drop within the hour.
+#[tokio::test]
+async fn dropping_resets_that_expired_is_not_logged() {
+    let nothing_left = json!({"cedar_ember": {"eligible": false, "grants": []}});
+    for (line, answer) in [
+        ("no list of banked resets", json!({})),
+        ("does not list", nothing_left),
+    ] {
+        let (e, mock) = claude_env().await;
+        let start = chrono::Utc::now();
+        let clock = pill_router_core::ManualClock::new(start);
+        let lp = loop_at(&e, &clock);
+        listen();
+        let polled = async |answer: &Value| {
+            mock.say(answer);
+            lp.account_health_check("a1").await.unwrap().grants
+        };
+        let hour = chrono::Duration::hours(1);
+        let ends = Some(start + hour);
+        let expired = expiring_resets(&[("ce_1", ends), ("ce_2", ends)]);
+        assert_eq!(polled(&expired).await, 2);
+        clock.advance(hour);
+        assert_eq!(polled(&answer).await, 0, "{line}");
+        assert_eq!(stored_resets(&e), [""; 0], "{line}");
+        assert_eq!(logged(line), [""; 0]);
+
+        // Within the hour, one that had not expired: only it is counted.
+        let later = Some(start + hour * 9);
+        let mixed = expiring_resets(&[("ce_1", ends), ("ce_2", ends), ("ce_3", later)]);
+        assert_eq!(polled(&mixed).await, 3);
+        assert_eq!(polled(&answer).await, 0, "{line}");
+        let lines = logged(line);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("dropped=1"), "{lines:?}");
+    }
+}
+
+/// The same for the resets last known, after a day without word of them.
+#[tokio::test]
+async fn resets_that_expired_end_their_day_without_a_line() {
+    const LINE: &str = "has not said which banked resets";
+    let (e, mock) = claude_env().await;
+    let start = chrono::Utc::now();
+    let clock = pill_router_core::ManualClock::new(start);
+    let lp = loop_at(&e, &clock);
+    listen();
+    let polled = async |answer: &Value| {
+        mock.say(answer);
+        lp.account_health_check("a1").await.unwrap().grants
+    };
+    let withheld = &withheld_resets()[0];
+    let day = chrono::Duration::hours(24);
+    let ends = Some(start + day);
+    assert_eq!(
+        polled(&expiring_resets(&[("ce_1", ends), ("ce_2", ends)])).await,
+        2
+    );
+    assert_eq!(polled(withheld).await, 2);
+    clock.advance(day);
+    // Dropped all the same.
+    assert_eq!(polled(withheld).await, 0);
+    assert_eq!(stored_resets(&e), [""; 0]);
+    assert_eq!(logged(LINE), [""; 0]);
+
+    let mixed = expiring_resets(&[("ce_1", ends), ("ce_2", ends), ("ce_3", None)]);
+    assert_eq!(polled(&mixed).await, 3);
+    assert_eq!(polled(withheld).await, 3);
+    clock.advance(day);
+    assert_eq!(polled(withheld).await, 0);
+    let lines = logged(LINE);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].contains("kept=1"), "{lines:?}");
+}
+
 /// Stored resets this build cannot read, of the account and of another one:
 /// a list that proves nothing is stored all the same, and the line counts.
 #[tokio::test]
@@ -2218,6 +2303,235 @@ async fn a_poll_that_panics_fails_alone_with_a_fixed_message() {
     let h = lp.account_health_check("a1").await.unwrap();
     assert_eq!(h.error.as_deref(), Some(POLL_PANICKED));
     assert!(logged("hunter2").is_empty());
+}
+
+/// How a poll of a [`ScriptedPoller`] ends.
+#[derive(Clone, Debug)]
+enum PollEnds {
+    Answers(Box<pill_router_acp::PollResult>),
+    Fails,
+    Hangs,
+    Panics,
+}
+
+/// The ways a poll fails, and a part of what the account then shows.
+const POLL_FAILURES: [(PollEnds, &str); 3] = [
+    (PollEnds::Fails, "upstream down"),
+    (PollEnds::Hangs, "timed out"),
+    (PollEnds::Panics, POLL_PANICKED),
+];
+
+struct ScriptedPoller(Mutex<PollEnds>);
+
+#[async_trait]
+impl QuotaPoller for ScriptedPoller {
+    fn provider(&self) -> SubscriptionProvider {
+        SubscriptionProvider::ClaudeCode
+    }
+    async fn poll(
+        &self,
+        _account: &AccountConfig,
+        _credential: Option<&OAuthCredential>,
+    ) -> Result<pill_router_acp::PollResult, pill_router_acp::PollError> {
+        let ends = self.0.lock().clone();
+        match ends {
+            PollEnds::Answers(r) => Ok(*r),
+            PollEnds::Fails => Err(pill_router_acp::PollError::Transport(
+                "upstream down".into(),
+            )),
+            PollEnds::Hangs => std::future::pending().await,
+            PollEnds::Panics => panic!("{PANIC_TEXT}"),
+        }
+    }
+}
+
+/// `a1`, polled by a [`ScriptedPoller`].
+struct Scripted {
+    e: common::Env,
+    lp: PollerLoop,
+    poller: Arc<ScriptedPoller>,
+}
+
+impl Scripted {
+    fn new() -> Self {
+        let e = env_with(base_config("strict_priority"));
+        e.store_credential("a1", SubscriptionProvider::ClaudeCode, "t1");
+        let poller = Arc::new(ScriptedPoller(Mutex::new(PollEnds::Fails)));
+        let mut pollers = pill_router_acp::PollerRegistry::new();
+        pollers.insert(SubscriptionProvider::ClaudeCode, poller.clone());
+        let lp = PollerLoop::new(
+            e.config.clone(),
+            e.pool.clone(),
+            e.db.clone(),
+            e.vault.clone(),
+            pollers,
+        );
+        Self { e, lp, poller }
+    }
+
+    async fn poll(&self, ends: &PollEnds) -> pill_router_acp::AccountHealth {
+        *self.poller.0.lock() = ends.clone();
+        self.lp.account_health_check("a1").await.unwrap()
+    }
+
+    async fn answers(&self, r: &pill_router_acp::PollResult) -> String {
+        self.poll(&PollEnds::Answers(Box::new(r.clone())))
+            .await
+            .status
+    }
+
+    /// A poll that ends as `ends`: the check says so, with `text`, and so
+    /// does the error log.
+    async fn fails(&self, ends: &PollEnds, text: &str) {
+        let h = self.poll(ends).await;
+        assert_eq!(h.status, "error", "{ends:?}");
+        assert!(!h.needs_signin && !h.validation_required, "{ends:?}");
+        let error = h.error.unwrap();
+        assert!(error.contains(text), "{error}");
+        let newest = &self.e.db.recent_errors(1).unwrap()[0];
+        assert_eq!(
+            (newest.kind.as_str(), &newest.message),
+            ("quota_poll", &error)
+        );
+    }
+
+    fn row(&self) -> (String, Option<String>) {
+        status(&self.e, "a1")
+    }
+
+    fn signin_alerts(&self) -> usize {
+        use pill_router_core::events::{ActivityEventKind, ActivityQuery};
+        let query = ActivityQuery {
+            kind: Some(ActivityEventKind::SigninAlert),
+            ..Default::default()
+        };
+        self.e
+            .db
+            .query_activity_events(&query)
+            .unwrap()
+            .events
+            .len()
+    }
+}
+
+/// A poll that fails says nothing about a stored sign-in block, which is all
+/// that keeps the account out after a restart.
+#[tokio::test(start_paused = true)]
+async fn a_failed_poll_keeps_a_stored_sign_in_block_and_its_reason() {
+    let blocked = |validation_required: bool| pill_router_acp::PollResult {
+        needs_signin: !validation_required,
+        validation_required,
+        problem: Some("the reason".into()),
+        ..Default::default()
+    };
+    for (r, stored) in [
+        (blocked(false), "needs_signin"),
+        (blocked(true), "validation_required"),
+    ] {
+        for (ends, text) in POLL_FAILURES {
+            let s = Scripted::new();
+            let block = (stored.to_string(), Some("the reason".to_string()));
+            assert_eq!(s.answers(&r).await, stored);
+            assert_eq!((s.row(), s.signin_alerts()), (block.clone(), 1));
+            for _ in 0..2 {
+                s.fails(&ends, text).await;
+                assert_eq!(s.row(), block, "{ends:?}");
+            }
+            // Seen again: no news.
+            assert_eq!(s.answers(&r).await, stored);
+            assert_eq!((s.row(), s.signin_alerts()), (block, 1), "{ends:?}");
+
+            // A poll that answers rules, also right after one that failed.
+            s.fails(&ends, text).await;
+            assert_eq!(s.answers(&Default::default()).await, "active");
+            assert_eq!(s.row(), ("active".to_string(), None));
+
+            // Any other status becomes `error`, with the failure's text.
+            s.fails(&ends, text).await;
+            let (status, why) = s.row();
+            assert_eq!(status, "error");
+            assert!(why.as_deref().unwrap().contains(text), "{why:?}");
+        }
+    }
+}
+
+/// The first poll of an account without a stored row still makes one.
+#[tokio::test]
+async fn a_failed_first_poll_stores_the_account() {
+    let s = Scripted::new();
+    s.e.db
+        .with(|c| c.execute_batch("DELETE FROM accounts"))
+        .unwrap();
+    s.fails(&PollEnds::Fails, "upstream down").await;
+    let (status, why) = s.row();
+    assert_eq!(status, "error");
+    assert!(why.unwrap().contains("upstream down"));
+}
+
+/// A block for want of a project is known by its reason: a failed poll leaves
+/// that, so a poll that finds the project still lifts it.
+#[tokio::test(start_paused = true)]
+async fn a_no_project_block_is_lifted_after_a_failed_poll() {
+    use pill_router_acp::antigravity_project::NO_PROJECT_PROBLEM;
+    let no_project = pill_router_acp::PollResult {
+        needs_signin: true,
+        problem: Some(NO_PROJECT_PROBLEM.into()),
+        ..Default::default()
+    };
+    let passive = |project: Option<&str>| pill_router_acp::PollResult {
+        passive: true,
+        project_id: project.map(str::to_string),
+        ..Default::default()
+    };
+    for (ends, text) in POLL_FAILURES {
+        let s = Scripted::new();
+        assert_eq!(s.answers(&no_project).await, "needs_signin");
+        s.fails(&ends, text).await;
+        assert_eq!(s.answers(&passive(None)).await, "needs_signin");
+        assert_eq!(s.row().1.as_deref(), Some(NO_PROJECT_PROBLEM), "{ends:?}");
+        s.fails(&ends, text).await;
+        assert_eq!(s.answers(&passive(Some("p-1"))).await, "active", "{ends:?}");
+        assert_eq!(s.row(), ("active".to_string(), None));
+        assert!(!s.e.pool.quotas().get("a1").unwrap().needs_signin);
+    }
+}
+
+/// Refuses every credential, and marks the account as the real one does.
+struct RejectedRenewal(pill_router_core::Database);
+
+#[async_trait]
+impl CredentialRefresher for RejectedRenewal {
+    async fn fresh(&self, id: &str) -> pill_router_core::CoreResult<OAuthCredential> {
+        pill_router_core::events::set_account_status_noting_signin(
+            &self.0,
+            id,
+            "needs_signin",
+            Some("renewal rejected"),
+            chrono::Utc::now(),
+        )?;
+        Err(pill_router_core::CoreError::NoCredential(
+            "needs_signin: renewal rejected".into(),
+        ))
+    }
+    async fn refresh_after_unauthorized(
+        &self,
+        id: &str,
+        _: &str,
+    ) -> pill_router_core::CoreResult<OAuthCredential> {
+        self.fresh(id).await
+    }
+}
+
+/// The block was stored by the very poll that then fails.
+#[tokio::test(start_paused = true)]
+async fn a_failed_poll_keeps_the_block_its_own_renewal_stored() {
+    for (ends, text) in POLL_FAILURES {
+        let s = Scripted::new();
+        s.lp.set_refresher(Arc::new(RejectedRenewal(s.e.db.clone())));
+        s.fails(&ends, text).await;
+        let block = ("needs_signin".into(), Some("renewal rejected".into()));
+        assert_eq!((s.row(), s.signin_alerts()), (block, 1), "{ends:?}");
+    }
 }
 
 /// The background loop on paused time: the first pass runs at once, the next

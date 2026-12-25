@@ -319,8 +319,10 @@ pub fn parse_anthropic_usage(account_id: &str, v: &Value) -> PollResult {
     for g in listed {
         if let Some(mut grant) = parse_grant(account_id, SubscriptionProvider::ClaudeCode, g, false)
         {
-            if grant.cooldown_until.is_none() {
-                grant.cooldown_until = cooldown;
+            // Go writes `0001-01-01` for none: read as the start of 1970.
+            let own = grant.cooldown_until;
+            if own.is_none_or(|t| t <= DateTime::UNIX_EPOCH) {
+                grant.cooldown_until = cooldown.or(own);
             }
             let was_all_models = grant.scope == GrantScope::AllModels;
             infer_grant_scope(account_id, &mut grant, &scopes);
@@ -838,6 +840,9 @@ mod tests {
     fn absurd_dates() -> Vec<(Value, &'static str)> {
         vec![
             (json!("9999-12-31T23:59:59-00:01"), END),
+            // The first second after 9999.
+            (json!(253_402_300_800_u64), END),
+            (json!("253402300800"), END),
             (json!(1.8e15), END),
             (json!("1.8e15"), END),
             // Too large for chrono.
@@ -890,6 +895,62 @@ mod tests {
         }
     }
 
+    /// The last second of 9999 is a date like any other far one, not one of
+    /// 1978 in milliseconds.
+    #[test]
+    fn the_last_second_of_9999_closes_a_reset_as_far_off_dates_do() {
+        let now = Utc::now();
+        for v in [json!(253_402_300_799_u64), json!("253402300799")] {
+            for (field, open) in [
+                ("starts_at", false),
+                ("cooldown_until", false),
+                ("expires_at", true),
+            ] {
+                let entry = json!({"id": "g", field: v});
+                let g = parse_grant("a", SubscriptionProvider::ClaudeCode, &entry, false).unwrap();
+                assert_eq!(g.redeemable_at(now), open, "{entry}");
+                let at = g.starts_at.or(g.cooldown_until).or(g.expires_at);
+                assert_eq!(text(at).as_deref(), Some(END), "{entry}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_resets_own_cooldown_of_no_date_leaves_the_account_wide_one() {
+        let now = Utc::now();
+        let hour = chrono::Duration::hours(1);
+        let (running, over) = (now + hour, now - hour);
+        let parse = |own: &Value, account: Option<DateTime<Utc>>| {
+            let v = json!({"cedar_ember": {
+                "cooldown_until": account.map(|t| t.to_rfc3339()),
+                "grants": [{"id": "g", "cooldown_until": own}]
+            }});
+            parse_anthropic_usage("cc", &v).grants.remove(0)
+        };
+        for own in [
+            json!("0001-01-01T00:00:00Z"),
+            json!("1969-12-31T23:59:59Z"),
+            json!("1970-01-01T00:00:00Z"),
+        ] {
+            let g = parse(&own, Some(running));
+            assert_eq!(g.cooldown_until, Some(running), "{own}");
+            assert!(!g.redeemable_at(now), "{own}");
+            assert!(g.redeemable_at(running), "{own}");
+            assert!(parse(&own, Some(over)).redeemable_at(now), "{own}");
+            assert!(parse(&own, None).redeemable_at(now), "{own}");
+        }
+        // One of its own wins, over or still running.
+        for (own, account, open) in [
+            (json!("1970-01-01T00:00:01Z"), running, true),
+            (json!(over.to_rfc3339()), running, true),
+            (json!(running.to_rfc3339()), over, false),
+        ] {
+            let g = parse(&own, Some(account));
+            assert_ne!(g.cooldown_until, Some(account), "{own}");
+            assert_eq!(g.redeemable_at(now), open, "{own}");
+        }
+    }
+
     #[test]
     fn an_absurd_account_wide_cooldown_closes_every_reset_without_its_own() {
         let now = Utc::now();
@@ -897,13 +958,17 @@ mod tests {
             for field in ["cooldown_until", "next_available_at"] {
                 let v = json!({"cedar_ember": {field: v, "grants": [
                     {"id": "a", "clears": ["five_hour"]},
-                    {"id": "b", "clears": ["five_hour"], "cooldown_until": "0001-01-01T00:00:00Z"}
+                    {"id": "b", "clears": ["five_hour"], "cooldown_until": "0001-01-01T00:00:00Z"},
+                    {"id": "c", "clears": ["five_hour"], "cooldown_until": "2020-01-01T00:00:00Z"}
                 ]}});
                 let g = parse_anthropic_usage("cc", &v).grants;
-                assert_eq!(text(g[0].cooldown_until).as_deref(), Some(end), "{v}");
-                assert_eq!(g[0].redeemable_at(now), end == START, "{v}");
+                // `b` names none either: that is how Go writes "none".
+                for g in &g[..2] {
+                    assert_eq!(text(g.cooldown_until).as_deref(), Some(end), "{v}");
+                    assert_eq!(g.redeemable_at(now), end == START, "{v}");
+                }
                 // Its own cooldown is over, whatever the account's says.
-                assert!(g[1].redeemable_at(now), "{v}");
+                assert!(g[2].redeemable_at(now), "{v}");
             }
         }
     }

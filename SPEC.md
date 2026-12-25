@@ -295,7 +295,7 @@ Each subscription account exposes 0..N normalized `BankedGrant` records:
 - `gives_back_weekly`: `bool` (Anthropic scoped grants returning consumed weekly share)
 - `restarts_week`: `bool` (`false` for Anthropic — keeps existing reset timestamp; `true` for OpenAI — resets 7d clock to `now + 7d`, forfeiting the upcoming natural refill)
 - `requires_limit`: `bool` (must be at/near limit before provider accepts redemption)
-- `starts_at`, `expires_at`, `cooldown_until`, `usable_now`, `paused`, `unavailable_reason`, `resets_left`. A date outside the years 1970 to 9999 is moved to the nearer end of them, so it still keeps the reset closed
+- `starts_at`, `expires_at`, `cooldown_until`, `usable_now`, `paused`, `unavailable_reason`, `resets_left`. A date outside the years 1970 to 9999 is moved to the nearer end of them, so it still keeps the reset closed; text with a signed or five-digit year is no date and is not moved. A number is unix seconds, or milliseconds when that gives the year 2000 or later. A reset's own `cooldown_until` at or before the start of 1970 (`0001-01-01`) counts as none, so an account-wide one applies
 
 ### Capacity Calibration & Demand Forecast
 - Values usage at API-equivalent list prices: a route's configured API provider pricing when it has token prices, otherwise built-in reference prices per model family. Subscription usage recorded without a value is valued from its tokens; free API providers stay free.
