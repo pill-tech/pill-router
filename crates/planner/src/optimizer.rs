@@ -506,17 +506,21 @@ impl PoolHold {
 /// What holds pool `key` back right now, if anything: its provider's
 /// redeem endpoint cooling down, or an account it draws on awaiting its
 /// re-check after a reset (any pool that account serves: a full reset
-/// also clears its scoped weeks).
+/// also clears its scoped weeks). A disabled account serves nothing, so its
+/// reset cannot have refilled the pool, and nobody polls it: it holds none
+/// while it is disabled. An account out for any other reason is still read.
 fn pool_hold(input: &PlannerInput, world: &World, key: &StreamKey) -> Option<PoolHold> {
     if let Some(until) = input.redeem_cooldowns.get(&key.provider) {
         return Some(PoolHold::Cooling(*until));
     }
     // The pool waits for every such account: name the one it waits on
     // longest.
+    let disabled = |id: &str| input.accounts.iter().any(|a| a.id == id && !a.enabled);
     world
         .accounts
         .iter()
         .filter(|a| a.provider == key.provider && a.lane_for(&key.scope).is_some())
+        .filter(|a| !disabled(&a.id))
         .filter_map(|a| input.awaiting_recheck.get(&a.id).map(|h| (a, *h)))
         .max_by(|(a, x), (b, y)| x.until.cmp(&y.until).then_with(|| b.id.cmp(&a.id)))
         .map(|(a, h)| PoolHold::Recheck(a.id.clone(), h))

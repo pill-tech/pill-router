@@ -15,12 +15,14 @@ use pill_router_core::grants::{
 };
 use pill_router_core::provider::SubscriptionProvider;
 use pill_router_core::quota::{AccountQuota, BucketKey, BucketKind, QuotaBucket};
+use pill_router_core::routing::RoutingPriority;
 use pill_router_core::storage::{self, Database};
 use pill_router_core::usage::UsageRollup;
 use pill_router_planner::jit::{pool_lanes, pool_state};
 use pill_router_planner::*;
 
 const CC: SubscriptionProvider = SubscriptionProvider::ClaudeCode;
+const REST: RoutingPriority = RoutingPriority::Rest;
 
 fn now() -> DateTime<Utc> {
     DateTime::parse_from_rfc3339("2026-12-21T19:41:00Z")
@@ -1860,6 +1862,308 @@ async fn m_d_a_manual_spend_holds_its_pools_until_the_recheck() {
         .unwrap();
     assert_eq!(run.redemptions.len(), 1, "{:?}", run.plan.due_now);
     assert_eq!(mock.calls(), vec![gid("c"), gid("a")]);
+}
+
+// ---------------------------------------------------------------- a disabled account
+
+/// `i` once `a` is turned on or off, and its used reset is gone.
+fn with_a_enabled(mut i: PlannerInput, enabled: bool) -> PlannerInput {
+    i.accounts[0].enabled = enabled;
+    i.grants.retain(|g| g.account_id != "a");
+    i
+}
+
+/// Whether what the plan says of the other accounts' resets names `a`.
+fn names_a(p: &ResetPlan) -> bool {
+    p.recommendations
+        .iter()
+        .any(|r| r.account_id != "a" && r.reason.contains("`a`"))
+}
+
+/// Nobody reads a disabled account's quota, and it serves nothing: a reset on
+/// it by hand, or one without a clear answer, holds nobody up.
+#[tokio::test]
+async fn a_reset_on_a_disabled_account_holds_no_pool() {
+    for unclear in [false, true] {
+        let i = with_a_enabled(all_blocked(), false);
+        let (sched, mock, _) = scheduler(i.clone());
+        if unclear {
+            mock.unclear.lock().push(gid("a"));
+        }
+        let r = sched
+            .redeem_exclusive(&i.accounts[0], &full_reset("a"), "manual")
+            .await
+            .unwrap();
+        assert_eq!(r.status == UNCLEAR, unclear);
+        let t = now() + Duration::seconds(5);
+        let run = sched.run_once(t).await.unwrap();
+        assert_eq!(mock.calls(), [gid("a"), gid("b")], "unclear: {unclear}");
+        assert!(!names_a(&run.plan), "{}", describe(&run.plan));
+        let b = rec(&run.plan, &gid("b"));
+        assert_eq!(b.action, RecommendationAction::SpendNow);
+        // The hold itself is still there.
+        let mut view = i;
+        sched.apply_holds(&mut view, t);
+        assert!(view.awaiting_recheck.contains_key("a"));
+    }
+}
+
+#[tokio::test]
+async fn an_account_disabled_after_its_automatic_reset_holds_no_pool() {
+    let (sched, mock, source) = scheduler(all_blocked());
+    sched.run_once(now()).await.unwrap();
+    *source.input.lock() = with_a_enabled(all_blocked(), true);
+    let run = sched.run_once(now() + Duration::seconds(5)).await.unwrap();
+    assert!(run.redemptions.is_empty() && names_a(&run.plan));
+    *source.input.lock() = with_a_enabled(all_blocked(), false);
+    let run = sched.run_once(now() + Duration::seconds(10)).await.unwrap();
+    assert!(!names_a(&run.plan), "{}", describe(&run.plan));
+    assert_eq!(mock.calls(), [gid("a"), gid("b")]);
+}
+
+/// Its numbers are still those from before the reset: the pool waits again,
+/// until the account is read or its time is up.
+#[tokio::test]
+async fn an_account_enabled_again_holds_its_pools_until_it_is_read() {
+    let (sched, _, source) = scheduler(all_blocked());
+    sched.run_once(now()).await.unwrap();
+    let at = |secs| now() + Duration::seconds(secs);
+    let plan_of = async |i: PlannerInput, secs| {
+        *source.input.lock() = i;
+        sched.preview(at(secs)).await.unwrap()
+    };
+    let b = gid("b");
+    let off = with_a_enabled(all_blocked(), false);
+    let on = with_a_enabled(all_blocked(), true);
+    for secs in [1, 179] {
+        assert_eq!(due(&plan_of(off.clone(), secs).await), Some(b.as_str()));
+    }
+    for secs in [180, jit::UNCLEAR_HOLD_MAX_SECS - 1] {
+        let p = plan_of(on.clone(), secs).await;
+        assert_eq!(due(&p), None, "+{secs}s");
+        assert!(names_a(&p), "{}", describe(&p));
+    }
+    // Read, it holds nothing any more. Set to rest, so that the pool is out
+    // all the same.
+    let mut read = on.clone();
+    read.quotas[0] = quota("a", (0.0, 300), (0.0, 7 * 24 * 60));
+    read.routing_priorities.insert("a".into(), REST);
+    let p = plan_of(read.clone(), 200).await;
+    assert_eq!(due(&p), None, "not read since the reset");
+    let p = plan_of(polled(read, at(190)), 200).await;
+    assert_eq!(due(&p), Some(b.as_str()), "{}", describe(&p));
+    // Never read, its time ends 15 minutes after the reset.
+    let p = plan_of(on, jit::UNCLEAR_HOLD_MAX_SECS + 1).await;
+    assert_eq!(due(&p), Some(b.as_str()), "{}", describe(&p));
+}
+
+/// Only a disabled account is passed over. One that serves nothing for
+/// another reason is still read, so its reset is waited for.
+#[tokio::test]
+async fn an_account_out_for_another_reason_still_holds_its_pools() {
+    type Out = fn(&mut PlannerInput);
+    let cases: [(&str, Out); 5] = [
+        ("not read yet", |_| {}),
+        ("resting", |i| {
+            i.routing_priorities.insert("a".into(), REST);
+        }),
+        ("signed out", |i| i.quotas[0].needs_signin = true),
+        ("locked", |i| {
+            i.active_locks
+                .insert("a".into(), now() + Duration::hours(9));
+        }),
+        ("health", |i| {
+            i.health_excluded.insert("a".into());
+        }),
+    ];
+    for (why, out) in cases {
+        let (sched, mock, source) = scheduler(all_blocked());
+        sched.run_once(now()).await.unwrap();
+        let mut i = with_a_enabled(all_blocked(), true);
+        out(&mut i);
+        *source.input.lock() = i;
+        let run = sched.run_once(now() + Duration::seconds(60)).await.unwrap();
+        assert!(names_a(&run.plan), "{why}: {}", describe(&run.plan));
+        assert_eq!(mock.calls(), [gid("a")], "{why}");
+    }
+}
+
+// ---------------------------------------------------------------- a lock after an unclear answer
+
+/// When `a`'s reset, the only one so far, ended by the pass clock.
+fn ended(sched: &AutoConsumeScheduler) -> DateTime<Utc> {
+    let mut i = all_blocked();
+    sched.apply_holds(&mut i, now());
+    i.awaiting_recheck["a"].until - Duration::seconds(jit::UNCLEAR_HOLD_MAX_SECS)
+}
+
+/// `a` read at `t` with `windows`, hard locked or not.
+fn a_read(windows: &[(BucketKind, f64)], locked: bool, t: DateTime<Utc>) -> PlannerInput {
+    let mut i = all_blocked();
+    let mut q = AccountQuota::new("a", CC, now());
+    for (kind, used) in windows {
+        let key = match kind {
+            BucketKind::ScopedWeekly => BucketKey::scoped(*kind, "fable"),
+            _ => BucketKey::new(*kind),
+        };
+        let refills = now() + Duration::hours(100);
+        q.upsert_bucket(QuotaBucket::new(key, *used, Some(refills)));
+    }
+    i.quotas[0] = q;
+    if locked {
+        let until = now() + Duration::hours(100);
+        i.active_locks.insert("a".into(), until);
+    }
+    polled(i, t)
+}
+
+/// A pass, `awaits_recheck` and the key of the cached plans must agree on
+/// whether `a` is held in `i`.
+fn holds_a(sched: &AutoConsumeScheduler, mut i: PlannerInput, t: DateTime<Utc>) -> bool {
+    sched.apply_holds(&mut i, t);
+    let held = i.awaiting_recheck.contains_key("a");
+    let awaits = sched.awaits_recheck("a", Some(&i.quotas[0]), &i.active_locks, t);
+    let nothing_held = scheduler(all_blocked())
+        .0
+        .hold_signature(&i.quotas, &i.active_locks, t);
+    let key = sched.hold_signature(&i.quotas, &i.active_locks, t);
+    assert_eq!((awaits, key != nothing_held), (held, held));
+    held
+}
+
+/// A poll lifts a lock once every general window reads under 98%, whatever a
+/// model's own week shows. So a locked account is judged by the same windows:
+/// what they show full, and nothing else, says the reset did not go through.
+#[tokio::test]
+async fn a_lock_after_an_unclear_answer_is_judged_by_the_general_windows() {
+    use BucketKind::{FiveHour, ScopedWeekly, SevenDay, SpendCap};
+    let (sched, mock, _) = scheduler(all_blocked());
+    mock.unclear.lock().push(gid("a"));
+    sched.run_once(now()).await.unwrap();
+    let ended = ended(&sched);
+    let held = |windows: &[(BucketKind, f64)], locked, ms| {
+        let t = ended + Duration::milliseconds(ms);
+        holds_a(&sched, a_read(windows, locked, t), t)
+    };
+    // From 45 s after the try, and long after it.
+    const BEFORE: i64 = 44_000;
+    const FROM: i64 = 45_001;
+    const LATE: i64 = 14 * 60_000;
+    for kind in [FiveHour, SevenDay, SpendCap] {
+        for fable in [0.0, 100.0] {
+            let windows = |used| {
+                let mut w = vec![(FiveHour, 0.0), (SevenDay, 0.0), (ScopedWeekly, fable)];
+                w.retain(|(k, _)| *k != kind);
+                w.push((kind, used));
+                w
+            };
+            let which = format!("{kind:?}, Fable {fable}%");
+            for used in [98.0, 98.5, 99.0, 100.0] {
+                assert!(held(&windows(used), true, BEFORE), "{which}: {used}%");
+                assert!(!held(&windows(used), true, FROM), "{which}: {used}%");
+            }
+            for used in [0.0, 97.9] {
+                for ms in [BEFORE, FROM, LATE] {
+                    assert!(held(&windows(used), true, ms), "{which}: {used}%, {ms} ms");
+                }
+            }
+        }
+    }
+    // Not locked, any window counts as full from 99%, and room settles it at
+    // once.
+    let week = |general, fable| [(FiveHour, 0.0), (SevenDay, general), (ScopedWeekly, fable)];
+    for full in [week(99.0, 0.0), week(0.0, 100.0)] {
+        assert!(held(&full, false, BEFORE) && !held(&full, false, FROM));
+    }
+    assert!(!held(&week(98.5, 98.5), false, 1));
+    // Nor is a lock judged otherwise without any general window.
+    let model_only = |used| [(ScopedWeekly, used)];
+    assert!(held(&model_only(99.0), true, BEFORE) && !held(&model_only(99.0), true, FROM));
+    assert!(held(&model_only(98.5), true, LATE));
+}
+
+/// After a confirmed reset no reading of a locked account settles anything.
+#[tokio::test]
+async fn a_lock_after_a_confirmed_reset_waits_as_long_as_before() {
+    use BucketKind::{FiveHour, ScopedWeekly, SevenDay};
+    for (week, fable) in [(0.0, 0.0), (98.5, 0.0), (100.0, 0.0), (0.0, 100.0)] {
+        let (sched, _, _) = scheduler(all_blocked());
+        sched.run_once(now()).await.unwrap();
+        let ended = ended(&sched);
+        let windows = [(FiveHour, 0.0), (SevenDay, week), (ScopedWeekly, fable)];
+        for (secs, held) in [(60, true), (119, true), (120, false)] {
+            let t = ended + Duration::seconds(secs);
+            let i = a_read(&windows, true, t);
+            assert_eq!(holds_a(&sched, i, t), held, "{week}%, {fable}%, +{secs}s");
+        }
+    }
+}
+
+/// `a`'s reset went through without a clear answer, but does not clear its
+/// full Fable week, and a request from before it was refused late. The lock
+/// is no reason for a second reset: the next poll lifts it, however late.
+#[tokio::test]
+async fn a_full_model_week_and_a_late_refusal_bring_no_second_reset() {
+    use BucketKind::{FiveHour, ScopedWeekly, SevenDay};
+    let at = |secs| now() + Duration::seconds(secs);
+    let windows = [(FiveHour, 0.0), (SevenDay, 0.0), (ScopedWeekly, 100.0)];
+    let limit = jit::UNCLEAR_HOLD_MAX_SECS;
+    for lifted in [120, limit + 1] {
+        let (sched, mock, source) = scheduler(all_blocked());
+        mock.unclear.lock().push(gid("a"));
+        sched.run_once(now()).await.unwrap();
+        for secs in [30, 60, 119, limit / 2, limit - 1] {
+            if secs < lifted {
+                *source.input.lock() = a_read(&windows, true, at(secs));
+                let run = sched.run_once(at(secs)).await.unwrap();
+                assert!(run.redemptions.is_empty(), "+{secs}s");
+                assert!(names_a(&run.plan), "{}", describe(&run.plan));
+            }
+        }
+        for secs in [lifted, limit + 60] {
+            *source.input.lock() = a_read(&windows, false, at(secs));
+            let run = sched.run_once(at(secs)).await.unwrap();
+            assert!(run.plan.due_now.is_empty(), "{}", describe(&run.plan));
+            assert!(!names_a(&run.plan), "{}", describe(&run.plan));
+        }
+        assert_eq!(mock.calls(), [gid("a")], "lifted at +{lifted}s");
+    }
+}
+
+/// A week a poll does not lift the lock at says that the reset did not go
+/// through: the pool does not wait on.
+#[tokio::test]
+async fn a_lock_no_poll_lifts_does_not_hold_the_pool_to_the_limit() {
+    use BucketKind::{FiveHour, SevenDay};
+    let at = |secs| now() + Duration::seconds(secs);
+    for (week, spent) in [(98.5, vec![gid("a"), gid("b")]), (97.9, vec![gid("a")])] {
+        let (sched, mock, source) = scheduler(all_blocked());
+        mock.unclear.lock().push(gid("a"));
+        sched.run_once(now()).await.unwrap();
+        for secs in [44, 60] {
+            assert_eq!(mock.calls(), [gid("a")], "{week}%");
+            *source.input.lock() = a_read(&[(FiveHour, 0.0), (SevenDay, week)], true, at(secs));
+            sched.run_once(at(secs)).await.unwrap();
+        }
+        assert_eq!(mock.calls(), spent, "{week}%");
+    }
+}
+
+/// With quota polling off no account is ever read: a pass goes on planning on
+/// the numbers from before the reset, and would spend the next one on them
+/// every two minutes.
+#[tokio::test]
+async fn while_nothing_is_ever_read_one_reset_goes_in_fifteen_minutes() {
+    let (sched, mock, source) = scheduler(all_blocked());
+    sched.run_once(now()).await.unwrap();
+    *source.input.lock() = with_a_enabled(all_blocked(), true);
+    for secs in [121, 242, jit::UNCLEAR_HOLD_MAX_SECS - 1] {
+        sched
+            .run_once(now() + Duration::seconds(secs))
+            .await
+            .unwrap();
+        assert_eq!(mock.calls(), [gid("a")], "+{secs}s");
+    }
 }
 
 // ---------------------------------------------------------------- Claude holds Fable (M-f, M-e)

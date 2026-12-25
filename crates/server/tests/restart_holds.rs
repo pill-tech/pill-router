@@ -1195,6 +1195,45 @@ async fn a_lock_on_an_account_with_room_never_settles_an_unclear_answer() {
     assert_eq!(due(&s).await, [""; 0]);
 }
 
+/// The reset went through but does not clear the Fable week, and a request
+/// from before it is refused late. The lock is no reason for another reset,
+/// and the next poll clears it.
+#[tokio::test]
+async fn a_full_model_week_never_settles_an_unclear_answer_on_a_locked_account() {
+    let locked = |s: &Services| s.pool.locks().get("acct:cc-reset", Utc::now()).is_some();
+    let dir = tempfile::tempdir().unwrap();
+    let s = restarted_after_a_reset(dir.path(), UNCLEAR, ago(120), ago(60));
+    answered_to(&s, refused("seven_day"), ago(90));
+    polled_at(&s, "cc-reset", with_fable(0.0, 100.0), ago(10));
+    assert!(locked(&s) && held(&s));
+    assert_eq!(due(&s).await, [""; 0]);
+    polled_at(&s, "cc-reset", with_fable(0.0, 100.0), Utc::now());
+    assert!(!locked(&s) && !held(&s));
+    assert_eq!(due(&s).await, [""; 0]);
+}
+
+/// The planner and the polls go by the same number: a week a poll keeps the
+/// lock at settles an unclear answer, any other leaves it to the next poll,
+/// which lifts the lock.
+#[tokio::test]
+async fn a_lock_a_poll_keeps_settles_an_unclear_answer_and_one_it_lifts_does_not() {
+    let locked = |s: &Services| s.pool.locks().get("acct:cc-reset", Utc::now()).is_some();
+    for (week, keeps) in [(98.5, true), (98.0, true), (97.9, false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let s = restarted_after_a_reset(dir.path(), UNCLEAR, ago(120), ago(60));
+        answered_to(&s, refused("seven_day"), ago(90));
+        polled_at(&s, "cc-reset", with_fable(week, 0.0), ago(60 - 40));
+        assert!(locked(&s) && held(&s), "{week}%: too soon");
+        polled_at(&s, "cc-reset", with_fable(week, 0.0), ago(60 - 50));
+        assert!(locked(&s), "{week}%: refused after that poll was sent");
+        assert_eq!(held(&s), !keeps, "{week}%");
+        polled_at(&s, "cc-reset", with_fable(week, 0.0), Utc::now());
+        assert_eq!(locked(&s), keeps, "{week}%");
+        let spent: &[&str] = if keeps { &["cc-banked:reset"] } else { &[] };
+        assert_eq!(due(&s).await, spent, "{week}%");
+    }
+}
+
 /// The router stopped during the call, which may run on for 5 minutes. A
 /// full reading counts 45 s after that, never sooner than after the restart.
 #[tokio::test]
