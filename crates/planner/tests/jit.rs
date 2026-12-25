@@ -3409,6 +3409,22 @@ fn a_held_reset_says_which_one_goes_first_and_covers_its_pool() {
         assert_eq!(r.action, RecommendationAction::Wait);
         assert_eq!(r.scheduled_at, None);
     }
+    // The same while nobody knows how `z`'s reset went, or it still runs.
+    let unclear = "the provider gave no clear answer about the reset on `z`";
+    for (running, why) in [(false, unclear), (true, "a reset on `z` is under way")] {
+        let mut i = i.clone();
+        let hold = i.awaiting_recheck.get_mut("z").unwrap();
+        (hold.unclear, hold.running) = (true, running);
+        let r = plan(&i);
+        assert_eq!(
+            rec(&r, &fable_gid("b")).reason,
+            format!(
+                "Waiting: Claude Code (Fable) ran out, but {why}, and `z` waits to be checked \
+                 again; if Claude Code is still out after that, the reset on `a` goes first and \
+                 covers Claude Code (Fable)."
+            )
+        );
+    }
     // So much Fable is used that `a`'s full reset does not cover it. `b`'s are
     // only suggested, and `a`'s Fable reset, which lapses within the hour, has
     // nothing left to clear.
@@ -3423,8 +3439,8 @@ fn a_held_reset_says_which_one_goes_first_and_covers_its_pool() {
     assert!(r.reason.ends_with(first), "{r:?}");
 }
 
-/// `a`'s reset lapses in three minutes, `b`'s do not. While the pool waits for
-/// a reading `a`'s goes if that comes in time, with the service out it cannot.
+/// `a`'s resets lapse in three minutes and say only that. `b`'s, planned after
+/// one of them, does not say that it comes next, and keeps its time.
 #[test]
 fn a_reset_that_lapses_during_a_hold_does_not_say_that_it_may_go() {
     let mut i = held_after_a_reset(0.1);
@@ -3434,8 +3450,7 @@ fn a_reset_that_lapses_during_a_hold_does_not_say_that_it_may_go() {
         *q = with_fable(quota(&id, (0.0, 180), (40.0, back * 60)), 100.0, back);
     }
     i.usage = fable_usage(0.1);
-    let lapses = now() + Duration::minutes(3);
-    i.grants[0].expires_at = Some(lapses);
+    i.grants[0].expires_at = Some(now() + Duration::minutes(3));
     let mut second = i.grants[0].clone();
     second.id = "a:second".into();
     i.grants.push(second);
@@ -3444,50 +3459,34 @@ fn a_reset_that_lapses_during_a_hold_does_not_say_that_it_may_go() {
     assert_eq!(plan(&cooling).due_now_grant_ids(), [fable_gid("a")]);
     let (cooling, until) = unavailable(cooling);
     let read = "Waiting: Claude Code (Fable) ran out, but `z` was just reset and waits to be \
-                checked again; this reset goes only if that is done before it lapses, at Mon 21 \
-                Dec 19:44 UTC, and Claude Code (Fable) is still out.";
+                checked again (by Mon 21 Dec 19:56 UTC at the latest); this reset may lapse \
+                before that, at Mon 21 Dec 19:44 UTC.";
     let out = "Not used: the reset service is unavailable until Mon 21 Dec 19:46 UTC, and this \
                reset lapses before that, at Mon 21 Dec 19:44 UTC.";
-    let later = "this reset may lapse before that, at Mon 21 Dec 19:44 UTC.";
-    for (i, until, why, at, second) in [
-        (i, waiting().until, read, Some(lapses), later),
-        (cooling, until, out, None, out),
-    ] {
+    for (i, until, why) in [(i, waiting().until, read), (cooling, until, out)] {
         let p = plan(&i);
-        let a = rec(&p, "a:launch-fable");
-        assert!(a.reason.starts_with(why), "{a:?}");
-        assert_eq!(a.scheduled_at, at);
-        // Only the first of `a`'s goes, and nothing is left to do for this one.
-        let r = rec(&p, "a:second");
-        assert!(r.reason.ends_with(second), "{r:?}");
-        assert_eq!(r.action, RecommendationAction::Wait);
-        assert_eq!(r.scheduled_at, None);
-        // So `b`'s is the one that goes once the hold ends.
+        for id in ["a:launch-fable", "a:second"] {
+            let r = rec(&p, id);
+            assert_eq!(r.reason, why, "{id}");
+            assert_eq!(r.action, RecommendationAction::Wait, "{id}");
+            assert_eq!(r.scheduled_at, None, "{id}");
+        }
+        let mut i = i.clone();
+        i.usage = fable_usage(500.0);
+        let p = plan(&i);
         let b = rec(&p, &fable_gid("b"));
-        assert_eq!(b.scheduled_at, Some(until), "{}", describe(&p));
+        let waits = b
+            .reason
+            .starts_with("Waiting: Claude Code (Fable) ran out, but ");
+        assert!(waits && !b.reason.contains("; "), "{b:?}");
+        let after = until + Duration::seconds(jit::RECHECK_FLOOR_SECS);
+        assert!(b.scheduled_at >= Some(after), "{b:?}");
     }
     // One the plan does not use, as it counts on a suggested one.
     let mut i = needless_only_later(Waits::Suggested);
     i.grants[1].expires_at = Some(now() + Duration::minutes(3));
     let p = plan(&unavailable(i).0);
     assert_eq!(rec(&p, &fable_gid("c")).reason, out);
-}
-
-/// `z`'s reset lapses during the hold, so `a`'s goes in its place once that
-/// ends, and `c`'s after it. As long as `z`'s counted, both were planned for
-/// later in the hour, before that.
-#[test]
-fn a_reset_after_one_that_lapses_is_not_shown_before_the_hold_ends() {
-    let out = |id, back: i64| (id, (0.0, 180), (100.0, back * 60), true);
-    let mut i = pool(&[out("z", 120), out("a", 100), out("c", 90)], 65.0);
-    i.grants[0].expires_at = Some(now() + Duration::minutes(3));
-    let free = minutes_until(&plan(&i), ["a", "c"].map(gid));
-    assert!(free.iter().all(|m| (1..15).contains(m)), "{free:?}");
-    i.redeem_cooldowns.insert(CC, waiting().until);
-    let p = plan(&i);
-    assert_eq!(rec(&p, &gid("z")).scheduled_at, None, "{}", describe(&p));
-    let held = minutes_until(&p, ["a", "c"].map(gid));
-    assert_eq!(held, [15, 17], "{}", describe(&p));
 }
 
 /// `a`'s reset serves both lanes. One waits for `h`, for the other it goes now:
