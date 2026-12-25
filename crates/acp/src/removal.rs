@@ -248,18 +248,24 @@ const OWNERLESS_FOR: Duration = Duration::from_secs(24 * 3600);
 /// storage, and in which nothing has changed for [`OWNERLESS_FOR`] at `now`
 /// (compared with file times, so the real time). In doubt a home is kept.
 ///
-/// Blocks: on the turn of each such home, and on its delete.
+/// Blocks: on the turn of each such home, and on its delete. Once `stopped`
+/// says so, at most the look at one home's files or the delete in progress is
+/// finished: a delete is never cut off.
 ///
-/// Turns are per process. A login that the draining old process starts on such
-/// a home within the milliseconds of its delete here can lose it: accepted, it
-/// is done again.
+/// Turns are per process. During a hot swap, a login that one process starts on
+/// such a home while the other looks at its files or deletes it can lose it.
+/// That is as long as both take for this home, not just a moment, and it goes
+/// both ways: the new process may sweep while the old one drains, and a delete
+/// that the old one began before the handover may still run after it. Accepted:
+/// the login is done again.
 pub fn sweep_ownerless_homes(
     config: &ConfigStore,
     db: &Database,
     data_dir: &Path,
     now: SystemTime,
+    stopped: &dyn Fn() -> bool,
 ) {
-    let Some(owned) = owned_homes(config, db, data_dir) else {
+    let Some(owned) = owned_homes(config, db, data_dir, stopped) else {
         return;
     };
     for provider in SubscriptionProvider::ALL {
@@ -268,8 +274,15 @@ pub fn sweep_ownerless_homes(
             if owned.contains(&name) {
                 continue;
             }
+            // Another's turn can take long.
+            if stopped() {
+                return;
+            }
             let swept = credential_writes(&name, || {
-                sweep_home(config, db, data_dir, provider, &name, now)
+                if stopped() {
+                    return ControlFlow::Break(());
+                }
+                sweep_home(config, db, data_dir, provider, &name, now, stopped)
             });
             if swept.is_break() {
                 return;
@@ -279,10 +292,20 @@ pub fn sweep_ownerless_homes(
 }
 
 /// The directory names of all accounts' homes, in lower case: a home is an
-/// account's under any provider. `None` ends the pass: they cannot be told, or
-/// the homes are another process's by now.
-fn owned_homes(config: &ConfigStore, db: &Database, data_dir: &Path) -> Option<HashSet<String>> {
-    let known = config.refresh().and_then(|changed| {
+/// account's under any provider. `None` ends the pass: it was stopped, they
+/// cannot be told, or the homes are another process's by now.
+fn owned_homes(
+    config: &ConfigStore,
+    db: &Database,
+    data_dir: &Path,
+    stopped: &dyn Fn() -> bool,
+) -> Option<HashSet<String>> {
+    let over = || stopped() || config.handed_over();
+    // First, as a changed config file is taken up below.
+    if over() {
+        return None;
+    }
+    let known = config.refresh().map(|changed| {
         if changed {
             // The config watcher finds nothing new now.
             tracing::info!("config reloaded");
@@ -290,14 +313,22 @@ fn owned_homes(config: &ConfigStore, db: &Database, data_dir: &Path) -> Option<H
         db.list_accounts()
     });
     // Last, as reading storage can wait for the other process of a hot swap.
-    if config.handed_over() {
+    if over() {
         return None;
     }
+    // Each has a warning of its own, so that neither hides the other.
+    let layout = DataLayout::of(data_dir);
     let stored = match known {
-        Ok(stored) => stored,
+        Ok(Ok(stored)) => stored,
+        Ok(Err(e)) => {
+            if first_warning(&layout.db_path()) {
+                tracing::warn!(error = %e, "cannot read the accounts in storage; homes without an account are kept");
+            }
+            return None;
+        }
         Err(e) => {
-            if first_warning(&DataLayout::of(data_dir).homes) {
-                tracing::warn!(error = %e, "cannot tell which accounts there are; homes without one are kept");
+            if first_warning(&layout.homes) {
+                tracing::warn!(error = %e, "cannot load the config; homes without an account are kept");
             }
             return None;
         }
@@ -343,6 +374,7 @@ fn sweep_home(
     provider: SubscriptionProvider,
     name: &str,
     now: SystemTime,
+    stopped: &dyn Fn() -> bool,
 ) -> ControlFlow<()> {
     let homes = DataLayout::of(data_dir).homes;
     let home = account_home(data_dir, provider, name);
@@ -359,7 +391,7 @@ fn sweep_home(
         return ControlFlow::Continue(());
     }
     // After the look at the files, which can take long.
-    let Some(owned) = owned_homes(config, db, data_dir) else {
+    let Some(owned) = owned_homes(config, db, data_dir, stopped) else {
         return ControlFlow::Break(());
     };
     if owned.contains(name) || in_use(data_dir, name) {
@@ -613,6 +645,7 @@ mod tests {
         config: ConfigStore,
         db: Database,
         now: SystemTime,
+        stopped: Box<dyn Fn() -> bool + Sync>,
     }
 
     impl Homes {
@@ -626,6 +659,7 @@ mod tests {
                 config,
                 db: Database::open_in_memory().unwrap(),
                 now: SystemTime::now() + 2 * DAY,
+                stopped: Box::new(|| false),
             }
         }
 
@@ -642,7 +676,8 @@ mod tests {
         }
 
         fn sweep(&self) {
-            sweep_ownerless_homes(&self.config, &self.db, self.dir.path(), self.now);
+            let (dir, stopped) = (self.dir.path(), &*self.stopped);
+            sweep_ownerless_homes(&self.config, &self.db, dir, self.now, stopped);
         }
 
         /// The pass keeps `kept`, but not another home that it also sees.
@@ -895,6 +930,153 @@ mod tests {
 
         let h = Homes::new();
         while_it_waits(&h, || set_time(&h.path(last, "gone"), h.now));
+    }
+
+    /// A config file with the account `unless-1`.
+    struct ConfigFile {
+        _dir: tempfile::TempDir,
+        path: PathBuf,
+    }
+
+    impl ConfigFile {
+        fn new() -> (ConfigFile, Homes) {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("c.toml");
+            let file = ConfigFile { _dir: dir, path };
+            file.write("");
+            let homes = Homes::with(ConfigStore::load(&file.path).unwrap());
+            (file, homes)
+        }
+
+        fn write(&self, more: &str) {
+            let one = "[[accounts]]\nid = \"unless-1\"\nprovider = \"codex\"\n";
+            std::fs::write(&self.path, format!("{one}{more}")).unwrap();
+        }
+
+        /// Adds an account that the live config does not have yet.
+        fn add(&self, id: &str) {
+            self.write(&format!(
+                "[[accounts]]\nid = \"{id}\"\nprovider = \"muse\"\n"
+            ));
+        }
+    }
+
+    fn knows(config: &ConfigStore, id: &str) -> bool {
+        config.current().account(id).is_some()
+    }
+
+    #[test]
+    fn a_sweep_that_is_stopped_already_does_nothing() {
+        let (file, mut h) = ConfigFile::new();
+        file.add("new");
+        h.stopped = Box::new(|| true);
+        h.does_nothing();
+        assert!(!knows(&h.config, "new"), "it read the config");
+        // The next one has a signal of its own.
+        h.stopped = Box::new(|| false);
+        h.sweep();
+        assert!(!h.path(MUSE, "other").exists());
+        assert!(knows(&h.config, "new"));
+    }
+
+    #[test]
+    fn a_stop_after_one_home_keeps_the_others_and_waits_for_no_turn() {
+        let [first, .., last] = SubscriptionProvider::ALL;
+        let mut h = Homes::new();
+        let (before, later) = (h.make(first, "before"), h.make(last, "later"));
+        let gone = before.clone();
+        h.stopped = Box::new(move || !gone.exists());
+        std::thread::scope(|s| {
+            credential_writes("later", || {
+                let (done, wait) = mpsc::channel();
+                let h = &h;
+                s.spawn(move || {
+                    h.sweep();
+                    done.send(())
+                });
+                let ended = wait.recv_timeout(Duration::from_secs(10));
+                ended.expect("it waited for a turn");
+            });
+        });
+        assert!(!before.exists(), "it never swept");
+        assert!(later.join("a/b/token").exists());
+    }
+
+    #[test]
+    fn a_stop_during_the_wait_for_a_turn_keeps_the_home() {
+        let mut h = Homes::new();
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        h.stopped = Box::new(move || *stopped.borrow());
+        while_it_waits(&h, || stop.send(true).unwrap());
+    }
+
+    /// Both come once the second look has taken up the changed config file.
+    #[test]
+    fn a_stop_or_handover_during_the_second_look_keeps_the_home() {
+        let (file, mut h) = ConfigFile::new();
+        let config = h.config.clone();
+        h.stopped = Box::new(move || knows(&config, "new"));
+        while_it_waits(&h, || file.add("new"));
+        assert!(knows(&h.config, "new"), "no second look");
+
+        let (file, mut h) = ConfigFile::new();
+        let config = h.config.clone();
+        h.stopped = Box::new(move || {
+            if knows(&config, "new") {
+                config.set_handed_over(true);
+            }
+            false
+        });
+        while_it_waits(&h, || file.add("new"));
+        assert!(h.config.handed_over(), "no second look");
+    }
+
+    #[test]
+    fn a_process_that_handed_over_takes_up_no_changed_config() {
+        let (file, h) = ConfigFile::new();
+        file.add("new");
+        h.config.set_handed_over(true);
+        h.does_nothing();
+        assert!(!knows(&h.config, "new"));
+    }
+
+    #[test]
+    fn the_second_look_reads_the_config_file_again() {
+        let (file, h) = ConfigFile::new();
+        while_it_waits(&h, || {
+            file.add("gone");
+            assert!(!knows(&h.config, "gone"));
+        });
+    }
+
+    /// The home has the name that such an id is given on disk.
+    #[test]
+    fn a_stored_id_that_is_no_directory_name_protects_its_home() {
+        let h = Homes::new();
+        h.db.upsert_account("a b", MUSE, "", "active").unwrap();
+        let home = h.make(MUSE, "a b");
+        assert!(home.ends_with("a_b"));
+        h.keeps(&home);
+    }
+
+    #[test]
+    fn a_new_sign_in_waits_for_the_turn_of_its_home() {
+        let h = Homes::new();
+        let home = h.make(MUSE, "sign-in");
+        set_time(&home, SystemTime::now() - 2 * DAY);
+        let changed = || std::fs::metadata(&home).unwrap().modified().unwrap();
+        let before = changed();
+        std::thread::scope(|s| {
+            let made = credential_writes("sign-in", || {
+                let made = s.spawn(|| create_new_home(&home, "sign-in"));
+                // Long enough for one that does not wait.
+                std::thread::sleep(Duration::from_millis(250));
+                assert_eq!(changed(), before, "it did not wait");
+                made
+            });
+            made.join().unwrap().unwrap();
+        });
+        assert!(changed() > before);
     }
 
     #[test]

@@ -33,6 +33,7 @@ use pill_router_core::{
     ConfigStore, OAuthCredential, OutboundClient, RouterConfig, SubscriptionProvider,
 };
 use serde_json::{Value, json};
+use std::cell::RefCell;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1675,7 +1676,8 @@ fn leftover(h: &Harness, provider: SubscriptionProvider, id: &str) -> PathBuf {
 
 fn sweep(h: &Harness) {
     let s = &h.services;
-    sweep_ownerless_homes(&s.config, &s.db, s.harness.data_dir(), SystemTime::now());
+    let (dir, now) = (s.harness.data_dir(), SystemTime::now());
+    sweep_ownerless_homes(&s.config, &s.db, dir, now, &|| false);
 }
 
 /// A new account's login in a home that an earlier one left behind.
@@ -1714,6 +1716,84 @@ async fn a_storage_error_keeps_every_home() {
     rename("away", "accounts");
     sweep(&h);
     assert!(!home.exists());
+}
+
+thread_local! {
+    /// What this test's thread logged, while it listens.
+    static LOGGED: RefCell<Option<Vec<u8>>> = const { RefCell::new(None) };
+}
+
+struct ThreadLog;
+
+impl std::io::Write for ThreadLog {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        LOGGED.with_borrow_mut(|l| {
+            if let Some(l) = l {
+                l.extend_from_slice(bytes);
+            }
+        });
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The warnings of a sweep. One subscriber for the whole binary: a scoped one
+/// can miss lines another test's thread logged first.
+fn sweep_warnings(h: &Harness) -> Vec<String> {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(|| ThreadLog)
+            .finish();
+        tracing::subscriber::set_global_default(subscriber).unwrap();
+    });
+    LOGGED.set(Some(Vec::new()));
+    sweep(h);
+    let log = String::from_utf8(LOGGED.take().unwrap()).unwrap();
+    let warnings = log.lines().filter(|l| l.contains("WARN"));
+    warnings.map(str::to_string).collect()
+}
+
+#[tokio::test]
+async fn a_config_error_and_a_storage_error_each_warn_once() {
+    let h = harness().await;
+    let home = leftover(&h, MUSE, "muse-other");
+    let data_dir = h.services.harness.data_dir();
+    let file = data_dir.parent().unwrap().join("pill-router.toml");
+    let good = std::fs::read_to_string(&file).unwrap();
+    let break_config = || std::fs::write(&file, format!("{good}\nsecret-value [")).unwrap();
+    let one = |warnings: Vec<String>, which: &str, other: &str| {
+        let [warning] = &warnings[..] else {
+            panic!("not one warning: {warnings:?}");
+        };
+        assert!(
+            warning.contains(which) && !warning.contains(other),
+            "{warning}"
+        );
+        let inner = data_dir.display().to_string();
+        for private in ["secret-value", common::PROVIDER_SECRET, &inner] {
+            assert!(!warning.contains(private), "{warning}");
+        }
+    };
+
+    break_config();
+    one(sweep_warnings(&h), "cannot load the config", "in storage");
+    assert!(sweep_warnings(&h).is_empty());
+
+    std::fs::write(&file, &good).unwrap();
+    let db = rusqlite::Connection::open(DataLayout::of(data_dir).db_path()).unwrap();
+    db.execute_batch("ALTER TABLE accounts RENAME TO away")
+        .unwrap();
+    one(sweep_warnings(&h), "accounts in storage", "the config");
+    assert!(sweep_warnings(&h).is_empty());
+
+    break_config();
+    assert!(sweep_warnings(&h).is_empty());
+    assert!(home.join("token").exists());
 }
 
 // ------------------------------------------------------- re-sign-ins by OAuth

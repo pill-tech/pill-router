@@ -1645,8 +1645,10 @@ fn spawn_maintenance(
                 let _ = tokio::task::spawn_blocking(move || compact_usage_study(&study, now)).await;
                 // By the real time, as file times are.
                 let (config, db, data_dir) = (config.clone(), db.clone(), data_dir.clone());
+                let stop = stop.clone();
                 let _ = tokio::task::spawn_blocking(move || {
-                    sweep_ownerless_homes(&config, &db, &data_dir, SystemTime::now());
+                    let (now, stopped) = (SystemTime::now(), || *stop.borrow());
+                    sweep_ownerless_homes(&config, &db, &data_dir, now, &stopped);
                 })
                 .await;
             }
@@ -3217,6 +3219,45 @@ mod tests {
             let plan = config.current().account("a").unwrap().plan_tier.clone();
             assert_eq!(plan == "g1-ultra-tier", loads);
         }
+    }
+
+    /// A failed upgrade starts the background work again, with a new signal.
+    #[tokio::test]
+    async fn a_stop_ends_the_sweep_of_homes_until_the_work_starts_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = RouterConfig::parse(&format!(
+            "[server]\ndata_dir = {:?}\n[[accounts]]\nid = \"a\"\nprovider = \"muse\"\n",
+            dir.path().display().to_string()
+        ))
+        .unwrap();
+        let config = ConfigStore::new(cfg, None).unwrap();
+        let services = bootstrap(
+            config.clone(),
+            pill_router_core::system_clock(),
+            Some(MasterKey::generate()),
+        )
+        .unwrap();
+        let home = dir.path().join("homes/muse/gone");
+        std::fs::create_dir_all(&home).unwrap();
+        let two_days_ago = SystemTime::now() - Duration::from_secs(48 * 3600);
+        let file = std::fs::File::open(&home).unwrap();
+        file.set_modified(two_days_ago).unwrap();
+
+        let (_stop, stopped) = watch::channel(true);
+        spawn_maintenance(&services, &config, stopped)
+            .await
+            .unwrap();
+        assert!(home.exists());
+
+        let (stop, running) = watch::channel(false);
+        let task = spawn_maintenance(&services, &config, running);
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        while home.exists() {
+            assert!(std::time::Instant::now() < deadline, "it never swept");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        stop.send(true).unwrap();
+        task.await.unwrap();
     }
 
     /// A client that disconnects while its request refreshes the account's
