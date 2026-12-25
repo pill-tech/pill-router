@@ -5,6 +5,7 @@
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use futures::FutureExt;
 use parking_lot::Mutex;
 use pill_router_core::ClientFamily;
 use pill_router_core::OutboundClient;
@@ -22,6 +23,7 @@ use pill_router_core::{
     Vault,
 };
 use serde::{Deserialize, Serialize};
+use std::panic::AssertUnwindSafe;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -48,6 +50,10 @@ pub const DEFAULT_POLL_TIMEOUT: Duration = pill_router_core::grants::GRANT_CHECK
 pub const ANTIGRAVITY_POLL_TIMEOUT: Duration = Duration::from_secs(120);
 use crate::error::{AccountWork, AcpError, AcpResult};
 use crate::removal::{configured, unless_removed};
+
+/// What an account shows when its poll panicked. Fixed: the panic's own text
+/// can quote a provider's reply, so it is dropped.
+const POLL_PANICKED: &str = "quota poll ended unexpectedly";
 
 /// Called after every polling pass.
 #[async_trait]
@@ -1188,7 +1194,9 @@ impl PollerLoop {
     }
 
     /// Poll one account with the per-account budget. An Antigravity account
-    /// first waits for a probe slot; its budget starts once it holds one.
+    /// first waits for a probe slot; its budget starts once it holds one. A
+    /// poll that panics fails like one that times out: the other accounts of
+    /// the pass are polled all the same.
     async fn check_account_bounded(&self, account: &AccountConfig) -> AccountHealth {
         let timeout = self.timeout_for(account.provider);
         let _slot = if account.enabled {
@@ -1196,40 +1204,43 @@ impl PollerLoop {
         } else {
             None
         };
-        match tokio::time::timeout(timeout, self.check_account(account)).await {
-            Ok(h) => h,
-            Err(_) => {
-                let msg = format!("quota poll timed out after {}s", timeout.as_secs());
-                let recorded = record_unless_removed(&self.config, account, |account| {
-                    let _ = self.db.record_error(&ErrorEvent {
-                        ts: Utc::now(),
-                        provenance: ErrorProvenance::Upstream,
-                        model: None,
-                        target: Some(account_key(&account.id)),
-                        status: None,
-                        kind: "quota_poll".into(),
-                        message: msg.clone(),
-                        client: Some(ClientFamily::Unknown),
-                        session_source: None,
-                    });
-                    let _ = self.db.set_account_status(&account.id, "error", Some(&msg));
-                });
-                AccountHealth {
-                    account_id: account.id.clone(),
-                    provider: account.provider,
-                    status: "error".into(),
-                    needs_signin: false,
-                    validation_required: false,
-                    buckets: Vec::new(),
-                    grants: 0,
-                    plan_tier: None,
-                    error: Some(match recorded {
-                        Some(()) => msg,
-                        None => removed_during_poll(&account.id),
-                    }),
-                    checked_at: self.pool.now(),
-                }
-            }
+        let poll = AssertUnwindSafe(self.check_account(account)).catch_unwind();
+        let (msg, provenance) = match tokio::time::timeout(timeout, poll).await {
+            Ok(Ok(h)) => return h,
+            Ok(Err(_)) => (POLL_PANICKED.to_string(), ErrorProvenance::Local),
+            Err(_) => (
+                format!("quota poll timed out after {}s", timeout.as_secs()),
+                ErrorProvenance::Upstream,
+            ),
+        };
+        let recorded = record_unless_removed(&self.config, account, |account| {
+            let _ = self.db.record_error(&ErrorEvent {
+                ts: Utc::now(),
+                provenance,
+                model: None,
+                target: Some(account_key(&account.id)),
+                status: None,
+                kind: "quota_poll".into(),
+                message: msg.clone(),
+                client: Some(ClientFamily::Unknown),
+                session_source: None,
+            });
+            let _ = self.db.set_account_status(&account.id, "error", Some(&msg));
+        });
+        AccountHealth {
+            account_id: account.id.clone(),
+            provider: account.provider,
+            status: "error".into(),
+            needs_signin: false,
+            validation_required: false,
+            buckets: Vec::new(),
+            grants: 0,
+            plan_tier: None,
+            error: Some(match recorded {
+                Some(()) => msg,
+                None => removed_during_poll(&account.id),
+            }),
+            checked_at: self.pool.now(),
         }
     }
 
@@ -1286,12 +1297,18 @@ impl PollerLoop {
     }
 
     /// Run until `shutdown` flips to `true`, polling every `pollers.interval_secs`.
+    /// A pass that panics (the post-poll hook, for one) is over, and the next
+    /// one comes at its usual time.
     pub fn spawn(self: Arc<Self>, mut shutdown: watch::Receiver<bool>) -> JoinHandle<()> {
         tokio::spawn(async move {
             loop {
                 let cfg = self.config.current();
                 if cfg.pollers.enabled {
-                    self.poll_now(None).await;
+                    let pass = AssertUnwindSafe(self.poll_now(None)).catch_unwind();
+                    if pass.await.is_err() {
+                        // Without the panic's own text, as in POLL_PANICKED.
+                        tracing::error!("a quota polling pass ended unexpectedly");
+                    }
                 }
                 let wait = Duration::from_secs(cfg.pollers.interval_secs.max(10));
                 tokio::select! {
