@@ -22,7 +22,7 @@ use common::*;
 use futures::StreamExt;
 use parking_lot::Mutex;
 use pill_router_core::routing::LockKind;
-use pill_router_core::usage::{ErrorEvent, ErrorProvenance};
+use pill_router_core::usage::{ErrorEvent, ErrorProvenance, UsageRecord};
 use pill_router_core::{AccountConfig, ManualClock};
 use pill_router_proxy::{
     CanonicalRequest, CanonicalStream, ExecContext, ExecError, StreamEvent, SubscriptionBackend,
@@ -877,6 +877,173 @@ async fn a_switched_off_target_that_cannot_take_the_pdf_changes_nothing() {
         }
     }
     assert_eq!(rec.count(), 0);
+}
+
+/// [`env`] with no harness: the API providers `apis` are the whole route.
+fn api_only(apis: &[(&str, &str, &str, &str)]) -> Env {
+    let e = env(PDF_ROUTE, apis, "");
+    e.h.state
+        .config
+        .update(|c| {
+            c.accounts.clear();
+            c.models[0].tiers.remove(0);
+            Ok(())
+        })
+        .unwrap();
+    e
+}
+
+/// The every-target-failed 503 with its one row of that kind: its message
+/// for the client, and its `Retry-After` in seconds.
+fn assert_all_targets_failed(
+    e: &Env,
+    (st, hd, b): (StatusCode, HeaderMap, Bytes),
+    message: &str,
+    hint: Option<u64>,
+) {
+    let body = body_json(&b);
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["error"]["type"], "overloaded_error", "{body}");
+    assert!(body["error"].get("code").is_none(), "{body}");
+    assert_eq!(body["error"]["message"], message, "{body}");
+    assert_eq!(hd["x-pill-router-error"], "all_targets_failed", "{hd:?}");
+    assert!(hd.get("x-should-retry").is_none(), "{hd:?}");
+    assert_eq!(hint_secs(&hd), hint, "{hd:?}");
+    let rows = errors(&e.h);
+    let last = rows.last().expect("a row");
+    assert_eq!(last.kind, "all_targets_failed", "{rows:?}");
+    assert_eq!(last.status, Some(503), "{rows:?}");
+    assert_eq!(last.target, None, "{rows:?}");
+    let local: Vec<_> = rows
+        .iter()
+        .filter(|r| r.kind.contains("input_modality"))
+        .collect();
+    assert!(local.is_empty(), "{local:?}");
+}
+
+const DAILY_CAP_MESSAGE: &str =
+    "every target failed; last error: provider `[redacted]` skipped: DAILY_SPEND_CAP";
+
+/// The whole planned chain is providers a $0 cap pauses, none locked: no
+/// candidate is skipped for its media, the pool refuses each for good, and
+/// the PDF gets the same 400 as when the plan passes them over. Plain text
+/// on that route keeps the every-target-failed 503.
+#[tokio::test]
+async fn a_pdf_on_a_route_of_only_cap_paused_providers_is_the_switched_off_400() {
+    let (url, rec) = anthropic_mock(false).await;
+    let daily = ("daily", "anthropic_messages", url.as_str(), SWITCHED_OFF[1]);
+    let monthly = (
+        "monthly",
+        "anthropic_messages",
+        url.as_str(),
+        SWITCHED_OFF[2],
+    );
+    let disabled = ("off", "anthropic_messages", url.as_str(), SWITCHED_OFF[0]);
+    for apis in [
+        &[daily][..],
+        &[monthly][..],
+        &[daily, monthly][..],
+        &[disabled, daily][..],
+    ] {
+        for (path, sent) in pdf_requests() {
+            let e = api_only(apis);
+            let (st, hd, b) = e.h.post(path, sent).await;
+            assert_switched_off(&e, st, &hd, &body_json(&b));
+            assert_no_side_effects(&e);
+        }
+    }
+    let e = api_only(&[daily]);
+    let got = e.h.post("/v1/messages", text_message()).await;
+    assert_all_targets_failed(&e, got, DAILY_CAP_MESSAGE, None);
+    assert_eq!(errors(&e.h).len(), 1);
+    assert_eq!(rec.count(), 0);
+}
+
+/// An unlocked provider a $0 cap pauses beside a locked one that can take
+/// the PDF: that one comes back by waiting, so the every-target-failed 503
+/// with its time stands.
+#[tokio::test]
+async fn a_cap_paused_provider_beside_a_locked_capable_one_keeps_the_503() {
+    let (url, rec) = anthropic_mock(false).await;
+    let e = api_only(&[
+        ("paused", "anthropic_messages", &url, "daily_cap_usd = 0.0"),
+        ("on", "anthropic_messages", &url, ""),
+    ]);
+    lock(&e, "api:on", 30);
+    let got = e.h.post("/v1/messages", pdf_message()).await;
+    assert_all_targets_failed(&e, got, DAILY_CAP_MESSAGE, Some(30));
+    assert_eq!(errors(&e.h).len(), 1);
+    assert_eq!(rec.count(), 0);
+}
+
+/// A cap above $0 that spend has reached is only out until it rolls over,
+/// here in 10 s: the 503 with that time, never a 400.
+#[tokio::test]
+async fn a_pdf_on_a_provider_at_its_nonzero_cap_keeps_the_503() {
+    let (url, rec) = anthropic_mock(false).await;
+    let e = api_only(&[("anth", "anthropic_messages", &url, "daily_cap_usd = 5.0")]);
+    let midnight = (Utc::now().date_naive() + Duration::days(1))
+        .and_hms_opt(0, 0, 0)
+        .unwrap()
+        .and_utc();
+    e.clock.set(midnight - Duration::seconds(10));
+    e.h.state
+        .ledger
+        .record(&UsageRecord {
+            ts: e.h.router.now(),
+            model: MODEL.into(),
+            target: "api:anth".into(),
+            requests: 1,
+            actual_api_usd: 5.0,
+            ..Default::default()
+        })
+        .unwrap();
+    let got = e.h.post("/v1/messages", pdf_message()).await;
+    assert_all_targets_failed(&e, got, DAILY_CAP_MESSAGE, Some(10));
+    assert_eq!(errors(&e.h).len(), 1);
+    assert_eq!(rec.count(), 0);
+}
+
+/// A provider with no stored key is not switched off: it is tried without
+/// one (a custom header may sign it in), and refused by its upstream the
+/// PDF gets the 503 plain text gets, never a 400. So too beside a provider
+/// a $0 cap pauses.
+#[tokio::test]
+async fn a_pdf_on_a_provider_with_no_keys_keeps_the_503() {
+    let app = Router::new().fallback(post(|| async {
+        json_resp(
+            401,
+            json!({"type": "error", "error": {"type": "authentication_error",
+                "message": "x-api-key header is required"}}),
+        )
+    }));
+    let url = spawn(app).await;
+    let keyless = ("keyless", "anthropic_messages", url.as_str(), "");
+    let paused = (
+        "paused",
+        "anthropic_messages",
+        url.as_str(),
+        "daily_cap_usd = 0.0",
+    );
+    for apis in [&[keyless][..], &[paused, keyless][..]] {
+        let mut answers = Vec::new();
+        for sent in [text_message(), pdf_message()] {
+            let e = api_only(apis);
+            let (st, hd, b) = e.h.post("/v1/messages", sent).await;
+            let body = body_json(&b);
+            assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+            assert_eq!(hd["x-pill-router-error"], "all_targets_failed", "{hd:?}");
+            assert!(hd.get("x-should-retry").is_none(), "{hd:?}");
+            assert_eq!(hint_secs(&hd), None, "{hd:?}");
+            let rows: Vec<_> = errors(&e.h)
+                .into_iter()
+                .map(|r| (r.kind, r.target, r.message))
+                .collect();
+            assert_eq!(rows.len(), 2, "the refusal and the 503: {rows:?}");
+            answers.push((body, rows));
+        }
+        assert_eq!(answers[0], answers[1]);
+    }
 }
 
 #[tokio::test]

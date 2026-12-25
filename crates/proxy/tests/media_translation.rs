@@ -2456,29 +2456,28 @@ async fn a_replayed_router_image_waits_past_reasoning_between_tool_outputs() {
     }
 }
 
-/// A reasoning-only replay on a route whose one provider is disabled: the
-/// reasoning item is not what stops it (Anthropic takes it), so the
-/// answer is the one a text-only request gets, never the media 400. Fails
-/// without the guard in `media_unservable`.
+/// A reasoning-only replay on a route whose one provider is switched off
+/// (disabled, or paused by a $0 cap): the reasoning item is not what stops
+/// it (Anthropic takes it), so the answer is the one a text-only request
+/// gets, never a media 400. Fails without the guard in `media_gap`.
 #[tokio::test]
 async fn reasoning_only_on_a_disabled_route_answers_as_text() {
     let (anth_url, anth) = mock(anthropic_reply(), 0).await;
-    let h = api_route(&[("anth", "anthropic_messages", &anth_url, "enabled = false")]);
-    let plain = json!({"model": MODEL, "input": responses_input(false)});
-    let (plain_st, _, plain_b) = h.post("/v1/responses", plain).await;
-    let sent = json!({"model": MODEL, "input": input_with_item(&router_reasoning(), false)});
-    let (st, _, b) = h.post("/v1/responses", sent).await;
-    let (plain_body, body) = (body_json(&plain_b), body_json(&b));
-    assert_ne!(
-        body["error"]["code"], "unsupported_input_modality",
-        "{body}"
-    );
-    assert_eq!(st, plain_st, "{body} vs {plain_body}");
-    assert_eq!(body["error"], plain_body["error"], "{body} vs {plain_body}");
-    let rows = errors(&h);
-    assert_eq!(rows.len(), 2, "{rows:?}");
-    assert_eq!(rows[0].kind, rows[1].kind, "{rows:?}");
-    assert_eq!(rows[0].message, rows[1].message, "{rows:?}");
+    for off in ["enabled = false", "daily_cap_usd = 0.0"] {
+        let h = api_route(&[("anth", "anthropic_messages", &anth_url, off)]);
+        let plain = json!({"model": MODEL, "input": responses_input(false)});
+        let (plain_st, _, plain_b) = h.post("/v1/responses", plain).await;
+        let sent = json!({"model": MODEL, "input": input_with_item(&router_reasoning(), false)});
+        let (st, _, b) = h.post("/v1/responses", sent).await;
+        let (plain_body, body) = (body_json(&plain_b), body_json(&b));
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{off}: {body}");
+        assert_eq!(st, plain_st, "{off}: {body} vs {plain_body}");
+        assert_eq!(body["error"], plain_body["error"], "{off}");
+        let rows = errors(&h);
+        assert_eq!(rows.len(), 2, "{off}: {rows:?}");
+        assert_eq!(rows[0].kind, rows[1].kind, "{off}: {rows:?}");
+        assert_eq!(rows[0].message, rows[1].message, "{off}: {rows:?}");
+    }
     assert_eq!(anth.count(), 0);
 }
 

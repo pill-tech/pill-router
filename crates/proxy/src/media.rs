@@ -531,27 +531,26 @@ pub(crate) fn modality_disabled_response(
 
 /// What of `media` none of `keys` can take now, for the text of both media
 /// 400s (a switched-off target stays in `keys`): the kinds no target takes;
-/// when each kind is taken somewhere but no single target takes them all,
-/// the kinds some target lacks (each is really missing where it is asked). When some target takes every kind, the request's
-/// structure is what no target can take: its file references, else its
-/// nested or opaque parts (passthrough only; an image in system content,
-/// [`MediaShape::system_images`], too), named by kind, else its
-/// stored prompt or conversation state (whose keeper is out of service). A
-/// stored prompt or conversation state no target keeps
-/// ([`responses_only_ok`]; reasoning pinned by `id`, a Responses item by
-/// `id`, an Anthropic `redacted_thinking` or chat signed reasoning, counts
-/// as conversation state when some target refuses it,
-/// [`reasoning_ids_refused`]) is named before any kind, and so are they
-/// with no media kind at all. Content with no canonical form
+/// when each kind is taken somewhere but no single target takes them all, the
+/// kinds some target lacks (each is really missing where it is asked). When
+/// some target takes every kind, the request's structure is what no target
+/// can take: its file references, else its nested or opaque parts
+/// (passthrough only; an image in system content,
+/// [`MediaShape::system_images`], too), named by kind, else its stored prompt
+/// or conversation state (whose keeper is out of service). A stored prompt or
+/// conversation state no target keeps ([`responses_only_ok`]; reasoning
+/// pinned by `id`, a Responses item by `id`, an Anthropic `redacted_thinking`
+/// or chat signed reasoning, counts as conversation state when some target
+/// refuses it, [`reasoning_ids_refused`]) is named before any kind, and so
+/// are they with no media kind at all. Content with no canonical form
 /// ([`MediaShape::wire_items`]) is named where an opaque part is, by the
-/// client's wire ([`wire_items_noun`]), and so are tool definitions with
-/// none ([`MediaShape::wire_tools`]) when no target that takes every kind
-/// is on the client's wire ([`same_wire`]), both together as one noun.
-/// Tool definitions with none are also named when their taker on the
-/// client's wire is out of service (disabled, paused by a $0 cap, refusing
-/// the model) where the kinds would otherwise be named, and when the
-/// request has no media kind and no target takes every kind: never an
-/// empty kind list.
+/// client's wire ([`wire_items_noun`]), and so are tool definitions with none
+/// ([`MediaShape::wire_tools`]) when no target that takes every kind is on
+/// the client's wire ([`same_wire`]), both together as one noun. Tool
+/// definitions with none are also named when their taker on the client's wire
+/// is out of service (disabled, paused by a $0 cap, refusing the model) where
+/// the kinds would otherwise be named, and when the request has no media kind
+/// and no target takes every kind: never an empty kind list.
 pub(crate) fn uncarried(
     cfg: &RouterConfig,
     caps: Option<&PromptCapsBoard>,
