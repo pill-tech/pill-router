@@ -1,15 +1,29 @@
 //! Small shared helpers: lenient time parsing and private file/dir creation.
 
 use chrono::{DateTime, Duration, TimeZone, Utc};
-use pill_router_core::times::{MAX_SECS_FROM_NOW, plausible_time, time_from};
+use pill_router_core::times::{
+    MAX_SECS_FROM_NOW, nearest_plausible_time, plausible_time, time_from,
+};
 use serde_json::Value;
 use std::path::Path;
 
 /// Parse a timestamp from RFC 3339 text, unix seconds or unix milliseconds.
 /// `None` outside the years 1970 to 9999.
 pub fn parse_time(v: &Value) -> Option<DateTime<Utc>> {
+    read_time(v).and_then(plausible_time)
+}
+
+/// [`parse_time`] for a date that keeps something closed: one outside the
+/// years 1970 to 9999 is moved to the nearer end of them, not dropped.
+pub fn parse_time_to_limit(v: &Value) -> Option<DateTime<Utc>> {
+    read_time(v).map(nearest_plausible_time)
+}
+
+/// The time `v` names, however far off. A number past chrono's range is the
+/// last time it has.
+pub(crate) fn read_time(v: &Value) -> Option<DateTime<Utc>> {
     match v {
-        Value::String(s) => parse_time_str(s),
+        Value::String(s) => read_time_str(s),
         Value::Number(n) => {
             let f = n.as_f64()?;
             unix_to_time(f)
@@ -18,10 +32,10 @@ pub fn parse_time(v: &Value) -> Option<DateTime<Utc>> {
     }
 }
 
-pub fn parse_time_str(s: &str) -> Option<DateTime<Utc>> {
+fn read_time_str(s: &str) -> Option<DateTime<Utc>> {
     let s = s.trim();
     if let Ok(d) = DateTime::parse_from_rfc3339(s) {
-        return plausible_time(d.with_timezone(&Utc));
+        return Some(d.with_timezone(&Utc));
     }
     if let Ok(f) = s.parse::<f64>() {
         return unix_to_time(f);
@@ -35,9 +49,8 @@ fn unix_to_time(f: f64) -> Option<DateTime<Utc>> {
     }
     // Values beyond year ~2286 in seconds are milliseconds.
     let secs = if f > 10_000_000_000.0 { f / 1000.0 } else { f };
-    Utc.timestamp_opt(secs as i64, 0)
-        .single()
-        .and_then(plausible_time)
+    let t = Utc.timestamp_opt(secs as i64, 0).single();
+    Some(t.unwrap_or(DateTime::<Utc>::MAX_UTC))
 }
 
 /// The time `secs` seconds after `now`. `None` when `secs` is not a finite
@@ -159,19 +172,39 @@ mod tests {
             (json!("9999-12-31T23:59:59Z"), last),
         ] {
             assert_eq!(parse_time(&v), Some(at), "{v}");
+            assert_eq!(parse_time_to_limit(&v), Some(at), "{v}");
         }
+        for (v, limit) in [
+            (json!(253_402_300_800_000u64), last),
+            (json!("253402300800000"), last),
+            (json!(1.8e15), last),
+            // Past chrono's range.
+            (json!(1e30), last),
+            (json!("1e30"), last),
+            (json!(f64::MAX), last),
+            (json!("9999-12-31T23:59:59-00:01"), last),
+            (json!("1969-12-31T23:59:59Z"), first),
+            (json!("1970-01-01T00:00:00+00:01"), first),
+            (json!("0001-01-01T00:00:00Z"), first),
+        ] {
+            assert_eq!(parse_time(&v), None, "{v}");
+            assert_eq!(parse_time_to_limit(&v), Some(limit), "{v}");
+        }
+        // No date at all.
         for v in [
             json!(0),
             json!(-1),
-            json!(253_402_300_800_000u64),
-            json!("253402300800000"),
-            json!(1.8e15),
-            json!("1969-12-31T23:59:59Z"),
-            json!("1970-01-01T00:00:00+00:01"),
-            json!("0001-01-01T00:00:00Z"),
-            json!("9999-12-31T23:59:59-00:01"),
+            json!(-1e30),
+            json!("-1"),
+            json!("1e400"),
+            json!("NaN"),
+            json!("soon"),
+            json!(""),
+            json!(null),
+            json!(true),
         ] {
             assert_eq!(parse_time(&v), None, "{v}");
+            assert_eq!(parse_time_to_limit(&v), None, "{v}");
         }
     }
 

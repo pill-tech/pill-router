@@ -58,6 +58,59 @@ fn save_grant(h: &Harness) {
     h.services.db.save_grants("cc-1", &[grant]).unwrap();
 }
 
+/// A date alone keeps a reset closed, now and in every later hour of the plan:
+/// the plan asks `usable_now` only for the first.
+#[tokio::test]
+async fn a_reset_closed_by_an_absurd_date_is_in_no_plan() {
+    let h = harness().await;
+    set_cc_quota(&h, 0.0, 100.0);
+    seed_demand(&h);
+    // How many resets are sent now, and the hours the plan uses one in.
+    let plan = |reset: Value, account_cooldown: Value| {
+        let mut entry = json!({"id": "g", "clears": ["five_hour", "seven_day"]});
+        let fields = reset.as_object().unwrap().clone();
+        entry.as_object_mut().unwrap().extend(fields);
+        let v = json!({"cedar_ember": {"cooldown_until": account_cooldown, "grants": [entry]}});
+        let grants = pill_router_acp::pollers::parse_anthropic_usage("cc-1", &v).grants;
+        assert_eq!(grants.len(), 1, "{v}");
+        h.services.db.save_grants("cc-1", &grants).unwrap();
+        let input = h.services.control.planner_input(None).unwrap();
+        assert_eq!(input.grants, grants, "{v}");
+        let run = pill_router_planner::plan_run(&input);
+        let hours: Vec<usize> = run.redemptions.iter().map(|r| r.hour).collect();
+        (run.plan.due_now.len(), hours)
+    };
+    // Without such a date it goes now, or once the provider allows it.
+    assert_eq!(plan(json!({}), json!(null)), (1, vec![0]));
+    let (due, hours) = plan(json!({"usable_now": false}), json!(null));
+    assert!(
+        due == 0 && hours.first().is_some_and(|h| *h > 0),
+        "{hours:?}"
+    );
+
+    let mut closed = Vec::new();
+    for far in [
+        json!("9999-12-31T23:59:59-00:01"),
+        json!(1.8e15),
+        json!(1e30),
+    ] {
+        closed.push((json!({"starts_at": far}), json!(null)));
+        closed.push((json!({"cooldown_until": far}), json!(null)));
+        closed.push((json!({}), far));
+    }
+    for past in ["0001-01-01T00:00:00Z", "1969-12-31T23:59:59Z"] {
+        closed.push((json!({"expires_at": past}), json!(null)));
+    }
+    for (reset, account_cooldown) in closed {
+        for usable_now in [json!(null), json!(false)] {
+            let mut reset = reset.clone();
+            reset["usable_now"] = usable_now;
+            let planned = plan(reset.clone(), account_cooldown.clone());
+            assert_eq!(planned, (0, vec![]), "{reset} {account_cooldown}");
+        }
+    }
+}
+
 async fn tool(h: &Harness, name: &str, args: Value) -> (bool, Value, String) {
     let r = mcp(
         &h.app,

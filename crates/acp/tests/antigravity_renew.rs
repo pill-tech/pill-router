@@ -253,6 +253,38 @@ async fn expired_token_is_renewed_with_the_issuing_client_before_spawning() {
     assert_eq!(status(&e), "active");
 }
 
+/// Go's `0001-01-01T00:00:00Z`, "no date", in a token file is an expired token.
+#[tokio::test]
+async fn a_zero_date_in_the_token_file_is_an_expired_token() {
+    let zero = "0001-01-01T00:00:00Z".parse().unwrap();
+    // The vault's copy, with a real expiry, wins over a later file.
+    let (base, mock) = token_mock().await;
+    let e = ag_env(&base);
+    store(&e, "vault-at", "rt-vault", expiring_in(3600));
+    write_token_file(&e, &base, "file-at", "rt-file", zero);
+    std::fs::File::options()
+        .write(true)
+        .open(home(&e).join(ANTIGRAVITY_TOKEN_FILE))
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() + Duration::from_secs(2))
+        .unwrap();
+    e.harness.child(&account(&e)).await.unwrap();
+    assert!(mock.posts.lock().is_empty());
+    assert_eq!(auth_token(&e), "vault-at");
+    assert_eq!(vault(&e).refresh_token.unwrap().expose(), "rt-vault");
+    assert_eq!(token_file(&e)["token"], "vault-at");
+
+    // The only copy: renewed before the harness starts.
+    let (base, mock) = token_mock().await;
+    let e = ag_env(&base);
+    write_token_file(&e, &base, "file-at", "rt-file", zero);
+    e.harness.child(&account(&e)).await.unwrap();
+    let posts = mock.posts.lock().clone();
+    assert_eq!(posts.len(), 1, "{posts:?}");
+    assert_refresh_form(&posts[0].1, "rt-file", "issuer-id", "issuer-secret");
+    assert_eq!(auth_token(&e), "fresh-at");
+}
+
 #[tokio::test]
 async fn token_close_to_expiry_without_a_token_file_uses_the_configured_client() {
     let (base, mock) = token_mock().await;

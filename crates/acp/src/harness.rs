@@ -273,13 +273,16 @@ fn jwt_exp(token: &str) -> Option<chrono::DateTime<chrono::Utc>> {
 }
 
 /// Google authorized-user `expiry` (RFC 3339, or naive UTC without an offset).
+/// `None` past the year 9999. Before 1970 it is the start of 1970: Go writes
+/// `0001-01-01T00:00:00Z` for no date, and that token is due for a renewal.
 fn parse_expiry(v: &Value) -> Option<chrono::DateTime<chrono::Utc>> {
-    crate::util::parse_time(v).or_else(|| {
+    let t = crate::util::read_time(v).or_else(|| {
         let t = v.as_str()?.trim().trim_end_matches('Z');
         chrono::NaiveDateTime::parse_from_str(t, "%Y-%m-%dT%H:%M:%S%.f")
             .ok()
-            .and_then(|n| pill_router_core::times::plausible_time(n.and_utc()))
-    })
+            .map(|n| n.and_utc())
+    })?;
+    pill_router_core::times::plausible_time(t.max(chrono::DateTime::UNIX_EPOCH))
 }
 
 /// A JSON array of strings (`None` when absent, not an array or empty).
@@ -3079,22 +3082,38 @@ mod tests {
     }
 
     #[test]
-    fn a_token_file_expiry_outside_1970_to_9999_is_no_expiry() {
+    fn a_token_file_expiry_before_1970_is_past_and_after_9999_none() {
         let d = tempfile::tempdir().unwrap();
         let p = credential_path(SubscriptionProvider::Antigravity, d.path());
         create_private_dir(p.parent().unwrap()).unwrap();
+        let start = Some("1970-01-01T00:00:00+00:00");
         for (expiry, read) in [
-            ("9999-12-31T23:59:59", true),
-            ("1970-01-01T00:00:00", true),
-            ("1969-12-31T23:59:59", false),
-            ("+59026-01-01T00:00:00Z", false),
-            ("+59026-01-01T00:00:00", false),
+            (
+                json!("9999-12-31T23:59:59"),
+                Some("9999-12-31T23:59:59+00:00"),
+            ),
+            (json!("1970-01-01T00:00:00"), start),
+            (json!("1969-12-31T23:59:59"), start),
+            (json!("1969-12-31T23:59:59Z"), start),
+            // Go's "no date".
+            (json!("0001-01-01T00:00:00Z"), start),
+            (json!("0001-01-01T00:00:00"), start),
+            (json!("-0001-01-01T00:00:00Z"), start),
+            (json!("+59026-01-01T00:00:00Z"), None),
+            (json!("+59026-01-01T00:00:00"), None),
+            (json!("9999-12-31T23:59:59-00:01"), None),
+            (json!(1.8e15), None),
+            (json!(1e30), None),
+            (json!(0), None),
+            (json!(-1), None),
+            (json!("soon"), None),
         ] {
             let v = json!({"token": "at", "refresh_token": "rt", "expiry": expiry});
             std::fs::write(&p, v.to_string()).unwrap();
             let (c, _) = read_home_credential(SubscriptionProvider::Antigravity, d.path()).unwrap();
             assert_eq!(c.access_token.expose(), "at", "{expiry}");
-            assert_eq!(c.expires_at.is_some(), read, "{expiry}");
+            let at = c.expires_at.map(|t| t.to_rfc3339());
+            assert_eq!(at.as_deref(), read, "{expiry}");
         }
     }
 

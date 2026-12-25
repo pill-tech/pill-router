@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 
 use pill_router_core::SubscriptionProvider;
 use pill_router_core::events::{ActivityEventKind, ActivityQuery};
+use pill_router_core::times::plausible_time;
 
 use super::{ControlError, ControlPlane, opt_arg};
 
@@ -82,15 +83,17 @@ impl ControlPlane {
         };
         let since = match text_arg(&args, "since")? {
             None => None,
-            Some(s) => Some(
-                DateTime::parse_from_rfc3339(&s)
-                    .map(|d| d.with_timezone(&Utc))
-                    .map_err(|_| {
-                        ControlError::Invalid(
-                            "`since` must be a timestamp like 2026-12-01T00:00:00Z".into(),
-                        )
-                    })?,
-            ),
+            Some(s) => {
+                let t = DateTime::parse_from_rfc3339(&s).map_err(|_| {
+                    ControlError::Invalid(
+                        "`since` must be a timestamp like 2026-12-01T00:00:00Z".into(),
+                    )
+                })?;
+                // Compared as text: `+10000-...` sorts before every event.
+                let t = plausible_time(t.with_timezone(&Utc))
+                    .ok_or_else(|| ControlError::Invalid("`since` is out of range".into()))?;
+                Some(t)
+            }
         };
         let before_id = int_arg(&args, "before_id")?;
         if before_id.is_some_and(|b| b < 1) {

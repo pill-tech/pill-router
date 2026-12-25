@@ -410,6 +410,10 @@ async fn events_reject_bad_filters_with_400() {
         "kind=nope",
         "since=yesterday",
         "since=2026-12-01",
+        // Outside the years 1970 to 9999.
+        "since=10000-01-01T00:00:00Z",
+        "since=9999-12-31T23:59:59-00:01",
+        "since=1969-12-31T23:59:59Z",
         "limit=abc",
         "before_id=x",
         "before_id=0",
@@ -423,11 +427,17 @@ async fn events_reject_bad_filters_with_400() {
     for args in [
         json!({"kind": "nope"}),
         json!({"since": "yesterday"}),
+        json!({"since": "9999-12-31T23:59:59-00:01"}),
         json!({"limit": "abc"}),
         json!({"provider": "foo"}),
     ] {
         let (err, _, t) = tool(&h, "events_recent", args.clone()).await;
         assert!(err, "{args}: {t}");
+    }
+    for (since, n) in [("1970-01-01T00:00:00Z", 5), ("9999-12-31T23:59:59Z", 0)] {
+        let r = send(&h.app, get(&format!("/api/events?since={since}"), &[])).await;
+        assert_eq!(r.status, 200, "{since}: {}", r.text);
+        assert_eq!(r.body["events"].as_array().unwrap().len(), n, "{since}");
     }
     // A provider in another casing reads as its canonical name.
     let canonical = send(&h.app, get("/api/events?provider=antigravity", &[])).await;
