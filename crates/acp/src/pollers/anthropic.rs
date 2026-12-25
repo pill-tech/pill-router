@@ -28,6 +28,7 @@ use pill_router_core::quota::{
 };
 use pill_router_core::{ConfigStore, OAuthCredential, SubscriptionProvider};
 use serde_json::Value;
+use std::collections::BTreeMap;
 
 use super::{
     ANTHROPIC_OAUTH_BETA, GrantsRead, PollError, PollResult, QuotaPoller, anthropic_user_agent,
@@ -106,24 +107,40 @@ pub(super) fn names_grant(g: &Value) -> bool {
     }
 }
 
+/// The router's id for the grant that the list entry `g` is about. `None` when
+/// it does not say which: it could not be redeemed, as that takes the
+/// provider's own id.
+fn grant_id(account_id: &str, g: &Value) -> Option<String> {
+    let raw = first(g, &GRANT_ID_FIELDS).filter(|_| names_grant(g))?;
+    Some(match raw.as_str() {
+        Some(raw) => scoped_grant_id(account_id, raw),
+        None => scoped_grant_id(account_id, &raw.to_string()),
+    })
+}
+
+/// How many resets the list entry `g` says are left. `None` when it names no
+/// count, or one that is no number.
+fn count_left(g: &Value) -> Option<u32> {
+    num(first(g, &["resets_left", "remaining", "count", "quantity"]))
+        .filter(|n| !n.is_nan())
+        .map(|n| n.max(0.0) as u32)
+}
+
+/// [`PollResult::listed_counts`] of the list `items`.
+pub(super) fn listed_counts(account_id: &str, items: &[Value]) -> BTreeMap<String, Option<u32>> {
+    let entry = |g| Some((grant_id(account_id, g)?, count_left(g)));
+    items.iter().filter_map(entry).collect()
+}
+
 /// Parse one provider grant object (shared with the OpenAI credits parser).
+/// `None` when it does not say which grant it is, or has none left.
 pub(crate) fn parse_grant(
     account_id: &str,
     provider: SubscriptionProvider,
-    idx: usize,
     g: &Value,
     restarts_week: bool,
 ) -> Option<BankedGrant> {
-    if !g.is_object() {
-        return None;
-    }
-    let raw_id = first(g, &GRANT_ID_FIELDS)
-        .map(|v| {
-            v.as_str()
-                .map(str::to_string)
-                .unwrap_or_else(|| v.to_string())
-        })
-        .unwrap_or_else(|| format!("grant-{idx}"));
+    let id = grant_id(account_id, g)?;
     let scope = match first(g, &["scope", "model_scope", "model", "family"]).and_then(Value::as_str)
     {
         None => GrantScope::AllModels,
@@ -155,15 +172,14 @@ pub(crate) fn parse_grant(
             (!usable && matches!(status.as_str(), "used" | "redeemed" | "expired" | "revoked"))
                 .then(|| status.to_uppercase())
         });
-    let resets_left = num(first(g, &["resets_left", "remaining", "count", "quantity"]))
-        .map(|n| n.max(0.0) as u32)
-        .unwrap_or(1);
+    // One without a count is one reset.
+    let resets_left = count_left(g).unwrap_or(1);
     if resets_left == 0 {
         // Spent history (e.g. last month's reset): nothing left to redeem.
         return None;
     }
     Some(BankedGrant {
-        id: scoped_grant_id(account_id, &raw_id),
+        id,
         account_id: account_id.to_string(),
         provider,
         label: first(g, &["label", "name", "title", "description"])
@@ -294,9 +310,10 @@ pub fn parse_anthropic_usage(account_id: &str, v: &Value) -> PollResult {
         .filter(|b| b.key.kind == BucketKind::ScopedWeekly)
         .filter_map(|b| b.key.scope.clone())
         .collect();
-    for (i, g) in listed.unwrap_or_default().iter().enumerate() {
-        if let Some(mut grant) =
-            parse_grant(account_id, SubscriptionProvider::ClaudeCode, i, g, false)
+    let listed = listed.unwrap_or_default();
+    r.listed_counts = listed_counts(account_id, listed);
+    for g in listed {
+        if let Some(mut grant) = parse_grant(account_id, SubscriptionProvider::ClaudeCode, g, false)
         {
             if grant.cooldown_until.is_none() {
                 grant.cooldown_until = cooldown;

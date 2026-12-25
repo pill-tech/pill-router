@@ -14,7 +14,7 @@ use pill_router_core::grants::BankedGrant;
 use pill_router_core::quota::{
     BucketKind, POLL_CLEAR_MAX_GENERAL_PCT, QuotaBucket, is_plan_not_included,
 };
-use pill_router_core::routing::{LockKind, ModelPoolRouter, account_key};
+use pill_router_core::routing::{LockKind, ModelPoolRouter, ResetsDropped, account_key};
 use pill_router_core::usage::{ErrorEvent, ErrorProvenance};
 use pill_router_core::usage_study::{QuotaSample, QuotaSource};
 use pill_router_core::{
@@ -278,7 +278,8 @@ pub fn apply_poll_result_at(
         match r.grants_read {
             GrantsRead::Unknown => keep_known_grants(pool, db, account, now)?,
             GrantsRead::Missing => drop_unlisted_grants(pool, db, account, now)?,
-            GrantsRead::Listed | GrantsRead::Unproven => {
+            GrantsRead::Unproven => store_unproven_grants(pool, db, account, r, now)?,
+            GrantsRead::Listed => {
                 db.save_grants(&account.id, &r.grants)?;
                 pool.reset_lists().loaded(&account.id);
             }
@@ -358,11 +359,39 @@ fn drop_unlisted_grants(
     let dropped = db.count_grants(&account.id)?;
     db.save_grants(&account.id, &[])?;
     pool.reset_lists().loaded(&account.id);
-    if dropped > 0 && pool.reset_lists().drop_log_due(&account.id, now) {
+    let log = pool.reset_lists();
+    if dropped > 0 && log.drop_log_due(&account.id, ResetsDropped::NoList, now) {
         tracing::warn!(
             account_id = %account.id,
             dropped,
             "the usage answer had no list of banked resets; dropped the ones last known"
+        );
+    }
+    Ok(())
+}
+
+/// A poll listed the banked resets of `account`, but the list proves nothing
+/// ([`GrantsRead::Unproven`]). It is stored all the same; logged when it drops
+/// any that it does not list, as nothing says that they were used.
+fn store_unproven_grants(
+    pool: &ModelPoolRouter,
+    db: &Database,
+    account: &AccountConfig,
+    r: &PollResult,
+    now: DateTime<Utc>,
+) -> CoreResult<()> {
+    let known = db.list_grants()?;
+    let gone =
+        |g: &&BankedGrant| g.account_id == account.id && !r.listed_counts.contains_key(&g.id);
+    let dropped = known.iter().filter(gone).count();
+    db.save_grants(&account.id, &r.grants)?;
+    pool.reset_lists().loaded(&account.id);
+    let log = pool.reset_lists();
+    if dropped > 0 && log.drop_log_due(&account.id, ResetsDropped::NotListed, now) {
+        tracing::warn!(
+            account_id = %account.id,
+            dropped,
+            "the list of banked resets may be incomplete; dropped the ones last known that it does not list"
         );
     }
     Ok(())
@@ -1005,6 +1034,28 @@ impl PollerLoop {
     /// already spent upstream. An error when a grant missing from the
     /// poll may still be there ([`GrantsRead::is_proof`]); the poll is applied.
     pub async fn refresh_grants(&self, account_id: &str) -> AcpResult<Vec<BankedGrant>> {
+        Ok(self.refresh_listed(account_id).await?.grants)
+    }
+
+    /// The grant `grant_id` from [`Self::refresh_grants`], `None` when it is
+    /// gone. An error also when the provider lists it without a count: its
+    /// `resets_left` is then only assumed, and proves no use.
+    pub async fn refresh_grant(
+        &self,
+        account_id: &str,
+        grant_id: &str,
+    ) -> AcpResult<Option<BankedGrant>> {
+        let r = self.refresh_listed(account_id).await?;
+        if r.listed_counts.get(grant_id) == Some(&None) {
+            return Err(AcpError::Harness(format!(
+                "the provider's list does not say how many of a banked reset of `{account_id}` are left"
+            )));
+        }
+        Ok(r.grants.into_iter().find(|g| g.id == grant_id))
+    }
+
+    /// Poll one account for a list of its grants that proves which were used.
+    async fn refresh_listed(&self, account_id: &str) -> AcpResult<PollResult> {
         let account = self
             .config
             .current()
@@ -1042,7 +1093,7 @@ impl PollerLoop {
                 "the provider's answer does not prove which banked resets of `{account_id}` were used"
             )));
         }
-        Ok(r.grants)
+        Ok(r)
     }
 
     /// Poll one account and apply the result.

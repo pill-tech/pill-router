@@ -9,8 +9,8 @@
 //! wire, and a retry with the same request id sends the same wire id.
 //! The organization uuid comes from `GET /api/oauth/profile` and is cached in
 //! account meta. HTTP 200 `result`: `reset` / `already_used` -> redeemed;
-//! `not_limited` / `ineligible` / `cooldown` -> rejected; `unavailable` (or
-//! anything unknown) -> ambiguous.
+//! `not_limited` / `cooldown` -> rejected; `ineligible` -> refused;
+//! `unavailable` (or anything unknown) -> ambiguous.
 //!
 //! **OpenAI (Codex).** `POST {base}/backend-api/wham/rate-limit-reset-credits/consume`
 //! (with `ChatGPT-Account-Id` when the workspace is known) and
@@ -35,7 +35,8 @@
 //!
 //! Refused and not sent alike redeemed nothing now, but an earlier attempt
 //! under this request id may have been applied. Only a `result` or `code` that
-//! says no judges the request id, so only that is *rejected*.
+//! says no judges the request id, so only that is *rejected*. `ineligible` does
+//! not: it speaks of the account as it is now.
 
 use async_trait::async_trait;
 use parking_lot::Mutex;
@@ -74,7 +75,11 @@ pub fn map_anthropic_result(result: &str) -> RedeemOutcome {
         "reset" | "already_used" => RedeemOutcome::Redeemed {
             detail: result.to_string(),
         },
-        "not_limited" | "ineligible" | "cooldown" => RedeemOutcome::Rejected {
+        "not_limited" | "cooldown" => RedeemOutcome::Rejected {
+            reason: result.to_string(),
+        },
+        // The account's state now, whatever became of an earlier try.
+        "ineligible" => RedeemOutcome::Refused {
             reason: result.to_string(),
         },
         other => RedeemOutcome::Ambiguous {
@@ -556,12 +561,16 @@ mod tests {
                 RedeemOutcome::Redeemed { .. }
             ));
         }
-        for r in ["not_limited", "ineligible", "cooldown"] {
+        for r in ["not_limited", "cooldown"] {
             assert!(matches!(
                 map_anthropic_result(r),
                 RedeemOutcome::Rejected { .. }
             ));
         }
+        assert!(matches!(
+            map_anthropic_result("ineligible"),
+            RedeemOutcome::Refused { .. }
+        ));
         for r in ["unavailable", "weird"] {
             assert!(matches!(
                 map_anthropic_result(r),

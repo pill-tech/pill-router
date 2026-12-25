@@ -56,7 +56,7 @@ use pill_router_core::usage_study::{QuotaSample, QuotaSource};
 use pill_router_core::{OAuthCredential, SubscriptionProvider};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use thiserror::Error;
 
@@ -170,6 +170,11 @@ pub struct PollResult {
     /// What `grants` is worth. The rest of the poll counts whatever it says.
     #[serde(default, skip_serializing_if = "GrantsRead::is_proof")]
     pub grants_read: GrantsRead,
+    /// How many are left of each reset the provider listed, also of one used
+    /// up, which is not in `grants`. `None`: it named no count, so the 1 in
+    /// `grants` is only assumed.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub listed_counts: BTreeMap<String, Option<u32>>,
     /// Non-secret provider organization / workspace id (cached in account meta).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub org_ref: Option<String>,

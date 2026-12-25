@@ -80,12 +80,10 @@ impl GrantStateProbe for PollerGrantProbe {
         account: &AccountConfig,
         grant_id: &str,
     ) -> pill_router_core::CoreResult<Option<BankedGrant>> {
-        let grants = self
-            .poller
-            .refresh_grants(&account.id)
+        self.poller
+            .refresh_grant(&account.id, grant_id)
             .await
-            .map_err(|e| pill_router_core::CoreError::Invalid(e.to_string()))?;
-        Ok(grants.into_iter().find(|g| g.id == grant_id))
+            .map_err(|e| pill_router_core::CoreError::Invalid(e.to_string()))
     }
 }
 

@@ -61,7 +61,8 @@ struct Upstream {
     slow_reset: bool,
     /// Codex: the list of resets does not load.
     list_fails: bool,
-    /// Claude: what the usage answer says about resets instead of its list.
+    /// What the answer about resets (Claude: the usage answer) says instead of
+    /// its list.
     instead_of_list: Option<Value>,
 }
 
@@ -186,6 +187,9 @@ async fn codex_credits(
     let x = &accounts[&codex_account(&headers)];
     if x.list_fails {
         return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({})));
+    }
+    if let Some(body) = &x.instead_of_list {
+        return (StatusCode::OK, Json(body.clone()));
     }
     let credits: Vec<Value> = x.grants.iter().map(|id| json!({ "id": id })).collect();
     (StatusCode::OK, Json(json!({ "credits": credits })))
@@ -1098,25 +1102,60 @@ async fn a_claude_list_without_an_unclear_reset_confirms_it() {
     }
 }
 
-/// `a` has a reset with two uses left, whose first try got no clear answer;
+/// The answer about the resets of `id` (`a`: Claude, `x`: Codex) that lists
+/// `entries`.
+fn list_of(id: &str, entries: &Value) -> Value {
+    match id {
+        "x" => json!({ "credits": entries }),
+        _ => json!({"cedar_ember": {"eligible": true, "grants": entries}}),
+    }
+}
+
+/// `id` has a reset with two uses left, whose first try got no clear answer;
 /// then a poll reads `says`.
-async fn unclear_with_two_left(says: &Value) -> Fixture {
-    let f = fixture(&[]).await;
-    let two = json!({"cedar_ember": {"eligible": true, "grants": [
-        {"id": "full", "resets_left": 2}
-    ]}});
-    f.upstream("a", |a| {
+async fn unclear_with_two_left(id: &str, says: &Value) -> Fixture {
+    let codex: &[_] = if id == "x" { &["x"] } else { &[] };
+    let f = fixture_with(&[], codex).await;
+    let two = list_of(id, &json!([{"id": "full", "resets_left": 2}]));
+    f.upstream(id, |a| {
         a.instead_of_list = Some(two);
         a.reset = "error";
     });
-    f.s.poller.poll_accounts(Some("a"), false).await;
-    assert_eq!(f.spend("a:full").await, "ambiguous", "{says}");
-    f.upstream("a", |a| a.instead_of_list = Some(says.clone()));
-    let h = f.s.poller.poll_accounts(Some("a"), false).await;
+    f.s.poller.poll_accounts(Some(id), false).await;
+    let grant = format!("{id}:full");
+    assert_eq!(f.spend(&grant).await, "ambiguous", "{says}");
+    f.upstream(id, |a| a.instead_of_list = Some(says.clone()));
+    let h = f.s.poller.poll_accounts(Some(id), false).await;
     assert_eq!(h[0].status, "active", "{says}");
-    let stored = f.s.db.get_grant("a:full").unwrap().unwrap();
+    let stored = f.s.db.get_grant(&grant).unwrap().expect("stored");
     assert_eq!(stored.resets_left, 1, "{says}");
     f
+}
+
+/// The unclear try of [`unclear_with_two_left`] goes out again under its id
+/// after `says`, and the provider settles it.
+async fn goes_out_again(id: &str, says: &Value) {
+    for (answer, status) in [("error", "ambiguous"), ("already_used", "redeemed")] {
+        let case = format!("{id} {says} {answer}");
+        let f = unclear_with_two_left(id, says).await;
+        let first = f.s.db.list_redemptions(10).unwrap().remove(0);
+        let codex = id == "x" && answer == "already_used";
+        let answer = if codex { "already_redeemed" } else { answer };
+        f.upstream(id, |a| a.reset = answer);
+        assert_eq!(f.spend(&format!("{id}:full")).await, status, "{case}");
+        let rows = f.s.db.list_redemptions(10).unwrap();
+        assert_eq!(rows.len(), 1, "{case}");
+        assert_eq!(rows[0].request_id, first.request_id, "{case}");
+        assert_eq!(rows[0].attempts, 2, "{case}");
+        let sent = if id == "x" {
+            &f.p.codex_ids
+        } else {
+            &f.p.claude_ids
+        };
+        let ids = sent.lock().clone();
+        assert_eq!(ids.len(), 2, "sent again: {case}");
+        assert_eq!(ids[0], ids[1], "{case}");
+    }
 }
 
 /// A list for an account that is not eligible shows fewer uses left: that is
@@ -1131,32 +1170,74 @@ async fn a_lower_count_for_an_account_not_eligible_does_not_confirm_an_unclear_r
         let says = json!({"cedar_ember": {
             "eligible": false, "ineligible_reason": "plan", "grants": [entry]
         }});
-        for (answer, status) in [("error", "ambiguous"), ("already_used", "redeemed")] {
-            let case = format!("{says} {answer}");
-            let f = unclear_with_two_left(&says).await;
-            let first = f.s.db.list_redemptions(10).unwrap().remove(0);
-            f.upstream("a", |a| a.reset = answer);
-            assert_eq!(f.spend("a:full").await, status, "{case}");
-            let rows = f.s.db.list_redemptions(10).unwrap();
-            assert_eq!(rows.len(), 1, "{case}");
-            assert_eq!(rows[0].request_id, first.request_id, "{case}");
-            assert_eq!(rows[0].attempts, 2, "{case}");
-            let ids = f.p.claude_ids.lock().clone();
-            assert_eq!(ids.len(), 2, "sent again: {case}");
-            assert_eq!(ids[0], ids[1], "{case}");
+        goes_out_again("a", &says).await;
+    }
+}
+
+/// An entry that names no count, or one that is no number, may still have two
+/// uses left: the 1 it is stored with confirms nothing. Only a list without
+/// the reset does.
+#[tokio::test]
+async fn an_entry_without_a_count_does_not_confirm_an_unclear_reset() {
+    for id in ["a", "x"] {
+        for entry in [
+            json!({"id": "full"}),
+            json!({"id": "full", "count": "x"}),
+            json!({"id": "full", "count": "NaN"}),
+            json!({"id": "full", "resets_left": null}),
+        ] {
+            goes_out_again(id, &list_of(id, &json!([entry]))).await;
         }
+        let f = unclear_with_two_left(id, &list_of(id, &json!([{"id": "full"}]))).await;
+        let gone = list_of(id, &json!([]));
+        f.upstream(id, |a| a.instead_of_list = Some(gone));
+        assert_eq!(f.spend(&format!("{id}:full")).await, "redeemed", "{id}");
+        assert_eq!(f.resets().len(), 1, "not sent again: {id}");
+    }
+}
+
+/// An entry without an id cannot be sent: it is not stored, and never picked
+/// beside a good one or alone.
+#[tokio::test]
+async fn an_entry_without_an_id_is_never_picked() {
+    let f = fixture_with(&[], &["x"]).await;
+    for id in ["b", "c"] {
+        f.upstream(id, |a| a.grants.clear());
+    }
+    let nameless = json!({"label": "One full limit reset", "resets_left": 1});
+    for (entries, picked) in [
+        (json!([nameless]), vec![]),
+        (
+            json!([nameless, {"id": "full", "resets_left": 1}]),
+            vec!["a:full", "x:full"],
+        ),
+    ] {
+        for id in ["a", "x"] {
+            let says = list_of(id, &entries);
+            f.upstream(id, |a| a.instead_of_list = Some(says));
+        }
+        f.s.poller.poll_accounts(None, false).await;
+        let stored = f.s.db.list_grants().unwrap();
+        let ids: Vec<_> = stored.iter().map(|g| g.id.as_str()).collect();
+        assert_eq!(ids, picked, "{entries}");
+        let mut due = f.pass(Utc::now()).await;
+        due.sort();
+        assert_eq!(due, picked, "{entries}");
+        let mut sent = f.resets();
+        sent.sort();
+        assert_eq!(sent, picked, "{entries}");
     }
 }
 
 /// The same count from a list that counts confirms it: nothing is sent.
 #[tokio::test]
 async fn a_lower_count_in_a_list_confirms_an_unclear_reset() {
-    let says = json!({"cedar_ember": {"eligible": true, "grants": [
-        {"id": "full", "resets_left": 1}
-    ]}});
-    let f = unclear_with_two_left(&says).await;
-    assert_eq!(f.spend("a:full").await, "redeemed");
-    let rows = f.s.db.list_redemptions(10).unwrap();
-    assert_eq!((rows.len(), rows[0].attempts), (1, 1));
-    assert_eq!(f.p.claude_ids.lock().len(), 1, "not sent again");
+    for id in ["a", "x"] {
+        let says = list_of(id, &json!([{"id": "full", "resets_left": 1}]));
+        let f = unclear_with_two_left(id, &says).await;
+        assert_eq!(f.spend(&format!("{id}:full")).await, "redeemed", "{id}");
+        let rows = f.s.db.list_redemptions(10).unwrap();
+        assert_eq!((rows.len(), rows[0].attempts), (1, 1), "{id}");
+        assert_eq!(f.resets().len(), 1, "not sent again: {id}");
+    }
 }

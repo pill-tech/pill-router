@@ -1076,7 +1076,7 @@ async fn ambiguous_redemption_reconciles_from_provider_state_without_resending()
     assert_eq!(calls.len(), 2);
     assert_eq!(calls[0], calls[1]);
 
-    // Fresh caller data showing fewer resets left also reconciles, probe or not.
+    // Without a probe, caller data showing fewer resets left reconciles too.
     let mock = MockRedeemer::new(vec![RedeemOutcome::Ambiguous {
         reason: "reset".into(),
     }]);

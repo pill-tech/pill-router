@@ -954,6 +954,8 @@ fn half_read_lists() -> Vec<(&'static str, Vec<&'static str>)> {
         (r#"[{"id": "r_2"}, {"label": "One reset"}]"#, vec!["r_2"]),
         (r#"[{"id": "r_2"}, {"id": null}]"#, vec!["r_2"]),
         (r#"[{"id": "r_2"}, {"id": " "}]"#, vec!["r_2"]),
+        (r#"[{"label": "One reset"}, {"id": "r_2"}]"#, vec!["r_2"]),
+        (r#"[{"id": {"n": 1}}, {"id": "r_2"}]"#, vec!["r_2"]),
         // Used up, but whose?
         (r#"[{"id": "r_2"}, {"resets_left": 0}]"#, vec!["r_2"]),
     ]
@@ -986,12 +988,11 @@ async fn check_list(
     assert_eq!((h.status.as_str(), &h.error), ("active", &None), "{list}");
     let checked = lp.refresh_grants(id).await;
     let stored = stored_resets(e);
-    assert!(want.iter().all(|w| stored.contains(w)), "{list} {stored:?}");
+    assert_eq!(stored, want, "{list}");
     if proof {
         let ids: Vec<_> = checked.unwrap().into_iter().map(|g| g.id).collect();
-        assert_eq!((&ids, &stored), (&want, &want), "{list}");
+        assert_eq!(ids, want, "{list}");
     } else {
-        assert!(!stored.contains(&format!("{id}:r_1")), "{list}");
         let err = checked.expect_err(list).to_string();
         assert!(err.contains(id) && !err.contains("r_"), "{err}");
     }
@@ -1169,6 +1170,66 @@ async fn resets_dropped_without_a_list_are_logged_hourly() {
     }
     assert_eq!(polled(&claude_resets()).await, 2);
     assert_eq!(polled(&withheld_resets()[0]).await, 2);
+    assert_eq!(logged(LINE).len(), 2);
+}
+
+/// Resets dropped because a list that proves nothing does not hold them are
+/// logged too, apart from the ones above.
+#[tokio::test]
+async fn resets_dropped_by_an_unproven_list_are_logged_hourly() {
+    const LINE: &str = "does not list";
+    let (e, mock) = claude_env().await;
+    let clock = pill_router_core::ManualClock::new(chrono::Utc::now());
+    let lp = loop_at(&e, &clock);
+    listen();
+    let polled = async |answer: &Value| {
+        mock.say(answer);
+        lp.account_health_check("a1").await.unwrap().grants
+    };
+    let list = |eligible: bool, grants: Value| {
+        json!({"cedar_ember": {
+            "eligible": eligible, "ineligible_reason": "plan", "grants": grants
+        }})
+    };
+    let three = list(
+        true,
+        json!([{"id": "ce_1"}, {"id": "ce_2"}, {"id": "ce_3"}]),
+    );
+    let one = list(false, json!([{"id": "ce_2"}]));
+    // It drops none: all are listed, one of them as used up.
+    let all = json!([{"id": "ce_1", "count": 0}, {"id": "ce_2"}, {"id": "ce_3"}]);
+    assert_eq!(polled(&three).await, 3);
+    assert_eq!(polled(&list(false, all)).await, 2);
+    assert_eq!(logged(LINE), [""; 0]);
+
+    assert_eq!(polled(&three).await, 3);
+    assert_eq!(polled(&one).await, 1);
+    let lines = logged(LINE);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].contains("a1") && lines[0].contains("dropped=2"));
+    assert!(!lines[0].contains("ce_"), "{lines:?}");
+
+    // At most once an hour, by the check before a repeated reset as well.
+    clock.advance(chrono::Duration::minutes(59));
+    assert_eq!(polled(&three).await, 3);
+    mock.say(&one);
+    assert!(lp.refresh_grants("a1").await.is_err());
+    assert_eq!(logged(LINE).len(), 1);
+    // An answer without a list is logged on its own.
+    assert_eq!(polled(&json!({})).await, 0);
+    assert_eq!(logged("no list of banked resets").len(), 1);
+
+    // An entry that cannot be read; and a list that counts is not that.
+    clock.advance(chrono::Duration::minutes(1));
+    assert_eq!(polled(&three).await, 3);
+    let unreadable = json!([{"id": "ce_1"}, {"id": "ce_3"}, {}]);
+    assert_eq!(polled(&list(true, unreadable)).await, 2);
+    let lines = logged(LINE);
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert!(lines[1].contains("dropped=1"), "{lines:?}");
+    clock.advance(chrono::Duration::hours(2));
+    assert_eq!(polled(&three).await, 3);
+    assert_eq!(polled(&list(true, json!([]))).await, 0);
     assert_eq!(logged(LINE).len(), 2);
 }
 
