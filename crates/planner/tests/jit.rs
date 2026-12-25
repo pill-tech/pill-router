@@ -3137,6 +3137,121 @@ async fn a_full_reset_that_goes_still_covers_both_pools() {
     assert_ne!(r.action, RecommendationAction::SpendNow, "{r:?}");
 }
 
+/// Fable is out. `a` has an automatic Fable reset, and a full one that is only
+/// suggested and leaves Fable out; `b` has a Fable reset that is only
+/// suggested. Each gives back what is left of its account's week, `a_week` and
+/// `b_week` of which are used. The Fable resets lapse within the hour, so they
+/// are planned now or not at all.
+fn helps_after_suggested(a_week: f64, b_week: f64) -> PlannerInput {
+    let mut i = PlannerInput::new(now());
+    for (id, week, back) in [("a", a_week, 100), ("b", b_week, 90)] {
+        i.accounts.push(account(id, "pro"));
+        let q = quota(id, (0.0, 180), (week, back * 60));
+        i.quotas.push(with_fable(q, 100.0, back));
+        let mut fable = fable_reset(id);
+        fable.expires_at = Some(now() + Duration::minutes(30));
+        i.grants.push(fable);
+    }
+    let mut full = full_reset("a");
+    full.clears = vec![GrantClears::FiveHour, GrantClears::SevenDay];
+    i.grants.push(full);
+    let only = ConsumeMode::SuggestOnly;
+    i.policy.per_grant = [(gid("a"), only), (fable_gid("b"), only)].into();
+    i.usage = usage(1000.0);
+    i.usage.extend(fable_usage(2.0));
+    i.api_fallback_by_provider.insert(CC, false);
+    i
+}
+
+const AFTER_THE_SUGGESTED: &str = "Not used: it helps only after the suggested reset on `a`.";
+
+/// By itself `a`'s gives back 1.5% of its week, less than the 8% floor. That
+/// counts like nothing: it waits for the suggested one, and no automatic one is
+/// before it.
+#[test]
+fn a_reset_under_the_floor_without_a_suggested_one_is_not_next_in_line() {
+    let p = plan(&helps_after_suggested(98.5, 88.0));
+    assert_eq!(p.due_now, [], "{}", describe(&p));
+    let r = rec(&p, &fable_gid("a"));
+    assert_eq!(r.reason, AFTER_THE_SUGGESTED);
+    assert_eq!(r.action, RecommendationAction::Wait);
+    assert_eq!(r.scheduled_at, None);
+}
+
+/// A reset that counts on a suggested one covers no pool: the others are
+/// judged as if it were not there.
+#[test]
+fn a_reset_that_needs_a_suggested_one_covers_nothing() {
+    let alone = "Not used: the plan counts on the suggested reset on `a` first. \
+                 Without it, this reset would help Claude Code (Fable) by itself.";
+    let too_little = "Not used: Claude Code (Fable) is out, but resetting `b` would give back \
+                      too little to be worth a reset.";
+    for (a_week, b_week, why) in [(100.0, 98.0, too_little), (98.5, 88.0, alone)] {
+        let p = plan(&helps_after_suggested(a_week, b_week));
+        assert_eq!(rec(&p, &fable_gid("a")).reason, AFTER_THE_SUGGESTED);
+        let b = rec(&p, &fable_gid("b"));
+        assert_eq!(b.reason, why, "{b_week}");
+        assert_eq!(b.action, RecommendationAction::Wait);
+    }
+    // `a`'s other suggested one hands its use back, so it helps alone.
+    let mut i = helps_after_suggested(98.5, 88.0);
+    let mut back = i.grants[0].clone();
+    (back.id, back.gives_back_weekly) = ("a:other-fable".into(), true);
+    let only = ConsumeMode::SuggestOnly;
+    i.policy.per_grant.insert(back.id.clone(), only);
+    i.grants.push(back);
+    let p = plan(&i);
+    assert_eq!(rec(&p, &fable_gid("a")).reason, AFTER_THE_SUGGESTED);
+    let other = alone.replace("the suggested", "the other suggested");
+    assert_eq!(rec(&p, "a:other-fable").reason, other);
+    // `b` is reset in this pass, which clears its Fable week as well, but
+    // Fable needs more than that.
+    let mut i = helps_after_suggested(98.5, 40.0);
+    let five = BucketKind::FiveHour;
+    let full = i.quotas[1].buckets.iter_mut().find(|b| b.key.kind == five);
+    *full.unwrap() = QuotaBucket::new(
+        BucketKey::new(five),
+        100.0,
+        Some(now() + Duration::hours(3)),
+    );
+    i.grants.push(full_reset("b"));
+    i.usage.extend(fable_usage(500.0));
+    let p = plan(&i);
+    assert_eq!(p.due_now_grant_ids(), [gid("b")], "{}", describe(&p));
+    assert_eq!(rec(&p, &fable_gid("a")).reason, AFTER_THE_SUGGESTED);
+    assert_eq!(
+        rec(&p, &fable_gid("b")).reason,
+        "Not needed now: another reset on `b` is used now."
+    );
+}
+
+/// `z`, `a` and `b` go one after another for Claude, and each leaves Fable
+/// out. The Fable resets of `a` and `b` count on those, and Fable needs both.
+#[test]
+fn a_later_pick_of_a_pool_is_never_shown_before_an_earlier_one() {
+    let mut i = PlannerInput::new(now());
+    for (id, back) in [("z", 120), ("a", 100), ("b", 90)] {
+        i.accounts.push(account(id, "pro"));
+        let q = quota(id, (0.0, 180), (100.0, back * 60));
+        i.quotas.push(with_fable(q, 100.0, back));
+        let mut full = full_reset(id);
+        full.clears = vec![GrantClears::FiveHour, GrantClears::SevenDay];
+        i.grants.push(full);
+        if id != "z" {
+            i.grants.push(fable_reset(id));
+        }
+    }
+    i.usage = usage(1000.0);
+    i.usage.extend(fable_usage(500.0));
+    i.api_fallback_by_provider.insert(CC, false);
+    let p = plan(&i);
+    assert_eq!(p.due_now_grant_ids(), [gid("z")]);
+    let minutes = |id: String| (rec(&p, &id).scheduled_at.unwrap() - now()).num_minutes();
+    let claude = ["z", "a", "b"].map(|id| minutes(gid(id)));
+    let fable = ["a", "b"].map(|id| minutes(fable_gid(id)));
+    assert_eq!((claude, fable), ([0, 2, 4], [4, 6]), "{}", describe(&p));
+}
+
 /// Every fixture of two pools, under every policy and with any one account
 /// held: what is due is always worth it by itself, and shown as it is.
 #[test]

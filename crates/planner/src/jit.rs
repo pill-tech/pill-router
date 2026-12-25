@@ -146,8 +146,9 @@ pub struct JitRedemption {
     /// is out now and not held, judged by the accounts as they are and only
     /// the `due` ones before it. At most one per pool.
     pub due: bool,
-    /// At hour 0: an automatic pick worth nothing unless a suggested reset
-    /// before it on its account is used, which only a person can do.
+    /// At hour 0: an automatic pick that would not help, or only under the
+    /// [`MIN_LIFT_WEEK_SHARE`] floor, unless a suggested reset before it on its
+    /// account is used, which only a person can do.
     pub needs_suggested: bool,
     /// Position among this hour's redemptions (0 first).
     pub order: usize,

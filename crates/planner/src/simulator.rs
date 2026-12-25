@@ -1116,7 +1116,7 @@ impl World {
         let rounds: &[bool] = if h == 0 { &[true, false] } else { &[false] };
         for &due in rounds {
             // The accounts without the suggested resets, for the hour's
-            // automatic picks that would be worth nothing then.
+            // automatic picks that are not worth it then.
             let mut unasked = if h == 0 && !due {
                 accounts.to_vec()
             } else {
@@ -1153,8 +1153,8 @@ impl World {
                     let g = &self.grants[gi];
                     let mut needs_suggested = false;
                     if h == 0 && !due && c.auto {
-                        needs_suggested =
-                            jit::assess(self, policy, &unasked, key, gi, h, t, used).is_err();
+                        let alone = jit::assess(self, policy, &unasked, key, gi, h, t, used);
+                        needs_suggested = alone.map_or(true, |a| a.under_floor && !c.under_floor);
                         if !needs_suggested {
                             apply_redemption(&mut unasked[g.account_index], &g.grant, t, true);
                         }

@@ -50,8 +50,8 @@ use crate::forecast::{antigravity_lane_streams, group_series};
 use crate::jit::{self, JitPolicy, JitRedemption, Skip};
 use crate::model_locks::{model_lockouts, plan_excluded_accounts, with_model_lockouts};
 use crate::simulator::{
-    ProviderSeries, Schedule, SimAccount, SimResult, Window, World, attach_grants,
-    build_accounts_with_locks_and_priorities, recoverable,
+    ProviderSeries, Schedule, SimAccount, SimResult, Window, World, apply_redemption,
+    attach_grants, build_accounts_with_locks_and_priorities, recoverable,
 };
 use crate::types::*;
 
@@ -614,13 +614,20 @@ fn goes_at(
     if first && (r.due || free > now || !auto(r)) {
         return free;
     }
-    // Else it waits for one before it: the pool's own, or, when it is the
-    // pool's first and still not due, the automatic one on its account that it
-    // counts on. Then that one's account is read, or two minutes pass.
+    // Else it waits for the automatic one before it: in its pool, or, when it
+    // is the pool's first and still not due, on its account, which it counts
+    // on. Then that one's account is read, or two minutes pass.
     let account = |r: &JitRedemption| world.grants[r.grant_index].account_index;
     let before = redemptions
         .iter()
-        .filter(|o| first && o.hour == 0 && o.order < r.order && account(o) == account(r))
+        .filter(|o| o.hour == 0 && o.order < r.order)
+        .filter(|o| {
+            if first {
+                account(o) == account(r)
+            } else {
+                o.pool == r.pool
+            }
+        })
         .filter(|o| auto(o) && !o.needs_suggested)
         .max_by_key(|o| o.order)
         .map_or(free, |o| goes_at(input, world, redemptions, policy, o));
@@ -1014,11 +1021,17 @@ fn out_now_reason(
         return None;
     }
     let pool = pool_name(key);
-    let covered = redemptions
-        .iter()
-        .filter(|r| r.hour == 0 && r.pool == *key && r.out_now)
-        .min_by_key(|r| r.order)
-        .map(|r| &world.accounts[world.grants[r.grant_index].account_index].id);
+    // The account of the pool's first pick: of one that goes by itself, or of
+    // one that counts on a suggested reset, which nobody may ever use.
+    let first_on = |needs_suggested: bool| {
+        redemptions
+            .iter()
+            .filter(|r| r.hour == 0 && r.pool == *key && r.out_now)
+            .filter(|r| r.needs_suggested == needs_suggested)
+            .min_by_key(|r| r.order)
+            .map(|r| &world.accounts[world.grants[r.grant_index].account_index].id)
+    };
+    let covered = first_on(false);
     let used = vec![None; world.grants.len()];
     let too_little = || {
         format!(
@@ -1066,6 +1079,23 @@ fn out_now_reason(
         )),
         Err(Skip::TooLittle) => Some(too_little()),
         Ok(c) if c.under_floor && covered.is_none() => Some(too_little()),
+        Ok(_) if covered.is_none() => first_on(true).map(|other| {
+            let mut sent = start.to_vec();
+            for r in redemptions.iter().filter(|r| r.due) {
+                let g = &world.grants[r.grant_index];
+                apply_redemption(&mut sent[g.account_index], &g.grant, now, true);
+            }
+            let alone = jit::assess(world, policy, &sent, key, gi, 0, now, &used);
+            if !alone.is_ok_and(|c| !c.under_floor) {
+                // Only one on its own account can change that.
+                return format!("Not needed now: another reset on `{}` is used now.", acct.id);
+            }
+            let suggested = policy.modes[gi] == EffectiveConsume::SuggestOnly;
+            let which = if suggested && *other == acct.id { "other " } else { "" };
+            format!(
+                "Not used: the plan counts on the {which}suggested reset on `{other}` first. Without it, this reset would help {pool} by itself."
+            )
+        }),
         Ok(_) | Err(Skip::NotBlocked) => covered.map(|other| {
             if *other == acct.id {
                 format!("Not needed now: another reset on `{other}` covers {pool}.")
