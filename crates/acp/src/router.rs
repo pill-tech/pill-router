@@ -478,7 +478,8 @@ pub enum PromptEvent {
     Done {
         stop_reason: String,
         account_id: String,
-        /// The tokens the harness says the turn used (`None`: it did not say).
+        /// The tokens the harness says the turn used (`None`: it did not
+        /// say, or what it counts is not known, see [`TurnUsage`]).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         usage: Option<TurnUsage>,
     },
@@ -3947,8 +3948,9 @@ impl AcpRouter {
             let account_id = session.account_id().unwrap_or_default();
             let binding = session.binding.lock().await.take();
             let harness_model = binding.as_ref().and_then(|b| b.gate.harness_model.clone());
+            let provider = binding.as_ref().map(|b| b.account.provider);
             drop(binding);
-            let mut end = result.end(cut.is_some(), account_id, |e| {
+            let mut end = result.end(cut.is_some(), account_id, provider, |e| {
                 // An error that merely echoes a client-chosen model name is
                 // not a limit (the bridge would lock the account for it).
                 session.limit_kind(e, harness_model.as_deref())
@@ -4120,11 +4122,14 @@ enum TurnResult {
 impl TurnResult {
     /// The event that tells the caller. `cut`: some updates were lost to the
     /// queue's limit, so a turn that succeeded just then did not deliver its
-    /// reply. A turn that failed by itself keeps its error.
+    /// reply. A turn that failed by itself keeps its error. `provider`: whose
+    /// harness answered, to read its token counts (`None`: not known, so
+    /// none are read).
     fn end(
         self,
         cut: bool,
         account_id: String,
+        provider: Option<SubscriptionProvider>,
         limit_kind: impl FnOnce(&RpcError) -> Option<LockKind>,
     ) -> PromptEvent {
         match self {
@@ -4144,7 +4149,7 @@ impl TurnResult {
                     .unwrap_or("end_turn")
                     .to_string(),
                 account_id,
-                usage: TurnUsage::of_result(&v),
+                usage: provider.and_then(|p| TurnUsage::of_result(p, &v)),
             },
             TurnResult::Ended(Ok(_)) | TurnResult::Cut | TurnResult::Unread => {
                 PromptEvent::CallerStalled
@@ -5230,7 +5235,8 @@ mod tests {
     #[test]
     fn a_turn_that_lost_updates_did_not_succeed() {
         let end = |r: Result<Value, RpcError>, cut| {
-            TurnResult::Ended(r).end(cut, "a1".into(), |e| e.lock_kind())
+            let provider = Some(SubscriptionProvider::ClaudeCode);
+            TurnResult::Ended(r).end(cut, "a1".into(), provider, |e| e.lock_kind())
         };
         let ok = || Ok(json!({"stopReason": "end_turn"}));
         assert_eq!(

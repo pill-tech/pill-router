@@ -20,6 +20,10 @@ use std::time::Duration;
 const OPUS: &str = "claude-opus-5-5";
 /// Served by the Codex account `cx-1`.
 const GPT: &str = "gpt-acp";
+/// Served by the Antigravity account `ag-1`.
+const GEMINI: &str = "gemini-acp";
+/// Served by the Muse account `mu-1`.
+const MUSE: &str = "muse-acp";
 
 /// The mock harness on every account, each route on its subscription tier
 /// only, so an API tier never answers for a harness. `claude`: the Claude
@@ -43,13 +47,13 @@ async fn usage_harness(claude: &[&str]) -> Harness {
                 c.accounts.push(account(id, "claude_code"));
             }
             c.accounts.push(account("cx-1", "codex"));
+            c.accounts.push(account("mu-1", "muse"));
             c.models.retain(|m| m.model != OPUS);
             c.models.push(route(OPUS, "claude_code", claude));
             c.models.push(route(GPT, "codex", &["cx-1"]));
-            for p in [
-                SubscriptionProvider::ClaudeCode,
-                SubscriptionProvider::Codex,
-            ] {
+            c.models.push(route(GEMINI, "antigravity", &["ag-1"]));
+            c.models.push(route(MUSE, "muse", &["mu-1"]));
+            for p in SubscriptionProvider::ALL {
                 let path = mock_bin();
                 c.harness
                     .binaries
@@ -63,7 +67,11 @@ async fn usage_harness(claude: &[&str]) -> Harness {
         .iter()
         .filter(|id| **id != "cc-1")
         .map(|id| (*id, SubscriptionProvider::ClaudeCode));
-    for (id, provider) in extra.chain([("cx-1", SubscriptionProvider::Codex)]) {
+    for (id, provider) in extra.chain([
+        ("cx-1", SubscriptionProvider::Codex),
+        ("ag-1", SubscriptionProvider::Antigravity),
+        ("mu-1", SubscriptionProvider::Muse),
+    ]) {
         let db = &h.services.db;
         db.upsert_account(id, provider, id, "active").unwrap();
         let cred = OAuthCredential {
@@ -79,10 +87,11 @@ async fn usage_harness(claude: &[&str]) -> Harness {
 }
 
 fn home(h: &Harness, account: &str) -> PathBuf {
-    let provider = if account == "cx-1" {
-        "codex"
-    } else {
-        "claude_code"
+    let provider = match account {
+        "cx-1" => "codex",
+        "ag-1" => "antigravity",
+        "mu-1" => "muse",
+        _ => "claude_code",
     };
     let data = h.services.config.current().server.data_dir.clone();
     data.join("homes").join(provider).join(account)
@@ -105,10 +114,15 @@ fn prompts(h: &Harness, account: &str) -> usize {
 
 const MESSAGES: &str = "/v1/messages";
 const CHAT: &str = "/v1/chat/completions";
+const RESPONSES: &str = "/v1/responses";
 
 async fn ask(h: &Harness, endpoint: &str, model: &str, stream: bool) -> Resp {
-    let body = json!({"model": model, "max_tokens": 100, "stream": stream,
-        "messages": [{"role": "user", "content": "hi"}]});
+    let body = if endpoint == RESPONSES {
+        json!({"model": model, "stream": stream, "input": "hi"})
+    } else {
+        json!({"model": model, "max_tokens": 100, "stream": stream,
+            "messages": [{"role": "user", "content": "hi"}]})
+    };
     tokio::time::timeout(
         Duration::from_secs(30),
         send(&h.app, json_req("POST", endpoint, body, &[])),
@@ -117,7 +131,8 @@ async fn ask(h: &Harness, endpoint: &str, model: &str, stream: bool) -> Resp {
     .expect("the harness must answer")
 }
 
-/// The `usage` a reply ends with, streamed or not.
+/// The `usage` a reply ends with, streamed or not (a Responses stream has it
+/// in the `response` of its last event).
 fn usage(r: &Resp) -> Value {
     if !r.body.is_null() {
         return r.body["usage"].clone();
@@ -126,7 +141,10 @@ fn usage(r: &Resp) -> Value {
         .lines()
         .filter_map(|l| l.strip_prefix("data: "))
         .filter_map(|d| serde_json::from_str::<Value>(d).ok())
-        .filter_map(|v| v.get("usage").cloned())
+        .filter_map(|v| {
+            let usage = v.get("usage").or_else(|| v.pointer("/response/usage"));
+            usage.filter(|u| !u.is_null()).cloned()
+        })
         .next_back()
         .unwrap_or_else(|| panic!("no usage in {}", r.text))
 }
@@ -147,27 +165,31 @@ fn counts(r: &UsageRollup) -> [u64; 5] {
     ]
 }
 
-/// Asks `model` on both endpoints, streamed and not, with the harness of
+/// Asks `model` on every endpoint, streamed and not, with the harness of
 /// `account` reporting `reported`: the caller, the one ledger row and the
 /// cache diagnostic each get `want` (see [`counts`]).
 async fn assert_counted(account: &str, model: &str, reported: Value, want: [u64; 5]) {
     let [input, output, reasoning, read, written] = want;
-    for endpoint in [MESSAGES, CHAT] {
+    for endpoint in [MESSAGES, CHAT, RESPONSES] {
         for stream in [false, true] {
             let what = format!("{endpoint}, stream: {stream}");
             let h = usage_harness(&["cc-1"]).await;
             write(&h, account, "mock-usage", &reported.to_string());
             let r = ask(&h, endpoint, model, stream).await;
             assert_eq!(r.status, StatusCode::OK, "{what}: {}", r.text);
-            let told = if endpoint == MESSAGES {
-                json!({"input_tokens": input, "output_tokens": output,
-                    "cache_read_input_tokens": read, "cache_creation_input_tokens": written})
-            } else {
-                let prompt = input + read + written;
-                json!({"prompt_tokens": prompt, "completion_tokens": output,
+            assert!(r.text.contains("echo: "), "{what}: {}", r.text);
+            let prompt = input + read + written;
+            let told = match endpoint {
+                MESSAGES => json!({"input_tokens": input, "output_tokens": output,
+                    "cache_read_input_tokens": read, "cache_creation_input_tokens": written}),
+                CHAT => json!({"prompt_tokens": prompt, "completion_tokens": output,
                     "total_tokens": prompt + output,
                     "prompt_tokens_details": {"cached_tokens": read},
-                    "completion_tokens_details": {"reasoning_tokens": reasoning}})
+                    "completion_tokens_details": {"reasoning_tokens": reasoning}}),
+                _ => json!({"input_tokens": prompt, "output_tokens": output,
+                    "total_tokens": prompt + output,
+                    "input_tokens_details": {"cached_tokens": read},
+                    "output_tokens_details": {"reasoning_tokens": reasoning}}),
             };
             assert_eq!(usage(&r), told, "{what}");
 
@@ -180,7 +202,7 @@ async fn assert_counted(account: &str, model: &str, reported: Value, want: [u64;
             // Reasoning is priced as the output it is part of, not again.
             let pricing = reference_pricing(&h.services.config.current(), model);
             let price = token_cost_usd(&pricing, input, output, read, written);
-            assert!(price > 0.0, "{what}");
+            assert_eq!(price > 0.0, want != [0; 5], "{what}");
             assert!((row.api_equiv_usd - price).abs() < 1e-9, "{what}: {row:?}");
 
             let diag = send(&h.app, get("/api/diagnostics/cache-recent", &[])).await;
@@ -210,6 +232,27 @@ async fn codex_thought_tokens_are_reasoning_inside_the_output() {
     let reported = json!({"inputTokens": 11, "outputTokens": 220, "cachedReadTokens": 3300,
         "cachedWriteTokens": 0, "thoughtTokens": 150, "totalTokens": 3531});
     assert_counted("cx-1", GPT, reported, [11, 220, 150, 3300, 0]).await;
+}
+
+/// What Antigravity and Muse count is not known: they may count the cache
+/// inside the input and reasoning beside the output, as here. Read the way
+/// Claude Code counts, 8000 cached tokens would be told and priced twice.
+#[tokio::test]
+async fn counts_of_a_harness_whose_meaning_is_unknown_are_not_used() {
+    let reported = json!({"inputTokens": 10000, "outputTokens": 200, "cachedReadTokens": 8000,
+        "thoughtTokens": 1500, "totalTokens": 11700});
+    for (account, model) in [("ag-1", GEMINI), ("mu-1", MUSE)] {
+        assert_counted(account, model, reported.clone(), [0; 5]).await;
+
+        // Nor do they tell a reply cut at its token limit from an empty one.
+        let h = usage_harness(&["cc-1"]).await;
+        write(&h, account, "mock-mode", "silent");
+        write(&h, account, "mock-stop-reason", "max_tokens");
+        write(&h, account, "mock-usage", &reported.to_string());
+        let r = ask(&h, CHAT, model, false).await;
+        assert_eq!(r.status, StatusCode::BAD_GATEWAY, "{model}: {}", r.text);
+        assert!(ledger(&h).is_empty(), "{model}: {:?}", ledger(&h));
+    }
 }
 
 /// Nothing is made up, and nothing a harness reports breaks a reply.
@@ -304,8 +347,9 @@ async fn usage_without_output_is_still_an_empty_completion() {
 /// its harness reported some with the turn that failed.
 #[tokio::test]
 async fn an_attempt_that_failed_over_counts_nothing() {
-    // A limit before any output, and one after some of a reply that was
-    // still being collected.
+    // A limit before any output, on a turn that then ends and reports its
+    // tokens, and one after some of a reply that was still being collected,
+    // on a turn that ends in an error and so reports none.
     for mode in ["quota_error_update", "quota_after_output"] {
         let h = usage_harness(&["cc-1", "cc-2"]).await;
         write(&h, "cc-1", "mock-mode", mode);
