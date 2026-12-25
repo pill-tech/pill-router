@@ -949,9 +949,11 @@ async fn empty_tools_are_no_tools_at_plan_time_and_in_the_loop() {
 /// string `name` has no canonical form, so it is Anthropic wire only
 /// (`wire_tools`), never dropped for an ACP harness. At plan time only the
 /// Anthropic API provider counts (its 60 s lock is the hint, not the
-/// harness's 5 s); in the loop, on a route of the ACP-only account alone,
-/// it is the media 400 naming `Anthropic-only tools`, never the tools 400
-/// and never run by the harness without the entry.
+/// harness's 5 s). In the loop, with only the ACP-only account switched on,
+/// it is a media 400 naming `Anthropic-only tools`, never the tools 400 and
+/// never run by the harness without the entry: `input_modality_disabled`
+/// while the disabled HTTP OAuth account, which could take it, is on the
+/// route, `unsupported_input_modality` once it is gone.
 #[tokio::test]
 async fn nameless_tools_reach_the_anthropic_wire_only() {
     let dropped = json!([{"description": "no name", "input_schema": {"type": "object"}}]);
@@ -965,10 +967,44 @@ async fn nameless_tools_reach_the_anthropic_wire_only() {
 
     let (anthropic, _, _) = anthropic_mock().await;
     let h = clocked(&anthropic, false, None);
-    let (st, _, body) = post_messages(&h, request_with_tools(Some(dropped))).await;
+    let (st, hd, body) = post_messages(&h, request_with_tools(Some(dropped.clone()))).await;
+    assert_eq!(st, 400, "{body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["error"]["code"], "input_modality_disabled", "{body}");
+    assert_eq!(
+        v["error"]["message"],
+        format!(
+            "model {MODEL} has no target switched on that can take Anthropic-only tools: one \
+             that can is disabled or paused by a $0 spend cap"
+        ),
+        "{body}"
+    );
+    assert_eq!(hd["x-should-retry"], "false", "{hd:?}");
+    assert_eq!(retry_hint(&hd), None, "{hd:?}");
+    let rows = errors_of_kind(&h, "input_modality_disabled");
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].status, Some(400), "{rows:?}");
+    assert_eq!(rows[0].target, None, "{rows:?}");
+    assert_eq!(
+        rows[0].message,
+        "no target of this route that is switched on can take Anthropic-only tools: one that \
+         can is disabled or paused by a $0 spend cap"
+    );
+    assert!(errors_of_kind(&h, "client_tools_unsupported").is_empty());
+
+    // Without the disabled account no target could ever take it.
+    h.state
+        .config
+        .update(|c| {
+            c.accounts.retain(|a| a.id != OAUTH);
+            Ok(())
+        })
+        .unwrap();
+    let (st, hd, body) = post_messages(&h, request_with_tools(Some(dropped))).await;
     assert_eq!(st, 400, "{body}");
     assert!(body.contains("unsupported_input_modality"), "{body}");
     assert!(body.contains("cannot take Anthropic-only tools"), "{body}");
+    assert!(hd.get("x-should-retry").is_none(), "{hd:?}");
     assert!(errors_of_kind(&h, "client_tools_unsupported").is_empty());
 }
 

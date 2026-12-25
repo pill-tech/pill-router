@@ -2523,8 +2523,8 @@ async fn reasoning_only_whose_taker_is_locked_is_a_conversation_state_503() {
 /// A PDF with a reasoning item by `id` on a route whose passthrough
 /// Responses provider takes both (M1): locked, the 503 says `media`, not
 /// conversation state; disabled, the `input_modality_disabled` 400 names
-/// `pdf input`. No target
-/// refuses the reasoning item, so it is never what is named.
+/// `pdf input`. No target refuses the reasoning item, so it is never what
+/// is named.
 #[tokio::test]
 async fn reasoning_by_id_no_target_refuses_is_never_named() {
     let (resp_url, resp) = mock(responses_reply(), 0).await;
