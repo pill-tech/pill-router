@@ -18,6 +18,7 @@ use pill_router_core::{
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::Arc;
+use tokio::sync::Notify;
 
 const CODEX_TOKEN: &str = "codex-access-sentinel";
 const CLAUDE_TOKEN: &str = "claude-access-sentinel";
@@ -27,6 +28,8 @@ const API_KEY: &str = "sk-sentinel-catalog-0001";
 struct Seen {
     hits: Mutex<Vec<String>>,
     headers: Mutex<Vec<(String, String)>>,
+    /// Lets one `/gated/v1/models` answer go.
+    gate: Notify,
 }
 
 fn h(hm: &HeaderMap, k: &str) -> String {
@@ -43,6 +46,21 @@ async fn spawn(app: axum::Router) -> String {
         axum::serve(listener, app).await.unwrap();
     });
     format!("http://{addr}")
+}
+
+/// How long a test waits for something that takes a moment, on the slowest
+/// machine.
+const PATIENCE: std::time::Duration = std::time::Duration::from_secs(60);
+
+async fn until(what: &str, done: impl Fn() -> bool) {
+    let poll = async {
+        while !done() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    };
+    if tokio::time::timeout(PATIENCE, poll).await.is_err() {
+        panic!("never happened: {what}");
+    }
 }
 
 /// Subscription backend: the Codex and Claude model lists.
@@ -577,20 +595,30 @@ async fn a_hanging_source_times_out_without_blocking_the_rest() {
     // A server that accepts connections and never answers.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let hang = format!("http://{}", listener.local_addr().unwrap());
+    let held = Arc::new(Mutex::new(Vec::new()));
+    let hanging = held.clone();
     tokio::spawn(async move {
-        let mut held = Vec::new();
         loop {
             if let Ok((s, _)) = listener.accept().await {
-                held.push(s);
+                hanging.lock().push(s);
             }
         }
     });
     let e = env(&hang, &api);
-    e.sync
-        .set_source_timeout(std::time::Duration::from_millis(500));
-    let started = std::time::Instant::now();
-    let s = e.sync.refresh(&RefreshScope::default()).await.unwrap();
-    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    e.sync.set_source_timeout(PATIENCE);
+    let started = tokio::time::Instant::now();
+    let sync = e.sync.clone();
+    let pass = tokio::spawn(async move { sync.refresh(&RefreshScope::default()).await });
+    until("the others are listed while two hang", || {
+        let rows = e.db.list_discovered_models().unwrap();
+        held.lock().len() == 2 && rows.iter().any(|r| r.source_id == "good")
+    })
+    .await;
+    assert!(!pass.is_finished());
+    // Nothing is left but the wait: skip it.
+    tokio::time::pause();
+    let s = pass.await.unwrap().unwrap();
+    assert!(started.elapsed() < PATIENCE * 2, "one after the other");
     let msgs: Vec<_> = s
         .errors
         .iter()
@@ -959,7 +987,8 @@ fn openai_lists_read_flat_effort_fields_after_the_reasoning_ones() {
 
 /// Model list preview upstream: `/or/v1/models` (an OpenRouter-style list,
 /// unsorted, with repeats and blank ids), `/or2/v1/models` (another list),
-/// `/slow/v1/models` (answers after 5s).
+/// `/gated/v1/models` (answers once [`Seen::gate`] opens), `/slow/v1/models`
+/// (answers after 5s).
 async fn preview_mock(seen: Arc<Seen>) -> String {
     let app = axum::Router::new()
         .route(
@@ -1001,7 +1030,7 @@ async fn preview_mock(seen: Arc<Seen>) -> String {
             "/gated/v1/models",
             get(|State(s): State<Arc<Seen>>| async move {
                 s.hits.lock().push("gated".into());
-                tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+                s.gate.notified().await;
                 Json(json!({"data": [{"id": "gated-model"}]}))
             }),
         )
@@ -1193,31 +1222,40 @@ async fn preview_errors_are_plain_redacted_and_never_cached() {
 async fn preview_never_waits_for_a_running_pass() {
     let seen = Arc::new(Seen::default());
     let api = api_mock(seen.clone()).await;
-    // Subscription sources that accept connections and never answer, so a
-    // pass holds its lock until they time out.
+    // Subscription sources that accept connections and answer nothing until
+    // they are released: the pass holds its lock for as long.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let hang = format!("http://{}", listener.local_addr().unwrap());
+    let asked = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let (on_asked, on_release) = (asked.clone(), release.clone());
     tokio::spawn(async move {
         let mut held = Vec::new();
         loop {
-            if let Ok((s, _)) = listener.accept().await {
-                held.push(s);
+            tokio::select! {
+                Ok((s, _)) = listener.accept() => {
+                    held.push(s);
+                    on_asked.notify_one();
+                }
+                _ = on_release.notified() => break,
             }
         }
     });
     let e = env(&hang, &api);
-    e.sync.set_source_timeout(std::time::Duration::from_secs(4));
+    e.sync.set_source_timeout(PATIENCE);
     let sync = e.sync.clone();
     let pass = tokio::spawn(async move { sync.refresh(&RefreshScope::default()).await });
-    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-    let started = std::time::Instant::now();
-    let p = e.sync.preview_api_models("good", false).await.unwrap();
-    assert!(
-        started.elapsed() < std::time::Duration::from_secs(2),
-        "the preview waited for the pass"
-    );
+    tokio::time::timeout(PATIENCE, asked.notified())
+        .await
+        .expect("the pass never started");
+    let preview = e.sync.preview_api_models("good", false);
+    let p = tokio::time::timeout(PATIENCE / 2, preview)
+        .await
+        .expect("the preview waited for the pass")
+        .unwrap();
     assert_eq!(p.models.len(), 2);
     assert!(!pass.is_finished(), "the pass is still running");
+    release.notify_one();
     pass.await.unwrap().unwrap();
 }
 
@@ -1278,9 +1316,10 @@ async fn a_list_asked_before_an_invalidation_is_never_stored() {
     let sync = e.sync.clone();
     let asked = tokio::spawn(async move { sync.preview_api_models("gated", false).await });
     // The provider changes while its list is on the way.
-    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    until("the provider is asked", || hits_of(&seen, "gated") > 0).await;
     assert_eq!(hits_of(&seen, "gated"), 1);
     e.sync.invalidate_api_preview("gated");
+    seen.gate.notify_one();
     let first = asked.await.unwrap().unwrap();
     assert!(!first.cached);
     assert_eq!(
@@ -1288,6 +1327,7 @@ async fn a_list_asked_before_an_invalidation_is_never_stored() {
         "the caller still gets its answer"
     );
     // ...but it was not kept: the next ask goes upstream again, and that one is kept.
+    seen.gate.notify_one();
     assert!(
         !e.sync
             .preview_api_models("gated", false)
