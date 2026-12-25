@@ -457,7 +457,7 @@ Rows age out after 60 days. Quota rows older than 14 days are thinned to the las
   - `first_limit_after_recovery_secs` is the time from one recovery of a scope to its next limit.
   - The ledger is read from 24 h before `from` to 24 h after `to` (never past now). Episodes are built from all of it, so one crossing either end of the range is seen whole when it ends within 24 h of that end. Each episode is reported on the day it began, and only when it began inside the range.
 
-`from` and `to` are RFC 3339 times or unix milliseconds. `to` defaults to now and `from` to one day before `to`. A range may span at most 62 days, and at most 10,000 slots per series.
+`from` and `to` are RFC 3339 times or unix milliseconds. `to` defaults to now and `from` to one day before `to`; a date outside the years 1970 to 9999 is refused (HTTP 400). A range may span at most 62 days, and at most 10,000 slots per series.
 
 ## 11. Account Health (detection, validation probe, routing policy)
 

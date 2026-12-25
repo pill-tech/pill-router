@@ -629,7 +629,7 @@ pub use pill_router_core::secret::redact_url_queries;
 /// moment that happens counted from `now`. Units are days, hours, minutes and
 /// seconds (singular or plural, case-insensitive), separated by commas,
 /// "and" or whitespace. `None` when no such phrase is found, the duration is
-/// zero, or it overflows.
+/// zero, or it is more than 366 days.
 pub fn parse_harness_quota_reset(
     text: &str,
     now: chrono::DateTime<chrono::Utc>,
@@ -673,7 +673,7 @@ pub fn parse_harness_quota_reset(
     if total <= 0 {
         return None;
     }
-    now.checked_add_signed(chrono::TimeDelta::try_seconds(total)?)
+    pill_router_core::times::time_from(now, chrono::TimeDelta::try_seconds(total)?)
 }
 
 /// Extract plain text from ACP content blocks (used for logging and the HTTP bridge).
@@ -1169,6 +1169,19 @@ mod tests {
             "reset in 4294967295 days, 4294967295 days, 4294967295 days",
         ] {
             assert_eq!(at(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_quota_banner_reset_more_than_366_days_away_is_no_reset() {
+        let now = chrono::Utc::now();
+        let most = now + chrono::Duration::days(366);
+        for (text, reset) in [
+            ("reset in 366 days", Some(most)),
+            ("reset in 366 days, 1 second", None),
+            ("reset in 4294967295 days", None),
+        ] {
+            assert_eq!(parse_harness_quota_reset(text, now), reset, "{text}");
         }
     }
 

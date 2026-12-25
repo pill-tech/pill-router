@@ -12,6 +12,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use pill_router_core::config::AccountConfig;
 use pill_router_core::quota::{BucketKey, BucketKind, QuotaBucket};
+use pill_router_core::times::{plausible_time, time_from};
 use pill_router_core::{ConfigStore, Database, OAuthCredential, SubscriptionProvider};
 use serde_json::Value;
 use std::num::IntErrorKind;
@@ -158,14 +159,14 @@ pub fn parse_muse_usage_text(text: &str, now: DateTime<Utc>) -> PollResult {
         }
         let lower = rest.to_ascii_lowercase();
         let resets = if let Some(i) = lower.find("resets in") {
-            parse_relative(&rest[i + "resets in".len()..]).and_then(|d| now.checked_add_signed(d))
+            parse_relative(&rest[i + "resets in".len()..]).and_then(|d| time_from(now, d))
         } else {
             rest.split_whitespace()
                 .map(|t| t.trim_matches(|c| c == '(' || c == ')' || c == ','))
                 .find_map(|t| {
                     DateTime::parse_from_rfc3339(t)
                         .ok()
-                        .map(|d| d.with_timezone(&Utc))
+                        .and_then(|d| plausible_time(d.with_timezone(&Utc)))
                 })
         };
         r.buckets.push(QuotaBucket::new(
@@ -391,6 +392,34 @@ mod tests {
                 Some(now + Duration::hours(76)),
                 "{text}"
             );
+        }
+    }
+
+    #[test]
+    fn a_reset_years_away_keeps_the_usage_without_a_reset() {
+        let now = Utc::now();
+        for (key, v) in [
+            ("resets_in_seconds", json!(1.8e12)),
+            ("reset_after_seconds", json!(366 * 86400 + 1)),
+            ("resets_at", json!(1.8e15)),
+        ] {
+            let r = parse_muse_usage_json(&json!({"five_hour": {"used_percent": 20, key: v}}), now);
+            assert_eq!(r.buckets.len(), 1, "{key} {v}");
+            assert_eq!(r.buckets[0].used_pct, 20.0, "{key} {v}");
+            assert_eq!(r.buckets[0].resets_at, None, "{key} {v}");
+        }
+        for (text, resets) in [
+            ("in 366d", Some(now + Duration::days(366))),
+            ("in 366d 1s", None),
+            ("in -366d -1s", None),
+            ("in 1800000000000s", None),
+            ("1969-12-31T23:59:59Z", None),
+            ("9999-12-31T23:59:59-00:01", None),
+        ] {
+            let r = parse_muse_usage_text(&format!("5h: 23% used (resets {text})"), now);
+            assert_eq!(r.buckets.len(), 1, "{text}");
+            assert_eq!(r.buckets[0].used_pct, 23.0, "{text}");
+            assert_eq!(r.buckets[0].resets_at, resets, "{text}");
         }
     }
 }

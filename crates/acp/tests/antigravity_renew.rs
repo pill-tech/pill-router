@@ -621,6 +621,30 @@ async fn token_response_without_expires_in_assumes_one_hour() {
     }
 }
 
+#[tokio::test]
+async fn token_response_with_an_absurd_expires_in_assumes_one_hour() {
+    for expires_in in [json!(1e30), json!(1.8e12), json!(366 * 86400 + 1)] {
+        let (base, mock) = token_mock().await;
+        let e = ag_env(&base);
+        *mock.reply.lock() = (
+            200,
+            json!({"access_token": "fresh-at", "expires_in": expires_in}),
+        );
+        let exp = expiring_in(-600);
+        store(&e, "expired-at", "rt-1", exp);
+        write_token_file(&e, &base, "expired-at", "rt-1", exp);
+
+        e.harness.child(&account(&e)).await.unwrap();
+
+        let v = vault(&e).expires_at.expect("vault expiry set");
+        assert!(
+            v > expiring_in(3500) && v < expiring_in(3700),
+            "{expires_in}: {v}"
+        );
+        assert_eq!(auth_token(&e), "fresh-at");
+    }
+}
+
 // ---- Long-lived harnesses and rejected renewals inside the router ----
 
 const AG_MODEL: &str = "gemini-test";

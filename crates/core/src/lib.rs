@@ -25,6 +25,7 @@ pub mod shutdown;
 pub mod signatures;
 pub mod storage;
 pub mod team_estimate;
+pub mod times;
 pub mod usage;
 pub mod usage_study;
 pub mod vault;

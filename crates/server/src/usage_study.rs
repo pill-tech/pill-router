@@ -9,9 +9,9 @@
 //!   the hourly remaining-fraction trajectory of every window.
 //!
 //! `from` / `to` are RFC 3339 times or unix milliseconds (`to` defaults to
-//! now, `from` to a day before `to`; at most 62 days). Rows are read a day
-//! at a time ([`read_chunked`]), so a long range never holds the single
-//! database connection for long. See
+//! now, `from` to a day before `to`; at most 62 days, within the years 1970
+//! to 9999). Rows are read a day at a time ([`read_chunked`]), so a long range
+//! never holds the single database connection for long. See
 //! [`pill_router_core::usage_study`] for what the rows mean.
 
 use axum::extract::{Path, Query, State};

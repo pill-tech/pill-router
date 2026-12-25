@@ -4119,6 +4119,35 @@ async fn usage_study_read_api_reports_leases_tokens_and_limits() {
 }
 
 #[tokio::test]
+async fn a_usage_range_at_either_end_of_the_calendar_is_refused() {
+    let h = harness(&["ag-a"]).await;
+    let first = chrono::DateTime::<chrono::Utc>::MIN_UTC.timestamp_millis();
+    let last = chrono::DateTime::<chrono::Utc>::MAX_UTC.timestamp_millis();
+    for path in [
+        "/api/accounts/ag-a/usage-history",
+        "/api/usage-study/summary",
+    ] {
+        for range in [
+            format!("from={}&to={last}", last - 1),
+            format!("from={first}&to={}", first + 1),
+            format!("to={first}"),
+            format!("from={last}"),
+        ] {
+            let uri = format!("{path}?{range}");
+            let r = send(&h.app, common::get(&uri, &[])).await;
+            assert_eq!(r.status, StatusCode::BAD_REQUEST, "{uri}: {}", r.text);
+            assert!(r.text.contains("is out of range"), "{uri}: {}", r.text);
+        }
+        // The first and last instants it takes, and the default range after them.
+        for range in ["?to=0", "?to=253402300799999", ""] {
+            let uri = format!("{path}{range}");
+            let r = send(&h.app, common::get(&uri, &[])).await;
+            assert_eq!(r.status, StatusCode::OK, "{uri}: {}", r.text);
+        }
+    }
+}
+
+#[tokio::test]
 async fn record_only_usage_reports_change_nothing_but_the_ledger() {
     let h = harness(&["ag-a"]).await;
     h.store_valid("ag-a");

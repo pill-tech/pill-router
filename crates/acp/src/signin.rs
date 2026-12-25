@@ -1369,15 +1369,15 @@ impl SigninManager {
                     .find_map(|p| v.pointer(p).and_then(Value::as_str).and_then(clean_email))
             });
         let now = Utc::now();
-        let expires_at = crate::util::num(v.get("expires_in")).and_then(|secs| {
-            // Out of range counts as missing: a 401 then renews the token.
-            // Antigravity's is renewed by its expiry alone before a harness
-            // starts, so it gets the usual lifetime instead.
-            crate::util::secs_from(now, secs).or_else(|| {
+        // Out of range counts as missing: a 401 then renews the token.
+        // Antigravity's is renewed by its expiry alone before a harness
+        // starts, so without a usable one it gets the usual lifetime.
+        let expires_at = crate::util::num(v.get("expires_in"))
+            .and_then(|secs| crate::util::secs_from(now, secs))
+            .or_else(|| {
                 (provider == SubscriptionProvider::Antigravity)
                     .then(|| now + Duration::seconds(DEFAULT_ACCESS_TOKEN_SECS))
-            })
-        });
+            });
         Ok(OAuthCredential {
             access_token: SecretString::new(access),
             refresh_token: s("refresh_token").map(SecretString::new),

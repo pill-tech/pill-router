@@ -188,7 +188,13 @@ async fn token(State(s): State<Arc<Seen>>, body: String) -> (StatusCode, Json<Va
         Json(json!({
             "access_token": format!("fresh-{n}"),
             "refresh_token": format!("rotated-{n}"),
-            "expires_in": if body.contains("absurd") { json!(1e30) } else { json!(3600) }
+            "expires_in": if body.contains("absurd") {
+                json!(1e30)
+            } else if body.contains("millennia") {
+                json!(1.8e12)
+            } else {
+                json!(3600)
+            }
         })),
     )
 }
@@ -1753,6 +1759,60 @@ async fn a_refresh_with_an_absurd_lifetime_keeps_the_rotated_tokens() {
         .unwrap();
     assert_eq!(renewed.access_token.expose(), "fresh-2");
     assert!(renewed.expires_at.is_some());
+}
+
+/// An expiry in the year 59,000 would outrank the one a harness writes when it
+/// rotates the token itself, and its new tokens would be lost.
+#[tokio::test]
+async fn a_harness_rotation_after_a_refresh_for_millennia_reaches_the_vault() {
+    use base64::Engine;
+    let (e, _) = setup().await;
+    let base = e.config.current().pollers.anthropic_base_url.clone();
+    let rf = refresher(&e, &base);
+    let expires = chrono::Utc::now().timestamp() + 8 * 3600;
+    // Codex reads its expiry from the token.
+    let exp = json!({"exp": expires}).to_string();
+    let jwt = format!(
+        "e30.{}.sig",
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(exp)
+    );
+    for (id, provider, harness_at) in [
+        ("a1", SubscriptionProvider::ClaudeCode, "harness-at"),
+        ("cx1", SubscriptionProvider::Codex, jwt.as_str()),
+    ] {
+        store_for(&e, id, provider, "old-at", "millennia-rt", 30);
+        let home = e.home(provider, id);
+        std::fs::create_dir_all(&home).unwrap();
+        let c = rf.fresh(id).await.unwrap();
+        assert!(c.access_token.expose().starts_with("fresh-"), "{provider}");
+        assert_eq!(c.expires_at, None, "{provider}");
+
+        // The harness started on that token renews it itself.
+        let rotated = OAuthCredential {
+            access_token: harness_at.into(),
+            refresh_token: Some("harness-rt".into()),
+            expires_at: chrono::DateTime::from_timestamp(expires, 0),
+            ..Default::default()
+        };
+        pill_router_acp::harness::materialize_credential(provider, &home, &rotated).unwrap();
+        // Later than the vault's copy, however coarse the file times are.
+        let path = pill_router_acp::harness::credential_path(provider, &home);
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() + Duration::from_secs(1))
+            .unwrap();
+
+        let c = rf.fresh(id).await.unwrap();
+        assert_eq!(c.access_token.expose(), harness_at, "{provider}");
+        let v = pill_router_acp::credentials::load_vault_credential(&e.db, &e.vault, provider, id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(v.access_token.expose(), harness_at, "{provider}");
+        assert_eq!(v.refresh_token.unwrap().expose(), "harness-rt");
+        assert_eq!(v.expires_at, rotated.expires_at, "{provider}");
+    }
 }
 
 /// Every account is polled on one task: a panic in one poll would end them

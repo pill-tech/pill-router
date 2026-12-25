@@ -1,10 +1,12 @@
 //! Small shared helpers: lenient time parsing and private file/dir creation.
 
 use chrono::{DateTime, Duration, TimeZone, Utc};
+use pill_router_core::times::{MAX_SECS_FROM_NOW, plausible_time, time_from};
 use serde_json::Value;
 use std::path::Path;
 
 /// Parse a timestamp from RFC 3339 text, unix seconds or unix milliseconds.
+/// `None` outside the years 1970 to 9999.
 pub fn parse_time(v: &Value) -> Option<DateTime<Utc>> {
     match v {
         Value::String(s) => parse_time_str(s),
@@ -19,7 +21,7 @@ pub fn parse_time(v: &Value) -> Option<DateTime<Utc>> {
 pub fn parse_time_str(s: &str) -> Option<DateTime<Utc>> {
     let s = s.trim();
     if let Ok(d) = DateTime::parse_from_rfc3339(s) {
-        return Some(d.with_timezone(&Utc));
+        return plausible_time(d.with_timezone(&Utc));
     }
     if let Ok(f) = s.parse::<f64>() {
         return unix_to_time(f);
@@ -33,17 +35,23 @@ fn unix_to_time(f: f64) -> Option<DateTime<Utc>> {
     }
     // Values beyond year ~2286 in seconds are milliseconds.
     let secs = if f > 10_000_000_000.0 { f / 1000.0 } else { f };
-    Utc.timestamp_opt(secs as i64, 0).single()
+    Utc.timestamp_opt(secs as i64, 0)
+        .single()
+        .and_then(plausible_time)
 }
 
 /// The time `secs` seconds after `now`. `None` when `secs` is not a finite
-/// number or the result is out of range: chrono's own constructors and `+`
-/// panic there, and `secs` usually comes from a provider's reply.
+/// number or more than 366 days, either way: it usually comes from a
+/// provider's reply, and no token or quota window lasts that long.
 pub fn secs_from(now: DateTime<Utc>, secs: f64) -> Option<DateTime<Utc>> {
     if !secs.is_finite() {
         return None;
     }
-    now.checked_add_signed(Duration::try_seconds(secs as i64)?)
+    // Not rounded before it is compared: a part of a second over is over.
+    if secs.abs() > MAX_SECS_FROM_NOW as f64 {
+        return None;
+    }
+    time_from(now, Duration::try_seconds(secs as i64)?)
 }
 
 /// Read a number field that may be a JSON number or numeric string.
@@ -119,6 +127,51 @@ mod tests {
             f64::NAN,
         ] {
             assert_eq!(secs_from(now, secs), None, "{secs}");
+        }
+    }
+
+    #[test]
+    fn seconds_more_than_366_days_away_are_none() {
+        let now = Utc::now();
+        let most = 366.0 * 86_400.0;
+        for secs in [most, -most] {
+            let at = now + Duration::seconds(secs as i64);
+            assert_eq!(secs_from(now, secs), Some(at), "{secs}");
+        }
+        for secs in [most + 0.5, most + 1.0, -most - 0.5, -most - 1.0, 1.8e12] {
+            assert_eq!(secs_from(now, secs), None, "{secs}");
+        }
+    }
+
+    #[test]
+    fn times_outside_1970_to_9999_are_none() {
+        let utc = |y, mo, d, h, mi, s| Utc.with_ymd_and_hms(y, mo, d, h, mi, s).unwrap();
+        let first = utc(1970, 1, 1, 0, 0, 0);
+        let last = utc(9999, 12, 31, 23, 59, 59);
+        for (v, at) in [
+            // Seconds; from here on a number is milliseconds.
+            (json!(1), first + Duration::seconds(1)),
+            (json!(10_000_000_000u64), utc(2286, 11, 20, 17, 46, 40)),
+            (json!(253_402_300_799_999u64), last),
+            (json!("253402300799999"), last),
+            (json!("1970-01-01T00:00:00Z"), first),
+            (json!("1969-12-31T23:00:00-01:00"), first),
+            (json!("9999-12-31T23:59:59Z"), last),
+        ] {
+            assert_eq!(parse_time(&v), Some(at), "{v}");
+        }
+        for v in [
+            json!(0),
+            json!(-1),
+            json!(253_402_300_800_000u64),
+            json!("253402300800000"),
+            json!(1.8e15),
+            json!("1969-12-31T23:59:59Z"),
+            json!("1970-01-01T00:00:00+00:01"),
+            json!("0001-01-01T00:00:00Z"),
+            json!("9999-12-31T23:59:59-00:01"),
+        ] {
+            assert_eq!(parse_time(&v), None, "{v}");
         }
     }
 
