@@ -1351,12 +1351,13 @@ impl RouterConfig {
         }
     }
 
-    /// Parse TOML or JSON (auto-detected by leading `{`).
+    /// Parse TOML or JSON (auto-detected by leading `{`). The error says where
+    /// the mistake is, never what stands there: that can be a key.
     pub fn parse(text: &str) -> CoreResult<Self> {
         let cfg: RouterConfig = if text.trim_start().starts_with('{') {
-            serde_json::from_str(text).map_err(|e| CoreError::Config(e.to_string()))?
+            serde_json::from_str(text).map_err(|e| CoreError::Config(json_refusal(text, &e)))?
         } else {
-            toml::from_str(text).map_err(|e| CoreError::Config(e.to_string()))?
+            toml::from_str(text).map_err(|e| CoreError::Config(toml_refusal(text, &e)))?
         };
         cfg.validate()?;
         Ok(cfg)
@@ -1977,6 +1978,112 @@ fn has_unknown_setting(text: &str) -> bool {
         let _ = serde_ignored::deserialize::<_, _, RouterConfig>(toml, &mut note);
     }
     unknown
+}
+
+/// Settings whose entries are named in the file, not by this version.
+const NAMED_IN_THE_FILE: [&str; 8] = [
+    "acp_input_modalities",
+    "domains",
+    "headers",
+    "input_modalities",
+    "model_aliases",
+    "probe_models",
+    "profiles",
+    "tiers",
+];
+
+/// Why the JSON `text` does not load, repeating nothing from it.
+fn json_refusal(text: &str, e: &serde_json::Error) -> String {
+    let (line, column) = (e.line(), e.column());
+    let shown = e.to_string();
+    let message = shown
+        .strip_suffix(&format!(" at line {line} column {column}"))
+        .unwrap_or(&shown);
+    if !e.is_data() {
+        // The parser's own words: these quote nothing.
+        return format!("line {line}, column {column}: not valid JSON: {message}");
+    }
+    let mut json = serde_json::Deserializer::from_str(text);
+    let refused = serde_path_to_error::deserialize::<_, RouterConfig>(&mut json);
+    let path = refused.err().map(|e| e.path().clone());
+    format!(
+        "line {line}, column {column}: {}",
+        setting_refusal(path, message)
+    )
+}
+
+/// Why the TOML `text` does not load, repeating nothing from it.
+fn toml_refusal(text: &str, e: &toml::de::Error) -> String {
+    let before = e.span().and_then(|s| text.get(..s.start));
+    let place = before.map_or_else(String::new, |before| {
+        let line = before.matches('\n').count() + 1;
+        let column = before.chars().rev().take_while(|c| *c != '\n').count() + 1;
+        format!("line {line}, column {column}: ")
+    });
+    if text.parse::<toml::Table>().is_err() {
+        return format!("{place}not valid TOML, or a name that is there twice");
+    }
+    let toml = toml::Deserializer::new(text);
+    let refused = serde_path_to_error::deserialize::<_, RouterConfig>(toml);
+    let path = refused.err().map(|e| e.path().clone());
+    format!("{place}{}", setting_refusal(path, e.message()))
+}
+
+/// The setting at `path` and what it should be, out of serde's `message`.
+/// That quotes the refused value or name first; what it expected instead, last
+/// in it, is always this version's own wording.
+fn setting_refusal(path: Option<serde_path_to_error::Path>, message: &str) -> String {
+    use serde_path_to_error::Segment;
+    let starts = |with: &[&str]| with.iter().any(|w| message.starts_with(w));
+    let unknown = starts(&["unknown field `"]);
+    let quotes = starts(&[
+        "invalid type: ",
+        "invalid value: ",
+        "invalid length ",
+        "unknown variant `",
+    ]);
+    let expected = message.rsplit_once(", expected ").map(|(_, e)| e);
+    let why = match expected {
+        Some(e) if unknown => format!("unknown setting, expected {e}"),
+        Some(e) if quotes => format!("expected {e}"),
+        // These name a setting this version knows.
+        _ if starts(&["missing field `", "duplicate field `"]) => message.to_string(),
+        _ => "this value is not accepted".to_string(),
+    };
+
+    let mut segments: Vec<&Segment> = path.iter().flat_map(|p| p.iter()).collect();
+    if unknown {
+        // The unknown name itself.
+        segments.pop();
+    }
+    let mut at = String::new();
+    let mut named_in_the_file = false;
+    for segment in segments {
+        match segment {
+            Segment::Seq { index } => {
+                at.push_str(&format!("[{index}]"));
+                named_in_the_file = false;
+            }
+            Segment::Map { key } => {
+                if !at.is_empty() {
+                    at.push('.');
+                }
+                // The second check is for a setting that list misses.
+                let ours =
+                    !named_in_the_file && key.bytes().all(|b| b.is_ascii_lowercase() || b == b'_');
+                at.push_str(if ours { key } else { "*" });
+                named_in_the_file = !named_in_the_file && NAMED_IN_THE_FILE.contains(&key.as_str());
+            }
+            // A provider's name in a table by provider.
+            Segment::Unknown => at.push_str(".*"),
+            Segment::Enum { .. } => {}
+        }
+    }
+    if at.is_empty() {
+        why
+    } else {
+        format!("{at}: {why}")
+    }
 }
 
 /// Render the config for its own (0600) file. `SecretString` serializes as a
@@ -3420,6 +3527,125 @@ mod tests {
                 .unwrap_err()
                 .to_string();
             assert!(err.contains(label), "{err}");
+        }
+    }
+
+    const MOCK_SECRET: &str = "sk-mock-0123456789abcdef";
+
+    /// The error of a config that does not load, which must not repeat the
+    /// mock secret in it.
+    fn refused(text: &str) -> String {
+        assert!(text.contains(MOCK_SECRET) || text.contains("9876543210"));
+        let err = RouterConfig::parse(text).expect_err(text);
+        for shown in [err.to_string(), format!("{err:?}")] {
+            assert!(!shown.contains("mock"), "{text}\n{shown}");
+            assert!(!shown.contains("9876543210"), "{text}\n{shown}");
+        }
+        err.to_string()
+    }
+
+    #[test]
+    fn a_config_that_is_not_valid_is_refused_without_repeating_it() {
+        for (line, column) in [
+            (format!("api_keys = [\"{MOCK_SECRET}\", \"open"), None),
+            (format!("api_keys = [{MOCK_SECRET}]"), Some(13)),
+            (
+                format!("\"{MOCK_SECRET}\" = 1\n\"{MOCK_SECRET}\" = 2"),
+                None,
+            ),
+        ] {
+            let err = refused(&format!("[[api_providers]]\nid = \"p\"\n{line}\n"));
+            assert!(err.contains("not valid TOML"), "{err}");
+            assert!(err.contains("line "), "{err}");
+            if let Some(column) = column {
+                assert!(err.contains(&format!("line 3, column {column}: ")), "{err}");
+            }
+        }
+        let err = refused(&format!(
+            "{{\"api_providers\": [\n{{\"api_keys\": [\"{MOCK_SECRET}\",]}}]}}"
+        ));
+        assert_eq!(
+            err,
+            "configuration error: line 2, column 42: not valid JSON: trailing comma"
+        );
+        refused(&format!("{{\"{MOCK_SECRET}\": {MOCK_SECRET}}}"));
+    }
+
+    #[test]
+    fn a_setting_of_the_wrong_type_is_named_without_its_value() {
+        let provider = "[[api_providers]]\nid = \"p\"\ndialect = \"openai_chat\"\n\
+                        base_url = \"https://p.example/v1\"\n";
+        assert_eq!(
+            refused(&format!("{provider}api_keys = \"{MOCK_SECRET}\"\n")),
+            "configuration error: line 5, column 12: api_providers[0].api_keys: expected a sequence"
+        );
+        assert_eq!(
+            refused("[signin.antigravity]\nclient_secret = 9876543210\n"),
+            "configuration error: line 2, column 17: signin.antigravity.client_secret: \
+             expected a string"
+        );
+    }
+
+    #[test]
+    fn a_json_setting_of_the_wrong_type_is_named_without_its_value() {
+        for (json, named) in [
+            (
+                format!(r#"{{"api_providers": [{{"api_keys": "{MOCK_SECRET}"}}]}}"#),
+                "api_providers[0].api_keys: expected a sequence",
+            ),
+            (
+                r#"{"signin": {"antigravity": {"client_secret": 9876543210}}}"#.into(),
+                "signin.antigravity.client_secret: expected a string",
+            ),
+        ] {
+            let err = refused(&json);
+            assert!(err.contains("error: line 1, column "), "{err}");
+            assert!(err.ends_with(named), "{err}");
+        }
+    }
+
+    /// A secret in the wrong place, and one worded like the error around it.
+    #[test]
+    fn no_refusal_repeats_a_name_or_value_from_the_file() {
+        let provider = "[[api_providers]]\nid = \"p\"\nbase_url = \"https://p.example/v1\"\n";
+        for (text, named) in [
+            (
+                format!("[sound]\n{MOCK_SECRET} = 1\n"),
+                "line 2, column 1: sound: unknown setting, expected one of `enabled`",
+            ),
+            (
+                format!("{{\"sound\": {{\"{MOCK_SECRET}\": 1}}}}"),
+                ": sound: unknown setting, expected one of `enabled`",
+            ),
+            (
+                format!("{provider}dialect = \"openai_chat\"\nheaders = {{ {MOCK_SECRET} = 1 }}\n"),
+                ": api_providers[0].headers.*: expected a string",
+            ),
+            (
+                format!("[harness.binaries.{MOCK_SECRET}]\npath = \"x\"\n"),
+                ": harness.binaries.*: expected one of `claude_code`",
+            ),
+            (
+                format!("[subscriptions.codex.input_modalities]\n{MOCK_SECRET} = 1\n"),
+                ": subscriptions.*.input_modalities.*: expected a sequence",
+            ),
+            (
+                format!("{provider}dialect = \"{MOCK_SECRET}, expected {MOCK_SECRET}\"\n"),
+                ": api_providers[0].dialect: expected one of `openai_chat`",
+            ),
+            (
+                format!(
+                    "[[models]]\nmodel = \"m\"\n[[models.tiers]]\ntarget = {{ kind = \"{MOCK_SECRET}\" }}\n"
+                ),
+                ": models[0].tiers[0].target",
+            ),
+            (
+                format!("[[accounts]]\nplan_tier = \"{MOCK_SECRET}\"\n"),
+                "accounts[0]: missing field `id`",
+            ),
+        ] {
+            let err = refused(&text);
+            assert!(err.contains(named), "{text}\n{err}");
         }
     }
 }

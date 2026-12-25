@@ -995,7 +995,7 @@ fn take_up_changes(config: &ConfigStore, checked: &Path) -> anyhow::Result<()> {
     let now = &config.current().server.data_dir;
     if now != checked {
         anyhow::bail!(
-            "server.data_dir changed during the upgrade, from {} to {}; a hot swap keeps the data directory: run `pill-router upgrade --hard`",
+            "server.data_dir changed during the upgrade, from {} to {}; a hot swap keeps the data directory, and `pill-router upgrade` looks for the router in the new one: restart the router's service instead",
             checked.display(),
             now.display()
         );
@@ -1430,6 +1430,15 @@ struct SwapHooks<'a> {
 impl crate::handover::Handover for SwapHooks<'_> {
     async fn release(&mut self) {
         let r = &mut *self.running;
+        // The new process started with a plan edited just before the upgrade
+        // and sees no change, so its lifts are made here, while they still
+        // count. A file that does not load is the watcher's to log.
+        let before = r.config.current();
+        if matches!(r.config.refresh(), Ok(true)) {
+            tracing::info!("config reloaded");
+            let pool = &r.services.pool;
+            pool.lift_exclusions_for_plan_changes(&before, &r.config.current());
+        }
         // Background work first (a pass in progress finishes), while
         // connections are still accepted; then stop the accept loop only:
         // open connections keep being served as before.
@@ -3021,6 +3030,70 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
             drop(running);
+        }
+    }
+
+    /// The new process of an upgrade started with the plan edited just before
+    /// it and sees no change, so the old one lifts the exclusions as it lets
+    /// go. A file that does not load changes nothing there.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_plan_edited_just_before_an_upgrade_lifts_the_exclusions() {
+        use crate::handover::Handover;
+        for loads in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let data_dir = dir.path().join("data");
+            let path = dir.path().join("c.toml");
+            let text = |plan: &str| {
+                format!(
+                    "[server]\ndata_dir = {:?}\n[pollers]\nenabled = false\n\
+                     [[accounts]]\nid = \"a\"\nprovider = \"antigravity\"\nplan_tier = \"{plan}\"\n",
+                    data_dir.display().to_string()
+                )
+            };
+            std::fs::write(&path, text("g1-pro-tier")).unwrap();
+            let config = ConfigStore::load(&path).unwrap();
+            let services = bootstrap(
+                config.clone(),
+                pill_router_core::system_clock(),
+                Some(MasterKey::generate()),
+            )
+            .unwrap();
+            let (db, pool) = (services.db.clone(), services.pool.clone());
+            let key = pill_router_core::routing::account_model_key("a", "m1");
+            pool.observe_rejection(
+                &key,
+                LockKind::Hard,
+                Some(chrono::Duration::hours(24)),
+                None,
+                HARNESS_MODEL_EXCLUDED,
+            );
+            let stored = || db.running_hard_locks(pool.now()).unwrap().len();
+            assert_eq!(stored(), 1);
+            let listener = bind_listener("127.0.0.1:0").await.unwrap();
+            let mut running = Prepared {
+                served: listener.local_addr().unwrap().to_string(),
+                at_start: config.current(),
+                config: config.clone(),
+                services,
+                listener,
+                data_dir: data_dir.clone(),
+                drain: Duration::from_secs(1),
+            }
+            .open();
+            let edited = text("g1-ultra-tier");
+            let edited = if loads { edited } else { format!("{edited}[") };
+            std::fs::write(&path, edited).unwrap();
+            SwapHooks {
+                running: &mut running,
+            }
+            .release()
+            .await;
+            assert!(!db.holds_lock());
+            assert_eq!(pool.locks().get(&key, pool.now()).is_none(), loads);
+            assert_eq!(stored(), usize::from(!loads));
+            let plan = config.current().account("a").unwrap().plan_tier.clone();
+            assert_eq!(plan == "g1-ultra-tier", loads);
         }
     }
 

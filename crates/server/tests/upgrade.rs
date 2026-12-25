@@ -2798,6 +2798,8 @@ async fn a_swap_is_given_up_when_the_config_moves_the_data_or_breaks_meanwhile()
         let out = site.mid_swap(edit).await;
         assert!(!out.status.success(), "{}", self::text(&out));
         assert!(self::text(&out).contains(why), "{}", self::text(&out));
+        // It would look for the router in the new directory.
+        assert!(!self::text(&out).contains("--hard"), "{}", self::text(&out));
         assert_eq!(site.pid(), Some(old));
         assert!(alive(old));
         assert!(!site.dir.path().join("elsewhere").exists());
