@@ -6,20 +6,28 @@
 //! cleanup comes after it. [`unless_removed`] is that look for whatever is
 //! written under [`credential_writes`]; [`HomeWork`] is for what a process
 //! writes into the account's home, which takes no lock.
+//!
+//! [`sweep_ownerless_homes`] is for the homes that all of this misses: one that
+//! the old process of a hot swap wrote again, or that a crash or a sign-in
+//! given up left behind.
 
 use parking_lot::Mutex;
-use pill_router_core::config::AccountConfig;
+use pill_router_core::config::{AccountConfig, validate_resource_id};
+use pill_router_core::layout::DataLayout;
 use pill_router_core::{ConfigStore, Database, SubscriptionProvider};
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
+use std::io::ErrorKind;
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use tokio::task::JoinHandle;
 use tracing::Instrument;
 
 use crate::credentials::credential_writes;
-use crate::harness::account_home;
+use crate::harness::{account_home, sanitize_component};
+use crate::util::create_private_dir;
 
 /// Run `write` on the account as it is configured now, in one
 /// [`credential_writes`] step with the look at the config. `None`, and nothing
@@ -230,6 +238,188 @@ fn delete_homes(data_dir: &Path, account_id: &str) {
     }
 }
 
+/// How long nothing may have changed in a home without an account before
+/// [`sweep_ownerless_homes`] deletes it. Far longer than the old process of a
+/// hot swap may drain or a sign-in may take, so the sweep needs to know of
+/// neither.
+const OWNERLESS_FOR: Duration = Duration::from_secs(24 * 3600);
+
+/// Delete the homes that belong to no account, neither in the config nor in
+/// storage, and in which nothing has changed for [`OWNERLESS_FOR`] at `now`
+/// (compared with file times, so the real time). In doubt a home is kept.
+///
+/// Blocks: on the turn of each such home, and on its delete.
+///
+/// Turns are per process. A login that the draining old process starts on such
+/// a home within the milliseconds of its delete here can lose it: accepted, it
+/// is done again.
+pub fn sweep_ownerless_homes(
+    config: &ConfigStore,
+    db: &Database,
+    data_dir: &Path,
+    now: SystemTime,
+) {
+    let Some(owned) = owned_homes(config, db, data_dir) else {
+        return;
+    };
+    for provider in SubscriptionProvider::ALL {
+        for name in home_names(data_dir, provider) {
+            // Seen without a wait for the account's turn.
+            if owned.contains(&name) {
+                continue;
+            }
+            let swept = credential_writes(&name, || {
+                sweep_home(config, db, data_dir, provider, &name, now)
+            });
+            if swept.is_break() {
+                return;
+            }
+        }
+    }
+}
+
+/// The directory names of all accounts' homes, in lower case: a home is an
+/// account's under any provider. `None` ends the pass: they cannot be told, or
+/// the homes are another process's by now.
+fn owned_homes(config: &ConfigStore, db: &Database, data_dir: &Path) -> Option<HashSet<String>> {
+    let known = config.refresh().and_then(|changed| {
+        if changed {
+            // The config watcher finds nothing new now.
+            tracing::info!("config reloaded");
+        }
+        db.list_accounts()
+    });
+    // Last, as reading storage can wait for the other process of a hot swap.
+    if config.handed_over() {
+        return None;
+    }
+    let stored = match known {
+        Ok(stored) => stored,
+        Err(e) => {
+            if first_warning(&DataLayout::of(data_dir).homes) {
+                tracing::warn!(error = %e, "cannot tell which accounts there are; homes without one are kept");
+            }
+            return None;
+        }
+    };
+    let cfg = config.current();
+    let configured = cfg.accounts.iter().map(|a| a.id.as_str());
+    let owned: HashSet<String> = configured
+        .chain(stored.iter().map(|a| a.id.as_str()))
+        .map(|id| sanitize_component(id).to_ascii_lowercase())
+        .collect();
+    // Rather the wrong config or storage than a router without accounts.
+    (!owned.is_empty()).then_some(owned)
+}
+
+/// What may be a home of `provider`, by its name.
+fn home_names(data_dir: &Path, provider: SubscriptionProvider) -> Vec<String> {
+    let homes = DataLayout::of(data_dir).homes;
+    let dir = homes.join(provider.as_str());
+    if !is_real_dir(&homes) || !is_real_dir(&dir) {
+        return Vec::new();
+    }
+    match std::fs::read_dir(&dir) {
+        Ok(entries) => entries
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|name| validate_resource_id("account", name).is_ok())
+            .collect(),
+        Err(e) => {
+            if first_warning(&dir) {
+                tracing::warn!(%provider, error = %e, "cannot list the homes; those without an account are kept");
+            }
+            Vec::new()
+        }
+    }
+}
+
+/// Delete one home if all that [`sweep_ownerless_homes`] asks for holds now.
+/// In the turn of `name`. Break: the pass is over.
+fn sweep_home(
+    config: &ConfigStore,
+    db: &Database,
+    data_dir: &Path,
+    provider: SubscriptionProvider,
+    name: &str,
+    now: SystemTime,
+) -> ControlFlow<()> {
+    let homes = DataLayout::of(data_dir).homes;
+    let home = account_home(data_dir, provider, name);
+    if ![&homes, &homes.join(provider.as_str()), &home]
+        .into_iter()
+        .all(|dir| is_real_dir(dir))
+    {
+        return ControlFlow::Continue(());
+    }
+    let old = unchanged_since(&home, now - OWNERLESS_FOR);
+    // Something in it that went away meanwhile is a change too.
+    if matches!(&old, Ok(false)) || matches!(&old, Err(e) if e.kind() == ErrorKind::NotFound) {
+        tracing::debug!(account = %name, %provider, "a home without an account changed lately; kept for now");
+        return ControlFlow::Continue(());
+    }
+    // After the look at the files, which can take long.
+    let Some(owned) = owned_homes(config, db, data_dir) else {
+        return ControlFlow::Break(());
+    };
+    if owned.contains(name) || in_use(data_dir, name) {
+        return ControlFlow::Continue(());
+    }
+    let deleted = old.and_then(|_| match std::fs::remove_dir_all(&home) {
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        deleted => deleted,
+    });
+    match deleted {
+        Ok(()) => tracing::info!(account = %name, %provider, "deleted a home without an account"),
+        Err(e) => {
+            if first_warning(&home) {
+                tracing::warn!(account = %name, %provider, error = %e, "could not read or delete a home without an account");
+            }
+        }
+    }
+    ControlFlow::Continue(())
+}
+
+/// A directory, and not a link to one.
+fn is_real_dir(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())
+}
+
+/// Whether `dir` and all in it were last changed at `limit` or before. Links
+/// are not followed; the first later change ends the look.
+fn unchanged_since(dir: &Path, limit: SystemTime) -> std::io::Result<bool> {
+    let mut left = vec![dir.to_path_buf()];
+    while let Some(path) = left.pop() {
+        let meta = std::fs::symlink_metadata(&path)?;
+        if meta.modified()? > limit {
+            return Ok(false);
+        }
+        if meta.is_dir() {
+            for entry in std::fs::read_dir(&path)? {
+                left.push(entry?.path());
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Whether this process has not warned about `path` yet: the sweep comes back
+/// every hour.
+fn first_warning(path: &Path) -> bool {
+    static WARNED: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Mutex::default);
+    WARNED.lock().insert(path.to_path_buf())
+}
+
+/// Create the home of an account that is only being signed in, in its turn. A
+/// leftover used again counts as changed now, so that
+/// [`sweep_ownerless_homes`] leaves it to the sign-in.
+pub(crate) fn create_new_home(home: &Path, account_id: &str) -> std::io::Result<()> {
+    credential_writes(account_id, || {
+        create_private_dir(home)?;
+        std::fs::File::open(home)?.set_modified(SystemTime::now())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -408,5 +598,387 @@ mod tests {
         let _here = handle.enter();
         drop(work);
         assert!(!home.exists());
+    }
+
+    // ------------------------------------------------ homes without an account
+
+    const DAY: Duration = Duration::from_secs(24 * 3600);
+    const HOUR: Duration = Duration::from_secs(3600);
+    const MUSE: SubscriptionProvider = SubscriptionProvider::Muse;
+
+    /// A data directory of a router with the account `unless-1`, looked at two
+    /// days from now: what a test makes is old unless it says otherwise.
+    struct Homes {
+        dir: tempfile::TempDir,
+        config: ConfigStore,
+        db: Database,
+        now: SystemTime,
+    }
+
+    impl Homes {
+        fn new() -> Homes {
+            Homes::with(config())
+        }
+
+        fn with(config: ConfigStore) -> Homes {
+            Homes {
+                dir: tempfile::tempdir().unwrap(),
+                config,
+                db: Database::open_in_memory().unwrap(),
+                now: SystemTime::now() + 2 * DAY,
+            }
+        }
+
+        fn path(&self, provider: SubscriptionProvider, id: &str) -> PathBuf {
+            account_home(self.dir.path(), provider, id)
+        }
+
+        /// A home with a file two folders deep.
+        fn make(&self, provider: SubscriptionProvider, id: &str) -> PathBuf {
+            let home = self.path(provider, id);
+            std::fs::create_dir_all(home.join("a/b")).unwrap();
+            std::fs::write(home.join("a/b/token"), "t").unwrap();
+            home
+        }
+
+        fn sweep(&self) {
+            sweep_ownerless_homes(&self.config, &self.db, self.dir.path(), self.now);
+        }
+
+        /// The pass keeps `kept`, but not another home that it also sees.
+        fn keeps(&self, kept: &Path) {
+            let other = self.make(MUSE, "other");
+            self.sweep();
+            assert!(std::fs::symlink_metadata(kept).is_ok(), "deleted");
+            assert!(!other.exists(), "the pass did nothing");
+        }
+
+        /// The pass deletes nothing at all.
+        fn does_nothing(&self) {
+            let home = self.make(MUSE, "other");
+            self.sweep();
+            assert!(home.join("a/b/token").exists());
+        }
+    }
+
+    fn set_time(path: &Path, time: SystemTime) {
+        let file = std::fs::File::open(path).unwrap();
+        file.set_modified(time).unwrap();
+    }
+
+    fn account_of(provider: SubscriptionProvider, id: &str, enabled: bool) -> AccountConfig {
+        let cfg =
+            format!("[[accounts]]\nid = \"{id}\"\nprovider = \"{provider}\"\nenabled = {enabled}");
+        RouterConfig::parse(&cfg).unwrap().accounts.remove(0)
+    }
+
+    fn add(config: &ConfigStore, account: AccountConfig) {
+        let added = config.update(|c| {
+            c.accounts.push(account);
+            Ok(())
+        });
+        added.unwrap();
+    }
+
+    #[test]
+    fn an_old_home_without_an_account_is_deleted() {
+        let h = Homes::new();
+        let homes = SubscriptionProvider::ALL.map(|p| h.make(p, "gone"));
+        let provider_dir = homes[0].parent().unwrap().to_path_buf();
+        h.sweep();
+        assert!(homes.iter().all(|home| !home.exists()));
+        assert!(provider_dir.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn what_a_deleted_home_links_to_stays() {
+        let h = Homes::new();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("file"), "x").unwrap();
+        // The links decide by their own age, not by that of what they lead to.
+        set_time(outside.path(), h.now);
+        let home = h.make(MUSE, "gone");
+        std::os::unix::fs::symlink(outside.path(), home.join("a/dir")).unwrap();
+        let file = outside.path().join("file");
+        std::os::unix::fs::symlink(&file, home.join("a/file")).unwrap();
+        h.sweep();
+        assert!(!home.exists());
+        assert_eq!(std::fs::read(file).unwrap(), b"x");
+    }
+
+    #[test]
+    fn an_accounts_home_is_kept() {
+        // Configured and stored.
+        let h = Homes::new();
+        h.db.upsert_account("unless-1", SubscriptionProvider::Codex, "", "active")
+            .unwrap();
+        h.keeps(&h.make(SubscriptionProvider::Codex, "unless-1"));
+
+        // Disabled.
+        let h = Homes::new();
+        add(&h.config, account_of(MUSE, "off", false));
+        h.keeps(&h.make(MUSE, "off"));
+
+        // Only in storage.
+        let h = Homes::new();
+        h.db.upsert_account("stored", MUSE, "", "active").unwrap();
+        h.keeps(&h.make(MUSE, "stored"));
+
+        // Only in the config.
+        let h = Homes::new();
+        assert!(h.db.get_account("unless-1").unwrap().is_none());
+        h.keeps(&h.make(SubscriptionProvider::Codex, "unless-1"));
+
+        // The name is that of another provider's account.
+        let h = Homes::new();
+        h.keeps(&h.make(MUSE, "unless-1"));
+
+        // An id from before ids were all lower case.
+        let h = Homes::new();
+        h.db.upsert_account("Old-1", MUSE, "", "active").unwrap();
+        h.keeps(&h.make(MUSE, "old-1"));
+    }
+
+    #[test]
+    fn a_home_something_still_works_in_is_kept() {
+        let h = Homes::new();
+        let home = h.make(MUSE, "gone");
+        let work = HomeWork::new(&h.config, &h.db, h.dir.path(), "gone");
+        h.keeps(&home);
+        drop(work);
+    }
+
+    #[test]
+    fn a_home_changed_within_a_day_is_kept() {
+        let ages = [
+            (Some(DAY), false),
+            (Some(DAY - Duration::from_secs(1)), true),
+            (Some(Duration::ZERO), true),
+            // In the future.
+            (None, true),
+        ];
+        // The home itself, a folder and a file deep inside.
+        for part in ["", "a", "a/b/token"] {
+            for (age, kept) in ages {
+                let h = Homes::new();
+                let home = h.make(MUSE, "gone");
+                let time = age.map_or(h.now + HOUR, |age| h.now - age);
+                set_time(&home.join(part), time);
+                h.sweep();
+                assert_eq!(home.exists(), kept, "`{part}`, {age:?}");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nothing_is_deleted_through_a_link() {
+        use std::os::unix::fs::symlink;
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("gone");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("file"), "x").unwrap();
+
+        // The home.
+        let h = Homes::new();
+        let home = h.path(MUSE, "gone");
+        std::fs::create_dir_all(home.parent().unwrap()).unwrap();
+        symlink(&target, &home).unwrap();
+        h.keeps(&home);
+        assert!(target.join("file").exists());
+
+        // The provider's directory.
+        let h = Homes::new();
+        let codex = h.path(SubscriptionProvider::Codex, "gone");
+        std::fs::create_dir_all(h.dir.path().join("homes")).unwrap();
+        symlink(outside.path(), codex.parent().unwrap()).unwrap();
+        h.keeps(&codex);
+        assert!(target.join("file").exists());
+
+        // The directory of all homes.
+        let h = Homes::new();
+        let muse = outside.path().join("muse");
+        std::fs::create_dir(&muse).unwrap();
+        symlink(outside.path(), h.dir.path().join("homes")).unwrap();
+        h.does_nothing();
+    }
+
+    #[test]
+    fn what_is_no_home_is_kept() {
+        let h = Homes::new();
+        let muse = h.dir.path().join("homes/muse");
+        std::fs::create_dir_all(&muse).unwrap();
+        std::fs::write(muse.join("file"), "x").unwrap();
+        h.keeps(&muse.join("file"));
+        for name in ["Upper", ".hidden", "with space", "_"] {
+            std::fs::create_dir(muse.join(name)).unwrap();
+            h.keeps(&muse.join(name));
+        }
+        // Not a provider.
+        let unknown = h.dir.path().join("homes/unknown/gone");
+        std::fs::create_dir_all(&unknown).unwrap();
+        h.keeps(&unknown);
+    }
+
+    #[test]
+    fn a_config_that_does_not_load_keeps_every_home() {
+        let file = tempfile::tempdir().unwrap();
+        let path = file.path().join("c.toml");
+        let good = "[[accounts]]\nid = \"unless-1\"\nprovider = \"codex\"\n";
+        std::fs::write(&path, good).unwrap();
+        let h = Homes::with(ConfigStore::load(&path).unwrap());
+        std::fs::write(&path, format!("{good}[")).unwrap();
+        h.does_nothing();
+        std::fs::remove_file(&path).unwrap();
+        h.does_nothing();
+
+        // An account the live config does not have yet.
+        let more = format!("{good}[[accounts]]\nid = \"new\"\nprovider = \"muse\"\n");
+        std::fs::write(&path, more).unwrap();
+        let log = logged(|| h.keeps(&h.make(MUSE, "new")));
+        assert_eq!(log.matches("config reloaded").count(), 1, "{log}");
+    }
+
+    #[test]
+    fn a_process_that_handed_over_sweeps_nothing() {
+        let h = Homes::new();
+        h.config.set_handed_over(true);
+        h.does_nothing();
+        h.config.set_handed_over(false);
+        h.sweep();
+        assert!(!h.path(MUSE, "other").exists());
+    }
+
+    #[test]
+    fn a_router_that_knows_no_account_sweeps_nothing() {
+        let h = Homes::new();
+        remove(&h.config);
+        h.does_nothing();
+    }
+
+    /// Runs `meanwhile` while a pass, which has already found that `gone` has
+    /// no account, waits for its turn.
+    fn while_it_waits(h: &Homes, meanwhile: impl FnOnce()) {
+        let [first, .., last] = SubscriptionProvider::ALL;
+        let before = h.make(first, "before");
+        let home = h.make(last, "gone");
+        std::thread::scope(|s| {
+            credential_writes("gone", || {
+                let pass = s.spawn(|| h.sweep());
+                // The pass goes by provider, so it has had its first look.
+                let until = std::time::Instant::now() + Duration::from_secs(60);
+                while before.exists() {
+                    assert!(std::time::Instant::now() < until, "it never swept");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                assert!(!pass.is_finished());
+                meanwhile();
+            });
+        });
+        assert!(home.join("a/b/token").exists());
+    }
+
+    #[test]
+    fn the_sweep_looks_again_in_its_turn() {
+        let [.., last] = SubscriptionProvider::ALL;
+        let h = Homes::new();
+        while_it_waits(&h, || add(&h.config, account_of(last, "gone", true)));
+
+        let h = Homes::new();
+        while_it_waits(&h, || {
+            h.db.upsert_account("gone", last, "", "pending").unwrap();
+        });
+
+        let h = Homes::new();
+        while_it_waits(&h, || h.config.set_handed_over(true));
+
+        let h = Homes::new();
+        while_it_waits(&h, || set_time(&h.path(last, "gone"), h.now));
+    }
+
+    #[test]
+    fn a_leftover_used_for_a_new_sign_in_counts_as_changed_now() {
+        let h = Homes::new();
+        let home = h.make(MUSE, "gone");
+        set_time(&home, SystemTime::now() - 2 * DAY);
+        let began = SystemTime::now() - Duration::from_secs(1);
+        create_new_home(&home, "gone").unwrap();
+        let changed = std::fs::metadata(&home).unwrap().modified().unwrap();
+        assert!(changed >= began);
+        assert!(home.join("a/b/token").exists());
+    }
+
+    /// A tree whose paths are too long to be read by their full name, which
+    /// also holds for root, unlike a mode.
+    fn make_unreadable(h: &Homes, home: &Path) {
+        let mut tree = h.dir.path().join("tree");
+        std::fs::create_dir(&tree).unwrap();
+        for n in 0..25 {
+            let outer = h.dir.path().join(format!("{n:03}{}", "s".repeat(197)));
+            std::fs::create_dir(&outer).unwrap();
+            std::fs::rename(&tree, outer.join(tree.file_name().unwrap())).unwrap();
+            tree = outer;
+        }
+        std::fs::create_dir_all(home).unwrap();
+        std::fs::rename(&tree, home.join(tree.file_name().unwrap())).unwrap();
+    }
+
+    thread_local! {
+        /// What this test's thread logged, while it listens.
+        static LOGGED: std::cell::RefCell<Option<Vec<u8>>> = const { std::cell::RefCell::new(None) };
+    }
+
+    struct ThreadLog;
+
+    impl std::io::Write for ThreadLog {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            LOGGED.with_borrow_mut(|l| {
+                if let Some(l) = l {
+                    l.extend_from_slice(bytes);
+                }
+            });
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// What this thread logs at `info` and above during `run`. One subscriber
+    /// for the whole binary: a scoped one can miss lines another test's thread
+    /// logged first.
+    fn logged(run: impl FnOnce()) -> String {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            let subscriber = tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_writer(|| ThreadLog)
+                .finish();
+            tracing::subscriber::set_global_default(subscriber).unwrap();
+        });
+        LOGGED.set(Some(Vec::new()));
+        run();
+        String::from_utf8(LOGGED.take().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_home_that_cannot_be_read_is_kept_with_one_warning() {
+        let h = Homes::new();
+        let home = h.path(MUSE, "odd");
+        make_unreadable(&h, &home);
+        let young = h.make(MUSE, "young");
+        set_time(&young, h.now);
+        let first = logged(|| h.keeps(&home));
+        let warned = first.lines().filter(|l| l.contains("WARN")).count();
+        assert_eq!(warned, 1, "{first}");
+        for part in ["account=odd", "account=other", "provider=muse"] {
+            assert!(first.contains(part), "{part}: {first}");
+        }
+        assert!(!first.contains("sss"), "names what is inside: {first}");
+        assert!(!first.contains("young"), "{first}");
+        assert_eq!(logged(|| h.sweep()), "");
+        assert!(home.exists());
     }
 }

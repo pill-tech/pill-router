@@ -54,7 +54,7 @@ pub use probe::{
     probe_account_with,
 };
 pub use protocol::{Message, RequestId, RpcError, TurnUsage};
-pub use removal::HomeWork;
+pub use removal::{HomeWork, sweep_ownerless_homes};
 pub use router::{AcpRouter, ConnCtx, PromptEvent, PromptEvents, ScratchDir, SessionInfo};
 pub use signin::{
     SigninEndpoints, SigninKind, SigninManager, SigninProviderStatus, SigninResult, SigninSettings,

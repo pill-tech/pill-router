@@ -7,13 +7,13 @@ use axum::routing::get;
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use tokio::sync::watch;
 
 use pill_router_acp::{
     AcpRouter, AnthropicRedeemer, CatalogSync, HarnessManager, OAuthRefresher, OpenAiRedeemer,
     PollerLoop, PostPollHook, SigninManager, SigninSettingsSource, backfill_emails_from_vault,
-    backfill_plan_tiers_from_vault, http_router,
+    backfill_plan_tiers_from_vault, http_router, sweep_ownerless_homes,
 };
 use pill_router_core::OutboundClient;
 use pill_router_core::grants::{BankedGrant, GrantStateProbe};
@@ -1622,8 +1622,9 @@ async fn sleep_unless_stopped(d: Duration, stop: &mut watch::Receiver<bool>) -> 
     }
 }
 
-/// Minute-by-minute upkeep: usage study compaction (at start and hourly),
-/// affinity, signature and idle-session pruning.
+/// Minute-by-minute upkeep: usage study compaction and the sweep of homes
+/// without an account (at start and hourly), affinity, signature and
+/// idle-session pruning.
 fn spawn_maintenance(
     services: &Services,
     config: &ConfigStore,
@@ -1634,13 +1635,20 @@ fn spawn_maintenance(
     let config = config.clone();
     let signatures = services.proxy.signatures.clone();
     let db = services.db.clone();
+    let data_dir = services.harness.data_dir().to_path_buf();
     tokio::spawn(async move {
         let mut minutes: u64 = 0;
         loop {
-            // The usage study tables are compacted at start and hourly.
+            // At start and hourly.
             if minutes.is_multiple_of(USAGE_STUDY_COMPACT_EVERY_MINUTES) {
-                let (db, now) = (db.clone(), pool.now());
-                let _ = tokio::task::spawn_blocking(move || compact_usage_study(&db, now)).await;
+                let (study, now) = (db.clone(), pool.now());
+                let _ = tokio::task::spawn_blocking(move || compact_usage_study(&study, now)).await;
+                // By the real time, as file times are.
+                let (config, db, data_dir) = (config.clone(), db.clone(), data_dir.clone());
+                let _ = tokio::task::spawn_blocking(move || {
+                    sweep_ownerless_homes(&config, &db, &data_dir, SystemTime::now());
+                })
+                .await;
             }
             minutes = minutes.wrapping_add(1);
             if !sleep_unless_stopped(Duration::from_secs(60), &mut stop).await {
@@ -3080,6 +3088,68 @@ mod tests {
             }
             drop(running);
         }
+    }
+
+    /// What a harness of the old process of a hot swap wrote after the removal,
+    /// a day later.
+    #[tokio::test]
+    async fn a_removed_accounts_home_written_again_goes_at_the_next_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let path = dir.path().join("c.toml");
+        let text = format!(
+            "[server]\ndata_dir = {:?}\n[pollers]\nenabled = false\n\
+             [[accounts]]\nid = \"a\"\nprovider = \"codex\"\n\
+             [[accounts]]\nid = \"b\"\nprovider = \"claude_code\"\n",
+            data_dir.display().to_string()
+        );
+        std::fs::write(&path, text).unwrap();
+        let config = ConfigStore::load(&path).unwrap();
+        let services = bootstrap(
+            config.clone(),
+            pill_router_core::system_clock(),
+            Some(MasterKey::generate()),
+        )
+        .unwrap();
+        let day_old = std::time::SystemTime::now() - Duration::from_secs(25 * 3600);
+        let write_home = |provider, id| {
+            let home = pill_router_acp::account_home(&data_dir, provider, id);
+            std::fs::create_dir_all(home.join("sub")).unwrap();
+            std::fs::write(home.join("sub/token"), "t").unwrap();
+            for part in ["sub/token", "sub", ""] {
+                let part = std::fs::File::open(home.join(part)).unwrap();
+                part.set_modified(day_old).unwrap();
+            }
+            home
+        };
+        let kept = write_home(SubscriptionProvider::ClaudeCode, "b");
+        let removed = write_home(SubscriptionProvider::Codex, "a");
+        let removal = json!({"account_id": "a"});
+        services.control.account_remove(removal).await.unwrap();
+        assert!(!removed.exists());
+        write_home(SubscriptionProvider::Codex, "a");
+
+        let listener = bind_listener("127.0.0.1:0").await.unwrap();
+        let running = Prepared {
+            served: listener.local_addr().unwrap().to_string(),
+            at_start: config.current(),
+            config,
+            services,
+            listener,
+            data_dir: data_dir.clone(),
+            drain: Duration::from_secs(1),
+        }
+        .open();
+        let until = std::time::Instant::now() + Duration::from_secs(20);
+        while removed.exists() {
+            assert!(
+                std::time::Instant::now() < until,
+                "the removed account's home stays"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(kept.join("sub/token").exists());
+        drop(running);
     }
 
     /// The new process of an upgrade started with the plan edited just before

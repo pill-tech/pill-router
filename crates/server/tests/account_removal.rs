@@ -18,7 +18,7 @@ use pill_router_acp::signin::WorkspaceTierRetry;
 use pill_router_acp::{
     AcpChild, AnthropicRedeemer, CatalogSync, ListedModels, ModelFilter, PollError, PollResult,
     PollerLoop, PollerRegistry, ProbeModels, QuotaPoller, RefreshScope, SigninManager,
-    SigninSettings, account_home, store_vault_credential,
+    SigninSettings, account_home, store_vault_credential, sweep_ownerless_homes,
 };
 use pill_router_core::META_ORG_REF;
 use pill_router_core::account_health::{HealthReason, HealthState, ProbeResult};
@@ -37,7 +37,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use tokio::sync::watch;
 
 const AG: SubscriptionProvider = SubscriptionProvider::Antigravity;
@@ -1657,6 +1657,63 @@ async fn a_new_accounts_login_is_not_touched() {
     assert_eq!(status, 200, "{text}");
     assert_eq!(account(&h, "muse-new").label, "New");
     assert!(home_of(&h, MUSE, "muse-new").join("late/file").exists());
+}
+
+// ------------------------------------------------- homes without an account
+
+/// Makes the home of `id` with a token in it, last changed two days ago.
+fn leftover(h: &Harness, provider: SubscriptionProvider, id: &str) -> PathBuf {
+    let home = home_of(h, provider, id);
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join("token"), "t").unwrap();
+    for path in [home.join("token"), home.clone()] {
+        let file = std::fs::File::open(path).unwrap();
+        file.set_modified(SystemTime::now() - 48 * HOUR).unwrap();
+    }
+    home
+}
+
+fn sweep(h: &Harness) {
+    let s = &h.services;
+    sweep_ownerless_homes(&s.config, &s.db, s.harness.data_dir(), SystemTime::now());
+}
+
+/// A new account's login in a home that an earlier one left behind.
+#[tokio::test]
+async fn a_new_login_in_an_old_home_is_not_swept_while_it_waits() {
+    let h = harness().await;
+    add_muse(&h, MUSE_ID);
+    let signals = Signals::new();
+    let logins = muse_logins(&h, format!("{URL} {} {WRITES}", signals.held()));
+    let home = leftover(&h, MUSE, WORK_ID);
+    let other = leftover(&h, MUSE, "muse-other");
+    let flow = logins.start(MUSE, "Work", None).await.unwrap();
+    signals.seen("started").await;
+    sweep(&h);
+    assert!(home.join("token").exists(), "swept under the login");
+    assert!(!other.exists(), "the sweep did nothing");
+    signals.go();
+    let done = logins.complete_signin(&flow.flow_id, "").await.unwrap();
+    assert_eq!(done.account_id, WORK_ID);
+    assert!(home.join(".muse/credentials.json").exists());
+}
+
+#[tokio::test]
+async fn a_storage_error_keeps_every_home() {
+    let h = harness().await;
+    let home = leftover(&h, MUSE, "muse-other");
+    let path = DataLayout::of(h.services.harness.data_dir()).db_path();
+    let db = rusqlite::Connection::open(path).unwrap();
+    let rename = |from: &str, to: &str| {
+        let sql = format!("ALTER TABLE {from} RENAME TO {to}");
+        db.execute_batch(&sql).unwrap();
+    };
+    rename("accounts", "away");
+    sweep(&h);
+    assert!(home.join("token").exists());
+    rename("away", "accounts");
+    sweep(&h);
+    assert!(!home.exists());
 }
 
 // ------------------------------------------------------- re-sign-ins by OAuth
