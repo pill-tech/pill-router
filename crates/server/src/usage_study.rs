@@ -106,11 +106,11 @@ fn invalid(msg: impl Into<String>) -> Response {
     err(ControlError::Invalid(msg.into()))
 }
 
-/// A read task that did not finish (it panicked or was cancelled). The
-/// [`tokio::task::JoinError`], panic payload included, goes to the log only;
-/// the caller gets a fixed message.
-fn task_failed(e: tokio::task::JoinError) -> ControlError {
-    tracing::error!(error = %e, "usage study read failed");
+/// A read task that did not finish (it panicked or was cancelled). The log
+/// and the caller get a fixed message each: the [`tokio::task::JoinError`] can
+/// quote the panic's text.
+fn task_failed(_: tokio::task::JoinError) -> ControlError {
+    tracing::error!("usage study read failed: it ended unexpectedly");
     ControlError::Internal("usage study read failed".into())
 }
 
@@ -180,12 +180,12 @@ pub async fn study_summary(State(s): State<AdminState>, Query(q): Query<SummaryQ
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_log::{PANIC_TEXT, TestLog};
 
     #[tokio::test]
     async fn a_panicked_read_answers_a_fixed_message() {
-        let read = tokio::task::spawn_blocking(|| -> CoreResult<()> {
-            panic!("payload that must stay in the log")
-        });
+        let log = TestLog::listen();
+        let read = tokio::task::spawn_blocking(|| -> CoreResult<()> { panic!("{PANIC_TEXT}") });
         let Err(e) = read.await else {
             panic!("a panicked read is an error");
         };
@@ -194,6 +194,7 @@ mod tests {
             matches!(&e, ControlError::Internal(m) if m == "usage study read failed"),
             "{e:?}"
         );
-        assert!(!e.to_string().contains("payload"), "{e}");
+        assert_eq!(log.lines("usage study read failed").len(), 1);
+        assert_eq!(log.lines("hunter2"), [""; 0]);
     }
 }

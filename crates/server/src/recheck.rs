@@ -18,6 +18,7 @@ use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::Instant;
 
 use pill_router_acp::PollerLoop;
+use pill_router_core::panics::contain;
 use pill_router_core::routing::ModelPoolRouter;
 use pill_router_core::{ConfigStore, SharedClock};
 use pill_router_mcp::ControlPlane;
@@ -138,7 +139,9 @@ impl Recheck {
             if n > 0 && !self.awaited(&reset) {
                 continue;
             }
-            self.poller.poll_now(Some(&reset.account_id)).await;
+            // One that panics leaves the later ones to come.
+            let poll = self.poller.poll_now(Some(&reset.account_id));
+            contain("a poll after a reset", poll).await;
         }
     }
 }

@@ -3,6 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use pill_router_core::panics::contain;
 use pill_router_core::routing::ModelPoolRouter;
 use pill_router_core::{ConfigStore, CoreResult};
 use tokio::task::JoinHandle;
@@ -31,6 +32,7 @@ pub async fn shutdown_signal() {
 /// Invalid edits are logged and ignored; the previous config stays live.
 ///
 /// A change made since the store was loaded is taken up before this returns.
+/// A look that panics is over, and the next one comes at its usual time.
 pub fn spawn_config_watcher(store: ConfigStore, poll: Duration) -> Option<JoinHandle<()>> {
     store.path()?;
     let mut refused = None;
@@ -54,12 +56,15 @@ pub fn spawn_config_watcher(store: ConfigStore, poll: Duration) -> Option<JoinHa
                 _ = tokio::time::sleep(poll) => false,
                 _ = hup_fut => true,
             };
-            if forced {
-                refused = None;
-                log_reload(store.reload().map(|_| true), &mut refused);
-            } else {
-                log_reload(store.refresh(), &mut refused);
-            }
+            contain("a config reload", async {
+                if forced {
+                    refused = None;
+                    log_reload(store.reload().map(|_| true), &mut refused);
+                } else {
+                    log_reload(store.refresh(), &mut refused);
+                }
+            })
+            .await;
         }
     }))
 }
@@ -105,8 +110,13 @@ pub fn spawn_plan_change_watch(store: &ConfigStore, pool: Arc<ModelPoolRouter>) 
             if store.handed_over() {
                 continue;
             }
-            pool.lift_exclusions_for_plan_changes(&seen, &next);
-            seen = next;
+            // Before the lifts: a change that makes them panic is not tried
+            // again with the next one.
+            let before = std::mem::replace(&mut seen, next);
+            contain("lifting model exclusions after a plan change", async {
+                pool.lift_exclusions_for_plan_changes(&before, &seen);
+            })
+            .await;
         }
     })
 }
@@ -114,6 +124,7 @@ pub fn spawn_plan_change_watch(store: &ConfigStore, pool: Arc<ModelPoolRouter>) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_log::TestLog;
     use pill_router_core::ManualClock;
     use pill_router_core::RouterConfig;
     use pill_router_core::routing::{
@@ -275,6 +286,84 @@ mod tests {
         assert_eq!(store.current().affinity.short_lock_wait_ms, 2000);
         assert!(store.current().accounts.is_empty());
         let _ = RouterConfig::default();
+    }
+
+    /// Wait for `done`, at most 10 s; whether it came.
+    async fn within(done: impl Fn() -> bool) -> bool {
+        for _ in 0..1000 {
+            if done() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        false
+    }
+
+    #[tokio::test]
+    async fn the_watcher_outlives_a_look_that_panics() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c.toml");
+        let write = |ms: u32| {
+            let text = format!("[affinity]\nshort_lock_wait_ms = {ms}\n");
+            std::fs::write(&path, text).unwrap();
+        };
+        write(1000);
+        let store = ConfigStore::load(&path).unwrap();
+        let watch = spawn_config_watcher(store.clone(), Duration::from_millis(20)).unwrap();
+        // Right after the new config is live.
+        let log = TestLog::panicking_at("config reloaded");
+        for (n, ms) in [(1, 2000), (2, 3000)] {
+            write(ms);
+            let ended = || log.lines("a config reload ended unexpectedly");
+            assert!(within(|| ended().len() == n).await, "{:?}", ended());
+            assert_eq!(u64::from(ms), store.current().affinity.short_lock_wait_ms);
+        }
+        assert_eq!(log.lines("hunter2"), [""; 0]);
+        assert!(!watch.is_finished());
+        watch.abort();
+    }
+
+    #[tokio::test]
+    async fn the_plan_watch_outlives_a_change_that_panics_and_does_not_repeat_it() {
+        let accounts = "[[accounts]]\nid='a'\nprovider='antigravity'\nplan_tier='g1-pro-tier'\n\
+             [[accounts]]\nid='b'\nprovider='antigravity'\nplan_tier='g1-pro-tier'\n";
+        let config = RouterConfig::parse(accounts).unwrap();
+        let store = ConfigStore::new(config, None).unwrap();
+        let clock: pill_router_core::SharedClock = Arc::new(ManualClock::new(chrono::Utc::now()));
+        let pool = Arc::new(ModelPoolRouter::new(clock));
+        let exclude = |id: &str| {
+            let hold = Some(chrono::Duration::hours(24));
+            let key = account_model_key(id, "m1");
+            pool.observe_rejection(&key, LockKind::Hard, hold, None, HARNESS_MODEL_EXCLUDED);
+        };
+        let excluded = |id: &str| {
+            let key = account_model_key(id, "m1");
+            pool.locks().get(&key, pool.now()).is_some()
+        };
+        let upgrade = |n: usize| {
+            let set = store.update(|c| {
+                c.accounts[n].plan_tier = "g1-ultra-tier".into();
+                Ok(())
+            });
+            set.unwrap();
+        };
+        exclude("a");
+        exclude("b");
+        let watch = spawn_plan_change_watch(&store, pool.clone());
+        // Right after the exclusions of an account were lifted.
+        let log = TestLog::panicking_at("plan changed");
+        let ended = || log.lines("after a plan change ended unexpectedly").len();
+        upgrade(0);
+        assert!(within(|| ended() == 1).await);
+        // Learned after the change: the next one must not lift it.
+        exclude("a");
+        upgrade(1);
+        assert!(within(|| ended() == 2).await);
+        assert!(excluded("a"), "the first change was tried again");
+        assert!(!excluded("b"));
+        assert_eq!(log.lines("hunter2"), [""; 0]);
+        assert!(!watch.is_finished());
+        watch.abort();
     }
 
     #[tokio::test]

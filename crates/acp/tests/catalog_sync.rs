@@ -20,6 +20,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::Notify;
 
+#[path = "../../test_log.rs"]
+mod test_log;
+
 const CODEX_TOKEN: &str = "codex-access-sentinel";
 const CLAUDE_TOKEN: &str = "claude-access-sentinel";
 const API_KEY: &str = "sk-sentinel-catalog-0001";
@@ -1415,4 +1418,78 @@ async fn a_subscription_http_listing_lifts_the_accounts_exclusions_of_listed_mod
     for key in kept.iter().chain([&short]) {
         assert!(held(key), "{key}: lifted");
     }
+}
+
+/// Panics while it looks up the credential of `cx-1`, as long as it is told
+/// to, and counts how often it was asked for that one.
+#[derive(Default)]
+struct PanickingRefresher {
+    recovered: std::sync::atomic::AtomicBool,
+    asked: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl pill_router_core::CredentialRefresher for PanickingRefresher {
+    async fn fresh(&self, id: &str) -> pill_router_core::CoreResult<OAuthCredential> {
+        use std::sync::atomic::Ordering::SeqCst;
+        if id == "cx-1" {
+            self.asked.fetch_add(1, SeqCst);
+            assert!(self.recovered.load(SeqCst), "{}", test_log::PANIC_TEXT);
+        }
+        Err(pill_router_core::CoreError::Invalid("no refresh".into()))
+    }
+    async fn refresh_after_unauthorized(
+        &self,
+        id: &str,
+        _: &str,
+    ) -> pill_router_core::CoreResult<OAuthCredential> {
+        self.fresh(id).await
+    }
+}
+
+/// The background loop on paused time.
+#[tokio::test(start_paused = true)]
+async fn the_loop_outlives_a_pass_that_panics() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let log = test_log::TestLog::listen();
+    let e = env("http://127.0.0.1:9", "http://127.0.0.1:9");
+    let refresher = Arc::new(PanickingRefresher::default());
+    let poller = Arc::new(PollerLoop::new(
+        e.cfg.clone(),
+        e.pool.clone(),
+        e.db.clone(),
+        e.vault.clone(),
+        PollerRegistry::new(),
+    ));
+    poller.set_refresher(refresher.clone());
+    let sync = Arc::new(CatalogSync::new(
+        e.cfg.clone(),
+        e.db.clone(),
+        e.pool.clone(),
+        e.vault.clone(),
+        poller,
+    ));
+    let every = std::time::Duration::from_secs(e.cfg.current().catalog.poll_interval_secs);
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let task = sync.clone().spawn(stopped);
+    let asked = || refresher.asked.load(SeqCst);
+
+    // Not retried before the next pass.
+    tokio::time::sleep(every / 2).await;
+    assert_eq!(asked(), 1);
+    tokio::time::sleep(every).await;
+    assert_eq!(asked(), 2);
+    let ended = log.lines("a model discovery pass ended unexpectedly");
+    assert_eq!(ended.len(), 2, "{ended:?}");
+    assert!(ended.iter().all(|l| l.contains("ERROR")), "{ended:?}");
+    assert_eq!(log.lines("hunter2"), [""; 0]);
+    assert!(sync.last_refresh_at().is_none());
+
+    refresher.recovered.store(true, SeqCst);
+    tokio::time::sleep(every).await;
+    assert_eq!(asked(), 3);
+    assert!(sync.last_refresh_at().is_some());
+    assert!(!task.is_finished());
+    stop.send(true).unwrap();
+    task.await.unwrap();
 }

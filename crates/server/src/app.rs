@@ -17,6 +17,7 @@ use pill_router_acp::{
 };
 use pill_router_core::OutboundClient;
 use pill_router_core::grants::{BankedGrant, GrantStateProbe};
+use pill_router_core::panics::contain;
 use pill_router_core::quota::AccountQuota;
 use pill_router_core::routing::{
     AffinityTable, LockChange, LockKind, LockObserver, ModelPoolRouter, QuotaLock, account_key,
@@ -1625,7 +1626,8 @@ async fn sleep_unless_stopped(d: Duration, stop: &mut watch::Receiver<bool>) -> 
 
 /// Minute-by-minute upkeep: usage study compaction and the sweep of homes
 /// without an account (at start and hourly), affinity, signature and
-/// idle-session pruning.
+/// idle-session pruning. A chore that panics is over until its next turn, and
+/// the others run all the same.
 fn spawn_maintenance(
     services: &Services,
     config: &ConfigStore,
@@ -1643,11 +1645,14 @@ fn spawn_maintenance(
             // At start and hourly.
             if minutes.is_multiple_of(USAGE_STUDY_COMPACT_EVERY_MINUTES) {
                 let (study, now) = (db.clone(), pool.now());
-                let _ = tokio::task::spawn_blocking(move || compact_usage_study(&study, now)).await;
+                blocking_chore("compacting the usage study", move || {
+                    compact_usage_study(&study, now)
+                })
+                .await;
                 // By the real time, as file times are.
                 let (config, db, data_dir) = (config.clone(), db.clone(), data_dir.clone());
                 let stop = stop.clone();
-                let _ = tokio::task::spawn_blocking(move || {
+                blocking_chore("the sweep of homes without an account", move || {
                     let (now, stopped) = (SystemTime::now(), || *stop.borrow());
                     sweep_ownerless_homes(&config, &db, &data_dir, now, &stopped);
                 })
@@ -1657,37 +1662,59 @@ fn spawn_maintenance(
             if !sleep_unless_stopped(Duration::from_secs(60), &mut stop).await {
                 return;
             }
-            let ttl = chrono::Duration::seconds(config.current().affinity.session_ttl_secs as i64);
-            pool.affinity().prune(pool.now(), ttl);
-            if let Err(e) = db.prune_session_affinity(pool.now() - ttl) {
-                tracing::warn!(error = %e, "session affinity prune failed");
-            }
+            contain("pruning session affinity", async {
+                let ttl =
+                    chrono::Duration::seconds(config.current().affinity.session_ttl_secs as i64);
+                pool.affinity().prune(pool.now(), ttl);
+                if let Err(e) = db.prune_session_affinity(pool.now() - ttl) {
+                    tracing::warn!(error = %e, "session affinity prune failed");
+                }
+            })
+            .await;
             // Persisted thought signatures are only useful for live conversations.
-            if let Err(e) = signatures
-                .prune_persisted(pool.now() - chrono::Duration::days(SIGNATURE_RETENTION_DAYS))
-            {
-                tracing::warn!(error = %e, "signature prune failed");
-            }
-            acp.prune_idle(Duration::from_secs(
-                config.current().affinity.session_ttl_secs.max(60),
-            ));
+            contain("pruning signatures", async {
+                let kept = chrono::Duration::days(SIGNATURE_RETENTION_DAYS);
+                if let Err(e) = signatures.prune_persisted(pool.now() - kept) {
+                    tracing::warn!(error = %e, "signature prune failed");
+                }
+            })
+            .await;
+            contain("pruning idle sessions", async {
+                acp.prune_idle(Duration::from_secs(
+                    config.current().affinity.session_ttl_secs.max(60),
+                ));
+            })
+            .await;
             // Harness processes with no open session past their idle TTL
             // are stopped (a fresh one starts with the next session).
-            let idle_ttl = config.current().acp.idle_harness_ttl_secs;
-            if idle_ttl > 0 {
-                let stopped = acp
-                    .harness()
-                    .prune_idle_harnesses(Duration::from_secs(idle_ttl))
-                    .await;
-                if stopped > 0 {
-                    tracing::info!(stopped, "stopped idle harness processes");
+            contain("stopping idle harnesses", async {
+                let idle_ttl = config.current().acp.idle_harness_ttl_secs;
+                if idle_ttl > 0 {
+                    let stopped = acp
+                        .harness()
+                        .prune_idle_harnesses(Duration::from_secs(idle_ttl))
+                        .await;
+                    if stopped > 0 {
+                        tracing::info!(stopped, "stopped idle harness processes");
+                    }
                 }
-            }
+            })
+            .await;
         }
     })
 }
 
-/// Session affinity is written back every [`AFFINITY_FLUSH_SECS`].
+/// Run a chore of [`spawn_maintenance`] on the blocking pool, where a panic
+/// ends only the chore. It is logged as [`contain`] logs one.
+async fn blocking_chore(work: &'static str, chore: impl FnOnce() + Send + 'static) {
+    let ended = tokio::task::spawn_blocking(chore).await;
+    if ended.is_err_and(|e| e.is_panic()) {
+        tracing::error!("{work} ended unexpectedly");
+    }
+}
+
+/// Session affinity is written back every [`AFFINITY_FLUSH_SECS`], also after
+/// a write that panicked.
 fn spawn_affinity_flusher(
     services: &Services,
     mut stop: watch::Receiver<bool>,
@@ -1696,7 +1723,10 @@ fn spawn_affinity_flusher(
     let db = services.db.clone();
     tokio::spawn(async move {
         while sleep_unless_stopped(Duration::from_secs(AFFINITY_FLUSH_SECS), &mut stop).await {
-            flush_affinity(&db, &pool);
+            contain("saving session affinity", async {
+                flush_affinity(&db, &pool)
+            })
+            .await;
         }
     })
 }
@@ -2515,6 +2545,7 @@ impl Drop for RecordedFiles {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_log::{PANIC_TEXT, TestLog};
     use pill_router_core::ManualClock;
     use pill_router_core::routing::{
         AffinityDecision, HARNESS_MODEL_EXCLUDED, HARNESS_MODEL_EXCLUDED_SECS, HarnessRejection,
@@ -3257,6 +3288,87 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "it never swept");
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
+        stop.send(true).unwrap();
+        task.await.unwrap();
+    }
+
+    fn panic_fixture() -> (tempfile::TempDir, ConfigStore, Services) {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().display().to_string();
+        let cfg = RouterConfig::parse(&format!("[server]\ndata_dir = {data_dir:?}\n")).unwrap();
+        let config = ConfigStore::new(cfg, None).unwrap();
+        let services = bootstrap(
+            config.clone(),
+            pill_router_core::system_clock(),
+            Some(MasterKey::generate()),
+        )
+        .unwrap();
+        // From now on nothing can be done with the stored session bindings.
+        let db = &services.db;
+        db.with(|c| c.execute("DROP TABLE session_affinity", []))
+            .unwrap();
+        (dir, config, services)
+    }
+
+    /// A chore that panics every minute keeps neither the loop nor the other
+    /// chores from running.
+    #[tokio::test(start_paused = true)]
+    async fn the_maintenance_outlives_a_chore_that_panics() {
+        let (_dir, config, services) = panic_fixture();
+        let db = services.db.clone();
+        let put_old_signature = || {
+            db.put_signature("claude", "k", "s").unwrap();
+            let old = "2020-01-01T00:00:00Z";
+            db.with(|c| c.execute("UPDATE thought_signatures SET created_at = ?1", [old]))
+                .unwrap();
+        };
+        let kept = || db.get_signature("claude", "k").unwrap().is_some();
+        let log = TestLog::panicking_at("session affinity prune failed");
+        let ended = || log.lines("pruning session affinity ended unexpectedly");
+        let (stop, stopped) = watch::channel(false);
+        let task = spawn_maintenance(&services, &config, stopped);
+
+        for minute in 1..=2 {
+            put_old_signature();
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            assert_eq!(ended().len(), minute - 1, "no retry before its time");
+            assert!(kept());
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(ended().len(), minute, "{:?}", ended());
+            assert!(!kept(), "the chore after it did not run");
+        }
+        assert_eq!(log.lines("hunter2"), [""; 0]);
+        assert!(!task.is_finished());
+        stop.send(true).unwrap();
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_blocking_chore_that_panics_is_logged_without_its_text() {
+        let log = TestLog::listen();
+        blocking_chore("a chore", || panic!("{PANIC_TEXT}")).await;
+        assert_eq!(log.lines("ERROR").len(), 1);
+        assert_eq!(log.lines("a chore ended unexpectedly").len(), 1);
+        assert_eq!(log.lines("hunter2"), [""; 0]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_affinity_flusher_outlives_a_write_that_panics() {
+        let (_dir, _, services) = panic_fixture();
+        let pool = &services.pool;
+        pool.affinity().bind("m", "s", "acct:a", pool.now());
+        let log = TestLog::panicking_at("could not persist sticky session bindings");
+        let (stop, stopped) = watch::channel(false);
+        let task = spawn_affinity_flusher(&services, stopped);
+        for n in 0..3 {
+            let ended = log.lines("saving session affinity ended unexpectedly");
+            assert_eq!(ended.len(), n, "{ended:?}");
+            tokio::time::sleep(Duration::from_secs(AFFINITY_FLUSH_SECS)).await;
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert_eq!(log.lines("hunter2"), [""; 0]);
+        assert!(!task.is_finished());
         stop.send(true).unwrap();
         task.await.unwrap();
     }

@@ -64,3 +64,7 @@ pub use transport::{
     bridge_io_to_ws, bridge_stdio_to_ws, check_bearer_transport, http_router, run_stdio,
     ws_endpoint,
 };
+
+#[cfg(test)]
+#[path = "../../test_log.rs"]
+mod test_log;

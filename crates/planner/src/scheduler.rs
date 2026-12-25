@@ -28,10 +28,12 @@ use parking_lot::{Mutex, RwLock};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration as StdDuration;
+use tokio::task::JoinError;
 
 use pill_router_core::config::AccountConfig;
 use pill_router_core::error::{CoreError, CoreResult};
 use pill_router_core::grants::{BankedGrant, GRANT_CHECK_MAX, REDEEM_CALL_MAX};
+use pill_router_core::panics::contain;
 use pill_router_core::quota::{
     AccountQuota, GENERAL_WINDOWS, POLL_CLEAR_MAX_GENERAL_PCT, QuotaBucket,
 };
@@ -75,14 +77,34 @@ pub trait PlannerInputSource: Send + Sync {
 
 /// Run [`plan_run`] on the blocking pool, never on an async worker: a pass
 /// takes seconds on a large fleet. Hands `input` back with the run; a
-/// panicked pass is an internal error (`Io`), never a panic here.
+/// panicked pass is an internal error (`Io`) with a fixed text, never a panic
+/// here.
 async fn plan_blocking(input: PlannerInput) -> CoreResult<(PlannerInput, PlanRun)> {
     tokio::task::spawn_blocking(move || {
         let run = plan_run(&input);
         (input, run)
     })
     .await
-    .map_err(|e| CoreError::Io(std::io::Error::other(format!("planner pass failed: {e}"))))
+    .map_err(pass_cut_off)
+}
+
+/// What is said of a task on the blocking pool that panicked or was cut off.
+/// Fixed: a [`JoinError`] can quote the panic's own text.
+const TASK_CUT_OFF: &str = "it ended unexpectedly";
+
+fn pass_cut_off(_: JoinError) -> CoreError {
+    CoreError::Io(std::io::Error::other(format!(
+        "planner pass failed: {TASK_CUT_OFF}"
+    )))
+}
+
+/// Why the calibration samples were not saved; `None`: they were.
+fn save_error(saved: Result<CoreResult<usize>, JoinError>) -> Option<String> {
+    match saved {
+        Ok(Ok(_)) => None,
+        Ok(Err(e)) => Some(e.to_string()),
+        Err(_) => Some(TASK_CUT_OFF.into()),
+    }
 }
 
 /// A reset on an account that holds the pools it serves until all the
@@ -1122,12 +1144,9 @@ impl AutoConsumeScheduler {
     async fn save_calibration(&self, accounts: BTreeSet<String>) {
         let (calibration, db) = (self.calibration.clone(), self.executor.db().clone());
         let saved = tokio::task::spawn_blocking(move || calibration.save(&db, &accounts)).await;
-        let error = match saved {
-            Ok(Ok(_)) => return,
-            Ok(Err(e)) => e.to_string(),
-            Err(e) => e.to_string(),
-        };
-        tracing::warn!(error = %error, "could not save the quota size readings");
+        if let Some(error) = save_error(saved) {
+            tracing::warn!(error = %error, "could not save the quota size readings");
+        }
     }
 
     /// One pass: plan, publish hints, save changed calibration samples,
@@ -1215,6 +1234,7 @@ impl AutoConsumeScheduler {
 
     /// Run a pass every `interval` until `stop` turns true. A pass already
     /// running finishes first (a redemption is never cut off half-way).
+    /// One that panics is over, and the next one comes at its usual time.
     pub fn spawn_until(
         self: Arc<Self>,
         interval: StdDuration,
@@ -1238,7 +1258,8 @@ impl AutoConsumeScheduler {
                     return;
                 }
                 last_start = Some(tokio::time::Instant::now());
-                if let Err(e) = self.run_once(Utc::now()).await {
+                let pass = contain("a reset planner pass", self.run_once(Utc::now()));
+                if let Some(Err(e)) = pass.await {
                     tracing::warn!(error = %e, "reset planner pass failed");
                 }
             }
@@ -1249,7 +1270,8 @@ impl AutoConsumeScheduler {
     /// aborted. An abort while the pass plans leaves `plan()` running on the
     /// blocking pool, but its result is dropped: nothing is published or
     /// redeemed and `latest` is not written. An abort during redemptions cuts
-    /// them off; `spawn_until` lets a pass finish.
+    /// them off; `spawn_until` lets a pass finish. A pass that panics ends as
+    /// it does there.
     pub fn spawn(self: Arc<Self>, interval: StdDuration) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(interval);
@@ -1258,10 +1280,53 @@ impl AutoConsumeScheduler {
             loop {
                 self.next_pass(&mut tick, last_start).await;
                 last_start = Some(tokio::time::Instant::now());
-                if let Err(e) = self.run_once(Utc::now()).await {
+                let pass = contain("a reset planner pass", self.run_once(Utc::now()));
+                if let Some(Err(e)) = pass.await {
                     tracing::warn!(error = %e, "reset planner pass failed");
                 }
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The error of a task that panicked as if it quoted a provider's reply.
+    async fn panicked() -> JoinError {
+        let quoted = "{token: hunter2}";
+        let task = tokio::task::spawn_blocking(move || panic!("cannot read reply {quoted}"));
+        let e: Result<(), JoinError> = task.await;
+        let e = e.unwrap_err();
+        assert!(e.to_string().contains("hunter2"), "{e}");
+        e
+    }
+
+    #[tokio::test]
+    async fn a_planner_pass_that_panics_fails_with_a_fixed_text() {
+        const SAID: &str = "planner pass failed: it ended unexpectedly";
+        let e = pass_cut_off(panicked().await);
+        assert!(
+            matches!(&e, CoreError::Io(e) if e.to_string() == SAID),
+            "{e}"
+        );
+        // A real one: it cannot plan past the end of time.
+        let input = PlannerInput::new(DateTime::<Utc>::MAX_UTC);
+        let e = plan_blocking(input).await.err().unwrap();
+        assert!(
+            matches!(&e, CoreError::Io(e) if e.to_string() == SAID),
+            "{e}"
+        );
+    }
+
+    /// What is logged of samples that were not saved.
+    #[tokio::test]
+    async fn a_save_that_panics_is_logged_with_a_fixed_text() {
+        assert_eq!(save_error(Ok(Ok(1))), None);
+        let real = CoreError::Invalid("the disk is full".into());
+        assert!(save_error(Ok(Err(real))).unwrap().contains("disk is full"));
+        let e = save_error(Err(panicked().await));
+        assert_eq!(e.as_deref(), Some("it ended unexpectedly"));
     }
 }

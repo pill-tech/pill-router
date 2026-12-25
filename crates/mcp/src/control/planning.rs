@@ -630,28 +630,32 @@ fn already_used(grant_id: &str) -> ControlError {
     ControlError::Invalid(format!("grant `{grant_id}` was already used"))
 }
 
-/// A reset whose task did not finish (it panicked or was cancelled). The
-/// [`tokio::task::JoinError`], panic payload included, goes to the log only;
-/// the caller gets a fixed message.
-fn reset_cut_off(e: tokio::task::JoinError) -> ControlError {
-    tracing::error!(error = %e, "manual reset failed");
+/// A reset whose task did not finish (it panicked or was cancelled). The log
+/// and the caller get a fixed message each: the [`tokio::task::JoinError`] can
+/// quote the panic's text, which can quote a provider's reply.
+fn reset_cut_off(_: tokio::task::JoinError) -> ControlError {
+    tracing::error!("manual reset failed: it ended unexpectedly");
     ControlError::Internal("the reset was cut off; it may have gone through".into())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_log::{PANIC_TEXT, TestLog};
 
-    /// A panicked reset is a fixed internal error: the panic payload is
-    /// logged, never returned.
+    /// A panicked reset is a fixed internal error and a fixed log line: the
+    /// panic's text reaches neither.
     #[tokio::test]
     async fn a_panicked_reset_answers_a_fixed_message() {
-        let task = tokio::spawn(async { panic!("payload that must stay in the log") });
+        let log = TestLog::listen();
+        let task = tokio::spawn(async { panic!("{PANIC_TEXT}") });
         let e = task.await.map_err(reset_cut_off).unwrap_err();
         assert!(
             matches!(&e, ControlError::Internal(m) if m == "the reset was cut off; it may have gone through"),
             "{e:?}"
         );
+        assert_eq!(log.lines("manual reset failed").len(), 1);
+        assert_eq!(log.lines("hunter2"), [""; 0]);
     }
 
     fn sub(provider: SubscriptionProvider) -> TierTarget {

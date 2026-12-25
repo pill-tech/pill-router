@@ -4,7 +4,7 @@ use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
 use pill_router::service::{self, SpecOptions, Target};
-use pill_router::{accounts_cli, app, doctor, healthcheck, portal_bootstrap, upgrade};
+use pill_router::{accounts_cli, app, doctor, healthcheck, panic_hook, portal_bootstrap, upgrade};
 
 #[derive(Parser)]
 #[command(
@@ -208,6 +208,7 @@ fn init_tracing(to_stderr: bool) {
 }
 
 fn main() -> anyhow::Result<()> {
+    panic_hook::install();
     let cli = Cli::parse();
     // A listening socket handed to `serve` (hot-swap upgrade, socket
     // activation) is taken before the runtime starts any thread: taking it

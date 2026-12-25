@@ -14,9 +14,14 @@ pub mod guard;
 pub mod handover;
 pub mod healthcheck;
 pub mod lifecycle;
+pub mod panic_hook;
 pub mod portal_bootstrap;
 pub mod recheck;
 pub mod service;
 pub mod ui;
 pub mod upgrade;
 pub mod usage_study;
+
+#[cfg(test)]
+#[path = "../../test_log.rs"]
+mod test_log;

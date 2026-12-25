@@ -12,6 +12,7 @@
 use parking_lot::Mutex;
 use pill_router_core::config::AccountConfig;
 use pill_router_core::netguard::{Destination, OutboundClient, error_text};
+use pill_router_core::panics::contain;
 use pill_router_core::shutdown::{HARNESS_SHUTDOWN_MSG, STOP_RACE, ShutdownFlag};
 use pill_router_core::{ConfigStore, Database, OAuthCredential, SubscriptionProvider, Vault};
 
@@ -1005,39 +1006,51 @@ impl AcpChild {
 
         // Writer: serialize every outgoing line through one task.
         let writer_shared = shared.clone();
+        // Whatever ends it early, a panic included, the open calls fail.
         tokio::spawn(async move {
             let mut stdin = stdin;
-            while let Some(line) = out_rx.recv().await {
-                if stdin.write_all(line.as_bytes()).await.is_err() || stdin.flush().await.is_err() {
-                    writer_shared
-                        .fail_all_on_death("harness stdin closed")
-                        .await;
-                    break;
+            let all_sent = contain("writing to a harness", async {
+                while let Some(line) = out_rx.recv().await {
+                    if stdin.write_all(line.as_bytes()).await.is_err()
+                        || stdin.flush().await.is_err()
+                    {
+                        return false;
+                    }
                 }
+                true
+            });
+            if all_sent.await != Some(true) {
+                writer_shared
+                    .fail_all_on_death("harness stdin closed")
+                    .await;
             }
         });
 
         // Reader: dispatch responses, notifications and agent→client requests.
+        // The same goes for its end.
         let reader_shared = shared.clone();
         let acct = account_id.to_string();
         tokio::spawn(async move {
             let mut reader = BufReader::new(stdout);
             let mut buf = Vec::new();
-            loop {
-                match read_capped_line(&mut reader, &mut buf, MAX_HARNESS_LINE).await {
-                    Ok(Some(true)) => {
-                        let line = String::from_utf8_lossy(&buf);
-                        if !line.trim().is_empty() {
-                            reader_shared.dispatch(&line).await;
+            contain("reading from a harness", async {
+                loop {
+                    match read_capped_line(&mut reader, &mut buf, MAX_HARNESS_LINE).await {
+                        Ok(Some(true)) => {
+                            let line = String::from_utf8_lossy(&buf);
+                            if !line.trim().is_empty() {
+                                reader_shared.dispatch(&line).await;
+                            }
                         }
+                        Ok(Some(false)) => {
+                            tracing::warn!(account = %acct, max = MAX_HARNESS_LINE, "dropped an oversized harness line");
+                        }
+                        Ok(None) | Err(_) => break,
                     }
-                    Ok(Some(false)) => {
-                        tracing::warn!(account = %acct, max = MAX_HARNESS_LINE, "dropped an oversized harness line");
-                    }
-                    Ok(None) | Err(_) => break,
                 }
-            }
-            tracing::debug!(account = %acct, "harness stdout closed");
+                tracing::debug!(account = %acct, "harness stdout closed");
+            })
+            .await;
             reader_shared.fail_all_on_death("harness exited").await;
         });
 
@@ -3700,6 +3713,30 @@ mod tests {
             .unwrap_err();
             assert_eq!(err.message, "harness exited");
             assert!(!m.shutdown_flag().is_set());
+        }
+
+        /// Nobody reads a harness's output any more once its reader panicked:
+        /// the open calls fail at once instead of waiting for an answer.
+        #[tokio::test]
+        async fn a_reader_that_panics_fails_the_open_calls() {
+            use crate::test_log::TestLog;
+            let log = TestLog::panicking_at("non JSON-RPC line");
+            let dir = tempfile::tempdir().unwrap();
+            // Answers its first request with nonsense, and lives on.
+            let script = "read -r _line; echo nonsense; cat >/dev/null";
+            let child = sh_child(dir.path(), "a", script);
+            let err = tokio::time::timeout(
+                Duration::from_secs(5),
+                child.request("session/prompt", serde_json::json!({}), None),
+            )
+            .await
+            .expect("the call ends when the reader does")
+            .unwrap_err();
+            assert_eq!(err.message, "harness exited");
+            assert!(!child.is_alive(), "no new turn reaches it");
+            let ended = log.lines("reading from a harness ended unexpectedly");
+            assert_eq!(ended.len(), 1, "{ended:?}");
+            assert_eq!(log.lines("hunter2"), [""; 0]);
         }
     }
 }

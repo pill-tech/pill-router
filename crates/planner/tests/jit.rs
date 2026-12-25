@@ -3776,6 +3776,45 @@ async fn p1_1_a_nudge_inside_the_gap_is_deferred_to_its_end() {
     handle.await.unwrap();
 }
 
+/// A pass that panics is over, and the next one comes at its usual time.
+#[tokio::test(start_paused = true)]
+async fn the_loop_outlives_a_pass_that_panics() {
+    for until_stopped in [true, false] {
+        Logged::listen();
+        let (sched, _, source) = scheduler(PlannerInput::new(now()));
+        let sched = Arc::new(sched);
+        source.before_read(1, |_| {
+            let quoted = "{token: hunter2}";
+            panic!("cannot read reply {quoted}")
+        });
+        let t0 = tokio::time::Instant::now();
+        let (stop, rx) = tokio::sync::watch::channel(false);
+        let handle = if until_stopped {
+            sched.clone().spawn_until(secs(60.0), rx)
+        } else {
+            sched.clone().spawn(secs(60.0))
+        };
+        tokio::time::sleep_until(t0 + secs(59.0)).await;
+        assert_eq!(source.starts.lock().len(), 1, "no retry before its time");
+        assert!(sched.latest_plan().is_none());
+        tokio::time::sleep_until(t0 + secs(61.0)).await;
+        assert_eq!(source.starts.lock().len(), 2);
+        assert!(sched.latest_plan().is_some());
+
+        let lines = Logged::take();
+        let count = |text: &str| lines.iter().filter(|l| l.contains(text)).count();
+        assert_eq!(count("a reset planner pass ended unexpectedly"), 1);
+        assert_eq!(count("hunter2"), 0, "{lines:?}");
+        assert!(!handle.is_finished());
+        if until_stopped {
+            stop.send(true).unwrap();
+            handle.await.unwrap();
+        } else {
+            handle.abort();
+        }
+    }
+}
+
 // ---------------------------------------------------------------- harness
 
 struct Source {
