@@ -1221,7 +1221,8 @@ impl Running {
     /// Why a new process would not open the data directory this one has, by
     /// the config file as it is now. It only reads the file: to take the
     /// change up is for [`SwapHooks::release`], which looks for a new plan in
-    /// it. `None` too when the file does not say; no new process starts then.
+    /// it. `None` too when the file does not say: a new process that starts
+    /// then refuses the config itself.
     #[cfg(unix)]
     fn data_dir_moved(&self) -> Option<String> {
         let (now, _) = crate::upgrade::read_data_dir(self.config.path()?).ok()?;

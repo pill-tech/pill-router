@@ -174,7 +174,7 @@ What does not carry over, as with a restart: state the old process only had in m
 - The router runs under launchd (macOS service), in a container, or in a systemd service that is not `Type=notify` (a unit installed by an older release: run `pill-router service install` again). Restart those the usual way, or use `--hard`.
 - The running router is older than this release (it has no hot swap; the first switch to this release is a restart).
 
-A hot swap never moves to another data directory, and `upgrade`, also with `--hard`, looks for the running router in the one the config names. To change `server.data_dir`, stop the router's service, move the directory, edit the config and start the service again. If you do not move the data, the new directory starts empty: no sign-ins, no keys and no record of the banked resets already used.
+A hot swap never moves to another data directory, and `upgrade`, also with `--hard`, looks for the running router in the one the config names. To change `server.data_dir`, stop the router's service, move the directory, edit the config and start the service again. On macOS, run `pill-router service install` again, with the options you installed it with, instead of starting it: the launchd agent names a log file inside the data directory, and this writes the new path and starts the service. If you do not move the data, the new directory starts empty: no sign-ins, no keys and no record of the banked resets already used.
 
 Under a systemd service, `--hard` restarts the unit through `systemctl` and never stops the process behind systemd's back; when `systemctl` cannot act (a system unit and no root, no user session bus), it fails and prints the command to run, e.g. `sudo systemctl restart pill-router.service`.
 

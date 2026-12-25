@@ -3745,6 +3745,7 @@ mod tests {
             variants: &'static [&'static str],
             v: V,
         ) -> Result<V::Value, ShapeError> {
+            // The first variant only: a map inside a later one is not seen.
             v.visit_enum(serde::de::value::StrDeserializer::new(variants[0]))
         }
 
