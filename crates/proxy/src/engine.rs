@@ -10589,6 +10589,27 @@ mod tests {
         assert_eq!(estimate_cost_usd(&Pricing::default(), &json!({}), 10), 0.0);
     }
 
+    #[test]
+    fn an_inline_file_is_priced_as_one_image() {
+        let size = |content: Value| {
+            let body = json!({"messages": [{"role": "user", "content": content}]});
+            let raw = body.to_string().len();
+            (priced_body_len(&body, raw), raw)
+        };
+        let file = "iVBORw0KGgo+/".repeat(100_000);
+        for content in [
+            json!([{"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{file}")}}]),
+            json!([{"type": "image", "source": {"type": "base64", "data": file}}]),
+        ] {
+            let (priced, _) = size(content);
+            assert!((6_000..6_200).contains(&priced), "{priced}");
+        }
+        for text in ["word ".repeat(10_000), "short".to_string()] {
+            let (priced, raw) = size(json!(text));
+            assert_eq!(priced, raw);
+        }
+    }
+
     #[tokio::test]
     async fn error_body_read_is_capped_and_time_bounded() {
         let resp = |first: Bytes| {
