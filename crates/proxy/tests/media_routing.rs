@@ -5,9 +5,10 @@
 //! holds the part; see `media_translation.rs`). Every other target is skipped as `media_unsupported` with
 //! no lock, breaker, error row or health effect (the target that serves
 //! binds the session as usual); when every candidate is skipped so, the
-//! client gets a 400 `unsupported_input_modality`. Never a silent drop. Too
-//! much inline media (or too large a body) is a dialect-shaped JSON 413
-//! `input_too_large`.
+//! client gets a 400 `unsupported_input_modality`, or
+//! `input_modality_disabled` when a target that could take the media is
+//! switched off. Never a silent drop. Too much inline media (or too large a
+//! body) is a dialect-shaped JSON 413 `input_too_large`.
 
 mod common;
 
@@ -21,7 +22,7 @@ use common::*;
 use futures::StreamExt;
 use parking_lot::Mutex;
 use pill_router_core::routing::LockKind;
-use pill_router_core::usage::ErrorEvent;
+use pill_router_core::usage::{ErrorEvent, ErrorProvenance, UsageRecord};
 use pill_router_core::{AccountConfig, ManualClock};
 use pill_router_proxy::{
     CanonicalRequest, CanonicalStream, ExecContext, ExecError, StreamEvent, SubscriptionBackend,
@@ -654,20 +655,395 @@ fn reload_body_limit(e: &Env) {
         .unwrap();
 }
 
+/// The 400 when only a switched-off target could take the PDF: its own
+/// code, the exact message, not to retry, and one local row naming no
+/// target.
+fn assert_switched_off(e: &Env, st: StatusCode, hd: &HeaderMap, body: &Value) {
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"]["type"], "invalid_request_error", "{body}");
+    assert_eq!(body["error"]["code"], "input_modality_disabled", "{body}");
+    assert_eq!(
+        body["error"]["message"],
+        format!(
+            "model {MODEL} has no target switched on that can take pdf input: one that can is \
+             disabled or paused by a $0 spend cap"
+        ),
+        "{body}"
+    );
+    assert_eq!(hd["x-should-retry"], "false", "{hd:?}");
+    assert!(hd.get(header::RETRY_AFTER).is_none(), "{hd:?}");
+    assert!(hd.get("retry-after-ms").is_none(), "{hd:?}");
+    let rows = errors(&e.h);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].kind, "input_modality_disabled", "{rows:?}");
+    assert_eq!(rows[0].provenance, ErrorProvenance::Local, "{rows:?}");
+    assert_eq!(rows[0].status, Some(400), "{rows:?}");
+    assert_eq!(rows[0].target, None, "{rows:?}");
+    assert_eq!(
+        rows[0].message,
+        "no target of this route that is switched on can take pdf input: one that can is \
+         disabled or paused by a $0 spend cap"
+    );
+}
+
+/// The PDF from each client: path and body.
+fn pdf_requests() -> [(&'static str, Value); 3] {
+    let url = format!("data:application/pdf;base64,{PDF_B64}");
+    [
+        ("/v1/messages", pdf_message()),
+        (
+            "/v1/chat/completions",
+            json!({"model": MODEL, "messages": [{"role": "user", "content": [
+                {"type": "file", "file": {"file_data": url, "filename": "r.pdf"}},
+                {"type": "text", "text": "summarize"}
+            ]}]}),
+        ),
+        (
+            "/v1/responses",
+            json!({"model": MODEL, "input": [{"role": "user", "content": [
+                {"type": "input_file", "filename": "r.pdf", "file_data": url},
+                {"type": "input_text", "text": "summarize"}
+            ]}]}),
+        ),
+    ]
+}
+
+/// The ways an API provider is switched off.
+const SWITCHED_OFF: [&str; 3] = [
+    "enabled = false",
+    "daily_cap_usd = 0.0",
+    "monthly_cap_usd = 0.0",
+];
+
+/// The only provider that could take the PDF is switched off, each way,
+/// locked (the plan passes it over) or not (a $0 cap leaves it in the
+/// planned chain), beside a free harness that cannot take it: no wait
+/// brings it back, so never a 503, and the 400 says it is switched off.
 #[tokio::test]
 async fn a_cap_paused_only_capable_target_is_a_400_not_a_503() {
     let (url, rec) = anthropic_mock(false).await;
-    for cap in ["daily_cap_usd = 0.0", "monthly_cap_usd = 0.0"] {
-        let e = env(PDF_ROUTE, &[("anth", "anthropic_messages", &url, cap)], "");
-        // Locked as well, so the plan passes it over: no wait brings a
-        // provider a $0 cap pauses back, so it never makes the answer a 503.
-        lock(&e, "api:anth", 30);
-        let (st, hd, b) = e.h.post("/v1/messages", pdf_message()).await;
-        assert_unsupported_modality(st, &body_json(&b), "pdf");
-        assert!(hd.get(header::RETRY_AFTER).is_none(), "{cap}: {hd:?}");
-        assert_eq!(e.backend.calls("acp"), 0);
+    for off in SWITCHED_OFF {
+        for locked in [false, true] {
+            for (path, sent) in pdf_requests() {
+                let e = env(PDF_ROUTE, &[("anth", "anthropic_messages", &url, off)], "");
+                if locked {
+                    lock(&e, "api:anth", 30);
+                }
+                let (st, hd, b) = e.h.post(path, sent).await;
+                let body = body_json(&b);
+                assert_switched_off(&e, st, &hd, &body);
+                assert_eq!(body["type"] == "error", path == "/v1/messages", "{body}");
+                assert_eq!(e.backend.calls("acp"), 0, "{off} {locked} {path}");
+                if !locked {
+                    assert_no_side_effects(&e);
+                }
+            }
+        }
     }
     assert_eq!(rec.count(), 0);
+}
+
+/// Every target of the route is disabled, so the plan itself finds no
+/// capacity: the same 400, from every client.
+#[tokio::test]
+async fn a_pdf_on_a_route_with_every_target_disabled_is_the_switched_off_400() {
+    let (url, rec) = anthropic_mock(false).await;
+    for (path, sent) in pdf_requests() {
+        let e = env(
+            PDF_ROUTE,
+            &[("anth", "anthropic_messages", &url, "enabled = false")],
+            "",
+        );
+        e.h.state
+            .config
+            .update(|c| {
+                c.accounts[0].enabled = false;
+                Ok(())
+            })
+            .unwrap();
+        let (st, hd, b) = e.h.post(path, sent).await;
+        assert_switched_off(&e, st, &hd, &body_json(&b));
+        assert_eq!(e.backend.calls("acp"), 0, "{path}");
+        assert_no_side_effects(&e);
+    }
+    assert_eq!(rec.count(), 0);
+}
+
+/// A disabled account counts like a disabled provider: one signed in with
+/// HTTP OAuth beside a free harness that cannot take the PDF, and a harness
+/// verified for PDFs that is the route's only target.
+#[tokio::test]
+async fn a_disabled_account_that_could_take_the_pdf_is_switched_off() {
+    let beside_a_harness = r#"
+[subscriptions.claude_code.input_modalities]
+"claude-*" = ["text", "image", "pdf"]
+[[accounts]]
+id = "acp"
+provider = "claude_code"
+[[accounts]]
+id = "off"
+provider = "claude_code"
+http_oauth_enabled = true
+enabled = false
+"#;
+    let alone = r#"
+[subscriptions.claude_code.acp_input_modalities]
+"claude-*" = ["text", "image", "pdf"]
+[[accounts]]
+id = "off"
+provider = "claude_code"
+enabled = false
+"#;
+    for accounts in [beside_a_harness, alone] {
+        for (path, sent) in pdf_requests() {
+            let toml = format!(
+                r#"{accounts}
+[[models]]
+model = "{MODEL}"
+[[models.tiers]]
+strategy = "strict_priority"
+target = {{ kind = "subscription_pool", provider = "claude_code" }}
+"#
+            );
+            let clock = ManualClock::new(Utc::now());
+            let backend = Arc::new(Harnesses::default());
+            let h = Harness::with(
+                &toml,
+                HarnessOpts {
+                    clock: Some(Arc::new(clock.clone())),
+                    backend: Some(backend.clone()),
+                },
+            );
+            let e = Env { h, clock, backend };
+            let (st, hd, b) = e.h.post(path, sent).await;
+            assert_switched_off(&e, st, &hd, &body_json(&b));
+            assert!(e.backend.calls.lock().is_empty(), "{path}");
+            assert_no_side_effects(&e);
+        }
+    }
+}
+
+/// A locked provider that can take the PDF beside a switched-off one: the
+/// locked one comes back by waiting, so the 503 with its time stands.
+#[tokio::test]
+async fn a_locked_capable_target_beside_a_switched_off_one_is_still_a_503() {
+    let (url, rec) = anthropic_mock(false).await;
+    for off in SWITCHED_OFF {
+        let on = ("on", "anthropic_messages", url.as_str(), "");
+        let off = ("off", "anthropic_messages", url.as_str(), off);
+        for apis in [[on, off], [off, on]] {
+            let e = env(PDF_ROUTE, &apis, "");
+            lock(&e, "api:on", 30);
+            let (st, hd, b) = e.h.post("/v1/messages", pdf_message()).await;
+            let body = body_json(&b);
+            assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+            assert_eq!(hint_secs(&hd), Some(30), "{hd:?}");
+            assert_eq!(hd["x-pill-router-error"], "no_capacity", "{hd:?}");
+            assert!(hd.get("x-should-retry").is_none(), "{hd:?}");
+            let rows = errors(&e.h);
+            assert_eq!(rows.len(), 1, "{rows:?}");
+            assert_eq!(rows[0].kind, "no_capacity", "{rows:?}");
+            assert_eq!(e.backend.calls("acp"), 0);
+        }
+    }
+    assert_eq!(rec.count(), 0);
+}
+
+/// A switched-off provider that could not take the PDF either changes
+/// nothing: the `unsupported_input_modality` 400, with no retry header.
+#[tokio::test]
+async fn a_switched_off_target_that_cannot_take_the_pdf_changes_nothing() {
+    let (url, rec) = anthropic_mock(false).await;
+    for off in SWITCHED_OFF {
+        let extra = format!("{off}\ninput_modalities = {{ \"*\" = [\"text\", \"image\"] }}");
+        for (path, sent) in pdf_requests() {
+            let e = env(
+                PDF_ROUTE,
+                &[("anth", "anthropic_messages", &url, &extra)],
+                "",
+            );
+            let (st, hd, b) = e.h.post(path, sent).await;
+            assert_unsupported_modality(st, &body_json(&b), "pdf");
+            assert!(hd.get("x-should-retry").is_none(), "{hd:?}");
+            assert!(hd.get(header::RETRY_AFTER).is_none(), "{hd:?}");
+            let rows = errors(&e.h);
+            assert_eq!(rows.len(), 1, "{rows:?}");
+            assert_eq!(rows[0].kind, "unsupported_input_modality", "{rows:?}");
+            assert_eq!(
+                rows[0].message,
+                "no target of this route can take pdf input"
+            );
+            assert_no_side_effects(&e);
+        }
+    }
+    assert_eq!(rec.count(), 0);
+}
+
+/// [`env`] with no harness: the API providers `apis` are the whole route.
+fn api_only(apis: &[(&str, &str, &str, &str)]) -> Env {
+    let e = env(PDF_ROUTE, apis, "");
+    e.h.state
+        .config
+        .update(|c| {
+            c.accounts.clear();
+            c.models[0].tiers.remove(0);
+            Ok(())
+        })
+        .unwrap();
+    e
+}
+
+/// The every-target-failed 503 with its one row of that kind: its message
+/// for the client, and its `Retry-After` in seconds.
+fn assert_all_targets_failed(
+    e: &Env,
+    (st, hd, b): (StatusCode, HeaderMap, Bytes),
+    message: &str,
+    hint: Option<u64>,
+) {
+    let body = body_json(&b);
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["error"]["type"], "overloaded_error", "{body}");
+    assert!(body["error"].get("code").is_none(), "{body}");
+    assert_eq!(body["error"]["message"], message, "{body}");
+    assert_eq!(hd["x-pill-router-error"], "all_targets_failed", "{hd:?}");
+    assert!(hd.get("x-should-retry").is_none(), "{hd:?}");
+    assert_eq!(hint_secs(&hd), hint, "{hd:?}");
+    let rows = errors(&e.h);
+    let last = rows.last().expect("a row");
+    assert_eq!(last.kind, "all_targets_failed", "{rows:?}");
+    assert_eq!(last.status, Some(503), "{rows:?}");
+    assert_eq!(last.target, None, "{rows:?}");
+    let local: Vec<_> = rows
+        .iter()
+        .filter(|r| r.kind.contains("input_modality"))
+        .collect();
+    assert!(local.is_empty(), "{local:?}");
+}
+
+const DAILY_CAP_MESSAGE: &str =
+    "every target failed; last error: provider `[redacted]` skipped: DAILY_SPEND_CAP";
+
+/// The whole planned chain is providers a $0 cap pauses, none locked: no
+/// candidate is skipped for its media, the pool refuses each for good, and
+/// the PDF gets the same 400 as when the plan passes them over. Plain text
+/// on that route keeps the every-target-failed 503.
+#[tokio::test]
+async fn a_pdf_on_a_route_of_only_cap_paused_providers_is_the_switched_off_400() {
+    let (url, rec) = anthropic_mock(false).await;
+    let daily = ("daily", "anthropic_messages", url.as_str(), SWITCHED_OFF[1]);
+    let monthly = (
+        "monthly",
+        "anthropic_messages",
+        url.as_str(),
+        SWITCHED_OFF[2],
+    );
+    let disabled = ("off", "anthropic_messages", url.as_str(), SWITCHED_OFF[0]);
+    for apis in [
+        &[daily][..],
+        &[monthly][..],
+        &[daily, monthly][..],
+        &[disabled, daily][..],
+    ] {
+        for (path, sent) in pdf_requests() {
+            let e = api_only(apis);
+            let (st, hd, b) = e.h.post(path, sent).await;
+            assert_switched_off(&e, st, &hd, &body_json(&b));
+            assert_no_side_effects(&e);
+        }
+    }
+    let e = api_only(&[daily]);
+    let got = e.h.post("/v1/messages", text_message()).await;
+    assert_all_targets_failed(&e, got, DAILY_CAP_MESSAGE, None);
+    assert_eq!(errors(&e.h).len(), 1);
+    assert_eq!(rec.count(), 0);
+}
+
+/// An unlocked provider a $0 cap pauses beside a locked one that can take
+/// the PDF: that one comes back by waiting, so the every-target-failed 503
+/// with its time stands.
+#[tokio::test]
+async fn a_cap_paused_provider_beside_a_locked_capable_one_keeps_the_503() {
+    let (url, rec) = anthropic_mock(false).await;
+    let e = api_only(&[
+        ("paused", "anthropic_messages", &url, "daily_cap_usd = 0.0"),
+        ("on", "anthropic_messages", &url, ""),
+    ]);
+    lock(&e, "api:on", 30);
+    let got = e.h.post("/v1/messages", pdf_message()).await;
+    assert_all_targets_failed(&e, got, DAILY_CAP_MESSAGE, Some(30));
+    assert_eq!(errors(&e.h).len(), 1);
+    assert_eq!(rec.count(), 0);
+}
+
+/// A cap above $0 that spend has reached is only out until it rolls over,
+/// here in 10 s: the 503 with that time, never a 400.
+#[tokio::test]
+async fn a_pdf_on_a_provider_at_its_nonzero_cap_keeps_the_503() {
+    let (url, rec) = anthropic_mock(false).await;
+    let e = api_only(&[("anth", "anthropic_messages", &url, "daily_cap_usd = 5.0")]);
+    let midnight = (Utc::now().date_naive() + Duration::days(1))
+        .and_hms_opt(0, 0, 0)
+        .unwrap()
+        .and_utc();
+    e.clock.set(midnight - Duration::seconds(10));
+    e.h.state
+        .ledger
+        .record(&UsageRecord {
+            ts: e.h.router.now(),
+            model: MODEL.into(),
+            target: "api:anth".into(),
+            requests: 1,
+            actual_api_usd: 5.0,
+            ..Default::default()
+        })
+        .unwrap();
+    let got = e.h.post("/v1/messages", pdf_message()).await;
+    assert_all_targets_failed(&e, got, DAILY_CAP_MESSAGE, Some(10));
+    assert_eq!(errors(&e.h).len(), 1);
+    assert_eq!(rec.count(), 0);
+}
+
+/// A provider with no stored key is not switched off: it is tried without
+/// one (a custom header may sign it in), and refused by its upstream the
+/// PDF gets the 503 plain text gets, never a 400. So too beside a provider
+/// a $0 cap pauses.
+#[tokio::test]
+async fn a_pdf_on_a_provider_with_no_keys_keeps_the_503() {
+    let app = Router::new().fallback(post(|| async {
+        json_resp(
+            401,
+            json!({"type": "error", "error": {"type": "authentication_error",
+                "message": "x-api-key header is required"}}),
+        )
+    }));
+    let url = spawn(app).await;
+    let keyless = ("keyless", "anthropic_messages", url.as_str(), "");
+    let paused = (
+        "paused",
+        "anthropic_messages",
+        url.as_str(),
+        "daily_cap_usd = 0.0",
+    );
+    for apis in [&[keyless][..], &[paused, keyless][..]] {
+        let mut answers = Vec::new();
+        for sent in [text_message(), pdf_message()] {
+            let e = api_only(apis);
+            let (st, hd, b) = e.h.post("/v1/messages", sent).await;
+            let body = body_json(&b);
+            assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+            assert_eq!(hd["x-pill-router-error"], "all_targets_failed", "{hd:?}");
+            assert!(hd.get("x-should-retry").is_none(), "{hd:?}");
+            assert_eq!(hint_secs(&hd), None, "{hd:?}");
+            let rows: Vec<_> = errors(&e.h)
+                .into_iter()
+                .map(|r| (r.kind, r.target, r.message))
+                .collect();
+            assert_eq!(rows.len(), 2, "the refusal and the 503: {rows:?}");
+            answers.push((body, rows));
+        }
+        assert_eq!(answers[0], answers[1]);
+    }
 }
 
 #[tokio::test]

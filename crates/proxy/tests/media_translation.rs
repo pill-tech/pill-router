@@ -18,7 +18,7 @@ use common::*;
 use futures::StreamExt;
 use parking_lot::Mutex;
 use pill_router_core::modality::PromptCaps;
-use pill_router_core::usage::ErrorEvent;
+use pill_router_core::usage::{ErrorEvent, ErrorProvenance};
 use pill_router_core::{AccountConfig, ManualClock, OAuthCredential, SubscriptionProvider};
 use pill_router_proxy::{
     CanonicalRequest, CanonicalStream, ContentPart, ExecContext, ExecError, MediaKind, MediaSource,
@@ -249,6 +249,41 @@ fn assert_unsupported(st: StatusCode, body: &Value, what: &str) {
         body["error"]["message"],
         format!("model {MODEL} cannot take {what} on this route"),
         "{body}"
+    );
+}
+
+/// The 400 when only a switched-off target could take `what`: its own code,
+/// the exact message, and not to retry.
+fn assert_switched_off(st: StatusCode, hd: &HeaderMap, body: &Value, what: &str) {
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"]["type"], "invalid_request_error", "{body}");
+    assert_eq!(body["error"]["code"], "input_modality_disabled", "{body}");
+    assert_eq!(
+        body["error"]["message"],
+        format!(
+            "model {MODEL} has no target switched on that can take {what}: one that can is \
+             disabled or paused by a $0 spend cap"
+        ),
+        "{body}"
+    );
+    assert_eq!(hd["x-should-retry"], "false", "{hd:?}");
+    assert!(hd.get("retry-after").is_none(), "{hd:?}");
+    assert!(hd.get("retry-after-ms").is_none(), "{hd:?}");
+}
+
+/// The one local ledger row of that 400, naming no target.
+fn assert_switched_off_row(r: &ErrorEvent, what: &str) {
+    assert_eq!(r.kind, "input_modality_disabled", "{r:?}");
+    assert_eq!(r.provenance, ErrorProvenance::Local, "{r:?}");
+    assert_eq!(r.status, Some(400), "{r:?}");
+    assert_eq!(r.target, None, "{r:?}");
+    assert_eq!(
+        r.message,
+        format!(
+            "no target of this route that is switched on can take {what}: one that can is \
+             disabled or paused by a $0 spend cap"
+        ),
+        "{r:?}"
     );
 }
 
@@ -953,10 +988,10 @@ async fn a_stored_prompt_on_a_chat_only_route_is_a_400_never_a_drop() {
     }
 }
 
-/// A stored prompt with no media whose only keeper, a Responses API
-/// provider, can never serve now (disabled, or paused by a $0 cap) is a
-/// 400 naming the stored prompt; locked for now, a 503 naming it. Never
-/// "media": the client sent none.
+/// A stored prompt with no media whose only keeper, a Responses API provider,
+/// is switched off (disabled, or paused by a $0 cap) is the
+/// `input_modality_disabled` 400 naming the stored prompt; locked for now, a
+/// 503 naming it. Never "media": the client sent none.
 #[tokio::test]
 async fn a_stored_prompt_whose_keeper_is_out_of_service_names_the_template() {
     let sent = json!({"model": MODEL, "input": "summarize",
@@ -972,17 +1007,13 @@ async fn a_stored_prompt_whose_keeper_is_out_of_service_names_the_template() {
             ],
             "",
         );
-        let (st, _, b) = e.h.post("/v1/responses", sent.clone()).await;
-        assert_unsupported(st, &body_json(&b), "a stored prompt");
+        let (st, hd, b) = e.h.post("/v1/responses", sent.clone()).await;
+        assert_switched_off(st, &hd, &body_json(&b), "a stored prompt");
         assert_eq!(e.backend.calls("acp"), 0, "{more}");
         assert_no_side_effects(&e);
         let rows = errors(&e.h);
         assert_eq!(rows.len(), 1, "{more}: {rows:?}");
-        assert_eq!(rows[0].kind, "unsupported_input_modality", "{more}");
-        assert_eq!(
-            rows[0].message, "no target of this route can take a stored prompt",
-            "{more}"
-        );
+        assert_switched_off_row(&rows[0], "a stored prompt");
     }
     let e = env(
         ALL_ROUTE,
@@ -1216,9 +1247,9 @@ async fn streamed_conversation_state_on_a_chat_only_route_is_a_400_never_a_drop(
     assert_eq!(errors(&e.h).len(), 6);
 }
 
-/// Conversation state whose only keeper can never serve now (disabled, or
-/// paused by a $0 cap) is a 400 naming the state; locked for now, a 503
-/// naming it. Never "media": the client sent none.
+/// Conversation state whose only keeper is switched off (disabled, or
+/// paused by a $0 cap) is the `input_modality_disabled` 400 naming the
+/// state; locked for now, a 503 naming it. Never "media": the client sent none.
 #[tokio::test]
 async fn conversation_state_whose_keeper_is_out_of_service_names_the_state() {
     let sent = json!({"model": MODEL, "input": responses_input(false),
@@ -1234,17 +1265,13 @@ async fn conversation_state_whose_keeper_is_out_of_service_names_the_state() {
             ],
             "",
         );
-        let (st, _, b) = e.h.post("/v1/responses", sent.clone()).await;
-        assert_unsupported(st, &body_json(&b), "conversation state");
+        let (st, hd, b) = e.h.post("/v1/responses", sent.clone()).await;
+        assert_switched_off(st, &hd, &body_json(&b), "conversation state");
         assert_eq!(e.backend.calls("acp"), 0, "{more}");
         assert_no_side_effects(&e);
         let rows = errors(&e.h);
         assert_eq!(rows.len(), 1, "{more}: {rows:?}");
-        assert_eq!(rows[0].kind, "unsupported_input_modality", "{more}");
-        assert_eq!(
-            rows[0].message, "no target of this route can take conversation state",
-            "{more}"
-        );
+        assert_switched_off_row(&rows[0], "conversation state");
     }
     let e = env(
         ALL_ROUTE,
@@ -1284,10 +1311,10 @@ async fn conversation_state_whose_keeper_is_out_of_service_names_the_state() {
     assert_eq!(resp.count(), 0);
 }
 
-/// A PDF with a Responses-only field (conversation state, or a stored
-/// prompt) whose only keeper is out of service: the chat provider takes
-/// the PDF but would drop the field, so the 400 names the field, never
-/// `pdf input` (which a client would "fix" by dropping the PDF, only to
+/// A PDF with a Responses-only field (conversation state, or a stored prompt)
+/// whose only keeper is switched off: the chat provider takes the PDF but
+/// would drop the field, so the `input_modality_disabled` 400 names the field,
+/// never `pdf input` (which a client would "fix" by dropping the PDF, only to
 /// be refused again).
 #[tokio::test]
 async fn media_with_a_pinned_field_whose_keeper_is_out_names_the_field() {
@@ -1310,19 +1337,15 @@ async fn media_with_a_pinned_field_whose_keeper_is_out_names_the_field() {
             (state.clone(), "conversation state"),
             (prompt.clone(), "a stored prompt"),
         ] {
-            let (st, _, b) = e.h.post("/v1/responses", sent).await;
-            assert_unsupported(st, &body_json(&b), what);
+            let (st, hd, b) = e.h.post("/v1/responses", sent).await;
+            assert_switched_off(st, &hd, &body_json(&b), what);
         }
         assert_eq!(e.backend.calls("acp"), 0, "{more}");
         assert_no_side_effects(&e);
         let rows = errors(&e.h);
         assert_eq!(rows.len(), 2, "{more}: {rows:?}");
         for (r, what) in rows.iter().zip(["conversation state", "a stored prompt"]) {
-            assert_eq!(
-                r.message,
-                format!("no target of this route can take {what}"),
-                "{more}"
-            );
+            assert_switched_off_row(r, what);
         }
     }
     assert_eq!(chat.count(), 0);
@@ -2433,29 +2456,28 @@ async fn a_replayed_router_image_waits_past_reasoning_between_tool_outputs() {
     }
 }
 
-/// A reasoning-only replay on a route whose one provider is disabled: the
-/// reasoning item is not what stops it (Anthropic takes it), so the
-/// answer is the one a text-only request gets, never the media 400. Fails
-/// without the guard in `media_unservable`.
+/// A reasoning-only replay on a route whose one provider is switched off
+/// (disabled, or paused by a $0 cap): the reasoning item is not what stops
+/// it (Anthropic takes it), so the answer is the one a text-only request
+/// gets, never a media 400. Fails without the guard in `media_gap`.
 #[tokio::test]
 async fn reasoning_only_on_a_disabled_route_answers_as_text() {
     let (anth_url, anth) = mock(anthropic_reply(), 0).await;
-    let h = api_route(&[("anth", "anthropic_messages", &anth_url, "enabled = false")]);
-    let plain = json!({"model": MODEL, "input": responses_input(false)});
-    let (plain_st, _, plain_b) = h.post("/v1/responses", plain).await;
-    let sent = json!({"model": MODEL, "input": input_with_item(&router_reasoning(), false)});
-    let (st, _, b) = h.post("/v1/responses", sent).await;
-    let (plain_body, body) = (body_json(&plain_b), body_json(&b));
-    assert_ne!(
-        body["error"]["code"], "unsupported_input_modality",
-        "{body}"
-    );
-    assert_eq!(st, plain_st, "{body} vs {plain_body}");
-    assert_eq!(body["error"], plain_body["error"], "{body} vs {plain_body}");
-    let rows = errors(&h);
-    assert_eq!(rows.len(), 2, "{rows:?}");
-    assert_eq!(rows[0].kind, rows[1].kind, "{rows:?}");
-    assert_eq!(rows[0].message, rows[1].message, "{rows:?}");
+    for off in ["enabled = false", "daily_cap_usd = 0.0"] {
+        let h = api_route(&[("anth", "anthropic_messages", &anth_url, off)]);
+        let plain = json!({"model": MODEL, "input": responses_input(false)});
+        let (plain_st, _, plain_b) = h.post("/v1/responses", plain).await;
+        let sent = json!({"model": MODEL, "input": input_with_item(&router_reasoning(), false)});
+        let (st, _, b) = h.post("/v1/responses", sent).await;
+        let (plain_body, body) = (body_json(&plain_b), body_json(&b));
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{off}: {body}");
+        assert_eq!(st, plain_st, "{off}: {body} vs {plain_body}");
+        assert_eq!(body["error"], plain_body["error"], "{off}");
+        let rows = errors(&h);
+        assert_eq!(rows.len(), 2, "{off}: {rows:?}");
+        assert_eq!(rows[0].kind, rows[1].kind, "{off}: {rows:?}");
+        assert_eq!(rows[0].message, rows[1].message, "{off}: {rows:?}");
+    }
     assert_eq!(anth.count(), 0);
 }
 
@@ -2499,8 +2521,9 @@ async fn reasoning_only_whose_taker_is_locked_is_a_conversation_state_503() {
 
 /// A PDF with a reasoning item by `id` on a route whose passthrough
 /// Responses provider takes both (M1): locked, the 503 says `media`, not
-/// conversation state; disabled, the 400 names `pdf input`. No target
-/// refuses the reasoning item, so it is never what is named.
+/// conversation state; disabled, the `input_modality_disabled` 400 names
+/// `pdf input`. No target refuses the reasoning item, so it is never what
+/// is named.
 #[tokio::test]
 async fn reasoning_by_id_no_target_refuses_is_never_named() {
     let (resp_url, resp) = mock(responses_reply(), 0).await;
@@ -2541,14 +2564,11 @@ async fn reasoning_by_id_no_target_refuses_is_never_named() {
         &[("resp", "openai_responses", &resp_url, "enabled = false")],
         "",
     );
-    let (st, _, b) = e.h.post("/v1/responses", sent).await;
-    assert_unsupported(st, &body_json(&b), "pdf input");
+    let (st, hd, b) = e.h.post("/v1/responses", sent).await;
+    assert_switched_off(st, &hd, &body_json(&b), "pdf input");
     let rows = errors(&e.h);
     assert_eq!(rows.len(), 1, "{rows:?}");
-    assert_eq!(
-        rows[0].message,
-        "no target of this route can take pdf input"
-    );
+    assert_switched_off_row(&rows[0], "pdf input");
     assert_eq!(resp.count(), 0);
     assert_eq!(e.backend.calls("acp"), 0);
 }
@@ -2928,10 +2948,10 @@ async fn uncanonical_tools_skip_a_harness() {
     assert_eq!(e.backend.calls("acp"), 1);
 }
 
-/// Tool definitions with no canonical form whose only taker on the
-/// client's wire can never serve (a Responses provider disabled, or paused
-/// by a $0 cap): the 400 names the tools, never an empty kind list (`media
-/// input`), and the row says the same.
+/// Tool definitions with no canonical form whose only taker on the client's
+/// wire is switched off (a Responses provider disabled, or paused by a $0
+/// cap): the `input_modality_disabled` 400 names the tools, never an empty
+/// kind list (`media input`), and the row says the same.
 #[tokio::test]
 async fn uncanonical_tools_whose_taker_is_out_of_service_name_the_tools() {
     let (chat_url, chat) = mock(chat_reply(), 0).await;
@@ -2946,17 +2966,78 @@ async fn uncanonical_tools_whose_taker_is_out_of_service_name_the_tools() {
             "",
         );
         let sent = codex_tools_request(responses_input(false));
-        let (st, _, b) = e.h.post("/v1/responses", sent).await;
-        assert_unsupported(st, &body_json(&b), "Responses-only tools");
+        let (st, hd, b) = e.h.post("/v1/responses", sent).await;
+        assert_switched_off(st, &hd, &body_json(&b), "Responses-only tools");
         assert_eq!(e.backend.calls("acp"), 0, "{more}");
         assert_no_side_effects(&e);
         let rows = errors(&e.h);
         assert_eq!(rows.len(), 1, "{more}: {rows:?}");
-        assert_eq!(rows[0].kind, "unsupported_input_modality", "{more}");
-        assert_eq!(
-            rows[0].message, "no target of this route can take Responses-only tools",
-            "{more}"
-        );
+        assert_switched_off_row(&rows[0], "Responses-only tools");
+    }
+    assert_eq!(chat.count(), 0);
+    assert_eq!(resp.count(), 0);
+}
+
+/// What else the `input_modality_disabled` 400 names: what the
+/// `unsupported_input_modality` one would for the same request. A disabled
+/// Responses provider that could take the whole request takes its file ids
+/// and its tools too, so those are never what is named.
+#[tokio::test]
+async fn a_switched_off_taker_is_named_by_the_same_nouns() {
+    let (chat_url, chat) = mock(chat_reply(), 0).await;
+    let (resp_url, resp) = mock(responses_reply(), 0).await;
+    let off = (
+        "resp",
+        "openai_responses",
+        resp_url.as_str(),
+        "enabled = false\nfile_ids = true",
+    );
+    let with_chat = [("chat", "openai_chat", chat_url.as_str(), ""), off];
+    let file_id = json!([{"role": "user", "content": [
+        {"type": "input_file", "filename": "a.pdf", "file_id": "file-abc"},
+        {"type": "input_text", "text": "summarize"}]}]);
+    let several = json!([{"role": "user", "content": [
+        {"type": "input_file", "filename": "a.pdf",
+         "file_data": format!("data:application/pdf;base64,{PDF_B64}")},
+        {"type": "input_audio", "input_audio": {"data": WAV_B64, "format": "wav"}},
+        {"type": "input_file", "filename": "clip.mp4",
+         "file_data": format!("data:video/mp4;base64,{MP4_B64}")}]}]);
+    let items = "Responses-only input items";
+    for (apis, sent, told, row) in [
+        (
+            &with_chat[..],
+            json!({"model": MODEL, "input": custom_tool_input(false)}),
+            items,
+            items,
+        ),
+        (
+            &with_chat[..],
+            codex_tools_request(custom_tool_input(false)),
+            items,
+            items,
+        ),
+        (
+            &with_chat[..],
+            json!({"model": MODEL, "input": file_id}),
+            "pdf input",
+            "pdf input",
+        ),
+        // Of several kinds the client is told one; the row names them all.
+        (
+            &with_chat[1..],
+            json!({"model": MODEL, "input": several}),
+            "pdf input",
+            "pdf, audio, video input",
+        ),
+    ] {
+        let e = env(ALL_ROUTE, apis, "");
+        let (st, hd, b) = e.h.post("/v1/responses", sent).await;
+        assert_switched_off(st, &hd, &body_json(&b), told);
+        let rows = errors(&e.h);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_switched_off_row(&rows[0], row);
+        assert_eq!(e.backend.calls("acp"), 0);
+        assert_no_side_effects(&e);
     }
     assert_eq!(chat.count(), 0);
     assert_eq!(resp.count(), 0);

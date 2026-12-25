@@ -248,8 +248,9 @@ block wins over shell `export`s, so change values there once it is set:
 Claude Code's ordinary turns fail over to any routed model, but its WebSearch sub-requests and
 sessions with the advisor enabled carry Anthropic-only tools: they reach only a Claude Code account
 signed in with HTTP OAuth or an Anthropic API provider on the model's route. A route with neither
-answers `400` `unsupported_input_modality` (or the no-capacity error when those targets are busy),
-never a GPT or Gemini answer without the tools.
+answers `400` `unsupported_input_modality` (or the no-capacity error when those targets are busy, or
+`400` `input_modality_disabled` when they are [switched off](#capabilities)), never a GPT or Gemini
+answer without the tools.
 
 ### Claude Code: MCP
 
@@ -322,7 +323,8 @@ wire_api = "responses"
 ```
 
 Codex's own tools reach only a Codex account signed in with HTTP OAuth or an OpenAI Responses API
-provider on the model's route; a route with neither answers `400` `unsupported_input_modality`.
+provider on the model's route; a route with neither answers `400` `unsupported_input_modality`, and
+one where they are [switched off](#capabilities) answers `400` `input_modality_disabled`.
 
 Codex reads the key from the variable named in `env_key` and needs it set, even when the data
 plane is open:
@@ -691,7 +693,8 @@ curl http://127.0.0.1:8317/v1/chat/completions \
 A Chat Completions request whose tools are not all plain function tools (a `custom` tool,
 `allowed_tools`, `web_search_options`, the legacy `functions`) reaches only an OpenAI Chat
 Completions API provider on the model's route; a route with none answers `400`
-`unsupported_input_modality`.
+`unsupported_input_modality`, and one where it is [switched off](#capabilities) answers `400`
+`input_modality_disabled`.
 
 ### Capabilities
 
@@ -727,9 +730,11 @@ also carries `x-pill-router-route-switch-reason: speed_downgraded`.
 largest inline media one request may carry (`limits.inline_max_bytes`), and the same per tier.
 PDF, audio and video are only accepted where the router's config says a target takes them; a
 request carrying one no target takes is refused with a 400 (`unsupported_input_modality`), never
-sent on with the file left out. For example, Claude Code sends PDFs (and text documents) as
-Anthropic `document` blocks, which reach Claude Code HTTP OAuth accounts only once the router's
-config lists them:
+sent on with the file left out. If a target could take it but is switched off (disabled, or an API
+provider paused by a $0 spend cap), the 400 is `input_modality_disabled` instead, with
+`x-should-retry: false`: retrying does not help, but enabling that target or raising its cap does.
+For example, Claude Code sends PDFs (and text documents) as Anthropic `document` blocks, which
+reach Claude Code HTTP OAuth accounts only once the router's config lists them:
 
 ```toml
 [subscriptions.claude_code.input_modalities]

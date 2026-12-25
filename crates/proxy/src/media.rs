@@ -9,9 +9,11 @@
 //! is skipped (`media_unsupported`)
 //! with no lock, breaker, error row or health effect (the target that serves
 //! binds the session as usual); when every candidate is skipped so, the
-//! client gets a 400 `unsupported_input_modality`. Never a silent drop.
+//! client gets a 400: `input_modality_disabled` when a target that could
+//! take them is switched off (disabled, or paused by a $0 spend cap), else
+//! `unsupported_input_modality`. Never a silent drop.
 
-use axum::http::StatusCode;
+use axum::http::{HeaderName, HeaderValue, StatusCode};
 use axum::response::Response;
 use pill_router_core::modality::{PromptCaps, PromptCapsBoard, SubTransport, TargetRef, verified};
 use pill_router_core::{AccountConfig, ApiDialect, ModalitySet, RouterConfig};
@@ -24,8 +26,14 @@ use crate::engine::json_response;
 /// Skip reason of a target that cannot take the request's media.
 pub const MEDIA_UNSUPPORTED: &str = "media_unsupported";
 
-/// Error `code` of the 400 when no target can take the request's media.
+/// Error `code` of the 400 when no target, switched on or off, can take the
+/// request's media.
 pub const UNSUPPORTED_INPUT_MODALITY: &str = "unsupported_input_modality";
+
+/// Error `code` of the 400 when no target switched on can take the request's
+/// media, now or by waiting, but one that is switched off (disabled, or
+/// paused by a $0 spend cap) could.
+pub const INPUT_MODALITY_DISABLED: &str = "input_modality_disabled";
 
 /// Error `code` of the 413 for too much inline media (or too large a body).
 pub const INPUT_TOO_LARGE: &str = "input_too_large";
@@ -423,7 +431,7 @@ pub(crate) fn reasoning_ids_refused(
             .any(|k| !reasoning_ids_ok(cfg, client, k.as_ref(), media))
 }
 
-/// What the 400 says is missing.
+/// What the media 400s say is missing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Uncarried {
     /// No target takes these kinds (see [`uncarried`]).
@@ -460,25 +468,26 @@ impl Uncarried {
             Uncarried::ResponsesOnly(what) => (*what).into(),
         }
     }
+
+    /// What the client is told: [`Self::describe`], but of several media
+    /// kinds only one ([`named_kind`]).
+    fn client_noun(&self) -> String {
+        match self {
+            Uncarried::Kinds(k) => format!("{} input", named_kind(*k)),
+            other => other.describe(),
+        }
+    }
 }
 
 /// The client 400 when no target of the route can take the request's
-/// media. Names the model the client asked for and one media kind
-/// ([`named_kind`] of [`uncarried`]) or the file references, never a
-/// target.
+/// media. Names the model the client asked for and what no target takes
+/// ([`Uncarried::client_noun`] of [`uncarried`]), never a target.
 pub(crate) fn unsupported_modality_response(
     client: ApiDialect,
     requested: &str,
     missing: Uncarried,
 ) -> Response {
-    let what = match missing {
-        Uncarried::Kinds(k) => format!("{} input", named_kind(k)),
-        Uncarried::FileRefs => "file references".into(),
-        Uncarried::WireItems(noun)
-        | Uncarried::WireTools(noun)
-        | Uncarried::WireItemsAndTools(noun) => noun.into(),
-        Uncarried::ResponsesOnly(what) => what.into(),
-    };
+    let what = missing.client_noun();
     json_response(
         StatusCode::BAD_REQUEST,
         dialect::error_body_with_code(
@@ -490,29 +499,58 @@ pub(crate) fn unsupported_modality_response(
     )
 }
 
-/// What of `media` none of `keys` can take, for the 400 text: the kinds no
-/// target takes; when each kind is taken somewhere but no single target
-/// takes them all, the kinds some target lacks (each is really missing
-/// where it is asked). When some target takes every kind, the request's
-/// structure is what no target can take: its file references, else its
-/// nested or opaque parts (passthrough only; an image in system content,
-/// [`MediaShape::system_images`], too), named by kind, else its
-/// stored prompt or conversation state (whose keeper is out of service). A
-/// stored prompt or conversation state no target keeps
-/// ([`responses_only_ok`]; reasoning pinned by `id`, a Responses item by
-/// `id`, an Anthropic `redacted_thinking` or chat signed reasoning, counts
-/// as conversation state when some target refuses it,
-/// [`reasoning_ids_refused`]) is named before any kind, and so are they
-/// with no media kind at all. Content with no canonical form
+/// The client 400 when only a switched-off target of the route could take
+/// the request's media: names the same things as
+/// [`unsupported_modality_response`] in other words, since some clients read
+/// that one's as final for the session. Waiting does not help
+/// (`x-should-retry: false`, no `Retry-After`); switching the target on does.
+pub(crate) fn modality_disabled_response(
+    client: ApiDialect,
+    requested: &str,
+    missing: Uncarried,
+) -> Response {
+    let what = missing.client_noun();
+    let mut resp = json_response(
+        StatusCode::BAD_REQUEST,
+        dialect::error_body_with_code(
+            client,
+            "invalid_request_error",
+            INPUT_MODALITY_DISABLED,
+            &format!(
+                "model {requested} has no target switched on that can take {what}: one that can \
+                 is disabled or paused by a $0 spend cap"
+            ),
+        ),
+    );
+    resp.headers_mut().insert(
+        HeaderName::from_static("x-should-retry"),
+        HeaderValue::from_static("false"),
+    );
+    resp
+}
+
+/// What of `media` none of `keys` can take now, for the text of both media
+/// 400s (a switched-off target stays in `keys`): the kinds no target takes;
+/// when each kind is taken somewhere but no single target takes them all, the
+/// kinds some target lacks (each is really missing where it is asked). When
+/// some target takes every kind, the request's structure is what no target
+/// can take: its file references, else its nested or opaque parts
+/// (passthrough only; an image in system content,
+/// [`MediaShape::system_images`], too), named by kind, else its stored prompt
+/// or conversation state (whose keeper is out of service). A stored prompt or
+/// conversation state no target keeps ([`responses_only_ok`]; reasoning
+/// pinned by `id`, a Responses item by `id`, an Anthropic `redacted_thinking`
+/// or chat signed reasoning, counts as conversation state when some target
+/// refuses it, [`reasoning_ids_refused`]) is named before any kind, and so
+/// are they with no media kind at all. Content with no canonical form
 /// ([`MediaShape::wire_items`]) is named where an opaque part is, by the
-/// client's wire ([`wire_items_noun`]), and so are tool definitions with
-/// none ([`MediaShape::wire_tools`]) when no target that takes every kind
-/// is on the client's wire ([`same_wire`]), both together as one noun.
-/// Tool definitions with none are also named when their taker on the
-/// client's wire is out of service (disabled, paused by a $0 cap, refusing
-/// the model) where the kinds would otherwise be named, and when the
-/// request has no media kind and no target takes every kind: never an
-/// empty kind list.
+/// client's wire ([`wire_items_noun`]), and so are tool definitions with none
+/// ([`MediaShape::wire_tools`]) when no target that takes every kind is on
+/// the client's wire ([`same_wire`]), both together as one noun. Tool
+/// definitions with none are also named when their taker on the client's wire
+/// is out of service (disabled, paused by a $0 cap, refusing the model) where
+/// the kinds would otherwise be named, and when the request has no media kind
+/// and no target takes every kind: never an empty kind list.
 pub(crate) fn uncarried(
     cfg: &RouterConfig,
     caps: Option<&PromptCapsBoard>,

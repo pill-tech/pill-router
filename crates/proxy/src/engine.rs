@@ -736,25 +736,46 @@ fn media_noun(
     }
 }
 
-/// The client 400 when no target of the route could ever take the
-/// request's media: none of the plan-skipped targets (`skipped`, except
-/// those in `remaining`, the planned chain, and any that never comes back
-/// by waiting: disabled, refusing the model, unknown, or an API provider a
-/// $0 spend cap pauses, as in [`tool_capable_skips`]) can
-/// ([`media::can_carry`]). `None` when the request has no media, or such a
-/// target exists (out of service only for now).
-#[allow(clippy::too_many_arguments)]
-fn media_unservable(
+/// Whether target `key` is configured but switched off: a disabled account,
+/// or an API provider that is disabled or paused by a $0 spend cap
+/// ([`paused_by_cap`]), locked or not. No wait brings it back; its operator
+/// can. An unknown target is not switched off.
+fn switched_off(cfg: &RouterConfig, key: &str) -> bool {
+    if let Some(id) = key.strip_prefix("acct:") {
+        cfg.account(id).is_some_and(|a| !a.enabled)
+    } else if let Some(id) = key.strip_prefix("api:") {
+        cfg.api_provider(id)
+            .is_some_and(|p| !p.enabled || paused_by_cap(p))
+    } else {
+        false
+    }
+}
+
+/// Why no target of a route can take a request's media, now or by waiting
+/// ([`media_gap`]), and what of them to name.
+enum MediaGap {
+    /// A switched-off target ([`switched_off`]) could take them.
+    SwitchedOff(media::Uncarried),
+    /// No target could, switched on or off.
+    Never(media::Uncarried),
+}
+
+/// Whether no target of the route can take the request's media
+/// ([`media::can_carry`]) now or by waiting: none of the plan-skipped
+/// targets (`skipped`, except those in `remaining`, the planned chain, and
+/// any that never comes back by waiting: switched off ([`switched_off`]),
+/// refusing the model or unknown). A switched-off target counts whether the
+/// plan skipped it or it is in the chain. `None` when the request has no
+/// media, or a target that could take them is out of service only for now.
+fn media_gap(
     state: &ProxyState,
     cfg: &RouterConfig,
-    caller: ErrorCaller,
     client: ApiDialect,
-    requested: &str,
     model: &str,
     media: &MediaShape,
     skipped: &[(String, String)],
     remaining: &[String],
-) -> Option<Response> {
+) -> Option<MediaGap> {
     if media.is_empty() {
         return None;
     }
@@ -777,21 +798,52 @@ fn media_unservable(
         return None;
     }
     let caps = Some(state.router.prompt_caps().as_ref());
-    let capable = skipped.iter().any(|(k, why)| {
+    let can_carry = |k: &str| media::can_carry(cfg, caps, model, client, k, media);
+    let out_for_now = skipped.iter().any(|(k, why)| {
         !remaining.contains(k)
-            && why != DISABLED
+            && !switched_off(cfg, k)
             && why != UNKNOWN_TARGET
             && !why.starts_with(MODEL_UNSUPPORTED)
-            && !k
-                .strip_prefix("api:")
-                .and_then(|id| cfg.api_provider(id))
-                .is_some_and(paused_by_cap)
-            && media::can_carry(cfg, caps, model, client, k, media)
+            && can_carry(k)
     });
-    if capable {
+    if out_for_now {
         return None;
     }
     let missing = media::uncarried(cfg, caps, model, client, keys(), media);
+    Some(if keys().any(|k| switched_off(cfg, k) && can_carry(k)) {
+        MediaGap::SwitchedOff(missing)
+    } else {
+        MediaGap::Never(missing)
+    })
+}
+
+/// The client 400 for a [`MediaGap`], with its one ledger row:
+/// `input_modality_disabled` when a switched-off target could take the
+/// media, else `unsupported_input_modality`.
+fn media_gap_response(
+    state: &ProxyState,
+    caller: ErrorCaller,
+    client: ApiDialect,
+    requested: &str,
+    model: &str,
+    gap: MediaGap,
+) -> Response {
+    let (kind, message, resp) = match gap {
+        MediaGap::SwitchedOff(missing) => (
+            media::INPUT_MODALITY_DISABLED,
+            format!(
+                "no target of this route that is switched on can take {}: one that can is \
+                 disabled or paused by a $0 spend cap",
+                missing.describe()
+            ),
+            media::modality_disabled_response(client, requested, missing),
+        ),
+        MediaGap::Never(missing) => (
+            media::UNSUPPORTED_INPUT_MODALITY,
+            format!("no target of this route can take {}", missing.describe()),
+            media::unsupported_modality_response(client, requested, missing),
+        ),
+    };
     record_error(
         state,
         caller,
@@ -799,12 +851,10 @@ fn media_unservable(
         model,
         None,
         Some(400),
-        media::UNSUPPORTED_INPUT_MODALITY,
-        &format!("no target of this route can take {}", missing.describe()),
+        kind,
+        &message,
     );
-    Some(media::unsupported_modality_response(
-        client, requested, missing,
-    ))
+    resp
 }
 
 /// The client 400 for client-side `tools` on a route where no target that
@@ -7635,20 +7685,10 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
                 // itself, never a 503.
                 return model_unsupported_response(state, caller, client, &ctx.model, &reason);
             }
-            // Media no passed-over target could ever take: the same 400 as
-            // when every candidate is skipped for it.
-            if let Some(r) = media_unservable(
-                state,
-                &cfg,
-                caller,
-                client,
-                &ctx.model,
-                route_model,
-                &media,
-                skipped,
-                &[],
-            ) {
-                return r;
+            // Media no passed-over target could take by waiting: the same
+            // 400s as when every candidate is skipped for it.
+            if let Some(gap) = media_gap(state, &cfg, client, route_model, &media, skipped, &[]) {
+                return media_gap_response(state, caller, client, &ctx.model, route_model, gap);
             }
             // Web search where no passed-over target could ever serve it.
             let searchable = |k: &str, at: RetryAt| {
@@ -7770,8 +7810,8 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
     // Candidates skipped because they cannot take the request's media
     // ([`media::can_carry`], or the translate-time safety net): no lock,
     // breaker, error row, retry time or health effect, and warm affinity
-    // never overrides it. Only when every candidate is skipped so does the
-    // request get the 400 `unsupported_input_modality`.
+    // never overrides it. Only when every candidate is skipped so (or can
+    // never be admitted) does the request get a media 400 ([`media_gap`]).
     let mut media_skips = 0usize;
     // API providers the pool refused for good (paused by a $0 spend cap,
     // or disabled): like a disabled one the plan skipped, they never count
@@ -8472,18 +8512,8 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
     // a 400 unless a target that could take them is merely out of service
     // for now (passed over by the plan), which answers a 503.
     if media_skips > 0 && media_skips + never_admitted == considered {
-        if let Some(r) = media_unservable(
-            state,
-            &cfg,
-            caller,
-            client,
-            &ctx.model,
-            &plan.model,
-            &media,
-            &skipped,
-            &chain,
-        ) {
-            return r;
+        if let Some(gap) = media_gap(state, &cfg, client, &plan.model, &media, &skipped, &chain) {
+            return media_gap_response(state, caller, client, &ctx.model, &plan.model, gap);
         }
         let what = media_noun(
             &cfg,
@@ -8531,6 +8561,19 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
                 )
             },
         );
+    }
+    // No candidate was skipped for its media, but the pool refused each for
+    // good: when that is because it is switched off (a $0 spend cap), the
+    // same 400 as when the plan passes it over. Any other reason, and a
+    // target that could take the media out of service only for now, keep
+    // the every-target-failed 503 below.
+    if considered > 0
+        && media_skips == 0
+        && never_admitted == considered
+        && let Some(gap @ MediaGap::SwitchedOff(_)) =
+            media_gap(state, &cfg, client, &plan.model, &media, &skipped, &chain)
+    {
+        return media_gap_response(state, caller, client, &ctx.model, &plan.model, gap);
     }
     if tool_skips > 0 && tool_skips + tool_refusals + never_admitted + media_skips == considered {
         let tool_capable_out: Vec<_> = tool_capable_skips(&cfg, &skipped, &chain)
