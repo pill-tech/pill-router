@@ -13,6 +13,7 @@ use chrono::{Duration, Utc};
 use common::*;
 use futures::StreamExt;
 use http_body_util::BodyExt;
+use pill_router_core::usage::UsageRollup;
 use pill_router_core::{CoreResult, CredentialRefresher, OAuthCredential, SubscriptionProvider};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -496,4 +497,47 @@ async fn upstream_network_errors_never_carry_the_upstream_url_into_the_ledger() 
             assert!(!e.message.contains(leak), "{leak:?} in {:?}", e.message);
         }
     }
+}
+
+/// The same limit as for images: a chat reply's absurd count is saved as 0,
+/// and the hour's row stays readable.
+#[tokio::test]
+async fn chat_replies_with_absurd_token_counts_leave_the_ledger_readable() {
+    let base = spawn(Router::new().route(
+        "/chat/completions",
+        post(|| async {
+            json_resp(
+                200,
+                json!({"id": "c1", "object": "chat.completion", "model": "gpt-x",
+                    "choices": [{"index": 0, "finish_reason": "stop",
+                        "message": {"role": "assistant", "content": "hi"}}],
+                    "usage": {"prompt_tokens": 50,
+                        "completion_tokens": 5_000_000_000_000_000_000_u64}}),
+            )
+        }),
+    ))
+    .await;
+    let h = Harness::new(&format!(
+        r#"
+        [[api_providers]]
+        id = "chat"
+        dialect = "openai_chat"
+        base_url = "{base}"
+        [[models]]
+        model = "gpt-x"
+        [[models.tiers]]
+        target = {{ kind = "api_provider_pool", providers = ["chat"] }}
+        "#
+    ));
+    for _ in 0..2 {
+        let body = json!({"model": "gpt-x", "messages": [{"role": "user", "content": "x"}]});
+        let (s, _, out) = h.post("/v1/chat/completions", body).await;
+        assert_eq!(s, 200, "{}", String::from_utf8_lossy(&out));
+    }
+    let rows = h.db.usage_since(Utc::now() - Duration::hours(1));
+    let rows = rows.expect("the ledger must be readable");
+    let sum = |f: fn(&UsageRollup) -> u64| rows.iter().map(f).sum::<u64>();
+    assert_eq!(sum(|r| r.requests), 2, "{rows:?}");
+    assert_eq!(sum(|r| r.input_tokens), 100, "{rows:?}");
+    assert_eq!(sum(|r| r.output_tokens), 0, "{rows:?}");
 }

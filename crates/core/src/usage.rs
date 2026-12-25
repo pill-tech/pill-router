@@ -27,6 +27,11 @@ pub fn cache_hit_rate(input: u64, cache_read: u64, cache_write: u64) -> f64 {
     }
 }
 
+/// Most tokens one count of one request may be, far above any real one. A
+/// larger count is the upstream's mistake, and could overflow the sums made
+/// of it: it is read as 0, never a guess.
+pub const MAX_TOKEN_COUNT: u64 = 1_000_000_000;
+
 /// One completed request's exact usage.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct UsageRecord {
@@ -51,6 +56,19 @@ pub struct UsageRecord {
 impl UsageRecord {
     pub fn hour(&self) -> DateTime<Utc> {
         floor_hour(self.ts)
+    }
+
+    /// The record with each token count above [`MAX_TOKEN_COUNT`] as 0.
+    fn with_plausible_counts(&self) -> Self {
+        let count = |n: u64| if n <= MAX_TOKEN_COUNT { n } else { 0 };
+        Self {
+            input_tokens: count(self.input_tokens),
+            output_tokens: count(self.output_tokens),
+            reasoning_tokens: count(self.reasoning_tokens),
+            cache_read_tokens: count(self.cache_read_tokens),
+            cache_write_tokens: count(self.cache_write_tokens),
+            ..self.clone()
+        }
     }
 }
 
@@ -301,9 +319,12 @@ impl UsageLedger {
         .is_some()
     }
 
+    /// Adds `r` to both. Token counts come from upstream replies, so each is
+    /// held to [`MAX_TOKEN_COUNT`] here; requests and money are kept as sent.
     pub fn record(&self, r: &UsageRecord) -> CoreResult<()> {
-        self.live.record(r);
-        self.db.record_usage(r)
+        let r = r.with_plausible_counts();
+        self.live.record(&r);
+        self.db.record_usage(&r)
     }
 
     pub fn record_error(&self, e: &ErrorEvent) -> CoreResult<()> {
@@ -369,6 +390,89 @@ mod tests {
             .per_model_since(Utc::now() - Duration::hours(2))
             .unwrap();
         assert_eq!(per["m"].requests, 1);
+    }
+
+    /// A count over the limit is 0 in the row and in the live metrics; the
+    /// other counts, the request and its money are kept.
+    #[test]
+    fn a_token_count_over_the_limit_is_recorded_as_zero() {
+        let too_many = [u64::MAX, i64::MAX as u64 + 1, MAX_TOKEN_COUNT + 1];
+        for field in 0..5 {
+            for bad in too_many {
+                let what = format!("field {field}: {bad}");
+                let mut sent = [1, 2, 3, 4, 5].map(|n| MAX_TOKEN_COUNT - 5 + n);
+                let mut want = sent;
+                (sent[field], want[field]) = (bad, 0);
+                let ledger = UsageLedger::new(Database::open_in_memory().unwrap());
+                let ts = Utc::now();
+                ledger
+                    .record(&UsageRecord {
+                        ts,
+                        model: "m".into(),
+                        target: "api:a".into(),
+                        requests: 1,
+                        input_tokens: sent[0],
+                        output_tokens: sent[1],
+                        reasoning_tokens: sent[2],
+                        cache_read_tokens: sent[3],
+                        cache_write_tokens: sent[4],
+                        api_equiv_usd: 3.0,
+                        actual_api_usd: 2.0,
+                        bucket_delta_pct: 1.0,
+                    })
+                    .unwrap();
+                let rows = ledger.db().usage_since(ts).unwrap();
+                assert_eq!(rows.len(), 1, "{what}");
+                assert_eq!(rows[0].bucket_delta_pct, 1.0, "{what}");
+                let mut stored = UsageTotals::default();
+                stored.add_rollup(&rows[0]);
+                let live = ledger.live();
+                for (name, t) in [
+                    ("row", &stored),
+                    ("overall", &*live.overall.read()),
+                    ("model", &live.by_model.read()["m"]),
+                    ("target", &live.by_target.read()["api:a"]),
+                ] {
+                    let got = [
+                        t.input_tokens,
+                        t.output_tokens,
+                        t.reasoning_tokens,
+                        t.cache_read_tokens,
+                        t.cache_write_tokens,
+                    ];
+                    assert_eq!(got, want, "{what}, {name}");
+                    assert_eq!(t.requests, 1, "{what}, {name}");
+                    assert_eq!((t.api_equiv_usd, t.actual_api_usd), (3.0, 2.0), "{what}");
+                }
+            }
+        }
+    }
+
+    /// Two counts that fit a database integer but whose sum does not leave
+    /// the hour's row readable.
+    #[test]
+    fn huge_token_counts_in_one_hour_leave_the_row_readable() {
+        let ledger = UsageLedger::new(Database::open_in_memory().unwrap());
+        let ts = Utc::now();
+        let r = UsageRecord {
+            ts,
+            model: "m".into(),
+            target: "api:a".into(),
+            requests: 1,
+            input_tokens: 9_000_000_000_000_000_000,
+            output_tokens: 7,
+            ..Default::default()
+        };
+        ledger.record(&r).unwrap();
+        ledger.record(&r).unwrap();
+        let since = ledger.db().usage_since(ts);
+        let between = ledger.db().usage_between(ts, ts + Duration::hours(1));
+        for (what, rows) in [("since", since), ("between", between)] {
+            let rows = rows.unwrap_or_else(|e| panic!("usage_{what}: {e}"));
+            assert_eq!(rows.len(), 1, "{what}");
+            let r = &rows[0];
+            assert_eq!((r.requests, r.input_tokens, r.output_tokens), (2, 0, 14));
+        }
     }
 
     #[test]

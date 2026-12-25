@@ -14,6 +14,7 @@ use futures::StreamExt;
 use parking_lot::Mutex;
 use pill_router_core::AccountConfig;
 use pill_router_core::routing::LockKind;
+use pill_router_core::usage::UsageRollup;
 use pill_router_proxy::{
     CanonicalRequest, CanonicalStream, ContentPart, CreditWarningKind, ErrorKind, ExecContext,
     ExecError, ImageSource, StreamEvent, SubscriptionBackend,
@@ -3072,4 +3073,44 @@ async fn a_delivered_api_image_records_its_tokens_and_costs_the_same() {
             assert!((usd - 0.1).abs() < 1e-9, "{what}: {usd}");
         }
     }
+}
+
+/// Absurd counts from a provider are saved as 0 and never spoil the hour's
+/// row, whose sum would not fit a database integer; the money is kept.
+#[tokio::test]
+async fn delivered_images_with_absurd_token_counts_leave_the_ledger_readable() {
+    let rec = Recorder::default();
+    let reply = json!({"created": 1, "data": [{"b64_json": "AAAA"}],
+        "usage": {"input_tokens": 50, "output_tokens": 5_000_000_000_000_000_000_u64}});
+    let base = spawn(images_upstream(rec.clone(), reply)).await;
+    let h = Harness::new(&format!(
+        r#"
+        [[api_providers]]
+        id = "paid"
+        dialect = "openai_chat"
+        base_url = "{base}"
+        [api_providers.pricing]
+        per_image = 0.1
+        [[models]]
+        model = "{MODEL}"
+        image_generation = true
+        [[models.tiers]]
+        target = {{ kind = "api_provider_pool", providers = ["paid"] }}
+        "#
+    ));
+    for _ in 0..2 {
+        let (s, out) = generate_n(&h, None).await;
+        assert_eq!(s, 200, "{out}");
+    }
+    assert_eq!(rec.count(), 2);
+    let since = chrono::Utc::now() - chrono::Duration::hours(1);
+    let rows =
+        h.db.usage_since(since)
+            .expect("the ledger must be readable");
+    let sum = |f: fn(&UsageRollup) -> u64| rows.iter().map(f).sum::<u64>();
+    assert_eq!(sum(|r| r.requests), 2, "{rows:?}");
+    assert_eq!(sum(|r| r.input_tokens), 100, "{rows:?}");
+    assert_eq!(sum(|r| r.output_tokens), 0, "{rows:?}");
+    let paid: f64 = rows.iter().map(|r| r.actual_api_usd).sum();
+    assert!((paid - 0.2).abs() < 1e-9, "{rows:?}");
 }
