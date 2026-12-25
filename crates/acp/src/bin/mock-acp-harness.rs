@@ -74,7 +74,9 @@
 //!
 //! `$HOME/mock-usage` (any JSON) is the `usage` of the result of every turn
 //! that ends by itself (none without it), and `$HOME/mock-stop-reason` its
-//! `stopReason` in place of `end_turn`.
+//! `stopReason` in place of `end_turn`. `$HOME/mock-usage-update` (a JSON
+//! object, e.g. `{"used": 9, "size": 100}`) is sent as a `usage_update` at the
+//! start of every turn.
 //!
 //! The outcome of every permission request is also appended to
 //! `$HOME/mock-permission-outcomes` (`turn-cancelled` when `session/cancel`
@@ -837,6 +839,15 @@ fn main() {
                 let mut mode = mode();
                 if text.contains("__permission__") && !mode.starts_with("quota") {
                     mode = "permission_marker".into();
+                }
+                if let Some(mut update) = home_text("mock-usage-update")
+                    .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+                {
+                    update["sessionUpdate"] = json!("usage_update");
+                    send(
+                        &mut out,
+                        json!({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": update}}),
+                    );
                 }
                 match mode.as_str() {
                     "hang" => {

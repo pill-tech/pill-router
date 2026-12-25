@@ -236,25 +236,88 @@ async fn codex_thought_tokens_are_reasoning_inside_the_output() {
     assert_counted("cx-1", GPT, reported, [11, 220, 150, 3300, 0]).await;
 }
 
-/// What Antigravity and Muse count is not known: they may count the cache
-/// inside the input and reasoning beside the output, as here. Read the way
-/// Claude Code counts, 8000 cached tokens would be told and priced twice.
+/// The `usage` of a real Antigravity turn (the second of its session).
+fn antigravity_usage() -> Value {
+    json!({"inputTokens": 2241, "outputTokens": 120, "cachedReadTokens": 10414,
+        "cachedWriteTokens": 0, "thoughtTokens": 116, "totalTokens": 12775})
+}
+
+/// [`antigravity_usage`] as [`counts`] gives it.
+const ANTIGRAVITY_COUNTS: [u64; 5] = [2241, 120, 116, 10414, 0];
+
+#[tokio::test]
+async fn an_antigravity_reply_is_counted_as_its_harness_reports() {
+    assert_counted("ag-1", GEMINI, antigravity_usage(), ANTIGRAVITY_COUNTS).await;
+}
+
+/// A `usage_update` says how full the context is. It is no count of the
+/// turn, neither in place of the result's `usage` nor on top of it.
+#[tokio::test]
+async fn a_usage_update_changes_no_count() {
+    for (reported, want, total) in [
+        (Value::Null, [0; 5], 0),
+        (antigravity_usage(), ANTIGRAVITY_COUNTS, 12775),
+    ] {
+        for stream in [false, true] {
+            let what = format!("{reported}, stream: {stream}");
+            let h = usage_harness(&["cc-1"]).await;
+            write(
+                &h,
+                "ag-1",
+                "mock-usage-update",
+                r#"{"used": 777777, "size": 1048576}"#,
+            );
+            write(&h, "ag-1", "mock-usage", &reported.to_string());
+            let r = ask(&h, CHAT, GEMINI, stream).await;
+            assert_eq!(r.status, StatusCode::OK, "{what}: {}", r.text);
+            assert!(r.text.contains("echo: "), "{what}: {}", r.text);
+            assert!(!r.text.contains("777777"), "{what}: {}", r.text);
+            assert_eq!(usage(&r)["total_tokens"], total, "{what}");
+            let rows = ledger(&h);
+            assert_eq!(rows.len(), 1, "{what}: {rows:?}");
+            assert_eq!(counts(&rows[0]), want, "{what}");
+        }
+    }
+}
+
+/// An Antigravity reply cut at its token limit before any text is delivered
+/// as cut short, like every other target's, and not taken for an empty one.
+#[tokio::test]
+async fn an_antigravity_reply_cut_before_any_text_is_delivered_as_cut_short() {
+    let h = usage_harness(&["cc-1"]).await;
+    write(&h, "ag-1", "mock-mode", "silent");
+    write(&h, "ag-1", "mock-stop-reason", "max_tokens");
+    write(&h, "ag-1", "mock-usage", &antigravity_usage().to_string());
+    let r = ask(&h, CHAT, GEMINI, false).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["choices"][0]["finish_reason"], "length");
+    assert_eq!(prompts(&h, "ag-1"), 1);
+    let rows = ledger(&h);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(
+        (rows[0].target.as_str(), rows[0].requests),
+        ("acct:ag-1", 1)
+    );
+    assert_eq!(counts(&rows[0]), ANTIGRAVITY_COUNTS);
+}
+
+/// What Muse counts is not known: it may count the cache inside the input
+/// and reasoning beside the output, as here. Read the way the others count,
+/// 8000 cached tokens would be told and priced twice.
 #[tokio::test]
 async fn counts_of_a_harness_whose_meaning_is_unknown_are_not_used() {
     let reported = json!({"inputTokens": 10000, "outputTokens": 200, "cachedReadTokens": 8000,
         "thoughtTokens": 1500, "totalTokens": 11700});
-    for (account, model) in [("ag-1", GEMINI), ("mu-1", MUSE)] {
-        assert_counted(account, model, reported.clone(), [0; 5]).await;
+    assert_counted("mu-1", MUSE, reported.clone(), [0; 5]).await;
 
-        // Nor do they tell a reply cut at its token limit from an empty one.
-        let h = usage_harness(&["cc-1"]).await;
-        write(&h, account, "mock-mode", "silent");
-        write(&h, account, "mock-stop-reason", "max_tokens");
-        write(&h, account, "mock-usage", &reported.to_string());
-        let r = ask(&h, CHAT, model, false).await;
-        assert_eq!(r.status, StatusCode::BAD_GATEWAY, "{model}: {}", r.text);
-        assert!(ledger(&h).is_empty(), "{model}: {:?}", ledger(&h));
-    }
+    // Nor do they tell a reply cut at its token limit from an empty one.
+    let h = usage_harness(&["cc-1"]).await;
+    write(&h, "mu-1", "mock-mode", "silent");
+    write(&h, "mu-1", "mock-stop-reason", "max_tokens");
+    write(&h, "mu-1", "mock-usage", &reported.to_string());
+    let r = ask(&h, CHAT, MUSE, false).await;
+    assert_eq!(r.status, StatusCode::BAD_GATEWAY, "{}", r.text);
+    assert!(ledger(&h).is_empty(), "{:?}", ledger(&h));
 }
 
 /// Nothing is made up, and nothing a harness reports breaks a reply.
@@ -431,13 +494,24 @@ async fn an_image_request_records_the_tokens_of_its_turn() {
     }
 }
 
+/// The harness builds the result of an image turn as it does any other's.
+#[tokio::test]
+async fn an_antigravity_image_request_records_the_tokens_of_its_turn() {
+    let h = image_harness("antigravity", &["ag-1"]).await;
+    write(&h, "ag-1", "mock-mode", "tool_image");
+    write(&h, "ag-1", "mock-usage", &antigravity_usage().to_string());
+    let r = draw(&h).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_image_row(&h, "acct:ag-1", ANTIGRAVITY_COUNTS, 1, "antigravity");
+}
+
 /// Nothing is made up: a harness that reports nothing, or whose counts have
 /// no known meaning, records 0 tokens and the same price.
 #[tokio::test]
 async fn an_image_request_without_usable_counts_records_none() {
     for (provider, account, reported) in [
         ("codex", "cx-1", None),
-        ("antigravity", "ag-1", Some(r#"{"outputTokens": 200}"#)),
+        ("antigravity", "ag-1", None),
         ("muse", "mu-1", Some(r#"{"outputTokens": 200}"#)),
     ] {
         let h = image_harness(provider, &[account]).await;
