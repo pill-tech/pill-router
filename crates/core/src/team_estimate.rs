@@ -501,12 +501,12 @@ pub fn estimate_pools(
                         actual_api_usd: 0.0,
                         bucket_delta_pct: 0.0,
                     });
-                row.requests += tokens.requests;
-                row.input_tokens += tokens.input;
-                row.output_tokens += tokens.output;
-                row.reasoning_tokens += tokens.reasoning;
-                row.cache_read_tokens += tokens.cache_read;
-                row.cache_write_tokens += tokens.cache_write;
+                row.requests = row.requests.saturating_add(tokens.requests);
+                row.input_tokens = row.input_tokens.saturating_add(tokens.input);
+                row.output_tokens = row.output_tokens.saturating_add(tokens.output);
+                row.reasoning_tokens = row.reasoning_tokens.saturating_add(tokens.reasoning);
+                row.cache_read_tokens = row.cache_read_tokens.saturating_add(tokens.cache_read);
+                row.cache_write_tokens = row.cache_write_tokens.saturating_add(tokens.cache_write);
                 let cost = token_cost_usd(
                     &pricing(m),
                     tokens.input,
@@ -1526,6 +1526,47 @@ mod tests {
         assert_eq!(r.input_tokens, 2_000_000);
         assert_eq!(r.requests, 2);
         assert!((r.api_equiv_usd - 2.0).abs() < 1e-9);
+    }
+
+    /// Reports go up to `i64::MAX` a field: three in one hour pass `u64::MAX`.
+    #[test]
+    fn absurd_grant_reports_saturate() {
+        const HUGE: u64 = 9_000_000_000_000_000_000;
+        let at = now() - h(2) + Duration::minutes(10);
+        let ledger: Vec<LedgerRow> = (0..3)
+            .map(|n| {
+                let mut r = grant("a", at + Duration::minutes(n), "gemini-3-flash", HUGE);
+                r.entry.usage = Some(ReportedUsage {
+                    input: Some(HUGE),
+                    output: Some(HUGE),
+                    cache_read: Some(HUGE),
+                    cache_write: Some(HUGE),
+                    reasoning: Some(HUGE),
+                    requests: Some(HUGE),
+                });
+                r
+            })
+            .collect();
+        let e = run(
+            &config(),
+            &[seat("a", Some("example.com"))],
+            &ledger,
+            &[],
+            &[],
+        );
+        assert_eq!(e.grant_rollups.len(), 1);
+        let r = &e.grant_rollups[0];
+        assert_eq!(r.requests, u64::MAX);
+        assert_eq!(r.input_tokens, u64::MAX);
+        assert_eq!(r.output_tokens, u64::MAX);
+        assert_eq!(r.reasoning_tokens, u64::MAX);
+        assert_eq!(r.cache_read_tokens, u64::MAX);
+        assert_eq!(r.cache_write_tokens, u64::MAX);
+        assert!(r.api_equiv_usd.is_finite());
+        let week = e.pools[0].week.as_ref().unwrap();
+        assert_eq!(week.used_tokens, u64::MAX);
+        assert_eq!(week.remaining_pct, 0.0);
+        assert!(e.seats.contains_key("a"));
     }
 
     #[test]

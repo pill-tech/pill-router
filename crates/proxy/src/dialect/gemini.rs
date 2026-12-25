@@ -226,7 +226,7 @@ fn usage_from(u: &Value) -> Usage {
     let thoughts = g("thoughtsTokenCount");
     Usage {
         input_tokens: g("promptTokenCount").saturating_sub(cached),
-        output_tokens: g("candidatesTokenCount") + thoughts,
+        output_tokens: g("candidatesTokenCount").saturating_add(thoughts),
         reasoning_tokens: thoughts,
         cache_read_tokens: cached,
         cache_write_tokens: 0,
@@ -421,6 +421,16 @@ mod tests {
         assert_eq!(encode_model_segment("a%2Fb\\c d"), "a%252Fb%5Cc%20d");
         assert_eq!(encode_model_segment("m:v@1+x~y_z"), "m:v@1+x~y_z");
         assert_eq!(encode_model_segment("caf\u{e9}"), "caf%C3%A9");
+    }
+
+    #[test]
+    fn absurd_token_counts_saturate() {
+        let u = usage_from(&json!({
+            "candidatesTokenCount": u64::MAX,
+            "thoughtsTokenCount": 8,
+        }));
+        assert_eq!(u.output_tokens, u64::MAX);
+        assert_eq!(u.reasoning_tokens, 8);
     }
 
     #[test]

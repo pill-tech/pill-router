@@ -949,11 +949,14 @@ fn finish_reason(stop: Option<&str>, saw_tool: bool) -> &'static str {
 }
 
 fn usage_json(u: &Usage) -> Value {
-    let prompt = u.input_tokens + u.cache_read_tokens + u.cache_write_tokens;
+    let prompt = u
+        .input_tokens
+        .saturating_add(u.cache_read_tokens)
+        .saturating_add(u.cache_write_tokens);
     json!({
         "prompt_tokens": prompt,
         "completion_tokens": u.output_tokens,
-        "total_tokens": prompt + u.output_tokens,
+        "total_tokens": prompt.saturating_add(u.output_tokens),
         "prompt_tokens_details": {"cached_tokens": u.cache_read_tokens},
         "completion_tokens_details": {"reasoning_tokens": u.reasoning_tokens}
     })
@@ -1150,6 +1153,30 @@ pub fn assemble(a: &Assembled, model: &str) -> Value {
 #[cfg(test)]
 mod done_tests {
     use super::*;
+
+    #[test]
+    fn absurd_token_counts_saturate() {
+        let near = u64::MAX - 1;
+        // The input sum overflows on its own.
+        let v = usage_json(&Usage {
+            input_tokens: near,
+            output_tokens: near,
+            cache_read_tokens: near,
+            cache_write_tokens: near,
+            ..Default::default()
+        });
+        assert_eq!(v["prompt_tokens"], u64::MAX);
+        assert_eq!(v["completion_tokens"], near);
+        assert_eq!(v["total_tokens"], u64::MAX);
+        // Only the total does.
+        let v = usage_json(&Usage {
+            input_tokens: near,
+            output_tokens: near,
+            ..Default::default()
+        });
+        assert_eq!(v["prompt_tokens"], near);
+        assert_eq!(v["total_tokens"], u64::MAX);
+    }
 
     fn data(d: &str) -> SseFrame {
         SseFrame {

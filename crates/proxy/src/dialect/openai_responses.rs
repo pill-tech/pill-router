@@ -1074,13 +1074,16 @@ impl ResponsesCollector {
 }
 
 fn usage_json(u: &Usage) -> Value {
-    let input = u.input_tokens + u.cache_read_tokens + u.cache_write_tokens;
+    let input = u
+        .input_tokens
+        .saturating_add(u.cache_read_tokens)
+        .saturating_add(u.cache_write_tokens);
     json!({
         "input_tokens": input,
         "input_tokens_details": {"cached_tokens": u.cache_read_tokens},
         "output_tokens": u.output_tokens,
         "output_tokens_details": {"reasoning_tokens": u.reasoning_tokens},
-        "total_tokens": input + u.output_tokens
+        "total_tokens": input.saturating_add(u.output_tokens)
     })
 }
 
@@ -2291,6 +2294,30 @@ mod raw_and_refusal_tests {
 mod incomplete_tests {
     use super::*;
     use crate::sse::SseParser;
+
+    #[test]
+    fn absurd_token_counts_saturate() {
+        let near = u64::MAX - 1;
+        // The input sum overflows on its own.
+        let v = usage_json(&Usage {
+            input_tokens: near,
+            output_tokens: near,
+            cache_read_tokens: near,
+            cache_write_tokens: near,
+            ..Default::default()
+        });
+        assert_eq!(v["input_tokens"], u64::MAX);
+        assert_eq!(v["output_tokens"], near);
+        assert_eq!(v["total_tokens"], u64::MAX);
+        // Only the total does.
+        let v = usage_json(&Usage {
+            input_tokens: near,
+            output_tokens: near,
+            ..Default::default()
+        });
+        assert_eq!(v["input_tokens"], near);
+        assert_eq!(v["total_tokens"], u64::MAX);
+    }
 
     #[test]
     fn assemble_marks_max_tokens_incomplete_with_reason() {
