@@ -503,53 +503,53 @@ impl PoolHold {
     }
 }
 
+/// The enabled accounts of `input` that pool `key` draws on and whose last
+/// reset awaits its re-check ([`PlannerInput::awaiting_recheck`]): the pool
+/// waits for every one of them. Which pools an account serves is as in
+/// `world` (any of them: a full reset also clears its scoped weeks); one it
+/// does not have counts for every pool of its provider. A disabled account
+/// serves nothing, so its reset cannot have refilled the pool, and nobody
+/// polls it: it holds none while it is disabled. An account out for any other
+/// reason is still read.
+fn holding<'a>(
+    input: &'a PlannerInput,
+    world: &'a World,
+    key: &'a StreamKey,
+) -> impl Iterator<Item = (&'a str, RecheckHold)> {
+    let serves = |id: &str| {
+        let known = world.accounts.iter().find(|a| a.id == id);
+        known.is_none_or(|a| a.lane_for(&key.scope).is_some())
+    };
+    input
+        .accounts
+        .iter()
+        .filter(|a| a.enabled && a.provider == key.provider)
+        .filter_map(|a| Some((a.id.as_str(), *input.awaiting_recheck.get(&a.id)?)))
+        .filter(move |(id, _)| serves(id))
+}
+
 /// What holds pool `key` back right now, if anything: its provider's
-/// redeem endpoint cooling down, or an account it draws on awaiting its
-/// re-check after a reset (any pool that account serves: a full reset
-/// also clears its scoped weeks). A disabled account serves nothing, so its
-/// reset cannot have refilled the pool, and nobody polls it: it holds none
-/// while it is disabled. An account out for any other reason is still read.
+/// redeem endpoint cooling down, or an account it waits for ([`holding`]).
 fn pool_hold(input: &PlannerInput, world: &World, key: &StreamKey) -> Option<PoolHold> {
     if let Some(until) = input.redeem_cooldowns.get(&key.provider) {
         return Some(PoolHold::Cooling(*until));
     }
-    // The pool waits for every such account: name the one it waits on
-    // longest.
-    let disabled = |id: &str| input.accounts.iter().any(|a| a.id == id && !a.enabled);
-    world
-        .accounts
-        .iter()
-        .filter(|a| a.provider == key.provider && a.lane_for(&key.scope).is_some())
-        .filter(|a| !disabled(&a.id))
-        .filter_map(|a| input.awaiting_recheck.get(&a.id).map(|h| (a, *h)))
-        .max_by(|(a, x), (b, y)| x.until.cmp(&y.until).then_with(|| b.id.cmp(&a.id)))
-        .map(|(a, h)| PoolHold::Recheck(a.id.clone(), h))
+    // Name the account the pool waits for longest.
+    holding(input, world, key)
+        .max_by(|(a, x), (b, y)| x.until.cmp(&y.until).then_with(|| b.cmp(a)))
+        .map(|(a, h)| PoolHold::Recheck(a.to_string(), h))
 }
 
-/// Whether the pool of `due`, a pick of `run`, has to wait after all, by the
-/// accounts and [`PlannerInput::awaiting_recheck`] of `live`: read again while
-/// the pass runs, since an account may have been enabled meanwhile. The same
-/// rule as [`pool_hold`], but for the accounts in `own`: those the pass itself
-/// reset, which the plan counted on. One the plan did not know counts for
-/// every pool of its provider.
-pub(crate) fn held_since(
-    run: &PlanRun,
-    due: &DuePick,
-    live: &PlannerInput,
-    own: &BTreeSet<String>,
-) -> bool {
+/// Whether the pool of `due`, a pick of `run`, has to wait after all
+/// ([`holding`]) by `live`: the input read again while the pass runs, since
+/// an account may have been enabled, added or reset meanwhile. The resets the
+/// pass itself sent are not in it: the plan counted on them.
+pub(crate) fn held_since(run: &PlanRun, due: &DuePick, live: &PlannerInput) -> bool {
     let pools = || run.redemptions.iter().map(|r| &r.pool);
     let Some(key) = pools().find(|k| pool_id(k) == due.pool) else {
         return true;
     };
-    let serves = |id: &str| {
-        let known = run.world.accounts.iter().find(|a| a.id == id);
-        known.is_none_or(|a| a.lane_for(&key.scope).is_some())
-    };
-    live.accounts
-        .iter()
-        .filter(|a| a.enabled && a.provider == key.provider && !own.contains(&a.id))
-        .any(|a| live.awaiting_recheck.contains_key(&a.id) && serves(&a.id))
+    holding(live, &run.world, key).next().is_some()
 }
 
 /// A pool's stable id: `claude_code`, `claude_code:fable`.

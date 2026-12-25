@@ -47,8 +47,9 @@ pub const UNCLEAR_HOLD_MAX_SECS: i64 = 15 * 60;
 
 /// After an unclear answer, a reading that still shows a full window counts
 /// only when it was asked for this many seconds after the attempt ended: the
-/// provider may report the old numbers for a moment. Then it settles that
-/// the reset did not go through.
+/// provider may report the old numbers for a moment. Then it ends the wait:
+/// either the reset did not go through, or it does not clear that window (a
+/// spend cap, a model's own week).
 pub const FULL_READING_WAIT_SECS: i64 = 45;
 
 /// A lock longer than this counts as a weekly block (J4): a 5h window

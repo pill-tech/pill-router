@@ -354,6 +354,9 @@ impl ControlPlane {
 #[async_trait]
 impl PlannerInputSource for ControlPlane {
     async fn planner_input(&self, now: DateTime<Utc>) -> CoreResult<PlannerInput> {
+        // After a hot swap the settings are the new process's: a pass still
+        // running here sends nothing when it cannot know them.
+        self.config.follow_after_handover()?;
         let mut input = self
             .planner_input(None)
             .map_err(|e| pill_router_core::CoreError::Invalid(e.to_string()))?;

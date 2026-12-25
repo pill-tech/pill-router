@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Duration, DurationRound, Utc};
 use parking_lot::Mutex;
 use std::sync::Arc;
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 
 use pill_router_core::config::AccountConfig;
 use pill_router_core::grants::{
@@ -1044,6 +1044,7 @@ async fn a_reset_cut_off_by_a_restart_is_checked_before_it_is_sent_again() {
             input: Mutex::new(all_blocked()),
             starts: Mutex::new(Vec::new()),
             fails: Mutex::new(false),
+            before_read: Mutex::new(None),
         });
         let mock = redeemer();
         let check = Arc::new(GrantCheck {
@@ -2352,8 +2353,7 @@ async fn a_change_during_a_pass_adds_no_reset_to_it() {
 /// was answered.
 #[tokio::test]
 async fn a_pass_is_not_held_up_by_its_own_resets() {
-    let mut i = claude_and_fable_out();
-    i.grants[0].clears = vec![GrantClears::FiveHour, GrantClears::SevenDay];
+    let i = fable_left_out();
     for unclear in [false, true] {
         let (sched, mock, source) = scheduler(i.clone());
         if unclear {
@@ -2364,6 +2364,339 @@ async fn a_pass_is_not_held_up_by_its_own_resets() {
         assert_eq!(run.plan.due_now_grant_ids(), both);
         assert_eq!(mock.calls(), both, "unclear: {unclear}");
     }
+}
+
+/// Between the pass's own read and its first reset: the same rule.
+#[tokio::test]
+async fn a_change_while_a_pass_plans_stops_its_first_reset() {
+    let (sched, mock, source) = scheduler(two_pools_out());
+    source.before_read(2, |i| i.policy.auto_consume_enabled = false);
+    let run = sched.run_once(now()).await.unwrap();
+    assert_eq!(run.plan.due_now.len(), 2, "{:?}", run.plan.due_now);
+    assert!(run.redemptions.is_empty(), "{:?}", run.redemptions);
+    assert_eq!(mock.calls(), [""; 0]);
+    let db = sched.executor().db();
+    assert_eq!(db.list_redemptions(10).unwrap(), []);
+}
+
+/// Another process on the same ledger resets `account` with a grant this one
+/// never tries.
+fn reset_elsewhere(db: &Database, account: &str) {
+    let (id, grant) = (format!("rdm_{account}:x_1"), format!("{account}:x"));
+    db.insert_redemption(&id, &grant, account, "manual")
+        .unwrap();
+    let done = storage::RedemptionStatus::Redeemed;
+    assert!(db.update_redemption(&id, done, "reset").unwrap());
+}
+
+/// The input can be read, but the ledger cannot: nobody knows who is held.
+#[tokio::test]
+async fn a_pass_that_cannot_read_the_ledger_again_sends_nothing_more() {
+    let (sched, mock, source) = scheduler(two_pools_out());
+    let db = sched.executor().db().clone();
+    // One row of some other grant that cannot be read. A try of `cx` could
+    // still be claimed and sent.
+    let spoil = |_: &mut PlannerInput| {
+        reset_elsewhere(&db, "z");
+        let sql = "UPDATE redemptions SET detail=X'00' WHERE account_id='z'";
+        assert_eq!(db.with(|c| c.execute(sql, [])).unwrap(), 1);
+        assert!(ledger_holds(&db).is_err());
+        assert!(db.get_redemption("rdm_cx:full_1").unwrap().is_none());
+    };
+    let run = pass_with(&sched, &mock, &source, spoil).await;
+    assert_eq!(run.plan.due_now.len(), 2, "{:?}", run.plan.due_now);
+    assert_eq!(run.redemptions.len(), 1);
+    assert_eq!(mock.calls(), [gid("a")]);
+}
+
+/// Only the ledger tells of it: nothing in the input changed.
+#[tokio::test]
+async fn a_reset_elsewhere_during_a_pass_holds_the_pools_it_serves() {
+    for (provider, holds) in [(CX, true), (CC, false)] {
+        let mut i = two_pools_out();
+        add_disabled(&mut i, provider);
+        i.accounts.last_mut().unwrap().enabled = true;
+        let (sched, mock, source) = scheduler(i);
+        let db = sched.executor().db().clone();
+        let run = pass_with(&sched, &mock, &source, |_| reset_elsewhere(&db, "off")).await;
+        assert_eq!(run.plan.due_now.len(), 2, "{:?}", run.plan.due_now);
+        assert_eq!(mock.calls().len(), if holds { 1 } else { 2 }, "{provider}");
+    }
+}
+
+/// The plan does not know which pools it serves: it may be any of its
+/// provider's.
+#[tokio::test]
+async fn an_account_added_during_a_pass_holds_the_pools_of_its_provider() {
+    for (provider, holds) in [(CX, true), (CC, false)] {
+        let (sched, mock, source) = scheduler(two_pools_out());
+        let db = sched.executor().db().clone();
+        let add = |i: &mut PlannerInput| {
+            let mut new = account("new", "pro");
+            new.provider = provider;
+            i.accounts.push(new);
+            reset_elsewhere(&db, "new");
+        };
+        let run = pass_with(&sched, &mock, &source, add).await;
+        assert_eq!(run.plan.due_now.len(), 2, "{:?}", run.plan.due_now);
+        assert_eq!(mock.calls().len(), if holds { 1 } else { 2 }, "{provider}");
+    }
+}
+
+/// `a`'s own reset leaves Fable out and does not hold it back. Another one on
+/// `a` that the plan does not know may have refilled it, whether it ended
+/// before the pass's own or after.
+#[tokio::test]
+async fn a_reset_elsewhere_on_an_account_the_pass_reset_holds_its_pools() {
+    for before_its_own in [true, false] {
+        let (sched, mock, source) = scheduler(fable_left_out());
+        let db = sched.executor().db().clone();
+        let run = if before_its_own {
+            pass_with(&sched, &mock, &source, |_| reset_elsewhere(&db, "a")).await
+        } else {
+            source.before_read(3, move |_| reset_elsewhere(&db, "a"));
+            sched.run_once(now()).await.unwrap()
+        };
+        assert_eq!(run.plan.due_now_grant_ids(), [gid("a"), fable_gid("c")]);
+        assert_eq!(mock.calls(), [gid("a")], "before: {before_its_own}");
+    }
+}
+
+/// [`claude_and_fable_out`], but `a`'s reset does not clear its Fable week.
+fn fable_left_out() -> PlannerInput {
+    let mut i = claude_and_fable_out();
+    i.grants[0].clears = vec![GrantClears::FiveHour, GrantClears::SevenDay];
+    i
+}
+
+/// The row is gone by the time the answer comes, so nobody recorded how the
+/// reset ended. It holds like any other.
+#[tokio::test]
+async fn a_reset_that_ends_in_an_error_holds_the_later_picks() {
+    let (sched, mock, source) = scheduler(fable_left_out());
+    let db = sched.executor().db().clone();
+    let lose = |_: &mut PlannerInput| {
+        let n = db.with(|c| c.execute("DELETE FROM redemptions", []));
+        assert_eq!(n.unwrap(), 1);
+    };
+    let run = pass_with(&sched, &mock, &source, lose).await;
+    assert_eq!(run.plan.due_now.len(), 2, "{:?}", run.plan.due_now);
+    assert!(run.redemptions.is_empty(), "{:?}", run.redemptions);
+    assert_eq!(mock.calls(), [gid("a")]);
+}
+
+/// `a`'s full reset gives its week back, then its Fable reset the Fable week:
+/// worth nothing while the week is still spent. So the second goes only after
+/// a first one that went through.
+#[tokio::test]
+async fn a_later_reset_on_an_account_goes_only_if_the_one_before_it_went_through() {
+    let mut i = fable_left_out();
+    i.grants[1] = fable_reset("a");
+    let both = [gid("a"), fable_gid("a")];
+    type List = fn(&Redeemer) -> &Mutex<Vec<String>>;
+    let cases: [(&str, Option<List>); 6] = [
+        ("confirmed", None),
+        ("unclear", Some(|m| &m.unclear)),
+        ("turned down", Some(|m| &m.reject)),
+        ("turned away", Some(|m| &m.refuse)),
+        ("not sent", Some(|m| &m.unsent)),
+        ("sign-in needed", Some(|m| &m.signed_out)),
+    ];
+    for (what, list) in cases {
+        let (sched, mock, _) = scheduler(i.clone());
+        if let Some(list) = list {
+            list(&mock).lock().push(gid("a"));
+        }
+        let run = sched.run_once(now()).await.unwrap();
+        assert_eq!(run.plan.due_now_grant_ids(), both, "{what}");
+        let sent = if list.is_some() { 1 } else { 2 };
+        assert_eq!(mock.calls(), both[..sent], "{what}");
+        assert_eq!(run.redemptions.len(), sent, "{what}");
+    }
+    // Nor after one that was not even tried any more.
+    let (sched, mock, source) = scheduler(i);
+    source.before_read(2, |i| {
+        i.policy.per_grant.insert(gid("a"), ConsumeMode::Hold);
+    });
+    let run = sched.run_once(now()).await.unwrap();
+    assert_eq!(run.plan.due_now_grant_ids(), both);
+    assert_eq!(mock.calls(), [""; 0]);
+}
+
+// ---------------------------------------------------------------- a change while the provider is asked
+
+type Answer = pill_router_core::CoreResult<Option<BankedGrant>>;
+
+/// Asked what a grant looks like now, it waits for the test to say.
+struct HeldCheck(mpsc::UnboundedSender<oneshot::Sender<Answer>>);
+
+#[async_trait]
+impl GrantStateProbe for HeldCheck {
+    async fn current_grant(&self, _: &AccountConfig, _: &str) -> Answer {
+        let (answer, answered) = oneshot::channel();
+        self.0.send(answer).ok().unwrap();
+        answered.await.unwrap()
+    }
+}
+
+/// `a`'s reset got no clear answer 40 minutes ago: it is picked again, and the
+/// provider is asked about it before it is sent again.
+struct TriedBefore {
+    sched: AutoConsumeScheduler,
+    mock: Arc<Redeemer>,
+    source: Arc<Source>,
+    db: Database,
+    asked: mpsc::UnboundedReceiver<oneshot::Sender<Answer>>,
+    id: String,
+}
+
+fn tried_before(i: PlannerInput) -> TriedBefore {
+    let db = Database::open_in_memory().unwrap();
+    let id = format!("rdm_{}_1", gid("a"));
+    db.insert_redemption(&id, &gid("a"), "a", "auto").unwrap();
+    assert!(db.update_redemption(&id, UNCLEAR, "timed out").unwrap());
+    age_row(&db, Duration::minutes(jit::REFUSED_COOLDOWN_MINUTES + 10));
+    let (asks, asked) = mpsc::unbounded_channel();
+    let exec = RedemptionExecutor::new(db.clone()).with_probe(Arc::new(HeldCheck(asks)));
+    let (sched, mock, source) = scheduler_with(i, exec);
+    TriedBefore {
+        sched,
+        mock,
+        source,
+        db,
+        asked,
+        id,
+    }
+}
+
+impl TriedBefore {
+    fn row(&self) -> storage::RedemptionRecord {
+        self.db.get_redemption(&self.id).unwrap().unwrap()
+    }
+
+    /// Runs a pass, makes `change` while the provider is asked, and has it
+    /// answer `answer`.
+    async fn pass(
+        &mut self,
+        t: DateTime<Utc>,
+        change: impl FnOnce(&mut PlannerInput),
+        answer: Answer,
+    ) -> SchedulerRun {
+        let (asked, source) = (&mut self.asked, &self.source);
+        let meanwhile = async {
+            let limit = std::time::Duration::from_secs(20);
+            let asks = tokio::time::timeout(limit, asked.recv()).await;
+            let asks = asks.expect("nobody asked within 20 s").unwrap();
+            change(&mut source.input.lock());
+            asks.send(answer).unwrap();
+        };
+        let (run, ()) = tokio::join!(self.sched.run_once(t), meanwhile);
+        run.unwrap()
+    }
+}
+
+fn unreadable() -> pill_router_core::CoreError {
+    pill_router_core::CoreError::Invalid("unreadable".into())
+}
+
+/// The question takes up to 25 s. What is paused, held or turned off by its
+/// end is not sent, and the row is as if nothing had been tried: the next
+/// pass that may sends the same request.
+#[tokio::test]
+async fn a_change_while_the_provider_is_asked_withdraws_the_reset() {
+    let cases: [(&str, Change); 3] = [
+        ("resets paused", |i| i.policy.auto_consume_enabled = false),
+        ("grant held", |i| {
+            i.policy.per_grant.insert(gid("a"), ConsumeMode::Hold);
+        }),
+        ("account disabled", |i| i.accounts[0].enabled = false),
+    ];
+    for (what, change) in cases {
+        for fails in [false, true] {
+            let what = format!("{what}, the question fails: {fails}");
+            let answer = || match fails {
+                true => Err(unreadable()),
+                false => Ok(Some(full_reset("a"))),
+            };
+            let mut t = tried_before(all_blocked());
+            let before = t.row();
+            let run = t.pass(now(), change, answer()).await;
+            assert_eq!(run.plan.due_now_grant_ids(), [gid("a")], "{what}");
+            assert_eq!(t.mock.calls(), [""; 0], "{what}");
+            assert!(run.redemptions.is_empty(), "{what}");
+            assert_eq!(t.db.list_redemptions(10).unwrap(), [before], "{what}");
+            assert_eq!(t.db.count_activity_events().unwrap(), 0, "{what}");
+
+            *t.source.input.lock() = all_blocked();
+            let next = now() + Duration::seconds(5);
+            let run = t.pass(next, |_| {}, answer()).await;
+            assert_eq!(t.mock.calls(), [gid("a")], "{what}");
+            assert_eq!(run.redemptions, [t.row()], "{what}");
+            let done = storage::RedemptionStatus::Redeemed;
+            assert_eq!(t.row().status, done, "{what}");
+            assert_eq!(t.db.list_redemptions(10).unwrap().len(), 1, "{what}");
+        }
+    }
+}
+
+/// The same when the look itself fails, on either side.
+#[tokio::test]
+async fn a_reset_that_cannot_be_checked_after_the_question_is_not_sent() {
+    for ledger in [false, true] {
+        let mut t = tried_before(all_blocked());
+        let before = t.row();
+        let (db, source) = (t.db.clone(), t.source.clone());
+        let spoil = move |_: &mut PlannerInput| {
+            if ledger {
+                reset_elsewhere(&db, "z");
+                let sql = "UPDATE redemptions SET detail=X'00' WHERE account_id='z'";
+                assert_eq!(db.with(|c| c.execute(sql, [])).unwrap(), 1);
+            } else {
+                *source.fails.lock() = true;
+            }
+        };
+        let run = t.pass(now(), spoil, Ok(Some(full_reset("a")))).await;
+        assert_eq!(t.mock.calls(), [""; 0], "ledger: {ledger}");
+        assert!(run.redemptions.is_empty(), "ledger: {ledger}");
+        assert_eq!(t.row(), before, "ledger: {ledger}");
+    }
+}
+
+/// Paused or not, an answer that proves the reset was used settles it.
+#[tokio::test]
+async fn a_reset_found_used_is_settled_while_resets_are_paused() {
+    let mut t = tried_before(all_blocked());
+    let pause = |i: &mut PlannerInput| i.policy.auto_consume_enabled = false;
+    let run = t.pass(now(), pause, Ok(None)).await;
+    assert_eq!(t.mock.calls(), [""; 0]);
+    assert_eq!(t.row().status, storage::RedemptionStatus::Redeemed);
+    assert_eq!(run.redemptions, [t.row()]);
+    assert_eq!(t.db.count_activity_events().unwrap(), 1);
+}
+
+/// While `a`'s reset waits for the answer, another process resets `a` with
+/// another grant: the numbers this one planned on are old.
+#[tokio::test]
+async fn a_reset_elsewhere_while_the_provider_is_asked_withdraws_this_one() {
+    let mut t = tried_before(all_blocked());
+    let before = t.row();
+    let db = t.db.clone();
+    let elsewhere = move |_: &mut PlannerInput| reset_elsewhere(&db, "a");
+    let run = t.pass(now(), elsewhere, Ok(Some(full_reset("a")))).await;
+    assert_eq!(t.mock.calls(), [""; 0]);
+    assert!(run.redemptions.is_empty(), "{:?}", run.redemptions);
+    assert_eq!(t.row(), before);
+}
+
+/// The pass sent nothing on `a`: its reset turned out used before. That one
+/// holds the pools `a` serves, as the plan did not know it.
+#[tokio::test]
+async fn a_reset_found_used_holds_the_later_picks() {
+    let mut t = tried_before(fable_left_out());
+    let run = t.pass(now(), |_| {}, Ok(None)).await;
+    assert_eq!(run.plan.due_now_grant_ids(), [gid("a"), fable_gid("c")]);
+    assert_eq!(t.mock.calls(), [""; 0]);
+    assert_eq!(run.redemptions, [t.row()]);
 }
 
 // ---------------------------------------------------------------- Claude holds Fable (M-f, M-e)
@@ -2519,6 +2852,17 @@ struct Source {
     starts: Mutex<Vec<tokio::time::Instant>>,
     /// Nothing can be read any more.
     fails: Mutex<bool>,
+    /// Done right before the read of this number: a pass reads once to plan
+    /// (1), then once for each reset it looks at again.
+    before_read: Mutex<Option<(usize, Meanwhile)>>,
+}
+
+type Meanwhile = Box<dyn FnOnce(&mut PlannerInput) + Send>;
+
+impl Source {
+    fn before_read(&self, n: usize, f: impl FnOnce(&mut PlannerInput) + Send + 'static) {
+        *self.before_read.lock() = Some((n, Box::new(f)));
+    }
 }
 
 #[async_trait]
@@ -2528,6 +2872,11 @@ impl PlannerInputSource for Source {
         now: DateTime<Utc>,
     ) -> pill_router_core::CoreResult<PlannerInput> {
         self.starts.lock().push(tokio::time::Instant::now());
+        let reads = self.starts.lock().len();
+        let due = self.before_read.lock().take_if(|(n, _)| *n == reads);
+        if let Some((_, f)) = due {
+            f(&mut self.input.lock());
+        }
         if *self.fails.lock() {
             return Err(pill_router_core::CoreError::Invalid("unreadable".into()));
         }
@@ -2649,15 +2998,22 @@ fn scheduler_on(
     i: PlannerInput,
     db: Database,
 ) -> (AutoConsumeScheduler, Arc<Redeemer>, Arc<Source>) {
+    scheduler_with(i, RedemptionExecutor::new(db))
+}
+
+fn scheduler_with(
+    i: PlannerInput,
+    exec: RedemptionExecutor,
+) -> (AutoConsumeScheduler, Arc<Redeemer>, Arc<Source>) {
     let source = Arc::new(Source {
         input: Mutex::new(i),
         starts: Mutex::new(Vec::new()),
         fails: Mutex::new(false),
+        before_read: Mutex::new(None),
     });
     let mock = redeemer();
     let exec = Arc::new(
-        RedemptionExecutor::new(db)
-            .with_redeemer(CC, mock.clone())
+        exec.with_redeemer(CC, mock.clone())
             .with_redeemer(CX, mock.clone()),
     );
     (
