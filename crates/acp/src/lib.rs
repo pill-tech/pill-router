@@ -53,7 +53,7 @@ pub use probe::{
     MAX_PROBE_MODEL_TRIES, ModelFilter, ProbeModels, probe_account, probe_account_filtered,
     probe_account_with,
 };
-pub use protocol::{Message, RequestId, RpcError};
+pub use protocol::{Message, RequestId, RpcError, TurnUsage};
 pub use removal::HomeWork;
 pub use router::{AcpRouter, ConnCtx, PromptEvent, PromptEvents, ScratchDir, SessionInfo};
 pub use signin::{

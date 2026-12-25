@@ -1324,7 +1324,8 @@ async fn run_prompt_bridge_streams_and_fails_over() {
         events.last().unwrap(),
         &PromptEvent::Done {
             stop_reason: "end_turn".into(),
-            account_id: "a2".into()
+            account_id: "a2".into(),
+            usage: None,
         }
     );
     // The ephemeral session is cleaned up; the hint is now bound to a2.
@@ -1390,7 +1391,8 @@ async fn run_prompt_on_account_is_pinned_and_never_fails_over() {
         events.last().unwrap(),
         &PromptEvent::Done {
             stop_reason: "end_turn".into(),
-            account_id: "a2".into()
+            account_id: "a2".into(),
+            usage: None,
         }
     );
     assert!(e.router.sessions().is_empty());
@@ -1522,6 +1524,56 @@ async fn headless_prompts_auto_cancel_permission_and_forward_the_model() {
             .unwrap()
             .is_empty()
     );
+}
+
+/// A native client's row stays an estimate from the text, whatever the
+/// harness reports. A headless turn hands the report to the proxy, which
+/// records it: no row is written here.
+#[tokio::test]
+async fn reported_usage_goes_to_the_proxy_and_never_to_a_native_row() {
+    let e = env("strict_priority");
+    let home = e.home(SubscriptionProvider::ClaudeCode, "a1");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(
+        home.join("mock-usage"),
+        r#"{"inputTokens": 50001, "outputTokens": 60002, "cachedReadTokens": 70003}"#,
+    )
+    .unwrap();
+    let ledger = || {
+        e.db.usage_since(chrono::Utc::now() - chrono::Duration::hours(1))
+            .unwrap()
+    };
+    let events = collect(
+        e.router
+            .run_prompt_on_account("a1", "claude-opus-5-5", text("hi"))
+            .await
+            .unwrap(),
+    )
+    .await;
+    match events.last().unwrap() {
+        PromptEvent::Done { usage: Some(u), .. } => assert_eq!(
+            (u.input_tokens, u.output_tokens, u.cache_read_tokens),
+            (50001, 60002, 70003)
+        ),
+        other => panic!("{other:?}"),
+    }
+    assert!(ledger().is_empty());
+
+    let mut c = Client::new(e.router.clone());
+    let (sid, _) = c.new_session().await;
+    let r = c.prompt(&sid, "hi").await.unwrap();
+    // The native client still gets the harness's result as it is.
+    assert_eq!(r["usage"]["outputTokens"], 60002);
+    let shown: usize = chunk_texts(&c.drain())
+        .iter()
+        .map(|t| t.chars().count())
+        .sum();
+    let rows = ledger();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].requests, 1);
+    assert_eq!(rows[0].input_tokens, 1);
+    assert_eq!(rows[0].output_tokens, (shown as u64).div_ceil(4));
+    assert_eq!(rows[0].cache_read_tokens, 0);
 }
 
 #[tokio::test]
@@ -4080,10 +4132,11 @@ fn sessions_new(e: &Env, provider: SubscriptionProvider, account: &str) -> Vec<V
 }
 
 /// Only a headless Claude Code session (and an account check) turns tools,
-/// attachments and the transcript off; a native `/acp` session on the same
-/// account, and every other provider, is asked for as before.
+/// attachments, automatic memory and the transcript off; a native `/acp`
+/// session on the same account, and every other provider, is asked for as
+/// before.
 #[tokio::test]
-async fn only_headless_claude_sessions_turn_tools_attachments_and_transcripts_off() {
+async fn only_headless_claude_sessions_turn_tools_attachments_memory_and_transcripts_off() {
     use pill_router_acp::{ProbeModels, probe_account_with};
     const CLAUDE: &str = "claude-opus-5-5";
     const MUSE: &str = "muse-test";
@@ -4107,7 +4160,10 @@ async fn only_headless_claude_sessions_turn_tools_attachments_and_transcripts_of
         "tools": [],
         "strictMcpConfig": true,
         "persistSession": false,
-        "env": {"CLAUDE_CODE_DISABLE_ATTACHMENTS": "1"}
+        "env": {
+            "CLAUDE_CODE_DISABLE_ATTACHMENTS": "1",
+            "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"
+        }
     }});
     let timeout = Duration::from_secs(20);
     for (provider, account, model, headless, unnamed) in [

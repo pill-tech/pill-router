@@ -1958,9 +1958,10 @@ async fn a_relative_image_link_in_an_earlier_turn_is_served() {
     );
 }
 
-/// A `/v1` request's own session has tools, attachments and transcripts off.
+/// A `/v1` request's own session has tools, attachments, automatic memory and
+/// transcripts off.
 #[tokio::test]
-async fn a_v1_request_opens_a_session_without_tools_attachments_or_transcript() {
+async fn a_v1_request_opens_a_session_without_tools_attachments_memory_or_transcript() {
     let h = acp_harness().await;
     let r = chat(&h, "claude-opus-5-5").await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
@@ -1972,7 +1973,10 @@ async fn a_v1_request_opens_a_session_without_tools_attachments_or_transcript() 
             "tools": [],
             "strictMcpConfig": true,
             "persistSession": false,
-            "env": {"CLAUDE_CODE_DISABLE_ATTACHMENTS": "1"}
+            "env": {
+                "CLAUDE_CODE_DISABLE_ATTACHMENTS": "1",
+                "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"
+            }
         }}})
     );
 }

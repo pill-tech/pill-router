@@ -66,7 +66,7 @@ use crate::outbound::{
     self, ClientQueue, ClientSink, Limits, Outgoing, Refused, Room, Tag, Transport,
 };
 use crate::protocol::{
-    HARNESS_VALIDATION_SUMMARY, Message, PROTOCOL_VERSION, RequestId, RpcError, codes,
+    HARNESS_VALIDATION_SUMMARY, Message, PROTOCOL_VERSION, RequestId, RpcError, TurnUsage, codes,
     harness_quota_banner, harness_validation_banner, is_harness_quota_banner, is_visible_update,
     methods, parse_harness_quota_reset, quota_signal_masking,
 };
@@ -284,6 +284,9 @@ pub fn headless_mode(provider: SubscriptionProvider, session_new: &Value) -> Opt
 ///   served by a harness;
 /// - attachments off, so an `@path` in the prompt stays text instead of
 ///   putting that host file in the model's context;
+/// - automatic memory off, so Claude Code does not make a memory folder for
+///   the session's working directory in the account home, where one would
+///   stay behind for every session;
 /// - not persisted, so no transcript stays in the account home.
 ///
 /// They are set here and not in the harness environment or its
@@ -299,7 +302,10 @@ pub(crate) fn headless_session_meta(provider: SubscriptionProvider, model: Optio
             "tools": [],
             "strictMcpConfig": true,
             "persistSession": false,
-            "env": {"CLAUDE_CODE_DISABLE_ATTACHMENTS": "1"},
+            "env": {
+                "CLAUDE_CODE_DISABLE_ATTACHMENTS": "1",
+                "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
+            },
         }});
     }
     meta
@@ -472,6 +478,10 @@ pub enum PromptEvent {
     Done {
         stop_reason: String,
         account_id: String,
+        /// The tokens the harness says the turn used (`None`: it did not
+        /// say, or what it counts is not known, see [`TurnUsage`]).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        usage: Option<TurnUsage>,
     },
     Error {
         quota: bool,
@@ -3656,7 +3666,9 @@ impl AcpRouter {
         b.teardown_keeping_permit().await
     }
 
-    /// Record one ACP prompt in the usage ledger (token counts estimated from text).
+    /// Record one native ACP prompt in the usage ledger (token counts estimated
+    /// from text). Never a headless one: the proxy records those, with the
+    /// counts of [`PromptEvent::Done`].
     fn record_prompt_usage(&self, model: &str, account_id: &str, input: &str, output: &str) {
         let est = |s: &str| (s.chars().count() as u64).div_ceil(4);
         let (input_tokens, output_tokens) = (est(input), est(output));
@@ -3936,8 +3948,9 @@ impl AcpRouter {
             let account_id = session.account_id().unwrap_or_default();
             let binding = session.binding.lock().await.take();
             let harness_model = binding.as_ref().and_then(|b| b.gate.harness_model.clone());
+            let provider = binding.as_ref().map(|b| b.account.provider);
             drop(binding);
-            let mut end = result.end(cut.is_some(), account_id, |e| {
+            let mut end = result.end(cut.is_some(), account_id, provider, |e| {
                 // An error that merely echoes a client-chosen model name is
                 // not a limit (the bridge would lock the account for it).
                 session.limit_kind(e, harness_model.as_deref())
@@ -4109,11 +4122,14 @@ enum TurnResult {
 impl TurnResult {
     /// The event that tells the caller. `cut`: some updates were lost to the
     /// queue's limit, so a turn that succeeded just then did not deliver its
-    /// reply. A turn that failed by itself keeps its error.
+    /// reply. A turn that failed by itself keeps its error. `provider`: whose
+    /// harness answered, to read its token counts (`None`: not known, so
+    /// none are read).
     fn end(
         self,
         cut: bool,
         account_id: String,
+        provider: Option<SubscriptionProvider>,
         limit_kind: impl FnOnce(&RpcError) -> Option<LockKind>,
     ) -> PromptEvent {
         match self {
@@ -4133,6 +4149,7 @@ impl TurnResult {
                     .unwrap_or("end_turn")
                     .to_string(),
                 account_id,
+                usage: provider.and_then(|p| TurnUsage::of_result(p, &v)),
             },
             TurnResult::Ended(Ok(_)) | TurnResult::Cut | TurnResult::Unread => {
                 PromptEvent::CallerStalled
@@ -5218,14 +5235,16 @@ mod tests {
     #[test]
     fn a_turn_that_lost_updates_did_not_succeed() {
         let end = |r: Result<Value, RpcError>, cut| {
-            TurnResult::Ended(r).end(cut, "a1".into(), |e| e.lock_kind())
+            let provider = Some(SubscriptionProvider::ClaudeCode);
+            TurnResult::Ended(r).end(cut, "a1".into(), provider, |e| e.lock_kind())
         };
         let ok = || Ok(json!({"stopReason": "end_turn"}));
         assert_eq!(
             end(ok(), false),
             PromptEvent::Done {
                 stop_reason: "end_turn".into(),
-                account_id: "a1".into()
+                account_id: "a1".into(),
+                usage: None,
             }
         );
         assert_eq!(end(ok(), true), PromptEvent::CallerStalled);

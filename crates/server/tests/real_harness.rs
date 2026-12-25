@@ -48,6 +48,12 @@ const MARKER: &str = "MARKER-51be0d64";
 const PNG_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
 const PDF_B64: &str = "JVBERi0xLjQKJcfsj6IKMSAwIG9iago8PD4+CmVuZG9iagp0cmFpbGVyCjw8Pj4KJSVFT0YK";
 
+/// The tokens of every answer of the fake API.
+const INPUT: u64 = 17;
+const OUTPUT: u64 = 23;
+const CACHE_READ: u64 = 1900;
+const CACHE_WRITE: u64 = 290;
+
 type Requests = Arc<Mutex<Vec<Value>>>;
 
 /// The fake Anthropic API.
@@ -139,18 +145,21 @@ async fn answer(State(api): State<Api>, body: Bytes) -> Response {
     } else {
         (forged, "tool_use")
     };
-    let usage = json!({"input_tokens": 1, "output_tokens": 1});
+    let usage = |output: u64| {
+        json!({"input_tokens": INPUT, "output_tokens": output,
+            "cache_read_input_tokens": CACHE_READ, "cache_creation_input_tokens": CACHE_WRITE})
+    };
     if !stream {
         return axum::Json(
             json!({"id": "msg_1", "type": "message", "role": "assistant",
             "model": model, "content": content,
-            "stop_reason": stop, "stop_sequence": null, "usage": usage}),
+            "stop_reason": stop, "stop_sequence": null, "usage": usage(OUTPUT)}),
         )
         .into_response();
     }
     let mut events = vec![json!({"type": "message_start", "message": {"id": "msg_1",
         "type": "message", "role": "assistant", "model": model, "content": [],
-        "stop_reason": null, "stop_sequence": null, "usage": usage}})];
+        "stop_reason": null, "stop_sequence": null, "usage": usage(1)}})];
     for (i, mut block) in content.into_iter().enumerate() {
         let delta = if block["type"] == "text" {
             json!({"type": "text_delta", "text": std::mem::replace(&mut block["text"], json!(""))})
@@ -165,7 +174,7 @@ async fn answer(State(api): State<Api>, body: Bytes) -> Response {
         ]);
     }
     events.push(
-        json!({"type": "message_delta", "usage": {"output_tokens": 1},
+        json!({"type": "message_delta", "usage": {"output_tokens": OUTPUT},
         "delta": {"stop_reason": stop, "stop_sequence": null}}),
     );
     events.push(json!({"type": "message_stop"}));
@@ -526,6 +535,31 @@ async fn no_transcript_is_left_by_a_request_or_an_account_check() {
     );
 }
 
+/// Claude Code makes a folder there for each working directory it keeps
+/// something for, and every one of these sessions has its own.
+#[tokio::test]
+#[ignore = "needs the real claude-agent-acp"]
+async fn no_project_folder_is_left_by_a_request_or_an_account_check() {
+    let r = real().await;
+    let projects = r.home().join(".claude/projects");
+    let folders = || -> Vec<PathBuf> {
+        let entries = std::fs::read_dir(&projects).into_iter().flatten();
+        entries.map(|e| e.unwrap().path()).collect()
+    };
+    assert_eq!(folders(), Vec::<PathBuf>::new());
+    r.answered(json!("a question")).await;
+    r.settled().await;
+    let after_request = folders();
+    let (probe, _) = r.check().await;
+    assert_eq!(probe.body["ok"], true, "{}", probe.text);
+    r.settled().await;
+    let after_check = folders();
+    assert!(
+        after_request.is_empty() && after_check.is_empty(),
+        "after a request: {after_request:#?}\nafter an account check too: {after_check:#?}"
+    );
+}
+
 #[tokio::test]
 #[ignore = "needs the real claude-agent-acp"]
 async fn an_image_and_a_pdf_still_reach_the_model() {
@@ -780,4 +814,35 @@ async fn a_keyword_in_the_prompt_changes_nothing() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The caller and the ledger get the turn's own four counts, as the API gave
+/// them.
+#[tokio::test]
+#[ignore = "needs the real claude-agent-acp"]
+async fn the_tokens_the_api_counted_are_recorded_and_told_to_the_caller() {
+    let r = real().await;
+    let (resp, _) = r.ask(json!("how many tokens?")).await;
+    assert_eq!(resp.status, StatusCode::OK, "{}", resp.text);
+    let prompt = INPUT + CACHE_READ + CACHE_WRITE;
+    let usage = &resp.body["usage"];
+    assert_eq!(usage["prompt_tokens"], prompt, "{}", resp.text);
+    assert_eq!(usage["completion_tokens"], OUTPUT, "{}", resp.text);
+    let read = &usage["prompt_tokens_details"]["cached_tokens"];
+    assert_eq!(*read, CACHE_READ, "{}", resp.text);
+    let hour_ago = chrono::Utc::now() - chrono::Duration::hours(1);
+    let rows = r.h.services.db.usage_since(hour_ago).unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    let row = &rows[0];
+    assert_eq!((row.target.as_str(), row.requests), ("acct:cc-1", 1));
+    assert_eq!(
+        [
+            row.input_tokens,
+            row.output_tokens,
+            row.cache_read_tokens,
+            row.cache_write_tokens
+        ],
+        [INPUT, OUTPUT, CACHE_READ, CACHE_WRITE]
+    );
+    assert!(row.api_equiv_usd > 0.0, "{row:?}");
 }
