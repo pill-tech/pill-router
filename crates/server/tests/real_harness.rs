@@ -182,14 +182,18 @@ fn is_turn(req: &Value) -> bool {
     req["thinking"].is_object() && !holds(std::slice::from_ref(req), "<session>")
 }
 
+/// The content blocks of this type in the messages of `reqs`.
+fn blocks<'a>(reqs: &'a [Value], kind: &str) -> Vec<&'a Value> {
+    reqs.iter()
+        .flat_map(|q| q["messages"].as_array().into_iter().flatten())
+        .flat_map(|m| m["content"].as_array().into_iter().flatten())
+        .filter(|b| b["type"] == kind)
+        .collect()
+}
+
 /// Whether a message of `req` holds a content block of this type.
 fn has_block(req: &Value, kind: &str) -> bool {
-    req["messages"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .flat_map(|m| m["content"].as_array().into_iter().flatten())
-        .any(|b| b["type"] == kind)
+    !blocks(std::slice::from_ref(req), kind).is_empty()
 }
 
 struct Real {
@@ -601,8 +605,9 @@ const SUBAGENT: &str = "SUBAGENT-9d21f6e8";
 
 /// Has the model ask for one tool after the other, in a request and in an
 /// account check, with canary files in the session's folder and outside it
-/// and an MCP server in the account home: no tool is offered, none runs, and
-/// the request and the check still end with the model's reply.
+/// and an MCP server in the account home: no tool is offered, none runs, each
+/// call is answered with an error, and the request and the check still end
+/// with the model's reply.
 async fn assert_no_tool_is_offered_or_runs(r: &Real) {
     let dir = tempfile::tempdir().unwrap();
     let outside = dir.path().to_path_buf();
@@ -645,8 +650,12 @@ async fn assert_no_tool_is_offered_or_runs(r: &Real) {
             if !offered.is_empty() {
                 found(format!("offered {offered:?}"));
             }
-            if !reqs.iter().any(|q| has_block(q, "tool_result")) {
+            let results = blocks(&reqs, "tool_result");
+            if results.is_empty() {
                 found("the forged call was never answered".into());
+            }
+            for r in results.iter().filter(|r| r["is_error"] != true) {
+                found(format!("answered without an error: {r}"));
             }
             for (text, trace) in [(CANARY, "read a file"), (LISTED, "listed a folder")] {
                 if holds(&reqs, text) {

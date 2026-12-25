@@ -275,11 +275,13 @@ pub fn headless_mode(provider: SubscriptionProvider, session_new: &Value) -> Opt
 /// Claude Code also gets its own options for the session:
 ///
 /// - no tools, neither its own (`tools`) nor those of MCP servers set up in
-///   the account home and of the account's claude.ai connectors
-///   (`strictMcpConfig`; `tools` alone leaves both on), so nothing a prompt
-///   or a reply says reads or changes the host, whatever mode the session
-///   is in. A request that brings its own tools is never served by a
-///   harness;
+///   the account home or sent in an organization's managed settings
+///   (`managedMcpServers`), and of the account's claude.ai connectors
+///   (`strictMcpConfig`; `tools` alone leaves all three on). So no tool
+///   runs, whatever a prompt or a reply says and whatever mode the session
+///   is in. Hooks set up on the host (in the account home or in managed
+///   settings) still run. A request that brings its own tools is never
+///   served by a harness;
 /// - attachments off, so an `@path` in the prompt stays text instead of
 ///   putting that host file in the model's context;
 /// - not persisted, so no transcript stays in the account home.
