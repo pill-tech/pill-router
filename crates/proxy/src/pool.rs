@@ -435,6 +435,31 @@ pub struct Admission {
     reserved_usd: f64,
     counted: bool,
     inner: Arc<Mutex<HashMap<String, Runtime>>>,
+    /// Set by [`ApiProviderPool::reserve_caller`].
+    caller: Option<CallerReservation>,
+}
+
+/// Requests in flight and their estimated USD, per capped client API key.
+type CallerHolds = Arc<Mutex<HashMap<String, (u32, f64)>>>;
+
+/// One request's hold on its API key's monthly cap, released on drop.
+struct CallerReservation {
+    key_id: String,
+    usd: f64,
+    holds: CallerHolds,
+}
+
+impl Drop for CallerReservation {
+    fn drop(&mut self) {
+        let mut holds = self.holds.lock();
+        if let Some((n, usd)) = holds.get_mut(&self.key_id) {
+            *n = n.saturating_sub(1);
+            *usd = (*usd - self.usd).max(0.0);
+            if *n == 0 {
+                holds.remove(&self.key_id);
+            }
+        }
+    }
 }
 
 impl Admission {
@@ -516,6 +541,7 @@ pub struct ApiProviderPool {
     vault: Arc<Vault>,
     clock: SharedClock,
     rt: Arc<Mutex<HashMap<String, Runtime>>>,
+    callers: CallerHolds,
     wrr: Mutex<HashMap<String, i64>>,
 }
 
@@ -538,6 +564,7 @@ impl ApiProviderPool {
             vault,
             clock,
             rt: Arc::new(Mutex::new(HashMap::new())),
+            callers: CallerHolds::default(),
             wrr: Mutex::new(HashMap::new()),
         }
     }
@@ -649,7 +676,41 @@ impl ApiProviderPool {
             reserved_usd: estimate,
             counted,
             inner: self.rt.clone(),
+            caller: None,
         })
+    }
+
+    /// Hold the admitted request's estimate against its API key's monthly cap
+    /// too, by the same rule (see `over_cap`). False when no room is left.
+    pub fn reserve_caller(&self, admission: &mut Admission, key_id: &str) -> bool {
+        let estimate = admission.reserved_usd;
+        if estimate <= 0.0 {
+            return true;
+        }
+        let now = self.now();
+        let mut holds = self.callers.lock();
+        let Ok(keys) = self.db.list_api_keys() else {
+            return false;
+        };
+        let Some(key) = keys.iter().find(|k| k.id == key_id) else {
+            return true;
+        };
+        let Some(cap) = key.monthly_cap_usd else {
+            return true;
+        };
+        let pending = holds.get(key_id).map_or(0.0, |(_, usd)| *usd);
+        if over_cap(key.spent_this_month(now) + pending, pending, estimate, cap) {
+            return false;
+        }
+        let hold = holds.entry(key_id.to_string()).or_default();
+        hold.0 += 1;
+        hold.1 += estimate;
+        admission.caller = Some(CallerReservation {
+            key_id: key_id.to_string(),
+            usd: estimate,
+            holds: self.callers.clone(),
+        });
+        true
     }
 
     /// USD currently reserved by in-flight requests.
