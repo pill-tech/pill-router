@@ -154,8 +154,8 @@ fn restore_quotas(
         let buckets = db.load_buckets(&a.id)?;
         let rec = db.get_account(&a.id)?;
         let status = rec.as_ref().map(|r| r.status.as_str()).unwrap_or("pending");
-        // Verification seen live is latched apart from the status, which a
-        // poll error or an account toggle may have rewritten since.
+        // Verification seen live is latched apart from the status, which an
+        // account toggle may have rewritten since.
         let validation = status == "validation_required"
             || pill_router_acp::validation::validation_latched_at(db, &a.id)?.is_some();
         if buckets.is_empty() && status != "needs_signin" && !validation {
@@ -3549,8 +3549,8 @@ mod tests {
         let cfg = RouterConfig::parse(CFG).unwrap();
         let db = Database::open_in_memory().unwrap();
         let clock: SharedClock = Arc::new(ManualClock::new(chrono::Utc::now()));
-        // `a` was latched, then a poll error rewrote its status; `b` has a
-        // status alone (no latch), as a poll leaves it.
+        // `a` was latched, then its status was rewritten; `b` has a status
+        // alone (no latch), as a poll leaves it.
         db.upsert_account("a", ClaudeCode, "a", "active").unwrap();
         db.set_account_status("a", "error", Some("poll timed out"))
             .unwrap();
@@ -3571,6 +3571,66 @@ mod tests {
             .map(|p| p.chain())
             .unwrap_or_default();
         assert!(chain.is_empty(), "{chain:?}");
+    }
+
+    /// Answers with what it holds, and fails without.
+    struct OnePoll(parking_lot::Mutex<Option<pill_router_acp::PollResult>>);
+
+    #[async_trait::async_trait]
+    impl pill_router_acp::QuotaPoller for OnePoll {
+        fn provider(&self) -> pill_router_core::SubscriptionProvider {
+            pill_router_core::SubscriptionProvider::ClaudeCode
+        }
+        async fn poll(
+            &self,
+            _: &pill_router_core::config::AccountConfig,
+            _: Option<&pill_router_core::OAuthCredential>,
+        ) -> Result<pill_router_acp::PollResult, pill_router_acp::PollError> {
+            let down = || pill_router_acp::PollError::Transport("upstream down".into());
+            self.0.lock().clone().ok_or_else(down)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_sign_in_block_outlives_a_failed_poll_and_a_restart() {
+        use pill_router_acp::{PollResult, PollerLoop, PollerRegistry};
+        use pill_router_core::MasterKey;
+        for needs_signin in [true, false] {
+            let cfg = RouterConfig::parse(CFG).unwrap();
+            let db = Database::open_in_memory().unwrap();
+            let clock: SharedClock = Arc::new(ManualClock::new(chrono::Utc::now()));
+            let poller = Arc::new(OnePoll(parking_lot::Mutex::new(Some(PollResult {
+                needs_signin,
+                validation_required: !needs_signin,
+                ..Default::default()
+            }))));
+            let mut pollers = PollerRegistry::new();
+            pollers.insert(
+                pill_router_core::SubscriptionProvider::ClaudeCode,
+                poller.clone(),
+            );
+            let polls = PollerLoop::new(
+                ConfigStore::new(cfg.clone(), None).unwrap(),
+                Arc::new(ModelPoolRouter::new(clock.clone())),
+                db.clone(),
+                Arc::new(Vault::new(MasterKey::generate())),
+                pollers,
+            );
+            polls.account_health_check("a").await.unwrap();
+            *poller.0.lock() = None;
+            let failed = polls.account_health_check("a").await.unwrap();
+            assert_eq!(failed.status, "error");
+
+            let pool = ModelPoolRouter::new(clock.clone());
+            restore_quotas(&cfg, &db, &pool, &clock).unwrap();
+            let q = pool.quotas().get("a").expect("restored");
+            assert_eq!(
+                (q.needs_signin, q.validation_required),
+                (needs_signin, !needs_signin)
+            );
+            let plan = pool.plan(&cfg, "claude-opus-5-5", None).unwrap();
+            assert_eq!(plan.chain(), vec!["acct:b"]);
+        }
     }
 
     #[test]

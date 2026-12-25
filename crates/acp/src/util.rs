@@ -43,12 +43,16 @@ fn read_time_str(s: &str) -> Option<DateTime<Utc>> {
     None
 }
 
+/// The start of the year 2000 in unix milliseconds.
+const MILLIS_OF_2000: f64 = 946_684_800_000.0;
+
 fn unix_to_time(f: f64) -> Option<DateTime<Utc>> {
     if !f.is_finite() || f <= 0.0 {
         return None;
     }
-    // Values beyond year ~2286 in seconds are milliseconds.
-    let secs = if f > 10_000_000_000.0 { f / 1000.0 } else { f };
+    // Milliseconds only if they give the year 2000 or later: as seconds such a
+    // number is far past the year 9999.
+    let secs = if f >= MILLIS_OF_2000 { f / 1000.0 } else { f };
     let t = Utc.timestamp_opt(secs as i64, 0).single();
     Some(t.unwrap_or(DateTime::<Utc>::MAX_UTC))
 }
@@ -162,9 +166,17 @@ mod tests {
         let first = utc(1970, 1, 1, 0, 0, 0);
         let last = utc(9999, 12, 31, 23, 59, 59);
         for (v, at) in [
-            // Seconds; from here on a number is milliseconds.
+            // Seconds, up to the last one of 9999.
             (json!(1), first + Duration::seconds(1)),
             (json!(10_000_000_000u64), utc(2286, 11, 20, 17, 46, 40)),
+            (json!(10_000_000_001u64), utc(2286, 11, 20, 17, 46, 41)),
+            (json!(253_402_300_799u64), last),
+            (json!("253402300799"), last),
+            // From the year 2000 in milliseconds on, a number is milliseconds.
+            (json!(946_684_800_000u64), utc(2000, 1, 1, 0, 0, 0)),
+            (json!("946684800000"), utc(2000, 1, 1, 0, 0, 0)),
+            (json!(1_798_156_800u64), utc(2026, 12, 25, 0, 0, 0)),
+            (json!(1_798_156_800_000u64), utc(2026, 12, 25, 0, 0, 0)),
             (json!(253_402_300_799_999u64), last),
             (json!("253402300799999"), last),
             (json!("1970-01-01T00:00:00Z"), first),
@@ -175,6 +187,10 @@ mod tests {
             assert_eq!(parse_time_to_limit(&v), Some(at), "{v}");
         }
         for (v, limit) in [
+            // Still seconds, and past 9999.
+            (json!(253_402_300_800u64), last),
+            (json!("253402300800"), last),
+            (json!(946_684_799_999u64), last),
             (json!(253_402_300_800_000u64), last),
             (json!("253402300800000"), last),
             (json!(1.8e15), last),

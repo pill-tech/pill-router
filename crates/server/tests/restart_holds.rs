@@ -575,7 +575,7 @@ async fn an_account_restored_without_a_reading_was_never_polled() {
     old.db
         .set_account_status("cc-reset", "needs_signin", Some("rejected"))
         .unwrap();
-    // The verification latch, on a status a poll error rewrote.
+    // The verification latch, on a status rewritten since.
     old.db
         .set_account_meta("ag-1", META_VALIDATION_OBSERVED, &now.to_rfc3339())
         .unwrap();

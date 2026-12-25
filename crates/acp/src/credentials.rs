@@ -56,9 +56,10 @@ pub const META_VAULT_WRITTEN: &str = "cred_vault_written_at";
 /// Account meta key: mtime of the credential file pill-router last wrote into the home.
 pub const META_HOME_WRITTEN: &str = "cred_home_written_at";
 /// Account meta key: the token endpoint rejected pill-router's own renewal of
-/// the stored credential (the value is the reason). Quota probes skip the
-/// account while it is set; storing any new credential (a sign-in, a
-/// successful renewal, a harness-rotated token) clears it.
+/// the stored credential. The value is the reason, the same text as the stored
+/// `needs_signin` has. Antigravity's quota probes skip the account while it is
+/// set; storing any new credential (a sign-in, a successful renewal, a
+/// harness-rotated token) clears it and lifts that block.
 pub const META_RENEWAL_REJECTED: &str = "cred_renewal_rejected";
 
 /// Refresh this long before the access token expires.
@@ -157,10 +158,11 @@ fn another_identity(
 
 /// Seal `cred` into the vault and record when it was written. A new
 /// credential also lifts an earlier renewal rejection
-/// ([`META_RENEWAL_REJECTED`]): that verdict was about the replaced one. So
-/// were the banked resets stored for the account, when the new one is
-/// [`another_identity`]'s: they go too, and the next poll brings its own. Call
-/// it inside [`credential_writes`].
+/// ([`META_RENEWAL_REJECTED`]) and the `needs_signin` stored for it: that
+/// verdict was about the replaced one. So were the banked resets stored for
+/// the account, when the new one is [`another_identity`]'s: they go too, and
+/// the next poll brings its own. A live sign-in flag stays until a poll or a
+/// sign-in clears it. Call it inside [`credential_writes`].
 pub fn store_vault_credential(
     db: &Database,
     vault: &Vault,
@@ -172,7 +174,10 @@ pub fn store_vault_credential(
     }
     db.set_account_credential(vault, account_id, &cred.to_secret(), cred.expires_at)?;
     db.set_account_meta(account_id, META_VAULT_WRITTEN, &Utc::now().to_rfc3339())?;
-    db.delete_account_meta(account_id, META_RENEWAL_REJECTED)?;
+    if let Some(why) = db.account_meta(account_id, META_RENEWAL_REJECTED)? {
+        db.lift_signin_block(account_id, &why)?;
+        db.delete_account_meta(account_id, META_RENEWAL_REJECTED)?;
+    }
     Ok(())
 }
 
@@ -465,6 +470,10 @@ impl OAuthRefresher {
             Some(why),
             chrono::Utc::now(),
         );
+        // What tells the next good credential which block it ends.
+        let _ = self
+            .db
+            .set_account_meta(account_id, META_RENEWAL_REJECTED, why);
     }
 
     async fn exchange(
@@ -714,6 +723,64 @@ mod tests {
             ),
             account_ref: Some("org".into()),
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_new_credential_lifts_only_the_block_of_the_rejected_one() {
+        let (_d, db, vault) = setup();
+        let lifted = ("pending", None);
+        for (status, last_error, rejected, after) in [
+            ("needs_signin", Some("rejected"), Some("rejected"), lifted),
+            // Blocked for something else since, for no given reason, or by
+            // something no renewal was about.
+            (
+                "needs_signin",
+                Some("no project"),
+                Some("rejected"),
+                ("needs_signin", Some("no project")),
+            ),
+            (
+                "needs_signin",
+                None,
+                Some("rejected"),
+                ("needs_signin", None),
+            ),
+            (
+                "needs_signin",
+                Some("rejected"),
+                None,
+                ("needs_signin", Some("rejected")),
+            ),
+            // Any other status is not that block, whatever its text.
+            (
+                "validation_required",
+                Some("rejected"),
+                Some("rejected"),
+                ("validation_required", Some("rejected")),
+            ),
+            (
+                "disabled",
+                Some("rejected"),
+                Some("rejected"),
+                ("disabled", Some("rejected")),
+            ),
+        ] {
+            db.set_account_status("a1", status, last_error).unwrap();
+            if let Some(why) = rejected {
+                db.set_account_meta("a1", META_RENEWAL_REJECTED, why)
+                    .unwrap();
+            }
+            store_vault_credential(&db, &vault, "a1", &cred("at", "rt", 0)).unwrap();
+            let case = format!("{status} {last_error:?} {rejected:?}");
+            let a = db.get_account("a1").unwrap().unwrap();
+            assert_eq!(
+                (a.status.as_str(), a.last_error.as_deref()),
+                after,
+                "{case}"
+            );
+            let marker = db.account_meta("a1", META_RENEWAL_REJECTED).unwrap();
+            assert_eq!(marker, None, "{case}");
         }
     }
 

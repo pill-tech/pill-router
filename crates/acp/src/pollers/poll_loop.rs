@@ -339,31 +339,40 @@ fn keep_known_grants(
     if now - since < chrono::Duration::hours(KEPT_GRANTS_MAX_HOURS) {
         return Ok(());
     }
-    let kept = db.count_grants(&account.id)?;
-    if kept > 0 {
+    if db.count_grants(&account.id)? > 0 {
+        let kept = unexpired_grants(db, account, now).len();
         db.save_grants(&account.id, &[])?;
-        tracing::warn!(
-            account_id = %account.id,
-            kept,
-            %since,
-            "the provider has not said which banked resets there are for {KEPT_GRANTS_MAX_HOURS} hours; dropped the ones last known"
-        );
+        if kept > 0 {
+            tracing::warn!(
+                account_id = %account.id,
+                kept,
+                %since,
+                "the provider has not said which banked resets there are for {KEPT_GRANTS_MAX_HOURS} hours; dropped the ones last known"
+            );
+        }
     }
     Ok(())
+}
+
+/// The stored resets of `account` whose loss is worth a log line: one that
+/// expired is gone anyway. Only for that line, so failing to read them does
+/// not fail the poll.
+fn unexpired_grants(db: &Database, account: &AccountConfig, now: DateTime<Utc>) -> Vec<String> {
+    db.unexpired_grant_ids(&account.id, now).unwrap_or_default()
 }
 
 /// A poll answered without a list of banked resets: `account` counts as having
 /// none. It may simply be how the provider says so, and keeping a reset that
 /// is gone could make the router try it: a 404 on that would stop every Claude
-/// reset for [`super::REDEEM_UNAVAILABLE_COOLDOWN`]. Logged when it drops any,
-/// to show how often that happens.
+/// reset for [`super::REDEEM_UNAVAILABLE_COOLDOWN`]. Logged when it drops any
+/// that had not expired, to show how often that happens.
 fn drop_unlisted_grants(
     pool: &ModelPoolRouter,
     db: &Database,
     account: &AccountConfig,
     now: DateTime<Utc>,
 ) -> CoreResult<()> {
-    let dropped = db.count_grants(&account.id)?;
+    let dropped = unexpired_grants(db, account, now).len();
     db.save_grants(&account.id, &[])?;
     pool.reset_lists().loaded(&account.id);
     let log = pool.reset_lists();
@@ -379,7 +388,8 @@ fn drop_unlisted_grants(
 
 /// A poll listed the banked resets of `account`, but the list proves nothing
 /// ([`GrantsRead::Unproven`]). It is stored all the same; logged when it drops
-/// any that it does not list, as nothing says that they were used.
+/// any that it does not list and that had not expired, as nothing says that
+/// they were used.
 fn store_unproven_grants(
     pool: &ModelPoolRouter,
     db: &Database,
@@ -387,8 +397,7 @@ fn store_unproven_grants(
     r: &PollResult,
     now: DateTime<Utc>,
 ) -> CoreResult<()> {
-    // Only for the log line: failing to read them must not fail the poll.
-    let known = db.grant_ids(&account.id).unwrap_or_default();
+    let known = unexpired_grants(db, account, now);
     let unlisted = known.iter().filter(|id| !r.listed_counts.contains_key(*id));
     let dropped = unlisted.count();
     db.save_grants(&account.id, &r.grants)?;
@@ -1192,10 +1201,10 @@ impl PollerLoop {
                     client: Some(ClientFamily::Unknown),
                     session_source: None,
                 });
-                let _ =
-                    self.db
-                        .upsert_account(&account.id, account.provider, &account.label, "error");
-                let _ = self.db.set_account_status(&account.id, "error", Some(&msg));
+                let _ = self
+                    .db
+                    .ensure_account(&account.id, account.provider, &account.label);
+                let _ = self.db.set_account_check_failed(&account.id, &msg);
                 health.status = "error".into();
                 health.error = Some(msg);
             }
@@ -1239,7 +1248,7 @@ impl PollerLoop {
                 client: Some(ClientFamily::Unknown),
                 session_source: None,
             });
-            let _ = self.db.set_account_status(&account.id, "error", Some(&msg));
+            let _ = self.db.set_account_check_failed(&account.id, &msg);
         });
         AccountHealth {
             account_id: account.id.clone(),
