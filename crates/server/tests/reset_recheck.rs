@@ -21,6 +21,7 @@ use pill_router::recheck;
 use pill_router_core::storage::RedemptionStatus;
 use pill_router_core::usage::UsageRecord;
 use pill_router_core::{ConfigStore, MasterKey, OAuthCredential, RouterConfig, system_clock};
+use pill_router_mcp::control::PlanKey;
 use pill_router_planner::jit::{RECHECK_FLOOR_SECS, UNCLEAR_HOLD_MAX_SECS};
 use pill_router_proxy::oauth::{UnifiedRateLimit, WindowStatus};
 
@@ -609,6 +610,51 @@ async fn a_refused_reset_or_polling_turned_off_starts_no_poll() {
     assert_eq!(f.spend("c:full").await, "redeemed");
     all_tries().await;
     assert_eq!(["a", "b", "c"].map(|id| f.polls(id)), [0, 0, 0]);
+}
+
+/// Nobody polls a disabled account, and it serves nothing: a reset on it by
+/// hand holds nobody up. Turned on again without a poll, it does, in the
+/// views too, though they had a plan at hand.
+#[tokio::test]
+async fn a_reset_on_a_disabled_account_holds_nobody_up_until_it_is_turned_on() {
+    let f = fixture(&[]).await;
+    let turn = |on: bool| {
+        let set = |c: &mut RouterConfig| {
+            c.accounts.iter_mut().find(|a| a.id == "b").unwrap().enabled = on;
+            Ok(())
+        };
+        f.s.config.update(set).unwrap();
+    };
+    // What the views say goes now, and whether they name `b` on another
+    // account's reset.
+    let view = async || {
+        let plan = f.s.control.cached_plan(PlanKey::PLAN).await.unwrap();
+        let due: Vec<String> = plan
+            .run
+            .plan
+            .due_now
+            .iter()
+            .map(|d| d.grant_id.clone())
+            .collect();
+        let named = plan
+            .run
+            .plan
+            .recommendations
+            .iter()
+            .any(|r| r.account_id != "b" && r.reason.contains("`b`"));
+        (due, named)
+    };
+    let goes = |id: &str| (vec![id.to_string()], false);
+    turn(false);
+    assert_eq!(f.spend("b:full").await, "redeemed");
+    assert_eq!(view().await, goes("a:full"));
+    turn(true);
+    assert_eq!(view().await, (vec![], true));
+    assert_eq!(f.pass(Utc::now()).await, [""; 0]);
+    turn(false);
+    assert_eq!(view().await, goes("a:full"));
+    assert_eq!(f.pass(Utc::now()).await, ["a:full"]);
+    assert_eq!(f.resets(), ["b:full", "a:full"]);
 }
 
 #[tokio::test]

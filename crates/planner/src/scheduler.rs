@@ -28,7 +28,9 @@ use std::time::Duration as StdDuration;
 use pill_router_core::config::AccountConfig;
 use pill_router_core::error::{CoreError, CoreResult};
 use pill_router_core::grants::{BankedGrant, GRANT_CHECK_MAX, REDEEM_CALL_MAX};
-use pill_router_core::quota::{AccountQuota, QuotaBucket};
+use pill_router_core::quota::{
+    AccountQuota, GENERAL_WINDOWS, POLL_CLEAR_MAX_GENERAL_PCT, QuotaBucket,
+};
 use pill_router_core::routing::HintBoard;
 use pill_router_core::storage::{Database, RedemptionRecord, RedemptionStatus};
 
@@ -147,6 +149,13 @@ impl Hold {
     /// [`RECHECK_FLOOR_SECS`] after a confirmed one once it was read, whatever
     /// it shows, or while it needs a new sign-in: nobody can read it until a
     /// person acts.
+    ///
+    /// With quota polling off no account is ever read, so every confirmed
+    /// reset is waited for as long as an unclear one. That is on purpose:
+    /// after the shorter wait each pass would spend the next reset on the
+    /// same old numbers. A disabled account is not read either; its hold
+    /// keeps its time too, for when it is enabled again, but holds no pool
+    /// until then ([`PlannerInput::awaiting_recheck`]).
     fn until(&self, quota: Option<&AccountQuota>) -> DateTime<Utc> {
         let looked_at = quota.is_some_and(|q| q.needs_signin || q.read_after(self.at));
         self.at
@@ -290,14 +299,30 @@ impl Drop for Trying<'_> {
 /// A locked account whose windows all show room settles nothing, however the
 /// provider answered: it serves nothing, so its pool would look out and spend
 /// another reset. The lock may come from a request sent before the reset and
-/// refused only after the poll was sent. The next poll usually clears it, but
-/// not always: an account that health keeps out counts as locked until health
-/// lets it back in, and a poll lifts a quota lock only once the windows it
-/// goes by read under 98 %, while a window counts as full here from 99 %. The
-/// hold may then last to its time limit.
+/// refused only after the poll was sent; the next poll usually lifts it.
+///
+/// So after an unclear answer a locked account is judged by what a poll lifts
+/// the lock by: its [`GENERAL_WINDOWS`], full from
+/// [`POLL_CLEAR_MAX_GENERAL_PCT`]. One at that or more says that the reset
+/// did not go through, and the lock stays. With all of them below it the lock
+/// is out of date, and a model's own full week says nothing: the reset may not
+/// clear that one. An account that reports no general window goes by any
+/// window.
+///
+/// The hold still lasts to its time limit when the windows show room and no
+/// poll lifts the lock, as on an account that health keeps out: it counts as
+/// locked until health lets it back in.
 fn settled(hold: &Hold, quota: &AccountQuota, locked: bool, now: DateTime<Utc>) -> bool {
-    let full = |b: &QuotaBucket| b.eligible && b.used_at(now) / 100.0 >= DRY_FRAC;
-    if quota.buckets.iter().any(full) {
+    let general = |b: &&QuotaBucket| GENERAL_WINDOWS.contains(&b.key.kind);
+    let by_lock = hold.unclear && locked && quota.buckets.iter().any(|b| general(&b));
+    let full = if by_lock {
+        let kept = |b: &QuotaBucket| b.eligible && b.used_at(now) >= POLL_CLEAR_MAX_GENERAL_PCT;
+        quota.buckets.iter().filter(general).any(kept)
+    } else {
+        let dry = |b: &QuotaBucket| b.eligible && b.used_at(now) / 100.0 >= DRY_FRAC;
+        quota.buckets.iter().any(dry)
+    };
+    if full {
         let from = hold.ended_by + Duration::seconds(FULL_READING_WAIT_SECS);
         hold.unclear && quota.read_after(from)
     } else {

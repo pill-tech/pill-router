@@ -71,6 +71,8 @@ pub struct PlannerInput {
     /// Accounts with a reset (automatic or manual) not yet confirmed by a
     /// fresh reading of its quota (account id -> the hold). A pool any of
     /// them serves gets no new pick until then; other pools are not held up.
+    /// A disabled account serves none: it is listed, but holds nobody up
+    /// until it is enabled again.
     pub awaiting_recheck: BTreeMap<String, RecheckHold>,
     /// Providers whose redeem endpoint is being skipped until this time (it
     /// answered "not available"): their pools get no pick until then.

@@ -11,7 +11,9 @@ use pill_router_core::OutboundClient;
 use pill_router_core::config::AccountConfig;
 use pill_router_core::events::note_signin_transition;
 use pill_router_core::grants::BankedGrant;
-use pill_router_core::quota::{BucketKind, QuotaBucket, is_plan_not_included};
+use pill_router_core::quota::{
+    BucketKind, POLL_CLEAR_MAX_GENERAL_PCT, QuotaBucket, is_plan_not_included,
+};
 use pill_router_core::routing::{LockKind, ModelPoolRouter, account_key};
 use pill_router_core::usage::{ErrorEvent, ErrorProvenance};
 use pill_router_core::usage_study::{QuotaSample, QuotaSource};
@@ -68,15 +70,6 @@ pub struct AccountHealth {
     pub error: Option<String>,
     pub checked_at: DateTime<Utc>,
 }
-
-/// A fresh active poll clears a stale account-wide quota lock only while
-/// every headroom window it reports (the general windows, plus Antigravity's
-/// per-family windows) is below this share used (well clear of 100%, so the
-/// lock cannot flap on an account that is nearly out).
-///
-/// Third rung of the threshold ladder; see
-/// [`pill_router_core::quota::SCOPED_FALLBACK_GENERAL_FULL_PCT`].
-pub const POLL_CLEAR_MAX_GENERAL_PCT: f64 = 98.0;
 
 /// Locks whose reason starts with this were installed by the grant broker.
 /// Most belong to the grant lifecycle (sign-in, token, project setup, a

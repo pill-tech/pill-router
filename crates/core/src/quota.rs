@@ -32,15 +32,30 @@ pub const DISABLED: &str = "DISABLED";
 /// 2. **99%** (this constant): a quota error *without* rejected headers (a
 ///    plain `429` or a harness quota error) is inferred as scoped only below
 ///    99%. There is less evidence, so a nearly full account is locked.
-/// 3. **98%**: an active poll clears a stale account-wide hard lock only when
-///    every general window is below 98% (`POLL_CLEAR_MAX_GENERAL_PCT` in the
-///    acp crate's `pollers/poll_loop.rs`).
+/// 3. **98%** ([`POLL_CLEAR_MAX_GENERAL_PCT`]): an active poll clears a stale
+///    account-wide hard lock only when every general window is below 98%. The
+///    reset planner judges a lock by the same number after a banked reset the
+///    provider gave no clear answer to.
 ///
 /// The gap between rungs 2 and 3 is hysteresis: an account locked with a
 /// general window at 99% or more stays locked until a poll shows it below
 /// 98%, so a lock that the next request would reinstall is never cleared and
 /// the account cannot flap between locked and unlocked.
 pub const SCOPED_FALLBACK_GENERAL_FULL_PCT: f64 = 99.0;
+/// A fresh active poll clears a stale account-wide quota lock only while
+/// every headroom window it reports (the [`GENERAL_WINDOWS`], plus
+/// Antigravity's per-family windows) is below this share used (well clear of
+/// 100%, so the lock cannot flap on an account that is nearly out).
+///
+/// Third rung of the threshold ladder on
+/// [`SCOPED_FALLBACK_GENERAL_FULL_PCT`].
+pub const POLL_CLEAR_MAX_GENERAL_PCT: f64 = 98.0;
+/// The windows every request on an account draws on, whatever its model.
+pub const GENERAL_WINDOWS: &[BucketKind] = &[
+    BucketKind::FiveHour,
+    BucketKind::SevenDay,
+    BucketKind::SpendCap,
+];
 /// Antigravity's flagship Gemini quota family.
 pub const ANTIGRAVITY_GEMINI_ARGON: &str = "gemini_argon";
 /// Antigravity's general Gemini quota family (the `gemini_argon` fallback).
@@ -660,12 +675,11 @@ impl AccountQuota {
         sent_at: DateTime<Utc>,
         now: DateTime<Utc>,
     ) -> bool {
-        const GENERAL: &[BucketKind] = &[
-            BucketKind::FiveHour,
-            BucketKind::SevenDay,
-            BucketKind::SpendCap,
-        ];
-        let kinds = if refused.is_empty() { GENERAL } else { refused };
+        let kinds = if refused.is_empty() {
+            GENERAL_WINDOWS
+        } else {
+            refused
+        };
         let mut windows = self
             .buckets
             .iter()

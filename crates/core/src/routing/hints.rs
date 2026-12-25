@@ -10,8 +10,10 @@ pub enum RoutingHintKind {
     /// A freshly reset account holds a `restarts_week` credit: drain it first so the
     /// credit is redeemed at limit and recovers a full week.
     DrainForRestartCredit,
-    /// A `requires_limit` grant is close to expiry: concentrate traffic so the
-    /// account reaches eligibility in time to harvest it.
+    /// The plan spends a `requires_limit` grant at a later hour, and its
+    /// account is not at its limit yet: concentrate traffic there so that the
+    /// grant can be used by then. A grant that only nears its expiry gives no
+    /// hint.
     ReachLimitForExpiringGrant,
 }
 
