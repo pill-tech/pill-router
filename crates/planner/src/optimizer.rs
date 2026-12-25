@@ -610,8 +610,9 @@ fn planned_times(
         let auto = policy.modes[r.grant_index] == EffectiveConsume::Auto;
         let hold = pool_hold(input, world, &r.pool).map(|h| h.until());
         let own = match (r.hour, r.dry_in, r.minutes_left) {
-            // Under the floor it goes once the pool has run dry.
-            (0, Some(m), _) if hold.is_none() => minutes(m.ceil()),
+            // Under the floor it goes once the pool has run dry, and nothing
+            // holds it.
+            (0, Some(m), _) => minutes(m.ceil()).max(hold.unwrap_or(now)),
             // Now, or once what holds the pool ends.
             (0, _, _) if r.out_now => hold.unwrap_or(now),
             // Else once the pool is within the lead time of running out: in
@@ -673,6 +674,56 @@ fn may_go_after(hold: &PoolHold, pool: &str) -> String {
     }
 }
 
+/// What pool `pool` waits for while `hold` lasts, up to what comes after.
+fn waits_for(hold: &PoolHold, pool: &str) -> String {
+    let checked = |id| format!("`{id}` waits to be checked again");
+    let why = match hold {
+        PoolHold::Cooling(until) => {
+            format!("the reset service is unavailable until {}", fmt_t(*until))
+        }
+        PoolHold::Recheck(z, h) if h.running => {
+            format!("a reset on `{z}` {}, and {}", under_way(h), checked(z))
+        }
+        PoolHold::Recheck(z, h) if h.unclear => format!(
+            "the provider gave no clear answer about the reset on `{z}`, and {}",
+            checked(z)
+        ),
+        PoolHold::Recheck(z, _) => format!("`{z}` was just reset and waits to be checked again"),
+    };
+    format!("Waiting: {pool} ran out, but {why}")
+}
+
+/// What holds pool `key`, and when the automatic grant slot `gi` lapses, if
+/// that is before the hold ends at the latest.
+fn lapses_held(
+    input: &PlannerInput,
+    world: &World,
+    policy: &JitPolicy,
+    key: &StreamKey,
+    gi: usize,
+) -> Option<(PoolHold, DateTime<Utc>)> {
+    let hold = pool_hold(input, world, key)?;
+    let lapses = world.grants[gi].grant.expires_at?;
+    let auto = policy.modes[gi] == EffectiveConsume::Auto;
+    (auto && lapses <= hold.until()).then_some((hold, lapses))
+}
+
+/// All that a reset says that lapses at `lapses`, before `hold` ends at the
+/// latest. The check often comes long before that, so only an endpoint that
+/// cools down rules the reset out.
+fn lapses_before(hold: &PoolHold, pool: &str, lapses: DateTime<Utc>) -> String {
+    let (until, lapses) = (fmt_t(hold.until()), fmt_t(lapses));
+    match hold {
+        PoolHold::Cooling(_) => format!(
+            "Not used: the reset service is unavailable until {until}, and this reset lapses before that, at {lapses}."
+        ),
+        PoolHold::Recheck(..) => format!(
+            "{} (by {until} at the latest); this reset may lapse before that, at {lapses}.",
+            waits_for(hold, pool)
+        ),
+    }
+}
+
 /// How a reset that is `running` reads: one known from the ledger alone may as
 /// well have been cut off.
 fn under_way(h: &RecheckHold) -> &'static str {
@@ -705,6 +756,7 @@ fn recommendations(
         _ => Vec::new(),
     };
     let next_times = planned_times(input, world, &next, policy);
+    let lapses = |r: &JitRedemption| lapses_held(input, world, policy, &r.pool, r.grant_index);
     let mut out = Vec::new();
     for g in &input.grants {
         let mode = input.policy.effective(g.provider, &g.id);
@@ -770,11 +822,25 @@ fn recommendations(
             .iter()
             .zip(&next_times)
             .filter(|_| used.is_none_or(|(h, r, _)| h > 0 || !r.out_now || r.needs_suggested))
-            .find(|(n, _)| n.grant_index == gi && policy.held.contains(&n.pool))
-            .and_then(|(n, at)| {
-                let hold = pool_hold(input, world, &n.pool)?;
-                Some((*at, may_go_after(&hold, &pool_name(&n.pool))))
-            });
+            .find(|(n, _)| n.grant_index == gi && policy.held.contains(&n.pool));
+        let lapsed = match after_hold {
+            Some((n, _)) => lapses(n).map(|l| (n, l)),
+            // Later in the hour it may lapse too, but only an endpoint that
+            // cools down is sure to hold the pool until then.
+            None => used
+                .filter(|(_, r, _)| !r.needs_suggested)
+                .and_then(|(_, r, _)| Some((r, lapses(r)?)))
+                .filter(|(r, (hold, _))| r.out_now || matches!(hold, PoolHold::Cooling(_))),
+        };
+        if let Some((r, (hold, at))) = lapsed {
+            rec.reason = lapses_before(&hold, &pool_name(&r.pool), at);
+            out.push(rec);
+            continue;
+        }
+        let after_hold = after_hold.and_then(|(n, at)| {
+            let hold = pool_hold(input, world, &n.pool)?;
+            Some((*at, may_go_after(&hold, &pool_name(&n.pool))))
+        });
         match (used, after_hold) {
             (used, Some((at, why))) if used.is_none_or(|(_, r, _)| r.needs_suggested) => {
                 rec.action = RecommendationAction::ScheduleAt(at);
@@ -814,6 +880,15 @@ fn recommendations(
                 let limit = if r.weekly { "" } else { "5h " };
                 let first = first_in_pool_now(redemptions, r);
                 let hold = first.then(|| pool_hold(input, world, &r.pool)).flatten();
+                // Under the floor it waits for the pool to run dry, if that is
+                // later.
+                let hold = hold.filter(|h| r.dry_in.is_none() || at <= h.until());
+                // The one before it in its pool may lapse first.
+                let after_lapsing = redemptions
+                    .iter()
+                    .filter(|o| o.hour == 0 && o.out_now && !o.needs_suggested)
+                    .filter(|o| o.pool == r.pool && o.order < r.order)
+                    .find_map(lapses);
                 let scheduled = |why| (RecommendationAction::ScheduleAt(at), at, why);
                 let (action, at, mut reason) = if let Some((at, why)) = after_hold {
                     (RecommendationAction::ScheduleAt(at), at, why)
@@ -859,11 +934,15 @@ fn recommendations(
                     )
                 } else if h == 0
                     && r.out_now
-                    && r.dry_in.is_none_or(|_| policy.held.contains(&r.pool))
+                    && r.dry_in
+                        .is_none_or(|_| !first && policy.held.contains(&r.pool))
                 {
-                    scheduled(format!(
-                        "Next in line: used once the reset before it is confirmed, if {pool} is still out; this account's {limit}limit refills in {refills}."
-                    ))
+                    scheduled(match after_lapsing {
+                        Some((hold, _)) => format!("{}.", waits_for(&hold, &pool)),
+                        None => format!(
+                            "Next in line: used once the reset before it is confirmed, if {pool} is still out; this account's {limit}limit refills in {refills}."
+                        ),
+                    })
                 } else {
                     scheduled(format!(
                         "Waits until {pool} runs out (forecast {}), then resets this account: its {limit}limit refills last ({refills} later).",
@@ -893,7 +972,16 @@ fn recommendations(
                 rec.reason = reason;
             }
             (None, _) => {
-                rec.reason = wait_reason(input, world, baseline, best_sim, gi, policy, redemptions);
+                rec.reason = wait_reason(
+                    input,
+                    world,
+                    baseline,
+                    best_sim,
+                    gi,
+                    policy,
+                    redemptions,
+                    &next,
+                );
             }
         }
         if !rec.later_uses.is_empty() {
@@ -985,6 +1073,7 @@ fn wait_reason(
     gi: usize,
     policy: &JitPolicy,
     redemptions: &[JitRedemption],
+    next: &[JitRedemption],
 ) -> String {
     let g = &world.grants[gi].grant;
     let ai = world.grants[gi].account_index;
@@ -1027,7 +1116,9 @@ fn wait_reason(
                 .cloned(),
         );
         for key in &keys {
-            if let Some(why) = out_now_reason(input, world, policy, start, key, gi, redemptions) {
+            if let Some(why) =
+                out_now_reason(input, world, policy, start, key, gi, redemptions, next)
+            {
                 return why;
             }
         }
@@ -1049,6 +1140,7 @@ fn wait_reason(
 
 /// Why grant slot `gi` is not spent now in pool `key`, when that pool is
 /// out (or within the lead time) at the start (`start`, at `now`).
+#[allow(clippy::too_many_arguments)]
 fn out_now_reason(
     input: &PlannerInput,
     world: &World,
@@ -1057,6 +1149,7 @@ fn out_now_reason(
     key: &StreamKey,
     gi: usize,
     redemptions: &[JitRedemption],
+    next: &[JitRedemption],
 ) -> Option<String> {
     let now = input.now;
     let acct = &start[world.grants[gi].account_index];
@@ -1066,28 +1159,34 @@ fn out_now_reason(
         return None;
     }
     let pool = pool_name(key);
-    // The account of the pool's first pick: of one that goes by itself, or of
-    // one that counts on a suggested reset, which nobody may ever use.
+    // The pool's first pick: one that goes by itself, or one that counts on a suggested reset, which nobody may ever use.
     let first_on = |needs_suggested: bool| {
         redemptions
             .iter()
             .filter(|r| r.hour == 0 && r.pool == *key && r.out_now)
             .filter(|r| r.needs_suggested == needs_suggested)
             .min_by_key(|r| r.order)
-            .map(|r| &world.accounts[world.grants[r.grant_index].account_index].id)
     };
-    let covered = first_on(false);
+    let account = |r: &JitRedemption| &world.accounts[world.grants[r.grant_index].account_index].id;
+    let covering = first_on(false);
+    let covered = covering.map(account);
     let used = vec![None; world.grants.len()];
     let auto = |gi: usize| policy.modes[gi] == EffectiveConsume::Auto;
     let taken = redemptions
         .iter()
         .filter(|r| r.hour == 0 && r.pool == *key && r.out_now && !r.needs_suggested)
         .any(|r| auto(r.grant_index));
-    if auto(gi)
-        && !taken
-        && let Some(why) = goes_later(input, world, policy, start, key, gi, redemptions)
+    let later = (auto(gi) && !taken)
+        .then(|| goes_later(input, world, policy, start, key, gi, redemptions, next))
+        .flatten();
+    let fits = jit::assess(world, policy, start, key, gi, 0, now, &used);
+    if (later.is_some() || fits.is_ok())
+        && let Some((hold, at)) = lapses_held(input, world, policy, key, gi)
     {
-        return Some(why);
+        return Some(lapses_before(&hold, &pool, at));
+    }
+    if later.is_some() {
+        return later;
     }
     let too_little = || {
         format!(
@@ -1095,7 +1194,7 @@ fn out_now_reason(
             acct.id
         )
     };
-    match jit::assess(world, policy, start, key, gi, 0, now, &used) {
+    match fits {
         Err(Skip::RefillsSoon(at)) => Some(format!(
             "Not used: `{}` refills on its own at {}.",
             acct.id,
@@ -1135,7 +1234,7 @@ fn out_now_reason(
         )),
         Err(Skip::TooLittle) => Some(too_little()),
         Ok(c) if c.under_floor && covered.is_none() => Some(too_little()),
-        Ok(_) if covered.is_none() => first_on(true).map(|other| {
+        Ok(_) if covered.is_none() => first_on(true).map(account).map(|other| {
             let mut sent = start.to_vec();
             for r in redemptions.iter().filter(|r| r.due) {
                 let g = &world.grants[r.grant_index];
@@ -1153,6 +1252,10 @@ fn out_now_reason(
             )
         }),
         Ok(_) | Err(Skip::NotBlocked) => covered.map(|other| {
+            let lapses = covering.and_then(|r| lapses_held(input, world, policy, key, r.grant_index));
+            if let Some((hold, _)) = lapses {
+                return format!("{}.", waits_for(&hold, &pool));
+            }
             if *other == acct.id {
                 format!("Not needed now: another reset on `{other}` covers {pool}.")
             } else {
@@ -1166,6 +1269,7 @@ fn out_now_reason(
 /// Why the automatic grant slot `gi`, which the plan does not use since it
 /// counts on suggested resets, may still go in pool `key` without them: once
 /// nothing holds the pool, or once it has run dry. `None` when it would not.
+#[allow(clippy::too_many_arguments)]
 fn goes_later(
     input: &PlannerInput,
     world: &World,
@@ -1174,6 +1278,7 @@ fn goes_later(
     key: &StreamKey,
     gi: usize,
     redemptions: &[JitRedemption],
+    next: &[JitRedemption],
 ) -> Option<String> {
     let now = input.now;
     let mut accounts = start.to_vec();
@@ -1192,16 +1297,58 @@ fn goes_later(
         return None;
     }
     let name = pool_name(key);
-    if let Some(hold) = pool_hold(input, world, key) {
-        return Some(may_go_after(&hold, &name));
-    }
-    let left = pool
+    let dry = pool
         .minutes_left()
-        .filter(|_| c.under_floor && !pool.out())?;
-    Some(format!(
-        "Waits until {name} runs out (forecast {}): it gives back too little to go before that.",
-        fmt_t(now + Duration::minutes(left.ceil() as i64))
-    ))
+        .filter(|_| c.under_floor && !pool.out())
+        .map(|left| now + Duration::minutes(left.ceil() as i64));
+    let runs_dry = |at| {
+        format!(
+            "Waits until {name} runs out (forecast {}): it gives back too little to go before that.",
+            fmt_t(at)
+        )
+    };
+    let Some(hold) = pool_hold(input, world, key) else {
+        return dry.map(runs_dry);
+    };
+    // The resets that go first once nothing holds the pool any more.
+    let first = next.iter().filter(|n| {
+        let ends = pool_hold(input, world, &n.pool);
+        n.grant_index != gi && ends.is_some_and(|h| h.until() <= hold.until())
+    });
+    for n in first {
+        let g = &world.grants[n.grant_index];
+        apply_redemption(&mut accounts[g.account_index], &g.grant, now, true);
+        used[n.grant_index] = Some(0);
+        let pool = jit::pool_state(world, &accounts, &lanes, key, now);
+        let covers = !pool.out_within(policy.lead_minutes);
+        let goes = jit::assess(world, policy, &accounts, key, gi, 0, now, &used).is_ok_and(|c| {
+            !c.under_floor
+                || !jit::floor_keeps_back(world, policy, &accounts, key, gi, 0, now, &used)
+        });
+        if goes && !covers {
+            continue;
+        }
+        let waits = waits_for(&hold, &name);
+        if lapses_held(input, world, policy, &n.pool, n.grant_index).is_some() {
+            return Some(format!("{waits}."));
+        }
+        let same = world.grants[gi].account_index == g.account_index;
+        return Some(format!(
+            "{waits}; if {} is still out after that, {} reset on `{}` goes first{}.",
+            pool_name(&n.pool),
+            if same { "another" } else { "the" },
+            world.accounts[g.account_index].id,
+            match covers {
+                true if n.pool == *key => " and covers it".into(),
+                true => format!(" and covers {name}"),
+                false => String::new(),
+            }
+        ));
+    }
+    Some(match dry.filter(|at| *at > hold.until()) {
+        Some(at) => runs_dry(at),
+        None => may_go_after(&hold, &name),
+    })
 }
 
 fn routing_hints(
