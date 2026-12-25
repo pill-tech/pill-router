@@ -9,7 +9,7 @@ use pill_router_core::routing::{
     LockKind, MODEL_UNSUPPORTED, PlannedTierKind, RetryAt, RetryFloor, RouteError, account_key,
     account_model_key, api_key, api_model_key, skip_is_harness_rejection,
 };
-use pill_router_core::usage::{ErrorEvent, ErrorProvenance, UsageRecord};
+use pill_router_core::usage::{ErrorEvent, ErrorProvenance, UsageRecord, plausible_count};
 use pill_router_core::{ApiDialect, CallerIdentity, ErrorCaller, RouterConfig};
 use serde_json::{Value, json};
 
@@ -163,10 +163,11 @@ struct Tokens {
 }
 
 impl Tokens {
-    /// USD at the provider's token prices (0 without them).
+    /// USD at the provider's token prices (0 without them). A count the
+    /// ledger saves as 0 ([`plausible_count`]) costs nothing.
     fn cost(self, pricing: &pill_router_core::config::Pricing) -> f64 {
-        let usd = self.input as f64 * pricing.input_per_mtok / 1e6
-            + self.output as f64 * pricing.output_per_mtok / 1e6;
+        let usd = plausible_count(self.input) as f64 * pricing.input_per_mtok / 1e6
+            + plausible_count(self.output) as f64 * pricing.output_per_mtok / 1e6;
         if usd.is_finite() { usd.max(0.0) } else { 0.0 }
     }
 }
@@ -2475,6 +2476,26 @@ mod tests {
             }
         );
         assert_eq!(openai_tokens(&json!({"data": []})), Tokens::default());
+    }
+
+    #[test]
+    fn a_token_count_the_ledger_drops_costs_nothing() {
+        use pill_router_core::usage::MAX_TOKEN_COUNT;
+        let pricing = pill_router_core::config::Pricing {
+            input_per_mtok: 2.0,
+            output_per_mtok: 30.0,
+            ..Default::default()
+        };
+        for (input, output, want) in [
+            (MAX_TOKEN_COUNT, 1_000_000, 2_030.0),
+            (MAX_TOKEN_COUNT + 1, 1_000_000, 30.0),
+            (1_000_000, MAX_TOKEN_COUNT, 30_002.0),
+            (1_000_000, MAX_TOKEN_COUNT + 1, 2.0),
+            (u64::MAX, u64::MAX, 0.0),
+        ] {
+            let got = Tokens { input, output }.cost(&pricing);
+            assert!((got - want).abs() < 1e-6, "{input}, {output}: {got}");
+        }
     }
 
     #[test]

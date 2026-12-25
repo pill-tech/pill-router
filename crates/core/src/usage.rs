@@ -32,6 +32,13 @@ pub fn cache_hit_rate(input: u64, cache_read: u64, cache_write: u64) -> f64 {
 /// of it: it is read as 0, never a guess.
 pub const MAX_TOKEN_COUNT: u64 = 1_000_000_000;
 
+/// What one token count of one request is worth keeping, and pricing: itself,
+/// or 0 above [`MAX_TOKEN_COUNT`]. Not for sums over several requests (hourly
+/// rows, grant reports), which can truly pass the limit.
+pub const fn plausible_count(n: u64) -> u64 {
+    if n <= MAX_TOKEN_COUNT { n } else { 0 }
+}
+
 /// One completed request's exact usage.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct UsageRecord {
@@ -58,17 +65,31 @@ impl UsageRecord {
         floor_hour(self.ts)
     }
 
-    /// The record with each token count above [`MAX_TOKEN_COUNT`] as 0.
+    /// The record with each token count held to [`plausible_count`].
     fn with_plausible_counts(&self) -> Self {
-        let count = |n: u64| if n <= MAX_TOKEN_COUNT { n } else { 0 };
         Self {
-            input_tokens: count(self.input_tokens),
-            output_tokens: count(self.output_tokens),
-            reasoning_tokens: count(self.reasoning_tokens),
-            cache_read_tokens: count(self.cache_read_tokens),
-            cache_write_tokens: count(self.cache_write_tokens),
+            input_tokens: plausible_count(self.input_tokens),
+            output_tokens: plausible_count(self.output_tokens),
+            reasoning_tokens: plausible_count(self.reasoning_tokens),
+            cache_read_tokens: plausible_count(self.cache_read_tokens),
+            cache_write_tokens: plausible_count(self.cache_write_tokens),
             ..self.clone()
         }
+    }
+
+    /// The names of the token counts [`Self::with_plausible_counts`] drops.
+    fn implausible_counts(&self) -> Vec<&'static str> {
+        [
+            ("input", self.input_tokens),
+            ("output", self.output_tokens),
+            ("reasoning", self.reasoning_tokens),
+            ("cache_read", self.cache_read_tokens),
+            ("cache_write", self.cache_write_tokens),
+        ]
+        .into_iter()
+        .filter(|(_, n)| plausible_count(*n) != *n)
+        .map(|(name, _)| name)
+        .collect()
     }
 }
 
@@ -320,8 +341,19 @@ impl UsageLedger {
     }
 
     /// Adds `r` to both. Token counts come from upstream replies, so each is
-    /// held to [`MAX_TOKEN_COUNT`] here; requests and money are kept as sent.
+    /// held to [`plausible_count`] here, with one warning when any is dropped:
+    /// spend caps do not see its cost. Requests and money are kept as sent, so
+    /// the caller prices plausible counts only.
     pub fn record(&self, r: &UsageRecord) -> CoreResult<()> {
+        let dropped = r.implausible_counts();
+        if !dropped.is_empty() {
+            tracing::warn!(
+                target = %r.target,
+                model = %r.model,
+                dropped = %dropped.join(","),
+                "implausible token counts in a reply: recorded as 0 and not priced"
+            );
+        }
         let r = r.with_plausible_counts();
         self.live.record(&r);
         self.db.record_usage(&r)

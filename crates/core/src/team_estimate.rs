@@ -1528,6 +1528,25 @@ mod tests {
         assert!((r.api_equiv_usd - 2.0).abs() < 1e-9);
     }
 
+    /// A report covers a whole lease, so the limit on one request's count
+    /// does not apply to it.
+    #[test]
+    fn a_grant_report_above_the_request_limit_keeps_its_full_value() {
+        let n = 3 * crate::usage::MAX_TOKEN_COUNT;
+        let e = run(
+            &config(),
+            &[seat("a", Some("example.com"))],
+            &[grant("a", now() - h(2), "gemini-3-flash", n)],
+            &[],
+            &[],
+        );
+        assert_eq!(e.grant_rollups.len(), 1);
+        let r = &e.grant_rollups[0];
+        assert_eq!(r.input_tokens, n);
+        assert!((r.api_equiv_usd - 3_000.0).abs() < 1e-6, "{r:?}");
+        assert_eq!(e.pools[0].week.as_ref().unwrap().used_tokens, n);
+    }
+
     /// Reports go up to `i64::MAX` a field: three in one hour pass `u64::MAX`.
     #[test]
     fn absurd_grant_reports_saturate() {
