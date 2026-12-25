@@ -176,7 +176,7 @@ describe("Routes test: Skipped reads Paused for a $0-cap API", () => {
     window.history.replaceState(null, "", "/routes?model=claude-opus-5-5")
     const user = userEvent.setup()
     render(<Routes />)
-    await user.click(await screen.findByRole("button", { name: "Test route" }, { timeout: 5000 }))
+    await user.click(await screen.findByRole("button", { name: "Test route" }))
     const list = within((await screen.findByText("Skipped", { selector: "dt" })).nextElementSibling as HTMLElement)
     const reason = (who: string) => list.getByText(who, { exact: false }).querySelector(".mu")!
     expect(list.getAllByText(/·/).map((el) => el.parentElement!.textContent)).toEqual([
@@ -221,7 +221,7 @@ describe("Routes test: a $0-cap API under an older router lock reads Paused", ()
     window.history.replaceState(null, "", "/routes?model=claude-opus-5-5")
     const user = userEvent.setup()
     render(<Routes />)
-    await user.click(await screen.findByRole("button", { name: "Test route" }, { timeout: 5000 }))
+    await user.click(await screen.findByRole("button", { name: "Test route" }))
     const list = within((await screen.findByText("Skipped", { selector: "dt" })).nextElementSibling as HTMLElement)
     expect(list.getAllByText(/·/).map((el) => el.parentElement!.textContent)).toEqual(["Zero API · Paused", "Five API · Cooling down", "Ten API · Out of quota"])
     expect(list.getByText("Zero API", { exact: false }).querySelector(".mu")).toHaveAttribute("title", "Daily cap $0")

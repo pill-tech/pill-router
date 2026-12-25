@@ -98,9 +98,18 @@ export default defineConfig({
     setupFiles: ["./src/test/setup.ts"],
     css: false,
     // Half the CPUs, not vitest's run default of all but one. On a busy shared 4-CPU box, three workers
-    // plus vitest's own process starve each other until 5 s test and 1 s `waitFor` timeouts fire in
-    // unrelated tests. Half leaves room for the main process and the host's neighbours; the slowest
-    // single file sets the wall time on larger machines anyway. `--maxWorkers` still overrides it.
+    // plus vitest's own process starve each other. Half leaves room for the main process and the host's
+    // neighbours; the slowest single file sets the wall time on larger machines anyway. `--maxWorkers`
+    // still overrides it.
     maxWorkers: "50%",
+    // Time limits only end a test that hangs; they never say how fast a machine must be. The slowest test takes
+    // 3 to 5 s, and nearly 60 s on a machine 10 times slower. Twice that leaves room, and a hang still ends far
+    // inside CI's 15 minutes. `findBy…` and `waitFor` have their own, shorter limit in src/test/setup.ts.
+    testTimeout: 120_000,
+    hookTimeout: 60_000,
+    // Stop after 20 failures. When a page comes up without its content, every test on it waits its full 15 s, and
+    // together they can outlast CI's 15 minutes. Vitest prints the reasons only at the end of the run, so a job
+    // cut off there would not show them. `--bail=0` runs everything.
+    bail: 20,
   },
 })

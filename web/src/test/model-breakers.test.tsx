@@ -160,20 +160,17 @@ describe("rendered breaker state", () => {
 
   test("the Accounts tag counts open models and names them", async () => {
     render(<Accounts />)
-    const tag = await screen.findByText("1 model open", undefined, { timeout: 5000 })
+    const tag = await screen.findByText("1 model open")
     expect(tag).toHaveClass("tag-crit")
     expect(tag).toHaveAttribute("title", "gpt-6-astra-prod")
   })
 
   const azureRow = async () => {
     let row: Element | undefined
-    await waitFor(
-      () => {
-        row = [...document.querySelectorAll(".mrows .m")].find((m) => m.textContent?.includes("Azure OpenAI"))
-        expect(row).toBeDefined()
-      },
-      { timeout: 5000 }
-    )
+    await waitFor(() => {
+      row = [...document.querySelectorAll(".mrows .m")].find((m) => m.textContent?.includes("Azure OpenAI"))
+      expect(row).toBeDefined()
+    })
     return row!
   }
 

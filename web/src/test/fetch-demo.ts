@@ -1,6 +1,6 @@
 import { screen, waitFor, within } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
-import { expect, vi } from "vitest"
+import { expect, onTestFinished, vi } from "vitest"
 import { demoFetch } from "../api/demo"
 import { ApiError } from "../api/errors"
 
@@ -44,6 +44,21 @@ export function stubFetchWithDemo(overrides: Record<string, unknown> = {}) {
   })
   vi.stubGlobal("fetch", fn)
   return calls
+}
+
+/**
+ * Undo what this test changes in the shared demo once it ends, pass, fail or timeout. Call it before the change:
+ * a line at the end of the test never runs when the test stops halfway.
+ */
+export function undoAtEnd(undo: () => Promise<unknown>) {
+  onTestFinished(async () => {
+    try {
+      await undo()
+    } catch (e) {
+      // The test stopped before it made the thing to delete.
+      if (!(e instanceof ApiError && e.status === 404)) throw e
+    }
+  })
 }
 
 function groupTriggers(): HTMLElement[] {

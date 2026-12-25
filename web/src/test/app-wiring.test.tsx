@@ -5,7 +5,7 @@ import { App } from "../App"
 import { demoFetch } from "../api/demo"
 import { Icon } from "../components/Icon"
 import { PASSWORD_CHANGED } from "../views/Access"
-import { reply, stubFetchWithDemo, type Call } from "./fetch-demo"
+import { reply, stubFetchWithDemo, undoAtEnd, type Call } from "./fetch-demo"
 
 type Ctx = { registerTool: ReturnType<typeof vi.fn>; unregisterTool?: ReturnType<typeof vi.fn> }
 let calls: Call[]
@@ -64,6 +64,11 @@ describe("Auth boot", () => {
   })
 
   test("changing the password ends this session and asks to sign in again", async () => {
+    // Left locked, the demo answers 401 to the next test's requests, which signs its page out too.
+    undoAtEnd(async () => {
+      await demoFetch("POST", "/api/auth/login", { password: "a-longer-secret" })
+      await demoFetch("PUT", "/api/auth/settings", { portal: "none" })
+    })
     await demoFetch("PUT", "/api/auth/settings", { portal: "password" })
     await demoFetch("POST", "/api/auth/login", { password: "correct horse" })
     calls = stubFetchWithDemo()

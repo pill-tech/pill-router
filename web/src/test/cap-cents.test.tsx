@@ -9,7 +9,7 @@ import { Accounts, ProviderRow } from "../views/Accounts"
 import { Forecast } from "../views/Forecast"
 import { TierMembers } from "../views/Routes"
 import { Usage } from "../views/Usage"
-import { stubFetchWithDemo } from "./fetch-demo"
+import { stubFetchWithDemo, undoAtEnd } from "./fetch-demo"
 
 afterEach(() => {
   cleanup()
@@ -94,6 +94,7 @@ describe("Accounts › drawer keeps the cap's cents", () => {
   const base = { name: "Anthropic API", dialect: "anthropic_messages", base_url: "https://api.anthropic.com", api_keys: [], model_aliases: {} }
 
   test.each(CASES)("a %s cap fills both fields with it, unrounded", async (cap) => {
+    undoAtEnd(() => demoFetch("PUT", "/api/providers/anthropic-api", { ...base, daily_cap_usd: null, monthly_cap_usd: null }))
     await demoFetch("PUT", "/api/providers/anthropic-api", { ...base, daily_cap_usd: cap, monthly_cap_usd: cap })
     stubFetchWithDemo()
     const user = userEvent.setup()
@@ -105,7 +106,6 @@ describe("Accounts › drawer keeps the cap's cents", () => {
       expect((within(dlg).getByLabelText(label) as HTMLInputElement).value).toBe(String(cap))
     }
     expect(within(dlg).queryAllByText("Paused")).toHaveLength(cap === 0 ? 2 : 0)
-    await demoFetch("PUT", "/api/providers/anthropic-api", { ...base, daily_cap_usd: null, monthly_cap_usd: null })
   })
 })
 

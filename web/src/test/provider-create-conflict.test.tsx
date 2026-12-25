@@ -25,8 +25,7 @@ const posts = (calls: Call[]) => calls.filter((c) => c.method === "POST" && c.ur
 const listLoads = (calls: Call[]) => calls.filter((c) => c.method === "GET" && c.url === "/api/providers").length
 const saved = async (id: string) => (await demoFetch<{ providers: ApiProvider[] }>("GET", "/api/providers")).providers.find((p) => p.id === id)
 
-// Each test renders Accounts and types a whole form (3-6s on CI), past vitest's 5s default.
-describe("Add with an ID the stale list doesn't have yet", { timeout: 20_000 }, () => {
+describe("Add with an ID the stale list doesn't have yet", () => {
   beforeEach(async () => {
     vi.clearAllMocks()
     await demoFetch("PUT", `/api/providers/${STALE}`, { name: "Stale API", dialect: "openai_chat", base_url: SAVED_URL, api_keys: ["sk-saved-key-1111bbbb"], model_aliases: {} })
@@ -41,7 +40,7 @@ describe("Add with an ID the stale list doesn't have yet", { timeout: 20_000 }, 
     const calls = stubFetchWithDemo({ "GET /api/providers": { providers: all.providers.filter((p) => p.id !== STALE) } })
     const user = userEvent.setup()
     render(<Accounts />)
-    await screen.findByText("Anthropic API", undefined, { timeout: 5000 })
+    await screen.findByText("Anthropic API")
     expect(screen.queryByText("Stale API")).toBeNull()
     await user.click(screen.getByRole("button", { name: "Add API" }))
     const dlg = await screen.findByRole("dialog")

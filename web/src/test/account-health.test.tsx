@@ -522,7 +522,7 @@ describe("a broken account skipped by routing", () => {
     window.history.replaceState(null, "", "/routes?model=gemini-4-neon")
     const user = userEvent.setup()
     render(<Routes />)
-    await user.click(await screen.findByRole("button", { name: "Test route" }, { timeout: 5000 }))
+    await user.click(await screen.findByRole("button", { name: "Test route" }))
     const skipped = await screen.findByText("· Broken · Never served")
     expect(skipped.parentElement?.textContent).toContain("Antigravity Ultra #8")
     expect(document.body).not.toHaveTextContent("BROKEN:")

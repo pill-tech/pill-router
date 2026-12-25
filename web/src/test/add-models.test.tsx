@@ -314,14 +314,14 @@ const modelLists = () => calls.filter((c) => c.method === "GET" && /^\/api\/prov
 async function openAdd(provider: string | null = "openrouter") {
   window.history.replaceState(null, "", provider ? `/routes?add=1&provider=${provider}` : "/routes?add=1")
   render(<Routes />)
-  return screen.findByRole("dialog", { name: "Add models" }, { timeout: 5000 })
+  return screen.findByRole("dialog", { name: "Add models" })
 }
 /** The demo router with only these custom APIs enabled, in its own order. */
 async function onlyApis(ids: string[]) {
   const all = await demoFetch<{ providers: ApiProvider[] }>("GET", "/api/providers")
   return { "GET /api/providers": { ...all, providers: all.providers.filter((p) => ids.includes(p.id)) } }
 }
-const listbox = (dlg: HTMLElement) => within(dlg).findByRole("listbox", { name: "Models" }, { timeout: 5000 })
+const listbox = (dlg: HTMLElement) => within(dlg).findByRole("listbox", { name: "Models" })
 const option = (dlg: HTMLElement, id: RegExp) => within(dlg).getByRole("option", { name: id })
 const optAt = (list: HTMLElement, i: number) => document.getElementById(`${list.id}-opt-${i}`)
 const activeOf = (list: HTMLElement) => list.getAttribute("aria-activedescendant")
@@ -455,7 +455,7 @@ describe("Add models dialog", () => {
     })
     const user = userEvent.setup()
     const dlg = await openAdd(null)
-    expect(await within(dlg).findByText("OpenRouter: Its key was rejected.", undefined, { timeout: 5000 })).toBeInTheDocument()
+    expect(await within(dlg).findByText("OpenRouter: Its key was rejected.")).toBeInTheDocument()
     expect(await within(dlg).findByText("OpenAI API can't list its models here.")).toBeInTheDocument()
     const list = await listbox(dlg)
     expect(within(list).getByRole("option", { name: "claude-haiku-5, Claude Haiku 5, Anthropic API" })).toBeInTheDocument()
@@ -1062,7 +1062,7 @@ describe("Accounts: Choose models", () => {
     const user = userEvent.setup()
     window.history.replaceState(null, "", "/accounts")
     render(<Accounts />)
-    await screen.findByText("OpenRouter", undefined, { timeout: 5000 })
+    await screen.findByText("OpenRouter")
     await user.click(screen.getByRole("button", { name: "Edit OpenRouter" }))
     const editor = await screen.findByRole("dialog", { name: "Edit OpenRouter" })
     const include = within(editor).getByLabelText("Include patterns") as HTMLInputElement
@@ -1089,7 +1089,7 @@ describe("Accounts: Choose models", () => {
     const user = userEvent.setup()
     window.history.replaceState(null, "", "/accounts")
     render(<Accounts />)
-    await screen.findByText("OpenRouter", undefined, { timeout: 5000 })
+    await screen.findByText("OpenRouter")
     await user.click(screen.getByRole("button", { name: "Edit OpenRouter" }))
     const editor = await screen.findByRole("dialog", { name: "Edit OpenRouter" })
     const include = within(editor).getByLabelText("Include patterns") as HTMLInputElement

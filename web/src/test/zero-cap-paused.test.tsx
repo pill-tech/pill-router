@@ -6,7 +6,7 @@ import { demoFetch } from "../api/demo"
 import type { ApiProvider, ProviderHealth } from "../api/types"
 import { portalAgent } from "../lib/agent"
 import { Accounts, ProviderRow } from "../views/Accounts"
-import { stubFetchWithDemo, type Call } from "./fetch-demo"
+import { stubFetchWithDemo, undoAtEnd, type Call } from "./fetch-demo"
 
 afterEach(() => {
   cleanup()
@@ -315,6 +315,7 @@ describe("Add API never replaces a saved API", () => {
   const posts = (calls: Call[]) => calls.filter((c) => c.method === "POST" && c.url === "/api/providers")
 
   test("a new API with empty caps sends no cap fields", async () => {
+    undoAtEnd(() => demoFetch("DELETE", "/api/providers/fresh-api"))
     const { user, dlg, calls } = await openAdd()
     await user.type(within(dlg).getByLabelText("Name"), "Fresh API")
     await user.click(within(dlg).getByRole("button", { name: "Add API" }))
@@ -323,10 +324,10 @@ describe("Add API never replaces a saved API", () => {
     expect(body.id).toBe("fresh-api")
     expect("daily_cap_usd" in body).toBe(false)
     expect("monthly_cap_usd" in body).toBe(false)
-    await demoFetch("DELETE", "/api/providers/fresh-api")
   })
 
   test("a cap typed while adding is sent, and only that one", async () => {
+    undoAtEnd(() => demoFetch("DELETE", "/api/providers/capped-api"))
     const { user, dlg, calls } = await openAdd()
     await user.type(within(dlg).getByLabelText("Name"), "Capped API")
     await user.type(within(dlg).getByLabelText("Monthly cap, USD"), "50")
@@ -335,7 +336,6 @@ describe("Add API never replaces a saved API", () => {
     const body = posts(calls)[0]!.body as Record<string, unknown>
     expect(body.monthly_cap_usd).toBe(50)
     expect("daily_cap_usd" in body).toBe(false)
-    await demoFetch("DELETE", "/api/providers/capped-api")
   })
 
   test("typing an ID that's taken shows why and blocks Add", async () => {

@@ -33,7 +33,7 @@ afterEach(() => {
 test("a plan refusal reads in plain English in the route test", async () => {
   const user = userEvent.setup()
   render(<Routes />)
-  const run = await screen.findByRole("button", { name: "Test route" }, { timeout: 5000 })
+  const run = await screen.findByRole("button", { name: "Test route" })
   await user.click(run)
   await screen.findByText("Moved off Claude Max #1: Model not on this plan")
   const skipped = await screen.findByText("· Model not on this plan")

@@ -37,7 +37,7 @@ test("an agent can find and change every reset control", async () => {
     ],
   })
   expect(r.ok, r.error?.message).toBe(true)
-  await vi.waitFor(() =>
+  await waitFor(() =>
     expect(calls.some((c) => c.url === "/api/resets/policy" && (c.body as { mode?: string }).mode === "suggest_only")).toBe(true)
   )
   expect(calls.some((c) => c.url.startsWith("/api/forecast?horizon_hours=24"))).toBe(true)
@@ -58,7 +58,7 @@ test("spending a reset needs the person's approval", async () => {
 
   approve = true
   await agent.act(step)
-  await vi.waitFor(() => expect(calls.some((c) => c.method === "POST" && c.url.includes("/spend"))).toBe(true))
+  await waitFor(() => expect(calls.some((c) => c.method === "POST" && c.url.includes("/spend"))).toBe(true))
 })
 
 test("a one-time secret stays out of the agent's snapshot", async () => {
