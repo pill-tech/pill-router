@@ -1755,8 +1755,8 @@ async fn a_refresh_with_an_absurd_lifetime_keeps_the_rotated_tokens() {
     assert!(renewed.expires_at.is_some());
 }
 
-/// Every account is polled on one task: a panic in one poll would end them
-/// all until a restart.
+/// A reset time out of range costs neither the account's own reading nor the
+/// other accounts' polls.
 #[tokio::test]
 async fn an_absurd_reset_time_does_not_stop_the_other_accounts_polls() {
     let (e, _) = setup().await;
@@ -2014,6 +2014,173 @@ async fn one_slow_account_cannot_stall_a_polling_pass() {
     assert!(a1.error.as_deref().unwrap().contains("timed out"));
     let cx = health.iter().find(|h| h.account_id == "cx1").unwrap();
     assert_eq!(cx.status, "active");
+}
+
+/// What the panics below say: as if they quoted a provider's reply.
+const PANIC_TEXT: &str = "cannot read reply {token: hunter2}";
+/// The fixed message an account shows instead.
+const POLL_PANICKED: &str = "quota poll ended unexpectedly";
+
+/// Panics for the accounts it holds, and counts every poll.
+#[derive(Default)]
+struct PanickingPoller {
+    panics_for: Mutex<Vec<&'static str>>,
+    polls: AtomicUsize,
+}
+
+#[async_trait]
+impl QuotaPoller for PanickingPoller {
+    fn provider(&self) -> SubscriptionProvider {
+        SubscriptionProvider::ClaudeCode
+    }
+    async fn poll(
+        &self,
+        account: &AccountConfig,
+        _credential: Option<&OAuthCredential>,
+    ) -> Result<pill_router_acp::PollResult, pill_router_acp::PollError> {
+        self.polls.fetch_add(1, Ordering::SeqCst);
+        // Not at its first step, as a real poll would.
+        tokio::task::yield_now().await;
+        let panics = self.panics_for.lock().contains(&account.id.as_str());
+        assert!(!panics, "{PANIC_TEXT}");
+        Ok(claude_poll(Some(10.0), 20.0))
+    }
+}
+
+/// The two Claude accounts of [`base_config`], polled by a
+/// [`PanickingPoller`] that panics for `panics_for`.
+fn panicking_loop(panics_for: &[&'static str]) -> (common::Env, PollerLoop, Arc<PanickingPoller>) {
+    let e = env_with(base_config("strict_priority"));
+    e.store_credential("a1", SubscriptionProvider::ClaudeCode, "t1");
+    e.store_credential("a2", SubscriptionProvider::ClaudeCode, "t2");
+    let poller = Arc::new(PanickingPoller::default());
+    poller.panics_for.lock().extend(panics_for);
+    let mut pollers = pill_router_acp::PollerRegistry::new();
+    pollers.insert(SubscriptionProvider::ClaudeCode, poller.clone());
+    let lp = PollerLoop::new(
+        e.config.clone(),
+        e.pool.clone(),
+        e.db.clone(),
+        e.vault.clone(),
+        pollers,
+    );
+    (e, lp, poller)
+}
+
+fn status(e: &common::Env, id: &str) -> (String, Option<String>) {
+    let a = e.db.get_account(id).unwrap().unwrap();
+    (a.status, a.last_error)
+}
+
+#[tokio::test]
+async fn a_poll_that_panics_fails_alone_with_a_fixed_message() {
+    listen();
+    let (e, lp, _) = panicking_loop(&["a1"]);
+    let health = lp.poll_accounts(None, false).await;
+    let of = |id: &str| health.iter().find(|h| h.account_id == id).unwrap();
+    assert_eq!(of("a2").status, "active");
+    assert_eq!(e.pool.quotas().get("a2").unwrap().buckets.len(), 3);
+    assert_eq!(of("a1").status, "error");
+    assert_eq!(of("a1").error.as_deref(), Some(POLL_PANICKED));
+    assert_eq!(
+        status(&e, "a1"),
+        ("error".to_string(), Some(POLL_PANICKED.to_string()))
+    );
+    let errors = e.db.recent_errors(10).unwrap();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_eq!(errors[0].kind, "quota_poll");
+    assert_eq!(errors[0].message, POLL_PANICKED);
+    assert_eq!(errors[0].target.as_deref(), Some("acct:a1"));
+    assert_eq!(
+        errors[0].provenance,
+        pill_router_core::usage::ErrorProvenance::Local
+    );
+    // A health check polls in its caller's task: it answers, too.
+    let h = lp.account_health_check("a1").await.unwrap();
+    assert_eq!(h.error.as_deref(), Some(POLL_PANICKED));
+    assert!(logged("hunter2").is_empty());
+}
+
+/// The background loop on paused time: the first pass runs at once, the next
+/// ones every [`PASS_EVERY`].
+fn spawn_loop(
+    e: &common::Env,
+    lp: PollerLoop,
+) -> (
+    tokio::sync::watch::Sender<bool>,
+    tokio::task::JoinHandle<()>,
+) {
+    let edit = e.config.update(|c| {
+        c.pollers.interval_secs = PASS_EVERY.as_secs();
+        Ok(())
+    });
+    edit.unwrap();
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    (stop, Arc::new(lp).spawn(stopped))
+}
+
+const PASS_EVERY: Duration = Duration::from_secs(60);
+
+/// The loop is still there, and ends when told to, long before its next pass.
+async fn stops(stop: tokio::sync::watch::Sender<bool>, task: tokio::task::JoinHandle<()>) {
+    assert!(!task.is_finished());
+    stop.send(true).unwrap();
+    let ended = tokio::time::timeout(Duration::from_secs(1), task).await;
+    ended.expect("the loop did not stop").unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_loop_outlives_a_poll_that_panics_and_the_account_recovers() {
+    let (e, lp, poller) = panicking_loop(&["a1"]);
+    let (stop, task) = spawn_loop(&e, lp);
+    let polls = || poller.polls.load(Ordering::SeqCst);
+
+    // Not retried before the next pass.
+    tokio::time::sleep(PASS_EVERY / 2).await;
+    assert_eq!(polls(), 2);
+    assert_eq!(status(&e, "a1").0, "error");
+    assert_eq!(status(&e, "a2").0, "active");
+    tokio::time::sleep(PASS_EVERY).await;
+    assert_eq!(polls(), 4);
+    assert_eq!(status(&e, "a1").0, "error");
+
+    poller.panics_for.lock().clear();
+    tokio::time::sleep(PASS_EVERY).await;
+    assert_eq!(polls(), 6);
+    assert_eq!(status(&e, "a1"), ("active".to_string(), None));
+    assert_eq!(e.pool.quotas().get("a1").unwrap().buckets.len(), 3);
+    stops(stop, task).await;
+}
+
+/// Counts its calls and panics in each.
+struct PanickingHook(AtomicUsize);
+
+#[async_trait]
+impl PostPollHook for PanickingHook {
+    async fn after_poll(&self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        panic!("{PANIC_TEXT}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_loop_outlives_a_hook_that_panics() {
+    listen();
+    let (e, lp, poller) = panicking_loop(&[]);
+    let hook = Arc::new(PanickingHook(AtomicUsize::new(0)));
+    lp.set_hook(hook.clone());
+    let (stop, task) = spawn_loop(&e, lp);
+    tokio::time::sleep(PASS_EVERY / 2).await;
+    assert_eq!(hook.0.load(Ordering::SeqCst), 1);
+    tokio::time::sleep(PASS_EVERY).await;
+    assert_eq!(hook.0.load(Ordering::SeqCst), 2);
+    assert_eq!(poller.polls.load(Ordering::SeqCst), 4);
+    let lines = logged("a quota polling pass ended unexpectedly");
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert!(lines.iter().all(|l| l.contains("ERROR")), "{lines:?}");
+    assert!(logged("hunter2").is_empty());
+    assert_eq!(status(&e, "a1").0, "active");
+    stops(stop, task).await;
 }
 
 /// Answers after a short delay, with one bucket or (when `fail`) an error.
