@@ -97,6 +97,7 @@ fn unreadable() -> Vec<(Value, bool)> {
         part["file_id"] = json!("file-1");
         part
     };
+    let headerless = |media_type: &str| audio_url(&format!("data:{media_type};base64,{WAV}"));
     let data = json!({"data": WAV, "format": "wav"});
     vec![
         (json!({"type": "input_audio"}), false),
@@ -111,6 +112,16 @@ fn unreadable() -> Vec<(Value, bool)> {
         (audio_url("data:image/png;base64,iVBORw0KGgo="), false),
         // Raw PCM needs a sample rate the canonical form cannot hold.
         (audio_url(&pcm), false),
+        (headerless("audio/x-pcm"), false),
+        (headerless("audio/pcm16"), false),
+        (headerless("audio/L8"), false),
+        (headerless("audio/L16;rate=16000"), false),
+        (headerless("audio/L24"), false),
+        (headerless("audio/basic"), false),
+        (headerless("audio/PCMU"), false),
+        (headerless("audio/PCMA"), false),
+        (headerless("audio/mulaw"), false),
+        (headerless("audio/alaw"), false),
         (
             json!({"type": "input_audio", "audio_url": pcm,
                 "format": {"type": "audio/pcm", "sample_rate": 16000}}),
@@ -133,6 +144,19 @@ fn unreadable() -> Vec<(Value, bool)> {
         (id(audio_url("")), true),
         (id(audio_url("https://x.test/a.wav")), true),
         (id(audio_url("data:audio/wav;base64,")), true),
+        (id(audio_url("data:audio/wav,notbase64")), true),
+        (id(audio_url("data:image/png;base64,iVBORw0KGgo=")), true),
+        (id(audio_url("data:;base64,AAAAAAAAAAAAAAAA")), true),
+        // Beside a URL the upstream does read, the id pins nothing.
+        (id(audio_url(&pcm)), false),
+        (
+            id(json!({"type": "input_audio", "audio_url": wav_url(),
+                "format": {"type": "audio/pcm", "sample_rate": 16000}})),
+            false,
+        ),
+        // A blank id names no file.
+        (json!({"type": "input_audio", "file_id": ""}), false),
+        (json!({"type": "input_audio", "file_id": "  "}), false),
         (
             id(json!({"type": "input_audio", "input_audio": data})),
             true,
@@ -181,6 +205,19 @@ fn an_audio_data_url_is_read_and_counted() {
             "audio/wav",
             WAV,
         ),
+        // So is one beside a blank file id, which names no file to pin.
+        (
+            json!({"type": "input_audio", "file_id": "",
+                "input_audio": {"data": WAV, "format": "wav"}}),
+            "audio/wav",
+            WAV,
+        ),
+        (
+            json!({"type": "input_audio", "file_id": "  ", "audio_url": "",
+                "input_audio": {"data": WAV, "format": "wav"}}),
+            "audio/wav",
+            WAV,
+        ),
     ] {
         let bare = json!({"model": MODEL, "input": [part]});
         for body in [user(&part), bare] {
@@ -197,31 +234,66 @@ fn an_audio_data_url_is_read_and_counted() {
     assert_eq!(scan(&user(&both)).inline_bytes, 24);
 }
 
+/// Every row is checked on its own and all the failing ones are named, so
+/// one bad row never hides the next.
 #[test]
 fn unreadable_audio_is_passthrough_only_and_never_empty_audio() {
+    let mut wrong = Vec::new();
     for (part, file_id) in unreadable() {
         let body = user(&part);
         let got = scan(&body);
-        assert!(got.opaque && got.passthrough_only(), "{body}");
-        assert_eq!(
-            got.file_ids.contains(FileProvider::Openai),
-            file_id,
-            "{body}"
-        );
-        let MediaSource::Url { url } = parsed(&body) else {
-            panic!("read: {body}");
+        let mut check = |ok: bool, what: &str| {
+            if !ok {
+                wrong.push(format!("{what}: {part}"));
+            }
         };
-        assert_eq!(
-            url,
-            part["audio_url"].as_str().unwrap_or_default(),
-            "{body}"
+        check(got.opaque && got.passthrough_only(), "not opaque");
+        check(
+            got.file_ids.contains(FileProvider::Openai) == file_id,
+            if file_id { "not pinned" } else { "pinned" },
+        );
+        let url = part["audio_url"].as_str().unwrap_or_default();
+        check(
+            parsed(&body) == MediaSource::Url { url: url.into() },
+            "read as audio",
         );
     }
+    assert!(
+        wrong.is_empty(),
+        "{} wrong:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
     // A remote URL holds no inline bytes; raw PCM does.
     let remote = scan(&user(&audio_url("https://x.test/a.wav")));
     assert_eq!(remote.inline_bytes, 0);
+    for url in ["HTTPS://x.test/a.wav", " Http://x.test/a.wav "] {
+        assert_eq!(scan(&user(&audio_url(url))).inline_bytes, 0, "{url:?}");
+    }
     let pcm = scan(&user(&audio_url(&format!("data:audio/pcm;base64,{WAV}"))));
     assert_eq!(pcm.inline_bytes, 12);
+}
+
+/// The size count is shared by every media part: a chat image's URL is
+/// measured in any case and past whitespace too.
+#[test]
+fn an_images_inline_bytes_count_whatever_the_scheme_case() {
+    for (url, want) in [
+        ("data:image/png,AAAAAAAA", 8),
+        ("DATA:image/png,AAAAAAAA", 8),
+        (" data:image/png,AAAAAAAA", 8),
+        ("Data:image/png;BASE64,AAAAAAAA", 6),
+        ("https://x.test/a.png", 0),
+        ("HTTPS://x.test/a.png", 0),
+        (" http://x.test/a.png", 0),
+    ] {
+        let body = json!({"model": MODEL, "messages": [{"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": url}}]}]});
+        let got = scan_media(C, &body);
+        assert_eq!(got.inline_bytes, want, "{url:?}");
+        assert_eq!(got.kinds.names(), vec!["image"], "{url:?}");
+        assert!(!got.passthrough_only(), "{url:?}");
+    }
 }
 
 /// A usable `audio_url` is what an upstream reads, so an id beside it pins
@@ -526,10 +598,30 @@ async fn an_audio_file_id_reaches_an_opted_in_responses_provider_only() {
 #[tokio::test]
 async fn audio_url_bytes_over_the_inline_cap_are_a_413() {
     let (h, rec) = codex("[server]\nmax_body_bytes = 2097152\n").await;
-    let part = audio_url(&format!("data:audio/wav,{}", "A".repeat(1_835_008)));
-    for sent in std::iter::once(user(&part)).chain(tool_outputs(&part)) {
-        let (st, _, b) = h.post("/v1/responses", sent).await;
-        assert_refused(st, &b, StatusCode::PAYLOAD_TOO_LARGE, "input_too_large");
+    for scheme in ["data:", "DATA:", " data:"] {
+        let part = audio_url(&format!("{scheme}audio/wav,{}", "A".repeat(1_835_008)));
+        for sent in std::iter::once(user(&part)).chain(tool_outputs(&part)) {
+            let (st, _, b) = h.post("/v1/responses", sent).await;
+            assert_refused(st, &b, StatusCode::PAYLOAD_TOO_LARGE, "input_too_large");
+        }
     }
     assert_eq!(rec.count(), 0);
+}
+
+/// A blank `file_id` names no file: the readable audio beside it is served
+/// by a provider that did not opt in to file ids.
+#[tokio::test]
+async fn a_blank_file_id_beside_readable_audio_is_served() {
+    let (h, rec) = api("openai_chat", false).await;
+    for id in ["", "  "] {
+        let audio = json!({"data": WAV, "format": "wav"});
+        let part = json!({"type": "input_audio", "input_audio": audio, "file_id": id});
+        let (st, _, b) = h.post("/v1/responses", user(&part)).await;
+        assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+        assert_eq!(
+            rec.last_body()["messages"][0]["content"][0],
+            json!({"type": "input_audio", "input_audio": audio})
+        );
+    }
+    assert_eq!(rec.count(), 2);
 }

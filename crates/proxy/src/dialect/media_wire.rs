@@ -152,6 +152,34 @@ fn parse_input_audio(part: &Value) -> ContentPart {
     )
 }
 
+/// The `audio_url` of a Responses `input_audio` part when an upstream can
+/// read it, as `(media type, base64 data)`: a base64 `data:` URL of audio
+/// with a payload (raw PCM included).
+pub(crate) fn audio_data_url(part: &Value) -> Option<(String, &str)> {
+    let (media_type, data) = base64_data_url(str_at(part, "audio_url")?)?;
+    let audio = Modality::from_mime(&media_type) == Modality::Audio;
+    (audio && !data.is_empty()).then_some((media_type, data))
+}
+
+/// Whether audio of (normalized) `media_type` is bare samples with no
+/// header (raw PCM, G.711): its sample rate is not in the bytes.
+fn headerless_audio(media_type: &str) -> bool {
+    matches!(
+        media_type,
+        "audio/pcm"
+            | "audio/x-pcm"
+            | "audio/pcm16"
+            | "audio/l8"
+            | "audio/l16"
+            | "audio/l24"
+            | "audio/basic"
+            | "audio/pcmu"
+            | "audio/pcma"
+            | "audio/mulaw"
+            | "audio/alaw"
+    )
+}
+
 /// The inline audio of a Responses `input_audio` part, as `(media type,
 /// base64 data)`: its `audio_url` (a base64 `data:` URL, the form the
 /// Responses API documents), else `input_audio: {data, format}` when the
@@ -159,24 +187,22 @@ fn parse_input_audio(part: &Value) -> ContentPart {
 /// [`super::scan_media`] share: a part it gives `None` for is
 /// [`super::MediaShape::opaque`] (passthrough only). That is one with
 ///
-/// - an `audio_url` that is not a base64 `data:` URL of audio with a
-///   payload (a remote URL, a value that is not a string);
-/// - raw PCM, or a `format` that is not the data URL's own type: the
-///   canonical form has no place for the sample rate raw PCM needs, so a
-///   translation would lose it;
+/// - an `audio_url` that no upstream can read ([`audio_data_url`]: a
+///   remote URL, a value that is not a string);
+/// - headerless audio ([`headerless_audio`]), or a `format` that is not the
+///   data URL's own type: the canonical form has no place for the sample
+///   rate raw PCM needs, so a translation would lose it;
 /// - no `audio_url` and a `file_id` (the upstream reads the id, so a
 ///   `data` beside it is not what it would hear);
 /// - a blank `data` and nothing else.
 pub(crate) fn responses_audio(part: &Value) -> Option<(String, &str)> {
     if has_words(part.get("audio_url")) {
-        let (media_type, data) = base64_data_url(str_at(part, "audio_url")?)?;
+        let (media_type, data) = audio_data_url(part)?;
         let format = part.get("format").filter(|f| !f.is_null());
         let same_format = format.is_none_or(|f| {
             str_at(f, "type").is_some_and(|t| normalize_media_type(t) == media_type)
         });
-        let raw = matches!(media_type.as_str(), "audio/pcm" | "audio/l16");
-        let audio = Modality::from_mime(&media_type) == Modality::Audio;
-        return (audio && !raw && same_format && !data.is_empty()).then_some((media_type, data));
+        return (same_format && !headerless_audio(&media_type)).then_some((media_type, data));
     }
     if has_words(part.get("file_id")) {
         return None;
