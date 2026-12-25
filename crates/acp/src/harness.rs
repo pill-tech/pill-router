@@ -767,6 +767,10 @@ struct Shared {
     pending: Mutex<HashMap<RequestId, oneshot::Sender<Result<Value, RpcError>>>>,
     subscribers: Mutex<HashMap<String, mpsc::Sender<ChildEvent>>>,
     alive: AtomicBool,
+    /// The harness died unasked, and the first [`Shared::fail_all_on_death`]
+    /// decides how its open calls fail. Set as `alive` goes, under the
+    /// `pending` lock.
+    death_reported: AtomicBool,
     /// Lines for the harness's stdin; `None` once it is over (see
     /// [`Shared::close_input`]).
     out_tx: Mutex<Option<mpsc::UnboundedSender<String>>>,
@@ -782,6 +786,7 @@ impl Shared {
             pending: Mutex::new(HashMap::new()),
             subscribers: Mutex::new(HashMap::new()),
             alive: AtomicBool::new(true),
+            death_reported: AtomicBool::new(false),
             out_tx: Mutex::new(Some(out_tx)),
             shutdown: OnceLock::new(),
         };
@@ -798,11 +803,12 @@ impl Shared {
     /// that are still open fail, as when a write fails: a cancelled turn whose
     /// harness is over ends by that alone if a helper keeps the output open.
     ///
-    /// Not while [`Shared::fail_all_on_death`] still looks for a stop: the
-    /// sender goes only after it, and [`write_lines`] keeps the other end
-    /// until it returns, so lines are still queued then.
+    /// Not the calls of a harness that died unasked: they are left to
+    /// [`Shared::fail_all_on_death`], which may still look for a stop. A
+    /// harness is marked dead before its lines go unsent, so no such report
+    /// can begin after the look at it here.
     fn tell(&self, line: String) {
-        if !self.send_line(line) {
+        if !self.send_line(line) && !self.death_reported.load(Ordering::SeqCst) {
             self.fail_all("harness stdin closed");
         }
     }
@@ -827,11 +833,25 @@ impl Shared {
     /// waits up to [`STOP_RACE`] for that mark first. Only a harness that
     /// died unasked pays the wait (one the router stops is no longer alive).
     ///
+    /// Both the reader and the writer report a death. The first report alone
+    /// decides, with its `why`: a later one leaves the calls to it. Only the
+    /// router's own shutdown ([`AcpChild::terminate_for_shutdown`]) fails them
+    /// before it does.
+    ///
     /// The harness is marked dead before the wait: new turns never reach it
     /// (they start a fresh harness, or fail with "harness is not running"),
     /// only the calls it already had wait for the verdict.
     async fn fail_all_on_death(&self, why: &str) {
-        let unasked = self.alive.swap(false, Ordering::SeqCst);
+        let unasked = {
+            // Atomic with `AcpChild::try_retire`: retired or died, never both.
+            let _pending = self.pending.lock();
+            if self.death_reported.load(Ordering::SeqCst) {
+                return;
+            }
+            let unasked = self.alive.swap(false, Ordering::SeqCst);
+            self.death_reported.store(unasked, Ordering::SeqCst);
+            unasked
+        };
         let stopping = match self.shutdown.get() {
             Some(flag) if unasked => flag.stopping_within(STOP_RACE).await,
             _ => false,
@@ -2017,6 +2037,7 @@ pub struct HarnessManager {
     children: Mutex<HashMap<String, Arc<AcpChild>>>,
     /// Harnesses evicted from `children` that still serve open sessions;
     /// each ends once its last session does (see [`HarnessManager::after_session_end`]).
+    /// Dead ones too, until [`HarnessManager::end_dead`] ends them.
     draining: Mutex<Vec<(String, Arc<AcpChild>)>>,
     /// Harnesses that left both lists to be ended, for
     /// [`HarnessManager::shutdown`] alone. One gets here before it leaves the
@@ -3497,8 +3518,9 @@ mod tests {
     mod process_lifecycle {
         use crate::harness::{AcpChild, HarnessManager, Shared, TERMINATE_GRACE, write_lines};
         use crate::process::tests::{assert_gone, read_pid, running};
-        use crate::protocol::RequestId;
+        use crate::protocol::{RequestId, RpcError};
         use pill_router_core::config::AccountConfig;
+        use pill_router_core::shutdown::{HARNESS_SHUTDOWN_MSG, STOP_RACE, ShutdownFlag};
         use pill_router_core::{
             ConfigStore, Database, MasterKey, RouterConfig, SubscriptionProvider, Vault,
         };
@@ -3509,6 +3531,9 @@ mod tests {
         use std::time::Duration;
         use tokio::io::AsyncWrite;
         use tokio::sync::oneshot;
+        use tokio::time::Instant;
+
+        type OpenCall = oneshot::Receiver<Result<Value, RpcError>>;
 
         /// A script that starts a long-running grandchild in its own process
         /// group, records its pid in `file`, then waits on it.
@@ -3700,7 +3725,6 @@ mod tests {
         /// shared mark is set, and no harness starts afterwards.
         #[tokio::test]
         async fn shutdown_fails_pending_calls_as_shutdown_and_refuses_new_harnesses() {
-            use pill_router_core::shutdown::{HARNESS_SHUTDOWN_MSG, ShutdownFlag};
             let dir = tempfile::tempdir().unwrap();
             let shared = ShutdownFlag::new();
             // Reads requests and never answers them.
@@ -3744,7 +3768,6 @@ mod tests {
         /// that dies with no stop in sight says "harness exited".
         #[tokio::test]
         async fn a_harness_dying_as_the_router_stops_fails_its_calls_as_shutdown() {
-            use pill_router_core::shutdown::{HARNESS_SHUTDOWN_MSG, STOP_RACE, ShutdownFlag};
             let dir = tempfile::tempdir().unwrap();
             for (stop, want) in [
                 (Some(Duration::ZERO), HARNESS_SHUTDOWN_MSG),
@@ -3882,6 +3905,191 @@ mod tests {
                 call.try_recv().unwrap().unwrap_err().message,
                 "harness stdin closed"
             );
+        }
+
+        /// An open call of the harness behind `shared`.
+        fn open_call(shared: &Shared) -> OpenCall {
+            let (tx, call) = oneshot::channel();
+            shared.pending.lock().insert(RequestId::Num(1), tx);
+            call
+        }
+
+        fn still_open(call: &mut OpenCall) -> bool {
+            matches!(call.try_recv(), Err(oneshot::error::TryRecvError::Empty))
+        }
+
+        async fn failed_with(call: OpenCall) -> String {
+            call.await.unwrap().unwrap_err().message
+        }
+
+        /// Far less than `STOP_RACE`; on a paused clock, enough for every
+        /// task to get as far as it can.
+        const A_MOMENT: Duration = Duration::from_millis(20);
+
+        /// A harness that died unasked, one call open: its reader and its
+        /// writer have both reported it, `first` a moment before the other.
+        /// Also says when the first did. For a paused clock.
+        async fn reported_twice(
+            first: &str,
+            flag: &ShutdownFlag,
+        ) -> (Arc<Shared>, OpenCall, Instant) {
+            let (shared, lines) = Shared::new();
+            shared.shutdown.set(flag.clone()).unwrap();
+            let call = open_call(&shared);
+            // Every write to it fails.
+            let (stdin, _) = tokio::io::duplex(64);
+            tokio::spawn(write_lines(shared.clone(), lines, stdin));
+            let since = Instant::now();
+            for who in [
+                first,
+                if first == "reader" {
+                    "writer"
+                } else {
+                    "reader"
+                },
+            ] {
+                if who == "writer" {
+                    assert!(shared.send_line("{}\n".into()), "it still takes lines");
+                } else {
+                    let shared = shared.clone();
+                    // As the reader ends.
+                    tokio::spawn(async move {
+                        shared.fail_all_on_death("harness exited").await;
+                        shared.close_input();
+                    });
+                }
+                tokio::time::sleep(A_MOMENT).await;
+                assert!(!shared.alive.load(Ordering::SeqCst), "{who} reported");
+            }
+            (shared, call, since)
+        }
+
+        /// A service stop kills a harness, and its reader and its writer both
+        /// report that before the router has marked the stop: the call waits
+        /// for the mark, whoever came first.
+        #[tokio::test(start_paused = true)]
+        async fn a_second_death_report_does_not_cut_the_wait_for_a_stop_short() {
+            for first in ["reader", "writer"] {
+                let flag = ShutdownFlag::new();
+                let (_shared, mut call, since) = reported_twice(first, &flag).await;
+                assert!(still_open(&mut call), "{first} first: failed too early");
+                flag.mark_stopping();
+                assert_eq!(failed_with(call).await, HARNESS_SHUTDOWN_MSG, "{first}");
+                assert!(since.elapsed() < STOP_RACE, "{first}");
+            }
+        }
+
+        /// With no stop in sight, the first report's text counts, once its
+        /// wait is over.
+        #[tokio::test(start_paused = true)]
+        async fn the_first_death_report_says_why_the_calls_fail() {
+            for (first, why) in [
+                ("reader", "harness exited"),
+                ("writer", "harness stdin closed"),
+            ] {
+                let (_shared, call, since) = reported_twice(first, &ShutdownFlag::new()).await;
+                assert_eq!(failed_with(call).await, why);
+                let waited = since.elapsed();
+                assert!(waited >= STOP_RACE, "{first}: {waited:?}");
+                assert!(waited < STOP_RACE + A_MOMENT, "{first}: {waited:?}");
+            }
+        }
+
+        /// A line that nobody sends any more, while a death report still looks
+        /// for a stop, fails nothing.
+        #[tokio::test(start_paused = true)]
+        async fn a_line_after_the_end_leaves_the_calls_to_the_death_report() {
+            for (way, stop) in [
+                ("terminated", true),
+                ("terminated", false),
+                ("writer gone", true),
+                ("writer gone", false),
+            ] {
+                let flag = ShutdownFlag::new();
+                let (shared, mut call) = if way == "writer gone" {
+                    let (shared, call, _) = reported_twice("reader", &flag).await;
+                    (shared, call)
+                } else {
+                    let (shared, _lines) = Shared::new();
+                    shared.shutdown.set(flag.clone()).unwrap();
+                    let call = open_call(&shared);
+                    let report = shared.clone();
+                    tokio::spawn(async move { report.fail_all_on_death("harness exited").await });
+                    tokio::time::sleep(A_MOMENT).await;
+                    // As `terminate` ends.
+                    shared.close_input();
+                    (shared, call)
+                };
+                assert!(!shared.send_line("{}\n".into()), "{way}: still sent");
+                shared.tell("{}\n".into());
+                assert!(still_open(&mut call), "{way}: failed too early");
+                if stop {
+                    flag.mark_stopping();
+                }
+                let want = if stop {
+                    HARNESS_SHUTDOWN_MSG
+                } else {
+                    "harness exited"
+                };
+                assert_eq!(failed_with(call).await, want, "{way}");
+            }
+        }
+
+        /// The end of a harness the router stopped is no death to look into:
+        /// its calls fail at once, whoever reports it.
+        #[tokio::test(start_paused = true)]
+        async fn a_stopped_harness_fails_its_calls_without_a_wait() {
+            let (shared, _lines) = Shared::new();
+            shared.shutdown.set(ShutdownFlag::new()).unwrap();
+            shared.alive.store(false, Ordering::SeqCst);
+            for why in ["harness exited", "harness stdin closed"] {
+                let mut call = open_call(&shared);
+                let since = Instant::now();
+                shared.fail_all_on_death(why).await;
+                assert_eq!(since.elapsed(), Duration::ZERO);
+                let failed = call.try_recv().expect("left open").unwrap_err();
+                assert_eq!(failed.message, why);
+            }
+        }
+
+        /// The router's own shutdown does not wait for a death report's verdict.
+        #[tokio::test(start_paused = true)]
+        async fn a_shutdown_fails_the_calls_of_a_dead_harness_at_once() {
+            let dir = tempfile::tempdir().unwrap();
+            let child = sh_child(dir.path(), "a", "cat >/dev/null");
+            child.watch_shutdown(ShutdownFlag::new());
+            let mut call = open_call(&child.shared);
+            let report = child.shared.clone();
+            tokio::spawn(async move { report.fail_all_on_death("harness exited").await });
+            tokio::time::sleep(A_MOMENT).await;
+            assert!(!child.is_alive() && still_open(&mut call));
+            let mut end = std::pin::pin!(child.terminate_for_shutdown());
+            // Its first step alone, before the process is gone.
+            let _ = futures::poll!(end.as_mut());
+            let failed = call.try_recv().expect("not at once").unwrap_err();
+            assert_eq!(failed.message, HARNESS_SHUTDOWN_MSG);
+            // The process ends in real time.
+            tokio::time::resume();
+            end.await;
+        }
+
+        /// `died` beside a `try_retire` that saw the harness alive just before
+        /// it marks it retired: that one ends it, so it did not die.
+        #[tokio::test]
+        async fn a_harness_being_retired_did_not_die() {
+            let dir = tempfile::tempdir().unwrap();
+            let child = Arc::new(sh_child(dir.path(), "a", "cat >/dev/null"));
+            let pending = child.shared.pending.lock();
+            child.shared.alive.store(false, Ordering::SeqCst);
+            let died = std::thread::spawn({
+                let child = child.clone();
+                move || child.died()
+            });
+            // As far as it gets while `pending` is taken.
+            std::thread::sleep(Duration::from_millis(250));
+            child.retired.store(true, Ordering::SeqCst);
+            drop(pending);
+            assert!(!died.join().unwrap());
         }
 
         /// Wait for `done`, or fail with `what`.
