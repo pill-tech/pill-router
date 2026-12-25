@@ -474,8 +474,10 @@ pub struct MediaShape {
     /// - Responses, wherever a Responses part is scanned: an `input_image`
     ///   with no non-blank string URL, an `input_file` whose source the
     ///   parser reads (the first present of `file_data`, `file_url`,
-    ///   `file_id`) is blank or missing, or an `input_audio` with a blank
-    ///   `data`.
+    ///   `file_id`) is blank or missing, or an `input_audio` with no inline
+    ///   audio the parser reads ([`media_wire::responses_audio`]: a remote
+    ///   `audio_url`, headerless audio such as raw PCM, a `file_id`, a
+    ///   blank source).
     /// - Chat, in any message's content (a `tool` message's too): an
     ///   `image_url` or `video_url` with no non-blank string URL, an
     ///   `input_audio` with a blank `data`, or a `file` whose source the
@@ -995,14 +997,11 @@ impl MediaShape {
     }
 }
 
-/// `(mime, payload, base64)` of a `data:` URL.
-fn data_url(s: &str) -> Option<(&str, &str, bool)> {
-    let rest = s.strip_prefix("data:")?;
-    let (meta, payload) = rest.split_once(',')?;
-    let mut parts = meta.split(';');
-    let mime = parts.next().unwrap_or_default();
-    let b64 = parts.any(|p| p.trim().eq_ignore_ascii_case("base64"));
-    Some((mime, payload, b64))
+/// The MIME type of a `data:` URL (its scheme in lower case, as sent), for
+/// [`file_kind`].
+fn data_url_mime(s: &str) -> Option<&str> {
+    let (meta, _) = s.strip_prefix("data:")?.split_once(',')?;
+    meta.split(';').next()
 }
 
 /// Decoded size of base64 text (whitespace and padding ignored).
@@ -1011,16 +1010,26 @@ fn b64_decoded_len(s: &str) -> u64 {
 }
 
 /// Decoded size of an inline payload: a `data:` URL or bare base64. A
-/// remote URL carries nothing inline.
+/// remote URL carries nothing inline. Schemes match in any case and past
+/// surrounding whitespace, as the parsers read them.
 fn inline_len(data: &str) -> u64 {
-    if let Some((_, payload, b64)) = data_url(data) {
+    if let Some((meta, payload)) = crate::canonical::split_data_url(data) {
+        let b64 = meta
+            .split(';')
+            .skip(1)
+            .any(|p| p.trim().eq_ignore_ascii_case("base64"));
         return if b64 {
             b64_decoded_len(payload)
         } else {
             payload.len() as u64
         };
     }
-    if data.starts_with("http://") || data.starts_with("https://") {
+    let url = data.trim();
+    let remote = |scheme: &str| {
+        url.get(..scheme.len())
+            .is_some_and(|s| s.eq_ignore_ascii_case(scheme))
+    };
+    if remote("http://") || remote("https://") {
         return 0;
     }
     b64_decoded_len(data)
@@ -1034,11 +1043,9 @@ fn file_kind(
     names: &[Option<&str>],
 ) -> pill_router_core::Modality {
     use pill_router_core::Modality;
-    let mime = mime.filter(|m| !m.trim().is_empty()).or_else(|| {
-        data.and_then(data_url)
-            .map(|(m, _, _)| m)
-            .filter(|m| !m.is_empty())
-    });
+    let mime = mime
+        .filter(|m| !m.trim().is_empty())
+        .or_else(|| data.and_then(data_url_mime).filter(|m| !m.is_empty()));
     if let Some(m) = mime {
         return Modality::from_mime(m);
     }
@@ -1219,14 +1226,6 @@ fn has_unread_reasoning_words(item: &Value) -> bool {
         })
 }
 
-/// An `input_audio` part's `data`, marking [`MediaShape::opaque`] when it
-/// is blank: the parser would send empty base64 ([`media_wire`]).
-fn scan_input_audio<'v>(part: &'v Value, s: &mut MediaShape) -> Option<&'v str> {
-    let data = part.get("input_audio").and_then(|a| str_at(a, "data"));
-    s.opaque |= !has_words_str(data);
-    data
-}
-
 /// Scan a chat content part (user content, or nested in a `tool` or
 /// `system` / `developer` message). A media part with no source the
 /// parser can read (a blank `image_url` / `video_url` URL, a blank
@@ -1247,7 +1246,9 @@ fn scan_chat_part(part: &Value, s: &mut MediaShape, nested: bool) {
             s.add(kind, url, nested)
         }
         Some("input_audio") => {
-            let data = scan_input_audio(part, s);
+            let data = part.get("input_audio").and_then(|a| str_at(a, "data"));
+            // The parser would send empty base64 ([`media_wire`]).
+            s.opaque |= !has_words_str(data);
             s.add(Modality::Audio, data, nested)
         }
         Some("file") => {
@@ -2175,7 +2176,19 @@ fn scan_responses_part(part: &Value, s: &mut MediaShape, nested: bool) {
             s.add(Modality::Image, url, nested)
         }
         Some("input_audio") => {
-            let data = scan_input_audio(part, s);
+            let url = str_at(part, "audio_url");
+            if media_wire::audio_data_url(part).is_none() && has_words_str(str_at(part, "file_id"))
+            {
+                // Audio by file id, beside an `audio_url` no upstream can
+                // read (blank, remote, not base64, not audio) too: a
+                // passthrough target reads the file id. A blank id names no
+                // file, so it pins nothing.
+                s.file_ids.insert(FileProvider::Openai);
+            }
+            s.opaque |= media_wire::responses_audio(part).is_none();
+            // Both forms travel in the body as sent, so both count.
+            s.add(Modality::Audio, url, nested);
+            let data = part.get("input_audio").and_then(|a| str_at(a, "data"));
             s.add(Modality::Audio, data, nested)
         }
         Some("input_file") => {

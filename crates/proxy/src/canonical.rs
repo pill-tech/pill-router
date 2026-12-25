@@ -69,12 +69,32 @@ fn is_data_url(url: &str) -> bool {
 
 /// `(meta, data)` of a `data:` URL (scheme in any case), split at the first
 /// comma.
-fn split_data_url(url: &str) -> Option<(&str, &str)> {
+pub(crate) fn split_data_url(url: &str) -> Option<(&str, &str)> {
     let url = url.trim();
     if !is_data_url(url) {
         return None;
     }
     url[5..].split_once(',')
+}
+
+/// `(media type, base64 payload)` of a base64 `data:` URL, the type
+/// normalized or, with none given, read from the bytes
+/// ([`sniff_media_type`]). `None` for any other URL, a `data:` URL that is
+/// not base64 or one of no known type.
+pub(crate) fn base64_data_url(url: &str) -> Option<(String, &str)> {
+    let (meta, data) = split_data_url(url)?;
+    let mut params = meta.split(';');
+    let media_type = params.next().unwrap_or_default();
+    if !params.any(|p| p.trim().eq_ignore_ascii_case("base64")) {
+        return None;
+    }
+    let data = data.trim();
+    let media_type = if media_type.trim().is_empty() {
+        sniff_base64_media(data)?.to_string()
+    } else {
+        normalize_media_type(media_type)
+    };
+    Some((media_type, data))
 }
 
 /// `type/subtype` of a media type, lowercased, with `image/jpg` (a common
@@ -320,26 +340,14 @@ impl MediaSource {
     /// is not base64, or of no type at all, stays a URL too, which
     /// [`CanonicalRequest::check_media_urls`] refuses.
     pub fn from_url(url: &str) -> MediaSource {
-        if let Some((meta, data)) = split_data_url(url) {
-            let mut params = meta.split(';');
-            let media_type = params.next().unwrap_or_default();
-            if params.any(|p| p.trim().eq_ignore_ascii_case("base64")) {
-                let data = data.trim();
-                let media_type = if media_type.trim().is_empty() {
-                    sniff_base64_media(data).map(str::to_string)
-                } else {
-                    Some(normalize_media_type(media_type))
-                };
-                if let Some(media_type) = media_type {
-                    return MediaSource::Base64 {
-                        media_type,
-                        data: data.to_string(),
-                    };
-                }
-            }
-        }
-        MediaSource::Url {
-            url: url.to_string(),
+        match base64_data_url(url) {
+            Some((media_type, data)) => MediaSource::Base64 {
+                media_type,
+                data: data.to_string(),
+            },
+            None => MediaSource::Url {
+                url: url.to_string(),
+            },
         }
     }
 
