@@ -575,6 +575,8 @@ async fn a_newer_reset_on_the_account_starts_the_tries_again() {
     assert_eq!(f.spend("a:full").await, "redeemed");
     assert!(within(|| f.polls("a") == TRIES.len()).await);
     assert_eq!(f.spend("a:extra").await, "redeemed");
+    let again = within(|| f.polls("a") >= 2 * TRIES.len()).await;
+    assert!(again, "{}", f.polls("a"));
     all_tries().await;
     assert_eq!(f.polls("a"), 2 * TRIES.len());
 }
@@ -1109,8 +1111,8 @@ async fn a_reset_after_the_clock_was_set_back_starts_the_tries() {
     assert_eq!(f.pass(Utc::now()).await, [""; 0]);
     assert!(within(|| f.polls("b") == TRIES.len()).await);
     assert_eq!(f.spend("b:full").await, "redeemed");
-    all_tries().await;
-    assert!(f.polls("b") >= 2 * TRIES.len(), "{}", f.polls("b"));
+    let again = within(|| f.polls("b") >= 2 * TRIES.len()).await;
+    assert!(again, "{}", f.polls("b"));
     assert!(f.held("b"));
 }
 
