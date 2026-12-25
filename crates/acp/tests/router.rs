@@ -2471,89 +2471,140 @@ fn default_scratch_root_is_per_user_and_outside_the_data_dir() {
     assert!(name != "pill-router-sessions" || std::env::var_os("XDG_RUNTIME_DIR").is_some());
 }
 
-async fn headless_mode_requested(modes: Option<&str>) -> Option<String> {
-    let e = env("strict_priority");
-    let home = e.home(SubscriptionProvider::ClaudeCode, "a1");
-    std::fs::create_dir_all(&home).unwrap();
+/// One account `a1` of `provider`, serving `test-model` on the mock harness.
+fn one_account(provider: SubscriptionProvider) -> Env {
+    let name = provider.as_str();
+    let mut cfg = RouterConfig::parse(&format!(
+        r#"
+        [[accounts]]
+        id = "a1"
+        provider = "{name}"
+        [[models]]
+        model = "test-model"
+        [[models.tiers]]
+        target = {{ kind = "subscription_pool", provider = "{name}", accounts = ["a1"] }}
+        "#
+    ))
+    .unwrap();
+    cfg.harness.binaries.insert(
+        provider,
+        pill_router_core::config::HarnessBinary {
+            path: common::mock_bin(),
+            args: vec![],
+        },
+    );
+    let e = env_with(cfg);
+    e.store_credential("a1", provider, "token-a1");
+    std::fs::create_dir_all(e.home(provider, "a1")).unwrap();
+    e
+}
+
+/// The mode a `/v1` session and an account check each ask a harness of
+/// `provider` for, when it offers `modes` (the first is current).
+async fn headless_mode_requested(
+    provider: SubscriptionProvider,
+    modes: Option<&str>,
+) -> Option<String> {
+    use pill_router_acp::{ProbeModels, probe_account_with};
+    let e = one_account(provider);
+    let home = e.home(provider, "a1");
     if let Some(m) = modes {
         std::fs::write(home.join("mock-modes"), m).unwrap();
     }
+    let asked = || {
+        let mode = std::fs::read_to_string(home.join("mock-set-mode")).ok();
+        let _ = std::fs::remove_file(home.join("mock-set-mode"));
+        mode
+    };
     let events = collect(
         e.router
-            .run_prompt_on_account("a1", "claude-opus-5-5", text("hi"))
+            .run_prompt_on_account("a1", "test-model", text("hi"))
             .await
             .unwrap(),
     )
     .await;
     assert!(matches!(events.last().unwrap(), PromptEvent::Done { .. }));
-    std::fs::read_to_string(home.join("mock-set-mode")).ok()
+    let request = asked();
+    let acct = e.config.current().account("a1").cloned().unwrap();
+    let model = ProbeModels::Exact("test-model".into());
+    let r = probe_account_with(&e.harness, &acct, &model, Duration::from_secs(20)).await;
+    assert!(r.ok, "{r:?}");
+    assert_eq!(asked(), request, "{provider:?} {modes:?}: an account check");
+    request
 }
 
 #[tokio::test]
 async fn headless_sessions_only_request_advertised_modes() {
-    assert_eq!(
-        headless_mode_requested(Some(r#"["default","plan"]"#))
-            .await
-            .as_deref(),
-        Some("plan")
-    );
-    // Antigravity style: no plan mode advertised.
-    assert_eq!(
-        headless_mode_requested(Some(r#"["auto_edit","default","yolo"]"#))
-            .await
-            .as_deref(),
-        Some("default")
-    );
-    // Already in the wanted mode (the mock's first mode is current): no request.
-    assert_eq!(
-        headless_mode_requested(Some(r#"["default","auto_edit","yolo"]"#)).await,
-        None
-    );
-    // codex-acp style: read-only preferred over the asking default.
-    assert_eq!(
-        headless_mode_requested(Some(r#"["auto","read-only","full-access"]"#))
-            .await
-            .as_deref(),
-        Some("read-only")
-    );
-    assert_eq!(headless_mode_requested(Some(r#"["yolo"]"#)).await, None);
-    assert_eq!(headless_mode_requested(None).await, None);
+    use SubscriptionProvider::{Antigravity, ClaudeCode, Codex, Muse};
+    for (provider, modes, want) in [
+        // Claude Code changes the model in planning mode.
+        (
+            ClaudeCode,
+            Some(r#"["auto","default","acceptEdits","plan"]"#),
+            Some("default"),
+        ),
+        (ClaudeCode, Some(r#"["auto","plan"]"#), Some("plan")),
+        (Muse, Some(r#"["default","plan"]"#), Some("plan")),
+        // No plan mode advertised.
+        (
+            Antigravity,
+            Some(r#"["auto_edit","default","yolo"]"#),
+            Some("default"),
+        ),
+        // Already in the wanted mode (the mock's first mode is current): no
+        // request.
+        (Antigravity, Some(r#"["default","auto_edit","yolo"]"#), None),
+        (ClaudeCode, Some(r#"["default","auto","plan"]"#), None),
+        // codex-acp style: read-only preferred over the asking default.
+        (
+            Codex,
+            Some(r#"["auto","read-only","full-access"]"#),
+            Some("read-only"),
+        ),
+        (Antigravity, Some(r#"["yolo"]"#), None),
+        (ClaudeCode, None, None),
+    ] {
+        assert_eq!(
+            headless_mode_requested(provider, modes).await.as_deref(),
+            want,
+            "{provider:?} {modes:?}"
+        );
+    }
 }
 
 #[tokio::test]
-async fn headless_sessions_select_read_only_through_config_options() {
-    let e = env("strict_priority");
-    let home = e.home(SubscriptionProvider::ClaudeCode, "a1");
-    std::fs::create_dir_all(&home).unwrap();
-    // codex-acp style: both legacy modes and a mode config option.
-    std::fs::write(
-        home.join("mock-modes"),
-        r#"["auto","read-only","full-access"]"#,
-    )
-    .unwrap();
-    std::fs::write(
-        home.join("mock-config-options"),
-        serde_json::json!([{"id": "mode", "name": "Approval Preset", "category": "mode",
-            "type": "select", "currentValue": "auto", "options": [
-                {"value": "read-only", "name": "Read Only"},
-                {"value": "auto", "name": "Default"},
-                {"value": "full-access", "name": "Full Access"}]}])
-        .to_string(),
-    )
-    .unwrap();
-    let events = collect(
-        e.router
-            .run_prompt_on_account("a1", "claude-opus-5-5", text("hi"))
-            .await
-            .unwrap(),
-    )
-    .await;
-    assert!(matches!(events.last().unwrap(), PromptEvent::Done { .. }));
-    assert_eq!(
-        std::fs::read_to_string(home.join("mock-set-config-option")).unwrap(),
-        "mode=read-only\n"
-    );
-    assert!(!home.join("mock-set-mode").exists());
+async fn headless_sessions_select_their_mode_through_config_options() {
+    use SubscriptionProvider::{ClaudeCode, Codex};
+    // Both harnesses offer legacy modes and a mode config option.
+    for (provider, modes, want) in [
+        (Codex, ["auto", "read-only", "full-access"], "read-only"),
+        (ClaudeCode, ["auto", "plan", "default"], "default"),
+    ] {
+        let e = one_account(provider);
+        let home = e.home(provider, "a1");
+        std::fs::write(home.join("mock-modes"), json!(modes).to_string()).unwrap();
+        std::fs::write(
+            home.join("mock-config-options"),
+            json!([{"id": "mode", "name": "Mode", "category": "mode", "type": "select",
+                "currentValue": "auto",
+                "options": modes.map(|m| json!({"value": m, "name": m}))}])
+            .to_string(),
+        )
+        .unwrap();
+        let events = collect(
+            e.router
+                .run_prompt_on_account("a1", "test-model", text("hi"))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert!(matches!(events.last().unwrap(), PromptEvent::Done { .. }));
+        assert_eq!(
+            std::fs::read_to_string(home.join("mock-set-config-option")).unwrap(),
+            format!("mode={want}\n")
+        );
+        assert!(!home.join("mock-set-mode").exists());
+    }
 }
 
 #[tokio::test]
@@ -4028,11 +4079,11 @@ fn sessions_new(e: &Env, provider: SubscriptionProvider, account: &str) -> Vec<V
         .collect()
 }
 
-/// Only a headless Claude Code session (and an account check) turns
+/// Only a headless Claude Code session (and an account check) turns tools,
 /// attachments and the transcript off; a native `/acp` session on the same
 /// account, and every other provider, is asked for as before.
 #[tokio::test]
-async fn only_headless_claude_sessions_turn_attachments_and_transcripts_off() {
+async fn only_headless_claude_sessions_turn_tools_attachments_and_transcripts_off() {
     use pill_router_acp::{ProbeModels, probe_account_with};
     const CLAUDE: &str = "claude-opus-5-5";
     const MUSE: &str = "muse-test";
@@ -4053,6 +4104,8 @@ async fn only_headless_claude_sessions_turn_attachments_and_transcripts_off() {
     cfg.models.extend(extra.models);
     let e = env_with(cfg);
     let off = json!({"options": {
+        "tools": [],
+        "strictMcpConfig": true,
         "persistSession": false,
         "env": {"CLAUDE_CODE_DISABLE_ATTACHMENTS": "1"}
     }});
