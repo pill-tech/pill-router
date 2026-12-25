@@ -345,9 +345,20 @@ impl ControlPlane {
             futures::join!(signin.end_logins_of(&account), harness.stop(&account));
         });
         if let Err(e) = removed.await {
-            tracing::warn!(account = %id, error = %e, "the removal of the account's home stopped early");
+            home_removal_cut_off(id, e);
         }
     }
+}
+
+/// The removal of `account`'s home did not finish (it panicked or was
+/// cancelled). Logged with a fixed text: the [`tokio::task::JoinError`] can
+/// quote the panic's own.
+fn home_removal_cut_off(account: &str, _: tokio::task::JoinError) {
+    tracing::warn!(
+        account = %account,
+        error = "it ended unexpectedly",
+        "the removal of the account's home stopped early"
+    );
 }
 
 /// The planner's auto-consume scheduler reads live state through the control plane.
@@ -362,5 +373,24 @@ impl PlannerInputSource for ControlPlane {
             .map_err(|e| pill_router_core::CoreError::Invalid(e.to_string()))?;
         input.now = now;
         Ok(input)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_log::{PANIC_TEXT, TestLog};
+
+    #[tokio::test]
+    async fn a_home_removal_that_panics_keeps_its_text_out_of_the_log() {
+        let log = TestLog::listen();
+        let task = tokio::spawn(async { panic!("{PANIC_TEXT}") });
+        home_removal_cut_off("a1", task.await.unwrap_err());
+        let lines = log.lines("the removal of the account's home stopped early");
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        for part in ["WARN", "account=a1", "it ended unexpectedly"] {
+            assert!(lines[0].contains(part), "{lines:?}");
+        }
+        assert_eq!(log.lines("hunter2"), [""; 0]);
     }
 }
