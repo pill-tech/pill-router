@@ -1689,7 +1689,8 @@ pub async fn handle_images(
                     }
                     // Images that arrived before a late error are still served;
                     // a limit hit on the way keeps its lock, and the router's own
-                    // shutdown gets no row (the client has its answer).
+                    // shutdown gets no error row (the client has its answer). The
+                    // usage row is written either way.
                     if stream_err.is_none() && cut.is_none() {
                         state.router.observe_success(&key, ctx.sent_at);
                     }

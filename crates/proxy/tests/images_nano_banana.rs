@@ -3065,6 +3065,15 @@ async fn a_delivered_api_image_records_its_tokens_and_costs_the_same() {
             "{what}"
         );
         assert_eq!((row.input_tokens, row.output_tokens), want, "{what}");
+        assert_eq!(
+            (
+                row.reasoning_tokens,
+                row.cache_read_tokens,
+                row.cache_write_tokens
+            ),
+            (0, 0, 0),
+            "{what}"
+        );
         for usd in [
             row.actual_api_usd,
             row.api_equiv_usd,
