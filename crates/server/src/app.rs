@@ -789,6 +789,7 @@ async fn serve_handover(
             preflight(&config, bind_override.as_deref(), &listener).await?;
             incoming.ready_then_wait_released().await?;
             crate::handover::test_prepare_delay().await;
+            crate::handover::test_prepare_gate().await?;
             let prepared = prepare(config, bind_override, Some(listener), true).await?;
             incoming.prepared_then_wait_commit().await?;
             Ok::<_, anyhow::Error>(prepared)

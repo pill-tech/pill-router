@@ -271,6 +271,8 @@ struct Site {
     held: Arc<AtomicUsize>,
     /// Lets one `gpt-gate-*` request answer per permit.
     gate: Arc<Semaphore>,
+    /// See [`Site::gated`].
+    prepare_gate: Option<PathBuf>,
 }
 
 impl Site {
@@ -297,6 +299,7 @@ impl Site {
             env: Vec::new(),
             held,
             gate,
+            prepare_gate: None,
         }
     }
 
@@ -529,6 +532,9 @@ fn harness_turn(addr: SocketAddr) -> tokio::task::JoinHandle<(u16, Option<String
 
 impl Drop for Site {
     fn drop(&mut self) {
+        if self.prepare_gate.is_some() && std::thread::panicking() {
+            eprintln!("the router's log:\n{}", self.log_text());
+        }
         let mut pids = self.pids.lock().clone();
         pids.extend(self.pid());
         for pid in pids {
@@ -2457,10 +2463,20 @@ impl Kept {
     }
 
     /// The last request on this connection: the answer closes it.
-    async fn ask(mut self, method: &str, path: &str, body: &str) -> Reply {
+    async fn ask(self, method: &str, path: &str, body: &str) -> Reply {
+        self.send(method, path, "", body).await
+    }
+
+    /// [`Kept::ask`] before the swap commits: until then the old process
+    /// closes a connection only when told to.
+    async fn ask_and_close(self, method: &str, path: &str) -> Reply {
+        self.send(method, path, "Connection: close\r\n", "").await
+    }
+
+    async fn send(mut self, method: &str, path: &str, header: &str, body: &str) -> Reply {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let request = format!(
-            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n{header}\
              Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
             body.len()
         );
@@ -2610,6 +2626,19 @@ async fn the_old_process_refuses_control_requests_under_rules_it_cannot_know() {
 }
 
 impl Site {
+    /// A router whose upgrades go on past `released` only once the test lets
+    /// them ([`Site::mid_swap`]). A failure prints its log.
+    async fn gated() -> Site {
+        let mut site = Site::new().await;
+        let gate = site.dir.path().join("prepare.gate");
+        site.env.push((
+            "PILL_ROUTER_TEST_PREPARE_GATE".into(),
+            gate.display().to_string(),
+        ));
+        site.prepare_gate = Some(gate);
+        site
+    }
+
     /// The config file with `auth.mcp` set to `mode`.
     fn edit_mcp(&self, mode: &str) {
         let text = std::fs::read_to_string(&self.config).unwrap();
@@ -2632,20 +2661,27 @@ impl Site {
         }
     }
 
-    /// Edit the config once the old process of a swap under way has let go,
-    /// long after the new one read it.
-    async fn edit_mid_swap(&self, args: &[&str]) -> Output {
-        self.mid_swap(args, async { self.edit_mcp("bearer_tokens") })
-            .await
-    }
-
-    /// Hot-swap, and do `then` at the time of [`Site::edit_mid_swap`].
-    async fn mid_swap(&self, args: &[&str], then: impl Future<Output = ()>) -> Output {
-        let edit = async {
+    /// Hot-swap a [`Site::gated`] router, and do `then` once the old process
+    /// has let go, after the new one read the config. The new one goes on only
+    /// when that is done.
+    async fn mid_swap(&self, then: impl Future<Output = ()>) -> Output {
+        let gate = self.prepare_gate.as_ref().expect("a gated site");
+        let meanwhile = async {
             self.wait_logged("upgrade: released").await;
             then.await;
+            let log = self.plain_log();
+            assert!(!log.contains("child prepared"), "it did not wait");
+            std::fs::write(gate, "").unwrap();
         };
-        tokio::join!(self.upgrade(args), edit).0
+        tokio::join!(self.upgrade(&[]), meanwhile).0
+    }
+
+    /// The process an upgrade under way started.
+    fn new_pid(&self) -> u32 {
+        let log = self.plain_log();
+        let (_, rest) = log.split_once("new_pid=").expect("an upgrade");
+        let digits = rest.split(|c: char| !c.is_ascii_digit()).next();
+        digits.unwrap().parse().unwrap()
     }
 
     fn reloads(&self) -> usize {
@@ -2655,11 +2691,14 @@ impl Site {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_edit_during_a_swap_taken_back_is_loaded_by_the_one_watcher() {
-    let mut site = Site::new().await;
-    site.env
-        .push(("PILL_ROUTER_TEST_PREPARE_DELAY_MS".into(), "8000".into()));
+    let mut site = Site::gated().await;
     let (old, addr) = site.start().await;
-    let out = site.edit_mid_swap(&["--timeout", "5"]).await;
+    let edit = async {
+        site.edit_mcp("bearer_tokens");
+        // This takes the swap back.
+        kill(site.new_pid(), "-KILL");
+    };
+    let out = site.mid_swap(edit).await;
     assert!(!out.status.success(), "{}", text(&out));
     assert_eq!(site.pid(), Some(old));
     site.wait_mcp(addr, "bearer_tokens").await;
@@ -2674,19 +2713,18 @@ async fn an_edit_during_a_swap_taken_back_is_loaded_by_the_one_watcher() {
     site.wait_mcp(addr, "none").await;
     site.wait_for("reload", || site.reloads() >= before + 2)
         .await;
-    assert_eq!(site.reloads(), before + 2, "{}", site.plain_log());
+    assert_eq!(site.reloads(), before + 2);
 }
 
 /// The new process read the config before the edit, and serves by the edit
 /// from its first connection on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_edit_during_a_swap_holds_in_the_new_process_at_once() {
-    let mut site = Site::new().await;
-    site.env
-        .push(("PILL_ROUTER_TEST_PREPARE_DELAY_MS".into(), "2000".into()));
+    let mut site = Site::gated().await;
     let (old, addr) = site.start().await;
-    let out = site.edit_mid_swap(&[]).await;
-    assert!(out.status.success(), "{}\n{}", text(&out), site.log_text());
+    let edit = async { site.edit_mcp("bearer_tokens") };
+    let out = site.mid_swap(edit).await;
+    assert!(out.status.success(), "{}", text(&out));
     assert_ne!(site.pid(), Some(old));
     let r = reqwest::Client::new()
         .post(format!("http://{addr}/mcp"))
@@ -2694,16 +2732,14 @@ async fn an_edit_during_a_swap_holds_in_the_new_process_at_once() {
         .send()
         .await
         .unwrap();
-    assert_eq!(r.status(), 401, "{}", site.log_text());
+    assert_eq!(r.status(), 401);
 }
 
 /// What the old process deletes after the new one read the config stays
 /// deleted: storage is opened by the config as it is by then.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn what_the_old_process_deletes_during_a_swap_stays_deleted() {
-    let mut site = Site::new().await;
-    site.env
-        .push(("PILL_ROUTER_TEST_PREPARE_DELAY_MS".into(), "4000".into()));
+    let mut site = Site::gated().await;
     // Disabled: a swap checks that every harness it needs is installed.
     let text = std::fs::read_to_string(&site.config).unwrap();
     let text = format!(
@@ -2722,39 +2758,23 @@ async fn what_the_old_process_deletes_during_a_swap_stays_deleted() {
         )
     };
     assert_eq!(stored(), (1, 1));
-    // Accepted by the old process; nothing new is until the new one serves.
-    let client = reqwest::Client::builder()
-        .pool_max_idle_per_host(1)
-        .build()
-        .unwrap();
-    let health = client.get(format!("http://{addr}/healthz")).send().await;
-    health.unwrap().bytes().await.unwrap();
+    // Accepted by the old process: a connection made after it let go waits
+    // for the new one to serve.
+    let kept = Kept::many(addr, 2).await;
     let delete = async {
-        for path in ["accounts/gone-1", "providers/gone-2"] {
-            let r = client
-                .delete(format!("http://{addr}/api/{path}"))
-                .header("x-pill-router-csrf", "1")
-                .send()
-                .await
-                .unwrap();
-            let (status, body) = (r.status(), r.text().await.unwrap());
-            assert!(status.is_success(), "{path}: {status} {body}");
+        for (kept, path) in kept
+            .into_iter()
+            .zip(["accounts/gone-1", "providers/gone-2"])
+        {
+            let r = kept.ask_and_close("DELETE", &format!("/api/{path}")).await;
+            assert_eq!(r.status, 200, "{path}: {}", r.body);
         }
         assert_eq!(stored(), (0, 0));
-        assert!(
-            !site.plain_log().contains("child prepared"),
-            "deleted too late to prove anything"
-        );
     };
-    let out = site.mid_swap(&[], delete).await;
-    assert!(
-        out.status.success(),
-        "{}\n{}",
-        self::text(&out),
-        site.log_text()
-    );
+    let out = site.mid_swap(delete).await;
+    assert!(out.status.success(), "{}", self::text(&out));
     assert_ne!(site.pid(), Some(old));
-    assert_eq!(stored(), (0, 0), "{}", site.log_text());
+    assert_eq!(stored(), (0, 0));
 }
 
 /// A hot swap keeps the data directory, and a config that does not load any
@@ -2769,21 +2789,14 @@ async fn a_swap_is_given_up_when_the_config_moves_the_data_or_breaks_meanwhile()
         ),
         ("[server]", "[server", "cannot be loaded"),
     ] {
-        let mut site = Site::new().await;
-        site.env
-            .push(("PILL_ROUTER_TEST_PREPARE_DELAY_MS".into(), "2000".into()));
+        let mut site = Site::gated().await;
         let (old, addr) = site.start().await;
         let text = std::fs::read_to_string(&site.config).unwrap();
         let edited = text.replacen(from, to, 1);
         assert_ne!(edited, text);
         let edit = async { std::fs::write(&site.config, edited).unwrap() };
-        let out = site.mid_swap(&[], edit).await;
-        assert!(
-            !out.status.success(),
-            "{}\n{}",
-            self::text(&out),
-            site.log_text()
-        );
+        let out = site.mid_swap(edit).await;
+        assert!(!out.status.success(), "{}", self::text(&out));
         assert!(self::text(&out).contains(why), "{}", self::text(&out));
         assert_eq!(site.pid(), Some(old));
         assert!(alive(old));
