@@ -288,9 +288,11 @@ impl LeaseLedger {
     }
 
     fn prune(&mut self, now: DateTime<Utc>) {
-        let grace = Duration::seconds(LEASE_GRACE_SECS);
+        // Not `expires_at + grace`: the expiry is the provider's, and the sum
+        // can be out of range.
+        let cutoff = now - Duration::seconds(LEASE_GRACE_SECS);
         self.leases.retain(|_, held| {
-            held.retain(|r| r.expires_at + grace > now);
+            held.retain(|r| r.expires_at > cutoff);
             !held.is_empty()
         });
     }
@@ -3743,6 +3745,21 @@ mod tests {
             expires_at,
             credential: CredentialStamp(0),
         }
+    }
+
+    #[test]
+    fn a_lease_ending_at_the_last_time_there_is_does_not_break_the_ledger() {
+        let now = Utc::now();
+        let mut l = LeaseLedger::new(8);
+        let last = DateTime::<Utc>::MAX_UTC;
+        l.record("tok-1", lease("ag-a", Some("k1"), last), now);
+        l.record(
+            "tok-2",
+            lease("ag-b", Some("k1"), now + Duration::hours(1)),
+            now,
+        );
+        assert!(held(&mut l, "tok-1", "ag-a", Some("k1"), now));
+        assert!(held(&mut l, "tok-2", "ag-b", Some("k1"), now));
     }
 
     #[test]

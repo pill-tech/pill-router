@@ -22,7 +22,7 @@ use serde_json::Value;
 
 use super::anthropic::{grant_list, listed_counts, now, parse_grant};
 use super::{GrantsRead, PollError, PollResult, QuotaPoller, read_json};
-use crate::util::{first, num, parse_time};
+use crate::util::{first, num, parse_time, secs_from};
 
 fn parse_window(w: &Value, now: DateTime<Utc>) -> Option<UsageWindow> {
     if !w.is_object() {
@@ -32,11 +32,7 @@ fn parse_window(w: &Value, now: DateTime<Utc>) -> Option<UsageWindow> {
     let length_secs = num(first(w, &["limit_window_seconds", "window_seconds"]));
     let resets_at = first(w, &["reset_at", "resets_at"])
         .and_then(parse_time)
-        .or_else(|| {
-            num(w.get("reset_after_seconds"))
-                .and_then(|s| Duration::try_seconds(s as i64))
-                .and_then(|d| now.checked_add_signed(d))
-        });
+        .or_else(|| num(w.get("reset_after_seconds")).and_then(|s| secs_from(now, s)));
     Some(UsageWindow {
         used_pct,
         resets_at,
