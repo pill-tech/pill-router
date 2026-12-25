@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 
 use crate::backend::{ExecContext, ExecError, future_reset};
 use crate::canonical::{
-    CanonMessage, CanonicalRequest, ContentPart, ErrorKind, ImageSource, Role, StreamEvent,
+    CanonMessage, CanonicalRequest, ContentPart, ErrorKind, ImageSource, Role, StreamEvent, Usage,
 };
 use crate::dialect;
 use crate::engine::{
@@ -155,11 +155,6 @@ fn envelope_error(gemini: Option<&[StreamEvent]>, v: &Value, text: &str) -> Opti
     })
 }
 
-fn record(state: &ProxyState, model: &str, target: &str, images: u64, actual: f64, equiv: f64) {
-    record_usage(state, model, target, Tokens::default(), actual, equiv);
-    let _ = images;
-}
-
 /// Tokens an upstream billed for one image attempt.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct Tokens {
@@ -176,11 +171,23 @@ impl Tokens {
     }
 }
 
+impl From<Tokens> for Usage {
+    fn from(t: Tokens) -> Self {
+        Usage {
+            input_tokens: t.input,
+            output_tokens: t.output,
+            ..Default::default()
+        }
+    }
+}
+
+/// One request's ledger row. The money is the caller's to say: a delivered
+/// image is priced per image, whatever tokens it used.
 fn record_usage(
     state: &ProxyState,
     model: &str,
     target: &str,
-    tokens: Tokens,
+    usage: Usage,
     actual: f64,
     equiv: f64,
 ) {
@@ -191,8 +198,11 @@ fn record_usage(
         requests: 1,
         api_equiv_usd: equiv,
         actual_api_usd: actual,
-        input_tokens: tokens.input,
-        output_tokens: tokens.output,
+        input_tokens: usage.input_tokens,
+        output_tokens: usage.output_tokens,
+        reasoning_tokens: usage.reasoning_tokens,
+        cache_read_tokens: usage.cache_read_tokens,
+        cache_write_tokens: usage.cache_write_tokens,
         ..Default::default()
     });
 }
@@ -718,7 +728,8 @@ fn openai_tokens(v: &Value) -> Tokens {
 }
 
 enum Attempt {
-    Done(Vec<(String, String)>, Value),
+    /// The images, the body they came in, and the tokens it reports.
+    Done(Vec<(String, String)>, Value, Tokens),
     Client(Response),
     /// The next provider, with what this one's keys said about credit.
     Next(String, crate::engine::CreditFailure),
@@ -959,7 +970,12 @@ async fn try_provider(
                 items.retain(|i| openai_item_image(i).is_some());
             }
         }
-        return Attempt::Done(images, v);
+        let tokens = if gemini_events.is_some() {
+            gemini_tokens(&v)
+        } else {
+            openai_tokens(&v)
+        };
+        return Attempt::Done(images, v, tokens);
     }
     let (note, msg) = credit.finish(state, p, &upstream_model, true);
     Attempt::Next(
@@ -1402,7 +1418,7 @@ pub async fn handle_images(
                     )
                     .await
                     {
-                        Attempt::Done(images, v) => {
+                        Attempt::Done(images, v, tokens) => {
                             if crate::engine::spills_behind_subscription(
                                 state, &cfg, &plan, tier_pos, &p.id,
                             ) {
@@ -1416,7 +1432,7 @@ pub async fn handle_images(
                             );
                             state.router.observe_success(&key, plan.sent_at);
                             let cost = p.pricing.per_image * images.len() as f64;
-                            record(state, &plan.model, &key, images.len() as u64, cost, cost);
+                            record_usage(state, &plan.model, &key, tokens.into(), cost, cost);
                             if let Some(k) = caller.as_ref().and_then(|c| c.api_key_id.as_ref())
                                 && cost > 0.0
                             {
@@ -1440,7 +1456,7 @@ pub async fn handle_images(
                             // provider's and the caller's caps.
                             let key = api_key(&p.id);
                             let cost = empty.tokens.cost(&p.pricing);
-                            record_usage(state, &plan.model, &key, empty.tokens, cost, cost);
+                            record_usage(state, &plan.model, &key, empty.tokens.into(), cost, cost);
                             if let Some(k) = caller.as_ref().and_then(|c| c.api_key_id.as_ref())
                                 && cost > 0.0
                             {
@@ -1555,6 +1571,8 @@ pub async fn handle_images(
                     // A policy refusal, and the last stop reason.
                     let mut refused = false;
                     let mut stop: Option<String> = None;
+                    // The tokens the harness says the turn used, if it does.
+                    let mut usage = Usage::default();
                     // Drained to the end even once the expected images are in, so the
                     // turn finishes and a late limit still locks the account.
                     while let Some(ev) = stream.next().await {
@@ -1605,6 +1623,7 @@ pub async fn handle_images(
                                 refused |= reason == "refusal";
                                 stop = token(&reason);
                             }
+                            Ok(StreamEvent::Usage { usage: used }) => usage.merge(&used),
                             Err(e) => {
                                 let msg = e.to_string();
                                 if shutdown_cuts(state, true, &msg) {
@@ -1628,7 +1647,7 @@ pub async fn handle_images(
                         if refused {
                             // Refused for policy: every other account would
                             // refuse it too. The burnt turn still shows.
-                            record(state, &plan.model, &key, 0, 0.0, 0.0);
+                            record_usage(state, &plan.model, &key, usage, 0.0, 0.0);
                             let msg = refusal_message("refusal");
                             upstream_error(state, error_caller, &plan.model, &key, None, &msg);
                             return refusal_response("refusal");
@@ -1660,7 +1679,7 @@ pub async fn handle_images(
                         if shutdown_cuts(state, true, &msg) {
                             return cut_answer(&msg);
                         }
-                        record(state, &plan.model, &key, 0, 0.0, 0.0);
+                        record_usage(state, &plan.model, &key, usage, 0.0, 0.0);
                         upstream_error(state, error_caller, &plan.model, &key, None, &msg);
                         if last.no_image(reason) {
                             capped = true;
@@ -1670,13 +1689,14 @@ pub async fn handle_images(
                     }
                     // Images that arrived before a late error are still served;
                     // a limit hit on the way keeps its lock, and the router's own
-                    // shutdown gets no row (the client has its answer).
+                    // shutdown gets no error row (the client has its answer). The
+                    // usage row is written either way.
                     if stream_err.is_none() && cut.is_none() {
                         state.router.observe_success(&key, ctx.sent_at);
                     }
                     let equiv =
                         reference_pricing(&cfg, &plan.model).per_image * images.len() as f64;
-                    record(state, &plan.model, &key, images.len() as u64, 0.0, equiv);
+                    record_usage(state, &plan.model, &key, usage, 0.0, equiv);
                     return json_response(StatusCode::OK, images_json(&images));
                 }
             }

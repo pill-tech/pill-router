@@ -4,6 +4,7 @@
 //! unknown `sessionUpdate` kinds and future fields survive the round trip.
 
 use pill_router_core::SubscriptionProvider;
+use pill_router_core::usage::MAX_TOKEN_COUNT;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::fmt;
@@ -65,14 +66,10 @@ pub struct TurnUsage {
 }
 
 impl TurnUsage {
-    /// Most tokens one count may report, far above any real turn. A larger
-    /// one is a mistake, and could overflow the sums made of it.
-    const MAX_COUNT: u64 = 1_000_000_000;
-
     /// The usage in a `session/prompt` result of `provider`'s harness;
     /// `None` when it reports none, or only zeros, or when it is not known
-    /// what that harness counts. A count that is missing or cannot be read
-    /// is 0, never a guess.
+    /// what that harness counts. A count that is missing, cannot be read or
+    /// is above [`MAX_TOKEN_COUNT`] is 0, never a guess.
     pub fn of_result(provider: SubscriptionProvider, result: &Value) -> Option<Self> {
         match provider {
             SubscriptionProvider::ClaudeCode | SubscriptionProvider::Codex => {}
@@ -83,7 +80,7 @@ impl TurnUsage {
             usage
                 .get(key)
                 .and_then(Value::as_u64)
-                .filter(|n| *n <= Self::MAX_COUNT)
+                .filter(|n| *n <= MAX_TOKEN_COUNT)
                 .unwrap_or(0)
         };
         let read = Self {
@@ -716,12 +713,12 @@ mod tests {
             json!("7"),
             json!(1.5),
             json!([7]),
-            json!(TurnUsage::MAX_COUNT + 1),
+            json!(MAX_TOKEN_COUNT + 1),
             json!(u64::MAX),
         ] {
-            let used = read(json!({"inputTokens": bad, "outputTokens": TurnUsage::MAX_COUNT}));
+            let used = read(json!({"inputTokens": bad, "outputTokens": MAX_TOKEN_COUNT}));
             let want = TurnUsage {
-                output_tokens: TurnUsage::MAX_COUNT,
+                output_tokens: MAX_TOKEN_COUNT,
                 ..Default::default()
             };
             assert_eq!(used, Some(want), "{bad}");
