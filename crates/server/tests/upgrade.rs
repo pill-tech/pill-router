@@ -6,7 +6,8 @@
 //! (`server.swap_drain_timeout_secs`) a slow harness reply finishes in, the
 //! retryable `503` for one it cuts, and a stop that cuts a long swap drain
 //! short; the log lines and `shutdown_cut` rows of the requests still running
-//! as a process exits; what a process killed as it drains leaves behind.
+//! as a process exits; what a process killed as it drains leaves behind; the
+//! config file, which both processes of a swap follow and neither undoes.
 #![cfg(unix)]
 
 mod common;
@@ -270,6 +271,8 @@ struct Site {
     held: Arc<AtomicUsize>,
     /// Lets one `gpt-gate-*` request answer per permit.
     gate: Arc<Semaphore>,
+    /// See [`Site::gated`].
+    prepare_gate: Option<PathBuf>,
 }
 
 impl Site {
@@ -296,6 +299,7 @@ impl Site {
             env: Vec::new(),
             held,
             gate,
+            prepare_gate: None,
         }
     }
 
@@ -528,6 +532,9 @@ fn harness_turn(addr: SocketAddr) -> tokio::task::JoinHandle<(u16, Option<String
 
 impl Drop for Site {
     fn drop(&mut self) {
+        if self.prepare_gate.is_some() && std::thread::panicking() {
+            eprintln!("the router's log:\n{}", self.log_text());
+        }
         let mut pids = self.pids.lock().clone();
         pids.extend(self.pid());
         for pid in pids {
@@ -2413,4 +2420,388 @@ async fn a_request_that_starts_late_in_a_swap_drain_finishes() {
     let named = site.named();
     assert_eq!(named.len(), 1, "{named:?}");
     assert!(named[0].contains("model=gpt-hang "), "{}", named[0]);
+}
+
+/// A connection kept alive on the process that accepted it: across a hot swap
+/// it brings the old process one more request.
+struct Kept(tokio::net::TcpStream);
+
+/// What a [`Kept`] connection got last: its status, head and body.
+struct Reply {
+    status: u16,
+    head: String,
+    body: String,
+}
+
+impl Kept {
+    async fn open(addr: SocketAddr) -> Kept {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut io = tokio::net::TcpStream::connect(addr).await.unwrap();
+        io.write_all(b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .await
+            .unwrap();
+        let mut got = Vec::new();
+        let mut buf = [0u8; 1024];
+        // The whole answer is one JSON object.
+        while !got.ends_with(b"}}") {
+            let n = tokio::time::timeout(Duration::from_secs(30), io.read(&mut buf))
+                .await
+                .expect("no answer")
+                .unwrap();
+            assert!(n > 0, "closed after {:?}", String::from_utf8_lossy(&got));
+            got.extend_from_slice(&buf[..n]);
+        }
+        Kept(io)
+    }
+
+    async fn many(addr: SocketAddr, n: usize) -> Vec<Kept> {
+        let mut all = Vec::new();
+        for _ in 0..n {
+            all.push(Kept::open(addr).await);
+        }
+        all
+    }
+
+    /// The last request on this connection: the answer closes it.
+    async fn ask(self, method: &str, path: &str, body: &str) -> Reply {
+        self.send(method, path, "", body).await
+    }
+
+    /// [`Kept::ask`] before the swap commits: until then the old process
+    /// closes a connection only when told to.
+    async fn ask_and_close(self, method: &str, path: &str) -> Reply {
+        self.send(method, path, "Connection: close\r\n", "").await
+    }
+
+    async fn send(mut self, method: &str, path: &str, header: &str, body: &str) -> Reply {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let request = format!(
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n{header}\
+             Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        self.0.write_all(request.as_bytes()).await.unwrap();
+        let mut got = Vec::new();
+        tokio::time::timeout(Duration::from_secs(30), self.0.read_to_end(&mut got))
+            .await
+            .expect("the answer did not close its connection")
+            .unwrap();
+        let got = String::from_utf8_lossy(&got).to_string();
+        let (head, body) = got.split_once("\r\n\r\n").expect("an HTTP answer");
+        Reply {
+            status: head.split(' ').nth(1).unwrap().parse().unwrap(),
+            head: head.to_ascii_lowercase(),
+            body: body.to_string(),
+        }
+    }
+}
+
+impl Site {
+    /// Change `[auth]` settings through the router that accepts at `addr`.
+    async fn put_auth(&self, addr: SocketAddr, body: Value) {
+        let r = reqwest::Client::new()
+            .put(format!("http://{addr}/api/auth/settings"))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        let status = r.status();
+        assert!(status.is_success(), "{status}\n{}", self.log_text());
+    }
+
+    /// Hot-swap `old` for a new process.
+    async fn swap(&self, old: u32) {
+        let out = self.upgrade(&[]).await;
+        assert!(out.status.success(), "{}\n{}", text(&out), self.log_text());
+        assert_ne!(self.pid(), Some(old));
+        assert!(alive(old), "nothing drains\n{}", self.log_text());
+    }
+}
+
+/// Password sign-in turned on through the new process holds at once on every
+/// connection the old one still has.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_old_process_asks_for_a_sign_in_turned_on_after_the_swap() {
+    let mut site = Site::drains(60, 30).await;
+    let (old, addr) = site.start().await;
+    let kept = Kept::open(addr).await;
+    let running = call(addr, "gpt-gate-early", "app/1");
+    site.wait_held(1).await;
+    site.swap(old).await;
+    let settings = json!({"password": "correct horse battery", "portal": "password"});
+    site.put_auth(addr, settings).await;
+
+    let r = kept.ask("GET", "/api/auth/settings", "").await;
+    assert_eq!(r.status, 401, "{}\n{}", r.body, site.log_text());
+    assert!(alive(old), "it was the old process that answered");
+    site.gate.add_permits(1);
+    let (status, body) = running.await.unwrap().expect("the running request was cut");
+    assert_eq!(status, 200, "{body}");
+}
+
+/// A change made on the old process after the swap undoes nothing the new one
+/// saved.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_old_process_never_writes_an_old_config_back() {
+    let mut site = Site::drains(60, 30).await;
+    let (old, addr) = site.start().await;
+    let kept = Kept::open(addr).await;
+    call(addr, "gpt-hang", "app/1");
+    site.wait_held(1).await;
+    site.swap(old).await;
+    site.put_auth(addr, json!({"mcp": "bearer_tokens"})).await;
+
+    let change = r#"{"mcp_accept_api_keys": true}"#;
+    let r = kept.ask("PUT", "/api/auth/settings", change).await;
+    assert_eq!(r.status, 200, "{}\n{}", r.body, site.log_text());
+    let file = std::fs::read_to_string(&site.config).unwrap();
+    assert!(file.contains("mcp_accept_api_keys = true"), "{file}");
+    assert!(file.contains(r#"mcp = "bearer_tokens""#), "{file}");
+}
+
+/// The watcher of the old process runs to its end: `/v1`, which looks at no
+/// file per request, follows it too, and the running request is not cut.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_old_process_follows_the_config_while_it_drains() {
+    let mut site = Site::drains(60, 30).await;
+    let (old, addr) = site.start().await;
+    let kept = Kept::open(addr).await;
+    let running = call(addr, "gpt-gate-early", "app/1");
+    site.wait_held(1).await;
+    site.swap(old).await;
+    site.put_auth(addr, json!({"api": "api_keys"})).await;
+    // The new process saved it itself, so only the old one reloads.
+    site.wait_logged("config reloaded").await;
+    let r = kept.ask("GET", "/v1/models", "").await;
+    assert_eq!(r.status, 401, "{}\n{}", r.body, site.log_text());
+    site.gate.add_permits(1);
+    let (status, body) = running.await.unwrap().expect("the running request was cut");
+    assert_eq!(status, 200, "{body}");
+}
+
+/// The new version may save what the old one cannot read: the old process
+/// then answers nothing that depends on it, but lets `/v1` clients finish.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_old_process_refuses_control_requests_under_rules_it_cannot_know() {
+    let mut site = Site::drains(60, 30).await;
+    let (old, addr) = site.start().await;
+    let mut kept = Kept::many(addr, 13).await;
+    let mut kept = move || kept.pop().unwrap();
+    let running = call(addr, "gpt-gate-early", "app/1");
+    site.wait_held(1).await;
+    site.swap(old).await;
+    let good = std::fs::read_to_string(&site.config).unwrap();
+    let chat =
+        r#"{"model": "gpt-fast", "stream": true, "messages": [{"role": "user", "content": "hi"}]}"#;
+    for auth in [r#"portal = "passkey""#, "passkeys_only = true"] {
+        let bad = format!("{good}\n[auth]\n{auth}\n");
+        std::fs::write(&site.config, &bad).unwrap();
+        for (method, path, body) in [
+            ("GET", "/api/auth/status", ""),
+            ("PUT", "/api/auth/settings", r#"{"mcp": "bearer_tokens"}"#),
+            ("POST", "/mcp", "{}"),
+            ("POST", "/acp", "{}"),
+        ] {
+            let r = kept().ask(method, path, body).await;
+            assert_eq!(r.status, 503, "{path}: {}\n{}", r.body, site.log_text());
+            assert!(r.head.contains("\r\nretry-after: 1"), "{}", r.head);
+            assert!(r.head.contains("\r\nconnection: close"), "{}", r.head);
+            assert!(r.body.contains("just updated"), "{}", r.body);
+        }
+        assert_eq!(std::fs::read_to_string(&site.config).unwrap(), bad);
+        let r = kept().ask("GET", "/healthz", "").await;
+        assert_eq!(r.status, 200, "{}", r.body);
+        let r = kept().ask("POST", "/v1/chat/completions", chat).await;
+        assert_eq!(r.status, 200, "{}", r.body);
+        assert!(r.body.contains("[DONE]"), "{}", r.body);
+    }
+    // It loads again.
+    std::fs::write(&site.config, &good).unwrap();
+    let r = kept().ask("GET", "/api/auth/status", "").await;
+    assert_eq!(r.status, 200, "{}\n{}", r.body, site.log_text());
+    assert!(alive(old), "it was the old process that answered");
+    site.gate.add_permits(1);
+    let (status, body) = running.await.unwrap().expect("the running request was cut");
+    assert_eq!(status, 200, "{body}");
+}
+
+impl Site {
+    /// A router whose upgrades go on past `released` only once the test lets
+    /// them ([`Site::mid_swap`]). A failure prints its log.
+    async fn gated() -> Site {
+        let mut site = Site::new().await;
+        let gate = site.dir.path().join("prepare.gate");
+        site.env.push((
+            "PILL_ROUTER_TEST_PREPARE_GATE".into(),
+            gate.display().to_string(),
+        ));
+        site.prepare_gate = Some(gate);
+        site
+    }
+
+    /// The config file with `auth.mcp` set to `mode`.
+    fn edit_mcp(&self, mode: &str) {
+        let text = std::fs::read_to_string(&self.config).unwrap();
+        let text = text.split("\n[auth]\n").next().unwrap();
+        let text = format!("{text}\n[auth]\nmcp = \"{mode}\"\n");
+        std::fs::write(&self.config, text).unwrap();
+    }
+
+    /// Wait until the router at `addr` goes by `auth.mcp = mode`.
+    async fn wait_mcp(&self, addr: SocketAddr, mode: &str) {
+        let until = Instant::now() + Duration::from_secs(20);
+        loop {
+            let r = reqwest::get(format!("http://{addr}/api/auth/settings"));
+            let settings = r.await.unwrap().text().await.unwrap();
+            if settings.contains(&format!(r#""mcp":"{mode}""#)) {
+                return;
+            }
+            assert!(Instant::now() < until, "{settings}\n{}", self.log_text());
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// Hot-swap a [`Site::gated`] router, and do `then` once the old process
+    /// has let go, after the new one read the config. The new one goes on only
+    /// when that is done.
+    async fn mid_swap(&self, then: impl Future<Output = ()>) -> Output {
+        let gate = self.prepare_gate.as_ref().expect("a gated site");
+        let meanwhile = async {
+            self.wait_logged("upgrade: released").await;
+            then.await;
+            let log = self.plain_log();
+            assert!(!log.contains("child prepared"), "it did not wait");
+            std::fs::write(gate, "").unwrap();
+        };
+        tokio::join!(self.upgrade(&[]), meanwhile).0
+    }
+
+    /// The process an upgrade under way started.
+    fn new_pid(&self) -> u32 {
+        let log = self.plain_log();
+        let (_, rest) = log.split_once("new_pid=").expect("an upgrade");
+        let digits = rest.split(|c: char| !c.is_ascii_digit()).next();
+        digits.unwrap().parse().unwrap()
+    }
+
+    fn reloads(&self) -> usize {
+        self.plain_log().matches("config reloaded").count()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_edit_during_a_swap_taken_back_is_loaded_by_the_one_watcher() {
+    let mut site = Site::gated().await;
+    let (old, addr) = site.start().await;
+    let edit = async {
+        site.edit_mcp("bearer_tokens");
+        // This takes the swap back.
+        kill(site.new_pid(), "-KILL");
+    };
+    let out = site.mid_swap(edit).await;
+    assert!(!out.status.success(), "{}", text(&out));
+    assert_eq!(site.pid(), Some(old));
+    site.wait_mcp(addr, "bearer_tokens").await;
+
+    // Each watcher answers a SIGHUP; the first to see an edit loads it, and
+    // logs that just after.
+    site.wait_for("reload", || site.reloads() >= 1).await;
+    let before = site.reloads();
+    kill(old, "-HUP");
+    site.wait_for("reload", || site.reloads() > before).await;
+    site.edit_mcp("none");
+    site.wait_mcp(addr, "none").await;
+    site.wait_for("reload", || site.reloads() >= before + 2)
+        .await;
+    assert_eq!(site.reloads(), before + 2);
+}
+
+/// The new process read the config before the edit, and serves by the edit
+/// from its first connection on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_edit_during_a_swap_holds_in_the_new_process_at_once() {
+    let mut site = Site::gated().await;
+    let (old, addr) = site.start().await;
+    let edit = async { site.edit_mcp("bearer_tokens") };
+    let out = site.mid_swap(edit).await;
+    assert!(out.status.success(), "{}", text(&out));
+    assert_ne!(site.pid(), Some(old));
+    let r = reqwest::Client::new()
+        .post(format!("http://{addr}/mcp"))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 401);
+}
+
+/// What the old process deletes after the new one read the config stays
+/// deleted: storage is opened by the config as it is by then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_the_old_process_deletes_during_a_swap_stays_deleted() {
+    let mut site = Site::gated().await;
+    // Disabled: a swap checks that every harness it needs is installed.
+    let text = std::fs::read_to_string(&site.config).unwrap();
+    let text = format!(
+        "{text}\n[[accounts]]\nid = \"gone-1\"\nprovider = \"codex\"\nenabled = false\n\
+         [[api_providers]]\nid = \"gone-2\"\ndialect = \"openai_chat\"\n\
+         base_url = \"http://127.0.0.1:9/v1\"\napi_keys = [\"sk-mock-gone-0123456789\"]\n"
+    );
+    std::fs::write(&site.config, text).unwrap();
+    let (old, addr) = site.start().await;
+    let stored = || {
+        let db = site.other_writer();
+        let count = |sql: &str| db.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+        (
+            count("SELECT COUNT(*) FROM accounts WHERE id = 'gone-1'"),
+            count("SELECT COUNT(*) FROM api_provider_keys WHERE provider_id = 'gone-2'"),
+        )
+    };
+    assert_eq!(stored(), (1, 1));
+    // Accepted by the old process: a connection made after it let go waits
+    // for the new one to serve.
+    let kept = Kept::many(addr, 2).await;
+    let delete = async {
+        for (kept, path) in kept
+            .into_iter()
+            .zip(["accounts/gone-1", "providers/gone-2"])
+        {
+            let r = kept.ask_and_close("DELETE", &format!("/api/{path}")).await;
+            assert_eq!(r.status, 200, "{path}: {}", r.body);
+        }
+        assert_eq!(stored(), (0, 0));
+    };
+    let out = site.mid_swap(delete).await;
+    assert!(out.status.success(), "{}", self::text(&out));
+    assert_ne!(site.pid(), Some(old));
+    assert_eq!(stored(), (0, 0));
+}
+
+/// A hot swap keeps the data directory, and a config that does not load any
+/// more is as good a reason to stay with the old process.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_swap_is_given_up_when_the_config_moves_the_data_or_breaks_meanwhile() {
+    for (from, to, why) in [
+        (
+            "data_dir = ",
+            "data_dir = \"elsewhere\" # ",
+            "server.data_dir changed",
+        ),
+        ("[server]", "[server", "cannot be loaded"),
+    ] {
+        let mut site = Site::gated().await;
+        let (old, addr) = site.start().await;
+        let text = std::fs::read_to_string(&site.config).unwrap();
+        let edited = text.replacen(from, to, 1);
+        assert_ne!(edited, text);
+        let edit = async { std::fs::write(&site.config, edited).unwrap() };
+        let out = site.mid_swap(edit).await;
+        assert!(!out.status.success(), "{}", self::text(&out));
+        assert!(self::text(&out).contains(why), "{}", self::text(&out));
+        assert_eq!(site.pid(), Some(old));
+        assert!(alive(old));
+        assert!(!site.dir.path().join("elsewhere").exists());
+        let answer = chat(&reqwest::Client::new(), addr, "gpt-fast").await;
+        assert!(answer.unwrap().contains("[DONE]"));
+    }
 }

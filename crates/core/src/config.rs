@@ -5,9 +5,11 @@
 //! so a reload never mutates the configuration under a running stream.
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tokio::sync::watch;
 
 use crate::catalog::glob_match;
@@ -1745,13 +1747,31 @@ fn validate_route_speeds(m: &ModelRoute) -> CoreResult<()> {
 }
 
 /// Holds the live configuration and publishes atomic updates.
+///
+/// Its file can change under it, by hand or by the other process of a hot
+/// swap, so every write starts from the file as it is then, and
+/// [`Self::refresh`] follows it in between.
 #[derive(Clone)]
 pub struct ConfigStore {
     tx: Arc<watch::Sender<Arc<RouterConfig>>>,
     path: Option<PathBuf>,
-    write_lock: Arc<parking_lot::Mutex<()>>,
-    revision: Arc<std::sync::atomic::AtomicU64>,
+    file: Arc<parking_lot::Mutex<FileState>>,
+    handed_over: Arc<AtomicBool>,
+    revision: Arc<AtomicU64>,
 }
+
+/// What a [`ConfigStore`] knows of its file. Every read and write of the file
+/// happens under its lock.
+#[derive(Default)]
+struct FileState {
+    /// SHA-256 of the text last read or written (which may hold secrets).
+    seen: Option<[u8; 32]>,
+    /// That text has a setting this version does not know.
+    unknown: bool,
+}
+
+/// Why a process that handed over changes no settings it cannot know.
+const HANDED_OVER: &str = "the router was just updated and nothing was changed; try again";
 
 impl ConfigStore {
     pub fn new(config: RouterConfig, path: Option<PathBuf>) -> CoreResult<Self> {
@@ -1761,14 +1781,17 @@ impl ConfigStore {
         Ok(Self {
             tx: Arc::new(tx),
             path,
-            write_lock: Arc::new(parking_lot::Mutex::new(())),
+            file: Arc::default(),
+            handed_over: Arc::default(),
             revision: Arc::default(),
         })
     }
 
     pub fn load(path: &Path) -> CoreResult<Self> {
-        let cfg = RouterConfig::load(path)?;
-        Self::new(cfg, Some(path.to_path_buf()))
+        let text = std::fs::read_to_string(path)?;
+        let store = Self::new(RouterConfig::parse(&text)?, Some(path.to_path_buf()))?;
+        store.file.lock().saw(&text);
+        Ok(store)
     }
 
     /// Snapshot of the current configuration. Hold it for the life of a request.
@@ -1786,37 +1809,83 @@ impl ConfigStore {
 
     /// Number of configurations published since this store was created.
     pub fn revision(&self) -> u64 {
-        self.revision.load(std::sync::atomic::Ordering::SeqCst)
+        self.revision.load(Ordering::SeqCst)
+    }
+
+    /// Whether a hot swap made another process the router: this one only
+    /// finishes what it has, and the file is the other one's.
+    pub fn handed_over(&self) -> bool {
+        self.handed_over.load(Ordering::SeqCst)
+    }
+
+    /// Set when a hot swap commits, cleared when it is taken back. Waits for
+    /// a write in progress.
+    pub fn set_handed_over(&self, handed_over: bool) {
+        let _file = self.file.lock();
+        self.handed_over.store(handed_over, Ordering::SeqCst);
+    }
+
+    /// In a process that handed over, take up what the other one changed.
+    /// Fails when this one cannot know the rules in the file: it does not
+    /// load here, or has a setting this version does not know. One that was
+    /// there from the start counts too, a typo included: what it means may
+    /// have changed since, and a save here would drop it. In any other process
+    /// the live config counts, and this does nothing.
+    pub fn follow_after_handover(&self) -> CoreResult<()> {
+        if !self.handed_over() {
+            return Ok(());
+        }
+        self.follow_locked(&mut self.file.lock())
+    }
+
+    fn follow_locked(&self, file: &mut FileState) -> CoreResult<()> {
+        if self.refresh_locked(file).is_err() || file.unknown {
+            return Err(CoreError::Conflict(HANDED_OVER.into()));
+        }
+        Ok(())
     }
 
     fn publish_locked(&self, config: Arc<RouterConfig>) {
         self.tx.send_replace(config);
-        self.revision
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.revision.fetch_add(1, Ordering::SeqCst);
     }
 
     /// Validate and publish a full replacement (in-memory only).
     pub fn replace(&self, config: RouterConfig) -> CoreResult<()> {
-        let _g = self.write_lock.lock();
+        let _file = self.file.lock();
         config.validate()?;
         config.warn_url_problems();
         self.publish_locked(Arc::new(config));
         Ok(())
     }
 
-    /// Clone-modify-validate-persist-publish. Rejected edits (or a failed
-    /// write) leave both the live config and the file untouched.
+    /// Clone-modify-validate-persist-publish, on top of what the file says by
+    /// now. Rejected edits (or a failed write) leave the file untouched, and
+    /// the live config as the file has it.
+    ///
+    /// A changed file that does not load is written over, but never by a
+    /// process that handed over ([`Self::follow_after_handover`]).
+    ///
+    /// The lock holds within one process. If both processes of a hot swap
+    /// write within the same few milliseconds, the later one wins: accepted,
+    /// rather than a lock file that a killed process could leave behind.
     pub fn update<F>(&self, f: F) -> CoreResult<Arc<RouterConfig>>
     where
         F: FnOnce(&mut RouterConfig) -> CoreResult<()>,
     {
-        let _g = self.write_lock.lock();
-        let mut next = (*self.current()).clone();
+        let mut file = self.file.lock();
+        if self.handed_over() {
+            self.follow_locked(&mut file)?;
+        } else if self.refresh_locked(&mut file).is_err() {
+            tracing::warn!("the changed config file cannot be loaded; saving over it");
+        }
+        let current = self.current();
+        let mut next = (*current).clone();
         f(&mut next)?;
         next.validate()?;
-        next.check_edited_urls(&self.current())?;
+        next.check_edited_urls(&current)?;
         let next = Arc::new(next);
-        self.persist_locked(&next)?;
+        self.persist_locked(&mut file, &next)?;
         self.publish_locked(next.clone());
         Ok(next)
     }
@@ -1824,25 +1893,90 @@ impl ConfigStore {
     /// Re-read the backing file (if any) and publish it. Serialized with
     /// `update` so a reload can never interleave with a write.
     pub fn reload(&self) -> CoreResult<Arc<RouterConfig>> {
-        let _g = self.write_lock.lock();
+        let mut file = self.file.lock();
         let path = self
             .path
             .as_ref()
             .ok_or_else(|| CoreError::Config("config store has no backing file".into()))?;
-        let cfg = Arc::new(RouterConfig::load(path)?);
+        let text = std::fs::read_to_string(path).map_err(CoreError::from);
+        self.load_locked(&mut file, text)
+    }
+
+    /// Publish the file if its content is not what this store last read or
+    /// wrote. Whether it was.
+    pub fn refresh(&self) -> CoreResult<bool> {
+        self.refresh_locked(&mut self.file.lock())
+    }
+
+    fn refresh_locked(&self, file: &mut FileState) -> CoreResult<bool> {
+        let Some(path) = &self.path else {
+            return Ok(false);
+        };
+        let text = match std::fs::read_to_string(path) {
+            // Not written yet.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && file.seen.is_none() => {
+                return Ok(false);
+            }
+            Ok(text) if file.seen == Some(digest(&text)) => return Ok(false),
+            text => text.map_err(CoreError::from),
+        };
+        self.load_locked(file, text).map(|_| true)
+    }
+
+    fn load_locked(
+        &self,
+        file: &mut FileState,
+        text: CoreResult<String>,
+    ) -> CoreResult<Arc<RouterConfig>> {
+        let text = text?;
+        let cfg = Arc::new(RouterConfig::parse(&text)?);
+        file.saw(&text);
         cfg.warn_url_problems();
+        // Also with a setting this version does not know, for `/v1` after a
+        // handover: to go by the old config instead would miss every rule
+        // tightened in the part it does know.
         self.publish_locked(cfg.clone());
         Ok(cfg)
     }
 
-    fn persist_locked(&self, cfg: &RouterConfig) -> CoreResult<()> {
+    fn persist_locked(&self, file: &mut FileState, cfg: &RouterConfig) -> CoreResult<()> {
         let Some(path) = &self.path else {
             return Ok(());
         };
         let json = path.extension().and_then(|e| e.to_str()) == Some("json");
         let text = render_config_file(cfg, json)?;
-        crate::layout::write_private_file(path, text.as_bytes())
+        crate::layout::write_private_file(path, text.as_bytes())?;
+        file.saw(&text);
+        Ok(())
     }
+}
+
+impl FileState {
+    /// `text`, which loads, is what the file holds.
+    fn saw(&mut self, text: &str) {
+        self.unknown = has_unknown_setting(text);
+        self.seen = Some(digest(text));
+    }
+}
+
+fn digest(text: &str) -> [u8; 32] {
+    Sha256::digest(text).into()
+}
+
+/// Whether `text` has a setting that this version ignores. One inside a route
+/// tier's `target` is not found: serde reads such a table as a whole.
+fn has_unknown_setting(text: &str) -> bool {
+    let mut unknown = false;
+    let mut note = |_: serde_ignored::Path<'_>| unknown = true;
+    // `text` was loaded already: an error has nothing to add.
+    if text.trim_start().starts_with('{') {
+        let mut json = serde_json::Deserializer::from_str(text);
+        let _ = serde_ignored::deserialize::<_, _, RouterConfig>(&mut json, &mut note);
+    } else {
+        let toml = toml::Deserializer::new(text);
+        let _ = serde_ignored::deserialize::<_, _, RouterConfig>(toml, &mut note);
+    }
+    unknown
 }
 
 /// Render the config for its own (0600) file. `SecretString` serializes as a
@@ -2479,6 +2613,189 @@ mod tests {
             assert_eq!(store.revision(), revision, "{bad}");
             assert_eq!(std::fs::read_to_string(&path).unwrap(), file, "{bad}");
         }
+    }
+
+    fn set_mcp(c: &mut RouterConfig) -> CoreResult<()> {
+        c.auth.mcp = McpAuthMode::BearerTokens;
+        Ok(())
+    }
+
+    fn set_weight(c: &mut RouterConfig) -> CoreResult<()> {
+        c.api_providers[0].weight = 7;
+        Ok(())
+    }
+
+    /// The two processes of a hot swap: neither undoes the other's change.
+    #[test]
+    fn two_stores_on_one_file_keep_each_others_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c.toml");
+        std::fs::write(&path, sample().to_toml().unwrap()).unwrap();
+        let (a, b) = (
+            ConfigStore::load(&path).unwrap(),
+            ConfigStore::load(&path).unwrap(),
+        );
+        a.update(set_mcp).unwrap();
+        let after = b.update(set_weight).unwrap();
+        assert_eq!(*after, *b.current());
+        for c in [&*after, &RouterConfig::load(&path).unwrap()] {
+            assert_eq!(c.auth.mcp, McpAuthMode::BearerTokens);
+            assert_eq!(c.api_providers[0].weight, 7);
+        }
+    }
+
+    #[test]
+    fn a_hand_edit_followed_at_once_by_an_update_survives() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c.toml");
+        let store = ConfigStore::new(sample(), Some(path.clone())).unwrap();
+        store.update(|_| Ok(())).unwrap();
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let mut edited = sample();
+        set_mcp(&mut edited).unwrap();
+        std::fs::write(&path, edited.to_toml().unwrap()).unwrap();
+        // The content decides, whatever the file's time says.
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        store.update(set_weight).unwrap();
+        let file = RouterConfig::load(&path).unwrap();
+        assert_eq!(file, *store.current());
+        assert_eq!(file.auth.mcp, McpAuthMode::BearerTokens);
+        assert_eq!(file.api_providers[0].weight, 7);
+    }
+
+    /// The new process may save what the old one's version cannot read.
+    #[test]
+    fn a_handed_over_store_changes_no_file_it_cannot_know() {
+        let good = sample().to_toml().unwrap();
+        let unknown_value = good.replace(r#"portal = "none""#, r#"portal = "passkey""#);
+        let unknown_setting = good.replace("[auth]\n", "[auth]\npasskeys_only = true\n");
+        for changed in [Some(&unknown_value), Some(&unknown_setting), None] {
+            assert_ne!(changed, Some(&good));
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("c.toml");
+            std::fs::write(&path, &good).unwrap();
+            let store = ConfigStore::load(&path).unwrap();
+            store.set_handed_over(true);
+            store.follow_after_handover().unwrap();
+            match changed {
+                Some(text) => std::fs::write(&path, text).unwrap(),
+                None => std::fs::remove_file(&path).unwrap(),
+            }
+            assert!(store.follow_after_handover().is_err(), "{changed:?}");
+            let refused = store.update(set_weight).unwrap_err();
+            assert!(matches!(refused, CoreError::Conflict(_)), "{refused}");
+            assert_eq!(std::fs::read_to_string(&path).ok().as_ref(), changed);
+
+            // The file loads again.
+            std::fs::write(&path, &good).unwrap();
+            store.follow_after_handover().unwrap();
+            assert_eq!(store.update(set_weight).unwrap().api_providers[0].weight, 7);
+        }
+    }
+
+    #[test]
+    fn an_ordinary_store_saves_over_a_file_that_does_not_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c.toml");
+        std::fs::write(&path, sample().to_toml().unwrap()).unwrap();
+        let store = ConfigStore::load(&path).unwrap();
+        // Also one that takes its swap back.
+        store.set_handed_over(true);
+        store.set_handed_over(false);
+        std::fs::write(&path, "[auth]\nportal = \"passkey\"\n").unwrap();
+        let before = store.current();
+        store.follow_after_handover().unwrap();
+        assert!(store.refresh().is_err());
+        assert_eq!(store.current(), before);
+        store.update(set_weight).unwrap();
+        let file = RouterConfig::load(&path).unwrap();
+        assert_eq!(file.auth, sample().auth);
+        assert_eq!(file.api_providers[0].weight, 7);
+    }
+
+    /// It was there before, but may mean something else by now.
+    #[test]
+    fn a_setting_unknown_from_the_start_locks_a_handed_over_store_too() {
+        let good = sample().to_toml().unwrap();
+        let with = |on: bool| good.replace("[auth]\n", &format!("[auth]\npasskeys_only = {on}\n"));
+        // No file at first: the other process writes the first one.
+        for at_start in [Some(with(false)), None] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("c.toml");
+            let store = match &at_start {
+                Some(text) => {
+                    std::fs::write(&path, text).unwrap();
+                    ConfigStore::load(&path).unwrap()
+                }
+                None => ConfigStore::new(sample(), Some(path.clone())).unwrap(),
+            };
+            store.set_handed_over(true);
+            assert_eq!(store.follow_after_handover().is_err(), at_start.is_some());
+            std::fs::write(&path, with(true)).unwrap();
+            // The first look at it, and one that finds it unchanged.
+            for _ in 0..2 {
+                assert!(store.follow_after_handover().is_err(), "{at_start:?}");
+                assert!(store.update(set_weight).is_err(), "{at_start:?}");
+            }
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), with(true));
+        }
+    }
+
+    #[test]
+    fn an_unknown_setting_locks_nothing_in_an_ordinary_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c.toml");
+        let text = "typo = 1\n".to_string() + &sample().to_toml().unwrap();
+        std::fs::write(&path, &text).unwrap();
+        let store = ConfigStore::load(&path).unwrap();
+        store.follow_after_handover().unwrap();
+        std::fs::write(&path, text + "\n# edited\n").unwrap();
+        assert!(store.refresh().unwrap());
+        store.follow_after_handover().unwrap();
+        assert_eq!(store.update(set_weight).unwrap().api_providers[0].weight, 7);
+    }
+
+    #[test]
+    fn unknown_settings_are_found_wherever_they_are() {
+        for (known, unknown) in [
+            (
+                "[auth]\napi = \"none\"\n",
+                "a = 1\n[auth]\napi = \"none\"\n",
+            ),
+            (
+                "[auth]\napi = \"none\"\n",
+                "[auth]\napi = \"none\"\nb = 2\n",
+            ),
+            (
+                "[[accounts]]\nid = \"x\"\nprovider = \"codex\"\n",
+                "[[accounts]]\nid = \"x\"\nprovider = \"codex\"\nc = [3]\n",
+            ),
+            (r#"{"auth": {"api": "none"}}"#, r#"{"auth": {"b": 2}}"#),
+        ] {
+            for (text, want) in [(known, false), (unknown, true)] {
+                RouterConfig::parse(text).unwrap();
+                assert_eq!(has_unknown_setting(text), want, "{text}");
+            }
+        }
+        assert!(!has_unknown_setting(&sample().to_toml().unwrap()));
+    }
+
+    /// A bad URL that came by hand is a stored one to the next update.
+    #[test]
+    fn an_update_is_checked_against_the_file_as_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c.toml");
+        let store = ConfigStore::new(sample(), Some(path.clone())).unwrap();
+        store.update(|_| Ok(())).unwrap();
+        std::fs::write(&path, BAD_URLS).unwrap();
+        let after = store.update(set_weight).unwrap();
+        assert_eq!(after.api_providers[0].id, "userinfo");
+        assert_eq!(after.api_providers[0].weight, 7);
     }
 
     #[test]

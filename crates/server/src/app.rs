@@ -80,12 +80,10 @@ impl GrantStateProbe for PollerGrantProbe {
         account: &AccountConfig,
         grant_id: &str,
     ) -> pill_router_core::CoreResult<Option<BankedGrant>> {
-        let grants = self
-            .poller
-            .refresh_grants(&account.id)
+        self.poller
+            .refresh_grant(&account.id, grant_id)
             .await
-            .map_err(|e| pill_router_core::CoreError::Invalid(e.to_string()))?;
-        Ok(grants.into_iter().find(|g| g.id == grant_id))
+            .map_err(|e| pill_router_core::CoreError::Invalid(e.to_string()))
     }
 }
 
@@ -789,6 +787,7 @@ async fn serve_handover(
             preflight(&config, bind_override.as_deref(), &listener).await?;
             incoming.ready_then_wait_released().await?;
             crate::handover::test_prepare_delay().await;
+            crate::handover::test_prepare_gate().await?;
             let prepared = prepare(config, bind_override, Some(listener), true).await?;
             incoming.prepared_then_wait_commit().await?;
             Ok::<_, anyhow::Error>(prepared)
@@ -841,6 +840,8 @@ struct Prepared {
     served: String,
     data_dir: PathBuf,
     drain: Duration,
+    /// The config as this process first read it.
+    at_start: Arc<RouterConfig>,
 }
 
 /// Open everything up to the first accepted connection. In a process an
@@ -857,6 +858,7 @@ async fn prepare(
     // Only the variables are inspected here; a password file is read later,
     // and only while no password is stored.
     let portal_spec = crate::portal_bootstrap::spec_from_env(|k| std::env::var_os(k))?;
+    let at_start = config.current();
     let services = bootstrap_after_handover(&config, upgrading).await?;
     let cfg = config.current();
     let outcome = crate::portal_bootstrap::apply(&services.db, portal_spec)?;
@@ -892,6 +894,7 @@ async fn prepare(
         services,
         listener,
         served,
+        at_start,
     })
 }
 
@@ -906,10 +909,17 @@ impl Prepared {
             served,
             data_dir,
             drain,
+            at_start,
         } = self;
+        // A plan change lifts the account's learned model exclusions, also one
+        // taken up while this process got ready, or by the watcher's first look.
+        let pool = &services.pool;
+        pool.lift_exclusions_for_plan_changes(&at_start, &config.current());
+        spawn_plan_change_watch(&config, pool.clone());
+        // Until the process exits, also while it only drains: a client still
+        // connected to it is held to the rules as they are by then.
+        spawn_config_watcher(config.clone(), Duration::from_secs(2));
         let background = Background::start(&services, &config);
-        // A plan change lifts the account's learned model exclusions.
-        spawn_plan_change_watch(&config, services.pool.clone());
         let mut front = Front::new(listener, build_router(&services));
         front.accept();
         let files = RecordedFiles::write(&data_dir, &served);
@@ -973,13 +983,38 @@ async fn preflight(
 /// process just released.
 const HANDOVER_LOCK_WAIT: Duration = Duration::from_secs(5);
 
-/// [`bootstrap`], retrying the data-dir lock for a moment after a handover.
+/// Take up what changed in the config since a process an upgrade started read
+/// it: the old one still saved settings meanwhile, and opening storage by the
+/// earlier config would bring an account or a provider key back that it
+/// deleted. Fails, which ends the upgrade, when the file does not load any more
+/// or names another data directory than the `checked` one.
+fn take_up_changes(config: &ConfigStore, checked: &Path) -> anyhow::Result<()> {
+    config
+        .refresh()
+        .context("the config changed during the upgrade and cannot be loaded")?;
+    let now = &config.current().server.data_dir;
+    if now != checked {
+        anyhow::bail!(
+            "server.data_dir changed during the upgrade, from {} to {}; a hot swap keeps the data directory: run `pill-router upgrade --hard`",
+            checked.display(),
+            now.display()
+        );
+    }
+    Ok(())
+}
+
+/// [`bootstrap`], by the config as it is then ([`take_up_changes`]) and
+/// retrying the data-dir lock for a moment after a handover.
 async fn bootstrap_after_handover(
     config: &ConfigStore,
     upgrading: bool,
 ) -> anyhow::Result<Services> {
     let until = std::time::Instant::now() + HANDOVER_LOCK_WAIT;
+    let checked = config.current().server.data_dir.clone();
     loop {
+        if upgrading {
+            take_up_changes(config, &checked)?;
+        }
         match bootstrap(config.clone(), pill_router_core::system_clock(), None) {
             Ok(s) => return Ok(s),
             Err(e)
@@ -1122,6 +1157,23 @@ impl Running {
         self.services.db.finish_exit_writes();
         drop(self.files);
         Ok(())
+    }
+
+    /// The new process is the router now, or (`false`) no longer.
+    #[cfg(unix)]
+    fn set_handed_over(&self, handed_over: bool) {
+        // From the commit on every response closes its connection, so clients
+        // reconnect (to the new process) between requests, never mid-one. The
+        // first to be set and the last to be taken back: a refusal under rules
+        // this process cannot know must never keep its connection.
+        if handed_over {
+            self.front.set_phase(ConnPhase::Draining);
+        }
+        // The new process saves settings from here on.
+        self.config.set_handed_over(handed_over);
+        if !handed_over {
+            self.front.set_phase(ConnPhase::Open);
+        }
     }
 
     /// The last steps before the exit, once the harnesses are stopped: the
@@ -1407,9 +1459,7 @@ impl crate::handover::Handover for SwapHooks<'_> {
             }
             tracing::warn!(new_pid, error = %e, "upgrade: the notify socket did not confirm the new main process; going on (not a systemd service)");
         }
-        // From here on every response closes its connection, so clients
-        // reconnect (to the new process) between requests, never mid-one.
-        self.running.front.set_phase(ConnPhase::Draining);
+        self.running.set_handed_over(true);
         Ok(())
     }
 
@@ -1418,7 +1468,7 @@ impl crate::handover::Handover for SwapHooks<'_> {
         crate::handover::relock(&r.services.db).await;
         r.files.rewrite();
         if committed {
-            r.front.set_phase(ConnPhase::Open);
+            r.set_handed_over(false);
         }
         if !stopping {
             // Accept again before taking the main PID back: that waits on
@@ -1447,8 +1497,6 @@ struct Background {
     stop: watch::Sender<bool>,
     /// Stop between passes.
     tasks: Vec<tokio::task::JoinHandle<()>>,
-    /// Safe to cut off at once.
-    abort: Vec<tokio::task::JoinHandle<()>>,
 }
 
 impl Background {
@@ -1491,19 +1539,13 @@ impl Background {
         tasks.push(services.control.health.clone().spawn(stop_rx.clone()));
         tasks.push(spawn_maintenance(services, config, stop_rx.clone()));
         tasks.push(spawn_affinity_flusher(services, stop_rx));
-        let abort = spawn_config_watcher(config.clone(), Duration::from_secs(2))
-            .into_iter()
-            .collect();
-        Background { stop, tasks, abort }
+        Background { stop, tasks }
     }
 
     /// Stop, cutting off a pass still going after [`BACKGROUND_STOP_GRACE`],
     /// or at `by` when that is sooner.
     async fn stop(self, by: tokio::time::Instant) {
         let _ = self.stop.send(true);
-        for t in self.abort {
-            t.abort();
-        }
         let deadline = by.min(tokio::time::Instant::now() + BACKGROUND_STOP_GRACE);
         for mut t in self.tasks {
             if tokio::time::timeout_at(deadline, &mut t).await.is_err() {
@@ -2917,6 +2959,69 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(stored.access_token.expose(), "rotated");
+    }
+
+    /// A plan that changed before [`Prepared::open`] subscribed to anything:
+    /// while the process got ready, or since (the watcher's first look).
+    #[tokio::test]
+    async fn a_plan_changed_before_the_router_opens_lifts_the_exclusions() {
+        for while_preparing in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let data_dir = dir.path().join("data");
+            let path = dir.path().join("c.toml");
+            let text = |plan: &str| {
+                format!(
+                    "[server]\ndata_dir = {:?}\n[pollers]\nenabled = false\n\
+                     [[accounts]]\nid = \"a\"\nprovider = \"antigravity\"\nplan_tier = \"{plan}\"\n",
+                    data_dir.display().to_string()
+                )
+            };
+            std::fs::write(&path, text("g1-pro-tier")).unwrap();
+            let config = ConfigStore::load(&path).unwrap();
+            let at_start = config.current();
+            if while_preparing {
+                std::fs::write(&path, text("g1-ultra-tier")).unwrap();
+                take_up_changes(&config, &data_dir).unwrap();
+            }
+            let services = bootstrap(
+                config.clone(),
+                pill_router_core::system_clock(),
+                Some(MasterKey::generate()),
+            )
+            .unwrap();
+            let key = pill_router_core::routing::account_model_key("a", "m1");
+            let pool = services.pool.clone();
+            pool.observe_rejection(
+                &key,
+                LockKind::Hard,
+                Some(chrono::Duration::hours(24)),
+                None,
+                HARNESS_MODEL_EXCLUDED,
+            );
+            if !while_preparing {
+                std::fs::write(&path, text("g1-ultra-tier")).unwrap();
+            }
+            let listener = bind_listener("127.0.0.1:0").await.unwrap();
+            let running = Prepared {
+                served: listener.local_addr().unwrap().to_string(),
+                config,
+                services,
+                listener,
+                data_dir,
+                drain: Duration::from_secs(1),
+                at_start,
+            }
+            .open();
+            let until = std::time::Instant::now() + Duration::from_secs(10);
+            while pool.locks().get(&key, pool.now()).is_some() {
+                assert!(
+                    std::time::Instant::now() < until,
+                    "never lifted (while preparing: {while_preparing})"
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            drop(running);
+        }
     }
 
     /// A client that disconnects while its request refreshes the account's

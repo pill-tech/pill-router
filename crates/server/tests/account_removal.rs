@@ -29,7 +29,9 @@ use pill_router_core::grants::GrantRedeemer;
 use pill_router_core::layout::DataLayout;
 use pill_router_core::quota::{AccountQuota, BucketKey, BucketKind, QuotaBucket};
 use pill_router_core::routing::{LockChange, LockKind, LockObserver, account_key};
-use pill_router_core::{OAuthCredential, OutboundClient, RouterConfig, SubscriptionProvider};
+use pill_router_core::{
+    ConfigStore, OAuthCredential, OutboundClient, RouterConfig, SubscriptionProvider,
+};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -205,6 +207,37 @@ async fn a_removal_deletes_the_home_only_in_its_turn() {
     turn.release();
     removal.await.unwrap().unwrap();
     assert!(!home(&h).exists());
+}
+
+/// A client still connected to the old process of a hot swap may ask it.
+#[tokio::test]
+async fn a_removal_asked_of_a_process_that_handed_over_deletes_the_home_too() {
+    let h = harness().await;
+    write_token_file(&h);
+    h.services.config.set_handed_over(true);
+    remove(&h).await;
+    assert!(h.services.db.get_account(ID).unwrap().is_none());
+    assert!(!home(&h).exists());
+}
+
+/// The new process was faster: it removed the account after this request came
+/// in, and may be signing it in again by now.
+#[tokio::test]
+async fn a_removal_the_new_process_did_first_leaves_the_home() {
+    let h = harness().await;
+    write_token_file(&h);
+    h.services.config.set_handed_over(true);
+    let new = ConfigStore::load(h.services.config.path().unwrap()).unwrap();
+    new.update(|c| {
+        c.accounts.retain(|a| a.id != ID);
+        Ok(())
+    })
+    .unwrap();
+    assert!(h.services.db.delete_account(ID).unwrap());
+    assert!(configured(&h), "this process has not looked yet");
+    remove(&h).await;
+    assert!(!configured(&h));
+    assert!(home(&h).join(ANTIGRAVITY_TOKEN_FILE).exists());
 }
 
 // ------------------------------------------------------ the home stays deleted

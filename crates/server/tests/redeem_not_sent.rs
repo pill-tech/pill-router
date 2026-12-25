@@ -24,7 +24,7 @@ use pill_router_core::{
     CoreError, CoreResult, CredentialRefresher, OAuthCredential, SubscriptionProvider,
 };
 use pill_router_planner::{
-    AutoConsumeScheduler, LastTry, PlannerInput, PlannerInputSource, RedemptionExecutor,
+    AutoConsumeScheduler, LastTry, PlannerInput, PlannerInputSource, RedemptionExecutor, Refusal,
     ledger_holds,
 };
 use serde_json::{Value, json};
@@ -731,6 +731,69 @@ async fn a_call_turned_away_never_hides_an_earlier_unclear_try() {
     }
 }
 
+/// "Not eligible" says what the account is now, not what became of an earlier
+/// try: that one keeps its request id until the provider answers for it.
+#[tokio::test]
+async fn an_ineligible_account_never_hides_an_earlier_unclear_try() {
+    let ineligible = || (200, json!({"result": "ineligible"}));
+    let c = Case::new(SubscriptionProvider::ClaudeCode).await;
+    let first = c.redeem_row().await;
+    assert_eq!(first.status, RedemptionStatus::Ambiguous);
+    *c.up.redeem.lock() = ineligible();
+    let second = c.redeem_row().await;
+    assert_eq!(second.request_id, first.request_id);
+    assert_eq!(second.status, RedemptionStatus::Ambiguous);
+    let want = LastTry {
+        earlier_try_at: Some(first.updated_at),
+        ..Default::default()
+    };
+    assert_eq!(LastTry::of(&second), want);
+    let held = ledger_holds(&c.h.services.db).unwrap().recent;
+    assert_eq!(held[0].updated_at, first.updated_at);
+    assert!(c.held_after_restart().await);
+    *c.up.redeem.lock() = (200, json!({"result": "already_used"}));
+    let third = c.redeem_row().await;
+    assert_eq!(third.request_id, first.request_id);
+    assert_eq!(third.status, RedemptionStatus::Redeemed);
+    let ids = c.up.redeems.lock().clone();
+    assert_eq!(ids.len(), 3);
+    assert!(ids.iter().all(|id| *id == ids[0]), "{ids:?}");
+
+    // The answers that judge the reset settle the try before them.
+    for verdict in ["not_limited", "cooldown"] {
+        let c = Case::new(SubscriptionProvider::ClaudeCode).await;
+        let first = c.redeem_row().await;
+        *c.up.redeem.lock() = (200, json!({"result": verdict}));
+        let ended = (first.request_id, RedemptionStatus::Rejected);
+        assert_eq!(c.redeem().await, ended, "{verdict}");
+    }
+}
+
+/// Without an earlier try that may have gone through, "not eligible" ends as
+/// any other no.
+#[tokio::test]
+async fn a_first_try_on_an_ineligible_account_is_turned_down() {
+    let c = Case::new(SubscriptionProvider::ClaudeCode).await;
+    *c.up.redeem.lock() = (200, json!({"result": "ineligible"}));
+    let first = c.redeem_row().await;
+    assert_eq!(first.status, RedemptionStatus::Rejected);
+    assert_eq!(first.detail, "ineligible");
+    assert_eq!(LastTry::of(&first), LastTry::default());
+    assert_eq!(c.redeemer.cooling_down(), None);
+    let db = &c.h.services.db;
+    let holds = ledger_holds(db).unwrap();
+    assert_eq!(holds.refused["acct:g1"], Refusal::Rejected);
+    assert_eq!(holds.recent, []);
+    let query = pill_router_core::events::ActivityQuery::default();
+    let events = db.query_activity_events(&query).unwrap().events;
+    let said = events[0].detail.as_ref().unwrap();
+    assert_eq!(said["outcome"], "rejected", "{said}");
+    // It is settled: the next try is a new request.
+    let second = c.redeem_row().await;
+    assert_ne!(second.request_id, first.request_id);
+    assert_eq!(c.redeems(), 2);
+}
+
 /// Fails every time, like the real one does for an account that is gone, or
 /// one whose credential is never renewed here.
 struct NoRefresh {
@@ -843,10 +906,7 @@ async fn only_a_judged_reset_is_rejected() {
 
         // It judged the reset.
         let (key, verdicts) = match provider {
-            SubscriptionProvider::ClaudeCode => (
-                "result",
-                ["not_limited", "ineligible", "cooldown"].as_slice(),
-            ),
+            SubscriptionProvider::ClaudeCode => ("result", ["not_limited", "cooldown"].as_slice()),
             _ => ("code", ["nothing_to_reset", "no_credit"].as_slice()),
         };
         let c = Case::new(provider).await;
@@ -855,6 +915,12 @@ async fn only_a_judged_reset_is_rejected() {
             assert_eq!(ends(&c, &*c.redeemer).await, "rejected", "{verdict}");
         }
     }
+
+    // It judged the account as it is now, not the reset.
+    let c = Case::new(SubscriptionProvider::ClaudeCode).await;
+    *c.up.redeem.lock() = (200, json!({"result": "ineligible"}));
+    assert_eq!(ends(&c, &*c.redeemer).await, "refused");
+    assert_eq!(c.redeemer.cooling_down(), None);
 
     // The organization lookup is refused, or finds none.
     for reply in [

@@ -22,6 +22,9 @@
 //!   `auth.portal = none` and `/mcp` with `auth.mcp = none`. `/v1` requests
 //!   whose route plan includes a subscription tier are refused the same way
 //!   by the data plane (see [`subscription_refusal`]).
+//! - **After a hot swap.** The old process looks at the config file before
+//!   each `/mcp`, `/api/*` and `/acp*` request it still gets, and answers `503`
+//!   while it cannot read the rules there.
 
 use axum::body::Body;
 use axum::extract::{Request, State};
@@ -51,6 +54,24 @@ fn guarded_path(path: &str) -> bool {
         || path == "/acp"
         || path.starts_with("/acp/")
         || path.starts_with("/v1/")
+}
+
+/// The guarded paths but `/v1/*`.
+fn control_path(path: &str) -> bool {
+    guarded_path(path) && !path.starts_with("/v1/")
+}
+
+/// After a hot swap, the old process cannot tell which rules hold by now: the
+/// next connection reaches the new one.
+pub(crate) fn just_updated() -> Response {
+    let mut r = deny(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "router_updated",
+        "The router was just updated. Try again.",
+    );
+    r.headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+    r
 }
 
 fn is_acp_path(path: &str) -> bool {
@@ -188,6 +209,10 @@ pub async fn browser_guard(
     let path = req.uri().path().to_string();
     if !guarded_path(&path) {
         return with_security_headers(next.run(req).await);
+    }
+    // `/v1` clients are mid-work: they go on, on the rules last read.
+    if control_path(&path) && auth.config.follow_after_handover().is_err() {
+        return just_updated();
     }
     let cfg = auth.config.current();
     let host = request_host(&req);

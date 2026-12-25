@@ -473,7 +473,7 @@ impl RedemptionExecutor {
             Ok(None) => true,
             Ok(Some(fresh)) => scope.is_some_and(|n| fresh.resets_left < n),
             Err(e) => {
-                tracing::warn!(grant = %grant.id, error = %e, "grant probe failed; retrying with the same request id");
+                tracing::warn!(grant = %grant.id, error = %e, "no proof from the provider whether the banked reset was used; sending the same request again");
                 false
             }
         }

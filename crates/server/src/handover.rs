@@ -22,6 +22,12 @@
 //!    its PID and address, says `READY=1` to systemd and `serving` to the
 //!    old process, which drains its in-flight requests and exits.
 //!
+//! The old process follows the config file until it exits: whoever is still
+//! connected to it is held to the rules saved since, and a setting it saves
+//! undoes none of them. Where its version does not know all of it, it saves
+//! nothing and refuses `/api/*`, `/mcp` and `/acp*`
+//! ([`pill_router_core::ConfigStore::follow_after_handover`]).
+//!
 //! Before `commit` the new process exits on `abort`, a closed channel or
 //! `SIGTERM`, having accepted nothing and recorded nothing; the old one
 //! takes its lock back, rewrites its files, restarts its background work
@@ -56,6 +62,13 @@ const BARRIER_WAIT: Duration = Duration::from_secs(5);
 /// Debug builds only: milliseconds a new process waits between `released`
 /// and its bootstrap (tests make a handover miss its deadline).
 pub const TEST_PREPARE_DELAY_ENV: &str = "PILL_ROUTER_TEST_PREPARE_DELAY_MS";
+/// Debug builds only: a file a new process waits for between `released` and
+/// its bootstrap (tests do something in that window, however long it takes).
+pub const TEST_PREPARE_GATE_ENV: &str = "PILL_ROUTER_TEST_PREPARE_GATE";
+/// How long it waits for that file: less than [`DEFAULT_TIMEOUT`], so that a
+/// test that never makes it fails with the reason.
+#[cfg(debug_assertions)]
+const TEST_PREPARE_GATE_WAIT: Duration = Duration::from_secs(45);
 /// Debug builds only: milliseconds an old process waits after its drain,
 /// before it exits (tests kill the new process in that window).
 pub const TEST_EXIT_DELAY_ENV: &str = "PILL_ROUTER_TEST_EXIT_DELAY_MS";
@@ -823,6 +836,24 @@ pub async fn test_prepare_delay() {
         tracing::warn!(ms, "test hook: holding the bootstrap");
         tokio::time::sleep(Duration::from_millis(ms)).await;
     }
+}
+
+/// Debug builds only: wait until the file [`TEST_PREPARE_GATE_ENV`] names is
+/// there. Fails if it does not come.
+pub async fn test_prepare_gate() -> anyhow::Result<()> {
+    #[cfg(debug_assertions)]
+    if let Some(gate) = std::env::var_os(TEST_PREPARE_GATE_ENV).map(PathBuf::from) {
+        tracing::warn!(gate = %gate.display(), "test hook: holding the bootstrap");
+        let opened = async {
+            while !gate.exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(TEST_PREPARE_GATE_WAIT, opened)
+            .await
+            .map_err(|_| anyhow::anyhow!("test hook: nobody opened the gate"))?;
+    }
+    Ok(())
 }
 
 /// Debug builds only: wait [`TEST_EXIT_DELAY_ENV`] milliseconds after the
