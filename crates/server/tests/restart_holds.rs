@@ -8,7 +8,6 @@ mod common;
 use chrono::{DateTime, Duration, Utc};
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, Ordering};
 
 use common::{get, send};
 use pill_router::app::{Services, bootstrap, build_router};
@@ -20,7 +19,7 @@ use pill_router_core::routing::LockKind;
 use pill_router_core::storage::RedemptionStatus;
 use pill_router_core::usage::UsageRecord;
 use pill_router_core::{
-    Clock, ConfigStore, MasterKey, OAuthCredential, RouterConfig, SharedClock,
+    Clock, ConfigStore, ManualClock, MasterKey, OAuthCredential, RouterConfig, SharedClock,
     SubscriptionProvider, system_clock,
 };
 use pill_router_mcp::control::PlanKey;
@@ -35,16 +34,6 @@ const UNCLEAR: RedemptionStatus = RedemptionStatus::Ambiguous;
 /// request; the addresses make sure of it.
 fn start(dir: &Path) -> Services {
     start_at(dir, system_clock())
-}
-
-/// The real time, some seconds on.
-#[derive(Clone, Default)]
-struct Ahead(Arc<AtomicI64>);
-
-impl Clock for Ahead {
-    fn now(&self) -> DateTime<Utc> {
-        Utc::now() + Duration::seconds(self.0.load(Ordering::SeqCst))
-    }
 }
 
 fn start_at(dir: &Path, clock: SharedClock) -> Services {
@@ -87,6 +76,14 @@ target = {{ kind = "subscription_pool", provider = "claude_code" }}
 fn restart(old: Services, dir: &Path) -> Services {
     old.db.release_lock();
     start(dir)
+}
+
+/// The same, on a clock stopped at `now`: a time counted from `now` is as
+/// long ago as it says, however slowly the test runs. Only the ledger still
+/// goes by the real time.
+fn restart_at(old: Services, dir: &Path, now: DateTime<Utc>) -> Services {
+    old.db.release_lock();
+    start_at(dir, Arc::new(ManualClock::new(now)))
 }
 
 /// The week spent, back in `hours`.
@@ -186,30 +183,36 @@ fn reset_spent(s: &Services, status: RedemptionStatus, ended: DateTime<Utc>) {
 }
 
 /// A router that stored its last poll at `read_at`, spent a reset that ended
-/// at `ended`, and was started again.
+/// at `ended`, and was started again, on a clock stopped at `now`.
 fn restarted_after_a_reset(
     dir: &Path,
     status: RedemptionStatus,
+    now: DateTime<Utc>,
     read_at: DateTime<Utc>,
     ended: DateTime<Utc>,
 ) -> Services {
     let old = start(dir);
     a_pool_that_ran_out(&old, read_at);
     reset_spent(&old, status, ended);
-    restart(old, dir)
+    restart_at(old, dir, now)
 }
 
 /// The same, but no window of the account was ever stored: it is restored
-/// for its status `flag` alone.
-fn restarted_without_windows(dir: &Path, status: RedemptionStatus, flag: &str) -> Services {
+/// for its status `flag` alone. The reset ended 30 s before `now`.
+fn restarted_without_windows(
+    dir: &Path,
+    status: RedemptionStatus,
+    flag: &str,
+    now: DateTime<Utc>,
+) -> Services {
     let old = start(dir);
-    a_pool_that_ran_out(&old, ago(60));
-    store(&old, "cc-reset", &[], ago(60));
+    a_pool_that_ran_out(&old, ago(now, 60));
+    store(&old, "cc-reset", &[], ago(now, 60));
     old.db
         .set_account_status("cc-reset", flag, Some("refused"))
         .unwrap();
-    reset_spent(&old, status, ago(30));
-    let s = restart(old, dir);
+    reset_spent(&old, status, ago(now, 30));
+    let s = restart_at(old, dir, now);
     let q = s.pool.quotas().get("cc-reset").unwrap();
     assert!(q.buckets.is_empty() && q.polled_at().is_none(), "{q:?}");
     s
@@ -217,14 +220,14 @@ fn restarted_without_windows(dir: &Path, status: RedemptionStatus, flag: &str) -
 
 /// The grants a pass spends now.
 async fn due(s: &Services) -> Vec<String> {
-    due_at(s, Utc::now()).await
+    due_at(s, s.pool.now()).await
 }
 
 /// The grants a pass spends now that [`settling`] windows were read, once
 /// `cc-reset` is out for another reason.
 async fn due_once_settled(s: &Services) -> Vec<String> {
     assert_eq!(due(s).await, [""; 0], "cc-reset serves again");
-    latch_validation_required(&s.pool, &s.db, "cc-reset", CC, "verify", Utc::now()).unwrap();
+    latch_validation_required(&s.pool, &s.db, "cc-reset", CC, "verify", s.pool.now()).unwrap();
     due(s).await
 }
 
@@ -266,7 +269,7 @@ fn passive() -> PollResult {
 
 /// The rate-limit headers of a response `cc-reset` just gave.
 fn answered(s: &Services, rl: UnifiedRateLimit) {
-    answered_to(s, rl, Utc::now());
+    answered_to(s, rl, s.pool.now());
 }
 
 /// The headers of a response to a request sent at `sent_at`, seen only now.
@@ -276,13 +279,17 @@ fn answered_to(s: &Services, rl: UnifiedRateLimit, sent_at: DateTime<Utc>) {
     assert!(RateLimitApplier::new().apply(&s.pool, account, &rl, sent_at));
 }
 
-fn ago(secs: i64) -> DateTime<Utc> {
-    Utc::now() - Duration::seconds(secs)
+/// `secs` before `now`, which a test takes once: read again for every step,
+/// a slow run would move the steps apart.
+fn ago(now: DateTime<Utc>, secs: i64) -> DateTime<Utc> {
+    now - Duration::seconds(secs)
 }
 
 async fn first_pass_spends_nothing(status: RedemptionStatus, reset_ago: i64) {
     let dir = tempfile::tempdir().unwrap();
-    let s = restarted_after_a_reset(dir.path(), status, ago(reset_ago + 30), ago(reset_ago));
+    let now = Utc::now();
+    let ended = ago(now, reset_ago);
+    let s = restarted_after_a_reset(dir.path(), status, now, ago(now, reset_ago + 30), ended);
     assert_eq!(due(&s).await, [""; 0], "{status:?} {reset_ago}s ago");
     assert_eq!(s.db.list_redemptions(10).unwrap().len(), 1, "{status:?}");
     assert!(held(&s), "{status:?} {reset_ago}s ago");
@@ -302,11 +309,12 @@ async fn the_first_pass_after_a_restart_spends_no_second_reset() {
 async fn a_confirmed_reset_read_since_is_held_for_two_minutes() {
     for (ended, read, held_after) in [(100, 50, true), (125, 60, false), (600, 120, false)] {
         let dir = tempfile::tempdir().unwrap();
+        let now = Utc::now();
         let old = start(dir.path());
-        a_pool_that_ran_out(&old, ago(ended + 30));
-        store(&old, "cc-reset", &spent_week(100), ago(read));
-        reset_spent(&old, REDEEMED, ago(ended));
-        let s = restart(old, dir.path());
+        a_pool_that_ran_out(&old, ago(now, ended + 30));
+        store(&old, "cc-reset", &spent_week(100), ago(now, read));
+        reset_spent(&old, REDEEMED, ago(now, ended));
+        let s = restart_at(old, dir.path(), now);
         assert_eq!(
             held(&s),
             held_after,
@@ -315,7 +323,8 @@ async fn a_confirmed_reset_read_since_is_held_for_two_minutes() {
         assert_eq!(due(&s).await.is_empty(), held_after);
     }
     let dir = tempfile::tempdir().unwrap();
-    let s = restarted_after_a_reset(dir.path(), REDEEMED, ago(510), ago(480));
+    let now = Utc::now();
+    let s = restarted_after_a_reset(dir.path(), REDEEMED, now, ago(now, 510), ago(now, 480));
     assert!(held(&s));
     polled(&s, spent_week(100));
     assert!(!held(&s));
@@ -332,7 +341,9 @@ async fn an_account_that_needs_a_sign_in_is_held_for_two_minutes() {
     };
     for (ended, held_after) in [(100, true), (300, false)] {
         let dir = tempfile::tempdir().unwrap();
-        let s = restarted_after_a_reset(dir.path(), REDEEMED, ago(ended + 30), ago(ended));
+        let now = Utc::now();
+        let (read_at, ended_at) = (ago(now, ended + 30), ago(now, ended));
+        let s = restarted_after_a_reset(dir.path(), REDEEMED, now, read_at, ended_at);
         assert!(held(&s), "{ended}");
         poll_of(&s, "cc-reset", signed_out());
         assert_eq!(held(&s), held_after, "{ended}");
@@ -353,7 +364,8 @@ async fn nor_does_it_after_an_unclear_reset() {
 async fn a_real_poll_after_the_restart_releases_the_hold() {
     for status in [REDEEMED, UNCLEAR] {
         let dir = tempfile::tempdir().unwrap();
-        let s = restarted_after_a_reset(dir.path(), status, ago(60), ago(30));
+        let now = Utc::now();
+        let s = restarted_after_a_reset(dir.path(), status, now, ago(now, 60), ago(now, 30));
         assert_eq!(due(&s).await, [""; 0], "{status:?}");
         polled(&s, settling());
         assert!(!held(&s), "{status:?}");
@@ -366,7 +378,7 @@ async fn a_real_poll_after_the_restart_releases_the_hold() {
 /// stored just before it.
 #[tokio::test]
 async fn a_poll_stored_before_the_restart_counts_from_when_it_was_read() {
-    let ended = ago(60);
+    let ended = ago(Utc::now(), 60);
     let ms = Duration::milliseconds(1);
     // One that still reads full counts 45 s after the unclear answer.
     let full_from = ended + Duration::seconds(45);
@@ -391,7 +403,9 @@ async fn the_hold_still_ends_at_its_time_limit() {
     let limit = UNCLEAR_HOLD_MAX_SECS;
     for status in [REDEEMED, UNCLEAR] {
         let dir = tempfile::tempdir().unwrap();
-        let s = restarted_after_a_reset(dir.path(), status, ago(limit + 60), ago(limit + 1));
+        let now = Utc::now();
+        let (read_at, ended) = (ago(now, limit + 60), ago(now, limit + 1));
+        let s = restarted_after_a_reset(dir.path(), status, now, read_at, ended);
         assert_eq!(due(&s).await, ["cc-banked:reset"], "{status:?}");
     }
 }
@@ -401,7 +415,8 @@ async fn the_hold_still_ends_at_its_time_limit() {
 #[tokio::test]
 async fn a_flag_or_one_window_does_not_release_the_hold_on_stored_windows() {
     let dir = tempfile::tempdir().unwrap();
-    let s = restarted_after_a_reset(dir.path(), REDEEMED, ago(60), ago(30));
+    let now = Utc::now();
+    let s = restarted_after_a_reset(dir.path(), REDEEMED, now, ago(now, 60), ago(now, 30));
     poll_of(&s, "cc-reset", passive());
     assert!(held(&s));
     assert_eq!(due(&s).await, [""; 0]);
@@ -423,7 +438,7 @@ async fn a_flag_or_one_window_does_not_release_the_hold_on_stored_windows() {
     assert!(held(&s));
     assert_eq!(due(&s).await, [""; 0]);
     // Verification asked for on a live turn.
-    latch_validation_required(&s.pool, &s.db, "cc-reset", CC, "verify", Utc::now()).unwrap();
+    latch_validation_required(&s.pool, &s.db, "cc-reset", CC, "verify", s.pool.now()).unwrap();
     assert!(held(&s));
 }
 
@@ -461,7 +476,7 @@ async fn an_account_without_windows_stays_held_until_one_is_read() {
     for (name, flag, touch) in &cases {
         for status in [REDEEMED, UNCLEAR] {
             let dir = tempfile::tempdir().unwrap();
-            let s = restarted_without_windows(dir.path(), status, flag);
+            let s = restarted_without_windows(dir.path(), status, flag, Utc::now());
             assert!(held(&s), "{name} {status:?}");
             touch(&s);
             let q = s.pool.quotas().get("cc-reset").unwrap();
@@ -488,14 +503,15 @@ async fn an_account_without_windows_is_held_no_longer_than_the_time_limit() {
         (UNCLEAR, "needs_signin", UNCLEAR_HOLD_MAX_SECS),
     ] {
         let dir = tempfile::tempdir().unwrap();
-        let s = restarted_without_windows(dir.path(), status, flag);
+        let now = Utc::now();
+        let s = restarted_without_windows(dir.path(), status, flag, now);
         poll_of(&s, "cc-reset", passive());
-        // Read from the ledger at the real time, before the clock moves.
+        // Read from the ledger at `now`, before the passes further on.
         assert!(held(&s), "{status:?} {flag}");
         // The reset ended 30 s ago.
-        due_at(&s, Utc::now() + Duration::seconds(limit - 90)).await;
+        due_at(&s, now + Duration::seconds(limit - 90)).await;
         assert!(held(&s), "{status:?} {flag}");
-        due_at(&s, Utc::now() + Duration::seconds(limit - 25)).await;
+        due_at(&s, now + Duration::seconds(limit - 25)).await;
         assert!(!held(&s), "{status:?} {flag}");
     }
 }
@@ -538,10 +554,11 @@ async fn a_passive_poll_after_the_restart_counts_the_account_as_unmetered() {
 #[tokio::test]
 async fn a_pass_that_lags_a_minute_does_not_date_the_reset_early() {
     let dir = tempfile::tempdir().unwrap();
-    let ended = ago(30);
+    let now = Utc::now();
+    let ended = ago(now, 30);
     let before = ended - Duration::seconds(1);
-    let s = restarted_after_a_reset(dir.path(), REDEEMED, before, ended);
-    assert_eq!(due_at(&s, ago(61)).await, [""; 0]);
+    let s = restarted_after_a_reset(dir.path(), REDEEMED, now, before, ended);
+    assert_eq!(due_at(&s, ago(now, 61)).await, [""; 0]);
     assert!(held(&s));
 }
 
@@ -550,20 +567,21 @@ async fn a_pass_that_lags_a_minute_does_not_date_the_reset_early() {
 #[tokio::test]
 async fn an_account_restored_without_a_reading_was_never_polled() {
     let dir = tempfile::tempdir().unwrap();
+    let now = Utc::now();
     let old = start(dir.path());
     old.db
         .set_account_status("cc-reset", "needs_signin", Some("rejected"))
         .unwrap();
     // The verification latch, on a status a poll error rewrote.
     old.db
-        .set_account_meta("ag-1", META_VALIDATION_OBSERVED, &Utc::now().to_rfc3339())
+        .set_account_meta("ag-1", META_VALIDATION_OBSERVED, &now.to_rfc3339())
         .unwrap();
-    reset_spent(&old, REDEEMED, ago(30));
-    let s = restart(old, dir.path());
+    reset_spent(&old, REDEEMED, ago(now, 30));
+    let s = restart_at(old, dir.path(), now);
     assert!(s.pool.quotas().get("cc-reset").unwrap().needs_signin);
     assert!(s.pool.quotas().get("ag-1").unwrap().validation_required);
     assert!(held(&s));
-    latch_validation_required(&s.pool, &s.db, "cc-reset", CC, "verify", Utc::now()).unwrap();
+    latch_validation_required(&s.pool, &s.db, "cc-reset", CC, "verify", s.pool.now()).unwrap();
     assert!(held(&s), "a flag is no poll");
 
     let app = build_router(&s);
@@ -593,7 +611,7 @@ async fn an_account_restored_without_a_reading_was_never_polled() {
 async fn restored_quota_shows_its_real_age() {
     let dir = tempfile::tempdir().unwrap();
     let old = start(dir.path());
-    let read_at = ago(3600);
+    let read_at = ago(Utc::now(), 3600);
     store(&old, "cc-reset", &spent_week(100), read_at);
     let s = restart(old, dir.path());
     let q = s.pool.quotas().get("cc-reset").unwrap();
@@ -628,17 +646,19 @@ fn running_after_a_reset(
     windows: Vec<QuotaBucket>,
 ) -> (Services, DateTime<Utc>) {
     let ended = Utc::now();
-    (running_since(dir, status, windows, ended), ended)
+    let s = running_since(dir, system_clock(), status, windows, ended);
+    (s, ended)
 }
 
-/// The same, with the reset ended at `ended`.
+/// The same on `clock`, with the reset ended at `ended`.
 fn running_since(
     dir: &Path,
+    clock: SharedClock,
     status: RedemptionStatus,
     windows: Vec<QuotaBucket>,
     ended: DateTime<Utc>,
 ) -> Services {
-    let s = start(dir);
+    let s = start_at(dir, clock);
     let read_at = ended - Duration::seconds(60);
     polled_at(&s, "cc-reset", windows, read_at);
     polled_at(&s, "cc-banked", spent_week(50), read_at);
@@ -710,8 +730,8 @@ async fn nor_does_a_refusal_of_a_request_sent_before_it() {
     let resets_at = Some(Utc::now() + Duration::hours(100));
     let only = vec![QuotaBucket::new(fable, 100.0, resets_at)];
     // Long enough ago for a full window to count.
-    let ended = ago(60);
-    let s = running_since(dir.path(), UNCLEAR, only, ended);
+    let ended = ago(Utc::now(), 60);
+    let s = running_since(dir.path(), system_clock(), UNCLEAR, only, ended);
     let refused = || UnifiedRateLimit {
         status: Some("rejected".into()),
         representative_claim: Some("seven_day_fable".into()),
@@ -731,7 +751,7 @@ async fn an_update_that_leaves_the_week_unread_does_not_release_the_hold() {
         ("status only", |s| answered(s, headers(None, None))),
         ("5h only", |s| answered(s, headers(window(0.0, 3), None))),
         ("a flag", |s| {
-            latch_validation_required(&s.pool, &s.db, "cc-reset", CC, "verify", Utc::now())
+            latch_validation_required(&s.pool, &s.db, "cc-reset", CC, "verify", s.pool.now())
                 .unwrap();
         }),
         ("a passive poll", |s| poll_of(s, "cc-reset", passive())),
@@ -762,7 +782,8 @@ async fn one_window_releases_an_account_that_has_only_one() {
     ];
     for touch in touches {
         let dir = tempfile::tempdir().unwrap();
-        let s = running_since(dir.path(), UNCLEAR, week(), ago(60));
+        let ended = ago(Utc::now(), 60);
+        let s = running_since(dir.path(), system_clock(), UNCLEAR, week(), ended);
         assert!(held(&s));
         touch(&s, week());
         assert!(!held(&s));
@@ -775,14 +796,17 @@ async fn one_window_releases_an_account_that_has_only_one() {
 #[tokio::test]
 async fn a_window_still_full_after_a_confirmed_reset_does_not_release_the_hold() {
     let dir = tempfile::tempdir().unwrap();
-    let (s, ended) = running_after_a_reset(dir.path(), REDEEMED, spent_week(100));
+    let ended = Utc::now();
+    let clock = Arc::new(ManualClock::new(ended));
+    let s = running_since(dir.path(), clock.clone(), REDEEMED, spent_week(100), ended);
     let week_at = |used| {
         let mut windows = spent_week(100);
         windows[1].used_pct = used;
         windows
     };
     for (used, held_after) in [(100.0, true), (99.0, true), (98.9, false), (100.0, true)] {
-        polled_at(&s, "cc-reset", week_at(used), Utc::now());
+        clock.advance(Duration::seconds(1));
+        polled_at(&s, "cc-reset", week_at(used), clock.now());
         assert_eq!(held(&s), held_after, "{used}%");
     }
     let at = |secs| ended + Duration::seconds(RECHECK_FLOOR_SECS + secs);
@@ -821,6 +845,46 @@ async fn a_late_poll_does_not_release_the_hold_after_a_restart_either() {
     assert_eq!(due(&s).await, [""; 0]);
 }
 
+/// See [`restarted_during_a_reset`].
+struct CutOff {
+    router: Services,
+    /// The start fell between these two times. How long it took is no
+    /// matter: what must still hold is counted from the first, what must be
+    /// over from the second.
+    before: DateTime<Utc>,
+    after: DateTime<Utc>,
+    /// Stopped at `after`.
+    clock: Arc<ManualClock>,
+}
+
+/// A router that sent a reset, was cut off before it knew how it ended
+/// (`status`) and was started again `sent_ago` seconds after sending it; the
+/// last poll it stored was sent `read_ago` seconds before that start.
+fn restarted_during_a_reset(
+    dir: &Path,
+    status: RedemptionStatus,
+    read_ago: i64,
+    sent_ago: i64,
+) -> CutOff {
+    let old = start(dir);
+    a_pool_that_ran_out(&old, ago(Utc::now(), sent_ago + 30));
+    // From here on the ledger's age counts, by the real time.
+    let before = Utc::now();
+    store(&old, "cc-reset", &spent_week(100), ago(before, read_ago));
+    reset_spent(&old, status, ago(before, sent_ago));
+    old.db.release_lock();
+    let clock = Arc::new(ManualClock::new(before));
+    let router = start_at(dir, clock.clone());
+    let after = Utc::now();
+    clock.set(after);
+    CutOff {
+        router,
+        before,
+        after,
+        clock,
+    }
+}
+
 /// The router stopped in the middle of a reset: nobody knows whether it went
 /// through, or when. A poll stored during the call tells nothing.
 #[tokio::test]
@@ -831,10 +895,10 @@ async fn a_reset_cut_off_by_a_restart_holds_as_unclear_from_the_restart() {
     };
     for status in [RedemptionStatus::InFlight, RedemptionStatus::Pending] {
         let dir = tempfile::tempdir().unwrap();
-        let s = restarted_after_a_reset(dir.path(), status, ago(20), ago(30));
+        let s = restarted_during_a_reset(dir.path(), status, 20, 30).router;
         assert_eq!(due(&s).await, [""; 0], "{status:?}");
         assert_eq!(unclear(&s), Some(true), "{status:?}");
-        polled_at(&s, "cc-reset", settling(), Utc::now());
+        polled_at(&s, "cc-reset", settling(), s.pool.now());
         assert_eq!(unclear(&s), None, "{status:?}");
         assert_eq!(
             due_once_settled(&s).await,
@@ -845,14 +909,15 @@ async fn a_reset_cut_off_by_a_restart_holds_as_unclear_from_the_restart() {
         // Started 14 minutes ago: held for 15 from the restart. Longer ago
         // than that, it holds nothing.
         let dir = tempfile::tempdir().unwrap();
-        let s = restarted_after_a_reset(dir.path(), status, ago(20), ago(14 * 60));
+        let r = restarted_during_a_reset(dir.path(), status, 20, 14 * 60);
+        let s = r.router;
         assert_eq!(due(&s).await, [""; 0], "{status:?}");
-        let later = |secs| Utc::now() + Duration::seconds(UNCLEAR_HOLD_MAX_SECS + secs);
-        assert_eq!(due_at(&s, later(-60)).await, [""; 0], "{status:?}");
-        assert_eq!(due_at(&s, later(1)).await, ["cc-banked:reset"]);
+        let limit = |secs| Duration::seconds(UNCLEAR_HOLD_MAX_SECS + secs);
+        assert_eq!(due_at(&s, r.before + limit(-60)).await, [""; 0]);
+        assert_eq!(due_at(&s, r.after + limit(1)).await, ["cc-banked:reset"]);
         let dir = tempfile::tempdir().unwrap();
-        let old = ago(UNCLEAR_HOLD_MAX_SECS + 1);
-        let s = restarted_after_a_reset(dir.path(), status, ago(20), old);
+        let sent_ago = UNCLEAR_HOLD_MAX_SECS + 1;
+        let s = restarted_during_a_reset(dir.path(), status, 20, sent_ago).router;
         assert_eq!(unclear(&s), None, "{status:?}");
     }
 }
@@ -920,7 +985,7 @@ async fn an_older_answer_never_replaces_a_newer_reading() {
         let dir = tempfile::tempdir().unwrap();
         let before = with_fable(100.0, 100.0);
         let (s, ended) = running_after_a_reset(dir.path(), REDEEMED, before.clone());
-        polled_at(&s, "cc-banked", before, ago(60));
+        polled_at(&s, "cc-banked", before, ago(ended, 60));
         bank_a_reset(&s);
         for h in 1..=167 {
             s.db.record_usage(&UsageRecord {
@@ -959,13 +1024,14 @@ async fn an_older_answer_never_replaces_a_newer_reading() {
 async fn an_older_poll_does_not_bring_back_a_dropped_window() {
     let dir = tempfile::tempdir().unwrap();
     let s = start(dir.path());
-    polled_at(&s, "cc-reset", with_fable(10.0, 100.0), ago(60));
+    let now = Utc::now();
+    polled_at(&s, "cc-reset", with_fable(10.0, 100.0), ago(now, 60));
     let mut newest = spent_week(100);
     newest[1].used_pct = 20.0;
-    polled_at(&s, "cc-reset", newest, ago(10));
+    polled_at(&s, "cc-reset", newest, ago(now, 10));
     let after = used(&s);
     assert_eq!(after[0].len(), 2);
-    polled_at(&s, "cc-reset", with_fable(15.0, 100.0), ago(30));
+    polled_at(&s, "cc-reset", with_fable(15.0, 100.0), ago(now, 30));
     assert_eq!(used(&s), after);
 }
 
@@ -994,8 +1060,12 @@ async fn a_late_refusal_does_not_lock_a_freshly_reset_account() {
 #[tokio::test]
 async fn a_lock_that_goes_ends_the_hold_in_the_views() {
     let dir = tempfile::tempdir().unwrap();
-    let (s, _) = running_after_a_reset(dir.path(), REDEEMED, spent_week(100));
-    polled_at(&s, "cc-reset", settling(), Utc::now());
+    // The clock stands still: neither the hold nor a kept plan runs out.
+    let ended = Utc::now();
+    let now = ended + Duration::seconds(1);
+    let clock = Arc::new(ManualClock::new(now));
+    let s = running_since(dir.path(), clock, REDEEMED, spent_week(100), ended);
+    polled_at(&s, "cc-reset", settling(), now);
     s.pool.observe_rejection(
         "acct:cc-reset",
         LockKind::Hard,
@@ -1037,12 +1107,13 @@ async fn a_reset_another_process_makes_is_held_and_announced_once() {
     ] {
         let dir = tempfile::tempdir().unwrap();
         let s = start(dir.path());
-        polled_at(&s, "cc-reset", settling(), ago(60));
-        polled_at(&s, "cc-banked", spent_week(50), ago(60));
-        a_pool_that_ran_out(&s, ago(60));
+        let now = Utc::now();
+        polled_at(&s, "cc-reset", settling(), ago(now, 60));
+        polled_at(&s, "cc-banked", spent_week(50), ago(now, 60));
+        a_pool_that_ran_out(&s, ago(now, 60));
         let mut rx = s.scheduler.resets();
         assert_eq!(due(&s).await, [""; 0], "nothing is out yet");
-        polled_at(&s, "cc-reset", spent_week(100), ago(50));
+        polled_at(&s, "cc-reset", spent_week(100), ago(now, 50));
 
         let id = "rdm_cc-reset:other_1";
         s.db.insert_redemption(id, "cc-reset:other", "cc-reset", "manual")
@@ -1076,7 +1147,7 @@ async fn a_reset_another_process_makes_is_held_and_announced_once() {
 async fn a_refused_retry_does_not_lift_the_hold_of_the_first_try() {
     let dir = tempfile::tempdir().unwrap();
     let s = start(dir.path());
-    polled_at(&s, "cc-reset", spent_week(100), ago(60));
+    polled_at(&s, "cc-reset", spent_week(100), ago(Utc::now(), 60));
     let id = "rdm_cc-reset:other_1";
     s.db.insert_redemption(id, "cc-reset:other", "cc-reset", "manual")
         .unwrap();
@@ -1113,21 +1184,29 @@ async fn the_newest_reset_of_an_account_is_the_last_to_change() {
         })
         .unwrap();
     };
-    reset("cc-reset:first", ago(100), ago(10), REDEEMED);
-    reset("cc-reset:second", ago(90), ago(80), REDEEMED);
-    polled_at(&s, "cc-reset", settling(), ago(40));
+    let now = Utc::now();
+    reset("cc-reset:first", ago(now, 100), ago(now, 10), REDEEMED);
+    reset("cc-reset:second", ago(now, 90), ago(now, 80), REDEEMED);
+    polled_at(&s, "cc-reset", settling(), ago(now, 40));
     assert!(held(&s));
 }
 
 // ------------------------------------------------ after an unclear answer
+
+/// A router started again on a clock stopped at `now`, 60 s after a reset
+/// that got an unclear answer.
+fn unclear_a_minute_ago(dir: &Path, now: DateTime<Utc>) -> Services {
+    restarted_after_a_reset(dir, UNCLEAR, now, ago(now, 120), ago(now, 60))
+}
 
 /// The provider may show the reset late: numbers that still read full count
 /// only 45 s after the attempt ended, ones with room at once.
 #[tokio::test]
 async fn a_full_reading_soon_after_an_unclear_answer_settles_nothing() {
     let dir = tempfile::tempdir().unwrap();
-    let s = restarted_after_a_reset(dir.path(), UNCLEAR, ago(120), ago(60));
-    let after = |secs: i64| ago(60 - secs);
+    let now = Utc::now();
+    let s = unclear_a_minute_ago(dir.path(), now);
+    let after = |secs: i64| ago(now, 60 - secs);
     for secs in [5, 20, 44] {
         polled_at(&s, "cc-reset", spent_week(100), after(secs));
         assert!(held(&s), "+{secs}s");
@@ -1138,7 +1217,7 @@ async fn a_full_reading_soon_after_an_unclear_answer_settles_nothing() {
     assert_eq!(due(&s).await, ["cc-banked:reset"]);
 
     let dir = tempfile::tempdir().unwrap();
-    let s = restarted_after_a_reset(dir.path(), UNCLEAR, ago(120), ago(60));
+    let s = unclear_a_minute_ago(dir.path(), now);
     assert!(held(&s));
     polled_at(&s, "cc-reset", settling(), after(5));
     assert!(!held(&s));
@@ -1148,10 +1227,11 @@ async fn a_full_reading_soon_after_an_unclear_answer_settles_nothing() {
 #[tokio::test]
 async fn a_locked_account_that_reads_full_settles_an_unclear_answer_after_45_s() {
     let dir = tempfile::tempdir().unwrap();
-    let s = restarted_after_a_reset(dir.path(), UNCLEAR, ago(120), ago(60));
-    answered_to(&s, refused("seven_day"), ago(120));
+    let now = Utc::now();
+    let s = unclear_a_minute_ago(dir.path(), now);
+    answered_to(&s, refused("seven_day"), ago(now, 120));
     for (secs, held_after) in [(5, true), (20, true), (40, true), (50, false)] {
-        polled_at(&s, "cc-reset", spent_week(100), ago(60 - secs));
+        polled_at(&s, "cc-reset", spent_week(100), ago(now, 60 - secs));
         assert_eq!(held(&s), held_after, "+{secs}s");
         let spent: &[&str] = if held_after {
             &[]
@@ -1160,7 +1240,7 @@ async fn a_locked_account_that_reads_full_settles_an_unclear_answer_after_45_s()
         };
         assert_eq!(due(&s).await, spent, "+{secs}s");
     }
-    assert!(s.pool.locks().get("acct:cc-reset", Utc::now()).is_some());
+    assert!(s.pool.locks().get("acct:cc-reset", s.pool.now()).is_some());
 }
 
 /// The first two tries read full. While the third is out, a request from
@@ -1169,14 +1249,15 @@ async fn a_locked_account_that_reads_full_settles_an_unclear_answer_after_45_s()
 /// the next try clears it.
 #[tokio::test]
 async fn a_lock_on_an_account_with_room_never_settles_an_unclear_answer() {
-    let locked = |s: &Services| s.pool.locks().get("acct:cc-reset", Utc::now()).is_some();
+    let locked = |s: &Services| s.pool.locks().get("acct:cc-reset", s.pool.now()).is_some();
     let dir = tempfile::tempdir().unwrap();
-    let s = restarted_after_a_reset(dir.path(), UNCLEAR, ago(120), ago(60));
+    let now = Utc::now();
+    let s = unclear_a_minute_ago(dir.path(), now);
     for secs in [5, 20] {
-        polled_at(&s, "cc-reset", spent_week(100), ago(60 - secs));
+        polled_at(&s, "cc-reset", spent_week(100), ago(now, 60 - secs));
     }
-    answered_to(&s, refused("seven_day"), ago(90));
-    polled_at(&s, "cc-reset", settling(), ago(10));
+    answered_to(&s, refused("seven_day"), ago(now, 90));
+    polled_at(&s, "cc-reset", settling(), ago(now, 10));
     assert!(locked(&s));
     assert!(held(&s));
     assert_eq!(due(&s).await, [""; 0]);
@@ -1186,11 +1267,11 @@ async fn a_lock_on_an_account_with_room_never_settles_an_unclear_answer() {
         s.scheduler
             .awaits_recheck("cc-reset", quota.as_ref(), &locks, now)
     };
-    assert!(awaits(Utc::now()), "the next try goes");
+    assert!(awaits(now), "the next try goes");
     // Without one, the limit still ends it, 15 min after the reset.
-    let limit = |secs| ago(60) + Duration::seconds(UNCLEAR_HOLD_MAX_SECS + secs);
+    let limit = |secs| ago(now, 60) + Duration::seconds(UNCLEAR_HOLD_MAX_SECS + secs);
     assert!(awaits(limit(-5)) && !awaits(limit(5)));
-    polled_at(&s, "cc-reset", settling(), Utc::now());
+    polled_at(&s, "cc-reset", settling(), now);
     assert!(!locked(&s) && !held(&s));
     assert_eq!(due(&s).await, [""; 0]);
 }
@@ -1200,14 +1281,15 @@ async fn a_lock_on_an_account_with_room_never_settles_an_unclear_answer() {
 /// and the next poll clears it.
 #[tokio::test]
 async fn a_full_model_week_never_settles_an_unclear_answer_on_a_locked_account() {
-    let locked = |s: &Services| s.pool.locks().get("acct:cc-reset", Utc::now()).is_some();
+    let locked = |s: &Services| s.pool.locks().get("acct:cc-reset", s.pool.now()).is_some();
     let dir = tempfile::tempdir().unwrap();
-    let s = restarted_after_a_reset(dir.path(), UNCLEAR, ago(120), ago(60));
-    answered_to(&s, refused("seven_day"), ago(90));
-    polled_at(&s, "cc-reset", with_fable(0.0, 100.0), ago(10));
+    let now = Utc::now();
+    let s = unclear_a_minute_ago(dir.path(), now);
+    answered_to(&s, refused("seven_day"), ago(now, 90));
+    polled_at(&s, "cc-reset", with_fable(0.0, 100.0), ago(now, 10));
     assert!(locked(&s) && held(&s));
     assert_eq!(due(&s).await, [""; 0]);
-    polled_at(&s, "cc-reset", with_fable(0.0, 100.0), Utc::now());
+    polled_at(&s, "cc-reset", with_fable(0.0, 100.0), now);
     assert!(!locked(&s) && !held(&s));
     assert_eq!(due(&s).await, [""; 0]);
 }
@@ -1217,17 +1299,18 @@ async fn a_full_model_week_never_settles_an_unclear_answer_on_a_locked_account()
 /// which lifts the lock.
 #[tokio::test]
 async fn a_lock_a_poll_keeps_settles_an_unclear_answer_and_one_it_lifts_does_not() {
-    let locked = |s: &Services| s.pool.locks().get("acct:cc-reset", Utc::now()).is_some();
+    let locked = |s: &Services| s.pool.locks().get("acct:cc-reset", s.pool.now()).is_some();
     for (week, keeps) in [(98.5, true), (98.0, true), (97.9, false)] {
         let dir = tempfile::tempdir().unwrap();
-        let s = restarted_after_a_reset(dir.path(), UNCLEAR, ago(120), ago(60));
-        answered_to(&s, refused("seven_day"), ago(90));
-        polled_at(&s, "cc-reset", with_fable(week, 0.0), ago(60 - 40));
+        let now = Utc::now();
+        let s = unclear_a_minute_ago(dir.path(), now);
+        answered_to(&s, refused("seven_day"), ago(now, 90));
+        polled_at(&s, "cc-reset", with_fable(week, 0.0), ago(now, 60 - 40));
         assert!(locked(&s) && held(&s), "{week}%: too soon");
-        polled_at(&s, "cc-reset", with_fable(week, 0.0), ago(60 - 50));
+        polled_at(&s, "cc-reset", with_fable(week, 0.0), ago(now, 60 - 50));
         assert!(locked(&s), "{week}%: refused after that poll was sent");
         assert_eq!(held(&s), !keeps, "{week}%");
-        polled_at(&s, "cc-reset", with_fable(week, 0.0), Utc::now());
+        polled_at(&s, "cc-reset", with_fable(week, 0.0), now);
         assert_eq!(locked(&s), keeps, "{week}%");
         let spent: &[&str] = if keeps { &["cc-banked:reset"] } else { &[] };
         assert_eq!(due(&s).await, spent, "{week}%");
@@ -1240,16 +1323,17 @@ async fn a_lock_a_poll_keeps_settles_an_unclear_answer_and_one_it_lifts_does_not
 async fn a_full_reading_while_a_cut_off_reset_may_still_run_settles_nothing() {
     for (started_ago, settles_at) in [(20, 5 * 60 - 20 + 45), (14 * 60, 45)] {
         let dir = tempfile::tempdir().unwrap();
-        let old = start(dir.path());
-        a_pool_that_ran_out(&old, ago(started_ago + 30));
-        reset_spent(&old, RedemptionStatus::InFlight, ago(started_ago));
-        old.db.release_lock();
-        let clock = Ahead::default();
-        let s = start_at(dir.path(), Arc::new(clock.clone()));
+        let in_flight = RedemptionStatus::InFlight;
+        let r = restarted_during_a_reset(dir.path(), in_flight, started_ago + 30, started_ago);
+        let s = r.router;
         assert!(held(&s));
-        for (secs, held_after) in [(1, true), (settles_at - 5, true), (settles_at + 5, false)] {
-            clock.0.store(secs, Ordering::SeqCst);
-            polled_at(&s, "cc-reset", spent_week(100), clock.now());
+        for (from, secs, held_after) in [
+            (r.before, 1, true),
+            (r.before, settles_at - 5, true),
+            (r.after, settles_at + 5, false),
+        ] {
+            r.clock.set(from + Duration::seconds(secs));
+            polled_at(&s, "cc-reset", spent_week(100), r.clock.now());
             assert_eq!(held(&s), held_after, "started {started_ago}s ago, +{secs}s");
         }
     }
