@@ -2963,3 +2963,113 @@ async fn the_every_target_failed_tail_names_no_image_target() {
         assert!(row.message.contains("example-proj-42x"), "{row:?}");
     }
 }
+
+/// A paid image's row carries the tokens its reply reports; it is still
+/// priced per image alone, on the ledger and on the caller key's spend.
+#[tokio::test]
+async fn a_delivered_api_image_records_its_tokens_and_costs_the_same() {
+    let png = json!({"inlineData": {"mimeType": "image/png", "data": "AAAA"}});
+    let gemini = |usage: Value| {
+        let mut v = json!({"candidates": [{"finishReason": "STOP",
+            "content": {"role": "model", "parts": [png.clone()]}}]});
+        if !usage.is_null() {
+            v["usageMetadata"] = usage;
+        }
+        v
+    };
+    let openai = |usage: Value| {
+        let mut v = json!({"created": 1, "data": [{"b64_json": "AAAA"}]});
+        if !usage.is_null() {
+            v["usage"] = usage;
+        }
+        v
+    };
+    for (dialect, reply, want) in [
+        (
+            "gemini_native",
+            gemini(
+                json!({"promptTokenCount": 1000, "candidatesTokenCount": 1290,
+                          "thoughtsTokenCount": 10}),
+            ),
+            (1000, 1300),
+        ),
+        ("gemini_native", gemini(Value::Null), (0, 0)),
+        (
+            "openai_chat",
+            openai(json!({"input_tokens": 50, "output_tokens": 4160})),
+            (50, 4160),
+        ),
+        (
+            "openai_chat",
+            openai(json!({"prompt_tokens": 7, "completion_tokens": 9})),
+            (7, 9),
+        ),
+        ("openai_chat", openai(Value::Null), (0, 0)),
+    ] {
+        let what = format!("{dialect}: {reply}");
+        let rec = Recorder::default();
+        let upstream = if dialect == "gemini_native" {
+            strict_gemini_with(rec.clone(), Arc::default(), reply)
+        } else {
+            images_upstream(rec.clone(), reply)
+        };
+        let base = spawn(upstream).await;
+        let h = Harness::new(&format!(
+            r#"
+            [[api_providers]]
+            id = "paid"
+            dialect = "{dialect}"
+            base_url = "{base}"
+            [api_providers.pricing]
+            input_per_mtok = 2.0
+            output_per_mtok = 30.0
+            per_image = 0.1
+            [[models]]
+            model = "{MODEL}"
+            image_generation = true
+            [[models.tiers]]
+            target = {{ kind = "api_provider_pool", providers = ["paid"] }}
+            "#
+        ));
+        h.add_key("paid", "paid-test-key-0001");
+        let (key, _) =
+            h.db.create_api_key(&pill_router_core::storage::NewApiKey {
+                name: "ci".into(),
+                allowed_models: vec![MODEL.into()],
+                ..Default::default()
+            })
+            .unwrap();
+        let caller = pill_router_core::CallerIdentity {
+            api_key_id: Some(key.id.clone()),
+            allowed_models: key.allowed_models.clone(),
+            private: false,
+        };
+        let app = h.app.clone().layer(axum::Extension(caller));
+        let req = axum::http::Request::post("/v1/images/generations")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                json!({"model": MODEL, "prompt": "a cat"}).to_string(),
+            ))
+            .unwrap();
+        let (s, _, body) = send(app, req).await;
+        assert_eq!(s, 200, "{what}: {}", String::from_utf8_lossy(&body));
+        assert_eq!(rec.count(), 1, "{what}");
+        let since = chrono::Utc::now() - chrono::Duration::hours(1);
+        let rows = h.db.usage_since(since).unwrap();
+        assert_eq!(rows.len(), 1, "{what}: {rows:?}");
+        let row = &rows[0];
+        assert_eq!(
+            (row.target.as_str(), row.requests),
+            ("api:paid", 1),
+            "{what}"
+        );
+        assert_eq!((row.input_tokens, row.output_tokens), want, "{what}");
+        for usd in [
+            row.actual_api_usd,
+            row.api_equiv_usd,
+            h.db.list_api_keys().unwrap()[0].spent_usd,
+        ] {
+            assert!((usd - 0.1).abs() < 1e-9, "{what}: {usd}");
+        }
+    }
+}

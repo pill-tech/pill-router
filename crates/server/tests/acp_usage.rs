@@ -24,6 +24,8 @@ const GPT: &str = "gpt-acp";
 const GEMINI: &str = "gemini-acp";
 /// Served by the Muse account `mu-1`.
 const MUSE: &str = "muse-acp";
+/// An image route, with a built-in price per image and per token.
+const IMAGE: &str = "gpt-image-acp";
 
 /// The mock harness on every account, each route on its subscription tier
 /// only, so an API tier never answers for a harness. `claude`: the Claude
@@ -365,4 +367,100 @@ async fn an_attempt_that_failed_over_counts_nothing() {
         assert_eq!(rows[0].requests, 1, "{mode}");
         assert_eq!(counts(&rows[0]), [0, 22, 0, 0, 0], "{mode}");
     }
+}
+
+/// [`usage_harness`] with [`IMAGE`] served by `accounts` of `provider`, in
+/// order.
+async fn image_harness(provider: &str, accounts: &[&str]) -> Harness {
+    let h = usage_harness(&["cc-1", "cc-2"]).await;
+    let route = json!({"model": IMAGE, "image_generation": true, "tiers": [{
+        "strategy": "strict_priority",
+        "target": {"kind": "subscription_pool", "provider": provider, "accounts": accounts}}]});
+    h.services
+        .config
+        .update(|c| {
+            c.models.push(serde_json::from_value(route).unwrap());
+            Ok(())
+        })
+        .unwrap();
+    h
+}
+
+async fn draw(h: &Harness) -> Resp {
+    let body = json!({"model": IMAGE, "prompt": "a red fox"});
+    let req = json_req("POST", "/v1/images/generations", body, &[]);
+    tokio::time::timeout(Duration::from_secs(30), send(&h.app, req))
+        .await
+        .expect("the harness must answer")
+}
+
+/// The one ledger row of an image request: its tokens are the harness's, its
+/// price is per image alone.
+fn assert_image_row(h: &Harness, target: &str, want: [u64; 5], images: u32, what: &str) {
+    let rows = ledger(h);
+    assert_eq!(rows.len(), 1, "{what}: {rows:?}");
+    let row = &rows[0];
+    assert_eq!((row.target.as_str(), row.requests), (target, 1), "{what}");
+    assert_eq!(counts(row), want, "{what}");
+    let pricing = reference_pricing(&h.services.config.current(), IMAGE);
+    assert!(pricing.per_image > 0.0 && pricing.input_per_mtok > 0.0);
+    let price = pricing.per_image * f64::from(images);
+    assert!((row.api_equiv_usd - price).abs() < 1e-12, "{what}: {row:?}");
+    assert_eq!(row.actual_api_usd, 0.0, "{what}");
+}
+
+/// An image, a policy refusal and a turn without an image each used the
+/// plan, and their row says how much.
+#[tokio::test]
+async fn an_image_request_records_the_tokens_of_its_turn() {
+    let reported = json!({"inputTokens": 11, "outputTokens": 220, "cachedReadTokens": 3300,
+        "cachedWriteTokens": 440, "thoughtTokens": 150});
+    for (mode, stop, status, images) in [
+        ("tool_image", "end_turn", StatusCode::OK, 1),
+        ("ok", "refusal", StatusCode::BAD_REQUEST, 0),
+        ("ok", "end_turn", StatusCode::UNPROCESSABLE_ENTITY, 0),
+    ] {
+        let what = format!("{mode}, {stop}");
+        let h = image_harness("codex", &["cx-1"]).await;
+        write(&h, "cx-1", "mock-mode", mode);
+        write(&h, "cx-1", "mock-stop-reason", stop);
+        write(&h, "cx-1", "mock-usage", &reported.to_string());
+        let r = draw(&h).await;
+        assert_eq!(r.status, status, "{what}: {}", r.text);
+        assert_image_row(&h, "acct:cx-1", [11, 220, 150, 3300, 440], images, &what);
+    }
+}
+
+/// Nothing is made up: a harness that reports nothing, or whose counts have
+/// no known meaning, records 0 tokens and the same price.
+#[tokio::test]
+async fn an_image_request_without_usable_counts_records_none() {
+    for (provider, account, reported) in [
+        ("codex", "cx-1", None),
+        ("antigravity", "ag-1", Some(r#"{"outputTokens": 200}"#)),
+        ("muse", "mu-1", Some(r#"{"outputTokens": 200}"#)),
+    ] {
+        let h = image_harness(provider, &[account]).await;
+        write(&h, account, "mock-mode", "tool_image");
+        if let Some(reported) = reported {
+            write(&h, account, "mock-usage", reported);
+        }
+        let r = draw(&h).await;
+        assert_eq!(r.status, StatusCode::OK, "{provider}: {}", r.text);
+        assert_image_row(&h, &format!("acct:{account}"), [0; 5], 1, provider);
+    }
+}
+
+/// An image attempt that failed over leaves no row, whatever it reported.
+#[tokio::test]
+async fn an_image_attempt_that_failed_over_counts_nothing() {
+    let h = image_harness("claude_code", &["cc-1", "cc-2"]).await;
+    write(&h, "cc-1", "mock-mode", "quota_error_update");
+    write(&h, "cc-1", "mock-usage", r#"{"outputTokens": 9000}"#);
+    write(&h, "cc-2", "mock-mode", "tool_image");
+    write(&h, "cc-2", "mock-usage", r#"{"outputTokens": 22}"#);
+    let r = draw(&h).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!((prompts(&h, "cc-1"), prompts(&h, "cc-2")), (1, 1));
+    assert_image_row(&h, "acct:cc-2", [0, 22, 0, 0, 0], 1, "failed over");
 }
