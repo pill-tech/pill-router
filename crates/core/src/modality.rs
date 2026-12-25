@@ -608,7 +608,9 @@ target = { kind = "subscription_pool", provider = "codex" }
         )
         .unwrap_err()
         .to_string();
-        assert!(err.contains("hologram"), "{err}");
+        let named = "models[0].input_modalities[1]: expected one of `text`";
+        assert!(err.contains(named), "{err}");
+        assert!(!err.contains("hologram"), "{err}");
     }
 
     #[test]

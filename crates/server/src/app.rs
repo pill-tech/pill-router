@@ -827,6 +827,9 @@ struct Running {
     background: Option<Background>,
     files: RecordedFiles,
     data_dir: PathBuf,
+    /// Where `data_dir` led when it was opened, without links.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    opened_dir: PathBuf,
     drain: Duration,
 }
 
@@ -926,6 +929,7 @@ impl Prepared {
         crate::handover::sweep_stale_status_files(&data_dir);
         tracing::info!(addr = %served, pid = std::process::id(), portal = if ui::portal_built() { "embedded" } else { "fallback" }, "pill-router listening");
         Running {
+            opened_dir: data_dir.canonicalize().unwrap_or_else(|_| data_dir.clone()),
             config,
             services,
             front,
@@ -948,6 +952,16 @@ async fn preflight(
     bind_override: Option<&str>,
     listener: &tokio::net::TcpListener,
 ) -> anyhow::Result<()> {
+    // The old process still holds the lock of its own, so one that nobody
+    // holds is another: also when that process is too old to compare them. It
+    // comes before the doctor, which would create what is missing there.
+    let data_dir = config.current().server.data_dir.clone();
+    if matches!(crate::upgrade::lock_held(&data_dir), Ok(false)) {
+        anyhow::bail!(
+            "server.data_dir changed to {}, where no router is running; a hot swap keeps the data directory: restart the router's service instead",
+            data_dir.display()
+        );
+    }
     let path = config.path().filter(|p| p.exists());
     let failed: Vec<String> = crate::doctor::run(path)
         .into_iter()
@@ -983,6 +997,22 @@ async fn preflight(
 /// process just released.
 const HANDOVER_LOCK_WAIT: Duration = Duration::from_secs(5);
 
+/// Why no hot swap goes from the data directory `from` to another one, `to`:
+/// the new process would serve without the sign-ins and without the record of
+/// the resets used.
+fn data_dir_changed(from: &Path, to: &Path) -> String {
+    format!(
+        "server.data_dir changed from {} to {}; a hot swap keeps the data directory, and `pill-router upgrade` looks for the router in the new one: restart the router's service instead (the new directory starts empty unless the data is moved there while the router is stopped)",
+        from.display(),
+        to.display()
+    )
+}
+
+/// Whether both paths lead to the same directory, however they are written.
+fn same_dir(a: &Path, b: &Path) -> bool {
+    a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
+}
+
 /// Take up what changed in the config since a process an upgrade started read
 /// it: the old one still saved settings meanwhile, and opening storage by the
 /// earlier config would bring an account or a provider key back that it
@@ -993,12 +1023,8 @@ fn take_up_changes(config: &ConfigStore, checked: &Path) -> anyhow::Result<()> {
         .refresh()
         .context("the config changed during the upgrade and cannot be loaded")?;
     let now = &config.current().server.data_dir;
-    if now != checked {
-        anyhow::bail!(
-            "server.data_dir changed during the upgrade, from {} to {}; a hot swap keeps the data directory: run `pill-router upgrade --hard`",
-            checked.display(),
-            now.display()
-        );
+    if !same_dir(now, checked) {
+        anyhow::bail!(data_dir_changed(checked, now));
     }
     Ok(())
 }
@@ -1192,6 +1218,20 @@ impl Running {
             .await;
     }
 
+    /// Why a new process would not open the data directory this one has, by
+    /// the config file as it is now. It only reads the file: to take the
+    /// change up is for [`SwapHooks::release`], which looks for a new plan in
+    /// it. `None` too when the file does not say; no new process starts then.
+    #[cfg(unix)]
+    fn data_dir_moved(&self) -> Option<String> {
+        let (now, _) = crate::upgrade::read_data_dir(self.config.path()?).ok()?;
+        let same = match now.canonicalize() {
+            Ok(now) => now == self.opened_dir,
+            Err(_) => false,
+        };
+        (!same).then(|| data_dir_changed(&self.data_dir, &now))
+    }
+
     /// One hot-swap upgrade.
     #[cfg(unix)]
     async fn hot_swap(
@@ -1222,6 +1262,11 @@ impl Running {
                 return Swap::ServeOn;
             }
         };
+        if let Some(why) = self.data_dir_moved() {
+            tracing::warn!(pid, "upgrade: refused: {why}");
+            status.refuse(&why);
+            return Swap::ServeOn;
+        }
         let Some(listener) = self.front.listener.as_ref() else {
             status.refuse("the listener is closed");
             return Swap::ServeOn;
@@ -1428,8 +1473,21 @@ struct SwapHooks<'a> {
 
 #[cfg(unix)]
 impl crate::handover::Handover for SwapHooks<'_> {
+    fn check(&mut self) -> Result<(), String> {
+        self.running.data_dir_moved().map_or(Ok(()), Err)
+    }
+
     async fn release(&mut self) {
         let r = &mut *self.running;
+        // The new process started with a plan edited just before the upgrade
+        // and sees no change, so its lifts are made here, while they still
+        // count. A file that does not load is the watcher's to log.
+        let before = r.config.current();
+        if matches!(r.config.refresh(), Ok(true)) {
+            tracing::info!("config reloaded");
+            let pool = &r.services.pool;
+            pool.lift_exclusions_for_plan_changes(&before, &r.config.current());
+        }
         // Background work first (a pass in progress finishes), while
         // connections are still accepted; then stop the accept loop only:
         // open connections keep being served as before.
@@ -3021,6 +3079,73 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
             drop(running);
+        }
+    }
+
+    /// The new process of an upgrade started with the plan edited just before
+    /// it and sees no change, so the old one lifts the exclusions as it lets
+    /// go. A file that does not load changes nothing there.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_plan_edited_just_before_an_upgrade_lifts_the_exclusions() {
+        use crate::handover::Handover;
+        for loads in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let data_dir = dir.path().join("data");
+            let path = dir.path().join("c.toml");
+            let text = |plan: &str| {
+                format!(
+                    "[server]\ndata_dir = {:?}\n[pollers]\nenabled = false\n\
+                     [[accounts]]\nid = \"a\"\nprovider = \"antigravity\"\nplan_tier = \"{plan}\"\n",
+                    data_dir.display().to_string()
+                )
+            };
+            std::fs::write(&path, text("g1-pro-tier")).unwrap();
+            let config = ConfigStore::load(&path).unwrap();
+            let services = bootstrap(
+                config.clone(),
+                pill_router_core::system_clock(),
+                Some(MasterKey::generate()),
+            )
+            .unwrap();
+            let (db, pool) = (services.db.clone(), services.pool.clone());
+            let key = pill_router_core::routing::account_model_key("a", "m1");
+            pool.observe_rejection(
+                &key,
+                LockKind::Hard,
+                Some(chrono::Duration::hours(24)),
+                None,
+                HARNESS_MODEL_EXCLUDED,
+            );
+            let stored = || db.running_hard_locks(pool.now()).unwrap().len();
+            assert_eq!(stored(), 1);
+            let listener = bind_listener("127.0.0.1:0").await.unwrap();
+            let mut running = Prepared {
+                served: listener.local_addr().unwrap().to_string(),
+                at_start: config.current(),
+                config: config.clone(),
+                services,
+                listener,
+                data_dir: data_dir.clone(),
+                drain: Duration::from_secs(1),
+            }
+            .open();
+            let edited = text("g1-ultra-tier");
+            let edited = if loads { edited } else { format!("{edited}[") };
+            std::fs::write(&path, edited).unwrap();
+            // Keeps the plan-change watch out of it, which would lift them
+            // while `release` waits, or after it.
+            config.set_handed_over(true);
+            SwapHooks {
+                running: &mut running,
+            }
+            .release()
+            .await;
+            assert!(!db.holds_lock());
+            assert_eq!(pool.locks().get(&key, pool.now()).is_none(), loads);
+            assert_eq!(stored(), usize::from(!loads));
+            let plan = config.current().account("a").unwrap().plan_tier.clone();
+            assert_eq!(plan == "g1-ultra-tier", loads);
         }
     }
 

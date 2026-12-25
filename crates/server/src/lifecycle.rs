@@ -276,4 +276,46 @@ mod tests {
         assert!(store.current().accounts.is_empty());
         let _ = RouterConfig::default();
     }
+
+    #[tokio::test]
+    async fn a_refused_edit_is_logged_without_the_key_in_it() {
+        #[derive(Clone, Default)]
+        struct Log(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Log {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c.toml");
+        for bad in [
+            "api_keys = [\"sk-mock-0123456789\", \"open\n",
+            "api_keys = \"sk-mock-0123456789\"\n",
+        ] {
+            std::fs::write(&path, "").unwrap();
+            let store = ConfigStore::load(&path).unwrap();
+            std::fs::write(&path, format!("[[api_providers]]\nid = \"p\"\n{bad}")).unwrap();
+            let log = Log::default();
+            let writer = log.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_writer(move || writer.clone())
+                .finish();
+            // Its first look at the file is made before it returns.
+            tracing::subscriber::with_default(subscriber, || {
+                spawn_config_watcher(store, Duration::from_secs(3600))
+            })
+            .unwrap()
+            .abort();
+            let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+            assert!(text.contains("config reload rejected"), "{text}");
+            assert!(text.contains("line 3, column "), "{text}");
+            assert!(!text.contains("mock"), "{text}");
+        }
+    }
 }

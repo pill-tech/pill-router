@@ -1351,12 +1351,13 @@ impl RouterConfig {
         }
     }
 
-    /// Parse TOML or JSON (auto-detected by leading `{`).
+    /// Parse TOML or JSON (auto-detected by leading `{`). The error says where
+    /// the mistake is, never what stands there: that can be a key.
     pub fn parse(text: &str) -> CoreResult<Self> {
         let cfg: RouterConfig = if text.trim_start().starts_with('{') {
-            serde_json::from_str(text).map_err(|e| CoreError::Config(e.to_string()))?
+            serde_json::from_str(text).map_err(|e| CoreError::Config(json_refusal(text, &e)))?
         } else {
-            toml::from_str(text).map_err(|e| CoreError::Config(e.to_string()))?
+            toml::from_str(text).map_err(|e| CoreError::Config(toml_refusal(text, &e)))?
         };
         cfg.validate()?;
         Ok(cfg)
@@ -1977,6 +1978,114 @@ fn has_unknown_setting(text: &str) -> bool {
         let _ = serde_ignored::deserialize::<_, _, RouterConfig>(toml, &mut note);
     }
     unknown
+}
+
+/// Settings whose entries are named in the file, not by this version.
+const NAMED_IN_THE_FILE: [&str; 9] = [
+    "acp_input_modalities",
+    "domains",
+    "headers",
+    "input_modalities",
+    "model_aliases",
+    "per_grant",
+    "probe_models",
+    "profiles",
+    "tiers",
+];
+
+/// Why the JSON `text` does not load, repeating nothing from it.
+fn json_refusal(text: &str, e: &serde_json::Error) -> String {
+    let (line, column) = (e.line(), e.column());
+    let shown = e.to_string();
+    let message = shown
+        .strip_suffix(&format!(" at line {line} column {column}"))
+        .unwrap_or(&shown);
+    // A wrong type where an enum belongs is a syntax error to the parser, too.
+    if !e.is_data() && serde_json::from_str::<serde_json::Value>(text).is_err() {
+        // The parser's own words: these quote nothing.
+        return format!("line {line}, column {column}: not valid JSON: {message}");
+    }
+    let mut json = serde_json::Deserializer::from_str(text);
+    let refused = serde_path_to_error::deserialize::<_, RouterConfig>(&mut json);
+    let path = refused.err().map(|e| e.path().clone());
+    format!(
+        "line {line}, column {column}: {}",
+        setting_refusal(path, message)
+    )
+}
+
+/// Why the TOML `text` does not load, repeating nothing from it.
+fn toml_refusal(text: &str, e: &toml::de::Error) -> String {
+    let before = e.span().and_then(|s| text.get(..s.start));
+    let place = before.map_or_else(String::new, |before| {
+        let line = before.matches('\n').count() + 1;
+        let column = before.chars().rev().take_while(|c| *c != '\n').count() + 1;
+        format!("line {line}, column {column}: ")
+    });
+    if text.parse::<toml::Table>().is_err() {
+        return format!("{place}not valid TOML, or a name that is there twice");
+    }
+    let toml = toml::Deserializer::new(text);
+    let refused = serde_path_to_error::deserialize::<_, RouterConfig>(toml);
+    let path = refused.err().map(|e| e.path().clone());
+    format!("{place}{}", setting_refusal(path, e.message()))
+}
+
+/// The setting at `path` and what it should be, out of serde's `message`.
+/// That quotes the refused value or name first; what it expected instead, last
+/// in it, is always this version's own wording.
+fn setting_refusal(path: Option<serde_path_to_error::Path>, message: &str) -> String {
+    use serde_path_to_error::Segment;
+    let starts = |with: &[&str]| with.iter().any(|w| message.starts_with(w));
+    let unknown = starts(&["unknown field `"]);
+    let quotes = starts(&[
+        "invalid type: ",
+        "invalid value: ",
+        "invalid length ",
+        "unknown variant `",
+    ]);
+    let expected = message.rsplit_once(", expected ").map(|(_, e)| e);
+    let why = match expected {
+        Some(e) if unknown => format!("unknown setting, expected {e}"),
+        Some(e) if quotes => format!("expected {e}"),
+        // These name a setting this version knows.
+        _ if starts(&["missing field `", "duplicate field `"]) => message.to_string(),
+        _ => "this value is not accepted".to_string(),
+    };
+
+    let mut segments: Vec<&Segment> = path.iter().flat_map(|p| p.iter()).collect();
+    if unknown {
+        // The unknown name itself.
+        segments.pop();
+    }
+    let mut at = String::new();
+    let mut named_in_the_file = false;
+    for segment in segments {
+        match segment {
+            Segment::Seq { index } => {
+                at.push_str(&format!("[{index}]"));
+                named_in_the_file = false;
+            }
+            Segment::Map { key } => {
+                if !at.is_empty() {
+                    at.push('.');
+                }
+                // The second check is for a setting that list misses.
+                let ours =
+                    !named_in_the_file && key.bytes().all(|b| b.is_ascii_lowercase() || b == b'_');
+                at.push_str(if ours { key } else { "*" });
+                named_in_the_file = !named_in_the_file && NAMED_IN_THE_FILE.contains(&key.as_str());
+            }
+            // A provider's name in a table by provider.
+            Segment::Unknown => at.push_str(".*"),
+            Segment::Enum { .. } => {}
+        }
+    }
+    if at.is_empty() {
+        why
+    } else {
+        format!("{at}: {why}")
+    }
 }
 
 /// Render the config for its own (0600) file. `SecretString` serializes as a
@@ -3420,6 +3529,393 @@ mod tests {
                 .unwrap_err()
                 .to_string();
             assert!(err.contains(label), "{err}");
+        }
+    }
+
+    const MOCK_SECRET: &str = "sk-mock-0123456789abcdef";
+
+    /// The error of a config that does not load, which must not repeat the
+    /// mock secret in it.
+    fn refused(text: &str) -> String {
+        assert!(text.contains("mock") || text.contains("9876543210"));
+        let err = RouterConfig::parse(text).expect_err(text);
+        for shown in [err.to_string(), format!("{err:?}")] {
+            assert!(!shown.contains("mock"), "{text}\n{shown}");
+            assert!(!shown.contains("9876543210"), "{text}\n{shown}");
+        }
+        err.to_string()
+    }
+
+    #[test]
+    fn a_config_that_is_not_valid_is_refused_without_repeating_it() {
+        for (line, column) in [
+            (format!("api_keys = [\"{MOCK_SECRET}\", \"open"), None),
+            (format!("api_keys = [{MOCK_SECRET}]"), Some(13)),
+            (
+                format!("\"{MOCK_SECRET}\" = 1\n\"{MOCK_SECRET}\" = 2"),
+                None,
+            ),
+        ] {
+            let err = refused(&format!("[[api_providers]]\nid = \"p\"\n{line}\n"));
+            assert!(err.contains("not valid TOML"), "{err}");
+            assert!(err.contains("line "), "{err}");
+            if let Some(column) = column {
+                assert!(err.contains(&format!("line 3, column {column}: ")), "{err}");
+            }
+        }
+        let err = refused(&format!(
+            "{{\"api_providers\": [\n{{\"api_keys\": [\"{MOCK_SECRET}\",]}}]}}"
+        ));
+        assert_eq!(
+            err,
+            "configuration error: line 2, column 42: not valid JSON: trailing comma"
+        );
+        refused(&format!("{{\"{MOCK_SECRET}\": {MOCK_SECRET}}}"));
+    }
+
+    #[test]
+    fn a_setting_of_the_wrong_type_is_named_without_its_value() {
+        let provider = "[[api_providers]]\nid = \"p\"\ndialect = \"openai_chat\"\n\
+                        base_url = \"https://p.example/v1\"\n";
+        assert_eq!(
+            refused(&format!("{provider}api_keys = \"{MOCK_SECRET}\"\n")),
+            "configuration error: line 5, column 12: api_providers[0].api_keys: expected a sequence"
+        );
+        assert_eq!(
+            refused("[signin.antigravity]\nclient_secret = 9876543210\n"),
+            "configuration error: line 2, column 17: signin.antigravity.client_secret: \
+             expected a string"
+        );
+    }
+
+    #[test]
+    fn a_json_setting_of_the_wrong_type_is_named_without_its_value() {
+        for (json, named) in [
+            (
+                format!(r#"{{"api_providers": [{{"api_keys": "{MOCK_SECRET}"}}]}}"#),
+                "api_providers[0].api_keys: expected a sequence",
+            ),
+            (
+                r#"{"signin": {"antigravity": {"client_secret": 9876543210}}}"#.into(),
+                "signin.antigravity.client_secret: expected a string",
+            ),
+        ] {
+            let err = refused(&json);
+            assert!(err.contains("error: line 1, column "), "{err}");
+            assert!(err.ends_with(named), "{err}");
+        }
+    }
+
+    /// A secret in the wrong place, and one worded like the error around it.
+    #[test]
+    fn no_refusal_repeats_a_name_or_value_from_the_file() {
+        let provider = "[[api_providers]]\nid = \"p\"\nbase_url = \"https://p.example/v1\"\n";
+        for (text, named) in [
+            (
+                format!("[sound]\n{MOCK_SECRET} = 1\n"),
+                "line 2, column 1: sound: unknown setting, expected one of `enabled`",
+            ),
+            (
+                format!("{{\"sound\": {{\"{MOCK_SECRET}\": 1}}}}"),
+                ": sound: unknown setting, expected one of `enabled`",
+            ),
+            (
+                format!("{provider}dialect = \"openai_chat\"\nheaders = {{ {MOCK_SECRET} = 1 }}\n"),
+                ": api_providers[0].headers.*: expected a string",
+            ),
+            (
+                format!("[harness.binaries.{MOCK_SECRET}]\npath = \"x\"\n"),
+                ": harness.binaries.*: expected one of `claude_code`",
+            ),
+            (
+                format!("[subscriptions.codex.input_modalities]\n{MOCK_SECRET} = 1\n"),
+                ": subscriptions.*.input_modalities.*: expected a sequence",
+            ),
+            (
+                format!("{provider}dialect = \"{MOCK_SECRET}, expected {MOCK_SECRET}\"\n"),
+                ": api_providers[0].dialect: expected one of `openai_chat`",
+            ),
+            (
+                format!(
+                    "[[models]]\nmodel = \"m\"\n[[models.tiers]]\ntarget = {{ kind = \"{MOCK_SECRET}\" }}\n"
+                ),
+                ": models[0].tiers[0].target",
+            ),
+            (
+                format!("[[accounts]]\nplan_tier = \"{MOCK_SECRET}\"\n"),
+                "accounts[0]: missing field `id`",
+            ),
+        ] {
+            let err = refused(&text);
+            assert!(err.contains(named), "{text}\n{err}");
+        }
+    }
+
+    #[test]
+    fn a_wrong_type_in_valid_json_is_not_called_invalid_json() {
+        for (json, named) in [
+            (
+                r#"{"api_providers": [{"id": "p", "dialect": 9876543210}]}"#,
+                "api_providers[0].dialect: this value is not accepted",
+            ),
+            (
+                r#"{"reset_policy": {"per_grant": {"mock_grant": 5}}}"#,
+                "reset_policy.per_grant.*: this value is not accepted",
+            ),
+        ] {
+            let err = refused(json);
+            assert!(err.contains("error: line 1, column "), "{err}");
+            assert!(err.ends_with(named), "{err}");
+        }
+    }
+
+    /// These ask for a value the way another one does.
+    macro_rules! shape_as {
+        ($($to:ident: $($from:ident)+;)+) => {$($(
+            fn $from<V: serde::de::Visitor<'de>>(self, v: V) -> Result<V::Value, ShapeError> {
+                self.$to(v)
+            }
+        )+)+};
+    }
+
+    /// Stands in for a config file with every setting in it, one entry in each
+    /// list and map: it answers what the config's types ask for. `named` gets
+    /// the path of every map whose keys can be any text.
+    struct Shape<'a> {
+        at: String,
+        named: &'a std::cell::RefCell<Vec<String>>,
+    }
+
+    type ShapeError = serde::de::value::Error;
+
+    impl<'de> serde::Deserializer<'de> for Shape<'_> {
+        type Error = ShapeError;
+
+        /// A type that wants to see the value first. The path of an error
+        /// ends there, so no name in it is ever shown.
+        fn deserialize_any<V: serde::de::Visitor<'de>>(self, v: V) -> Result<V::Value, ShapeError> {
+            let value = match self.at.rsplit('.').next() {
+                Some("target") => serde_json::json!({"kind": "api_provider_pool", "providers": []}),
+                Some("network") => serde_json::Value::Null,
+                _ => panic!("{}: give this setting a value here", self.at),
+            };
+            value.deserialize_any(v).map_err(serde::de::Error::custom)
+        }
+
+        fn deserialize_bool<V: serde::de::Visitor<'de>>(
+            self,
+            v: V,
+        ) -> Result<V::Value, ShapeError> {
+            v.visit_bool(true)
+        }
+
+        fn deserialize_u64<V: serde::de::Visitor<'de>>(self, v: V) -> Result<V::Value, ShapeError> {
+            v.visit_u64(1)
+        }
+
+        serde::forward_to_deserialize_any! {
+            char bytes byte_buf unit unit_struct tuple tuple_struct identifier ignored_any
+        }
+
+        fn deserialize_string<V: serde::de::Visitor<'de>>(
+            self,
+            v: V,
+        ) -> Result<V::Value, ShapeError> {
+            v.visit_str("x")
+        }
+
+        fn deserialize_option<V: serde::de::Visitor<'de>>(
+            self,
+            v: V,
+        ) -> Result<V::Value, ShapeError> {
+            v.visit_some(self)
+        }
+
+        fn deserialize_newtype_struct<V: serde::de::Visitor<'de>>(
+            self,
+            _: &'static str,
+            v: V,
+        ) -> Result<V::Value, ShapeError> {
+            v.visit_newtype_struct(self)
+        }
+
+        fn deserialize_enum<V: serde::de::Visitor<'de>>(
+            self,
+            _: &'static str,
+            variants: &'static [&'static str],
+            v: V,
+        ) -> Result<V::Value, ShapeError> {
+            v.visit_enum(serde::de::value::StrDeserializer::new(variants[0]))
+        }
+
+        fn deserialize_seq<V: serde::de::Visitor<'de>>(self, v: V) -> Result<V::Value, ShapeError> {
+            v.visit_seq(ShapeEntries {
+                names: vec![None].into_iter(),
+                next: format!("{}[0]", self.at),
+                of: self,
+            })
+        }
+
+        fn deserialize_map<V: serde::de::Visitor<'de>>(self, v: V) -> Result<V::Value, ShapeError> {
+            v.visit_map(ShapeEntries {
+                names: vec![None].into_iter(),
+                next: format!("{}.*", self.at),
+                of: self,
+            })
+        }
+
+        fn deserialize_struct<V: serde::de::Visitor<'de>>(
+            self,
+            _: &'static str,
+            fields: &'static [&'static str],
+            v: V,
+        ) -> Result<V::Value, ShapeError> {
+            let names: Vec<_> = fields.iter().copied().map(Some).collect();
+            v.visit_map(ShapeEntries {
+                names: names.into_iter(),
+                next: String::new(),
+                of: self,
+            })
+        }
+
+        shape_as! {
+            deserialize_u64: deserialize_i8 deserialize_i16 deserialize_i32 deserialize_i64
+                deserialize_u8 deserialize_u16 deserialize_u32 deserialize_f32 deserialize_f64;
+            deserialize_string: deserialize_str;
+        }
+    }
+
+    /// The entries of one struct (each with its name), list or map.
+    struct ShapeEntries<'a> {
+        of: Shape<'a>,
+        names: std::vec::IntoIter<Option<&'static str>>,
+        next: String,
+    }
+
+    impl<'a> ShapeEntries<'a> {
+        fn value(&self) -> Shape<'a> {
+            Shape {
+                at: self.next.clone(),
+                named: self.of.named,
+            }
+        }
+    }
+
+    impl<'de> serde::de::SeqAccess<'de> for ShapeEntries<'_> {
+        type Error = ShapeError;
+
+        fn next_element_seed<T: serde::de::DeserializeSeed<'de>>(
+            &mut self,
+            seed: T,
+        ) -> Result<Option<T::Value>, ShapeError> {
+            match self.names.next() {
+                Some(_) => seed.deserialize(self.value()).map(Some),
+                None => Ok(None),
+            }
+        }
+    }
+
+    impl<'de> serde::de::MapAccess<'de> for ShapeEntries<'_> {
+        type Error = ShapeError;
+
+        fn next_key_seed<K: serde::de::DeserializeSeed<'de>>(
+            &mut self,
+            seed: K,
+        ) -> Result<Option<K::Value>, ShapeError> {
+            let Some(name) = self.names.next() else {
+                return Ok(None);
+            };
+            let Some(name) = name else {
+                let free = std::cell::Cell::new(false);
+                let key = seed.deserialize(ShapeKey { free: &free })?;
+                if free.get() {
+                    self.of.named.borrow_mut().push(self.of.at.clone());
+                }
+                return Ok(Some(key));
+            };
+            self.next = match self.of.at.as_str() {
+                "" => name.to_string(),
+                at => format!("{at}.{name}"),
+            };
+            seed.deserialize(serde::de::value::StrDeserializer::new(name))
+                .map(Some)
+        }
+
+        fn next_value_seed<V: serde::de::DeserializeSeed<'de>>(
+            &mut self,
+            seed: V,
+        ) -> Result<V::Value, ShapeError> {
+            seed.deserialize(self.value())
+        }
+    }
+
+    /// A map's key: one of an enum's names, or any text (`free`).
+    struct ShapeKey<'a> {
+        free: &'a std::cell::Cell<bool>,
+    }
+
+    impl<'de> serde::Deserializer<'de> for ShapeKey<'_> {
+        type Error = ShapeError;
+
+        fn deserialize_any<V: serde::de::Visitor<'de>>(self, v: V) -> Result<V::Value, ShapeError> {
+            self.free.set(true);
+            v.visit_str("x")
+        }
+
+        fn deserialize_enum<V: serde::de::Visitor<'de>>(
+            self,
+            _: &'static str,
+            variants: &'static [&'static str],
+            v: V,
+        ) -> Result<V::Value, ShapeError> {
+            v.visit_enum(serde::de::value::StrDeserializer::new(variants[0]))
+        }
+
+        serde::forward_to_deserialize_any! {
+            bool i8 i16 i32 i64 u8 u16 u32 u64 f32 f64 char str string bytes byte_buf option unit
+            unit_struct newtype_struct seq tuple tuple_struct map struct identifier ignored_any
+        }
+    }
+
+    /// Every map of the config whose entries are named in the file.
+    fn maps_named_in_the_file() -> Vec<String> {
+        let named = std::cell::RefCell::default();
+        let at = String::new();
+        RouterConfig::deserialize(Shape { at, named: &named }).unwrap();
+        named.into_inner()
+    }
+
+    /// Found from the config's types, so a new map fails this until it is
+    /// listed. One in a list or in another map does too: `setting_refusal`
+    /// does not hide the names in those.
+    #[test]
+    fn every_map_named_in_the_file_is_listed() {
+        let found = maps_named_in_the_file();
+        let found: BTreeSet<&str> = found
+            .iter()
+            .map(|at| at.rsplit('.').next().unwrap())
+            .collect();
+        assert_eq!(found, BTreeSet::from(NAMED_IN_THE_FILE));
+    }
+
+    /// In letters that a setting's own name could have.
+    #[test]
+    fn no_name_in_any_map_of_the_config_is_repeated() {
+        let maps = maps_named_in_the_file();
+        assert!(maps.len() >= NAMED_IN_THE_FILE.len(), "{maps:?}");
+        for at in maps {
+            let mut config = serde_json::json!({"mock_secret_name": true});
+            for name in at.rsplit('.') {
+                config = match name.strip_suffix("[0]") {
+                    Some(list) => serde_json::json!({ list: [config] }),
+                    None if name == "*" => serde_json::json!({"codex": config}),
+                    None => serde_json::json!({ name: config }),
+                };
+            }
+            for text in [toml::to_string(&config).unwrap(), config.to_string()] {
+                let err = refused(&text);
+                assert!(err.contains(&format!(": {at}.*: ")), "{text}\n{err}");
+            }
         }
     }
 }
