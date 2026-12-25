@@ -797,6 +797,10 @@ impl Shared {
     /// Queue `line`, which nobody waits for. Once nobody sends it, the calls
     /// that are still open fail, as when a write fails: a cancelled turn whose
     /// harness is over ends by that alone if a helper keeps the output open.
+    ///
+    /// Not while [`Shared::fail_all_on_death`] still looks for a stop: the
+    /// sender goes only after it, and [`write_lines`] keeps the other end
+    /// until it returns, so lines are still queued then.
     fn tell(&self, line: String) {
         if !self.send_line(line) {
             self.fail_all("harness stdin closed");
@@ -1175,7 +1179,9 @@ impl AcpChild {
     /// Whether the harness is dead without the manager having retired it, and
     /// its open calls have failed: nobody else ends what is left of it.
     fn died(&self) -> bool {
-        !self.is_alive() && !self.was_retired() && !self.has_in_flight()
+        // In this order: `has_in_flight` waits for a `try_retire` that saw the
+        // harness alive just before it died, and `was_retired` then tells.
+        !self.is_alive() && !self.has_in_flight() && !self.was_retired()
     }
 
     /// Count a new client session on this harness. `None` when the harness
@@ -2333,18 +2339,30 @@ impl HarnessManager {
         // stopped every harness it could see, so this one would outlive it.
         // The same goes for a removal, which takes the account out of the
         // config before its `stop` takes this lock.
-        let (shutting_down, removed) = {
+        let (shutting_down, removed, replaced) = {
             let mut children = self.children.lock();
             let down = self.shutdown.is_set();
             let removed = !configured(&self.config, &account.id);
+            let mut replaced = false;
             if !down && !removed {
                 if let Some(board) = &self.prompt_caps {
                     board.set(account.id.clone(), prompt_capabilities(&child.agent_info()));
                 }
-                children.insert(account.id.clone(), child.clone());
+                // A dead one, which an open session may still hold. It stays
+                // in sight until `end_dead` ends it.
+                if let Some(old) = children.insert(account.id.clone(), child.clone())
+                    && !old.was_retired()
+                {
+                    self.draining.lock().push((account.id.clone(), old));
+                    replaced = true;
+                }
             }
-            (down, removed)
+            (down, removed, replaced)
         };
+        if replaced {
+            // Not waited for: the new one is ready.
+            drop(self.end_dead());
+        }
         if shutting_down {
             child.shared.fail_all(HARNESS_SHUTDOWN_MSG);
             let _ = self.end(child, work).await;
@@ -2398,16 +2416,18 @@ impl HarnessManager {
     fn drain(&self, account_id: &str, child: &Arc<AcpChild>) {
         let mut children = self.children.lock();
         child.mark_draining();
+        // Else it is draining already, or whoever took it out ends it.
         if children
             .get(account_id)
             .is_some_and(|c| Arc::ptr_eq(c, child))
         {
             children.remove(account_id);
-        }
-        let mut draining = self.draining.lock();
-        // One that just died too, for `end_dead`; a retired one is being ended.
-        if !child.was_retired() && !draining.iter().any(|(_, c)| Arc::ptr_eq(c, child)) {
-            draining.push((account_id.to_string(), child.clone()));
+            // One that just died too, for `end_dead`; a retired one is being
+            // ended.
+            if !child.was_retired() {
+                let mut draining = self.draining.lock();
+                draining.push((account_id.to_string(), child.clone()));
+            }
         }
     }
 
@@ -3942,29 +3962,34 @@ mod tests {
         #[cfg(target_os = "linux")]
         #[tokio::test]
         async fn starts_and_stops_leave_no_open_pipe_behind() {
-            fn pipes_of(pid: &str) -> Vec<std::path::PathBuf> {
-                let fds = std::fs::read_dir(format!("/proc/{pid}/fd")).unwrap();
+            fn open_here() -> Vec<std::path::PathBuf> {
+                let fds = std::fs::read_dir("/proc/self/fd").unwrap();
                 fds.flatten()
                     .filter_map(|fd| std::fs::read_link(fd.path()).ok())
-                    .filter(|to| to.to_string_lossy().starts_with("pipe:"))
                     .collect()
             }
             let dir = tempfile::tempdir().unwrap();
-            let script = "read -r _; echo '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}'; \
-                          cat >/dev/null";
+            // Some shells become their last command: its output stays the pipe.
+            let script = "read -r _; echo '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}'; cat";
             let m = manager(dir.path(), Some(script.into()));
             let account = m.config.current().account("a").cloned().unwrap();
             let mut theirs = std::collections::HashSet::new();
             for _ in 0..10 {
                 let child = m.child(&account).await.unwrap();
                 // Its own ends name the same pipes, whatever other tests open.
-                theirs.extend(pipes_of(&pid_of(&child).await.to_string()));
+                // Not a pipe that this process inherited and passed on.
+                let pid = pid_of(&child).await;
+                for fd in 0..=2 {
+                    let pipe = std::fs::read_link(format!("/proc/{pid}/fd/{fd}")).unwrap();
+                    assert!(pipe.to_string_lossy().starts_with("pipe:"), "{pipe:?}");
+                    theirs.insert(pipe);
+                }
                 drop(child);
                 assert_eq!(m.prune_idle_harnesses(Duration::ZERO).await, 1);
             }
-            assert!(theirs.len() >= 30, "{theirs:?}");
+            assert_eq!(theirs.len(), 30, "{theirs:?}");
             until("pipes are left open", || {
-                !pipes_of("self").iter().any(|p| theirs.contains(p))
+                !open_here().iter().any(|p| theirs.contains(p))
             })
             .await;
         }
@@ -4028,6 +4053,78 @@ mod tests {
             child.shared.pending.lock().clear();
             assert_eq!(m.end_dead().len(), 1);
             assert!(m.end_dead().is_empty(), "once");
+        }
+
+        /// Whoever took a harness out of its list ends it: a `drain` that comes
+        /// late does not list it once more.
+        #[tokio::test]
+        async fn a_late_drain_lists_only_what_nobody_else_ends() {
+            let dir = tempfile::tempdir().unwrap();
+            for way in ["stopped", "being stopped", "cleared away", "dead"] {
+                let m = manager(dir.path(), None);
+                let script = match way {
+                    "stopped" | "being stopped" => "cat >/dev/null",
+                    _ => "exit 0",
+                };
+                let child = Arc::new(sh_child(dir.path(), "a", script));
+                m.children.lock().insert("a".into(), child.clone());
+                match way {
+                    "stopped" => m.stop("a").await,
+                    // As far as `stop` gets before it marks the harness dead.
+                    "being stopped" => drop(m.children.lock().remove("a")),
+                    _ => until("it lives on", || child.died()).await,
+                }
+                if way == "cleared away" {
+                    assert_eq!(m.end_dead().len(), 1);
+                }
+                m.drain("a", &child);
+                assert!(m.children.lock().is_empty(), "{way}");
+                let listed = usize::from(way == "dead");
+                assert_eq!(m.draining.lock().len(), listed, "{way}");
+                assert_eq!(m.end_dead().len(), listed, "{way}");
+                assert!(m.draining.lock().is_empty(), "{way}");
+            }
+        }
+
+        /// A dead harness that still runs, and that an open session holds, is
+        /// ended once a new one takes its place.
+        #[tokio::test]
+        async fn a_dead_harness_that_is_replaced_is_ended() {
+            let dir = tempfile::tempdir().unwrap();
+            let script = "read -r _; echo '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}'; \
+                          cat >/dev/null";
+            for open_call in [false, true] {
+                let m = manager(dir.path(), Some(script.into()));
+                let account = m.config.current().account("a").cloned().unwrap();
+                // Its output closes, so it is over. It runs on.
+                let old = Arc::new(sh_child(dir.path(), "a", "exec >&-; exec sleep 60"));
+                let pid = pid_of(&old).await;
+                let _session = old.try_begin_session().unwrap();
+                m.children.lock().insert("a".into(), old.clone());
+                until("it lives on", || old.died()).await;
+                let (tx, _call) = oneshot::channel();
+                if open_call {
+                    old.shared.pending.lock().insert(RequestId::Num(9), tx);
+                }
+                let new = m.child(&account).await.unwrap();
+                if open_call {
+                    assert_eq!(m.draining.lock().len(), 1, "kept for the next pass");
+                    assert!(running(pid).await);
+                    old.shared.pending.lock().clear();
+                    let day = Duration::from_secs(86_400);
+                    assert_eq!(m.prune_idle_harnesses(day).await, 0);
+                }
+                assert_gone(&[pid], Duration::from_secs(10)).await;
+                assert!(m.draining.lock().is_empty());
+                until("its home is still in use", || {
+                    !crate::removal::in_use(dir.path(), "a")
+                })
+                .await;
+                assert!(new.home().exists());
+                assert!(new.is_alive() && running(pid_of(&new).await).await);
+                assert!(m.current("a").is_some_and(|c| Arc::ptr_eq(&c, &new)));
+                m.stop("a").await;
+            }
         }
     }
 }
