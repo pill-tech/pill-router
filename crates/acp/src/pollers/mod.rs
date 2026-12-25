@@ -56,7 +56,7 @@ use pill_router_core::usage_study::{QuotaSample, QuotaSource};
 use pill_router_core::{OAuthCredential, SubscriptionProvider};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use thiserror::Error;
 
@@ -120,9 +120,9 @@ pub enum GrantsRead {
     #[default]
     Listed,
     /// It listed them, but for an account that is not, or not clearly,
-    /// eligible, or with an entry that cannot be read: `grants` is stored, but
-    /// a reset missing from it, or listed with fewer left, may not have been
-    /// used.
+    /// eligible, with an entry that cannot be read, or with one reset twice:
+    /// `grants` is stored, but a reset missing from it, or listed with fewer
+    /// left, may not have been used.
     Unproven,
     /// It answered without a list: `grants` is empty and stored as none, but
     /// that does not prove that a reset was used.
@@ -135,10 +135,12 @@ pub enum GrantsRead {
 
 impl GrantsRead {
     /// What a list with these entries says. One that is no object or names no
-    /// id may be any reset, so none can be called gone. One with nothing left
-    /// can be read.
+    /// id may be any reset, so none can be called gone, and of two with one id
+    /// nobody knows which counts. One with nothing left can be read.
     fn of_list(items: &[Value]) -> Self {
-        if items.iter().all(anthropic::names_grant) {
+        let mut seen = HashSet::new();
+        let mut reads = |g| anthropic::listed_id(g).is_some_and(|id| seen.insert(id));
+        if items.iter().all(&mut reads) {
             Self::Listed
         } else {
             Self::Unproven
@@ -171,8 +173,8 @@ pub struct PollResult {
     #[serde(default, skip_serializing_if = "GrantsRead::is_proof")]
     pub grants_read: GrantsRead,
     /// How many are left of each reset the provider listed, also of one used
-    /// up, which is not in `grants`. `None`: it named no count, so the 1 in
-    /// `grants` is only assumed.
+    /// up, which is not in `grants`. `None`: it named no whole number, so the
+    /// count in `grants` is only assumed.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub listed_counts: BTreeMap<String, Option<u32>>,
     /// Non-secret provider organization / workspace id (cached in account meta).

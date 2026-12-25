@@ -1302,6 +1302,15 @@ impl Database {
         Ok(grants)
     }
 
+    /// The ids of the grants stored for `account_id`, also of one that cannot
+    /// be read.
+    pub fn grant_ids(&self, account_id: &str) -> CoreResult<Vec<String>> {
+        self.with(|c| {
+            let mut st = c.prepare("SELECT id FROM banked_grants WHERE account_id=?1")?;
+            st.query_map(params![account_id], |r| r.get(0))?.collect()
+        })
+    }
+
     /// How many grants are stored for `account_id`.
     pub fn count_grants(&self, account_id: &str) -> CoreResult<usize> {
         self.with(|c| {

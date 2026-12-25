@@ -37,7 +37,7 @@ use crate::antigravity_project::{LOCK_REASON_NO_PROJECT, META_PROJECT_ID, NO_PRO
 
 /// Default per-account poll budget: one slow upstream cannot stall a pass.
 /// Also how long the grant check before a repeated reset may take
-/// ([`PollerLoop::refresh_grants`]).
+/// ([`PollerLoop::refresh_grant`]).
 pub const DEFAULT_POLL_TIMEOUT: Duration = pill_router_core::grants::GRANT_CHECK_MAX;
 /// Least per-account budget for Antigravity: it may renew the token, query
 /// the Cloud Code quota summary (renewing once more after a 401) and, when
@@ -380,10 +380,10 @@ fn store_unproven_grants(
     r: &PollResult,
     now: DateTime<Utc>,
 ) -> CoreResult<()> {
-    let known = db.list_grants()?;
-    let gone =
-        |g: &&BankedGrant| g.account_id == account.id && !r.listed_counts.contains_key(&g.id);
-    let dropped = known.iter().filter(gone).count();
+    // Only for the log line: failing to read them must not fail the poll.
+    let known = db.grant_ids(&account.id).unwrap_or_default();
+    let unlisted = known.iter().filter(|id| !r.listed_counts.contains_key(*id));
+    let dropped = unlisted.count();
     db.save_grants(&account.id, &r.grants)?;
     pool.reset_lists().loaded(&account.id);
     let log = pool.reset_lists();
@@ -1028,18 +1028,20 @@ impl PollerLoop {
         }
     }
 
-    /// Poll one account and return its fresh grants (no post-poll hook). Used
-    /// by the redemption executor to reconcile an ambiguous redemption before
-    /// retrying it: a grant that disappeared or whose `resets_left` dropped was
-    /// already spent upstream. An error when a grant missing from the
-    /// poll may still be there ([`GrantsRead::is_proof`]); the poll is applied.
+    /// Poll one account and return its fresh grants (no post-poll hook). An
+    /// error when a grant missing from the poll may still be there
+    /// ([`GrantsRead::is_proof`]); the poll is applied. A `resets_left` may be
+    /// only assumed: [`Self::refresh_grant`] says whether one was used.
     pub async fn refresh_grants(&self, account_id: &str) -> AcpResult<Vec<BankedGrant>> {
         Ok(self.refresh_listed(account_id).await?.grants)
     }
 
     /// The grant `grant_id` from [`Self::refresh_grants`], `None` when it is
-    /// gone. An error also when the provider lists it without a count: its
-    /// `resets_left` is then only assumed, and proves no use.
+    /// gone. Used by the redemption executor to reconcile an ambiguous
+    /// redemption before retrying it: a grant that is gone, or whose
+    /// `resets_left` dropped, was already spent upstream. An error also when
+    /// the provider names no whole number for it: its `resets_left` is then
+    /// only assumed, and proves no use.
     pub async fn refresh_grant(
         &self,
         account_id: &str,

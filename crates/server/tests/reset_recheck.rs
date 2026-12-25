@@ -1112,8 +1112,8 @@ fn list_of(id: &str, entries: &Value) -> Value {
 }
 
 /// `id` has a reset with two uses left, whose first try got no clear answer;
-/// then a poll reads `says`.
-async fn unclear_with_two_left(id: &str, says: &Value) -> Fixture {
+/// from now on its list is `says`, which was not read yet.
+async fn unclear_at_two(id: &str, says: &Value) -> Fixture {
     let codex: &[_] = if id == "x" { &["x"] } else { &[] };
     let f = fixture_with(&[], codex).await;
     let two = list_of(id, &json!([{"id": "full", "resets_left": 2}]));
@@ -1125,9 +1125,16 @@ async fn unclear_with_two_left(id: &str, says: &Value) -> Fixture {
     let grant = format!("{id}:full");
     assert_eq!(f.spend(&grant).await, "ambiguous", "{says}");
     f.upstream(id, |a| a.instead_of_list = Some(says.clone()));
+    f
+}
+
+/// [`unclear_at_two`], and then a poll reads `says`.
+async fn unclear_with_two_left(id: &str, says: &Value) -> Fixture {
+    let f = unclear_at_two(id, says).await;
     let h = f.s.poller.poll_accounts(Some(id), false).await;
     assert_eq!(h[0].status, "active", "{says}");
-    let stored = f.s.db.get_grant(&grant).unwrap().expect("stored");
+    let stored = f.s.db.get_grant(&format!("{id}:full")).unwrap();
+    let stored = stored.expect("stored");
     assert_eq!(stored.resets_left, 1, "{says}");
     f
 }
@@ -1194,6 +1201,72 @@ async fn an_entry_without_a_count_does_not_confirm_an_unclear_reset() {
         assert_eq!(f.spend(&format!("{id}:full")).await, "redeemed", "{id}");
         assert_eq!(f.resets().len(), 1, "not sent again: {id}");
     }
+}
+
+/// Whether a list of `entries` alone confirms a try made at two uses left. If
+/// not, it went out again as the same request, which settled it.
+async fn confirmed_by(id: &str, entries: &Value) -> bool {
+    let case = format!("{id} {entries}");
+    let f = unclear_at_two(id, &list_of(id, entries)).await;
+    let used = match id {
+        "x" => "already_redeemed",
+        _ => "already_used",
+    };
+    f.upstream(id, |a| a.reset = used);
+    assert_eq!(f.spend(&format!("{id}:full")).await, "redeemed", "{case}");
+    assert_eq!(f.s.db.list_redemptions(10).unwrap().len(), 1, "{case}");
+    let mut ids = f.p.claude_ids.lock().clone();
+    ids.extend(f.p.codex_ids.lock().clone());
+    assert!(ids.iter().all(|sent| *sent == ids[0]), "{case}: {ids:?}");
+    ids.len() == 1
+}
+
+/// The ones of `lists` that confirm a try made at two uses left.
+async fn confirming(lists: &[Value]) -> Vec<String> {
+    let mut all = Vec::new();
+    for id in ["a", "x"] {
+        for entries in lists {
+            if confirmed_by(id, entries).await {
+                all.push(format!("{id} {entries}"));
+            }
+        }
+    }
+    all
+}
+
+/// A list that names the reset twice does not say how many are left.
+#[tokio::test]
+async fn a_reset_listed_twice_does_not_confirm_an_unclear_one() {
+    let lists = [
+        json!([{"id": "full"}, {"id": "full", "count": 2}]),
+        json!([{"id": "full", "count": 1}, {"id": "full", "count": 2}]),
+        json!([{"id": "full", "count": 2}, {"id": "full", "count": 0}]),
+        json!([{"id": "full", "count": 1}, {"id": "full", "count": 1}]),
+        json!([{"id": "full", "count": 0}, {"grant_id": "full", "count": 0}]),
+    ];
+    assert_eq!(confirming(&lists).await, [""; 0]);
+}
+
+/// Only a whole number of 0 or more says how many uses are left.
+#[tokio::test]
+async fn an_odd_count_does_not_confirm_an_unclear_reset() {
+    let entry = |count: Value| json!([{"id": "full", "count": count}]);
+    let odd = [
+        json!("-inf"),
+        json!("inf"),
+        json!("1e400"),
+        json!(-1),
+        json!("-1"),
+        json!(0.5),
+        json!(1.5),
+        json!("1%"),
+        json!("2%"),
+        json!(4294967296_u64),
+        json!(true),
+    ];
+    assert_eq!(confirming(&odd.map(entry)).await, [""; 0]);
+    let whole = [json!(0), json!(1), json!("1"), json!(1.0)].map(entry);
+    assert_eq!(confirming(&whole).await.len(), 2 * whole.len());
 }
 
 /// An entry without an id cannot be sent: it is not stored, and never picked

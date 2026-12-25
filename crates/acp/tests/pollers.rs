@@ -956,6 +956,13 @@ fn half_read_lists() -> Vec<(&'static str, Vec<&'static str>)> {
         (r#"[{"id": "r_2"}, {"id": " "}]"#, vec!["r_2"]),
         (r#"[{"label": "One reset"}, {"id": "r_2"}]"#, vec!["r_2"]),
         (r#"[{"id": {"n": 1}}, {"id": "r_2"}]"#, vec!["r_2"]),
+        // One reset twice, also when the entries agree.
+        (r#"[{"id": "r_2"}, {"id": "r_2"}]"#, vec!["r_2"]),
+        (r#"[{"id": "12"}, {"grant_id": 12}]"#, vec!["12"]),
+        (
+            r#"[{"id": "r_2", "count": 2}, {"id": "r_2", "count": 0}]"#,
+            vec!["r_2"],
+        ),
         // Used up, but whose?
         (r#"[{"id": "r_2"}, {"resets_left": 0}]"#, vec!["r_2"]),
     ]
@@ -1231,6 +1238,32 @@ async fn resets_dropped_by_an_unproven_list_are_logged_hourly() {
     assert_eq!(polled(&three).await, 3);
     assert_eq!(polled(&list(true, json!([]))).await, 0);
     assert_eq!(logged(LINE).len(), 2);
+}
+
+/// Stored resets this build cannot read, of the account and of another one:
+/// a list that proves nothing is stored all the same, and the line counts.
+#[tokio::test]
+async fn an_unproven_list_is_stored_beside_resets_that_cannot_be_read() {
+    let (e, mock) = claude_env().await;
+    let lp = default_loop(&e);
+    listen();
+    let sql = "INSERT INTO banked_grants(id, account_id, provider, grant_json, updated_at)
+               VALUES ('a1:old', 'a1', 'claude_code', '{}', ''),
+                      ('b1:old', 'b1', 'claude_code', '{}', '')";
+    e.db.with(|c| c.execute_batch(sql)).unwrap();
+    mock.say(&json!({"cedar_ember": [{"id": "ce_1"}, null]}));
+    let h = lp.account_health_check("a1").await.unwrap();
+    assert_eq!((h.status.as_str(), &h.error), ("active", &None));
+    let ids: Vec<String> =
+        e.db.with(|c| {
+            let mut st = c.prepare("SELECT id FROM banked_grants ORDER BY id")?;
+            st.query_map([], |r| r.get(0))?.collect()
+        })
+        .unwrap();
+    assert_eq!(ids, ["a1:ce_1", "b1:old"]);
+    let lines = logged("does not list");
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].contains("dropped=1"), "{lines:?}");
 }
 
 #[tokio::test]
