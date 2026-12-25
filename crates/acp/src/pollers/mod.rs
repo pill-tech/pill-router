@@ -54,6 +54,7 @@ use pill_router_core::quota::{AccountQuota, QuotaBucket};
 use pill_router_core::usage_study::{QuotaSample, QuotaSource};
 use pill_router_core::{OAuthCredential, SubscriptionProvider};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Arc;
 use thiserror::Error;
@@ -109,6 +110,46 @@ pub fn antigravity_client_version(user_agent: &str) -> String {
         .to_string()
 }
 
+/// What a poll learned about the account's banked resets.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GrantsRead {
+    /// The provider listed them, and the whole list could be read: one that is
+    /// not in `grants` is gone.
+    #[default]
+    Listed,
+    /// It listed them, but for an account that is not, or not clearly,
+    /// eligible, or with an entry that cannot be read: `grants` is stored, but
+    /// a reset missing from it, or listed with fewer left, may not have been
+    /// used.
+    Unproven,
+    /// It answered without a list: `grants` is empty and stored as none, but
+    /// that does not prove that a reset was used.
+    Missing,
+    /// It did not say (Codex's list, a request of its own, failed, or
+    /// Anthropic withholds them from this client): `grants` is empty but
+    /// means nothing, and the last known ones stay for a day.
+    Unknown,
+}
+
+impl GrantsRead {
+    /// What a list with these entries says. One that is no object or names no
+    /// id may be any reset, so none can be called gone. One with nothing left
+    /// can be read.
+    fn of_list(items: &[Value]) -> Self {
+        if items.iter().all(anthropic::names_grant) {
+            Self::Listed
+        } else {
+            Self::Unproven
+        }
+    }
+
+    /// Whether a reset that `grants` does not hold was used.
+    pub fn is_proof(&self) -> bool {
+        *self == Self::Listed
+    }
+}
+
 /// Normalized result of one quota poll.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct PollResult {
@@ -125,12 +166,9 @@ pub struct PollResult {
     /// and grants instead of replacing them with this empty result.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub passive: bool,
-    /// The provider did not say which banked resets the account has (Codex's
-    /// list, a request of its own, failed): `grants` is empty but means
-    /// nothing, and the last known ones stay for a day. The rest of the poll
-    /// counts.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub grants_unknown: bool,
+    /// What `grants` is worth. The rest of the poll counts whatever it says.
+    #[serde(default, skip_serializing_if = "GrantsRead::is_proof")]
+    pub grants_read: GrantsRead,
     /// Non-secret provider organization / workspace id (cached in account meta).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub org_ref: Option<String>,

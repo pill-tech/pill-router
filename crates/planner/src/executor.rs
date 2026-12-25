@@ -455,20 +455,20 @@ impl RedemptionExecutor {
         open: &RedemptionRecord,
     ) -> bool {
         let scope = scope_count(&open.request_id, &grant.id);
-        // The caller's (fresh) grant data already shows fewer resets left than
-        // the attempt was made at: the earlier attempt went through.
-        if scope.is_some_and(|n| grant.resets_left < n) {
-            return true;
-        }
+        let Some(probe) = &self.probe else {
+            // Nobody to ask: fewer resets left in the caller's grant data than
+            // the attempt was made at means that it went through.
+            return scope.is_some_and(|n| grant.resets_left < n);
+        };
+        // The caller's count is no proof here: it may come from an answer that
+        // does not say what was used. Only the probe tells those apart.
         if !matches!(
             open.status,
             RedemptionStatus::Ambiguous | RedemptionStatus::InFlight
         ) {
+            // Never sent, so it used nothing.
             return false;
         }
-        let Some(probe) = &self.probe else {
-            return false;
-        };
         match probe.current_grant(account, &grant.id).await {
             Ok(None) => true,
             Ok(Some(fresh)) => scope.is_some_and(|n| fresh.resets_left < n),

@@ -1092,6 +1092,104 @@ async fn ambiguous_redemption_reconciles_from_provider_state_without_resending()
     assert_eq!(mock.calls().len(), 1);
 }
 
+/// What the provider says of a grant when asked: its count, gone, or no
+/// answer; and how often it was asked.
+struct Says {
+    left: Result<Option<u32>, ()>,
+    asked: Mutex<usize>,
+}
+
+#[async_trait]
+impl GrantStateProbe for Says {
+    async fn current_grant(
+        &self,
+        _account: &AccountConfig,
+        grant_id: &str,
+    ) -> pill_router_core::CoreResult<Option<BankedGrant>> {
+        *self.asked.lock() += 1;
+        let no_answer = |()| pill_router_core::CoreError::Invalid("no answer".into());
+        let left = self.left.map_err(no_answer)?;
+        Ok(left.map(|n| {
+            let mut g = grant(grant_id, "a", SubscriptionProvider::ClaudeCode);
+            g.resets_left = n;
+            g
+        }))
+    }
+}
+
+/// A stored count lower than the one a try was made at settles nothing while
+/// the provider can be asked: only its answer does.
+#[tokio::test]
+async fn a_lower_stored_count_does_not_confirm_a_try_the_provider_can_be_asked_about() {
+    let p = SubscriptionProvider::ClaudeCode;
+    let acct = account("a", p);
+    let mut g = grant("g", "a", p);
+    g.resets_left = 1;
+    let unclear = [RedemptionStatus::Ambiguous, RedemptionStatus::InFlight];
+    for status in unclear {
+        // What the provider says, and whether the try is sent again.
+        for (left, sent) in [
+            (Err(()), true),
+            (Ok(Some(2)), true),
+            (Ok(Some(1)), false),
+            (Ok(None), false),
+        ] {
+            let case = format!("{status:?} {left:?}");
+            let db = Database::open_in_memory().unwrap();
+            db.insert_redemption("rdm_g_2", "g", "a", "auto").unwrap();
+            assert!(db.update_redemption("rdm_g_2", status, "").unwrap());
+            let mock = MockRedeemer::new(vec![RedeemOutcome::Ambiguous {
+                reason: "HTTP 503".into(),
+            }]);
+            let says = Arc::new(Says {
+                left,
+                asked: Mutex::new(0),
+            });
+            let exec = RedemptionExecutor::new(db.clone())
+                .with_redeemer(p, mock.clone())
+                .with_probe(says.clone());
+            let r = exec.redeem(&acct, &g, "auto").await.unwrap();
+            assert_eq!(r.request_id, "rdm_g_2", "{case}");
+            assert_eq!(*says.asked.lock(), 1, "{case}");
+            assert_eq!(mock.calls().len(), usize::from(sent), "{case}");
+            let want = match sent {
+                true => RedemptionStatus::Ambiguous,
+                false => RedemptionStatus::Redeemed,
+            };
+            assert_eq!(r.status, want, "{case}");
+        }
+    }
+}
+
+/// A try that was claimed but never sent cannot have used the reset, whatever
+/// the stored count says: it goes out once, under its own request id.
+#[tokio::test]
+async fn a_try_never_sent_is_not_confirmed_by_a_lower_stored_count() {
+    let p = SubscriptionProvider::ClaudeCode;
+    let mut g = grant("g", "a", p);
+    g.resets_left = 1;
+    let db = Database::open_in_memory().unwrap();
+    let row = db.insert_redemption("rdm_g_2", "g", "a", "auto").unwrap();
+    assert_eq!(row.status, RedemptionStatus::Pending);
+    let mock = MockRedeemer::new(vec![RedeemOutcome::Redeemed {
+        detail: "ok".into(),
+    }]);
+    let says = Arc::new(Says {
+        left: Ok(Some(1)),
+        asked: Mutex::new(0),
+    });
+    let exec = RedemptionExecutor::new(db.clone())
+        .with_redeemer(p, mock.clone())
+        .with_probe(says);
+    let r = exec.redeem(&account("a", p), &g, "auto").await.unwrap();
+    assert_eq!(mock.calls().len(), 1);
+    assert_eq!((r.request_id.as_str(), r.attempts), ("rdm_g_2", 1));
+    assert_eq!(
+        (r.status, r.detail.as_str()),
+        (RedemptionStatus::Redeemed, "ok")
+    );
+}
+
 #[tokio::test]
 async fn concurrent_scheduler_passes_and_manual_spend_never_double_execute() {
     let source = Arc::new(StaticSource(claude_dry()));

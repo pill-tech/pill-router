@@ -60,6 +60,8 @@ struct Upstream {
     slow_reset: bool,
     /// Codex: the list of resets does not load.
     list_fails: bool,
+    /// Claude: what the usage answer says about resets instead of its list.
+    instead_of_list: Option<Value>,
 }
 
 struct Provider {
@@ -68,6 +70,8 @@ struct Provider {
     resets: Mutex<Vec<String>>,
     /// The id the provider knows each Codex one by.
     codex_ids: Mutex<Vec<String>>,
+    /// The same for the Claude ones.
+    claude_ids: Mutex<Vec<String>>,
     gate: watch::Sender<bool>,
 }
 
@@ -97,11 +101,10 @@ async fn usage(State(p): State<Arc<Provider>>, headers: HeaderMap) -> (StatusCod
                 })
             };
             let grants: Vec<Value> = a.grants.iter().map(grant).collect();
-            let body = json!({
-                "five_hour": window(five),
-                "seven_day": window(week),
-                "cedar_ember": {"eligible": true, "grants": grants}
-            });
+            let listed = json!({"cedar_ember": {"eligible": true, "grants": grants}});
+            let mut body = a.instead_of_list.clone().unwrap_or(listed);
+            body["five_hour"] = window(five);
+            body["seven_day"] = window(week);
             (Some(body), hangs)
         }
     };
@@ -126,6 +129,8 @@ async fn reset(
     Json(body): Json<Value>,
 ) -> (StatusCode, Json<Value>) {
     let grant = body["grant_id"].as_str().unwrap();
+    let wire_id = body["request_id"].as_str().unwrap();
+    p.claude_ids.lock().push(wire_id.into());
     let (result, slow) = p.reset(&id, grant);
     if slow {
         let _ = p.gate.subscribe().wait_for(|open| *open).await;
@@ -235,6 +240,7 @@ async fn fixture_with(tries: &'static [StdDuration], codex: &[&'static str]) -> 
         reset: "reset",
         slow_reset: false,
         list_fails: false,
+        instead_of_list: None,
     };
     let p = Arc::new(Provider {
         accounts: Mutex::new(BTreeMap::from([
@@ -246,6 +252,7 @@ async fn fixture_with(tries: &'static [StdDuration], codex: &[&'static str]) -> 
         ])),
         resets: Mutex::default(),
         codex_ids: Mutex::default(),
+        claude_ids: Mutex::default(),
         gate: watch::Sender::new(false),
     });
     let app = Router::new()
@@ -979,4 +986,131 @@ async fn a_reset_list_that_fails_does_not_confirm_an_unclear_reset() {
     });
     assert_eq!(f.spend("x:full").await, "redeemed");
     assert_eq!(f.p.codex_ids.lock().len(), 2, "not sent again");
+}
+
+/// A Claude reset gets no clear answer, and the next usage answer does not
+/// say which resets there are: it goes out again under the same id, and what
+/// the provider says to that settles it.
+#[tokio::test]
+async fn a_claude_answer_without_its_resets_does_not_confirm_an_unclear_one() {
+    let surface = json!({"cedar_ember": {
+        "eligible": false, "ineligible_reason": "surface", "grants": []
+    }});
+    let plan = json!({"cedar_ember": {
+        "eligible": false, "ineligible_reason": "plan", "grants": []
+    }});
+    let no_list = json!({"cedar_ember": {"eligible": true}});
+    for (says, stays) in [
+        (json!({}), false),
+        (no_list, false),
+        (plan, false),
+        (surface, true),
+    ] {
+        for (answer, status) in [
+            ("reset", "redeemed"),
+            ("already_used", "redeemed"),
+            ("error", "ambiguous"),
+        ] {
+            let case = format!("{says} {answer}");
+            let f = fixture(&[]).await;
+            f.upstream("a", |a| a.reset = "error");
+            assert_eq!(f.spend("a:full").await, "ambiguous", "{case}");
+            let first = f.s.db.list_redemptions(10).unwrap().remove(0);
+
+            f.upstream("a", |a| {
+                a.instead_of_list = Some(says.clone());
+                a.reset = answer;
+            });
+            assert_eq!(f.spend("a:full").await, status, "{case}");
+            let rows = f.s.db.list_redemptions(10).unwrap();
+            assert_eq!(rows.len(), 1, "{case}");
+            assert_eq!(rows[0].request_id, first.request_id, "{case}");
+            assert_eq!(rows[0].attempts, 2, "{case}");
+            let ids = f.p.claude_ids.lock().clone();
+            assert_eq!(ids.len(), 2, "sent again: {case}");
+            assert_eq!(ids[0], ids[1], "{case}");
+            let grants = f.s.db.list_grants().unwrap();
+            assert_eq!(grants.iter().any(|g| g.id == "a:full"), stays, "{case}");
+        }
+    }
+}
+
+/// A Claude list without the unclear reset still says that it was used.
+#[tokio::test]
+async fn a_claude_list_without_an_unclear_reset_confirms_it() {
+    for says in [
+        json!({"cedar_ember": {"grants": []}}),
+        json!({"cedar_ember": []}),
+        json!({"cedar_ember": {"eligible": true, "grants": [{"id": "other"}]}}),
+    ] {
+        let f = fixture(&[]).await;
+        f.upstream("a", |a| a.reset = "error");
+        assert_eq!(f.spend("a:full").await, "ambiguous", "{says}");
+        f.upstream("a", |a| a.instead_of_list = Some(says.clone()));
+        assert_eq!(f.spend("a:full").await, "redeemed", "{says}");
+        assert_eq!(f.p.claude_ids.lock().len(), 1, "not sent again: {says}");
+    }
+}
+
+/// `a` has a reset with two uses left, whose first try got no clear answer;
+/// then a poll reads `says`.
+async fn unclear_with_two_left(says: &Value) -> Fixture {
+    let f = fixture(&[]).await;
+    let two = json!({"cedar_ember": {"eligible": true, "grants": [
+        {"id": "full", "resets_left": 2}
+    ]}});
+    f.upstream("a", |a| {
+        a.instead_of_list = Some(two);
+        a.reset = "error";
+    });
+    f.s.poller.poll_accounts(Some("a"), false).await;
+    assert_eq!(f.spend("a:full").await, "ambiguous", "{says}");
+    f.upstream("a", |a| a.instead_of_list = Some(says.clone()));
+    let h = f.s.poller.poll_accounts(Some("a"), false).await;
+    assert_eq!(h[0].status, "active", "{says}");
+    let stored = f.s.db.get_grant("a:full").unwrap().unwrap();
+    assert_eq!(stored.resets_left, 1, "{says}");
+    f
+}
+
+/// A list for an account that is not eligible shows fewer uses left: that is
+/// stored, but the unclear try goes out again under its id and the provider
+/// settles it.
+#[tokio::test]
+async fn a_lower_count_for_an_account_not_eligible_does_not_confirm_an_unclear_reset() {
+    for entry in [
+        json!({"id": "full", "resets_left": 1}),
+        json!({"id": "full"}),
+    ] {
+        let says = json!({"cedar_ember": {
+            "eligible": false, "ineligible_reason": "plan", "grants": [entry]
+        }});
+        for (answer, status) in [("error", "ambiguous"), ("already_used", "redeemed")] {
+            let case = format!("{says} {answer}");
+            let f = unclear_with_two_left(&says).await;
+            let first = f.s.db.list_redemptions(10).unwrap().remove(0);
+            f.upstream("a", |a| a.reset = answer);
+            assert_eq!(f.spend("a:full").await, status, "{case}");
+            let rows = f.s.db.list_redemptions(10).unwrap();
+            assert_eq!(rows.len(), 1, "{case}");
+            assert_eq!(rows[0].request_id, first.request_id, "{case}");
+            assert_eq!(rows[0].attempts, 2, "{case}");
+            let ids = f.p.claude_ids.lock().clone();
+            assert_eq!(ids.len(), 2, "sent again: {case}");
+            assert_eq!(ids[0], ids[1], "{case}");
+        }
+    }
+}
+
+/// The same count from a list that counts confirms it: nothing is sent.
+#[tokio::test]
+async fn a_lower_count_in_a_list_confirms_an_unclear_reset() {
+    let says = json!({"cedar_ember": {"eligible": true, "grants": [
+        {"id": "full", "resets_left": 1}
+    ]}});
+    let f = unclear_with_two_left(&says).await;
+    assert_eq!(f.spend("a:full").await, "redeemed");
+    let rows = f.s.db.list_redemptions(10).unwrap();
+    assert_eq!((rows.len(), rows[0].attempts), (1, 1));
+    assert_eq!(f.p.claude_ids.lock().len(), 1, "not sent again");
 }

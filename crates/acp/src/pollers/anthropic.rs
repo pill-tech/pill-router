@@ -8,7 +8,8 @@
 //! - optional `limits: [{kind: "weekly_scoped", percent, resets_at, scope: {model: {display_name}}}]`
 //!   with `weekly_scoped_shares: [{limit_index, allowance_percent_of_weekly}]`,
 //! - banked reset grants under `cedar_ember` (array, or object with `grants`,
-//!   `eligible` and an optional account-wide `cooldown_until`).
+//!   `eligible` and an optional account-wide `cooldown_until`); what an
+//!   answer without them means is [`GrantsRead`].
 //!
 //! The usage endpoint only reports `cedar_ember` grants to the Claude CLI
 //! client surface, so every request carries [`super::ANTHROPIC_CLI_USER_AGENT`]
@@ -29,8 +30,8 @@ use pill_router_core::{ConfigStore, OAuthCredential, SubscriptionProvider};
 use serde_json::Value;
 
 use super::{
-    ANTHROPIC_OAUTH_BETA, PollError, PollResult, QuotaPoller, anthropic_user_agent, raw_grant_id,
-    read_json, scoped_grant_id,
+    ANTHROPIC_OAUTH_BETA, GrantsRead, PollError, PollResult, QuotaPoller, anthropic_user_agent,
+    raw_grant_id, read_json, scoped_grant_id,
 };
 use crate::util::{first, num, parse_time};
 
@@ -93,6 +94,18 @@ fn clears_from(v: Option<&Value>, scope: &GrantScope) -> Vec<GrantClears> {
     out
 }
 
+/// The fields that may hold a grant's id.
+const GRANT_ID_FIELDS: [&str; 4] = ["id", "grant_id", "credit_id", "uuid"];
+
+/// Whether the list entry `g` says which grant it is.
+pub(super) fn names_grant(g: &Value) -> bool {
+    match first(g, &GRANT_ID_FIELDS) {
+        Some(Value::String(id)) => !id.trim().is_empty(),
+        Some(Value::Number(_)) => true,
+        _ => false,
+    }
+}
+
 /// Parse one provider grant object (shared with the OpenAI credits parser).
 pub(crate) fn parse_grant(
     account_id: &str,
@@ -104,7 +117,7 @@ pub(crate) fn parse_grant(
     if !g.is_object() {
         return None;
     }
-    let raw_id = first(g, &["id", "grant_id", "credit_id", "uuid"])
+    let raw_id = first(g, &GRANT_ID_FIELDS)
         .map(|v| {
             v.as_str()
                 .map(str::to_string)
@@ -190,10 +203,6 @@ pub(crate) fn parse_grant(
 }
 
 /// Grants may be an array, or an object holding the array under a known key.
-fn grant_items(v: Option<&Value>) -> &[Value] {
-    v.and_then(grant_list).unwrap_or_default()
-}
-
 /// The list of grants in `v` (the list itself, or an object that holds it).
 /// `None`: there is none, not even an empty one.
 pub(crate) fn grant_list(v: &Value) -> Option<&[Value]> {
@@ -202,6 +211,24 @@ pub(crate) fn grant_list(v: &Value) -> Option<&[Value]> {
         v => v,
     };
     list.as_array().map(Vec::as_slice)
+}
+
+/// What the usage payload's field about banked resets, `raw`, says.
+fn grants_read(raw: Option<&Value>) -> GrantsRead {
+    let field = |k| raw.and_then(|r| r.get(k));
+    let eligible = field("eligible").filter(|e| !e.is_null());
+    let ineligible = eligible.and_then(Value::as_bool) == Some(false);
+    // Withheld from this client surface: Anthropic no longer accepts the user
+    // agent sent, and a list that comes with it says nothing.
+    if ineligible && field("ineligible_reason").and_then(Value::as_str) == Some("surface") {
+        return GrantsRead::Unknown;
+    }
+    match raw.and_then(grant_list) {
+        None => GrantsRead::Missing,
+        // Neither yes nor no is not a yes.
+        Some(_) if eligible.is_some_and(|e| e.as_bool() != Some(true)) => GrantsRead::Unproven,
+        Some(items) => GrantsRead::of_list(items),
+    }
 }
 
 /// Parse the usage payload into buckets and banked grants.
@@ -251,6 +278,11 @@ pub fn parse_anthropic_usage(account_id: &str, v: &Value) -> PollResult {
     }
     add_scoped_limits(&mut r, v);
     let raw = first(v, &["cedar_ember", "banked_resets", "reset_grants"]);
+    r.grants_read = grants_read(raw);
+    let listed = match r.grants_read {
+        GrantsRead::Unknown => None,
+        _ => raw.and_then(grant_list),
+    };
     // An account-wide cooldown applies to every grant that names none itself.
     let cooldown = raw
         .filter(|c| c.is_object())
@@ -262,7 +294,7 @@ pub fn parse_anthropic_usage(account_id: &str, v: &Value) -> PollResult {
         .filter(|b| b.key.kind == BucketKind::ScopedWeekly)
         .filter_map(|b| b.key.scope.clone())
         .collect();
-    for (i, g) in grant_items(raw).iter().enumerate() {
+    for (i, g) in listed.unwrap_or_default().iter().enumerate() {
         if let Some(mut grant) =
             parse_grant(account_id, SubscriptionProvider::ClaudeCode, i, g, false)
         {
@@ -441,17 +473,6 @@ pub fn parse_anthropic_profile(v: &Value) -> Option<String> {
 /// per account.
 const SURFACE_WARN_EVERY: std::time::Duration = std::time::Duration::from_secs(3600);
 
-/// The usage payload says banked resets are withheld from this client
-/// surface (`cedar_ember.eligible == false`, `ineligible_reason == "surface"`):
-/// Anthropic no longer accepts the user agent sent.
-fn surface_ineligible(v: &Value) -> bool {
-    let Some(ce) = v.get("cedar_ember").filter(|c| c.is_object()) else {
-        return false;
-    };
-    ce.get("eligible").and_then(Value::as_bool) == Some(false)
-        && ce.get("ineligible_reason").and_then(Value::as_str) == Some("surface")
-}
-
 pub struct AnthropicPoller {
     http: OutboundClient,
     config: ConfigStore,
@@ -547,10 +568,10 @@ impl QuotaPoller for AnthropicPoller {
             return Ok(PollResult::unauthorized());
         }
         let usage = read_json(resp).await?;
-        if surface_ineligible(&usage) {
+        let mut r = parse_anthropic_usage(&account.id, &usage);
+        if r.grants_read == GrantsRead::Unknown {
             self.warn_surface(&account.id, &ua);
         }
-        let mut r = parse_anthropic_usage(&account.id, &usage);
         if r.buckets.is_empty() {
             // A payload with no recognizable window must not wipe live quota.
             return Err(PollError::Parse(
@@ -810,18 +831,51 @@ mod tests {
     }
 
     #[test]
-    fn ineligible_surface_reports_no_grants() {
-        let v = json!({
-            "five_hour": {"utilization": 1},
-            "cedar_ember": {"eligible": false, "ineligible_reason": "surface", "grants": []}
-        });
-        assert!(parse_anthropic_usage("cc", &v).grants.is_empty());
-        assert!(surface_ineligible(&v));
-        assert!(!surface_ineligible(&live_payload()));
-        assert!(!surface_ineligible(
-            &json!({"cedar_ember": {"eligible": false, "ineligible_reason": "plan"}})
-        ));
-        assert!(!surface_ineligible(&json!({"cedar_ember": []})));
+    fn tells_withheld_missing_and_listed_grants_apart() {
+        let live = parse_anthropic_usage("cc", &live_payload());
+        assert_eq!(live.grants_read, GrantsRead::Listed);
+        let one = json!([{"id": "g"}]);
+        for (reason, list, want, grants) in [
+            (json!("surface"), json!(null), GrantsRead::Unknown, 0),
+            (json!("surface"), json!([]), GrantsRead::Unknown, 0),
+            (json!("surface"), one.clone(), GrantsRead::Unknown, 0),
+            (json!("plan"), json!(null), GrantsRead::Missing, 0),
+            (json!("plan"), json!([]), GrantsRead::Unproven, 0),
+            (json!(null), one.clone(), GrantsRead::Unproven, 1),
+        ] {
+            for field in ["cedar_ember", "banked_resets", "reset_grants"] {
+                let v = json!({field: {
+                    "eligible": false, "ineligible_reason": reason, "grants": list
+                }});
+                let r = parse_anthropic_usage("cc", &v);
+                assert_eq!((r.grants_read, r.grants.len()), (want, grants), "{v}");
+            }
+        }
+        for (v, want, grants) in [
+            (json!({}), GrantsRead::Missing, 0),
+            (json!({"cedar_ember": null}), GrantsRead::Missing, 0),
+            (json!({"cedar_ember": {}}), GrantsRead::Missing, 0),
+            (
+                json!({"cedar_ember": {"eligible": true}}),
+                GrantsRead::Missing,
+                0,
+            ),
+            (json!({"cedar_ember": []}), GrantsRead::Listed, 0),
+            (
+                json!({"cedar_ember": {"grants": []}}),
+                GrantsRead::Listed,
+                0,
+            ),
+            // Only an account that is not eligible is told why.
+            (
+                json!({"cedar_ember": {"ineligible_reason": "surface", "grants": one}}),
+                GrantsRead::Listed,
+                1,
+            ),
+        ] {
+            let r = parse_anthropic_usage("cc", &v);
+            assert_eq!((r.grants_read, r.grants.len()), (want, grants), "{v}");
+        }
     }
 
     #[test]
