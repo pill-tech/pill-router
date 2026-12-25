@@ -201,9 +201,9 @@ pub enum RedeemOutcome {
     /// signing in again, the reason is a [`sign_in_needed_detail`].
     NotSent { reason: String },
     /// The provider turned the call away without judging the request id
-    /// (forbidden, no such endpoint, a malformed request). Nothing was
-    /// redeemed, and like [`Self::NotSent`] it says nothing about an earlier
-    /// try under the same request id.
+    /// (forbidden, no such endpoint, a malformed request, an account that is
+    /// not eligible now). Nothing was redeemed, and like [`Self::NotSent`] it
+    /// says nothing about an earlier try under the same request id.
     Refused { reason: String },
 }
 
@@ -267,7 +267,9 @@ pub trait GrantRedeemer: Send + Sync {
 /// interrupted redemption before it is ever re-sent.
 #[async_trait]
 pub trait GrantStateProbe: Send + Sync {
-    /// Fresh provider view of the grant (`None` = grant gone/consumed).
+    /// Fresh provider view of the grant (`None` = grant gone/consumed). An
+    /// error when the provider does not say whether it is gone, or how many
+    /// resets it has left.
     async fn current_grant(
         &self,
         account: &AccountConfig,

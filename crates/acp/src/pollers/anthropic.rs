@@ -28,6 +28,7 @@ use pill_router_core::quota::{
 };
 use pill_router_core::{ConfigStore, OAuthCredential, SubscriptionProvider};
 use serde_json::Value;
+use std::collections::BTreeMap;
 
 use super::{
     ANTHROPIC_OAUTH_BETA, GrantsRead, PollError, PollResult, QuotaPoller, anthropic_user_agent,
@@ -97,33 +98,51 @@ fn clears_from(v: Option<&Value>, scope: &GrantScope) -> Vec<GrantClears> {
 /// The fields that may hold a grant's id.
 const GRANT_ID_FIELDS: [&str; 4] = ["id", "grant_id", "credit_id", "uuid"];
 
-/// Whether the list entry `g` says which grant it is.
-pub(super) fn names_grant(g: &Value) -> bool {
-    match first(g, &GRANT_ID_FIELDS) {
-        Some(Value::String(id)) => !id.trim().is_empty(),
-        Some(Value::Number(_)) => true,
-        _ => false,
+/// The provider's id for the grant that the list entry `g` is about. `None`
+/// when it does not say which: it could not be redeemed, as that takes the id.
+pub(super) fn listed_id(g: &Value) -> Option<String> {
+    match first(g, &GRANT_ID_FIELDS)? {
+        Value::String(id) if !id.trim().is_empty() => Some(id.clone()),
+        Value::Number(id) => Some(id.to_string()),
+        _ => None,
     }
 }
 
+/// The fields that may hold how many resets a grant has left.
+const COUNT_FIELDS: [&str; 4] = ["resets_left", "remaining", "count", "quantity"];
+
+/// How many resets the list entry `g` counts as having left. Without a count,
+/// or with one that cannot be, it is one reset.
+fn assumed_left(g: &Value) -> u32 {
+    num(first(g, &COUNT_FIELDS))
+        .filter(|n| n.is_finite() && *n <= f64::from(u32::MAX))
+        .map_or(1, |n| n.max(0.0) as u32)
+}
+
+/// How many resets the list entry `g` clearly says are left: a whole number of
+/// 0 or more. `None`: whatever [`assumed_left`] makes of it proves nothing.
+fn named_left(g: &Value) -> Option<u32> {
+    let named = first(g, &COUNT_FIELDS).filter(|v| v.as_str().is_none_or(|s| !s.contains('%')));
+    num(named)
+        .filter(|n| (0.0..=f64::from(u32::MAX)).contains(n) && n.fract() == 0.0)
+        .map(|n| n as u32)
+}
+
+/// [`PollResult::listed_counts`] of the list `items`.
+pub(super) fn listed_counts(account_id: &str, items: &[Value]) -> BTreeMap<String, Option<u32>> {
+    let entry = |g| Some((scoped_grant_id(account_id, &listed_id(g)?), named_left(g)));
+    items.iter().filter_map(entry).collect()
+}
+
 /// Parse one provider grant object (shared with the OpenAI credits parser).
+/// `None` when it does not say which grant it is, or has none left.
 pub(crate) fn parse_grant(
     account_id: &str,
     provider: SubscriptionProvider,
-    idx: usize,
     g: &Value,
     restarts_week: bool,
 ) -> Option<BankedGrant> {
-    if !g.is_object() {
-        return None;
-    }
-    let raw_id = first(g, &GRANT_ID_FIELDS)
-        .map(|v| {
-            v.as_str()
-                .map(str::to_string)
-                .unwrap_or_else(|| v.to_string())
-        })
-        .unwrap_or_else(|| format!("grant-{idx}"));
+    let id = scoped_grant_id(account_id, &listed_id(g)?);
     let scope = match first(g, &["scope", "model_scope", "model", "family"]).and_then(Value::as_str)
     {
         None => GrantScope::AllModels,
@@ -155,15 +174,13 @@ pub(crate) fn parse_grant(
             (!usable && matches!(status.as_str(), "used" | "redeemed" | "expired" | "revoked"))
                 .then(|| status.to_uppercase())
         });
-    let resets_left = num(first(g, &["resets_left", "remaining", "count", "quantity"]))
-        .map(|n| n.max(0.0) as u32)
-        .unwrap_or(1);
+    let resets_left = assumed_left(g);
     if resets_left == 0 {
         // Spent history (e.g. last month's reset): nothing left to redeem.
         return None;
     }
     Some(BankedGrant {
-        id: scoped_grant_id(account_id, &raw_id),
+        id,
         account_id: account_id.to_string(),
         provider,
         label: first(g, &["label", "name", "title", "description"])
@@ -294,9 +311,10 @@ pub fn parse_anthropic_usage(account_id: &str, v: &Value) -> PollResult {
         .filter(|b| b.key.kind == BucketKind::ScopedWeekly)
         .filter_map(|b| b.key.scope.clone())
         .collect();
-    for (i, g) in listed.unwrap_or_default().iter().enumerate() {
-        if let Some(mut grant) =
-            parse_grant(account_id, SubscriptionProvider::ClaudeCode, i, g, false)
+    let listed = listed.unwrap_or_default();
+    r.listed_counts = listed_counts(account_id, listed);
+    for g in listed {
+        if let Some(mut grant) = parse_grant(account_id, SubscriptionProvider::ClaudeCode, g, false)
         {
             if grant.cooldown_until.is_none() {
                 grant.cooldown_until = cooldown;
@@ -777,6 +795,32 @@ mod tests {
         assert_eq!(g.scope, GrantScope::Scoped("fable".into()));
         assert!(!g.gives_back_weekly);
         assert!(parse(Some(true)).gives_back_weekly);
+    }
+
+    #[test]
+    fn a_count_that_cannot_be_is_one_reset() {
+        for (count, left) in [
+            (json!(3), Some(3)),
+            (json!("3"), Some(3)),
+            (json!(4294967295_u64), Some(u32::MAX)),
+            (json!(4294967296_u64), Some(1)),
+            (json!("inf"), Some(1)),
+            (json!("-inf"), Some(1)),
+            (json!("1e400"), Some(1)),
+            (json!("NaN"), Some(1)),
+            (json!("x"), Some(1)),
+            (json!(null), Some(1)),
+            // Odd, but read as ever.
+            (json!("2%"), Some(2)),
+            (json!(1.9), Some(1)),
+            (json!(0.5), None),
+            (json!(-1), None),
+            (json!(0), None),
+        ] {
+            let entry = json!({"id": "g", "count": count});
+            let g = parse_grant("cc", SubscriptionProvider::ClaudeCode, &entry, false);
+            assert_eq!(g.map(|g| g.resets_left), left, "{entry}");
+        }
     }
 
     #[test]
