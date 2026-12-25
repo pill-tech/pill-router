@@ -1051,3 +1051,66 @@ async fn a_claude_list_without_an_unclear_reset_confirms_it() {
         assert_eq!(f.p.claude_ids.lock().len(), 1, "not sent again: {says}");
     }
 }
+
+/// `a` has a reset with two uses left, whose first try got no clear answer;
+/// then a poll reads `says`.
+async fn unclear_with_two_left(says: &Value) -> Fixture {
+    let f = fixture(&[]).await;
+    let two = json!({"cedar_ember": {"eligible": true, "grants": [
+        {"id": "full", "resets_left": 2}
+    ]}});
+    f.upstream("a", |a| {
+        a.instead_of_list = Some(two);
+        a.reset = "error";
+    });
+    f.s.poller.poll_accounts(Some("a"), false).await;
+    assert_eq!(f.spend("a:full").await, "ambiguous", "{says}");
+    f.upstream("a", |a| a.instead_of_list = Some(says.clone()));
+    let h = f.s.poller.poll_accounts(Some("a"), false).await;
+    assert_eq!(h[0].status, "active", "{says}");
+    let stored = f.s.db.get_grant("a:full").unwrap().unwrap();
+    assert_eq!(stored.resets_left, 1, "{says}");
+    f
+}
+
+/// A list for an account that is not eligible shows fewer uses left: that is
+/// stored, but the unclear try goes out again under its id and the provider
+/// settles it.
+#[tokio::test]
+async fn a_lower_count_for_an_account_not_eligible_does_not_confirm_an_unclear_reset() {
+    for entry in [
+        json!({"id": "full", "resets_left": 1}),
+        json!({"id": "full"}),
+    ] {
+        let says = json!({"cedar_ember": {
+            "eligible": false, "ineligible_reason": "plan", "grants": [entry]
+        }});
+        for (answer, status) in [("error", "ambiguous"), ("already_used", "redeemed")] {
+            let case = format!("{says} {answer}");
+            let f = unclear_with_two_left(&says).await;
+            let first = f.s.db.list_redemptions(10).unwrap().remove(0);
+            f.upstream("a", |a| a.reset = answer);
+            assert_eq!(f.spend("a:full").await, status, "{case}");
+            let rows = f.s.db.list_redemptions(10).unwrap();
+            assert_eq!(rows.len(), 1, "{case}");
+            assert_eq!(rows[0].request_id, first.request_id, "{case}");
+            assert_eq!(rows[0].attempts, 2, "{case}");
+            let ids = f.p.claude_ids.lock().clone();
+            assert_eq!(ids.len(), 2, "sent again: {case}");
+            assert_eq!(ids[0], ids[1], "{case}");
+        }
+    }
+}
+
+/// The same count from a list that counts confirms it: nothing is sent.
+#[tokio::test]
+async fn a_lower_count_in_a_list_confirms_an_unclear_reset() {
+    let says = json!({"cedar_ember": {"eligible": true, "grants": [
+        {"id": "full", "resets_left": 1}
+    ]}});
+    let f = unclear_with_two_left(&says).await;
+    assert_eq!(f.spend("a:full").await, "redeemed");
+    let rows = f.s.db.list_redemptions(10).unwrap();
+    assert_eq!((rows.len(), rows[0].attempts), (1, 1));
+    assert_eq!(f.p.claude_ids.lock().len(), 1, "not sent again");
+}
