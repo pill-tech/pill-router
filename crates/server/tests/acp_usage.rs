@@ -1,0 +1,324 @@
+//! The tokens a harness reports for its turn (the `usage` of a
+//! `session/prompt` result), from the mock harness to the `/v1` caller, the
+//! usage ledger and the cache diagnostics.
+
+mod common;
+
+use axum::http::StatusCode;
+use common::*;
+use pill_router_core::SubscriptionProvider;
+use pill_router_core::config::{AccountConfig, HarnessBinary};
+use pill_router_core::credentials::OAuthCredential;
+use pill_router_core::pricing::{reference_pricing, token_cost_usd};
+use pill_router_core::routing::ModelRoute;
+use pill_router_core::usage::UsageRollup;
+use serde_json::{Value, json};
+use std::path::PathBuf;
+use std::time::Duration;
+
+/// Served by the Claude Code accounts, `cc-1` first.
+const OPUS: &str = "claude-opus-5-5";
+/// Served by the Codex account `cx-1`.
+const GPT: &str = "gpt-acp";
+
+/// The mock harness on every account, each route on its subscription tier
+/// only, so an API tier never answers for a harness. `claude`: the Claude
+/// Code accounts of [`OPUS`]'s route, in order.
+async fn usage_harness(claude: &[&str]) -> Harness {
+    let h = harness().await;
+    let account = |id: &str, provider: &str| -> AccountConfig {
+        serde_json::from_value(json!({"id": id, "provider": provider, "label": id})).unwrap()
+    };
+    let route = |model: &str, provider: &str, accounts: &[&str]| -> ModelRoute {
+        serde_json::from_value(
+            json!({"model": model, "tiers": [{"strategy": "strict_priority",
+            "target": {"kind": "subscription_pool", "provider": provider, "accounts": accounts}}]}),
+        )
+        .unwrap()
+    };
+    h.services
+        .config
+        .update(|c| {
+            for id in claude.iter().filter(|id| **id != "cc-1") {
+                c.accounts.push(account(id, "claude_code"));
+            }
+            c.accounts.push(account("cx-1", "codex"));
+            c.models.retain(|m| m.model != OPUS);
+            c.models.push(route(OPUS, "claude_code", claude));
+            c.models.push(route(GPT, "codex", &["cx-1"]));
+            for p in [
+                SubscriptionProvider::ClaudeCode,
+                SubscriptionProvider::Codex,
+            ] {
+                let path = mock_bin();
+                c.harness
+                    .binaries
+                    .insert(p, HarnessBinary { path, args: vec![] });
+            }
+            c.acp.prompt_timeout_secs = 20;
+            Ok(())
+        })
+        .unwrap();
+    let extra = claude
+        .iter()
+        .filter(|id| **id != "cc-1")
+        .map(|id| (*id, SubscriptionProvider::ClaudeCode));
+    for (id, provider) in extra.chain([("cx-1", SubscriptionProvider::Codex)]) {
+        let db = &h.services.db;
+        db.upsert_account(id, provider, id, "active").unwrap();
+        let cred = OAuthCredential {
+            access_token: "harness-access-value".into(),
+            refresh_token: Some("harness-refresh-value".into()),
+            expires_at: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+            ..Default::default()
+        };
+        db.set_account_credential(&h.services.vault, id, &cred.to_secret(), cred.expires_at)
+            .unwrap();
+    }
+    h
+}
+
+fn home(h: &Harness, account: &str) -> PathBuf {
+    let provider = if account == "cx-1" {
+        "codex"
+    } else {
+        "claude_code"
+    };
+    let data = h.services.config.current().server.data_dir.clone();
+    data.join("homes").join(provider).join(account)
+}
+
+fn write(h: &Harness, account: &str, file: &str, body: &str) {
+    let dir = home(h, account);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(file), body).unwrap();
+}
+
+/// How many prompts the harness of `account` was sent.
+fn prompts(h: &Harness, account: &str) -> usize {
+    std::fs::read_to_string(home(h, account).join("mock-methods.log"))
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| *l == "session/prompt")
+        .count()
+}
+
+const MESSAGES: &str = "/v1/messages";
+const CHAT: &str = "/v1/chat/completions";
+
+async fn ask(h: &Harness, endpoint: &str, model: &str, stream: bool) -> Resp {
+    let body = json!({"model": model, "max_tokens": 100, "stream": stream,
+        "messages": [{"role": "user", "content": "hi"}]});
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        send(&h.app, json_req("POST", endpoint, body, &[])),
+    )
+    .await
+    .expect("the harness must answer")
+}
+
+/// The `usage` a reply ends with, streamed or not.
+fn usage(r: &Resp) -> Value {
+    if !r.body.is_null() {
+        return r.body["usage"].clone();
+    }
+    r.text
+        .lines()
+        .filter_map(|l| l.strip_prefix("data: "))
+        .filter_map(|d| serde_json::from_str::<Value>(d).ok())
+        .filter_map(|v| v.get("usage").cloned())
+        .next_back()
+        .unwrap_or_else(|| panic!("no usage in {}", r.text))
+}
+
+fn ledger(h: &Harness) -> Vec<UsageRollup> {
+    let hour_ago = chrono::Utc::now() - chrono::Duration::hours(1);
+    h.services.db.usage_since(hour_ago).unwrap()
+}
+
+/// `[input, output, reasoning, cache read, cache write]` of a ledger row.
+fn counts(r: &UsageRollup) -> [u64; 5] {
+    [
+        r.input_tokens,
+        r.output_tokens,
+        r.reasoning_tokens,
+        r.cache_read_tokens,
+        r.cache_write_tokens,
+    ]
+}
+
+/// Asks `model` on both endpoints, streamed and not, with the harness of
+/// `account` reporting `reported`: the caller, the one ledger row and the
+/// cache diagnostic each get `want` (see [`counts`]).
+async fn assert_counted(account: &str, model: &str, reported: Value, want: [u64; 5]) {
+    let [input, output, reasoning, read, written] = want;
+    for endpoint in [MESSAGES, CHAT] {
+        for stream in [false, true] {
+            let what = format!("{endpoint}, stream: {stream}");
+            let h = usage_harness(&["cc-1"]).await;
+            write(&h, account, "mock-usage", &reported.to_string());
+            let r = ask(&h, endpoint, model, stream).await;
+            assert_eq!(r.status, StatusCode::OK, "{what}: {}", r.text);
+            let told = if endpoint == MESSAGES {
+                json!({"input_tokens": input, "output_tokens": output,
+                    "cache_read_input_tokens": read, "cache_creation_input_tokens": written})
+            } else {
+                let prompt = input + read + written;
+                json!({"prompt_tokens": prompt, "completion_tokens": output,
+                    "total_tokens": prompt + output,
+                    "prompt_tokens_details": {"cached_tokens": read},
+                    "completion_tokens_details": {"reasoning_tokens": reasoning}})
+            };
+            assert_eq!(usage(&r), told, "{what}");
+
+            let rows = ledger(&h);
+            assert_eq!(rows.len(), 1, "{what}: {rows:?}");
+            let row = &rows[0];
+            assert_eq!(row.target, format!("acct:{account}"), "{what}");
+            assert_eq!(row.requests, 1, "{what}");
+            assert_eq!(counts(row), want, "{what}");
+            // Reasoning is priced as the output it is part of, not again.
+            let pricing = reference_pricing(&h.services.config.current(), model);
+            let price = token_cost_usd(&pricing, input, output, read, written);
+            assert!(price > 0.0, "{what}");
+            assert!((row.api_equiv_usd - price).abs() < 1e-9, "{what}: {row:?}");
+
+            let diag = send(&h.app, get("/api/diagnostics/cache-recent", &[])).await;
+            let entries = diag.body["entries"].as_array().unwrap();
+            assert_eq!(entries.len(), 1, "{what}: {}", diag.text);
+            for (key, n) in [
+                ("input_tokens", input),
+                ("output_tokens", output),
+                ("cache_read_tokens", read),
+                ("cache_write_tokens", written),
+            ] {
+                assert_eq!(entries[0][key], n, "{what}: {key}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_harness_reply_is_counted_as_the_harness_reports() {
+    let reported = json!({"inputTokens": 11, "outputTokens": 22, "cachedReadTokens": 3300,
+        "cachedWriteTokens": 440, "totalTokens": 3773});
+    assert_counted("cc-1", OPUS, reported, [11, 22, 0, 3300, 440]).await;
+}
+
+#[tokio::test]
+async fn codex_thought_tokens_are_reasoning_inside_the_output() {
+    let reported = json!({"inputTokens": 11, "outputTokens": 220, "cachedReadTokens": 3300,
+        "cachedWriteTokens": 0, "thoughtTokens": 150, "totalTokens": 3531});
+    assert_counted("cx-1", GPT, reported, [11, 220, 150, 3300, 0]).await;
+}
+
+/// Nothing is made up, and nothing a harness reports breaks a reply.
+#[tokio::test]
+async fn missing_or_unreadable_counts_are_zero_and_leave_the_reply_alone() {
+    let h = usage_harness(&["cc-1"]).await;
+    let content = |r: &Resp| r.body["choices"][0]["message"]["content"].clone();
+    let plain = ask(&h, CHAT, OPUS, false).await;
+    assert_eq!(plain.status, StatusCode::OK, "{}", plain.text);
+    let mut before = ledger(&h);
+    assert_eq!(counts(&before[0]), [0; 5], "no usage reported");
+    for (reported, want) in [
+        ("null", [0; 5]),
+        ("{}", [0; 5]),
+        ("[1, 2]", [0; 5]),
+        ("\"many\"", [0; 5]),
+        (
+            r#"{"inputTokens": 0, "outputTokens": 0, "cachedReadTokens": 0,
+                "cachedWriteTokens": 0, "thoughtTokens": 0}"#,
+            [0; 5],
+        ),
+        (
+            r#"{"inputTokens": -5, "outputTokens": "9", "cachedReadTokens": 1e300,
+                "cachedWriteTokens": 18446744073709551615, "thoughtTokens": null}"#,
+            [0; 5],
+        ),
+        (
+            r#"{"inputTokens": 9223372036854775807, "outputTokens": 7,
+                "cachedReadTokens": 99999999999999999999, "cachedWriteTokens": {}}"#,
+            [0, 7, 0, 0, 0],
+        ),
+    ] {
+        write(&h, "cc-1", "mock-usage", reported);
+        for stream in [false, true] {
+            let r = ask(&h, CHAT, OPUS, stream).await;
+            assert_eq!(r.status, StatusCode::OK, "{reported}: {}", r.text);
+            if stream {
+                assert!(r.text.contains("echo: "), "{reported}: {}", r.text);
+                assert!(r.text.ends_with("data: [DONE]\n\n"), "{reported}");
+            } else {
+                assert_eq!(content(&r), content(&plain), "{reported}");
+            }
+            assert_eq!(usage(&r)["prompt_tokens"], want[0], "{reported}");
+            assert_eq!(usage(&r)["completion_tokens"], want[1], "{reported}");
+        }
+        // Two more requests, in the one row of this hour (or the next).
+        let after = ledger(&h);
+        let sum = |rows: &[UsageRollup]| {
+            rows.iter().fold([0; 6], |mut s, r| {
+                s[0] += r.requests;
+                for (s, n) in s[1..].iter_mut().zip(counts(r)) {
+                    *s += n;
+                }
+                s
+            })
+        };
+        let (was, is) = (sum(&before), sum(&after));
+        let grew: Vec<u64> = is.iter().zip(was).map(|(is, was)| is - was).collect();
+        let twice: Vec<u64> = [1].into_iter().chain(want).map(|n| 2 * n).collect();
+        assert_eq!(grew, twice, "{reported}");
+        before = after;
+    }
+}
+
+/// A turn without output is an empty completion, whatever tokens it used:
+/// the caller gets the same error, and no ledger row is written.
+#[tokio::test]
+async fn usage_without_output_is_still_an_empty_completion() {
+    let h = usage_harness(&["cc-1"]).await;
+    write(&h, "cc-1", "mock-mode", "silent");
+    let without = ask(&h, CHAT, OPUS, false).await;
+    assert_eq!(without.status, StatusCode::BAD_GATEWAY, "{}", without.text);
+    let reported = json!({"inputTokens": 11, "outputTokens": 22}).to_string();
+    write(&h, "cc-1", "mock-usage", &reported);
+    let with = ask(&h, CHAT, OPUS, false).await;
+    assert_eq!(with.status, StatusCode::BAD_GATEWAY, "{}", with.text);
+    assert_eq!(with.headers["x-should-retry"], "false");
+    assert!(ledger(&h).is_empty(), "{:?}", ledger(&h));
+    let now = h.services.pool.now();
+    assert!(h.services.pool.locks().get("acct:cc-1", now).is_none());
+
+    // The one exception every target has: a reply cut at its token limit
+    // after spending output tokens is a truncation the caller must see.
+    write(&h, "cc-1", "mock-stop-reason", "max_tokens");
+    let cut = ask(&h, CHAT, OPUS, false).await;
+    assert_eq!(cut.status, StatusCode::OK, "{}", cut.text);
+    assert_eq!(cut.body["choices"][0]["finish_reason"], "length");
+    assert_eq!(counts(&ledger(&h)[0]), [11, 22, 0, 0, 0]);
+}
+
+/// An attempt that failed over counts no request and no tokens, even when
+/// its harness reported some with the turn that failed.
+#[tokio::test]
+async fn an_attempt_that_failed_over_counts_nothing() {
+    // A limit before any output, and one after some of a reply that was
+    // still being collected.
+    for mode in ["quota_error_update", "quota_after_output"] {
+        let h = usage_harness(&["cc-1", "cc-2"]).await;
+        write(&h, "cc-1", "mock-mode", mode);
+        write(&h, "cc-1", "mock-usage", r#"{"outputTokens": 9000}"#);
+        write(&h, "cc-2", "mock-usage", r#"{"outputTokens": 22}"#);
+        let r = ask(&h, CHAT, OPUS, false).await;
+        assert_eq!(r.status, StatusCode::OK, "{mode}: {}", r.text);
+        assert_eq!((prompts(&h, "cc-1"), prompts(&h, "cc-2")), (1, 1), "{mode}");
+        assert_eq!(usage(&r)["completion_tokens"], 22, "{mode}");
+        let rows = ledger(&h);
+        assert_eq!(rows.len(), 1, "{mode}: {rows:?}");
+        assert_eq!(rows[0].target, "acct:cc-2", "{mode}");
+        assert_eq!(rows[0].requests, 1, "{mode}");
+        assert_eq!(counts(&rows[0]), [0, 22, 0, 0, 0], "{mode}");
+    }
+}

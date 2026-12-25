@@ -46,6 +46,46 @@ pub mod codes {
     pub const VALIDATION_REQUIRED: i64 = -32005;
 }
 
+/// The tokens one turn used, as the harness counted them: the `usage` of a
+/// `session/prompt` result. `input_tokens` leaves the cache out, and
+/// `output_tokens` holds every generated token, `thought_tokens` included.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnUsage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub thought_tokens: u64,
+}
+
+impl TurnUsage {
+    /// Most tokens one count may report, far above any real turn. A larger
+    /// one is a mistake, and could overflow the sums made of it.
+    const MAX_COUNT: u64 = 1_000_000_000;
+
+    /// The usage in a `session/prompt` result; `None` when it reports none,
+    /// or only zeros. A count that is missing or cannot be read is 0, never
+    /// a guess.
+    pub fn of_result(result: &Value) -> Option<Self> {
+        let usage = result.get("usage")?;
+        let count = |key: &str| {
+            usage
+                .get(key)
+                .and_then(Value::as_u64)
+                .filter(|n| *n <= Self::MAX_COUNT)
+                .unwrap_or(0)
+        };
+        let read = Self {
+            input_tokens: count("inputTokens"),
+            output_tokens: count("outputTokens"),
+            cache_read_tokens: count("cachedReadTokens"),
+            cache_write_tokens: count("cachedWriteTokens"),
+            thought_tokens: count("thoughtTokens"),
+        };
+        (read != Self::default()).then_some(read)
+    }
+}
+
 /// JSON-RPC id: number or string.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -640,6 +680,47 @@ pub fn content_text(blocks: &[Value]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn turn_usage_is_read_field_by_field() {
+        let read = |usage: Value| TurnUsage::of_result(&json!({"usage": usage}));
+        assert_eq!(
+            read(
+                json!({"inputTokens": 1, "outputTokens": 2, "cachedReadTokens": 3,
+                "cachedWriteTokens": 4, "thoughtTokens": 5, "totalTokens": 99})
+            ),
+            Some(TurnUsage {
+                input_tokens: 1,
+                output_tokens: 2,
+                cache_read_tokens: 3,
+                cache_write_tokens: 4,
+                thought_tokens: 5,
+            })
+        );
+        // What cannot be read is 0 and leaves the rest alone.
+        for bad in [
+            json!(null),
+            json!(-1),
+            json!("7"),
+            json!(1.5),
+            json!([7]),
+            json!(TurnUsage::MAX_COUNT + 1),
+            json!(u64::MAX),
+        ] {
+            let used = read(json!({"inputTokens": bad, "outputTokens": TurnUsage::MAX_COUNT}));
+            let want = TurnUsage {
+                output_tokens: TurnUsage::MAX_COUNT,
+                ..Default::default()
+            };
+            assert_eq!(used, Some(want), "{bad}");
+        }
+        for none in [json!(null), json!({}), json!([1]), json!("x"), json!(3)] {
+            assert_eq!(read(none.clone()), None, "{none}");
+        }
+        assert_eq!(read(json!({"inputTokens": 0, "outputTokens": 0})), None);
+        assert_eq!(TurnUsage::of_result(&json!({})), None);
+        assert_eq!(TurnUsage::of_result(&Value::Null), None);
+    }
 
     #[test]
     fn roundtrip_all_kinds() {

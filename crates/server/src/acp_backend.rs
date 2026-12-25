@@ -13,11 +13,11 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
-use pill_router_acp::{ACCOUNT_GONE, AcpError, AcpRouter, PromptEvent};
+use pill_router_acp::{ACCOUNT_GONE, AcpError, AcpRouter, PromptEvent, TurnUsage};
 use pill_router_core::AccountConfig;
 use pill_router_core::modality::PromptCaps;
 use pill_router_core::routing::{HarnessRejection, LockKind};
-use pill_router_proxy::canonical::{Role, harness_model_unknown};
+use pill_router_proxy::canonical::{Role, Usage, harness_model_unknown};
 use pill_router_proxy::dialect::media_wire::acp_block;
 use pill_router_proxy::dialect::{self, BuildError};
 use pill_router_proxy::{
@@ -363,9 +363,18 @@ where
         .flat_map(move |ev| {
             let out: Vec<Result<StreamEvent, ExecError>> = match ev {
                 PromptEvent::Update(u) => mapper.map(&u).into_iter().map(Ok).collect(),
-                PromptEvent::Done { stop_reason: r, .. } => vec![Ok(StreamEvent::Stop {
-                    reason: stop_reason(&r),
-                })],
+                PromptEvent::Done {
+                    stop_reason: r,
+                    usage: used,
+                    ..
+                } => used
+                    .map(|u| StreamEvent::Usage { usage: usage(u) })
+                    .into_iter()
+                    .chain([StreamEvent::Stop {
+                        reason: stop_reason(&r),
+                    }])
+                    .map(Ok)
+                    .collect(),
                 PromptEvent::Error {
                     lock_kind: Some(kind),
                     resets_at,
@@ -424,6 +433,20 @@ fn limit_error(kind: LockKind, resets_at: Option<DateTime<Utc>>) -> ExecError {
         LockKind::Transient => ExecError::RateLimited {
             retry_at: resets_at,
         },
+    }
+}
+
+/// A harness's own count of its turn as the proxy's usage. Harnesses do not
+/// say how long a cache write is kept, so the TTL split stays unknown.
+fn usage(u: TurnUsage) -> Usage {
+    Usage {
+        input_tokens: u.input_tokens,
+        output_tokens: u.output_tokens,
+        reasoning_tokens: u.thought_tokens,
+        cache_read_tokens: u.cache_read_tokens,
+        cache_write_tokens: u.cache_write_tokens,
+        cache_write_5m_tokens: None,
+        cache_write_1h_tokens: None,
     }
 }
 
@@ -1131,6 +1154,7 @@ mod tests {
             PromptEvent::Done {
                 stop_reason: "end_turn".into(),
                 account_id: "a".into(),
+                usage: None,
             },
         ]
     }
@@ -1197,6 +1221,45 @@ mod tests {
                     text: "drawing".into()
                 },
                 img("image/png", "AAAA"),
+                StreamEvent::Stop {
+                    reason: "end_turn".into()
+                },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn reported_usage_comes_once_just_before_the_stop() {
+        let done = PromptEvent::Done {
+            stop_reason: "end_turn".into(),
+            account_id: "a".into(),
+            usage: Some(TurnUsage {
+                input_tokens: 1,
+                output_tokens: 2,
+                cache_read_tokens: 3,
+                cache_write_tokens: 4,
+                thought_tokens: 5,
+            }),
+        };
+        let evs: Vec<StreamEvent> =
+            map_prompt_events(futures::stream::iter([done]), UpdateMapper::chat())
+                .map(|r| r.expect("no stream error"))
+                .collect()
+                .await;
+        assert_eq!(
+            evs,
+            vec![
+                StreamEvent::Usage {
+                    usage: Usage {
+                        input_tokens: 1,
+                        output_tokens: 2,
+                        reasoning_tokens: 5,
+                        cache_read_tokens: 3,
+                        cache_write_tokens: 4,
+                        cache_write_5m_tokens: None,
+                        cache_write_1h_tokens: None,
+                    }
+                },
                 StreamEvent::Stop {
                     reason: "end_turn".into()
                 },

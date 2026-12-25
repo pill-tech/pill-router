@@ -28,6 +28,7 @@
 //! - `permission`: asks the client `session/request_permission` and echoes the outcome.
 //! - `hang`: answers `session/prompt` only when the turn is cancelled
 //!   (`session/cancel`), with `stopReason: cancelled` (timeout tests).
+//! - `silent`: ends the turn without any output.
 //! - `quota_error_update`: reports a limit as a `sessionUpdate: "error"` frame
 //!   before any output, then ends the turn.
 //! - `antigravity_quota_banner`: reports the limit the way Antigravity's ACP
@@ -70,6 +71,10 @@
 //! The banners reset "in 3 days, 59 minutes" unless `$HOME/mock-banner-reset`
 //! names another duration (e.g. `45 minutes`). Usage-limit errors carry
 //! `resetsAt` 2030-01-01 unless `$HOME/mock-quota-resets-at` names another.
+//!
+//! `$HOME/mock-usage` (any JSON) is the `usage` of the result of every turn
+//! that ends by itself (none without it), and `$HOME/mock-stop-reason` its
+//! `stopReason` in place of `end_turn`.
 //!
 //! The outcome of every permission request is also appended to
 //! `$HOME/mock-permission-outcomes` (`turn-cancelled` when `session/cancel`
@@ -200,6 +205,20 @@ fn mode() -> String {
     std::fs::read_to_string(home().join("mock-mode"))
         .map(|s| s.trim().to_string())
         .unwrap_or_else(|_| "ok".into())
+}
+
+/// Ends the turn, with `mock-usage` as the result's `usage` when it exists.
+fn end_turn(out: &mut impl Write, id: &Value) {
+    let mut result = json!({"stopReason": "end_turn"});
+    let reason = std::fs::read_to_string(home().join("mock-stop-reason"));
+    if let Ok(reason) = reason {
+        result["stopReason"] = json!(reason.trim());
+    }
+    let usage = std::fs::read_to_string(home().join("mock-usage"));
+    if let Some(usage) = usage.ok().and_then(|t| serde_json::from_str(&t).ok()) {
+        result["usage"] = usage;
+    }
+    send(out, json!({"jsonrpc": "2.0", "id": id, "result": result}));
 }
 
 /// Antigravity's account-verification banner (with a fake sign-in token).
@@ -823,6 +842,7 @@ fn main() {
                     "hang" => {
                         hung.insert(sid.clone(), id.clone());
                     }
+                    "silent" => end_turn(&mut out, &id),
                     "quota_error_update" => {
                         send(
                             &mut out,
@@ -831,47 +851,29 @@ fn main() {
                                 "update": {"sessionUpdate": "error", "message": "Usage limit reached for this account"}
                             }}),
                         );
-                        send(
-                            &mut out,
-                            json!({"jsonrpc": "2.0", "id": id, "result": {"stopReason": "end_turn"}}),
-                        );
+                        end_turn(&mut out, &id);
                     }
                     "antigravity_quota_banner" => {
                         chunk(&mut out, &sid, &banner());
-                        send(
-                            &mut out,
-                            json!({"jsonrpc": "2.0", "id": id, "result": {"stopReason": "end_turn"}}),
-                        );
+                        end_turn(&mut out, &id);
                     }
                     "antigravity_validation_banner" => {
                         chunk(&mut out, &sid, VALIDATION_BANNER);
-                        send(
-                            &mut out,
-                            json!({"jsonrpc": "2.0", "id": id, "result": {"stopReason": "end_turn"}}),
-                        );
+                        end_turn(&mut out, &id);
                     }
                     "antigravity_tos_ban_banner" => {
                         chunk(&mut out, &sid, TOS_BAN_BANNER);
-                        send(
-                            &mut out,
-                            json!({"jsonrpc": "2.0", "id": id, "result": {"stopReason": "end_turn"}}),
-                        );
+                        end_turn(&mut out, &id);
                     }
                     "antigravity_validation_banner_after_output" => {
                         chunk(&mut out, &sid, "partial answer");
                         chunk(&mut out, &sid, VALIDATION_BANNER);
-                        send(
-                            &mut out,
-                            json!({"jsonrpc": "2.0", "id": id, "result": {"stopReason": "end_turn"}}),
-                        );
+                        end_turn(&mut out, &id);
                     }
                     "antigravity_quota_banner_after_output" => {
                         chunk(&mut out, &sid, "partial answer");
                         chunk(&mut out, &sid, &banner());
-                        send(
-                            &mut out,
-                            json!({"jsonrpc": "2.0", "id": id, "result": {"stopReason": "end_turn"}}),
-                        );
+                        end_turn(&mut out, &id);
                     }
                     "antigravity_quota_banner_split" => {
                         chunk(&mut out, &sid, "Usage Limit Reached");
@@ -880,26 +882,17 @@ fn main() {
                             &sid,
                             "\n\nYou have reached your current quota for this period. Your limit will reset in 3 days, 59 minutes.",
                         );
-                        send(
-                            &mut out,
-                            json!({"jsonrpc": "2.0", "id": id, "result": {"stopReason": "end_turn"}}),
-                        );
+                        end_turn(&mut out, &id);
                     }
                     "tool_image" => {
                         tool_image(&mut out, &sid);
-                        send(
-                            &mut out,
-                            json!({"jsonrpc": "2.0", "id": id, "result": {"stopReason": "end_turn"}}),
-                        );
+                        end_turn(&mut out, &id);
                     }
                     "burst" => {
                         for i in 0..home_number("mock-burst-count", 100) {
                             chunk(&mut out, &sid, &format!("b{i}"));
                         }
-                        send(
-                            &mut out,
-                            json!({"jsonrpc": "2.0", "id": id, "result": {"stopReason": "end_turn"}}),
-                        );
+                        end_turn(&mut out, &id);
                     }
                     "flood" => {
                         let ask = home_text("mock-flood-ask").unwrap_or_default();
@@ -929,10 +922,7 @@ fn main() {
                             let outcome = await_permission(&mut lines, request);
                             chunk(&mut out, &sid, &format!("permission: {outcome}"));
                         }
-                        send(
-                            &mut out,
-                            json!({"jsonrpc": "2.0", "id": id, "result": {"stopReason": "end_turn"}}),
-                        );
+                        end_turn(&mut out, &id);
                     }
                     "quota" => quota_error(&mut out, &id),
                     "notice_then_quota" => {
@@ -957,10 +947,7 @@ fn main() {
                             &sid,
                             "You've hit your usage limit. Resets at 5pm.",
                         );
-                        send(
-                            &mut out,
-                            json!({"jsonrpc": "2.0", "id": id, "result": {"stopReason": "end_turn"}}),
-                        );
+                        end_turn(&mut out, &id);
                     }
                     "quota_after_output" => {
                         chunk(&mut out, &sid, "partial");
@@ -976,10 +963,7 @@ fn main() {
                         } else {
                             chunk(&mut out, &sid, &format!("permission: {outcome}"));
                         }
-                        send(
-                            &mut out,
-                            json!({"jsonrpc": "2.0", "id": id, "result": {"stopReason": "end_turn"}}),
-                        );
+                        end_turn(&mut out, &id);
                     }
                     m => {
                         let slow = (m == "slow").then(|| {
@@ -1013,10 +997,7 @@ fn main() {
                         if m == "fast_mode_off_after_output" {
                             fast_mode_off(&mut out, &sid, client_notices);
                         }
-                        send(
-                            &mut out,
-                            json!({"jsonrpc": "2.0", "id": id, "result": {"stopReason": "end_turn"}}),
-                        );
+                        end_turn(&mut out, &id);
                     }
                 }
             }

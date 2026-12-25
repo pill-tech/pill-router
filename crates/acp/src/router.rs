@@ -66,7 +66,7 @@ use crate::outbound::{
     self, ClientQueue, ClientSink, Limits, Outgoing, Refused, Room, Tag, Transport,
 };
 use crate::protocol::{
-    HARNESS_VALIDATION_SUMMARY, Message, PROTOCOL_VERSION, RequestId, RpcError, codes,
+    HARNESS_VALIDATION_SUMMARY, Message, PROTOCOL_VERSION, RequestId, RpcError, TurnUsage, codes,
     harness_quota_banner, harness_validation_banner, is_harness_quota_banner, is_visible_update,
     methods, parse_harness_quota_reset, quota_signal_masking,
 };
@@ -472,6 +472,9 @@ pub enum PromptEvent {
     Done {
         stop_reason: String,
         account_id: String,
+        /// The tokens the harness says the turn used (`None`: it did not say).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        usage: Option<TurnUsage>,
     },
     Error {
         quota: bool,
@@ -3656,7 +3659,9 @@ impl AcpRouter {
         b.teardown_keeping_permit().await
     }
 
-    /// Record one ACP prompt in the usage ledger (token counts estimated from text).
+    /// Record one native ACP prompt in the usage ledger (token counts estimated
+    /// from text). Never a headless one: the proxy records those, with the
+    /// counts of [`PromptEvent::Done`].
     fn record_prompt_usage(&self, model: &str, account_id: &str, input: &str, output: &str) {
         let est = |s: &str| (s.chars().count() as u64).div_ceil(4);
         let (input_tokens, output_tokens) = (est(input), est(output));
@@ -4133,6 +4138,7 @@ impl TurnResult {
                     .unwrap_or("end_turn")
                     .to_string(),
                 account_id,
+                usage: TurnUsage::of_result(&v),
             },
             TurnResult::Ended(Ok(_)) | TurnResult::Cut | TurnResult::Unread => {
                 PromptEvent::CallerStalled
@@ -5225,7 +5231,8 @@ mod tests {
             end(ok(), false),
             PromptEvent::Done {
                 stop_reason: "end_turn".into(),
-                account_id: "a1".into()
+                account_id: "a1".into(),
+                usage: None,
             }
         );
         assert_eq!(end(ok(), true), PromptEvent::CallerStalled);
