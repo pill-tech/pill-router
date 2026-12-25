@@ -284,6 +284,9 @@ impl Site {
     }
 
     async fn with_bind(bind: &str) -> Site {
+        // Built on demand: before any test's clock starts, as every other
+        // test waits here too, and not beside one that already runs.
+        common::mock_bin();
         let (upstream, held, gate) = streaming_upstream().await;
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().join("data");
@@ -549,6 +552,14 @@ impl Drop for Site {
         if let Some(c) = self.first.as_mut() {
             let _ = c.kill();
             let _ = c.wait();
+        }
+        // The new process of a swap not finished is in no PID file yet. Read
+        // after the old one is gone, which starts no other then. Its number
+        // comes from the log, so it may be another process's by now.
+        for pid in self.new_pids() {
+            if self.runs(pid) {
+                kill(pid, "-KILL");
+            }
         }
     }
 }
@@ -1756,6 +1767,15 @@ impl Site {
         }
     }
 
+    /// When the router wrote the first log line with `what`.
+    fn logged_at(&self, what: &str) -> chrono::DateTime<chrono::Utc> {
+        let log = self.plain_log();
+        let line = log.lines().find(|l| l.contains(what));
+        let line = line.unwrap_or_else(|| panic!("no {what}\n{log}"));
+        let at = line.split_whitespace().next().unwrap();
+        at.parse().unwrap_or_else(|e| panic!("{e}: {line}"))
+    }
+
     /// The log lines naming a request still running at the end of a drain.
     fn named(&self) -> Vec<String> {
         let log = self.plain_log();
@@ -1903,10 +1923,27 @@ async fn requests_running_as_the_new_process_dies_are_named_and_recorded() {
     let _ = again.wait();
 }
 
+/// How many swaps a test may take whose point a stalled machine can miss.
+const TRIES: usize = 4;
+
 /// One request ends inside the drain, one after its deadline while the cut
 /// answers go out: both are answered in full, and neither gets a row.
+///
+/// The router gives the late one a second. A machine that stalls meanwhile
+/// takes it away, and that swap shows nothing: the next one may.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_request_that_ends_before_the_exit_gets_no_row() {
+    for n in 1..=TRIES {
+        if a_late_request_is_answered().await {
+            return;
+        }
+        eprintln!("swap {n}: no answer to the late request in its second");
+    }
+    panic!("no late request was answered in {TRIES} swaps");
+}
+
+/// `false` when the late request had the whole second it is due and missed it.
+async fn a_late_request_is_answered() -> bool {
     let mut site = Site::drains(5, 30).await;
     let (old, addr) = site.start().await;
     let early = call(addr, "gpt-gate-early", "app/1");
@@ -1922,14 +1959,31 @@ async fn a_request_that_ends_before_the_exit_gets_no_row() {
     assert!(body.contains("let through"), "{body}");
     site.wait_logged("drain timeout reached").await;
     site.gate.add_permits(1);
-    let (status, body) = late.await.unwrap().expect("a whole answer");
-    assert_eq!(status, 200, "{body}");
-    assert!(body.contains("let through"), "{body}");
+    let late = late.await.unwrap();
     assert!(
         site.wait_gone(old, Duration::from_secs(20)).await,
         "old process still running\n{}",
         site.log_text()
     );
+    // Its second was over first: it was cut, or answered on the way out, when
+    // the row was already made.
+    let over = if site.plain_log().contains("the requests the exit cuts") {
+        Some("the requests the exit cuts")
+    } else {
+        late.is_none().then_some("upgrade: old drained")
+    };
+    if let Some(over) = over {
+        let given = site.logged_at(over) - site.logged_at("drain timeout reached");
+        assert!(
+            given >= chrono::Duration::seconds(1),
+            "given up on after only {given}\n{}",
+            site.log_text()
+        );
+        return false;
+    }
+    let (status, body) = late.expect("a whole answer");
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("let through"), "{body}");
     // Only the late one was still running at the deadline.
     let named = site.named();
     assert_eq!(named.len(), 1, "{named:?}");
@@ -1937,13 +1991,34 @@ async fn a_request_that_ends_before_the_exit_gets_no_row() {
     let addr = site.wait_serving(|p| p == new).await;
     let rows = site.cut_rows(addr).await;
     assert!(rows.is_empty(), "{rows:?}");
+    true
 }
 
 /// Another writer holds the database as the old process exits: the row is
 /// given up and the process is gone in time, not after the 5 s a write
 /// usually waits.
+///
+/// A stalled machine only ever makes an exit look longer, so one in time is
+/// enough: an exit that waits for the database takes its 5 s in every swap.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_locked_database_never_holds_up_the_exit() {
+    // 1 s for the cut answers, 1 s for the rows, and some room.
+    const LIMIT: Duration = Duration::from_secs(4);
+    let mut slow = Vec::new();
+    while slow.len() < TRIES {
+        let (took, log) = an_exit_with_the_database_locked().await;
+        if took < LIMIT {
+            return;
+        }
+        eprintln!("an exit that took {took:?}:\n{log}");
+        slow.push(took);
+    }
+    panic!("no exit within {LIMIT:?}: {slow:?}");
+}
+
+/// How long the old process took from its drain's deadline to its end, and
+/// the log.
+async fn an_exit_with_the_database_locked() -> (Duration, String) {
     let mut site = Site::drains(3, 30).await;
     let (old, addr) = site.start().await;
     call(addr, "gpt-hang-json", "json-app/2.0");
@@ -1963,12 +2038,6 @@ async fn a_locked_database_never_holds_up_the_exit() {
     );
     let took = began.elapsed();
     db.execute_batch("ROLLBACK").unwrap();
-    // 1 s for the cut answers, 1 s for the rows, and some room.
-    assert!(
-        took < Duration::from_secs(4),
-        "{took:?}\n{}",
-        site.log_text()
-    );
     let status = site.first.as_mut().unwrap().wait().unwrap();
     assert!(status.success(), "old exited {status}");
     let log = site.plain_log();
@@ -1980,6 +2049,7 @@ async fn a_locked_database_never_holds_up_the_exit() {
     assert_eq!(site.named().len(), 1, "{log}");
     let addr = site.wait_serving(|p| p == new).await;
     assert!(site.cut_rows(addr).await.is_empty());
+    (took, log)
 }
 
 /// A stop's whole budget past its drain (`TERM_FLUSH_SLACK`), and room for a
@@ -2682,14 +2752,51 @@ impl Site {
 
     /// The process an upgrade under way started.
     fn new_pid(&self) -> u32 {
+        *self.new_pids().last().expect("an upgrade")
+    }
+
+    /// The processes the upgrades so far started, oldest first.
+    fn new_pids(&self) -> Vec<u32> {
         let log = self.plain_log();
-        let (_, rest) = log.split_once("new_pid=").expect("an upgrade");
-        let digits = rest.split(|c: char| !c.is_ascii_digit()).next();
-        digits.unwrap().parse().unwrap()
+        log.lines()
+            .filter(|l| l.contains("upgrade: started the new process"))
+            .filter_map(|l| l.split_once("new_pid="))
+            .filter_map(|(_, rest)| rest.split(|c: char| !c.is_ascii_digit()).next())
+            .map(|digits| digits.parse().unwrap())
+            .collect()
+    }
+
+    /// Whether `pid` is a process on this site's config file.
+    fn runs(&self, pid: u32) -> bool {
+        Command::new("ps")
+            .args(["-ww", "-o", "args=", "-p", &pid.to_string()])
+            .output()
+            .is_ok_and(|o| {
+                String::from_utf8_lossy(&o.stdout).contains(&*self.config.to_string_lossy())
+            })
     }
 
     fn reloads(&self) -> usize {
         self.plain_log().matches("config reloaded").count()
+    }
+}
+
+/// A test that fails in the middle of a swap leaves neither process behind.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_site_dropped_mid_swap_leaves_no_process() {
+    let mut site = Site::gated().await;
+    let (old, _) = site.start().await;
+    tokio::select! {
+        out = site.upgrade(&[]) => panic!("it did not wait: {}", text(&out)),
+        _ = site.wait_logged("upgrade: released") => {}
+    }
+    let new = site.new_pid();
+    assert!(alive(old) && alive(new));
+    drop(site);
+    let until = Instant::now() + Duration::from_secs(20);
+    while alive(old) || alive(new) {
+        assert!(Instant::now() < until, "a process is left behind");
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
 
