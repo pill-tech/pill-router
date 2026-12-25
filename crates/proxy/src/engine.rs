@@ -236,7 +236,7 @@ impl Endpoint {
 pub struct RequestCtx {
     pub endpoint: Endpoint,
     pub body: Value,
-    /// Raw size of the client body (for spend-cap estimates).
+    /// Size of the client body for cost estimates (see [`priced_body_len`]).
     pub body_len: usize,
     pub model: String,
     pub caller: Option<CallerIdentity>,
@@ -345,6 +345,24 @@ pub(crate) fn router_503(
     let mut resp = error_response(client, StatusCode::SERVICE_UNAVAILABLE, kind, message);
     tag_router_503(&mut resp, why);
     resp
+}
+
+/// The API key's monthly cap has no room beside its requests in flight.
+pub(crate) fn caller_cap_response(client: ApiDialect, search: bool) -> Response {
+    if search {
+        return router_503(
+            client,
+            "overloaded_error",
+            Router503::NoCapacity,
+            "web search is unavailable: this API key reached its monthly USD cap; retry later",
+        );
+    }
+    error_response(
+        client,
+        StatusCode::TOO_MANY_REQUESTS,
+        "budget_exceeded",
+        "API key monthly USD cap reached, counting its requests in flight",
+    )
 }
 
 /// USD cost of one request's `usage` at `pricing`. Unpriced cache tokens fall
@@ -1756,6 +1774,10 @@ struct Tracker {
     ns: SignatureNamespace,
     usage: Usage,
     images: u64,
+    /// Output bytes streamed since the last usage report.
+    unreported_bytes: u64,
+    /// Input tokens to assume when none are reported.
+    input_estimate: u64,
     capture: SignatureCapture,
     /// The message id the client received (`msg_...`, `chatcmpl-...`,
     /// `resp_...`), for joining the cache diagnostic log line with client
@@ -1792,8 +1814,21 @@ impl Tracker {
             StreamEvent::MessageStart { id: Some(id), .. } if !self.translated => {
                 self.note_client_message_id(Some(id));
             }
-            StreamEvent::Usage { usage } => self.usage.merge(usage),
+            StreamEvent::Usage { usage } => {
+                if usage.output_tokens > 0 {
+                    self.unreported_bytes = 0;
+                }
+                self.usage.merge(usage);
+            }
             StreamEvent::ImageOutput { .. } => self.images += 1,
+            StreamEvent::TextDelta { text }
+            | StreamEvent::ThinkingDelta { text }
+            | StreamEvent::RefusalDelta { text } => self.unreported_bytes += text.len() as u64,
+            StreamEvent::ToolCallDelta { arguments, .. } => {
+                self.unreported_bytes += arguments.len() as u64;
+            }
+            // Output without a neutral form: about one token.
+            StreamEvent::Progress => self.unreported_bytes += BYTES_PER_TOKEN,
             _ => {}
         }
         self.capture.observe(ev, self.ns, &self.state.signatures);
@@ -1886,6 +1921,16 @@ impl Drop for Tracker {
         self.report_cache_diag();
         if self.failed_over && self.usage == Usage::default() && self.images == 0 {
             return;
+        }
+        // Billed though never reported, as when the client left early.
+        if self.unreported_bytes > 0 && !self.failed_over && self.paid_pricing.is_some() {
+            let u = &mut self.usage;
+            u.output_tokens = u
+                .output_tokens
+                .saturating_add(self.unreported_bytes.div_ceil(BYTES_PER_TOKEN));
+            if (u.input_tokens, u.cache_read_tokens, u.cache_write_tokens) == (0, 0, 0) {
+                u.input_tokens = self.input_estimate;
+            }
         }
         let actual = self
             .paid_pricing
@@ -2932,6 +2977,30 @@ fn is_usage_only_chunk(frame: &crate::sse::SseFrame) -> bool {
         && v.get("usage").is_some_and(|u| !u.is_null())
 }
 
+/// Rough size of one token, for cost estimates.
+const BYTES_PER_TOKEN: u64 = 4;
+
+/// Size of a client body for cost estimates: an inline base64 file counts as
+/// about one image (1,500 tokens), not by its length.
+pub fn priced_body_len(body: &Value, raw_len: usize) -> usize {
+    const FILE_BYTES: usize = 6_000;
+    fn excess(v: &Value) -> usize {
+        match v {
+            Value::String(s) if s.len() > FILE_BYTES => {
+                let data = s.split_once(";base64,").map_or(s.as_str(), |(_, d)| d);
+                let is_file = data
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"+/=-_".contains(&b));
+                if is_file { s.len() - FILE_BYTES } else { 0 }
+            }
+            Value::Array(a) => a.iter().map(excess).sum(),
+            Value::Object(o) => o.values().map(excess).sum(),
+            _ => 0,
+        }
+    }
+    raw_len.saturating_sub(excess(body))
+}
+
 /// Rough upper-bound cost of a request (for spend-cap reservations): input at
 /// ~4 bytes per token plus the requested (or a default) output budget.
 pub fn estimate_cost_usd(pricing: &Pricing, body: &Value, body_len: usize) -> f64 {
@@ -2948,7 +3017,7 @@ pub fn estimate_cost_usd(pricing: &Pricing, body: &Value, body_len: usize) -> f6
         })
         .unwrap_or(4096)
         .min(256_000) as f64;
-    let input = body_len as f64 / 4.0;
+    let input = body_len as f64 / BYTES_PER_TOKEN as f64;
     (input * pricing.input_per_mtok + max_out * pricing.output_per_mtok) / 1_000_000.0
 }
 
@@ -4705,6 +4774,8 @@ impl<'a> Engine<'a> {
             ns: self.ctx.ns(),
             usage: Usage::default(),
             images: 0,
+            unreported_bytes: 0,
+            input_estimate: self.ctx.body_len as u64 / BYTES_PER_TOKEN,
             capture: SignatureCapture::new(producer),
             message_id: None,
             translated: matches!(mode, Mode::Translate),
@@ -8196,7 +8267,7 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
                         retry.note(RetryAt::At(l.until));
                         continue;
                     }
-                    let admission = match state.pool.admit(p, upstream_model, estimate) {
+                    let mut admission = match state.pool.admit(p, upstream_model, estimate) {
                         Ok(a) => a,
                         Err(reason) => {
                             let at = admit_retry_at(state, p, upstream_model, &reason);
@@ -8224,6 +8295,11 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
                             continue;
                         }
                     };
+                    if let Some(k) = ctx.caller.as_ref().and_then(|c| c.api_key_id.as_deref())
+                        && !state.pool.reserve_caller(&mut admission, k)
+                    {
+                        return caller_cap_response(client, search);
+                    }
                     // No new attempt in an exiting process.
                     if engine.shut_down() {
                         return shutdown_cut_response(client);
@@ -10511,6 +10587,27 @@ mod tests {
         let e = estimate_cost_usd(&p, &json!({"max_tokens": 1000}), 4000);
         assert!((e - (1000.0 * 1.0 + 1000.0 * 10.0) / 1e6).abs() < 1e-12);
         assert_eq!(estimate_cost_usd(&Pricing::default(), &json!({}), 10), 0.0);
+    }
+
+    #[test]
+    fn an_inline_file_is_priced_as_one_image() {
+        let size = |content: Value| {
+            let body = json!({"messages": [{"role": "user", "content": content}]});
+            let raw = body.to_string().len();
+            (priced_body_len(&body, raw), raw)
+        };
+        let file = "iVBORw0KGgo+/".repeat(100_000);
+        for content in [
+            json!([{"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{file}")}}]),
+            json!([{"type": "image", "source": {"type": "base64", "data": file}}]),
+        ] {
+            let (priced, _) = size(content);
+            assert!((6_000..6_200).contains(&priced), "{priced}");
+        }
+        for text in ["word ".repeat(10_000), "short".to_string()] {
+            let (priced, raw) = size(json!(text));
+            assert_eq!(priced, raw);
+        }
     }
 
     #[tokio::test]

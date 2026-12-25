@@ -1390,7 +1390,7 @@ pub async fn handle_images(
                     let estimate = p.pricing.per_image * expected as f64;
                     let upstream_model = p.upstream_model(&plan.model);
                     // Probe + spend reservation, released on every exit path.
-                    let _admission = match state.pool.admit(p, upstream_model, estimate) {
+                    let mut admission = match state.pool.admit(p, upstream_model, estimate) {
                         Ok(a) => a,
                         Err(reason) => {
                             retry.note(crate::engine::admit_retry_at(
@@ -1403,6 +1403,11 @@ pub async fn handle_images(
                             continue;
                         }
                     };
+                    if let Some(k) = caller.as_ref().and_then(|c| c.api_key_id.as_deref())
+                        && !state.pool.reserve_caller(&mut admission, k)
+                    {
+                        return crate::engine::caller_cap_response(ApiDialect::OpenaiChat, false);
+                    }
                     tries += 1;
                     let key = api_key(&p.id);
                     entry.set_target(&key, Transport::Http);

@@ -12,7 +12,7 @@ use pill_router_core::{ApiDialect, CallerIdentity, ErrorCaller};
 use serde_json::Value;
 
 use crate::dialect;
-use crate::engine::{Endpoint, RequestCtx, error_response, handle, json_response};
+use crate::engine::{Endpoint, RequestCtx, error_response, handle, json_response, priced_body_len};
 use crate::oauth::CodexClientHeaders;
 use crate::state::ProxyState;
 
@@ -125,7 +125,7 @@ async fn dispatch(
             .unwrap_or(false);
     let ctx = RequestCtx {
         endpoint,
-        body_len: body.len(),
+        body_len: priced_body_len(&value, body.len()),
         model,
         private: is_private(&headers, &caller),
         session,

@@ -387,7 +387,7 @@ Served natively at `/mcp` (Streamable HTTP, JSON-RPC 2.0) and locally via `pill-
 ## 8. Independent Optional Authentication & Vault
 
 Three completely independent auth toggles (each can be `none` or enabled). Opening one gate never widens another: with `portal = password` and `mcp = none`, MCP is read-only unless `mcp_open_admin = true`. All browser-reachable surfaces enforce a `Host` allowlist (loopback, `public_url`, `allowed_hosts`), same-origin `Origin`, and JSON-only (or `X-Pill-Router-CSRF`) state changes. ACP ingress is refused on non-loopback binds while `auth.api = none` unless `server.allow_insecure_remote = true`.
-1. **Data Plane (`auth.api`):** `none` | `api_keys` (multi-key table with optional per-key model allowlist, rate limit, monthly USD cap, and expiry).
+1. **Data Plane (`auth.api`):** `none` | `api_keys` (multi-key table with optional per-key model allowlist, rate limit, monthly USD cap, and expiry). The cap counts requests in flight at their estimated cost; output a provider streamed without reporting its usage (as when the client leaves early) is counted at about 4 bytes per token.
 2. **Web Portal (`auth.portal`):** `none` | `password` (Argon2id hash, HTTP-only SameSite=Lax signed session cookie).
 3. **MCP Server (`auth.mcp`):** `none` | `bearer_tokens` (scoped `read_only` or `admin`; can optionally accept *unrestricted* Data Plane API keys, with `read_only` scope).
 
