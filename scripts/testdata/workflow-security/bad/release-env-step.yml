@@ -1,0 +1,12 @@
+# breaks: release-cache
+on: push
+permissions:
+  contents: read
+jobs:
+  job:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc
+        env:
+          INPUT_CACHE-TO: type=gha

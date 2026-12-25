@@ -128,7 +128,7 @@ jobs:
       - name: Build and test web portal
         working-directory: web
         run: |
-          npm ci
+          npm ci --ignore-scripts --no-audit --no-fund
           npm run typecheck
           npm test
           npm run build
@@ -153,6 +153,7 @@ jobs:
     name: Build ${{ matrix.target }}
     needs: prepare
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -479,9 +480,17 @@ jobs:
           cp LICENSE THIRD_PARTY_NOTICES.md ctx/
           find ctx -type f | sort
 
+      # Both actions use the Actions cache by default; no release job may, so a
+      # release never contains anything another workflow run left there.
       - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          # qemu-v10.2.3-68, pinned by digest like the actions: it runs privileged.
+          image: docker.io/tonistiigi/binfmt@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0
+          cache-image: false
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          cache-binary: false
 
       # Floating tags (latest, MAJOR.MINOR, MAJOR) move only for the repository's
       # latest release, so re-running an older tag never rolls them back.

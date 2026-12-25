@@ -1,0 +1,13 @@
+# error: line 13: `cache-image` is set twice
+on: push
+permissions:
+  contents: read
+jobs:
+  job:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1
+        with:
+          CACHE-IMAGE: true
+          cache-image: false

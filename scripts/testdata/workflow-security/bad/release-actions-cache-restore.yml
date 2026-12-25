@@ -1,0 +1,13 @@
+# breaks: release-cache
+on: push
+permissions:
+  contents: read
+jobs:
+  job:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/cache/restore@0000000000000000000000000000000000000000
+        with:
+          path: target
+          key: target

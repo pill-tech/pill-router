@@ -15,10 +15,18 @@ permissions:
 # Linux jobs run on Boat CI VMs (runs-on: boat*): stock Ubuntu 24.04 with Docker
 # and passwordless sudo, but not the GitHub runner image. Every job sets up or
 # installs the tools it uses instead of relying on what the image happens to ship.
-# Pull requests from forks run on GitHub-hosted ubuntu-latest instead: Boat only
-# runs jobs for allowlisted users, so they would otherwise wait for a runner
-# forever, and outside code never runs on Boat. The setup steps are no-ops there.
+# Pull requests use Boat only when their branch is in this repository and a person
+# opened them. Those from forks (or whose fork is gone) and from bots run on
+# GitHub-hosted ubuntu-24.04 instead: Boat only runs jobs for allowlisted users, so
+# they would otherwise wait for a runner forever. The setup steps are no-ops there.
 # Boat bills per second, so every job has a timeout-minutes.
+#
+# Only a push to main writes the Actions cache, so pull requests cannot push main's
+# entries out of it. A pull request may still restore the Rust and Docker caches.
+#
+# A pull request runs its own copy of this file, so both rules prevent mistakes; they
+# do not stop a pull request that edits them. scripts/check-workflow-security.rb
+# (packaging job) fails when a workflow breaks them.
 jobs:
   # Every commit above the cutoff in scripts/check-commit-identity.sh must have
   # the project's noreply address as both author and committer. Pull requests
@@ -26,7 +34,7 @@ jobs:
   # commit above the cutoff, not only the new ones. Needs full history.
   identity:
     name: Commit identity
-    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || 'boat-small' }}
+    runs-on: ${{ (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.type != 'Bot')) && 'boat-small' || 'ubuntu-24.04' }}
     timeout-minutes: 5
     steps:
       # Without git, actions/checkout downloads a tarball with no history.
@@ -50,7 +58,7 @@ jobs:
 
   web:
     name: Web portal typecheck, build, test
-    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || 'boat' }}
+    runs-on: ${{ (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.type != 'Bot')) && 'boat' || 'ubuntu-24.04' }}
     timeout-minutes: 15
     defaults:
       run:
@@ -62,9 +70,9 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
-          cache: npm
+          cache: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'npm' || '' }}
           cache-dependency-path: web/package-lock.json
-      - run: npm ci
+      - run: npm ci --ignore-scripts --no-audit --no-fund
       - run: npm run typecheck
       - run: npm run build
       - run: npm test
@@ -78,7 +86,7 @@ jobs:
   rust:
     name: Rust fmt, clippy, test (embedded portal)
     needs: web
-    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || 'boat-large' }}
+    runs-on: ${{ (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.type != 'Bot')) && 'boat-large' || 'ubuntu-24.04' }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -110,6 +118,8 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace --no-fail-fast
@@ -120,16 +130,16 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
-          cache: npm
+          cache: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'npm' || '' }}
           cache-dependency-path: web/package-lock.json
-      - run: npm ci --ignore-scripts
+      - run: npm ci --ignore-scripts --no-audit --no-fund
         working-directory: web
       - name: Third-party notices are up to date
         run: scripts/third-party-notices.py --check
 
   packaging:
     name: Installer, Homebrew formula, Docker config
-    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || 'boat-small' }}
+    runs-on: ${{ (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.type != 'Bot')) && 'boat-small' || 'ubuntu-24.04' }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -158,6 +168,10 @@ jobs:
         run: |
           scripts/check-pipefail-readers.sh --self-test
           scripts/check-pipefail-readers.sh
+      - name: Workflow security rules
+        run: |
+          ruby scripts/check-workflow-security.rb --self-test
+          ruby scripts/check-workflow-security.rb
       - name: Installer and formula tests
         run: REQUIRE_RUBY=1 scripts/test-packaging.sh
       - name: Commit identity guard tests
@@ -167,7 +181,7 @@ jobs:
 
   docker:
     name: Docker image (source build, smoke test)
-    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || 'boat' }}
+    runs-on: ${{ (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.type != 'Bot')) && 'boat' || 'ubuntu-24.04' }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -184,6 +198,8 @@ jobs:
           fi
           docker version --format 'docker {{.Server.Version}}'
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          cache-binary: false # on by default, and would write the cache on pull requests
       - name: Build the root Dockerfile
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
@@ -192,6 +208,6 @@ jobs:
           push: false
           tags: pill-router:test
           cache-from: type=gha,scope=ci-docker
-          cache-to: type=gha,mode=max,scope=ci-docker,ignore-error=true
+          cache-to: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'type=gha,mode=max,scope=ci-docker,ignore-error=true' || '' }}
       - name: Container smoke test
         run: scripts/test-docker.sh pill-router:test

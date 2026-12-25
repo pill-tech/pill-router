@@ -1,0 +1,7 @@
+# breaks: timeout
+on: push
+permissions:
+  contents: read
+jobs:
+  job:
+    uses: owner/repo/.github/workflows/build.yml@0000000000000000000000000000000000000000
