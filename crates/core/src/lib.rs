@@ -16,6 +16,7 @@ pub mod harness_offer;
 pub mod layout;
 pub mod modality;
 pub mod netguard;
+pub mod panics;
 pub mod pricing;
 pub mod provider;
 pub mod quota;

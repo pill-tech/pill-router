@@ -2921,7 +2921,8 @@ impl ProjectDiscovery {
         });
         match tokio::time::timeout(self.deadline, task).await {
             Ok(Ok(lookup)) => lookup,
-            Ok(Err(e)) => ProjectLookup::Failed(format!("project discovery task failed: {e}")),
+            // The error is not passed on: it can quote the panic's message.
+            Ok(Err(_)) => ProjectLookup::Failed("project discovery ended unexpectedly".into()),
             Err(_) => ProjectLookup::Pending(format!(
                 "project discovery still running after {}s; it carries on in the background",
                 self.deadline.as_secs()
@@ -6053,5 +6054,37 @@ mod tests {
         drop(held);
         assert_eq!(queued.await.unwrap(), ProjectLookup::Disabled);
         assert_eq!(calls.load(Ordering::SeqCst), 0, "no onboardUser call");
+    }
+
+    /// A discovery that panics says so in a fixed text: the panic's own can
+    /// quote what Google answered.
+    #[tokio::test]
+    async fn a_discovery_that_panics_fails_with_a_fixed_text() {
+        use crate::test_log::TestLog;
+        let data = tempfile::tempdir().unwrap();
+        let home = account_home(data.path(), SubscriptionProvider::Antigravity, "ag1");
+        let token = home.join(ANTIGRAVITY_TOKEN_FILE);
+        std::fs::create_dir_all(token.parent().unwrap()).unwrap();
+        std::fs::write(&token, r#"{"token": "t"}"#).unwrap();
+        let d = ProjectDiscovery::new(
+            OutboundClient::new(crate::catalog_sync::CONNECT_TIMEOUT),
+            ConfigStore::new(Default::default(), None).unwrap(),
+            None,
+            data.path(),
+            Duration::from_secs(10),
+        )
+        .with_endpoints(vec!["http://127.0.0.1:9".into()]);
+        let known = CodeAssist::Loaded {
+            project: Some("p-1".into()),
+            tier: None,
+            onboard: OnboardPlan::Managed(FREE_TIER.into()),
+        };
+        // As it stores the project it found.
+        let log = TestLog::panicking_at("recorded the Antigravity Cloud Code project");
+        let lookup = d.ensure_with("ag1", "tok", Some(known)).await;
+        let fixed = ProjectLookup::Failed("project discovery ended unexpectedly".into());
+        assert_eq!(lookup, fixed);
+        assert_eq!(log.lines("recorded the Antigravity").len(), 1);
+        assert_eq!(log.lines("hunter2"), [""; 0]);
     }
 }

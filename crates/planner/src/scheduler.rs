@@ -32,6 +32,7 @@ use std::time::Duration as StdDuration;
 use pill_router_core::config::AccountConfig;
 use pill_router_core::error::{CoreError, CoreResult};
 use pill_router_core::grants::{BankedGrant, GRANT_CHECK_MAX, REDEEM_CALL_MAX};
+use pill_router_core::panics::contain;
 use pill_router_core::quota::{
     AccountQuota, GENERAL_WINDOWS, POLL_CLEAR_MAX_GENERAL_PCT, QuotaBucket,
 };
@@ -1215,6 +1216,7 @@ impl AutoConsumeScheduler {
 
     /// Run a pass every `interval` until `stop` turns true. A pass already
     /// running finishes first (a redemption is never cut off half-way).
+    /// One that panics is over, and the next one comes at its usual time.
     pub fn spawn_until(
         self: Arc<Self>,
         interval: StdDuration,
@@ -1238,7 +1240,8 @@ impl AutoConsumeScheduler {
                     return;
                 }
                 last_start = Some(tokio::time::Instant::now());
-                if let Err(e) = self.run_once(Utc::now()).await {
+                let pass = contain("a reset planner pass", self.run_once(Utc::now()));
+                if let Some(Err(e)) = pass.await {
                     tracing::warn!(error = %e, "reset planner pass failed");
                 }
             }
@@ -1249,7 +1252,8 @@ impl AutoConsumeScheduler {
     /// aborted. An abort while the pass plans leaves `plan()` running on the
     /// blocking pool, but its result is dropped: nothing is published or
     /// redeemed and `latest` is not written. An abort during redemptions cuts
-    /// them off; `spawn_until` lets a pass finish.
+    /// them off; `spawn_until` lets a pass finish. A pass that panics ends as
+    /// it does there.
     pub fn spawn(self: Arc<Self>, interval: StdDuration) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(interval);
@@ -1258,7 +1262,8 @@ impl AutoConsumeScheduler {
             loop {
                 self.next_pass(&mut tick, last_start).await;
                 last_start = Some(tokio::time::Instant::now());
-                if let Err(e) = self.run_once(Utc::now()).await {
+                let pass = contain("a reset planner pass", self.run_once(Utc::now()));
+                if let Some(Err(e)) = pass.await {
                     tracing::warn!(error = %e, "reset planner pass failed");
                 }
             }

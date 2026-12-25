@@ -85,6 +85,7 @@ use pill_router_core::config::{
     ANTHROPIC_API_VERSION, AccountConfig, ApiProviderConfig, PollerConfig, api_auth_headers,
 };
 use pill_router_core::netguard::{Destination, OutboundClient, Refusal};
+use pill_router_core::panics::contain;
 use pill_router_core::routing::ModelPoolRouter;
 use pill_router_core::{
     ApiDialect, ConfigStore, Database, OAuthCredential, RouterConfig, SubscriptionProvider, Vault,
@@ -1001,13 +1002,14 @@ impl CatalogSync {
 
     /// Sync at startup (without blocking it) and then every
     /// `catalog.poll_interval_secs`, until `shutdown` flips to `true`.
-    /// A pass runs only while `catalog.enabled`.
+    /// A pass runs only while `catalog.enabled`. One that panics is over, and
+    /// the next one comes at its usual time.
     pub fn spawn(self: Arc<Self>, mut shutdown: watch::Receiver<bool>) -> JoinHandle<()> {
         tokio::spawn(async move {
             loop {
                 let cfg = self.config.current();
                 if cfg.catalog.enabled {
-                    let _ = self.refresh_background().await;
+                    contain("a model discovery pass", self.refresh_background()).await;
                 }
                 let wait =
                     Duration::from_secs(cfg.catalog.poll_interval_secs).max(MIN_POLL_INTERVAL);

@@ -12,6 +12,7 @@ use pill_router_core::OutboundClient;
 use pill_router_core::config::AccountConfig;
 use pill_router_core::events::note_signin_transition;
 use pill_router_core::grants::BankedGrant;
+use pill_router_core::panics::contain;
 use pill_router_core::quota::{
     BucketKind, POLL_CLEAR_MAX_GENERAL_PCT, QuotaBucket, is_plan_not_included,
 };
@@ -1063,6 +1064,8 @@ impl PollerLoop {
     }
 
     /// Poll one account for a list of its grants that proves which were used.
+    /// A poll that panics fails like one that times out: this runs inside a
+    /// planner pass, which goes on with its other resets.
     async fn refresh_listed(&self, account_id: &str) -> AcpResult<PollResult> {
         let account = self
             .config
@@ -1076,9 +1079,12 @@ impl PollerLoop {
         let timeout = self.timeout_for(account.provider);
         let _slot = self.probe_slot(account.provider).await;
         let poll_started_at = self.pool.now();
-        let r = tokio::time::timeout(timeout, self.run_poller(&poller, &account))
+        let poll = AssertUnwindSafe(self.run_poller(&poller, &account)).catch_unwind();
+        let r = tokio::time::timeout(timeout, poll)
             .await
             .map_err(|_| AcpError::Harness(format!("poll of `{account_id}` timed out")))?
+            // Without the panic's own text, as in POLL_PANICKED.
+            .map_err(|_| AcpError::Harness(format!("poll of `{account_id}` ended unexpectedly")))?
             .map_err(|e| AcpError::Harness(e.to_string()))?;
         let removed = || AcpError::removed(account_id, AccountWork::Poll);
         if r.needs_signin || r.passive {
@@ -1304,11 +1310,7 @@ impl PollerLoop {
             loop {
                 let cfg = self.config.current();
                 if cfg.pollers.enabled {
-                    let pass = AssertUnwindSafe(self.poll_now(None)).catch_unwind();
-                    if pass.await.is_err() {
-                        // Without the panic's own text, as in POLL_PANICKED.
-                        tracing::error!("a quota polling pass ended unexpectedly");
-                    }
+                    contain("a quota polling pass", self.poll_now(None)).await;
                 }
                 let wait = Duration::from_secs(cfg.pollers.interval_secs.max(10));
                 tokio::select! {

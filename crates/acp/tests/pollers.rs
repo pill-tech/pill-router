@@ -2152,6 +2152,29 @@ async fn the_loop_outlives_a_poll_that_panics_and_the_account_recovers() {
     stops(stop, task).await;
 }
 
+/// The check before an unclear reset is sent again runs inside a planner pass,
+/// which it must not end: a poll that panics fails like one that times out.
+#[tokio::test]
+async fn the_check_of_an_unclear_reset_that_panics_is_an_error() {
+    listen();
+    let (e, lp, poller) = panicking_loop(&["a1"]);
+    let grants = lp.refresh_grants("a1").await.unwrap_err();
+    let grant = lp.refresh_grant("a1", "g").await.unwrap_err();
+    for said in [grants, grant] {
+        assert_eq!(
+            said.to_string(),
+            "harness error: poll of `a1` ended unexpectedly"
+        );
+    }
+    assert!(logged("hunter2").is_empty());
+    // Nothing of it was stored.
+    assert!(e.pool.quotas().get("a1").is_none());
+
+    poller.panics_for.lock().clear();
+    assert_eq!(lp.refresh_grants("a1").await.unwrap(), []);
+    assert_eq!(e.pool.quotas().get("a1").unwrap().buckets.len(), 3);
+}
+
 /// Counts its calls and panics in each.
 struct PanickingHook(AtomicUsize);
 

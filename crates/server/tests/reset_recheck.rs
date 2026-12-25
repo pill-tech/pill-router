@@ -12,15 +12,20 @@ use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration as StdDuration;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use pill_router::app::{Services, bootstrap, build_router};
 use pill_router::recheck;
+use pill_router_acp::PostPollHook;
 use pill_router_core::storage::RedemptionStatus;
 use pill_router_core::usage::UsageRecord;
-use pill_router_core::{ConfigStore, MasterKey, OAuthCredential, RouterConfig, system_clock};
+use pill_router_core::{
+    ConfigStore, CoreResult, CredentialRefresher, MasterKey, OAuthCredential, RouterConfig,
+    system_clock,
+};
 use pill_router_mcp::control::PlanKey;
 use pill_router_planner::jit::{RECHECK_FLOOR_SECS, UNCLEAR_HOLD_MAX_SECS};
 use pill_router_proxy::oauth::{UnifiedRateLimit, WindowStatus};
@@ -962,6 +967,119 @@ async fn a_pause_while_the_provider_is_asked_withdraws_the_reset() {
     let ids = f.p.claude_ids.lock().clone();
     assert_eq!(ids[0], ids[1]);
     assert_eq!(rows().len(), 1);
+}
+
+/// What the panics below say: as if they quoted a provider's reply.
+const PANIC_TEXT: &str = "cannot read reply {token: hunter2}";
+
+/// Panics in every poll of `a`, until it is told to stop.
+#[derive(Default)]
+struct PanickingRefresher {
+    recovered: AtomicBool,
+    panics: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl CredentialRefresher for PanickingRefresher {
+    async fn fresh(&self, id: &str) -> CoreResult<OAuthCredential> {
+        if id == "a" && !self.recovered.load(Ordering::SeqCst) {
+            self.panics.fetch_add(1, Ordering::SeqCst);
+            tokio::task::yield_now().await;
+            panic!("{PANIC_TEXT}");
+        }
+        Ok(OAuthCredential {
+            access_token: format!("at-{id}").into(),
+            ..Default::default()
+        })
+    }
+    async fn refresh_after_unauthorized(&self, id: &str, _: &str) -> CoreResult<OAuthCredential> {
+        self.fresh(id).await
+    }
+}
+
+/// An unclear reset is asked about before it is sent again, and that poll
+/// panics. The pass goes on: this reset goes out once more under its own id, as
+/// after any check without an answer, and the other pool's is sent too. The
+/// next check that works settles it.
+#[tokio::test]
+async fn a_check_that_panics_blocks_no_reset_and_loses_none() {
+    let f = fixture_with(&[], &["x"]).await;
+    let refresher = Arc::new(PanickingRefresher::default());
+    f.s.poller.set_refresher(refresher.clone());
+    let auto = |on: bool| {
+        let set = |c: &mut RouterConfig| {
+            c.reset_policy.auto_consume_enabled = on;
+            Ok(())
+        };
+        f.s.config.update(set).unwrap();
+    };
+    let row = |grant: &str| {
+        let rows = f.s.db.list_redemptions(10).unwrap();
+        let mut of = rows.into_iter().filter(|r| r.grant_id == grant);
+        let row = of.next().unwrap();
+        assert!(of.next().is_none(), "one row for `{grant}`");
+        row
+    };
+    f.upstream("a", |a| a.reset = "error");
+    assert_eq!(f.spend("a:full").await, "ambiguous");
+    let first = row("a:full");
+    // The first pass sets the scheduler's clock by the wall clock.
+    auto(false);
+    assert_eq!(f.pass(Utc::now()).await, [""; 0]);
+    auto(true);
+    // Its waits are over.
+    let ago = (Utc::now() - Duration::minutes(40)).to_rfc3339();
+    f.s.db
+        .with(|c| c.execute("UPDATE redemptions SET updated_at=?1", [ago]))
+        .unwrap();
+
+    let later = Utc::now() + Duration::minutes(40);
+    let run = f.s.scheduler.run_once(later).await.unwrap();
+    assert_eq!(run.plan.due_now_grant_ids(), ["a:full", "x:full"]);
+    assert_eq!(refresher.panics.load(Ordering::SeqCst), 1);
+    assert_eq!(f.resets(), ["a:full", "a:full", "x:full"]);
+    let ids = f.p.claude_ids.lock().clone();
+    assert_eq!(ids[0], ids[1], "the same request");
+    let again = row("a:full");
+    assert_eq!(again.request_id, first.request_id);
+    assert_eq!(
+        (again.status, again.attempts),
+        (RedemptionStatus::Ambiguous, 2)
+    );
+    assert_eq!(row("x:full").status, RedemptionStatus::Redeemed);
+
+    // The check works again and finds it used: it is not sent a third time.
+    refresher.recovered.store(true, Ordering::SeqCst);
+    f.upstream("a", |a| a.grants.clear());
+    assert_eq!(f.spend("a:full").await, "redeemed");
+    assert_eq!(row("a:full").request_id, first.request_id);
+    assert_eq!(f.resets().len(), 3);
+}
+
+/// Counts its calls and panics in each.
+struct PanickingHook(AtomicUsize);
+
+#[async_trait::async_trait]
+impl PostPollHook for PanickingHook {
+    async fn after_poll(&self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        panic!("{PANIC_TEXT}");
+    }
+}
+
+/// A poll after a reset that panics leaves the later ones to come.
+#[tokio::test]
+async fn a_poll_after_a_reset_that_panics_does_not_end_the_others() {
+    let f = fixture(TRIES).await;
+    let hook = Arc::new(PanickingHook(AtomicUsize::new(0)));
+    f.s.poller.set_hook(hook.clone());
+    f.upstream("a", |a| a.always_fails = true);
+    assert_eq!(f.spend("a:full").await, "redeemed");
+    assert!(within(|| f.polls("a") == TRIES.len()).await);
+    assert!(within(|| hook.0.load(Ordering::SeqCst) == TRIES.len()).await);
+    assert!(!f.task.is_finished());
+    f.stop.send(true).unwrap();
+    f.task.await.unwrap();
 }
 
 /// After a hot swap the settings are the new process's. A pass that still
