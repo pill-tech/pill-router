@@ -859,10 +859,15 @@ impl Shared {
         self.fail_all(if stopping { HARNESS_SHUTDOWN_MSG } else { why });
     }
 
+    /// Mark the harness dead and fail its open calls with `why`, in one step:
+    /// no death report can begin in between and fail them with its own text.
     fn fail_all(&self, why: &str) {
-        self.alive.store(false, Ordering::SeqCst);
-        let pending: Vec<_> = self.pending.lock().drain().collect();
-        for (_, tx) in pending {
+        let failed: Vec<_> = {
+            let mut pending = self.pending.lock();
+            self.alive.store(false, Ordering::SeqCst);
+            pending.drain().collect()
+        };
+        for (_, tx) in failed {
             let _ = tx.send(Err(RpcError::internal(why.to_string())));
         }
     }
@@ -1199,8 +1204,9 @@ impl AcpChild {
     /// Whether the harness is dead without the manager having retired it, and
     /// its open calls have failed: nobody else ends what is left of it.
     fn died(&self) -> bool {
-        // In this order: `has_in_flight` waits for a `try_retire` that saw the
-        // harness alive just before it died, and `was_retired` then tells.
+        // In this order: `terminate` marks the harness dead without the
+        // `pending` lock, so maybe in the middle of a `try_retire`.
+        // `has_in_flight` waits for that one, and `was_retired` then tells.
         !self.is_alive() && !self.has_in_flight() && !self.was_retired()
     }
 
@@ -4090,6 +4096,34 @@ mod tests {
             child.retired.store(true, Ordering::SeqCst);
             drop(pending);
             assert!(!died.join().unwrap());
+        }
+
+        /// A death report and a shutdown mark the harness dead under the lock
+        /// of its open calls: neither can come between the steps of the other,
+        /// of a second report, or of a `try_retire`.
+        #[test]
+        fn a_harness_is_marked_dead_under_the_lock_of_its_open_calls() {
+            for way in ["a death report", "a shutdown"] {
+                let (shared, _lines) = Shared::new();
+                let mut call = open_call(&shared);
+                let pending = shared.pending.lock();
+                let failing = std::thread::spawn({
+                    let shared = shared.clone();
+                    move || match way {
+                        "a shutdown" => shared.fail_all("over"),
+                        // With no shutdown to look for, it never waits.
+                        _ => futures::executor::block_on(shared.fail_all_on_death("over")),
+                    }
+                });
+                // As far as it gets while `pending` is taken.
+                std::thread::sleep(Duration::from_millis(250));
+                assert!(shared.alive.load(Ordering::SeqCst), "{way}: too early");
+                drop(pending);
+                failing.join().unwrap();
+                assert!(!shared.alive.load(Ordering::SeqCst), "{way}");
+                let failed = call.try_recv().expect(way).unwrap_err();
+                assert_eq!(failed.message, "over", "{way}");
+            }
         }
 
         /// Wait for `done`, or fail with `what`.
