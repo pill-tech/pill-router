@@ -620,6 +620,41 @@ async fn a_rejected_antigravity_renewal_is_recorded_after_its_caller_is_gone() {
     assert!(matches!(err, AcpError::NeedsSignin { .. }), "{err}");
 }
 
+/// The harness renewed the token itself while the router's own renewal was
+/// refused: its copy ends the block that stored.
+#[tokio::test]
+async fn a_newer_home_copy_ends_the_block_of_a_rejected_renewal() {
+    for provider in [AG, CLAUDE] {
+        let ep = Endpoint::start(Reply::Reject).await;
+        ep.answer();
+        let e = env_for(&ep, provider, 30);
+        if provider == AG {
+            Renewal::Expiring.run(&e).await.unwrap_err();
+        } else {
+            refresher(&e, &ep).fresh(ID).await.unwrap_err();
+        }
+        let row = || {
+            let a = e.db.get_account(ID).unwrap().unwrap();
+            (a.status, a.last_error)
+        };
+        let marker = || e.db.account_meta(ID, META_RENEWAL_REJECTED).unwrap();
+        let why = marker().expect("the rejection's marker");
+        assert_eq!(row(), ("needs_signin".into(), Some(why)), "{provider}");
+
+        let home = e.home(provider, ID);
+        let rotated = credential("harness-at", "harness-rt", 7200);
+        materialize_credential(provider, &home, &rotated).unwrap();
+        let adopted = pill_router_acp::credentials::reconcile_home_credential(
+            &e.db, &e.vault, provider, ID, &home,
+        );
+        let harness = pair("harness-at", "harness-rt");
+        assert_eq!(tokens(&adopted.unwrap().unwrap()), harness, "{provider}");
+        assert_eq!(in_vault(&e, provider), harness, "{provider}");
+        assert_eq!(row(), ("pending".into(), None), "{provider}");
+        assert_eq!(marker(), None, "{provider}");
+    }
+}
+
 /// Every way to a refresh, with the account it needs.
 #[derive(Clone, Copy, Debug)]
 enum Way {

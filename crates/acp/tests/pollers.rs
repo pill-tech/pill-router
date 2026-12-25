@@ -24,7 +24,7 @@ use pill_router_core::{
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 #[derive(Default)]
@@ -2356,9 +2356,13 @@ impl Scripted {
     fn new() -> Self {
         let e = env_with(base_config("strict_priority"));
         e.store_credential("a1", SubscriptionProvider::ClaudeCode, "t1");
+        Self::of(e, SubscriptionProvider::ClaudeCode)
+    }
+
+    fn of(e: common::Env, provider: SubscriptionProvider) -> Self {
         let poller = Arc::new(ScriptedPoller(Mutex::new(PollEnds::Fails)));
         let mut pollers = pill_router_acp::PollerRegistry::new();
-        pollers.insert(SubscriptionProvider::ClaudeCode, poller.clone());
+        pollers.insert(provider, poller.clone());
         let lp = PollerLoop::new(
             e.config.clone(),
             e.pool.clone(),
@@ -2531,6 +2535,197 @@ async fn a_failed_poll_keeps_the_block_its_own_renewal_stored() {
         s.fails(&ends, text).await;
         let block = ("needs_signin".into(), Some("renewal rejected".into()));
         assert_eq!((s.row(), s.signin_alerts()), (block, 1), "{ends:?}");
+    }
+}
+
+/// `a1`, whose token is due for a renewal at every use: `rejects` says how the
+/// token endpoint answers. `model` is served by it alone.
+struct Renewing {
+    s: Scripted,
+    rf: Arc<pill_router_acp::OAuthRefresher>,
+    rejects: Arc<AtomicBool>,
+}
+
+impl Renewing {
+    async fn new(provider: SubscriptionProvider) -> Self {
+        let rejects = Arc::new(AtomicBool::new(false));
+        let answer = |State(rejects): State<Arc<AtomicBool>>| async move {
+            if rejects.load(Ordering::SeqCst) {
+                let refused = json!({"error": "forbidden"});
+                return (StatusCode::FORBIDDEN, Json(refused));
+            }
+            let pair = json!({"access_token": "at", "refresh_token": "rt", "expires_in": 60});
+            (StatusCode::OK, Json(pair))
+        };
+        let app = axum::Router::new()
+            .route("/oauth/token", post(answer))
+            .with_state(rejects.clone());
+        let base = serve(app).await;
+        let cfg = pill_router_core::RouterConfig::parse(&format!(
+            r#"
+            [[accounts]]
+            id = "a1"
+            provider = "{provider}"
+            [[models]]
+            model = "model"
+            [[models.tiers]]
+            target = {{ kind = "subscription_pool", provider = "{provider}" }}
+            "#
+        ))
+        .unwrap();
+        let e = env_with(cfg);
+        store_for(&e, "a1", provider, "old-at", "old-rt", 30);
+        let rf = refresher(&e, &base);
+        let s = Scripted::of(e, provider);
+        s.lp.set_refresher(rf.clone());
+        Self { s, rf, rejects }
+    }
+
+    /// A request's renewal, as it may come between two polls.
+    async fn renew(&self, works: bool) {
+        self.rejects.store(!works, Ordering::SeqCst);
+        assert_eq!(self.rf.fresh("a1").await.is_ok(), works);
+    }
+
+    /// The accounts `pool` sends requests to after a health pass.
+    fn routed(&self, pool: &Arc<pill_router_core::routing::ModelPoolRouter>) -> Vec<String> {
+        let e = &self.s.e;
+        let health = pill_router_acp::health::HealthMonitor::new(
+            e.config.clone(),
+            e.db.clone(),
+            pool.clone(),
+            Arc::new(NoProbes),
+        );
+        health.restore().unwrap();
+        health.evaluate(pool.now()).unwrap();
+        let plan = pool.plan(&e.config.current(), "model", None);
+        plan.map(|p| p.chain()).unwrap_or_default()
+    }
+
+    /// The same for this router and for one started now on its database.
+    fn assert_routed(&self, want: &[&str]) {
+        let clock = pill_router_core::system_clock();
+        let restarted = Arc::new(pill_router_core::routing::ModelPoolRouter::new(clock));
+        assert_eq!(self.routed(&self.s.e.pool), want);
+        assert_eq!(self.routed(&restarted), want, "after a restart");
+    }
+}
+
+struct NoProbes;
+
+#[async_trait]
+impl pill_router_acp::health::Prober for NoProbes {
+    fn supports(&self, _: SubscriptionProvider) -> bool {
+        false
+    }
+    async fn probe(
+        &self,
+        _: &AccountConfig,
+        _: pill_router_acp::ProbeModels,
+        _: pill_router_acp::ModelFilter,
+        _: Duration,
+    ) -> pill_router_core::account_health::ProbeResult {
+        unreachable!("a health pass probes nothing itself")
+    }
+}
+
+const OAUTH: [SubscriptionProvider; 2] = [
+    SubscriptionProvider::ClaudeCode,
+    SubscriptionProvider::Codex,
+];
+
+/// A failed poll proves nothing, but a renewal that works does: the account
+/// is back although no poll answers.
+#[tokio::test]
+async fn a_renewal_that_works_again_ends_the_block_of_a_rejected_one() {
+    for provider in OAUTH {
+        for (ends, text) in [
+            (PollEnds::Fails, "upstream down"),
+            (PollEnds::Panics, POLL_PANICKED),
+        ] {
+            let r = Renewing::new(provider).await;
+            r.assert_routed(&["acct:a1"]);
+            r.renew(false).await;
+            let (status, why) = r.s.row();
+            assert_eq!(status, "needs_signin", "{provider}");
+            assert!(why.as_deref().unwrap().contains("HTTP 403"), "{why:?}");
+            assert_eq!(r.s.signin_alerts(), 1);
+            r.assert_routed(&[]);
+
+            // The failing poll renews the token first.
+            r.rejects.store(false, Ordering::SeqCst);
+            r.s.fails(&ends, text).await;
+            let (status, why) = r.s.row();
+            assert_eq!(status, "error", "{provider} {ends:?}");
+            assert!(why.as_deref().unwrap().contains(text), "{why:?}");
+            r.assert_routed(&["acct:a1"]);
+
+            // Rejected again: that is news.
+            r.renew(false).await;
+            assert_eq!(r.s.row().0, "needs_signin", "{provider}");
+            assert_eq!(r.s.signin_alerts(), 2, "{provider}");
+            r.assert_routed(&[]);
+        }
+    }
+}
+
+/// The provider refuses the token itself: a renewal does not make up for that.
+#[tokio::test]
+async fn a_good_renewal_does_not_end_a_block_the_provider_answered_with() {
+    for provider in OAUTH {
+        let r = Renewing::new(provider).await;
+        r.renew(false).await;
+        r.renew(true).await;
+        assert_eq!(r.s.row(), ("pending".to_string(), None), "{provider}");
+
+        let refused = pill_router_acp::PollResult::unauthorized();
+        assert_eq!(r.s.answers(&refused).await, "needs_signin");
+        let block = ("needs_signin".to_string(), None);
+        assert_eq!(r.s.row(), block, "{provider}");
+        r.renew(true).await;
+        r.s.fails(&PollEnds::Fails, "upstream down").await;
+        assert_eq!(r.s.row(), block, "{provider}");
+        r.assert_routed(&[]);
+    }
+}
+
+/// A poll that finds the renewal rejected keeps the reason, so the next good
+/// one still ends the stored block. The live flag is a poll's to clear.
+#[tokio::test]
+async fn a_poll_that_confirms_a_rejected_renewal_keeps_its_reason() {
+    for provider in OAUTH {
+        let r = Renewing::new(provider).await;
+        r.renew(false).await;
+        let block = r.s.row();
+        let signed_out = pill_router_acp::PollResult::signin_required();
+        assert_eq!(r.s.answers(&signed_out).await, "needs_signin");
+        assert_eq!((r.s.row(), r.s.signin_alerts()), (block, 1), "{provider}");
+
+        r.renew(true).await;
+        assert_eq!(r.s.row(), ("pending".to_string(), None), "{provider}");
+        let flagged = || r.s.e.pool.quotas().get("a1").unwrap().needs_signin;
+        assert!(flagged(), "{provider}");
+        assert_eq!(r.s.answers(&Default::default()).await, "active");
+        assert!(!flagged(), "{provider}");
+    }
+}
+
+/// Blocks a renewal has nothing to do with outlast a good one.
+#[tokio::test]
+async fn a_good_renewal_leaves_other_blocks_alone() {
+    use pill_router_acp::antigravity_project::NO_PROJECT_PROBLEM;
+    for provider in OAUTH {
+        let r = Renewing::new(provider).await;
+        for (status, why) in [
+            ("needs_signin", NO_PROJECT_PROBLEM),
+            ("validation_required", "verify the account"),
+        ] {
+            let db = &r.s.e.db;
+            db.set_account_status("a1", status, Some(why)).unwrap();
+            r.renew(true).await;
+            let block = (status.to_string(), Some(why.to_string()));
+            assert_eq!(r.s.row(), block, "{provider}");
+        }
     }
 }
 

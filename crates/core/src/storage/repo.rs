@@ -761,6 +761,22 @@ impl Database {
         Ok(())
     }
 
+    /// End the `needs_signin` of `id` that was stored for `reason`: back to
+    /// `pending`, without an error, as after a sign-in. Any other status, and
+    /// a block stored for another reason or for none, stays. Whether it ended
+    /// one.
+    pub fn lift_signin_block(&self, id: &str, reason: &str) -> CoreResult<bool> {
+        let now = ts(Utc::now());
+        let n = self.with(|c| {
+            c.execute(
+                "UPDATE accounts SET status='pending', last_error=NULL, updated_at=?3
+                 WHERE id=?1 AND status='needs_signin' AND last_error=?2",
+                params![id, reason, now],
+            )
+        })?;
+        Ok(n > 0)
+    }
+
     /// Rename an account's stored row, leaving its status, last error,
     /// credential and check time alone. Returns `false` when no row exists yet
     /// (the config entry is the source of truth for the label).
