@@ -1931,12 +1931,15 @@ impl ConfigStore {
     ) -> CoreResult<Arc<RouterConfig>> {
         let text = text?;
         let cfg = Arc::new(RouterConfig::parse(&text)?);
-        file.saw(&text);
         cfg.warn_url_problems();
         // Also with a setting this version does not know, for `/v1` after a
         // handover: to go by the old config instead would miss every rule
         // tightened in the part it does know.
         self.publish_locked(cfg.clone());
+        // Last: a panic before it leaves the file to be read again, and never
+        // counts an edit as seen that is not live, which the next save would
+        // undo.
+        file.saw(&text);
         Ok(cfg)
     }
 
@@ -2770,6 +2773,34 @@ mod tests {
             .unwrap()
             .set_modified(modified)
             .unwrap();
+        store.update(set_weight).unwrap();
+        let file = RouterConfig::load(&path).unwrap();
+        assert_eq!(file, *store.current());
+        assert_eq!(file.auth.mcp, McpAuthMode::BearerTokens);
+        assert_eq!(file.api_providers[0].weight, 7);
+    }
+
+    /// A panic before a hand edit is live leaves it to be read again: a save
+    /// from the portal keeps it.
+    #[test]
+    fn a_hand_edit_whose_reload_panics_survives_the_next_update() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c.toml");
+        std::fs::write(&path, sample().to_toml().unwrap()).unwrap();
+        let store = ConfigStore::load(&path).unwrap();
+        let before = store.current();
+        let mut edited = sample();
+        set_mcp(&mut edited).unwrap();
+        // Loads, with a warning.
+        edited.pollers.anthropic_base_url = "http://plain.example".into();
+        std::fs::write(&path, edited.to_toml().unwrap()).unwrap();
+
+        let log = crate::test_log::TestLog::panicking_at("requests to it are refused");
+        let reload = std::panic::AssertUnwindSafe(|| store.refresh());
+        assert!(std::panic::catch_unwind(reload).is_err());
+        drop(log);
+        assert_eq!(store.current(), before);
+
         store.update(set_weight).unwrap();
         let file = RouterConfig::load(&path).unwrap();
         assert_eq!(file, *store.current());

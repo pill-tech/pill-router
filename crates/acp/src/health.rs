@@ -61,6 +61,11 @@ pub const HEALTH_EVENT_DEBOUNCE_SECS: i64 = 600;
 /// together).
 pub const AUTO_PROBE_CONCURRENCY: usize = 2;
 
+/// What is said of a task that panicked or was cut off. Fixed: a
+/// [`tokio::task::JoinError`] can quote the panic's own text, and with it a
+/// provider's reply.
+const TASK_CUT_OFF: &str = "it ended unexpectedly";
+
 /// Runs one validation probe on one account.
 #[async_trait]
 pub trait Prober: Send + Sync {
@@ -990,8 +995,8 @@ impl HealthMonitor {
             let rec = me.apply(&acct, &result);
             (result, rec)
         });
-        task.await.map_err(|e| {
-            tracing::warn!(account = %account_id, error = %e, "probe task failed");
+        task.await.map_err(|_| {
+            tracing::warn!(account = %account_id, error = TASK_CUT_OFF, "probe task failed");
             ProbeRefusal::Failed
         })
     }
@@ -1112,8 +1117,8 @@ impl HealthMonitor {
                 tracing::warn!(error = %e, "could not pick due probes");
                 return;
             }
-            Err(e) => {
-                tracing::warn!(error = %e, "account health pass panicked");
+            Err(_) => {
+                tracing::warn!(error = TASK_CUT_OFF, "account health pass panicked");
                 return;
             }
         };

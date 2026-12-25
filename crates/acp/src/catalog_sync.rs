@@ -57,7 +57,7 @@
 //! ever reaches the host it was meant for.
 //!
 //! A source that fails (transport error, timeout, HTTP error, a rejected
-//! credential, bad JSON, no credential, a list with no usable id) keeps
+//! credential, bad JSON, no credential, a list with no usable id, a panic) keeps
 //! every row it listed before; the error is logged and returned without
 //! secrets. A model list that rejects a credential (401/403) never triggers
 //! a token refresh: the quota poller owns the refresh rules. A good answer
@@ -324,6 +324,17 @@ type Stored = Result<usize, String>;
 const ACP_TIMED_OUT: &str = "the Antigravity server did not answer in time";
 /// Plain words for any other failed ACP-only listing (the details are logged).
 const ACP_FAILED: &str = "could not ask the Antigravity server for its models";
+/// What is said of a source whose listing panicked: never the panic's own
+/// text, which can quote a provider's reply.
+const LISTING_PANICKED: &str = "the model listing ended unexpectedly";
+
+/// List and store one source, `run`. A panic is that source's failure alone:
+/// the others of the pass go on.
+async fn guarded<T>(run: impl Future<Output = Result<T, String>>) -> Result<T, String> {
+    contain("a model listing", run)
+        .await
+        .unwrap_or_else(|| Err(LISTING_PANICKED.to_string()))
+}
 
 /// The catalog sync service (see the module docs).
 pub struct CatalogSync {
@@ -569,11 +580,14 @@ impl CatalogSync {
                 // Taken before the list is asked for: an exclusion the
                 // account earns while it is answering is newer evidence.
                 let asked_at = self.pool.now();
-                let listed = match tokio::time::timeout(timeout, self.list(cfg, &src)).await {
-                    Ok(r) => r,
-                    Err(_) => Err(format!("timed out after {}s", timeout.as_secs())),
-                };
-                let outcome = listed.and_then(|models| self.store_http(&src, models, asked_at));
+                let outcome = guarded(async {
+                    let listed = match tokio::time::timeout(timeout, self.list(cfg, &src)).await {
+                        Ok(r) => r,
+                        Err(_) => Err(format!("timed out after {}s", timeout.as_secs())),
+                    };
+                    listed.and_then(|models| self.store_http(&src, models, asked_at))
+                })
+                .await;
                 (src.kind(), src.id().to_string(), outcome)
             })
             .buffer_unordered(SYNC_CONCURRENCY)
@@ -691,22 +705,21 @@ impl CatalogSync {
             .map(|a| async move {
                 // A model exclusion this listing lifts must be older than it.
                 let asked_at = self.pool.now();
-                let listed: AcpListed =
-                    match tokio::time::timeout(timeout, self.list_acp_account(&a)).await {
-                        Ok(r) => r,
-                        Err(_) => Err(ACP_TIMED_OUT.to_string()),
+                let outcome = guarded(async {
+                    let listed: AcpListed =
+                        match tokio::time::timeout(timeout, self.list_acp_account(&a)).await {
+                            Ok(r) => r,
+                            Err(_) => Err(ACP_TIMED_OUT.to_string()),
+                        };
+                    let Some(listed) = listed? else {
+                        return Ok(None);
                     };
-                let outcome =
-                    match listed {
-                        Ok(None) => None,
-                        Ok(Some(listed)) => {
-                            let now = self.pool.now();
-                            Some(self.unless_removed(&a, || {
-                                self.store_listed(&a, listed, now, asked_at)
-                            }))
-                        }
-                        Err(e) => Some(Err(e)),
-                    };
+                    let now = self.pool.now();
+                    self.unless_removed(&a, || self.store_listed(&a, listed, now, asked_at))
+                        .map(Some)
+                })
+                .await
+                .transpose();
                 match &outcome {
                     Some(Ok(_)) => {
                         self.acp_probed.lock().insert(a.id.clone(), Instant::now());
