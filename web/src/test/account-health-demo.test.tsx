@@ -54,6 +54,10 @@ describe("the ?demo=health QA scenario", () => {
 
   test("the slow test turn stays pending, a second click sends nothing, and it ends healthy", async () => {
     SLOW_PROBE.ms = 900
+    // If this test stops halfway, its test turn still runs, and the next test's would answer 409. Wait for it to end.
+    onTestFinished(async () => {
+      while ((await account(HEALTH_QA.slow)).account_health?.probing);
+    })
     const a = await account(HEALTH_QA.slow)
     expect(a.account_health).toMatchObject({ state: "unverified", probing: false })
     const sec = await openDrawer(a)
@@ -68,7 +72,7 @@ describe("the ?demo=health QA scenario", () => {
     // A refresh mid-run reads the account as probing.
     await waitFor(async () => expect((await account(HEALTH_QA.slow)).account_health?.probing).toBe(true))
     expect(btn).toBeDisabled()
-    await waitFor(() => expect(kv(sec, "Last test turn")).toHaveTextContent(/^Passed · /), { timeout: 4000 })
+    await waitFor(() => expect(kv(sec, "Last test turn")).toHaveTextContent(/^Passed · /))
     expect(kv(sec, "State")).toHaveTextContent(/^Healthy$/)
     expect(within(sec).queryByRole("alert")).toBeNull()
     await waitFor(() => expect(within(sec).getByRole("button", { name: `Run test turn on ${a.label}` })).toBeEnabled())

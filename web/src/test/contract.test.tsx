@@ -7,7 +7,7 @@ import { Access, mcpState, spentThisMonth, utcMonth } from "../views/Access"
 import { Accounts, PROVIDER_ID, configKey, providerSlug, signinBody } from "../views/Accounts"
 import { Resets, policyScope } from "../views/Resets"
 import { deleteRoute } from "../views/Routes"
-import { openGroups, openWallGroups, reply, showList, stubFetchWithDemo, type Call } from "./fetch-demo"
+import { openGroups, openWallGroups, reply, showList, stubFetchWithDemo, undoAtEnd, type Call } from "./fetch-demo"
 
 const toastMock = vi.hoisted(() => {
   const fn = Object.assign(vi.fn(), { error: vi.fn(), warning: vi.fn(), info: vi.fn(), success: vi.fn() })
@@ -183,6 +183,7 @@ describe("Use reset", () => {
 
 describe("Reset policy", () => {
   test("a provider policy posts { provider, mode } and shows as the grant's source", async () => {
+    undoAtEnd(() => demoFetch("POST", "/api/resets/policy", { provider: "claude_code", mode: "inherit" }))
     const user = userEvent.setup()
     calls = stubFetchWithDemo()
     render(<Resets />)
