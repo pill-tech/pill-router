@@ -550,14 +550,17 @@ async fn a_passive_poll_after_the_restart_counts_the_account_as_unmetered() {
 }
 
 /// A pass that waited over a minute for its turn still dates the reset by
-/// the ledger, so a poll from just before it lifts nothing.
+/// the ledger, so a poll from just before it lifts nothing. The answer is
+/// unclear because only then may a full reading settle a reset: were the lag
+/// taken for a clock that is off, the reset would end 91 s ago, its 45 s
+/// would be up 46 s ago, and the poll from 31 s ago would count.
 #[tokio::test]
 async fn a_pass_that_lags_a_minute_does_not_date_the_reset_early() {
     let dir = tempfile::tempdir().unwrap();
     let now = Utc::now();
     let ended = ago(now, 30);
     let before = ended - Duration::seconds(1);
-    let s = restarted_after_a_reset(dir.path(), REDEEMED, now, before, ended);
+    let s = restarted_after_a_reset(dir.path(), UNCLEAR, now, before, ended);
     assert_eq!(due_at(&s, ago(now, 61)).await, [""; 0]);
     assert!(held(&s));
 }
@@ -1196,7 +1199,17 @@ async fn the_newest_reset_of_an_account_is_the_last_to_change() {
 /// A router started again on a clock stopped at `now`, 60 s after a reset
 /// that got an unclear answer.
 fn unclear_a_minute_ago(dir: &Path, now: DateTime<Utc>) -> Services {
-    restarted_after_a_reset(dir, UNCLEAR, now, ago(now, 120), ago(now, 60))
+    unclear_a_minute_before(dir, &Arc::new(ManualClock::new(now)))
+}
+
+/// The same on `clock`, for a test that moves it on.
+fn unclear_a_minute_before(dir: &Path, clock: &Arc<ManualClock>) -> Services {
+    let now = clock.now();
+    let old = start(dir);
+    a_pool_that_ran_out(&old, ago(now, 120));
+    reset_spent(&old, UNCLEAR, ago(now, 60));
+    old.db.release_lock();
+    start_at(dir, clock.clone())
 }
 
 /// The provider may show the reset late: numbers that still read full count
@@ -1252,7 +1265,8 @@ async fn a_lock_on_an_account_with_room_never_settles_an_unclear_answer() {
     let locked = |s: &Services| s.pool.locks().get("acct:cc-reset", s.pool.now()).is_some();
     let dir = tempfile::tempdir().unwrap();
     let now = Utc::now();
-    let s = unclear_a_minute_ago(dir.path(), now);
+    let clock = Arc::new(ManualClock::new(now));
+    let s = unclear_a_minute_before(dir.path(), &clock);
     for secs in [5, 20] {
         polled_at(&s, "cc-reset", spent_week(100), ago(now, 60 - secs));
     }
@@ -1271,7 +1285,9 @@ async fn a_lock_on_an_account_with_room_never_settles_an_unclear_answer() {
     // Without one, the limit still ends it, 15 min after the reset.
     let limit = |secs| ago(now, 60) + Duration::seconds(UNCLEAR_HOLD_MAX_SECS + secs);
     assert!(awaits(limit(-5)) && !awaits(limit(5)));
-    polled_at(&s, "cc-reset", settling(), now);
+    // Sent after the lock was set, not at the same instant.
+    clock.advance(Duration::seconds(1));
+    polled_at(&s, "cc-reset", settling(), clock.now());
     assert!(!locked(&s) && !held(&s));
     assert_eq!(due(&s).await, [""; 0]);
 }
@@ -1284,12 +1300,15 @@ async fn a_full_model_week_never_settles_an_unclear_answer_on_a_locked_account()
     let locked = |s: &Services| s.pool.locks().get("acct:cc-reset", s.pool.now()).is_some();
     let dir = tempfile::tempdir().unwrap();
     let now = Utc::now();
-    let s = unclear_a_minute_ago(dir.path(), now);
+    let clock = Arc::new(ManualClock::new(now));
+    let s = unclear_a_minute_before(dir.path(), &clock);
     answered_to(&s, refused("seven_day"), ago(now, 90));
     polled_at(&s, "cc-reset", with_fable(0.0, 100.0), ago(now, 10));
     assert!(locked(&s) && held(&s));
     assert_eq!(due(&s).await, [""; 0]);
-    polled_at(&s, "cc-reset", with_fable(0.0, 100.0), now);
+    // Sent after the lock was set, not at the same instant.
+    clock.advance(Duration::seconds(1));
+    polled_at(&s, "cc-reset", with_fable(0.0, 100.0), clock.now());
     assert!(!locked(&s) && !held(&s));
     assert_eq!(due(&s).await, [""; 0]);
 }
@@ -1303,14 +1322,17 @@ async fn a_lock_a_poll_keeps_settles_an_unclear_answer_and_one_it_lifts_does_not
     for (week, keeps) in [(98.5, true), (98.0, true), (97.9, false)] {
         let dir = tempfile::tempdir().unwrap();
         let now = Utc::now();
-        let s = unclear_a_minute_ago(dir.path(), now);
+        let clock = Arc::new(ManualClock::new(now));
+        let s = unclear_a_minute_before(dir.path(), &clock);
         answered_to(&s, refused("seven_day"), ago(now, 90));
         polled_at(&s, "cc-reset", with_fable(week, 0.0), ago(now, 60 - 40));
         assert!(locked(&s) && held(&s), "{week}%: too soon");
         polled_at(&s, "cc-reset", with_fable(week, 0.0), ago(now, 60 - 50));
         assert!(locked(&s), "{week}%: refused after that poll was sent");
         assert_eq!(held(&s), !keeps, "{week}%");
-        polled_at(&s, "cc-reset", with_fable(week, 0.0), now);
+        // Sent after the lock was set, not at the same instant.
+        clock.advance(Duration::seconds(1));
+        polled_at(&s, "cc-reset", with_fable(week, 0.0), clock.now());
         assert_eq!(locked(&s), keeps, "{week}%");
         let spent: &[&str] = if keeps { &["cc-banked:reset"] } else { &[] };
         assert_eq!(due(&s).await, spent, "{week}%");

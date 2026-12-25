@@ -615,9 +615,12 @@ async fn a_hanging_source_times_out_without_blocking_the_rest() {
     })
     .await;
     assert!(!pass.is_finished());
-    // Nothing is left but the wait: skip it.
+    // Skip the rest of the wait. `broken`, `empty` and `nokey` may still be
+    // asked. That is safe: their mock runs on this runtime, whose clock never
+    // jumps while a reply is ready to be read, and nothing below is about them.
     tokio::time::pause();
-    let s = pass.await.unwrap().unwrap();
+    let pass = tokio::time::timeout(PATIENCE * 2, pass).await;
+    let s = pass.expect("a source has no time limit").unwrap().unwrap();
     assert!(started.elapsed() < PATIENCE * 2, "one after the other");
     let msgs: Vec<_> = s
         .errors

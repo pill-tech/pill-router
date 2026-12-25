@@ -107,9 +107,10 @@ export default defineConfig({
     // inside CI's 15 minutes. `findBy…` and `waitFor` have their own, shorter limit in src/test/setup.ts.
     testTimeout: 120_000,
     hookTimeout: 60_000,
-    // Stop after 20 failures. When a page comes up without its content, every test on it waits its full 15 s, and
-    // together they can outlast CI's 15 minutes. Vitest prints the reasons only at the end of the run, so a job
-    // cut off there would not show them. `--bail=0` runs everything.
-    bail: 20,
+    // Stop after 40 failures. Vitest counts a failed `describe` group and a failed file as well as each test, so
+    // failures spread one per file stop the run at about the 14th test. When a page comes up without its content,
+    // every test on it waits its full 15 s, and together they can outlast CI's 15 minutes. Vitest prints the
+    // reasons only at the end of the run, so a job cut off there would not show them. `--bail=0` runs everything.
+    bail: 40,
   },
 })
