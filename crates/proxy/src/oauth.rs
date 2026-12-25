@@ -10,6 +10,7 @@ use pill_router_core::quota::{
     scoped_weekly_codename_family,
 };
 use pill_router_core::routing::{LockKind, ModelPoolRouter, QuotaLock, account_key};
+use pill_router_core::times::{plausible_time, time_from};
 use pill_router_core::{
     AccountConfig, ApiDialect, CoreError, OAuthCredential, SubscriptionProvider,
 };
@@ -493,13 +494,15 @@ fn header<'a>(h: &'a HeaderMap, name: &str) -> Option<&'a str> {
     h.get(name).and_then(|v| v.to_str().ok()).map(str::trim)
 }
 
+/// Unix seconds or RFC 3339 text. `None` outside the years 1970 to 9999.
 fn epoch(s: &str) -> Option<DateTime<Utc>> {
-    if let Ok(n) = s.parse::<i64>() {
-        return Utc.timestamp_opt(n, 0).single();
-    }
-    DateTime::parse_from_rfc3339(s)
-        .ok()
-        .map(|d| d.with_timezone(&Utc))
+    let t = match s.parse::<i64>() {
+        Ok(n) => Utc.timestamp_opt(n, 0).single(),
+        Err(_) => DateTime::parse_from_rfc3339(s)
+            .ok()
+            .map(|d| d.with_timezone(&Utc)),
+    };
+    t.and_then(plausible_time)
 }
 
 pub fn parse_unified_headers(h: &HeaderMap) -> UnifiedRateLimit {
@@ -596,7 +599,7 @@ pub fn parse_codex_headers(h: &HeaderMap, now: DateTime<Utc>) -> UnifiedRateLimi
         let resets_at = header(h, &format!("x-codex-{w}-reset-after-seconds"))
             .and_then(|v| v.parse::<i64>().ok())
             .and_then(Duration::try_seconds)
-            .and_then(|d| now.checked_add_signed(d));
+            .and_then(|d| time_from(now, d));
         let length_secs = header(h, &format!("x-codex-{w}-window-minutes"))
             .and_then(|v| v.parse::<u64>().ok())
             .map(|m| m as f64 * 60.0);
@@ -1869,6 +1872,51 @@ mod tests {
             assert_eq!(rl.seven_day, win(40.0, 86400), "{secs}");
             assert_eq!(rl.status.as_deref(), Some("rejected"));
             assert_eq!(rl.reset, None, "{secs}");
+        }
+    }
+
+    #[test]
+    fn codex_reset_more_than_366_days_away_is_no_reset() {
+        let most = 366 * 86400;
+        for (secs, reset) in [
+            (most, at(most)),
+            (-most, at(-most)),
+            (most + 1, None),
+            (-most - 1, None),
+            (1_800_000_000_000, None),
+        ] {
+            let rl = parse_codex_headers(
+                &codex_headers(&[("primary", "100", Some("300"), &secs.to_string())]),
+                codex_now(),
+            );
+            let five = rl.five_hour.unwrap();
+            assert_eq!((five.utilization, five.reset), (1.0, reset), "{secs}");
+            assert_eq!(rl.reset, reset, "{secs}");
+        }
+    }
+
+    #[test]
+    fn unified_reset_outside_1970_to_9999_is_no_reset() {
+        let last = Utc.with_ymd_and_hms(9999, 12, 31, 23, 59, 59).unwrap();
+        for (reset, want) in [
+            ("0", Some(DateTime::UNIX_EPOCH)),
+            ("253402300799", Some(last)),
+            ("9999-12-31T23:59:59Z", Some(last)),
+            ("-1", None),
+            ("253402300800", None),
+            ("1800000000000", None),
+            ("1969-12-31T23:59:59Z", None),
+            ("9999-12-31T23:59:59-00:01", None),
+        ] {
+            let rl = parse_unified_headers(&unified(&[
+                ("anthropic-ratelimit-unified-status", "allowed"),
+                ("anthropic-ratelimit-unified-reset", reset),
+                ("anthropic-ratelimit-unified-5h-utilization", "0.5"),
+                ("anthropic-ratelimit-unified-5h-reset", reset),
+            ]));
+            assert_eq!(rl.reset, want, "{reset}");
+            let five = rl.five_hour.unwrap();
+            assert_eq!((five.utilization, five.reset), (0.5, want), "{reset}");
         }
     }
 

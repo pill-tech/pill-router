@@ -273,13 +273,16 @@ fn jwt_exp(token: &str) -> Option<chrono::DateTime<chrono::Utc>> {
 }
 
 /// Google authorized-user `expiry` (RFC 3339, or naive UTC without an offset).
+/// `None` past the year 9999. Before 1970 it is the start of 1970: Go writes
+/// `0001-01-01T00:00:00Z` for no date, and that token is due for a renewal.
 fn parse_expiry(v: &Value) -> Option<chrono::DateTime<chrono::Utc>> {
-    crate::util::parse_time(v).or_else(|| {
+    let t = crate::util::read_time(v).or_else(|| {
         let t = v.as_str()?.trim().trim_end_matches('Z');
         chrono::NaiveDateTime::parse_from_str(t, "%Y-%m-%dT%H:%M:%S%.f")
             .ok()
             .map(|n| n.and_utc())
-    })
+    })?;
+    pill_router_core::times::plausible_time(t.max(chrono::DateTime::UNIX_EPOCH))
 }
 
 /// A JSON array of strings (`None` when absent, not an array or empty).
@@ -1540,8 +1543,6 @@ const ANTIGRAVITY_RENEW_TIMEOUT: Duration = Duration::from_secs(15);
 /// Lifetime assumed for an Antigravity access token whose response gives no
 /// usable `expires_in` (Google access tokens last one hour).
 pub(crate) const DEFAULT_ACCESS_TOKEN_SECS: i64 = 3600;
-/// Upper bound on a reported `expires_in` (keeps the timestamp math in range).
-const MAX_ACCESS_TOKEN_SECS: f64 = 366.0 * 24.0 * 3600.0;
 
 /// OAuth client used to renew an Antigravity refresh token.
 struct RenewClient {
@@ -1870,6 +1871,7 @@ async fn run_antigravity_renewal(
         return Ok(Some(cred));
     };
     use pill_router_core::SecretString;
+    let now = chrono::Utc::now();
     let fresh = OAuthCredential {
         access_token: SecretString::new(access),
         refresh_token: s("refresh_token")
@@ -1881,14 +1883,10 @@ async fn run_antigravity_renewal(
         // refresh itself), and no expiry at all would stop later renewals:
         // assume Google's standard one-hour lifetime.
         expires_at: Some(
-            chrono::Utc::now()
-                + chrono::Duration::seconds(
-                    crate::util::num(v.get("expires_in"))
-                        .filter(|n| n.is_finite() && *n >= 1.0)
-                        .map_or(DEFAULT_ACCESS_TOKEN_SECS, |n| {
-                            n.min(MAX_ACCESS_TOKEN_SECS) as i64
-                        }),
-                ),
+            crate::util::num(v.get("expires_in"))
+                .filter(|n| *n >= 1.0)
+                .and_then(|n| crate::util::secs_from(now, n))
+                .unwrap_or_else(|| now + chrono::Duration::seconds(DEFAULT_ACCESS_TOKEN_SECS)),
         ),
         account_ref: cred.account_ref.clone(),
         plan_tier: cred.plan_tier.clone(),
@@ -3081,6 +3079,42 @@ mod tests {
             back.expires_at.unwrap().to_rfc3339(),
             "2031-02-03T04:05:06.789+00:00"
         );
+    }
+
+    #[test]
+    fn a_token_file_expiry_before_1970_is_past_and_after_9999_none() {
+        let d = tempfile::tempdir().unwrap();
+        let p = credential_path(SubscriptionProvider::Antigravity, d.path());
+        create_private_dir(p.parent().unwrap()).unwrap();
+        let start = Some("1970-01-01T00:00:00+00:00");
+        for (expiry, read) in [
+            (
+                json!("9999-12-31T23:59:59"),
+                Some("9999-12-31T23:59:59+00:00"),
+            ),
+            (json!("1970-01-01T00:00:00"), start),
+            (json!("1969-12-31T23:59:59"), start),
+            (json!("1969-12-31T23:59:59Z"), start),
+            // Go's "no date".
+            (json!("0001-01-01T00:00:00Z"), start),
+            (json!("0001-01-01T00:00:00"), start),
+            (json!("-0001-01-01T00:00:00Z"), start),
+            (json!("+59026-01-01T00:00:00Z"), None),
+            (json!("+59026-01-01T00:00:00"), None),
+            (json!("9999-12-31T23:59:59-00:01"), None),
+            (json!(1.8e15), None),
+            (json!(1e30), None),
+            (json!(0), None),
+            (json!(-1), None),
+            (json!("soon"), None),
+        ] {
+            let v = json!({"token": "at", "refresh_token": "rt", "expiry": expiry});
+            std::fs::write(&p, v.to_string()).unwrap();
+            let (c, _) = read_home_credential(SubscriptionProvider::Antigravity, d.path()).unwrap();
+            assert_eq!(c.access_token.expose(), "at", "{expiry}");
+            let at = c.expires_at.map(|t| t.to_rfc3339());
+            assert_eq!(at.as_deref(), read, "{expiry}");
+        }
     }
 
     #[test]

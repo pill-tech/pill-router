@@ -315,6 +315,53 @@ async fn portal_password_login_cookie_logout() {
     assert!(!tlisted.text.contains(&tplain));
 }
 
+/// An expiry that cannot be read back would make a key that never expires.
+#[tokio::test]
+async fn an_expiry_outside_1970_to_9999_makes_no_key_or_token() {
+    let h = harness().await;
+    let db = &h.services.db;
+    let expiries = || {
+        let keys = db.list_api_keys().unwrap();
+        let tokens = db.list_mcp_tokens().unwrap();
+        [
+            keys.into_iter().map(|k| k.expires_at).collect::<Vec<_>>(),
+            tokens.into_iter().map(|t| t.expires_at).collect(),
+        ]
+    };
+    let paths = ["/api/auth/keys", "/api/auth/mcp-tokens"];
+    let create = async |path: &str, expires_at: serde_json::Value| {
+        let body = json!({"name": "ide", "scope": "read_only", "expires_at": expires_at});
+        send(&h.app, json_req("POST", path, body, &[])).await
+    };
+    for path in paths {
+        for at in [
+            "-0001-01-01T00:00:00Z",
+            "+33714-01-01T00:00:00Z",
+            "9999-12-31T23:59:59-00:01",
+            "1969-12-31T23:59:59Z",
+        ] {
+            let r = create(path, json!(at)).await;
+            assert_eq!(r.status, 400, "{path} {at}: {}", r.text);
+            assert_eq!(r.body["error"]["type"], "invalid_request", "{path} {at}");
+            assert!(r.body.get("secret_once").is_none(), "{path} {at}");
+        }
+    }
+    assert_eq!(expiries(), [vec![], vec![]], "nothing is stored");
+
+    for path in paths {
+        for at in [json!("2030-01-01T00:00:00Z"), json!(null)] {
+            let r = create(path, at.clone()).await;
+            assert_eq!(r.status, 200, "{path} {at}: {}", r.text);
+            assert!(r.body["secret_once"].is_string(), "{path} {at}");
+        }
+    }
+    let day = "2030-01-01T00:00:00Z".parse().unwrap();
+    for stored in expiries() {
+        assert_eq!(stored.len(), 2);
+        assert!(stored.contains(&Some(day)) && stored.contains(&None));
+    }
+}
+
 /// `mcp = none` must not escalate past `portal = password`.
 #[tokio::test]
 async fn open_mcp_is_read_only_when_portal_requires_password() {

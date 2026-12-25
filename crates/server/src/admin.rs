@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 use pill_router_core::config::{ApiAuthMode, McpAuthMode, PortalAuthMode};
 use pill_router_core::storage::{McpScope, NewApiKey};
+use pill_router_core::times::plausible_time;
 use pill_router_mcp::ControlError;
 use pill_router_mcp::control::ControlPlane;
 use pill_router_mcp::redact::redact;
@@ -814,9 +815,23 @@ async fn keys_list(State(s): State<AdminState>) -> Response {
     }
 }
 
+/// Refuses an expiry outside the years 1970 to 9999: it could not be read
+/// back, and what it belongs to would never expire.
+fn check_expiry(at: Option<chrono::DateTime<chrono::Utc>>) -> Result<(), ControlError> {
+    match at {
+        Some(t) if plausible_time(t).is_none() => {
+            Err(ControlError::Invalid("`expires_at` is out of range".into()))
+        }
+        _ => Ok(()),
+    }
+}
+
 async fn keys_create(State(s): State<AdminState>, Json(body): Json<NewApiKey>) -> Response {
     if body.name.trim().is_empty() {
         return err(ControlError::Invalid("name is required".into()));
+    }
+    if let Err(e) = check_expiry(body.expires_at) {
+        return err(e);
     }
     match s.auth.db.create_api_key(&body) {
         // The plaintext key is returned exactly once, to the operator who created it.
@@ -852,6 +867,9 @@ async fn mcp_list(State(s): State<AdminState>) -> Response {
 async fn mcp_create(State(s): State<AdminState>, Json(body): Json<McpTokenBody>) -> Response {
     if body.name.trim().is_empty() {
         return err(ControlError::Invalid("name is required".into()));
+    }
+    if let Err(e) = check_expiry(body.expires_at) {
+        return err(e);
     }
     match s
         .auth

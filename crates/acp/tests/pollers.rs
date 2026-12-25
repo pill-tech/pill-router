@@ -188,7 +188,13 @@ async fn token(State(s): State<Arc<Seen>>, body: String) -> (StatusCode, Json<Va
         Json(json!({
             "access_token": format!("fresh-{n}"),
             "refresh_token": format!("rotated-{n}"),
-            "expires_in": if body.contains("absurd") { json!(1e30) } else { json!(3600) }
+            "expires_in": if body.contains("absurd") {
+                json!(1e30)
+            } else if body.contains("millennia") {
+                json!(1.8e12)
+            } else {
+                json!(3600)
+            }
         })),
     )
 }
@@ -1753,6 +1759,119 @@ async fn a_refresh_with_an_absurd_lifetime_keeps_the_rotated_tokens() {
         .unwrap();
     assert_eq!(renewed.access_token.expose(), "fresh-2");
     assert!(renewed.expires_at.is_some());
+}
+
+/// An access token that names its expiry, as Codex reads it.
+fn jwt_expiring(at: i64) -> String {
+    use base64::Engine;
+    let exp = json!({"exp": at}).to_string();
+    let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(exp);
+    format!("e30.{b64}.sig")
+}
+
+/// Write `cred` into `home` as its harness does, last changed at `at`.
+fn write_home_at(
+    provider: SubscriptionProvider,
+    home: &std::path::Path,
+    cred: &OAuthCredential,
+    at: std::time::SystemTime,
+) {
+    pill_router_acp::harness::materialize_credential(provider, home, cred).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(pill_router_acp::harness::credential_path(provider, home))
+        .unwrap()
+        .set_modified(at)
+        .unwrap();
+}
+
+/// An expiry in the year 59,000 would outrank the one a harness writes when it
+/// rotates the token itself, and its new tokens would be lost.
+#[tokio::test]
+async fn a_harness_rotation_after_a_refresh_for_millennia_reaches_the_vault() {
+    let (e, _) = setup().await;
+    let base = e.config.current().pollers.anthropic_base_url.clone();
+    let rf = refresher(&e, &base);
+    let expires = chrono::Utc::now().timestamp() + 8 * 3600;
+    let jwt = jwt_expiring(expires);
+    for (id, provider, harness_at) in [
+        ("a1", SubscriptionProvider::ClaudeCode, "harness-at"),
+        ("cx1", SubscriptionProvider::Codex, jwt.as_str()),
+    ] {
+        store_for(&e, id, provider, "old-at", "millennia-rt", 30);
+        let home = e.home(provider, id);
+        std::fs::create_dir_all(&home).unwrap();
+        let c = rf.fresh(id).await.unwrap();
+        assert!(c.access_token.expose().starts_with("fresh-"), "{provider}");
+        assert_eq!(c.expires_at, None, "{provider}");
+
+        // The harness started on that token renews it itself.
+        let rotated = OAuthCredential {
+            access_token: harness_at.into(),
+            refresh_token: Some("harness-rt".into()),
+            expires_at: chrono::DateTime::from_timestamp(expires, 0),
+            ..Default::default()
+        };
+        // Later than the vault's copy, however coarse the file times are.
+        let later = std::time::SystemTime::now() + Duration::from_secs(1);
+        write_home_at(provider, &home, &rotated, later);
+
+        let c = rf.fresh(id).await.unwrap();
+        assert_eq!(c.access_token.expose(), harness_at, "{provider}");
+        let v = pill_router_acp::credentials::load_vault_credential(&e.db, &e.vault, provider, id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(v.access_token.expose(), harness_at, "{provider}");
+        assert_eq!(v.refresh_token.unwrap().expose(), "harness-rt");
+        assert_eq!(v.expires_at, rotated.expires_at, "{provider}");
+    }
+}
+
+/// The other order: the router's refresh is the later one, and a stop kept it
+/// from the home, whose file still names a real expiry.
+#[tokio::test]
+async fn a_refresh_without_an_expiry_beats_an_older_home_file_with_one() {
+    let (e, _) = setup().await;
+    let base = e.config.current().pollers.anthropic_base_url.clone();
+    let rf = refresher(&e, &base);
+    let expires = chrono::Utc::now().timestamp() + 8 * 3600;
+    let jwt = jwt_expiring(expires);
+    for (id, provider, spent_at) in [
+        ("a1", SubscriptionProvider::ClaudeCode, "spent-at"),
+        ("cx1", SubscriptionProvider::Codex, jwt.as_str()),
+    ] {
+        store_for(&e, id, provider, "old-at", "millennia-rt", 30);
+        let home = e.home(provider, id);
+        std::fs::create_dir_all(&home).unwrap();
+        let fresh = rf.fresh(id).await.unwrap();
+        assert_eq!(fresh.expires_at, None, "{provider}");
+        let spent = OAuthCredential {
+            access_token: spent_at.into(),
+            refresh_token: Some("spent-rt".into()),
+            expires_at: chrono::DateTime::from_timestamp(expires, 0),
+            ..Default::default()
+        };
+        let earlier = std::time::SystemTime::now() - Duration::from_secs(60);
+        write_home_at(provider, &home, &spent, earlier);
+        let read = |home| {
+            let (c, _) = pill_router_acp::harness::read_home_credential(provider, home).unwrap();
+            (c.access_token.expose().to_string(), c.expires_at)
+        };
+        assert_eq!(read(&home), (spent_at.to_string(), spent.expires_at));
+
+        let c = rf.fresh(id).await.unwrap();
+        assert_eq!(c.access_token.expose(), fresh.access_token.expose());
+        let v = pill_router_acp::credentials::load_vault_credential(&e.db, &e.vault, provider, id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(v.access_token.expose(), fresh.access_token.expose());
+        assert_eq!(
+            v.refresh_token.unwrap().expose(),
+            fresh.refresh_token.unwrap().expose()
+        );
+        // The home gets it too.
+        assert_eq!(read(&home).0, fresh.access_token.expose(), "{provider}");
+    }
 }
 
 /// A reset time out of range costs neither the account's own reading nor the

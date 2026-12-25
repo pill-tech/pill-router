@@ -34,7 +34,7 @@ use super::{
     ANTHROPIC_OAUTH_BETA, GrantsRead, PollError, PollResult, QuotaPoller, anthropic_user_agent,
     raw_grant_id, read_json, scoped_grant_id,
 };
-use crate::util::{first, num, parse_time};
+use crate::util::{first, num, parse_time, parse_time_to_limit};
 
 /// Whether `r` already reports a scoped weekly bucket for `scope`, in any
 /// casing.
@@ -208,10 +208,13 @@ pub(crate) fn parse_grant(
         )
         .and_then(Value::as_bool)
         .unwrap_or(false),
-        starts_at: first(g, &["starts_at", "available_at", "valid_from"]).and_then(parse_time),
+        // Dropped, an absurd date would open what it keeps closed.
+        starts_at: first(g, &["starts_at", "available_at", "valid_from"])
+            .and_then(parse_time_to_limit),
         expires_at: first(g, &["expires_at", "ends_at", "expiry", "valid_until"])
-            .and_then(parse_time),
-        cooldown_until: first(g, &["cooldown_until", "next_available_at"]).and_then(parse_time),
+            .and_then(parse_time_to_limit),
+        cooldown_until: first(g, &["cooldown_until", "next_available_at"])
+            .and_then(parse_time_to_limit),
         usable_now: usable,
         paused: g.get("paused").and_then(Value::as_bool).unwrap_or(false),
         unavailable_reason,
@@ -304,7 +307,7 @@ pub fn parse_anthropic_usage(account_id: &str, v: &Value) -> PollResult {
     let cooldown = raw
         .filter(|c| c.is_object())
         .and_then(|c| first(c, &["cooldown_until", "next_available_at"]))
-        .and_then(parse_time);
+        .and_then(parse_time_to_limit);
     let scopes: Vec<String> = r
         .buckets
         .iter()
@@ -820,6 +823,88 @@ mod tests {
             let entry = json!({"id": "g", "count": count});
             let g = parse_grant("cc", SubscriptionProvider::ClaudeCode, &entry, false);
             assert_eq!(g.map(|g| g.resets_left), left, "{entry}");
+        }
+    }
+
+    fn text(at: Option<DateTime<Utc>>) -> Option<String> {
+        at.map(|t| t.to_rfc3339())
+    }
+
+    /// The ends of the years 1970 to 9999.
+    const START: &str = "1970-01-01T00:00:00+00:00";
+    const END: &str = "9999-12-31T23:59:59+00:00";
+
+    /// Dates of a reset outside 1970 to 9999, and which end each is moved to.
+    fn absurd_dates() -> Vec<(Value, &'static str)> {
+        vec![
+            (json!("9999-12-31T23:59:59-00:01"), END),
+            (json!(1.8e15), END),
+            (json!("1.8e15"), END),
+            // Too large for chrono.
+            (json!(1e30), END),
+            (json!("1e30"), END),
+            (json!("0001-01-01T00:00:00Z"), START),
+            (json!("1969-12-31T23:59:59Z"), START),
+            (json!("1970-01-01T00:00:00+00:01"), START),
+        ]
+    }
+
+    #[test]
+    fn a_resets_absurd_date_closes_it_as_a_real_one_would() {
+        let now = Utc::now();
+        let later = now + chrono::Duration::hours(5);
+        let db = pill_router_core::Database::open_in_memory().unwrap();
+        for (v, end) in absurd_dates() {
+            for (field, open) in [
+                ("starts_at", end == START),
+                ("cooldown_until", end == START),
+                ("expires_at", end == END),
+            ] {
+                // Nothing but the date says whether it is usable.
+                let entry = json!({"id": "g", "clears": ["five_hour"], field: v});
+                let claude = json!({"cedar_ember": {"grants": [entry]}});
+                let claude = parse_anthropic_usage("a", &claude).grants;
+                let codex = json!({"credits": [entry]});
+                let codex = super::super::parse_openai_credits("a", &codex).unwrap();
+                for grants in [claude, codex] {
+                    let g = &grants[0];
+                    assert!(g.usable_now, "{entry}");
+                    assert_eq!(g.redeemable_at(now), open, "{entry}");
+                    assert_eq!(g.redeemable_at(later), open, "{entry}");
+                    let at = match field {
+                        "starts_at" => g.starts_at,
+                        "expires_at" => g.expires_at,
+                        _ => g.cooldown_until,
+                    };
+                    assert_eq!(text(at).as_deref(), Some(end), "{entry}");
+                    db.save_grants("a", &grants).unwrap();
+                    assert_eq!(db.list_grants().unwrap(), grants, "{entry}");
+                }
+            }
+        }
+        for v in [json!(0), json!(-1), json!("-1"), json!("soon"), json!(null)] {
+            let entry = json!({"id": "g", "starts_at": v, "cooldown_until": v, "expires_at": v});
+            let g = parse_grant("a", SubscriptionProvider::ClaudeCode, &entry, false).unwrap();
+            assert_eq!((g.starts_at, g.cooldown_until), (None, None), "{entry}");
+            assert_eq!(g.expires_at, None, "{entry}");
+        }
+    }
+
+    #[test]
+    fn an_absurd_account_wide_cooldown_closes_every_reset_without_its_own() {
+        let now = Utc::now();
+        for (v, end) in absurd_dates() {
+            for field in ["cooldown_until", "next_available_at"] {
+                let v = json!({"cedar_ember": {field: v, "grants": [
+                    {"id": "a", "clears": ["five_hour"]},
+                    {"id": "b", "clears": ["five_hour"], "cooldown_until": "0001-01-01T00:00:00Z"}
+                ]}});
+                let g = parse_anthropic_usage("cc", &v).grants;
+                assert_eq!(text(g[0].cooldown_until).as_deref(), Some(end), "{v}");
+                assert_eq!(g[0].redeemable_at(now), end == START, "{v}");
+                // Its own cooldown is over, whatever the account's says.
+                assert!(g[1].redeemable_at(now), "{v}");
+            }
         }
     }
 

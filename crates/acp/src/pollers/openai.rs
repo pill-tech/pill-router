@@ -374,6 +374,25 @@ mod tests {
     }
 
     #[test]
+    fn a_reset_years_away_keeps_the_usage_without_a_reset() {
+        let now = Utc::now();
+        // Seconds from now, and a point in time (read as milliseconds).
+        for (key, v) in [
+            ("reset_after_seconds", json!(1.8e12)),
+            ("reset_after_seconds", json!(366 * 86400 + 1)),
+            ("reset_at", json!(1.8e15)),
+        ] {
+            let r = parse_openai_usage(
+                &json!({"rate_limit": {"primary_window":
+                    {"used_percent": 10, "limit_window_seconds": 18000, key: v}}}),
+                now,
+            );
+            let five = bucket(&r, BucketKind::FiveHour).unwrap();
+            assert_eq!((five.used_pct, five.resets_at), (10.0, None), "{key} {v}");
+        }
+    }
+
+    #[test]
     fn credits_restart_week() {
         let v = json!({"credits": [
             {"id": "rc_1", "expires_at": "2030-01-01T00:00:00Z", "requires_limit": true},

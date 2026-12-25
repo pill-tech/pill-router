@@ -52,15 +52,22 @@ async fn token(
         json!({"https://api.openai.com/auth": {"chatgpt_account_id": "acc-123", "chatgpt_plan_type": "pro"}, "email": "person@example.invalid", "sub": "sub-1"})
     };
     let id_token = format!("e30.{}.sig", b64(claims.to_string().as_bytes()));
-    (
-        StatusCode::OK,
-        Json(json!({
-            "access_token": format!("at-{code}"),
-            "refresh_token": "rt-secret-value",
-            "id_token": id_token,
-            "expires_in": if code.ends_with("absurd") { json!(1e30) } else { json!(3600) }
-        })),
-    )
+    let mut reply = json!({
+        "access_token": format!("at-{code}"),
+        "refresh_token": "rt-secret-value",
+        "id_token": id_token,
+        "expires_in": match code.rsplit('-').next() {
+            Some("absurd") => json!(1e30),
+            Some("millennia") => json!(1.8e12),
+            Some("null") => json!(null),
+            Some("text") => json!("3600s"),
+            _ => json!(3600),
+        }
+    });
+    if code.ends_with("missing") {
+        reply.as_object_mut().unwrap().remove("expires_in");
+    }
+    (StatusCode::OK, Json(reply))
 }
 
 async fn mock_provider() -> (String, Seen) {
@@ -435,6 +442,56 @@ async fn a_sign_in_with_an_absurd_token_lifetime_completes() {
             // As when the provider sends no `expires_in`.
             assert_eq!(cred.expires_at, None, "{provider}");
         }
+    }
+}
+
+/// The expiry a sign-in to `provider` with `code` stores, and the times just
+/// before and after it.
+async fn expiry_after_signin(
+    provider: SubscriptionProvider,
+    code: &str,
+) -> (
+    chrono::DateTime<chrono::Utc>,
+    Option<chrono::DateTime<chrono::Utc>>,
+    chrono::DateTime<chrono::Utc>,
+) {
+    let (e, _base, _seen, mut settings) = setup().await;
+    settings.antigravity.client_id = Some("ag-client".into());
+    settings.antigravity.client_secret = Some("ag-client-secret".into());
+    let m = manager(&e, settings);
+    let before = chrono::Utc::now();
+    let s = m.start_signin(provider, "x").await.unwrap();
+    let r = m.complete_signin(&s.flow_id, code).await.unwrap();
+    let after = chrono::Utc::now();
+    let secret =
+        e.db.account_credential_secret(&e.vault, &r.account_id)
+            .unwrap()
+            .unwrap();
+    let cred = OAuthCredential::from_secret(&secret).unwrap();
+    assert_eq!(cred.access_token.expose(), format!("at-{code}"));
+    (before, cred.expires_at, after)
+}
+
+#[tokio::test]
+async fn a_sign_in_for_millennia_has_no_expiry_of_its_own() {
+    for provider in [
+        SubscriptionProvider::ClaudeCode,
+        SubscriptionProvider::Codex,
+    ] {
+        let (_, at, _) = expiry_after_signin(provider, "millennia").await;
+        assert_eq!(at, None, "{provider}");
+    }
+}
+
+/// Its token is renewed before a harness starts only when an expiry is known.
+#[tokio::test]
+async fn an_antigravity_sign_in_without_a_usable_lifetime_gets_one_hour() {
+    let hour = chrono::Duration::hours(1);
+    for code in ["ag-missing", "ag-null", "ag-text", "ag-millennia"] {
+        let (before, at, after) =
+            expiry_after_signin(SubscriptionProvider::Antigravity, code).await;
+        let at = at.unwrap_or_else(|| panic!("{code}: no expiry"));
+        assert!(before + hour <= at && at <= after + hour, "{code}: {at}");
     }
 }
 

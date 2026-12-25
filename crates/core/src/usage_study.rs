@@ -34,6 +34,7 @@ use crate::quota::QuotaBucket;
 use crate::routing::{LockChange, LockKind, LockObserver};
 use crate::secret::{redact_url_queries, scrub_str};
 use crate::storage::Database;
+use crate::times::plausible_time;
 use crate::usage::UsageRollup;
 
 /// Rows older than this are deleted.
@@ -1354,8 +1355,9 @@ fn account_study(
 }
 
 /// Parse a read API range: `from` / `to` as RFC 3339 or unix milliseconds;
-/// `to` defaults to `now`, `from` to a day before `to`. Refused when `from`
-/// is not before `to` or the range is longer than [`MAX_RANGE_DAYS`].
+/// `to` defaults to `now`, `from` to a day before `to`. Refused when one is
+/// outside the years 1970 to 9999, `from` is not before `to` or the range is
+/// longer than [`MAX_RANGE_DAYS`].
 pub fn parse_range(
     from: Option<&str>,
     to: Option<&str>,
@@ -1363,12 +1365,14 @@ pub fn parse_range(
 ) -> Result<(DateTime<Utc>, DateTime<Utc>), String> {
     let parse = |name: &str, v: &str| -> Result<DateTime<Utc>, String> {
         let v = v.trim();
-        if let Ok(ms) = v.parse::<i64>() {
-            return DateTime::from_timestamp_millis(ms)
-                .ok_or_else(|| format!("`{name}` is out of range"));
-        }
-        parse_ts_text(v)
-            .ok_or_else(|| format!("`{name}` must be an RFC 3339 time or unix milliseconds"))
+        let t = match v.parse::<i64>() {
+            Ok(ms) => DateTime::from_timestamp_millis(ms),
+            Err(_) => Some(parse_ts_text(v).ok_or_else(|| {
+                format!("`{name}` must be an RFC 3339 time or unix milliseconds")
+            })?),
+        };
+        t.and_then(plausible_time)
+            .ok_or_else(|| format!("`{name}` is out of range"))
     };
     let to = match to.filter(|s| !s.trim().is_empty()) {
         Some(v) => parse("to", v)?,
@@ -1556,6 +1560,46 @@ mod tests {
         );
         assert!(parse_range(Some("2026-01-01T00:00:00Z"), None, now).is_err());
         assert!(parse_range(Some("yesterday"), None, now).is_err());
+    }
+
+    #[test]
+    fn a_range_outside_1970_to_9999_is_refused() {
+        let now = t("2026-12-16T12:00:00Z");
+        let first = DateTime::UNIX_EPOCH;
+        let last = t("9999-12-31T23:59:59.999Z");
+        let day = Duration::days(1);
+        assert_eq!(
+            parse_range(None, Some("0"), now),
+            Ok((first - day, first)),
+            "only the default start is before 1970"
+        );
+        assert_eq!(
+            parse_range(None, Some("253402300799999"), now),
+            Ok((last - day, last))
+        );
+        assert_eq!(
+            parse_range(Some("0"), Some("1970-01-02T00:00:00Z"), now),
+            Ok((first, first + day))
+        );
+        for v in [
+            "-1",
+            "253402300800000",
+            "-9223372036854775808",
+            "1969-12-31T23:59:59Z",
+            "0000-01-01T00:00:00Z",
+            "9999-12-31T23:59:59-00:01",
+        ] {
+            assert_eq!(
+                parse_range(None, Some(v), now),
+                Err("`to` is out of range".into()),
+                "{v}"
+            );
+            assert_eq!(
+                parse_range(Some(v), None, now),
+                Err("`from` is out of range".into()),
+                "{v}"
+            );
+        }
     }
 
     #[test]
