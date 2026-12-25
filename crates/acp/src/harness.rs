@@ -23,7 +23,7 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot};
 
@@ -767,12 +767,56 @@ struct Shared {
     pending: Mutex<HashMap<RequestId, oneshot::Sender<Result<Value, RpcError>>>>,
     subscribers: Mutex<HashMap<String, mpsc::Sender<ChildEvent>>>,
     alive: AtomicBool,
-    out_tx: mpsc::UnboundedSender<String>,
+    /// Lines for the harness's stdin; `None` once it is over (see
+    /// [`Shared::close_input`]).
+    out_tx: Mutex<Option<mpsc::UnboundedSender<String>>>,
     /// The manager's shutdown marks (see [`AcpChild::watch_shutdown`]).
     shutdown: OnceLock<ShutdownFlag>,
 }
 
 impl Shared {
+    /// With the lines its [`write_lines`] is to send.
+    fn new() -> (Arc<Self>, mpsc::UnboundedReceiver<String>) {
+        let (out_tx, out_rx) = mpsc::unbounded_channel();
+        let shared = Self {
+            pending: Mutex::new(HashMap::new()),
+            subscribers: Mutex::new(HashMap::new()),
+            alive: AtomicBool::new(true),
+            out_tx: Mutex::new(Some(out_tx)),
+            shutdown: OnceLock::new(),
+        };
+        (Arc::new(shared), out_rx)
+    }
+
+    /// Queue `line` for the harness. `false` when nobody sends it any more.
+    fn send_line(&self, line: String) -> bool {
+        let out_tx = self.out_tx.lock();
+        out_tx.as_ref().is_some_and(|tx| tx.send(line).is_ok())
+    }
+
+    /// Queue `line`, which nobody waits for. Once nobody sends it, the calls
+    /// that are still open fail, as when a write fails: a cancelled turn whose
+    /// harness is over ends by that alone if a helper keeps the output open.
+    ///
+    /// Not while [`Shared::fail_all_on_death`] still looks for a stop: the
+    /// sender goes only after it, and [`write_lines`] keeps the other end
+    /// until it returns, so lines are still queued then.
+    fn tell(&self, line: String) {
+        if !self.send_line(line) {
+            self.fail_all("harness stdin closed");
+        }
+    }
+
+    /// The harness is over (and marked dead): its writer sends what is queued,
+    /// then ends and closes the harness's stdin. The writer cannot tell by
+    /// itself, and an open session may hold the dead harness for long.
+    fn close_input(&self) {
+        // A call queues its line under this lock, after its look at `alive`:
+        // none is refused here that was let in.
+        let _pending = self.pending.lock();
+        *self.out_tx.lock() = None;
+    }
+
     /// The harness went away on its own (its output closed, or its input
     /// broke) and nothing here stopped it: fail its pending calls with
     /// `why`, or with [`HARNESS_SHUTDOWN_MSG`] when the process is stopping.
@@ -849,10 +893,30 @@ impl Shared {
                             "{method} (no client attached)"
                         ))),
                     );
-                    let _ = self.out_tx.send(resp.to_line());
+                    self.tell(resp.to_line());
                 }
             }
         }
+    }
+}
+
+/// A harness's writer: sends every outgoing line, until [`Shared::close_input`].
+/// Whatever ends it early, a panic included, the open calls fail.
+async fn write_lines(
+    shared: Arc<Shared>,
+    mut lines: mpsc::UnboundedReceiver<String>,
+    mut stdin: impl AsyncWrite + Unpin,
+) {
+    let all_sent = contain("writing to a harness", async {
+        while let Some(line) = lines.recv().await {
+            if stdin.write_all(line.as_bytes()).await.is_err() || stdin.flush().await.is_err() {
+                return false;
+            }
+        }
+        true
+    });
+    if all_sent.await != Some(true) {
+        shared.fail_all_on_death("harness stdin closed").await;
     }
 }
 
@@ -995,39 +1059,11 @@ impl AcpChild {
             .ok_or_else(|| AcpError::Harness("no stdout".into()))?;
         let stderr = child.stderr.take();
 
-        let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
-        let shared = Arc::new(Shared {
-            pending: Mutex::new(HashMap::new()),
-            subscribers: Mutex::new(HashMap::new()),
-            alive: AtomicBool::new(true),
-            out_tx,
-            shutdown: OnceLock::new(),
-        });
-
-        // Writer: serialize every outgoing line through one task.
-        let writer_shared = shared.clone();
-        // Whatever ends it early, a panic included, the open calls fail.
-        tokio::spawn(async move {
-            let mut stdin = stdin;
-            let all_sent = contain("writing to a harness", async {
-                while let Some(line) = out_rx.recv().await {
-                    if stdin.write_all(line.as_bytes()).await.is_err()
-                        || stdin.flush().await.is_err()
-                    {
-                        return false;
-                    }
-                }
-                true
-            });
-            if all_sent.await != Some(true) {
-                writer_shared
-                    .fail_all_on_death("harness stdin closed")
-                    .await;
-            }
-        });
+        let (shared, out_rx) = Shared::new();
+        tokio::spawn(write_lines(shared.clone(), out_rx, stdin));
 
         // Reader: dispatch responses, notifications and agent→client requests.
-        // The same goes for its end.
+        // Whatever ends it, a panic included, the open calls fail.
         let reader_shared = shared.clone();
         let acct = account_id.to_string();
         tokio::spawn(async move {
@@ -1052,6 +1088,7 @@ impl AcpChild {
             })
             .await;
             reader_shared.fail_all_on_death("harness exited").await;
+            reader_shared.close_input();
         });
 
         if let Some(stderr) = stderr {
@@ -1137,6 +1174,14 @@ impl AcpChild {
         self.retired.store(true, Ordering::SeqCst);
         self.shared.alive.store(false, Ordering::SeqCst);
         true
+    }
+
+    /// Whether the harness is dead without the manager having retired it, and
+    /// its open calls have failed: nobody else ends what is left of it.
+    fn died(&self) -> bool {
+        // In this order: `has_in_flight` waits for a `try_retire` that saw the
+        // harness alive just before it died, and `was_retired` then tells.
+        !self.is_alive() && !self.has_in_flight() && !self.was_retired()
     }
 
     /// Count a new client session on this harness. `None` when the harness
@@ -1292,6 +1337,9 @@ impl AcpChild {
     pub async fn terminate(&self) {
         self.shared.alive.store(false, Ordering::SeqCst);
         self.process.lock().await.shutdown(TERMINATE_GRACE).await;
+        // Its reader does this too, once the output closes. A helper that got
+        // away can hold that open.
+        self.shared.close_input();
     }
 
     /// Read `flag` when this harness dies on its own (see
@@ -1364,23 +1412,25 @@ impl AcpChild {
             return Err(RpcError::internal("harness is not running"));
         }
         let id = RequestId::Num(self.next_id.fetch_add(1, Ordering::SeqCst));
+        let line = Message::request(id.clone(), method, params).to_line();
         let (tx, rx) = oneshot::channel();
-        {
-            // Checked under the pending lock: see `try_retire`.
+        let queued = {
+            // Checked, and the line queued, under the pending lock: see
+            // `try_retire` and `Shared::close_input`.
             let mut pending = self.shared.pending.lock();
             if !self.is_alive() {
                 return Err(RpcError::internal("harness is not running"));
             }
             pending.insert(id.clone(), tx);
-        }
+            self.shared.send_line(line)
+        };
         // From here on the entry leaves the pending map however this ends
         // (answer, timeout, or the caller dropping this future).
         let _entry = PendingEntry {
             shared: &self.shared,
-            id: id.clone(),
+            id,
         };
-        let line = Message::request(id, method, params).to_line();
-        if self.shared.out_tx.send(line).is_err() {
+        if !queued {
             return Err(RpcError::internal("harness stdin closed"));
         }
         let fut = async {
@@ -1399,18 +1449,13 @@ impl AcpChild {
     }
 
     pub fn notify(&self, method: &str, params: Value) {
-        let _ = self
-            .shared
-            .out_tx
-            .send(Message::notification(method, params).to_line());
+        self.shared
+            .tell(Message::notification(method, params).to_line());
     }
 
     /// Answer an agent→client request.
     pub fn respond(&self, id: RequestId, result: Result<Value, RpcError>) {
-        let _ = self
-            .shared
-            .out_tx
-            .send(Message::response(id, result).to_line());
+        self.shared.tell(Message::response(id, result).to_line());
     }
 
     /// Receive every event addressed to `child_session_id` (bounded channel).
@@ -2114,6 +2159,24 @@ impl HarnessManager {
         let _ = ended.await;
     }
 
+    /// End what is left of every harness that [`AcpChild::died`]: its process
+    /// can still run (its reader panicked, say), or its helpers. Whoever takes
+    /// one out of its list ends it, so each is ended once.
+    fn end_dead(&self) -> Vec<tokio::task::JoinHandle<()>> {
+        let mut ended = Vec::new();
+        let mut stays = |account_id: &str, child: &Arc<AcpChild>| {
+            let died = child.died();
+            if died {
+                tracing::info!(account = %account_id, "ending what is left of a dead harness");
+                ended.push(self.end(child.clone(), self.home_work(account_id)));
+            }
+            !died
+        };
+        self.children.lock().retain(|id, c| stays(id, c));
+        self.draining.lock().retain(|(id, c)| stays(id, c));
+        ended
+    }
+
     /// See [`renew_expiring_antigravity_token`].
     async fn renew_expiring_antigravity_token(&self, account: &AccountConfig) -> AcpResult<()> {
         renew_expiring_antigravity_token(
@@ -2276,18 +2339,30 @@ impl HarnessManager {
         // stopped every harness it could see, so this one would outlive it.
         // The same goes for a removal, which takes the account out of the
         // config before its `stop` takes this lock.
-        let (shutting_down, removed) = {
+        let (shutting_down, removed, replaced) = {
             let mut children = self.children.lock();
             let down = self.shutdown.is_set();
             let removed = !configured(&self.config, &account.id);
+            let mut replaced = false;
             if !down && !removed {
                 if let Some(board) = &self.prompt_caps {
                     board.set(account.id.clone(), prompt_capabilities(&child.agent_info()));
                 }
-                children.insert(account.id.clone(), child.clone());
+                // A dead one, which an open session may still hold. It stays
+                // in sight until `end_dead` ends it.
+                if let Some(old) = children.insert(account.id.clone(), child.clone())
+                    && !old.was_retired()
+                {
+                    self.draining.lock().push((account.id.clone(), old));
+                    replaced = true;
+                }
             }
-            (down, removed)
+            (down, removed, replaced)
         };
+        if replaced {
+            // Not waited for: the new one is ready.
+            drop(self.end_dead());
+        }
         if shutting_down {
             child.shared.fail_all(HARNESS_SHUTDOWN_MSG);
             let _ = self.end(child, work).await;
@@ -2341,16 +2416,18 @@ impl HarnessManager {
     fn drain(&self, account_id: &str, child: &Arc<AcpChild>) {
         let mut children = self.children.lock();
         child.mark_draining();
+        // Else it is draining already, or whoever took it out ends it.
         if children
             .get(account_id)
             .is_some_and(|c| Arc::ptr_eq(c, child))
         {
             children.remove(account_id);
-        }
-        let mut draining = self.draining.lock();
-        draining.retain(|(_, c)| c.is_alive());
-        if child.is_alive() && !draining.iter().any(|(_, c)| Arc::ptr_eq(c, child)) {
-            draining.push((account_id.to_string(), child.clone()));
+            // One that just died too, for `end_dead`; a retired one is being
+            // ended.
+            if !child.was_retired() {
+                let mut draining = self.draining.lock();
+                draining.push((account_id.to_string(), child.clone()));
+            }
         }
     }
 
@@ -2378,7 +2455,8 @@ impl HarnessManager {
     /// - a draining harness is stopped once unused.
     pub async fn after_session_end(&self, account_id: &str, child: &Arc<AcpChild>) {
         if !child.is_alive() {
-            self.draining.lock().retain(|(_, c)| c.is_alive());
+            // Not waited for: nobody uses them.
+            drop(self.end_dead());
             return;
         }
         let acp = self.config.current().acp.clone();
@@ -2404,8 +2482,10 @@ impl HarnessManager {
     /// Stop every harness that has had no open session for at least
     /// `max_idle` (and every unused draining one). A harness with an open
     /// session (e.g. an idle multi-turn ACP client) is never touched.
-    /// Returns how many were stopped.
+    /// Returns how many were stopped, without the dead ones it clears away
+    /// (see [`HarnessManager::end_dead`]).
     pub async fn prune_idle_harnesses(&self, max_idle: Duration) -> usize {
+        futures::future::join_all(self.end_dead()).await;
         let mut candidates: Vec<(String, Arc<AcpChild>)> = self
             .children
             .lock()
@@ -2420,7 +2500,6 @@ impl HarnessManager {
                 stopped += 1;
             }
         }
-        self.draining.lock().retain(|(_, c)| c.is_alive());
         stopped
     }
 
@@ -3416,15 +3495,20 @@ mod tests {
     }
     #[cfg(unix)]
     mod process_lifecycle {
-        use crate::harness::{AcpChild, HarnessManager, TERMINATE_GRACE};
+        use crate::harness::{AcpChild, HarnessManager, Shared, TERMINATE_GRACE, write_lines};
         use crate::process::tests::{assert_gone, read_pid, running};
+        use crate::protocol::RequestId;
         use pill_router_core::config::AccountConfig;
         use pill_router_core::{
             ConfigStore, Database, MasterKey, RouterConfig, SubscriptionProvider, Vault,
         };
+        use serde_json::Value;
         use std::path::Path;
         use std::sync::Arc;
+        use std::sync::atomic::Ordering;
         use std::time::Duration;
+        use tokio::io::AsyncWrite;
+        use tokio::sync::oneshot;
 
         /// A script that starts a long-running grandchild in its own process
         /// group, records its pid in `file`, then waits on it.
@@ -3737,6 +3821,310 @@ mod tests {
             let ended = log.lines("reading from a harness ended unexpectedly");
             assert_eq!(ended.len(), 1, "{ended:?}");
             assert_eq!(log.lines("hunter2"), [""; 0]);
+        }
+
+        /// So does a writer that panicked, with the calls it did not send.
+        #[tokio::test]
+        async fn a_writer_that_panics_fails_the_open_calls() {
+            use crate::test_log::{PANIC_TEXT, TestLog};
+            use std::pin::Pin;
+            use std::task::{Context, Poll};
+            struct Panics;
+            impl AsyncWrite for Panics {
+                fn poll_write(
+                    self: Pin<&mut Self>,
+                    _: &mut Context<'_>,
+                    _: &[u8],
+                ) -> Poll<std::io::Result<usize>> {
+                    panic!("{PANIC_TEXT}");
+                }
+                fn poll_flush(
+                    self: Pin<&mut Self>,
+                    _: &mut Context<'_>,
+                ) -> Poll<std::io::Result<()>> {
+                    Poll::Ready(Ok(()))
+                }
+                fn poll_shutdown(
+                    self: Pin<&mut Self>,
+                    _: &mut Context<'_>,
+                ) -> Poll<std::io::Result<()>> {
+                    Poll::Ready(Ok(()))
+                }
+            }
+            let log = TestLog::listen();
+            let (shared, lines) = Shared::new();
+            let (tx, mut call) = oneshot::channel();
+            shared.pending.lock().insert(RequestId::Num(1), tx);
+            assert!(shared.send_line("{}\n".into()));
+            write_lines(shared.clone(), lines, Panics).await;
+            assert_eq!(
+                call.try_recv().unwrap().unwrap_err().message,
+                "harness stdin closed"
+            );
+            assert!(!shared.alive.load(Ordering::SeqCst));
+            let ended = log.lines("writing to a harness ended unexpectedly");
+            assert_eq!(ended.len(), 1, "{ended:?}");
+            assert_eq!(log.lines("hunter2"), [""; 0]);
+        }
+
+        /// A stop leaves an open call to the reader, which a helper that got
+        /// away can keep waiting. A cancel still ends the call.
+        #[tokio::test]
+        async fn a_cancel_after_the_end_fails_the_open_calls() {
+            let (shared, _lines) = Shared::new();
+            let (tx, mut call) = oneshot::channel();
+            shared.pending.lock().insert(RequestId::Num(1), tx);
+            shared.alive.store(false, Ordering::SeqCst);
+            shared.close_input();
+            assert!(call.try_recv().is_err(), "the end alone fails nothing");
+            shared.tell("{}\n".into());
+            assert_eq!(
+                call.try_recv().unwrap().unwrap_err().message,
+                "harness stdin closed"
+            );
+        }
+
+        /// Wait for `done`, or fail with `what`.
+        async fn until(what: &str, done: impl Fn() -> bool) {
+            let deadline = std::time::Instant::now() + Duration::from_secs(20);
+            while !done() {
+                assert!(std::time::Instant::now() < deadline, "{what}");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+
+        /// However a harness ends, its writer and reader end with it, even
+        /// while an open session still holds it.
+        #[tokio::test]
+        async fn a_harness_that_is_over_leaves_no_task_behind() {
+            for way in ["idle", "token", "removed", "shutdown", "exited"] {
+                let dir = tempfile::tempdir().unwrap();
+                let m = manager(dir.path(), None);
+                let script = match way {
+                    "exited" => "exit 0",
+                    _ => "cat >/dev/null",
+                };
+                let child = Arc::new(sh_child(dir.path(), "a", script));
+                m.children.lock().insert("a".into(), child.clone());
+                match way {
+                    "idle" => assert_eq!(m.prune_idle_harnesses(Duration::ZERO).await, 1),
+                    "token" => assert!(m.retire_if_idle("a", &child).await),
+                    "removed" => m.stop("a").await,
+                    "shutdown" => m.shutdown().await,
+                    _ => {}
+                }
+                until(&format!("{way}: a task still holds it"), || {
+                    Arc::strong_count(&child.shared) == 1
+                })
+                .await;
+                let shared = Arc::downgrade(&child.shared);
+                drop((m, child));
+                assert!(shared.upgrade().is_none(), "{way}");
+            }
+        }
+
+        /// The writer sends all that was queued before its harness was over,
+        /// and only then closes the harness's stdin.
+        #[tokio::test]
+        async fn lines_queued_before_the_end_are_still_sent() {
+            let dir = tempfile::tempdir().unwrap();
+            let [go, got, eof] = ["go", "got", "eof"].map(|f| dir.path().join(f));
+            // Its output closes, so it is over. It reads on after `go`.
+            let script = format!(
+                "exec >&-; while [ ! -e '{}' ]; do sleep 0.02; done; cat > '{}'; touch '{}'",
+                go.display(),
+                got.display(),
+                eof.display()
+            );
+            let child = sh_child(dir.path(), "a", &script);
+            // More than the pipe holds.
+            let text = "x".repeat(1024);
+            for n in 0..512 {
+                child.notify("test/line", serde_json::json!({"n": n, "text": text}));
+            }
+            until("its input stays open", || {
+                child.shared.out_tx.lock().is_none()
+            })
+            .await;
+            assert!(!child.is_alive());
+            std::fs::write(&go, "").unwrap();
+            until("its stdin never ended", || eof.exists()).await;
+            let got = std::fs::read_to_string(&got).unwrap();
+            let sent: Vec<i64> = got
+                .lines()
+                .map(|l| serde_json::from_str::<Value>(l).unwrap()["params"]["n"].clone())
+                .map(|n| n.as_i64().unwrap())
+                .collect();
+            assert_eq!(sent, (0..512).collect::<Vec<_>>());
+        }
+
+        /// The router's ends of the pipes of every harness it stopped.
+        #[cfg(target_os = "linux")]
+        #[tokio::test]
+        async fn starts_and_stops_leave_no_open_pipe_behind() {
+            fn open_here() -> Vec<std::path::PathBuf> {
+                let fds = std::fs::read_dir("/proc/self/fd").unwrap();
+                fds.flatten()
+                    .filter_map(|fd| std::fs::read_link(fd.path()).ok())
+                    .collect()
+            }
+            let dir = tempfile::tempdir().unwrap();
+            // Some shells become their last command: its output stays the pipe.
+            let script = "read -r _; echo '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}'; cat";
+            let m = manager(dir.path(), Some(script.into()));
+            let account = m.config.current().account("a").cloned().unwrap();
+            let mut theirs = std::collections::HashSet::new();
+            for _ in 0..10 {
+                let child = m.child(&account).await.unwrap();
+                // Its own ends name the same pipes, whatever other tests open.
+                // Not a pipe that this process inherited and passed on.
+                let pid = pid_of(&child).await;
+                for fd in 0..=2 {
+                    let pipe = std::fs::read_link(format!("/proc/{pid}/fd/{fd}")).unwrap();
+                    assert!(pipe.to_string_lossy().starts_with("pipe:"), "{pipe:?}");
+                    theirs.insert(pipe);
+                }
+                drop(child);
+                assert_eq!(m.prune_idle_harnesses(Duration::ZERO).await, 1);
+            }
+            assert_eq!(theirs.len(), 30, "{theirs:?}");
+            until("pipes are left open", || {
+                !open_here().iter().any(|p| theirs.contains(p))
+            })
+            .await;
+        }
+
+        /// A harness whose reader panicked still runs, but takes no call. The
+        /// next clean-up ends it, wherever it is, and nothing else.
+        #[tokio::test]
+        async fn the_clean_up_ends_a_dead_harness_that_still_runs() {
+            use crate::test_log::TestLog;
+            let _log = TestLog::panicking_at("non JSON-RPC line");
+            let dir = tempfile::tempdir().unwrap();
+            let day = Duration::from_secs(86_400);
+            for way in ["cached", "draining", "last session"] {
+                let m = manager(dir.path(), None);
+                // Does not mind that its stdin ends.
+                let script = "read -r _line; echo nonsense; exec sleep 60";
+                let child = Arc::new(sh_child(dir.path(), "a", script));
+                let pid = pid_of(&child).await;
+                m.children.lock().insert("a".into(), child.clone());
+                let newer = Arc::new(sh_child(dir.path(), "a", "cat >/dev/null"));
+                if way != "cached" {
+                    m.drain("a", &child);
+                    m.children.lock().insert("a".into(), newer.clone());
+                }
+                let call = child.request("session/prompt", serde_json::json!({}), None);
+                call.await.unwrap_err();
+                assert!(!child.is_alive() && running(pid).await, "{way}");
+                if way == "last session" {
+                    m.after_session_end("a", &child).await;
+                } else {
+                    assert_eq!(m.prune_idle_harnesses(day).await, 0, "{way}: not idle");
+                }
+                assert_gone(&[pid], Duration::from_secs(10)).await;
+                assert!(m.draining.lock().is_empty(), "{way}");
+                assert!(!child.was_retired(), "{way}");
+                let cached = m.children.lock().get("a").cloned();
+                if way == "cached" {
+                    assert!(cached.is_none());
+                } else {
+                    assert!(cached.is_some_and(|c| Arc::ptr_eq(&c, &newer)), "{way}");
+                    assert!(newer.is_alive() && running(pid_of(&newer).await).await);
+                }
+            }
+        }
+
+        /// One that is being ended already, or whose open calls still wait for
+        /// their verdict, is not the clean-up's to end.
+        #[tokio::test]
+        async fn the_clean_up_leaves_a_retired_harness_and_open_calls_alone() {
+            let dir = tempfile::tempdir().unwrap();
+            let m = manager(dir.path(), None);
+            let child = Arc::new(sh_child(dir.path(), "a", "cat >/dev/null"));
+            m.children.lock().insert("a".into(), child.clone());
+            assert!(child.try_retire());
+            assert!(m.end_dead().is_empty());
+            assert!(m.children.lock().contains_key("a"));
+            child.retired.store(false, Ordering::SeqCst);
+            let (tx, _call) = oneshot::channel();
+            child.shared.pending.lock().insert(RequestId::Num(9), tx);
+            assert!(m.end_dead().is_empty());
+            child.shared.pending.lock().clear();
+            assert_eq!(m.end_dead().len(), 1);
+            assert!(m.end_dead().is_empty(), "once");
+        }
+
+        /// Whoever took a harness out of its list ends it: a `drain` that comes
+        /// late does not list it once more.
+        #[tokio::test]
+        async fn a_late_drain_lists_only_what_nobody_else_ends() {
+            let dir = tempfile::tempdir().unwrap();
+            for way in ["stopped", "being stopped", "cleared away", "dead"] {
+                let m = manager(dir.path(), None);
+                let script = match way {
+                    "stopped" | "being stopped" => "cat >/dev/null",
+                    _ => "exit 0",
+                };
+                let child = Arc::new(sh_child(dir.path(), "a", script));
+                m.children.lock().insert("a".into(), child.clone());
+                match way {
+                    "stopped" => m.stop("a").await,
+                    // As far as `stop` gets before it marks the harness dead.
+                    "being stopped" => drop(m.children.lock().remove("a")),
+                    _ => until("it lives on", || child.died()).await,
+                }
+                if way == "cleared away" {
+                    assert_eq!(m.end_dead().len(), 1);
+                }
+                m.drain("a", &child);
+                assert!(m.children.lock().is_empty(), "{way}");
+                let listed = usize::from(way == "dead");
+                assert_eq!(m.draining.lock().len(), listed, "{way}");
+                assert_eq!(m.end_dead().len(), listed, "{way}");
+                assert!(m.draining.lock().is_empty(), "{way}");
+            }
+        }
+
+        /// A dead harness that still runs, and that an open session holds, is
+        /// ended once a new one takes its place.
+        #[tokio::test]
+        async fn a_dead_harness_that_is_replaced_is_ended() {
+            let dir = tempfile::tempdir().unwrap();
+            let script = "read -r _; echo '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}'; \
+                          cat >/dev/null";
+            for open_call in [false, true] {
+                let m = manager(dir.path(), Some(script.into()));
+                let account = m.config.current().account("a").cloned().unwrap();
+                // Its output closes, so it is over. It runs on.
+                let old = Arc::new(sh_child(dir.path(), "a", "exec >&-; exec sleep 60"));
+                let pid = pid_of(&old).await;
+                let _session = old.try_begin_session().unwrap();
+                m.children.lock().insert("a".into(), old.clone());
+                until("it lives on", || old.died()).await;
+                let (tx, _call) = oneshot::channel();
+                if open_call {
+                    old.shared.pending.lock().insert(RequestId::Num(9), tx);
+                }
+                let new = m.child(&account).await.unwrap();
+                if open_call {
+                    assert_eq!(m.draining.lock().len(), 1, "kept for the next pass");
+                    assert!(running(pid).await);
+                    old.shared.pending.lock().clear();
+                    let day = Duration::from_secs(86_400);
+                    assert_eq!(m.prune_idle_harnesses(day).await, 0);
+                }
+                assert_gone(&[pid], Duration::from_secs(10)).await;
+                assert!(m.draining.lock().is_empty());
+                until("its home is still in use", || {
+                    !crate::removal::in_use(dir.path(), "a")
+                })
+                .await;
+                assert!(new.home().exists());
+                assert!(new.is_alive() && running(pid_of(&new).await).await);
+                assert!(m.current("a").is_some_and(|c| Arc::ptr_eq(&c, &new)));
+                m.stop("a").await;
+            }
         }
     }
 }
