@@ -514,7 +514,8 @@ impl RedemptionExecutor {
 
     /// The account and grant of the pick `due`, while it may be spent
     /// automatically ([`Self::execute_due`]). Checked right before each
-    /// spend: the one before it may have taken minutes.
+    /// spend: the one before it may have taken minutes, so `accounts` and
+    /// `policy` are to be read again for it, not those `plan` was made with.
     pub fn still_due<'a>(
         &self,
         due: &DuePick,

@@ -526,6 +526,32 @@ fn pool_hold(input: &PlannerInput, world: &World, key: &StreamKey) -> Option<Poo
         .map(|(a, h)| PoolHold::Recheck(a.id.clone(), h))
 }
 
+/// Whether the pool of `due`, a pick of `run`, has to wait after all, by the
+/// accounts and [`PlannerInput::awaiting_recheck`] of `live`: read again while
+/// the pass runs, since an account may have been enabled meanwhile. The same
+/// rule as [`pool_hold`], but for the accounts in `own`: those the pass itself
+/// reset, which the plan counted on. One the plan did not know counts for
+/// every pool of its provider.
+pub(crate) fn held_since(
+    run: &PlanRun,
+    due: &DuePick,
+    live: &PlannerInput,
+    own: &BTreeSet<String>,
+) -> bool {
+    let pools = || run.redemptions.iter().map(|r| &r.pool);
+    let Some(key) = pools().find(|k| pool_id(k) == due.pool) else {
+        return true;
+    };
+    let serves = |id: &str| {
+        let known = run.world.accounts.iter().find(|a| a.id == id);
+        known.is_none_or(|a| a.lane_for(&key.scope).is_some())
+    };
+    live.accounts
+        .iter()
+        .filter(|a| a.enabled && a.provider == key.provider && !own.contains(&a.id))
+        .any(|a| live.awaiting_recheck.contains_key(&a.id) && serves(&a.id))
+}
+
 /// A pool's stable id: `claude_code`, `claude_code:fable`.
 fn pool_id(key: &StreamKey) -> String {
     match &key.scope {

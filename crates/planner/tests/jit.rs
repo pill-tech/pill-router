@@ -7,6 +7,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Duration, DurationRound, Utc};
 use parking_lot::Mutex;
 use std::sync::Arc;
+use tokio::sync::oneshot;
 
 use pill_router_core::config::AccountConfig;
 use pill_router_core::grants::{
@@ -1042,6 +1043,7 @@ async fn a_reset_cut_off_by_a_restart_is_checked_before_it_is_sent_again() {
         let source = Arc::new(Source {
             input: Mutex::new(all_blocked()),
             starts: Mutex::new(Vec::new()),
+            fails: Mutex::new(false),
         });
         let mock = redeemer();
         let check = Arc::new(GrantCheck {
@@ -1962,7 +1964,7 @@ async fn an_account_enabled_again_holds_its_pools_until_it_is_read() {
 #[tokio::test]
 async fn an_account_out_for_another_reason_still_holds_its_pools() {
     type Out = fn(&mut PlannerInput);
-    let cases: [(&str, Out); 5] = [
+    let cases: [(&str, Out); 6] = [
         ("not read yet", |_| {}),
         ("resting", |i| {
             i.routing_priorities.insert("a".into(), REST);
@@ -1975,17 +1977,54 @@ async fn an_account_out_for_another_reason_still_holds_its_pools() {
         ("health", |i| {
             i.health_excluded.insert("a".into());
         }),
+        ("health, as the router reports it", kept_out_by_health),
     ];
-    for (why, out) in cases {
-        let (sched, mock, source) = scheduler(all_blocked());
-        sched.run_once(now()).await.unwrap();
-        let mut i = with_a_enabled(all_blocked(), true);
-        out(&mut i);
-        *source.input.lock() = i;
-        let run = sched.run_once(now() + Duration::seconds(60)).await.unwrap();
-        assert!(names_a(&run.plan), "{why}: {}", describe(&run.plan));
-        assert_eq!(mock.calls(), [gid("a")], "{why}");
+    for unclear in [false, true] {
+        for (why, out) in cases {
+            let (sched, mock, source) = scheduler(all_blocked());
+            if unclear {
+                mock.unclear.lock().push(gid("a"));
+            }
+            sched.run_once(now()).await.unwrap();
+            let mut i = with_a_enabled(all_blocked(), true);
+            out(&mut i);
+            *source.input.lock() = i;
+            let run = sched.run_once(now() + Duration::seconds(60)).await.unwrap();
+            let why = format!("{why}, unclear: {unclear}");
+            assert!(names_a(&run.plan), "{why}: {}", describe(&run.plan));
+            assert_eq!(mock.calls(), [gid("a")], "{why}");
+        }
     }
+}
+
+/// `a` as the router reports an account that health keeps out: excluded, and
+/// locked until its next check.
+fn kept_out_by_health(i: &mut PlannerInput) {
+    i.health_excluded.insert("a".into());
+    let next_check = now() + Duration::hours(1);
+    i.active_locks.insert("a".into(), next_check);
+}
+
+/// Health keeps `a` out after an unclear answer. A reading that shows room
+/// does not end the wait, since `a` still serves nothing; one that shows a
+/// full week does, once the provider had time to show the reset.
+#[tokio::test]
+async fn an_account_kept_out_by_health_is_judged_like_a_locked_one() {
+    use BucketKind::{FiveHour, SevenDay};
+    let (sched, mock, _) = scheduler(all_blocked());
+    mock.unclear.lock().push(gid("a"));
+    sched.run_once(now()).await.unwrap();
+    let ended = ended(&sched);
+    let held = |week, ms| {
+        let t = ended + Duration::milliseconds(ms);
+        let mut i = a_read(&[(FiveHour, 0.0), (SevenDay, week)], false, t);
+        kept_out_by_health(&mut i);
+        holds_a(&sched, i, t)
+    };
+    let limit = jit::UNCLEAR_HOLD_MAX_SECS * 1000;
+    assert!(held(0.0, 60_000) && held(0.0, limit - 1000));
+    assert!(held(100.0, 44_000) && !held(100.0, 45_001));
+    assert!(!held(0.0, limit + 1));
 }
 
 // ---------------------------------------------------------------- a lock after an unclear answer
@@ -2166,6 +2205,167 @@ async fn while_nothing_is_ever_read_one_reset_goes_in_fifteen_minutes() {
     }
 }
 
+// ---------------------------------------------------------------- a change while a pass runs
+
+/// Claude and Codex are both out: `a`'s reset goes first, then `cx`'s.
+fn two_pools_out() -> PlannerInput {
+    let mut i = all_blocked();
+    add_dry_codex(&mut i);
+    i
+}
+
+/// Adds the disabled account `off` of `provider`, as dry as the others, and
+/// returns it with the reset it has.
+fn add_disabled(
+    i: &mut PlannerInput,
+    provider: SubscriptionProvider,
+) -> (AccountConfig, BankedGrant) {
+    let mut account = account("off", "pro");
+    (account.provider, account.enabled) = (provider, false);
+    i.accounts.push(account.clone());
+    let mut q = quota("off", (0.0, 180), (100.0, 80 * 60));
+    q.provider = provider;
+    i.quotas.push(q);
+    let mut grant = full_reset("off");
+    grant.provider = provider;
+    (account, grant)
+}
+
+/// Runs a pass and makes `change` while its first reset is under way.
+async fn pass_with(
+    sched: &AutoConsumeScheduler,
+    mock: &Redeemer,
+    source: &Source,
+    change: impl FnOnce(&mut PlannerInput),
+) -> SchedulerRun {
+    let (sent, answer) = mock.hold_next();
+    let meanwhile = async {
+        sent.await.unwrap();
+        change(&mut source.input.lock());
+        answer.send(()).unwrap();
+    };
+    let (run, ()) = tokio::join!(sched.run_once(now()), meanwhile);
+    run.unwrap()
+}
+
+type Change = fn(&mut PlannerInput);
+
+/// What is turned off, paused or removed while the first pool's reset runs
+/// counts for the second pool's, which is then not even tried. The next pass
+/// plans afresh.
+#[tokio::test]
+async fn a_change_during_a_pass_counts_for_the_resets_it_still_has_to_send() {
+    let both = [gid("a"), "cx:full".to_string()];
+    fn set(i: &mut PlannerInput, mode: ConsumeMode) {
+        i.policy.per_grant.insert("cx:full".into(), mode);
+    }
+    let cases: [(&str, Change); 6] = [
+        ("resets paused", |i| i.policy.auto_consume_enabled = false),
+        ("grant held", |i| set(i, ConsumeMode::Hold)),
+        ("grant only suggested", |i| set(i, ConsumeMode::SuggestOnly)),
+        ("provider held", |i| {
+            i.policy.per_provider.insert(CX, ConsumeMode::Hold);
+        }),
+        ("account disabled", |i| {
+            i.accounts.last_mut().unwrap().enabled = false
+        }),
+        ("account removed", |i| i.accounts.retain(|a| a.id != "cx")),
+    ];
+    let mut sent_all_the_same = Vec::new();
+    for (what, change) in cases {
+        let (sched, mock, source) = scheduler(two_pools_out());
+        let run = pass_with(&sched, &mock, &source, change).await;
+        assert_eq!(run.plan.due_now_grant_ids(), both, "{what}");
+        if mock.calls() != [gid("a")] {
+            sent_all_the_same.push(what);
+            continue;
+        }
+        assert_eq!(run.redemptions.len(), 1, "{what}");
+        let db = sched.executor().db();
+        assert_eq!(db.list_redemptions(10).unwrap().len(), 1, "{what}");
+        assert_eq!(db.count_activity_events().unwrap(), 1, "{what}");
+        // Changed back, it goes in the next pass.
+        *source.input.lock() = two_pools_out();
+        sched.run_once(now() + Duration::seconds(5)).await.unwrap();
+        assert_eq!(mock.calls(), both, "{what}");
+    }
+    assert!(sent_all_the_same.is_empty(), "{sent_all_the_same:?}");
+}
+
+/// A disabled account holds no pool after its unclear reset. Enabled while
+/// the pass runs, it holds the pools it serves, and no other provider's.
+#[tokio::test]
+async fn an_account_enabled_during_a_pass_holds_the_pools_it_serves() {
+    let enable: Change = |i| {
+        let off = i.accounts.iter_mut().find(|a| a.id == "off").unwrap();
+        off.enabled = true;
+    };
+    let nothing: Change = |_| {};
+    let (first, second) = (gid("a"), "cx:full".to_string());
+    let cases = [
+        (CX, nothing, vec![first.clone(), second.clone()]),
+        (CX, enable, vec![first.clone()]),
+        (CC, enable, vec![first, second]),
+    ];
+    for (provider, change, sent) in cases {
+        let mut i = two_pools_out();
+        let (off, grant) = add_disabled(&mut i, provider);
+        let (sched, mock, source) = scheduler(i);
+        mock.unclear.lock().push(gid("off"));
+        let r = sched.redeem_exclusive(&off, &grant, "manual").await;
+        assert_eq!(r.unwrap().status, UNCLEAR);
+        mock.calls.lock().clear();
+        let run = pass_with(&sched, &mock, &source, change).await;
+        assert_eq!(run.plan.due_now.len(), 2, "{:?}", run.plan.due_now);
+        assert_eq!(mock.calls(), sent, "{provider}");
+        // The one by hand is there too.
+        let rows = sched.executor().db().list_redemptions(10).unwrap();
+        assert_eq!(rows.len(), 1 + sent.len(), "{provider}");
+    }
+}
+
+/// Whatever can no longer be read is not known to be allowed.
+#[tokio::test]
+async fn a_pass_that_cannot_look_again_sends_nothing_more() {
+    let (sched, mock, source) = scheduler(two_pools_out());
+    let fail = |_: &mut PlannerInput| *source.fails.lock() = true;
+    let run = pass_with(&sched, &mock, &source, fail).await;
+    assert_eq!(run.redemptions.len(), 1);
+    assert_eq!(mock.calls(), [gid("a")]);
+}
+
+#[tokio::test]
+async fn a_change_during_a_pass_adds_no_reset_to_it() {
+    let mut i = two_pools_out();
+    i.policy
+        .per_grant
+        .insert("cx:full".into(), ConsumeMode::Hold);
+    let (sched, mock, source) = scheduler(i);
+    pass_with(&sched, &mock, &source, |i| i.policy.per_grant.clear()).await;
+    assert_eq!(mock.calls(), [gid("a")]);
+    sched.run_once(now() + Duration::seconds(5)).await.unwrap();
+    assert_eq!(mock.calls(), [gid("a"), "cx:full".into()]);
+}
+
+/// `a` serves Fable too, and its own reset leaves Fable out: the plan counted
+/// on that reset, so it does not hold back `c`'s in the same pass, however it
+/// was answered.
+#[tokio::test]
+async fn a_pass_is_not_held_up_by_its_own_resets() {
+    let mut i = claude_and_fable_out();
+    i.grants[0].clears = vec![GrantClears::FiveHour, GrantClears::SevenDay];
+    for unclear in [false, true] {
+        let (sched, mock, source) = scheduler(i.clone());
+        if unclear {
+            mock.unclear.lock().push(gid("a"));
+        }
+        let run = pass_with(&sched, &mock, &source, |_| {}).await;
+        let both = [gid("a"), fable_gid("c")];
+        assert_eq!(run.plan.due_now_grant_ids(), both);
+        assert_eq!(mock.calls(), both, "unclear: {unclear}");
+    }
+}
+
 // ---------------------------------------------------------------- Claude holds Fable (M-f, M-e)
 
 /// Claude is out: `a`'s week and Fable week are spent (back in 100h) and it
@@ -2317,6 +2517,8 @@ struct Source {
     input: Mutex<PlannerInput>,
     /// When each pass asked for its input (the pass starts).
     starts: Mutex<Vec<tokio::time::Instant>>,
+    /// Nothing can be read any more.
+    fails: Mutex<bool>,
 }
 
 #[async_trait]
@@ -2326,6 +2528,9 @@ impl PlannerInputSource for Source {
         now: DateTime<Utc>,
     ) -> pill_router_core::CoreResult<PlannerInput> {
         self.starts.lock().push(tokio::time::Instant::now());
+        if *self.fails.lock() {
+            return Err(pill_router_core::CoreError::Invalid("unreadable".into()));
+        }
         let mut i = self.input.lock().clone();
         i.now = now;
         Ok(i)
@@ -2348,11 +2553,21 @@ struct Redeemer {
     cooling: Mutex<Option<std::time::Duration>>,
     /// Each call takes this long.
     delay: Mutex<Option<std::time::Duration>>,
+    /// The next call says that it was sent, and waits to be answered.
+    held: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
 }
 
 impl Redeemer {
     fn calls(&self) -> Vec<String> {
         self.calls.lock().clone()
+    }
+
+    /// Hold the next call open: when it was sent, and how to let it go on.
+    fn hold_next(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (sent, was_sent) = oneshot::channel();
+        let (answer, answered) = oneshot::channel();
+        *self.held.lock() = Some((sent, answered));
+        (was_sent, answer)
     }
 }
 
@@ -2368,6 +2583,11 @@ impl GrantRedeemer for Redeemer {
         let delay = *self.delay.lock();
         if let Some(d) = delay {
             tokio::time::sleep(d).await;
+        }
+        let held = self.held.lock().take();
+        if let Some((sent, answered)) = held {
+            sent.send(()).unwrap();
+            answered.await.unwrap();
         }
         if self.reject.lock().contains(&grant.id) {
             return RedeemOutcome::Rejected {
@@ -2419,6 +2639,7 @@ fn redeemer() -> Arc<Redeemer> {
         refuse: Mutex::new(Vec::new()),
         cooling: Mutex::new(None),
         delay: Mutex::new(None),
+        held: Mutex::new(None),
     })
 }
 
@@ -2431,6 +2652,7 @@ fn scheduler_on(
     let source = Arc::new(Source {
         input: Mutex::new(i),
         starts: Mutex::new(Vec::new()),
+        fails: Mutex::new(false),
     });
     let mock = redeemer();
     let exec = Arc::new(

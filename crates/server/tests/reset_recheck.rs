@@ -885,6 +885,30 @@ async fn a_reset_is_held_and_polled_while_another_pools_still_runs() {
     assert_eq!(f.resets().len(), 2);
 }
 
+/// The same two, and automatic resets are paused while the first one runs:
+/// the second is not sent, by the live config of the router itself.
+#[tokio::test]
+async fn a_pause_while_a_reset_runs_stops_the_next_pools() {
+    let f = fixture_with(TRIES, &["x"]).await;
+    for id in ["a", "x"] {
+        f.upstream(id, |a| a.slow_reset = true);
+    }
+    let scheduler = f.s.scheduler.clone();
+    let pass = tokio::spawn(async move { scheduler.run_once(Utc::now()).await.unwrap() });
+    assert!(within(|| f.resets().len() == 1).await);
+    let pause = |c: &mut RouterConfig| {
+        c.reset_policy.auto_consume_enabled = false;
+        Ok(())
+    };
+    f.s.config.update(pause).unwrap();
+    f.p.gate.send_replace(true);
+    let run = pass.await.unwrap();
+    assert_eq!(run.plan.due_now.len(), 2, "{:?}", run.plan.due_now);
+    assert_eq!(run.redemptions.len(), 1, "{:?}", run.redemptions);
+    assert_eq!(f.resets().len(), 1);
+    assert_eq!(f.s.db.list_redemptions(10).unwrap().len(), 1);
+}
+
 /// The router is started again right after a reset: its first pass finds it
 /// in the ledger, and the account is polled.
 #[tokio::test]

@@ -42,7 +42,7 @@ use crate::executor::{
     LedgerHolds, RecentSpend, RedemptionExecutor, Tried, ledger_holds, only_earlier_try_counts,
 };
 use crate::jit::{FULL_READING_WAIT_SECS, RECHECK_FLOOR_SECS, UNCLEAR_HOLD_MAX_SECS};
-use crate::optimizer::plan;
+use crate::optimizer::{PlanRun, held_since, plan_run};
 use crate::simulator::DRY_FRAC;
 use crate::types::{PlannerInput, RecheckHold, ResetPlan};
 
@@ -68,13 +68,13 @@ pub trait PlannerInputSource: Send + Sync {
     async fn planner_input(&self, now: DateTime<Utc>) -> CoreResult<PlannerInput>;
 }
 
-/// Run [`plan`] on the blocking pool, never on an async worker: a pass
-/// takes seconds on a large fleet. Hands `input` back with the plan; a
+/// Run [`plan_run`] on the blocking pool, never on an async worker: a pass
+/// takes seconds on a large fleet. Hands `input` back with the run; a
 /// panicked pass is an internal error (`Io`), never a panic here.
-async fn plan_blocking(input: PlannerInput) -> CoreResult<(PlannerInput, ResetPlan)> {
+async fn plan_blocking(input: PlannerInput) -> CoreResult<(PlannerInput, PlanRun)> {
     tokio::task::spawn_blocking(move || {
-        let p = plan(&input);
-        (input, p)
+        let run = plan_run(&input);
+        (input, run)
     })
     .await
     .map_err(|e| CoreError::Io(std::io::Error::other(format!("planner pass failed: {e}"))))
@@ -150,12 +150,13 @@ impl Hold {
     /// it shows, or while it needs a new sign-in: nobody can read it until a
     /// person acts.
     ///
-    /// With quota polling off no account is ever read, so every confirmed
-    /// reset is waited for as long as an unclear one. That is on purpose:
-    /// after the shorter wait each pass would spend the next reset on the
-    /// same old numbers. A disabled account is not read either; its hold
-    /// keeps its time too, for when it is enabled again, but holds no pool
-    /// until then ([`PlannerInput::awaiting_recheck`]).
+    /// With quota polling off an account is read only when somebody refreshes
+    /// it by hand, or when the headers of an answer name every window it has.
+    /// Until then a confirmed reset is waited for as long as an unclear one.
+    /// That is on purpose: after the shorter wait each pass would spend the
+    /// next reset on the same old numbers. A disabled account is not read
+    /// either; its hold keeps its time too, for when it is enabled again, but
+    /// holds no pool until then ([`PlannerInput::awaiting_recheck`]).
     fn until(&self, quota: Option<&AccountQuota>) -> DateTime<Utc> {
         let looked_at = quota.is_some_and(|q| q.needs_signin || q.read_after(self.at));
         self.at
@@ -303,11 +304,12 @@ impl Drop for Trying<'_> {
 ///
 /// So after an unclear answer a locked account is judged by what a poll lifts
 /// the lock by: its [`GENERAL_WINDOWS`], full from
-/// [`POLL_CLEAR_MAX_GENERAL_PCT`]. One at that or more says that the reset
-/// did not go through, and the lock stays. With all of them below it the lock
-/// is out of date, and a model's own full week says nothing: the reset may not
-/// clear that one. An account that reports no general window goes by any
-/// window.
+/// [`POLL_CLEAR_MAX_GENERAL_PCT`]. With one at that or more the lock stays, so
+/// there is nothing to wait for: either the reset did not go through, or the
+/// full window is a spend cap, which a banked reset does not clear. With all
+/// of them below it the lock is out of date, and a model's own full week says
+/// nothing: the reset may not clear that one. An account that reports no
+/// general window goes by any window.
 ///
 /// The hold still lasts to its time limit when the windows show room and no
 /// poll lifts the lock, as on an account that health keeps out: it counts as
@@ -829,8 +831,8 @@ impl AutoConsumeScheduler {
     /// Plan without spending anything (for previews and `resets_plan`).
     pub async fn preview(&self, now: DateTime<Utc>) -> CoreResult<ResetPlan> {
         let input = self.prepared_input(now).await?;
-        let (_, p) = plan_blocking(input).await?;
-        Ok(p)
+        let (_, run) = plan_blocking(input).await?;
+        Ok(run.plan)
     }
 
     async fn prepared_input(&self, now: DateTime<Utc>) -> CoreResult<PlannerInput> {
@@ -838,6 +840,21 @@ impl AutoConsumeScheduler {
         self.calibration.augment(&mut input, now);
         self.apply_holds(&mut input, now);
         Ok(input)
+    }
+
+    /// The input as it is now, for a pass that already planned, with the
+    /// accounts awaiting their re-check ([`PlannerInput::awaiting_recheck`]).
+    /// By the time it is now: the pass may have started many minutes ago, and
+    /// its `now` would pass for a clock that is off ([`clock_offset`]).
+    async fn look_again(&self) -> CoreResult<PlannerInput> {
+        let offset = self.offset();
+        let now = Utc::now() + offset;
+        let mut live = self.source.planner_input(now).await?;
+        self.take_in(offset);
+        let holds = self.holds.lock();
+        live.awaiting_recheck = awaiting(&holds.by_account, &live.quotas, &live.active_locks, now);
+        drop(holds);
+        Ok(live)
     }
 
     /// Ask the running loop ([`Self::spawn_until`], [`Self::spawn`]) for a
@@ -1029,29 +1046,44 @@ impl AutoConsumeScheduler {
         // readings at most, and a pass takes no longer for it.
         let save = self.save_calibration(input.accounts.iter().map(|a| a.id.clone()).collect());
         let (planned, ()) = tokio::join!(plan_blocking(input), save);
-        let (input, p) = planned?;
+        let (input, run) = planned?;
+        let p = &run.plan;
         if let Some(h) = &self.hints {
             h.publish(p.routing_hints.clone());
         }
         // Each reset is held and announced as it ends, not after the last
-        // pool's call, which may take minutes.
+        // pool's call, which may take minutes. So what is configured, and who
+        // is held, is read again for each. That only ever stops a pick: the
+        // next pass plans afresh. The grant stays the one planned with: with
+        // a newer count it would be another reset.
         let mut redemptions = Vec::new();
+        let mut own = BTreeSet::new();
         for due in &p.due_now {
-            let (accounts, grants) = (&input.accounts, &input.grants);
+            let live = match self.look_again().await {
+                Ok(live) => live,
+                Err(e) => {
+                    tracing::warn!(grant = %due.grant_id, error = %e, "could not check a planned reset again; not sent");
+                    continue;
+                }
+            };
+            let (accounts, policy) = (&live.accounts, &live.policy);
             let still = self
                 .executor
-                .still_due(due, &p, accounts, grants, &input.policy, now);
+                .still_due(due, p, accounts, &input.grants, policy, now)
+                .filter(|_| !held_since(&run, due, &live, &own));
             let Some((account, grant)) = still else {
+                tracing::info!(grant = %due.grant_id, "a planned reset is not due any more; not sent");
                 continue;
             };
+            own.insert(account.id.clone());
             match self.attempt(account, grant, "auto", Some(now)).await {
                 Ok(r) => redemptions.push(r),
                 Err(e) => tracing::warn!(grant = %grant.id, error = %e, "auto redemption failed"),
             }
         }
-        *self.latest.write() = Some(p.clone());
+        *self.latest.write() = Some(run.plan.clone());
         Ok(SchedulerRun {
-            plan: p,
+            plan: run.plan,
             redemptions,
         })
     }
