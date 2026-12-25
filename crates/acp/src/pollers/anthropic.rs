@@ -94,6 +94,18 @@ fn clears_from(v: Option<&Value>, scope: &GrantScope) -> Vec<GrantClears> {
     out
 }
 
+/// The fields that may hold a grant's id.
+const GRANT_ID_FIELDS: [&str; 4] = ["id", "grant_id", "credit_id", "uuid"];
+
+/// Whether the list entry `g` says which grant it is.
+pub(super) fn names_grant(g: &Value) -> bool {
+    match first(g, &GRANT_ID_FIELDS) {
+        Some(Value::String(id)) => !id.trim().is_empty(),
+        Some(Value::Number(_)) => true,
+        _ => false,
+    }
+}
+
 /// Parse one provider grant object (shared with the OpenAI credits parser).
 pub(crate) fn parse_grant(
     account_id: &str,
@@ -105,7 +117,7 @@ pub(crate) fn parse_grant(
     if !g.is_object() {
         return None;
     }
-    let raw_id = first(g, &["id", "grant_id", "credit_id", "uuid"])
+    let raw_id = first(g, &GRANT_ID_FIELDS)
         .map(|v| {
             v.as_str()
                 .map(str::to_string)
@@ -204,7 +216,8 @@ pub(crate) fn grant_list(v: &Value) -> Option<&[Value]> {
 /// What the usage payload's field about banked resets, `raw`, says.
 fn grants_read(raw: Option<&Value>) -> GrantsRead {
     let field = |k| raw.and_then(|r| r.get(k));
-    let ineligible = field("eligible").and_then(Value::as_bool) == Some(false);
+    let eligible = field("eligible").filter(|e| !e.is_null());
+    let ineligible = eligible.and_then(Value::as_bool) == Some(false);
     // Withheld from this client surface: Anthropic no longer accepts the user
     // agent sent, and a list that comes with it says nothing.
     if ineligible && field("ineligible_reason").and_then(Value::as_str) == Some("surface") {
@@ -212,8 +225,9 @@ fn grants_read(raw: Option<&Value>) -> GrantsRead {
     }
     match raw.and_then(grant_list) {
         None => GrantsRead::Missing,
-        Some(_) if ineligible => GrantsRead::Ineligible,
-        Some(_) => GrantsRead::Listed,
+        // Neither yes nor no is not a yes.
+        Some(_) if eligible.is_some_and(|e| e.as_bool() != Some(true)) => GrantsRead::Unproven,
+        Some(items) => GrantsRead::of_list(items),
     }
 }
 
@@ -826,8 +840,8 @@ mod tests {
             (json!("surface"), json!([]), GrantsRead::Unknown, 0),
             (json!("surface"), one.clone(), GrantsRead::Unknown, 0),
             (json!("plan"), json!(null), GrantsRead::Missing, 0),
-            (json!("plan"), json!([]), GrantsRead::Ineligible, 0),
-            (json!(null), one.clone(), GrantsRead::Ineligible, 1),
+            (json!("plan"), json!([]), GrantsRead::Unproven, 0),
+            (json!(null), one.clone(), GrantsRead::Unproven, 1),
         ] {
             for field in ["cedar_ember", "banked_resets", "reset_grants"] {
                 let v = json!({field: {

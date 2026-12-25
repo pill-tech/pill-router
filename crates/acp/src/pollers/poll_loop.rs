@@ -285,9 +285,9 @@ pub fn apply_poll_result_at(
         match r.grants_read {
             GrantsRead::Unknown => keep_known_grants(pool, db, account, now)?,
             GrantsRead::Missing => drop_unlisted_grants(pool, db, account, now)?,
-            GrantsRead::Listed | GrantsRead::Ineligible => {
-                pool.reset_lists().loaded(&account.id);
+            GrantsRead::Listed | GrantsRead::Unproven => {
                 db.save_grants(&account.id, &r.grants)?;
+                pool.reset_lists().loaded(&account.id);
             }
         }
         record_quota_history(db, account, r, now);
@@ -362,9 +362,9 @@ fn drop_unlisted_grants(
     account: &AccountConfig,
     now: DateTime<Utc>,
 ) -> CoreResult<()> {
-    pool.reset_lists().loaded(&account.id);
     let dropped = db.count_grants(&account.id)?;
     db.save_grants(&account.id, &[])?;
+    pool.reset_lists().loaded(&account.id);
     if dropped > 0 && pool.reset_lists().drop_log_due(&account.id, now) {
         tracing::warn!(
             account_id = %account.id,
@@ -1046,7 +1046,7 @@ impl PollerLoop {
         }
         if !r.grants_read.is_proof() {
             return Err(AcpError::Harness(format!(
-                "the provider did not say which banked resets `{account_id}` has"
+                "the provider's answer does not prove which banked resets of `{account_id}` were used"
             )));
         }
         Ok(r.grants)

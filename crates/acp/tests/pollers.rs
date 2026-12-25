@@ -942,6 +942,145 @@ async fn a_claude_list_of_resets_counts_also_when_empty() {
     }
 }
 
+/// Lists in which one entry cannot be read, and the resets of the others.
+fn half_read_lists() -> Vec<(&'static str, Vec<&'static str>)> {
+    vec![
+        (r#"["r_1"]"#, vec![]),
+        ("[null]", vec![]),
+        ("[7]", vec![]),
+        ("[[]]", vec![]),
+        (r#"[{"id": "other"}, null]"#, vec!["other"]),
+        (r#"[{"id": "r_2"}, "r_1"]"#, vec!["r_2"]),
+        (r#"[{"id": "r_2"}, {"label": "One reset"}]"#, vec!["r_2"]),
+        (r#"[{"id": "r_2"}, {"id": null}]"#, vec!["r_2"]),
+        (r#"[{"id": "r_2"}, {"id": " "}]"#, vec!["r_2"]),
+        // Used up, but whose?
+        (r#"[{"id": "r_2"}, {"resets_left": 0}]"#, vec!["r_2"]),
+    ]
+}
+
+/// Lists that can be read in full, and the resets left in them.
+fn full_read_lists() -> Vec<(&'static str, Vec<&'static str>)> {
+    vec![
+        ("[]", vec![]),
+        (r#"[{"id": "r_1", "resets_left": 0}]"#, vec![]),
+        (
+            r#"[{"id": "r_1", "resets_left": 0}, {"id": "r_2"}]"#,
+            vec!["r_2"],
+        ),
+        (r#"[{"grant_id": 12}]"#, vec!["12"]),
+    ]
+}
+
+/// The list `answer` was just polled for `id`, the regular way and by the
+/// check before a repeated reset: what it holds is stored, and only a list
+/// read in full says that the others are gone.
+async fn check_list(
+    e: &common::Env,
+    lp: &PollerLoop,
+    id: &str,
+    (list, want, proof): (&str, &[&str], bool),
+) {
+    let want: Vec<_> = want.iter().map(|w| format!("{id}:{w}")).collect();
+    let h = lp.account_health_check(id).await.unwrap();
+    assert_eq!((h.status.as_str(), &h.error), ("active", &None), "{list}");
+    let checked = lp.refresh_grants(id).await;
+    let stored = stored_resets(e);
+    assert!(want.iter().all(|w| stored.contains(w)), "{list} {stored:?}");
+    if proof {
+        let ids: Vec<_> = checked.unwrap().into_iter().map(|g| g.id).collect();
+        assert_eq!((&ids, &stored), (&want, &want), "{list}");
+    } else {
+        assert!(!stored.contains(&format!("{id}:r_1")), "{list}");
+        let err = checked.expect_err(list).to_string();
+        assert!(err.contains(id) && !err.contains("r_"), "{err}");
+    }
+}
+
+/// An entry of the list that cannot be read may be any reset, so the list
+/// does not say that one is gone. What can be read is stored.
+#[tokio::test]
+async fn a_claude_list_with_an_unreadable_entry_proves_nothing() {
+    let (e, mock) = claude_env().await;
+    let lp = default_loop(&e);
+    let half = half_read_lists().into_iter().map(|(l, w)| (l, w, false));
+    let full = full_read_lists().into_iter().map(|(l, w)| (l, w, true));
+    for (list, want, proof) in half.chain(full) {
+        let items: Value = serde_json::from_str(list).unwrap();
+        for answer in [
+            json!({"cedar_ember": items}),
+            json!({"cedar_ember": {"eligible": true, "grants": items}}),
+        ] {
+            mock.say(&answer);
+            check_list(&e, &lp, "a1", (list, &want, proof)).await;
+        }
+    }
+}
+
+/// The same for Codex.
+#[tokio::test]
+async fn a_codex_list_with_an_unreadable_entry_proves_nothing() {
+    let (e, mock) = codex_env().await;
+    let lp = default_loop(&e);
+    let half = half_read_lists().into_iter().map(|(l, w)| (l, w, false));
+    let full = full_read_lists().into_iter().map(|(l, w)| (l, w, true));
+    for (list, want, proof) in half.chain(full) {
+        let wrapped: &'static str = format!(r#"{{"credits": {list}}}"#).leak();
+        for body in [list, wrapped] {
+            *mock.list.lock() = ResetList::Says(200, body);
+            check_list(&e, &lp, "cx1", (list, &want, proof)).await;
+        }
+    }
+}
+
+/// `eligible` that is neither yes nor no: the list with it proves nothing.
+#[tokio::test]
+async fn a_claude_list_with_an_unreadable_eligible_proves_nothing() {
+    let (e, mock) = claude_env().await;
+    let lp = default_loop(&e);
+    for (eligible, proof) in [
+        (json!("false"), false),
+        (json!("true"), false),
+        (json!(0), false),
+        (json!({}), false),
+        (json!(null), true),
+        (json!(true), true),
+    ] {
+        let grants = json!([{"id": "r_2"}]);
+        let answer = json!({"cedar_ember": {"eligible": eligible, "grants": grants}});
+        mock.say(&answer);
+        let case = answer.to_string();
+        check_list(&e, &lp, "a1", (&case, &["r_2"], proof)).await;
+    }
+}
+
+/// An answer that could not be stored does not end the day the resets last
+/// known are kept for.
+#[tokio::test]
+async fn an_answer_that_is_not_stored_does_not_restart_the_day() {
+    for answer in [claude_resets(), json!({})] {
+        let (e, mock) = claude_env().await;
+        let clock = pill_router_core::ManualClock::new(chrono::Utc::now());
+        let lp = loop_at(&e, &clock);
+        let polled = async |answer: &Value| {
+            mock.say(answer);
+            lp.account_health_check("a1").await.unwrap()
+        };
+        let sql = |sql: &str| e.db.with(|c| c.execute_batch(sql)).unwrap();
+        let withheld = &withheld_resets()[1];
+        assert_eq!(polled(&claude_resets()).await.grants, 2);
+        assert_eq!(polled(withheld).await.grants, 2);
+        clock.advance(chrono::Duration::hours(23));
+        sql("CREATE TRIGGER full_disk BEFORE DELETE ON banked_grants
+             BEGIN SELECT RAISE(ABORT, 'disk full'); END;");
+        assert_eq!(polled(&answer).await.status, "error", "{answer}");
+        sql("DROP TRIGGER full_disk;");
+        assert_eq!(polled(withheld).await.grants, 2, "{answer}");
+        clock.advance(chrono::Duration::hours(1));
+        assert_eq!(polled(withheld).await.grants, 0, "{answer}");
+    }
+}
+
 thread_local! {
     /// What this test's thread logged, while it listens.
     static LOGGED: std::cell::RefCell<Option<Vec<u8>>> = const { std::cell::RefCell::new(None) };

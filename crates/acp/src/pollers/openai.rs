@@ -96,11 +96,16 @@ pub fn parse_openai_usage(v: &Value, now: DateTime<Utc>) -> PollResult {
     r
 }
 
+/// The list of credits in a `wham/rate-limit-reset-credits` answer. `None`: it
+/// holds none, so it does not say what is banked.
+fn credit_list(v: &Value) -> Option<&[Value]> {
+    grant_list(first(v, &["credits", "reset_credits"]).unwrap_or(v))
+}
+
 /// Parse `wham/rate-limit-reset-credits` into banked grants (`restarts_week = true`).
-/// `None`: the answer holds no list, so it does not say what is banked.
+/// `None`: the answer holds no list.
 pub fn parse_openai_credits(account_id: &str, v: &Value) -> Option<Vec<BankedGrant>> {
-    let items = grant_list(first(v, &["credits", "reset_credits"]).unwrap_or(v))?;
-    let grants = items
+    let grants = credit_list(v)?
         .iter()
         .enumerate()
         .filter_map(|(i, g)| parse_grant(account_id, SubscriptionProvider::Codex, i, g, true))
@@ -142,14 +147,14 @@ impl OpenAiPoller {
         self
     }
 
-    /// The account's banked resets, else why nobody knows them (no body, no
-    /// token).
+    /// The account's banked resets and what the list is worth, else why nobody
+    /// knows them (no body, no token).
     async fn reset_list(
         &self,
         base: &str,
         account_id: &str,
         cred: &OAuthCredential,
-    ) -> Result<Vec<BankedGrant>, String> {
+    ) -> Result<(Vec<BankedGrant>, GrantsRead), String> {
         let url = format!("{base}/backend-api/wham/rate-limit-reset-credits");
         let resp = self
             .get(url, cred)
@@ -165,7 +170,10 @@ impl OpenAiPoller {
         let body = resp.bytes().await.map_err(error_text)?;
         let v: Value =
             serde_json::from_slice(&body).map_err(|_| "the answer is not JSON".to_string())?;
-        parse_openai_credits(account_id, &v).ok_or_else(|| "the answer holds no list".to_string())
+        credit_list(&v)
+            .map(GrantsRead::of_list)
+            .and_then(|read| Some((parse_openai_credits(account_id, &v)?, read)))
+            .ok_or_else(|| "the answer holds no list".to_string())
     }
 
     /// Note that the reset list of `account_id` did not load. Whether to log
@@ -237,9 +245,10 @@ impl QuotaPoller for OpenAiPoller {
         let usage = read_json(resp).await?;
         let mut r = parse_openai_usage(&usage, now());
         match self.reset_list(&base, &account.id, cred).await {
-            Ok(grants) => {
+            Ok((grants, read)) => {
                 self.reset_list_warned.lock().remove(&account.id);
                 r.grants = grants;
+                r.grants_read = read;
             }
             Err(why) => {
                 if self.reset_list_warning_due(&account.id) {
@@ -435,7 +444,7 @@ mod tests {
     fn what_the_grants_are_worth_is_only_serialized_when_not_listed() {
         for (read, text) in [
             (GrantsRead::Listed, None),
-            (GrantsRead::Ineligible, Some("ineligible")),
+            (GrantsRead::Unproven, Some("unproven")),
             (GrantsRead::Missing, Some("missing")),
             (GrantsRead::Unknown, Some("unknown")),
         ] {

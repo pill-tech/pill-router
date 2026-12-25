@@ -54,6 +54,7 @@ use pill_router_core::quota::{AccountQuota, QuotaBucket};
 use pill_router_core::usage_study::{QuotaSample, QuotaSource};
 use pill_router_core::{OAuthCredential, SubscriptionProvider};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Arc;
 use thiserror::Error;
@@ -113,12 +114,15 @@ pub fn antigravity_client_version(user_agent: &str) -> String {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GrantsRead {
-    /// The provider listed them: one that is not in `grants` is gone.
+    /// The provider listed them, and the whole list could be read: one that is
+    /// not in `grants` is gone.
     #[default]
     Listed,
-    /// It listed them, but as for an account that is not eligible: `grants`
-    /// is stored, but a reset missing from it may not have been used.
-    Ineligible,
+    /// It listed them, but for an account that is not, or not clearly,
+    /// eligible, or with an entry that cannot be read: `grants` is stored, but
+    /// a reset missing from it, or listed with fewer left, may not have been
+    /// used.
+    Unproven,
     /// It answered without a list: `grants` is empty and stored as none, but
     /// that does not prove that a reset was used.
     Missing,
@@ -129,6 +133,17 @@ pub enum GrantsRead {
 }
 
 impl GrantsRead {
+    /// What a list with these entries says. One that is no object or names no
+    /// id may be any reset, so none can be called gone. One with nothing left
+    /// can be read.
+    fn of_list(items: &[Value]) -> Self {
+        if items.iter().all(anthropic::names_grant) {
+            Self::Listed
+        } else {
+            Self::Unproven
+        }
+    }
+
     /// Whether a reset that `grants` does not hold was used.
     pub fn is_proof(&self) -> bool {
         *self == Self::Listed
