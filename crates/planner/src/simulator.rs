@@ -11,7 +11,7 @@
 
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use pill_router_core::config::AccountConfig;
 use pill_router_core::grants::{BankedGrant, GrantClears, GrantScope};
@@ -1089,6 +1089,36 @@ impl World {
         (res, account_trace, jit_out)
     }
 
+    /// What the executor would send right now if no pool were held, with the
+    /// accounts as they are at `start`.
+    pub(crate) fn due_without_holds(
+        &self,
+        policy: &JitPolicy,
+        start: &[SimAccount],
+    ) -> Vec<JitRedemption> {
+        let policy = JitPolicy {
+            held: BTreeSet::new(),
+            ..policy.clone()
+        };
+        let pools = self.demand.streams.keys();
+        let lanes: Vec<_> = pools.map(|key| jit::pool_lanes(start, key)).collect();
+        let mut out = Vec::new();
+        self.jit_hour(
+            &policy,
+            0,
+            self.t(0),
+            &lanes,
+            &mut start.to_vec(),
+            &mut Vec::new(),
+            &mut Vec::new(),
+            &mut Vec::new(),
+            &mut vec![None; self.grants.len()],
+            &mut out,
+        );
+        out.retain(|r| r.due);
+        out
+    }
+
     /// Hour `h` (`t`) of a just-in-time run: every pool (demand stream, in
     /// order) that cannot serve the hour gets one grant at a time, picked by
     /// [`jit::pick`], until it can or no grant is left that would help.
@@ -1114,14 +1144,16 @@ impl World {
     ) {
         let mut order = 0;
         let rounds: &[bool] = if h == 0 { &[true, false] } else { &[false] };
+        // What an automatic pick of hour 0 counts on: the accounts, and the
+        // grants spent, without any reset of this hour (`before`), and without
+        // the suggested ones (`unasked`).
+        let copy = |accounts: &[SimAccount], used: &[Option<usize>]| match h {
+            0 => (accounts.to_vec(), used.to_vec()),
+            _ => (Vec::new(), Vec::new()),
+        };
+        let before = copy(accounts, used);
+        let mut unasked = copy(accounts, used);
         for &due in rounds {
-            // The accounts without the suggested resets, for the hour's
-            // automatic picks that are not worth it then.
-            let mut unasked = if h == 0 && !due {
-                accounts.to_vec()
-            } else {
-                Vec::new()
-            };
             for (key, lanes) in self.demand.streams.keys().zip(stream_lanes) {
                 if self
                     .demand
@@ -1151,12 +1183,32 @@ impl World {
                     }
                     let gi = c.grant_index;
                     let g = &self.grants[gi];
-                    let mut needs_suggested = false;
-                    if h == 0 && !due && c.auto {
-                        let alone = jit::assess(self, policy, &unasked, key, gi, h, t, used);
-                        needs_suggested = alone.map_or(true, |a| a.under_floor && !c.under_floor);
+                    let (mut needs_suggested, mut needs_automatic) = (false, false);
+                    let mut dry_in = None;
+                    if h == 0 && c.auto {
+                        // Whether it goes by itself with the accounts so, and
+                        // then whether under the floor.
+                        let alone = |(accounts, used): &(Vec<SimAccount>, Vec<Option<usize>>)| {
+                            let a =
+                                jit::assess(self, policy, accounts, key, gi, h, t, used).ok()?;
+                            let kept_back = a.under_floor
+                                && !c.under_floor
+                                && jit::floor_keeps_back(
+                                    self, policy, accounts, key, gi, h, t, used,
+                                );
+                            (!kept_back).then_some(a.under_floor)
+                        };
+                        let without_suggested = alone(&unasked);
+                        needs_suggested = without_suggested.is_none();
+                        needs_automatic = !needs_suggested && alone(&before).is_none();
+                        if without_suggested == Some(true) {
+                            let pool = jit::pool_state(self, &unasked.0, lanes, key, t);
+                            dry_in = pool.minutes_left().filter(|_| !pool.out());
+                        }
                         if !needs_suggested {
-                            apply_redemption(&mut unasked[g.account_index], &g.grant, t, true);
+                            let account = &mut unasked.0[g.account_index];
+                            apply_redemption(account, &g.grant, t, true);
+                            unasked.1[gi] = Some(h);
                         }
                     }
                     if !redeem_and_track(g, gi, h, t, accounts, events, cleared, groups) {
@@ -1173,6 +1225,8 @@ impl World {
                         out_now: h == 0 && out_now,
                         due,
                         needs_suggested,
+                        needs_automatic,
+                        dry_in,
                         order,
                     });
                     order += 1;

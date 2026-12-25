@@ -3205,24 +3205,36 @@ fn a_reset_that_needs_a_suggested_one_covers_nothing() {
     let other = alone.replace("the suggested", "the other suggested");
     assert_eq!(rec(&p, "a:other-fable").reason, other);
     // `b` is reset in this pass, which clears its Fable week as well, but
-    // Fable needs more than that.
-    let mut i = helps_after_suggested(98.5, 40.0);
-    let five = BucketKind::FiveHour;
-    let full = i.quotas[1].buckets.iter_mut().find(|b| b.key.kind == five);
-    *full.unwrap() = QuotaBucket::new(
-        BucketKey::new(five),
-        100.0,
-        Some(now() + Duration::hours(3)),
-    );
-    i.grants.push(full_reset("b"));
-    i.usage.extend(fable_usage(500.0));
-    let p = plan(&i);
-    assert_eq!(p.due_now_grant_ids(), [gid("b")], "{}", describe(&p));
-    assert_eq!(rec(&p, &fable_gid("a")).reason, AFTER_THE_SUGGESTED);
-    assert_eq!(
-        rec(&p, &fable_gid("b")).reason,
-        "Not needed now: another reset on `b` is used now."
-    );
+    // Fable needs more than that. That leaves nothing to clear the floor, so
+    // `a`'s goes once Fable is out, if it gives back anything by itself.
+    for (a_week, a_why, b_why) in [
+        (
+            98.5,
+            "Waits until Claude Code (Fable) runs out (forecast",
+            "Not needed now: the reset on `a` covers Claude Code (Fable).",
+        ),
+        (
+            100.0,
+            AFTER_THE_SUGGESTED,
+            "Not needed now: another reset on `b` is used now.",
+        ),
+    ] {
+        let mut i = helps_after_suggested(a_week, 40.0);
+        let five = BucketKind::FiveHour;
+        let full = i.quotas[1].buckets.iter_mut().find(|b| b.key.kind == five);
+        *full.unwrap() = QuotaBucket::new(
+            BucketKey::new(five),
+            100.0,
+            Some(now() + Duration::hours(3)),
+        );
+        i.grants.push(full_reset("b"));
+        i.usage.extend(fable_usage(500.0));
+        let p = plan(&i);
+        assert_eq!(p.due_now_grant_ids(), [gid("b")], "{}", describe(&p));
+        let a = rec(&p, &fable_gid("a"));
+        assert!(a.reason.starts_with(a_why), "{a:?}");
+        assert_eq!(rec(&p, &fable_gid("b")).reason, b_why);
+    }
 }
 
 /// `z`, `a` and `b` go one after another for Claude, and each leaves Fable
@@ -3246,20 +3258,197 @@ fn a_later_pick_of_a_pool_is_never_shown_before_an_earlier_one() {
     i.api_fallback_by_provider.insert(CC, false);
     let p = plan(&i);
     assert_eq!(p.due_now_grant_ids(), [gid("z")]);
-    let minutes = |id: String| (rec(&p, &id).scheduled_at.unwrap() - now()).num_minutes();
-    let claude = ["z", "a", "b"].map(|id| minutes(gid(id)));
-    let fable = ["a", "b"].map(|id| minutes(fable_gid(id)));
+    let claude = minutes_until(&p, ["z", "a", "b"].map(gid));
+    let fable = minutes_until(&p, ["a", "b"].map(fable_gid));
     assert_eq!((claude, fable), ([0, 2, 4], [4, 6]), "{}", describe(&p));
 }
 
+/// Claude's reset service is unavailable for the next five minutes.
+fn unavailable(mut i: PlannerInput) -> (PlannerInput, DateTime<Utc>) {
+    let until = now() + Duration::minutes(5);
+    i.redeem_cooldowns.insert(CC, until);
+    (i, until)
+}
+
+/// Nothing clears the floor without the suggested reset, so `a`'s goes though
+/// it gives back little: at once, or as soon as nothing holds the pool.
+#[test]
+fn a_reset_under_the_floor_goes_by_itself_when_nothing_clears_it() {
+    let i = helps_after_suggested(98.5, 98.0);
+    assert_eq!(plan(&i).due_now_grant_ids(), [fable_gid("a")]);
+    let (held, until) = unavailable(i);
+    let p = plan(&held);
+    assert_eq!(p.due_now, []);
+    let r = rec(&p, &fable_gid("a"));
+    assert!(r.reason.starts_with("Waiting: Claude Code (Fable) ran out"));
+    assert!(r.reason.contains("this account goes first then"), "{r:?}");
+    assert_eq!(r.action, RecommendationAction::ScheduleAt(until));
+}
+
+/// The same while `w` serves Fable for a few more minutes: it goes once `w` has
+/// run dry, not within the lead time. So does `b`'s, if it is automatic and
+/// `a`'s needs the suggested one, though the plan does not use it.
+#[test]
+fn a_reset_under_the_floor_waits_until_its_pool_has_run_dry() {
+    let mut i = helps_after_suggested(98.5, 98.0);
+    i.accounts.push(account("w", "pro"));
+    let w = quota("w", (0.0, 180), (40.0, 90 * 60));
+    i.quotas.push(with_fable(w, 98.0, 90));
+    i.usage.extend(fable_usage(10.0));
+    let (world, _) = build_world(&i);
+    let mut keys = world.demand.streams.keys();
+    let fable = keys.find(|k| k.scope.is_some()).unwrap();
+    let lanes = pool_lanes(&world.accounts, fable);
+    let left = pool_state(&world, &world.accounts, &lanes, fable, now());
+    let left = left.minutes_left().unwrap();
+    assert!(left > 1.0 && left < 10.0, "{left}");
+
+    let p = plan(&i);
+    assert_eq!(p.due_now, [], "{}", describe(&p));
+    let r = rec(&p, &fable_gid("a"));
+    let at = now() + Duration::minutes(left.ceil() as i64);
+    assert_eq!(r.scheduled_at, Some(at), "{r:?}");
+    let waits = "Waits until Claude Code (Fable) runs out (forecast";
+    assert!(r.reason.starts_with(waits), "{r:?}");
+    let mut other = i.clone();
+    // Once `w` serves no more, it goes.
+    i.quotas[2] = with_fable(quota("w", (0.0, 180), (40.0, 90 * 60)), 100.0, 1);
+    assert_eq!(plan(&i).due_now_grant_ids(), [fable_gid("a")]);
+
+    let spent = quota("a", (0.0, 180), (100.0, 100 * 60));
+    other.quotas[0] = with_fable(spent, 100.0, 100);
+    other.policy.per_grant.remove(&fable_gid("b"));
+    let p = plan(&other);
+    assert_eq!(p.due_now, [], "{}", describe(&p));
+    assert_eq!(rec(&p, &fable_gid("a")).reason, AFTER_THE_SUGGESTED);
+    let b = rec(&p, &fable_gid("b"));
+    assert!(b.reason.starts_with(waits), "{b:?}");
+    let little = "it gives back too little to go before that.";
+    assert!(b.reason.ends_with(little), "{b:?}");
+    other.quotas[2] = i.quotas[2].clone();
+    assert_eq!(plan(&other).due_now_grant_ids(), [fable_gid("b")]);
+}
+
+/// The plan counts on `a`'s resets, of which one is only suggested. `b`'s
+/// automatic one goes as soon as nothing holds the pool, so it is not "not
+/// used", whether it helps a lot or a little, and whether it is planned for
+/// later or not at all.
+#[test]
+fn an_automatic_reset_that_goes_after_a_hold_says_so() {
+    for b_week in [40.0, 98.0] {
+        for lapses in [true, false] {
+            let what = format!("{b_week}, lapses: {lapses}");
+            let mut i = helps_after_suggested(100.0, b_week);
+            i.policy.per_grant.remove(&fable_gid("b"));
+            if !lapses {
+                i.grants[1].expires_at = full_reset("b").expires_at;
+            }
+            let mut second = i.grants[1].clone();
+            second.id = "b:second".into();
+            i.grants.push(second);
+            assert_eq!(plan(&i).due_now_grant_ids(), ["b:launch-fable"], "{what}");
+            let (held, until) = unavailable(i);
+            let p = plan(&held);
+            assert_eq!(p.due_now, [], "{what}");
+            assert_eq!(rec(&p, &fable_gid("a")).reason, AFTER_THE_SUGGESTED);
+            let b = rec(&p, &fable_gid("b"));
+            let waits = "Waiting: Claude Code (Fable) ran out, but the reset service is \
+                         unavailable until Mon 21 Dec 19:46 UTC; this reset may go then, if \
+                         Claude Code (Fable) is still out.";
+            assert!(b.reason.starts_with(waits), "{what}: {b:?}");
+            assert_eq!(b.action, RecommendationAction::ScheduleAt(until), "{what}");
+            assert_eq!(b.scheduled_at, Some(until), "{what}");
+            // Only one goes at a time, so nobody knows when this one does.
+            let second = rec(&p, "b:second");
+            if lapses {
+                assert_eq!(second.reason, waits, "{what}");
+                assert_eq!(second.action, RecommendationAction::Wait, "{what}");
+            }
+            assert!(!second.reason.starts_with("Not used"), "{what}: {second:?}");
+        }
+    }
+}
+
+/// `a`'s needs a suggested one, so `b`'s, planned after it, is the one that
+/// goes once nothing holds the pool.
+#[test]
+fn a_reset_that_needs_a_suggested_one_is_not_the_first_of_its_pool() {
+    let mut i = helps_after_suggested(100.0, 40.0);
+    i.policy.per_grant.remove(&fable_gid("b"));
+    i.usage.extend(fable_usage(500.0));
+    assert_eq!(plan(&i).due_now_grant_ids(), [fable_gid("b")]);
+    let (held, until) = unavailable(i);
+    let p = plan(&held);
+    assert_eq!(rec(&p, &fable_gid("a")).reason, AFTER_THE_SUGGESTED);
+    let b = rec(&p, &fable_gid("b"));
+    assert!(
+        b.reason.contains("this account goes first then"),
+        "{}",
+        describe(&p)
+    );
+    assert_eq!(b.scheduled_at, Some(until));
+}
+
+/// How many minutes from now each of `ids` is planned.
+fn minutes_until<const N: usize>(p: &ResetPlan, ids: [String; N]) -> [i64; N] {
+    ids.map(|id| (rec(p, &id).scheduled_at.unwrap() - now()).num_minutes())
+}
+
+/// Each reset lasts 5.5 minutes. With two of them Claude lasts 11, one more
+/// than the lead time, but the second does not go before two minutes passed.
+#[test]
+fn a_reset_for_later_in_the_hour_is_not_shown_before_the_one_before_it() {
+    let out = |id, back: i64| (id, (0.0, 180), (100.0, back * 60), true);
+    let i = pool(&[out("z", 120), out("a", 100), out("c", 90)], 131.0);
+    let p = plan(&i);
+    assert_eq!(p.due_now_grant_ids(), [gid("z")]);
+    let times = minutes_until(&p, ["z", "a", "c"].map(gid));
+    assert_eq!(times, [0, 2, 4], "{}", describe(&p));
+}
+
+/// `b`'s Fable reset helps only after its full one, third in line for Claude,
+/// whatever goes before it for Fable.
+#[test]
+fn a_reset_is_not_shown_before_the_one_on_its_account_it_counts_on() {
+    let mut i = PlannerInput::new(now());
+    for (id, week, back) in [
+        ("z", 100.0, 120),
+        ("y", 100.0, 100),
+        ("b", 100.0, 90),
+        ("w", 40.0, 130),
+    ] {
+        i.accounts.push(account(id, "pro"));
+        let q = quota(id, (0.0, 180), (week, back * 60));
+        i.quotas.push(with_fable(q, 100.0, back));
+        if id != "w" {
+            let mut full = full_reset(id);
+            full.clears = vec![GrantClears::FiveHour, GrantClears::SevenDay];
+            i.grants.push(full);
+        }
+    }
+    i.grants.extend(["b", "w"].map(fable_reset));
+    i.usage = usage(1000.0);
+    i.usage.extend(fable_usage(500.0));
+    i.api_fallback_by_provider.insert(CC, false);
+    let p = plan(&i);
+    assert_eq!(p.due_now_grant_ids(), [gid("z"), fable_gid("w")]);
+    let claude = minutes_until(&p, ["z", "y", "b"].map(gid));
+    let fable = minutes_until(&p, ["w", "b"].map(fable_gid));
+    assert_eq!((claude, fable), ([0, 2, 4], [0, 6]), "{}", describe(&p));
+}
+
 /// Every fixture of two pools, under every policy and with any one account
-/// held: what is due is always worth it by itself, and shown as it is.
+/// held: what is due is always worth it by itself, and shown as it is. What
+/// would be due without the hold never reads "not used" with it.
 #[test]
 fn what_is_due_is_judged_as_sent_under_every_policy() {
     let mut fixtures = vec![two_pools_out(), claude_and_fable_out(), fable_left_out()];
     for why in WAITS {
         fixtures.push(worth_nothing_alone(why));
         fixtures.push(needless_only_later(why));
+    }
+    for (a_week, b_week) in [(98.5, 98.0), (98.5, 88.0), (100.0, 40.0)] {
+        fixtures.push(helps_after_suggested(a_week, b_week));
     }
     let modes = [ConsumeMode::Auto, ConsumeMode::SuggestOnly];
     let (mut plans, mut due) = (0, 0);
@@ -3272,10 +3461,17 @@ fn what_is_due_is_judged_as_sent_under_every_policy() {
                     let mode = modes[n >> k & 1];
                     i.policy.per_grant.insert(g.id.clone(), mode);
                 }
+                let free = plan(&i);
                 i.awaiting_recheck
                     .extend(held.iter().map(|a| (a.clone(), waiting())));
+                let p = plan(&i);
+                for d in &free.due_now {
+                    let r = rec(&p, &d.grant_id);
+                    let used = !r.reason.starts_with("Not used");
+                    assert!(used, "{d:?}, {held:?} held\n{}", describe(&p));
+                }
                 plans += 1;
-                due += plan(&i).due_now.len();
+                due += p.due_now.len();
             }
         }
     }

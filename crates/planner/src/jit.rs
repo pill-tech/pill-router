@@ -146,10 +146,18 @@ pub struct JitRedemption {
     /// is out now and not held, judged by the accounts as they are and only
     /// the `due` ones before it. At most one per pool.
     pub due: bool,
-    /// At hour 0: an automatic pick that would not help, or only under the
-    /// [`MIN_LIFT_WEEK_SHARE`] floor, unless a suggested reset before it on its
-    /// account is used, which only a person can do.
+    /// At hour 0: an automatic pick that does not go unless a suggested reset
+    /// before it on its account is used, which only a person can do. Without
+    /// that one it would not help, or only under the [`MIN_LIFT_WEEK_SHARE`]
+    /// floor while another reset clears it ([`floor_keeps_back`]).
     pub needs_suggested: bool,
+    /// At hour 0: an automatic pick that in the same way does not go unless an
+    /// automatic one before it on its account went.
+    pub needs_automatic: bool,
+    /// At hour 0: minutes until the pool has run dry, for an automatic pick
+    /// under the floor without the suggested resets. No other clears it, so it
+    /// goes then, not within the lead time.
+    pub dry_in: Option<f64>,
     /// Position among this hour's redemptions (0 first).
     pub order: usize,
 }
@@ -496,6 +504,25 @@ pub fn pick(
         .into_iter()
         .filter(|c| !(floor_holds && c.under_floor))
         .min_by(|a, b| candidate_order(world, a, b))
+}
+
+/// Whether the [`MIN_LIFT_WEEK_SHARE`] floor keeps grant slot `gi`, which is
+/// under it, back in pool `key` even once the pool is fully out: another
+/// candidate clears it.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn floor_keeps_back(
+    world: &World,
+    policy: &JitPolicy,
+    accounts: &[SimAccount],
+    key: &StreamKey,
+    gi: usize,
+    h: usize,
+    t: DateTime<Utc>,
+    used: &[Option<usize>],
+) -> bool {
+    (0..world.grants.len()).any(|o| {
+        o != gi && assess(world, policy, accounts, key, o, h, t, used).is_ok_and(|c| !c.under_floor)
+    })
 }
 
 #[cfg(test)]
