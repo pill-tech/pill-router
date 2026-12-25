@@ -21,7 +21,7 @@ use pill_router_core::routing::{
 };
 use pill_router_core::shutdown::{SHUTDOWN_CUT_KIND, SHUTDOWN_CUT_MSG};
 use pill_router_core::signatures::SignatureNamespace;
-use pill_router_core::usage::{ErrorEvent, ErrorProvenance, UsageRecord};
+use pill_router_core::usage::{ErrorEvent, ErrorProvenance, UsageRecord, plausible_count};
 use pill_router_core::{
     AccountConfig, ApiDialect, CallerIdentity, ErrorCaller, OAuthCredential, RouterConfig,
     SubscriptionProvider,
@@ -347,15 +347,16 @@ pub(crate) fn router_503(
     resp
 }
 
-/// USD cost of `usage` at `pricing`. Unpriced cache tokens fall back to the
-/// common convention (reads at 10% of input, writes at 125%).
+/// USD cost of one request's `usage` at `pricing`. Unpriced cache tokens fall
+/// back to the common convention (reads at 10% of input, writes at 125%). A
+/// count the ledger saves as 0 ([`plausible_count`]) costs nothing.
 pub fn cost_usd(pricing: &Pricing, u: &Usage) -> f64 {
     pill_router_core::pricing::token_cost_usd(
         pricing,
-        u.input_tokens,
-        u.output_tokens,
-        u.cache_read_tokens,
-        u.cache_write_tokens,
+        plausible_count(u.input_tokens),
+        plausible_count(u.output_tokens),
+        plausible_count(u.cache_read_tokens),
+        plausible_count(u.cache_write_tokens),
     )
 }
 
@@ -10457,6 +10458,46 @@ mod tests {
                 ..Default::default()
             };
             assert!(cost_usd(&p, &u) > 0.0, "{m}");
+        }
+    }
+
+    /// Each priced count is priced up to the ledger's limit and worth nothing
+    /// above it; the others keep their price.
+    #[test]
+    fn a_count_the_ledger_drops_is_not_priced() {
+        use pill_router_core::usage::MAX_TOKEN_COUNT;
+        let p = Pricing {
+            input_per_mtok: 1.0,
+            output_per_mtok: 10.0,
+            cache_read_per_mtok: 0.1,
+            cache_write_per_mtok: 2.0,
+            ..Default::default()
+        };
+        let cost = |n: [u64; 4]| {
+            cost_usd(
+                &p,
+                &Usage {
+                    input_tokens: n[0],
+                    output_tokens: n[1],
+                    cache_read_tokens: n[2],
+                    cache_write_tokens: n[3],
+                    ..Default::default()
+                },
+            )
+        };
+        let each = [1.0, 10.0, 0.1, 2.0];
+        for (field, price) in each.into_iter().enumerate() {
+            let others = each.iter().sum::<f64>() - price;
+            for (n, want) in [
+                (MAX_TOKEN_COUNT, others + price * 1000.0),
+                (MAX_TOKEN_COUNT + 1, others),
+                (u64::MAX, others),
+            ] {
+                let mut counts = [1_000_000; 4];
+                counts[field] = n;
+                let got = cost(counts);
+                assert!((got - want).abs() < 1e-6, "{field}, {n}: {got}, not {want}");
+            }
         }
     }
 

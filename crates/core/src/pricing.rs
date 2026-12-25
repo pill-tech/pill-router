@@ -413,6 +413,23 @@ mod tests {
         assert_eq!(rollup_value_usd(&free), 0.0);
     }
 
+    /// An hour's row sums many requests, so the limit on one request's count
+    /// does not apply to it.
+    #[test]
+    fn an_hourly_row_above_the_request_limit_keeps_its_full_value() {
+        let n = 3 * crate::usage::MAX_TOKEN_COUNT;
+        let r = UsageRollup {
+            model: "claude-opus-5-5".into(),
+            target: "acct:a".into(),
+            input_tokens: n,
+            output_tokens: n,
+            ..Default::default()
+        };
+        // 3000M in at $4 + 3000M out at $20.
+        let usd = rollup_value_usd(&r);
+        assert!((usd - 72_000.0).abs() < 1e-6, "{usd}");
+    }
+
     #[test]
     fn a_free_tier_listed_first_does_not_shadow_a_priced_one() {
         let cfg = RouterConfig::parse(
