@@ -186,7 +186,7 @@ See [`SPEC.md`](SPEC.md) for the full technical architecture.
 
 ## Community
 
-Ask questions and compare setups on the [Pill Discord](https://pill.dev/discord). Report bugs and request features in [GitHub issues](https://github.com/pill-tech/pill-router/issues), where they can be tracked. Send security problems to `security@pill.dev`, never to Discord or an issue (see [`SECURITY.md`](SECURITY.md)).
+Questions, setups, and provider configs (remove your keys first): [Pill Discord](https://pill.dev/discord) (`#integrations` and `#support`). For bugs and patches, open a [GitHub issue](https://github.com/pill-tech/pill-router/issues).
 
 ## License
 
