@@ -10,7 +10,7 @@
 
 ACP-first AI subscription & API router with live all-model quota forecasting, smart banked-reset optimization, and a hosted MCP control plane — compiled to a single Rust binary.
 
-Part of [pill.dev](https://pill.dev).
+Part of [pill.dev](https://pill.dev). Questions? Join the [Pill Discord](https://pill.dev/discord).
 
 ## What it does
 
@@ -183,6 +183,10 @@ With the unit from `pill-router service install`, `systemctl --user reload pill-
 Supervisors that track the router's process ID themselves (supervisord, runit, s6, pm2 and the like) are not supported for hot swaps: they read the old process's exit as a crash. Under those, upgrade by restarting.
 
 See [`SPEC.md`](SPEC.md) for the full technical architecture.
+
+## Community
+
+Ask questions and compare setups on the [Pill Discord](https://pill.dev/discord). Report bugs and request features in [GitHub issues](https://github.com/pill-tech/pill-router/issues), where they can be tracked. Send security problems to `security@pill.dev`, never to Discord or an issue (see [`SECURITY.md`](SECURITY.md)).
 
 ## License
 

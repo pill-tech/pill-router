@@ -1,6 +1,6 @@
 # Contributing to pill-router
 
-Contributions, bug reports, and protocol/planner improvements are welcome. For larger changes, open an issue first to align on design. Security issues go to `security@pill.dev` (see [`SECURITY.md`](SECURITY.md)).
+Contributions, bug reports, and protocol/planner improvements are welcome. For larger changes, open an issue first to align on design. For questions, join the [Pill Discord](https://pill.dev/discord). Security issues go to `security@pill.dev` (see [`SECURITY.md`](SECURITY.md)).
 
 ## Workspace layout
 
