@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Ask on Discord
+    url: https://pill.dev/discord
+    about: Setup help, troubleshooting, and workflow questions in the Pill Discord. Never post keys or tokens there.
+  - name: Report a security vulnerability
+    url: https://github.com/pill-tech/pill-router/blob/main/SECURITY.md
+    about: Email security@pill.dev instead of opening a public issue.
