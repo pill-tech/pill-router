@@ -1,0 +1,14 @@
+# breaks: release-cache
+on: push
+permissions:
+  contents: read
+jobs:
+  job:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    container:
+      image: node:22
+      env:
+        INPUT_CACHE: npm
+    steps:
+      - run: 'true'
