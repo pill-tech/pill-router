@@ -25,7 +25,8 @@
 #   qemu-digest         release*.yml pins the QEMU image by digest
 #   release-secret      in release*.yml, a secret other than GITHUB_TOKEN is used only in a
 #                       job whose `environment` is a fixed name
-#   builder-digest      every setup-buildx-action pins its builder image by digest
+#   builder-digest      every setup-buildx-action pins its builder image by digest, and none
+#                       appends more builders
 #   cache-write         other workflows write a cache only under MAIN_PUSH
 #                       (both cache rules also fail on INPUT_<cache input> in `env:`,
 #                       and on an action whose cache inputs were read at another commit)
@@ -61,6 +62,10 @@ MATRIX_VALUE = /\A\$\{\{ matrix\.([\w-]+) \}\}\z/.freeze
 # only the first kind off.
 OFF_UNLESS_MAIN_PUSH = /\A\$\{\{ #{Regexp.escape(MAIN_PUSH)}( && '[^']*' \|\| '')? \}\}\z/.freeze
 ON_ONLY_FOR_MAIN_PUSH = /\A\$\{\{ #{Regexp.escape(MAIN_PUSH)}( && 'true' \|\| 'false')? \}\}\z/.freeze
+
+# A digest is lower-case.
+DIGEST = /@sha256:[0-9a-f]{64}/.freeze
+PINNED_BUILDER = /\Aimage=[^\s",]+#{DIGEST}\z/.freeze
 
 # What each action does with a cache. CACHE_INPUTS was read from the action's source at
 # `commit`, and pinning another commit fails until it is read again. `default` is the
@@ -333,19 +338,27 @@ class Workflow
     action = uses[/\A[^@]*/].downcase.split('/').first(2).join('/')
     # An action reads its input names in any letter case.
     inputs = hash(step['with']).transform_keys(&:downcase)
-    if @release && action == 'docker/setup-qemu-action' && !text(inputs['image']).match?(/@sha256:\h{64}\z/)
+    if @release && action == 'docker/setup-qemu-action' && !text(inputs['image']).match?(/#{DIGEST}\z/)
       flag('qemu-digest', "#{where}: pin the QEMU image with `image: ...@sha256:<digest>`")
     end
-    if action == 'docker/setup-buildx-action' && !pinned_builder?(inputs['driver-opts'])
-      flag('builder-digest', "#{where}: pin the builder with `driver-opts: image=...@sha256:<digest>`")
-    end
+    check_builder(where, inputs) if action == 'docker/setup-buildx-action'
     check_cache(where, step, uses.downcase, action, inputs)
   end
 
-  # The option list is split at commas and line ends.
+  def check_builder(where, inputs)
+    unless pinned_builder?(inputs['driver-opts'])
+      flag('builder-digest', "#{where}: pin the builder with `image=...@sha256:<digest>` on a line of its own in `driver-opts:`")
+    end
+    return unless inputs.key?('append')
+
+    flag('builder-digest', "#{where}: each builder in `append:` needs a pinned image of its own; add a rule for that here first")
+  end
+
+  # The action takes each line as one option and looks for one that starts with `image=`,
+  # while Buildx then splits the line at commas. So the image needs a line of its own.
   def pinned_builder?(options)
-    images = options.to_s.split(/[,\n]/).map(&:strip).grep(/\A"?image\b/i)
-    images.any? && images.all? { |image| image.match?(/\Aimage=[^\s"]+@sha256:\h{64}\z/) }
+    images = options.to_s.lines.map(&:strip).grep(/(\A|,)\s*"?image\s*=/i)
+    images.any? && images.all? { |image| PINNED_BUILDER.match?(image) }
   end
 
   def check_pin(where, uses)

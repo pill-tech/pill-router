@@ -430,7 +430,7 @@ jobs:
             echo "Release $TAG is published; replacing assets (replace_assets=true)"
             gh release upload "$TAG" dist/* --clobber
           else
-            echo "::error::Release ${TAG} is already published. Re-run via workflow_dispatch with replace_assets=true to replace its assets."
+            echo "::error::Release ${TAG} is already published. To replace its assets, run this workflow by hand with replace_assets=true; a stable version must run from its tag (--ref ${TAG})."
             exit 1
           fi
 
@@ -515,11 +515,14 @@ jobs:
             if [[ "$DRY_RUN" == "true" ]]; then
               is_latest=true
             else
-              latest="$(gh api "repos/${GH_REPO}/releases/latest" --jq '.tag_name')" || latest=""
-              if [[ -n "$TAG" && "$TAG" == "$latest" ]]; then
+              if ! latest="$(gh api "repos/${GH_REPO}/releases/latest" --jq '.tag_name')" || [[ -z "$latest" ]]; then
+                echo "::error::Could not read the latest release of ${GH_REPO}, so which image tags to push is unknown; re-run this job"
+                exit 1
+              fi
+              if [[ "$TAG" == "$latest" ]]; then
                 is_latest=true
               else
-                echo "::notice::${TAG} is not the latest release (${latest:-none}); pushing only its version tags"
+                echo "::notice::${TAG} is not the latest release (${latest}); pushing only its version tags"
               fi
             fi
           fi
@@ -741,9 +744,12 @@ jobs:
             exit 0
           fi
           # Re-running an older tag must never downgrade the tap.
-          latest="$(gh api "repos/${GH_REPO}/releases/latest" --jq '.tag_name')" || latest=""
+          if ! latest="$(gh api "repos/${GH_REPO}/releases/latest" --jq '.tag_name')" || [[ -z "$latest" ]]; then
+            echo "::error::Could not read the latest release of ${GH_REPO}, so ${TAP_REPO} was not updated; re-run this job"
+            exit 1
+          fi
           if [[ "$TAG" != "$latest" ]]; then
-            echo "::notice::${TAG} is not the latest release (${latest:-none}); leaving ${TAP_REPO} unchanged"
+            echo "::notice::${TAG} is not the latest release (${latest}); leaving ${TAP_REPO} unchanged"
             exit 0
           fi
           auth="$(printf 'x-access-token:%s' "$TAP_TOKEN" | base64 -w0)"
