@@ -23,6 +23,9 @@
 #   permissions         the top-level permissions are exactly `contents: read`
 #   release-cache       release*.yml neither reads nor writes a build or Actions cache
 #   qemu-digest         release*.yml pins the QEMU image by digest
+#   release-secret      in release*.yml, a secret other than GITHUB_TOKEN is used only in a
+#                       job whose `environment` is a fixed name
+#   builder-digest      every setup-buildx-action pins its builder image by digest
 #   cache-write         other workflows write a cache only under MAIN_PUSH
 #                       (both cache rules also fail on INPUT_<cache input> in `env:`,
 #                       and on an action whose cache inputs were read at another commit)
@@ -43,7 +46,7 @@ FIXTURES = File.join(ROOT, 'scripts/testdata/workflow-security')
 
 RULES = %w[
   unpinned-action trigger boat-runner ubuntu-latest timeout permissions
-  release-cache qemu-digest cache-write npm-scripts
+  release-cache qemu-digest release-secret builder-digest cache-write npm-scripts
 ].freeze
 
 MAIN_PUSH = "github.event_name == 'push' && github.ref == 'refs/heads/main'"
@@ -98,8 +101,13 @@ CACHE_VARIABLES = CACHE_INPUTS.values.flat_map { |action| action[:inputs] }.map 
 NPM_INSTALL = /(?<![\w.-])npm(?:\s+-\S+(?:\s+(?!run\b)[^-\s]\S*)?)*\s+(?:ci|clean-install|install|i)(?![\w-])/.freeze
 IGNORE_SCRIPTS = /\s--ignore-scripts(?:=true)?(?=\s|\z)/.freeze
 # --no-ignore-scripts, or --ignore-scripts with a value other than true. npm also takes
-# shortened option names, and the last one wins.
-SCRIPTS_BACK_ON = /--no-ig|--ig[\w-]*(?:=(?!true(?![\w-]))|\s+(?:false|null)(?![\w-]))/.freeze
+# shortened option names, one dash and any letter case, and the last one wins.
+SCRIPTS_BACK_ON = /(?<![\w-])-+(?:(?:no-)+ig|ig[\w-]*(?:=(?!true(?![\w-]))|\s+(?:false|null)(?![\w-])))/i.freeze
+
+# The inside of each `${{ }}`; a `}}` in a quoted string does not end it.
+EXPRESSION = /\$\{\{((?:'[^']*'|[^'])*?)\}\}/m.freeze
+# A quoted string, or the `secrets` context with the name read from it, if it is a fixed one.
+SECRET_USE = /'[^']*'|(?<![\w.-])(secrets)(?![\w-])(?:\s*\.\s*([\w-]+)|\s*\[\s*'([^']*)'\s*\])?/i.freeze
 
 # Reads YAML the way GitHub does: every scalar stays the text that was written. Psych's
 # own loader follows YAML 1.1, where the key `on` is `true` and `no` is `false`.
@@ -198,6 +206,7 @@ class Workflow
       flag('permissions', 'the top-level permissions must be exactly `contents: read`')
     end
     check_env('the workflow', @doc['env'])
+    check_secrets('the workflow', @doc.reject { |key, _| key == 'jobs' }) if @release
     @doc['jobs'].each { |id, job| check_job(id, hash(job)) }
   end
 
@@ -207,6 +216,8 @@ class Workflow
     end
     check_runner(id, job)
     check_env("job #{id}", job['env'])
+    check_env("job #{id}, container", hash(job['container'])['env'])
+    check_secrets("job #{id}", job) if @release && !fixed_environment?(job['environment'])
     check_pin("job #{id}", job['uses']) if job['uses']
     Array(job['steps']).each_with_index do |step, index|
       step = hash(step)
@@ -274,6 +285,40 @@ class Workflow
     end
   end
 
+  # An expression may turn out empty, and the job would then run without an environment.
+  def fixed_environment?(environment)
+    name = environment.is_a?(Hash) ? environment['name'] : environment
+    name.is_a?(String) && !name.strip.empty? && !name.include?('${{')
+  end
+
+  def check_secrets(where, value)
+    names = secret_uses(value).uniq
+    return if names.empty?
+
+    flag('release-secret', "#{where}: use #{names.join(', ')} only in a job with a fixed `environment:`")
+  end
+
+  # Every use of a secret but GITHUB_TOKEN in a value, keys included.
+  def secret_uses(value)
+    case value
+    when Hash
+      value.flat_map do |key, child|
+        next ['`secrets: inherit`'] if key == 'secrets' && text(child) == 'inherit'
+
+        # `if:` is an expression without the braces, too.
+        child = "${{ #{child} }}" if key == 'if' && child.is_a?(String) && !child.include?('${{')
+        secret_uses(key) + secret_uses(child)
+      end
+    when Array then value.flat_map { |child| secret_uses(child) }
+    else
+      value.to_s.scan(EXPRESSION).flat_map do |(expression)|
+        uses = expression.scan(SECRET_USE).select(&:first)
+        uses.map { |_, name, quoted| name || quoted }.reject { |name| name&.casecmp?('GITHUB_TOKEN') }
+            .map { |name| name ? "secrets.#{name}" : 'the whole `secrets` context' }
+      end
+    end
+  end
+
   def check_step(where, step)
     check_env(where, step['env'])
     npm_installs(step['run']).each do |command|
@@ -291,7 +336,16 @@ class Workflow
     if @release && action == 'docker/setup-qemu-action' && !text(inputs['image']).match?(/@sha256:\h{64}\z/)
       flag('qemu-digest', "#{where}: pin the QEMU image with `image: ...@sha256:<digest>`")
     end
+    if action == 'docker/setup-buildx-action' && !pinned_builder?(inputs['driver-opts'])
+      flag('builder-digest', "#{where}: pin the builder with `driver-opts: image=...@sha256:<digest>`")
+    end
     check_cache(where, step, uses.downcase, action, inputs)
+  end
+
+  # The option list is split at commas and line ends.
+  def pinned_builder?(options)
+    images = options.to_s.split(/[,\n]/).map(&:strip).grep(/\A"?image\b/i)
+    images.any? && images.all? { |image| image.match?(/\Aimage=[^\s"]+@sha256:\h{64}\z/) }
   end
 
   def check_pin(where, uses)
@@ -355,13 +409,14 @@ class Workflow
   # as proof of --ignore-scripts. Only a line that is all comment is left out, unless it
   # holds a quote, which may end a string.
   def npm_installs(script)
-    # A comment does not continue on the next line.
-    lines = script.to_s.gsub(/^([ \t]*#.*)\\$/, '\1').gsub(/\\\n/, ' ').lines.map(&:chomp)
+    # A comment ends with its line. Elsewhere an odd number of backslashes joins the next.
+    lines = script.to_s.gsub(/^([ \t]*#.*?)\\+$/, '\1').gsub(/(?<!\\)((?:\\\\)*)\\\n/, '\1 ').lines.map(&:chomp)
     lines.reject { |line| line.match?(/\A\s*#[^"';&|()`]*\z/) }.flat_map do |line|
       back_on = SCRIPTS_BACK_ON.match?(unquote(line))
       line.split(/[;&|()`]/).map(&:strip).select do |command|
-        start = command.index(NPM_INSTALL)
-        start && (back_on || !IGNORE_SCRIPTS.match?(npm_options(command[start..])))
+        # Each one counts: a ` # ... \` may have joined two commands.
+        starts = command.enum_for(:scan, NPM_INSTALL).map { Regexp.last_match.begin(0) }
+        starts.any? { |start| back_on || !IGNORE_SCRIPTS.match?(npm_options(command[start..])) }
       end
     end
   end
