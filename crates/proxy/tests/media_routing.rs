@@ -220,6 +220,13 @@ fn pdf_message() -> Value {
     })
 }
 
+fn image_message() -> Value {
+    json!({"model": MODEL, "max_tokens": 16, "messages": [{"role": "user", "content": [
+        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="}},
+        {"type": "text", "text": "what is this"}
+    ]}]})
+}
+
 fn text_message() -> Value {
     json!({"model": MODEL, "max_tokens": 64,
            "messages": [{"role": "user", "content": "hi"}]})
@@ -452,10 +459,7 @@ async fn an_image_typed_responses_input_file_stays_a_file_and_never_reaches_the_
 
 #[tokio::test]
 async fn images_keep_their_legacy_behaviour_unless_the_config_leaves_them_out() {
-    let image = json!({"model": MODEL, "max_tokens": 16, "messages": [{"role": "user", "content": [
-        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="}},
-        {"type": "text", "text": "what is this"}
-    ]}]});
+    let image = image_message();
     // No config: images reach the harness as before.
     let e = env("", &[], "");
     let (st, _, b) = e.h.post("/v1/messages", image.clone()).await;
@@ -655,17 +659,17 @@ fn reload_body_limit(e: &Env) {
         .unwrap();
 }
 
-/// The 400 when only a switched-off target could take the PDF: its own
-/// code, the exact message, not to retry, and one local row naming no
-/// target.
-fn assert_switched_off(e: &Env, st: StatusCode, hd: &HeaderMap, body: &Value) {
+/// The 400 when only a switched-off target could take `what` (`pdf input`):
+/// its own code, the exact message, not to retry, and one local row naming
+/// no target.
+fn assert_switched_off(e: &Env, st: StatusCode, hd: &HeaderMap, body: &Value, what: &str) {
     assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
     assert_eq!(body["error"]["type"], "invalid_request_error", "{body}");
     assert_eq!(body["error"]["code"], "input_modality_disabled", "{body}");
     assert_eq!(
         body["error"]["message"],
         format!(
-            "model {MODEL} has no target switched on that can take pdf input: one that can is \
+            "model {MODEL} has no target switched on that can take {what}: one that can is \
              disabled or paused by a $0 spend cap"
         ),
         "{body}"
@@ -681,8 +685,10 @@ fn assert_switched_off(e: &Env, st: StatusCode, hd: &HeaderMap, body: &Value) {
     assert_eq!(rows[0].target, None, "{rows:?}");
     assert_eq!(
         rows[0].message,
-        "no target of this route that is switched on can take pdf input: one that can is \
-         disabled or paused by a $0 spend cap"
+        format!(
+            "no target of this route that is switched on can take {what}: one that can is \
+             disabled or paused by a $0 spend cap"
+        )
     );
 }
 
@@ -731,7 +737,7 @@ async fn a_cap_paused_only_capable_target_is_a_400_not_a_503() {
                 }
                 let (st, hd, b) = e.h.post(path, sent).await;
                 let body = body_json(&b);
-                assert_switched_off(&e, st, &hd, &body);
+                assert_switched_off(&e, st, &hd, &body, "pdf input");
                 assert_eq!(body["type"] == "error", path == "/v1/messages", "{body}");
                 assert_eq!(e.backend.calls("acp"), 0, "{off} {locked} {path}");
                 if !locked {
@@ -762,7 +768,7 @@ async fn a_pdf_on_a_route_with_every_target_disabled_is_the_switched_off_400() {
             })
             .unwrap();
         let (st, hd, b) = e.h.post(path, sent).await;
-        assert_switched_off(&e, st, &hd, &body_json(&b));
+        assert_switched_off(&e, st, &hd, &body_json(&b), "pdf input");
         assert_eq!(e.backend.calls("acp"), 0, "{path}");
         assert_no_side_effects(&e);
     }
@@ -816,7 +822,7 @@ target = {{ kind = "subscription_pool", provider = "claude_code" }}
             );
             let e = Env { h, clock, backend };
             let (st, hd, b) = e.h.post(path, sent).await;
-            assert_switched_off(&e, st, &hd, &body_json(&b));
+            assert_switched_off(&e, st, &hd, &body_json(&b), "pdf input");
             assert!(e.backend.calls.lock().is_empty(), "{path}");
             assert_no_side_effects(&e);
         }
@@ -926,8 +932,9 @@ const DAILY_CAP_MESSAGE: &str =
 
 /// The whole planned chain is providers a $0 cap pauses, none locked: no
 /// candidate is skipped for its media, the pool refuses each for good, and
-/// the PDF gets the same 400 as when the plan passes them over. Plain text
-/// on that route keeps the every-target-failed 503.
+/// the PDF gets the same 400 as when the plan passes them over. So does an
+/// image, which counts as media here too. Plain text on that route keeps
+/// the every-target-failed 503.
 #[tokio::test]
 async fn a_pdf_on_a_route_of_only_cap_paused_providers_is_the_switched_off_400() {
     let (url, rec) = anthropic_mock(false).await;
@@ -948,9 +955,15 @@ async fn a_pdf_on_a_route_of_only_cap_paused_providers_is_the_switched_off_400()
         for (path, sent) in pdf_requests() {
             let e = api_only(apis);
             let (st, hd, b) = e.h.post(path, sent).await;
-            assert_switched_off(&e, st, &hd, &body_json(&b));
+            assert_switched_off(&e, st, &hd, &body_json(&b), "pdf input");
             assert_no_side_effects(&e);
         }
+    }
+    for cap in [daily, monthly] {
+        let e = api_only(&[cap]);
+        let (st, hd, b) = e.h.post("/v1/messages", image_message()).await;
+        assert_switched_off(&e, st, &hd, &body_json(&b), "image input");
+        assert_no_side_effects(&e);
     }
     let e = api_only(&[daily]);
     let got = e.h.post("/v1/messages", text_message()).await;
