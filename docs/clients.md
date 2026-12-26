@@ -732,7 +732,10 @@ PDF, audio and video are only accepted where the router's config says a target t
 request carrying one no target takes is refused with a 400 (`unsupported_input_modality`), never
 sent on with the file left out. If a target could take it but is switched off (disabled, or an API
 provider paused by a $0 spend cap), the 400 is `input_modality_disabled` instead, with
-`x-should-retry: false`: retrying does not help, but enabling that target or raising its cap does.
+`x-should-retry: false`: retrying does not help, but enabling that target or raising its cap may.
+The check goes by kind of media, so one file (Ogg audio, say) or a compaction can still be refused
+once the target is on. A target that could take it and is out only for now comes first: the answer
+is then a `503`, not this 400.
 For example, Claude Code sends PDFs (and text documents) as Anthropic `document` blocks, which
 reach Claude Code HTTP OAuth accounts only once the router's config lists them:
 
