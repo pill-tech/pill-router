@@ -3281,10 +3281,9 @@ fn limit_in(body: &Value, field: &str) -> Option<u64> {
     whole_number(v).filter(|n| *n > 0)
 }
 
-/// Every output limit in `body`, with its field. A client's body can hold
-/// those of any wire: which one a provider reads is its own choice, and a
-/// body sent on as it came keeps them all.
-fn limits_in(body: &Value) -> impl Iterator<Item = (&'static str, u64)> + '_ {
+/// Every output limit in `body`. A client's body can hold those of any wire,
+/// and one sent on as it came keeps them all.
+fn limits_in(body: &Value) -> impl Iterator<Item = u64> + '_ {
     [
         "max_tokens",
         "max_output_tokens",
@@ -3292,14 +3291,16 @@ fn limits_in(body: &Value) -> impl Iterator<Item = (&'static str, u64)> + '_ {
         "generationConfig",
     ]
     .into_iter()
-    .filter_map(|k| Some((k, limit_in(body, k)?)))
+    .filter_map(|k| limit_in(body, k))
 }
 
 /// The output tokens one answer may still use when `p` is not sent the
 /// output limit in the `client`'s `body`, for cost estimates: the limit the
 /// router writes itself for an Anthropic provider, else
-/// [`DEFAULT_OUTPUT_TOKENS`]. `None` when `p` is sent the client's limit.
+/// [`DEFAULT_OUTPUT_TOKENS`]. `None` when `p` is sent the client's limit in a
+/// field its wire reads: a provider may ignore any other one.
 ///
+/// A web `search` goes as sent, whatever the provider's transforms.
 /// `parsed` is the request a body is built from (`None`: it does not parse),
 /// asked for only when one is; `uncapped`: that body goes without a limit
 /// ([`Engine::builds_uncapped`]).
@@ -3308,16 +3309,15 @@ fn output_left<'c>(
     p: &ApiProviderConfig,
     upstream_model: &str,
     body: &Value,
+    search: bool,
     uncapped: bool,
     parsed: impl FnOnce() -> Option<&'c CanonicalRequest>,
 ) -> Option<u64> {
     let fields = limit_fields(p.dialect);
-    let sent = if forwards_body(client, p, false) {
-        // Without the dropped fields; one the wire reads may be left.
-        !limits_in(body).any(|(k, _)| drops(p, k))
-            || fields
-                .iter()
-                .any(|k| !drops(p, k) && limit_in(body, k).is_some())
+    let sent = if search || forwards_body(client, p, false) {
+        fields
+            .iter()
+            .any(|k| (search || !drops(p, k)) && limit_in(body, k).is_some())
     } else if uncapped || drops(p, fields[0]) {
         false
     } else {
@@ -3354,7 +3354,7 @@ pub fn estimate_cost_usd(
     if !charges_tokens(pricing) {
         return 0.0;
     }
-    let limit = limits_in(body).map(|(_, n)| n).max();
+    let limit = limits_in(body).max();
     let max_out = limit
         .max(left)
         .unwrap_or(DEFAULT_OUTPUT_TOKENS)
@@ -4077,15 +4077,10 @@ impl<'a> Engine<'a> {
         }
         let ctx = self.ctx;
         let (client, body) = (self.client(), &ctx.body);
-        // A web search goes as sent, whatever the provider's transforms.
-        let left = if self.is_search() {
-            None
-        } else {
-            let uncapped = self.builds_uncapped(p.dialect);
-            output_left(client, p, upstream_model, body, uncapped, || {
-                self.canonical_ref().ok()
-            })
-        };
+        let (search, uncapped) = (self.is_search(), self.builds_uncapped(p.dialect));
+        let left = output_left(client, p, upstream_model, body, search, uncapped, || {
+            self.canonical_ref().ok()
+        });
         let answers = answers_asked(client, p, body);
         estimate_cost_usd(&p.pricing, body, ctx.body_len, answers, left)
     }
@@ -11023,7 +11018,13 @@ mod tests {
     ) -> u64 {
         let parsed = dialect::parse_request(client, body).ok();
         let uncapped = images && p.dialect == ApiDialect::GeminiNative;
-        let left = output_left(client, p, model, body, uncapped, || parsed.as_ref());
+        let left = output_left(client, p, model, body, false, uncapped, || parsed.as_ref());
+        held_with(body, left)
+    }
+
+    /// The output tokens held for one answer to `body`, on a provider `left`
+    /// with that many.
+    fn held_with(body: &Value, left: Option<u64>) -> u64 {
         let price = Pricing {
             output_per_mtok: 1e6,
             ..Default::default()
@@ -11112,7 +11113,8 @@ mod tests {
         assert_eq!(answers_asked(OpenaiChat, &p, &body), 3);
         assert_eq!(held(OpenaiChat, &p, "m", &body, false), 4_096);
 
-        // In each field alone, on a provider sent the body as it came.
+        // In each field alone, on a provider sent the body as it came: one
+        // its wire does not read holds nothing down.
         for field in [
             "max_tokens",
             "max_output_tokens",
@@ -11141,6 +11143,12 @@ mod tests {
                 for client in CLIENTS {
                     let body = asking(client, json!({field: v}));
                     let p = on(client, json!({}));
+                    let read = match client {
+                        AnthropicMessages => field == "max_tokens",
+                        OpenaiChat => ["max_tokens", "max_completion_tokens"].contains(&field),
+                        _ => field == "max_output_tokens",
+                    };
+                    let want = if read { want } else { want.max(4_096) };
                     assert_eq!(
                         held(client, &p, "m", &body, false),
                         want,
@@ -11339,6 +11347,28 @@ mod tests {
                 json!({"max_tokens": 10}),
                 4_096,
             ),
+            // Sent, but in no field the wire reads.
+            (
+                OpenaiResponses,
+                OpenaiResponses,
+                json!({}),
+                json!({"max_tokens": 1}),
+                4_096,
+            ),
+            (
+                AnthropicMessages,
+                AnthropicMessages,
+                json!({}),
+                json!({"max_completion_tokens": 10, "max_output_tokens": 20}),
+                4_096,
+            ),
+            (
+                OpenaiChat,
+                OpenaiChat,
+                json!({}),
+                json!({"max_tokens": 0, "max_output_tokens": 9_000}),
+                9_000,
+            ),
             // A larger one still counts.
             (
                 OpenaiChat,
@@ -11459,6 +11489,33 @@ mod tests {
         assert!(dialect::parse_request(OpenaiChat, &bad).is_err());
         let p = on(GeminiNative, json!({}));
         assert_eq!(held(OpenaiChat, &p, "m", &bad, false), 4_096);
+    }
+
+    /// A web search goes as sent: the provider's transforms change nothing,
+    /// and only a limit in the field its wire reads is held as it is.
+    #[test]
+    fn a_search_is_held_to_the_limit_its_wire_reads() {
+        use ApiDialect::OpenaiResponses;
+        for transforms in [
+            json!({}),
+            json!({"inline_remote_images": true}),
+            json!({"drop_fields": ["max_output_tokens", "max_tokens"]}),
+        ] {
+            let p = on(OpenaiResponses, transforms);
+            for (body, want) in [
+                (json!({}), 4_096),
+                (json!({"max_tokens": 1}), 4_096),
+                (json!({"max_completion_tokens": 9_000}), 9_000),
+                (json!({"max_output_tokens": 0}), 4_096),
+                (json!({"max_output_tokens": 10}), 10),
+                (json!({"max_output_tokens": 10, "max_tokens": 20}), 20),
+            ] {
+                let left = output_left(OpenaiResponses, &p, "m", &body, true, false, || {
+                    panic!("a search is never parsed")
+                });
+                assert_eq!(held_with(&body, left), want, "{body}");
+            }
+        }
     }
 
     /// A provider whose transforms drop `n` gives one answer.

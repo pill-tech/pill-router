@@ -126,12 +126,12 @@ fn responses_half() -> String {
 
 fn prompt(path: &str) -> Value {
     let turn = json!([{"role": "user", "content": "x"}]);
-    let input = if path == "/v1/responses" {
-        "input"
+    let (input, limit) = if path == "/v1/responses" {
+        ("input", "max_output_tokens")
     } else {
-        "messages"
+        ("messages", "max_tokens")
     };
-    json!({"model": MODEL, "max_tokens": 8, "stream": true, input: turn})
+    json!({"model": MODEL, limit: 8, "stream": true, input: turn})
 }
 
 async fn call(app: &Router, path: &str, body: &Value) -> Response {
@@ -404,12 +404,94 @@ async fn a_second_output_limit_does_not_pass_the_key_cap() {
         let base = upstream(rec.clone(), anthropic_half(), true).await;
         let h = paid("anthropic_messages", &base);
         let mut body = prompt(path);
+        body["max_tokens"] = json!(8);
         body[field] = json!(1000);
-        assert_eq!(body["max_tokens"], 8);
         let one = input_of(&body) + 2_000.0;
         let served = served_at_once(&h, &rec, path, &body, one).await;
         assert_eq!(served, 3, "{path}");
         assert_eq!(rec.last_body()["max_tokens"], 1000, "{path}");
+    }
+}
+
+/// A small limit in a field the provider's API does not read is sent on, but
+/// holds nothing down.
+#[tokio::test]
+async fn a_limit_the_provider_does_not_read_does_not_pass_the_key_cap() {
+    for (dialect, path, frames, read, unread) in [
+        (
+            "openai_responses",
+            "/v1/responses",
+            responses_half(),
+            "max_output_tokens",
+            "max_tokens",
+        ),
+        (
+            "openai_chat",
+            CHAT,
+            data(&[chat_half()]),
+            "max_tokens",
+            "max_output_tokens",
+        ),
+        (
+            "anthropic_messages",
+            "/v1/messages",
+            anthropic_half(),
+            "max_tokens",
+            "max_completion_tokens",
+        ),
+    ] {
+        let rec = Recorder::default();
+        let base = upstream(rec.clone(), frames, true).await;
+        let h = paid(dialect, &base);
+        let mut body = prompt(path);
+        body.as_object_mut().unwrap().remove(read);
+        body[unread] = json!(1);
+        let one = input_of(&body) + 2.0 * 4_096.0;
+        let served = served_at_once(&h, &rec, path, &body, one).await;
+        assert_eq!(served, 3, "{path}");
+        let sent = rec.last_body();
+        assert_eq!(sent[unread], 1, "{path}: {sent}");
+        assert!(sent.get(read).is_none(), "{path}: {sent}");
+    }
+}
+
+/// The same for a web search and a compaction, which go as sent.
+#[tokio::test]
+async fn a_side_request_is_held_to_the_limit_its_api_reads() {
+    let query = json!({"id": "s", "model": MODEL, "commands": {"search_query": [{"q": "x"}]}});
+    let turn = json!({"model": MODEL, "input": [{"role": "user", "content": "x"}]});
+    for (path, body, refusal) in [
+        ("/v1/alpha/search", query, 503),
+        ("/v1/responses/compact", turn, 429),
+    ] {
+        for (field, output) in [("max_tokens", 4_096.0), ("max_output_tokens", 1.0)] {
+            let rec = Recorder::default();
+            let base = waiting(rec.clone(), None).await;
+            let h = paid("openai_responses", &base);
+            let mut body = body.clone();
+            body[field] = json!(1);
+            // Room for one request, not for two.
+            let one = input_of(&body) + 2.0 * output;
+            let app = as_key(&h, Some(one * 1.5));
+            let first = tokio::spawn({
+                let (app, body) = (app.clone(), body.clone());
+                async move { call(&app, path, &body).await.status() }
+            });
+            let arrived = async {
+                while rec.count() == 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            };
+            tokio::time::timeout(SOON, arrived).await.expect("in time");
+            // `one` counts the input in whole tokens, the hold does not.
+            let over = h.state.pool.reserved_usd("paid") - one;
+            assert!((-0.01..1.0).contains(&over), "{path} {field}: {over}");
+            let second = call(&app, path, &body).await;
+            assert_eq!(second.status(), refusal, "{path} {field}");
+            assert_eq!(rec.count(), 1, "{path} {field}");
+            assert_eq!(rec.last_body()[field], 1, "{path}");
+            first.abort();
+        }
     }
 }
 
@@ -426,7 +508,8 @@ async fn requests_with_no_output_limit_stay_within_the_key_cap() {
         let base = upstream(rec.clone(), anthropic_half(), true).await;
         let h = priced_with("anthropic_messages", &base, [1e6, 2e6, 1.0], transforms);
         let mut body = prompt(path);
-        body.as_object_mut().unwrap().remove("max_tokens");
+        let fields = body.as_object_mut().unwrap();
+        fields.retain(|k, _| !["max_tokens", "max_output_tokens"].contains(&k.as_str()));
         let one = input_of(&body) + 2.0 * 8_192.0;
         let served = served_at_once(&h, &rec, path, &body, one).await;
         assert_eq!(served, 3, "{path}");
