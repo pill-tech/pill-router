@@ -490,9 +490,9 @@ pub struct MediaShape {
     pub file_ids: FileProviderSet,
     /// Base64-decoded size of every inline media payload, images included.
     pub inline_bytes: u64,
-    /// Bytes of the body that are inline file data past the first
-    /// [`PRICED_FILE_BYTES`] of each file, for cost estimates: a file costs
-    /// about what an image does, not its length ([`file_excess`]).
+    /// Bytes of the body that inline files take past what each counts as in
+    /// a cost estimate: about one image for an image, PDF, audio or video
+    /// ([`PRICED_FILE_BYTES`]), else its decoded size ([`file_excess`]).
     pub file_excess: u64,
     /// A Responses stored prompt (`prompt`, non-null): only a Responses API
     /// provider keeps it ([`crate::media::responses_only_ok`]), so no other
@@ -930,7 +930,8 @@ pub fn scan_media(client: ApiDialect, body: &Value) -> MediaShape {
                 // Images the router answered with, resent by a client that
                 // appends the reply to its messages: no parse reads them.
                 for image in arr(m.get("images")) {
-                    s.price(url_of(image.get("image_url")).map(Payload::Url));
+                    let url = url_of(image.get("image_url"));
+                    s.price(url.map(|u| Payload::url(u, pill_router_core::Modality::Image)));
                 }
             }
             // A `tools` that is neither an array nor null holds nothing the
@@ -994,37 +995,117 @@ fn arr(v: Option<&Value>) -> impl Iterator<Item = &Value> {
 /// Nesting cap for `tool_result` content (a hostile body cannot recurse forever).
 const MAX_MEDIA_DEPTH: usize = 4;
 
-/// What an inline file counts as in a cost estimate, in bytes of the body:
-/// 1,500 tokens, about one image.
+/// What an inline image, PDF, audio or video file counts as in a cost
+/// estimate, in bytes of the body: 1,500 tokens, about one image. Any other
+/// file counts as its decoded size.
 pub const PRICED_FILE_BYTES: usize = 6_000;
 
-/// The string in a media part's payload field.
+/// The string in a media part's payload field, and what the part says of its
+/// type.
 #[derive(Clone, Copy)]
-enum Payload<'a> {
-    /// A URL field: inline only as a base64 `data:` URL.
-    Url(&'a str),
-    /// A field for the file's own bytes: bare base64, or a `data:` URL.
-    Data(&'a str),
+struct Payload<'a> {
+    text: &'a str,
+    /// A field for the file's own bytes: bare base64, or a `data:` URL. A
+    /// URL field is inline only as a base64 `data:` URL.
+    bare: bool,
+    /// The kind the field itself is for; `File` when it takes any file.
+    holds: pill_router_core::Modality,
+    /// The media type declared beside the payload.
+    mime: Option<&'a str>,
+    /// The file's name.
+    name: Option<&'a str>,
 }
 
-/// How much of `payload` is inline file data past [`PRICED_FILE_BYTES`].
-/// Only the encoded part counts, and only when all of it is base64 (which
-/// may be wrapped into lines): anything else in the field, such as text or
-/// a `data:` URL's own parameters, is priced by its length.
+impl<'a> Payload<'a> {
+    fn url(text: &'a str, holds: pill_router_core::Modality) -> Self {
+        Self {
+            text,
+            bare: false,
+            holds,
+            mime: None,
+            name: None,
+        }
+    }
+
+    fn data(text: &'a str, holds: pill_router_core::Modality) -> Self {
+        Self {
+            bare: true,
+            ..Self::url(text, holds)
+        }
+    }
+
+    fn typed(self, mime: Option<&'a str>) -> Self {
+        Self { mime, ..self }
+    }
+
+    fn named(self, name: Option<&'a str>) -> Self {
+        Self { name, ..self }
+    }
+
+    /// Whether the file is an image, a PDF, audio or video, which cost about
+    /// the same whatever their length: by its declared types (`url_type` is
+    /// its `data:` URL's own), which must all be one of these, else its
+    /// name's extension, else what its field is for. A type that says
+    /// nothing of the bytes ([`media_wire::generic_type`]) is none declared.
+    /// Not the routing kind, which reads an image in a file container as a
+    /// `file` ([`never_image`]).
+    fn is_media(&self, url_type: Option<&str>) -> bool {
+        let mut declared = [url_type, self.mime]
+            .into_iter()
+            .flatten()
+            .filter(|m| !media_wire::generic_type(m))
+            .peekable();
+        if declared.peek().is_some() {
+            return declared.all(is_media_type);
+        }
+        let named = self.name.and_then(|n| priced_name_kind(n.trim()));
+        named.unwrap_or(self.holds) != pill_router_core::Modality::File
+    }
+}
+
+/// Whether a media type is an image, a PDF, audio or video. An SVG image is
+/// text.
+fn is_media_type(media_type: &str) -> bool {
+    use pill_router_core::Modality;
+    let m = crate::canonical::normalize_media_type(media_type);
+    !m.starts_with("image/svg") && Modality::from_mime(&m) != Modality::File
+}
+
+/// The kind a file name's extension implies, for pricing alone: the image
+/// types routing does not know by name ([`Modality::from_filename`]) are
+/// images too.
+///
+/// [`Modality::from_filename`]: pill_router_core::Modality::from_filename
+fn priced_name_kind(name: &str) -> Option<pill_router_core::Modality> {
+    use pill_router_core::Modality;
+    let ext = name.rsplit_once('.')?.1.to_ascii_lowercase();
+    match ext.as_str() {
+        "avif" | "bmp" | "tif" | "tiff" => Some(Modality::Image),
+        _ => Modality::from_filename(name),
+    }
+}
+
+/// How much longer `payload` is than what its inline file counts as: at most
+/// [`PRICED_FILE_BYTES`] for an image, PDF, audio or video
+/// ([`Payload::is_media`]), else its decoded size. Only the encoded part
+/// counts, and only when all of it is base64 (which may be wrapped into
+/// lines): anything else in the field, such as text or a `data:` URL's own
+/// parameters, is priced by its length.
 fn file_excess(payload: Payload) -> u64 {
-    let (field, bare) = match payload {
-        Payload::Url(s) => (s, false),
-        Payload::Data(s) => (s, true),
-    };
-    let data = match crate::canonical::base64_data_url(field) {
-        Some((_, data)) => data,
-        None if bare => field.trim(),
+    let (url_type, data) = match crate::canonical::split_base64_url(payload.text) {
+        Some((url_type, data)) => (Some(url_type), data),
+        None if payload.bare => (None, payload.text.trim()),
         None => return 0,
     };
-    let excess = data.len().saturating_sub(PRICED_FILE_BYTES);
+    let counted = if payload.is_media(url_type) {
+        PRICED_FILE_BYTES as u64
+    } else {
+        b64_decoded_len(data)
+    };
+    let excess = (data.len() as u64).saturating_sub(counted);
     let base64 = |b: u8| b.is_ascii_alphanumeric() || b"+/=-_\r\n".contains(&b);
     if excess > 0 && data.bytes().all(base64) {
-        excess as u64
+        excess
     } else {
         0
     }
@@ -1036,8 +1117,8 @@ impl MediaShape {
         if nested {
             self.nested.insert(kind);
         }
-        if let Some(Payload::Url(data) | Payload::Data(data)) = inline {
-            self.inline_bytes = self.inline_bytes.saturating_add(inline_len(data));
+        if let Some(payload) = inline {
+            self.inline_bytes = self.inline_bytes.saturating_add(inline_len(payload.text));
         }
         self.price(inline);
     }
@@ -1163,12 +1244,16 @@ fn scan_anthropic(
         s.reasoning_ids |= within == AnthropicContent::Message && is_redacted_reasoning(block);
         let src = block.get("source");
         let src_type = src.and_then(|x| str_at(x, "type"));
+        let holds = match str_at(block, "type") {
+            Some("image") => Modality::Image,
+            _ => Modality::File,
+        };
         let b64 = src
             .filter(|_| src_type == Some("base64"))
-            .and_then(|x| str_at(x, "data"))
-            .map(Payload::Data);
+            .and_then(|x| anthropic_payload(x, holds));
         if src_type == Some("url") && matches!(str_at(block, "type"), Some("image" | "document")) {
-            s.price(src.and_then(|x| str_at(x, "url")).map(Payload::Url));
+            let url = src.and_then(|x| str_at(x, "url"));
+            s.price(url.map(|u| Payload::url(u, holds)));
         }
         match str_at(block, "type") {
             Some("image") => {
@@ -1217,7 +1302,7 @@ fn scan_anthropic(
                         .get("source")
                         .filter(|_| str_at(part, "type") == Some("image"))
                         .filter(|x| str_at(x, "type") == Some("base64"));
-                    s.price(image.and_then(|x| str_at(x, "data")).map(Payload::Data));
+                    s.price(image.and_then(|x| anthropic_payload(x, Modality::Image)));
                 }
                 // A known source whose payload the parser cannot read.
                 s.wire_items |= src.is_some_and(has_unread_document_source);
@@ -1240,6 +1325,12 @@ fn scan_anthropic(
             _ => {}
         }
     }
+}
+
+/// The payload of an Anthropic `base64` source, in a block that `holds` this
+/// kind.
+fn anthropic_payload(src: &Value, holds: pill_router_core::Modality) -> Option<Payload<'_>> {
+    str_at(src, "data").map(|d| Payload::data(d, holds).typed(str_at(src, "media_type")))
 }
 
 /// Whether an Anthropic `document` block's `source` `src` is of a known
@@ -1306,13 +1397,14 @@ fn scan_chat_part(part: &Value, s: &mut MediaShape, nested: bool) {
             } else {
                 Modality::Video
             };
-            s.add(kind, url.map(Payload::Url), nested)
+            s.add(kind, url.map(|u| Payload::url(u, kind)), nested)
         }
         Some("input_audio") => {
             let data = part.get("input_audio").and_then(|a| str_at(a, "data"));
             // The parser would send empty base64 ([`media_wire`]).
             s.opaque |= !has_words_str(data);
-            s.add(Modality::Audio, data.map(Payload::Data), nested)
+            let audio = data.map(|d| Payload::data(d, Modality::Audio));
+            s.add(Modality::Audio, audio, nested)
         }
         Some("file") => {
             let f = part.get("file").unwrap_or(&Value::Null);
@@ -1327,9 +1419,10 @@ fn scan_chat_part(part: &Value, s: &mut MediaShape, nested: bool) {
             // when that source is blank or missing, the file has no
             // canonical form (even beside a usable `file_id`).
             s.opaque |= !has_words_str(data.or(id));
+            let name = str_at(f, "filename");
             s.add(
-                file_container_kind(data, &[str_at(f, "filename")]),
-                data.map(Payload::Data),
+                file_container_kind(data, &[name]),
+                data.map(|d| Payload::data(d, Modality::File).named(name)),
                 nested,
             );
         }
@@ -1347,8 +1440,8 @@ fn scan_responses_item(item: &Value, s: &mut MediaShape) {
     // An image generation call with its image: top-level image media,
     // parsed to a user image ([`media_wire::parse_image_generation_call`]).
     if let Some(result) = image_generation_result(item) {
-        let image = Some(Payload::Data(result));
-        s.add(pill_router_core::Modality::Image, image, false);
+        let kind = pill_router_core::Modality::Image;
+        s.add(kind, Some(Payload::data(result, kind)), false);
     }
     // A bare part at the top level, a message's content (nested in a
     // `system` / `developer` message: the parser keeps only its text), or
@@ -1388,7 +1481,8 @@ fn scan_responses_item(item: &Value, s: &mut MediaShape) {
     if let Some(shot) = item.get("output")
         && str_at(shot, "type") == Some("computer_screenshot")
     {
-        s.price(url_of(shot.get("image_url")).map(Payload::Url));
+        let url = url_of(shot.get("image_url"));
+        s.price(url.map(|u| Payload::url(u, pill_router_core::Modality::Image)));
     }
 }
 
@@ -2243,7 +2337,8 @@ fn scan_responses_part(part: &Value, s: &mut MediaShape, nested: bool) {
             // Nor has one with no non-blank URL: the parser would send an
             // empty URL (and loses a file id beside a blank one).
             s.opaque |= !has_words_str(url);
-            s.add(Modality::Image, url.map(Payload::Url), nested)
+            let image = url.map(|u| Payload::url(u, Modality::Image));
+            s.add(Modality::Image, image, nested)
         }
         Some("input_audio") => {
             let url = str_at(part, "audio_url");
@@ -2257,9 +2352,11 @@ fn scan_responses_part(part: &Value, s: &mut MediaShape, nested: bool) {
             }
             s.opaque |= media_wire::responses_audio(part).is_none();
             // Both forms travel in the body as sent, so both count.
-            s.add(Modality::Audio, url.map(Payload::Url), nested);
+            let audio = url.map(|u| Payload::url(u, Modality::Audio));
+            s.add(Modality::Audio, audio, nested);
             let data = part.get("input_audio").and_then(|a| str_at(a, "data"));
-            s.add(Modality::Audio, data.map(Payload::Data), nested)
+            let audio = data.map(|d| Payload::data(d, Modality::Audio));
+            s.add(Modality::Audio, audio, nested)
         }
         Some("input_file") => {
             let data = str_at(part, "file_data");
@@ -2273,9 +2370,11 @@ fn scan_responses_part(part: &Value, s: &mut MediaShape, nested: bool) {
             // has no canonical form (the parser would send an empty URL,
             // even beside a usable later source).
             s.opaque |= !has_words_str(data.or(url).or(id));
-            let kind = file_container_kind(data, &[str_at(part, "filename"), url]);
-            s.add(kind, data.map(Payload::Data), nested);
-            s.price(url.map(Payload::Url));
+            let name = str_at(part, "filename");
+            let kind = file_container_kind(data, &[name, url]);
+            let file = data.map(|d| Payload::data(d, Modality::File).named(name));
+            s.add(kind, file, nested);
+            s.price(url.map(|u| Payload::url(u, Modality::File).named(name)));
         }
         _ => {}
     }
@@ -2286,7 +2385,8 @@ fn scan_gemini_part(part: &Value, s: &mut MediaShape) {
     if let Some(d) = part.get("inlineData").or_else(|| part.get("inline_data")) {
         s.add(
             pill_router_core::Modality::from_mime(mime(d).unwrap_or_default()),
-            str_at(d, "data").map(Payload::Data),
+            str_at(d, "data")
+                .map(|data| Payload::data(data, pill_router_core::Modality::File).typed(mime(d))),
             false,
         );
     }

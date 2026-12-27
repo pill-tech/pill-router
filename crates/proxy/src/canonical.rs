@@ -77,18 +77,23 @@ pub(crate) fn split_data_url(url: &str) -> Option<(&str, &str)> {
     url[5..].split_once(',')
 }
 
+/// `(media type, base64 payload)` of a base64 `data:` URL, the type as sent
+/// (blank with none given). `None` for any other URL.
+pub(crate) fn split_base64_url(url: &str) -> Option<(&str, &str)> {
+    let (meta, data) = split_data_url(url)?;
+    let mut params = meta.split(';');
+    let media_type = params.next().unwrap_or_default();
+    params
+        .any(|p| p.trim().eq_ignore_ascii_case("base64"))
+        .then(|| (media_type, data.trim()))
+}
+
 /// `(media type, base64 payload)` of a base64 `data:` URL, the type
 /// normalized or, with none given, read from the bytes
 /// ([`sniff_media_type`]). `None` for any other URL, a `data:` URL that is
 /// not base64 or one of no known type.
 pub(crate) fn base64_data_url(url: &str) -> Option<(String, &str)> {
-    let (meta, data) = split_data_url(url)?;
-    let mut params = meta.split(';');
-    let media_type = params.next().unwrap_or_default();
-    if !params.any(|p| p.trim().eq_ignore_ascii_case("base64")) {
-        return None;
-    }
-    let data = data.trim();
+    let (media_type, data) = split_base64_url(url)?;
     let media_type = if media_type.trim().is_empty() {
         sniff_base64_media(data)?.to_string()
     } else {

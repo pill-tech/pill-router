@@ -25,13 +25,24 @@ fn paid(dialect: &str, base: &str) -> Harness {
 }
 
 /// One provider at `[input, output]` USD per million tokens and per image.
-fn priced(dialect: &str, base: &str, [input, output, image]: [f64; 3]) -> Harness {
+fn priced(dialect: &str, base: &str, prices: [f64; 3]) -> Harness {
+    priced_with(dialect, base, prices, "{}")
+}
+
+/// [`priced`], with these `transforms`.
+fn priced_with(
+    dialect: &str,
+    base: &str,
+    [input, output, image]: [f64; 3],
+    transforms: &str,
+) -> Harness {
     Harness::new(&format!(
         r#"
         [[api_providers]]
         id = "paid"
         dialect = "{dialect}"
         base_url = "{base}"
+        transforms = {transforms}
         [api_providers.pricing]
         input_per_mtok = {input:?}
         output_per_mtok = {output:?}
@@ -39,6 +50,7 @@ fn priced(dialect: &str, base: &str, [input, output, image]: [f64; 3]) -> Harnes
         [[models]]
         model = "{MODEL}"
         image_generation = true
+        input_modalities = ["text", "image", "file"]
         [[models.tiers]]
         target = {{ kind = "api_provider_pool", providers = ["paid"] }}
         "#
@@ -114,12 +126,12 @@ fn responses_half() -> String {
 
 fn prompt(path: &str) -> Value {
     let turn = json!([{"role": "user", "content": "x"}]);
-    let input = if path == "/v1/responses" {
-        "input"
+    let (input, limit) = if path == "/v1/responses" {
+        ("input", "max_output_tokens")
     } else {
-        "messages"
+        ("messages", "max_tokens")
     };
-    json!({"model": MODEL, "max_tokens": 8, "stream": true, input: turn})
+    json!({"model": MODEL, limit: 8, "stream": true, input: turn})
 }
 
 async fn call(app: &Router, path: &str, body: &Value) -> Response {
@@ -274,6 +286,269 @@ async fn many_requests_at_once_stay_within_the_key_cap() {
         .filter(|r| r.as_ref().unwrap().status() == 200)
         .count();
     assert_eq!((served, rec.count()), (3, 3));
+}
+
+/// How many of 20 requests sent at once with `body` are served, and reach
+/// the provider, under a cap with room for three and a half of `one` each.
+async fn served_at_once(h: &Harness, rec: &Recorder, path: &str, body: &Value, one: f64) -> usize {
+    let before = rec.count();
+    let app = as_key(h, Some(one * 3.5));
+    let replies = futures::future::join_all((0..20).map(|_| {
+        let (app, body, path) = (app.clone(), body.clone(), path.to_string());
+        tokio::spawn(async move { call(&app, &path, &body).await })
+    }))
+    .await;
+    let served = replies
+        .iter()
+        .filter(|r| r.as_ref().unwrap().status() == 200)
+        .count();
+    assert_eq!(rec.count() - before, served, "{path}");
+    served
+}
+
+/// A text file of 90,000 bytes in a part of `path`'s client, and the size of
+/// a request with it when the file counts as decoded.
+fn text_file_request(path: &str) -> (Value, usize) {
+    let data = "QUJD".repeat(30_000);
+    let url = format!("data:text/plain;base64,{data}");
+    let (input, part) = match path {
+        "/v1/responses" => ("input", json!({"type": "input_file", "file_data": url})),
+        CHAT => (
+            "messages",
+            json!({"type": "file", "file": {"file_data": url}}),
+        ),
+        _ => (
+            "messages",
+            json!({"type": "document",
+                "source": {"type": "base64", "media_type": "text/plain", "data": data}}),
+        ),
+    };
+    let mut body = prompt(path);
+    body[input][0]["content"] = json!([part]);
+    let size = body.to_string().len() - data.len() + 90_000;
+    (body, size)
+}
+
+const FILE_CLIENTS: [(&str, &str); 3] = [
+    ("openai_chat", CHAT),
+    ("openai_responses", "/v1/responses"),
+    ("anthropic_messages", "/v1/messages"),
+];
+
+#[tokio::test]
+async fn text_files_sent_at_once_stay_within_the_key_cap() {
+    for (dialect, path) in FILE_CLIENTS {
+        let rec = Recorder::default();
+        let frames = match path {
+            "/v1/responses" => responses_half(),
+            CHAT => data(&[chat_half()]),
+            _ => anthropic_half(),
+        };
+        let base = upstream(rec.clone(), frames, true).await;
+        let h = paid(dialect, &base);
+        let (body, size) = text_file_request(path);
+        // Its input and 8 output tokens.
+        let one = (size / 4) as f64 + 16.0;
+        let served = served_at_once(&h, &rec, path, &body, one).await;
+        assert_eq!(served, 3, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn a_text_file_the_client_leaves_waiting_is_charged_as_decoded() {
+    for (dialect, path) in FILE_CLIENTS {
+        let rec = Recorder::default();
+        let base = waiting(rec.clone(), None).await;
+        let h = paid(dialect, &base);
+        let app = as_key(&h, Some(1e9));
+        let (body, size) = text_file_request(path);
+        leave_when(&app, path, &body, || rec.count() == 1).await;
+        assert_spent(&h, (size / 4) as f64, path);
+        assert_nothing_held(&h, path);
+    }
+}
+
+/// Every answer asked for is held, on a provider that is sent the count.
+#[tokio::test]
+async fn several_answers_sent_at_once_stay_within_the_key_cap() {
+    let mut body = prompt(CHAT);
+    body["n"] = json!(3);
+    body["max_tokens"] = json!(1000);
+    for (dialect, frames, answers) in [
+        ("openai_chat", data(&[chat_half()]), 3),
+        // Translated: `n` stays behind.
+        ("anthropic_messages", anthropic_half(), 1),
+        ("openai_responses", responses_half(), 1),
+    ] {
+        let rec = Recorder::default();
+        let base = upstream(rec.clone(), frames, true).await;
+        let h = paid(dialect, &base);
+        // Room for three and a half requests with that many answers.
+        let one = input_of(&body) + 2_000.0 * f64::from(answers);
+        let served = served_at_once(&h, &rec, CHAT, &body, one).await;
+        assert_eq!(served, 3, "{dialect}");
+        let sent = rec.last_body();
+        let count = sent.get("n").cloned();
+        assert_eq!(count, (answers == 3).then(|| json!(3)), "{dialect}: {sent}");
+    }
+}
+
+/// A small `max_tokens` beside the limit the provider is asked for.
+#[tokio::test]
+async fn a_second_output_limit_does_not_pass_the_key_cap() {
+    for (path, field) in [
+        (CHAT, "max_completion_tokens"),
+        ("/v1/responses", "max_output_tokens"),
+    ] {
+        let rec = Recorder::default();
+        let base = upstream(rec.clone(), anthropic_half(), true).await;
+        let h = paid("anthropic_messages", &base);
+        let mut body = prompt(path);
+        body["max_tokens"] = json!(8);
+        body[field] = json!(1000);
+        let one = input_of(&body) + 2_000.0;
+        let served = served_at_once(&h, &rec, path, &body, one).await;
+        assert_eq!(served, 3, "{path}");
+        assert_eq!(rec.last_body()["max_tokens"], 1000, "{path}");
+    }
+}
+
+/// A small limit in a field the provider's API does not read is sent on, but
+/// holds nothing down.
+#[tokio::test]
+async fn a_limit_the_provider_does_not_read_does_not_pass_the_key_cap() {
+    for (dialect, path, frames, read, unread) in [
+        (
+            "openai_responses",
+            "/v1/responses",
+            responses_half(),
+            "max_output_tokens",
+            "max_tokens",
+        ),
+        (
+            "openai_chat",
+            CHAT,
+            data(&[chat_half()]),
+            "max_tokens",
+            "max_output_tokens",
+        ),
+        (
+            "anthropic_messages",
+            "/v1/messages",
+            anthropic_half(),
+            "max_tokens",
+            "max_completion_tokens",
+        ),
+    ] {
+        let rec = Recorder::default();
+        let base = upstream(rec.clone(), frames, true).await;
+        let h = paid(dialect, &base);
+        let mut body = prompt(path);
+        body.as_object_mut().unwrap().remove(read);
+        body[unread] = json!(1);
+        let one = input_of(&body) + 2.0 * 4_096.0;
+        let served = served_at_once(&h, &rec, path, &body, one).await;
+        assert_eq!(served, 3, "{path}");
+        let sent = rec.last_body();
+        assert_eq!(sent[unread], 1, "{path}: {sent}");
+        assert!(sent.get(read).is_none(), "{path}: {sent}");
+    }
+}
+
+/// The same for a web search and a compaction, which go as sent.
+#[tokio::test]
+async fn a_side_request_is_held_to_the_limit_its_api_reads() {
+    let query = json!({"id": "s", "model": MODEL, "commands": {"search_query": [{"q": "x"}]}});
+    let turn = json!({"model": MODEL, "input": [{"role": "user", "content": "x"}]});
+    for (path, body, refusal) in [
+        ("/v1/alpha/search", query, 503),
+        ("/v1/responses/compact", turn, 429),
+    ] {
+        for (field, output) in [("max_tokens", 4_096.0), ("max_output_tokens", 1.0)] {
+            let rec = Recorder::default();
+            let base = waiting(rec.clone(), None).await;
+            let h = paid("openai_responses", &base);
+            let mut body = body.clone();
+            body[field] = json!(1);
+            // Room for one request, not for two.
+            let one = input_of(&body) + 2.0 * output;
+            let app = as_key(&h, Some(one * 1.5));
+            let first = tokio::spawn({
+                let (app, body) = (app.clone(), body.clone());
+                async move { call(&app, path, &body).await.status() }
+            });
+            let arrived = async {
+                while rec.count() == 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            };
+            tokio::time::timeout(SOON, arrived).await.expect("in time");
+            // `one` counts the input in whole tokens, the hold does not.
+            let over = h.state.pool.reserved_usd("paid") - one;
+            assert!((-0.01..1.0).contains(&over), "{path} {field}: {over}");
+            let second = call(&app, path, &body).await;
+            assert_eq!(second.status(), refusal, "{path} {field}");
+            assert_eq!(rec.count(), 1, "{path} {field}");
+            assert_eq!(rec.last_body()[field], 1, "{path}");
+            first.abort();
+        }
+    }
+}
+
+/// With no limit of the client's, what is held is the one the router sends
+/// an Anthropic provider, translated or rebuilt.
+#[tokio::test]
+async fn requests_with_no_output_limit_stay_within_the_key_cap() {
+    for (path, transforms) in [
+        (CHAT, "{}"),
+        ("/v1/responses", "{}"),
+        ("/v1/messages", "{ inline_remote_images = true }"),
+    ] {
+        let rec = Recorder::default();
+        let base = upstream(rec.clone(), anthropic_half(), true).await;
+        let h = priced_with("anthropic_messages", &base, [1e6, 2e6, 1.0], transforms);
+        let mut body = prompt(path);
+        let fields = body.as_object_mut().unwrap();
+        fields.retain(|k, _| !["max_tokens", "max_output_tokens"].contains(&k.as_str()));
+        let one = input_of(&body) + 2.0 * 8_192.0;
+        let served = served_at_once(&h, &rec, path, &body, one).await;
+        assert_eq!(served, 3, "{path}");
+        assert_eq!(rec.last_body()["max_tokens"], 8_192, "{path}");
+    }
+}
+
+/// A client's limit or count that the provider is not sent is not what is
+/// held.
+#[tokio::test]
+async fn fields_the_provider_is_not_sent_do_not_change_the_hold() {
+    let gemini =
+        json!({"candidates": [{"content": {"role": "model", "parts": [{"text": "half"}]}}]});
+    for (dialect, transforms, frames, output) in [
+        ("openai_chat", "{ drop_fields = [\"n\"] }", chat_half(), 8.0),
+        (
+            "openai_chat",
+            "{ drop_fields = [\"n\", \"max_tokens\"] }",
+            chat_half(),
+            4_096.0,
+        ),
+        // The test route makes images: no limit is sent to Gemini.
+        ("gemini_native", "{}", gemini, 4_096.0),
+    ] {
+        let rec = Recorder::default();
+        let base = upstream(rec.clone(), data(&[frames]), true).await;
+        let h = priced_with(dialect, &base, [1e6, 2e6, 1.0], transforms);
+        let mut body = prompt(CHAT);
+        body["n"] = json!(3);
+        let one = input_of(&body) + 2.0 * output;
+        let served = served_at_once(&h, &rec, CHAT, &body, one).await;
+        assert_eq!(served, 3, "{dialect} {transforms}");
+        let sent = rec.last_body();
+        assert!(sent.get("n").is_none(), "{sent}");
+        let limit = sent
+            .get("max_tokens")
+            .or(sent.pointer("/generationConfig/maxOutputTokens"));
+        assert_eq!(limit.is_some(), output == 8.0, "{sent}");
+    }
 }
 
 #[tokio::test]

@@ -110,7 +110,7 @@ fn audio_type_of_format(format: &str) -> String {
 }
 
 /// Whether a media type says nothing about the bytes.
-fn generic_type(media_type: &str) -> bool {
+pub(super) fn generic_type(media_type: &str) -> bool {
     matches!(
         normalize_media_type(media_type).as_str(),
         "" | "application/octet-stream" | "binary/octet-stream" | "application/binary"

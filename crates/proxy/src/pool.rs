@@ -1454,6 +1454,42 @@ mod tests {
         assert!(holds.lock().is_empty());
     }
 
+    /// What a request spent before its hold went counts, even when it did
+    /// both after this check began: the spend is read under the holds lock.
+    #[test]
+    fn a_key_is_checked_against_what_it_spent_while_waiting_for_the_holds() {
+        let (pool, _, p) = pool();
+        let capped = key(&pool, Some(10.0));
+        let pool = Arc::new(pool);
+        let mut ending = pool.admit(&p, "m", 4.0).unwrap();
+        pool.reserve_caller(&mut ending, &capped).unwrap();
+
+        let mut holds = pool.callers.lock();
+        let (begun, begins) = std::sync::mpsc::channel();
+        let check = std::thread::spawn({
+            let (pool, p, capped) = (pool.clone(), p.clone(), capped.clone());
+            move || {
+                let mut admission = pool.admit(&p, "m", 4.0).unwrap();
+                begun.send(()).unwrap();
+                pool.reserve_caller(&mut admission, &capped)
+            }
+        });
+        begins.recv().unwrap();
+        // Time for the check to get to the lock. Too little could only let a
+        // wrong check pass, never fail a right one.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(!check.is_finished(), "a capped key waits for the holds");
+        // The other request ends: what it cost is recorded, then its hold
+        // goes.
+        pool.db
+            .add_api_key_spend(&capped, 10.0, pool.now())
+            .unwrap();
+        holds.remove(&capped);
+        drop(holds);
+        assert_eq!(check.join().unwrap(), Err(CallerRefusal::CapReached));
+        drop(ending);
+    }
+
     /// A key without a cap waits for no lock of the capped ones, and no key's
     /// check reads another's row.
     #[test]
