@@ -2047,13 +2047,26 @@ impl Drop for Tracker {
             actual_api_usd: actual,
             bucket_delta_pct: 0.0,
         };
-        record_spend(&self.state, self.caller_key.as_deref(), &rec);
+        record_spend(&self.state, self.caller_key.as_deref(), rec);
     }
 }
 
-/// Write one request's usage row, and what it cost to its API key.
-fn record_spend(state: &ProxyState, caller_key: Option<&str>, rec: &UsageRecord) {
-    if let Err(e) = state.ledger.record(rec) {
+/// Write one request's usage row, and what it cost to its API key. An amount
+/// that is no real one (not finite, or negative) is recorded as $0: added to
+/// a total, it would stay there and close or lift a cap for good.
+pub(crate) fn record_spend(state: &ProxyState, caller_key: Option<&str>, mut rec: UsageRecord) {
+    for usd in [&mut rec.actual_api_usd, &mut rec.api_equiv_usd] {
+        if !usd.is_finite() || *usd < 0.0 {
+            tracing::warn!(
+                target = %rec.target,
+                model = %rec.model,
+                usd = *usd,
+                "the cost of a request is not a valid amount: recorded as $0"
+            );
+            *usd = 0.0;
+        }
+    }
+    if let Err(e) = state.ledger.record(&rec) {
         tracing::warn!(error = %e, "failed to record usage");
     }
     if let Some(k) = caller_key
@@ -2163,7 +2176,7 @@ impl Drop for LeftCharge {
             actual_api_usd: usd,
             bucket_delta_pct: 0.0,
         };
-        record_spend(&self.state, self.caller_key.as_deref(), &rec);
+        record_spend(&self.state, self.caller_key.as_deref(), rec);
     }
 }
 

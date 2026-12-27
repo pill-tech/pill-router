@@ -216,7 +216,7 @@ Clients request a canonical model name (e.g., `claude-opus-5-5`, `gpt-6-astra`, 
    - First-class `/v1/responses/compact` support including headerless response classification (sniffs initial bytes for SSE vs JSON without losing bytes).
    - Preserves Anthropic compaction headers/betas and streaming/non-streaming semantics.
 5. **Image Generation & Multimodal:**
-   - Dedicated `/v1/images/generations` plus chat-embedded image generation models.
+   - Dedicated `/v1/images/generations` plus chat-embedded image generation models. An image count (`n`) above 100, or one that is not a whole number, is a `400 invalid_request_error` before any provider is tried; a missing, `null` or `0` one asks for one image.
    - A Gemini-native translation (chat, Responses or Anthropic Messages client) for a route with `image_generation = true` sends no output-token cap (`generationConfig.maxOutputTokens`), as `/v1/images/generations` sends none: Gemini image models such as Nano Banana 3 can refuse it. The client's `max_tokens` / `max_completion_tokens` / `max_output_tokens` is dropped for that target only; the rest of the body, and every other dialect or route, is unchanged.
    - Automatic remote image URL → base64 prefetch for upstream providers that cannot fetch remote URLs.
 6. **Cache-Rate Telemetry:**

@@ -21,6 +21,11 @@ const MODEL: &str = "test-model";
 
 /// One provider at $1 per input token, $2 per output token and $1 per image.
 fn paid(dialect: &str, base: &str) -> Harness {
+    priced(dialect, base, [1e6, 2e6, 1.0])
+}
+
+/// One provider at `[input, output]` USD per million tokens and per image.
+fn priced(dialect: &str, base: &str, [input, output, image]: [f64; 3]) -> Harness {
     Harness::new(&format!(
         r#"
         [[api_providers]]
@@ -28,9 +33,9 @@ fn paid(dialect: &str, base: &str) -> Harness {
         dialect = "{dialect}"
         base_url = "{base}"
         [api_providers.pricing]
-        input_per_mtok = 1000000.0
-        output_per_mtok = 2000000.0
-        per_image = 1.0
+        input_per_mtok = {input:?}
+        output_per_mtok = {output:?}
+        per_image = {image:?}
         [[models]]
         model = "{MODEL}"
         image_generation = true
@@ -532,6 +537,73 @@ async fn text_that_looks_like_a_file_is_charged_in_full() {
             assert_spent(&h, (counted / 4) as f64, &what);
         }
     }
+}
+
+#[tokio::test]
+async fn an_image_count_out_of_range_is_refused_before_any_provider() {
+    let rec = Recorder::default();
+    let base = waiting(rec.clone(), None).await;
+    let h = paid("openai_chat", &base);
+    let app = as_key(&h, Some(1e9));
+    for n in [
+        json!(101),
+        json!(1_000_000_000),
+        json!(u64::MAX),
+        json!(1e300),
+        json!(1.5),
+        json!(-1),
+        json!("2"),
+        json!(true),
+        json!([2]),
+    ] {
+        let body = json!({"model": MODEL, "prompt": "x", "n": n});
+        let resp = tokio::time::timeout(SOON, call(&app, IMAGES, &body)).await;
+        let resp = resp.unwrap_or_else(|_| panic!("n = {n} was sent on"));
+        assert_eq!(resp.status(), 400, "n = {n}");
+        let answer = resp.into_body().collect().await.unwrap().to_bytes();
+        let answer: Value = serde_json::from_slice(&answer).unwrap();
+        assert_eq!(answer["error"]["type"], "invalid_request_error", "{answer}");
+    }
+    assert_eq!(rec.count(), 0);
+    assert_spent(&h, 0.0, "refused");
+    assert_nothing_held(&h, "refused");
+
+    // Up to the limit, and what never named a count.
+    for (n, want) in [
+        (json!(100), 100.0),
+        (json!(2.0), 2.0),
+        (json!(0), 1.0),
+        (Value::Null, 1.0),
+    ] {
+        let rec = Recorder::default();
+        let base = waiting(rec.clone(), None).await;
+        let h = paid("openai_chat", &base);
+        let app = as_key(&h, Some(1e9));
+        let body = json!({"model": MODEL, "prompt": "x", "n": n});
+        leave_when(&app, IMAGES, &body, || rec.count() == 1).await;
+        assert_spent(&h, want, &format!("n = {n}"));
+    }
+}
+
+/// A price so high that a request's cost is infinite: never stored, for it
+/// would stay in every total.
+#[tokio::test]
+async fn an_amount_that_is_not_finite_is_not_stored() {
+    let prices = [0.0, 0.0, 1e308];
+    let rec = Recorder::default();
+    let base = waiting(rec.clone(), None).await;
+    let h = priced("openai_chat", &base, prices);
+    let app = as_key(&h, None);
+    leave_when(&app, IMAGES, &image_request(100), || rec.count() == 1).await;
+    assert_spent(&h, 0.0, "left");
+
+    let image = json!({"b64_json": "aW1n"});
+    let answer = json!({"created": 1, "data": [image, image]});
+    let base = waiting(Recorder::default(), Some((200, answer))).await;
+    let h = priced("openai_chat", &base, prices);
+    let app = as_key(&h, None);
+    assert_eq!(call(&app, IMAGES, &image_request(2)).await.status(), 200);
+    assert_spent(&h, 0.0, "answered");
 }
 
 /// What came with the commit counts even if the client reads none of it.
