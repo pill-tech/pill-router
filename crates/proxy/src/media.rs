@@ -98,6 +98,12 @@ pub(crate) fn same_wire(cfg: &RouterConfig, client: ApiDialect, key: &str) -> bo
     }
 }
 
+/// [`passes_through`] for this request: any target on the client's wire when
+/// the body is never rebuilt ([`MediaShape::as_sent`]).
+fn gets_as_sent(cfg: &RouterConfig, client: ApiDialect, key: &str, media: &MediaShape) -> bool {
+    passes_through(cfg, client, key) || (media.as_sent && same_wire(cfg, client, key))
+}
+
 /// The prompt capabilities account `id`'s harness last advertised (none
 /// until one initialized, or with no board).
 fn caps_of(caps: Option<&PromptCapsBoard>, id: &str) -> Option<PromptCaps> {
@@ -160,6 +166,23 @@ pub fn effective(
 ) -> ModalitySet {
     let v = target_ref(cfg, key).map_or(ModalitySet::LEGACY, |t| verified(cfg, t, model).set);
     v.intersect(carriable(cfg, caps, client, key))
+}
+
+/// [`effective`] for this request: everything verified when the target
+/// [`gets_as_sent`].
+fn effective_for(
+    cfg: &RouterConfig,
+    caps: Option<&PromptCapsBoard>,
+    model: &str,
+    client: ApiDialect,
+    key: &str,
+    media: &MediaShape,
+) -> ModalitySet {
+    if gets_as_sent(cfg, client, key, media) {
+        target_ref(cfg, key).map_or(ModalitySet::LEGACY, |t| verified(cfg, t, model).set)
+    } else {
+        effective(cfg, caps, model, client, key)
+    }
 }
 
 /// Whether target `key` may get a request holding file ids of `file_ids`
@@ -257,7 +280,7 @@ pub(crate) fn reasoning_ids_ok(
         })
     } else if let Some(id) = key.strip_prefix("api:") {
         !cfg.api_provider(id)
-            .is_some_and(|p| p.dialect == responses && !passes_through(cfg, client, key))
+            .is_some_and(|p| p.dialect == responses && !gets_as_sent(cfg, client, key, media))
     } else {
         true
     }
@@ -265,7 +288,8 @@ pub(crate) fn reasoning_ids_ok(
 
 /// Whether target `key` can take every media part of `media`: its kinds
 /// are all in [`effective`]; nested or opaque parts only through
-/// same-dialect passthrough (ruling W2-R2); file ids only per
+/// same-dialect passthrough (ruling W2-R2), which a compaction gets from any
+/// target on its wire ([`MediaShape::as_sent`]); file ids only per
 /// [`file_ids_ok`]; a stored prompt or conversation state only per
 /// [`responses_only_ok`]; reasoning pinned by `id` (a Responses item by
 /// `id`, an Anthropic `redacted_thinking`, or a chat client's signed or
@@ -288,8 +312,8 @@ pub fn can_carry(
     media
         .kinds
         .media()
-        .is_subset_of(effective(cfg, caps, model, client, key))
-        && (!media.passthrough_only() || passes_through(cfg, client, key))
+        .is_subset_of(effective_for(cfg, caps, model, client, key, media))
+        && (!media.passthrough_only() || gets_as_sent(cfg, client, key, media))
         && file_ids_ok(cfg, key, media.file_ids)
         && responses_only_ok(cfg, key, media)
         && reasoning_ids_ok(cfg, client, key, media)
@@ -592,7 +616,7 @@ pub(crate) fn uncarried(
     let mut wire_tools_taken = false;
     for k in keys {
         let k = k.as_ref();
-        let e = effective(cfg, caps, model, client, k);
+        let e = effective_for(cfg, caps, model, client, k, media);
         taken = taken.union(e);
         lacked = lacked.union(need.minus(e));
         if need.is_subset_of(e) && keeps(k) {
@@ -848,6 +872,87 @@ target = { kind = "api_provider_pool", providers = ["anth", "anth-inline", "chat
                 &kinds(&[Modality::Pdf, Modality::Audio])
             ),
             Uncarried::Kinds(ModalitySet::of(&[Modality::Audio]))
+        );
+    }
+
+    /// A compaction is never rebuilt: a Responses provider that inlines
+    /// images takes what a passthrough one does. No other target changes.
+    #[test]
+    fn a_body_that_goes_as_sent_passes_through_every_target_on_its_wire() {
+        let cfg = RouterConfig::parse(&CFG.replace(
+            r#"["text", "image", "pdf"]"#,
+            r#"["text", "image", "pdf", "video"]"#,
+        ))
+        .unwrap();
+        let r = ApiDialect::OpenaiResponses;
+        let video = ModalitySet::of(&[Modality::Video]);
+        for media in [
+            MediaShape::of_kinds(video),
+            MediaShape {
+                nested: video,
+                ..MediaShape::of_kinds(video)
+            },
+            MediaShape {
+                wire_items: true,
+                ..MediaShape::default()
+            },
+            MediaShape {
+                state: true,
+                state_items: true,
+                ..MediaShape::default()
+            },
+            MediaShape {
+                reasoning_ids: true,
+                ..MediaShape::default()
+            },
+        ] {
+            let sent = MediaShape {
+                as_sent: true,
+                ..media
+            };
+            let takes = |key: &str, m: &MediaShape| can_carry(&cfg, None, "m", r, key, m);
+            assert!(!takes("api:resp-inline", &media), "{media:?}");
+            assert!(takes("api:resp-inline", &sent), "{media:?}");
+            for key in [
+                "api:resp",
+                "api:resp-lite",
+                "api:chat",
+                "api:chat-inline",
+                "api:anth",
+                "api:anth-inline",
+                "acct:cx-oauth",
+                "acct:cc-oauth",
+                "acct:cc-acp",
+                "acct:ag",
+                "api:nope",
+            ] {
+                assert_eq!(takes(key, &sent), takes(key, &media), "{key} {media:?}");
+            }
+        }
+        // It is no media of its own.
+        let sent = MediaShape {
+            as_sent: true,
+            ..MediaShape::default()
+        };
+        assert!(sent.is_empty() && !sent.passthrough_only());
+        // Still only what is verified: this one takes no video.
+        let refused = MediaShape {
+            as_sent: true,
+            ..MediaShape::of_kinds(video)
+        };
+        assert_eq!(
+            uncarried(&cfg, None, "m", r, ["api:resp-lite"], &refused),
+            Uncarried::Kinds(video)
+        );
+        // What a 400 names is judged by the same rule: this one takes the
+        // video, but no file ids.
+        let by_id = MediaShape {
+            file_ids: FileProviderSet::default().with(FileProvider::Openai),
+            ..refused
+        };
+        assert_eq!(
+            uncarried(&cfg, None, "m", r, ["api:resp-inline"], &by_id),
+            Uncarried::FileRefs
         );
     }
 

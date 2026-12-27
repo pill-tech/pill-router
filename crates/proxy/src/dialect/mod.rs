@@ -657,6 +657,11 @@ pub struct MediaShape {
     /// provider included. A translation and every ACP harness never do.
     /// Not conversation state.
     pub wire_tools: bool,
+    /// The request is a compaction, whose body no API provider's transforms
+    /// rebuild: one on the client's wire passes it through with
+    /// `inline_remote_images` too. Set by the engine from the endpoint, never
+    /// by the scan, and no media of its own ([`Self::is_empty`]).
+    pub as_sent: bool,
 }
 
 /// The pre-W2 name of [`MediaShape`].

@@ -455,42 +455,66 @@ async fn a_limit_the_provider_does_not_read_does_not_pass_the_key_cap() {
     }
 }
 
-/// The same for a web search and a compaction, which go as sent.
+/// Sends `body` to `path` twice, on a provider with these `transforms` that
+/// never answers, under a cap with room for one such request and not for two:
+/// `output` tokens are held for the first, which goes as sent, and the second
+/// is refused with `refusal`.
+async fn assert_side_hold(path: &str, transforms: &str, body: &Value, output: f64, refusal: u16) {
+    let at = format!("{path} {transforms} {body}");
+    let rec = Recorder::default();
+    let base = waiting(rec.clone(), None).await;
+    let h = priced_with("openai_responses", &base, [1e6, 2e6, 1.0], transforms);
+    let one = input_of(body) + 2.0 * output;
+    let app = as_key(&h, Some(one * 1.5));
+    let first = tokio::spawn({
+        let (app, path, body) = (app.clone(), path.to_string(), body.clone());
+        async move { call(&app, &path, &body).await.status() }
+    });
+    let arrived = async {
+        while rec.count() == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(SOON, arrived).await.expect("in time");
+    // `one` counts the input in whole tokens, the hold does not.
+    let over = h.state.pool.reserved_usd("paid") - one;
+    assert!((-0.01..1.0).contains(&over), "{at}: {over}");
+    let second = call(&app, path, body).await;
+    assert_eq!(second.status(), refusal, "{at}");
+    assert_eq!(rec.count(), 1, "{at}");
+    assert_eq!(rec.last_body(), *body, "{at}");
+    first.abort();
+}
+
+/// The API of a web search reads `max_output_tokens` and no other limit.
 #[tokio::test]
-async fn a_side_request_is_held_to_the_limit_its_api_reads() {
-    let query = json!({"id": "s", "model": MODEL, "commands": {"search_query": [{"q": "x"}]}});
-    let turn = json!({"model": MODEL, "input": [{"role": "user", "content": "x"}]});
-    for (path, body, refusal) in [
-        ("/v1/alpha/search", query, 503),
-        ("/v1/responses/compact", turn, 429),
-    ] {
-        for (field, output) in [("max_tokens", 4_096.0), ("max_output_tokens", 1.0)] {
-            let rec = Recorder::default();
-            let base = waiting(rec.clone(), None).await;
-            let h = paid("openai_responses", &base);
-            let mut body = body.clone();
-            body[field] = json!(1);
-            // Room for one request, not for two.
-            let one = input_of(&body) + 2.0 * output;
-            let app = as_key(&h, Some(one * 1.5));
-            let first = tokio::spawn({
-                let (app, body) = (app.clone(), body.clone());
-                async move { call(&app, path, &body).await.status() }
-            });
-            let arrived = async {
-                while rec.count() == 0 {
-                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-                }
-            };
-            tokio::time::timeout(SOON, arrived).await.expect("in time");
-            // `one` counts the input in whole tokens, the hold does not.
-            let over = h.state.pool.reserved_usd("paid") - one;
-            assert!((-0.01..1.0).contains(&over), "{path} {field}: {over}");
-            let second = call(&app, path, &body).await;
-            assert_eq!(second.status(), refusal, "{path} {field}");
-            assert_eq!(rec.count(), 1, "{path} {field}");
-            assert_eq!(rec.last_body()[field], 1, "{path}");
-            first.abort();
+async fn a_search_is_held_to_the_limit_its_api_reads() {
+    for (field, output) in [("max_tokens", 4_096.0), ("max_output_tokens", 1.0)] {
+        let mut body =
+            json!({"id": "s", "model": MODEL, "commands": {"search_query": [{"q": "x"}]}});
+        body[field] = json!(1);
+        assert_side_hold("/v1/alpha/search", "{}", &body, output, 503).await;
+    }
+}
+
+/// Compaction has no output limit in its API, so a small one in any field
+/// holds nothing down; a larger one is still held.
+#[tokio::test]
+async fn a_compaction_is_held_to_the_default_output_or_a_larger_limit() {
+    for transforms in ["{}", "{ inline_remote_images = true }"] {
+        for (fields, output) in [
+            (json!({}), 4_096.0),
+            (json!({"max_tokens": 1}), 4_096.0),
+            (json!({"max_output_tokens": 1}), 4_096.0),
+            (json!({"max_completion_tokens": 1}), 4_096.0),
+            (json!({"generationConfig": {"maxOutputTokens": 1}}), 4_096.0),
+            (json!({"max_output_tokens": 10_000}), 10_000.0),
+        ] {
+            let mut body = json!({"model": MODEL, "input": [{"role": "user", "content": "x"}]});
+            for (k, v) in fields.as_object().unwrap() {
+                body[k] = v.clone();
+            }
+            assert_side_hold("/v1/responses/compact", transforms, &body, output, 429).await;
         }
     }
 }

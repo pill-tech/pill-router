@@ -205,9 +205,12 @@ impl Endpoint {
     }
 
     /// A non-streaming OpenAI Responses side endpoint (compaction, web
-    /// search): its JSON body goes upstream as sent (only `model` is
-    /// rewritten) and its JSON reply comes back as received. Only an OpenAI
-    /// Responses upstream can serve it; never a translation or a harness.
+    /// search): its JSON body goes upstream as sent, never rebuilt, and its
+    /// JSON reply comes back as received. Of a web search only `model` is
+    /// rewritten; a compaction gets the edits any passed-through turn does
+    /// (`model`, foreign signatures, an unsupported effort, the provider's
+    /// transforms but `inline_remote_images`). Only an OpenAI Responses
+    /// upstream can serve it; never a translation or a harness.
     pub fn is_json_passthrough(&self) -> bool {
         matches!(self, Endpoint::Compact | Endpoint::Search)
     }
@@ -3248,10 +3251,12 @@ fn drops(p: &ApiProviderConfig, field: &str) -> bool {
     p.transforms.drop_fields.iter().any(|d| d == field)
 }
 
-/// Whether `p` is sent the `client`'s own body, not one the router builds. A
-/// web search always is.
-fn forwards_body(client: ApiDialect, p: &ApiProviderConfig, search: bool) -> bool {
-    p.dialect == client && (search || !p.transforms.inline_remote_images)
+/// Whether `p` is sent the client's own body, not one the router builds. A
+/// compaction or a web search always is
+/// ([`Endpoint::is_json_passthrough`]).
+fn forwards_body(endpoint: Endpoint, p: &ApiProviderConfig) -> bool {
+    p.dialect == endpoint.client_dialect()
+        && (endpoint.is_json_passthrough() || !p.transforms.inline_remote_images)
 }
 
 /// The output tokens a cost estimate counts for an answer with no limit.
@@ -3295,26 +3300,29 @@ fn limits_in(body: &Value) -> impl Iterator<Item = u64> + '_ {
 }
 
 /// The output tokens one answer may still use when `p` is not sent the
-/// output limit in the `client`'s `body`, for cost estimates: the limit the
+/// output limit in the client's `body`, for cost estimates: the limit the
 /// router writes itself for an Anthropic provider, else
 /// [`DEFAULT_OUTPUT_TOKENS`]. `None` when `p` is sent the client's limit in a
 /// field its wire reads: a provider may ignore any other one.
 ///
-/// A web `search` goes as sent, whatever the provider's transforms.
+/// A web search goes as sent, whatever the provider's transforms. A
+/// compaction has no output limit in its API, so none counts as sent.
 /// `parsed` is the request a body is built from (`None`: it does not parse),
 /// asked for only when one is; `uncapped`: that body goes without a limit
 /// ([`Engine::builds_uncapped`]).
 fn output_left<'c>(
-    client: ApiDialect,
+    endpoint: Endpoint,
     p: &ApiProviderConfig,
     upstream_model: &str,
     body: &Value,
-    search: bool,
     uncapped: bool,
     parsed: impl FnOnce() -> Option<&'c CanonicalRequest>,
 ) -> Option<u64> {
     let fields = limit_fields(p.dialect);
-    let sent = if search || forwards_body(client, p, false) {
+    let search = endpoint == Endpoint::Search;
+    let sent = if endpoint == Endpoint::Compact {
+        false
+    } else if search || forwards_body(endpoint, p) {
         fields
             .iter()
             .any(|k| (search || !drops(p, k)) && limit_in(body, k).is_some())
@@ -4076,12 +4084,12 @@ impl<'a> Engine<'a> {
             return 0.0;
         }
         let ctx = self.ctx;
-        let (client, body) = (self.client(), &ctx.body);
-        let (search, uncapped) = (self.is_search(), self.builds_uncapped(p.dialect));
-        let left = output_left(client, p, upstream_model, body, search, uncapped, || {
+        let body = &ctx.body;
+        let uncapped = self.builds_uncapped(p.dialect);
+        let left = output_left(ctx.endpoint, p, upstream_model, body, uncapped, || {
             self.canonical_ref().ok()
         });
-        let answers = answers_asked(client, p, body);
+        let answers = answers_asked(self.client(), p, body);
         estimate_cost_usd(&p.pricing, body, ctx.body_len, answers, left)
     }
 
@@ -5745,8 +5753,7 @@ impl<'a> Engine<'a> {
         // (written for Responses turns) never touch it, and it is never
         // translated (`api_url` already refused every other dialect).
         let search = self.ctx.endpoint == Endpoint::Search;
-        let inline_images = p.transforms.inline_remote_images && !search;
-        let passthrough = forwards_body(self.client(), p, search);
+        let passthrough = forwards_body(self.ctx.endpoint, p);
         if self.media_blocked(&target.key, passthrough, p.dialect == self.client()) {
             return self.media_skip(&target.key);
         }
@@ -5756,7 +5763,7 @@ impl<'a> Engine<'a> {
                 &upstream_model,
                 target.family(),
                 passthrough,
-                inline_images,
+                p.transforms.inline_remote_images,
             )
             .await
         {
@@ -8053,7 +8060,10 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
     let scan = if search {
         MediaShape::default()
     } else {
-        dialect::scan_media(client, &ctx.body)
+        MediaShape {
+            as_sent: ctx.endpoint.is_json_passthrough(),
+            ..dialect::scan_media(client, &ctx.body)
+        }
     };
     let inline_cap = media::inline_max_bytes(state.body_limit);
     if scan.inline_bytes > inline_cap {
@@ -11007,6 +11017,16 @@ mod tests {
         p
     }
 
+    /// Where a `client`'s turns come in.
+    fn turn_at(client: ApiDialect) -> Endpoint {
+        match client {
+            ApiDialect::AnthropicMessages => Endpoint::Messages,
+            ApiDialect::OpenaiChat => Endpoint::ChatCompletions,
+            ApiDialect::OpenaiResponses => Endpoint::Responses,
+            ApiDialect::GeminiNative => unreachable!("no client speaks it"),
+        }
+    }
+
     /// The output tokens held for one answer to a `client`'s `body` on `p`,
     /// on a route with `image_generation` or not.
     fn held(
@@ -11018,7 +11038,9 @@ mod tests {
     ) -> u64 {
         let parsed = dialect::parse_request(client, body).ok();
         let uncapped = images && p.dialect == ApiDialect::GeminiNative;
-        let left = output_left(client, p, model, body, false, uncapped, || parsed.as_ref());
+        let left = output_left(turn_at(client), p, model, body, uncapped, || {
+            parsed.as_ref()
+        });
         held_with(body, left)
     }
 
@@ -11035,7 +11057,7 @@ mod tests {
     /// The body `p` is sent for a `client`'s `body`, the router's own edits
     /// of a passthrough aside.
     fn sent_to(client: ApiDialect, p: &ApiProviderConfig, model: &str, body: &Value) -> Value {
-        let mut sent = if forwards_body(client, p, false) {
+        let mut sent = if forwards_body(turn_at(client), p) {
             body.clone()
         } else {
             let req = dialect::parse_request(client, body).unwrap();
@@ -11510,10 +11532,41 @@ mod tests {
                 (json!({"max_output_tokens": 10}), 10),
                 (json!({"max_output_tokens": 10, "max_tokens": 20}), 20),
             ] {
-                let left = output_left(OpenaiResponses, &p, "m", &body, true, false, || {
+                let left = output_left(Endpoint::Search, &p, "m", &body, false, || {
                     panic!("a search is never parsed")
                 });
                 assert_eq!(held_with(&body, left), want, "{body}");
+            }
+        }
+    }
+
+    /// Compaction has no output limit in its API: a small one, in any field,
+    /// holds nothing down, and a larger one is still held.
+    #[test]
+    fn a_compaction_is_never_held_to_less_than_the_default() {
+        for transforms in [
+            json!({}),
+            json!({"inline_remote_images": true}),
+            json!({"drop_fields": ["max_output_tokens"]}),
+        ] {
+            let p = on(ApiDialect::OpenaiResponses, transforms);
+            for (limit, want) in [
+                (json!(null), 4_096),
+                (json!(1), 4_096),
+                (json!(10_000), 10_000),
+                (json!(1_000_000), MAX_OUTPUT_TOKENS),
+            ] {
+                for body in [
+                    json!({"max_tokens": limit}),
+                    json!({"max_output_tokens": limit}),
+                    json!({"max_completion_tokens": limit}),
+                    json!({"generationConfig": {"maxOutputTokens": limit}}),
+                ] {
+                    let left = output_left(Endpoint::Compact, &p, "m", &body, false, || {
+                        panic!("a compaction is never parsed")
+                    });
+                    assert_eq!(held_with(&body, left), want, "{body}");
+                }
             }
         }
     }
