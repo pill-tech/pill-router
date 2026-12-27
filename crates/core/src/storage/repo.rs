@@ -2092,6 +2092,17 @@ impl Database {
         })
     }
 
+    pub fn get_api_key(&self, id: &str) -> CoreResult<Option<ApiKeyRecord>> {
+        self.with(|c| {
+            c.query_row(
+                &format!("SELECT {} FROM api_keys WHERE id=?1", Self::API_KEY_COLS),
+                params![id],
+                Self::map_api_key,
+            )
+            .optional()
+        })
+    }
+
     pub fn list_api_keys(&self) -> CoreResult<Vec<ApiKeyRecord>> {
         self.with(|c| {
             let mut st = c.prepare(&format!(
