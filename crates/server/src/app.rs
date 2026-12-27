@@ -1451,6 +1451,12 @@ impl Running {
                 if let Some(saver) = saver.get() {
                     saver.finish().await;
                 }
+                // The requests still running record what they cost as the
+                // runtime drops them. With no stop, whose earlier deadline
+                // counts, they get as long together as the cut rows did: a
+                // database in use never holds the exit up for each of them.
+                let rows_by = std::time::Instant::now() + CUT_ANSWER_GRACE;
+                self.services.db.set_exit_deadline(rows_by);
                 self.services.db.finish_exit_writes();
                 tracing::info!(
                     old_pid = pid,
@@ -2279,7 +2285,8 @@ const CLOSE_GRACE: Duration = Duration::from_secs(1);
 
 /// How long the answers to requests the shutdown cut (a retryable `503`,
 /// see `pill_router_core::shutdown`) get to reach their clients before the
-/// process exits; then as long at most to record those still running.
+/// process exits; then as long at most to record those still running, and
+/// after a swap as long again for what they cost.
 const CUT_ANSWER_GRACE: Duration = Duration::from_secs(1);
 
 /// On a stop, how far past the drain timeout (counted from the stop) the

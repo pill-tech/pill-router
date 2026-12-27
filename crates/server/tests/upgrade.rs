@@ -2002,7 +2002,8 @@ async fn a_late_request_is_answered() -> bool {
 /// enough: an exit that waits for the database takes its 5 s in every swap.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_locked_database_never_holds_up_the_exit() {
-    // 1 s for the cut answers, 1 s for the rows, and some room.
+    // 1 s for the cut answers, 1 s for their error rows, 1 s for what they
+    // cost, and some room.
     const LIMIT: Duration = Duration::from_secs(4);
     let mut slow = Vec::new();
     while slow.len() < TRIES {
@@ -2021,8 +2022,8 @@ async fn a_locked_database_never_holds_up_the_exit() {
 async fn an_exit_with_the_database_locked() -> (Duration, String) {
     let mut site = Site::drains(3, 30).await;
     let (old, addr) = site.start().await;
-    call(addr, "gpt-hang-json", "json-app/2.0");
-    site.wait_held(1).await;
+    // A stream and a request still waiting: each leaves a usage row.
+    site.hang_two(addr).await;
     let out = site.upgrade(&[]).await;
     assert!(out.status.success(), "{}\n{}", text(&out), site.log_text());
     let new = site.pid().unwrap();
@@ -2046,7 +2047,7 @@ async fn an_exit_with_the_database_locked() -> (Duration, String) {
         !log.contains("recorded the requests the exit cuts"),
         "{log}"
     );
-    assert_eq!(site.named().len(), 1, "{log}");
+    assert_eq!(site.named().len(), 2, "{log}");
     let addr = site.wait_serving(|p| p == new).await;
     assert!(site.cut_rows(addr).await.is_empty());
     (took, log)
