@@ -19,10 +19,11 @@ use crate::canonical::{
 };
 use crate::dialect;
 use crate::engine::{
-    DEFAULT_TRANSIENT_LOCK_SECS, RequestShape, Router503, auth_headers, cap_error_text,
-    client_last_error, deadline_passed, first_output_timeout_response, json_response,
-    local_retry_after, model_unsupported_everywhere, note_shutdown_cut, reference_pricing,
-    retry_hint, shutdown_cut_response, shutdown_cuts, skipped_floor, tag_router_503,
+    DEFAULT_TRANSIENT_LOCK_SECS, LeftCharge, RequestShape, Router503, auth_headers,
+    caller_refusal_response, cap_error_text, client_last_error, deadline_passed,
+    first_output_timeout_response, json_response, local_retry_after, model_unsupported_everywhere,
+    note_shutdown_cut, record_spend, reference_pricing, retry_hint, shutdown_cut_response,
+    shutdown_cuts, skipped_floor, tag_router_503,
 };
 use crate::inflight::Transport;
 use crate::pool::redact_credentials;
@@ -182,17 +183,19 @@ impl From<Tokens> for Usage {
     }
 }
 
-/// One request's ledger row. The money is the caller's to say: a delivered
-/// image is priced per image, whatever tokens it used.
+/// One request's ledger row, and what it cost to its API key. The money is
+/// this function's caller's to say: a delivered image is priced per image,
+/// whatever tokens it used.
 fn record_usage(
     state: &ProxyState,
+    caller: Option<&CallerIdentity>,
     model: &str,
     target: &str,
     usage: Usage,
     actual: f64,
     equiv: f64,
 ) {
-    let _ = state.ledger.record(&UsageRecord {
+    let rec = UsageRecord {
         ts: state.clock.now(),
         model: model.to_string(),
         target: target.to_string(),
@@ -205,7 +208,8 @@ fn record_usage(
         cache_read_tokens: usage.cache_read_tokens,
         cache_write_tokens: usage.cache_write_tokens,
         ..Default::default()
-    });
+    };
+    record_spend(state, caller.and_then(|c| c.api_key_id.as_deref()), rec);
 }
 
 fn upstream_error(
@@ -317,6 +321,9 @@ const GEMINI_TASKS: [&str; 2] = ["UPSCALE", "SVG_LAYERING"];
 const GEMINI_THINKING_LEVELS: [&str; 3] = ["MINIMAL", "MEDIUM", "HIGH"];
 /// Most reference images one request may carry.
 const MAX_INPUT_REFERENCES: usize = 14;
+/// Most images one request may ask for (`n`): each is held, and charged when
+/// the client leaves, against spending caps shared with other clients.
+const MAX_IMAGES: u64 = 100;
 /// Image types Gemini takes as input.
 const GEMINI_INPUT_MIMES: [&str; 6] = [
     "image/png",
@@ -524,6 +531,22 @@ fn reference_source(url: &str) -> Result<ImageSource, &'static str> {
         });
     }
     Err("the URL must be a data:image URL or an https URL")
+}
+
+/// The images a request asks for (`n`), as sent: 1 when it does not say. An
+/// `n` that is no whole number or above [`MAX_IMAGES`] is refused.
+fn image_count(body: &Value) -> Result<u64, String> {
+    let n = match body.get("n") {
+        None | Some(Value::Null) => return Ok(1),
+        // JSON has one number type: `2.0` is a whole number too.
+        Some(n) => n.as_u64().or_else(|| {
+            n.as_f64()
+                .filter(|f| *f >= 0.0 && f.fract() == 0.0)
+                .map(|f| f as u64)
+        }),
+    };
+    n.filter(|n| *n <= MAX_IMAGES)
+        .ok_or_else(|| format!("n must be a whole number up to {MAX_IMAGES}"))
 }
 
 /// The URL of one `input_references` entry: `{"type": "image_url",
@@ -756,6 +779,9 @@ async fn try_provider(
     error_caller: ErrorCaller,
     p: &ApiProviderConfig,
     model: &str,
+    caller: Option<&CallerIdentity>,
+    // Images the request may yield, charged if the client leaves meanwhile.
+    expected: u64,
     body: &Value,
     prompt: &str,
     gemini_parts: &[Value],
@@ -813,12 +839,15 @@ async fn try_provider(
         }
         // Dialect auth + custom headers, deduplicated case-insensitively.
         let headers = auth_headers(p, secret.as_deref(), None);
+        let mut left = LeftCharge::new(state, p, model, caller, 0, expected);
         let built = state.http.post(p.destination(), &url).map(|rb| {
+            let rb = rb
+                .timeout(timeout)
+                .header("content-type", "application/json")
+                .body(left.body(req_body.to_string().into_bytes()));
             headers
                 .iter()
-                .fold(rb.timeout(timeout).json(&req_body), |rb, (h, v)| {
-                    rb.header(h.as_str(), v.as_str())
-                })
+                .fold(rb, |rb, (h, v)| rb.header(h.as_str(), v.as_str()))
         });
         let _inflight = state.pool.start(&p.id);
         let sent_at = state.router.now();
@@ -830,6 +859,7 @@ async fn try_provider(
         let resp = match sent {
             Ok(r) => r,
             Err(e) => {
+                left.settled();
                 state.pool.record_failed_send(p, &upstream_model, &e);
                 upstream_error(state, error_caller, model, &key, None, &e);
                 return Attempt::Next(e, credit.left_early(state, p, &upstream_model));
@@ -837,7 +867,13 @@ async fn try_provider(
         };
         let status = resp.status().as_u16();
         let resp_headers = resp.headers().clone();
-        let text = match tokio::time::timeout(timeout, resp.text()).await {
+        // Rejected: nothing to charge, even if the client leaves now.
+        if !(200..300).contains(&status) {
+            left.settled();
+        }
+        let read = tokio::time::timeout(timeout, resp.text()).await;
+        left.settled();
+        let text = match read {
             Ok(Ok(t)) => t,
             Ok(Err(e)) => {
                 let e = e.without_url().to_string();
@@ -1216,6 +1252,10 @@ pub async fn handle_images(
         }
         Some(_) => return err(StatusCode::BAD_REQUEST, "stream must be false"),
     }
+    let n = match image_count(&body) {
+        Ok(n) => n,
+        Err(msg) => return err(StatusCode::BAD_REQUEST, &msg),
+    };
     let refs = match input_references(&body) {
         Ok(r) => r,
         Err(msg) => return err(StatusCode::BAD_REQUEST, &msg),
@@ -1309,7 +1349,6 @@ pub async fn handle_images(
             dialect::error_body(ApiDialect::OpenaiChat, "permission_error", &msg),
         );
     }
-    let n = body.get("n").and_then(Value::as_u64).unwrap_or(1);
     // Images one request may yield, reserved for and capped at so the
     // reservation tracks the bill: one per input image for an upscale, an
     // SVG plus its PNG preview for SVG layering, else `n` (at least one).
@@ -1390,7 +1429,7 @@ pub async fn handle_images(
                     let estimate = p.pricing.per_image * expected as f64;
                     let upstream_model = p.upstream_model(&plan.model);
                     // Probe + spend reservation, released on every exit path.
-                    let _admission = match state.pool.admit(p, upstream_model, estimate) {
+                    let mut admission = match state.pool.admit(p, upstream_model, estimate) {
                         Ok(a) => a,
                         Err(reason) => {
                             retry.note(crate::engine::admit_retry_at(
@@ -1403,6 +1442,16 @@ pub async fn handle_images(
                             continue;
                         }
                     };
+                    if let Some(k) = caller.as_ref().and_then(|c| c.api_key_id.as_deref())
+                        && let Err(why) = state.pool.reserve_caller(&mut admission, k)
+                    {
+                        return caller_refusal_response(
+                            ApiDialect::OpenaiChat,
+                            false,
+                            why,
+                            state.router.now(),
+                        );
+                    }
                     tries += 1;
                     let key = api_key(&p.id);
                     entry.set_target(&key, Transport::Http);
@@ -1412,6 +1461,8 @@ pub async fn handle_images(
                         error_caller,
                         p,
                         &plan.model,
+                        caller.as_ref(),
+                        expected,
                         &body,
                         &prompt,
                         parts,
@@ -1433,12 +1484,15 @@ pub async fn handle_images(
                             );
                             state.router.observe_success(&key, plan.sent_at);
                             let cost = p.pricing.per_image * images.len() as f64;
-                            record_usage(state, &plan.model, &key, tokens.into(), cost, cost);
-                            if let Some(k) = caller.as_ref().and_then(|c| c.api_key_id.as_ref())
-                                && cost > 0.0
-                            {
-                                let _ = state.db.add_api_key_spend(k, cost, state.clock.now());
-                            }
+                            record_usage(
+                                state,
+                                caller.as_ref(),
+                                &plan.model,
+                                &key,
+                                tokens.into(),
+                                cost,
+                                cost,
+                            );
                             let out = if p.dialect == ApiDialect::GeminiNative {
                                 images_json(&images)
                             } else {
@@ -1457,12 +1511,15 @@ pub async fn handle_images(
                             // provider's and the caller's caps.
                             let key = api_key(&p.id);
                             let cost = empty.tokens.cost(&p.pricing);
-                            record_usage(state, &plan.model, &key, empty.tokens.into(), cost, cost);
-                            if let Some(k) = caller.as_ref().and_then(|c| c.api_key_id.as_ref())
-                                && cost > 0.0
-                            {
-                                let _ = state.db.add_api_key_spend(k, cost, state.clock.now());
-                            }
+                            record_usage(
+                                state,
+                                caller.as_ref(),
+                                &plan.model,
+                                &key,
+                                empty.tokens.into(),
+                                cost,
+                                cost,
+                            );
                             if empty.refusal {
                                 upstream_error(
                                     state,
@@ -1648,7 +1705,15 @@ pub async fn handle_images(
                         if refused {
                             // Refused for policy: every other account would
                             // refuse it too. The burnt turn still shows.
-                            record_usage(state, &plan.model, &key, usage, 0.0, 0.0);
+                            record_usage(
+                                state,
+                                caller.as_ref(),
+                                &plan.model,
+                                &key,
+                                usage,
+                                0.0,
+                                0.0,
+                            );
                             let msg = refusal_message("refusal");
                             upstream_error(state, error_caller, &plan.model, &key, None, &msg);
                             return refusal_response("refusal");
@@ -1680,7 +1745,7 @@ pub async fn handle_images(
                         if shutdown_cuts(state, true, &msg) {
                             return cut_answer(&msg);
                         }
-                        record_usage(state, &plan.model, &key, usage, 0.0, 0.0);
+                        record_usage(state, caller.as_ref(), &plan.model, &key, usage, 0.0, 0.0);
                         upstream_error(state, error_caller, &plan.model, &key, None, &msg);
                         if last.no_image(reason) {
                             capped = true;
@@ -1697,7 +1762,7 @@ pub async fn handle_images(
                     }
                     let equiv =
                         reference_pricing(&cfg, &plan.model).per_image * images.len() as f64;
-                    record_usage(state, &plan.model, &key, usage, 0.0, equiv);
+                    record_usage(state, caller.as_ref(), &plan.model, &key, usage, 0.0, equiv);
                     return json_response(StatusCode::OK, images_json(&images));
                 }
             }

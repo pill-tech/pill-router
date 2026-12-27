@@ -435,6 +435,43 @@ pub struct Admission {
     reserved_usd: f64,
     counted: bool,
     inner: Arc<Mutex<HashMap<String, Runtime>>>,
+    /// Set by [`ApiProviderPool::reserve_caller`].
+    caller: Option<CallerReservation>,
+}
+
+/// Why [`ApiProviderPool::reserve_caller`] refuses a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallerRefusal {
+    /// Recorded spend alone has reached the key's cap.
+    CapReached,
+    /// Only the holds of the key's requests in flight stand in the way: they
+    /// end with those requests.
+    HeldInFlight,
+    /// The key could not be looked up, which says nothing about its cap.
+    LookupFailed,
+}
+
+/// Requests in flight and their estimated USD, per capped client API key.
+type CallerHolds = Arc<Mutex<HashMap<String, (u32, f64)>>>;
+
+/// One request's hold on its API key's monthly cap, released on drop.
+struct CallerReservation {
+    key_id: String,
+    usd: f64,
+    holds: CallerHolds,
+}
+
+impl Drop for CallerReservation {
+    fn drop(&mut self) {
+        let mut holds = self.holds.lock();
+        if let Some((n, usd)) = holds.get_mut(&self.key_id) {
+            *n = n.saturating_sub(1);
+            *usd = (*usd - self.usd).max(0.0);
+            if *n == 0 {
+                holds.remove(&self.key_id);
+            }
+        }
+    }
 }
 
 impl Admission {
@@ -516,6 +553,7 @@ pub struct ApiProviderPool {
     vault: Arc<Vault>,
     clock: SharedClock,
     rt: Arc<Mutex<HashMap<String, Runtime>>>,
+    callers: CallerHolds,
     wrr: Mutex<HashMap<String, i64>>,
 }
 
@@ -538,6 +576,7 @@ impl ApiProviderPool {
             vault,
             clock,
             rt: Arc::new(Mutex::new(HashMap::new())),
+            callers: CallerHolds::default(),
             wrr: Mutex::new(HashMap::new()),
         }
     }
@@ -649,7 +688,61 @@ impl ApiProviderPool {
             reserved_usd: estimate,
             counted,
             inner: self.rt.clone(),
+            caller: None,
         })
+    }
+
+    /// Hold the admitted request's estimate against its API key's monthly cap
+    /// too, by the same rule (see `over_cap`). In place of any hold the
+    /// admission already has on a key.
+    pub fn reserve_caller(
+        &self,
+        admission: &mut Admission,
+        key_id: &str,
+    ) -> Result<(), CallerRefusal> {
+        // Before the holds are locked: an earlier hold locks them as it goes.
+        admission.caller = None;
+        let estimate = admission.reserved_usd;
+        if estimate <= 0.0 {
+            return Ok(());
+        }
+        let now = self.now();
+        // The key's cap and what it has spent; `None` without a cap.
+        let capped = || match self.db.get_api_key(key_id) {
+            Ok(key) => Ok(key.and_then(|k| Some((k.monthly_cap_usd?, k.spent_this_month(now))))),
+            Err(e) => {
+                tracing::warn!(error = %e, "failed to look up an API key for its monthly cap");
+                Err(CallerRefusal::LookupFailed)
+            }
+        };
+        // A key without a cap never waits for the holds of the others.
+        if capped()?.is_none() {
+            return Ok(());
+        }
+        // Locked before the spend is read (again): a request records what it
+        // spent before its hold goes, so this sees one or the other, never
+        // neither.
+        let mut holds = self.callers.lock();
+        let Some((cap, spent)) = capped()? else {
+            return Ok(());
+        };
+        let pending = holds.get(key_id).map_or(0.0, |(_, usd)| *usd);
+        if over_cap(spent + pending, pending, estimate, cap) {
+            return Err(if spent >= cap {
+                CallerRefusal::CapReached
+            } else {
+                CallerRefusal::HeldInFlight
+            });
+        }
+        let hold = holds.entry(key_id.to_string()).or_default();
+        hold.0 += 1;
+        hold.1 += estimate;
+        admission.caller = Some(CallerReservation {
+            key_id: key_id.to_string(),
+            usd: estimate,
+            holds: self.callers.clone(),
+        });
+        Ok(())
     }
 
     /// USD currently reserved by in-flight requests.
@@ -1318,6 +1411,84 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
+    }
+
+    fn key(pool: &ApiProviderPool, monthly_cap_usd: Option<f64>) -> String {
+        let req = pill_router_core::storage::NewApiKey {
+            name: "k".into(),
+            monthly_cap_usd,
+            ..Default::default()
+        };
+        pool.db.create_api_key(&req).unwrap().0.id
+    }
+
+    /// Runs `f` on its own thread, for what a lock might never let finish.
+    fn in_time(what: &str, f: impl FnOnce() + Send + 'static) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            f();
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap_or_else(|e| panic!("{what}: {e}"));
+    }
+
+    #[test]
+    fn an_admission_holds_its_key_once_however_often_it_reserves() {
+        let (pool, _, p) = pool();
+        let (first, second) = (key(&pool, Some(10.0)), key(&pool, Some(10.0)));
+        let holds = pool.callers.clone();
+        in_time("a second reservation", move || {
+            let held = |id: &str| pool.callers.lock().get(id).copied();
+            let mut admission = pool.admit(&p, "m", 4.0).unwrap();
+            for _ in 0..3 {
+                pool.reserve_caller(&mut admission, &first).unwrap();
+                assert_eq!(held(&first), Some((1, 4.0)));
+            }
+            // For another key, the hold moves.
+            pool.reserve_caller(&mut admission, &second).unwrap();
+            assert_eq!((held(&first), held(&second)), (None, Some((1, 4.0))));
+            drop(admission);
+            assert_eq!(held(&second), None);
+        });
+        assert!(holds.lock().is_empty());
+    }
+
+    /// A key without a cap waits for no lock of the capped ones, and no key's
+    /// check reads another's row.
+    #[test]
+    fn a_key_without_a_cap_is_let_through_past_the_holds() {
+        let (pool, _, p) = pool();
+        let (free, capped) = (key(&pool, None), key(&pool, Some(10.0)));
+        let broken = key(&pool, None);
+        pool.db
+            .with(|c| {
+                c.execute(
+                    "UPDATE api_keys SET allowed_models = x'00' WHERE id = ?1",
+                    [&broken],
+                )
+            })
+            .unwrap();
+        assert!(pool.db.list_api_keys().is_err(), "one row cannot be read");
+        let holds = pool.callers.clone();
+        let locked = holds.lock();
+        let pool = Arc::new(pool);
+        in_time("a key without a cap", {
+            let (pool, p) = (pool.clone(), p.clone());
+            move || {
+                let mut admission = pool.admit(&p, "m", 4.0).unwrap();
+                pool.reserve_caller(&mut admission, &free).unwrap();
+                assert!(admission.caller.is_none());
+            }
+        });
+        drop(locked);
+        let mut admission = pool.admit(&p, "m", 4.0).unwrap();
+        pool.reserve_caller(&mut admission, &capped).unwrap();
+        assert!(admission.caller.is_some());
+        assert_eq!(
+            pool.reserve_caller(&mut admission, &broken),
+            Err(CallerRefusal::LookupFailed)
+        );
     }
 
     #[test]

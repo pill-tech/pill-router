@@ -490,6 +490,10 @@ pub struct MediaShape {
     pub file_ids: FileProviderSet,
     /// Base64-decoded size of every inline media payload, images included.
     pub inline_bytes: u64,
+    /// Bytes of the body that are inline file data past the first
+    /// [`PRICED_FILE_BYTES`] of each file, for cost estimates: a file costs
+    /// about what an image does, not its length ([`file_excess`]).
+    pub file_excess: u64,
     /// A Responses stored prompt (`prompt`, non-null): only a Responses API
     /// provider keeps it ([`crate::media::responses_only_ok`]), so no other
     /// target is planned and the template is never dropped.
@@ -923,6 +927,11 @@ pub fn scan_media(client: ApiDialect, body: &Value) -> MediaShape {
                     s.system_images |= system && str_at(part, "type") == Some("image_url");
                     scan_chat_part(part, &mut s, nested);
                 }
+                // Images the router answered with, resent by a client that
+                // appends the reply to its messages: no parse reads them.
+                for image in arr(m.get("images")) {
+                    s.price(url_of(image.get("image_url")).map(Payload::Url));
+                }
             }
             // A `tools` that is neither an array nor null holds nothing the
             // parser reads: default-deny marks it too. So do the legacy
@@ -985,15 +994,57 @@ fn arr(v: Option<&Value>) -> impl Iterator<Item = &Value> {
 /// Nesting cap for `tool_result` content (a hostile body cannot recurse forever).
 const MAX_MEDIA_DEPTH: usize = 4;
 
+/// What an inline file counts as in a cost estimate, in bytes of the body:
+/// 1,500 tokens, about one image.
+pub const PRICED_FILE_BYTES: usize = 6_000;
+
+/// The string in a media part's payload field.
+#[derive(Clone, Copy)]
+enum Payload<'a> {
+    /// A URL field: inline only as a base64 `data:` URL.
+    Url(&'a str),
+    /// A field for the file's own bytes: bare base64, or a `data:` URL.
+    Data(&'a str),
+}
+
+/// How much of `payload` is inline file data past [`PRICED_FILE_BYTES`].
+/// Only the encoded part counts, and only when all of it is base64 (which
+/// may be wrapped into lines): anything else in the field, such as text or
+/// a `data:` URL's own parameters, is priced by its length.
+fn file_excess(payload: Payload) -> u64 {
+    let (field, bare) = match payload {
+        Payload::Url(s) => (s, false),
+        Payload::Data(s) => (s, true),
+    };
+    let data = match crate::canonical::base64_data_url(field) {
+        Some((_, data)) => data,
+        None if bare => field.trim(),
+        None => return 0,
+    };
+    let excess = data.len().saturating_sub(PRICED_FILE_BYTES);
+    let base64 = |b: u8| b.is_ascii_alphanumeric() || b"+/=-_\r\n".contains(&b);
+    if excess > 0 && data.bytes().all(base64) {
+        excess as u64
+    } else {
+        0
+    }
+}
+
 impl MediaShape {
-    fn add(&mut self, kind: pill_router_core::Modality, inline: Option<&str>, nested: bool) {
+    fn add(&mut self, kind: pill_router_core::Modality, inline: Option<Payload>, nested: bool) {
         self.kinds.insert(kind);
         if nested {
             self.nested.insert(kind);
         }
-        if let Some(data) = inline {
+        if let Some(Payload::Url(data) | Payload::Data(data)) = inline {
             self.inline_bytes = self.inline_bytes.saturating_add(inline_len(data));
         }
+        self.price(inline);
+    }
+
+    /// Count `payload` toward [`Self::file_excess`] alone.
+    fn price(&mut self, payload: Option<Payload>) {
+        self.file_excess += payload.map_or(0, file_excess);
     }
 }
 
@@ -1114,7 +1165,11 @@ fn scan_anthropic(
         let src_type = src.and_then(|x| str_at(x, "type"));
         let b64 = src
             .filter(|_| src_type == Some("base64"))
-            .and_then(|x| str_at(x, "data"));
+            .and_then(|x| str_at(x, "data"))
+            .map(Payload::Data);
+        if src_type == Some("url") && matches!(str_at(block, "type"), Some("image" | "document")) {
+            s.price(src.and_then(|x| str_at(x, "url")).map(Payload::Url));
+        }
         match str_at(block, "type") {
             Some("image") => {
                 if src_type == Some("file") {
@@ -1155,6 +1210,14 @@ fn scan_anthropic(
                     Some("base64" | "url" | "text") => {}
                     // `content` (and any unknown source) has no canonical form.
                     _ => s.opaque = true,
+                }
+                // The images of a `content` document.
+                for part in arr(src.and_then(|x| x.get("content"))) {
+                    let image = part
+                        .get("source")
+                        .filter(|_| str_at(part, "type") == Some("image"))
+                        .filter(|x| str_at(x, "type") == Some("base64"));
+                    s.price(image.and_then(|x| str_at(x, "data")).map(Payload::Data));
                 }
                 // A known source whose payload the parser cannot read.
                 s.wire_items |= src.is_some_and(has_unread_document_source);
@@ -1243,13 +1306,13 @@ fn scan_chat_part(part: &Value, s: &mut MediaShape, nested: bool) {
             } else {
                 Modality::Video
             };
-            s.add(kind, url, nested)
+            s.add(kind, url.map(Payload::Url), nested)
         }
         Some("input_audio") => {
             let data = part.get("input_audio").and_then(|a| str_at(a, "data"));
             // The parser would send empty base64 ([`media_wire`]).
             s.opaque |= !has_words_str(data);
-            s.add(Modality::Audio, data, nested)
+            s.add(Modality::Audio, data.map(Payload::Data), nested)
         }
         Some("file") => {
             let f = part.get("file").unwrap_or(&Value::Null);
@@ -1266,7 +1329,7 @@ fn scan_chat_part(part: &Value, s: &mut MediaShape, nested: bool) {
             s.opaque |= !has_words_str(data.or(id));
             s.add(
                 file_container_kind(data, &[str_at(f, "filename")]),
-                data,
+                data.map(Payload::Data),
                 nested,
             );
         }
@@ -1284,7 +1347,8 @@ fn scan_responses_item(item: &Value, s: &mut MediaShape) {
     // An image generation call with its image: top-level image media,
     // parsed to a user image ([`media_wire::parse_image_generation_call`]).
     if let Some(result) = image_generation_result(item) {
-        s.add(pill_router_core::Modality::Image, Some(result), false);
+        let image = Some(Payload::Data(result));
+        s.add(pill_router_core::Modality::Image, image, false);
     }
     // A bare part at the top level, a message's content (nested in a
     // `system` / `developer` message: the parser keeps only its text), or
@@ -1319,6 +1383,12 @@ fn scan_responses_item(item: &Value, s: &mut MediaShape) {
         // The tool result keeps only the text of its parts.
         s.wire_items |= call_output && (is_uncanonical_output_part(part) || has_unread_text(part));
         scan_responses_part(part, s, true);
+    }
+    // A computer tool's screenshot: a lone part, not a list.
+    if let Some(shot) = item.get("output")
+        && str_at(shot, "type") == Some("computer_screenshot")
+    {
+        s.price(url_of(shot.get("image_url")).map(Payload::Url));
     }
 }
 
@@ -2173,7 +2243,7 @@ fn scan_responses_part(part: &Value, s: &mut MediaShape, nested: bool) {
             // Nor has one with no non-blank URL: the parser would send an
             // empty URL (and loses a file id beside a blank one).
             s.opaque |= !has_words_str(url);
-            s.add(Modality::Image, url, nested)
+            s.add(Modality::Image, url.map(Payload::Url), nested)
         }
         Some("input_audio") => {
             let url = str_at(part, "audio_url");
@@ -2187,9 +2257,9 @@ fn scan_responses_part(part: &Value, s: &mut MediaShape, nested: bool) {
             }
             s.opaque |= media_wire::responses_audio(part).is_none();
             // Both forms travel in the body as sent, so both count.
-            s.add(Modality::Audio, url, nested);
+            s.add(Modality::Audio, url.map(Payload::Url), nested);
             let data = part.get("input_audio").and_then(|a| str_at(a, "data"));
-            s.add(Modality::Audio, data, nested)
+            s.add(Modality::Audio, data.map(Payload::Data), nested)
         }
         Some("input_file") => {
             let data = str_at(part, "file_data");
@@ -2204,7 +2274,8 @@ fn scan_responses_part(part: &Value, s: &mut MediaShape, nested: bool) {
             // even beside a usable later source).
             s.opaque |= !has_words_str(data.or(url).or(id));
             let kind = file_container_kind(data, &[str_at(part, "filename"), url]);
-            s.add(kind, data, nested);
+            s.add(kind, data.map(Payload::Data), nested);
+            s.price(url.map(Payload::Url));
         }
         _ => {}
     }
@@ -2215,7 +2286,7 @@ fn scan_gemini_part(part: &Value, s: &mut MediaShape) {
     if let Some(d) = part.get("inlineData").or_else(|| part.get("inline_data")) {
         s.add(
             pill_router_core::Modality::from_mime(mime(d).unwrap_or_default()),
-            str_at(d, "data"),
+            str_at(d, "data").map(Payload::Data),
             false,
         );
     }

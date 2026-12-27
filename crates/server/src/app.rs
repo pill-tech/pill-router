@@ -1219,6 +1219,18 @@ impl Running {
             .await;
     }
 
+    /// After [`Self::finish_cut`], at an old process's exit from a swap: the
+    /// requests still running record what they cost as the runtime drops
+    /// them. With no stop, whose earlier deadline counts, they get as long
+    /// together as the cut rows did: a database in use never holds the exit
+    /// up for each of them.
+    #[cfg(unix)]
+    fn time_last_rows(&self) {
+        let rows_by = std::time::Instant::now() + CUT_ANSWER_GRACE;
+        self.services.db.set_exit_deadline(rows_by);
+        self.services.db.finish_exit_writes();
+    }
+
     /// Why a new process would not open the data directory this one has, by
     /// the config file as it is now. It only reads the file: to take the
     /// change up is for [`SwapHooks::release`], which looks for a new plan in
@@ -1409,6 +1421,7 @@ impl Running {
                                         self.services.proxy.inflight.log_running();
                                         self.services.harness.shutdown().await;
                                         self.finish_cut(&conns, |now| now + CUT_ANSWER_GRACE).await;
+                                        self.time_last_rows();
                                         return Swap::ChildDied(why);
                                     }
                                     tracing::info!(old_pid = pid, new_pid, %status, "upgrade: the new process exited while this one drains; draining on");
@@ -1451,7 +1464,7 @@ impl Running {
                 if let Some(saver) = saver.get() {
                     saver.finish().await;
                 }
-                self.services.db.finish_exit_writes();
+                self.time_last_rows();
                 tracing::info!(
                     old_pid = pid,
                     new_pid,
@@ -2279,7 +2292,8 @@ const CLOSE_GRACE: Duration = Duration::from_secs(1);
 
 /// How long the answers to requests the shutdown cut (a retryable `503`,
 /// see `pill_router_core::shutdown`) get to reach their clients before the
-/// process exits; then as long at most to record those still running.
+/// process exits; then as long at most to record those still running, and
+/// after a swap as long again for what they cost.
 const CUT_ANSWER_GRACE: Duration = Duration::from_secs(1);
 
 /// On a stop, how far past the drain timeout (counted from the stop) the

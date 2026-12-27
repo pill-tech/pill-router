@@ -8,6 +8,7 @@ use bytes::Bytes;
 use chrono::{DateTime, Duration as ChronoDuration, SecondsFormat, Timelike, Utc};
 use futures::StreamExt;
 use futures::stream::BoxStream;
+use http_body_util::{BodyExt, Full};
 use pill_router_core::catalog::{DiscoveredSourceKind, RouteSource};
 use pill_router_core::config::{ApiProviderConfig, Pricing};
 use pill_router_core::netguard::{Destination, error_text};
@@ -29,6 +30,7 @@ use pill_router_core::{
 use serde_json::{Value, json};
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::backend::{CanonicalStream, ExecContext, ExecError, SpeedSlot};
@@ -52,8 +54,8 @@ use crate::oauth::{
 };
 use crate::pool::{
     Admission, CREDIT_EXHAUSTED_BASE_COOLDOWN_SECS, CREDIT_EXHAUSTED_MAX_COOLDOWN_SECS,
-    CREDIT_EXHAUSTED_MIN_COOLDOWN_SECS, CreditWarningKind, InFlightGuard, SkipReason,
-    cut_credit_message, redact_credentials_keeping,
+    CREDIT_EXHAUSTED_MIN_COOLDOWN_SECS, CallerRefusal, CreditWarningKind, InFlightGuard,
+    SkipReason, cut_credit_message, redact_credentials_keeping,
 };
 use crate::sniff::{BodyKind, sniff_body};
 use crate::speed;
@@ -236,7 +238,7 @@ impl Endpoint {
 pub struct RequestCtx {
     pub endpoint: Endpoint,
     pub body: Value,
-    /// Raw size of the client body (for spend-cap estimates).
+    /// Size of the client body for cost estimates (see [`priced_body_len`]).
     pub body_len: usize,
     pub model: String,
     pub caller: Option<CallerIdentity>,
@@ -344,6 +346,52 @@ pub(crate) fn router_503(
 ) -> Response {
     let mut resp = error_response(client, StatusCode::SERVICE_UNAVAILABLE, kind, message);
     tag_router_503(&mut resp, why);
+    resp
+}
+
+/// The answer when an API key's monthly cap did not take a request
+/// ([`reserve_caller`](crate::pool::ApiProviderPool::reserve_caller)). It
+/// names a retry time only when requests in flight are all that is in the
+/// way: they end at no known time, so it is the same short floor as for a
+/// busy account ([`BUSY_RETRY_FLOOR_SECS`]).
+pub(crate) fn caller_refusal_response(
+    client: ApiDialect,
+    search: bool,
+    why: CallerRefusal,
+    now: DateTime<Utc>,
+) -> Response {
+    let mut resp = match why {
+        CallerRefusal::LookupFailed => {
+            return error_response(
+                client,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "api_error",
+                "key lookup failed",
+            );
+        }
+        _ if search => router_503(
+            client,
+            "overloaded_error",
+            Router503::NoCapacity,
+            "web search is unavailable: this API key reached its monthly USD cap; retry later",
+        ),
+        CallerRefusal::CapReached => error_response(
+            client,
+            StatusCode::TOO_MANY_REQUESTS,
+            "budget_exceeded",
+            "API key monthly USD cap reached",
+        ),
+        CallerRefusal::HeldInFlight => error_response(
+            client,
+            StatusCode::TOO_MANY_REQUESTS,
+            "budget_exceeded",
+            "API key monthly USD cap reached, counting its requests in flight",
+        ),
+    };
+    if why == CallerRefusal::HeldInFlight {
+        let floor = now + ChronoDuration::seconds(BUSY_RETRY_FLOOR_SECS);
+        local_retry_after(&mut resp, Some(floor), now);
+    }
     resp
 }
 
@@ -1693,11 +1741,14 @@ fn elapsed_ms(started: tokio::time::Instant) -> f64 {
     started.elapsed().as_secs_f64() * 1000.0
 }
 
+/// `reported` collects the usage reports read, for a caller dropped while it
+/// waits here (see [`LeftCharge`]).
 async fn peek(
     source: &mut Source,
     require_progress: bool,
     started: tokio::time::Instant,
     deadline: tokio::time::Instant,
+    reported: &mut Usage,
 ) -> Peek {
     let mut buffered = Vec::new();
     let mut buffered_bytes = 0usize;
@@ -1750,6 +1801,9 @@ async fn peek(
             Some(Ok(chunk)) => {
                 let mut progressed = false;
                 for ev in &chunk.events {
+                    if let StreamEvent::Usage { usage } = ev {
+                        reported.merge(usage);
+                    }
                     if let StreamEvent::Error { kind, message } = ev
                         && !progressed
                     {
@@ -1806,6 +1860,13 @@ struct Tracker {
     ns: SignatureNamespace,
     usage: Usage,
     images: u64,
+    /// Output bytes streamed since the last usage report.
+    unreported_bytes: u64,
+    /// Input tokens to assume when none are reported.
+    input_estimate: u64,
+    /// The upstream is done with the reply: it ended, broke off or reported
+    /// an error. Dropped before that, the client left.
+    ended: bool,
     capture: SignatureCapture,
     /// The message id the client received (`msg_...`, `chatcmpl-...`,
     /// `resp_...`), for joining the cache diagnostic log line with client
@@ -1842,8 +1903,22 @@ impl Tracker {
             StreamEvent::MessageStart { id: Some(id), .. } if !self.translated => {
                 self.note_client_message_id(Some(id));
             }
-            StreamEvent::Usage { usage } => self.usage.merge(usage),
+            StreamEvent::Usage { usage } => {
+                if usage.output_tokens > 0 {
+                    self.unreported_bytes = 0;
+                }
+                self.usage.merge(usage);
+            }
             StreamEvent::ImageOutput { .. } => self.images += 1,
+            StreamEvent::TextDelta { text }
+            | StreamEvent::ThinkingDelta { text }
+            | StreamEvent::RefusalDelta { text } => self.unreported_bytes += text.len() as u64,
+            StreamEvent::ToolCallDelta { arguments, .. } => {
+                self.unreported_bytes += arguments.len() as u64;
+            }
+            // Output without a neutral form: about one token.
+            StreamEvent::Progress => self.unreported_bytes += BYTES_PER_TOKEN,
+            StreamEvent::Error { .. } => self.ended = true,
             _ => {}
         }
         self.capture.observe(ev, self.ns, &self.state.signatures);
@@ -1937,6 +2012,14 @@ impl Drop for Tracker {
         if self.failed_over && self.usage == Usage::default() && self.images == 0 {
             return;
         }
+        // Billed though never reported: output without a usage report, or a
+        // reply the client left, even before its first output.
+        if (self.unreported_bytes > 0 || !self.ended)
+            && !self.failed_over
+            && self.paid_pricing.as_ref().is_some_and(Pricing::is_priced)
+        {
+            assume_unreported(&mut self.usage, self.unreported_bytes, self.input_estimate);
+        }
         let actual = self
             .paid_pricing
             .as_ref()
@@ -1964,15 +2047,143 @@ impl Drop for Tracker {
             actual_api_usd: actual,
             bucket_delta_pct: 0.0,
         };
-        if let Err(e) = self.state.ledger.record(&rec) {
-            tracing::warn!(error = %e, "failed to record usage");
+        record_spend(&self.state, self.caller_key.as_deref(), rec);
+    }
+}
+
+/// Write one request's usage row, and what it cost to its API key. An amount
+/// that is no real one (not finite, or negative) is recorded as $0: added to
+/// a total, it would stay there and close or lift a cap for good.
+pub(crate) fn record_spend(state: &ProxyState, caller_key: Option<&str>, mut rec: UsageRecord) {
+    for usd in [&mut rec.actual_api_usd, &mut rec.api_equiv_usd] {
+        if !usd.is_finite() || *usd < 0.0 {
+            tracing::warn!(
+                target = %rec.target,
+                model = %rec.model,
+                usd = *usd,
+                "the cost of a request is not a valid amount: recorded as $0"
+            );
+            *usd = 0.0;
         }
-        if let Some(k) = &self.caller_key
-            && actual > 0.0
-            && let Err(e) = self.state.db.add_api_key_spend(k, actual, rec.ts)
-        {
-            tracing::warn!(error = %e, "failed to record an API key's spend");
+    }
+    if let Err(e) = state.ledger.record(&rec) {
+        tracing::warn!(error = %e, "failed to record usage");
+    }
+    if let Some(k) = caller_key
+        && rec.actual_api_usd > 0.0
+        && let Err(e) = state.db.add_api_key_spend(k, rec.actual_api_usd, rec.ts)
+    {
+        tracing::warn!(error = %e, "failed to record an API key's spend");
+    }
+}
+
+/// Add to `u` what a provider billed without reporting it: `output_bytes`
+/// streamed since its last report and, if it reported no input at all,
+/// `input_tokens`.
+///
+/// Zeros count as no report: a stream starts with them as a placeholder (this
+/// router's own Anthropic writer sends `"input_tokens": 0` in
+/// `message_start`), and no real request has neither input nor cache tokens.
+/// Taken at their word, a client leaving early would be charged nothing.
+fn assume_unreported(u: &mut Usage, output_bytes: u64, input_tokens: u64) {
+    u.output_tokens = u
+        .output_tokens
+        .saturating_add(output_bytes.div_ceil(BYTES_PER_TOKEN));
+    if (u.input_tokens, u.cache_read_tokens, u.cache_write_tokens) == (0, 0, 0) {
+        u.input_tokens = input_tokens;
+    }
+}
+
+/// Charges a paid attempt whose client leaves before the provider's answer is
+/// known (before a [`Tracker`] exists; for images, at any time). The provider
+/// bills it all the same, so when this is dropped, with the request on its way
+/// upstream and the attempt not [`settled`](Self::settled), it records:
+/// - text: the usage reported so far, else the request's own size as input.
+///   Output nobody saw is not guessed;
+/// - images: the price of every image asked for.
+///
+/// A provider without prices bills nothing, so nothing is recorded for it.
+///
+/// Declare it after the attempt's [`Admission`], so that it drops, and
+/// records, before the hold is released.
+pub(crate) struct LeftCharge {
+    state: ProxyState,
+    model: String,
+    target: String,
+    pricing: Pricing,
+    caller_key: Option<String>,
+    usage: Usage,
+    input_estimate: u64,
+    images: u64,
+    /// The request's body started to go out on a connection.
+    sent: Arc<AtomicBool>,
+    settled: bool,
+}
+
+impl LeftCharge {
+    /// For a text request of about `input_tokens`, or one of `images` images.
+    pub(crate) fn new(
+        state: &ProxyState,
+        p: &ApiProviderConfig,
+        model: &str,
+        caller: Option<&CallerIdentity>,
+        input_tokens: u64,
+        images: u64,
+    ) -> Self {
+        Self {
+            state: state.clone(),
+            model: model.to_string(),
+            target: api_key(&p.id),
+            pricing: p.pricing.clone(),
+            caller_key: caller.and_then(|c| c.api_key_id.clone()),
+            usage: Usage::default(),
+            input_estimate: input_tokens,
+            images,
+            sent: Arc::default(),
+            settled: false,
         }
+    }
+
+    /// `body` for the request, noting when it starts to go out: nothing is
+    /// charged for a client that left while the router was still connecting.
+    pub(crate) fn body(&self, body: Vec<u8>) -> reqwest::Body {
+        let sent = self.sent.clone();
+        reqwest::Body::wrap(
+            Full::new(Bytes::from(body))
+                .inspect_frame(move |_| sent.store(true, Ordering::Relaxed)),
+        )
+    }
+
+    /// The attempt has its answer (or failed): whoever handles that records
+    /// what it cost, if anything.
+    pub(crate) fn settled(&mut self) {
+        self.settled = true;
+    }
+}
+
+impl Drop for LeftCharge {
+    fn drop(&mut self) {
+        if self.settled || !self.sent.load(Ordering::Relaxed) || !self.pricing.is_priced() {
+            return;
+        }
+        assume_unreported(&mut self.usage, 0, self.input_estimate);
+        let u = &self.usage;
+        let usd = cost_usd(&self.pricing, u) + self.pricing.per_image * self.images as f64;
+        let rec = UsageRecord {
+            ts: self.state.clock.now(),
+            model: self.model.clone(),
+            target: self.target.clone(),
+            requests: 1,
+            input_tokens: u.input_tokens,
+            output_tokens: u.output_tokens,
+            reasoning_tokens: u.reasoning_tokens,
+            cache_read_tokens: u.cache_read_tokens,
+            cache_write_tokens: u.cache_write_tokens,
+            api_equiv_usd: usd,
+            actual_api_usd: usd,
+            bucket_delta_pct: 0.0,
+        };
+        record_spend(&self.state, self.caller_key.as_deref(), rec);
     }
 }
 
@@ -2095,6 +2306,7 @@ async fn send(
     headers: &[(String, String)],
     body: Vec<u8>,
     deadline: tokio::time::Instant,
+    left: Option<&mut LeftCharge>,
 ) -> Sent {
     // A deadline already past (a one-shot retry, the next API key or the
     // resend after a 401 refresh that ran past the request deadline) sends
@@ -2110,6 +2322,10 @@ async fn send(
     for (k, v) in headers {
         rb = rb.header(k.as_str(), v.as_str());
     }
+    let body = match &left {
+        Some(l) => l.body(body),
+        None => body.into(),
+    };
     let fut = rb.body(body).send();
     let resp = match tokio::time::timeout_at(deadline, fut).await {
         Err(_) => return Sent::Network(TIMEOUT_HEADERS.into()),
@@ -2118,6 +2334,10 @@ async fn send(
     };
     if resp.status().is_success() {
         return Sent::Ok(resp);
+    }
+    // Rejected: nothing to charge, even if the client leaves during the read.
+    if let Some(l) = left {
+        l.settled();
     }
     let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     let headers = resp.headers().clone();
@@ -2982,6 +3202,18 @@ fn is_usage_only_chunk(frame: &crate::sse::SseFrame) -> bool {
         && v.get("usage").is_some_and(|u| !u.is_null())
 }
 
+/// Rough size of one token, for cost estimates.
+const BYTES_PER_TOKEN: u64 = 4;
+
+/// Size of a `client` body of `raw_len` bytes for cost estimates: an inline
+/// base64 file, in a field that holds one, counts as about one image
+/// ([`dialect::PRICED_FILE_BYTES`]), not by its length. All else counts in
+/// full, whatever it looks like.
+pub fn priced_body_len(client: ApiDialect, body: &Value, raw_len: usize) -> usize {
+    let excess = dialect::scan_media(client, body).file_excess;
+    raw_len.saturating_sub(usize::try_from(excess).unwrap_or(usize::MAX))
+}
+
 /// Rough upper-bound cost of a request (for spend-cap reservations): input at
 /// ~4 bytes per token plus the requested (or a default) output budget.
 pub fn estimate_cost_usd(pricing: &Pricing, body: &Value, body_len: usize) -> f64 {
@@ -2998,7 +3230,7 @@ pub fn estimate_cost_usd(pricing: &Pricing, body: &Value, body_len: usize) -> f6
         })
         .unwrap_or(4096)
         .min(256_000) as f64;
-    let input = body_len as f64 / 4.0;
+    let input = body_len as f64 / BYTES_PER_TOKEN as f64;
     (input * pricing.input_per_mtok + max_out * pricing.output_per_mtok) / 1_000_000.0
 }
 
@@ -4755,6 +4987,9 @@ impl<'a> Engine<'a> {
             ns: self.ctx.ns(),
             usage: Usage::default(),
             images: 0,
+            unreported_bytes: 0,
+            input_estimate: self.ctx.body_len as u64 / BYTES_PER_TOKEN,
+            ended: false,
             capture: SignatureCapture::new(producer),
             message_id: None,
             translated: matches!(mode, Mode::Translate),
@@ -4774,6 +5009,15 @@ impl<'a> Engine<'a> {
         // A stream must end with a stop or an error event; a whole JSON body
         // needs none.
         let expects_terminal = matches!(source, Source::Sse { .. } | Source::Events(_));
+        if !drains {
+            // What the peek read counts even if the client leaves before it
+            // reads any of it. (A drain observes it all itself.)
+            for ev in buffered.iter().flat_map(|c| &c.events) {
+                tracker.observe(ev);
+            }
+            // A JSON body was read whole by the peek.
+            tracker.ended |= !expects_terminal;
+        }
         match mode {
             Mode::Passthrough => {
                 let content_type = kind.content_type();
@@ -4788,15 +5032,17 @@ impl<'a> Engine<'a> {
                     let mut chunks = buffered.into_iter();
                     let mut failed = false;
                     loop {
-                        let chunk = match chunks.next() {
-                            Some(c) => c,
+                        // Buffered chunks were observed at commit.
+                        let (chunk, unseen) = match chunks.next() {
+                            Some(c) => (c, false),
                             None => match source.next().await {
-                                Some(Ok(c)) => c,
+                                Some(Ok(c)) => (c, true),
                                 // Completed already: a transport error after
                                 // the stop event is no failure (see below).
                                 Some(Err(_)) if terminal && !saw_error => break,
                                 Some(Err(e)) => {
                                     failed = true;
+                                    tracker.ended = true;
                                     settle.penalize(ErrorKind::Transient, "mid_stream_error", &e);
                                     if sse {
                                         // End the body cleanly after the error
@@ -4817,7 +5063,9 @@ impl<'a> Engine<'a> {
                             },
                         };
                         for ev in &chunk.events {
-                            tracker.observe(ev);
+                            if unseen {
+                                tracker.observe(ev);
+                            }
                             match ev {
                                 StreamEvent::Stop { .. } => terminal = true,
                                 StreamEvent::Error { kind, message } => {
@@ -4836,6 +5084,7 @@ impl<'a> Engine<'a> {
                             yield Ok(raw);
                         }
                     }
+                    tracker.ended = true;
                     if !failed {
                         if let Some(rest) = strip.finish() {
                             if !rest.is_empty() {
@@ -4884,14 +5133,16 @@ impl<'a> Engine<'a> {
                     let mut failed = false;
                     let mut chunks = buffered.into_iter();
                     'read: loop {
-                        let chunk = match chunks.next() {
-                            Some(c) => c,
+                        // Buffered chunks were observed at commit.
+                        let (chunk, unseen) = match chunks.next() {
+                            Some(c) => (c, false),
                             None => match source.next().await {
-                                Some(Ok(c)) => c,
+                                Some(Ok(c)) => (c, true),
                                 // Completed already: finish cleanly below.
                                 Some(Err(_)) if terminal => break 'read,
                                 Some(Err(e)) => {
                                     failed = true;
+                                    tracker.ended = true;
                                     settle.penalize(ErrorKind::Transient, "mid_stream_error", &e);
                                     let ev = StreamEvent::Error { kind: ErrorKind::Transient, message: e };
                                     for b in writer.write(&ev) { yield Ok::<Bytes, std::io::Error>(b); }
@@ -4901,7 +5152,9 @@ impl<'a> Engine<'a> {
                             },
                         };
                         for ev in &chunk.events {
-                            tracker.observe(ev);
+                            if unseen {
+                                tracker.observe(ev);
+                            }
                             if let StreamEvent::Error { kind, message } = ev {
                                 // An error ends the reply: never follow it with a clean stop.
                                 failed = true;
@@ -4915,6 +5168,7 @@ impl<'a> Engine<'a> {
                             for b in out { yield Ok(b); }
                         }
                     }
+                    tracker.ended = true;
                     if !failed {
                         if expects_terminal && !terminal {
                             settle.penalize(ErrorKind::Transient, "truncated_stream", TRUNCATED_STREAM_MSG);
@@ -4965,6 +5219,7 @@ impl<'a> Engine<'a> {
                     MAX_NON_STREAM_ASSEMBLE_BYTES,
                 )
                 .await;
+                tracker.ended = true;
                 // Nothing reached the client yet: a retryable failure moves
                 // the request on to the next target instead of answering it.
                 if let Some((kind, code, msg)) = drained_failover(&drained) {
@@ -5145,6 +5400,8 @@ impl<'a> Engine<'a> {
         // Taken only when the response commits; otherwise it stays with the
         // caller until the rejection has been recorded.
         admission: &mut Option<Admission>,
+        // Settled once the reply commits, fails or proves empty.
+        mut left: Option<&mut LeftCharge>,
         timeouts: Timeouts,
         deadline: tokio::time::Instant,
     ) -> Result<Outcome, (ErrorKind, Option<StatusCode>, HeaderMap, String)> {
@@ -5168,7 +5425,16 @@ impl<'a> Engine<'a> {
                     .await
                     .map_err(|e| (ErrorKind::Transient, None, HeaderMap::new(), e))?;
                 let require_progress = !self.ctx.endpoint.is_json_passthrough();
-                match peek(&mut source, require_progress, started, deadline).await {
+                let mut unused = Usage::default();
+                let reported = match left.as_deref_mut() {
+                    Some(l) => &mut l.usage,
+                    None => &mut unused,
+                };
+                let peeked = peek(&mut source, require_progress, started, deadline, reported).await;
+                if let Some(l) = left {
+                    l.settled();
+                }
+                match peeked {
                     Peek::Committed {
                         buffered,
                         ttft_ms,
@@ -5479,6 +5745,18 @@ impl<'a> Engine<'a> {
                 let started = tokio::time::Instant::now();
                 // Cut to the request deadline, whichever comes first.
                 let (deadline, _) = self.attempt_deadline(timeouts.first_progress);
+                // Not for a web search: its replies report no usage, so a
+                // finished one costs nothing either.
+                let mut left = (!search).then(|| {
+                    LeftCharge::new(
+                        self.state,
+                        p,
+                        &self.plan.model,
+                        self.ctx.caller.as_ref(),
+                        self.ctx.body_len as u64 / BYTES_PER_TOKEN,
+                        0,
+                    )
+                });
                 let sent = send(
                     self.state,
                     p.destination(),
@@ -5486,6 +5764,7 @@ impl<'a> Engine<'a> {
                     &headers,
                     std::mem::take(&mut payload),
                     deadline,
+                    left.as_mut(),
                 )
                 .await;
                 let result = self
@@ -5498,10 +5777,14 @@ impl<'a> Engine<'a> {
                         &p.retry_statuses,
                         Some(guard),
                         &mut admission,
+                        left.as_mut(),
                         timeouts,
                         deadline,
                     )
                     .await;
+                if let Some(l) = &mut left {
+                    l.settled();
+                }
                 if let Err((ErrorKind::CreditReservation, status, _, text)) = &result
                     && std::mem::take(&mut may_shrink)
                     && let Some(retry) = credit_retry_body(&attempt_body, text)
@@ -6164,6 +6447,7 @@ impl<'a> Engine<'a> {
                 &ot.headers,
                 body_bytes.clone(),
                 deadline,
+                None,
             )
             .await;
             // This send's own turn-state only (never an earlier send's).
@@ -6262,6 +6546,7 @@ impl<'a> Engine<'a> {
                     &[],
                     None,
                     &mut None,
+                    None,
                     timeouts,
                     deadline,
                 )
@@ -6793,7 +7078,8 @@ impl<'a> Engine<'a> {
                 }
             };
         let mut source = Source::Events(stream);
-        let peeked = peek(&mut source, true, started, deadline).await;
+        let mut unused = Usage::default();
+        let peeked = peek(&mut source, true, started, deadline, &mut unused).await;
         // Read once the first output (or the end) is in: a harness that
         // turned its speed down before it is reported at the slower speed.
         if self.speed.is_some()
@@ -8236,7 +8522,7 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
                         retry.note(RetryAt::At(l.until));
                         continue;
                     }
-                    let admission = match state.pool.admit(p, upstream_model, estimate) {
+                    let mut admission = match state.pool.admit(p, upstream_model, estimate) {
                         Ok(a) => a,
                         Err(reason) => {
                             let at = admit_retry_at(state, p, upstream_model, &reason);
@@ -8264,6 +8550,11 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
                             continue;
                         }
                     };
+                    if let Some(k) = ctx.caller.as_ref().and_then(|c| c.api_key_id.as_deref())
+                        && let Err(why) = state.pool.reserve_caller(&mut admission, k)
+                    {
+                        return caller_refusal_response(client, search, why, state.router.now());
+                    }
                     // No new attempt in an exiting process.
                     if engine.shut_down() {
                         return shutdown_cut_response(client);
@@ -10556,6 +10847,207 @@ mod tests {
         assert_eq!(estimate_cost_usd(&Pricing::default(), &json!({}), 10), 0.0);
     }
 
+    /// `(priced, raw)` size of a `client` body.
+    fn priced(client: ApiDialect, body: &Value) -> (usize, usize) {
+        let raw = body.to_string().len();
+        (priced_body_len(client, body, raw), raw)
+    }
+
+    const CLIENTS: [ApiDialect; 3] = [
+        ApiDialect::OpenaiChat,
+        ApiDialect::OpenaiResponses,
+        ApiDialect::AnthropicMessages,
+    ];
+
+    /// A body of `client` with one user turn.
+    fn turn(client: ApiDialect, content: Value) -> Value {
+        let key = match client {
+            ApiDialect::OpenaiResponses => "input",
+            _ => "messages",
+        };
+        json!({"model": "m", key: [{"role": "user", "content": content}]})
+    }
+
+    #[test]
+    fn an_inline_file_is_priced_as_one_image() {
+        use ApiDialect::{AnthropicMessages, OpenaiChat, OpenaiResponses};
+        let file = "iVBORw0KGgo+/".repeat(100_000);
+        let url = |mime: &str| format!("data:{mime};base64,{file}");
+        let source = json!({"type": "base64", "media_type": "image/png", "data": file});
+        let result = |content: Value| json!([{"type": "tool_result", "tool_use_id": "t", "content": content}]);
+        let part = |client, part: Value| (client, turn(client, json!([part])));
+        let item = |item: Value| (OpenaiResponses, json!({"model": "m", "input": [item]}));
+        for (client, body) in [
+            part(
+                OpenaiChat,
+                json!({"type": "image_url", "image_url": {"url": url("image/png")}}),
+            ),
+            part(
+                OpenaiChat,
+                json!({"type": "image_url", "image_url": url("image/png")}),
+            ),
+            part(
+                OpenaiChat,
+                json!({"type": "video_url", "video_url": {"url": url("video/mp4")}}),
+            ),
+            part(
+                OpenaiChat,
+                json!({"type": "input_audio", "input_audio": {"data": file, "format": "wav"}}),
+            ),
+            part(
+                OpenaiChat,
+                json!({"type": "file", "file": {"file_data": url("application/pdf")}}),
+            ),
+            part(
+                OpenaiChat,
+                json!({"type": "file", "file": {"file_data": file, "filename": "a.pdf"}}),
+            ),
+            // The router's own reply, resent.
+            (
+                OpenaiChat,
+                json!({"model": "m", "messages": [{"role": "assistant", "content": "",
+                "images": [{"type": "image_url", "image_url": {"url": url("image/png")}}]}]}),
+            ),
+            (
+                OpenaiChat,
+                json!({"model": "m", "messages": [{"role": "tool", "tool_call_id": "t",
+                "content": [{"type": "image_url", "image_url": {"url": url("image/png")}}]}]}),
+            ),
+            part(
+                OpenaiResponses,
+                json!({"type": "input_image", "image_url": url("image/png")}),
+            ),
+            part(
+                OpenaiResponses,
+                json!({"type": "input_file", "file_data": url("application/pdf")}),
+            ),
+            part(
+                OpenaiResponses,
+                json!({"type": "input_file", "file_url": url("application/pdf")}),
+            ),
+            part(
+                OpenaiResponses,
+                json!({"type": "input_audio", "audio_url": url("audio/wav")}),
+            ),
+            part(
+                OpenaiResponses,
+                json!({"type": "input_audio", "input_audio": {"data": file, "format": "wav"}}),
+            ),
+            item(json!({"type": "image_generation_call", "id": "i", "result": file})),
+            item(json!({"type": "function_call_output", "call_id": "c",
+                "output": [{"type": "input_image", "image_url": url("image/png")}]})),
+            item(json!({"type": "computer_call_output", "call_id": "c",
+                "output": {"type": "computer_screenshot", "image_url": url("image/png")}})),
+            part(
+                AnthropicMessages,
+                json!({"type": "image", "source": source}),
+            ),
+            part(
+                AnthropicMessages,
+                json!({"type": "image", "source": {"type": "url", "url": url("image/png")}}),
+            ),
+            part(
+                AnthropicMessages,
+                json!({"type": "document",
+                "source": {"type": "base64", "media_type": "application/pdf", "data": file}}),
+            ),
+            part(
+                AnthropicMessages,
+                json!({"type": "document",
+                "source": {"type": "content", "content": [{"type": "image", "source": source}]}}),
+            ),
+            (
+                AnthropicMessages,
+                turn(
+                    AnthropicMessages,
+                    result(json!([{"type": "image", "source": source}])),
+                ),
+            ),
+        ] {
+            let shape = body.to_string().replace(&file, "FILE");
+            let (priced, _) = priced(client, &body);
+            assert!((6_000..6_300).contains(&priced), "{priced}: {shape}");
+        }
+        // Wrapped into lines; and of two files, each counts.
+        let lines = "iVBORw0KGgo+/AAA\r\n".repeat(10_000);
+        let image = json!({"type": "image", "source": {"type": "base64", "data": lines}});
+        let (priced, raw) = priced(
+            AnthropicMessages,
+            &turn(AnthropicMessages, json!([image, image])),
+        );
+        assert_eq!(priced, raw - 2 * (lines.trim().len() - 6_000));
+    }
+
+    /// Text is priced by its length wherever it is, whatever it looks like.
+    #[test]
+    fn text_that_looks_like_a_file_is_priced_in_full() {
+        let prose = "word ".repeat(10_000);
+        let hex = "0123456789abcdef".repeat(5_000);
+        for text in [
+            prose.clone(),
+            format!("{prose};base64,"),
+            format!("{prose};base64,QUJD"),
+            format!("{prose};base64,{hex}"),
+            hex.clone(),
+            format!("data:image/png;base64,{hex}"),
+        ] {
+            let mut bodies = Vec::new();
+            for client in CLIENTS {
+                let kind = match client {
+                    ApiDialect::OpenaiResponses => "input_text",
+                    _ => "text",
+                };
+                bodies.push((client, turn(client, json!(text))));
+                bodies.push((client, turn(client, json!([{"type": kind, "text": text}]))));
+            }
+            let input = json!({"type": "image", "source": {"type": "base64", "data": text}});
+            bodies.extend([
+                // System prompts.
+                (ApiDialect::OpenaiChat, json!({"messages": [{"role": "system", "content": text}]})),
+                (ApiDialect::OpenaiResponses, json!({"instructions": text, "input": text})),
+                (ApiDialect::AnthropicMessages, json!({"system": text, "messages": []})),
+                (ApiDialect::AnthropicMessages, json!({"system": [{"type": "text", "text": text}]})),
+                // Tool arguments, even shaped as a file part, and results.
+                (ApiDialect::OpenaiChat, json!({"messages": [{"role": "assistant", "tool_calls": [
+                    {"id": "t", "type": "function", "function": {"name": "f", "arguments": text}}]}]})),
+                (ApiDialect::OpenaiChat, json!({"messages": [
+                    {"role": "tool", "tool_call_id": "t", "content": text}]})),
+                (ApiDialect::OpenaiResponses, json!({"input": [
+                    {"type": "function_call", "call_id": "c", "name": "f", "arguments": text},
+                    {"type": "function_call_output", "call_id": "c", "output": text},
+                    {"type": "function_call_output", "call_id": "c",
+                        "output": [{"type": "input_text", "text": text}]}]})),
+                (ApiDialect::AnthropicMessages, turn(ApiDialect::AnthropicMessages, json!([
+                    {"type": "tool_use", "id": "t", "name": "f", "input": input},
+                    {"type": "tool_result", "tool_use_id": "t", "content": text},
+                    {"type": "tool_result", "tool_use_id": "t",
+                        "content": [{"type": "text", "text": text}]},
+                    {"type": "document", "source": {"type": "text", "data": text}}]))),
+            ]);
+            for (client, body) in bodies {
+                let (priced, raw) = priced(client, &body);
+                assert_eq!(priced, raw, "{client:?} {}", &body.to_string()[..200]);
+            }
+        }
+        // In a file's own field, text and a data URL's parameters count too.
+        let url = |url: String| json!([{"type": "image_url", "image_url": {"url": url}}]);
+        for content in [
+            url(prose.clone()),
+            url(hex.clone()),
+            url(format!("{prose};base64,{hex}")),
+            url(format!("data:image/png,{hex}")),
+            url(format!("data:image/png;base64,{prose}")),
+            url(format!("data:image/png;name={prose};base64,QUJD")),
+            json!([{"type": "file", "file": {"file_data": prose}}]),
+        ] {
+            let (priced, raw) = priced(
+                ApiDialect::OpenaiChat,
+                &turn(ApiDialect::OpenaiChat, content),
+            );
+            assert_eq!(priced, raw);
+        }
+    }
+
     #[tokio::test]
     async fn error_body_read_is_capped_and_time_bounded() {
         let resp = |first: Bytes| {
@@ -10858,7 +11350,14 @@ mod tests {
     async fn peek_body(body: &str) -> Peek {
         let mut src = anthropic_source(body);
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-        peek(&mut src, true, tokio::time::Instant::now(), deadline).await
+        peek(
+            &mut src,
+            true,
+            tokio::time::Instant::now(),
+            deadline,
+            &mut Usage::default(),
+        )
+        .await
     }
 
     /// A Claude 5.x keepalive commits the peek but sets no first-output
@@ -10901,7 +11400,14 @@ mod tests {
             ttft_ms,
             first_output_ms,
             ..
-        } = peek(&mut src, false, tokio::time::Instant::now(), deadline).await
+        } = peek(
+            &mut src,
+            false,
+            tokio::time::Instant::now(),
+            deadline,
+            &mut Usage::default(),
+        )
+        .await
         else {
             panic!("any body commits without require_progress");
         };
@@ -11021,7 +11527,14 @@ mod tests {
             async move {
                 let mut src = dialect_source(&body, ApiDialect::GeminiNative);
                 let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-                peek(&mut src, true, tokio::time::Instant::now(), deadline).await
+                peek(
+                    &mut src,
+                    true,
+                    tokio::time::Instant::now(),
+                    deadline,
+                    &mut Usage::default(),
+                )
+                .await
             }
         };
         let usage = json!({"promptTokenCount": 5, "candidatesTokenCount": 0,
@@ -13055,6 +13568,7 @@ mod tests {
             &headers,
             b"{}".to_vec(),
             past,
+            None,
         )
         .await
         {
@@ -13072,6 +13586,7 @@ mod tests {
             &headers,
             b"{}".to_vec(),
             later,
+            None,
         )
         .await
         {
