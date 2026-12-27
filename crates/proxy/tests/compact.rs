@@ -208,9 +208,9 @@ async fn compact_without_a_backend_records_no_backend_first() {
 /// A provider's compaction reply, spaced as no encoder of ours would.
 const COMPACTED: &str = "{ \"id\":\"r\",  \"object\":\"response.compaction\", \"output\":[{\"type\":\"compaction\",\"encrypted_content\":\"zzz\"}],\"usage\":{\"input_tokens\":5,\"output_tokens\":1} }";
 
-/// A Responses provider with these `transforms` that serves "gpt-6-astra" as
-/// "up-astra", and answers a compaction with [`COMPACTED`].
-async fn renaming(transforms: &str) -> (Harness, Recorder) {
+/// A Responses upstream that answers a compaction with [`COMPACTED`], and
+/// what it was sent.
+async fn upstream() -> (String, Recorder) {
     let rec = Recorder::default();
     let answer = |body: &'static str| {
         let rec = rec.clone();
@@ -226,6 +226,13 @@ async fn renaming(transforms: &str) -> (Harness, Recorder) {
             .route("/v1/responses", answer(turn)),
     )
     .await;
+    (base, rec)
+}
+
+/// An [`upstream`] with these `transforms` that serves "gpt-6-astra" as
+/// "up-astra".
+async fn renaming(transforms: &str) -> (Harness, Recorder) {
+    let (base, rec) = upstream().await;
     let h = Harness::new(&format!(
         r#"
         [[api_providers]]
@@ -313,30 +320,67 @@ async fn a_compaction_goes_as_sent_to_a_provider_that_inlines_images() {
     }
 }
 
-/// What no parser of ours can read, or a rebuild would lose, does not keep a
-/// compaction from a provider that inlines images; it does a turn.
-#[tokio::test]
-async fn a_compaction_a_rebuild_would_break_reaches_a_provider_that_inlines_images() {
-    let (h, rec) = renaming("{ inline_remote_images = true }").await;
-    for item in [
+/// Input items only a passed-through body keeps.
+fn passthrough_only() -> [Value; 3] {
+    [
         json!({"type": "compaction", "encrypted_content": "opaque"}),
         json!({"type": "item_reference", "id": "msg_1"}),
         json!({"type": "reasoning", "id": "rs_1", "summary": []}),
-    ] {
-        let mut body = json!({"model": "gpt-6-astra",
-            "input": [item, {"role": "user", "content": "x"}]});
-        let before = rec.count();
-        let (status, _, reply) = h.post("/v1/responses", body.clone()).await;
-        let reply = String::from_utf8_lossy(&reply);
-        assert_eq!(status, 400, "{body}: {reply}");
-        assert!(reply.contains("unsupported_input_modality"), "{reply}");
-        assert_eq!(rec.count(), before, "{body}");
+    ]
+}
 
+/// A provider that inlines images could not take its own `compaction` item
+/// back in the next turn, which is rebuilt. So what bars it from a turn bars
+/// it from a compaction, before the client gives its history up.
+#[tokio::test]
+async fn a_compaction_a_rebuilt_turn_could_not_hold_is_refused_before_it_is_sent() {
+    let (h, rec) = renaming("{ inline_remote_images = true }").await;
+    for item in passthrough_only() {
+        let body = json!({"model": "gpt-6-astra",
+            "input": [item, {"role": "user", "content": "x"}]});
+        for path in ["/v1/responses", "/v1/responses/compact"] {
+            let (status, _, reply) = h.post(path, body.clone()).await;
+            let reply = String::from_utf8_lossy(&reply);
+            assert_eq!(status, 400, "{path} {body}: {reply}");
+            assert!(reply.contains("unsupported_input_modality"), "{reply}");
+            assert_eq!(rec.count(), 0, "{path} {body}");
+        }
+    }
+}
+
+/// Such a compaction goes to the next provider that takes turns as sent.
+#[tokio::test]
+async fn a_compaction_skips_a_provider_that_inlines_images_for_a_plain_one() {
+    let (inlining, skipped) = upstream().await;
+    let (plain, served) = upstream().await;
+    let h = Harness::new(&format!(
+        r#"
+        [[api_providers]]
+        id = "inlining"
+        dialect = "openai_responses"
+        base_url = "{inlining}/v1"
+        transforms = {{ inline_remote_images = true }}
+        [[api_providers]]
+        id = "plain"
+        dialect = "openai_responses"
+        base_url = "{plain}/v1"
+        [[models]]
+        model = "gpt-6-astra"
+        [[models.tiers]]
+        target = {{ kind = "api_provider_pool", providers = ["inlining"] }}
+        [[models.tiers]]
+        target = {{ kind = "api_provider_pool", providers = ["plain"] }}
+        "#
+    ));
+    for (i, item) in passthrough_only().into_iter().enumerate() {
+        let body = json!({"model": "gpt-6-astra",
+            "input": [item, {"role": "user", "content": "x"}]});
         let (status, _, reply) = h.post("/v1/responses/compact", body.clone()).await;
         let reply = String::from_utf8_lossy(&reply);
         assert_eq!(status, 200, "{body}: {reply}");
         assert_eq!(reply, COMPACTED, "{body}");
-        body["model"] = json!("up-astra");
-        assert_eq!(rec.last_body(), body);
+        assert_eq!(served.count(), i + 1, "{body}");
+        assert_eq!(served.last_body(), body);
+        assert_eq!(skipped.count(), 0, "{body}");
     }
 }

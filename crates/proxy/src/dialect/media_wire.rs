@@ -1025,7 +1025,6 @@ mod tests {
                 wire_items: false,
                 system_images: false,
                 wire_tools: false,
-                as_sent: false,
             }
         );
         assert!(got.passthrough_only() && !got.is_empty());

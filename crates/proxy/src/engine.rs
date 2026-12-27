@@ -3253,7 +3253,8 @@ fn drops(p: &ApiProviderConfig, field: &str) -> bool {
 
 /// Whether `p` is sent the client's own body, not one the router builds. A
 /// compaction or a web search always is
-/// ([`Endpoint::is_json_passthrough`]).
+/// ([`Endpoint::is_json_passthrough`]). Which providers a compaction may go
+/// to is a stricter rule, on purpose: [`media::can_carry`].
 fn forwards_body(endpoint: Endpoint, p: &ApiProviderConfig) -> bool {
     p.dialect == endpoint.client_dialect()
         && (endpoint.is_json_passthrough() || !p.transforms.inline_remote_images)
@@ -8060,10 +8061,7 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
     let scan = if search {
         MediaShape::default()
     } else {
-        MediaShape {
-            as_sent: ctx.endpoint.is_json_passthrough(),
-            ..dialect::scan_media(client, &ctx.body)
-        }
+        dialect::scan_media(client, &ctx.body)
     };
     let inline_cap = media::inline_max_bytes(state.body_limit);
     if scan.inline_bytes > inline_cap {
