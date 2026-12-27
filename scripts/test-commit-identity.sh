@@ -27,8 +27,17 @@ ALLOWED="allowed@example.com"
 OTHER="other@example.com"
 COMMITTER="committer@example.com"
 GITHUB_BOT="noreply@github.com"
+OWNER="owner-login"
+CONTRIBUTOR="1234+contributor@users.noreply.example.com"
+CONTRIBUTOR2="second@example.com"
 ZERO="0000000000000000000000000000000000000000"
 MISSING_SHA="1234567890abcdef1234567890abcdef12345678"
+
+# The list most cases run with. OTHER and COMMITTER are never in it.
+LIST="$WORK/contributors.txt"
+printf '# a comment\n\n%s\n%s\n' "$CONTRIBUTOR" "$CONTRIBUTOR2" >"$LIST"
+NOBODY="$WORK/nobody.txt"
+printf '# nobody yet\n' >"$NOBODY"
 
 OUT="$WORK/out"
 ERR="$WORK/err"
@@ -59,6 +68,7 @@ commit() {
 
 # check LABEL WANT_STATUS REPO [VAR=value...]: runs the guard in REPO with a
 # clean GitHub environment plus the given variables and compares the status.
+# Unless a variable says otherwise, pull requests are the owner's.
 check() {
 	local want=$2 repo=$3 status=0
 	LABEL=$1
@@ -67,7 +77,8 @@ check() {
 		cd "$repo"
 		env -u GITHUB_EVENT_NAME -u PR_BASE_SHA -u PR_HEAD_SHA \
 			-u PUSH_BEFORE_SHA -u PUSH_AFTER_SHA \
-			ALLOWED_EMAIL="$ALLOWED" CUTOFF_SHA="$CUTOFF" "$@" "$CHECK"
+			ALLOWED_EMAIL="$ALLOWED" CUTOFF_SHA="$CUTOFF" OWNER_LOGIN="$OWNER" \
+			CONTRIBUTORS_FILE="$LIST" PR_AUTHOR_LOGIN="$OWNER" "$@" "$CHECK"
 	) >"$OUT" 2>"$ERR" || status=$?
 	if [[ "$status" -eq "$want" ]]; then
 		pass "$LABEL (exit $status)"
@@ -318,6 +329,143 @@ err_has "1 of 5 commit(s)"
 check "re-run with before equal to after still checks the bad commit" 1 "$REPO" \
 	GITHUB_EVENT_NAME=push PUSH_BEFORE_SHA="$BAD_AUTHOR" PUSH_AFTER_SHA="$BAD_AUTHOR"
 err_has "commit $BAD_AUTHOR:"
+git -C "$REPO" checkout -q main
+
+# push_one LABEL WANT_STATUS AUTHOR COMMITTER [VAR=value...]: pushes one commit
+# with these emails on top of C3; its SHA is left in ONE.
+push_one() {
+	local label=$1 want=$2 author=$3 committer=$4
+	shift 4
+	on_branch one "$C3"
+	ONE="$(commit "$REPO" "$author" "$committer" "$label")"
+	check "$label" "$want" "$REPO" \
+		GITHUB_EVENT_NAME=push PUSH_BEFORE_SHA="$C3" PUSH_AFTER_SHA="$ONE" "$@"
+}
+
+echo "== 14. a contributor's pull request, then the same commits on main"
+on_branch contributor-pr "$C3"
+commit "$REPO" "$CONTRIBUTOR" "$CONTRIBUTOR" "contributor 1" >/dev/null
+commit "$REPO" "$CONTRIBUTOR" "$GITHUB_BOT" "contributor 2, web editor" >/dev/null
+K3="$(commit "$REPO" "$CONTRIBUTOR" "$ALLOWED" "contributor 3, applied by us")"
+check "contributor PR, not listed" 0 "$REPO" GITHUB_EVENT_NAME=pull_request \
+	PR_AUTHOR_LOGIN=someone PR_BASE_SHA="$BASE" PR_HEAD_SHA="$K3" \
+	CONTRIBUTORS_FILE="$NOBODY"
+out_has "ok: pull request by someone: 3 commit(s)"
+check "contributor PR with any author and committer" 0 "$REPO" \
+	GITHUB_EVENT_NAME=pull_request PR_AUTHOR_LOGIN=someone \
+	PR_BASE_SHA="$BASE" PR_HEAD_SHA="$M_BAD3" CONTRIBUTORS_FILE="$NOBODY"
+check "the same commits in the owner's PR, not listed" 1 "$REPO" \
+	GITHUB_EVENT_NAME=pull_request PR_BASE_SHA="$BASE" PR_HEAD_SHA="$K3" \
+	CONTRIBUTORS_FILE="$NOBODY"
+err_has "3 of 3 commit(s)"
+check "the same commits in the owner's PR, listed" 0 "$REPO" \
+	GITHUB_EVENT_NAME=pull_request PR_BASE_SHA="$BASE" PR_HEAD_SHA="$K3"
+check "the same commits pushed to main, not listed" 1 "$REPO" \
+	GITHUB_EVENT_NAME=push PUSH_AFTER_SHA="$K3" CONTRIBUTORS_FILE="$NOBODY"
+err_has "3 of 6 commit(s)"
+err_has "To add a contributor"
+err_has "scripts/contributor-emails.txt"
+check "the same commits pushed to main, listed" 0 "$REPO" \
+	GITHUB_EVENT_NAME=push PUSH_AFTER_SHA="$K3"
+out_has "ok: verified 6 commit(s)"
+check "the same commits in a local run, not listed" 1 "$REPO" \
+	CONTRIBUTORS_FILE="$NOBODY"
+check "the same commits in a local run, listed" 0 "$REPO"
+check "PR_AUTHOR_LOGIN does not loosen a push" 1 "$REPO" \
+	GITHUB_EVENT_NAME=push PR_AUTHOR_LOGIN=someone PUSH_AFTER_SHA="$K3" \
+	CONTRIBUTORS_FILE="$NOBODY"
+check "PR_AUTHOR_LOGIN does not loosen a local run" 1 "$REPO" \
+	PR_AUTHOR_LOGIN=someone CONTRIBUTORS_FILE="$NOBODY"
+
+echo "== 15. who may commit whose work on main"
+push_one "listed author, another contributor as committer" 1 "$CONTRIBUTOR" "$CONTRIBUTOR2"
+err_has "commit $ONE: author <$CONTRIBUTOR>, committer <$CONTRIBUTOR2>"
+push_one "listed author, unlisted committer" 1 "$CONTRIBUTOR" "$COMMITTER"
+push_one "listed author, empty committer" 1 "$CONTRIBUTOR" ""
+push_one "project author, listed committer" 1 "$ALLOWED" "$CONTRIBUTOR"
+push_one "project author, GitHub as committer" 1 "$ALLOWED" "$GITHUB_BOT"
+push_one "GitHub as author, project committer" 1 "$GITHUB_BOT" "$ALLOWED"
+push_one "GitHub as author and committer" 1 "$GITHUB_BOT" "$GITHUB_BOT"
+push_one "unlisted author, listed committer" 1 "$OTHER" "$CONTRIBUTOR"
+push_one "unlisted author, GitHub as committer" 1 "$OTHER" "$GITHUB_BOT"
+push_one "empty author and committer" 1 "" ""
+
+echo "== 16. near misses of a listed address"
+for near in "1234+Contributor@users.noreply.example.com" \
+	"234+contributor@users.noreply.example.com" \
+	"11234+contributor@users.noreply.example.com" \
+	"contributor@users.noreply.example.com" \
+	"$CONTRIBUTOR.evil.example" \
+	"1234+contributor@usersxnoreply.example.com" \
+	"# a comment"; do
+	push_one "near miss <$near>" 1 "$near" "$near"
+	err_has "commit $ONE: author <$near>, committer <$near>"
+done
+
+echo "== 17. contributor list missing or malformed"
+# bad_list LABEL MESSAGE: BAD_LIST must stop every kind of run with exit 2.
+BAD_LIST="$WORK/bad-list.txt"
+bad_list() {
+	local label=$1 message=$2
+	check "$label, push" 2 "$REPO" GITHUB_EVENT_NAME=push \
+		PUSH_AFTER_SHA="$C3" CONTRIBUTORS_FILE="$BAD_LIST"
+	err_has "$message"
+	check "$label, contributor PR" 2 "$REPO" GITHUB_EVENT_NAME=pull_request \
+		PR_AUTHOR_LOGIN=someone PR_BASE_SHA="$BASE" PR_HEAD_SHA="$P2" \
+		CONTRIBUTORS_FILE="$BAD_LIST"
+	err_has "$message"
+	check "$label, local run" 2 "$REPO" CONTRIBUTORS_FILE="$BAD_LIST"
+	err_has "$message"
+}
+bad_list "missing list" "is missing or unreadable"
+mkdir "$BAD_LIST"
+bad_list "list that is a directory" "is missing or unreadable"
+rmdir "$BAD_LIST"
+for entry in "not-an-email" "*@example.com" "@example.com" "a@b@example.com" \
+	"user@localhost" " $CONTRIBUTOR" "$CONTRIBUTOR " "$CONTRIBUTOR"$'\r' \
+	"$CONTRIBUTOR # name" "$CONTRIBUTOR $CONTRIBUTOR2" "Name <$CONTRIBUTOR>" " "; do
+	printf '# ok\n%s\n%s\n' "$CONTRIBUTOR2" "$entry" >"$BAD_LIST"
+	bad_list "list with '${entry//$'\r'/\\r}'" "line 3 is not a plain email address"
+done
+printf '%s' "not-an-email" >"$BAD_LIST"
+bad_list "bad last line without a newline" "line 1 is not a plain email address"
+for entry in "$ALLOWED" "$GITHUB_BOT"; do
+	printf '%s\n' "$entry" >"$BAD_LIST"
+	bad_list "list with <$entry>" "line 1: <$entry> cannot be a contributor"
+done
+NO_NEWLINE="$WORK/no-newline.txt"
+printf '%s' "$CONTRIBUTOR" >"$NO_NEWLINE"
+push_one "last entry without a newline counts" 0 "$CONTRIBUTOR" "$CONTRIBUTOR" \
+	CONTRIBUTORS_FILE="$NO_NEWLINE"
+BOT="1234+some-app[bot]@users.noreply.example.com"
+printf '%s\n' "$BOT" >"$NO_NEWLINE"
+push_one "a [bot] address can be listed" 0 "$BOT" "$BOT" CONTRIBUTORS_FILE="$NO_NEWLINE"
+push_one "[bot] is not a pattern" 1 "${BOT/\[bot\]/b}" "${BOT/\[bot\]/b}" \
+	CONTRIBUTORS_FILE="$NO_NEWLINE"
+
+echo "== 18. the list shipped next to the script"
+# An empty CONTRIBUTORS_FILE means the default path.
+push_one "shipped list is well formed, project commit" 0 "$ALLOWED" "$ALLOWED" \
+	CONTRIBUTORS_FILE=
+push_one "shipped list does not list a stranger" 1 "$OTHER" "$OTHER" CONTRIBUTORS_FILE=
+cp "$CHECK" "$WORK/check-alone.sh"
+SHIPPED_CHECK="$CHECK"
+CHECK="$WORK/check-alone.sh"
+check "no list next to the script" 2 "$REPO" CONTRIBUTORS_FILE=
+err_has "contributor-emails.txt is missing or unreadable"
+CHECK="$SHIPPED_CHECK"
+
+echo "== 19. pull request author"
+check "pull_request without PR_AUTHOR_LOGIN" 2 "$REPO" \
+	GITHUB_EVENT_NAME=pull_request PR_AUTHOR_LOGIN= PR_BASE_SHA="$BASE" PR_HEAD_SHA="$P2"
+err_has "PR_AUTHOR_LOGIN is empty"
+check "contributor PR without PR_HEAD_SHA" 2 "$REPO" \
+	GITHUB_EVENT_NAME=pull_request PR_AUTHOR_LOGIN=someone PR_BASE_SHA="$BASE"
+err_has "PR_HEAD_SHA is empty"
+check "contributor PR in a shallow clone" 2 "$SHALLOW_WITH_CUTOFF" \
+	GITHUB_EVENT_NAME=pull_request PR_AUTHOR_LOGIN=someone \
+	PR_BASE_SHA="$BASE" PR_HEAD_SHA="$BASE"
+err_has "shallow clone detected"
 git -C "$REPO" checkout -q main
 
 echo
