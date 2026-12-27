@@ -997,6 +997,19 @@ impl Pricing {
         // 3:1 input:output blend, the typical agentic mix.
         (self.input_per_mtok * 3.0 + self.output_per_mtok) / 4.0
     }
+
+    /// Whether any price is set: with all at 0 the provider bills nothing.
+    pub fn is_priced(&self) -> bool {
+        [
+            self.input_per_mtok,
+            self.output_per_mtok,
+            self.cache_read_per_mtok,
+            self.cache_write_per_mtok,
+            self.per_image,
+        ]
+        .iter()
+        .any(|p| *p > 0.0)
+    }
 }
 
 /// A custom API provider (1..N per router).

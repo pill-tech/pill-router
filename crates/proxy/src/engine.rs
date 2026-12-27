@@ -2016,7 +2016,7 @@ impl Drop for Tracker {
         // reply the client left, even before its first output.
         if (self.unreported_bytes > 0 || !self.ended)
             && !self.failed_over
-            && self.paid_pricing.is_some()
+            && self.paid_pricing.as_ref().is_some_and(Pricing::is_priced)
         {
             assume_unreported(&mut self.usage, self.unreported_bytes, self.input_estimate);
         }
@@ -2097,6 +2097,8 @@ fn assume_unreported(u: &mut Usage, output_bytes: u64, input_tokens: u64) {
 ///   Output nobody saw is not guessed;
 /// - images: the price of every image asked for.
 ///
+/// A provider without prices bills nothing, so nothing is recorded for it.
+///
 /// Declare it after the attempt's [`Admission`], so that it drops, and
 /// records, before the hold is released.
 pub(crate) struct LeftCharge {
@@ -2156,7 +2158,7 @@ impl LeftCharge {
 
 impl Drop for LeftCharge {
     fn drop(&mut self) {
-        if self.settled || !self.sent.load(Ordering::Relaxed) {
+        if self.settled || !self.sent.load(Ordering::Relaxed) || !self.pricing.is_priced() {
             return;
         }
         assume_unreported(&mut self.usage, 0, self.input_estimate);

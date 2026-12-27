@@ -539,6 +539,33 @@ async fn text_that_looks_like_a_file_is_charged_in_full() {
     }
 }
 
+/// A provider without prices bills nothing: no estimate, and no row at all
+/// for a client that left while waiting.
+#[tokio::test]
+async fn nothing_is_estimated_without_prices() {
+    let rows = |h: &Harness| {
+        let hour = chrono::Utc::now() - chrono::Duration::hours(2);
+        h.db.usage_since(hour).unwrap()
+    };
+    for (path, body) in [(CHAT, prompt(CHAT)), (IMAGES, image_request(3))] {
+        let rec = Recorder::default();
+        let base = waiting(rec.clone(), None).await;
+        let h = priced("openai_chat", &base, [0.0; 3]);
+        let app = as_key(&h, Some(1000.0));
+        leave_when(&app, path, &body, || rec.count() == 1).await;
+        assert!(rows(&h).is_empty(), "{path}: {:?}", rows(&h));
+    }
+    // After some output the request counts, without tokens nobody reported.
+    let base = upstream(Recorder::default(), data(&[chat_half()]), true).await;
+    let h = priced("openai_chat", &base, [0.0; 3]);
+    let app = as_key(&h, Some(1000.0));
+    read_half(call(&app, CHAT, &prompt(CHAT)).await).await;
+    let rows = rows(&h);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    let r = &rows[0];
+    assert_eq!((r.requests, r.input_tokens, r.output_tokens), (1, 0, 0));
+}
+
 #[tokio::test]
 async fn an_image_count_out_of_range_is_refused_before_any_provider() {
     let rec = Recorder::default();
