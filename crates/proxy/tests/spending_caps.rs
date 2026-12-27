@@ -489,6 +489,33 @@ async fn a_stream_left_before_its_first_output_is_charged_the_input_reported() {
     }
 }
 
+/// Zeros at a stream's start are a placeholder, not a report: the input is
+/// charged by the request's size.
+#[tokio::test]
+async fn a_stream_that_starts_with_zero_usage_is_charged_its_input() {
+    let path = "/v1/messages";
+    let start = json!({"type": "message_start", "message": {"id": "m", "model": MODEL,
+        "usage": {"input_tokens": 0, "output_tokens": 0}}});
+    let body = prompt(path);
+    let input = input_of(&body);
+
+    let base = upstream(Recorder::default(), data(&[start]), true).await;
+    let h = paid("anthropic_messages", &base);
+    let app = as_key(&h, Some(1000.0));
+    let wait = std::time::Duration::from_secs(1);
+    let left = tokio::time::timeout(wait, call(&app, path, &body)).await;
+    assert!(left.is_err(), "no output, so no reply");
+    assert_spent(&h, input, "before the reply commits");
+
+    let half = anthropic_half().replace("\"input_tokens\":3", "\"input_tokens\":0");
+    assert!(half.contains("\"input_tokens\":0"), "{half}");
+    let base = upstream(Recorder::default(), half, true).await;
+    let h = paid("anthropic_messages", &base);
+    let app = as_key(&h, Some(1000.0));
+    read_half(call(&app, path, &body).await).await;
+    assert_spent(&h, input + 2.0, "after some output");
+}
+
 /// What a client leaves waiting is priced by the length of its text, even
 /// text that looks like a file, and by a flat 1,500 tokens for a real one.
 #[tokio::test]

@@ -2080,6 +2080,11 @@ pub(crate) fn record_spend(state: &ProxyState, caller_key: Option<&str>, mut rec
 /// Add to `u` what a provider billed without reporting it: `output_bytes`
 /// streamed since its last report and, if it reported no input at all,
 /// `input_tokens`.
+///
+/// Zeros count as no report: a stream starts with them as a placeholder (this
+/// router's own Anthropic writer sends `"input_tokens": 0` in
+/// `message_start`), and no real request has neither input nor cache tokens.
+/// Taken at their word, a client leaving early would be charged nothing.
 fn assume_unreported(u: &mut Usage, output_bytes: u64, input_tokens: u64) {
     u.output_tokens = u
         .output_tokens
