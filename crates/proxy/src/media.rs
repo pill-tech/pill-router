@@ -274,6 +274,12 @@ pub(crate) fn reasoning_ids_ok(
 /// client's wire ([`same_wire`]). Plan-time skips, `may_serve`, the
 /// `Retry-After` logic, the 400 and the capabilities all read this one
 /// rule.
+///
+/// A compaction is judged as a turn, on purpose stricter than what is sent:
+/// a provider with `inline_remote_images` gets its body as the client sent
+/// it (`forwards_body` in the engine), yet is refused what only passthrough
+/// keeps. The next turn there is rebuilt and could not hold the `compaction`
+/// item that came back, and by then the client has dropped its history.
 pub fn can_carry(
     cfg: &RouterConfig,
     caps: Option<&PromptCapsBoard>,
