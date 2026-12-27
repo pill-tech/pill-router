@@ -3185,25 +3185,13 @@ fn is_usage_only_chunk(frame: &crate::sse::SseFrame) -> bool {
 /// Rough size of one token, for cost estimates.
 const BYTES_PER_TOKEN: u64 = 4;
 
-/// Size of a client body for cost estimates: an inline base64 file counts as
-/// about one image (1,500 tokens), not by its length.
-pub fn priced_body_len(body: &Value, raw_len: usize) -> usize {
-    const FILE_BYTES: usize = 6_000;
-    fn excess(v: &Value) -> usize {
-        match v {
-            Value::String(s) if s.len() > FILE_BYTES => {
-                let data = s.split_once(";base64,").map_or(s.as_str(), |(_, d)| d);
-                let is_file = data
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"+/=-_".contains(&b));
-                if is_file { s.len() - FILE_BYTES } else { 0 }
-            }
-            Value::Array(a) => a.iter().map(excess).sum(),
-            Value::Object(o) => o.values().map(excess).sum(),
-            _ => 0,
-        }
-    }
-    raw_len.saturating_sub(excess(body))
+/// Size of a `client` body of `raw_len` bytes for cost estimates: an inline
+/// base64 file, in a field that holds one, counts as about one image
+/// ([`dialect::PRICED_FILE_BYTES`]), not by its length. All else counts in
+/// full, whatever it looks like.
+pub fn priced_body_len(client: ApiDialect, body: &Value, raw_len: usize) -> usize {
+    let excess = dialect::scan_media(client, body).file_excess;
+    raw_len.saturating_sub(usize::try_from(excess).unwrap_or(usize::MAX))
 }
 
 /// Rough upper-bound cost of a request (for spend-cap reservations): input at
@@ -10839,23 +10827,203 @@ mod tests {
         assert_eq!(estimate_cost_usd(&Pricing::default(), &json!({}), 10), 0.0);
     }
 
+    /// `(priced, raw)` size of a `client` body.
+    fn priced(client: ApiDialect, body: &Value) -> (usize, usize) {
+        let raw = body.to_string().len();
+        (priced_body_len(client, body, raw), raw)
+    }
+
+    const CLIENTS: [ApiDialect; 3] = [
+        ApiDialect::OpenaiChat,
+        ApiDialect::OpenaiResponses,
+        ApiDialect::AnthropicMessages,
+    ];
+
+    /// A body of `client` with one user turn.
+    fn turn(client: ApiDialect, content: Value) -> Value {
+        let key = match client {
+            ApiDialect::OpenaiResponses => "input",
+            _ => "messages",
+        };
+        json!({"model": "m", key: [{"role": "user", "content": content}]})
+    }
+
     #[test]
     fn an_inline_file_is_priced_as_one_image() {
-        let size = |content: Value| {
-            let body = json!({"messages": [{"role": "user", "content": content}]});
-            let raw = body.to_string().len();
-            (priced_body_len(&body, raw), raw)
-        };
+        use ApiDialect::{AnthropicMessages, OpenaiChat, OpenaiResponses};
         let file = "iVBORw0KGgo+/".repeat(100_000);
-        for content in [
-            json!([{"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{file}")}}]),
-            json!([{"type": "image", "source": {"type": "base64", "data": file}}]),
+        let url = |mime: &str| format!("data:{mime};base64,{file}");
+        let source = json!({"type": "base64", "media_type": "image/png", "data": file});
+        let result = |content: Value| json!([{"type": "tool_result", "tool_use_id": "t", "content": content}]);
+        let part = |client, part: Value| (client, turn(client, json!([part])));
+        let item = |item: Value| (OpenaiResponses, json!({"model": "m", "input": [item]}));
+        for (client, body) in [
+            part(
+                OpenaiChat,
+                json!({"type": "image_url", "image_url": {"url": url("image/png")}}),
+            ),
+            part(
+                OpenaiChat,
+                json!({"type": "image_url", "image_url": url("image/png")}),
+            ),
+            part(
+                OpenaiChat,
+                json!({"type": "video_url", "video_url": {"url": url("video/mp4")}}),
+            ),
+            part(
+                OpenaiChat,
+                json!({"type": "input_audio", "input_audio": {"data": file, "format": "wav"}}),
+            ),
+            part(
+                OpenaiChat,
+                json!({"type": "file", "file": {"file_data": url("application/pdf")}}),
+            ),
+            part(
+                OpenaiChat,
+                json!({"type": "file", "file": {"file_data": file, "filename": "a.pdf"}}),
+            ),
+            // The router's own reply, resent.
+            (
+                OpenaiChat,
+                json!({"model": "m", "messages": [{"role": "assistant", "content": "",
+                "images": [{"type": "image_url", "image_url": {"url": url("image/png")}}]}]}),
+            ),
+            (
+                OpenaiChat,
+                json!({"model": "m", "messages": [{"role": "tool", "tool_call_id": "t",
+                "content": [{"type": "image_url", "image_url": {"url": url("image/png")}}]}]}),
+            ),
+            part(
+                OpenaiResponses,
+                json!({"type": "input_image", "image_url": url("image/png")}),
+            ),
+            part(
+                OpenaiResponses,
+                json!({"type": "input_file", "file_data": url("application/pdf")}),
+            ),
+            part(
+                OpenaiResponses,
+                json!({"type": "input_file", "file_url": url("application/pdf")}),
+            ),
+            part(
+                OpenaiResponses,
+                json!({"type": "input_audio", "audio_url": url("audio/wav")}),
+            ),
+            part(
+                OpenaiResponses,
+                json!({"type": "input_audio", "input_audio": {"data": file, "format": "wav"}}),
+            ),
+            item(json!({"type": "image_generation_call", "id": "i", "result": file})),
+            item(json!({"type": "function_call_output", "call_id": "c",
+                "output": [{"type": "input_image", "image_url": url("image/png")}]})),
+            item(json!({"type": "computer_call_output", "call_id": "c",
+                "output": {"type": "computer_screenshot", "image_url": url("image/png")}})),
+            part(
+                AnthropicMessages,
+                json!({"type": "image", "source": source}),
+            ),
+            part(
+                AnthropicMessages,
+                json!({"type": "image", "source": {"type": "url", "url": url("image/png")}}),
+            ),
+            part(
+                AnthropicMessages,
+                json!({"type": "document",
+                "source": {"type": "base64", "media_type": "application/pdf", "data": file}}),
+            ),
+            part(
+                AnthropicMessages,
+                json!({"type": "document",
+                "source": {"type": "content", "content": [{"type": "image", "source": source}]}}),
+            ),
+            (
+                AnthropicMessages,
+                turn(
+                    AnthropicMessages,
+                    result(json!([{"type": "image", "source": source}])),
+                ),
+            ),
         ] {
-            let (priced, _) = size(content);
-            assert!((6_000..6_200).contains(&priced), "{priced}");
+            let shape = body.to_string().replace(&file, "FILE");
+            let (priced, _) = priced(client, &body);
+            assert!((6_000..6_300).contains(&priced), "{priced}: {shape}");
         }
-        for text in ["word ".repeat(10_000), "short".to_string()] {
-            let (priced, raw) = size(json!(text));
+        // Wrapped into lines; and of two files, each counts.
+        let lines = "iVBORw0KGgo+/AAA\r\n".repeat(10_000);
+        let image = json!({"type": "image", "source": {"type": "base64", "data": lines}});
+        let (priced, raw) = priced(
+            AnthropicMessages,
+            &turn(AnthropicMessages, json!([image, image])),
+        );
+        assert_eq!(priced, raw - 2 * (lines.trim().len() - 6_000));
+    }
+
+    /// Text is priced by its length wherever it is, whatever it looks like.
+    #[test]
+    fn text_that_looks_like_a_file_is_priced_in_full() {
+        let prose = "word ".repeat(10_000);
+        let hex = "0123456789abcdef".repeat(5_000);
+        for text in [
+            prose.clone(),
+            format!("{prose};base64,"),
+            format!("{prose};base64,QUJD"),
+            format!("{prose};base64,{hex}"),
+            hex.clone(),
+            format!("data:image/png;base64,{hex}"),
+        ] {
+            let mut bodies = Vec::new();
+            for client in CLIENTS {
+                let kind = match client {
+                    ApiDialect::OpenaiResponses => "input_text",
+                    _ => "text",
+                };
+                bodies.push((client, turn(client, json!(text))));
+                bodies.push((client, turn(client, json!([{"type": kind, "text": text}]))));
+            }
+            let input = json!({"type": "image", "source": {"type": "base64", "data": text}});
+            bodies.extend([
+                // System prompts.
+                (ApiDialect::OpenaiChat, json!({"messages": [{"role": "system", "content": text}]})),
+                (ApiDialect::OpenaiResponses, json!({"instructions": text, "input": text})),
+                (ApiDialect::AnthropicMessages, json!({"system": text, "messages": []})),
+                (ApiDialect::AnthropicMessages, json!({"system": [{"type": "text", "text": text}]})),
+                // Tool arguments, even shaped as a file part, and results.
+                (ApiDialect::OpenaiChat, json!({"messages": [{"role": "assistant", "tool_calls": [
+                    {"id": "t", "type": "function", "function": {"name": "f", "arguments": text}}]}]})),
+                (ApiDialect::OpenaiChat, json!({"messages": [
+                    {"role": "tool", "tool_call_id": "t", "content": text}]})),
+                (ApiDialect::OpenaiResponses, json!({"input": [
+                    {"type": "function_call", "call_id": "c", "name": "f", "arguments": text},
+                    {"type": "function_call_output", "call_id": "c", "output": text},
+                    {"type": "function_call_output", "call_id": "c",
+                        "output": [{"type": "input_text", "text": text}]}]})),
+                (ApiDialect::AnthropicMessages, turn(ApiDialect::AnthropicMessages, json!([
+                    {"type": "tool_use", "id": "t", "name": "f", "input": input},
+                    {"type": "tool_result", "tool_use_id": "t", "content": text},
+                    {"type": "tool_result", "tool_use_id": "t",
+                        "content": [{"type": "text", "text": text}]},
+                    {"type": "document", "source": {"type": "text", "data": text}}]))),
+            ]);
+            for (client, body) in bodies {
+                let (priced, raw) = priced(client, &body);
+                assert_eq!(priced, raw, "{client:?} {}", &body.to_string()[..200]);
+            }
+        }
+        // In a file's own field, text and a data URL's parameters count too.
+        let url = |url: String| json!([{"type": "image_url", "image_url": {"url": url}}]);
+        for content in [
+            url(prose.clone()),
+            url(hex.clone()),
+            url(format!("{prose};base64,{hex}")),
+            url(format!("data:image/png,{hex}")),
+            url(format!("data:image/png;base64,{prose}")),
+            url(format!("data:image/png;name={prose};base64,QUJD")),
+            json!([{"type": "file", "file": {"file_data": prose}}]),
+        ] {
+            let (priced, raw) = priced(
+                ApiDialect::OpenaiChat,
+                &turn(ApiDialect::OpenaiChat, content),
+            );
             assert_eq!(priced, raw);
         }
     }

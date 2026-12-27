@@ -484,6 +484,56 @@ async fn a_stream_left_before_its_first_output_is_charged_the_input_reported() {
     }
 }
 
+/// What a client leaves waiting is priced by the length of its text, even
+/// text that looks like a file, and by a flat 1,500 tokens for a real one.
+#[tokio::test]
+async fn text_that_looks_like_a_file_is_charged_in_full() {
+    let filler = "0123456789abcdef".repeat(2_000);
+    let url = format!("data:image/png;base64,{filler}");
+    let anthropic = json!({"type": "image",
+        "source": {"type": "base64", "media_type": "image/png", "data": filler}});
+    for (dialect, path, image) in [
+        (
+            "openai_chat",
+            CHAT,
+            json!({"type": "image_url", "image_url": {"url": url}}),
+        ),
+        (
+            "openai_responses",
+            "/v1/responses",
+            json!({"type": "input_image", "image_url": url}),
+        ),
+        ("anthropic_messages", "/v1/messages", anthropic),
+    ] {
+        let key = if path == "/v1/responses" {
+            "input"
+        } else {
+            "messages"
+        };
+        for (content, file) in [
+            (json!(format!("{filler} {filler};base64,")), false),
+            (json!(filler), false),
+            (json!([image]), true),
+        ] {
+            let rec = Recorder::default();
+            let base = waiting(rec.clone(), None).await;
+            let h = paid(dialect, &base);
+            let app = as_key(&h, Some(1e9));
+            let mut body = prompt(path);
+            body[key][0]["content"] = content;
+            leave_when(&app, path, &body, || rec.count() == 1).await;
+            let raw = body.to_string().len();
+            let counted = if file {
+                raw - (filler.len() - 6_000)
+            } else {
+                raw
+            };
+            let what = format!("{path}, a file: {file}");
+            assert_spent(&h, (counted / 4) as f64, &what);
+        }
+    }
+}
+
 /// What came with the commit counts even if the client reads none of it.
 #[tokio::test]
 async fn a_reply_left_unread_is_charged_what_had_come() {

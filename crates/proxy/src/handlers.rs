@@ -125,7 +125,7 @@ async fn dispatch(
             .unwrap_or(false);
     let ctx = RequestCtx {
         endpoint,
-        body_len: priced_body_len(&value, body.len()),
+        body_len: priced_body_len(client, &value, body.len()),
         model,
         private: is_private(&headers, &caller),
         session,

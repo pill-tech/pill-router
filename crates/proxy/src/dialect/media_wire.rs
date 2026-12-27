@@ -1017,6 +1017,7 @@ mod tests {
                 opaque: true,
                 file_ids: openai,
                 inline_bytes: 9,
+                file_excess: 0,
                 template: true,
                 state: false,
                 state_items: false,
