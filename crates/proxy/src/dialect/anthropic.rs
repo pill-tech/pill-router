@@ -505,35 +505,20 @@ pub fn build_request(
         }
         t => t,
     };
-    let (max_tokens, thinking, effort) = match thinking {
-        Thinking::Off => (
-            output_limits(req.max_tokens, None, upstream_model).0,
-            None,
+    let (max_tokens, budget) = thinking_limits(req.max_tokens, &thinking, upstream_model);
+    let (thinking, effort) = match thinking {
+        Thinking::Off => (None, None),
+        Thinking::EffortOnly(e) => (None, Some(e)),
+        Thinking::Budget(_) => (
+            budget.map(|b| json!({"type": "enabled", "budget_tokens": b})),
             None,
         ),
-        Thinking::EffortOnly(e) => (
-            req.max_tokens
-                .unwrap_or_else(|| adaptive_default_max_tokens(Some(e), upstream_model)),
-            None,
-            Some(e),
-        ),
-        Thinking::Budget(b) => {
-            let (m, b) = output_limits(req.max_tokens, Some(b), upstream_model);
-            (
-                m,
-                b.map(|b| json!({"type": "enabled", "budget_tokens": b})),
-                None,
-            )
-        }
         Thinking::Adaptive { effort, display } => {
-            let m = req
-                .max_tokens
-                .unwrap_or_else(|| adaptive_default_max_tokens(effort, upstream_model));
             let mut t = json!({"type": "adaptive"});
             if let Some(d) = display {
                 t["display"] = json!(d);
             }
-            (m, Some(t), effort)
+            (Some(t), effort)
         }
     };
     let mut out = json!({
@@ -843,6 +828,32 @@ fn adaptive_default_max_tokens(effort: Option<&str>, upstream_model: &str) -> u6
 /// none and no thinking is sent.
 pub(crate) fn default_max_tokens(upstream_model: &str) -> u64 {
     output_limits(None, None, upstream_model).0
+}
+
+/// The `max_tokens` [`build_request`] picks for a request with this neutral
+/// `thinking` that sets none, for cost estimates. Never below the one sent,
+/// but above it for a tool turn that has to go without its thinking
+/// ([`anthropic_tool_turn_lacks_thinking`]).
+pub(crate) fn chosen_max_tokens(thinking: Option<&Value>, upstream_model: &str) -> u64 {
+    let thinking = resolve_thinking(thinking, thinking_mode(upstream_model));
+    thinking_limits(None, &thinking, upstream_model).0
+}
+
+/// `(max_tokens, thinking budget)` of a request that sends `thinking`: the
+/// client's cap (`explicit`) as is, else a default with room for the thinking.
+fn thinking_limits(
+    explicit: Option<u64>,
+    thinking: &Thinking,
+    upstream_model: &str,
+) -> (u64, Option<u64>) {
+    let effort = match thinking {
+        Thinking::Off => return output_limits(explicit, None, upstream_model),
+        Thinking::Budget(b) => return output_limits(explicit, Some(*b), upstream_model),
+        Thinking::EffortOnly(e) => Some(*e),
+        Thinking::Adaptive { effort, .. } => *effort,
+    };
+    let default = || adaptive_default_max_tokens(effort, upstream_model);
+    (explicit.unwrap_or_else(default), None)
 }
 
 /// Output room kept above the thinking budget when the client sets no cap.

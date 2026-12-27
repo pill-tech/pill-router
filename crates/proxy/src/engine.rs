@@ -3219,14 +3219,14 @@ pub fn priced_body_len(client: ApiDialect, body: &Value, raw_len: usize) -> usiz
 /// waits to be rejected.
 const MAX_ANSWERS: u64 = 128;
 
-/// How many answers an `upstream` provider is asked for by `body`: the `n` of
-/// a chat client on a chat provider. No other wire is sent it (it is one of
-/// the fields that never cross wires, [`dialect::build_request`]) and none has
-/// a count of its own a client can set, so a translated request gets one
-/// answer. An `n` that is no positive whole number counts as 1: the provider
-/// judges it.
-fn answers_asked(client: ApiDialect, upstream: ApiDialect, body: &Value) -> u64 {
-    if (client, upstream) != (ApiDialect::OpenaiChat, ApiDialect::OpenaiChat) {
+/// How many answers provider `p` is asked for by `body`: the `n` of a chat
+/// client on a chat provider, unless its transforms drop it. No other wire is
+/// sent it (it is one of the fields that never cross wires,
+/// [`dialect::build_request`]) and none has a count of its own a client can
+/// set, so a translated request gets one answer. An `n` that is no positive
+/// whole number counts as 1: the provider judges it.
+fn answers_asked(client: ApiDialect, p: &ApiProviderConfig, body: &Value) -> u64 {
+    if (client, p.dialect) != (ApiDialect::OpenaiChat, ApiDialect::OpenaiChat) || drops(p, "n") {
         return 1;
     }
     let n = body.get("n").and_then(whole_number);
@@ -3243,23 +3243,122 @@ pub(crate) fn whole_number(v: &Value) -> Option<u64> {
     })
 }
 
+/// Whether `p`'s transforms drop the top-level body field `field`.
+fn drops(p: &ApiProviderConfig, field: &str) -> bool {
+    p.transforms.drop_fields.iter().any(|d| d == field)
+}
+
+/// Whether `p` is sent the `client`'s own body, not one the router builds. A
+/// web search always is.
+fn forwards_body(client: ApiDialect, p: &ApiProviderConfig, search: bool) -> bool {
+    p.dialect == client && (search || !p.transforms.inline_remote_images)
+}
+
+/// The output tokens a cost estimate counts for an answer with no limit.
+const DEFAULT_OUTPUT_TOKENS: u64 = 4_096;
+
+/// The most output tokens a cost estimate counts for one answer.
+const MAX_OUTPUT_TOKENS: u64 = 256_000;
+
+/// The top-level fields that hold an output limit on the `wire`, the one the
+/// router writes first. `generationConfig` holds it as `maxOutputTokens`.
+const fn limit_fields(wire: ApiDialect) -> &'static [&'static str] {
+    match wire {
+        ApiDialect::AnthropicMessages => &["max_tokens"],
+        ApiDialect::OpenaiChat => &["max_tokens", "max_completion_tokens"],
+        ApiDialect::OpenaiResponses => &["max_output_tokens"],
+        ApiDialect::GeminiNative => &["generationConfig"],
+    }
+}
+
+/// The output limit in `body`'s top-level `field` ([`limit_fields`]). Only a
+/// positive whole number is one.
+fn limit_in(body: &Value, field: &str) -> Option<u64> {
+    let mut v = body.get(field)?;
+    if field == "generationConfig" {
+        v = v.get("maxOutputTokens")?;
+    }
+    whole_number(v).filter(|n| *n > 0)
+}
+
+/// Every output limit in `body`, with its field. A client's body can hold
+/// those of any wire: which one a provider reads is its own choice, and a
+/// body sent on as it came keeps them all.
+fn limits_in(body: &Value) -> impl Iterator<Item = (&'static str, u64)> + '_ {
+    [
+        "max_tokens",
+        "max_output_tokens",
+        "max_completion_tokens",
+        "generationConfig",
+    ]
+    .into_iter()
+    .filter_map(|k| Some((k, limit_in(body, k)?)))
+}
+
+/// The output tokens one answer may still use when `p` is not sent the
+/// output limit in the `client`'s `body`, for cost estimates: the limit the
+/// router writes itself for an Anthropic provider, else
+/// [`DEFAULT_OUTPUT_TOKENS`]. `None` when `p` is sent the client's limit.
+///
+/// `parsed` is the request a body is built from (`None`: it does not parse),
+/// asked for only when one is; `uncapped`: that body goes without a limit
+/// ([`Engine::builds_uncapped`]).
+fn output_left<'c>(
+    client: ApiDialect,
+    p: &ApiProviderConfig,
+    upstream_model: &str,
+    body: &Value,
+    uncapped: bool,
+    parsed: impl FnOnce() -> Option<&'c CanonicalRequest>,
+) -> Option<u64> {
+    let fields = limit_fields(p.dialect);
+    let sent = if forwards_body(client, p, false) {
+        // Without the dropped fields; one the wire reads may be left.
+        !limits_in(body).any(|(k, _)| drops(p, k))
+            || fields
+                .iter()
+                .any(|k| !drops(p, k) && limit_in(body, k).is_some())
+    } else if uncapped || drops(p, fields[0]) {
+        false
+    } else {
+        match parsed() {
+            Some(c) if c.max_tokens.is_none() && p.dialect == ApiDialect::AnthropicMessages => {
+                return Some(dialect::anthropic::chosen_max_tokens(
+                    c.thinking.as_ref(),
+                    upstream_model,
+                ));
+            }
+            c => c.and_then(|c| c.max_tokens).is_some_and(|n| n > 0),
+        }
+    };
+    (!sent).then_some(DEFAULT_OUTPUT_TOKENS)
+}
+
+/// Whether `pricing` charges for tokens.
+fn charges_tokens(pricing: &Pricing) -> bool {
+    pricing.input_per_mtok > 0.0 || pricing.output_per_mtok > 0.0
+}
+
 /// Rough upper-bound cost of a request (for spend-cap reservations): input at
-/// ~4 bytes per token plus the requested (or a default) output budget of each
-/// of its `answers` ([`answers_asked`]).
-pub fn estimate_cost_usd(pricing: &Pricing, body: &Value, body_len: usize, answers: u64) -> f64 {
-    if pricing.input_per_mtok <= 0.0 && pricing.output_per_mtok <= 0.0 {
+/// ~4 bytes per token plus the output budget of each of its `answers`
+/// ([`answers_asked`]): the largest limit in the client's `body`, or what the
+/// provider is `left` with when it is not sent that one ([`output_left`]) if
+/// that is more.
+pub fn estimate_cost_usd(
+    pricing: &Pricing,
+    body: &Value,
+    body_len: usize,
+    answers: u64,
+    left: Option<u64>,
+) -> f64 {
+    if !charges_tokens(pricing) {
         return 0.0;
     }
-    let max_out = ["max_tokens", "max_output_tokens", "max_completion_tokens"]
-        .iter()
-        .find_map(|k| body.get(*k).and_then(Value::as_u64))
-        .or_else(|| {
-            body.get("generationConfig")
-                .and_then(|g| g.get("maxOutputTokens"))
-                .and_then(Value::as_u64)
-        })
-        .unwrap_or(4096)
-        .min(256_000) as f64;
+    let limit = limits_in(body).map(|(_, n)| n).max();
+    let max_out = limit
+        .max(left)
+        .unwrap_or(DEFAULT_OUTPUT_TOKENS)
+        .min(MAX_OUTPUT_TOKENS) as f64;
     let input = body_len as f64 / BYTES_PER_TOKEN as f64;
     let output = max_out * answers as f64;
     (input * pricing.input_per_mtok + output * pricing.output_per_mtok) / 1_000_000.0
@@ -3960,6 +4059,37 @@ impl<'a> Engine<'a> {
         self.ctx.endpoint.client_dialect()
     }
 
+    /// Whether a body built for `dialect` goes without any output-token cap:
+    /// a Gemini one, on a route with `image_generation`.
+    fn builds_uncapped(&self, dialect: ApiDialect) -> bool {
+        dialect == ApiDialect::GeminiNative
+            && self
+                .state
+                .router
+                .resolve_route(self.cfg, &self.plan.model)
+                .is_some_and(|r| r.route.image_generation)
+    }
+
+    /// Rough upper-bound cost of this request on `p` ([`estimate_cost_usd`]).
+    fn estimate_api_cost(&mut self, p: &ApiProviderConfig, upstream_model: &str) -> f64 {
+        if !charges_tokens(&p.pricing) {
+            return 0.0;
+        }
+        let ctx = self.ctx;
+        let (client, body) = (self.client(), &ctx.body);
+        // A web search goes as sent, whatever the provider's transforms.
+        let left = if self.is_search() {
+            None
+        } else {
+            let uncapped = self.builds_uncapped(p.dialect);
+            output_left(client, p, upstream_model, body, uncapped, || {
+                self.canonical_ref().ok()
+            })
+        };
+        let answers = answers_asked(client, p, body);
+        estimate_cost_usd(&p.pricing, body, ctx.body_len, answers, left)
+    }
+
     /// Whether this request is a web search (`/v1/alpha/search`): its
     /// failures stay with the request (see [`Self::search_failure`]).
     fn is_search(&self) -> bool {
@@ -4499,13 +4629,7 @@ impl<'a> Engine<'a> {
         )
         .await?;
         let mut body = dialect::build_request(dialect, &c, upstream_model)?;
-        if dialect == ApiDialect::GeminiNative
-            && self
-                .state
-                .router
-                .resolve_route(self.cfg, &self.plan.model)
-                .is_some_and(|r| r.route.image_generation)
-        {
+        if self.builds_uncapped(dialect) {
             dialect::gemini::drop_output_cap(&mut body);
         }
         let defaulted = c.max_tokens.is_none() && body.get("max_tokens").is_some_and(Value::is_u64);
@@ -5627,7 +5751,7 @@ impl<'a> Engine<'a> {
         // translated (`api_url` already refused every other dialect).
         let search = self.ctx.endpoint == Endpoint::Search;
         let inline_images = p.transforms.inline_remote_images && !search;
-        let passthrough = p.dialect == self.client() && !inline_images;
+        let passthrough = forwards_body(self.client(), p, search);
         if self.media_blocked(&target.key, passthrough, p.dialect == self.client()) {
             return self.media_skip(&target.key);
         }
@@ -8541,9 +8665,8 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
                         engine.plan_media_skip(&api_key(&id), is_sticky);
                         continue;
                     }
-                    let asked = answers_asked(client, p.dialect, &ctx.body);
-                    let estimate = estimate_cost_usd(&p.pricing, &ctx.body, ctx.body_len, asked);
                     let upstream_model = p.upstream_model(&plan.model);
+                    let estimate = engine.estimate_api_cost(p, upstream_model);
                     if search
                         && let Some(l) = state.router.locks().get(
                             &search_api_lock_key(&id, upstream_model),
@@ -10874,12 +10997,494 @@ mod tests {
             output_per_mtok: 10.0,
             ..Default::default()
         };
-        let e = estimate_cost_usd(&p, &json!({"max_tokens": 1000}), 4000, 1);
+        let e = estimate_cost_usd(&p, &json!({"max_tokens": 1000}), 4000, 1, None);
         assert!((e - (1000.0 * 1.0 + 1000.0 * 10.0) / 1e6).abs() < 1e-12);
         assert_eq!(
-            estimate_cost_usd(&Pricing::default(), &json!({}), 10, 1),
+            estimate_cost_usd(&Pricing::default(), &json!({}), 10, 1, None),
             0.0
         );
+    }
+
+    /// A provider on the `wire` with these transforms.
+    fn on(wire: ApiDialect, transforms: Value) -> ApiProviderConfig {
+        let mut p = provider("openai_chat", transforms);
+        p.dialect = wire;
+        p
+    }
+
+    /// The output tokens held for one answer to a `client`'s `body` on `p`,
+    /// on a route with `image_generation` or not.
+    fn held(
+        client: ApiDialect,
+        p: &ApiProviderConfig,
+        model: &str,
+        body: &Value,
+        images: bool,
+    ) -> u64 {
+        let parsed = dialect::parse_request(client, body).ok();
+        let uncapped = images && p.dialect == ApiDialect::GeminiNative;
+        let left = output_left(client, p, model, body, uncapped, || parsed.as_ref());
+        let price = Pricing {
+            output_per_mtok: 1e6,
+            ..Default::default()
+        };
+        estimate_cost_usd(&price, body, 0, 1, left) as u64
+    }
+
+    /// The body `p` is sent for a `client`'s `body`, the router's own edits
+    /// of a passthrough aside.
+    fn sent_to(client: ApiDialect, p: &ApiProviderConfig, model: &str, body: &Value) -> Value {
+        let mut sent = if forwards_body(client, p, false) {
+            body.clone()
+        } else {
+            let req = dialect::parse_request(client, body).unwrap();
+            dialect::build_request(p.dialect, &req, model).unwrap()
+        };
+        prepare_api_body(&mut sent, p, model, false);
+        sent
+    }
+
+    /// `turn` with these fields added.
+    fn asking(client: ApiDialect, fields: Value) -> Value {
+        let mut body = turn(client, json!("x"));
+        for (k, v) in fields.as_object().unwrap() {
+            body[k] = v.clone();
+        }
+        body
+    }
+
+    /// The largest limit in any field is held, whichever the provider reads:
+    /// a small one, a 0 or no number beside it hides nothing.
+    #[test]
+    fn the_largest_output_limit_is_held() {
+        use ApiDialect::{AnthropicMessages, OpenaiChat, OpenaiResponses};
+        for (client, wire, fields, want) in [
+            (
+                OpenaiResponses,
+                AnthropicMessages,
+                json!({"max_tokens": 0, "max_output_tokens": 100_000}),
+                100_000,
+            ),
+            (
+                OpenaiChat,
+                AnthropicMessages,
+                json!({"max_tokens": 0, "max_completion_tokens": 100_000}),
+                100_000,
+            ),
+            (
+                OpenaiChat,
+                AnthropicMessages,
+                json!({"max_tokens": 1, "max_completion_tokens": 100_000}),
+                100_000,
+            ),
+            (
+                OpenaiChat,
+                OpenaiChat,
+                json!({"max_tokens": 1, "max_completion_tokens": 100_000}),
+                100_000,
+            ),
+            (
+                OpenaiChat,
+                OpenaiChat,
+                json!({"max_tokens": 100_000, "max_completion_tokens": 1}),
+                100_000,
+            ),
+            (
+                OpenaiChat,
+                OpenaiChat,
+                json!({"max_tokens": 9, "generationConfig": {"maxOutputTokens": 70_000}}),
+                70_000,
+            ),
+            (
+                OpenaiResponses,
+                OpenaiResponses,
+                json!({"max_output_tokens": 100_000.0}),
+                100_000,
+            ),
+        ] {
+            let body = asking(client, fields);
+            let p = on(wire, json!({}));
+            assert_eq!(held(client, &p, "m", &body, false), want, "{wire:?} {body}");
+        }
+        // Several answers, each without a limit.
+        let body = asking(OpenaiChat, json!({"max_output_tokens": 0, "n": 3}));
+        let p = on(OpenaiChat, json!({}));
+        assert_eq!(answers_asked(OpenaiChat, &p, &body), 3);
+        assert_eq!(held(OpenaiChat, &p, "m", &body, false), 4_096);
+
+        // In each field alone, on a provider sent the body as it came.
+        for field in [
+            "max_tokens",
+            "max_output_tokens",
+            "max_completion_tokens",
+            "generationConfig",
+        ] {
+            for (n, want) in [
+                (json!(1), 1),
+                (json!(100_000.0), 100_000),
+                (json!(256_000), 256_000),
+                (json!(256_001), 256_000),
+                (json!(u64::MAX), 256_000),
+                (json!(1e300), 256_000),
+                (json!(0), 4_096),
+                (json!(0.0), 4_096),
+                (json!(-5), 4_096),
+                (json!(2.5), 4_096),
+                (json!("9"), 4_096),
+                (json!([9]), 4_096),
+                (Value::Null, 4_096),
+            ] {
+                let v = match field {
+                    "generationConfig" => json!({"maxOutputTokens": n}),
+                    _ => n,
+                };
+                for client in CLIENTS {
+                    let body = asking(client, json!({field: v}));
+                    let p = on(client, json!({}));
+                    assert_eq!(
+                        held(client, &p, "m", &body, false),
+                        want,
+                        "{client:?} {body}"
+                    );
+                }
+            }
+        }
+        for client in CLIENTS {
+            let p = on(client, json!({}));
+            let unset = asking(client, json!({}));
+            assert_eq!(held(client, &p, "m", &unset, false), 4_096, "{client:?}");
+        }
+    }
+
+    /// With no limit of the client's, the `max_tokens` the router writes for
+    /// an Anthropic provider is held, by model and thinking.
+    #[test]
+    fn the_output_limit_the_router_picks_is_held() {
+        use ApiDialect::{AnthropicMessages, OpenaiChat, OpenaiResponses};
+        let mut asks = vec![
+            (OpenaiChat, json!({})),
+            (
+                OpenaiChat,
+                json!({"max_completion_tokens": null, "max_tokens": 10}),
+            ),
+            (OpenaiChat, json!({"max_tokens": 10.0})),
+            (OpenaiResponses, json!({})),
+            (OpenaiResponses, json!({"max_tokens": 10})),
+            (AnthropicMessages, json!({})),
+            (AnthropicMessages, json!({"thinking": {"type": "disabled"}})),
+            (AnthropicMessages, json!({"thinking": {"type": "adaptive"}})),
+        ];
+        for b in [0, 1_024, 10_000, 30_000, 60_000, 200_000, u64::MAX] {
+            let thinking = json!({"type": "enabled", "budget_tokens": b});
+            asks.push((AnthropicMessages, json!({"thinking": thinking})));
+        }
+        for e in [
+            "none", "minimal", "low", "medium", "high", "xhigh", "max", "odd",
+        ] {
+            asks.extend([
+                (OpenaiChat, json!({"reasoning_effort": e})),
+                (OpenaiResponses, json!({"reasoning": {"effort": e}})),
+                (AnthropicMessages, json!({"output_config": {"effort": e}})),
+                (
+                    AnthropicMessages,
+                    json!({"thinking": {"type": "adaptive"}, "output_config": {"effort": e}}),
+                ),
+            ]);
+        }
+        // An Anthropic client's body is rebuilt to inline its images.
+        let p = on(AnthropicMessages, json!({"inline_remote_images": true}));
+        // A thinking budget past the clamp, on a model of no known limit, is
+        // held as the clamp.
+        let sent_max = |client, model: &str, body: &Value| {
+            let sent = sent_to(client, &p, model, body)["max_tokens"].as_u64();
+            sent.map(|n| n.min(MAX_OUTPUT_TOKENS))
+        };
+        let mut picked = std::collections::BTreeSet::new();
+        for model in [
+            "claude-opus-5-5",
+            "claude-sonnet-5",
+            "claude-haiku-5-5",
+            "claude-fable-5",
+            "claude-mythos-preview",
+            "claude-opus-4-7",
+            "claude-opus-4-6",
+            "claude-sonnet-4-5",
+            "claude-opus-4-1",
+            "claude-3-7-sonnet",
+            "claude-3-5-sonnet",
+            "claude-3-opus",
+            "claude-instant-1",
+            "glm-5",
+        ] {
+            for (client, fields) in &asks {
+                let mut body = asking(*client, fields.clone());
+                let sent = sent_max(*client, model, &body);
+                let held_now = held(*client, &p, model, &body, false);
+                assert_eq!(Some(held_now), sent, "{model} {body}");
+                picked.insert(held_now);
+
+                // A tool turn may go without its thinking, so with less.
+                if *client == OpenaiResponses {
+                    continue;
+                }
+                let messages = body["messages"].as_array_mut().unwrap();
+                if *client == OpenaiChat {
+                    messages.extend([
+                        json!({"role": "assistant", "tool_calls": [{"id": "t", "type": "function",
+                            "function": {"name": "f", "arguments": "{}"}}]}),
+                        json!({"role": "tool", "tool_call_id": "t", "content": "y"}),
+                    ]);
+                } else {
+                    messages.extend([
+                        json!({"role": "assistant", "content": [
+                            {"type": "tool_use", "id": "t", "name": "f", "input": {}}]}),
+                        json!({"role": "user", "content": [
+                            {"type": "tool_result", "tool_use_id": "t", "content": "y"}]}),
+                    ]);
+                }
+                let sent = sent_max(*client, model, &body);
+                let held_now = held(*client, &p, model, &body, false);
+                assert!(Some(held_now) >= sent, "{model} {held_now} {sent:?} {body}");
+            }
+        }
+        // From the oldest models' default to the whole of the newest's.
+        assert_eq!(picked.first(), Some(&4_096));
+        assert!(picked.contains(&128_000));
+        assert_eq!(picked.last(), Some(&MAX_OUTPUT_TOKENS));
+
+        // The client's own limit is the one sent and held.
+        let body = asking(
+            OpenaiChat,
+            json!({"max_tokens": 10, "reasoning_effort": "max"}),
+        );
+        let sent = sent_to(OpenaiChat, &p, "claude-opus-5-5", &body);
+        assert_eq!(sent["max_tokens"], 10);
+        assert_eq!(held(OpenaiChat, &p, "claude-opus-5-5", &body, false), 10);
+        // A larger one the parser cannot read is still held.
+        let body = asking(OpenaiChat, json!({"max_tokens": 100_000.0}));
+        assert_eq!(held(OpenaiChat, &p, "glm-5", &body, false), 100_000);
+    }
+
+    /// A limit the provider is not sent holds nothing down: at least the
+    /// default is held, or a larger limit of the client's.
+    #[test]
+    fn an_output_limit_that_is_not_sent_does_not_lower_the_hold() {
+        use ApiDialect::{AnthropicMessages, GeminiNative, OpenaiChat, OpenaiResponses};
+        let drop = |fields: &[&str]| json!({"drop_fields": fields});
+        let rebuild = json!({"inline_remote_images": true});
+        let both = json!({"max_tokens": 10, "max_completion_tokens": 20});
+        for (client, wire, transforms, fields, want) in [
+            // Dropped, on a passthrough and on a built body.
+            (
+                AnthropicMessages,
+                AnthropicMessages,
+                drop(&["max_tokens"]),
+                json!({"max_tokens": 10}),
+                4_096,
+            ),
+            (
+                OpenaiChat,
+                AnthropicMessages,
+                drop(&["max_tokens"]),
+                json!({"max_tokens": 10}),
+                4_096,
+            ),
+            (
+                OpenaiChat,
+                AnthropicMessages,
+                drop(&["max_tokens"]),
+                json!({}),
+                4_096,
+            ),
+            (
+                OpenaiChat,
+                OpenaiChat,
+                drop(&["max_tokens"]),
+                json!({"max_tokens": 10}),
+                4_096,
+            ),
+            (
+                OpenaiChat,
+                OpenaiChat,
+                drop(&["max_tokens", "max_completion_tokens"]),
+                both.clone(),
+                4_096,
+            ),
+            (
+                OpenaiResponses,
+                OpenaiResponses,
+                drop(&["max_output_tokens"]),
+                json!({"max_output_tokens": 10}),
+                4_096,
+            ),
+            // What is left is no field of the wire.
+            (
+                OpenaiResponses,
+                OpenaiResponses,
+                drop(&["max_output_tokens"]),
+                json!({"max_output_tokens": 10, "max_tokens": 10}),
+                4_096,
+            ),
+            (
+                OpenaiChat,
+                OpenaiResponses,
+                drop(&["max_output_tokens"]),
+                json!({"max_tokens": 10}),
+                4_096,
+            ),
+            (
+                OpenaiChat,
+                GeminiNative,
+                drop(&["generationConfig"]),
+                json!({"max_tokens": 10}),
+                4_096,
+            ),
+            // A larger one still counts.
+            (
+                OpenaiChat,
+                OpenaiChat,
+                drop(&["max_tokens"]),
+                json!({"max_tokens": 9_000}),
+                9_000,
+            ),
+            // A built body whose parser read none.
+            (
+                OpenaiChat,
+                OpenaiResponses,
+                json!({}),
+                json!({"max_completion_tokens": null, "max_tokens": 10}),
+                4_096,
+            ),
+            (
+                OpenaiChat,
+                GeminiNative,
+                json!({}),
+                json!({"max_tokens": 10.0}),
+                4_096,
+            ),
+            (
+                OpenaiChat,
+                OpenaiChat,
+                rebuild.clone(),
+                json!({"max_tokens": 10.0}),
+                4_096,
+            ),
+            (
+                OpenaiResponses,
+                OpenaiChat,
+                json!({}),
+                json!({"max_tokens": 10}),
+                4_096,
+            ),
+        ] {
+            let body = asking(client, fields);
+            let p = on(wire, transforms);
+            let sent = sent_to(client, &p, "glm-5", &body);
+            let read = limit_fields(wire).iter().find_map(|k| limit_in(&sent, k));
+            assert_eq!(read, None, "{wire:?} {body}: {sent}");
+            assert_eq!(
+                held(client, &p, "glm-5", &body, false),
+                want,
+                "{wire:?} {body}"
+            );
+        }
+        // Still sent: another field is dropped, or one the wire reads is left.
+        for (client, wire, transforms, fields, want) in [
+            (
+                OpenaiChat,
+                OpenaiChat,
+                drop(&["user"]),
+                json!({"max_tokens": 10}),
+                10,
+            ),
+            (
+                OpenaiChat,
+                OpenaiChat,
+                drop(&["max_completion_tokens"]),
+                both.clone(),
+                20,
+            ),
+            (
+                OpenaiChat,
+                AnthropicMessages,
+                drop(&["max_completion_tokens"]),
+                both,
+                20,
+            ),
+            (
+                OpenaiChat,
+                OpenaiChat,
+                json!({}),
+                json!({"max_completion_tokens": null, "max_tokens": 10}),
+                10,
+            ),
+            (
+                OpenaiChat,
+                OpenaiChat,
+                rebuild,
+                json!({"max_tokens": 10}),
+                10,
+            ),
+            (
+                OpenaiResponses,
+                GeminiNative,
+                json!({}),
+                json!({"max_output_tokens": 10}),
+                10,
+            ),
+        ] {
+            let body = asking(client, fields);
+            let p = on(wire, transforms);
+            let sent = sent_to(client, &p, "glm-5", &body);
+            assert!(
+                limit_fields(wire)
+                    .iter()
+                    .any(|k| limit_in(&sent, k).is_some()),
+                "{sent}"
+            );
+            assert_eq!(
+                held(client, &p, "glm-5", &body, false),
+                want,
+                "{wire:?} {body}"
+            );
+        }
+        // A Gemini route with `image_generation`; no other wire's.
+        let body = asking(OpenaiChat, json!({"max_tokens": 10}));
+        for (wire, want) in [(GeminiNative, 4_096), (OpenaiResponses, 10)] {
+            let p = on(wire, json!({}));
+            assert_eq!(held(OpenaiChat, &p, "m", &body, true), want, "{wire:?}");
+        }
+        // A request that does not parse is never built.
+        let bad = json!({"model": "m", "max_tokens": 10});
+        assert!(dialect::parse_request(OpenaiChat, &bad).is_err());
+        let p = on(GeminiNative, json!({}));
+        assert_eq!(held(OpenaiChat, &p, "m", &bad, false), 4_096);
+    }
+
+    /// A provider whose transforms drop `n` gives one answer.
+    #[test]
+    fn a_dropped_answer_count_is_one_answer() {
+        use ApiDialect::OpenaiChat;
+        let body = asking(OpenaiChat, json!({"n": 5, "user": "u"}));
+        for inline in [false, true] {
+            for (drop, want) in [(json!(["n"]), 1), (json!(["user"]), 5), (json!([]), 5)] {
+                let p = on(
+                    OpenaiChat,
+                    json!({"drop_fields": drop, "inline_remote_images": inline}),
+                );
+                assert_eq!(
+                    answers_asked(OpenaiChat, &p, &body),
+                    want,
+                    "{drop} {inline}"
+                );
+                let sent = sent_to(OpenaiChat, &p, "m", &body);
+                assert_eq!(
+                    sent.get("n").map_or(1, |n| n.as_u64().unwrap()),
+                    want,
+                    "{sent}"
+                );
+            }
+        }
     }
 
     /// Each answer asked for may use the whole output budget; the input is
@@ -10894,8 +11499,8 @@ mod tests {
         };
         // The answers `body` is priced for from `client` on `upstream`.
         let priced_for = |client, upstream, body: &Value| {
-            let n = answers_asked(client, upstream, body);
-            let e = estimate_cost_usd(&p, body, 4000, n);
+            let n = answers_asked(client, &on(upstream, json!({})), body);
+            let e = estimate_cost_usd(&p, body, 4000, n, None);
             let output = e * 1e6 - 1000.0;
             assert!(
                 (output - n as f64 * 10_000.0).abs() < 1e-6,
@@ -11215,7 +11820,6 @@ mod tests {
             ("text/csv; charset=utf-8", 30_000),
             ("application/json", 30_000),
             ("application/xml", 30_000),
-            ("application/octet-stream", 30_000),
             (
                 "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
                 30_000,
@@ -11249,6 +11853,172 @@ mod tests {
         }
         let body = json!({"contents": [{"parts": [{"inlineData": {"data": data}}]}]});
         assert_eq!(file_size(ApiDialect::GeminiNative, &body, &data), 30_000);
+    }
+
+    /// Types that say nothing of the bytes.
+    const GENERIC: [&str; 5] = [
+        "",
+        "application/octet-stream",
+        "Application/Octet-Stream; x=y",
+        "binary/octet-stream",
+        "application/binary",
+    ];
+
+    /// A generic type is none declared: the field decides, as with no type.
+    #[test]
+    fn an_inline_file_of_a_generic_type_is_priced_by_its_field() {
+        let data = encoded();
+        for mime in GENERIC {
+            for f in file_parts(Some(mime), &data) {
+                let size = file_size(f.client, &turn(f.client, json!([f.part])), &data);
+                let shape = f.part.to_string().replace(&data, "DATA");
+                let want = if f.any { 30_000 } else { 6_000 };
+                assert_eq!(size, want, "{:?} {shape}", f.client);
+            }
+        }
+    }
+
+    /// And the file's name decides before the field does.
+    #[test]
+    fn an_inline_file_of_a_generic_type_is_priced_by_its_name() {
+        let data = encoded();
+        for mime in GENERIC {
+            for (name, want) in [
+                (Some("a.pdf"), 6_000),
+                (Some("a.PNG"), 6_000),
+                (Some("a.avif"), 6_000),
+                (Some("a.txt"), 30_000),
+                (Some("a.svg"), 30_000),
+                (Some("octet-stream"), 30_000),
+                (None, 30_000),
+            ] {
+                for (client, body) in named_file(&format!("data:{mime};base64,{data}"), name) {
+                    let size = file_size(client, &body, &data);
+                    assert_eq!(size, want, "{client:?} {mime} {name:?}");
+                }
+            }
+        }
+    }
+
+    /// Bodies with `file` in each part that takes a file name.
+    fn named_file(file: &str, name: Option<&str>) -> [(ApiDialect, Value); 2] {
+        use ApiDialect::{OpenaiChat, OpenaiResponses};
+        let chat = json!({"type": "file", "file": {"file_data": file, "filename": name}});
+        let item = json!({"type": "input_file", "file_data": file, "filename": name});
+        [
+            (OpenaiChat, turn(OpenaiChat, json!([chat]))),
+            (OpenaiResponses, turn(OpenaiResponses, json!([item]))),
+        ]
+    }
+
+    /// Image types routing does not know by name are priced as images.
+    #[test]
+    fn an_untyped_image_of_a_rarer_kind_is_priced_as_one() {
+        let data = encoded();
+        for name in ["a.avif", "a.bmp", "a.tif", "a.tiff", "b.c.AVIF", " a.bmp "] {
+            for (client, body) in named_file(&data, Some(name)) {
+                assert_eq!(file_size(client, &body, &data), 6_000, "{client:?} {name}");
+            }
+            // Never against a declared type.
+            let text = format!("data:text/plain;base64,{data}");
+            for (client, body) in named_file(&text, Some(name)) {
+                assert_eq!(file_size(client, &body, &data), 30_000, "{client:?} {name}");
+            }
+        }
+        for name in ["avif", "a.avif.txt", "a.bmpx"] {
+            for (client, body) in named_file(&data, Some(name)) {
+                assert_eq!(file_size(client, &body, &data), 30_000, "{client:?} {name}");
+            }
+        }
+    }
+
+    /// An Anthropic `document` or `image` declares a type twice when its
+    /// data is a `data:` URL.
+    fn twice_typed(kind: &str, media_type: &str, url_type: &str, data: &str) -> Value {
+        let url = format!("data:{url_type};base64,{data}");
+        let source = json!({"type": "base64", "media_type": media_type, "data": url});
+        turn(
+            ApiDialect::AnthropicMessages,
+            json!([{"type": kind, "source": source}]),
+        )
+    }
+
+    /// Two types that disagree: only a file both call an image, a PDF, audio
+    /// or video is priced as one.
+    #[test]
+    fn an_inline_file_is_priced_by_all_its_declared_types() {
+        let data = encoded();
+        for (a, b, want) in [
+            ("text/plain", "application/pdf", 30_000),
+            ("image/svg+xml", "image/png", 30_000),
+            ("application/json", "video/mp4", 30_000),
+            ("application/pdf", "image/png", 6_000),
+            ("application/pdf", "application/pdf", 6_000),
+            // A generic one says nothing against the other.
+            ("application/octet-stream", "application/pdf", 6_000),
+            ("application/octet-stream", "text/plain", 30_000),
+        ] {
+            for (media_type, url_type) in [(a, b), (b, a)] {
+                for kind in ["document", "image"] {
+                    let body = twice_typed(kind, media_type, url_type, &data);
+                    let size = file_size(ApiDialect::AnthropicMessages, &body, &data);
+                    assert_eq!(size, want, "{kind} {media_type} {url_type}");
+                }
+            }
+        }
+    }
+
+    /// What a file is priced as changes nothing of how it is routed: a type
+    /// is read there as ever, generic ones and the first of two included.
+    #[test]
+    fn pricing_a_file_does_not_change_its_routing() {
+        use pill_router_core::Modality::{File, Image, Pdf};
+        let data = encoded();
+        let url = |mime: &str| format!("data:{mime};base64,{data}");
+        let mut cases = Vec::new();
+        for (file, name, kind) in [
+            (data.clone(), "a.avif", File),
+            (data.clone(), "a.bmp", File),
+            (data.clone(), "a.tif", File),
+            (data.clone(), "a.tiff", File),
+            (data.clone(), "a.pdf", Pdf),
+            (url(""), "a.pdf", Pdf),
+            (url("application/octet-stream"), "a.pdf", File),
+            (url("binary/octet-stream"), "a.pdf", File),
+            (url("application/binary"), "a.txt", File),
+            (url("application/pdf"), "a.txt", Pdf),
+        ] {
+            for (client, body) in named_file(&file, Some(name)) {
+                cases.push((client, body, kind));
+            }
+        }
+        for (block, media_type, url_type, kind) in [
+            ("document", "text/plain", "application/pdf", File),
+            ("document", "application/pdf", "text/plain", Pdf),
+            (
+                "document",
+                "application/octet-stream",
+                "application/pdf",
+                File,
+            ),
+            ("image", "text/plain", "image/png", Image),
+            ("image", "image/png", "text/plain", Image),
+        ] {
+            let body = twice_typed(block, media_type, url_type, &data);
+            cases.push((ApiDialect::AnthropicMessages, body, kind));
+        }
+        for (client, body, kind) in cases {
+            let s = dialect::scan_media(client, &body);
+            let what = body.to_string().replace(&data, "DATA");
+            assert_eq!(
+                s.kinds,
+                pill_router_core::ModalitySet::of(&[kind]),
+                "{what}"
+            );
+            assert_eq!(s.nested, pill_router_core::ModalitySet::EMPTY, "{what}");
+            assert_eq!(s.inline_bytes, 30_000, "{what}");
+            assert!(!s.opaque && !s.wire_items, "{what}");
+        }
     }
 
     /// A file's name says its type when nothing declares it, never against a

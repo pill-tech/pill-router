@@ -1043,26 +1043,45 @@ impl<'a> Payload<'a> {
     }
 
     /// Whether the file is an image, a PDF, audio or video, which cost about
-    /// the same whatever their length: by its declared type (`url_type`, its
-    /// `data:` URL's own, first), else its name's extension, else what its
-    /// field is for. Not the routing kind, which reads an image in a file
-    /// container as a `file` ([`never_image`]). An SVG image is text.
+    /// the same whatever their length: by its declared types (`url_type` is
+    /// its `data:` URL's own), which must all be one of these, else its
+    /// name's extension, else what its field is for. A type that says
+    /// nothing of the bytes ([`media_wire::generic_type`]) is none declared.
+    /// Not the routing kind, which reads an image in a file container as a
+    /// `file` ([`never_image`]).
     fn is_media(&self, url_type: Option<&str>) -> bool {
-        use pill_router_core::Modality;
-        let declared = [url_type, self.mime]
+        let mut declared = [url_type, self.mime]
             .into_iter()
             .flatten()
-            .map(crate::canonical::normalize_media_type)
-            .find(|m| !m.is_empty());
-        let kind = match declared {
-            Some(m) if m.starts_with("image/svg") => Modality::File,
-            Some(m) => Modality::from_mime(&m),
-            None => self
-                .name
-                .and_then(|n| Modality::from_filename(n.trim()))
-                .unwrap_or(self.holds),
-        };
-        kind != Modality::File
+            .filter(|m| !media_wire::generic_type(m))
+            .peekable();
+        if declared.peek().is_some() {
+            return declared.all(is_media_type);
+        }
+        let named = self.name.and_then(|n| priced_name_kind(n.trim()));
+        named.unwrap_or(self.holds) != pill_router_core::Modality::File
+    }
+}
+
+/// Whether a media type is an image, a PDF, audio or video. An SVG image is
+/// text.
+fn is_media_type(media_type: &str) -> bool {
+    use pill_router_core::Modality;
+    let m = crate::canonical::normalize_media_type(media_type);
+    !m.starts_with("image/svg") && Modality::from_mime(&m) != Modality::File
+}
+
+/// The kind a file name's extension implies, for pricing alone: the image
+/// types routing does not know by name ([`Modality::from_filename`]) are
+/// images too.
+///
+/// [`Modality::from_filename`]: pill_router_core::Modality::from_filename
+fn priced_name_kind(name: &str) -> Option<pill_router_core::Modality> {
+    use pill_router_core::Modality;
+    let ext = name.rsplit_once('.')?.1.to_ascii_lowercase();
+    match ext.as_str() {
+        "avif" | "bmp" | "tif" | "tiff" => Some(Modality::Image),
+        _ => Modality::from_filename(name),
     }
 }
 

@@ -25,13 +25,24 @@ fn paid(dialect: &str, base: &str) -> Harness {
 }
 
 /// One provider at `[input, output]` USD per million tokens and per image.
-fn priced(dialect: &str, base: &str, [input, output, image]: [f64; 3]) -> Harness {
+fn priced(dialect: &str, base: &str, prices: [f64; 3]) -> Harness {
+    priced_with(dialect, base, prices, "{}")
+}
+
+/// [`priced`], with these `transforms`.
+fn priced_with(
+    dialect: &str,
+    base: &str,
+    [input, output, image]: [f64; 3],
+    transforms: &str,
+) -> Harness {
     Harness::new(&format!(
         r#"
         [[api_providers]]
         id = "paid"
         dialect = "{dialect}"
         base_url = "{base}"
+        transforms = {transforms}
         [api_providers.pricing]
         input_per_mtok = {input:?}
         output_per_mtok = {output:?}
@@ -379,6 +390,81 @@ async fn several_answers_sent_at_once_stay_within_the_key_cap() {
         let sent = rec.last_body();
         let count = sent.get("n").cloned();
         assert_eq!(count, (answers == 3).then(|| json!(3)), "{dialect}: {sent}");
+    }
+}
+
+/// A small `max_tokens` beside the limit the provider is asked for.
+#[tokio::test]
+async fn a_second_output_limit_does_not_pass_the_key_cap() {
+    for (path, field) in [
+        (CHAT, "max_completion_tokens"),
+        ("/v1/responses", "max_output_tokens"),
+    ] {
+        let rec = Recorder::default();
+        let base = upstream(rec.clone(), anthropic_half(), true).await;
+        let h = paid("anthropic_messages", &base);
+        let mut body = prompt(path);
+        body[field] = json!(1000);
+        assert_eq!(body["max_tokens"], 8);
+        let one = input_of(&body) + 2_000.0;
+        let served = served_at_once(&h, &rec, path, &body, one).await;
+        assert_eq!(served, 3, "{path}");
+        assert_eq!(rec.last_body()["max_tokens"], 1000, "{path}");
+    }
+}
+
+/// With no limit of the client's, what is held is the one the router sends
+/// an Anthropic provider, translated or rebuilt.
+#[tokio::test]
+async fn requests_with_no_output_limit_stay_within_the_key_cap() {
+    for (path, transforms) in [
+        (CHAT, "{}"),
+        ("/v1/responses", "{}"),
+        ("/v1/messages", "{ inline_remote_images = true }"),
+    ] {
+        let rec = Recorder::default();
+        let base = upstream(rec.clone(), anthropic_half(), true).await;
+        let h = priced_with("anthropic_messages", &base, [1e6, 2e6, 1.0], transforms);
+        let mut body = prompt(path);
+        body.as_object_mut().unwrap().remove("max_tokens");
+        let one = input_of(&body) + 2.0 * 8_192.0;
+        let served = served_at_once(&h, &rec, path, &body, one).await;
+        assert_eq!(served, 3, "{path}");
+        assert_eq!(rec.last_body()["max_tokens"], 8_192, "{path}");
+    }
+}
+
+/// A client's limit or count that the provider is not sent is not what is
+/// held.
+#[tokio::test]
+async fn fields_the_provider_is_not_sent_do_not_change_the_hold() {
+    let gemini =
+        json!({"candidates": [{"content": {"role": "model", "parts": [{"text": "half"}]}}]});
+    for (dialect, transforms, frames, output) in [
+        ("openai_chat", "{ drop_fields = [\"n\"] }", chat_half(), 8.0),
+        (
+            "openai_chat",
+            "{ drop_fields = [\"n\", \"max_tokens\"] }",
+            chat_half(),
+            4_096.0,
+        ),
+        // The test route makes images: no limit is sent to Gemini.
+        ("gemini_native", "{}", gemini, 4_096.0),
+    ] {
+        let rec = Recorder::default();
+        let base = upstream(rec.clone(), data(&[frames]), true).await;
+        let h = priced_with(dialect, &base, [1e6, 2e6, 1.0], transforms);
+        let mut body = prompt(CHAT);
+        body["n"] = json!(3);
+        let one = input_of(&body) + 2.0 * output;
+        let served = served_at_once(&h, &rec, CHAT, &body, one).await;
+        assert_eq!(served, 3, "{dialect} {transforms}");
+        let sent = rec.last_body();
+        assert!(sent.get("n").is_none(), "{sent}");
+        let limit = sent
+            .get("max_tokens")
+            .or(sent.pointer("/generationConfig/maxOutputTokens"));
+        assert_eq!(limit.is_some(), output == 8.0, "{sent}");
     }
 }
 
