@@ -2000,14 +2000,13 @@ async fn a_late_request_is_answered() -> bool {
 ///
 /// A stalled machine only ever makes an exit look longer, so one in time is
 /// enough: an exit that waits for the database takes its 5 s in every swap.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_locked_database_never_holds_up_the_exit() {
+async fn a_locked_database_never_holds_up(end: SwapEnd) {
     // 1 s for the cut answers, 1 s for their error rows, 1 s for what they
     // cost, and some room.
     const LIMIT: Duration = Duration::from_secs(4);
     let mut slow = Vec::new();
     while slow.len() < TRIES {
-        let (took, log) = an_exit_with_the_database_locked().await;
+        let (took, log) = an_exit_with_the_database_locked(end).await;
         if took < LIMIT {
             return;
         }
@@ -2017,30 +2016,55 @@ async fn a_locked_database_never_holds_up_the_exit() {
     panic!("no exit within {LIMIT:?}: {slow:?}");
 }
 
-/// How long the old process took from its drain's deadline to its end, and
+/// Why the old process of a swap exits with requests still running.
+#[derive(Clone, Copy, PartialEq)]
+enum SwapEnd {
+    /// Its drain is over.
+    Drained,
+    /// The new process died.
+    NewDied,
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_locked_database_never_holds_up_the_exit() {
+    a_locked_database_never_holds_up(SwapEnd::Drained).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_locked_database_never_holds_up_the_exit_after_the_new_process_died() {
+    a_locked_database_never_holds_up(SwapEnd::NewDied).await;
+}
+
+/// How long the old process took from the end of its drain to its own, and
 /// the log.
-async fn an_exit_with_the_database_locked() -> (Duration, String) {
-    let mut site = Site::drains(3, 30).await;
+async fn an_exit_with_the_database_locked(end: SwapEnd) -> (Duration, String) {
+    let drain = if end == SwapEnd::Drained { 3 } else { 60 };
+    let mut site = Site::paid(drain, 30).await;
     let (old, addr) = site.start().await;
-    // A stream and a request still waiting: each leaves a usage row.
-    site.hang_two(addr).await;
+    let _hung = site.hang_two_paid(addr).await;
     let out = site.upgrade(&[]).await;
     assert!(out.status.success(), "{}\n{}", text(&out), site.log_text());
     let new = site.pid().unwrap();
-    let db = rusqlite::Connection::open(site.data.join("private").join("pill-router.db")).unwrap();
-    db.busy_timeout(Duration::from_secs(20)).unwrap();
+    let db = site.other_writer();
     db.execute_batch("BEGIN IMMEDIATE").unwrap();
-    site.wait_logged("drain timeout reached").await;
+    match end {
+        SwapEnd::Drained => site.wait_logged("drain timeout reached").await,
+        SwapEnd::NewDied => kill(new, "-KILL"),
+    }
     let began = Instant::now();
     assert!(
-        site.wait_gone(old, Duration::from_secs(20)).await,
+        site.wait_gone(old, Duration::from_secs(40)).await,
         "old process still running\n{}",
         site.log_text()
     );
     let took = began.elapsed();
     db.execute_batch("ROLLBACK").unwrap();
     let status = site.first.as_mut().unwrap().wait().unwrap();
-    assert!(status.success(), "old exited {status}");
+    assert_eq!(
+        status.success(),
+        end == SwapEnd::Drained,
+        "old exited {status}"
+    );
     let log = site.plain_log();
     assert!(log.contains("record the requests the exit cuts"), "{log}");
     assert!(
@@ -2048,8 +2072,9 @@ async fn an_exit_with_the_database_locked() -> (Duration, String) {
         "{log}"
     );
     assert_eq!(site.named().len(), 2, "{log}");
-    let addr = site.wait_serving(|p| p == new).await;
-    assert!(site.cut_rows(addr).await.is_empty());
+    let count = |sql: &str| -> f64 { db.query_row(sql, [], |r| r.get(0)).unwrap() };
+    let cut = "SELECT CAST(COUNT(*) AS REAL) FROM error_events WHERE kind = 'shutdown_cut'";
+    assert_eq!(count(cut), 0.0, "{log}");
     (took, log)
 }
 
@@ -2136,6 +2161,16 @@ target = {{ kind = "api_provider_pool", providers = ["paid"] }}
         (hung, turn)
     }
 
+    /// A stream and a request still waiting for its answer, both on the
+    /// priced provider: each leaves a usage row and what it cost.
+    async fn hang_two_paid(&self, addr: SocketAddr) -> [Answer; 2] {
+        let key = self.api_key(addr).await;
+        let hung = [("gpt-hang-paid", true), ("gpt-gate-paid", false)]
+            .map(|(model, stream)| ask(addr, &key, model, stream, model.into()));
+        self.wait_held(2).await;
+        hung
+    }
+
     /// Another process's connection to the router's database.
     fn other_writer(&self) -> rusqlite::Connection {
         let db = rusqlite::Connection::open(self.data.join("private").join("pill-router.db"));
@@ -2143,6 +2178,11 @@ target = {{ kind = "api_provider_pool", providers = ["paid"] }}
         db.busy_timeout(Duration::from_secs(20)).unwrap();
         db
     }
+}
+
+/// The body of a request for `model`.
+fn asked(model: &str, stream: bool) -> Value {
+    json!({"model": model, "stream": stream, "messages": [{"role": "user", "content": "hi"}]})
 }
 
 /// One request with an API key and a session of its own.
@@ -2154,8 +2194,7 @@ fn ask(addr: SocketAddr, key: &str, model: &'static str, stream: bool, session: 
             .timeout(Duration::from_secs(120))
             .bearer_auth(key)
             .header("x-session-id", session)
-            .json(&json!({"model": model, "stream": stream,
-                          "messages": [{"role": "user", "content": "hi"}]}))
+            .json(&asked(model, stream))
             .send()
             .await
             .ok()?;
