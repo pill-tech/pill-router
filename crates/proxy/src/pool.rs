@@ -693,12 +693,15 @@ impl ApiProviderPool {
     }
 
     /// Hold the admitted request's estimate against its API key's monthly cap
-    /// too, by the same rule (see `over_cap`).
+    /// too, by the same rule (see `over_cap`). In place of any hold the
+    /// admission already has on a key.
     pub fn reserve_caller(
         &self,
         admission: &mut Admission,
         key_id: &str,
     ) -> Result<(), CallerRefusal> {
+        // Before the holds are locked: an earlier hold locks them as it goes.
+        admission.caller = None;
         let estimate = admission.reserved_usd;
         if estimate <= 0.0 {
             return Ok(());
@@ -1403,6 +1406,47 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
+    }
+
+    fn key(pool: &ApiProviderPool, monthly_cap_usd: Option<f64>) -> String {
+        let req = pill_router_core::storage::NewApiKey {
+            name: "k".into(),
+            monthly_cap_usd,
+            ..Default::default()
+        };
+        pool.db.create_api_key(&req).unwrap().0.id
+    }
+
+    /// Runs `f` on its own thread, for what a lock might never let finish.
+    fn in_time(what: &str, f: impl FnOnce() + Send + 'static) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            f();
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap_or_else(|e| panic!("{what}: {e}"));
+    }
+
+    #[test]
+    fn an_admission_holds_its_key_once_however_often_it_reserves() {
+        let (pool, _, p) = pool();
+        let (first, second) = (key(&pool, Some(10.0)), key(&pool, Some(10.0)));
+        let holds = pool.callers.clone();
+        in_time("a second reservation", move || {
+            let held = |id: &str| pool.callers.lock().get(id).copied();
+            let mut admission = pool.admit(&p, "m", 4.0).unwrap();
+            for _ in 0..3 {
+                pool.reserve_caller(&mut admission, &first).unwrap();
+                assert_eq!(held(&first), Some((1, 4.0)));
+            }
+            // For another key, the hold moves.
+            pool.reserve_caller(&mut admission, &second).unwrap();
+            assert_eq!((held(&first), held(&second)), (None, Some((1, 4.0))));
+            drop(admission);
+            assert_eq!(held(&second), None);
+        });
+        assert!(holds.lock().is_empty());
     }
 
     #[test]
