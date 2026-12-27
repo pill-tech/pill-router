@@ -39,6 +39,7 @@ fn priced(dialect: &str, base: &str, [input, output, image]: [f64; 3]) -> Harnes
         [[models]]
         model = "{MODEL}"
         image_generation = true
+        input_modalities = ["text", "image", "file"]
         [[models.tiers]]
         target = {{ kind = "api_provider_pool", providers = ["paid"] }}
         "#
@@ -274,6 +275,111 @@ async fn many_requests_at_once_stay_within_the_key_cap() {
         .filter(|r| r.as_ref().unwrap().status() == 200)
         .count();
     assert_eq!((served, rec.count()), (3, 3));
+}
+
+/// How many of 20 requests sent at once with `body` are served, and reach
+/// the provider, under a cap with room for three and a half of `one` each.
+async fn served_at_once(h: &Harness, rec: &Recorder, path: &str, body: &Value, one: f64) -> usize {
+    let before = rec.count();
+    let app = as_key(h, Some(one * 3.5));
+    let replies = futures::future::join_all((0..20).map(|_| {
+        let (app, body, path) = (app.clone(), body.clone(), path.to_string());
+        tokio::spawn(async move { call(&app, &path, &body).await })
+    }))
+    .await;
+    let served = replies
+        .iter()
+        .filter(|r| r.as_ref().unwrap().status() == 200)
+        .count();
+    assert_eq!(rec.count() - before, served, "{path}");
+    served
+}
+
+/// A text file of 90,000 bytes in a part of `path`'s client, and the size of
+/// a request with it when the file counts as decoded.
+fn text_file_request(path: &str) -> (Value, usize) {
+    let data = "QUJD".repeat(30_000);
+    let url = format!("data:text/plain;base64,{data}");
+    let (input, part) = match path {
+        "/v1/responses" => ("input", json!({"type": "input_file", "file_data": url})),
+        CHAT => (
+            "messages",
+            json!({"type": "file", "file": {"file_data": url}}),
+        ),
+        _ => (
+            "messages",
+            json!({"type": "document",
+                "source": {"type": "base64", "media_type": "text/plain", "data": data}}),
+        ),
+    };
+    let mut body = prompt(path);
+    body[input][0]["content"] = json!([part]);
+    let size = body.to_string().len() - data.len() + 90_000;
+    (body, size)
+}
+
+const FILE_CLIENTS: [(&str, &str); 3] = [
+    ("openai_chat", CHAT),
+    ("openai_responses", "/v1/responses"),
+    ("anthropic_messages", "/v1/messages"),
+];
+
+#[tokio::test]
+async fn text_files_sent_at_once_stay_within_the_key_cap() {
+    for (dialect, path) in FILE_CLIENTS {
+        let rec = Recorder::default();
+        let frames = match path {
+            "/v1/responses" => responses_half(),
+            CHAT => data(&[chat_half()]),
+            _ => anthropic_half(),
+        };
+        let base = upstream(rec.clone(), frames, true).await;
+        let h = paid(dialect, &base);
+        let (body, size) = text_file_request(path);
+        // Its input and 8 output tokens.
+        let one = (size / 4) as f64 + 16.0;
+        let served = served_at_once(&h, &rec, path, &body, one).await;
+        assert_eq!(served, 3, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn a_text_file_the_client_leaves_waiting_is_charged_as_decoded() {
+    for (dialect, path) in FILE_CLIENTS {
+        let rec = Recorder::default();
+        let base = waiting(rec.clone(), None).await;
+        let h = paid(dialect, &base);
+        let app = as_key(&h, Some(1e9));
+        let (body, size) = text_file_request(path);
+        leave_when(&app, path, &body, || rec.count() == 1).await;
+        assert_spent(&h, (size / 4) as f64, path);
+        assert_nothing_held(&h, path);
+    }
+}
+
+/// Every answer asked for is held, on a provider that is sent the count.
+#[tokio::test]
+async fn several_answers_sent_at_once_stay_within_the_key_cap() {
+    let mut body = prompt(CHAT);
+    body["n"] = json!(3);
+    body["max_tokens"] = json!(1000);
+    for (dialect, frames, answers) in [
+        ("openai_chat", data(&[chat_half()]), 3),
+        // Translated: `n` stays behind.
+        ("anthropic_messages", anthropic_half(), 1),
+        ("openai_responses", responses_half(), 1),
+    ] {
+        let rec = Recorder::default();
+        let base = upstream(rec.clone(), frames, true).await;
+        let h = paid(dialect, &base);
+        // Room for three and a half requests with that many answers.
+        let one = input_of(&body) + 2_000.0 * f64::from(answers);
+        let served = served_at_once(&h, &rec, CHAT, &body, one).await;
+        assert_eq!(served, 3, "{dialect}");
+        let sent = rec.last_body();
+        let count = sent.get("n").cloned();
+        assert_eq!(count, (answers == 3).then(|| json!(3)), "{dialect}: {sent}");
+    }
 }
 
 #[tokio::test]

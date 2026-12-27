@@ -3207,16 +3207,46 @@ const BYTES_PER_TOKEN: u64 = 4;
 
 /// Size of a `client` body of `raw_len` bytes for cost estimates: an inline
 /// base64 file, in a field that holds one, counts as about one image
-/// ([`dialect::PRICED_FILE_BYTES`]), not by its length. All else counts in
-/// full, whatever it looks like.
+/// ([`dialect::PRICED_FILE_BYTES`]) when it is an image, PDF, audio or video,
+/// else as its decoded size. All else counts in full, whatever it looks like.
 pub fn priced_body_len(client: ApiDialect, body: &Value, raw_len: usize) -> usize {
     let excess = dialect::scan_media(client, body).file_excess;
     raw_len.saturating_sub(usize::try_from(excess).unwrap_or(usize::MAX))
 }
 
+/// The most answers to one request a cost estimate counts (the most OpenAI
+/// takes): an absurd count must not fill a provider's shared cap while it
+/// waits to be rejected.
+const MAX_ANSWERS: u64 = 128;
+
+/// How many answers an `upstream` provider is asked for by `body`: the `n` of
+/// a chat client on a chat provider. No other wire is sent it (it is one of
+/// the fields that never cross wires, [`dialect::build_request`]) and none has
+/// a count of its own a client can set, so a translated request gets one
+/// answer. An `n` that is no positive whole number counts as 1: the provider
+/// judges it.
+fn answers_asked(client: ApiDialect, upstream: ApiDialect, body: &Value) -> u64 {
+    if (client, upstream) != (ApiDialect::OpenaiChat, ApiDialect::OpenaiChat) {
+        return 1;
+    }
+    let n = body.get("n").and_then(whole_number);
+    n.unwrap_or(1).clamp(1, MAX_ANSWERS)
+}
+
+/// `v` as a whole number, not negative. JSON has one number type: `2.0` is
+/// one too.
+pub(crate) fn whole_number(v: &Value) -> Option<u64> {
+    v.as_u64().or_else(|| {
+        v.as_f64()
+            .filter(|f| *f >= 0.0 && f.fract() == 0.0)
+            .map(|f| f as u64)
+    })
+}
+
 /// Rough upper-bound cost of a request (for spend-cap reservations): input at
-/// ~4 bytes per token plus the requested (or a default) output budget.
-pub fn estimate_cost_usd(pricing: &Pricing, body: &Value, body_len: usize) -> f64 {
+/// ~4 bytes per token plus the requested (or a default) output budget of each
+/// of its `answers` ([`answers_asked`]).
+pub fn estimate_cost_usd(pricing: &Pricing, body: &Value, body_len: usize, answers: u64) -> f64 {
     if pricing.input_per_mtok <= 0.0 && pricing.output_per_mtok <= 0.0 {
         return 0.0;
     }
@@ -3231,7 +3261,8 @@ pub fn estimate_cost_usd(pricing: &Pricing, body: &Value, body_len: usize) -> f6
         .unwrap_or(4096)
         .min(256_000) as f64;
     let input = body_len as f64 / BYTES_PER_TOKEN as f64;
-    (input * pricing.input_per_mtok + max_out * pricing.output_per_mtok) / 1_000_000.0
+    let output = max_out * answers as f64;
+    (input * pricing.input_per_mtok + output * pricing.output_per_mtok) / 1_000_000.0
 }
 
 /// Family that produced a committed response: the target's upstream model,
@@ -8510,7 +8541,8 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
                         engine.plan_media_skip(&api_key(&id), is_sticky);
                         continue;
                     }
-                    let estimate = estimate_cost_usd(&p.pricing, &ctx.body, ctx.body_len);
+                    let asked = answers_asked(client, p.dialect, &ctx.body);
+                    let estimate = estimate_cost_usd(&p.pricing, &ctx.body, ctx.body_len, asked);
                     let upstream_model = p.upstream_model(&plan.model);
                     if search
                         && let Some(l) = state.router.locks().get(
@@ -10842,9 +10874,92 @@ mod tests {
             output_per_mtok: 10.0,
             ..Default::default()
         };
-        let e = estimate_cost_usd(&p, &json!({"max_tokens": 1000}), 4000);
+        let e = estimate_cost_usd(&p, &json!({"max_tokens": 1000}), 4000, 1);
         assert!((e - (1000.0 * 1.0 + 1000.0 * 10.0) / 1e6).abs() < 1e-12);
-        assert_eq!(estimate_cost_usd(&Pricing::default(), &json!({}), 10), 0.0);
+        assert_eq!(
+            estimate_cost_usd(&Pricing::default(), &json!({}), 10, 1),
+            0.0
+        );
+    }
+
+    /// Each answer asked for may use the whole output budget; the input is
+    /// billed once.
+    #[test]
+    fn estimate_counts_every_answer_the_provider_is_asked_for() {
+        use ApiDialect::{AnthropicMessages, GeminiNative, OpenaiChat, OpenaiResponses};
+        let p = Pricing {
+            input_per_mtok: 1.0,
+            output_per_mtok: 10.0,
+            ..Default::default()
+        };
+        // The answers `body` is priced for from `client` on `upstream`.
+        let priced_for = |client, upstream, body: &Value| {
+            let n = answers_asked(client, upstream, body);
+            let e = estimate_cost_usd(&p, body, 4000, n);
+            let output = e * 1e6 - 1000.0;
+            assert!(
+                (output - n as f64 * 10_000.0).abs() < 1e-6,
+                "{output}: {body}"
+            );
+            n
+        };
+        let chat = |n: Value| {
+            json!({"model": "m", "max_tokens": 1000, "n": n,
+                "generationConfig": {"candidateCount": 3},
+                "messages": [{"role": "user", "content": "x"}]})
+        };
+        for (n, want) in [
+            (json!(1), 1),
+            (json!(3), 3),
+            (json!(3.0), 3),
+            (json!(128), 128),
+            (json!(129), 128),
+            (json!(u64::MAX), 128),
+            (json!(1e300), 128),
+            (json!(0), 1),
+            (json!(-3), 1),
+            (json!(2.5), 1),
+            (json!("3"), 1),
+            (json!([3]), 1),
+            (json!(true), 1),
+            (Value::Null, 1),
+        ] {
+            assert_eq!(
+                priced_for(OpenaiChat, OpenaiChat, &chat(n.clone())),
+                want,
+                "{n}"
+            );
+        }
+        let unset = json!({"max_tokens": 1000});
+        assert_eq!(priced_for(OpenaiChat, OpenaiChat, &unset), 1);
+
+        // Priced as sent: a rebuild for the chat wire keeps `n`, and one for
+        // any other holds no count at all.
+        let body = chat(json!(3));
+        let req = dialect::parse_request(OpenaiChat, &body).unwrap();
+        for upstream in [OpenaiChat, OpenaiResponses, AnthropicMessages, GeminiNative] {
+            let sent = dialect::build_request(upstream, &req, "m").unwrap();
+            let config = sent.get("generationConfig");
+            let count = config.and_then(|g| g.get("candidateCount"));
+            let want = if upstream == OpenaiChat {
+                assert_eq!(sent["n"], 3);
+                3
+            } else {
+                assert!(sent.get("n").is_none() && count.is_none(), "{sent}");
+                1
+            };
+            assert_eq!(
+                priced_for(OpenaiChat, upstream, &body),
+                want,
+                "{upstream:?}"
+            );
+        }
+        // A field another client's wire has no meaning for.
+        for client in [OpenaiResponses, AnthropicMessages] {
+            for upstream in [OpenaiChat, client, GeminiNative] {
+                assert_eq!(priced_for(client, upstream, &body), 1, "{client:?}");
+            }
+        }
     }
 
     /// `(priced, raw)` size of a `client` body.
@@ -10976,6 +11091,232 @@ mod tests {
             &turn(AnthropicMessages, json!([image, image])),
         );
         assert_eq!(priced, raw - 2 * (lines.trim().len() - 6_000));
+    }
+
+    /// A part that holds one file, of a client.
+    struct FilePart {
+        client: ApiDialect,
+        part: Value,
+        /// Whether its field takes any file, so says nothing of the type.
+        any: bool,
+    }
+
+    /// Every part `client`s send a file in, holding `data` as `mime` (none
+    /// declared without one).
+    fn file_parts(mime: Option<&str>, data: &str) -> Vec<FilePart> {
+        use ApiDialect::{AnthropicMessages, OpenaiChat, OpenaiResponses};
+        let url = format!("data:{};base64,{data}", mime.unwrap_or_default());
+        let mut source = json!({"type": "base64", "data": data});
+        if let Some(mime) = mime {
+            source["media_type"] = json!(mime);
+        }
+        let by_url = json!({"type": "url", "url": url});
+        let result =
+            |part: Value| json!({"type": "tool_result", "tool_use_id": "t", "content": [part]});
+        let image = json!({"type": "image", "source": source});
+        let document = json!({"type": "document", "source": source});
+        [
+            (
+                OpenaiChat,
+                true,
+                json!({"type": "file", "file": {"file_data": url}}),
+            ),
+            (
+                OpenaiChat,
+                false,
+                json!({"type": "image_url", "image_url": {"url": url}}),
+            ),
+            (
+                OpenaiChat,
+                false,
+                json!({"type": "video_url", "video_url": {"url": url}}),
+            ),
+            (
+                OpenaiChat,
+                false,
+                json!({"type": "input_audio", "input_audio": {"data": url}}),
+            ),
+            (
+                OpenaiResponses,
+                true,
+                json!({"type": "input_file", "file_data": url}),
+            ),
+            (
+                OpenaiResponses,
+                true,
+                json!({"type": "input_file", "file_url": url}),
+            ),
+            (
+                OpenaiResponses,
+                false,
+                json!({"type": "input_image", "image_url": url}),
+            ),
+            (
+                OpenaiResponses,
+                false,
+                json!({"type": "input_audio", "audio_url": url}),
+            ),
+            (
+                OpenaiResponses,
+                false,
+                json!({"type": "input_audio", "input_audio": {"data": url}}),
+            ),
+            (AnthropicMessages, true, document.clone()),
+            (AnthropicMessages, true, result(document)),
+            (
+                AnthropicMessages,
+                true,
+                json!({"type": "document", "source": by_url}),
+            ),
+            (AnthropicMessages, false, image.clone()),
+            (AnthropicMessages, false, result(image.clone())),
+            (
+                AnthropicMessages,
+                false,
+                json!({"type": "image", "source": by_url}),
+            ),
+            (
+                AnthropicMessages,
+                false,
+                json!({"type": "document",
+                "source": {"type": "content", "content": [image]}}),
+            ),
+        ]
+        .into_iter()
+        .map(|(client, any, part)| FilePart { client, part, any })
+        .collect()
+    }
+
+    /// 40,000 characters of base64: 30,000 bytes decoded.
+    fn encoded() -> String {
+        "QUJD".repeat(10_000)
+    }
+
+    /// What the encoded data alone of a one-part `body` counts as.
+    fn file_size(client: ApiDialect, body: &Value, data: &str) -> usize {
+        let (priced, raw) = priced(client, body);
+        priced - (raw - data.len())
+    }
+
+    /// An image, PDF, audio or video counts as one image in any field, file
+    /// containers included; every other file as its decoded size, in a field
+    /// for images too.
+    #[test]
+    fn an_inline_file_is_priced_by_its_type() {
+        let data = encoded();
+        for (mime, want) in [
+            ("image/png", 6_000),
+            ("IMAGE/PNG; x=y", 6_000),
+            ("application/pdf", 6_000),
+            ("audio/wav", 6_000),
+            ("video/mp4", 6_000),
+            ("image/svg+xml", 30_000),
+            ("text/plain", 30_000),
+            ("text/csv; charset=utf-8", 30_000),
+            ("application/json", 30_000),
+            ("application/xml", 30_000),
+            ("application/octet-stream", 30_000),
+            (
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                30_000,
+            ),
+        ] {
+            for f in file_parts(Some(mime), &data) {
+                let size = file_size(f.client, &turn(f.client, json!([f.part])), &data);
+                let shape = f.part.to_string().replace(&data, "DATA");
+                assert_eq!(size, want, "{:?} {shape}", f.client);
+            }
+            let part = json!({"inlineData": {"mimeType": mime, "data": data}});
+            let body = json!({"contents": [{"role": "user", "parts": [part]}]});
+            assert_eq!(
+                file_size(ApiDialect::GeminiNative, &body, &data),
+                want,
+                "{mime}"
+            );
+        }
+    }
+
+    /// With no type declared, the field says what it is, unless it takes any
+    /// file: then nobody knows, and it counts as its decoded size.
+    #[test]
+    fn an_inline_file_of_no_type_is_priced_by_its_field() {
+        let data = encoded();
+        for f in file_parts(None, &data) {
+            let size = file_size(f.client, &turn(f.client, json!([f.part])), &data);
+            let shape = f.part.to_string().replace(&data, "DATA");
+            let want = if f.any { 30_000 } else { 6_000 };
+            assert_eq!(size, want, "{:?} {shape}", f.client);
+        }
+        let body = json!({"contents": [{"parts": [{"inlineData": {"data": data}}]}]});
+        assert_eq!(file_size(ApiDialect::GeminiNative, &body, &data), 30_000);
+    }
+
+    /// A file's name says its type when nothing declares it, never against a
+    /// declared one.
+    #[test]
+    fn an_inline_file_of_no_declared_type_is_priced_by_its_name() {
+        use ApiDialect::{OpenaiChat, OpenaiResponses};
+        let data = encoded();
+        let untyped = format!("data:;base64,{data}");
+        let text = format!("data:text/plain;base64,{data}");
+        let pdf = format!("data:application/pdf;base64,{data}");
+        for (name, file, want) in [
+            ("a.pdf", &data, 6_000),
+            ("report #3.PDF", &data, 6_000),
+            ("a.png", &data, 6_000),
+            ("a.mp3", &data, 6_000),
+            ("a.mp4", &data, 6_000),
+            ("a.pdf", &untyped, 6_000),
+            ("a.txt", &data, 30_000),
+            ("a.csv", &data, 30_000),
+            ("a.svg", &data, 30_000),
+            ("a.rs", &untyped, 30_000),
+            ("a.docx", &data, 30_000),
+            ("pdf", &data, 30_000),
+            ("a.pdf", &text, 30_000),
+            ("a.txt", &pdf, 6_000),
+        ] {
+            for (client, part) in [
+                (
+                    OpenaiChat,
+                    json!({"type": "file", "file": {"file_data": file, "filename": name}}),
+                ),
+                (
+                    OpenaiResponses,
+                    json!({"type": "input_file", "file_data": file, "filename": name}),
+                ),
+            ] {
+                let size = file_size(client, &turn(client, json!([part])), &data);
+                assert_eq!(size, want, "{client:?} {name} {}", &file[..20]);
+            }
+        }
+        // By URL: the name counts for a `data:` URL alone.
+        let part = json!({"type": "input_file", "file_url": untyped, "filename": "a.pdf"});
+        let body = turn(OpenaiResponses, json!([part]));
+        assert_eq!(file_size(OpenaiResponses, &body, &data), 6_000);
+    }
+
+    /// A text file is priced by its bytes however small or wrapped it is, and
+    /// data that is not all base64 is text, counted in full.
+    #[test]
+    fn a_text_file_is_priced_as_decoded_and_near_base64_in_full() {
+        let chat = |data: &str| {
+            let url = format!("data:text/plain;base64,{data}");
+            let part = json!({"type": "file", "file": {"file_data": url}});
+            priced(
+                ApiDialect::OpenaiChat,
+                &turn(ApiDialect::OpenaiChat, json!([part])),
+            )
+        };
+        let (size, raw) = chat("QUJDRA==");
+        assert_eq!(size, raw - 8 + 4);
+        let lines = "QUJDQUJDQUJD\r\n".repeat(1_000);
+        let (size, raw) = chat(&lines);
+        assert_eq!(size, raw - (lines.trim().len() - 9_000));
+        for odd in ["!", " ", ".", "\u{e9}"] {
+            let (size, raw) = chat(&format!("{}{odd}{}", encoded(), encoded()));
+            assert_eq!(size, raw, "{odd:?}");
+        }
     }
 
     /// Text is priced by its length wherever it is, whatever it looks like.

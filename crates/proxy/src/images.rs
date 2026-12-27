@@ -23,7 +23,7 @@ use crate::engine::{
     caller_refusal_response, cap_error_text, client_last_error, deadline_passed,
     first_output_timeout_response, json_response, local_retry_after, model_unsupported_everywhere,
     note_shutdown_cut, record_spend, reference_pricing, retry_hint, shutdown_cut_response,
-    shutdown_cuts, skipped_floor, tag_router_503,
+    shutdown_cuts, skipped_floor, tag_router_503, whole_number,
 };
 use crate::inflight::Transport;
 use crate::pool::redact_credentials;
@@ -538,12 +538,7 @@ fn reference_source(url: &str) -> Result<ImageSource, &'static str> {
 fn image_count(body: &Value) -> Result<u64, String> {
     let n = match body.get("n") {
         None | Some(Value::Null) => return Ok(1),
-        // JSON has one number type: `2.0` is a whole number too.
-        Some(n) => n.as_u64().or_else(|| {
-            n.as_f64()
-                .filter(|f| *f >= 0.0 && f.fract() == 0.0)
-                .map(|f| f as u64)
-        }),
+        Some(n) => whole_number(n),
     };
     n.filter(|n| *n <= MAX_IMAGES)
         .ok_or_else(|| format!("n must be a whole number up to {MAX_IMAGES}"))
