@@ -1,0 +1,4 @@
+# Contributors whose commits are on main under their own name, read by
+# scripts/check-commit-identity.sh. One commit email per line, matched exactly
+# (upper and lower case differ, no patterns). Lines starting with # are comments.
+131737050+localbool@users.noreply.github.com

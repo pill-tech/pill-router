@@ -2,6 +2,8 @@
 
 Contributions, bug reports, and protocol/planner improvements are welcome. For larger changes, open an issue first to align on design. Security issues go to `security@pill.dev` (see [`SECURITY.md`](SECURITY.md)).
 
+Your commits are merged under your own name and email.
+
 ## Workspace layout
 
 - `crates/core`: Configuration, SQLite WAL storage, single-writer lockfile, AES-256-GCM vault, Quota Bucket Graph, model pool routing, session affinity, and thought-signature store.
