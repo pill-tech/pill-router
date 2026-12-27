@@ -1994,9 +1994,9 @@ async fn a_late_request_is_answered() -> bool {
     true
 }
 
-/// Another writer holds the database as the old process exits: the row is
-/// given up and the process is gone in time, not after the 5 s a write
-/// usually waits.
+/// Another writer holds the database as the old process exits: the rows of
+/// the requests it cuts, and what those cost, are given up and the process is
+/// gone in time, not after the 5 s each write usually waits.
 ///
 /// A stalled machine only ever makes an exit look longer, so one in time is
 /// enough: an exit that waits for the database takes its 5 s in every swap.
@@ -2076,6 +2076,36 @@ async fn an_exit_with_the_database_locked(end: SwapEnd) -> (Duration, String) {
     let cut = "SELECT CAST(COUNT(*) AS REAL) FROM error_events WHERE kind = 'shutdown_cut'";
     assert_eq!(count(cut), 0.0, "{log}");
     (took, log)
+}
+
+/// A swap with no stop, whose drain ends with two paid requests running: the
+/// database is free, so what each cost is recorded, once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_a_request_cut_by_a_swap_cost_is_recorded() {
+    let mut site = Site::paid(2, 30).await;
+    let (old, addr) = site.start().await;
+    let _hung = site.hang_two_paid(addr).await;
+    let out = site.upgrade(&[]).await;
+    assert!(out.status.success(), "{}\n{}", text(&out), site.log_text());
+    assert!(
+        site.wait_gone(old, Duration::from_secs(20)).await,
+        "old process still running\n{}",
+        site.log_text()
+    );
+    let log = site.plain_log();
+    assert!(log.contains(r#"deadline="swap""#), "{log}");
+    let db = site.other_writer();
+    let count = |sql: &str| -> f64 { db.query_row(sql, [], |r| r.get(0)).unwrap() };
+    // The stream reported 2,000 tokens; the waiting request is charged its
+    // own size as input. $1,000 per million tokens.
+    let waiting = asked("gpt-gate-paid", false).to_string().len() / 4;
+    let want = (2000 + waiting) as f64 / 1000.0;
+    let spent = count("SELECT TOTAL(spent_usd) FROM api_keys");
+    assert!((spent - want).abs() < 1e-6, "{spent}, not {want}\n{log}");
+    let billed = count("SELECT TOTAL(actual_api_usd) FROM usage_rollups");
+    assert!((billed - want).abs() < 1e-6, "{billed}, not {want}\n{log}");
+    let requests = "SELECT CAST(TOTAL(requests) AS REAL) FROM usage_rollups";
+    assert_eq!(count(requests), 2.0, "{log}");
 }
 
 /// A stop's whole budget past its drain (`TERM_FLUSH_SLACK`), and room for a
