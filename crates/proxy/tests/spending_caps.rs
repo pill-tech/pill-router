@@ -321,3 +321,493 @@ async fn images_in_flight_count_against_the_key_cap() {
     assert_spent(&h, 1.0, "one image");
     assert_eq!(call(&app, path, &body).await.status(), 200);
 }
+
+/// An upstream that records each request, then answers it with `answer` or,
+/// without one, never.
+async fn waiting(rec: Recorder, answer: Option<(u16, Value)>) -> String {
+    spawn(Router::new().fallback(move |h: HeaderMap, b: Bytes| {
+        let (rec, answer) = (rec.clone(), answer.clone());
+        async move {
+            rec.record(&h, &b);
+            match answer {
+                Some((status, v)) => json_resp(status, v),
+                None => futures::future::pending().await,
+            }
+        }
+    }))
+    .await
+}
+
+/// Like [`paid`], with a provider for each of `bases` ("paid", "paid1", ...)
+/// tried in order.
+fn paid_in_order(dialect: &str, bases: &[&str]) -> Harness {
+    let id = |i: usize| match i {
+        0 => "paid".to_string(),
+        i => format!("paid{i}"),
+    };
+    let mut toml = String::new();
+    for (i, base) in bases.iter().enumerate() {
+        toml += &format!(
+            r#"
+            [[api_providers]]
+            id = "{}"
+            dialect = "{dialect}"
+            base_url = "{base}"
+            [api_providers.pricing]
+            input_per_mtok = 1000000.0
+            output_per_mtok = 2000000.0
+            per_image = 1.0
+            "#,
+            id(i)
+        );
+    }
+    toml += &format!("[[models]]\nmodel = \"{MODEL}\"\nimage_generation = true\n");
+    for i in 0..bases.len() {
+        toml += &format!(
+            "[[models.tiers]]\ntarget = {{ kind = \"api_provider_pool\", providers = [\"{}\"] }}\n",
+            id(i)
+        );
+    }
+    Harness::new(&toml)
+}
+
+const SOON: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Sends the request and leaves once `ready`, with no answer yet.
+async fn leave_when(app: &Router, path: &str, body: &Value, ready: impl Fn() -> bool) {
+    let request = async {
+        let resp = call(app, path, body).await;
+        panic!("answered {} before the client left", resp.status());
+    };
+    let ready = async {
+        while !ready() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    };
+    tokio::select! {
+        () = request => {}
+        r = tokio::time::timeout(SOON, ready) => r.expect("ready in time"),
+    }
+}
+
+/// Reads `resp` until `want` has come, then hangs up.
+async fn read_until(resp: Response, want: &str) {
+    let mut body = resp.into_body();
+    let mut seen = String::new();
+    while !seen.contains(want) {
+        let frame = tokio::time::timeout(SOON, body.frame()).await;
+        let frame = frame.expect("frame").unwrap().unwrap();
+        seen.push_str(&String::from_utf8_lossy(frame.data_ref().unwrap()));
+    }
+}
+
+fn message_start() -> Value {
+    json!({"type": "message_start", "message": {"id": "m", "model": MODEL,
+        "usage": {"input_tokens": 3}}})
+}
+
+fn image_request(n: u64) -> Value {
+    json!({"model": MODEL, "prompt": "x", "n": n})
+}
+
+const CHAT: &str = "/v1/chat/completions";
+const IMAGES: &str = "/v1/images/generations";
+
+/// The request's own size in tokens: its input when none is reported.
+fn input_of(body: &Value) -> f64 {
+    (body.to_string().len() / 4) as f64
+}
+
+fn assert_nothing_held(h: &Harness, what: &str) {
+    assert_eq!(h.state.pool.reserved_usd("paid"), 0.0, "{what}");
+}
+
+#[tokio::test]
+async fn a_stream_left_before_its_first_output_is_charged_its_input() {
+    // Nothing came at all: the request's own size.
+    for (dialect, path) in [
+        ("openai_chat", CHAT),
+        ("openai_responses", "/v1/responses"),
+        ("anthropic_messages", "/v1/messages"),
+        ("openai_chat", "/v1/messages"),
+    ] {
+        let rec = Recorder::default();
+        let base = waiting(rec.clone(), None).await;
+        let h = paid(dialect, &base);
+        let body = prompt(path);
+        let app = as_key(&h, Some(1000.0));
+        leave_when(&app, path, &body, || rec.count() == 1).await;
+        let what = format!("{dialect} {path}");
+        assert_spent(&h, input_of(&body), &what);
+        assert_nothing_held(&h, &what);
+    }
+}
+
+/// The input a provider reported wins over the estimate, whether the client
+/// leaves before the reply commits, before it reads any of it, or after.
+#[tokio::test]
+async fn a_stream_left_before_its_first_output_is_charged_the_input_reported() {
+    let path = "/v1/messages";
+    let rec = Recorder::default();
+    let base = upstream(rec.clone(), data(&[message_start()]), true).await;
+    let h = paid("anthropic_messages", &base);
+    let app = as_key(&h, Some(1000.0));
+    let body = prompt(path);
+    let wait = std::time::Duration::from_secs(1);
+    let left = tokio::time::timeout(wait, call(&app, path, &body)).await;
+    assert!(left.is_err(), "no output, so no reply");
+    assert_eq!(rec.count(), 1);
+    assert_spent(&h, 3.0, "before the reply commits");
+    assert_nothing_held(&h, "before the reply commits");
+
+    // A keepalive commits the reply without any output.
+    let keepalive = data(&[
+        message_start(),
+        json!({"type": "content_block_start", "index": 0,
+            "content_block": {"type": "thinking", "thinking": ""}}),
+        json!({"type": "content_block_delta", "index": 0,
+            "delta": {"type": "thinking_delta", "thinking": ""}}),
+    ]);
+    for read in [false, true] {
+        let base = upstream(Recorder::default(), keepalive.clone(), true).await;
+        let h = paid("anthropic_messages", &base);
+        let app = as_key(&h, Some(1000.0));
+        let resp = call(&app, path, &prompt(path)).await;
+        assert_eq!(resp.status(), 200);
+        if read {
+            read_until(resp, "thinking_delta").await;
+        } else {
+            drop(resp);
+        }
+        assert_spent(&h, 3.0, &format!("after a keepalive, read: {read}"));
+        assert_nothing_held(&h, "after a keepalive");
+    }
+}
+
+/// What came with the commit counts even if the client reads none of it.
+#[tokio::test]
+async fn a_reply_left_unread_is_charged_what_had_come() {
+    let path = "/v1/messages";
+    let base = upstream(Recorder::default(), anthropic_half(), true).await;
+    let h = paid("anthropic_messages", &base);
+    let app = as_key(&h, Some(1000.0));
+    drop(call(&app, path, &prompt(path)).await);
+    assert_spent(&h, 3.0 + 2.0, "unread");
+}
+
+#[tokio::test]
+async fn a_non_streaming_request_left_while_waiting_is_charged_its_input() {
+    for (dialect, path) in [
+        ("openai_chat", CHAT),
+        // Translated.
+        ("openai_chat", "/v1/messages"),
+        ("anthropic_messages", "/v1/messages"),
+    ] {
+        let rec = Recorder::default();
+        let base = waiting(rec.clone(), None).await;
+        let h = paid(dialect, &base);
+        let app = as_key(&h, Some(1000.0));
+        let mut body = prompt(path);
+        body["stream"] = json!(false);
+        leave_when(&app, path, &body, || rec.count() == 1).await;
+        let what = format!("{dialect} {path}");
+        assert_spent(&h, input_of(&body), &what);
+        assert_nothing_held(&h, &what);
+    }
+}
+
+#[tokio::test]
+async fn an_image_request_left_while_waiting_is_charged_per_image_asked_for() {
+    for n in [1, 3] {
+        let rec = Recorder::default();
+        let base = waiting(rec.clone(), None).await;
+        let h = paid("openai_chat", &base);
+        let app = as_key(&h, Some(1000.0));
+        leave_when(&app, IMAGES, &image_request(n), || rec.count() == 1).await;
+        assert_spent(&h, n as f64, &format!("{n} images"));
+        assert_nothing_held(&h, &format!("{n} images"));
+    }
+}
+
+/// A provider that takes the connection and never speaks TLS never gets the
+/// request itself.
+#[tokio::test]
+async fn a_request_that_never_reached_the_provider_is_not_charged() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("https://{}", listener.local_addr().unwrap());
+    let connected = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    tokio::spawn({
+        let connected = connected.clone();
+        async move {
+            let _conn = listener.accept().await.unwrap();
+            connected.store(true, std::sync::atomic::Ordering::SeqCst);
+            futures::future::pending::<()>().await;
+        }
+    });
+    for (path, body) in [(CHAT, prompt(CHAT)), (IMAGES, image_request(1))] {
+        connected.store(false, std::sync::atomic::Ordering::SeqCst);
+        let h = paid("openai_chat", &base);
+        let app = as_key(&h, Some(1000.0));
+        if path == CHAT {
+            let ready = || connected.load(std::sync::atomic::Ordering::SeqCst);
+            leave_when(&app, path, &body, ready).await;
+        } else {
+            let wait = std::time::Duration::from_millis(300);
+            let left = tokio::time::timeout(wait, call(&app, path, &body)).await;
+            assert!(left.is_err());
+        }
+        assert_spent(&h, 0.0, path);
+        assert_nothing_held(&h, path);
+    }
+}
+
+#[tokio::test]
+async fn a_rejected_attempt_is_not_charged() {
+    let error = json!({"error": {"message": "no", "type": "invalid_request_error"}});
+    for status in [400, 401, 429, 500] {
+        for (path, body) in [(CHAT, prompt(CHAT)), (IMAGES, image_request(1))] {
+            let rec = Recorder::default();
+            let base = waiting(rec.clone(), Some((status, error.clone()))).await;
+            let h = paid("openai_chat", &base);
+            let app = as_key(&h, Some(1000.0));
+            let resp = call(&app, path, &body).await;
+            assert_ne!(resp.status(), 200);
+            assert!(rec.count() >= 1);
+            let what = format!("{status} {path}");
+            assert_spent(&h, 0.0, &what);
+            assert_nothing_held(&h, &what);
+        }
+    }
+}
+
+/// Rejected by its status, though the client leaves before the error's text
+/// has all come.
+#[tokio::test]
+async fn a_rejection_left_half_read_is_not_charged() {
+    for (path, body) in [(CHAT, prompt(CHAT)), (IMAGES, image_request(1))] {
+        let rec = Recorder::default();
+        let base = spawn(Router::new().fallback({
+            let rec = rec.clone();
+            move |h: HeaderMap, b: Bytes| {
+                let rec = rec.clone();
+                async move {
+                    rec.record(&h, &b);
+                    let head = futures::stream::once(async { Ok::<_, std::io::Error>("{") });
+                    Response::builder()
+                        .status(400)
+                        .body(Body::from_stream(head.chain(futures::stream::pending())))
+                        .unwrap()
+                }
+            }
+        }))
+        .await;
+        let h = paid("openai_chat", &base);
+        let app = as_key(&h, Some(1000.0));
+        let wait = std::time::Duration::from_secs(1);
+        let left = tokio::time::timeout(wait, call(&app, path, &body)).await;
+        assert!(left.is_err(), "{path}: the error text never ends");
+        assert_eq!(rec.count(), 1);
+        assert_spent(&h, 0.0, path);
+        assert_nothing_held(&h, path);
+    }
+}
+
+/// Only the attempt the client left is charged, never the one before it.
+#[tokio::test]
+async fn an_attempt_that_failed_over_is_not_charged() {
+    for (path, body, want) in [
+        (CHAT, prompt(CHAT), input_of(&prompt(CHAT))),
+        (IMAGES, image_request(2), 2.0),
+    ] {
+        let error = json!({"error": {"message": "down"}});
+        let first = waiting(Recorder::default(), Some((500, error))).await;
+        let rec = Recorder::default();
+        let second = waiting(rec.clone(), None).await;
+        let h = paid_in_order("openai_chat", &[&first, &second]);
+        let app = as_key(&h, Some(1000.0));
+        leave_when(&app, path, &body, || rec.count() == 1).await;
+        assert_eq!(h.state.pool.spend_today("paid"), 0.0, "{path}");
+        assert_eq!(h.state.pool.spend_today("paid1"), want, "{path}");
+        let key = &h.db.list_api_keys().unwrap()[0];
+        assert_eq!(key.spent_usd, want, "{path}: once");
+        assert_eq!(h.state.pool.reserved_usd("paid1"), 0.0, "{path}");
+    }
+}
+
+/// A stream that breaks off before any output failed over: no estimate.
+#[tokio::test]
+async fn a_stream_that_fails_before_its_first_output_is_not_charged() {
+    let failed = data(&[
+        message_start(),
+        json!({"type": "error", "error": {"type": "overloaded_error", "message": "busy"}}),
+    ]);
+    let base = upstream(Recorder::default(), failed, false).await;
+    let h = paid("anthropic_messages", &base);
+    let app = as_key(&h, Some(1000.0));
+    let resp = call(&app, "/v1/messages", &prompt("/v1/messages")).await;
+    assert_ne!(resp.status(), 200);
+    assert_spent(&h, 0.0, "failed");
+    assert_nothing_held(&h, "failed");
+}
+
+/// The hold goes with the client, and what it leaves behind is the charge.
+#[tokio::test]
+async fn an_early_exit_frees_the_hold_of_its_key() {
+    let rec = Recorder::default();
+    let base = waiting(rec.clone(), None).await;
+    let h = paid("openai_chat", &base);
+    let body = prompt(CHAT);
+    // Room for one request (its input and 8 output tokens) after the input
+    // of an earlier one, but never for two at once.
+    let input = input_of(&body);
+    let app = as_key(&h, Some(2.0 * input + 17.0));
+    for sent in 1..=2 {
+        leave_when(&app, CHAT, &body, || rec.count() == sent).await;
+        assert_spent(&h, input * sent as f64, "after an early exit");
+        assert_nothing_held(&h, "after an early exit");
+    }
+    leave_when(&app, IMAGES, &image_request(1), || rec.count() == 3).await;
+    assert_spent(&h, 2.0 * input + 1.0, "after an image");
+    assert_nothing_held(&h, "after an image");
+}
+
+/// What the first key was charged by the moment the request now in flight no
+/// longer holds anything, as seen by another thread.
+fn spent_as_the_hold_ends(h: &Harness) -> std::thread::JoinHandle<f64> {
+    let (state, db) = (h.state.clone(), h.db.clone());
+    assert!(state.pool.reserved_usd("paid") > 0.0, "nothing in flight");
+    std::thread::spawn(move || {
+        let start = std::time::Instant::now();
+        while state.pool.reserved_usd("paid") > 0.0 {
+            assert!(start.elapsed() < SOON, "the hold never ended");
+            std::hint::spin_loop();
+        }
+        db.list_api_keys().unwrap()[0].spent_usd
+    })
+}
+
+/// A parallel request never sees a moment with neither the hold nor the
+/// spend, however the request ends.
+#[tokio::test]
+async fn spend_is_recorded_before_the_hold_ends() {
+    let path = "/v1/messages";
+    for _ in 0..20 {
+        // Left after some output.
+        let base = upstream(Recorder::default(), anthropic_half(), true).await;
+        let h = paid("anthropic_messages", &base);
+        let resp = call(&as_key(&h, Some(1000.0)), path, &prompt(path)).await;
+        let seen = spent_as_the_hold_ends(&h);
+        read_half(resp).await;
+        assert_eq!(seen.join().unwrap(), 5.0, "left after output");
+
+        // Left while waiting.
+        for (path, body, want) in [
+            (CHAT, prompt(CHAT), input_of(&prompt(CHAT))),
+            (IMAGES, image_request(1), 1.0),
+        ] {
+            let rec = Recorder::default();
+            let base = waiting(rec.clone(), None).await;
+            let h = paid("openai_chat", &base);
+            let app = as_key(&h, Some(1000.0));
+            let seen = std::cell::OnceCell::new();
+            leave_when(&app, path, &body, || {
+                let sent = rec.count() == 1;
+                if sent {
+                    seen.get_or_init(|| spent_as_the_hold_ends(&h));
+                }
+                sent
+            })
+            .await;
+            let seen = seen.into_inner().unwrap().join().unwrap();
+            assert_eq!(seen, want, "left waiting on {path}");
+        }
+    }
+}
+
+fn retry_after(resp: &Response) -> Option<(&str, &str)> {
+    let get = |name| resp.headers().get(name).map(|v| v.to_str().unwrap());
+    match (get("retry-after"), get("retry-after-ms")) {
+        (Some(s), Some(ms)) => Some((s, ms)),
+        (None, None) => None,
+        odd => panic!("only one retry hint: {odd:?}"),
+    }
+}
+
+/// Requests in flight end soon, so their refusal names a retry time; a cap
+/// that recorded spend has reached holds for the month and names none.
+#[tokio::test]
+async fn only_requests_in_flight_give_the_refusal_a_retry_time() {
+    let search = json!({"id": "s", "model": MODEL, "commands": {"search_query": [{"q": "x"}]}});
+    let path = "/v1/responses";
+    for (path, body, status) in [
+        (path, prompt(path), 429),
+        (IMAGES, image_request(1), 429),
+        ("/v1/alpha/search", search, 503),
+    ] {
+        let base = upstream(Recorder::default(), responses_half(), true).await;
+        let h = paid("openai_responses", &base);
+        let first = prompt("/v1/responses");
+        let cap = input_of(&first) + 16.0;
+        let app = as_key(&h, Some(cap));
+        let held = call(&app, "/v1/responses", &first).await;
+        assert_eq!(held.status(), 200);
+        let refused = call(&app, path, &body).await;
+        assert_eq!(refused.status(), status, "{path}");
+        assert_eq!(retry_after(&refused), Some(("2", "2000")), "{path}");
+
+        // Reached by recorded spend, with that request still in flight and
+        // without it.
+        let key = h.db.list_api_keys().unwrap()[0].id.clone();
+        h.db.add_api_key_spend(&key, cap, chrono::Utc::now())
+            .unwrap();
+        let refused = call(&app, path, &body).await;
+        assert_eq!(refused.status(), status, "{path}");
+        assert_eq!(retry_after(&refused), None, "{path}");
+        drop(held);
+        let refused = call(&app, path, &body).await;
+        assert_eq!(refused.status(), status, "{path}");
+        assert_eq!(retry_after(&refused), None, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn a_failed_key_lookup_is_a_server_error_not_a_reached_cap() {
+    let rec = Recorder::default();
+    let base = waiting(rec.clone(), None).await;
+    let h = paid("openai_responses", &base);
+    let app = as_key(&h, Some(1000.0));
+    h.db.with(|c| c.execute_batch("ALTER TABLE api_keys RENAME TO gone"))
+        .unwrap();
+    let search = json!({"id": "s", "model": MODEL, "commands": {"search_query": [{"q": "x"}]}});
+    for (path, body) in [
+        ("/v1/responses", prompt("/v1/responses")),
+        (IMAGES, image_request(1)),
+        ("/v1/alpha/search", search),
+    ] {
+        let resp = call(&app, path, &body).await;
+        assert_eq!(resp.status(), 500, "{path}");
+        assert_eq!(retry_after(&resp), None, "{path}");
+        let answer = resp.into_body().collect().await.unwrap().to_bytes();
+        let answer: Value = serde_json::from_slice(&answer).unwrap();
+        assert_eq!(answer["error"]["type"], "api_error", "{path}: {answer}");
+        assert_nothing_held(&h, path);
+    }
+    assert_eq!(rec.count(), 0);
+}
+
+/// Watching the request go out leaves it as it was: sized, not chunked.
+#[tokio::test]
+async fn a_request_goes_upstream_with_its_length() {
+    let rec = Recorder::default();
+    let answer = json!({"created": 1, "data": [{"b64_json": "aW1n"}]});
+    let base = waiting(rec.clone(), Some((200, answer))).await;
+    let h = paid("openai_chat", &base);
+    for (path, body) in [(CHAT, prompt(CHAT)), (IMAGES, image_request(1))] {
+        call(&h.app, path, &body).await;
+        let headers = rec.last_headers();
+        let len = rec.last_body().to_string().len().to_string();
+        assert_eq!(headers["content-length"], len.as_str(), "{path}");
+        assert!(!headers.contains_key("transfer-encoding"), "{path}");
+        assert_eq!(headers["content-type"], "application/json", "{path}");
+    }
+}

@@ -19,10 +19,11 @@ use crate::canonical::{
 };
 use crate::dialect;
 use crate::engine::{
-    DEFAULT_TRANSIENT_LOCK_SECS, RequestShape, Router503, auth_headers, cap_error_text,
-    client_last_error, deadline_passed, first_output_timeout_response, json_response,
-    local_retry_after, model_unsupported_everywhere, note_shutdown_cut, reference_pricing,
-    retry_hint, shutdown_cut_response, shutdown_cuts, skipped_floor, tag_router_503,
+    DEFAULT_TRANSIENT_LOCK_SECS, LeftCharge, RequestShape, Router503, auth_headers,
+    caller_refusal_response, cap_error_text, client_last_error, deadline_passed,
+    first_output_timeout_response, json_response, local_retry_after, model_unsupported_everywhere,
+    note_shutdown_cut, reference_pricing, retry_hint, shutdown_cut_response, shutdown_cuts,
+    skipped_floor, tag_router_503,
 };
 use crate::inflight::Transport;
 use crate::pool::redact_credentials;
@@ -756,6 +757,9 @@ async fn try_provider(
     error_caller: ErrorCaller,
     p: &ApiProviderConfig,
     model: &str,
+    caller: Option<&CallerIdentity>,
+    // Images the request may yield, charged if the client leaves meanwhile.
+    expected: u64,
     body: &Value,
     prompt: &str,
     gemini_parts: &[Value],
@@ -813,12 +817,15 @@ async fn try_provider(
         }
         // Dialect auth + custom headers, deduplicated case-insensitively.
         let headers = auth_headers(p, secret.as_deref(), None);
+        let mut left = LeftCharge::new(state, p, model, caller, 0, expected);
         let built = state.http.post(p.destination(), &url).map(|rb| {
+            let rb = rb
+                .timeout(timeout)
+                .header("content-type", "application/json")
+                .body(left.body(req_body.to_string().into_bytes()));
             headers
                 .iter()
-                .fold(rb.timeout(timeout).json(&req_body), |rb, (h, v)| {
-                    rb.header(h.as_str(), v.as_str())
-                })
+                .fold(rb, |rb, (h, v)| rb.header(h.as_str(), v.as_str()))
         });
         let _inflight = state.pool.start(&p.id);
         let sent_at = state.router.now();
@@ -830,6 +837,7 @@ async fn try_provider(
         let resp = match sent {
             Ok(r) => r,
             Err(e) => {
+                left.settled();
                 state.pool.record_failed_send(p, &upstream_model, &e);
                 upstream_error(state, error_caller, model, &key, None, &e);
                 return Attempt::Next(e, credit.left_early(state, p, &upstream_model));
@@ -837,7 +845,13 @@ async fn try_provider(
         };
         let status = resp.status().as_u16();
         let resp_headers = resp.headers().clone();
-        let text = match tokio::time::timeout(timeout, resp.text()).await {
+        // Rejected: nothing to charge, even if the client leaves now.
+        if !(200..300).contains(&status) {
+            left.settled();
+        }
+        let read = tokio::time::timeout(timeout, resp.text()).await;
+        left.settled();
+        let text = match read {
             Ok(Ok(t)) => t,
             Ok(Err(e)) => {
                 let e = e.without_url().to_string();
@@ -1404,9 +1418,14 @@ pub async fn handle_images(
                         }
                     };
                     if let Some(k) = caller.as_ref().and_then(|c| c.api_key_id.as_deref())
-                        && !state.pool.reserve_caller(&mut admission, k)
+                        && let Err(why) = state.pool.reserve_caller(&mut admission, k)
                     {
-                        return crate::engine::caller_cap_response(ApiDialect::OpenaiChat, false);
+                        return caller_refusal_response(
+                            ApiDialect::OpenaiChat,
+                            false,
+                            why,
+                            state.router.now(),
+                        );
                     }
                     tries += 1;
                     let key = api_key(&p.id);
@@ -1417,6 +1436,8 @@ pub async fn handle_images(
                         error_caller,
                         p,
                         &plan.model,
+                        caller.as_ref(),
+                        expected,
                         &body,
                         &prompt,
                         parts,

@@ -439,6 +439,18 @@ pub struct Admission {
     caller: Option<CallerReservation>,
 }
 
+/// Why [`ApiProviderPool::reserve_caller`] refuses a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallerRefusal {
+    /// Recorded spend alone has reached the key's cap.
+    CapReached,
+    /// Only the holds of the key's requests in flight stand in the way: they
+    /// end with those requests.
+    HeldInFlight,
+    /// The key could not be looked up, which says nothing about its cap.
+    LookupFailed,
+}
+
 /// Requests in flight and their estimated USD, per capped client API key.
 type CallerHolds = Arc<Mutex<HashMap<String, (u32, f64)>>>;
 
@@ -681,26 +693,38 @@ impl ApiProviderPool {
     }
 
     /// Hold the admitted request's estimate against its API key's monthly cap
-    /// too, by the same rule (see `over_cap`). False when no room is left.
-    pub fn reserve_caller(&self, admission: &mut Admission, key_id: &str) -> bool {
+    /// too, by the same rule (see `over_cap`).
+    pub fn reserve_caller(
+        &self,
+        admission: &mut Admission,
+        key_id: &str,
+    ) -> Result<(), CallerRefusal> {
         let estimate = admission.reserved_usd;
         if estimate <= 0.0 {
-            return true;
+            return Ok(());
         }
         let now = self.now();
+        // Locked before the spend is read: a request records what it spent
+        // before its hold goes, so this sees one or the other, never neither.
         let mut holds = self.callers.lock();
-        let Ok(keys) = self.db.list_api_keys() else {
-            return false;
-        };
+        let keys = self.db.list_api_keys().map_err(|e| {
+            tracing::warn!(error = %e, "failed to look up an API key for its monthly cap");
+            CallerRefusal::LookupFailed
+        })?;
         let Some(key) = keys.iter().find(|k| k.id == key_id) else {
-            return true;
+            return Ok(());
         };
         let Some(cap) = key.monthly_cap_usd else {
-            return true;
+            return Ok(());
         };
+        let spent = key.spent_this_month(now);
         let pending = holds.get(key_id).map_or(0.0, |(_, usd)| *usd);
-        if over_cap(key.spent_this_month(now) + pending, pending, estimate, cap) {
-            return false;
+        if over_cap(spent + pending, pending, estimate, cap) {
+            return Err(if spent >= cap {
+                CallerRefusal::CapReached
+            } else {
+                CallerRefusal::HeldInFlight
+            });
         }
         let hold = holds.entry(key_id.to_string()).or_default();
         hold.0 += 1;
@@ -710,7 +734,7 @@ impl ApiProviderPool {
             usd: estimate,
             holds: self.callers.clone(),
         });
-        true
+        Ok(())
     }
 
     /// USD currently reserved by in-flight requests.
