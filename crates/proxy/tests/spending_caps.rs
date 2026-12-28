@@ -12,6 +12,8 @@ use futures::StreamExt;
 use http_body_util::BodyExt;
 use pill_router_core::CallerIdentity;
 use pill_router_core::storage::NewApiKey;
+use pill_router_core::usage::UsageRecord;
+use pill_router_proxy::BreakerState;
 use serde_json::{Value, json};
 use std::sync::Arc;
 use tokio::sync::Semaphore;
@@ -539,6 +541,266 @@ async fn requests_with_no_output_limit_stay_within_the_key_cap() {
         assert_eq!(served, 3, "{path}");
         assert_eq!(rec.last_body()["max_tokens"], 8_192, "{path}");
     }
+}
+
+/// A route that tries these providers in order, "p0" first: each a dialect,
+/// a base URL, USD per million output tokens (all else is free) and more
+/// lines of its table.
+fn in_order(providers: &[(&str, &str, f64, &str)]) -> Harness {
+    let (mut tables, mut tiers) = (String::new(), String::new());
+    for (i, (dialect, base, output, more)) in providers.iter().enumerate() {
+        tables += &format!(
+            r#"
+            [[api_providers]]
+            id = "p{i}"
+            dialect = "{dialect}"
+            base_url = "{base}"
+            pricing = {{ output_per_mtok = {output:?} }}
+            {more}
+            "#
+        );
+        tiers += &format!(
+            "[[models.tiers]]\ntarget = {{ kind = \"api_provider_pool\", providers = [\"p{i}\"] }}\n"
+        );
+    }
+    Harness::new(&format!(
+        "{tables}\n[[models]]\nmodel = \"{MODEL}\"\n{tiers}"
+    ))
+}
+
+/// A provider whose transforms remove the thinking is sent the model's
+/// default limit, so no more than that is held: under a cap with room for two
+/// such requests, not for one with its thinking beside another.
+#[tokio::test]
+async fn thinking_the_provider_is_not_sent_is_not_held() {
+    for (transforms, limit) in [
+        ("{ strip_thinking_fields = true }", 32_000),
+        ("{ drop_fields = [\"thinking\"] }", 32_000),
+        ("{}", 128_000),
+    ] {
+        let rec = Recorder::default();
+        let base = upstream(rec.clone(), anthropic_half(), true).await;
+        let more = format!(
+            "transforms = {transforms}\nmodel_aliases = {{ \"{MODEL}\" = \"claude-opus-5-5\" }}"
+        );
+        let h = in_order(&[("anthropic_messages", &base, 1e6, &more)]);
+        let app = as_key(&h, Some(80_000.0));
+        let mut body = prompt(CHAT);
+        body.as_object_mut().unwrap().remove("max_tokens");
+        body["reasoning_effort"] = json!("max");
+
+        let first = call(&app, CHAT, &body).await;
+        assert_eq!(first.status(), 200, "{transforms}");
+        assert_eq!(rec.last_body()["max_tokens"], limit, "{transforms}");
+        assert_eq!(h.state.pool.reserved_usd("p0"), f64::from(limit));
+
+        let second = call(&app, CHAT, &body).await;
+        let want = if limit == 32_000 { 200 } else { 429 };
+        assert_eq!(second.status(), want, "{transforms}");
+        // The default is still held for each.
+        let third = call(&app, CHAT, &body).await;
+        assert_eq!(third.status(), 429, "{transforms}");
+        assert_eq!(rec.count(), if want == 200 { 2 } else { 1 });
+    }
+}
+
+/// A compaction and a web search, neither of which an Anthropic provider can
+/// take.
+fn side_requests() -> [(&'static str, Value); 2] {
+    [
+        (
+            "/v1/responses/compact",
+            json!({"model": MODEL, "input": [{"role": "user", "content": "x"}]}),
+        ),
+        (
+            "/v1/alpha/search",
+            json!({"id": "s", "model": MODEL, "commands": {"search_query": [{"q": "x"}]}}),
+        ),
+    ]
+}
+
+/// Asserts that a provider that cannot take the request at `path` holds
+/// nothing: a dear one never keeps it from a later one the cap has room for.
+async fn assert_a_dear_provider_only_declines(path: &'static str, body: Value) {
+    let (dear_rec, rec) = (Recorder::default(), Recorder::default());
+    let dear = waiting(dear_rec.clone(), None).await;
+    // The first request waits; any other is answered.
+    let cheap = spawn(Router::new().fallback({
+        let rec = rec.clone();
+        move |h: HeaderMap, b: Bytes| {
+            let rec = rec.clone();
+            async move {
+                rec.record(&h, &b);
+                if rec.count() == 1 {
+                    futures::future::pending::<()>().await;
+                }
+                json_resp(200, json!({"id": "r", "output": []}))
+            }
+        }
+    }))
+    .await;
+    // At 4,096 output tokens each: $409,600 and $4,096.
+    let h = in_order(&[
+        ("anthropic_messages", &dear, 100e6, ""),
+        ("openai_responses", &cheap, 1e6, ""),
+    ]);
+    let app = as_key(&h, Some(10_000.0));
+    let first = tokio::spawn({
+        let (app, body) = (app.clone(), body.clone());
+        async move { call(&app, path, &body).await.status() }
+    });
+    let arrived = async {
+        while rec.count() == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(SOON, arrived).await.expect("in time");
+    assert_eq!(h.state.pool.reserved_usd("p0"), 0.0, "{path}");
+    assert_eq!(h.state.pool.reserved_usd("p1"), 4_096.0, "{path}");
+
+    let second = call(&app, path, &body).await;
+    assert_eq!(second.status(), 200, "{path}");
+    assert_eq!((dear_rec.count(), rec.count()), (0, 2), "{path}");
+    first.abort();
+}
+
+#[tokio::test]
+async fn a_compaction_is_not_held_to_a_provider_that_cannot_take_it() {
+    let [(path, body), _] = side_requests();
+    assert_a_dear_provider_only_declines(path, body).await;
+}
+
+#[tokio::test]
+async fn a_search_is_not_held_to_a_provider_that_cannot_take_it() {
+    let [_, (path, body)] = side_requests();
+    assert_a_dear_provider_only_declines(path, body).await;
+}
+
+/// What a client and the error log read of an answer: status, error type,
+/// router error header, retry hint and the last row's kind, if any row.
+async fn answer(
+    h: &Harness,
+    resp: Response,
+) -> (u16, String, Option<String>, bool, Option<String>) {
+    let status = resp.status().as_u16();
+    let why = resp.headers().get("x-pill-router-error");
+    let why = why.map(|v| v.to_str().unwrap().to_string());
+    let hinted = retry_after(&resp).is_some();
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    let kind = body["error"]["type"].as_str().unwrap().to_string();
+    let rows = h.db.recent_errors(1).unwrap();
+    let row = rows.first().map(|r| r.kind.clone());
+    (status, kind, why, hinted, row)
+}
+
+/// What a route answers with no provider that can take the endpoint: whether
+/// the pool would refuse the provider still decides it.
+#[tokio::test]
+async fn a_route_that_cannot_take_the_endpoint_answers_by_its_provider_state() {
+    let [(compact, compaction), (search, query)] = side_requests();
+    let declined = (
+        503,
+        "overloaded_error",
+        Some("compaction_unsupported"),
+        "compaction_unsupported",
+    );
+    let failed = (
+        503,
+        "overloaded_error",
+        Some("all_targets_failed"),
+        "all_targets_failed",
+    );
+    for (state, more, want) in [
+        ("up", "", declined),
+        ("cap reached", "daily_cap_usd = 1.0", failed),
+        ("paused", "daily_cap_usd = 0.0", failed),
+        (
+            "breaker open",
+            "breaker = { failure_threshold = 1 }",
+            failed,
+        ),
+        // Under its own cap, with no room for the compaction's $4,096.
+        ("held in flight", "daily_cap_usd = 100.0", declined),
+    ] {
+        let rec = Recorder::default();
+        let base = waiting(rec.clone(), None).await;
+        let h = in_order(&[("anthropic_messages", &base, 1e6, more)]);
+        let cfg = h.state.config.current();
+        let p = cfg.api_provider("p0").unwrap();
+        let spent = UsageRecord {
+            ts: chrono::Utc::now(),
+            model: MODEL.into(),
+            target: "api:p0".into(),
+            requests: 1,
+            actual_api_usd: 1.0,
+            ..Default::default()
+        };
+        match state {
+            "cap reached" => h.db.record_usage(&spent).unwrap(),
+            "breaker open" => h.state.pool.record_failure(p, MODEL),
+            _ => {}
+        }
+        // The hold of another request, until the end of this case.
+        let held = (state == "held in flight").then(|| h.state.pool.admit(p, MODEL, 8.0).unwrap());
+        let app = as_key(&h, Some(10_000.0));
+        let got = answer(&h, call(&app, compact, &compaction).await).await;
+        let (status, kind, why, row) = want;
+        let why = why.map(str::to_string);
+        let want = (status, kind.to_string(), why, false, Some(row.to_string()));
+        assert_eq!(got, want, "{state}");
+        let got = answer(&h, call(&app, search, &query).await).await;
+        let want = (400, "invalid_request_error".to_string(), None, false);
+        assert_eq!((got.0, got.1, got.2, got.3), want, "{state}");
+        assert_eq!(got.4.as_deref(), Some("search_unsupported"), "{state}");
+        assert_eq!(rec.count(), 0, "{state}");
+        drop(held);
+    }
+}
+
+/// Once its cooldown has run out, an open breaker lets one request through as
+/// a probe. A compaction the provider declines is never sent, so it is none.
+#[tokio::test]
+async fn a_declined_compaction_does_not_probe_an_open_breaker_that_has_run_out() {
+    let rec = Recorder::default();
+    let base = waiting(rec.clone(), None).await;
+    let breaker = "breaker = { failure_threshold = 1, cooldown_secs = 0 }";
+    let h = in_order(&[("anthropic_messages", &base, 1e6, breaker)]);
+    let cfg = h.state.config.current();
+    let pool = &h.state.pool;
+    pool.record_failure(cfg.api_provider("p0").unwrap(), MODEL);
+    assert_eq!(pool.breaker_state("p0", MODEL), BreakerState::Open);
+    assert_eq!(pool.breaker_open_until("p0", MODEL), None, "run out");
+
+    let [(path, body), _] = side_requests();
+    let got = answer(&h, call(&as_key(&h, None), path, &body).await).await;
+    let declined = Some("compaction_unsupported");
+    assert_eq!((got.0, got.2.as_deref()), (503, declined));
+    assert_eq!(pool.breaker_state("p0", MODEL), BreakerState::Open);
+    assert_eq!(rec.count(), 0);
+}
+
+/// With another request of the key in flight, a compaction no provider can
+/// take is declined as it is without one, never refused for the key's cap.
+#[tokio::test]
+async fn a_compaction_no_provider_can_take_is_declined_whatever_is_in_flight() {
+    let base = upstream(Recorder::default(), anthropic_half(), true).await;
+    let h = in_order(&[("anthropic_messages", &base, 1e6, "")]);
+    let app = as_key(&h, Some(1_000.0));
+    let held = call(&app, "/v1/messages", &prompt("/v1/messages")).await;
+    assert_eq!(held.status(), 200);
+    let [(path, body), _] = side_requests();
+    let got = answer(&h, call(&app, path, &body).await).await;
+    assert_eq!(got.0, 503, "{got:?}");
+    let declined = Some("compaction_unsupported".to_string());
+    let want = (
+        503,
+        "overloaded_error".to_string(),
+        declined.clone(),
+        false,
+        declined,
+    );
+    assert_eq!(got, want);
 }
 
 /// A client's limit or count that the provider is not sent is not what is

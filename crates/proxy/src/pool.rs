@@ -812,7 +812,9 @@ impl ApiProviderPool {
     }
 
     /// Non-mutating availability of upstream `model` on the provider:
-    /// provider-wide checks plus that model's breaker (for route-test views).
+    /// provider-wide checks plus that model's breaker. For route-test views,
+    /// and for live routing to a provider that has no URL for the request's
+    /// endpoint: it only declines the request, so nothing is admitted.
     pub fn peek_available(&self, p: &ApiProviderConfig, model: &str) -> Result<(), SkipReason> {
         self.peek_provider_available(p)?;
         let now = self.now();

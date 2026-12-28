@@ -384,3 +384,45 @@ async fn a_compaction_skips_a_provider_that_inlines_images_for_a_plain_one() {
         assert_eq!(skipped.count(), 0, "{body}");
     }
 }
+
+/// A session bound to a provider that cannot take a compaction: the next one
+/// serves it, and the reply says the session's own target failed over.
+#[tokio::test]
+async fn a_compaction_moves_a_session_off_a_provider_that_cannot_take_it() {
+    let anthropic = spawn(Router::new().route(
+        "/v1/messages",
+        post(|| async { sse(anthropic_text_sse("hi")) }),
+    ))
+    .await;
+    let (responses, rec) = upstream().await;
+    let h = Harness::new(&format!(
+        r#"
+        [[api_providers]]
+        id = "an"
+        dialect = "anthropic_messages"
+        base_url = "{anthropic}"
+        [[api_providers]]
+        id = "oa"
+        dialect = "openai_responses"
+        base_url = "{responses}/v1"
+        [[models]]
+        model = "gpt-6-astra"
+        [[models.tiers]]
+        target = {{ kind = "api_provider_pool", providers = ["an"] }}
+        [[models.tiers]]
+        target = {{ kind = "api_provider_pool", providers = ["oa"] }}
+        "#
+    ));
+    let body = json!({"model": "gpt-6-astra", "input": [{"role": "user", "content": "x"}]});
+    let session = [("session-id", "compact-session-0123456789")];
+    let ask = |path| h.post_with(path, body.clone(), &session);
+    let (status, _, _) = ask("/v1/responses").await;
+    assert_eq!((status.as_u16(), rec.count()), (200, 0));
+    let (status, headers, reply) = ask("/v1/responses/compact").await;
+    assert_eq!(status, 200);
+    assert_eq!(reply, COMPACTED);
+    assert_eq!(
+        headers["x-pill-router-route-switch-reason"],
+        "failover_attempt_error"
+    );
+}

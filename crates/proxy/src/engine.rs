@@ -2874,6 +2874,11 @@ fn apply_transforms(body: &mut Value, p: &ApiProviderConfig) {
     }
 }
 
+/// Whether [`apply_transforms`] removes `thinking` from a body sent to `p`.
+fn removes_thinking(p: &ApiProviderConfig) -> bool {
+    p.transforms.strip_thinking_fields || drops(p, "thinking")
+}
+
 /// Apply `p`'s transforms to a built API body. `defaulted`: the router chose
 /// its `max_tokens` (see [`Engine::upstream_body`]). Returns whether it still
 /// did afterwards: a dropped `max_tokens` is the upstream's own default. When
@@ -3332,8 +3337,11 @@ fn output_left<'c>(
     } else {
         match parsed() {
             Some(c) if c.max_tokens.is_none() && p.dialect == ApiDialect::AnthropicMessages => {
+                // Thinking the transforms remove leaves the default without
+                // room for it, as in [`prepare_api_body`].
+                let thinking = c.thinking.as_ref().filter(|_| !removes_thinking(p));
                 return Some(dialect::anthropic::chosen_max_tokens(
-                    c.thinking.as_ref(),
+                    thinking,
                     upstream_model,
                 ));
             }
@@ -5724,25 +5732,29 @@ impl<'a> Engine<'a> {
         }
     }
 
-    async fn attempt_api(&mut self, p: &'a ApiProviderConfig, admission: Admission) -> Outcome {
+    /// The attempt on `p`, which has no URL ([`api_url`]) for this request's
+    /// endpoint: only a compaction or a web search has none on some dialects.
+    fn decline_api(&mut self, p: &ApiProviderConfig) -> Outcome {
+        self.trying(&api_key(&p.id), Transport::Http);
+        self.passthrough_declined = self.ctx.endpoint.is_json_passthrough();
+        Outcome::Next(format!(
+            "provider `{}` does not support this endpoint",
+            p.id
+        ))
+    }
+
+    /// The attempt on `p` at `url` ([`api_url`]).
+    async fn attempt_api(
+        &mut self,
+        p: &'a ApiProviderConfig,
+        url: String,
+        admission: Admission,
+    ) -> Outcome {
         // `admission` (breaker probe + spend reservation) is released on every
         // path out of here unless the committed response takes ownership.
         let mut admission = Some(admission);
         self.trying(&api_key(&p.id), Transport::Http);
         let upstream_model = p.upstream_model(&self.plan.model).to_string();
-        let Some(url) = api_url(
-            p,
-            self.ctx.endpoint,
-            &upstream_model,
-            self.ctx.client_stream,
-        ) else {
-            // Only a side endpoint has no URL on some dialects.
-            self.passthrough_declined = self.ctx.endpoint.is_json_passthrough();
-            return Outcome::Next(format!(
-                "provider `{}` does not support this endpoint",
-                p.id
-            ));
-        };
         let target = Target {
             key: api_key(&p.id),
             upstream_dialect: Some(p.dialect),
@@ -5752,9 +5764,11 @@ impl<'a> Engine<'a> {
         };
         // Web search has its own request schema: the provider's transforms
         // (written for Responses turns) never touch it, and it is never
-        // translated (`api_url` already refused every other dialect).
+        // translated (`api_url` has none for any other dialect).
         let search = self.ctx.endpoint == Endpoint::Search;
         let passthrough = forwards_body(self.ctx.endpoint, p);
+        // Only what the body builder would drop: which providers a compaction
+        // may go to is a stricter rule, [`media::can_carry`].
         if self.media_blocked(&target.key, passthrough, p.dialect == self.client()) {
             return self.media_skip(&target.key);
         }
@@ -8669,7 +8683,7 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
                         continue;
                     }
                     let upstream_model = p.upstream_model(&plan.model);
-                    let estimate = engine.estimate_api_cost(p, upstream_model);
+                    let url = api_url(p, ctx.endpoint, upstream_model, ctx.client_stream);
                     if search
                         && let Some(l) = state.router.locks().get(
                             &search_api_lock_key(&id, upstream_model),
@@ -8680,23 +8694,24 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
                         retry.note(RetryAt::At(l.until));
                         continue;
                     }
-                    let mut admission = match state.pool.admit(p, upstream_model, estimate) {
+                    // A provider with no URL for the endpoint declines below
+                    // without a call: it takes no breaker probe and holds
+                    // nothing against its own caps or the key's.
+                    let admitted = if url.is_some() {
+                        let estimate = engine.estimate_api_cost(p, upstream_model);
+                        state.pool.admit(p, upstream_model, estimate).map(Some)
+                    } else {
+                        state.pool.peek_available(p, upstream_model).map(|()| None)
+                    };
+                    let mut admission = match admitted {
                         Ok(a) => a,
                         Err(reason) => {
                             let at = admit_retry_at(state, p, upstream_model, &reason);
-                            // A provider that cannot take the request's shape
-                            // would only decline it once admitted: never a
-                            // retry time. Only the hint changes: the counts
-                            // below keep `at`, as the answer's status does.
-                            retry.note(
-                                if ctx.endpoint.is_json_passthrough()
-                                    && !target_takes_json_passthrough(&cfg, &api_key(&id))
-                                {
-                                    RetryAt::Never
-                                } else {
-                                    at
-                                },
-                            );
+                            // A provider that cannot take the endpoint would
+                            // only decline the request: never a retry time.
+                            // Only the hint changes: the counts below keep
+                            // `at`, as the answer's status does.
+                            retry.note(if url.is_none() { RetryAt::Never } else { at });
                             if is_sticky {
                                 engine.note_sticky_fail(RouteSwitchReason::FailoverExhausted);
                             }
@@ -8708,8 +8723,9 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
                             continue;
                         }
                     };
-                    if let Some(k) = ctx.caller.as_ref().and_then(|c| c.api_key_id.as_deref())
-                        && let Err(why) = state.pool.reserve_caller(&mut admission, k)
+                    if let Some(admission) = &mut admission
+                        && let Some(k) = ctx.caller.as_ref().and_then(|c| c.api_key_id.as_deref())
+                        && let Err(why) = state.pool.reserve_caller(admission, k)
                     {
                         return caller_refusal_response(client, search, why, state.router.now());
                     }
@@ -8721,7 +8737,10 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
                     engine.begin_attempt();
                     tries += 1;
                     last_target = Some(api_key(&id));
-                    let outcome = engine.attempt_api(p, admission).await;
+                    let outcome = match url.zip(admission) {
+                        Some((url, admission)) => engine.attempt_api(p, url, admission).await,
+                        None => engine.decline_api(p),
+                    };
                     if is_sticky && !answers(&outcome) {
                         let fallback = if matches!(outcome, Outcome::MediaUnsupported) {
                             RouteSwitchReason::FailoverMediaUnsupported
@@ -11055,13 +11074,14 @@ mod tests {
     /// The body `p` is sent for a `client`'s `body`, the router's own edits
     /// of a passthrough aside.
     fn sent_to(client: ApiDialect, p: &ApiProviderConfig, model: &str, body: &Value) -> Value {
-        let mut sent = if forwards_body(turn_at(client), p) {
-            body.clone()
+        let (mut sent, defaulted) = if forwards_body(turn_at(client), p) {
+            (body.clone(), false)
         } else {
             let req = dialect::parse_request(client, body).unwrap();
-            dialect::build_request(p.dialect, &req, model).unwrap()
+            let built = dialect::build_request(p.dialect, &req, model).unwrap();
+            (built, req.max_tokens.is_none())
         };
-        prepare_api_body(&mut sent, p, model, false);
+        prepare_api_body(&mut sent, p, model, defaulted);
         sent
     }
 
@@ -11185,7 +11205,8 @@ mod tests {
     }
 
     /// With no limit of the client's, the `max_tokens` the router writes for
-    /// an Anthropic provider is held, by model and thinking.
+    /// an Anthropic provider is held, by model and thinking, and by whether
+    /// the provider's transforms remove the thinking.
     #[test]
     fn the_output_limit_the_router_picks_is_held() {
         use ApiDialect::{AnthropicMessages, OpenaiChat, OpenaiResponses};
@@ -11220,11 +11241,28 @@ mod tests {
             ]);
         }
         // An Anthropic client's body is rebuilt to inline its images.
-        let p = on(AnthropicMessages, json!({"inline_remote_images": true}));
+        let inlining = |mut transforms: Value| {
+            transforms["inline_remote_images"] = json!(true);
+            on(AnthropicMessages, transforms)
+        };
+        let p = inlining(json!({}));
+        // Other providers, and whether their transforms remove the thinking.
+        let others = [
+            (inlining(json!({"strip_thinking_fields": true})), true),
+            (inlining(json!({"drop_fields": ["thinking"]})), true),
+            (
+                inlining(json!({"strip_thinking_fields": true, "drop_fields": ["thinking"]})),
+                true,
+            ),
+            (
+                inlining(json!({"drop_fields": ["output_config", "reasoning"]})),
+                false,
+            ),
+        ];
         // A thinking budget past the clamp, on a model of no known limit, is
         // held as the clamp.
-        let sent_max = |client, model: &str, body: &Value| {
-            let sent = sent_to(client, &p, model, body)["max_tokens"].as_u64();
+        let sent_max = |client, p: &ApiProviderConfig, model: &str, body: &Value| {
+            let sent = sent_to(client, p, model, body)["max_tokens"].as_u64();
             sent.map(|n| n.min(MAX_OUTPUT_TOKENS))
         };
         let mut picked = std::collections::BTreeSet::new();
@@ -11246,10 +11284,20 @@ mod tests {
         ] {
             for (client, fields) in &asks {
                 let mut body = asking(*client, fields.clone());
-                let sent = sent_max(*client, model, &body);
+                let sent = sent_max(*client, &p, model, &body);
                 let held_now = held(*client, &p, model, &body, false);
                 assert_eq!(Some(held_now), sent, "{model} {body}");
                 picked.insert(held_now);
+                for (p, removes) in &others {
+                    let at = format!("{model} {body} {:?}", p.transforms);
+                    let want = if *removes {
+                        dialect::anthropic::default_max_tokens(model)
+                    } else {
+                        held_now
+                    };
+                    assert_eq!(held(*client, p, model, &body, false), want, "{at}");
+                    assert_eq!(sent_max(*client, p, model, &body), Some(want), "{at}");
+                }
 
                 // A tool turn may go without its thinking, so with less.
                 if *client == OpenaiResponses {
@@ -11270,9 +11318,12 @@ mod tests {
                             {"type": "tool_result", "tool_use_id": "t", "content": "y"}]}),
                     ]);
                 }
-                let sent = sent_max(*client, model, &body);
-                let held_now = held(*client, &p, model, &body, false);
-                assert!(Some(held_now) >= sent, "{model} {held_now} {sent:?} {body}");
+                for p in others.iter().map(|(p, _)| p).chain([&p]) {
+                    let sent = sent_max(*client, p, model, &body);
+                    let held = held(*client, p, model, &body, false);
+                    let at = format!("{model} {body} {:?}", p.transforms);
+                    assert!(sent.is_some_and(|n| held >= n), "{held} {sent:?} {at}");
+                }
             }
         }
         // From the oldest models' default to the whole of the newest's.
