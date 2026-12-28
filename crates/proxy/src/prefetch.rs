@@ -110,28 +110,40 @@ impl Default for MediaFetcher {
     }
 }
 
-/// What one request already fetched, by part index (`(message, part)` of
-/// its one parse): failover attempts reuse it instead of fetching again.
+/// What a part was fetched as, and its trimmed URL. No kind: an image. The
+/// kind counts, since it decides which bytes are taken and how they are typed.
+type FetchKey = (Option<MediaKind>, String);
+
+/// What one request already fetched, by kind and URL: failover attempts
+/// reuse it instead of fetching again, whether they send the client's own
+/// body or one built from its parse.
+///
+/// A body may hold one URL many times. It is fetched once, but every copy an
+/// attempt inlines counts toward the limits, as each makes the body larger.
 #[derive(Debug, Default, Clone)]
 pub struct PrefetchMemo {
     /// `(media type, base64, decoded length)` of each fetched part.
-    parts: std::collections::HashMap<(usize, usize), (String, String, u64)>,
-    /// Decoded bytes of every fetched image.
-    image_bytes: usize,
-    /// Decoded bytes of the fetched parts the current attempt inlines
-    /// (fetched now or reused): a part an attempt sends as a URL is not
+    parts: std::collections::HashMap<FetchKey, (String, String, u64)>,
+    /// How many parts the current attempt inlined (fetched now or reused).
+    attempt_parts: usize,
+    /// Decoded bytes of the images among them.
+    attempt_image_bytes: u64,
+    /// Decoded bytes of all of them: a part an attempt sends as a URL is not
     /// counted, even when an earlier attempt fetched it.
     attempt_bytes: u64,
 }
 
 impl PrefetchMemo {
-    /// How many remote parts were fetched.
+    /// How many remote parts were fetched (one per kind and URL).
     pub fn fetched(&self) -> usize {
         self.parts.len()
     }
 
-    /// Start counting a new attempt's inlined bytes ([`Self::attempt_bytes`]).
+    /// Start counting a new attempt's inlined parts and bytes
+    /// ([`Self::attempt_bytes`]).
     pub fn begin_attempt(&mut self) {
+        self.attempt_parts = 0;
+        self.attempt_image_bytes = 0;
         self.attempt_bytes = 0;
     }
 
@@ -140,21 +152,42 @@ impl PrefetchMemo {
         self.attempt_bytes
     }
 
-    /// A memoized part, counted as inlined by this attempt.
-    fn reuse(&mut self, at: (usize, usize)) -> Option<(String, String)> {
-        let (media_type, data, len) = self.parts.get(&at).cloned()?;
+    /// Whether this attempt may inline no more parts of at most `max`.
+    fn is_full(&self, max: usize) -> bool {
+        self.attempt_parts >= max
+    }
+
+    /// The decoded length of a memoized part.
+    fn len_of(&self, key: &FetchKey) -> Option<u64> {
+        self.parts.get(key).map(|(_, _, len)| *len)
+    }
+
+    /// Count a part of `len` decoded bytes as inlined by this attempt.
+    fn count(&mut self, key: &FetchKey, len: u64) {
+        self.attempt_parts += 1;
         self.attempt_bytes = self.attempt_bytes.saturating_add(len);
+        if key.0.is_none() {
+            self.attempt_image_bytes = self.attempt_image_bytes.saturating_add(len);
+        }
+    }
+
+    /// A memoized part, counted as inlined by this attempt: its media type
+    /// and base64.
+    fn reuse(&mut self, key: &FetchKey) -> Option<(String, String)> {
+        let (media_type, data, len) = self.parts.get(key).cloned()?;
+        self.count(key, len);
         Some((media_type, data))
     }
 
-    /// Keep a freshly fetched part (inlined by this attempt): its base64.
-    fn keep(&mut self, at: (usize, usize), media_type: &str, body: Vec<u8>) -> String {
+    /// Keep a freshly fetched part (inlined by this attempt): its media type
+    /// and base64.
+    fn keep(&mut self, key: FetchKey, media_type: String, body: Vec<u8>) -> (String, String) {
         let len = body.len() as u64;
         let data = base64::engine::general_purpose::STANDARD.encode(body);
-        self.attempt_bytes = self.attempt_bytes.saturating_add(len);
+        self.count(&key, len);
         self.parts
-            .insert(at, (media_type.to_string(), data.clone(), len));
-        data
+            .insert(key, (media_type.clone(), data.clone(), len));
+        (media_type, data)
     }
 }
 
@@ -256,18 +289,13 @@ impl MediaFetcher {
         memo: &mut PrefetchMemo,
     ) -> Result<usize, PrefetchError> {
         let mut n = 0;
-        for (at, src) in req.indexed_images_mut() {
+        for src in req.images_mut() {
             let ImageSource::Url { url } = src else {
                 continue;
             };
             let parsed = ImageSource::from_url(url);
             if matches!(parsed, ImageSource::Base64 { .. }) {
                 *src = parsed;
-                continue;
-            }
-            if let Some((media_type, data)) = memo.reuse(at) {
-                *src = ImageSource::Base64 { media_type, data };
-                n += 1;
                 continue;
             }
             let u = url.trim();
@@ -279,26 +307,61 @@ impl MediaFetcher {
                     "data URL is not base64 or not an image".into(),
                 ));
             }
-            if memo.fetched() >= self.max_images {
-                return Err(PrefetchError::TooManyImages(self.max_images));
-            }
-            let left = self.max_total_bytes.saturating_sub(memo.image_bytes);
-            if left == 0 {
-                return Err(PrefetchError::TotalTooLarge(self.max_total_bytes));
-            }
-            let limit = self.max_bytes.min(left);
-            let (media_type, body) = match self.fetch(u, limit).await {
-                Err(PrefetchError::TooLarge(_)) if limit < self.max_bytes => {
-                    return Err(PrefetchError::TotalTooLarge(self.max_total_bytes));
-                }
-                r => r?,
-            };
-            memo.image_bytes += body.len();
-            let data = memo.keep(at, &media_type, body);
+            let (media_type, data) = self.image_memo(u, memo).await?;
             *src = ImageSource::Base64 { media_type, data };
             n += 1;
         }
         Ok(n)
+    }
+
+    /// Replace each remote image URL of `urls` with a `data:` URL of what it
+    /// points at, under the limits of [`Self::inline_images_memo`], reusing
+    /// what `memo` already holds; what is fetched is added to it.
+    pub async fn inline_image_urls(
+        &self,
+        urls: Vec<&mut String>,
+        memo: &mut PrefetchMemo,
+    ) -> Result<(), PrefetchError> {
+        for url in urls {
+            let (media_type, data) = self.image_memo(url.trim(), memo).await?;
+            *url = ImageSource::Base64 { media_type, data }.as_data_url();
+        }
+        Ok(())
+    }
+
+    /// The image at the trimmed remote URL `u` for the current attempt, from
+    /// `memo` or else fetched into it: its media type and base64.
+    async fn image_memo(
+        &self,
+        u: &str,
+        memo: &mut PrefetchMemo,
+    ) -> Result<(String, String), PrefetchError> {
+        let key = (None, u.to_string());
+        if memo.is_full(self.max_images) {
+            return Err(PrefetchError::TooManyImages(self.max_images));
+        }
+        let used = usize::try_from(memo.attempt_image_bytes).unwrap_or(usize::MAX);
+        let left = self.max_total_bytes.saturating_sub(used);
+        if memo.len_of(&key).is_some_and(|len| len > left as u64) {
+            return Err(PrefetchError::TotalTooLarge(self.max_total_bytes));
+        }
+        if let Some(part) = memo.reuse(&key) {
+            return Ok(part);
+        }
+        if memo.fetched() >= self.max_images {
+            return Err(PrefetchError::TooManyImages(self.max_images));
+        }
+        if left == 0 {
+            return Err(PrefetchError::TotalTooLarge(self.max_total_bytes));
+        }
+        let limit = self.max_bytes.min(left);
+        let (media_type, body) = match self.fetch(u, limit).await {
+            Err(PrefetchError::TooLarge(_)) if limit < self.max_bytes => {
+                return Err(PrefetchError::TotalTooLarge(self.max_total_bytes));
+            }
+            r => r?,
+        };
+        Ok(memo.keep(key, media_type, body))
     }
 
     /// Fetch every remote media part `want` names (by kind) to inline
@@ -308,8 +371,9 @@ impl MediaFetcher {
     /// [`PrefetchMemo::attempt_bytes`]): a part over
     /// `min(max_media_bytes, inline_cap)`, or a fetch that takes the total
     /// over `inline_cap`, is a size error
-    /// ([`PrefetchError::is_too_large`]). At most `max_images` remote parts
-    /// per request, images included.
+    /// ([`PrefetchError::is_too_large`]). So is a reused part that takes what
+    /// this attempt inlined over `inline_cap`. At most `max_images` remote
+    /// parts per request, images included.
     pub async fn inline_media(
         &self,
         req: &mut CanonicalRequest,
@@ -320,16 +384,11 @@ impl MediaFetcher {
     ) -> Result<usize, PrefetchError> {
         let part_cap = (self.max_media_bytes as u64).min(inline_cap);
         let mut n = 0;
-        for (at, kind, src) in req.media_mut() {
+        for (kind, src) in req.media_mut() {
             let MediaSource::Url { url } = src else {
                 continue;
             };
             if !want(kind) {
-                continue;
-            }
-            if let Some((media_type, data)) = memo.reuse(at) {
-                *src = MediaSource::Base64 { media_type, data };
-                n += 1;
                 continue;
             }
             let u = url.trim();
@@ -337,6 +396,19 @@ impl MediaFetcher {
                 return Err(PrefetchError::InvalidUrl(
                     "media URL is empty or an unusable data URL".into(),
                 ));
+            }
+            let key = (Some(kind), u.to_string());
+            if memo.is_full(self.max_images) {
+                return Err(PrefetchError::TooManyParts(self.max_images));
+            }
+            let room = inline_cap.saturating_sub(memo.attempt_bytes());
+            if memo.len_of(&key).is_some_and(|len| len > room) {
+                return Err(PrefetchError::MediaTotalTooLarge(inline_cap));
+            }
+            if let Some((media_type, data)) = memo.reuse(&key) {
+                *src = MediaSource::Base64 { media_type, data };
+                n += 1;
+                continue;
             }
             if memo.fetched() >= self.max_images {
                 return Err(PrefetchError::TooManyParts(self.max_images));
@@ -353,7 +425,7 @@ impl MediaFetcher {
                 }
                 r => r?,
             };
-            let data = memo.keep(at, &media_type, body);
+            let (media_type, data) = memo.keep(key, media_type, body);
             *src = MediaSource::Base64 { media_type, data };
             n += 1;
         }
@@ -699,8 +771,10 @@ mod tests {
         ));
         // One remote part already fetched (the image, memoized): the media
         // part would be the second of at most one.
-        memo.parts
-            .insert((0, 0), ("image/png".into(), "AAAA".into(), 3));
+        memo.parts.insert(
+            (None, "http://198.51.100.1/a.png".into()),
+            ("image/png".into(), "AAAA".into(), 3),
+        );
         assert_eq!(
             f.inline_media(
                 &mut media("http://198.51.100.1/a.pdf"),
@@ -755,8 +829,10 @@ mod tests {
         };
         // An earlier attempt fetched the video (90 bytes).
         let mut memo = PrefetchMemo::default();
-        memo.parts
-            .insert((0, 0), ("video/mp4".into(), "AAAA".into(), 90));
+        memo.parts.insert(
+            (Some(MediaKind::Video), "http://198.51.100.1/v.mp4".into()),
+            ("video/mp4".into(), "AAAA".into(), 90),
+        );
         // This attempt sends the video as a URL and fetches only the PDF:
         // 20 inline + 0 inlined so far leaves room under a 100-byte cap, so
         // the fetch is tried (and refused for its address, not its size).
@@ -858,6 +934,104 @@ mod tests {
         assert_eq!(
             f0.inline_images(&mut req).await,
             Err(PrefetchError::TooManyImages(0))
+        );
+    }
+
+    /// A URL the body holds many times is fetched once, and every copy still
+    /// counts toward the part and byte limits, in the client's own body and
+    /// in one built from its parse. An image is never reused as a file.
+    #[tokio::test]
+    async fn copies_of_one_url_count_toward_the_limits() {
+        const URL: &str = "http://198.51.100.1/a.png";
+        let f = MediaFetcher {
+            max_images: 3,
+            max_total_bytes: 100,
+            ..Default::default()
+        };
+        let memo_of = |len: u64| {
+            let mut memo = PrefetchMemo::default();
+            memo.parts
+                .insert((None, URL.into()), ("image/png".into(), "AAAA".into(), len));
+            memo
+        };
+        for (len, copies, want) in [
+            (30, 3, Ok(())),
+            (30, 4, Err(PrefetchError::TooManyImages(3))),
+            (50, 2, Ok(())),
+            (50, 3, Err(PrefetchError::TotalTooLarge(100))),
+        ] {
+            let mut memo = memo_of(len);
+            // Around a URL, whitespace says nothing.
+            let mut urls = vec![format!(" {URL}\n"); copies];
+            let mut req = CanonicalRequest {
+                messages: vec![CanonMessage {
+                    role: Role::User,
+                    content: urls
+                        .iter()
+                        .map(|url| ContentPart::Image {
+                            source: ImageSource::Url { url: url.clone() },
+                        })
+                        .collect(),
+                }],
+                ..Default::default()
+            };
+            // Two attempts, one of each form: each starts from nothing.
+            for _ in 0..2 {
+                memo.begin_attempt();
+                let got = f.inline_image_urls(urls.iter_mut().collect(), &mut memo);
+                assert_eq!(got.await, want, "{len} {copies}");
+                if want.is_ok() {
+                    assert_eq!(memo.attempt_bytes(), len * copies as u64);
+                    assert!(urls.iter().all(|u| u == "data:image/png;base64,AAAA"));
+                }
+                urls = vec![URL.to_string(); copies];
+            }
+            memo.begin_attempt();
+            let got = f.inline_images_memo(&mut req, &mut memo).await;
+            assert_eq!(got.map(|_| ()), want, "{len} {copies}");
+            if want.is_ok() {
+                assert_eq!(memo.attempt_bytes(), len * copies as u64);
+            }
+            assert_eq!(memo.fetched(), 1);
+        }
+
+        // Other media: the parts, and the inline cap.
+        let pdfs = |copies: usize| CanonicalRequest {
+            messages: vec![CanonMessage {
+                role: Role::User,
+                content: vec![
+                    ContentPart::Media {
+                        kind: MediaKind::Pdf,
+                        source: MediaSource::Url { url: URL.into() },
+                        filename: None,
+                    };
+                    copies
+                ],
+            }],
+            ..Default::default()
+        };
+        for (cap, copies, want) in [
+            (90, 3, Ok(3)),
+            (1_000, 4, Err(PrefetchError::TooManyParts(3))),
+            (80, 3, Err(PrefetchError::MediaTotalTooLarge(80))),
+        ] {
+            let mut memo = memo_of(1);
+            memo.parts.insert(
+                (Some(MediaKind::Pdf), URL.into()),
+                ("application/pdf".into(), "AAAA".into(), 30),
+            );
+            let mut req = pdfs(copies);
+            let got = f.inline_media(&mut req, &mut memo, |_| true, cap, 0);
+            assert_eq!(got.await, want, "{cap} {copies}");
+        }
+        // An image fetched from the URL is not a PDF: it is asked for again
+        // (and here refused for its address).
+        let got = f
+            .inline_media(&mut pdfs(1), &mut memo_of(1), |_| true, 1_000, 0)
+            .await;
+        assert!(
+            matches!(got, Err(PrefetchError::PrivateAddress(_))),
+            "{got:?}"
         );
     }
 }

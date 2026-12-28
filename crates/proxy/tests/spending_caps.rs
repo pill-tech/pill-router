@@ -521,6 +521,27 @@ async fn a_compaction_is_held_to_the_default_output_or_a_larger_limit() {
     }
 }
 
+/// A Responses provider that inlines images is sent the client's own body, so
+/// the output limit in it is the one held, in any number form its wire reads.
+#[tokio::test]
+async fn a_turn_on_a_provider_that_inlines_images_is_held_to_the_clients_limit() {
+    for transforms in ["{}", "{ inline_remote_images = true }"] {
+        for (fields, output) in [
+            (json!({}), 4_096.0),
+            (json!({"max_output_tokens": 1}), 1.0),
+            (json!({"max_output_tokens": 10.0}), 10.0),
+            (json!({"max_output_tokens": 10_000}), 10_000.0),
+            (json!({"max_tokens": 1}), 4_096.0),
+        ] {
+            let mut body = json!({"model": MODEL, "input": [{"role": "user", "content": "x"}]});
+            for (k, v) in fields.as_object().unwrap() {
+                body[k] = v.clone();
+            }
+            assert_side_hold("/v1/responses", transforms, &body, output, 429).await;
+        }
+    }
+}
+
 /// With no limit of the client's, what is held is the one the router sends
 /// an Anthropic provider, translated or rebuilt.
 #[tokio::test]

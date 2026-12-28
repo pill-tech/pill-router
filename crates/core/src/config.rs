@@ -953,7 +953,9 @@ pub struct ParamTransforms {
     /// Gemini.
     pub enforce_service_tier: Option<String>,
     /// Upstream cannot fetch remote image URLs; inline them as base64 first.
-    /// Never in a compaction (`/v1/responses/compact`), which goes as sent.
+    /// An OpenAI Responses body (a turn or a compaction) is otherwise sent as
+    /// the client wrote it; a chat or an Anthropic one is rebuilt. Never in a
+    /// web search (`/v1/alpha/search`).
     pub inline_remote_images: bool,
     /// Extra top-level body fields to drop.
     pub drop_fields: Vec<String>,

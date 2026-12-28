@@ -1104,8 +1104,8 @@ async fn a_file_id_in_a_prompt_variable_reaches_an_opted_in_provider_only() {
 }
 
 /// With a Responses target behind the chat one, the chat target is skipped
-/// and the Responses target gets the template whole, through same-dialect
-/// passthrough and through a Responses-to-Responses rebuild alike.
+/// and the Responses target gets the template whole, one that inlines images
+/// too, a remote image in a variable included.
 #[tokio::test]
 async fn a_stored_prompt_skips_other_wires_and_reaches_a_responses_target() {
     let sent = json!({"model": MODEL, "input": "summarize",
@@ -1136,21 +1136,24 @@ async fn a_stored_prompt_skips_other_wires_and_reaches_a_responses_target() {
         assert_eq!(resp.count(), 1, "{more}");
         assert_eq!(resp.last_body()["prompt"], sent["prompt"], "{more}");
         assert_no_side_effects(&e);
-        // A remote image in a variable has no canonical form (prefetch
-        // never sees it): passthrough only, never a rebuild that would
-        // send it un-inlined.
+        // A remote image in a variable has no canonical form: passthrough
+        // only, inlined where it is for a provider that cannot fetch it.
+        let (files, gets) = file_server().await;
+        let url = format!("{files}/big.png");
         let image = json!({"model": MODEL, "input": "describe", "prompt": {"id": "pmpt_abc",
-            "variables": {"pic": {"type": "input_image",
-                "image_url": "https://example.com/a.png"}}}});
+            "variables": {"pic": {"type": "input_image", "image_url": url}}}});
         let (st, _, b) = e.h.post("/v1/responses", image.clone()).await;
         let body = String::from_utf8_lossy(&b);
+        assert_eq!(st, StatusCode::OK, "{more}: {body}");
+        assert_eq!(resp.count(), 2, "{more}");
+        let up = resp.last_body()["prompt"].clone();
         if more.is_empty() {
-            assert_eq!(st, StatusCode::OK, "{body}");
-            assert_eq!(resp.count(), 2);
-            assert_eq!(resp.last_body()["prompt"], image["prompt"]);
+            assert_eq!(up, image["prompt"]);
+            assert_eq!(gets.load(Ordering::SeqCst), 0);
         } else {
-            assert_eq!(st, StatusCode::BAD_REQUEST, "{more}: {body}");
-            assert_eq!(resp.count(), 1, "{more}");
+            let sent = up["variables"]["pic"]["image_url"].as_str().unwrap();
+            assert!(sent.starts_with("data:image/png;base64,"), "{up}");
+            assert_eq!(gets.load(Ordering::SeqCst), 1);
         }
         assert_eq!(chat.count(), 0, "{more}");
         assert_eq!(e.backend.calls("acp"), 0, "{more}");
@@ -1373,8 +1376,7 @@ async fn null_conversation_state_is_none() {
 
 /// With a Responses target behind the chat one, the harness and the chat
 /// target are skipped and the Responses target gets the state field as
-/// sent (and the PDF), through same-dialect passthrough and through a
-/// Responses-to-Responses rebuild alike.
+/// sent (and the PDF), one that inlines images too.
 #[tokio::test]
 async fn conversation_state_skips_other_wires_and_reaches_a_responses_target() {
     for more in [
@@ -1416,7 +1418,7 @@ async fn conversation_state_skips_other_wires_and_reaches_a_responses_target() {
 /// The streaming twin of
 /// `conversation_state_skips_other_wires_and_reaches_a_responses_target`:
 /// the Responses target gets the state field as sent and the client gets
-/// its stream, through passthrough and a rebuild alike.
+/// its stream, one that inlines images too.
 #[tokio::test]
 async fn streamed_conversation_state_skips_other_wires_and_reaches_a_responses_target() {
     for more in [
@@ -1492,13 +1494,12 @@ async fn conversation_state_fails_over_from_one_responses_target_to_another() {
     assert_eq!(e.backend.calls("acp"), 0);
 }
 
-/// A Responses-to-Responses rebuild (`inline_remote_images`) sends the
-/// client's `store` as passthrough would: `true` stays `true` (the next
-/// turn's `previous_response_id` finds this response), `false` stays
-/// `false`, and none stays none (the upstream's default). The state field
-/// is intact.
+/// A Responses provider that inlines images (`inline_remote_images`) gets
+/// the client's `store` as sent: `true` stays `true` (the next turn's
+/// `previous_response_id` finds this response), `false` stays `false`, and
+/// none stays none (the upstream's default). So is all else.
 #[tokio::test]
-async fn a_responses_rebuild_keeps_the_clients_store() {
+async fn a_responses_provider_that_inlines_images_gets_the_clients_store() {
     let (resp_url, resp) = mock(responses_reply(), 0).await;
     let e = env(
         ALL_ROUTE,
@@ -1516,12 +1517,9 @@ async fn a_responses_rebuild_keeps_the_clients_store() {
         if let Some(s) = store {
             sent["store"] = json!(s);
         }
-        let (st, _, b) = e.h.post("/v1/responses", sent).await;
+        let (st, _, b) = e.h.post("/v1/responses", sent.clone()).await;
         assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
-        let up = resp.last_body();
-        assert_eq!(up.get("store").and_then(Value::as_bool), store, "{up}");
-        assert_eq!(up["previous_response_id"], "resp_prev", "{up}");
-        assert!(up.to_string().contains(PDF_B64), "{up}");
+        assert_eq!(resp.last_body(), sent);
     }
     assert_eq!(resp.count(), 3);
     assert_eq!(e.backend.calls("acp"), 0);
@@ -1546,12 +1544,11 @@ fn input_with_item(item: &Value, pdf: bool) -> Value {
     input
 }
 
-/// A stored-state input item ([`state_items`]) has no canonical form:
-/// only a Responses provider in byte passthrough keeps it. One whose
-/// rewrite rebuilds the body (`inline_remote_images`, first in the tier)
-/// is skipped with no call; the passthrough one gets the item as sent.
+/// A stored-state input item ([`state_items`]) has no canonical form: only
+/// a Responses API provider keeps it. The first in the tier inlines images
+/// (`inline_remote_images`) and gets the item as sent; no other is called.
 #[tokio::test]
-async fn stored_state_items_reach_a_passthrough_responses_provider_only() {
+async fn stored_state_items_reach_a_responses_provider_only() {
     let (inline_url, inline) = mock(responses_reply(), 0).await;
     let (resp_url, resp) = mock(responses_reply(), 0).await;
     let (chat_url, chat) = mock(chat_reply(), 0).await;
@@ -1577,57 +1574,43 @@ async fn stored_state_items_reach_a_passthrough_responses_provider_only() {
             let at = format!("{item} pdf={pdf}");
             assert_eq!(st, StatusCode::OK, "{at}: {}", String::from_utf8_lossy(&b));
             served += 1;
-            assert_eq!(resp.count(), served, "{at}");
-            assert_eq!(resp.last_body()["input"], sent["input"], "{at}");
+            assert_eq!(inline.count(), served, "{at}");
+            assert_eq!(inline.last_body()["input"], sent["input"], "{at}");
         }
     }
-    assert_eq!(inline.count(), 0);
+    assert_eq!(resp.count(), 0);
     assert_eq!(chat.count(), 0);
     assert_eq!(e.backend.calls("acp"), 0);
     assert_no_side_effects(&e);
 }
 
-/// A stored-state input item on a route with no passthrough Responses
-/// provider (chat only, or only a rebuilding Responses provider) is a 400
-/// naming conversation state, with no upstream call: never sent without
-/// the item.
+/// A stored-state input item on a route with no Responses provider is a 400
+/// naming conversation state, with no upstream call: never sent without the
+/// item.
 #[tokio::test]
-async fn stored_state_items_without_a_passthrough_keeper_are_a_400() {
+async fn stored_state_items_without_a_keeper_are_a_400() {
     let (chat_url, chat) = mock(chat_reply(), 0).await;
-    let (inline_url, inline) = mock(responses_reply(), 0).await;
-    for with_inline in [false, true] {
-        let mut apis = vec![("chat", "openai_chat", chat_url.as_str(), "")];
-        if with_inline {
-            apis.push((
-                "inline",
-                "openai_responses",
-                inline_url.as_str(),
-                "[api_providers.transforms]\ninline_remote_images = true",
-            ));
-        }
-        let e = env(ALL_ROUTE, &apis, "");
-        let mut sent_count = 0;
-        for item in state_items() {
-            for pdf in [false, true] {
-                let sent = json!({"model": MODEL, "input": input_with_item(&item, pdf)});
-                let (st, _, b) = e.h.post("/v1/responses", sent).await;
-                assert_unsupported(st, &body_json(&b), "conversation state");
-                sent_count += 1;
-            }
-        }
-        assert_eq!(e.backend.calls("acp"), 0);
-        assert_no_side_effects(&e);
-        let rows = errors(&e.h);
-        assert_eq!(rows.len(), sent_count, "{rows:?}");
-        for r in &rows {
-            assert_eq!(
-                r.message, "no target of this route can take conversation state",
-                "{r:?}"
-            );
+    let e = env(ALL_ROUTE, &[("chat", "openai_chat", &chat_url, "")], "");
+    let mut sent_count = 0;
+    for item in state_items() {
+        for pdf in [false, true] {
+            let sent = json!({"model": MODEL, "input": input_with_item(&item, pdf)});
+            let (st, _, b) = e.h.post("/v1/responses", sent).await;
+            assert_unsupported(st, &body_json(&b), "conversation state");
+            sent_count += 1;
         }
     }
+    assert_eq!(e.backend.calls("acp"), 0);
+    assert_no_side_effects(&e);
+    let rows = errors(&e.h);
+    assert_eq!(rows.len(), sent_count, "{rows:?}");
+    for r in &rows {
+        assert_eq!(
+            r.message, "no target of this route can take conversation state",
+            "{r:?}"
+        );
+    }
     assert_eq!(chat.count(), 0);
-    assert_eq!(inline.count(), 0);
 }
 
 /// Codex HTTP OAuth speaks Responses but stores nothing (the router sends
@@ -2003,16 +1986,10 @@ async fn reasoning_by_id_passes_through_a_responses_provider_verbatim() {
     assert_eq!(resp.count(), 2);
 }
 
-/// A route with Codex HTTP OAuth first, then (one tier) a rebuilding
-/// Responses provider (`inline_remote_images`) and, with `anth`, an
-/// Anthropic provider at `anth_url`. The Codex account is signed in.
-async fn codex_inline_route(codex_base: &str, inline_url: &str, anth_url: Option<&str>) -> Harness {
-    codex_route(codex_base, Some(inline_url), anth_url).await
-}
-
-/// [`codex_inline_route`], with the rebuilding Responses provider only
-/// when `inline_url` is given; with neither it nor `anth_url`, a route of
-/// Codex HTTP OAuth alone.
+/// A route with Codex HTTP OAuth first, then (one tier) a Responses provider
+/// that inlines images (`inline_remote_images`) at `inline_url` and an
+/// Anthropic provider at `anth_url`, each only when given. The Codex account
+/// is signed in.
 async fn codex_route(
     codex_base: &str,
     inline_url: Option<&str>,
@@ -2096,21 +2073,32 @@ async fn codex_mock() -> (String, Recorder) {
     (spawn(app).await, codex)
 }
 
-/// A reasoning item by `id` on a route whose first targets are Codex
-/// HTTP OAuth and a rebuilding Responses provider, then an Anthropic
-/// provider: both would send it on without the reasoning it points at,
-/// so both are skipped (no call) and the Anthropic provider serves, text
-/// only or with a PDF. Without it, Codex serves the same request.
+/// A reasoning item by `id` on a route whose first target is Codex HTTP
+/// OAuth, which would send it on without the reasoning it points at: it is
+/// skipped (no call), text only or with a PDF. The Responses provider after
+/// it, one that inlines images, gets the item as sent; with none, an
+/// Anthropic provider serves. Without the item, Codex serves the request.
 #[tokio::test]
-async fn reasoning_by_id_skips_codex_oauth_and_a_responses_rebuild() {
+async fn reasoning_by_id_skips_codex_oauth_only() {
     let (codex_base, codex) = codex_mock().await;
     let (inline_url, inline) = mock(responses_reply(), 0).await;
     let (anth_url, anth) = mock(anthropic_reply(), 0).await;
-    let h = codex_inline_route(&codex_base, &inline_url, Some(&anth_url)).await;
+    let h = codex_route(&codex_base, Some(&inline_url), Some(&anth_url)).await;
     let plain = json!({"model": MODEL, "input": responses_input(true)});
     let (st, _, b) = h.post("/v1/responses", plain).await;
     assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
     assert_eq!(codex.count(), 1);
+    for (n, pdf) in [false, true].into_iter().enumerate() {
+        let sent = json!({"model": MODEL,
+            "input": input_with_item(&router_reasoning(), pdf)});
+        let (st, _, b) = h.post("/v1/responses", sent.clone()).await;
+        let reply = String::from_utf8_lossy(&b);
+        assert_eq!(st, StatusCode::OK, "pdf={pdf}: {reply}");
+        assert_eq!(inline.count(), n + 1, "pdf={pdf}");
+        assert_eq!(inline.last_body()["input"], sent["input"], "pdf={pdf}");
+    }
+    assert_eq!(anth.count(), 0);
+    let h = codex_route(&codex_base, None, Some(&anth_url)).await;
     for (n, pdf) in [false, true].into_iter().enumerate() {
         let sent = json!({"model": MODEL,
             "input": input_with_item(&router_reasoning(), pdf)});
@@ -2127,17 +2115,15 @@ async fn reasoning_by_id_skips_codex_oauth_and_a_responses_rebuild() {
         assert_eq!(up.contains(PDF_B64), pdf, "{up}");
     }
     assert_eq!(codex.count(), 1);
-    assert_eq!(inline.count(), 0);
+    assert_eq!(inline.count(), 2);
 }
 
-/// A reasoning item by `id` on a route of only Codex HTTP OAuth and a
-/// rebuilding Responses provider: no target can take it, so a 400 naming
-/// conversation state, with no upstream call.
+/// A reasoning item by `id` on a route of only Codex HTTP OAuth: no target
+/// can take it, so a 400 naming conversation state, with no upstream call.
 #[tokio::test]
 async fn reasoning_by_id_with_no_target_to_take_it_is_a_400() {
     let (codex_base, codex) = codex_mock().await;
-    let (inline_url, inline) = mock(responses_reply(), 0).await;
-    let h = codex_inline_route(&codex_base, &inline_url, None).await;
+    let h = codex_route(&codex_base, None, None).await;
     for pdf in [false, true] {
         let sent = json!({"model": MODEL,
             "input": input_with_item(&router_reasoning(), pdf)});
@@ -2145,7 +2131,6 @@ async fn reasoning_by_id_with_no_target_to_take_it_is_a_400() {
         assert_unsupported(st, &body_json(&b), "conversation state");
     }
     assert_eq!(codex.count(), 0);
-    assert_eq!(inline.count(), 0);
     let rows = errors(&h);
     assert_eq!(rows.len(), 2, "{rows:?}");
     for r in &rows {
@@ -2160,12 +2145,10 @@ async fn reasoning_by_id_with_no_target_to_take_it_is_a_400() {
 
 // ------------------------------------------------------------ rebuild fidelity
 
-/// A same-origin Responses rebuild (`inline_remote_images`) sends the
-/// client's `reasoning` whole and its `include` first, as passthrough
-/// would; before, only `reasoning.effort` survived and the builder's
-/// `include` replaced the client's.
+/// A Responses provider that inlines images (`inline_remote_images`) gets
+/// the client's `reasoning` and `include` as sent, with nothing added.
 #[tokio::test]
-async fn a_responses_rebuild_keeps_the_clients_include_and_reasoning() {
+async fn a_responses_provider_that_inlines_images_gets_the_clients_include_and_reasoning() {
     let (resp_url, resp) = mock(responses_reply(), 0).await;
     let h = api_route(&[(
         "resp",
@@ -2176,20 +2159,9 @@ async fn a_responses_rebuild_keeps_the_clients_include_and_reasoning() {
     let sent = json!({"model": MODEL, "input": responses_input(true),
         "include": ["file_search_call.results"],
         "reasoning": {"effort": "high", "summary": "detailed"}});
-    let (st, _, b) = h.post("/v1/responses", sent).await;
+    let (st, _, b) = h.post("/v1/responses", sent.clone()).await;
     assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
-    let up = resp.last_body();
-    assert_eq!(
-        up["reasoning"],
-        json!({"effort": "high", "summary": "detailed"}),
-        "{up}"
-    );
-    assert_eq!(
-        up["include"],
-        json!(["file_search_call.results", "reasoning.encrypted_content"]),
-        "{up}"
-    );
-    assert!(up.to_string().contains(PDF_B64), "{up}");
+    assert_eq!(resp.last_body(), sent);
     assert_eq!(resp.count(), 1);
 }
 
@@ -2239,11 +2211,11 @@ async fn uncanonical_items_on_a_chat_only_route_are_a_400_never_a_drop() {
     }
 }
 
-/// The same items on a route with a rebuilding Responses provider first,
-/// then a passthrough one: the rebuild is skipped with no call, and the
-/// passthrough provider gets the items verbatim.
+/// The same items on a route with a chat provider first, then a Responses
+/// provider that inlines images (`inline_remote_images`): the chat one is
+/// skipped with no call, and the Responses one gets the items verbatim.
 #[tokio::test]
-async fn uncanonical_items_reach_a_passthrough_responses_provider_verbatim() {
+async fn uncanonical_items_reach_a_responses_provider_verbatim() {
     let (inline_url, inline) = mock(responses_reply(), 0).await;
     let (resp_url, resp) = mock(responses_reply(), 0).await;
     let (chat_url, chat) = mock(chat_reply(), 0).await;
@@ -2265,10 +2237,10 @@ async fn uncanonical_items_reach_a_passthrough_responses_provider_verbatim() {
         let sent = json!({"model": MODEL, "input": custom_tool_input(pdf)});
         let (st, _, b) = e.h.post("/v1/responses", sent.clone()).await;
         assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
-        assert_eq!(resp.count(), n + 1);
-        assert_eq!(resp.last_body()["input"], sent["input"], "pdf={pdf}");
+        assert_eq!(inline.count(), n + 1);
+        assert_eq!(inline.last_body()["input"], sent["input"], "pdf={pdf}");
     }
-    assert_eq!(inline.count(), 0);
+    assert_eq!(resp.count(), 0);
     assert_eq!(chat.count(), 0);
     assert_eq!(e.backend.calls("acp"), 0);
     assert_no_side_effects(&e);
@@ -2327,8 +2299,7 @@ fn router_image_turn() -> Value {
 /// A replayed router image turn is image media: an Anthropic route gets
 /// the image as user input (a text-only provider before it is skipped,
 /// never sent the turn without it); a Gemini route gets it as inline data;
-/// a rebuilding Responses provider gets an `input_image` in a user
-/// message. On a text-only route alone: a 400 naming image input.
+/// a Responses provider that inlines images gets the item as sent. On a text-only route alone: a 400 naming image input.
 #[tokio::test]
 async fn a_replayed_router_image_is_user_image_input() {
     let text_only = "[api_providers.input_modalities]\n\"*\" = [\"text\"]";
@@ -2374,19 +2345,7 @@ async fn a_replayed_router_image_is_user_image_input() {
     )]);
     let (st, _, b) = h.post("/v1/responses", sent.clone()).await;
     assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
-    let up = inline.last_body();
-    let user = up["input"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|i| i["role"] == "user" && i.to_string().contains("input_image"))
-        .cloned()
-        .unwrap_or_else(|| panic!("no user input_image: {up}"));
-    assert!(
-        user.to_string()
-            .contains("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAE="),
-        "{up}"
-    );
+    assert_eq!(inline.last_body(), sent);
 
     let h = api_route(&[("textonly", "openai_chat", &chat_url, text_only)]);
     let (st, _, b) = h.post("/v1/responses", sent).await;
@@ -2869,12 +2828,12 @@ async fn uncanonical_tools_skip_a_translation_and_reach_a_responses_provider() {
     assert!(named.is_empty(), "{named:?}");
 }
 
-/// (e3) A Responses provider whose rewrite rebuilds the body
-/// (`inline_remote_images`) takes them: its upstream body has the remote
-/// image inlined and the client's `tools` (a function tool's `strict`, a
-/// `custom` and a hosted tool) and `tool_choice` verbatim.
+/// (e3) A Responses provider that inlines images (`inline_remote_images`)
+/// takes them: its upstream body has the remote image inlined and the
+/// client's `tools` (a function tool's `strict`, a `custom` and a hosted
+/// tool) and `tool_choice` verbatim.
 #[tokio::test]
-async fn a_responses_rebuild_inlines_images_and_keeps_the_clients_tools() {
+async fn a_responses_provider_that_inlines_images_gets_the_clients_tools() {
     let (files, gets) = file_server().await;
     let (inline_url, inline) = mock(responses_reply(), 0).await;
     let h = api_route(&[(
@@ -3119,13 +3078,10 @@ fn png_url() -> String {
 
 const INLINE: &str = "transforms = { inline_remote_images = true }";
 
-/// T1 (A6): a Responses API provider with `inline_remote_images` rebuilds
-/// the body (no passthrough), so a `function_call_output`'s image reaches
-/// it as a user `input_image` message right after the tool outputs, the
-/// output keeping its text. Before, the rebuild dropped the image with no
-/// mark.
+/// T1 (A6): a Responses API provider with `inline_remote_images` gets a
+/// `function_call_output`'s image where the client put it, in the output.
 #[tokio::test]
-async fn a_responses_rebuild_sends_a_tool_output_image_after_the_outputs() {
+async fn a_responses_provider_that_inlines_images_gets_a_tool_output_image_in_place() {
     let (url, rec) = mock(responses_reply(), 0).await;
     let h = api_route(&[("inline", "openai_responses", &url, INLINE)]);
     let sent = json!({"model": MODEL, "input": [
@@ -3136,28 +3092,10 @@ async fn a_responses_rebuild_sends_a_tool_output_image_after_the_outputs() {
             {"type": "input_text", "text": "seen"},
             {"type": "input_image", "image_url": png_url()}]},
         {"type": "function_call_output", "call_id": "c2", "output": "ok"}]});
-    let (st, _, b) = h.post("/v1/responses", sent).await;
+    let (st, _, b) = h.post("/v1/responses", sent.clone()).await;
     assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
     assert_eq!(rec.count(), 1);
-    let up = rec.last_body();
-    let input = up["input"].as_array().unwrap();
-    let n = input.len();
-    assert_eq!(
-        input[n - 3],
-        json!({"type": "function_call_output", "call_id": "c1", "output": "seen"}),
-        "{up}"
-    );
-    assert_eq!(
-        input[n - 2],
-        json!({"type": "function_call_output", "call_id": "c2", "output": "ok"}),
-        "{up}"
-    );
-    assert_eq!(
-        input[n - 1],
-        json!({"type": "message", "role": "user", "content": [
-            {"type": "input_image", "image_url": png_url()}]}),
-        "{up}"
-    );
+    assert_eq!(rec.last_body(), sent);
 }
 
 /// T3 (A6): an Anthropic API provider with `inline_remote_images` rebuilds

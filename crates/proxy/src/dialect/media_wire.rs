@@ -1045,8 +1045,7 @@ mod tests {
         );
         assert!(got.template && !got.opaque && !got.passthrough_only());
         // An image by URL in a variable has no canonical form either:
-        // opaque, so passthrough only (never a rebuild that skips the
-        // prefetch).
+        // opaque, so passthrough only (never a build, which would lose it).
         let image = ModalitySet::of(&[Modality::Image]);
         let got = scan_media(
             R,
@@ -2276,8 +2275,8 @@ mod tests {
     }
 
     /// One target per upstream wire (every kind verified, file ids opted
-    /// in), a same-dialect provider per client wire that is not passthrough
-    /// (`inline_remote_images`), the two HTTP OAuth accounts (Claude Code on
+    /// in), one per client wire that inlines images (`inline_remote_images`:
+    /// not passthrough on chat and Anthropic), the two HTTP OAuth accounts (Claude Code on
     /// Anthropic Messages, Codex on Responses) and three ACP harnesses (no
     /// caps, every cap, audio only).
     const PROPERTY_CFG: &str = r#"
@@ -2504,7 +2503,7 @@ target = { kind = "subscription_pool", provider = "antigravity" }
             // its own fetched bytes.
             let mut req = before.clone();
             let mut fetched = std::collections::HashMap::new();
-            for (_, k, src) in req.media_mut() {
+            for (k, src) in req.media_mut() {
                 let url = match &*src {
                     MediaSource::Url { url } if needs_prefetch(*wire, k) => url.clone(),
                     _ => continue,
@@ -2710,8 +2709,8 @@ target = { kind = "subscription_pool", provider = "antigravity" }
         // A Responses stored prompt (with and without media variables):
         // only a Responses API provider is planned (a subscription never,
         // Codex HTTP OAuth included), and it gets the template whole;
-        // media in a variable are opaque, so passthrough only (no
-        // `inline_remote_images` rebuild). Every other wire is unplanned,
+        // media in a variable are opaque, so passthrough only (which a
+        // provider that inlines images is too). Every other wire is unplanned,
         // and an API build for one is refused, never sent without the
         // template.
         let du = format!("data:application/pdf;base64,{PDF}");
@@ -2730,8 +2729,7 @@ target = { kind = "subscription_pool", provider = "antigravity" }
             for (key, wire) in &bench.targets {
                 let at = format!("prompt → {key} {vars}");
                 let planned = can_carry(&bench.cfg, Some(&bench.board), "m", r, key, &shape);
-                let expected =
-                    *key == "api:resp" || (*key == "api:resp-inline" && !shape.passthrough_only());
+                let expected = matches!(*key, "api:resp" | "api:resp-inline");
                 assert_eq!(planned, expected, "{at}");
                 match wire {
                     MediaWire::Api(d) => match build_request(*d, &req, "m") {
@@ -2806,10 +2804,9 @@ target = { kind = "subscription_pool", provider = "antigravity" }
         // Input items that point at stored state (`item_reference`, the
         // type-less `{id}` item, an `image_generation_call` by `id`), text
         // only or with a PDF: no canonical form holds them (a parse drops
-        // them, so every build would), so only the passthrough Responses
-        // API provider is planned. Not its rebuilding twin
-        // (`inline_remote_images`), not Codex HTTP OAuth (passthrough, but
-        // it stores nothing), no other wire and no harness.
+        // them, so every build would), so only a Responses API provider is
+        // planned, one that inlines images too. Not Codex HTTP OAuth
+        // (passthrough, but it stores nothing), no other wire and no harness.
         let items = [
             json!({"type": "item_reference", "id": "msg_x"}),
             json!({"id": "msg_x"}),
@@ -2826,7 +2823,8 @@ target = { kind = "subscription_pool", provider = "antigravity" }
                 for (key, _) in &bench.targets {
                     let at = format!("{item} → {key} {content}");
                     let planned = can_carry(&bench.cfg, Some(&bench.board), "m", r, key, &shape);
-                    assert_eq!(planned, *key == "api:resp", "{at}");
+                    let expected = matches!(*key, "api:resp" | "api:resp-inline");
+                    assert_eq!(planned, expected, "{at}");
                     if planned {
                         // The body as sent, verbatim.
                         assert!(crate::media::passes_through(&bench.cfg, r, key), "{at}");
@@ -2835,14 +2833,13 @@ target = { kind = "subscription_pool", provider = "antigravity" }
                 }
             }
         }
-        assert_eq!(served, items.len() * contents.len());
+        assert_eq!(served, 2 * items.len() * contents.len());
 
         // A reasoning item by `id` (the router's own shape: a summary, no
         // `encrypted_content`), text only or with a PDF: planned on every
-        // target that takes the same request without it, except a
-        // Responses rebuild (`resp-inline`) and Codex HTTP OAuth, which
-        // would send it on without the reasoning it points at. Every other
-        // target gets it as thinking (or, passthrough, verbatim).
+        // target that takes the same request without it, except Codex HTTP
+        // OAuth, which would send it on without the reasoning it points at.
+        // Every other target gets it as thinking (or, passthrough, verbatim).
         let reasoning = json!({"type": "reasoning", "id": "rs_x",
             "summary": [{"type": "summary_text", "text": "thought"}]});
         let r = ApiDialect::OpenaiResponses;
@@ -2865,19 +2862,18 @@ target = { kind = "subscription_pool", provider = "antigravity" }
                 let at = format!("reasoning → {key} {content}");
                 let planned = can_carry(&bench.cfg, Some(&bench.board), "m", r, key, &shape);
                 let takes = can_carry(&bench.cfg, Some(&bench.board), "m", r, key, &plain);
-                let refused = matches!(*key, "api:resp-inline" | "acct:cx-oauth");
+                let refused = *key == "acct:cx-oauth";
                 assert_eq!(planned, takes && !refused, "{at}");
                 if planned {
                     planned_on.push(*key);
                 }
             }
-            assert!(
-                planned_on.contains(&"api:resp"),
-                "{content}: {planned_on:?}"
-            );
+            for key in ["api:resp", "api:resp-inline"] {
+                assert!(planned_on.contains(&key), "{content}: {planned_on:?}");
+            }
             if !content.to_string().contains(PDF) {
-                // Text only: every target but the two.
-                assert_eq!(planned_on.len(), bench.targets.len() - 2, "{planned_on:?}");
+                // Text only: every target but the one.
+                assert_eq!(planned_on.len(), bench.targets.len() - 1, "{planned_on:?}");
                 for key in ["api:anth", "api:chat", "acct:cc-oauth", "acct:ag-none"] {
                     assert!(planned_on.contains(&key), "{key}: {planned_on:?}");
                 }
@@ -2886,10 +2882,10 @@ target = { kind = "subscription_pool", provider = "antigravity" }
 
         // Input items with no canonical form (`custom_tool_call`, the
         // compaction item, `mcp_call`), text only or with a PDF: a parse
-        // drops them, so only a passthrough Responses target is planned,
-        // the API provider and Codex HTTP OAuth (no state is pointed at,
-        // so its `store: false` loses nothing). Not the rebuilding twin, no
-        // other wire, no harness.
+        // drops them, so only a passthrough Responses target is planned: an
+        // API provider (one that inlines images too) and Codex HTTP OAuth (no
+        // state is pointed at, so its `store: false` loses nothing). No other
+        // wire, no harness.
         let items = [
             json!({"type": "custom_tool_call", "call_id": "c1", "name": "apply_patch",
                    "input": "*** Begin Patch"}),
@@ -2910,7 +2906,8 @@ target = { kind = "subscription_pool", provider = "antigravity" }
                         planned_on.push(*key);
                     }
                 }
-                assert_eq!(planned_on, ["api:resp", "acct:cx-oauth"], "{body}");
+                let want = ["api:resp", "api:resp-inline", "acct:cx-oauth"];
+                assert_eq!(planned_on, want, "{body}");
             }
         }
 

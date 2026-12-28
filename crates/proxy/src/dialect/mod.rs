@@ -2380,6 +2380,95 @@ fn scan_responses_part(part: &Value, s: &mut MediaShape, nested: bool) {
     }
 }
 
+/// Every remote image URL in Responses `body` that [`scan_media`] sees, to
+/// be replaced where it is: a bare `input_image` item, the parts of any
+/// item's `content` or `output`, a computer tool's screenshot, `instructions`
+/// and a stored prompt's `variables`. A URL is remote unless it is blank or
+/// has the `data:` scheme; an image by file id has none.
+pub(crate) fn responses_image_urls(body: &mut Value) -> Vec<&mut String> {
+    let mut urls = Vec::new();
+    for (key, v) in body.as_object_mut().into_iter().flatten() {
+        match key.as_str() {
+            "input" => list_mut(v).for_each(|item| item_image_urls(item, &mut urls)),
+            "instructions" => match v {
+                Value::Array(els) => els
+                    .iter_mut()
+                    .for_each(|el| instruction_image_urls(el, &mut urls)),
+                el => instruction_image_urls(el, &mut urls),
+            },
+            "prompt" => {
+                let vars = v.get_mut("variables").and_then(Value::as_object_mut);
+                for var in vars.into_iter().flat_map(|vars| vars.values_mut()) {
+                    match var {
+                        Value::Array(parts) => urls.extend(parts.iter_mut().filter_map(image_url)),
+                        part => urls.extend(image_url(part)),
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    urls
+}
+
+fn list_mut(v: &mut Value) -> impl Iterator<Item = &mut Value> {
+    v.as_array_mut().into_iter().flatten()
+}
+
+/// The remote image URLs of a Responses input item, as
+/// [`scan_responses_item`] looks for them.
+fn item_image_urls<'b>(item: &'b mut Value, urls: &mut Vec<&'b mut String>) {
+    if is_state_item(item) {
+        return;
+    }
+    let bare = str_at(item, "type") == Some("input_image");
+    for (key, v) in item.as_object_mut().into_iter().flatten() {
+        match key.as_str() {
+            "image_url" if bare => urls.extend(remote_url(v)),
+            "content" => urls.extend(list_mut(v).filter_map(image_url)),
+            "output" if str_at(v, "type") == Some("computer_screenshot") => {
+                urls.extend(v.get_mut("image_url").and_then(remote_url));
+            }
+            "output" => urls.extend(list_mut(v).filter_map(image_url)),
+            _ => {}
+        }
+    }
+}
+
+/// The remote image URLs of an element of `instructions`, as
+/// [`scan_instructions`] looks for them.
+fn instruction_image_urls<'b>(el: &'b mut Value, urls: &mut Vec<&'b mut String>) {
+    match instruction_element(el) {
+        Instruction::Part(_) => urls.extend(image_url(el)),
+        Instruction::TextMessage(_) | Instruction::Message(_) => {
+            let content = el.get_mut("content").into_iter();
+            urls.extend(content.flat_map(list_mut).filter_map(image_url));
+        }
+        Instruction::Other(_) => {}
+    }
+}
+
+/// The remote URL of an `input_image` part.
+fn image_url(part: &mut Value) -> Option<&mut String> {
+    if str_at(part, "type") != Some("input_image") {
+        return None;
+    }
+    part.get_mut("image_url").and_then(remote_url)
+}
+
+/// The remote URL in an `image_url`: a string, or `{"url": ...}` ([`url_of`]).
+fn remote_url(v: &mut Value) -> Option<&mut String> {
+    let url = match v {
+        Value::String(url) => url,
+        v => match v.get_mut("url") {
+            Some(Value::String(url)) => url,
+            _ => return None,
+        },
+    };
+    let remote = !url.trim().is_empty() && !crate::canonical::is_data_url(url);
+    remote.then_some(url)
+}
+
 fn scan_gemini_part(part: &Value, s: &mut MediaShape) {
     let mime = mime_of;
     if let Some(d) = part.get("inlineData").or_else(|| part.get("inline_data")) {
@@ -2775,6 +2864,118 @@ pub(crate) fn parse_args(s: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [`responses_image_urls`] finds an image wherever [`scan_media`] counts
+    /// one, and nowhere else: a place one of them learns, the other must too.
+    #[test]
+    fn remote_images_are_looked_for_where_the_scan_counts_them() {
+        let data = format!("data:image/png;base64,{}", "A".repeat(20_000));
+        let part = |url: &Value| json!({"type": "input_image", "image_url": url, "detail": "low"});
+        let list = |url: &Value| json!([{"type": "input_text", "text": "q"}, "s", part(url)]);
+        // The body with an image at each place, and whether it is one.
+        type At<'a> = &'a dyn Fn(&Value) -> Value;
+        let item = |item: Value| json!({"input": [{"role": "user", "content": "q"}, item]});
+        let places: [(bool, At); 24] = [
+            (true, &|u| item(part(u))),
+            (true, &|u| item(json!({"role": "user", "content": list(u)}))),
+            (true, &|u| {
+                item(json!({"role": "assistant", "content": list(u)}))
+            }),
+            (true, &|u| {
+                item(json!({"type": "message", "role": "system", "content": list(u)}))
+            }),
+            (true, &|u| {
+                item(json!({"role": "developer", "content": list(u)}))
+            }),
+            (true, &|u| {
+                item(json!({"role": "future", "content": list(u)}))
+            }),
+            (true, &|u| {
+                item(json!({"type": "future_item", "content": list(u)}))
+            }),
+            (true, &|u| {
+                item(json!({"type": "function_call_output", "output": list(u)}))
+            }),
+            (true, &|u| {
+                item(json!({"type": "custom_tool_call_output", "output": list(u)}))
+            }),
+            (true, &|u| {
+                item(json!({"type": "future_output", "output": list(u)}))
+            }),
+            (true, &|u| {
+                item(json!({"type": "computer_call_output",
+                    "output": {"type": "computer_screenshot", "image_url": u}}))
+            }),
+            (true, &|u| json!({"instructions": list(u)})),
+            (true, &|u| json!({"instructions": part(u)})),
+            (
+                true,
+                &|u| json!({"instructions": [{"role": "developer", "content": list(u)}]}),
+            ),
+            (
+                true,
+                &|u| json!({"instructions": [{"type": "message", "content": list(u)}]}),
+            ),
+            (
+                true,
+                &|u| json!({"prompt": {"id": "p", "variables": {"a": "x", "b": part(u)}}}),
+            ),
+            (
+                true,
+                &|u| json!({"prompt": {"id": "p", "variables": {"b": list(u)}}}),
+            ),
+            // No image is read here.
+            (false, &|u| {
+                item(json!({"type": "item_reference", "id": "i", "content": list(u)}))
+            }),
+            (false, &|u| {
+                item(json!({"type": "future_item", "image_url": u}))
+            }),
+            (false, &|u| {
+                item(json!({"type": "future_output", "output": part(u)}))
+            }),
+            (
+                false,
+                &|u| json!({"instructions": [{"type": "future_part", "content": list(u)}]}),
+            ),
+            (
+                false,
+                &|u| json!({"prompt": {"id": "p", "variables": {"b": [list(u)]}}}),
+            ),
+            (
+                false,
+                &|u| json!({"tools": [{"type": "image_generation", "input_image_mask": part(u)}]}),
+            ),
+            (false, &|u| json!({"metadata": part(u)})),
+        ];
+        for (is_image, at) in places {
+            for wrap in [|u: &str| json!(u), |u: &str| json!({"url": u, "x": 1})] {
+                let inline = at(&wrap(&data));
+                let counted = scan_media(ApiDialect::OpenaiResponses, &inline).file_excess;
+                assert_eq!(counted > 0, is_image, "{}", at(&wrap("u")));
+                let mut remote = at(&wrap(" https://x/a.png"));
+                let mut urls = responses_image_urls(&mut remote);
+                assert_eq!(urls.len(), usize::from(is_image), "{}", at(&wrap("u")));
+                for url in &mut urls {
+                    **url = data.clone();
+                }
+                if is_image {
+                    assert_eq!(remote, inline);
+                }
+                // Nothing to fetch.
+                for url in [data.as_str(), " DATA:image/svg+xml,<svg/>", "", " \n"] {
+                    let mut body = at(&wrap(url));
+                    assert!(responses_image_urls(&mut body).is_empty(), "{body}");
+                }
+            }
+        }
+        for mut body in [
+            json!(null),
+            json!({"input": "q", "instructions": 1, "prompt": "p"}),
+        ] {
+            assert!(responses_image_urls(&mut body).is_empty());
+        }
+    }
 
     /// Claude's `schema_enforcement_failed` and `model_context_window_exceeded`
     /// stops pass `norm_stop` as is, and every client writer puts a value its

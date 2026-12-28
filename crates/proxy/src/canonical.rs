@@ -61,7 +61,7 @@ impl ImageSource {
 }
 
 /// Whether `url`, trimmed, has the `data:` scheme (in any case).
-fn is_data_url(url: &str) -> bool {
+pub(crate) fn is_data_url(url: &str) -> bool {
     url.trim()
         .get(..5)
         .is_some_and(|s| s.eq_ignore_ascii_case("data:"))
@@ -639,34 +639,13 @@ impl CanonicalRequest {
         Ok(())
     }
 
-    /// Every media part, with its `(message, part)` index (stable for one
-    /// parse of a request, so a prefetch can be reused across attempts).
-    pub fn media_mut(
-        &mut self,
-    ) -> impl Iterator<Item = ((usize, usize), MediaKind, &mut MediaSource)> {
-        self.messages.iter_mut().enumerate().flat_map(|(mi, m)| {
-            m.content
-                .iter_mut()
-                .enumerate()
-                .filter_map(move |(pi, p)| match p {
-                    ContentPart::Media { kind, source, .. } => Some(((mi, pi), *kind, source)),
-                    _ => None,
-                })
-        })
-    }
-
-    /// Every image part, with its `(message, part)` index.
-    pub fn indexed_images_mut(
-        &mut self,
-    ) -> impl Iterator<Item = ((usize, usize), &mut ImageSource)> {
-        self.messages.iter_mut().enumerate().flat_map(|(mi, m)| {
-            m.content
-                .iter_mut()
-                .enumerate()
-                .filter_map(move |(pi, p)| match p {
-                    ContentPart::Image { source } => Some(((mi, pi), source)),
-                    _ => None,
-                })
+    /// Every media part, with its kind.
+    pub fn media_mut(&mut self) -> impl Iterator<Item = (MediaKind, &mut MediaSource)> {
+        self.messages.iter_mut().flat_map(|m| {
+            m.content.iter_mut().filter_map(|p| match p {
+                ContentPart::Media { kind, source, .. } => Some((*kind, source)),
+                _ => None,
+            })
         })
     }
 

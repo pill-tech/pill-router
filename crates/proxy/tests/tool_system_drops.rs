@@ -1075,7 +1075,7 @@ fn codex_never_folds_a_refusal_with_words_in_its_text_too() {
 }
 
 /// A7: an image lifted from a tool result is a top-level canonical
-/// image, so the prefetch walker (`CanonicalRequest::indexed_images_mut`)
+/// image, so the prefetch walker (`CanonicalRequest::images_mut`)
 /// reaches it and its remote URL goes through the SSRF check: a
 /// loopback or link-local one is refused before any network access, on
 /// every client wire.
@@ -1105,7 +1105,7 @@ async fn a_lifted_tool_result_image_url_goes_through_the_ssrf_check() {
             ),
         ] {
             let mut req = parse_request(client, &body).unwrap();
-            assert_eq!(req.indexed_images_mut().count(), 1, "{client:?}");
+            assert_eq!(req.images_mut().count(), 1, "{client:?}");
             let r = f.inline_images(&mut req).await;
             assert!(
                 matches!(r, Err(PrefetchError::PrivateAddress(_))),

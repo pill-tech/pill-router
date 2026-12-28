@@ -267,6 +267,9 @@ async fn cat() -> (String, Recorder) {
     (format!("{base}/cat.png"), rec)
 }
 
+/// The image of [`cat`], inlined.
+const CAT: &str = "data:image/png;base64,iVBORw0KGgo=";
+
 /// A request with an effort and a remote image.
 fn about(image_url: &str) -> Value {
     json!({"model": "gpt-6-astra", "reasoning": {"effort": "high"}, "user": "u",
@@ -276,10 +279,11 @@ fn about(image_url: &str) -> Value {
     ]}]})
 }
 
-/// A compaction is never rebuilt, whatever the provider's transforms: only
-/// `model` changes and a dropped field goes. A turn there is, for its images.
+/// A compaction and a turn are sent alike, as the client wrote them, whatever
+/// the provider's transforms: only `model` changes, a dropped field goes, and
+/// a remote image is inlined for a provider that cannot fetch it.
 #[tokio::test]
-async fn a_compaction_goes_as_sent_to_a_provider_that_inlines_images() {
+async fn a_compaction_and_a_turn_go_as_sent_but_for_inlined_images() {
     for (transforms, dropped) in [
         ("{}", None),
         ("{ inline_remote_images = true }", None),
@@ -289,70 +293,79 @@ async fn a_compaction_goes_as_sent_to_a_provider_that_inlines_images() {
             Some("user"),
         ),
     ] {
-        let (url, fetched) = cat().await;
-        let (h, rec) = renaming(transforms).await;
-        let body = about(&url);
-        let (status, headers, reply) = h.post("/v1/responses/compact", body.clone()).await;
-        let reply = String::from_utf8_lossy(&reply);
-        assert_eq!(status, 200, "{transforms}: {reply}");
-        assert_eq!(headers["content-type"], "application/json", "{transforms}");
-        assert_eq!(reply, COMPACTED, "{transforms}");
-        let mut want = body.clone();
-        want["model"] = json!("up-astra");
-        if let Some(field) = dropped {
-            want.as_object_mut().unwrap().remove(field);
-        }
-        assert_eq!(rec.last_body(), want, "{transforms}");
-        assert_eq!(fetched.count(), 0, "{transforms}");
-
         let inlines = transforms.contains("inline");
-        let (status, _, reply) = h.post("/v1/responses", body).await;
-        let reply = String::from_utf8_lossy(&reply);
-        assert_eq!(status, 200, "{transforms}: {reply}");
-        let sent = rec.last_body()["input"][0]["content"][1]["image_url"].clone();
-        let want = if inlines {
-            "data:image/png;base64,iVBORw0KGgo="
-        } else {
-            url.as_str()
-        };
-        assert_eq!(sent, want, "{transforms}");
-        assert_eq!(fetched.count(), usize::from(inlines), "{transforms}");
+        for path in ["/v1/responses/compact", "/v1/responses"] {
+            let at = format!("{path} {transforms}");
+            let (url, fetched) = cat().await;
+            let (h, rec) = renaming(transforms).await;
+            let body = about(&url);
+            let (status, headers, reply) = h.post(path, body.clone()).await;
+            let reply = String::from_utf8_lossy(&reply);
+            assert_eq!(status, 200, "{at}: {reply}");
+            if path.ends_with("compact") {
+                assert_eq!(headers["content-type"], "application/json", "{at}");
+                assert_eq!(reply, COMPACTED, "{at}");
+            }
+            let mut want = body;
+            want["model"] = json!("up-astra");
+            if let Some(field) = dropped {
+                want.as_object_mut().unwrap().remove(field);
+            }
+            if inlines {
+                want["input"][0]["content"][1]["image_url"] = json!(CAT);
+            }
+            assert_eq!(rec.last_body(), want, "{at}");
+            assert_eq!(fetched.count(), usize::from(inlines), "{at}");
+        }
     }
 }
 
-/// Input items only a passed-through body keeps.
-fn passthrough_only() -> [Value; 3] {
-    [
-        json!({"type": "compaction", "encrypted_content": "opaque"}),
-        json!({"type": "item_reference", "id": "msg_1"}),
-        json!({"type": "reasoning", "id": "rs_1", "summary": []}),
-    ]
-}
-
-/// A provider that inlines images could not take its own `compaction` item
-/// back in the next turn, which is rebuilt. So what bars it from a turn bars
-/// it from a compaction, before the client gives its history up.
+/// A provider that inlines images takes back the `compaction` item it
+/// returned, on a route with no other target: the next turn, by when the
+/// client has given its history up, carries it unchanged, with a remote image
+/// beside it too.
 #[tokio::test]
-async fn a_compaction_a_rebuilt_turn_could_not_hold_is_refused_before_it_is_sent() {
+async fn a_provider_that_inlines_images_takes_back_its_compaction() {
+    let (url, fetched) = cat().await;
     let (h, rec) = renaming("{ inline_remote_images = true }").await;
-    for item in passthrough_only() {
+    let history = json!({"model": "gpt-6-astra", "input": [{"role": "user", "content": "x"}]});
+    let (status, _, reply) = h.post("/v1/responses/compact", history).await;
+    assert_eq!(status, 200);
+    let compacted: Value = serde_json::from_slice(&reply).unwrap();
+    let item = &compacted["output"][0];
+    assert_eq!(item["type"], "compaction");
+    for (i, content) in [
+        json!("and then?"),
+        json!([{"type": "input_image", "image_url": url, "detail": "low"}]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let body = json!({"model": "gpt-6-astra",
-            "input": [item, {"role": "user", "content": "x"}]});
+            "input": [item, {"role": "user", "content": content}]});
+        // As a turn, then compacted again.
         for path in ["/v1/responses", "/v1/responses/compact"] {
             let (status, _, reply) = h.post(path, body.clone()).await;
             let reply = String::from_utf8_lossy(&reply);
-            assert_eq!(status, 400, "{path} {body}: {reply}");
-            assert!(reply.contains("unsupported_input_modality"), "{reply}");
-            assert_eq!(rec.count(), 0, "{path} {body}");
+            assert_eq!(status, 200, "{path} {body}: {reply}");
+            let mut want = body.clone();
+            want["model"] = json!("up-astra");
+            if i == 1 {
+                want["input"][1]["content"][0]["image_url"] = json!(CAT);
+            }
+            assert_eq!(rec.last_body(), want, "{path}");
         }
     }
+    assert_eq!(rec.count(), 5);
+    assert_eq!(fetched.count(), 2);
 }
 
-/// Such a compaction goes to the next provider that takes turns as sent.
+/// Input items only a passed-through body keeps go to a provider that inlines
+/// images as to any other: the first of the route serves, a compaction too.
 #[tokio::test]
-async fn a_compaction_skips_a_provider_that_inlines_images_for_a_plain_one() {
-    let (inlining, skipped) = upstream().await;
-    let (plain, served) = upstream().await;
+async fn a_provider_that_inlines_images_is_not_skipped_for_a_plain_one() {
+    let (inlining, served) = upstream().await;
+    let (plain, spared) = upstream().await;
     let h = Harness::new(&format!(
         r#"
         [[api_providers]]
@@ -372,17 +385,23 @@ async fn a_compaction_skips_a_provider_that_inlines_images_for_a_plain_one() {
         target = {{ kind = "api_provider_pool", providers = ["plain"] }}
         "#
     ));
-    for (i, item) in passthrough_only().into_iter().enumerate() {
+    for item in [
+        json!({"type": "compaction", "encrypted_content": "opaque"}),
+        json!({"type": "item_reference", "id": "msg_1"}),
+        json!({"type": "reasoning", "id": "rs_1", "summary": []}),
+    ] {
         let body = json!({"model": "gpt-6-astra",
             "input": [item, {"role": "user", "content": "x"}]});
-        let (status, _, reply) = h.post("/v1/responses/compact", body.clone()).await;
-        let reply = String::from_utf8_lossy(&reply);
-        assert_eq!(status, 200, "{body}: {reply}");
-        assert_eq!(reply, COMPACTED, "{body}");
-        assert_eq!(served.count(), i + 1, "{body}");
-        assert_eq!(served.last_body(), body);
-        assert_eq!(skipped.count(), 0, "{body}");
+        for path in ["/v1/responses", "/v1/responses/compact"] {
+            let before = served.count();
+            let (status, _, reply) = h.post(path, body.clone()).await;
+            let reply = String::from_utf8_lossy(&reply);
+            assert_eq!(status, 200, "{path} {body}: {reply}");
+            assert_eq!(served.count(), before + 1, "{path} {body}");
+            assert_eq!(served.last_body(), body, "{path}");
+        }
     }
+    assert_eq!(spared.count(), 0);
 }
 
 /// A session bound to a provider that cannot take a compaction: the next one

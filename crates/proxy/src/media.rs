@@ -16,7 +16,7 @@
 use axum::http::{HeaderName, HeaderValue, StatusCode};
 use axum::response::Response;
 use pill_router_core::modality::{PromptCaps, PromptCapsBoard, SubTransport, TargetRef, verified};
-use pill_router_core::{AccountConfig, ApiDialect, ModalitySet, RouterConfig};
+use pill_router_core::{AccountConfig, ApiDialect, ApiProviderConfig, ModalitySet, RouterConfig};
 
 use crate::canonical::{FileProvider, FileProviderSet};
 use crate::dialect::media_wire::{acp_kinds, base64_kinds};
@@ -57,10 +57,23 @@ pub(crate) fn account_transport(a: &AccountConfig) -> SubTransport {
     }
 }
 
-/// Whether target `key` gets a `client`-dialect body verbatim (same-dialect
-/// passthrough): an API provider speaking the client's dialect with no
-/// request rewrite that re-encodes it (`inline_remote_images`), or an HTTP
-/// OAuth account whose wire is the client's (Claude Code: Anthropic
+/// Whether API provider `p` is sent a `client`-dialect request as the
+/// client's own body, edited in place, not as one the router builds from its
+/// parse. The one rule for it, read when planning ([`passes_through`]) and
+/// when sending (`forwards_body` in the engine).
+///
+/// It is when `p` speaks the client's dialect, except that with
+/// `inline_remote_images` a chat or an Anthropic body is rebuilt. A Responses
+/// body has its images inlined where they are
+/// ([`dialect::responses_image_urls`]), so nothing else in it is touched.
+pub(crate) fn gets_own_body(client: ApiDialect, p: &ApiProviderConfig) -> bool {
+    p.dialect == client
+        && (client == ApiDialect::OpenaiResponses || !p.transforms.inline_remote_images)
+}
+
+/// Whether target `key` gets a `client`-dialect body as the client sent it
+/// (same-dialect passthrough): an API provider by [`gets_own_body`], or an
+/// HTTP OAuth account whose wire is the client's (Claude Code: Anthropic
 /// Messages; Codex: OpenAI Responses). ACP harnesses never do.
 pub(crate) fn passes_through(cfg: &RouterConfig, client: ApiDialect, key: &str) -> bool {
     if let Some(id) = key.strip_prefix("acct:") {
@@ -70,18 +83,18 @@ pub(crate) fn passes_through(cfg: &RouterConfig, client: ApiDialect, key: &str) 
         })
     } else if let Some(id) = key.strip_prefix("api:") {
         cfg.api_provider(id)
-            .is_some_and(|p| p.dialect == client && !p.transforms.inline_remote_images)
+            .is_some_and(|p| gets_own_body(client, p))
     } else {
         false
     }
 }
 
 /// Whether target `key`'s upstream wire is the client's: the arms of
-/// [`passes_through`] without its `inline_remote_images` exclusion (that
-/// rewrite rebuilds the body, but on the client's wire, so a same-origin
-/// build keeps every field the client sent in `extra`). An API provider
-/// speaking `client`'s dialect, or an HTTP OAuth account whose wire is
-/// `client`'s; ACP harnesses never are. The rule for tool definitions with
+/// [`passes_through`] without the `inline_remote_images` exclusion (that
+/// rewrite rebuilds a chat or an Anthropic body, but on the client's wire, so
+/// a same-origin build keeps every field the client sent in `extra`). An API
+/// provider speaking `client`'s dialect, or an HTTP OAuth account whose wire
+/// is `client`'s; ACP harnesses never are. The rule for tool definitions with
 /// no canonical form ([`MediaShape::wire_tools`]), from a Responses, an
 /// Anthropic or a chat client (no HTTP OAuth account speaks chat, so only
 /// a chat API provider takes a chat client's).
@@ -197,16 +210,10 @@ pub fn responses_only_ok(cfg: &RouterConfig, key: &str, media: &MediaShape) -> b
 /// Whether target `key` can take a `client`-dialect request holding
 /// reasoning pinned by `id` ([`MediaShape::reasoning_ids`]).
 ///
-/// - A Responses reasoning item by `id`: every target but one on the
-///   OpenAI Responses wire that would send the item on without the
-///   reasoning it points at. That is a Responses API provider whose
-///   rewrite rebuilds the body (`inline_remote_images`, not
-///   [`passes_through`]: the parse keeps only the reasoning's text, which
-///   the Responses build drops as unsigned thinking, so the upstream gets
-///   the turn without its reasoning), and a Codex HTTP OAuth account (it
-///   passes the body through, but the router sends it `store: false`, so
-///   nothing is stored there for the `id` to point at). A passthrough
-///   Responses API provider gets the item verbatim; any other wire (an
+/// - A Responses reasoning item by `id`: every target but a Codex HTTP
+///   OAuth account (it passes the body through, but the router sends it
+///   `store: false`, so nothing is stored there for the `id` to point at).
+///   A Responses API provider gets the item verbatim; any other wire (an
 ///   Anthropic or Gemini API, Claude Code HTTP OAuth, chat, an ACP
 ///   harness) gets it parsed to thinking, its signature restored by its
 ///   text, else dropped as unsigned reasoning, as any foreign reasoning.
@@ -224,9 +231,9 @@ pub fn responses_only_ok(cfg: &RouterConfig, key: &str, media: &MediaShape) -> b
 ///   body (`inline_remote_images`, not [`passes_through`]): the chat
 ///   rebuild drops all thinking, so the upstream would get the turn
 ///   without the reasoning it needs. A passthrough chat API provider gets
-///   it verbatim; every other family (Codex HTTP OAuth and a rebuilding
-///   Responses provider included: a translation, for this client) drops it
-///   as any foreign reasoning.
+///   it verbatim; every other family (Codex HTTP OAuth and a Responses
+///   provider included: a translation, for this client) drops it as any
+///   foreign reasoning.
 ///
 /// Plan time ([`can_carry`]) and attempt time (the engine's safety net)
 /// both read this one rule; the Claude Code terse-429 harness fallback
@@ -249,18 +256,12 @@ pub(crate) fn reasoning_ids_ok(
             .and_then(|id| cfg.api_provider(id))
             .is_some_and(|p| p.dialect == client && !passes_through(cfg, client, key));
     }
-    let responses = ApiDialect::OpenaiResponses;
-    if let Some(id) = key.strip_prefix("acct:") {
-        !cfg.account(id).is_some_and(|a| {
+    !key.strip_prefix("acct:")
+        .and_then(|id| cfg.account(id))
+        .is_some_and(|a| {
             account_transport(a) == SubTransport::HttpOauth
-                && crate::oauth::oauth_dialect(a.provider) == Some(responses)
+                && crate::oauth::oauth_dialect(a.provider) == Some(ApiDialect::OpenaiResponses)
         })
-    } else if let Some(id) = key.strip_prefix("api:") {
-        !cfg.api_provider(id)
-            .is_some_and(|p| p.dialect == responses && !passes_through(cfg, client, key))
-    } else {
-        true
-    }
 }
 
 /// Whether target `key` can take every media part of `media`: its kinds
@@ -273,13 +274,8 @@ pub(crate) fn reasoning_ids_ok(
 /// with no canonical form ([`MediaShape::wire_tools`]) only on the
 /// client's wire ([`same_wire`]). Plan-time skips, `may_serve`, the
 /// `Retry-After` logic, the 400 and the capabilities all read this one
-/// rule.
-///
-/// A compaction is judged as a turn, on purpose stricter than what is sent:
-/// a provider with `inline_remote_images` gets its body as the client sent
-/// it (`forwards_body` in the engine), yet is refused what only passthrough
-/// keeps. The next turn there is rebuilt and could not hold the `compaction`
-/// item that came back, and by then the client has dropped its history.
+/// rule. A compaction is judged as the turn it is made of, so the provider
+/// that serves it can take the turn that follows.
 pub fn can_carry(
     cfg: &RouterConfig,
     caps: Option<&PromptCapsBoard>,
@@ -634,8 +630,7 @@ pub(crate) fn uncarried(
         }
         // Every kind is taken by a target that would keep the
         // Responses-only fields, yet none could serve: that keeper is out
-        // of service (disabled, or paused by a $0 cap; it stays in `keys`)
-        // or its rewrite cannot pass a stored-state input item through.
+        // of service (disabled, or paused by a $0 cap; it stays in `keys`).
         // The fields are what the route cannot take now, not the kinds
         // (another target takes those).
         if let Some(r) = responses_only {
@@ -1027,12 +1022,12 @@ target = { kind = "api_provider_pool", providers = ["anth", "anth-inline", "chat
 
     /// A stored-state input item (`item_reference`, the type-less `{id}`
     /// item, an `image_generation_call` by `id` with no `result`) has no
-    /// canonical form: only a Responses API provider in byte passthrough
-    /// keeps it. Not one whose rewrite rebuilds the body
-    /// (`inline_remote_images`), not Codex HTTP OAuth (it passes the body
-    /// through but stores nothing), no translation and no harness.
+    /// canonical form: only a Responses API provider keeps it, one that
+    /// inlines images (`inline_remote_images`) too. Not Codex HTTP OAuth (it
+    /// passes the body through but stores nothing), no translation and no
+    /// harness.
     #[test]
-    fn stored_state_items_reach_a_passthrough_responses_provider_only() {
+    fn stored_state_items_reach_a_responses_api_provider_only() {
         let cfg = RouterConfig::parse(CFG).unwrap();
         let r = ApiDialect::OpenaiResponses;
         let si = MediaShape {
@@ -1042,9 +1037,9 @@ target = { kind = "api_provider_pool", providers = ["anth", "anth-inline", "chat
         };
         assert!(!si.is_empty() && si.responses_only() && si.passthrough_only());
         assert!(can_carry(&cfg, None, "m", r, "api:resp", &si));
+        assert!(can_carry(&cfg, None, "m", r, "api:resp-inline", &si));
         assert!(passes_through(&cfg, r, "acct:cx-oauth"));
         for key in [
-            "api:resp-inline",
             "acct:cx-oauth",
             "api:chat",
             "api:anth",
@@ -1057,12 +1052,12 @@ target = { kind = "api_provider_pool", providers = ["anth", "anth-inline", "chat
         let cc = cfg.account("cc-oauth").unwrap();
         assert!(!harness_can_take(&cfg, None, "m", cc, &si));
         // The 400 names the state: on a route with no Responses provider,
-        // and on one whose only Responses provider rebuilds the body, with
-        // or without a PDF another target takes.
+        // and on one whose only Responses target stores nothing, with or
+        // without a PDF another target takes.
         let state = Uncarried::ResponsesOnly("conversation state");
         assert_eq!(uncarried(&cfg, None, "m", r, ["api:chat"], &si), state);
         assert_eq!(
-            uncarried(&cfg, None, "m", r, ["api:resp-inline", "api:chat"], &si),
+            uncarried(&cfg, None, "m", r, ["acct:cx-oauth", "api:chat"], &si),
             state
         );
         let pdf = MediaShape {
@@ -1070,21 +1065,19 @@ target = { kind = "api_provider_pool", providers = ["anth", "anth-inline", "chat
             ..si
         };
         assert_eq!(
-            uncarried(&cfg, None, "m", r, ["api:resp-inline", "api:chat"], &pdf),
+            uncarried(&cfg, None, "m", r, ["acct:cx-oauth", "api:chat"], &pdf),
             state
         );
     }
 
     /// A reasoning item by `id` (no `encrypted_content`) is not
-    /// conversation state: every target takes it (a passthrough Responses
-    /// provider verbatim; any other wire, or a harness, as thinking whose
-    /// signature is restored by its text) except one on the Responses wire
-    /// that would send it on without its stored reasoning: a rebuilding
-    /// Responses provider (`inline_remote_images`) and Codex HTTP OAuth
-    /// (`store: false`). With no other target, the 400 names conversation
-    /// state.
+    /// conversation state: every target takes it (a Responses API provider
+    /// verbatim; any other wire, or a harness, as thinking whose signature is
+    /// restored by its text) except Codex HTTP OAuth, on the Responses wire
+    /// but without the stored reasoning (`store: false`). With no other
+    /// target, the 400 names conversation state.
     #[test]
-    fn reasoning_by_id_is_refused_by_a_responses_rebuild_and_codex_oauth_only() {
+    fn reasoning_by_id_is_refused_by_codex_oauth_only() {
         let cfg = RouterConfig::parse(CFG).unwrap();
         let r = ApiDialect::OpenaiResponses;
         let ri = MediaShape {
@@ -1095,6 +1088,7 @@ target = { kind = "api_provider_pool", providers = ["anth", "anth-inline", "chat
         assert_eq!(ri.responses_only_noun(), None);
         for key in [
             "api:resp",
+            "api:resp-inline",
             "api:resp-lite",
             "api:anth",
             "api:anth-inline",
@@ -1106,16 +1100,13 @@ target = { kind = "api_provider_pool", providers = ["anth", "anth-inline", "chat
             assert!(reasoning_ids_ok(&cfg, r, key, &ri), "{key}");
             assert!(can_carry(&cfg, None, "m", r, key, &ri), "{key}");
         }
-        for key in ["api:resp-inline", "acct:cx-oauth"] {
-            assert!(!reasoning_ids_ok(&cfg, r, key, &ri), "{key}");
-            assert!(!can_carry(&cfg, None, "m", r, key, &ri), "{key}");
-        }
-        // Without the flag, both take the same request.
+        let cx = "acct:cx-oauth";
+        assert!(!reasoning_ids_ok(&cfg, r, cx, &ri));
+        assert!(!can_carry(&cfg, None, "m", r, cx, &ri));
+        // Without the flag, it takes the same request.
         let plain = MediaShape::default();
-        for key in ["api:resp-inline", "acct:cx-oauth"] {
-            assert!(reasoning_ids_ok(&cfg, r, key, &plain), "{key}");
-            assert!(can_carry(&cfg, None, "m", r, key, &plain), "{key}");
-        }
+        assert!(reasoning_ids_ok(&cfg, r, cx, &plain));
+        assert!(can_carry(&cfg, None, "m", r, cx, &plain));
         // The terse-429 harness fallback ignores it.
         let cc = cfg.account("cc-oauth").unwrap();
         assert!(harness_can_take(&cfg, None, "m", cc, &ri));
@@ -1126,11 +1117,12 @@ target = { kind = "api_provider_pool", providers = ["anth", "anth-inline", "chat
         };
         assert!(can_carry(&cfg, None, "m", r, "api:anth", &pdf));
         assert!(can_carry(&cfg, None, "m", r, "api:resp", &pdf));
-        assert!(!can_carry(&cfg, None, "m", r, "api:resp-inline", &pdf));
-        // Only refusing targets: the 400 names conversation state, with or
+        assert!(can_carry(&cfg, None, "m", r, "api:resp-inline", &pdf));
+        assert!(!can_carry(&cfg, None, "m", r, cx, &pdf));
+        // Only a refusing target: the 400 names conversation state, with or
         // without a PDF; with a stored prompt too, both.
         let state = Uncarried::ResponsesOnly("conversation state");
-        let keys = ["api:resp-inline", "acct:cx-oauth"];
+        let keys = [cx];
         assert_eq!(uncarried(&cfg, None, "m", r, keys, &ri), state);
         assert_eq!(uncarried(&cfg, None, "m", r, keys, &pdf), state);
         let tp = MediaShape {
@@ -1147,10 +1139,10 @@ target = { kind = "api_provider_pool", providers = ["anth", "anth-inline", "chat
     /// [`MediaShape::reasoning_ids`] bit) is refused only by an Anthropic
     /// API provider that rebuilds the body (`inline_remote_images`). Claude
     /// Code HTTP OAuth and a passthrough Anthropic provider get it
-    /// verbatim; every other target (Codex HTTP OAuth and a rebuilding
-    /// Responses provider included: a translation, for this client) drops
-    /// it as foreign reasoning. With no other target, the 400 names
-    /// conversation state.
+    /// verbatim; every other target (Codex HTTP OAuth and a Responses
+    /// provider included: a translation, for this client) drops it as
+    /// foreign reasoning. With no other target, the 400 names conversation
+    /// state.
     #[test]
     fn redacted_thinking_is_refused_by_an_anthropic_rebuild_only() {
         let cfg = RouterConfig::parse(CFG).unwrap();
@@ -1209,8 +1201,8 @@ target = { kind = "api_provider_pool", providers = ["anth", "anth-inline", "chat
     /// only by a chat API provider that rebuilds the body
     /// (`inline_remote_images`): that rebuild drops all thinking. A
     /// passthrough chat provider gets it verbatim; every other target
-    /// (Codex HTTP OAuth and a rebuilding Responses provider included: a
-    /// translation, for this client) drops it as foreign reasoning.
+    /// (Codex HTTP OAuth and a Responses provider included: a translation,
+    /// for this client) drops it as foreign reasoning.
     #[test]
     fn chat_pinned_reasoning_is_refused_by_a_chat_rebuild_only() {
         let cfg = RouterConfig::parse(CFG).unwrap();
@@ -1452,7 +1444,7 @@ target = { kind = "api_provider_pool", providers = ["anth", "anth-inline", "chat
         assert!(can_carry(&cfg, None, "m", r, "acct:cx-oauth", &img));
         assert!(!can_carry(&cfg, None, "m", r, "api:chat", &img));
         assert!(!can_carry(&cfg, None, "m", r, "api:anth", &img));
-        assert!(!can_carry(&cfg, None, "m", r, "api:resp-inline", &img));
+        assert!(can_carry(&cfg, None, "m", r, "api:resp-inline", &img));
         let cc = cfg.account("cc-oauth").unwrap();
         assert!(!harness_can_take(&cfg, None, "m", cc, &img));
         // With no passthrough target the 400 names the image.
@@ -1662,10 +1654,9 @@ target = { kind = "api_provider_pool", providers = ["anth", "chat"] }
 
     /// Responses tool definitions with no canonical form
     /// ([`MediaShape::wire_tools`]) reach a target only on the client's
-    /// wire: a Responses API provider in passthrough or whose rewrite
-    /// rebuilds the body (`inline_remote_images`: a same-origin build sends
-    /// `tools` and `tool_choice` verbatim), and Codex HTTP OAuth. Never a
-    /// translation (chat, Anthropic, Gemini) and never an ACP harness.
+    /// wire: a Responses API provider (one that inlines images too), and
+    /// Codex HTTP OAuth. Never a translation (chat, Anthropic, Gemini) and
+    /// never an ACP harness.
     #[test]
     fn wire_tools_reach_a_target_on_the_clients_wire_only() {
         let toml = format!(
@@ -1682,7 +1673,7 @@ target = { kind = "api_provider_pool", providers = ["anth", "chat"] }
             assert!(same_wire(&cfg, r, key), "{key}");
             assert!(can_carry(&cfg, None, "m", r, key, &wt), "{key}");
         }
-        assert!(!passes_through(&cfg, r, "api:resp-inline"));
+        assert!(passes_through(&cfg, r, "api:resp-inline"));
         for key in [
             "api:chat",
             "api:anth",
