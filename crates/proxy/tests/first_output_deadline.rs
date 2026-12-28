@@ -459,6 +459,44 @@ async fn a_slow_media_prefetch_is_cut_at_the_deadline() {
     assert!(h.router.locks().get("api:p", now).is_none());
 }
 
+/// The same for the images of a Responses body, which are inlined where they
+/// are.
+#[tokio::test]
+async fn a_slow_image_in_a_responses_body_is_cut_at_the_deadline() {
+    let fetched = Recorder::default();
+    let image = axum::routing::get({
+        let f = fetched.clone();
+        move || async move {
+            f.record(&HeaderMap::new(), &Bytes::new());
+            tokio::time::sleep(Duration::from_secs(20)).await;
+        }
+    });
+    let img_base = spawn(Router::new().route("/1.png", image)).await;
+    let rec = Recorder::default();
+    let base = hanging_upstream(rec.clone()).await;
+    let toml = config(2, &[("p", &base, None)])
+        .replace("anthropic_messages", "openai_responses")
+        .replace(
+            "[[models]]",
+            "[api_providers.transforms]\ninline_remote_images = true\n[[models]]",
+        );
+    let h = Harness::new(&toml);
+    // An item only a passed-through body keeps.
+    let body = json!({"model": MODEL, "input": [
+        {"type": "compaction", "encrypted_content": "zzz"},
+        {"role": "user", "content": [
+            {"type": "input_image", "image_url": format!("{img_base}/1.png")}]}]});
+    let (status, headers, v, took) = post_bounded(&h, "/v1/responses", body).await;
+    assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{v}");
+    assert!(took < Duration::from_millis(3500), "{took:?}");
+    assert_deadline_headers(&headers);
+    assert_eq!((fetched.count(), rec.count()), (1, 0));
+    let all = h.db.recent_errors(100).unwrap();
+    assert_eq!(all.len(), 1, "{all:?}");
+    assert!(all[0].message.contains("fetching remote media"), "{all:?}");
+    assert!(h.router.locks().snapshot(h.router.now()).is_empty());
+}
+
 /// P2-2: a key's 401 whose body runs to the 2 s deadline is handled after
 /// it; the next key's send is never made (one upstream hit in all), and the
 /// client gets the 504. Its row carries the next key's guarded send (the

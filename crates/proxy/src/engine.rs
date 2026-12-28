@@ -209,8 +209,8 @@ impl Endpoint {
     /// JSON reply comes back as received. Of a web search only `model` is
     /// rewritten; a compaction gets the edits any passed-through turn does
     /// (`model`, foreign signatures, an unsupported effort, the provider's
-    /// transforms but `inline_remote_images`). Only an OpenAI Responses
-    /// upstream can serve it; never a translation or a harness.
+    /// transforms). Only an OpenAI Responses upstream can serve it; never a
+    /// translation or a harness.
     pub fn is_json_passthrough(&self) -> bool {
         matches!(self, Endpoint::Compact | Endpoint::Search)
     }
@@ -535,6 +535,25 @@ pub(crate) enum BodyError {
     /// The request deadline passed while remote media were being fetched:
     /// no fault of the target's or the client's (the loop answers the 504).
     DeadlinePassed,
+}
+
+/// The client's 400 for a remote image that cannot be fetched.
+fn image_prefetch_failed(e: crate::prefetch::PrefetchError) -> BodyError {
+    BodyError::Invalid(format!("image prefetch failed: {e}"))
+}
+
+/// `fetch` under the request `deadline`, when one is set: past it, what is
+/// still in flight is dropped.
+async fn by_deadline(
+    deadline: Option<tokio::time::Instant>,
+    fetch: impl Future<Output = Result<(), BodyError>>,
+) -> Result<(), BodyError> {
+    let Some(deadline) = deadline else {
+        return fetch.await;
+    };
+    tokio::time::timeout_at(deadline, fetch)
+        .await
+        .unwrap_or(Err(BodyError::DeadlinePassed))
 }
 
 impl From<String> for BodyError {
@@ -3256,13 +3275,11 @@ fn drops(p: &ApiProviderConfig, field: &str) -> bool {
     p.transforms.drop_fields.iter().any(|d| d == field)
 }
 
-/// Whether `p` is sent the client's own body, not one the router builds. A
-/// compaction or a web search always is
-/// ([`Endpoint::is_json_passthrough`]). Which providers a compaction may go
-/// to is a stricter rule, on purpose: [`media::can_carry`].
+/// Whether `p` is sent the client's own body, not one the router builds
+/// ([`media::gets_own_body`]). A compaction or a web search always is
+/// ([`Endpoint::is_json_passthrough`]).
 fn forwards_body(endpoint: Endpoint, p: &ApiProviderConfig) -> bool {
-    p.dialect == endpoint.client_dialect()
-        && (endpoint.is_json_passthrough() || !p.transforms.inline_remote_images)
+    media::gets_own_body(endpoint.client_dialect(), p)
 }
 
 /// The output tokens a cost estimate counts for an answer with no limit.
@@ -4390,12 +4407,24 @@ impl<'a> Engine<'a> {
         wire: dialect::media_wire::MediaWire,
         images: bool,
     ) -> Result<(), BodyError> {
-        let Some(deadline) = self.request_deadline else {
-            return self.fetch_media(c, wire, images).await;
-        };
-        tokio::time::timeout_at(deadline, self.fetch_media(c, wire, images))
-            .await
-            .unwrap_or(Err(BodyError::DeadlinePassed))
+        let deadline = self.request_deadline;
+        by_deadline(deadline, self.fetch_media(c, wire, images)).await
+    }
+
+    /// Inline the remote images of `body`, a Responses client's own body,
+    /// where they are ([`dialect::responses_image_urls`]), under the limits,
+    /// the errors and the request deadline of [`Self::prefetch_media`]. All
+    /// else stays as it is.
+    async fn inline_own_images(&mut self, body: &mut Value) -> Result<(), BodyError> {
+        let fetcher = &self.state.fetcher;
+        self.prefetched.begin_attempt();
+        let urls = dialect::responses_image_urls(body);
+        let fetch = fetcher.inline_image_urls(urls, &mut self.prefetched);
+        by_deadline(self.request_deadline, async {
+            fetch.await.map_err(image_prefetch_failed)
+        })
+        .await?;
+        self.check_inline_cap()
     }
 
     /// [`Self::prefetch_media`] without the request deadline.
@@ -4411,7 +4440,7 @@ impl<'a> Engine<'a> {
             fetcher
                 .inline_images_memo(c, &mut self.prefetched)
                 .await
-                .map_err(|e| BodyError::Invalid(format!("image prefetch failed: {e}")))?;
+                .map_err(image_prefetch_failed)?;
         }
         let inline_cap = media::inline_max_bytes(self.state.body_limit);
         fetcher
@@ -4430,12 +4459,15 @@ impl<'a> Engine<'a> {
                     BodyError::Invalid(format!("media prefetch failed: {e}"))
                 }
             })?;
-        if self
-            .media
-            .inline_bytes
-            .saturating_add(self.prefetched.attempt_bytes())
-            > inline_cap
-        {
+        self.check_inline_cap()
+    }
+
+    /// Whether the body's inline media plus what this attempt inlined fit the
+    /// inline cap.
+    fn check_inline_cap(&self) -> Result<(), BodyError> {
+        let inline_cap = media::inline_max_bytes(self.state.body_limit);
+        let inlined = self.prefetched.attempt_bytes();
+        if self.media.inline_bytes.saturating_add(inlined) > inline_cap {
             return Err(BodyError::TooLarge(inline_cap));
         }
         Ok(())
@@ -4578,6 +4610,9 @@ impl<'a> Engine<'a> {
 
     /// Build the upstream body for `dialect`: passthrough of the client body or a translation.
     /// `producer` is the family of the upstream model that will answer.
+    /// `inline_images`: the upstream cannot fetch remote images, so they are
+    /// sent inline (in a passthrough, which only a Responses body is then,
+    /// where they are).
     ///
     /// Also returns whether the router chose the body's `max_tokens` (a
     /// translation whose client set no cap); a client's own cap is never
@@ -4622,6 +4657,9 @@ impl<'a> Engine<'a> {
                 || normalized;
             if dialect == ApiDialect::OpenaiChat && self.ctx.client_stream {
                 self.strip_usage_chunk = ensure_stream_usage(&mut b);
+            }
+            if inline_images {
+                self.inline_own_images(&mut b).await?;
             }
             return Ok((b, false));
         }
@@ -5767,8 +5805,6 @@ impl<'a> Engine<'a> {
         // translated (`api_url` has none for any other dialect).
         let search = self.ctx.endpoint == Endpoint::Search;
         let passthrough = forwards_body(self.ctx.endpoint, p);
-        // Only what the body builder would drop: which providers a compaction
-        // may go to is a stricter rule, [`media::can_carry`].
         if self.media_blocked(&target.key, passthrough, p.dialect == self.client()) {
             return self.media_skip(&target.key);
         }
@@ -5778,7 +5814,7 @@ impl<'a> Engine<'a> {
                 &upstream_model,
                 target.family(),
                 passthrough,
-                p.transforms.inline_remote_images,
+                p.transforms.inline_remote_images && !search,
             )
             .await
         {
@@ -11522,8 +11558,16 @@ mod tests {
             (
                 OpenaiChat,
                 OpenaiChat,
-                rebuild,
+                rebuild.clone(),
                 json!({"max_tokens": 10}),
+                10,
+            ),
+            // Sent as the client wrote it, so read there too.
+            (
+                OpenaiResponses,
+                OpenaiResponses,
+                rebuild,
+                json!({"max_output_tokens": 10.0}),
                 10,
             ),
             (
