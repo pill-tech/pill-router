@@ -1354,6 +1354,120 @@ async fn planner_input_holds_hard_model_locks_and_marks_plan_and_learned_exclusi
     );
 }
 
+/// The control plane hands the planner each Antigravity lock's own end and,
+/// beside it, when a clean poll can lift it: `/api/overview` and
+/// `/api/forecast` then both have the seat back once its full week refreshes.
+#[tokio::test]
+async fn an_antigravity_lock_a_poll_lifts_reads_back_at_the_weekly_refresh() {
+    use pill_router_core::routing::{LockKind, account_key};
+    use std::collections::BTreeMap;
+    let h = harness().await;
+    let now = h.services.pool.now();
+    let full = |id: &str, provider, kinds: [BucketKey; 2]| {
+        let mut q = AccountQuota::new(id, provider, now);
+        let [five, week] = kinds;
+        q.upsert_bucket(QuotaBucket::new(five, 0.0, Some(now + Duration::hours(5))));
+        q.upsert_bucket(QuotaBucket::new(
+            week,
+            99.0,
+            Some(now + Duration::hours(30)),
+        ));
+        h.services.pool.quotas().upsert(q);
+    };
+    full(
+        "ag-1",
+        SubscriptionProvider::Antigravity,
+        [
+            BucketKey::scoped(BucketKind::FamilyFiveHour, "gemini"),
+            BucketKey::scoped(BucketKind::FamilySevenDay, "gemini"),
+        ],
+    );
+    full(
+        "cc-1",
+        SubscriptionProvider::ClaudeCode,
+        [
+            BucketKey::new(BucketKind::FiveHour),
+            BucketKey::new(BucketKind::SevenDay),
+        ],
+    );
+    let refused = now - Duration::minutes(1);
+    let until = now + Duration::days(6);
+    let lock = |id: &str, kind, until, reason: &str| {
+        let locks = h.services.pool.locks();
+        locks.clear(&account_key(id));
+        locks.observe_rejection(&account_key(id), kind, refused, until, reason);
+    };
+    let control = &h.services.control;
+    let input = || control.planner_input(None).unwrap();
+    let ag = |at: DateTime<Utc>| BTreeMap::from([("ag-1".to_string(), at)]);
+
+    // Only a lock a poll lifts gets a time, after its own wait; a Claude
+    // Code lock never does.
+    lock("cc-1", LockKind::Hard, until, "EXHAUSTED");
+    for (reason, wait) in [
+        ("EXHAUSTED", Some(0)),
+        ("grant:quota_exhausted", Some(60)),
+        ("grant:needs_signin", None),
+    ] {
+        lock("ag-1", LockKind::Hard, until, reason);
+        let i = input();
+        assert_eq!(i.active_locks["ag-1"], until);
+        assert_eq!(i.active_locks["cc-1"], until);
+        let want = wait.map(|s| ag(refused + Duration::seconds(s)));
+        assert_eq!(i.lock_heals, want.unwrap_or_default(), "{reason}");
+    }
+    lock(
+        "ag-1",
+        LockKind::Transient,
+        now + Duration::seconds(30),
+        "529",
+    );
+    assert!(input().lock_heals.is_empty());
+
+    // A Workspace plan waits 5 hours, its exclusion read or not.
+    lock("ag-1", LockKind::Hard, until, "EXHAUSTED");
+    let tier = |tier: &str| {
+        let set = |c: &mut pill_router_core::RouterConfig| {
+            let a = c.accounts.iter_mut().find(|a| a.id == "ag-1").unwrap();
+            a.plan_tier = tier.into();
+            Ok(())
+        };
+        h.services.config.update(set).unwrap();
+    };
+    tier(WS_TIER);
+    assert_eq!(input().lock_heals, ag(refused + Duration::hours(5)));
+
+    let cred = pill_router_core::credentials::OAuthCredential {
+        access_token: OAUTH_ACCESS.into(),
+        refresh_token: Some(OAUTH_REFRESH.into()),
+        ..Default::default()
+    };
+    for id in ["ag-1", "cc-1"] {
+        h.services
+            .db
+            .set_account_credential(&h.services.vault, id, &cred.to_secret(), None)
+            .unwrap();
+    }
+    let time = |v: &Value| v.as_str().unwrap().parse::<DateTime<Utc>>().unwrap();
+    let r = send(&h.app, get("/api/overview", &[])).await;
+    assert_eq!(r.status, 200, "{}", r.text);
+    let accounts = &r.body["capacity"]["accounts"];
+    let seat = find(accounts, "account_id", "ag-1");
+    assert_eq!(seat["state"], "locked", "{seat}");
+    let back = time(&seat["unlock_at"]);
+    assert_eq!(back, now + Duration::hours(30));
+    let claude = find(accounts, "account_id", "cc-1");
+    assert_eq!(time(&claude["unlock_at"]), until, "{claude}");
+
+    let r = send(&h.app, get("/api/forecast?horizon_hours=72", &[])).await;
+    assert_eq!(r.status, 200, "{}", r.text);
+    let lane = find(&r.body["swimlanes"], "account_id", "ag-1");
+    let first = &lane["segments"][0];
+    assert_eq!(first["state"], "locked", "{lane}");
+    let end = time(&first["end_t"]);
+    assert!(back <= end && end < back + Duration::hours(1), "{lane}");
+}
+
 // ------------------------------------------------- estimated Team quota
 
 const WS_TIER: &str = "ws-gemini-teams-premium-tier";

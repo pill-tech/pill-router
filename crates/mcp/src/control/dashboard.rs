@@ -14,10 +14,11 @@ use pill_router_core::config::RouterConfig;
 use pill_router_core::provider::antigravity_family;
 use pill_router_core::quota::{
     ANTIGRAVITY_CLAUDE_GPT, ANTIGRAVITY_GEMINI, AccountQuota, PLAN_NOT_INCLUDED,
-    antigravity_lane_of, is_workspace_plan_tier,
+    antigravity_lane_of, is_workspace_plan_tier, with_plan_exclusions,
 };
 use pill_router_core::routing::{
     HarnessRejection, LockKind, PlannedTierKind, RetryAt, TierTarget, account_key,
+    earliest_poll_heal,
 };
 use pill_router_core::usage::{UsageRollup, UsageTotals, floor_hour};
 use pill_router_planner::{
@@ -187,39 +188,60 @@ impl ControlPlane {
         out
     }
 
-    /// For the planner's hourly simulation, a broken account health
-    /// excludes (enforced) is hard locked until its next re-check: the
-    /// forecast and auto-consume never count it as available.
-    fn merge_health_exclusions(
-        &self,
-        locks: &mut BTreeMap<String, DateTime<Utc>>,
-        now: DateTime<Utc>,
-    ) {
-        for (id, until) in self.health.excluded_until(now) {
-            let e = locks.entry(id).or_insert(until);
-            *e = (*e).max(until);
-        }
-    }
-
     /// Hard (quota-exhausted) account-wide locks active now (account id ->
     /// end): what the planner's hourly simulation holds accounts back for.
     /// Transient overload locks last seconds, so they stay out of it.
     pub fn hard_account_locks(&self) -> BTreeMap<String, DateTime<Utc>> {
+        self.hard_locks_and_heals(&[]).0
+    }
+
+    /// [`Self::hard_account_locks`], and for each Antigravity account among
+    /// them whose lock the router lifts on a clean poll, as `quotas` reads it,
+    /// the earliest time it can ([`PlannerInput::lock_heals`]).
+    ///
+    /// A broken account health excludes (enforced) is hard locked until its
+    /// next re-check: the forecast and auto-consume never count it as
+    /// available, so no poll brings it back sooner either.
+    pub(crate) fn hard_locks_and_heals(
+        &self,
+        quotas: &[AccountQuota],
+    ) -> (
+        BTreeMap<String, DateTime<Utc>>,
+        BTreeMap<String, DateTime<Utc>>,
+    ) {
         let cfg = self.config.current();
         let now = self.clock.now();
-        let mut out: BTreeMap<String, DateTime<Utc>> = cfg
-            .accounts
-            .iter()
-            .filter_map(|a| {
-                self.router
-                    .locks()
-                    .get(&account_key(&a.id), now)
-                    .filter(|l| l.kind == LockKind::Hard && l.until > now)
-                    .map(|l| (a.id.clone(), l.until))
-            })
-            .collect();
-        self.merge_health_exclusions(&mut out, now);
-        out
+        let (mut locks, mut heals) = (BTreeMap::new(), BTreeMap::new());
+        for a in &cfg.accounts {
+            let Some(lock) = self
+                .router
+                .locks()
+                .get(&account_key(&a.id), now)
+                .filter(|l| l.kind == LockKind::Hard && l.until > now)
+            else {
+                continue;
+            };
+            locks.insert(a.id.clone(), lock.until);
+            if a.provider != SubscriptionProvider::Antigravity {
+                continue;
+            }
+            // Read with the plan's exclusions, which every poll of the
+            // account carries whether or not the last reading did.
+            let quota = quotas.iter().find(|q| q.account_id == a.id).cloned();
+            if let Some(q) = with_plan_exclusions(a, quota, now)
+                && let Some(at) = earliest_poll_heal(a.provider, &lock, &q.buckets)
+            {
+                heals.insert(a.id.clone(), at);
+            }
+        }
+        for (id, until) in self.health.excluded_until(now) {
+            if let Some(at) = heals.get_mut(&id) {
+                *at = (*at).max(until);
+            }
+            let e = locks.entry(id).or_insert(until);
+            *e = (*e).max(until);
+        }
+        (locks, heals)
     }
 
     /// Hard locks on single models active now (account id -> canonical model
@@ -309,7 +331,7 @@ impl ControlPlane {
                 None => live.quotas.push(q),
             }
         }
-        live.active_locks = self.hard_account_locks();
+        (live.active_locks, live.lock_heals) = self.hard_locks_and_heals(&live.quotas);
         live.active_model_locks = self.hard_model_locks();
         live.routing_priorities = self.router.priorities().snapshot();
         live.health_excluded = self.health.excluded_until(live.now).into_keys().collect();
