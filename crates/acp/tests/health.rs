@@ -1459,6 +1459,8 @@ fn an_account_that_served_before_the_deploy_is_never_never_served() {
             model: "claude-opus-x".into(),
             target: "acct:cc-max".into(),
             requests: 4,
+            // Requests are enough here, unlike for a domain's recorded use.
+            output_tokens: 0,
             ..Default::default()
         })
         .unwrap();
@@ -2898,13 +2900,17 @@ impl Fx {
     /// A data-plane turn on `id` that ended at `t`, as the usage rollups keep
     /// it.
     fn rolled_up(&self, id: &str, t: DateTime<Utc>) {
+        self.rolled_up_with(id, t, 10);
+    }
+
+    fn rolled_up_with(&self, id: &str, t: DateTime<Utc>, output_tokens: u64) {
         self.db
             .record_usage(&UsageRecord {
                 ts: t,
                 model: HEAVY.into(),
                 target: format!("acct:{id}"),
                 requests: 1,
-                output_tokens: 10,
+                output_tokens,
                 ..Default::default()
             })
             .unwrap();
@@ -3373,6 +3379,35 @@ fn use_from_just_before_a_restart_is_recovered_once() {
         after.rolled_up("ws-4", m(250));
         after.evaluate(m(300));
         assert_eq!(after.rec("ws-4").drain.last_use_at, Some(known));
+    }
+}
+
+/// A native turn that failed without output leaves a usage row too. It is no
+/// use while the router runs, nor after a restart.
+#[test]
+fn a_failed_turn_from_before_a_restart_does_not_end_a_hold() {
+    for (output, held) in [(0, true), (10, false)] {
+        let fx = cut();
+        fx.used("ag-ultra", m(660), m(660), 500);
+        fx.refused_with_room("ws-1", m(605));
+        fx.refused_with_room("ws-2", m(620));
+        fx.poll("ws-3", m(689), 0.0, 30.0);
+        fx.refuse("ws-3", m(690));
+        fx.poll("ws-3", m(691), 0.0, 30.0);
+        // Ended at 11:10, so from 10:50 at the earliest: after 10:05, which
+        // the hold rests on.
+        fx.rolled_up_with("ws-4", m(670), output);
+        fx.evaluate(m(691));
+        assert!(fx.is_cut(), "output {output}");
+        assert_eq!(fx.rec("ws-1").drain.rests_on, Some(m(605)));
+        fx.clock.set(m(720));
+        let after = fx.restarted();
+        for t in [720, 721, 740] {
+            after.evaluate(m(t));
+            assert_eq!(after.is_cut(), held, "output {output} at {t}");
+        }
+        let known = (!held).then(|| m(650));
+        assert_eq!(after.rec("ws-4").drain.last_use_at, known);
     }
 }
 

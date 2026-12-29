@@ -421,14 +421,37 @@ impl Database {
         target: &str,
         from: DateTime<Utc>,
     ) -> CoreResult<Option<DateTime<Utc>>> {
+        self.newest_hour(
+            "SELECT MAX(hour) FROM usage_rollups WHERE target = ?1 AND hour >= ?2 AND requests > 0",
+            target,
+            from,
+        )
+    }
+
+    /// [`Self::newest_usage_hour`], but only of hours with output tokens: a
+    /// turn that failed before any output leaves a row with requests alone.
+    pub fn newest_output_hour(
+        &self,
+        target: &str,
+        from: DateTime<Utc>,
+    ) -> CoreResult<Option<DateTime<Utc>>> {
+        self.newest_hour(
+            "SELECT MAX(hour) FROM usage_rollups WHERE target = ?1 AND hour >= ?2 AND output_tokens > 0",
+            target,
+            from,
+        )
+    }
+
+    /// The hour `sql` finds for `target` (`?1`) at or after `from`'s (`?2`).
+    fn newest_hour(
+        &self,
+        sql: &str,
+        target: &str,
+        from: DateTime<Utc>,
+    ) -> CoreResult<Option<DateTime<Utc>>> {
         let lo = floor_hour(from).to_rfc3339();
-        let hour: Option<String> = self.with(|c| {
-            c.query_row(
-                "SELECT MAX(hour) FROM usage_rollups WHERE target = ?1 AND hour >= ?2 AND requests > 0",
-                params![target, lo],
-                |r| r.get(0),
-            )
-        })?;
+        let hour: Option<String> =
+            self.with(|c| c.query_row(sql, params![target, lo], |r| r.get(0)))?;
         Ok(hour.as_deref().and_then(parse_ts_text))
     }
 
