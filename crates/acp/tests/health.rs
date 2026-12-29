@@ -2876,3 +2876,521 @@ async fn a_domain_out_of_tests_for_the_day_waits_for_the_next() {
     fx.evaluate(m(24 * 60));
     assert_eq!(fx.run_due(m(24 * 60)).await.len(), 1);
 }
+
+// ---------------------------------------------------------------- use that arrives late
+
+use pill_router_core::account_health::DomainEvidence;
+use pill_router_core::usage::UsageRecord;
+
+impl Fx {
+    /// The first four seats refused with room, 20 minutes apart from 01:00,
+    /// and first evaluated at 02:05: three of the five are enough, so the
+    /// evidence rests on the second refusal, at 01:20.
+    fn cut_off_by_four(&self) {
+        self.used("ag-ultra", m(90), m(90), 500);
+        for (i, id) in CUT.iter().take(4).enumerate() {
+            self.refused_with_room(id, m(60 + 20 * i as i64));
+        }
+        self.evaluate(m(125));
+        assert!(self.is_cut());
+    }
+
+    /// A data-plane turn on `id` that ended at `t`, as the usage rollups keep
+    /// it.
+    fn rolled_up(&self, id: &str, t: DateTime<Utc>) {
+        self.db
+            .record_usage(&UsageRecord {
+                ts: t,
+                model: HEAVY.into(),
+                target: format!("acct:{id}"),
+                requests: 1,
+                output_tokens: 10,
+                ..Default::default()
+            })
+            .unwrap();
+    }
+
+    fn set_probe(&self, on: bool) {
+        self.config
+            .update(|c| {
+                c.health.probe = on;
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    /// Store `id` as a router from before holds left it: `state` since `t`,
+    /// nothing known of its domain.
+    fn stored_before_holds(
+        &self,
+        id: &str,
+        (state, reason): (HealthState, Option<HealthReason>),
+        t: DateTime<Utc>,
+    ) {
+        let mut rec = self.rec(id);
+        rec.epoch_at = Some(m(0));
+        rec.set_state(state, reason, t);
+        rec.drain = DomainEvidence::default();
+        rec.probe_due_at = (state == HealthState::Broken).then(|| t + Duration::hours(5));
+        self.db.put_account_health(&rec).unwrap();
+    }
+}
+
+#[test]
+fn use_reported_after_the_flag_ends_the_hold_when_it_would_have_prevented_it() {
+    type Late<'a> = &'a dyn Fn(&Fx);
+    let cases: [(&str, Late, bool); 7] = [
+        (
+            "began before the flag, reported after it",
+            &|fx| {
+                let mut e = NewLedgerEntry::new(m(140), LedgerKind::Feedback, SOURCE_GRANT, "ws-5");
+                e.outcome = Some("usage".into());
+                e.interval_start = Some(m(122));
+                e.interval_end = Some(m(124));
+                e.usage = Some(ReportedUsage {
+                    output: Some(10),
+                    ..Default::default()
+                });
+                fx.db.insert_ledger_entry(&e).unwrap();
+            },
+            true,
+        ),
+        (
+            "ran while the flag was raised",
+            &|fx| fx.used("ws-5", m(122), m(140), 10),
+            true,
+        ),
+        (
+            "a data-plane turn that did",
+            &|fx| {
+                fx.clock.set(m(140));
+                fx.pool.observe_success("acct:ws-5", m(122));
+            },
+            true,
+        ),
+        (
+            "leaves one refusal too few",
+            &|fx| fx.used("ws-5", m(80), m(140), 10),
+            true,
+        ),
+        (
+            "leaves enough of them",
+            &|fx| fx.used("ws-5", m(79), m(140), 10),
+            false,
+        ),
+        (
+            "from before them all",
+            &|fx| fx.used("ws-5", m(59), m(140), 10),
+            false,
+        ),
+        (
+            "nothing served",
+            &|fx| fx.used("ws-5", m(122), m(140), 0),
+            false,
+        ),
+    ];
+    for (why, late, released) in cases {
+        for restart in [false, true] {
+            let mut fx = cut();
+            fx.cut_off_by_four();
+            for id in CUT {
+                let d = fx.rec(id).drain;
+                assert_eq!((d.held_since, d.rests_on), (Some(m(125)), Some(m(80))));
+                // Tested from the flag on, not from the evidence.
+                assert_eq!(fx.rec(id).probe_due_at, Some(m(125 + 300)));
+            }
+            if restart {
+                fx = fx.restarted();
+                fx.evaluate(m(130));
+            }
+            late(&fx);
+            fx.evaluate(m(141));
+            assert_eq!(!fx.is_cut(), released, "{why}, restart: {restart}");
+            // And it stays so.
+            fx.evaluate(m(150));
+            assert_eq!(!fx.is_cut(), released, "{why}, restart: {restart}");
+        }
+    }
+}
+
+#[test]
+fn a_hold_noted_without_its_evidence_time_falls_back_to_its_start() {
+    for (from, released) in [(122, false), (125, true)] {
+        let fx = cut();
+        fx.cut_off_by_four();
+        for id in CUT {
+            let mut rec = fx.rec(id);
+            rec.drain.rests_on = None;
+            fx.db.put_account_health(&rec).unwrap();
+        }
+        fx.used("ws-5", m(from), m(140), 10);
+        fx.evaluate(m(141));
+        assert_eq!(!fx.is_cut(), released, "{from}");
+    }
+}
+
+/// A seat that joins during the hold can end it with the same use.
+#[test]
+fn a_seat_that_joins_a_held_domain_gets_its_evidence_time() {
+    let fx = cut();
+    let set = |on: bool| {
+        fx.config
+            .update(|c| {
+                c.accounts
+                    .iter_mut()
+                    .find(|a| a.id == "ws-5")
+                    .unwrap()
+                    .enabled = on;
+                Ok(())
+            })
+            .unwrap();
+    };
+    set(false);
+    fx.used("ag-ultra", m(90), m(90), 500);
+    for (i, id) in CUT.iter().take(3).enumerate() {
+        fx.refused_with_room(id, m(60 + 20 * i as i64));
+    }
+    fx.evaluate(m(105));
+    assert_eq!(fx.rec("ws-5").drain.rests_on, None);
+    // Two of four seats are enough.
+    let want = fx.rec("ws-1").drain.rests_on;
+    assert_eq!(want, Some(m(80)));
+    set(true);
+    fx.evaluate(m(110));
+    assert!(fx.is_cut());
+    let d = fx.rec("ws-5").drain;
+    assert_eq!((d.held_since, d.rests_on), (Some(m(105)), want));
+}
+
+/// The older rule rests on its window: six hours without a success.
+#[test]
+fn late_use_ends_a_hold_by_failures_when_it_falls_in_their_window() {
+    for (from, released) in [("16:29", false), ("16:30", true), ("22:10", true)] {
+        let fx = dec16();
+        fx.evaluate(at("22:30"));
+        assert_eq!(fx.rec("ws-p3").drain.rests_on, Some(at("16:30")));
+        fx.used("ws-p3", at(from), at("22:40"), 10);
+        for t in ["22:41", "22:50"] {
+            fx.evaluate(at(t));
+            let want = if released { HEALTHY } else { DRAINED };
+            for id in TENANT_A_SEATS {
+                assert_eq!(fx.state(id), want, "{from} {t} {id}");
+            }
+        }
+    }
+}
+
+/// Use known when the older rule flagged the domain did not prevent it, so it
+/// does not end the hold a minute later either.
+#[test]
+fn use_known_at_the_flag_never_ends_the_hold() {
+    let accounts = vec![
+        (ws("ws-x1"), Some(TENANT_C)),
+        (ws("ws-x2"), Some(TENANT_C)),
+        (ws("ws-b1"), Some(TENANT_B)),
+    ];
+    let fx = fixture(accounts, |_| {});
+    fx.evaluate(at("00:00"));
+    fx.lease("ws-b1", at("10:00"), Some("ok"), 30);
+    fx.failing("ws-x1", at("09:30"), 3, 600);
+    fx.failing("ws-x2", at("09:30"), 3, 600);
+    // Tokens reported for a lease that was refused all the same.
+    fx.used("ws-x1", at("09:50"), at("09:51"), 10);
+    for t in ["11:00", "11:01", "12:00", "14:00"] {
+        fx.evaluate(at(t));
+        for id in ["ws-x1", "ws-x2"] {
+            assert_eq!(fx.state(id), DRAINED, "{t} {id}");
+        }
+    }
+    // Later use does.
+    fx.used("ws-x1", at("09:52"), at("14:05"), 10);
+    fx.evaluate(at("14:06"));
+    assert_eq!(fx.state("ws-x2"), HEALTHY);
+}
+
+// ---------------------------------------------------------------- which seat takes the test
+
+#[tokio::test]
+async fn seats_out_on_their_own_window_are_tested_last() {
+    for (cap, want) in [
+        (4, ["ws-4", "ws-5", "ws-4", "ws-5"]),
+        // Out of tests for the day, the spent ones take their turn.
+        (1, ["ws-4", "ws-5", "ws-1", "ws-2"]),
+    ] {
+        let fx = cut_with(failing_prober(None, &[]), |c| {
+            c.health.probe_daily_cap = cap;
+        });
+        for id in &CUT[..3] {
+            fx.poll(id, m(50), 0.0, 100.0);
+        }
+        fx.used("ag-ultra", m(75), m(75), 500);
+        fx.refused_with_room("ws-4", m(60));
+        fx.refused_with_room("ws-5", m(80));
+        fx.evaluate(m(85));
+        assert!(fx.is_cut());
+        for (i, id) in want.into_iter().enumerate() {
+            let t = m(85 + 300 * (i as i64 + 1));
+            let ran = fx.run_due(t).await;
+            assert_eq!(ran.len(), 1, "cap {cap}, test {i}");
+            assert_eq!(ran[0].0, id, "cap {cap}, test {i}");
+        }
+    }
+}
+
+// ---------------------------------------------------------------- flags from before holds were kept
+
+/// Flags, one per account, and the domains named as out.
+fn flags(fx: &Fx) -> (Vec<String>, usize) {
+    let (summary, attention) = fx.monitor.summary();
+    let named = attention
+        .iter()
+        .filter(|a| a["kind"] == "account_health")
+        .map(|a| a["account_id"].as_str().unwrap().to_string())
+        .collect();
+    (named, summary["drained_domains"].as_array().unwrap().len())
+}
+
+#[tokio::test]
+async fn one_leftover_flag_does_not_hold_a_healthy_domain() {
+    let fx = cut_with(failing_prober(None, &[]), |_| {});
+    fx.stored_before_holds("ws-5", DRAINED, m(60));
+    let after = fx.restarted();
+    let alone = (vec!["ws-5".to_string()], 0);
+    assert_eq!(flags(&after), alone, "before the first evaluation");
+    for t in [200, 201, 359] {
+        after.evaluate(m(t));
+        for id in &CUT[..4] {
+            assert_eq!(after.state(id), HEALTHY, "{t} {id}");
+            assert_eq!(after.pool.health().excluded(id), None);
+        }
+        assert_eq!(after.state("ws-5"), DRAINED);
+        assert_eq!(after.rec("ws-5").drain.held_since, None);
+        assert_eq!(flags(&after), alone, "{t}");
+        assert!(after.monitor.due_probes(m(t)).unwrap().is_empty());
+    }
+    // Re-checked by itself at its own time, on the usual model, and one
+    // backoff step on when that fails.
+    let ran = after.run_due(m(360)).await;
+    assert_eq!(ran.len(), 1);
+    assert_eq!(ran[0].0, "ws-5");
+    let models = after.prober.calls.lock()[0].2.clone();
+    assert!(matches!(models, ProbeModels::Candidates(_)), "{models:?}");
+    let next = Some(m(360) + Duration::hours(10));
+    assert_eq!(after.rec("ws-5").probe_due_at, next);
+    after.evaluate(m(361));
+    assert_eq!(after.rec("ws-5").probe_due_at, next);
+    assert_eq!(after.state("ws-1"), HEALTHY);
+}
+
+/// The same when `probe` goes from `false` to `true`.
+#[test]
+fn turning_tests_on_does_not_hold_a_domain_that_recovered() {
+    let fx = cut_with(FakeProber::default(), |c| c.health.probe = false);
+    fx.cut_off();
+    // All five are released at their re-check time; four serve quietly, one
+    // is refused again.
+    assert_eq!(fx.monitor.release_due(m(405)).unwrap().len(), 5);
+    for id in &CUT[..4] {
+        fx.lease(id, m(410), None, 0);
+    }
+    fx.refuse("ws-5", m(412));
+    let recovered = |t: i64| {
+        fx.evaluate(m(t));
+        for id in &CUT[..4] {
+            assert_eq!(fx.state(id), HEALTHY, "{t} {id}");
+        }
+        assert_eq!(fx.state("ws-5"), DRAINED, "{t}");
+        assert_eq!(flags(&fx), (vec!["ws-5".to_string()], 0), "{t}");
+    };
+    recovered(420);
+    fx.set_probe(true);
+    recovered(421);
+    recovered(430);
+}
+
+#[tokio::test]
+async fn a_domain_all_flagged_before_holds_is_held() {
+    let fx = cut_with(failing_prober(None, &[]), |_| {});
+    for (i, id) in CUT.iter().enumerate().skip(1) {
+        fx.stored_before_holds(id, DRAINED, m(60 + i as i64));
+    }
+    // One is blocked on its sign-in: that says nothing about the domain.
+    let signed_out = (HealthState::Broken, Some(HealthReason::Signin));
+    fx.stored_before_holds("ws-1", signed_out, m(30));
+    fx.db
+        .set_account_status("ws-1", "needs_signin", None)
+        .unwrap();
+    let after = fx.restarted();
+    assert_eq!(flags(&after), (vec![], 1), "before the first evaluation");
+    for t in [200, 210] {
+        after.evaluate(m(t));
+        for id in &CUT[1..] {
+            assert_eq!(after.state(id), DRAINED, "{t} {id}");
+            let d = after.rec(id).drain;
+            assert_eq!((d.held_since, d.rests_on), (Some(m(61)), Some(m(61))));
+            assert_eq!(after.rec(id).probe_due_at, Some(m(361)), "{t} {id}");
+        }
+        assert_eq!(flags(&after), (vec![], 1), "{t}");
+    }
+    assert_eq!(after.run_due(m(361)).await.len(), 1);
+}
+
+/// Without a hold a drained seat is named by itself once its domain's
+/// evidence is gone.
+#[test]
+fn a_leftover_drained_seat_is_flagged_on_its_own() {
+    let fx = cut_with(FakeProber::default(), |c| c.health.probe = false);
+    fx.cut_off();
+    assert_eq!(flags(&fx), (vec![], 1));
+    // Six hours after the refusals nothing says that the domain is out.
+    fx.evaluate(m(480));
+    let all: Vec<String> = CUT.iter().map(|id| id.to_string()).collect();
+    for id in CUT {
+        assert_eq!(fx.state(id), DRAINED, "{id}");
+    }
+    assert_eq!(flags(&fx), (all, 0));
+    let (_, attention) = fx.monitor.summary();
+    for a in &attention {
+        assert_eq!(a["reason"], "TENANT_DRAIN");
+        assert_eq!(a["state"], "broken");
+        assert_eq!(a["domain"], "example.com");
+    }
+    // One serves again: the other four stay named.
+    fx.lease("ws-2", m(485), Some("ok"), 30);
+    fx.evaluate(m(490));
+    let named = flags(&fx).0;
+    assert_eq!(named, ["ws-1", "ws-3", "ws-4", "ws-5"]);
+}
+
+// ---------------------------------------------------------------- what proves room
+
+impl Fx {
+    /// A poll of `id` at `t` that reported these Gemini windows only.
+    fn poll_only(&self, id: &str, t: DateTime<Utc>, windows: &[(BucketKind, f64)]) {
+        self.clock.set(t);
+        let reset = Some(at("00:00") + Duration::days(20));
+        let r = PollResult {
+            buckets: windows
+                .iter()
+                .map(|(kind, used)| {
+                    QuotaBucket::new(BucketKey::scoped(*kind, "gemini"), *used, reset)
+                })
+                .collect(),
+            plan_tier: Some(self.acct(id).plan_tier),
+            ..Default::default()
+        };
+        apply_poll_result_at(&self.pool, &self.db, &self.acct(id), &r, Some(t)).unwrap();
+    }
+}
+
+#[test]
+fn room_is_not_proven_for_a_window_that_may_have_refilled_or_was_not_read() {
+    type Poll<'a> = &'a dyn Fn(&Fx, &str, i64);
+    let read = |fx: &Fx, id: &str, t: i64| fx.poll(id, m(t), 0.0, 30.0);
+    let cases: [(&str, Poll, i64, bool); 4] = [
+        ("a poll soon after", &read, 2, true),
+        ("a poll just in time", &read, 298, true),
+        ("a poll after five hours", &read, 305, false),
+        (
+            "no reading of the short window before",
+            &|fx, id, t| fx.poll_only(id, m(t), &[(BucketKind::FamilySevenDay, 30.0)]),
+            2,
+            false,
+        ),
+    ];
+    for (why, before, after, flagged) in cases {
+        let fx = cut();
+        for (i, id) in CUT.iter().take(3).enumerate() {
+            let t = 60 + i as i64;
+            before(&fx, id, t - 1);
+            fx.refuse(id, m(t));
+        }
+        fx.used("ag-ultra", m(65), m(65), 500);
+        for (i, id) in CUT.iter().take(3).enumerate() {
+            fx.poll(id, m(60 + i as i64 + after), 0.0, 30.0);
+        }
+        fx.evaluate(m(63 + after));
+        assert_eq!(fx.is_cut(), flagged, "{why}");
+    }
+}
+
+/// The provider's summary can lag a refusal by a few seconds.
+#[test]
+fn a_poll_within_a_minute_of_the_refusal_does_not_judge_it() {
+    // What the poll at 30 s and the one at 5 min read of the 5 h window.
+    for (soon, later, flagged) in [
+        (0.0, 0.0, true),
+        (0.0, 100.0, false),
+        // A reading in between still counts against room.
+        (95.0, 0.0, false),
+    ] {
+        let fx = cut();
+        for id in &CUT[..3] {
+            fx.poll(id, m(59), 0.0, 30.0);
+            fx.refuse(id, m(60));
+            fx.poll(id, m(60) + Duration::seconds(30), soon, 30.0);
+        }
+        fx.used("ag-ultra", m(61), m(61), 500);
+        fx.evaluate(m(61));
+        assert!(!fx.is_cut(), "{soon} {later}");
+        assert_eq!(fx.rec("ws-1").drain.refusal, None);
+        for id in &CUT[..3] {
+            fx.poll(id, m(65), later, 30.0);
+        }
+        fx.evaluate(m(66));
+        assert_eq!(fx.is_cut(), flagged, "{soon} {later}");
+        let judged = fx.rec("ws-1").drain.refusal.unwrap();
+        assert_eq!((judged.at, judged.with_room), (m(60), flagged));
+    }
+}
+
+// ---------------------------------------------------------------- use on record before a restart
+
+/// A turn served just before a restart is only in the usage rollups, also for
+/// an account whose older use is known.
+#[test]
+fn use_from_just_before_a_restart_is_recovered_once() {
+    for turn in [None, Some(190)] {
+        let fx = cut();
+        fx.used("ws-4", m(10), m(11), 10);
+        fx.evaluate(m(12));
+        assert_eq!(fx.rec("ws-4").drain.last_use_at, Some(m(10)));
+        for (i, id) in CUT.iter().take(3).enumerate() {
+            fx.refused_with_room(id, m(60 + 20 * i as i64));
+        }
+        if let Some(t) = turn {
+            fx.rolled_up("ws-4", m(t));
+        }
+        let after = fx.restarted();
+        after.used("ag-ultra", m(195), m(195), 500);
+        after.evaluate(m(200));
+        assert_eq!(after.is_cut(), turn.is_none());
+        // It ended in the hour from 03:00 on, so it began at 02:50 or later.
+        let known = turn.map_or(m(10), |_| m(170));
+        assert_eq!(after.rec("ws-4").drain.last_use_at, Some(known));
+        // Every later turn is noted as it ends: the rollups are not asked
+        // again.
+        after.rolled_up("ws-4", m(250));
+        after.evaluate(m(300));
+        assert_eq!(after.rec("ws-4").drain.last_use_at, Some(known));
+    }
+}
+
+/// A domain flagged before use was kept, which has served since on the data
+/// plane only, long before the six hours the rule looks at.
+#[test]
+fn a_flag_from_before_holds_looks_for_use_days_back() {
+    let day = 24 * 60;
+    for (turn, held) in [(None, true), (Some(-30), true), (Some(day), false)] {
+        let fx = cut();
+        for id in CUT {
+            fx.stored_before_holds(id, DRAINED, m(60));
+        }
+        if let Some(t) = turn {
+            fx.rolled_up("ws-4", m(t));
+        }
+        let after = fx.restarted();
+        after.evaluate(m(4 * day));
+        assert_eq!(after.is_cut(), held, "{turn:?}");
+    }
+}

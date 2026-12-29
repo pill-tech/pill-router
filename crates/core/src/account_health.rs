@@ -47,6 +47,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::error::{CoreError, CoreResult};
 use crate::quota::{AccountQuota, BucketKey, QuotaBucket, is_gemini_family};
+use crate::routing::GRANT_QUOTA_SETTLE_SECS;
 use crate::usage_study::{
     LedgerKind, LedgerRow, QuotaHistoryRow, QuotaSource, SOURCE_GRANT, sanitize_text,
     sanitize_text_known,
@@ -732,52 +733,61 @@ pub fn out_on_own_window(q: &AccountQuota, now: DateTime<Utc>) -> bool {
 /// [`ROOM_LOOKBACK_HOURS`] before it) through the newest poll (`q`, as of
 /// `now`) must be eligible and under [`ROOM_MAX_USED_PCT`].
 ///
-/// `None`: no poll sent after the refusal has read those windows yet, so it
-/// cannot be judged. Ask again then, and keep the answer: hours later an
-/// ordinary spent window reads empty too. Without a reading from before, or
-/// when a window refilled between the refusal and that poll, room is not
-/// proven (`Some(false)`).
+/// `None`: no poll sent at least [`GRANT_QUOTA_SETTLE_SECS`] after the refusal
+/// (the summary can lag a fresh, genuine exhaustion) has read those windows
+/// yet, so it cannot be judged. Ask again then, and keep the answer: hours
+/// later an ordinary spent window reads empty too. Room is not proven
+/// (`Some(false)`) when any window has no reading from before, or may have
+/// refilled between that reading and the poll, whatever it read: its reset
+/// passed, or the poll was sent a full window length or more after it.
+///
+/// `history` is read only when the windows as polled leave the answer open.
 pub fn refused_with_room(
-    history: &[QuotaHistoryRow],
     q: &AccountQuota,
     refused_at: DateTime<Utc>,
     now: DateTime<Utc>,
-) -> Option<bool> {
-    let polled = q.polled_from.filter(|p| *p > refused_at)?;
-    let mut windows = gemini_windows(q).peekable();
-    windows.peek()?;
+    history: impl FnOnce() -> CoreResult<Vec<QuotaHistoryRow>>,
+) -> CoreResult<Option<bool>> {
+    let settled = refused_at + Duration::seconds(GRANT_QUOTA_SETTLE_SECS);
+    let Some(polled) = q.polled_from.filter(|p| *p >= settled) else {
+        return Ok(None);
+    };
+    let windows: Vec<&QuotaBucket> = gemini_windows(q).collect();
     // A window kept from an earlier poll, or marked by a later refusal, was
     // not read by this one.
-    let mut room = true;
-    for b in windows {
-        if b.read_at() != Some(polled) {
-            return None;
-        }
-        room &= b.eligible && b.used_pct < ROOM_MAX_USED_PCT;
+    if windows.is_empty() || windows.iter().any(|b| b.read_at() != Some(polled)) {
+        return Ok(None);
     }
-    let mut before: BTreeMap<&str, &QuotaHistoryRow> = BTreeMap::new();
-    for r in history {
-        let ours = r.sample.source != QuotaSource::PerModel
-            && r.sample
-                .bucket
-                .parse::<BucketKey>()
-                .is_ok_and(|k| is_gemini_window(&k));
-        if !ours || r.ts > now {
+    if !windows
+        .iter()
+        .all(|b| b.eligible && b.used_pct < ROOM_MAX_USED_PCT)
+    {
+        return Ok(Some(false));
+    }
+    let mut before: BTreeMap<BucketKey, QuotaHistoryRow> = BTreeMap::new();
+    for r in history()? {
+        let key = r.sample.bucket.parse::<BucketKey>().ok();
+        let Some(key) = key.filter(|k| {
+            is_gemini_window(k) && r.sample.source != QuotaSource::PerModel && r.ts <= now
+        }) else {
             continue;
-        }
+        };
         if r.ts <= refused_at {
-            before.insert(r.sample.bucket.as_str(), r);
-        } else {
-            room &= has_room(r);
+            before.insert(key, r);
+        } else if !has_room(&r) {
+            return Ok(Some(false));
         }
     }
-    let refilled = |r: &QuotaHistoryRow| {
-        r.sample.used_pct.is_some_and(|u| u > 0.0)
-            && r.sample
-                .resets_at
-                .is_some_and(|t| t > refused_at && t <= now)
+    let may_have_refilled = |key: &BucketKey, r: &QuotaHistoryRow| {
+        polled - r.ts >= Duration::hours(key.kind.window_hours())
+            || r.sample.resets_at.is_some_and(|t| t > r.ts && t <= now)
     };
-    Some(room && !before.is_empty() && before.values().all(|r| has_room(r) && !refilled(r)))
+    Ok(Some(
+        windows.iter().all(|b| before.contains_key(&b.key))
+            && before
+                .iter()
+                .all(|(key, r)| has_room(r) && !may_have_refilled(key, r)),
+    ))
 }
 
 fn has_room(r: &QuotaHistoryRow) -> bool {
@@ -805,6 +815,10 @@ pub struct DomainEvidence {
     /// The account's domain is held since then.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held_since: Option<DateTime<Utc>>,
+    /// [`DomainHold::rests_on`] of that hold (`None` on a record from before
+    /// it was kept).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rests_on: Option<DateTime<Utc>>,
     /// When the account was last picked for its domain's test.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tested_at: Option<DateTime<Utc>>,
@@ -814,6 +828,63 @@ impl DomainEvidence {
     pub fn is_default(&self) -> bool {
         *self == Self::default()
     }
+
+    /// Note the hold on the account's domain, or that there is none.
+    pub fn set_hold(&mut self, hold: Option<DomainHold>) {
+        self.held_since = hold.map(|h| h.since);
+        self.rests_on = hold.map(|h| h.rests_on);
+    }
+}
+
+/// The times of a hold on a Workspace domain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct DomainHold {
+    /// When the domain was flagged: its tests are scheduled from here.
+    pub since: DateTime<Utc>,
+    /// The time its evidence rests on: use recorded at or after this, had it
+    /// been known then, would have kept the domain from being flagged, so it
+    /// ends the hold however late it is reported. Earlier use would not have.
+    pub rests_on: DateTime<Utc>,
+}
+
+/// The hold on the Workspace domain `domain`, if there is one, as the stored
+/// records of its enabled accounts say (those of `seats` that were on it and
+/// enabled). Every reader decides it here.
+///
+/// A hold noted on any of them counts. An account that is `TENANT_DRAIN`
+/// without one (flagged before holds were kept, or while no domain was held)
+/// speaks for its domain only while no other account of it is known to be
+/// usable (`healthy` or `suspect`): else it is a leftover, re-checked on its
+/// own.
+pub fn domain_hold<'a>(
+    domain: &str,
+    seats: impl IntoIterator<Item = &'a HealthRecord>,
+) -> Option<DomainHold> {
+    let mut noted: Option<DomainHold> = None;
+    let mut flagged: Option<DateTime<Utc>> = None;
+    let mut usable = false;
+    for r in seats {
+        if !r.enabled || r.domain.as_deref() != Some(domain) {
+            continue;
+        }
+        if let Some(since) = r.drain.held_since {
+            let hold = DomainHold {
+                since,
+                rests_on: r.drain.rests_on.unwrap_or(since),
+            };
+            noted = Some(noted.map_or(hold, |n| n.min(hold)));
+        } else if r.drain_flagged() {
+            flagged = Some(flagged.map_or(r.since, |t| t.min(r.since)));
+        } else if !r.blocked() {
+            usable |= matches!(r.state, HealthState::Healthy | HealthState::Suspect);
+        }
+    }
+    noted.or_else(|| {
+        flagged.filter(|_| !usable).map(|since| DomainHold {
+            since,
+            rests_on: since,
+        })
+    })
 }
 
 /// One account's stored health.
@@ -953,15 +1024,10 @@ impl HealthRecord {
         self.drain.last_use_at = self.drain.last_use_at.max(at);
     }
 
-    /// Since when this record says its domain is held: noted with the hold,
-    /// or, on a record written before holds were, since the account was
-    /// flagged. `None` for an account that was off.
-    pub fn held_since(&self) -> Option<DateTime<Utc>> {
-        let flagged =
-            (self.state, self.reason) == (HealthState::Broken, Some(HealthReason::TenantDrain));
-        self.enabled
-            .then(|| self.drain.held_since.or(flagged.then_some(self.since)))
-            .flatten()
+    /// Whether the account is out with its domain (`broken`,
+    /// `TENANT_DRAIN`).
+    pub fn drain_flagged(&self) -> bool {
+        (self.state, self.reason) == (HealthState::Broken, Some(HealthReason::TenantDrain))
     }
 
     /// Whether the account is blocked on sign-in or verification.
@@ -988,7 +1054,7 @@ impl HealthRecord {
         self.probe_due_at = None;
         self.probe_step = 0;
         self.probe_misses = 0;
-        self.drain.held_since = None;
+        self.drain.set_hold(None);
     }
 }
 
@@ -1235,18 +1301,45 @@ pub struct AccountUse {
     pub at: DateTime<Utc>,
 }
 
+/// When a Workspace account of `domain` last recorded use.
+fn domain_last_use(uses: &[AccountUse], domain: &str) -> Option<DateTime<Utc>> {
+    uses.iter()
+        .filter(|u| u.workspace && u.domain.as_deref() == Some(domain))
+        .map(|u| u.at)
+        .max()
+}
+
+/// The time a [`tenant_drain`] verdict on `domain` rests on
+/// ([`DomainHold::rests_on`]): the start of the window in which none of its
+/// accounts had a success (`from`), as a success there makes its account one
+/// that serves. Use already known then did not prevent the verdict (a lease
+/// that was refused after it reported tokens is a failure all the same), so
+/// it is always later than that.
+pub fn tenant_drain_rests_on(
+    uses: &[AccountUse],
+    domain: &str,
+    from: DateTime<Utc>,
+) -> DateTime<Utc> {
+    domain_last_use(uses, domain).map_or(from, |known| from.max(known + Duration::nanoseconds(1)))
+}
+
 /// Domains the provider cut off although their accounts have quota left: the
 /// domain has at least `min_seats` seats; since `from` and since any of its
 /// Workspace accounts last recorded use, at least two of them, and at least
 /// half of those not out on their own window, were refused with room; and
 /// some account outside the domain, on any plan, recorded use since the
 /// earliest of those refusals (else the provider itself may be down). Pure.
+///
+/// Each comes with the time its evidence rests on
+/// ([`DomainHold::rests_on`]): the newest refusal without which too few would
+/// be left. Use drops every refusal up to it, so use at or after that one
+/// would have prevented the verdict, and use before it would not.
 pub fn domain_cutoff(
     seats: &[CutoffSeat],
     uses: &[AccountUse],
     min_seats: u32,
     from: DateTime<Utc>,
-) -> Vec<DrainedDomain> {
+) -> Vec<(DrainedDomain, DateTime<Utc>)> {
     let mut by_domain: BTreeMap<&str, Vec<&CutoffSeat>> = BTreeMap::new();
     for s in seats {
         by_domain.entry(s.domain.as_str()).or_default().push(s);
@@ -1257,29 +1350,26 @@ pub fn domain_cutoff(
             continue;
         }
         let inside = |u: &&AccountUse| u.domain.as_deref() == Some(domain);
-        let last_use = uses
-            .iter()
-            .filter(|u| u.workspace)
-            .filter(inside)
-            .map(|u| u.at)
-            .max();
-        let refused: Vec<DateTime<Utc>> = ss
+        let last_use = domain_last_use(uses, domain);
+        let mut refused: Vec<DateTime<Utc>> = ss
             .iter()
             .filter_map(|s| s.refused_with_room_at)
             .filter(|t| *t >= from && last_use.is_none_or(|u| *t > u))
             .collect();
         let need = ss.iter().filter(|s| !s.spent).count().div_ceil(2).max(2);
-        let Some(first) = refused.iter().min().filter(|_| refused.len() >= need) else {
+        refused.sort_unstable_by(|a, b| b.cmp(a));
+        let (Some(first), Some(rests_on)) = (refused.last(), refused.get(need - 1)) else {
             continue;
         };
         if uses.iter().any(|u| !inside(&u) && u.at >= *first) {
             let plans: std::collections::BTreeSet<&str> =
                 ss.iter().map(|s| s.plan_tier.as_str()).collect();
-            out.push(DrainedDomain {
+            let found = DrainedDomain {
                 domain: domain.to_string(),
                 plan_tier: plans.into_iter().collect::<Vec<_>>().join(", "),
                 accounts: ss.iter().map(|s| s.account_id.clone()).collect(),
-            });
+            };
+            out.push((found, *rests_on));
         }
     }
     out
@@ -2001,6 +2091,158 @@ mod tests {
             m("o1", "other.example", ws, false, true),
         ];
         assert!(tenant_drain(&lone, 2).is_empty());
+    }
+
+    fn use_at(domain: &str, s: i64) -> AccountUse {
+        AccountUse {
+            domain: Some(domain.into()),
+            workspace: true,
+            at: t(s),
+        }
+    }
+
+    #[test]
+    fn a_cut_off_domain_rests_on_the_refusal_too_few_are_left_without() {
+        let seat = |i: usize, refused: Option<i64>| CutoffSeat {
+            account_id: format!("ws-{i}"),
+            domain: "example.com".into(),
+            plan_tier: "ws-teams".into(),
+            spent: false,
+            refused_with_room_at: refused.map(t),
+        };
+        // Five seats need three; four were refused, in any order.
+        let seats: Vec<CutoffSeat> = [Some(300), Some(100), Some(400), Some(200), None]
+            .into_iter()
+            .enumerate()
+            .map(|(i, r)| seat(i, r))
+            .collect();
+        let found = |known: Option<i64>| {
+            let mut uses = vec![use_at("other.example", 450)];
+            uses.extend(known.map(|s| use_at("example.com", s)));
+            domain_cutoff(&seats, &uses, 2, t(0))
+        };
+        let (d, rests_on) = found(None).pop().unwrap();
+        assert_eq!((d.domain.as_str(), rests_on), ("example.com", t(200)));
+        // Exactly the use from then on would have prevented it.
+        for (known, flagged) in [(99, true), (100, true), (199, true), (200, false)] {
+            assert_eq!(!found(Some(known)).is_empty(), flagged, "{known}");
+        }
+    }
+
+    #[test]
+    fn a_drained_domain_rests_on_its_window_and_never_on_known_use() {
+        let other = use_at("other.example", 900);
+        let on = |uses: &[AccountUse]| tenant_drain_rests_on(uses, "example.com", t(100));
+        assert_eq!(on(std::slice::from_ref(&other)), t(100));
+        assert_eq!(on(&[other.clone(), use_at("example.com", 50)]), t(100));
+        let known = on(&[other, use_at("example.com", 500)]);
+        assert!(known > t(500) && known < t(501));
+    }
+
+    #[test]
+    fn a_hold_nobody_noted_needs_a_domain_without_a_usable_account() {
+        use HealthReason::{ProbeFailed, Signin, TenantDrain};
+        use HealthState::{Broken, Healthy, Suspect, Unverified};
+        let rec = |s: i64, state, reason| {
+            let mut r = HealthRecord::new("a", t(0));
+            r.domain = Some("example.com".into());
+            r.set_state(state, reason, t(s));
+            r
+        };
+        let hold = |recs: &[HealthRecord]| domain_hold("example.com", recs);
+        let at = |since, rests_on| {
+            Some(DomainHold {
+                since: t(since),
+                rests_on: t(rests_on),
+            })
+        };
+        let old = rec(20, Broken, Some(TenantDrain));
+        assert_eq!(hold(&[]), None);
+        assert_eq!(hold(&[old.clone(), rec(10, Healthy, None)]), None);
+        let suspect = rec(10, Suspect, Some(TenantDrain));
+        assert_eq!(hold(&[old.clone(), suspect]), None);
+        // The others are out too, or not known to work.
+        let out = [
+            old.clone(),
+            rec(10, Broken, Some(TenantDrain)),
+            rec(5, Broken, Some(Signin)),
+            rec(5, Broken, Some(ProbeFailed)),
+            rec(5, Unverified, None),
+        ];
+        assert_eq!(hold(&out), at(10, 10));
+        // A usable account that is off, or of another domain, says nothing.
+        let mut off = rec(10, Healthy, None);
+        off.enabled = false;
+        let mut elsewhere = rec(10, Healthy, None);
+        elsewhere.domain = Some("other.example".into());
+        assert_eq!(hold(&[old.clone(), off, elsewhere]), at(20, 20));
+        // One that was noted counts whatever the others do.
+        let mut noted = rec(30, Broken, Some(TenantDrain));
+        noted.drain.set_hold(at(30, 25));
+        let healthy = rec(10, Healthy, None);
+        assert_eq!(hold(&[old, noted.clone(), healthy]), at(30, 25));
+        // Noted before the evidence time was: the hold's own start.
+        noted.drain.rests_on = None;
+        assert_eq!(hold(&[noted]), at(30, 30));
+    }
+
+    /// The two Gemini windows, each last read before the refusal at 1000 s as
+    /// `(seconds, used, resets at)`, polled at `polled`.
+    fn judged(
+        before: [Option<(i64, f64, Option<i64>)>; 2],
+        polled: i64,
+        live: f64,
+    ) -> (Option<bool>, bool) {
+        use crate::quota::BucketKind::{FamilyFiveHour, FamilySevenDay};
+        let keys = [FamilyFiveHour, FamilySevenDay].map(|k| BucketKey::scoped(k, "gemini"));
+        let provider = crate::provider::SubscriptionProvider::Antigravity;
+        let mut q = AccountQuota::new("a", provider, t(polled));
+        let windows = keys.clone().map(|k| QuotaBucket::new(k, live, None));
+        q.take_poll(windows.to_vec(), t(polled), t(polled));
+        let rows = keys.into_iter().zip(before).enumerate();
+        let rows = rows.filter_map(|(i, (key, r))| {
+            let (s, used, resets) = r?;
+            let b = QuotaBucket::new(key, used, resets.map(t));
+            Some(QuotaHistoryRow {
+                id: i as i64,
+                ts: t(s),
+                account_id: "a".into(),
+                provider: "antigravity".into(),
+                plan_tier: None,
+                sample: crate::usage_study::QuotaSample::from_bucket(&b, QuotaSource::Summary),
+                heartbeat: false,
+            })
+        });
+        let mut read = false;
+        let room = refused_with_room(&q, t(1000), t(polled), || {
+            read = true;
+            Ok(rows.collect())
+        });
+        (room.unwrap(), read)
+    }
+
+    #[test]
+    fn room_is_proven_for_every_window_or_not_at_all() {
+        const H: i64 = 3600;
+        let r = |s, used| Some((s, used, None));
+        let ok = [r(900, 0.0), r(900, 30.0)];
+        assert_eq!(judged(ok, 1200, 0.0), (Some(true), true));
+        // No reading of one window from before.
+        assert_eq!(judged([None, ok[1]], 1200, 0.0).0, Some(false));
+        assert_eq!(judged([ok[0], None], 1200, 0.0).0, Some(false));
+        // The 5 h window may have refilled by the poll; the week has not.
+        assert_eq!(judged(ok, 900 + 5 * H - 1, 0.0).0, Some(true));
+        assert_eq!(judged(ok, 900 + 5 * H, 0.0).0, Some(false));
+        // It did, by its own reset time, though it read 0%.
+        let resets = |s| [Some((900, 0.0, Some(s))), ok[1]];
+        assert_eq!(judged(resets(1100), 1200, 0.0).0, Some(false));
+        assert_eq!(judged(resets(1300), 1200, 0.0).0, Some(true));
+        // A poll sent within a minute does not judge yet, nor is the history
+        // read for one that leaves nothing open.
+        assert_eq!(judged(ok, 1059, 0.0), (None, false));
+        assert_eq!(judged(ok, 1059, 100.0), (None, false));
+        assert_eq!(judged(ok, 1060, 0.0), (Some(true), true));
+        assert_eq!(judged(ok, 1060, 100.0), (Some(false), false));
     }
 
     #[test]

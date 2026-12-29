@@ -191,7 +191,7 @@ impl Database {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::account_health::{JudgedRefusal, ProbeErrorClass};
+    use crate::account_health::{JudgedRefusal, ProbeErrorClass, domain_hold};
     use crate::usage_study::{LedgerKind, NewLedgerEntry, SOURCE_DATA_PLANE};
     use chrono::Duration;
 
@@ -200,6 +200,7 @@ mod tests {
         let db = Database::open_in_memory().unwrap();
         let now = Utc::now();
         let mut h = HealthRecord::new("a", now);
+        h.domain = Some("example.com".into());
         h.drain = DomainEvidence {
             last_use_at: Some(now),
             refusal: Some(JudgedRefusal {
@@ -207,6 +208,7 @@ mod tests {
                 with_room: true,
             }),
             held_since: Some(now),
+            rests_on: Some(now - Duration::hours(2)),
             tested_at: None,
         };
         for counts in [
@@ -233,7 +235,8 @@ mod tests {
         let got = db.account_health("a").unwrap().unwrap();
         assert_eq!(got.evidence.unwrap().failed, 7);
         assert!(got.drain.is_default());
-        assert_eq!(got.held_since(), Some(got.since));
+        let hold = domain_hold("example.com", [&got]).unwrap();
+        assert_eq!((hold.since, hold.rests_on), (got.since, got.since));
     }
 
     #[test]
