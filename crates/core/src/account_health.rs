@@ -12,10 +12,13 @@
 //! - [`HealthReason::PersistentFailure`]: no success in the last
 //!   [`HealthConfig::persistent_failure_hours`] while the account was tried
 //!   at least [`HealthConfig::persistent_failure_min_attempts`] times.
-//! - [`HealthReason::TenantDrain`]: every enabled Workspace account (`ws-*`
-//!   plan) of one domain is limited or failing with no success for
-//!   [`HealthConfig::tenant_drain_hours`], while accounts of the same plan on
-//!   another domain serve. Each account and the domain are flagged.
+//! - [`HealthReason::TenantDrain`]: a whole Workspace domain (`ws-*` plans) is
+//!   out. Either every enabled account of it is limited or failing with no
+//!   success for [`HealthConfig::tenant_drain_hours`], while accounts of the
+//!   same plan on another domain serve ([`tenant_drain`]); or enough of its
+//!   accounts were refused while their own quota windows showed room, and
+//!   none recorded use since ([`domain_cutoff`]). Each account and the domain
+//!   are flagged, and held until the domain serves or a test turn passes.
 //! - [`HealthReason::Signin`] / [`HealthReason::Auth`]: the existing sign-in
 //!   and verification states, mirrored.
 //! - [`HealthReason::ProbeFailed`]: the isolated validation probe failed
@@ -43,7 +46,11 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::error::{CoreError, CoreResult};
-use crate::usage_study::{LedgerKind, LedgerRow, SOURCE_GRANT, sanitize_text, sanitize_text_known};
+use crate::quota::{ANTIGRAVITY_GEMINI, AccountQuota, BucketKey, QuotaBucket, antigravity_lane_of};
+use crate::usage_study::{
+    LedgerKind, LedgerRow, QuotaHistoryRow, QuotaSource, SOURCE_GRANT, sanitize_text,
+    sanitize_text_known,
+};
 
 /// Longest probe error text kept (characters).
 pub const PROBE_ERROR_MAX: usize = 300;
@@ -56,6 +63,13 @@ pub const MAX_LIVE_OUTCOMES: usize = 256;
 pub const HEALTH_LOOKBACK_DAYS: i64 = 14;
 /// Most ledger rows one account's evaluation reads (the newest).
 pub const HEALTH_MAX_LEDGER_ROWS: usize = 5000;
+
+/// A Gemini window used less than this (percent) still had room: a quota
+/// refusal then was not about the account's own window.
+pub const ROOM_MAX_USED_PCT: f64 = 90.0;
+/// How far before a refusal the last quota reading may lie. Unchanged windows
+/// are written once an hour, so an older one says nothing about that moment.
+pub const ROOM_LOOKBACK_HOURS: i64 = 3;
 
 /// How an account is doing.
 #[derive(
@@ -430,7 +444,9 @@ pub struct HealthConfig {
     pub persistent_failure_hours: i64,
     /// Attempts inside that window it takes.
     pub persistent_failure_min_attempts: u32,
-    /// `TENANT_DRAIN`: hours with no success on any account of the domain.
+    /// `TENANT_DRAIN`: hours with no success on any account of the domain, or
+    /// (a domain cut off while its windows show room) the hours in which its
+    /// accounts were refused.
     pub tenant_drain_hours: i64,
     /// `TENANT_DRAIN`: enabled Workspace seats a domain needs at least.
     pub tenant_drain_min_seats: u32,
@@ -448,7 +464,8 @@ pub struct HealthConfig {
     /// Automatic probes per account per UTC day.
     pub probe_daily_cap: u32,
     /// Backoff between re-probes of a broken account, in hours; the last
-    /// step repeats.
+    /// step repeats. A domain that is out is tested as one, with one account
+    /// at a time, always at the first step.
     pub probe_backoff_hours: Vec<i64>,
     /// Seconds one probe may take.
     pub probe_timeout_secs: u64,
@@ -656,6 +673,150 @@ pub fn attempts_from_ledger(
     out
 }
 
+/// When the account last recorded use in `rows`: a `usage` report with
+/// tokens, or an `ok` report, at the time its tokens count
+/// ([`crate::usage_study::NewLedgerEntry::attributed_at`], never after the
+/// report itself). A quiet lease is no recorded use: it may have served
+/// nothing.
+pub fn recorded_use(rows: &[LedgerRow]) -> Option<DateTime<Utc>> {
+    rows.iter()
+        .map(|r| &r.entry)
+        .filter(|e| e.kind == LedgerKind::Feedback)
+        .filter(|e| match e.outcome.as_deref() {
+            Some("ok") => true,
+            Some("usage") => e.usage.is_some_and(|u| u.counts().total_tokens() > 0),
+            _ => false,
+        })
+        .map(|e| e.attributed_at().min(e.ts))
+        .max()
+}
+
+/// The account's newest quota refusal in `rows`: a grant `limit` row or a
+/// `quota_exhausted` report.
+pub fn newest_quota_refusal(rows: &[LedgerRow]) -> Option<DateTime<Utc>> {
+    rows.iter()
+        .map(|r| &r.entry)
+        .filter(|e| match e.kind {
+            LedgerKind::Limit => e.source == SOURCE_GRANT,
+            LedgerKind::Feedback => e.outcome.as_deref() == Some("quota_exhausted"),
+            _ => false,
+        })
+        .map(|e| e.ts)
+        .max()
+}
+
+/// Whether `key` is one of Antigravity's Gemini windows.
+fn is_gemini_window(key: &BucketKey) -> bool {
+    key.kind.is_family()
+        && key.scope.as_deref().and_then(antigravity_lane_of) == Some(ANTIGRAVITY_GEMINI)
+}
+
+fn gemini_windows(q: &AccountQuota) -> impl Iterator<Item = &QuotaBucket> {
+    q.buckets
+        .iter()
+        .filter(|b| !b.estimated && is_gemini_window(&b.key))
+}
+
+/// Whether the account is out on its own quota at `now`: a Gemini window a
+/// poll read is ineligible or has no room ([`ROOM_MAX_USED_PCT`]). A window
+/// only a refusal marked spent does not count: that is the router's reading
+/// of the refusal, not the provider's of the window.
+pub fn out_on_own_window(q: &AccountQuota, now: DateTime<Utc>) -> bool {
+    gemini_windows(q)
+        .filter(|b| b.stored_at.is_some() || b.requested_at == q.polled_from)
+        .any(|b| !b.eligible || b.used_at(now) >= ROOM_MAX_USED_PCT)
+}
+
+/// Whether the account still had room when it was refused at `refused_at`,
+/// judged from its Gemini windows as they were then: every reading from the
+/// last one at or before the refusal (`history`, in id order, from
+/// [`ROOM_LOOKBACK_HOURS`] before it) through the newest poll (`q`, as of
+/// `now`) must be eligible and under [`ROOM_MAX_USED_PCT`].
+///
+/// `None`: no poll sent after the refusal has read those windows yet, so it
+/// cannot be judged. Ask again then, and keep the answer: hours later an
+/// ordinary spent window reads empty too. Without a reading from before, or
+/// when a window refilled between the refusal and that poll, room is not
+/// proven (`Some(false)`).
+pub fn refused_with_room(
+    history: &[QuotaHistoryRow],
+    q: &AccountQuota,
+    refused_at: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> Option<bool> {
+    let polled = q.polled_from.filter(|p| *p > refused_at)?;
+    let mut windows = gemini_windows(q).peekable();
+    windows.peek()?;
+    // A window kept from an earlier poll, or marked by a later refusal, was
+    // not read by this one.
+    let mut room = true;
+    for b in windows {
+        if b.read_at() != Some(polled) {
+            return None;
+        }
+        room &= b.eligible && b.used_pct < ROOM_MAX_USED_PCT;
+    }
+    let mut before: BTreeMap<&str, &QuotaHistoryRow> = BTreeMap::new();
+    for r in history {
+        let ours = r.sample.source != QuotaSource::PerModel
+            && r.sample
+                .bucket
+                .parse::<BucketKey>()
+                .is_ok_and(|k| is_gemini_window(&k));
+        if !ours || r.ts > now {
+            continue;
+        }
+        if r.ts <= refused_at {
+            before.insert(r.sample.bucket.as_str(), r);
+        } else {
+            room &= has_room(r);
+        }
+    }
+    let refilled = |r: &QuotaHistoryRow| {
+        r.sample.used_pct.is_some_and(|u| u > 0.0)
+            && r.sample
+                .resets_at
+                .is_some_and(|t| t > refused_at && t <= now)
+    };
+    Some(room && !before.is_empty() && before.values().all(|r| has_room(r) && !refilled(r)))
+}
+
+fn has_room(r: &QuotaHistoryRow) -> bool {
+    r.sample.eligible && r.sample.used_pct.is_some_and(|u| u < ROOM_MAX_USED_PCT)
+}
+
+/// An account's newest quota refusal, once judged ([`refused_with_room`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JudgedRefusal {
+    pub at: DateTime<Utc>,
+    pub with_room: bool,
+}
+
+/// What one account knows about its Workspace domain being out. Stored with
+/// the evidence, so a restart neither forgets a held domain nor tests it
+/// again early. Not part of the API.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct DomainEvidence {
+    /// The newest recorded use known ([`recorded_use`], a data-plane success
+    /// or a passing probe).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_use_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusal: Option<JudgedRefusal>,
+    /// The account's domain is held since then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_since: Option<DateTime<Utc>>,
+    /// When the account was last picked for its domain's test.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tested_at: Option<DateTime<Utc>>,
+}
+
+impl DomainEvidence {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 /// One account's stored health.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HealthRecord {
@@ -680,6 +841,9 @@ pub struct HealthRecord {
     pub domain: Option<String>,
     /// Counts behind the verdict ([`Evidence`]).
     pub evidence: Option<EvidenceCounts>,
+    /// What the account knows about its Workspace domain being out.
+    #[serde(default)]
+    pub drain: DomainEvidence,
     pub last_probe: Option<ProbeResult>,
     /// When the next automatic probe is due (`None`: none planned).
     pub probe_due_at: Option<DateTime<Utc>>,
@@ -715,6 +879,7 @@ impl HealthRecord {
             enabled: true,
             domain: None,
             evidence: None,
+            drain: DomainEvidence::default(),
             last_probe: None,
             probe_due_at: None,
             probe_step: 0,
@@ -783,6 +948,57 @@ impl HealthRecord {
     pub fn has_served(&self) -> bool {
         self.last_success_at.is_some()
     }
+
+    /// Note recorded use at `at` (the newest is kept).
+    pub fn note_use(&mut self, at: Option<DateTime<Utc>>) {
+        self.drain.last_use_at = self.drain.last_use_at.max(at);
+    }
+
+    /// Since when this record says its domain is held: noted with the hold,
+    /// or, on a record written before holds were, since the account was
+    /// flagged. `None` for an account that was off.
+    pub fn held_since(&self) -> Option<DateTime<Utc>> {
+        let flagged =
+            (self.state, self.reason) == (HealthState::Broken, Some(HealthReason::TenantDrain));
+        self.enabled
+            .then(|| self.drain.held_since.or(flagged.then_some(self.since)))
+            .flatten()
+    }
+
+    /// Whether the account is blocked on sign-in or verification.
+    pub fn blocked(&self) -> bool {
+        matches!(self.reason, Some(HealthReason::Signin | HealthReason::Auth))
+    }
+
+    /// Whether the account is broken by a test turn that failed for the
+    /// account itself (sign-in, permission, terms of service): that outlasts
+    /// its domain's hold, so it keeps its own reason.
+    pub fn failed_on_its_own(&self) -> bool {
+        (self.state, self.reason) == (HealthState::Broken, Some(HealthReason::ProbeFailed))
+            && self
+                .last_probe
+                .as_ref()
+                .and_then(|p| p.error_class)
+                .is_some_and(own_failure)
+    }
+
+    /// The domain serves again: `healthy`, with a new epoch at `now`.
+    pub fn release_with_domain(&mut self, now: DateTime<Utc>) {
+        self.epoch_at = Some(now);
+        self.set_state(HealthState::Healthy, None, now);
+        self.probe_due_at = None;
+        self.probe_step = 0;
+        self.probe_misses = 0;
+        self.drain.held_since = None;
+    }
+}
+
+/// A probe failure that is the account's own matter, whatever its domain does.
+const fn own_failure(class: ProbeErrorClass) -> bool {
+    matches!(
+        class,
+        ProbeErrorClass::Auth | ProbeErrorClass::Permission | ProbeErrorClass::TosSuspended
+    )
 }
 
 /// The counts a verdict was drawn from.
@@ -995,6 +1211,126 @@ pub fn tenant_drain(members: &[DrainMember], min_seats: u32) -> Vec<DrainedDomai
     out
 }
 
+/// One Workspace account's input to [`domain_cutoff`] (enabled, not blocked
+/// on sign-in or verification).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CutoffSeat {
+    pub account_id: String,
+    /// Lower-cased Workspace domain.
+    pub domain: String,
+    /// Lower-cased plan tier.
+    pub plan_tier: String,
+    /// Out on its own window ([`out_on_own_window`]).
+    pub spent: bool,
+    /// Its newest quota refusal, when it had room ([`refused_with_room`]).
+    pub refused_with_room_at: Option<DateTime<Utc>>,
+}
+
+/// When an Antigravity account last recorded use.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AccountUse {
+    /// Lower-cased Workspace domain, if any.
+    pub domain: Option<String>,
+    /// On a Workspace (`ws-*`) plan.
+    pub workspace: bool,
+    pub at: DateTime<Utc>,
+}
+
+/// Domains the provider cut off although their accounts have quota left: the
+/// domain has at least `min_seats` seats; since `from` and since any of its
+/// Workspace accounts last recorded use, at least two of them, and at least
+/// half of those not out on their own window, were refused with room; and
+/// some account outside the domain, on any plan, recorded use since the
+/// earliest of those refusals (else the provider itself may be down). Pure.
+pub fn domain_cutoff(
+    seats: &[CutoffSeat],
+    uses: &[AccountUse],
+    min_seats: u32,
+    from: DateTime<Utc>,
+) -> Vec<DrainedDomain> {
+    let mut by_domain: BTreeMap<&str, Vec<&CutoffSeat>> = BTreeMap::new();
+    for s in seats {
+        by_domain.entry(s.domain.as_str()).or_default().push(s);
+    }
+    let mut out = Vec::new();
+    for (domain, ss) in by_domain {
+        if ss.len() < min_seats as usize {
+            continue;
+        }
+        let inside = |u: &&AccountUse| u.domain.as_deref() == Some(domain);
+        let last_use = uses
+            .iter()
+            .filter(|u| u.workspace)
+            .filter(inside)
+            .map(|u| u.at)
+            .max();
+        let refused: Vec<DateTime<Utc>> = ss
+            .iter()
+            .filter_map(|s| s.refused_with_room_at)
+            .filter(|t| *t >= from && last_use.is_none_or(|u| *t > u))
+            .collect();
+        let need = ss.iter().filter(|s| !s.spent).count().div_ceil(2).max(2);
+        let Some(first) = refused.iter().min().filter(|_| refused.len() >= need) else {
+            continue;
+        };
+        if uses.iter().any(|u| !inside(&u) && u.at >= *first) {
+            let plans: std::collections::BTreeSet<&str> =
+                ss.iter().map(|s| s.plan_tier.as_str()).collect();
+            out.push(DrainedDomain {
+                domain: domain.to_string(),
+                plan_tier: plans.into_iter().collect::<Vec<_>>().join(", "),
+                accounts: ss.iter().map(|s| s.account_id.clone()).collect(),
+            });
+        }
+    }
+    out
+}
+
+/// When a domain held since `since` is tested next: one first backoff step
+/// after the hold began or its last test (`last_test`), never growing. When
+/// none of the accounts that can take the test (`testable`) may run another
+/// one that UTC day, the next day.
+pub fn next_domain_test(
+    since: DateTime<Utc>,
+    last_test: Option<DateTime<Utc>>,
+    testable: &[&HealthRecord],
+    cfg: &HealthConfig,
+    now: DateTime<Utc>,
+) -> DateTime<Utc> {
+    let due = last_test.map_or(since, |t| t.max(since)) + cfg.backoff(0);
+    let at = due.max(now);
+    let capped = cfg.probe_daily_cap > 0
+        && !testable.is_empty()
+        && testable
+            .iter()
+            .all(|r| !r.probe_allowed(at, cfg.probe_daily_cap));
+    if capped {
+        (at.date_naive() + Duration::days(1))
+            .and_time(chrono::NaiveTime::MIN)
+            .and_utc()
+    } else {
+        due
+    }
+}
+
+/// [`apply_probe`] for a failed test of an account whose domain is held: the
+/// hold and its schedule (`next_test`) stay. A failure that is the account's
+/// own (sign-in, permission, terms of service) marks it `PROBE_FAILED`, so
+/// the domain's release does not free it.
+pub fn apply_failed_domain_test(
+    rec: &mut HealthRecord,
+    p: &ProbeResult,
+    cfg: &HealthConfig,
+    next_test: DateTime<Utc>,
+) {
+    apply_probe(rec, p, cfg);
+    if rec.reason == Some(HealthReason::TenantDrain) && p.error_class.is_some_and(own_failure) {
+        rec.set_state(HealthState::Broken, Some(HealthReason::ProbeFailed), p.at);
+    }
+    rec.probe_step = 0;
+    rec.probe_due_at = Some(next_test);
+}
+
 /// What a probe result does to a record (shared by every trigger).
 ///
 /// - Passed: `healthy`, a success at `p.at`, a new epoch (earlier failures
@@ -1021,6 +1357,7 @@ pub fn apply_probe(rec: &mut HealthRecord, p: &ProbeResult, cfg: &HealthConfig) 
     if p.ok {
         rec.epoch_at = Some(now);
         rec.last_success_at = rec.last_success_at.max(Some(now));
+        rec.note_use(Some(now));
         rec.set_state(HealthState::Healthy, None, now);
         rec.probe_due_at = None;
         rec.probe_step = 0;

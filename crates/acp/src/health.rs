@@ -7,10 +7,17 @@
 //!
 //! - [`HealthMonitor::evaluate`] (every `[health] interval_secs`): reads each
 //!   enabled account's grant ledger rows and the board's data-plane
-//!   outcomes, applies [`evaluate_account`] and then [`tenant_drain`] across
-//!   the enabled Workspace (`ws-*`) Antigravity accounts grouped by domain,
-//!   stores what changed, updates the board and writes one debounced
-//!   `account_health` activity event per state change.
+//!   outcomes, applies [`evaluate_account`] and then [`tenant_drain`] and
+//!   [`domain_cutoff`] across the enabled Workspace (`ws-*`) Antigravity
+//!   accounts grouped by domain, stores what changed, updates the board and
+//!   writes one debounced `account_health` activity event per state change.
+//! - A domain found out by either is *held*: every account of it stays
+//!   `TENANT_DRAIN` until one records use or passes a test, however old the
+//!   evidence gets. It is tested as one, with one account at a time
+//!   ([`next_domain_test`]), on the model that was refused. The hold is read
+//!   back from the stored records, so a restart changes nothing. Without
+//!   automatic tests nothing would end a hold, so there is none: each account
+//!   is released at its own re-check time ([`HealthMonitor::release_due`]).
 //! - Probes ([`HealthMonitor::probe_now`] on demand; automatic ones from
 //!   [`HealthMonitor::tick`], only for `[health] auto_probe_providers`):
 //!   once after sign-in or re-enable, then to re-check a broken or suspect
@@ -33,9 +40,12 @@ use std::sync::Arc;
 use tokio::sync::{Semaphore, watch};
 
 use pill_router_core::account_health::{
-    DrainMember, Evidence, HEALTH_LOOKBACK_DAYS, HEALTH_MAX_LEDGER_ROWS, HealthConfig,
-    HealthReason, HealthRecord, HealthState, ProbeResult, apply_probe, attempts_from_ledger,
-    broken_counts_as_failing, evaluate_account, scrub_probe_error_known, tenant_drain,
+    AccountUse, CutoffSeat, DrainMember, Evidence, HEALTH_LOOKBACK_DAYS, HEALTH_MAX_LEDGER_ROWS,
+    HealthConfig, HealthReason, HealthRecord, HealthState, JudgedRefusal, ProbeErrorClass,
+    ProbeResult, ROOM_LOOKBACK_HOURS, apply_failed_domain_test, apply_probe, attempts_from_ledger,
+    broken_counts_as_failing, domain_cutoff, evaluate_account, newest_quota_refusal,
+    next_domain_test, out_on_own_window, recorded_use, refused_with_room, scrub_probe_error_known,
+    tenant_drain,
 };
 use pill_router_core::catalog::{DiscoveredSourceKind, discovered_model_id_ok, stale_cutoff};
 use pill_router_core::events::{
@@ -45,7 +55,10 @@ use pill_router_core::quota::{
     PLAN_NOT_INCLUDED, is_plan_not_included, is_workspace_plan_tier, with_plan_exclusions,
 };
 use pill_router_core::routing::{ModelPoolRouter, ModelRoute, TierTarget, account_key};
-use pill_router_core::{AccountConfig, ConfigStore, CoreResult, Database, SubscriptionProvider};
+use pill_router_core::usage_study::LedgerRow;
+use pill_router_core::{
+    AccountConfig, ConfigStore, CoreResult, Database, RouterConfig, SubscriptionProvider,
+};
 
 use crate::account_identity::META_WORKSPACE_DOMAIN;
 use crate::antigravity_project::META_PROJECT_ID;
@@ -57,8 +70,7 @@ use crate::removal::configured;
 /// at most this often (changes into or out of `broken` always are).
 pub const HEALTH_EVENT_DEBOUNCE_SECS: i64 = 600;
 
-/// Automatic probes running at once (all seats of a drained domain come due
-/// together).
+/// Automatic probes running at once (a drained domain adds one at a time).
 pub const AUTO_PROBE_CONCURRENCY: usize = 2;
 
 /// What is said of a task that panicked or was cut off. Fixed: a
@@ -148,8 +160,9 @@ pub struct HealthMonitor {
     writes: Mutex<()>,
     inflight: Arc<Mutex<HashSet<String>>>,
     auto_slots: Arc<Semaphore>,
-    /// The domains the latest evaluation found drained (domain -> plans,
-    /// seats): the domain flags come from this, never from sticky reasons.
+    /// The domains that are out as of the latest evaluation, held ones
+    /// included (domain -> plans, seats): the domain flags come from this,
+    /// never from sticky reasons.
     drained: Mutex<BTreeMap<String, DrainVerdict>>,
 }
 
@@ -226,6 +239,55 @@ struct Judged {
     rec: HealthRecord,
     state: HealthState,
     reason: Option<HealthReason>,
+    /// Out on its own Gemini window now.
+    spent: bool,
+}
+
+impl Judged {
+    /// The Workspace domain the account is an enabled seat of.
+    fn seat_of(&self) -> Option<&str> {
+        self.rec.domain.as_deref().filter(|_| self.seat())
+    }
+
+    fn seat(&self) -> bool {
+        self.acct.enabled && workspace_plan(&self.acct)
+    }
+
+    /// Blocked on sign-in or verification: its own matter.
+    fn blocked(&self) -> bool {
+        matches!(self.reason, Some(HealthReason::Signin | HealthReason::Auth))
+    }
+
+    /// Whether the account keeps the reason a failed test of its own gave it
+    /// ([`HealthRecord::failed_on_its_own`]).
+    fn failed_on_its_own(&self) -> bool {
+        (self.state, self.reason) == (self.rec.state, self.rec.reason)
+            && self.rec.failed_on_its_own()
+    }
+}
+
+/// A Workspace domain held out until it serves, as the stored records say.
+struct DomainHold {
+    /// Its enabled seats.
+    seats: Vec<String>,
+    plans: BTreeSet<String>,
+    next_test_at: DateTime<Utc>,
+    /// A test during the hold found that the harness no longer runs the
+    /// model it asked for.
+    model_refused: bool,
+}
+
+/// Whether `rec` can take its domain's test: flagged, and not blocked on
+/// sign-in or verification.
+fn testable(rec: &HealthRecord) -> bool {
+    rec.enabled && rec.state == HealthState::Broken && !rec.blocked()
+}
+
+/// When the account last took a test turn, of any kind.
+fn last_tested(rec: &HealthRecord) -> Option<DateTime<Utc>> {
+    rec.drain
+        .tested_at
+        .max(rec.last_probe.as_ref().map(|p| p.at))
 }
 
 impl HealthMonitor {
@@ -252,6 +314,11 @@ impl HealthMonitor {
         let cfg = self.config.current();
         self.pool.health().set_enforce(cfg.health.enforce);
         let rows = self.db.list_account_health()?;
+        *self.drained.lock() = self
+            .holds(&cfg, &rows, self.pool.now())
+            .into_iter()
+            .map(|(d, h)| (d, (h.plans, h.seats)))
+            .collect();
         let mut n = 0;
         for r in rows {
             if cfg.account(&r.account_id).is_none() {
@@ -261,6 +328,79 @@ impl HealthMonitor {
             n += usize::from(r.state != HealthState::Healthy);
         }
         Ok(n)
+    }
+
+    /// Whether held domains are tested automatically. If not, no domain is
+    /// held: each account is released at its own re-check time instead.
+    fn tests_domains(&self, hc: &HealthConfig) -> bool {
+        hc.probe
+            && hc.auto_probes(SubscriptionProvider::Antigravity)
+            && self.prober.supports(SubscriptionProvider::Antigravity)
+    }
+
+    /// The domains held out, read from the stored records `recs`.
+    fn holds(
+        &self,
+        cfg: &RouterConfig,
+        recs: &[HealthRecord],
+        now: DateTime<Utc>,
+    ) -> BTreeMap<String, DomainHold> {
+        let hc = &cfg.health;
+        if !self.tests_domains(hc) {
+            return BTreeMap::new();
+        }
+        // Every seat known of each domain; a disabled one only says when the
+        // domain was last tested.
+        let mut domains: BTreeMap<&str, Vec<(&AccountConfig, &HealthRecord)>> = BTreeMap::new();
+        for r in recs {
+            if let (Some(a), Some(d)) = (cfg.account(&r.account_id), r.domain.as_deref())
+                && workspace_plan(a)
+            {
+                domains.entry(d).or_default().push((a, r));
+            }
+        }
+        let mut out = BTreeMap::new();
+        for (domain, all) in domains {
+            let on: Vec<_> = all.iter().filter(|(a, r)| a.enabled && r.enabled).collect();
+            let since = on.iter().filter_map(|(_, r)| r.held_since()).min();
+            let Some(since) = since.filter(|_| on.len() >= hc.tenant_drain_min_seats as usize)
+            else {
+                continue;
+            };
+            let last_test = all.iter().filter_map(|(_, r)| r.drain.tested_at).max();
+            let can: Vec<&HealthRecord> =
+                on.iter().map(|(_, r)| *r).filter(|r| testable(r)).collect();
+            out.insert(
+                domain.to_string(),
+                DomainHold {
+                    seats: on.iter().map(|(a, _)| a.id.clone()).collect(),
+                    plans: on.iter().map(|(a, _)| norm(&a.plan_tier)).collect(),
+                    next_test_at: next_domain_test(since, last_test, &can, hc, now),
+                    model_refused: on
+                        .iter()
+                        .filter_map(|(_, r)| r.last_probe.as_ref())
+                        .any(|p| {
+                            p.at >= since && p.error_class == Some(ProbeErrorClass::ModelDisabled)
+                        }),
+                },
+            );
+        }
+        out
+    }
+
+    /// The hold on `account_id`'s domain, if there is one.
+    fn hold_of(&self, account_id: &str) -> CoreResult<Option<DomainHold>> {
+        let cfg = self.config.current();
+        if !cfg.account(account_id).is_some_and(workspace_plan) {
+            return Ok(None);
+        }
+        let recs = self.db.list_account_health()?;
+        let domain = recs
+            .iter()
+            .find(|r| r.account_id == account_id)
+            .and_then(|r| r.domain.clone());
+        let mut holds = self.holds(&cfg, &recs, self.pool.now());
+        Ok(domain.and_then(|d| holds.remove(&d)))
     }
 
     /// Start a new epoch for the account (sign-in or re-enable):
@@ -287,14 +427,14 @@ impl HealthMonitor {
         self.db.delete_account_health(account_id)
     }
 
-    /// The evidence for one enabled account.
+    /// The evidence for one enabled account, and the ledger rows it is from.
     fn evidence(
         &self,
         acct: &AccountConfig,
         rec: &HealthRecord,
         cfg: &HealthConfig,
         now: DateTime<Utc>,
-    ) -> CoreResult<Evidence> {
+    ) -> CoreResult<(Evidence, Vec<LedgerRow>)> {
         let lookback = now - Duration::days(HEALTH_LOOKBACK_DAYS);
         // Only evidence since the epoch counts; a little more is read so a
         // lease just before it still finds its report.
@@ -321,11 +461,57 @@ impl HealthMonitor {
             || quota.as_ref().is_some_and(|q| q.needs_signin);
         let validation_required = status == "validation_required"
             || quota.as_ref().is_some_and(|q| q.validation_required);
-        Ok(Evidence {
+        let ev = Evidence {
             attempts,
             needs_signin,
             validation_required,
-        })
+        };
+        Ok((ev, rows))
+    }
+
+    /// Note on `rec` what this pass knows about its account's use and its
+    /// newest quota refusal (the inputs to [`domain_cutoff`]).
+    fn note_domain_evidence(
+        &self,
+        acct: &AccountConfig,
+        rec: &mut HealthRecord,
+        rows: &[LedgerRow],
+        hc: &HealthConfig,
+        now: DateTime<Utc>,
+    ) -> CoreResult<()> {
+        let from = now - Duration::hours(hc.tenant_drain_hours);
+        let data_plane = self.pool.health().outcomes(&acct.id);
+        rec.note_use(data_plane.iter().filter(|a| a.ok).map(|a| a.at).max());
+        rec.note_use(rec.last_probe.as_ref().filter(|p| p.ok).map(|p| p.at));
+        rec.note_use(recorded_use(rows));
+        if rec.drain.last_use_at.is_none() {
+            // Data-plane turns from before this was kept: known to the hour.
+            let hour = self.db.newest_usage_hour(&account_key(&acct.id), from)?;
+            rec.note_use(hour);
+        }
+        if !workspace_plan(acct) {
+            return Ok(());
+        }
+        // Judged once, from the first poll sent after it: later polls say
+        // nothing about that moment.
+        let newest = newest_quota_refusal(rows).filter(|t| *t >= from && Some(*t) >= rec.epoch_at);
+        if rec.drain.refusal.map(|r| r.at) == newest {
+            return Ok(());
+        }
+        rec.drain.refusal = None;
+        if let Some(at) = newest
+            && let Some(q) = self.pool.quotas().get(&acct.id)
+            && q.polled_from.is_some_and(|p| p > at)
+        {
+            let history = self.db.quota_history(
+                Some(&acct.id),
+                at - Duration::hours(ROOM_LOOKBACK_HOURS),
+                now + Duration::seconds(1),
+            )?;
+            rec.drain.refusal = refused_with_room(&history, &q, at, now)
+                .map(|with_room| JudgedRefusal { at, with_room });
+        }
+        Ok(())
     }
 
     /// The newest success an account had before it was first seen: the
@@ -447,6 +633,7 @@ impl HealthMonitor {
         if !acct.enabled {
             // Never judged while off; turning it back on starts afresh.
             rec.enabled = false;
+            rec.drain.held_since = None;
             let (state, reason) = (rec.state, rec.reason);
             return Ok((
                 Judged {
@@ -455,6 +642,7 @@ impl HealthMonitor {
                     rec,
                     state,
                     reason,
+                    spent: false,
                 },
                 None,
             ));
@@ -471,7 +659,10 @@ impl HealthMonitor {
         } else {
             None
         };
-        let ev = self.evidence(acct, &rec, hc, now)?;
+        let (ev, rows) = self.evidence(acct, &rec, hc, now)?;
+        if acct.provider == SubscriptionProvider::Antigravity {
+            self.note_domain_evidence(acct, &mut rec, &rows, hc, now)?;
+        }
         let v = evaluate_account(&rec, &ev, hc, now);
         rec.last_success_at = v.last_success_at;
         rec.evidence = Some(v.counts);
@@ -490,6 +681,12 @@ impl HealthMonitor {
                 failing: v.failing || broken_counts_as_failing(v.state, v.reason),
                 serving: v.serving,
             });
+        let spent = workspace_plan(acct)
+            && self
+                .pool
+                .quotas()
+                .get(&acct.id)
+                .is_some_and(|q| out_on_own_window(&q, now));
         Ok((
             Judged {
                 acct: acct.clone(),
@@ -497,9 +694,54 @@ impl HealthMonitor {
                 rec,
                 state: v.state,
                 reason: v.reason,
+                spent,
             },
             member,
         ))
+    }
+
+    /// The domains out now by this pass's evidence alone.
+    fn find_drained(
+        &self,
+        judged: &[Judged],
+        members: &[DrainMember],
+        hc: &HealthConfig,
+        now: DateTime<Utc>,
+    ) -> BTreeMap<String, DrainVerdict> {
+        let seats: Vec<CutoffSeat> = judged
+            .iter()
+            .filter(|j| !j.blocked())
+            .filter_map(|j| {
+                Some(CutoffSeat {
+                    account_id: j.acct.id.clone(),
+                    domain: j.seat_of()?.to_string(),
+                    plan_tier: norm(&j.acct.plan_tier),
+                    spent: j.spent,
+                    refused_with_room_at: j.rec.drain.refusal.filter(|r| r.with_room).map(|r| r.at),
+                })
+            })
+            .collect();
+        let uses: Vec<AccountUse> = judged
+            .iter()
+            .filter(|j| j.acct.provider == SubscriptionProvider::Antigravity)
+            .filter_map(|j| {
+                Some(AccountUse {
+                    domain: j.rec.domain.clone(),
+                    workspace: workspace_plan(&j.acct),
+                    at: j.rec.drain.last_use_at?,
+                })
+            })
+            .collect();
+        let min = hc.tenant_drain_min_seats;
+        let from = now - Duration::hours(hc.tenant_drain_hours);
+        tenant_drain(members, min)
+            .into_iter()
+            .chain(domain_cutoff(&seats, &uses, min, from))
+            .map(|d| {
+                let plans = d.plan_tier.split(", ").map(str::to_string).collect();
+                (d.domain, (plans, d.accounts))
+            })
+            .collect()
     }
 
     /// Judge every account at `now`; store, publish and log what changed.
@@ -549,30 +791,104 @@ impl HealthMonitor {
             }
         }
 
-        // A drained domain: every one of its accounts is flagged (a sign-in
-        // or verification block keeps its own reason).
-        let verdict = tenant_drain(&members, hc.tenant_drain_min_seats);
-        let drained: HashSet<String> = verdict
+        // The domains held so far, and those of them that served since.
+        let tested = self.tests_domains(hc);
+        let mut held: BTreeMap<String, DateTime<Utc>> = BTreeMap::new();
+        let mut seats: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        for (i, j) in judged.iter().enumerate() {
+            let Some(domain) = j.seat_of() else {
+                continue;
+            };
+            seats.entry(domain.to_string()).or_default().push(i);
+            // An account that moved to another domain leaves its hold behind.
+            let since = j
+                .before
+                .as_ref()
+                .filter(|b| tested && b.domain.as_deref() == Some(domain))
+                .and_then(HealthRecord::held_since);
+            if let Some(t) = since {
+                let e = held.entry(domain.to_string()).or_insert(t);
+                *e = (*e).min(t);
+            }
+        }
+        held.retain(|d, _| seats[d].len() >= hc.tenant_drain_min_seats as usize);
+        let served: BTreeSet<String> = held
             .iter()
-            .flat_map(|d| d.accounts.iter().cloned())
-            .collect();
-        *self.drained.lock() = verdict
-            .into_iter()
-            .map(|d| {
-                let plans = d
-                    .plan_tier
-                    .split(", ")
-                    .map(str::to_string)
-                    .collect::<BTreeSet<_>>();
-                (d.domain, (plans, d.accounts))
+            .filter(|(d, since)| {
+                seats[*d]
+                    .iter()
+                    .any(|i| judged[*i].rec.drain.last_use_at >= Some(**since))
             })
+            .map(|(d, _)| d.clone())
             .collect();
+        held.retain(|d, _| !served.contains(d));
+        let found = self.find_drained(&judged, &members, hc, now);
 
         // Write pass: each record is re-read under the lock and left for the
         // next pass if a probe, sign-in or re-enable changed it meanwhile.
         // An account removed meanwhile gets none.
         let _w = self.writes.lock();
         let live = self.config.current();
+        let stored = self.db.list_account_health()?;
+        let current: HashMap<&str, &HealthRecord> =
+            stored.iter().map(|r| (r.account_id.as_str(), r)).collect();
+        // A test that passed during this pass ended its domain's hold.
+        held.retain(|d, _| {
+            seats[d].iter().any(|i| {
+                let r = current.get(judged[*i].acct.id.as_str());
+                r.is_some_and(|r| r.held_since().is_some())
+            })
+        });
+        // A domain is flagged only on evidence that still stands: not when
+        // one of its accounts served or changed during this pass.
+        let mut drained: BTreeMap<String, DrainVerdict> = BTreeMap::new();
+        for (domain, verdict) in found {
+            if served.contains(&domain) || held.contains_key(&domain) {
+                continue;
+            }
+            let stands = seats.get(&domain).is_some_and(|ix| {
+                ix.iter().map(|i| &judged[*i]).all(|j| {
+                    let id = j.acct.id.as_str();
+                    current.get(id).copied() == j.before.as_ref()
+                        && heals.get(id).copied().unwrap_or(0) == self.pool.health().heal_count(id)
+                })
+            });
+            if stands {
+                if tested {
+                    held.insert(domain.clone(), now);
+                }
+                drained.insert(domain, verdict);
+            }
+        }
+        // Every account of a held domain that is not out for a reason of its
+        // own is flagged, one added or signed in again during it too.
+        let mut next_test: BTreeMap<&str, DateTime<Utc>> = BTreeMap::new();
+        for (domain, since) in &held {
+            let ours: Vec<&Judged> = seats[domain].iter().map(|i| &judged[*i]).collect();
+            let flagged = ours
+                .iter()
+                .filter(|j| !j.blocked() && !j.failed_on_its_own());
+            drained.insert(
+                domain.clone(),
+                (
+                    flagged.clone().map(|j| norm(&j.acct.plan_tier)).collect(),
+                    flagged.map(|j| j.acct.id.clone()).collect(),
+                ),
+            );
+            let last_test = stored
+                .iter()
+                .filter(|r| r.domain.as_deref() == Some(domain))
+                .filter_map(|r| r.drain.tested_at)
+                .max();
+            let can: Vec<&HealthRecord> = ours
+                .iter()
+                .filter(|j| !j.blocked())
+                .map(|j| &j.rec)
+                .collect();
+            next_test.insert(domain, next_domain_test(*since, last_test, &can, hc, now));
+        }
+        let out: HashSet<String> = drained.values().flat_map(|(_, s)| s.clone()).collect();
+        *self.drained.lock() = drained;
         let mut changed = Vec::new();
         for mut j in judged {
             if live.account(&j.acct.id).is_none() {
@@ -593,17 +909,32 @@ impl HealthMonitor {
             // it waits for the next pass (a healthy verdict needs no guard).
             let healed_meanwhile = heals.get(&j.acct.id).copied().unwrap_or(0)
                 != self.pool.health().heal_count(&j.acct.id);
-            if healed_meanwhile && (j.state != HealthState::Healthy || drained.contains(&j.acct.id))
-            {
+            let is_out = out.contains(&j.acct.id);
+            if healed_meanwhile && (j.state != HealthState::Healthy || is_out) {
                 continue;
             }
+            let domain = j.seat_of().map(str::to_string);
+            let hold = domain.as_deref().and_then(|d| held.get(d)).copied();
             if j.acct.enabled {
-                let blocked = matches!(j.reason, Some(HealthReason::Signin | HealthReason::Auth));
-                if drained.contains(&j.acct.id) && !blocked {
+                let was = (j.rec.state, j.rec.reason);
+                // Without a hold, an account released to be tried again stays
+                // released until its own evidence says otherwise.
+                let released = hold.is_none()
+                    && (j.state, j.reason)
+                        == (HealthState::Suspect, Some(HealthReason::TenantDrain));
+                let freed = domain.is_some_and(|d| served.contains(&d))
+                    && was == (HealthState::Broken, Some(HealthReason::TenantDrain))
+                    && !j.blocked();
+                if is_out && !released {
                     j.state = HealthState::Broken;
                     j.reason = Some(HealthReason::TenantDrain);
+                } else if freed {
+                    // One account served, so the domain does: every account
+                    // starts afresh.
+                    j.rec.epoch_at = Some(now);
+                    j.state = HealthState::Healthy;
+                    j.reason = None;
                 }
-                let was = (j.rec.state, j.rec.reason);
                 if was != (j.state, j.reason) {
                     if j.state == HealthState::Broken && was.0 != HealthState::Broken {
                         // A suspect account refused again moves one backoff
@@ -623,6 +954,12 @@ impl HealthMonitor {
                     }
                     j.rec.set_state(j.state, j.reason, now);
                     changed.push((j.acct.id.clone(), j.state, j.reason));
+                }
+                j.rec.drain.held_since = hold;
+                if hold.is_some() && !j.blocked() {
+                    // The domain's schedule, not the account's own.
+                    j.rec.probe_step = 0;
+                    j.rec.probe_due_at = j.seat_of().and_then(|d| next_test.get(d)).copied();
                 }
                 self.pool.health().set(&j.acct.id, j.state, j.reason);
                 self.report(&j.acct, &mut j.rec, was, now);
@@ -929,6 +1266,42 @@ impl HealthMonitor {
         }
     }
 
+    /// The model a test of a held domain runs: the one its newest quota
+    /// refusal was about (a pass on a lighter one proves nothing). `None`
+    /// when the account's domain is not held, or nothing serves that model to
+    /// the account any more. Once a test during the hold found the model
+    /// itself gone, the usual ones follow it, tried only when this account's
+    /// harness turns it down too: else a retired model would hold the domain
+    /// for good.
+    fn refused_model(&self, acct: &AccountConfig) -> Option<ProbeModels> {
+        let found = self.hold_of(&acct.id).and_then(|hold| {
+            let Some(hold) = hold else {
+                return Ok(None);
+            };
+            let ids: Vec<&str> = hold.seats.iter().map(String::as_str).collect();
+            let model = self.db.newest_refused_model(&ids)?;
+            Ok(model.map(|m| (m, hold.model_refused)))
+        });
+        match found {
+            Ok(m) => {
+                let (model, gone) = m?;
+                let refused = self.explicit_probe_model(acct, &model).ok()?;
+                match (refused, self.probe_model(acct)) {
+                    (ProbeModels::Exact(m), Ok(ProbeModels::Candidates(usual))) if gone => {
+                        let rest = usual.into_iter().filter(|u| *u != m);
+                        let all = std::iter::once(m.clone()).chain(rest).collect();
+                        Some(ProbeModels::Candidates(all))
+                    }
+                    (refused, _) => Some(refused),
+                }
+            }
+            Err(e) => {
+                tracing::warn!(account = %acct.id, error = %e, "could not read the refused model");
+                None
+            }
+        }
+    }
+
     /// Run one probe on `account_id` now and apply its result. `trigger`:
     /// [`TRIGGER_AUTO`], [`TRIGGER_RECHECK`] or [`TRIGGER_MANUAL`]. A
     /// manual probe runs on a disabled account too. The probe runs on its
@@ -963,7 +1336,10 @@ impl HealthMonitor {
         }
         let models = match model {
             Some(m) => self.explicit_probe_model(&acct, m)?,
-            None => self.probe_model(&acct)?,
+            None => match self.refused_model(&acct) {
+                Some(m) => m,
+                None => self.probe_model(&acct)?,
+            },
         };
         if !self.inflight.lock().insert(acct.id.clone()) {
             return Err(ProbeRefusal::Busy);
@@ -1022,9 +1398,25 @@ impl HealthMonitor {
             }
         };
         let was = (rec.state, rec.reason);
-        apply_probe(&mut rec, result, &hc);
-        if let Some(due) = rec.probe_due_at {
-            rec.probe_due_at = Some(self.due_or_reset(&acct.id, due, result.at));
+        let hold = self.hold_of(&acct.id).unwrap_or_else(|e| {
+            tracing::warn!(account = %acct.id, error = %e, "could not read the domain's hold");
+            None
+        });
+        match hold {
+            Some(hold) if result.ok => {
+                apply_probe(&mut rec, result, &hc);
+                rec.drain.held_since = None;
+                self.release_domain(&cfg, &hold, &rec, result.at);
+            }
+            Some(hold) if acct.enabled => {
+                apply_failed_domain_test(&mut rec, result, &hc, hold.next_test_at);
+            }
+            _ => {
+                apply_probe(&mut rec, result, &hc);
+                if let Some(due) = rec.probe_due_at {
+                    rec.probe_due_at = Some(self.due_or_reset(&acct.id, due, result.at));
+                }
+            }
         }
         if acct.enabled {
             self.pool.health().set(&acct.id, rec.state, rec.reason);
@@ -1045,11 +1437,46 @@ impl HealthMonitor {
         rec
     }
 
+    /// A test passed on the account of `tested`, so its whole domain serves:
+    /// the other accounts the hold kept out are healthy again from `at`. One
+    /// that is out for a reason of its own stays out. Called under `writes`.
+    fn release_domain(
+        &self,
+        cfg: &RouterConfig,
+        hold: &DomainHold,
+        tested: &HealthRecord,
+        at: DateTime<Utc>,
+    ) {
+        if let Some(d) = &tested.domain {
+            self.drained.lock().remove(d);
+        }
+        for id in hold.seats.iter().filter(|id| **id != tested.account_id) {
+            let stored = self.db.account_health(id).and_then(|rec| {
+                let (Some(mut rec), Some(acct)) = (rec, cfg.account(id)) else {
+                    return Ok(());
+                };
+                let was = (rec.state, rec.reason);
+                rec.drain.held_since = None;
+                if was == (HealthState::Broken, Some(HealthReason::TenantDrain)) {
+                    rec.release_with_domain(at);
+                    self.pool.health().set(id, rec.state, rec.reason);
+                    self.report(acct, &mut rec, was, at);
+                }
+                self.db.put_account_health(&rec)
+            });
+            if let Err(e) = stored {
+                tracing::warn!(account = %id, error = %e, "could not release an account with its domain");
+            }
+        }
+    }
+
     /// Automatic probes due at `now`: enabled accounts of an
     /// `auto_probe_providers` provider, `unverified` (after sign-in or
     /// re-enable) or `broken` / `suspect` (backoff re-check), not blocked on
     /// sign-in, under the daily cap and not already running. Each is
-    /// counted towards the cap as it is picked.
+    /// counted towards the cap as it is picked. A held domain gets one test
+    /// when its own is due, on the account tested longest ago, and none while
+    /// a test of any of its accounts runs.
     pub fn due_probes(&self, now: DateTime<Utc>) -> CoreResult<Vec<(String, &'static str)>> {
         let _w = self.writes.lock();
         let cfg = self.config.current();
@@ -1059,7 +1486,43 @@ impl HealthMonitor {
         }
         let inflight = self.inflight.lock().clone();
         let mut out = Vec::new();
-        for mut rec in self.db.list_account_health()? {
+        let recs = self.db.list_account_health()?;
+        let holds = self.holds(&cfg, &recs, now);
+        for hold in holds.values() {
+            if hold.next_test_at > now || hold.seats.iter().any(|id| inflight.contains(id)) {
+                continue;
+            }
+            // An account whose own test failed for a reason of its own goes
+            // last: it says nothing about the domain.
+            let seat = recs
+                .iter()
+                .filter(|r| hold.seats.contains(&r.account_id) && testable(r))
+                .filter(|r| r.probe_allowed(now, hc.probe_daily_cap))
+                .min_by_key(|r| (r.failed_on_its_own(), last_tested(r)));
+            let Some(mut rec) = seat.cloned() else {
+                continue;
+            };
+            rec.count_probe(now);
+            // Stored before the test runs: a restart in the middle of it
+            // waits for the next one.
+            rec.drain.tested_at = Some(now);
+            let next = Some(now + hc.backoff(0));
+            rec.probe_due_at = next;
+            self.db.put_account_health(&rec)?;
+            // The others show the domain's next test too.
+            for other in recs.iter().filter(|r| {
+                r.account_id != rec.account_id && hold.seats.contains(&r.account_id) && testable(r)
+            }) {
+                let mut other = other.clone();
+                other.probe_due_at = next;
+                self.db.put_account_health(&other)?;
+            }
+            out.push((rec.account_id.clone(), TRIGGER_RECHECK));
+        }
+        for mut rec in recs {
+            if holds.values().any(|h| h.seats.contains(&rec.account_id)) {
+                continue;
+            }
             let Some(acct) = cfg.account(&rec.account_id) else {
                 continue;
             };
@@ -1225,7 +1688,7 @@ impl HealthMonitor {
     ///   again).
     /// - One `account_health` flag per enabled suspect or broken account
     ///   outside a drained domain; one `tenant_drain` flag per drained
-    ///   Workspace domain instead of its seats.
+    ///   Workspace domain (held ones included) instead of its seats.
     pub fn summary(&self) -> (Value, Vec<Value>) {
         let cfg = self.config.current();
         let recs: HashMap<String, HealthRecord> = self
@@ -1235,9 +1698,9 @@ impl HealthMonitor {
             .into_iter()
             .map(|r| (r.account_id.clone(), r))
             .collect();
-        // Only domains the latest evaluation found drained are flagged as
-        // such; a seat keeping a drain reason after its domain recovered is
-        // flagged on its own.
+        // Only domains out as of the latest evaluation are flagged as such; a
+        // seat keeping a drain reason without its domain being held is flagged
+        // on its own.
         let drained_now = self.drained.lock().clone();
         let in_drain: HashMap<&str, &str> = drained_now
             .iter()

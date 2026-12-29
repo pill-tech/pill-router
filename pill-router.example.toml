@@ -118,13 +118,18 @@ interval_secs = 300
 # success_quiet_secs = 120           # a lease no failure follows within this long served
 # persistent_failure_hours = 12      # PERSISTENT_FAILURE window ...
 # persistent_failure_min_attempts = 20  # ... and the attempts inside it
-# tenant_drain_hours = 6             # TENANT_DRAIN window
+# TENANT_DRAIN: a whole Workspace domain is out. Either every seat keeps
+# failing, or at least half of the seats with quota left were refused anyway
+# and none served since. The domain is held until one seat serves or passes a
+# test turn.
+# tenant_drain_hours = 6             # the window both look at
 # tenant_drain_min_seats = 2         # a domain needs this many enabled Workspace seats
-# tenant_drain_min_failures = 3      # failures each seat needs inside the window
+# tenant_drain_min_failures = 3      # every seat failing: failures each needs inside the window
 # probe = true                       # automatic validation probes (on-demand ones always work)
 # auto_probe_providers = ["antigravity"]  # elsewhere a test turn spends real quota: manual only
 # probe_daily_cap = 4                # automatic probes per account per UTC day
 # probe_backoff_hours = [5, 10, 24]  # re-probes of broken / suspect accounts; the last step repeats
+#                                    # (a held domain: one seat per first step, always)
 # probe_timeout_secs = 90
 # [health.probe_models]              # model each provider's probe tries first, when the plan includes it
 #                                    # (skipped when the session's model list offers another candidate but not it)
