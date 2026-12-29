@@ -174,9 +174,13 @@ fn writes(db: &Database) -> i64 {
 }
 
 fn size(plan: &ResetPlan, kind: WindowKind) -> TierCalibration {
+    size_of(plan, TIER, kind)
+}
+
+fn size_of(plan: &ResetPlan, tier: &str, kind: WindowKind) -> TierCalibration {
     plan.calibration
         .iter()
-        .find(|c| c.tier_key == TIER && c.kind == kind)
+        .find(|c| c.tier_key == tier && c.kind == kind)
         .unwrap()
         .clone()
 }
@@ -504,4 +508,127 @@ async fn a_failed_save_blocks_neither_the_pass_nor_the_reset_and_is_retried() {
     p.pass(a_pool_near_its_limit()).await;
     assert_eq!(restored(&db).samples().len(), p.samples().len());
     assert!(!p.samples().is_empty());
+}
+
+const AG: SubscriptionProvider = SubscriptionProvider::Antigravity;
+const AG_TIER: &str = "antigravity:pro";
+
+/// A reading of `id`'s 5h window, open since three hours before [`now`].
+fn five_hour(id: &str, tier: &str, minutes: i64, used: f64, spent: f64) -> CalibrationSample {
+    let opened = now() - Duration::hours(3);
+    CalibrationSample {
+        account_id: id.into(),
+        tier_key: tier.into(),
+        kind: WindowKind::FiveHour,
+        scope: (tier == AG_TIER).then(|| "gemini".into()),
+        spent_usd: spent,
+        utilization_frac: used,
+        observed_at: opened + Duration::minutes(minutes),
+        window_opened: Some(opened),
+    }
+}
+
+/// `busy` (Claude Code) and `ag` (Antigravity), whose Gemini 5h window, the
+/// one of [`five_hour`], is `used` percent full. As in the router, the
+/// recorded value of `ag` is left out.
+fn with_antigravity(used: f64) -> PlannerInput {
+    let mut i = input_at(now(), 103, 80.0, 2500.0);
+    i.accounts.push(AccountConfig {
+        provider: AG,
+        ..account("ag")
+    });
+    let mut q = AccountQuota::new("ag", AG, now());
+    q.upsert_bucket(QuotaBucket::new(
+        BucketKey::scoped(BucketKind::FamilyFiveHour, "gemini"),
+        used,
+        Some(now() + Duration::hours(2)),
+    ));
+    i.quotas.push(q);
+    i.usage.push(UsageRollup {
+        hour: now() - Duration::hours(1),
+        model: "gemini-4-flash".into(),
+        target: "acct:ag".into(),
+        requests: 1,
+        api_equiv_usd: 1.0,
+        ..Default::default()
+    });
+    i.leave_out_antigravity_value();
+    i
+}
+
+/// An earlier version saved readings that make the Antigravity 5h window $1,
+/// far below its $12 default. No new reading could replace them, so they are
+/// not loaded, and a drop since the last one is no reading either.
+#[tokio::test]
+async fn antigravity_readings_of_an_earlier_version_are_left_out() {
+    for other_measured in [true, false] {
+        let db = database();
+        db.upsert_account("ag", AG, "", "active").unwrap();
+        let all = ids(&["busy", "ag"]);
+        let earlier = SharedCalibration::new(32);
+        earlier.record([
+            five_hour("ag", AG_TIER, 60, 0.3, 0.3),
+            five_hour("ag", AG_TIER, 120, 0.8, 0.8),
+        ]);
+        let busy = [
+            five_hour("busy", TIER, 60, 0.1, 8.0),
+            five_hour("busy", TIER, 120, 0.2, 16.0),
+        ];
+        if other_measured {
+            earlier.record(busy.clone());
+        }
+        let was = Calibration::from_samples(&earlier.samples());
+        let was = was.capacity(AG_TIER, WindowKind::FiveHour);
+        assert_eq!(was.source, CalibrationSource::Measured);
+        assert!((was.usd_per_window - 1.0).abs() < 1e-6, "{was:?}");
+        earlier.save(&db, &all).unwrap();
+        let stored = db.account_meta("ag", META_CALIBRATION_SAMPLES).unwrap();
+        assert!(stored.is_some());
+
+        let cal = SharedCalibration::new(32);
+        let loaded = cal.restore(&db, &all, now()).unwrap();
+        let (source, usd) = if other_measured {
+            assert_eq!(cal.samples(), busy);
+            (CalibrationSource::Borrowed, 80.0)
+        } else {
+            assert_eq!(loaded, 0);
+            (CalibrationSource::Nominal, 12.0)
+        };
+
+        // At 80% as saved, then down to 10% in the same window.
+        let process = Process::with(&db, cal);
+        for used in [80.0, 10.0] {
+            let plan = process.pass(with_antigravity(used)).await.plan;
+            let five = size_of(&plan, AG_TIER, WindowKind::FiveHour);
+            assert_eq!(five.source, source, "{five:?}");
+            assert!((five.usd_per_window - usd).abs() < 1e-6, "{five:?}");
+            if other_measured {
+                let five = size(&plan, WindowKind::FiveHour);
+                assert_eq!(five.source, CalibrationSource::Measured);
+                assert!((five.usd_per_window - 80.0).abs() < 1e-6, "{five:?}");
+            }
+            let samples = process.samples();
+            assert!(samples.iter().all(|s| s.account_id != "ag"), "{samples:?}");
+        }
+        // The stored list is neither rewritten nor deleted.
+        let after = db.account_meta("ag", META_CALIBRATION_SAMPLES).unwrap();
+        assert_eq!(after, stored);
+    }
+}
+
+/// The reading's own provider decides, not the account's present one, and a
+/// left-out Antigravity reading takes no other provider's reading with it.
+#[test]
+fn a_saved_reading_is_told_by_its_own_provider() {
+    let db = database();
+    let claude = [reading(40, 0.4, 40.0), reading(50, 0.5, 50.0)];
+    let mut saved = vec![CalibrationSample {
+        tier_key: AG_TIER.into(),
+        ..reading(30, 0.3, 3.0)
+    }];
+    saved.extend(claude.clone());
+    let json = serde_json::to_string(&saved).unwrap();
+    db.set_account_meta("busy", META_CALIBRATION_SAMPLES, &json)
+        .unwrap();
+    assert_eq!(restored(&db).samples(), claude);
 }

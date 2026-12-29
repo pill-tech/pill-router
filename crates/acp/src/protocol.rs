@@ -53,9 +53,11 @@ pub mod codes {
 ///
 /// ACP does not fix what the counts include, and a harness may count the
 /// cache inside the input or reasoning beside the output. This meaning was
-/// confirmed for Claude Code and Codex, by reading their adapters. Add
-/// another harness only once a real result of it, with cached tokens, has
-/// been read.
+/// confirmed for Claude Code and Codex, by reading their adapters, and for
+/// Antigravity, from a real result with cached tokens (build 1.5.2). Add
+/// another harness only once such a result of it has been read. The
+/// `usage_update` a harness sends during a turn is how full the context is,
+/// never the tokens used.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TurnUsage {
     pub input_tokens: u64,
@@ -72,8 +74,10 @@ impl TurnUsage {
     /// is above [`MAX_TOKEN_COUNT`] is 0, never a guess.
     pub fn of_result(provider: SubscriptionProvider, result: &Value) -> Option<Self> {
         match provider {
-            SubscriptionProvider::ClaudeCode | SubscriptionProvider::Codex => {}
-            SubscriptionProvider::Antigravity | SubscriptionProvider::Muse => return None,
+            SubscriptionProvider::ClaudeCode
+            | SubscriptionProvider::Codex
+            | SubscriptionProvider::Antigravity => {}
+            SubscriptionProvider::Muse => return None,
         }
         let usage = result.get("usage")?;
         let count = |key: &str| {
@@ -743,8 +747,29 @@ mod tests {
             read,
             [
                 SubscriptionProvider::ClaudeCode,
-                SubscriptionProvider::Codex
+                SubscriptionProvider::Codex,
+                SubscriptionProvider::Antigravity
             ]
+        );
+    }
+
+    /// The second turn of a real session on build 1.5.2. The total is the
+    /// input, the cached tokens and the output, so the cache is not in the
+    /// input and the thoughts are not beside the output.
+    #[test]
+    fn an_antigravity_result_is_read_as_it_stands() {
+        let result = json!({"stopReason": "end_turn", "usage": {"inputTokens": 2241,
+            "outputTokens": 120, "cachedReadTokens": 10414, "cachedWriteTokens": 0,
+            "thoughtTokens": 116, "totalTokens": 12775}});
+        assert_eq!(
+            TurnUsage::of_result(SubscriptionProvider::Antigravity, &result),
+            Some(TurnUsage {
+                input_tokens: 2241,
+                output_tokens: 120,
+                cache_read_tokens: 10414,
+                cache_write_tokens: 0,
+                thought_tokens: 116,
+            })
         );
     }
 
