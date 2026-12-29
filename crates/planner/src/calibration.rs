@@ -67,7 +67,8 @@ pub const DEFAULT_USD_PER_WEIGHT_7D: f64 = 120.0;
 pub const DEFAULT_USD_PER_WEIGHT_5H: f64 = 12.0;
 /// What a full Antigravity 5h window is worth, as a share of the tier's full
 /// week. Measured from the quota windows alone: emptying one 5h window takes
-/// a quarter of the week, on Team and Ultra plans alike.
+/// a quarter of the week, on Team and Ultra plans alike. Measured on Gemini
+/// windows only: Ultra's third-party lane uses the same share, unmeasured.
 pub const ANTIGRAVITY_5H_SHARE_OF_WEEK: f64 = 0.25;
 /// Utilization below this is too noisy to calibrate from.
 pub const MIN_SAMPLE_UTILIZATION: f64 = 0.05;
@@ -522,7 +523,7 @@ fn tier_of_key(key: &str) -> &str {
 }
 
 /// Whether `key` ([`tier_key`]) names an Antigravity tier.
-fn is_antigravity_key(key: &str) -> bool {
+pub(crate) fn is_antigravity_key(key: &str) -> bool {
     key.split_once(':')
         .is_some_and(|(p, _)| p == SubscriptionProvider::Antigravity.as_str())
 }

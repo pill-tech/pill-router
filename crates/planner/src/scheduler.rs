@@ -34,7 +34,6 @@ use pill_router_core::config::AccountConfig;
 use pill_router_core::error::{CoreError, CoreResult};
 use pill_router_core::grants::{BankedGrant, GRANT_CHECK_MAX, REDEEM_CALL_MAX};
 use pill_router_core::panics::contain;
-use pill_router_core::provider::SubscriptionProvider;
 use pill_router_core::quota::{
     AccountQuota, GENERAL_WINDOWS, POLL_CLEAR_MAX_GENERAL_PCT, QuotaBucket,
 };
@@ -43,7 +42,7 @@ use pill_router_core::storage::{Database, RedemptionRecord, RedemptionStatus};
 
 use crate::calibration::{
     CalibrationHistory, CalibrationSample, active_segment_readings, current_readings,
-    repeats_in_active_segment,
+    is_antigravity_key, repeats_in_active_segment,
 };
 use crate::executor::{
     Allowed, Caller, LedgerHolds, MayResend, RecentSpend, RedemptionExecutor, Tried, ledger_holds,
@@ -495,11 +494,12 @@ impl Recorded {
 /// a window that follow one left out go with it: without the drop or the
 /// reading before it they would be valued against the wrong start.
 ///
-/// Antigravity readings, told by their own tier key, are left out as if never
-/// saved: they were valued from an unknown share of the use, and since its
-/// recorded value stays out of the planner
-/// ([`PlannerInput::leave_out_antigravity_value`]) no new reading could ever
-/// replace a wrong size. Only a list saved by an earlier version has any.
+/// Antigravity readings, told by their own tier key (the account may have
+/// another provider by now), are left out as if never saved: they were valued
+/// from an unknown share of the use, and since its recorded value stays out
+/// of the planner ([`PlannerInput::leave_out_antigravity_value`]) no new
+/// reading could ever replace a wrong size. Only a list saved by an earlier
+/// version has any.
 fn restorable(
     account_id: &str,
     saved: Vec<CalibrationSample>,
@@ -510,7 +510,7 @@ fn restorable(
     let mut keep = Vec::new();
     for s in saved
         .into_iter()
-        .filter(|s| s.account_id == account_id && !is_antigravity(s))
+        .filter(|s| s.account_id == account_id && !is_antigravity_key(&s.tier_key))
     {
         let follows_left_out = left_out
             .iter()
@@ -522,15 +522,6 @@ fn restorable(
         }
     }
     keep
-}
-
-/// Whether `s` was read from an Antigravity account, by the provider part of
-/// its [`tier_key`](crate::calibration::tier_key): the account may have
-/// another provider by now.
-fn is_antigravity(s: &CalibrationSample) -> bool {
-    s.tier_key
-        .split_once(':')
-        .is_some_and(|(provider, _)| provider == SubscriptionProvider::Antigravity.as_str())
 }
 
 impl std::fmt::Debug for SharedCalibration {

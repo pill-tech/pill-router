@@ -970,9 +970,10 @@ const shape = (t: number) => {
 const AVG_SHAPE = (14 * 1.35 + 10 * 0.45) / 24
 const floorHour = (t: number) => Math.floor(t / H) * H
 
-/** Dollars at API prices one plan-weight unit holds per week, by provider; a 5h window holds 18% of it. */
+/** Dollars at API prices one plan-weight unit holds per week, by provider. */
 const USD_WEEK: Record<Provider, number> = { claude_code: 30, codex: 90, antigravity: 25, muse: 40 }
-const FIVE_SHARE = 0.18
+/** Share of the week a full 5h window holds: a quarter for Antigravity, like the router. */
+const FIVE_SHARE: Record<Provider, number> = { claude_code: 0.18, codex: 0.18, antigravity: 0.25, muse: 0.18 }
 /** Providers whose tiers are measured from use; the rest are estimated from the plan. */
 const MEASURED = new Set<Provider>(["claude_code", "codex"])
 
@@ -1159,7 +1160,7 @@ function simulate(p: Provider, horizon: number, withResets: boolean, caps: Accou
       const u = usableOf(a, t)
       if (u <= 0) continue
       const wk = a.cap.tier_weight * USD_WEEK[p]
-      const five = wk * FIVE_SHARE
+      const five = wk * FIVE_SHARE[p]
       const room = Math.min(a.s === null ? Infinity : (a.s / 100) * five, a.w === null ? Infinity : (a.w / 100) * wk)
       const take = Math.min(left, room)
       if (take <= 0) continue
