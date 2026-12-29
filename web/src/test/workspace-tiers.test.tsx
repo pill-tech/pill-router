@@ -3,7 +3,7 @@ import { afterEach, describe, expect, test, vi } from "vitest"
 import type { Account, QuotaBucket } from "../api/types"
 import { AccountDrawer } from "../components/AccountDrawer"
 import { AccountRow, planName } from "../components/Capacity"
-import { deriveAccountCapacity, familyMissing, groupView, poolSegments, tierWeight, weekFill } from "../lib/capacity"
+import { deriveAccountCapacity, deriveSnapshot, familyMissing, groupView, poolSegments, tierWeight, weekFill } from "../lib/capacity"
 import { stubFetchWithDemo } from "./fetch-demo"
 
 const NOW = Date.now()
@@ -69,8 +69,8 @@ describe("Workspace plan tiers", () => {
 
   test("tier weights mirror the planner's nominal weights", () => {
     const want: Record<string, number> = {
-      "ws-gemini-teams-premium-tier": 10,
-      ws_gemini_teams_premium: 10,
+      "ws-gemini-teams-premium-tier": 2.5,
+      ws_gemini_teams_premium: 2.5,
       "ws-gemini-teams-standard-tier": 1,
       ws_gemini_teams_standard: 1,
       "g1-ultra-tier": 10,
@@ -95,7 +95,7 @@ describe("Workspace plan tiers", () => {
   test("a weekly-only Team Premium row shows its plan and no 5 hour bar", () => {
     const a = acct()
     const cap = deriveAccountCapacity(a, NOW)
-    expect(cap.tier_weight).toBe(10)
+    expect(cap.tier_weight).toBe(2.5)
     const { container } = render(<AccountRow cap={cap} account={a} now={NOW} onOpen={() => {}} />)
     expect(container.querySelector(".a-plan")).toHaveTextContent("Team Premium")
     expect(container.textContent).not.toMatch(/\bws\b|gemini teams/i)
@@ -140,6 +140,14 @@ describe("mixed Antigravity fleet under Claude + GPT demand", () => {
     // Both serve Gemini, flagship Gemini read from the gemini window.
     expect(poolSegments(caps, "gemini")).toHaveLength(2)
     expect(groupView(caps[1]!, "gemini_argon").usable_now_pct).toBe(90)
+  })
+
+  test("a Team Premium seat weighs a quarter of an Ultra in the pool", () => {
+    const at = (id: string, plan_tier: string, used: number) =>
+      acct({ id, plan_tier, buckets: [bucket("family_five_hour:gemini", used, 2), bucket("family_seven_day:gemini", used, 100)] })
+    const seats = ["s1", "s2", "s3", "s4"].map((id) => at(id, "ws-gemini-teams-premium-tier", 100))
+    const snap = deriveSnapshot([at("u", "g1-ultra-tier", 0), ...seats], [], NOW)
+    expect(snap.providers.find((p) => p.group === "gemini")).toMatchObject({ total_weight: 20, usable_now_pct: 50, week_left_pct: 50 })
   })
 
   test("a summary that hid Gemini never reads as missing Gemini", () => {

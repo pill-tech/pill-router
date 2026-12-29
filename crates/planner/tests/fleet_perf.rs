@@ -10,7 +10,7 @@
 //! --ignored --nocapture`. `PILL_GOLDEN_WRITE=1` rewrites the golden
 //! fingerprints in `tests/golden/` from the current code.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
 use chrono::Duration;
@@ -193,15 +193,126 @@ fn outputs(shape: FleetShape, tweak: Tweak) -> Vec<(&'static str, String)> {
 }
 
 fn fingerprint(shape: FleetShape, tweak: Tweak) -> String {
-    outputs(shape, tweak)
+    lines(&outputs(shape, tweak))
+}
+
+/// One line per part: its name, fingerprint and length.
+fn lines(parts: &[(&'static str, String)]) -> String {
+    parts
         .iter()
         .map(|(part, json)| format!("{part} {:016x} {}\n", fnv(json.as_bytes()), json.len()))
         .collect()
 }
 
+/// `v` with every number rounded to a millionth: sums over all providers
+/// carry Antigravity's rounding noise into the others' differences.
+fn rounded(v: serde_json::Value) -> serde_json::Value {
+    use serde_json::Value;
+    match v {
+        Value::Number(n) if n.is_f64() => {
+            let r = (n.as_f64().unwrap() * 1e6).round() / 1e6;
+            // `-0.0` prints apart from `0.0`.
+            Value::from(if r == 0.0 { 0.0 } else { r })
+        }
+        Value::Array(a) => Value::Array(a.into_iter().map(rounded).collect()),
+        Value::Object(m) => Value::Object(m.into_iter().map(|(k, x)| (k, rounded(x))).collect()),
+        v => v,
+    }
+}
+
+/// What the planner says of Claude Code and Codex alone, with Antigravity
+/// accounts in the pool: window sizes, the reset plan, the just-in-time
+/// picks, runways and the hourly forecast. Antigravity's own sizes must
+/// never move any of it, so its golden files stay as they are when only
+/// those change.
+fn without_antigravity(shape: FleetShape, tweak: Tweak) -> Vec<(&'static str, String)> {
+    const AG: SubscriptionProvider = SubscriptionProvider::Antigravity;
+    let input = calibrated(shape, tweak, 14);
+    assert!(input.accounts.iter().any(|a| a.provider == AG));
+    let ours: BTreeSet<&str> = input
+        .accounts
+        .iter()
+        .filter(|a| a.provider != AG)
+        .map(|a| a.id.as_str())
+        .collect();
+    let run = plan_run(&input);
+    let plan = &run.plan;
+    let sizes: Vec<_> = plan
+        .calibration
+        .iter()
+        .filter(|c| !c.tier_key.starts_with("antigravity:"))
+        .collect();
+    assert!(!sizes.is_empty());
+    let caps: Vec<_> = run
+        .world
+        .accounts
+        .iter()
+        .filter(|a| a.provider != AG)
+        .collect();
+    let resets: Vec<_> = plan
+        .recommendations
+        .iter()
+        .filter(|r| r.provider != AG)
+        .collect();
+    let hints: Vec<_> = plan
+        .routing_hints
+        .iter()
+        .filter(|h| ours.contains(h.account_id.as_str()))
+        .collect();
+    let due: Vec<_> = plan
+        .due_now
+        .iter()
+        .filter(|d| ours.contains(d.account_id.as_str()))
+        .collect();
+    // `order` counts every provider's redemptions of the hour.
+    let picks: Vec<_> = run
+        .redemptions
+        .iter()
+        .filter(|r| r.pool.provider != AG)
+        .map(|r| {
+            let grant = &run.world.grants[r.grant_index].grant.id;
+            let flags = (r.weekly, r.out_now, r.due);
+            let suggested = (r.needs_suggested, r.needs_automatic);
+            (grant, r.hour, &r.pool, r.refills_at, flags, suggested)
+        })
+        .collect();
+    let runway: Vec<_> = plan.runway.iter().filter(|r| r.provider != AG).collect();
+
+    let mut f_input = calibrated(shape, tweak, 7);
+    f_input.horizon_hours = Some(7 * 24);
+    let f = build_detailed_forecast(&f_input, &[], &ForecastOptions::default());
+    let series: Vec<_> = f.series.iter().filter(|(p, _)| **p != AG).collect();
+    let lanes: Vec<_> = f.swimlanes.iter().filter(|s| s.provider != AG).collect();
+    assert!(!series.is_empty() && !lanes.is_empty());
+
+    fn text(v: impl serde::Serialize) -> String {
+        rounded(serde_json::to_value(v).unwrap()).to_string()
+    }
+    vec![
+        ("sizes", text((sizes, caps))),
+        ("resets", text((resets, hints))),
+        ("picks", text((due, picks))),
+        ("runway", text((runway, series, lanes))),
+    ]
+}
+
+fn fingerprint_without_antigravity(shape: FleetShape, tweak: Tweak) -> String {
+    lines(&without_antigravity(shape, tweak))
+}
+
 /// Compares (or with `PILL_GOLDEN_WRITE` writes) `tests/golden/{name}`:
 /// planned twice, the output is the same.
 fn check_golden(name: &str, shape: FleetShape, tweak: Tweak) {
+    check_golden_of(name, shape, tweak, fingerprint);
+}
+
+/// [`check_golden`] of the fingerprint `fingerprint` takes.
+fn check_golden_of(
+    name: &str,
+    shape: FleetShape,
+    tweak: Tweak,
+    fingerprint: fn(FleetShape, Tweak) -> String,
+) {
     let path = format!("{}/tests/golden/{name}", env!("CARGO_MANIFEST_DIR"));
     let got = fingerprint(shape, tweak);
     if std::env::var_os("PILL_GOLDEN_WRITE").is_some() {
@@ -232,6 +343,30 @@ fn full_fleet_planner_output_matches_the_golden_fingerprint() {
 #[test]
 fn edge_fleet_planner_output_matches_the_golden_fingerprint() {
     check_golden("fleet_edge.fnv", edge_shape(), edge);
+}
+
+/// Claude Code and Codex plan as they did before Antigravity's window sizes
+/// were last changed ([`without_antigravity`]): nothing of Antigravity's
+/// reaches their sizes, resets, picks or runways.
+#[test]
+fn claude_and_codex_never_move_with_antigravity_sizes() {
+    let check = |name, shape, tweak| {
+        check_golden_of(name, shape, tweak, fingerprint_without_antigravity);
+    };
+    check("claude_codex_small.fnv", small(), plain as Tweak);
+    check("claude_codex_edge.fnv", edge_shape(), edge);
+    check("claude_codex_dry.fnv", edge_shape(), dry);
+}
+
+#[test]
+#[ignore = "full fleet; run explicitly in release"]
+fn claude_and_codex_of_the_full_fleet_never_move_with_antigravity_sizes() {
+    check_golden_of(
+        "claude_codex_full.fnv",
+        FleetShape::default(),
+        plain,
+        fingerprint_without_antigravity,
+    );
 }
 
 /// An explicit `horizon_hours` overrides `horizon_days`: a pass planned
