@@ -221,8 +221,9 @@ impl ControlPlane {
         // Hard-locked (quota-exhausted) accounts serve nothing until their
         // lock ends, even when their last quota reading still shows headroom.
         // Transient overload locks last seconds and stay out of the hourly
-        // simulation.
-        input.active_locks = self.hard_account_locks();
+        // simulation. An Antigravity seat's lock the router lifts itself on a
+        // clean poll is expected to end once its full windows refresh.
+        (input.active_locks, input.lock_heals) = self.hard_locks_and_heals(&input.quotas);
         // An account locked on every model its provider is asked for (its
         // plan does not include them, or they are out for now) serves none
         // of that demand, whatever its quota reading shows.

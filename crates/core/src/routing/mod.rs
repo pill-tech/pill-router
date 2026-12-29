@@ -1,5 +1,6 @@
 //! Canonical model routes, routing strategies, session affinity and the model pool router.
 
+mod heal;
 mod hints;
 mod lock;
 mod org;
@@ -8,6 +9,11 @@ mod reset_lists;
 mod router;
 mod session;
 
+pub use heal::{
+    GRANT_QUOTA_SETTLE_SECS, LOCK_REASON_GRANT_QUOTA_EXHAUSTED, PLAN_EXCLUDED_HEAL_WAIT_SECS,
+    PollHeal, covers_gemini, earliest_poll_heal, has_heal_headroom, heal_windows,
+    is_grant_quota_exhausted_lock, weekly_only_gemini,
+};
 pub use hints::{HintBoard, RoutingHint, RoutingHintKind};
 pub use lock::{
     LockChange, LockKind, LockObserver, QuotaLock, QuotaLockTable, TRANSIENT_ESCALATED_LOCK_SECS,

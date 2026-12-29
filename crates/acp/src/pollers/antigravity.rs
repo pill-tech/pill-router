@@ -68,7 +68,8 @@ use pill_router_core::netguard::{Destination, OutboundClient, error_text};
 use pill_router_core::provider::antigravity_family;
 use pill_router_core::quota::{
     ANTIGRAVITY_CLAUDE_GPT, AccountQuota, BucketKey, BucketKind, QuotaBucket, VALIDATION_REQUIRED,
-    is_plan_not_included, is_workspace_plan_tier, plan_not_included_marker, with_plan_exclusions,
+    is_gemini_family, is_plan_not_included, is_workspace_plan_tier, plan_not_included_marker,
+    with_plan_exclusions,
 };
 use pill_router_core::usage_study::{
     LEDGER_FIELD_MAX, MAX_SAMPLES_PER_POLL, QuotaSample, QuotaSource, truncate_chars,
@@ -425,12 +426,6 @@ fn has_gemini(buckets: &[QuotaBucket]) -> bool {
     buckets
         .iter()
         .any(|b| is_gemini_family(b.key.scope.as_deref()))
-}
-
-/// Whether a bucket scope names a Gemini quota family (`gemini`, or the
-/// flagship `gemini_argon`).
-pub(crate) fn is_gemini_family(scope: Option<&str>) -> bool {
-    matches!(scope, Some("gemini" | "gemini_argon"))
 }
 
 /// `buckets` with every `gemini_argon` window counted as `gemini` (the
