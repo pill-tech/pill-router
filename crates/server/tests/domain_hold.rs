@@ -14,12 +14,13 @@ use pill_router_acp::account_identity::META_WORKSPACE_DOMAIN;
 use pill_router_acp::pollers::apply_poll_result_at;
 use pill_router_core::grants::BankedGrant;
 use pill_router_core::quota::{AccountQuota, BucketKey, BucketKind, QuotaBucket};
+use pill_router_core::routing::LockKind;
 use pill_router_core::usage::UsageRecord;
 use pill_router_core::usage_study::{LedgerKind, NewLedgerEntry, ReportedUsage, SOURCE_GRANT};
 use pill_router_core::{ConfigStore, ManualClock, MasterKey, SecretString, SubscriptionProvider};
 use pill_router_planner::{
-    Calibration, ForecastOptions, LaneState, PlannerInput, build_detailed_forecast,
-    compute_capacity, plan_run,
+    Calibration, DetailedForecast, ForecastOptions, LaneState, PlannerInput,
+    build_detailed_forecast, compute_capacity, plan_run,
 };
 
 const AG: SubscriptionProvider = SubscriptionProvider::Antigravity;
@@ -166,11 +167,11 @@ fn resets(input: &PlannerInput) -> (Vec<Value>, Vec<String>) {
     (ours, due)
 }
 
-#[tokio::test]
-async fn a_held_domain_is_no_capacity_and_moves_no_reset() {
-    let dir = tempfile::tempdir().unwrap();
+/// A router whose domain `example.com` was cut off within the last 90
+/// minutes: the next evaluation finds it.
+fn cut_off(dir: &std::path::Path) -> (Services, Arc<ManualClock>) {
     let clock = Arc::new(ManualClock::new(now() - Duration::hours(3)));
-    let s = start(dir.path(), clock.clone());
+    let s = start(dir, clock.clone());
     for id in SEATS {
         s.db.set_account_meta(id, META_WORKSPACE_DOMAIN, "example.com")
             .unwrap();
@@ -189,6 +190,32 @@ async fn a_held_domain_is_no_capacity_and_moves_no_reset() {
     poll(&s, &clock, "ag-ultra", now() - Duration::minutes(20));
     report(&s, "ag-ultra", now() - Duration::minutes(20), "usage");
     clock.set(now());
+    (s, clock)
+}
+
+/// The seats' own swimlanes hold no usable hour, over the whole horizon.
+fn assert_serves_nothing(f: &DetailedForecast, ids: &[&str]) {
+    assert!(f.horizon_hours >= 14 * 24);
+    let theirs = |id: &str| ids.contains(&id);
+    let lanes = f.swimlanes.iter().filter(|l| theirs(&l.account_id));
+    for seg in lanes.flat_map(|l| &l.segments) {
+        assert_ne!(seg.state, LaneState::Ready, "{seg:?}");
+        assert_eq!((seg.start_usable_pct, seg.end_usable_pct), (0.0, 0.0));
+    }
+    assert!(f.unlocks.iter().all(|u| !theirs(&u.account_id)));
+    assert!(f.waste_risks.iter().all(|w| !theirs(&w.account_id)));
+}
+
+fn forecast(s: &Services) -> DetailedForecast {
+    let input = s.control.planner_input(None).unwrap();
+    build_detailed_forecast(&input, &[], &ForecastOptions::default())
+}
+
+#[tokio::test]
+async fn a_held_domain_is_no_capacity_and_moves_no_reset() {
+    let dir = tempfile::tempdir().unwrap();
+    let (s, _) = cut_off(dir.path());
+    let health = &s.control.health;
 
     let capacity = |i: &PlannerInput| {
         compute_capacity(
@@ -221,23 +248,66 @@ async fn a_held_domain_is_no_capacity_and_moves_no_reset() {
     }
 
     // Nothing from them in any hour, not only until the next test.
-    let f = build_detailed_forecast(&after, &[], &ForecastOptions::default());
-    assert!(f.horizon_hours >= 14 * 24);
-    let theirs = |id: &str| SEATS.contains(&id);
-    let lanes: Vec<_> = f
-        .swimlanes
-        .iter()
-        .filter(|l| theirs(&l.account_id))
-        .collect();
-    for seg in lanes.iter().flat_map(|l| &l.segments) {
-        assert_ne!(seg.state, LaneState::Ready, "{seg:?}");
-        assert_eq!((seg.start_usable_pct, seg.end_usable_pct), (0.0, 0.0));
-    }
-    assert!(f.unlocks.iter().all(|u| !theirs(&u.account_id)));
-    assert!(f.waste_risks.iter().all(|w| !theirs(&w.account_id)));
+    let f = forecast(&s);
+    assert_serves_nothing(&f, &SEATS);
     assert!(f.series[&AG].iter().all(|p| p.ready_count_without <= 1));
 
     let (plan, due) = resets(&before);
     assert_eq!((due.len(), plan.len()), (2, 4), "{due:?}");
     assert_eq!(resets(&after), (plan, due));
+}
+
+/// A seat of a held domain that also has a quota lock a clean poll lifts:
+/// neither the lock's expected end nor the poll brings it back, only the end
+/// of the hold does.
+#[tokio::test]
+async fn a_poll_that_lifts_a_held_seats_lock_does_not_end_the_hold() {
+    let dir = tempfile::tempdir().unwrap();
+    let (s, clock) = cut_off(dir.path());
+    let health = &s.control.health;
+    // Refused six hours ago and locked for a week. A poll may lift that
+    // from five hours after the refusal on.
+    clock.set(now() - Duration::hours(6));
+    let until = now() + Duration::days(7);
+    s.pool.observe_rejection(
+        "acct:ws-1",
+        LockKind::Hard,
+        None,
+        Some(until),
+        "grant:quota_exhausted",
+    );
+    clock.set(now());
+    let ready = |s: &Services| {
+        let f = forecast(s);
+        let mut lanes = f.swimlanes.iter().filter(|l| l.account_id == "ws-1");
+        lanes.any(|l| l.segments.iter().any(|g| g.state == LaneState::Ready))
+    };
+    let free = s.control.planner_input(None).unwrap();
+    assert!(free.lock_heals["ws-1"] <= now());
+    assert!(ready(&s), "without the hold the forecast lifts the lock");
+
+    health.evaluate(now()).unwrap();
+    let next_test = now() + Duration::hours(5);
+    let held = s.control.planner_input(None).unwrap();
+    assert!(held.health_excluded.contains("ws-1"));
+    assert_eq!(held.active_locks["ws-1"], until);
+    assert_eq!(held.lock_heals["ws-1"], next_test);
+    // Nor after the next test: that one may fail.
+    assert_serves_nothing(&forecast(&s), &SEATS);
+
+    // A clean poll lifts the lock; the hold stays.
+    let later = now() + Duration::minutes(10);
+    poll(&s, &clock, "ws-1", later);
+    assert!(s.pool.locks().get("acct:ws-1", later).is_none());
+    health.evaluate(later).unwrap();
+    assert!(s.pool.health().excluded("ws-1").is_some());
+    let held = s.control.planner_input(None).unwrap();
+    assert_eq!(held.active_locks["ws-1"], next_test);
+    assert_serves_nothing(&forecast(&s), &SEATS);
+
+    // Another seat serves: the hold ends, and `ws-1` is back.
+    report(&s, "ws-2", later + Duration::minutes(1), "usage");
+    clock.set(later + Duration::minutes(2));
+    health.evaluate(later + Duration::minutes(2)).unwrap();
+    assert!(ready(&s));
 }

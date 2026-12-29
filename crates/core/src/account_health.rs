@@ -46,7 +46,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::error::{CoreError, CoreResult};
-use crate::quota::{ANTIGRAVITY_GEMINI, AccountQuota, BucketKey, QuotaBucket, antigravity_lane_of};
+use crate::quota::{AccountQuota, BucketKey, QuotaBucket, is_gemini_family};
 use crate::usage_study::{
     LedgerKind, LedgerRow, QuotaHistoryRow, QuotaSource, SOURCE_GRANT, sanitize_text,
     sanitize_text_known,
@@ -707,8 +707,7 @@ pub fn newest_quota_refusal(rows: &[LedgerRow]) -> Option<DateTime<Utc>> {
 
 /// Whether `key` is one of Antigravity's Gemini windows.
 fn is_gemini_window(key: &BucketKey) -> bool {
-    key.kind.is_family()
-        && key.scope.as_deref().and_then(antigravity_lane_of) == Some(ANTIGRAVITY_GEMINI)
+    key.kind.is_family() && is_gemini_family(key.scope.as_deref())
 }
 
 fn gemini_windows(q: &AccountQuota) -> impl Iterator<Item = &QuotaBucket> {
