@@ -483,6 +483,11 @@ impl HealthMonitor {
     /// its domain is flagged already (`flagged`: the flag can be days old),
     /// else `tenant_drain_hours`.
     ///
+    /// Only hours with output tokens count: a native turn that failed without
+    /// output leaves a row too, and while running such a turn is no use. So a
+    /// turn that served but has no counted output (an image, say) is not
+    /// recovered, which only leaves a hold to its next test.
+    ///
     /// Only the hour a turn ended in is known, while use counts from when it
     /// began: so it is dated the longest a turn may take before that hour,
     /// never later than it was.
@@ -507,7 +512,7 @@ impl HealthMonitor {
             .unwrap_or(back);
         let at = self
             .db
-            .newest_usage_hour(&account_key(account_id), now - back)?
+            .newest_output_hour(&account_key(account_id), now - back)?
             .and_then(|hour| hour.checked_sub_signed(longest));
         self.past_use.lock().insert(account_id.to_string(), at);
         Ok(at)
@@ -559,7 +564,8 @@ impl HealthMonitor {
     }
 
     /// The newest success an account had before it was first seen: the
-    /// newest data-plane usage hour with requests for it, or the newest
+    /// newest data-plane usage hour with requests for it (with output or
+    /// not, unlike [`Self::past_use`]), or the newest
     /// served grant lease, inside [`HEALTH_LOOKBACK_DAYS`].
     fn served_before(
         &self,

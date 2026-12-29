@@ -843,7 +843,8 @@ pub struct DomainHold {
     pub since: DateTime<Utc>,
     /// The time its evidence rests on: use recorded at or after this, had it
     /// been known then, would have kept the domain from being flagged, so it
-    /// ends the hold however late it is reported. Earlier use would not have.
+    /// ends the hold however late it is reported. Earlier use does not end it
+    /// (see [`domain_cutoff`] for the one case where it would have mattered).
     pub rests_on: DateTime<Utc>,
 }
 
@@ -1333,7 +1334,10 @@ pub fn tenant_drain_rests_on(
 /// Each comes with the time its evidence rests on
 /// ([`DomainHold::rests_on`]): the newest refusal without which too few would
 /// be left. Use drops every refusal up to it, so use at or after that one
-/// would have prevented the verdict, and use before it would not.
+/// would have prevented the verdict. Use before it leaves enough refusals, but
+/// drops the earliest ones: had nobody outside the domain recorded use since
+/// the earliest that remains, it would have prevented the verdict too. The
+/// time does not cover that case.
 pub fn domain_cutoff(
     seats: &[CutoffSeat],
     uses: &[AccountUse],

@@ -47,6 +47,8 @@ fn small() -> FleetShape {
 /// A change made to a fixture's input before it is planned.
 type Tweak = fn(&mut PlannerInput);
 
+const AG: SubscriptionProvider = SubscriptionProvider::Antigravity;
+
 /// No change: the fleet as built.
 fn plain(_: &mut PlannerInput) {}
 
@@ -222,20 +224,31 @@ fn rounded(v: serde_json::Value) -> serde_json::Value {
 
 /// What the planner says of Claude Code and Codex alone, with Antigravity
 /// accounts in the pool: window sizes, the reset plan, the just-in-time
-/// picks, runways and the hourly forecast. Antigravity's own sizes must
-/// never move any of it, so its golden files stay as they are when only
-/// those change.
+/// picks, runways and the hourly forecast. When only Antigravity's own sizes
+/// change, no size, reset decision, pick or runway here moves. The reported
+/// `hours_gained` and `net_value_usd` of a reset can: an hour counts as
+/// recovered only when no provider is out.
 fn without_antigravity(shape: FleetShape, tweak: Tweak) -> Vec<(&'static str, String)> {
-    const AG: SubscriptionProvider = SubscriptionProvider::Antigravity;
     let input = calibrated(shape, tweak, 14);
     assert!(input.accounts.iter().any(|a| a.provider == AG));
+    claude_and_codex(&input, calibrated(shape, tweak, 7), false)
+}
+
+/// The parts of [`without_antigravity`], planned from `input` and forecast
+/// for 7 days from `f_input`. `decisions_only` leaves out the two figures of
+/// a reset that count every provider's hours.
+fn claude_and_codex(
+    input: &PlannerInput,
+    mut f_input: PlannerInput,
+    decisions_only: bool,
+) -> Vec<(&'static str, String)> {
     let ours: BTreeSet<&str> = input
         .accounts
         .iter()
         .filter(|a| a.provider != AG)
         .map(|a| a.id.as_str())
         .collect();
-    let run = plan_run(&input);
+    let run = plan_run(input);
     let plan = &run.plan;
     let sizes: Vec<_> = plan
         .calibration
@@ -253,6 +266,13 @@ fn without_antigravity(shape: FleetShape, tweak: Tweak) -> Vec<(&'static str, St
         .recommendations
         .iter()
         .filter(|r| r.provider != AG)
+        .cloned()
+        .map(|mut r| {
+            if decisions_only {
+                (r.hours_gained, r.net_value_usd) = (0.0, 0.0);
+            }
+            r
+        })
         .collect();
     let hints: Vec<_> = plan
         .routing_hints
@@ -278,7 +298,6 @@ fn without_antigravity(shape: FleetShape, tweak: Tweak) -> Vec<(&'static str, St
         .collect();
     let runway: Vec<_> = plan.runway.iter().filter(|r| r.provider != AG).collect();
 
-    let mut f_input = calibrated(shape, tweak, 7);
     f_input.horizon_hours = Some(7 * 24);
     let f = build_detailed_forecast(&f_input, &[], &ForecastOptions::default());
     let series: Vec<_> = f.series.iter().filter(|(p, _)| **p != AG).collect();
@@ -346,8 +365,10 @@ fn edge_fleet_planner_output_matches_the_golden_fingerprint() {
 }
 
 /// Claude Code and Codex plan as they did before Antigravity's window sizes
-/// were last changed ([`without_antigravity`]): nothing of Antigravity's
-/// reaches their sizes, resets, picks or runways.
+/// were last changed ([`without_antigravity`]): their sizes, reset decisions,
+/// picks and runways do not follow Antigravity's. Only a reset's reported
+/// `hours_gained` and `net_value_usd` can, so a golden that moves in those
+/// two alone is no fault.
 #[test]
 fn claude_and_codex_never_move_with_antigravity_sizes() {
     let check = |name, shape, tweak| {
@@ -367,6 +388,94 @@ fn claude_and_codex_of_the_full_fleet_never_move_with_antigravity_sizes() {
         plain,
         fingerprint_without_antigravity,
     );
+}
+
+/// The small fleets as the router plans them, with Antigravity's recorded
+/// value left out, so it has no readings: `readings` are the only tiers with
+/// a history. `antigravity: false` takes its accounts out of the pool, with
+/// their quotas, resets and usage rows (else their Claude rows would count as
+/// Claude Code's demand).
+fn unread_antigravity(
+    shape: FleetShape,
+    tweak: Tweak,
+    readings: &[&str],
+    horizon_days: u32,
+    antigravity: bool,
+) -> PlannerInput {
+    let mut i = fleet_with(shape, 7);
+    tweak(&mut i);
+    i.config.horizon_days = horizon_days;
+    let mut history = fleet_history(
+        &fleet_accounts(shape, 7, fixture_now()),
+        shape.history_per_window,
+        fixture_now(),
+    );
+    history.retain(|s| readings.contains(&s.tier_key.as_str()));
+    i.calibration_samples = history;
+    i.leave_out_antigravity_value();
+    if !antigravity {
+        let gone = |target: &str| {
+            let id = target.strip_prefix("acct:");
+            let account = i.accounts.iter().find(|a| Some(a.id.as_str()) == id);
+            account.is_some_and(|a| a.provider == AG)
+        };
+        let usage = i.usage.iter().filter(|r| !gone(&r.target)).cloned();
+        i.usage = usage.collect();
+        i.accounts.retain(|a| a.provider != AG);
+        i.quotas.retain(|q| q.provider != AG);
+        i.grants.retain(|g| g.provider != AG);
+    }
+    i
+}
+
+/// Antigravity accounts without readings (sized by a borrowed or a nominal
+/// week) change nothing of what Claude Code and Codex decide, whether those
+/// are measured, borrow or are nominal themselves.
+#[test]
+fn claude_and_codex_pick_alike_with_and_without_unread_antigravity_accounts() {
+    use CalibrationSource::{Borrowed, Measured, Nominal};
+    let all = [
+        "claude_code:pro",
+        "claude_code:max_5x",
+        "claude_code:max_20x",
+        "codex:pro",
+    ];
+    // The tiers with readings; the source of Codex's sizes, and Antigravity's.
+    let cases = [
+        (&all[..], Measured, Borrowed),
+        (&all[1..2], Borrowed, Borrowed),
+        (&all[..0], Nominal, Nominal),
+    ];
+    let fleets = [
+        (small(), plain as Tweak),
+        (edge_shape(), edge),
+        (edge_shape(), dry),
+    ];
+    let mut picked = 0;
+    for (readings, codex, antigravity) in cases {
+        for (n, (shape, tweak)) in fleets.into_iter().enumerate() {
+            let input = |days, ag| unread_antigravity(shape, tweak, readings, days, ag);
+            let (with, without) = (input(14, true), input(14, false));
+            assert!(without.accounts.len() < with.accounts.len());
+            let run = plan_run(&with);
+            for (provider, want) in [("codex:", codex), ("antigravity:", antigravity)] {
+                let tiers = run.plan.calibration.iter();
+                let mut tiers = tiers
+                    .filter(|c| c.tier_key.starts_with(provider))
+                    .peekable();
+                assert!(tiers.peek().is_some());
+                assert!(tiers.all(|c| c.source == want), "{provider} {want:?}");
+            }
+            let ours = run.redemptions.iter().filter(|r| r.pool.provider != AG);
+            picked += ours.count();
+            let with = claude_and_codex(&with, input(7, true), true);
+            let without = claude_and_codex(&without, input(7, false), true);
+            for ((part, a), (_, b)) in with.iter().zip(&without) {
+                assert!(a == b, "{part} of fleet {n}, Codex {codex:?}:\n{a}\n{b}");
+            }
+        }
+    }
+    assert!(picked > 0);
 }
 
 /// An explicit `horizon_hours` overrides `horizon_days`: a pass planned

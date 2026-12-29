@@ -135,11 +135,12 @@ interval_secs = 300
 #                                    # (skipped when the session's model list offers another candidate but not it)
 # antigravity = "gemini-3-flash"
 
-# Estimated Workspace Team quota (display and forecast only): Google reports
-# no Gemini quota for Workspace Team (`ws-*`) seats, so their windows can be
-# estimated per Workspace domain pool from budgets you set. Routing, locks,
-# account health and auto-consume never read these estimates. Off unless the
-# section exists; the figures below are placeholders, not measurements.
+# Estimated Workspace Team quota (display and forecast only): Google may report
+# no Gemini quota for a Workspace Team (`ws-*`) seat, so its windows can be
+# estimated per Workspace domain pool from budgets you set. A seat that does
+# report real windows never gets an estimate. Routing, locks, account health
+# and auto-consume never read these estimates. Off unless the section exists;
+# the figures below are placeholders, not measurements.
 # [estimates.workspace_team]
 # enabled = true                     # default once the section exists
 # short_window_hours = 5             # 1..=24
