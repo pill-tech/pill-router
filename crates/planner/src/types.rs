@@ -39,9 +39,17 @@ pub struct PlannerInput {
     pub api_fallback_by_provider: BTreeMap<SubscriptionProvider, bool>,
     /// Hard (quota-exhausted) account-wide locks active now (account id ->
     /// end). A locked account serves nothing in the hourly simulation until
-    /// its lock ends, whatever its last quota reading. Transient overload
-    /// locks (seconds long) never belong here.
+    /// its lock ends (or is expected to, see `lock_heals`), whatever its last
+    /// quota reading. Transient overload locks (seconds long) never belong
+    /// here.
     pub active_locks: BTreeMap<String, DateTime<Utc>>,
+    /// Antigravity seats whose lock in `active_locks` the router lifts
+    /// itself on a clean quota poll (account id -> the earliest time it can).
+    /// The simulation and capacity expect such a lock to end once the seat's
+    /// full windows have refreshed
+    /// ([`crate::lock_heals::expected_lock_ends`]); `active_locks` keeps its
+    /// own end, which is what holds after a reset are judged by.
+    pub lock_heals: BTreeMap<String, DateTime<Utc>>,
     /// Hard locks on single models active now (account id -> canonical
     /// model -> lock). An account locked on every model its provider is
     /// asked for serves that provider's demand no sooner than those locks
@@ -149,6 +157,7 @@ impl PlannerInput {
             api_fallback_available: true,
             api_fallback_by_provider: BTreeMap::new(),
             active_locks: BTreeMap::new(),
+            lock_heals: BTreeMap::new(),
             active_model_locks: BTreeMap::new(),
             horizon_hours: None,
             routing_priorities: BTreeMap::new(),

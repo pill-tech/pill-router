@@ -48,6 +48,7 @@ use crate::capacity::in_antigravity_lane;
 use crate::demand::{DemandProfile, StreamKey, quota_observed_rates_with_history};
 use crate::forecast::{antigravity_lane_streams, group_series};
 use crate::jit::{self, JitPolicy, JitRedemption, Skip};
+use crate::lock_heals::expected_lock_ends;
 use crate::model_locks::{model_lockouts, plan_excluded_accounts, with_model_lockouts};
 use crate::simulator::{
     ProviderSeries, Schedule, SimAccount, SimResult, Window, World, apply_redemption,
@@ -243,7 +244,7 @@ pub fn build_world(input: &PlannerInput) -> (World, Calibration) {
         &input.quotas,
         &calibration,
         now,
-        &with_model_lockouts(&input.active_locks, &lockouts),
+        &with_model_lockouts(&expected_lock_ends(input, &input.active_locks), &lockouts),
         &input.routing_priorities,
     );
     apply_estimated_windows(&mut accounts, input, now);

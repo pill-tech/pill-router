@@ -86,6 +86,12 @@ pub fn antigravity_lane_of(family: &str) -> Option<&'static str> {
     }
 }
 
+/// Whether a bucket scope names a Gemini quota family (`gemini`, or the
+/// flagship `gemini_argon`).
+pub fn is_gemini_family(scope: Option<&str>) -> bool {
+    matches!(scope, Some(ANTIGRAVITY_GEMINI | ANTIGRAVITY_GEMINI_ARGON))
+}
+
 /// Whether `tier` is a Google Workspace Antigravity plan (`ws-*`, e.g.
 /// `ws-gemini-teams-premium-tier`): Gemini without reported quota, and no
 /// third-party models in its base quota.

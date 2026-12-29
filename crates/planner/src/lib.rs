@@ -13,6 +13,7 @@ pub mod executor;
 pub mod fixture;
 pub mod forecast;
 pub mod jit;
+pub mod lock_heals;
 pub mod model_locks;
 pub mod optimizer;
 pub mod scheduler;
@@ -43,6 +44,7 @@ pub use forecast::{
     build_detailed_forecast_from_run, hour_outcome, preview_reset_grant,
 };
 pub use jit::{JitPolicy, JitRedemption};
+pub use lock_heals::expected_lock_ends;
 pub use model_locks::{
     LOCKOUT_DEMAND_COVERAGE, ModelLockout, demanded_model_weights, model_lockouts,
 };

@@ -25,6 +25,7 @@ use crate::calibration::{
     Calibration, CalibrationSource, WindowKind, nominal_tier_weight, tier_key,
 };
 use crate::demand::FamilyShares;
+use crate::lock_heals::expected_lock_ends;
 use crate::model_locks::{model_lockouts, plan_excluded_accounts, with_model_lockouts};
 use crate::types::{PlannerInput, RunwaySummary};
 
@@ -826,8 +827,10 @@ fn evaluate_antigravity_state(
 /// Truthful per-account and per-provider capacity at `input.now`.
 ///
 /// `active_locks` maps account ids to the end of an account-wide lock (only
-/// locks still active at `now` count); `route_ranks` maps account ids to
-/// their position in the router's current order.
+/// locks still active at `now` count; one the router lifts sooner by itself
+/// ends when it is expected to, as in the simulation:
+/// [`crate::lock_heals::expected_lock_ends`]); `route_ranks` maps account ids
+/// to their position in the router's current order.
 pub fn compute_capacity(
     input: &PlannerInput,
     calibration: &Calibration,
@@ -890,7 +893,7 @@ pub fn compute_capacity_with_demand(
     // none of it: locked until the first of those locks ends, or for good
     // when its plan excludes them all.
     let lockouts = model_lockouts(input);
-    let locks = with_model_lockouts(active_locks, &lockouts);
+    let locks = with_model_lockouts(&expected_lock_ends(input, active_locks), &lockouts);
     let excluded = plan_excluded_accounts(&lockouts);
     let accounts: Vec<AccountCapacity> = input
         .accounts

@@ -1800,7 +1800,8 @@ fn detailed_forecast_of(
         providers: api_providers.to_vec(),
     };
 
-    // The real-time snapshot sees every lock, hard and transient.
+    // The real-time snapshot sees every lock, hard and transient, by its own
+    // end: capacity puts in the end a hard one is expected to have.
     let mut snapshot_locks = input.active_locks.clone();
     for (id, until) in &opts.active_locks {
         let e = snapshot_locks.entry(id.clone()).or_insert(*until);
