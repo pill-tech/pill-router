@@ -22,7 +22,7 @@ function seat(id = "ws-1", over: Partial<AccountCapacity> = {}): AccountCapacity
     provider: "antigravity",
     plan_tier: "ws-gemini-teams-premium-tier",
     enabled: true,
-    tier_weight: 10,
+    tier_weight: 2.5,
     calibrated: false,
     calibration_source: "nominal",
     quota_known: false,

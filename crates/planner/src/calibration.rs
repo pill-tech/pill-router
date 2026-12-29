@@ -6,7 +6,8 @@
 //! take the median of per-account medians over accounts with at least two
 //! samples. Uncalibrated tiers borrow the median `$ / nominal weight` ratio of
 //! calibrated account-wide tiers; with nothing calibrated we fall back to
-//! absolute defaults.
+//! absolute defaults. An Antigravity 5h window is always worth a fixed share
+//! of its tier's week ([`ANTIGRAVITY_5H_SHARE_OF_WEEK`]).
 //!
 //! Per-family windows (Antigravity) count per account and family, and never
 //! feed the borrowed ratio. A sample that values a full window at a tiny share
@@ -64,6 +65,10 @@ impl WindowKind {
 /// Absolute fallback when no tier is calibrated (USD per nominal weight unit).
 pub const DEFAULT_USD_PER_WEIGHT_7D: f64 = 120.0;
 pub const DEFAULT_USD_PER_WEIGHT_5H: f64 = 12.0;
+/// What a full Antigravity 5h window is worth, as a share of the tier's full
+/// week. Measured from the quota windows alone: emptying one 5h window takes
+/// a quarter of the week, on Team and Ultra plans alike.
+pub const ANTIGRAVITY_5H_SHARE_OF_WEEK: f64 = 0.25;
 /// Utilization below this is too noisy to calibrate from.
 pub const MIN_SAMPLE_UTILIZATION: f64 = 0.05;
 /// Samples needed per account (and family) before it contributes.
@@ -106,11 +111,14 @@ pub fn same_window(a: DateTime<Utc>, b: DateTime<Utc>) -> bool {
 
 /// Default (uncalibrated) USD value of one full window for a tier.
 pub fn nominal_window_usd(tier_key: &str, kind: WindowKind) -> f64 {
-    nominal_tier_weight(tier_of_key(tier_key))
-        * match kind {
-            WindowKind::FiveHour => DEFAULT_USD_PER_WEIGHT_5H,
-            WindowKind::SevenDay => DEFAULT_USD_PER_WEIGHT_7D,
+    let weight = nominal_tier_weight(tier_of_key(tier_key));
+    match kind {
+        WindowKind::SevenDay => weight * DEFAULT_USD_PER_WEIGHT_7D,
+        WindowKind::FiveHour if is_antigravity_key(tier_key) => {
+            weight * DEFAULT_USD_PER_WEIGHT_7D * ANTIGRAVITY_5H_SHARE_OF_WEEK
         }
+        WindowKind::FiveHour => weight * DEFAULT_USD_PER_WEIGHT_5H,
+    }
 }
 
 /// A quota window as read from one snapshot.
@@ -234,10 +242,10 @@ pub fn nominal_tier_weight(tier: &str) -> f64 {
         "max_20x" | "max20x" => 20.0,
         // Google AI Ultra, as Antigravity reports it (`g1-ultra-tier`).
         "ultra" | "g1_ultra_tier" | "g1_ultra" | "ai_ultra" => 10.0,
-        // Google Workspace Gemini Team Premium: AI Ultra-level quota, so the
-        // Ultra nominal weight. Team Standard (above) keeps the Pro-level
-        // baseline (1.0) until measured calibration says otherwise.
-        "ws_gemini_teams_premium_tier" | "ws_gemini_teams_premium" => 10.0,
+        // Google Workspace Gemini Team Premium: measured at about a quarter
+        // of an Ultra account, in the 5h and the weekly window alike. Team
+        // Standard (above) was never measured and keeps the Pro-level 1.0.
+        "ws_gemini_teams_premium_tier" | "ws_gemini_teams_premium" => 2.5,
         other => {
             // `<n>x` style tiers, e.g. "10x".
             other
@@ -513,6 +521,12 @@ fn tier_of_key(key: &str) -> &str {
     key.split_once(':').map(|(_, t)| t).unwrap_or(key)
 }
 
+/// Whether `key` ([`tier_key`]) names an Antigravity tier.
+fn is_antigravity_key(key: &str) -> bool {
+    key.split_once(':')
+        .is_some_and(|(p, _)| p == SubscriptionProvider::Antigravity.as_str())
+}
+
 impl Calibration {
     pub fn from_samples(samples: &[CalibrationSample]) -> Self {
         // (tier, kind) -> (account, family) -> estimates
@@ -534,7 +548,8 @@ impl Calibration {
         }
         let mut measured = BTreeMap::new();
         // Account-wide measurements only: per-family windows are a different
-        // unit and must not set the ratio other providers borrow.
+        // unit and must not set the ratio other providers borrow. Nor does
+        // any Antigravity reading, however it is scoped.
         let mut account_wide: BTreeMap<(String, WindowKind), f64> = BTreeMap::new();
         for (key, groups) in grouped {
             let mut medians = Vec::new();
@@ -548,7 +563,7 @@ impl Calibration {
                     continue;
                 };
                 accounts.insert(account);
-                if scope.is_none() {
+                if scope.is_none() && !is_antigravity_key(&key.0) {
                     unscoped.push(m);
                 }
                 medians.push(m);
@@ -574,8 +589,18 @@ impl Calibration {
         Self { measured, ratio }
     }
 
-    /// USD value of one full window for this tier.
+    /// USD value of one full window for this tier. An Antigravity 5h window
+    /// is [`ANTIGRAVITY_5H_SHARE_OF_WEEK`] of the tier's week, wherever that
+    /// week's value came from, and reports the week's source.
     pub fn capacity(&self, tier_key: &str, kind: WindowKind) -> TierCalibration {
+        if kind == WindowKind::FiveHour && is_antigravity_key(tier_key) {
+            let week = self.capacity(tier_key, WindowKind::SevenDay);
+            return TierCalibration {
+                kind,
+                usd_per_window: week.usd_per_window * ANTIGRAVITY_5H_SHARE_OF_WEEK,
+                ..week
+            };
+        }
         if let Some((v, n)) = self.measured.get(&(tier_key.to_string(), kind)) {
             return TierCalibration {
                 tier_key: tier_key.to_string(),
@@ -585,23 +610,18 @@ impl Calibration {
                 accounts: *n,
             };
         }
-        let weight = nominal_tier_weight(tier_of_key(tier_key));
         match self.ratio.get(&kind) {
             Some(r) => TierCalibration {
                 tier_key: tier_key.to_string(),
                 kind,
-                usd_per_window: r * weight,
+                usd_per_window: r * nominal_tier_weight(tier_of_key(tier_key)),
                 source: CalibrationSource::Borrowed,
                 accounts: 0,
             },
             None => TierCalibration {
                 tier_key: tier_key.to_string(),
                 kind,
-                usd_per_window: weight
-                    * match kind {
-                        WindowKind::FiveHour => DEFAULT_USD_PER_WEIGHT_5H,
-                        WindowKind::SevenDay => DEFAULT_USD_PER_WEIGHT_7D,
-                    },
+                usd_per_window: nominal_window_usd(tier_key, kind),
                 source: CalibrationSource::Nominal,
                 accounts: 0,
             },
@@ -935,7 +955,7 @@ mod tests {
         assert_eq!(n.source, CalibrationSource::Nominal);
         assert!((n.usd_per_window - 10.0 * DEFAULT_USD_PER_WEIGHT_7D).abs() < 1e-9);
         let n5 = none.capacity(ultra, WindowKind::FiveHour);
-        assert!((n5.usd_per_window - 10.0 * DEFAULT_USD_PER_WEIGHT_5H).abs() < 1e-9);
+        assert_eq!(n5.usd_per_window, 0.25 * n.usd_per_window);
 
         // An account-wide measurement elsewhere: Ultra borrows 10x the ratio.
         let samples = vec![
@@ -950,17 +970,17 @@ mod tests {
         let p = cal.capacity(pro, WindowKind::SevenDay);
         assert!((u.usd_per_window / p.usd_per_window - 10.0).abs() < 1e-9);
 
-        // The sample floor scales too: 5% of $1,200 a week, of $120 per 5h.
+        // The sample floor scales too: 5% of $1,200 a week, of $300 per 5h.
         let floor7 =
             MIN_CALIBRATION_NOMINAL_SHARE * nominal_window_usd(ultra, WindowKind::SevenDay);
         let floor5 =
             MIN_CALIBRATION_NOMINAL_SHARE * nominal_window_usd(ultra, WindowKind::FiveHour);
-        assert!((floor7 - 60.0).abs() < 1e-9 && (floor5 - 6.0).abs() < 1e-9);
+        assert!((floor7 - 60.0).abs() < 1e-9 && (floor5 - 15.0).abs() < 1e-9);
         let read = |kind, spent| s("g", ultra, kind, spent, 0.1).full_window_usd();
         assert_eq!(read(WindowKind::SevenDay, 5.9), None);
         assert!((read(WindowKind::SevenDay, 6.1).unwrap() - 61.0).abs() < 1e-9);
-        assert_eq!(read(WindowKind::FiveHour, 0.59), None);
-        assert!((read(WindowKind::FiveHour, 0.61).unwrap() - 6.1).abs() < 1e-9);
+        assert_eq!(read(WindowKind::FiveHour, 1.49), None);
+        assert!((read(WindowKind::FiveHour, 1.51).unwrap() - 15.1).abs() < 1e-9);
         // A value a base-weight tier keeps is below the Ultra floor.
         assert!(
             s("g", pro, WindowKind::SevenDay, 0.7, 0.1)
@@ -986,13 +1006,13 @@ mod tests {
     }
 
     #[test]
-    fn workspace_gemini_team_tiers_weigh_like_ultra_and_pro() {
+    fn workspace_team_premium_weighs_a_quarter_of_ultra_and_standard_like_pro() {
         let premium = "antigravity:ws-gemini-teams-premium-tier";
         let standard = "antigravity:ws-gemini-teams-standard-tier";
         let free = "antigravity:free-tier";
-        // Nominal: Team Premium is 10x a base tier, Team Standard 1x, free 0.2x.
+        // Nominal: Team Premium is 2.5x a base tier, Team Standard 1x, free 0.2x.
         let none = Calibration::default();
-        for (tier, w) in [(premium, 10.0), (standard, 1.0), (free, 0.2)] {
+        for (tier, w) in [(premium, 2.5), (standard, 1.0), (free, 0.2)] {
             let n = none.capacity(tier, WindowKind::SevenDay);
             assert_eq!(n.source, CalibrationSource::Nominal, "{tier}");
             assert!(
@@ -1006,12 +1026,16 @@ mod tests {
                 "{tier}"
             );
             assert!(
-                (nominal_window_usd(tier, WindowKind::FiveHour) - w * DEFAULT_USD_PER_WEIGHT_5H)
+                (nominal_window_usd(tier, WindowKind::FiveHour)
+                    - 0.25 * w * DEFAULT_USD_PER_WEIGHT_7D)
                     .abs()
                     < 1e-9,
                 "{tier}"
             );
         }
+        let ultra = none.capacity("antigravity:g1-ultra-tier", WindowKind::SevenDay);
+        let seat = none.capacity(premium, WindowKind::SevenDay);
+        assert_eq!(ultra.usd_per_window, 4.0 * seat.usd_per_window);
 
         // Borrowed: 500 / weight 5 = 100 per weight unit.
         let samples = vec![
@@ -1021,22 +1045,129 @@ mod tests {
         let cal = Calibration::from_samples(&samples);
         let p = cal.capacity(premium, WindowKind::SevenDay);
         assert_eq!(p.source, CalibrationSource::Borrowed);
-        assert!((p.usd_per_window - 1000.0).abs() < 1e-9);
+        assert!((p.usd_per_window - 250.0).abs() < 1e-9);
         let st = cal.capacity(standard, WindowKind::SevenDay);
         assert_eq!(st.source, CalibrationSource::Borrowed);
         assert!((st.usd_per_window - 100.0).abs() < 1e-9);
-        assert!((p.usd_per_window / st.usd_per_window - 10.0).abs() < 1e-9);
+        assert!((p.usd_per_window / st.usd_per_window - 2.5).abs() < 1e-9);
 
         // The sample floor scales with the weight: 5% of the nominal window.
         let floor =
             |tier| MIN_CALIBRATION_NOMINAL_SHARE * nominal_window_usd(tier, WindowKind::SevenDay);
-        assert!((floor(premium) - 60.0).abs() < 1e-9);
+        assert!((floor(premium) - 15.0).abs() < 1e-9);
         assert!((floor(standard) - 6.0).abs() < 1e-9);
         let read = |tier, spent| s("g", tier, WindowKind::SevenDay, spent, 0.1).full_window_usd();
-        assert_eq!(read(premium, 5.9), None);
-        assert!((read(premium, 6.1).unwrap() - 61.0).abs() < 1e-9);
+        assert_eq!(read(premium, 1.49), None);
+        assert!((read(premium, 1.51).unwrap() - 15.1).abs() < 1e-9);
         assert_eq!(read(standard, 0.59), None);
         assert!((read(standard, 0.61).unwrap() - 6.1).abs() < 1e-9);
+    }
+
+    /// The 5h window of an Antigravity tier is exactly a quarter of its week
+    /// and names the week's source, nominal, borrowed or measured, even with
+    /// 5h readings of its own or a 5h ratio to borrow. Other tiers keep
+    /// theirs.
+    #[test]
+    fn an_antigravity_five_hour_window_is_a_quarter_of_its_week() {
+        let (five, week) = (WindowKind::FiveHour, WindowKind::SevenDay);
+        let tiers = [
+            "antigravity:g1-ultra-tier",
+            "antigravity:ws-gemini-teams-premium-tier",
+            "antigravity:ws-gemini-teams-standard-tier",
+            "antigravity:default",
+        ];
+        let check = |cal: &Calibration, tier: &str, source| {
+            let (f, w) = (cal.capacity(tier, five), cal.capacity(tier, week));
+            assert_eq!((f.kind, w.kind), (five, week));
+            assert_eq!(f.usd_per_window, w.usd_per_window / 4.0, "{tier}");
+            assert_eq!((f.source, w.source), (source, source), "{tier}");
+            assert_eq!(f.accounts, w.accounts, "{tier}");
+            assert_eq!(
+                nominal_window_usd(tier, five),
+                nominal_window_usd(tier, week) / 4.0,
+                "{tier}"
+            );
+        };
+        let twice = |s: CalibrationSample| [s.clone(), s];
+        let max = "claude_code:max_5x";
+        let lent = [
+            twice(s("a", max, five, 40.0, 0.5)),
+            twice(s("a", max, week, 250.0, 0.5)),
+        ]
+        .concat();
+        for tier in tiers {
+            check(&Calibration::default(), tier, CalibrationSource::Nominal);
+            let cal = Calibration::from_samples(&lent);
+            check(&cal, tier, CalibrationSource::Borrowed);
+            // Only a 5h ratio to borrow: the week is nominal, so is the 5h.
+            let cal = Calibration::from_samples(&lent[..2]);
+            check(&cal, tier, CalibrationSource::Nominal);
+            let own = |kind, spent| CalibrationSample {
+                scope: Some("gemini".into()),
+                ..s("g", tier, kind, spent, 0.5)
+            };
+            let mut measured = lent.clone();
+            measured.extend(twice(own(five, 300.0)));
+            measured.extend(twice(own(week, 700.0)));
+            let cal = Calibration::from_samples(&measured);
+            check(&cal, tier, CalibrationSource::Measured);
+            assert!((cal.capacity(tier, week).usd_per_window - 1400.0).abs() < 1e-9);
+        }
+        // A tier of another provider keeps its 5h default and ratio.
+        for tier in ["claude_code:pro", "codex:pro", "muse:standard"] {
+            let n = Calibration::default().capacity(tier, five);
+            assert_eq!(n.usd_per_window, DEFAULT_USD_PER_WEIGHT_5H);
+            assert_eq!(nominal_window_usd(tier, five), DEFAULT_USD_PER_WEIGHT_5H);
+            let b = Calibration::from_samples(&lent).capacity(tier, five);
+            assert_eq!(b.source, CalibrationSource::Borrowed);
+            assert!((b.usd_per_window - 16.0).abs() < 1e-9);
+        }
+    }
+
+    /// Whatever Antigravity readings a history holds, with a family or
+    /// account-wide, the sizes of the other tiers are the same without them:
+    /// measured, borrowed and nominal.
+    #[test]
+    fn antigravity_readings_never_move_another_tiers_size() {
+        let antigravity: Vec<CalibrationSample> = [
+            "antigravity:g1-ultra-tier",
+            "antigravity:ws-gemini-teams-premium-tier",
+        ]
+        .into_iter()
+        .flat_map(|t| [(t, None), (t, Some("gemini".to_string()))])
+        .flat_map(|(t, scope)| {
+            [WindowKind::FiveHour, WindowKind::SevenDay]
+                .into_iter()
+                .flat_map(move |kind| {
+                    let one = CalibrationSample {
+                        scope: scope.clone(),
+                        ..s("g", t, kind, 900.0, 0.5)
+                    };
+                    [one.clone(), one]
+                })
+        })
+        .collect();
+        let max = "claude_code:max_20x";
+        let week = s("a", max, WindowKind::SevenDay, 1000.0, 0.5);
+        let five = s("a", max, WindowKind::FiveHour, 90.0, 0.5);
+        let histories = [
+            vec![],
+            vec![week.clone(), week.clone()],
+            vec![week.clone(), week, five.clone(), five],
+        ];
+        for own in histories {
+            let mut with = own.clone();
+            with.extend(antigravity.clone());
+            let (own, with) = (
+                Calibration::from_samples(&own),
+                Calibration::from_samples(&with),
+            );
+            for tier in [max, "claude_code:pro", "codex:pro", "codex:plus"] {
+                for kind in [WindowKind::FiveHour, WindowKind::SevenDay] {
+                    assert_eq!(with.capacity(tier, kind), own.capacity(tier, kind));
+                }
+            }
+        }
     }
 
     #[test]
@@ -1082,8 +1213,8 @@ mod tests {
         assert_eq!(nominal_tier_weight("AI-Ultra"), 10.0);
         assert_eq!(nominal_tier_weight("g1-pro-tier"), 1.0);
         assert_eq!(nominal_tier_weight("g1-pro"), 1.0);
-        assert_eq!(nominal_tier_weight("ws-gemini-teams-premium-tier"), 10.0);
-        assert_eq!(nominal_tier_weight("WS_GEMINI_TEAMS_PREMIUM"), 10.0);
+        assert_eq!(nominal_tier_weight("ws-gemini-teams-premium-tier"), 2.5);
+        assert_eq!(nominal_tier_weight("WS_GEMINI_TEAMS_PREMIUM"), 2.5);
         assert_eq!(nominal_tier_weight("ws-gemini-teams-standard-tier"), 1.0);
         assert_eq!(nominal_tier_weight("ws_gemini_teams_standard"), 1.0);
         assert_eq!(nominal_tier_weight("free-tier"), 0.2);

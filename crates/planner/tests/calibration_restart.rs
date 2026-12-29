@@ -513,35 +513,38 @@ async fn a_failed_save_blocks_neither_the_pass_nor_the_reset_and_is_retried() {
 const AG: SubscriptionProvider = SubscriptionProvider::Antigravity;
 const AG_TIER: &str = "antigravity:pro";
 
-/// A reading of `id`'s 5h window, open since three hours before [`now`].
-fn five_hour(id: &str, tier: &str, minutes: i64, used: f64, spent: f64) -> CalibrationSample {
-    let opened = now() - Duration::hours(3);
+/// Hours before [`now`] the weekly windows of [`weekly`] opened.
+const WEEK_AGE: i64 = 103;
+
+/// A reading of `id`'s weekly window, `hours` after it opened.
+fn weekly(id: &str, tier: &str, hours: i64, used: f64, spent: f64) -> CalibrationSample {
+    let opened = now() - Duration::hours(WEEK_AGE);
     CalibrationSample {
         account_id: id.into(),
         tier_key: tier.into(),
-        kind: WindowKind::FiveHour,
+        kind: WindowKind::SevenDay,
         scope: (tier == AG_TIER).then(|| "gemini".into()),
         spent_usd: spent,
         utilization_frac: used,
-        observed_at: opened + Duration::minutes(minutes),
+        observed_at: opened + Duration::hours(hours),
         window_opened: Some(opened),
     }
 }
 
-/// `busy` (Claude Code) and `ag` (Antigravity), whose Gemini 5h window, the
-/// one of [`five_hour`], is `used` percent full. As in the router, the
+/// `busy` (Claude Code) and `ag` (Antigravity), whose Gemini week, the one of
+/// [`weekly`], is `used` percent full. As in the router, the
 /// recorded value of `ag` is left out.
 fn with_antigravity(used: f64) -> PlannerInput {
-    let mut i = input_at(now(), 103, 80.0, 2500.0);
+    let mut i = input_at(now(), WEEK_AGE, 80.0, 2500.0);
     i.accounts.push(AccountConfig {
         provider: AG,
         ..account("ag")
     });
     let mut q = AccountQuota::new("ag", AG, now());
     q.upsert_bucket(QuotaBucket::new(
-        BucketKey::scoped(BucketKind::FamilyFiveHour, "gemini"),
+        BucketKey::scoped(BucketKind::FamilySevenDay, "gemini"),
         used,
-        Some(now() + Duration::hours(2)),
+        Some(now() + Duration::hours(168 - WEEK_AGE)),
     ));
     i.quotas.push(q);
     i.usage.push(UsageRollup {
@@ -556,8 +559,8 @@ fn with_antigravity(used: f64) -> PlannerInput {
     i
 }
 
-/// An earlier version saved readings that make the Antigravity 5h window $1,
-/// far below its $12 default. No new reading could replace them, so they are
+/// An earlier version saved readings that make the Antigravity week $10, far
+/// below its $120 default. No new reading could replace them, so they are
 /// not loaded, and a drop since the last one is no reading either.
 #[tokio::test]
 async fn antigravity_readings_of_an_earlier_version_are_left_out() {
@@ -567,20 +570,20 @@ async fn antigravity_readings_of_an_earlier_version_are_left_out() {
         let all = ids(&["busy", "ag"]);
         let earlier = SharedCalibration::new(32);
         earlier.record([
-            five_hour("ag", AG_TIER, 60, 0.3, 0.3),
-            five_hour("ag", AG_TIER, 120, 0.8, 0.8),
+            weekly("ag", AG_TIER, 40, 0.3, 3.0),
+            weekly("ag", AG_TIER, 80, 0.8, 8.0),
         ]);
         let busy = [
-            five_hour("busy", TIER, 60, 0.1, 8.0),
-            five_hour("busy", TIER, 120, 0.2, 16.0),
+            weekly("busy", TIER, 25, 0.1, 250.0),
+            weekly("busy", TIER, 50, 0.2, 500.0),
         ];
         if other_measured {
             earlier.record(busy.clone());
         }
         let was = Calibration::from_samples(&earlier.samples());
-        let was = was.capacity(AG_TIER, WindowKind::FiveHour);
+        let was = was.capacity(AG_TIER, WindowKind::SevenDay);
         assert_eq!(was.source, CalibrationSource::Measured);
-        assert!((was.usd_per_window - 1.0).abs() < 1e-6, "{was:?}");
+        assert!((was.usd_per_window - 10.0).abs() < 1e-6, "{was:?}");
         earlier.save(&db, &all).unwrap();
         let stored = db.account_meta("ag", META_CALIBRATION_SAMPLES).unwrap();
         assert!(stored.is_some());
@@ -589,23 +592,28 @@ async fn antigravity_readings_of_an_earlier_version_are_left_out() {
         let loaded = cal.restore(&db, &all, now()).unwrap();
         let (source, usd) = if other_measured {
             assert_eq!(cal.samples(), busy);
-            (CalibrationSource::Borrowed, 80.0)
+            (CalibrationSource::Borrowed, 2500.0)
         } else {
             assert_eq!(loaded, 0);
-            (CalibrationSource::Nominal, 12.0)
+            (CalibrationSource::Nominal, 120.0)
         };
 
         // At 80% as saved, then down to 10% in the same window.
         let process = Process::with(&db, cal);
         for used in [80.0, 10.0] {
             let plan = process.pass(with_antigravity(used)).await.plan;
-            let five = size_of(&plan, AG_TIER, WindowKind::FiveHour);
-            assert_eq!(five.source, source, "{five:?}");
-            assert!((five.usd_per_window - usd).abs() < 1e-6, "{five:?}");
+            for (kind, usd) in [
+                (WindowKind::SevenDay, usd),
+                (WindowKind::FiveHour, usd / 4.0),
+            ] {
+                let size = size_of(&plan, AG_TIER, kind);
+                assert_eq!(size.source, source, "{size:?}");
+                assert!((size.usd_per_window - usd).abs() < 1e-6, "{size:?}");
+            }
             if other_measured {
-                let five = size(&plan, WindowKind::FiveHour);
-                assert_eq!(five.source, CalibrationSource::Measured);
-                assert!((five.usd_per_window - 80.0).abs() < 1e-6, "{five:?}");
+                let week = size(&plan, WindowKind::SevenDay);
+                assert_eq!(week.source, CalibrationSource::Measured);
+                assert!((week.usd_per_window - 2500.0).abs() < 1e-6, "{week:?}");
             }
             let samples = process.samples();
             assert!(samples.iter().all(|s| s.account_id != "ag"), "{samples:?}");

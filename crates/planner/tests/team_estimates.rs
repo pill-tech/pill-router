@@ -173,8 +173,8 @@ fn estimated_seats_show_figures_without_counting_as_known() {
     assert_eq!(lane.estimated_accounts, 2);
     assert!(lane.quota_estimated);
     assert!(lane.quota_known, "the Ultra account is measured");
-    // Ultra 0% plus two seats at 60%, all weighing the same.
-    assert_eq!(lane.usable_now_pct, 40.0);
+    // Ultra 0% (weight 10) plus two seats at 60% (2.5 each).
+    assert_eq!(lane.usable_now_pct, 20.0);
     assert_eq!(on.estimates.as_ref().map(Vec::len), Some(0));
 
     // An all-estimated lane: figures, quota_known false.
@@ -303,6 +303,38 @@ fn simulator_serves_the_gemini_lane_from_estimates() {
         .and_then(|l| l.five.as_ref())
         .unwrap();
     assert_eq!(five.period_hours, 5);
+}
+
+/// A priced seat's caps are its share of the budgets, whatever its plan's
+/// default size; an unpriced one has that size: a week a quarter of an
+/// Ultra's, and a 5h window a quarter of the week.
+#[test]
+fn a_priced_seat_keeps_its_own_caps_and_an_unpriced_one_takes_the_plans_size() {
+    let caps = |priced: Option<(f64, f64)>| {
+        let mut i = fleet();
+        i.apply_team_estimates(estimates(priced, 5));
+        let (world, _) = build_world(&i);
+        let of = |id: &str| {
+            let a = world.accounts.iter().find(|a| a.id == id).unwrap();
+            let lane = a
+                .lanes
+                .iter()
+                .find(|l| l.scope.as_deref() == Some("gemini"))
+                .unwrap();
+            let window = |w: &Option<simulator::Window>| w.as_ref().unwrap().cap_usd;
+            assert_eq!(window(&lane.five), a.cap_5h_usd);
+            assert_eq!(window(&lane.week), a.cap_7d_usd);
+            (a.cap_5h_usd, a.cap_7d_usd)
+        };
+        assert_eq!(of("ws-1"), of("ws-2"));
+        (of("ws-1"), of("ultra"))
+    };
+    let (seat, ultra) = caps(Some((2.0, 10.0)));
+    assert_eq!(seat, (2.0, 10.0));
+    assert_eq!(ultra, (300.0, 1200.0));
+    let (seat, ultra) = caps(None);
+    assert_eq!(seat, (75.0, 300.0));
+    assert_eq!(ultra, (300.0, 1200.0));
 }
 
 #[test]
