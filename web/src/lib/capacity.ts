@@ -576,8 +576,8 @@ export function tierWeight(tier: string): number {
     g1_ultra_tier: 10,
     g1_ultra: 10,
     ai_ultra: 10,
-    ws_gemini_teams_premium_tier: 10,
-    ws_gemini_teams_premium: 10,
+    ws_gemini_teams_premium_tier: 2.5,
+    ws_gemini_teams_premium: 2.5,
   }
   if (Object.hasOwn(known, t)) return known[t]!
   const n = Number(t.replace(/x$/, "").split("_").pop())

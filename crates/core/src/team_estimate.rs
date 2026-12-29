@@ -1,5 +1,5 @@
 //! Estimated Workspace Team quota: display-only quota windows for Google
-//! Workspace Team (`ws-*`) seats, which report no Gemini quota at all.
+//! Workspace Team (`ws-*`) seats, which may report no Gemini quota at all.
 //!
 //! Every seat of one Workspace domain draws on one pool. A pool's budgets
 //! come from `[estimates.workspace_team]` (tokens per short window and per
