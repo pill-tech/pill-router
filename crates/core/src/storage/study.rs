@@ -90,6 +90,25 @@ const LEDGER_COLS: &str = "id, ts, kind, source, account_id, lease_id, model, se
      cache_write_tokens, reasoning_tokens, requests, interval_start, interval_end, \
      attributed_at, api_key_id, report_id, lease_known";
 
+/// The rows of [`Database::quota_history`]: `?1` / `?2` from / to and, for one
+/// account, `?3` the account. Its own statement, as SQLite would otherwise
+/// scan the whole time range of every account; the index is named, so that it
+/// never prefers to walk the table in id order.
+fn quota_history_sql(one_account: bool) -> String {
+    let (index, account) = if one_account {
+        (
+            "INDEXED BY idx_quota_history_account_ts",
+            "account_id = ?3 AND",
+        )
+    } else {
+        ("", "")
+    };
+    format!(
+        "SELECT {QUOTA_COLS} FROM quota_history {index}
+         WHERE {account} ts >= ?1 AND ts < ?2 ORDER BY id"
+    )
+}
+
 /// One account's rows of [`Database::team_estimate_ledger`]: `?1` the
 /// account, `?2` / `?3` / `?4` locks from / use from / to, `?5` the router's
 /// source.
@@ -456,11 +475,12 @@ impl Database {
         to: DateTime<Utc>,
     ) -> CoreResult<Vec<QuotaHistoryRow>> {
         self.with(|c| {
-            let mut st = c.prepare(&format!(
-                "SELECT {QUOTA_COLS} FROM quota_history
-                 WHERE ts >= ?1 AND ts < ?2 AND (?3 IS NULL OR account_id = ?3) ORDER BY id"
-            ))?;
-            let rows = st.query_map(params![ts_text(from), ts_text(to), account_id], quota_row)?;
+            let mut st = c.prepare_cached(&quota_history_sql(account_id.is_some()))?;
+            let (from, to) = (ts_text(from), ts_text(to));
+            let rows = match account_id {
+                Some(id) => st.query_map(params![from, to, id], quota_row)?,
+                None => st.query_map(params![from, to], quota_row)?,
+            };
             rows.collect()
         })
     }
@@ -1357,6 +1377,41 @@ mod tests {
                 (Some("TOKENS".into()), Some(52.0))
             ]
         );
+    }
+
+    #[test]
+    fn one_accounts_quota_history_is_read_by_its_own_index() {
+        let db = Database::open_in_memory().unwrap();
+        let t0 = t("2026-12-16T10:00:00Z");
+        // Written out of time order too: rows come in id order.
+        for (i, mins) in [0, 30, 10, 50, 20, 40].into_iter().enumerate() {
+            for (n, id) in ["a", "b", "c"].into_iter().enumerate() {
+                let used = (10 * n + i) as f64 + 1.0;
+                let at = t0 + Duration::minutes(mins);
+                db.record_quota_samples(id, "antigravity", None, &[gemini(used)], at)
+                    .unwrap();
+            }
+        }
+        let (from, to) = (t0 + Duration::minutes(10), t0 + Duration::minutes(50));
+        let all = db.quota_history(None, from, to).unwrap();
+        assert_eq!(all.len(), 12);
+        assert!(all.windows(2).all(|w| w[0].id < w[1].id));
+        for id in ["a", "b", "c", "none"] {
+            let theirs: Vec<_> = all.iter().filter(|r| r.account_id == id).cloned().collect();
+            assert_eq!(db.quota_history(Some(id), from, to).unwrap(), theirs);
+        }
+        let plan: Vec<String> = db
+            .with(|c| {
+                let sql = format!("EXPLAIN QUERY PLAN {}", quota_history_sql(true));
+                let mut st = c.prepare(&sql)?;
+                let rows = st.query_map(params![ts_text(from), ts_text(to), "a"], |r| {
+                    r.get::<_, String>(3)
+                })?;
+                rows.collect()
+            })
+            .unwrap();
+        let by_account = "idx_quota_history_account_ts (account_id=? AND ts>? AND ts<?)";
+        assert!(plan.iter().any(|d| d.contains(by_account)), "{plan:?}");
     }
 
     #[test]
