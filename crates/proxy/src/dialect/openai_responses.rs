@@ -1200,7 +1200,7 @@ impl ResponsesWriter {
         }
     }
 
-    /// Keepalive comments at most every `every` (tests shorten it).
+    /// Keepalives at most every `every` (tests shorten it).
     #[cfg(test)]
     pub(crate) fn with_keepalive_every(mut self, every: std::time::Duration) -> Self {
         self.keepalive = super::Keepalive::every(every);
@@ -1228,6 +1228,19 @@ impl ResponsesWriter {
                 "model": self.model, "status": "in_progress", "output": []});
             out.push(self.ev("response.created", json!({"response": r.clone()})));
             out.push(self.ev("response.in_progress", json!({"response": r})));
+        }
+    }
+
+    /// The upstream is at work with nothing to write. Some clients time out
+    /// on events and never see a comment, so a started stream gets an event
+    /// of a type they do not know and skip. Never a second
+    /// `response.in_progress`: its empty `output` resets the state some
+    /// clients build from the stream.
+    fn on_progress(&mut self, out: &mut Vec<Bytes>) {
+        if !self.started {
+            self.keepalive.on_progress(out);
+        } else if self.keepalive.due() {
+            out.push(self.ev("keepalive", json!({})));
         }
     }
 
@@ -1419,6 +1432,8 @@ impl Writer for ResponsesWriter {
                         "response.reasoning_summary_text.delta",
                         json!({"item_id": item_id, "output_index": idx, "summary_index": 0, "delta": text}),
                     ));
+                } else if out.is_empty() {
+                    self.on_progress(&mut out);
                 }
             }
             StreamEvent::SignatureDelta { signature } => {
@@ -1467,7 +1482,7 @@ impl Writer for ResponsesWriter {
             }
             StreamEvent::Usage { .. } | StreamEvent::Stop { .. } => self.acc.push(ev),
             // Upstream still working (a silent think): keep the stream alive.
-            StreamEvent::Progress | StreamEvent::Keepalive => self.keepalive.on_progress(&mut out),
+            StreamEvent::Progress | StreamEvent::Keepalive => self.on_progress(&mut out),
             StreamEvent::Error { kind, message } => {
                 let code = super::in_band_error_type(*kind, "upstream_error");
                 out.push(self.ev("error", json!({"code": code, "message": message})));

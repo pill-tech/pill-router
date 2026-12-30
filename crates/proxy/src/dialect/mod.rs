@@ -300,16 +300,18 @@ pub fn assembled_for_producer(
     a
 }
 
-/// How often a translated stream gets an SSE comment while the upstream only
+/// How often a translated stream gets a sign of life while the upstream only
 /// sends keepalives (a long silent think), so a client's read timeout does
 /// not fire.
 pub(crate) const KEEPALIVE_EVERY: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// The SSE comment a translated stream sends to stay alive: no event, so
-/// clients ignore it (never an empty data frame).
+/// clients ignore it (never an empty data frame). A Responses stream sends an
+/// event instead once it has started
+/// ([`openai_responses::ResponsesWriter`]).
 pub(crate) const KEEPALIVE_COMMENT: &[u8] = b": keepalive\n\n";
 
-/// When a translated writer last wrote, for its keepalive comments.
+/// When a translated writer last wrote, for its keepalives.
 #[derive(Debug, Clone)]
 pub(crate) struct Keepalive {
     last: std::time::Instant,
@@ -337,10 +339,14 @@ impl Keepalive {
         }
     }
 
-    /// On upstream progress with nothing to write: a comment when the
-    /// stream has been quiet for the interval.
+    /// Whether the stream has been quiet for the interval.
+    pub(crate) fn due(&self) -> bool {
+        self.last.elapsed() >= self.every
+    }
+
+    /// On upstream progress with nothing to write: a comment when one is due.
     pub(crate) fn on_progress(&mut self, out: &mut Vec<Bytes>) {
-        if self.last.elapsed() >= self.every {
+        if self.due() {
             out.push(Bytes::from_static(KEEPALIVE_COMMENT));
         }
     }
@@ -2999,11 +3005,11 @@ mod tests {
         }
     }
 
-    /// A translated Chat / Responses stream gets an SSE comment (never a
-    /// data frame) when the upstream only sends keepalives for the keepalive
-    /// interval; with output flowing, none.
+    /// When the upstream only sends keepalives for the keepalive interval, a
+    /// translated Chat stream gets an SSE comment (never a data frame) and a
+    /// Responses stream a `keepalive` event; with output flowing, none.
     #[test]
-    fn translated_streams_send_keepalive_comments_during_a_silent_think() {
+    fn translated_streams_send_keepalives_during_a_silent_think() {
         use std::time::Duration;
         let think = [
             StreamEvent::MessageStart {
@@ -3026,14 +3032,11 @@ mod tests {
             out.extend(w.finish());
             out
         };
-        let check = |bytes: &[Bytes], want_comments: bool| {
+        let check = |bytes: &[Bytes], comments: usize, events: usize| {
             let text: String = bytes.iter().map(|b| String::from_utf8_lossy(b)).collect();
-            let comments = text.matches(": keepalive\n\n").count();
-            if want_comments {
-                assert_eq!(comments, 3, "{text}");
-            } else {
-                assert_eq!(comments, 0, "{text}");
-            }
+            let count = |what: &str| text.split("\n\n").filter(|f| f.starts_with(what)).count();
+            assert_eq!(count(": keepalive"), comments, "{text}");
+            assert_eq!(count("event: keepalive\n"), events, "{text}");
             // Every data line is whole JSON (or `[DONE]`); no comment inside one.
             for line in text.lines().filter_map(|l| l.strip_prefix("data: ")) {
                 assert!(
@@ -3048,23 +3051,78 @@ mod tests {
             &run(Box::new(
                 openai_chat::ChatWriter::new("m").with_keepalive_every(zero),
             )),
-            true,
+            3,
+            0,
         );
         check(
             &run(Box::new(
                 openai_responses::ResponsesWriter::new("m").with_keepalive_every(zero),
             )),
-            true,
+            0,
+            3,
         );
         // The default interval: a quick think sends none.
-        check(&run(writer_for(ApiDialect::OpenaiChat, "m")), false);
-        check(&run(writer_for(ApiDialect::OpenaiResponses, "m")), false);
+        check(&run(writer_for(ApiDialect::OpenaiChat, "m")), 0, 0);
+        check(&run(writer_for(ApiDialect::OpenaiResponses, "m")), 0, 0);
+    }
+
+    /// The keepalives of a Responses stream: a comment before
+    /// `response.created`, then events that hold a type and the next
+    /// `sequence_number` and nothing else, for an empty thinking delta too.
+    #[test]
+    fn responses_keepalives_are_numbered_events_once_the_stream_has_started() {
+        let mut w = openai_responses::ResponsesWriter::new("m")
+            .with_keepalive_every(std::time::Duration::ZERO);
+        assert_eq!(w.write(&StreamEvent::Keepalive), [KEEPALIVE_COMMENT]);
+        let start = StreamEvent::MessageStart {
+            id: None,
+            model: None,
+        };
+        let empty = StreamEvent::ThinkingDelta { text: "".into() };
+        let mut out = w.write(&start);
+        // The first empty delta opens the item, which is an event already.
+        for ev in [&empty, &empty, &StreamEvent::Keepalive, &empty] {
+            out.extend(w.write(ev));
+        }
+        out.extend(w.write(&StreamEvent::TextDelta { text: "ok".into() }));
+        out.extend(w.finish());
+        let frames: Vec<Value> = out
+            .iter()
+            .map(|b| {
+                let text = std::str::from_utf8(b).unwrap();
+                let data = text.lines().find_map(|l| l.strip_prefix("data: "));
+                serde_json::from_str(data.unwrap()).unwrap()
+            })
+            .collect();
+        for (n, f) in frames.iter().enumerate() {
+            assert_eq!(f["sequence_number"], n, "{f}");
+        }
+        let types: Vec<&str> = frames.iter().map(|f| f["type"].as_str().unwrap()).collect();
+        assert_eq!(
+            types[..7],
+            [
+                "response.created",
+                "response.in_progress",
+                "response.output_item.added",
+                "keepalive",
+                "keepalive",
+                "keepalive",
+                "response.output_item.done",
+            ]
+        );
+        assert_eq!(
+            frames[3],
+            json!({"type": "keepalive", "sequence_number": 3})
+        );
+        assert!(!types[7..].contains(&"keepalive"), "{types:?}");
+        assert_eq!(frames[6]["item"]["summary"], json!([]));
     }
 
     /// A `Keepalive` is written exactly as `Progress` on every client wire:
     /// at each point of a stream, both give the same bytes from the same
-    /// writer (a keepalive comment on Chat / Responses when quiet, nothing on
-    /// Anthropic, and a signed thinking block left open).
+    /// writer, but for the number of a Responses event (a keepalive comment on
+    /// Chat and event on Responses when quiet, nothing on Anthropic, and a
+    /// signed thinking block left open).
     #[test]
     fn keepalives_are_written_exactly_as_progress() {
         use std::time::Duration;
@@ -3090,13 +3148,28 @@ mod tests {
                 reason: "end_turn".into(),
             },
         ];
+        let unnumbered = |out: &[Bytes]| -> Vec<String> {
+            out.iter()
+                .map(|b| {
+                    let text = String::from_utf8_lossy(b);
+                    match text.split_once("data: ") {
+                        Some((head, data)) => {
+                            let mut v: Value = serde_json::from_str(data).unwrap();
+                            v.as_object_mut().unwrap().remove("sequence_number");
+                            format!("{head}{v}")
+                        }
+                        None => text.into_owned(),
+                    }
+                })
+                .collect()
+        };
         let check = |name: &str, mut w: Box<dyn Writer>| {
             let mut all = Vec::new();
             for ev in &stream {
                 if matches!(ev, StreamEvent::Progress) {
                     let k = w.write(&StreamEvent::Keepalive);
                     let p = w.write(&StreamEvent::Progress);
-                    assert_eq!(k, p, "{name}");
+                    assert_eq!(unnumbered(&k), unnumbered(&p), "{name}");
                     all.extend(k);
                     all.extend(p);
                 } else {
