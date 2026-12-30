@@ -348,10 +348,12 @@ async fn open_data_plane_answers_with_no_store() {
         })
     );
     let gpt = model(b, "gpt-test");
+    // Chat providers only: its family gives it the Responses wire, but no
+    // target takes Muse's tools.
     assert_eq!(gpt["wires"], json!(["openai_responses", "openai_chat"]));
     assert_eq!(
         gpt["recommended_harnesses"],
-        json!(["codex", "opencode", "pi", "muse"])
+        json!(["codex", "opencode", "pi"])
     );
     let neon = model(b, "gemini-4-neon");
     assert_eq!(neon["aliases"], json!(["neon"]));
