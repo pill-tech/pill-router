@@ -351,7 +351,7 @@ async fn open_data_plane_answers_with_no_store() {
     assert_eq!(gpt["wires"], json!(["openai_responses", "openai_chat"]));
     assert_eq!(
         gpt["recommended_harnesses"],
-        json!(["codex", "opencode", "pi"])
+        json!(["codex", "opencode", "pi", "muse"])
     );
     let neon = model(b, "gemini-4-neon");
     assert_eq!(neon["aliases"], json!(["neon"]));
@@ -363,7 +363,7 @@ async fn open_data_plane_answers_with_no_store() {
     assert_eq!(hybrid["wires"], json!(["openai_chat", "antigravity_grant"]));
     assert_eq!(
         hybrid["recommended_harnesses"],
-        json!(["antigravity", "opencode", "pi", "muse"])
+        json!(["antigravity", "opencode", "pi"])
     );
     let img = model(b, "image-model");
     assert_eq!(img["image_generation"], true);
@@ -591,10 +591,7 @@ async fn exposed_bind_refusal_is_reported_without_recording_errors() {
         assert_eq!(opus["wires"], json!(["anthropic", "openai_chat"]));
         let hybrid = model(&b, "gemini-4-hybrid");
         assert_eq!(hybrid["wires"], json!(["openai_chat"]));
-        assert_eq!(
-            hybrid["recommended_harnesses"],
-            json!(["opencode", "pi", "muse"])
-        );
+        assert_eq!(hybrid["recommended_harnesses"], json!(["opencode", "pi"]));
         // API-only routes stay available.
         assert_eq!(model(&b, "gpt-test")["available"], true);
     }
