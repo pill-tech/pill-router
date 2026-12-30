@@ -2,6 +2,7 @@
 //! client stream writers and non-stream assemblers.
 
 pub mod anthropic;
+mod call_order;
 pub mod gemini;
 pub mod media_wire;
 pub mod openai_chat;
@@ -19,12 +20,18 @@ use crate::sse::SseFrame;
 /// Decodes upstream SSE frames into neutral events.
 pub trait Decoder: Send {
     fn frame(&mut self, frame: &SseFrame) -> Vec<StreamEvent>;
-    /// The stream ended: the events still held back.
+    /// The body ended: the events still held back, and the stop of a reply
+    /// that only its body's end finishes.
     fn finish(&mut self) -> Vec<StreamEvent> {
         Vec::new()
     }
     /// Payload bytes held back so far, for a caller that caps what it buffers.
     fn held_bytes(&self) -> usize {
+        0
+    }
+    /// The part of [`Decoder::held_bytes`] that is output text or tool call
+    /// arguments, for a caller that estimates tokens from it.
+    fn held_output_bytes(&self) -> usize {
         0
     }
     /// Hold nothing back from now on, for a caller that writes none of the

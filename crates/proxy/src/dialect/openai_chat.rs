@@ -4,6 +4,7 @@ use bytes::Bytes;
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, VecDeque};
 
+use super::call_order::CallOrder;
 use super::{
     Assembled, Decoder, OutPart, Writer, flatten_text, new_id, norm_stop, now_unix,
     thinking_effort, tool_choice_from_openai, tool_choice_to_openai,
@@ -740,212 +741,78 @@ fn refusal_event(m: &Value, out: &mut Vec<StreamEvent>) {
     }
 }
 
-/// Finds the end of one JSON value as its text arrives in pieces.
-///
-/// Only the end matters, not whether the value is valid: once the outer
-/// bracket or quote has closed, no further text can belong to it. A bare
-/// number never ends here (another digit may follow), nor does empty text.
-#[derive(Default)]
-struct ValueEnd {
-    depth: usize,
-    in_string: bool,
-    escaped: bool,
-    /// Letters outside any bracket or string: `true`, `false`, `null`.
-    word: String,
-    ended: bool,
-}
-
-impl ValueEnd {
-    /// The value has begun and more of it must come: a bracket or quote is
-    /// open, or a word is unfinished. Not so for a bare number.
-    fn is_open(&self) -> bool {
-        !self.ended
-            && (self.in_string
-                || self.depth > 0
-                || !self.word.is_empty()
-                    && ["true", "false", "null"]
-                        .iter()
-                        .any(|w| w.starts_with(&self.word)))
-    }
-
-    fn push(&mut self, text: &str) {
-        for c in text.chars() {
-            if self.ended {
-                return;
-            }
-            if self.in_string {
-                match c {
-                    _ if self.escaped => self.escaped = false,
-                    '\\' => self.escaped = true,
-                    '"' => {
-                        self.in_string = false;
-                        self.ended = self.depth == 0;
-                    }
-                    _ => {}
-                }
-                continue;
-            }
-            match c {
-                '"' => self.in_string = true,
-                '{' | '[' => self.depth += 1,
-                '}' | ']' => {
-                    self.depth = self.depth.saturating_sub(1);
-                    self.ended = self.depth == 0;
-                }
-                _ if self.depth == 0 && c.is_ascii_alphabetic() && self.word.len() < 5 => {
-                    self.word.push(c);
-                    self.ended = matches!(self.word.as_str(), "true" | "false" | "null");
-                }
-                _ => {}
-            }
-        }
-    }
-}
-
-/// One tool call of the reply.
-struct Call {
-    id: String,
-    name: String,
-    /// Arguments read while the call is held.
-    arguments: String,
-    end: ValueEnd,
-}
-
-/// Something held back behind an unfinished tool call.
-enum Held {
-    /// A call, by its place in [`ChatDecoder::calls`].
-    Call(usize),
-    /// Anything else that came after a held call.
-    Content(StreamEvent),
-}
-
-/// Payload bytes of a held content event.
-fn content_len(ev: &StreamEvent) -> usize {
-    match ev {
-        StreamEvent::TextDelta { text }
-        | StreamEvent::ThinkingDelta { text }
-        | StreamEvent::RefusalDelta { text } => text.len(),
-        StreamEvent::ToolCallDelta { arguments, .. } => arguments.len(),
-        StreamEvent::ImageOutput { data, .. } => data.len(),
-        _ => 0,
-    }
-}
-
 /// Decodes a Chat Completions stream.
 ///
 /// The wire tags each tool call delta with its call's `index`, so an
-/// upstream may send the calls of one turn interleaved. The writers know one
-/// open call at a time, so the calls are handed out one after another: a
-/// call that starts before the arguments of the one before it are a whole
-/// JSON value is held, with everything after it, until they are, until
-/// another call takes over that `index`, or until the reply ends. Content
-/// that comes inside a call's arguments is held the same way: a writer would
-/// close the call for it.
+/// upstream may send the calls of one turn interleaved: [`CallOrder`] hands
+/// them out one after another. A call ends once its arguments are a whole
+/// JSON value, or when another call takes over its `index`.
 #[derive(Default)]
 pub struct ChatDecoder {
     started: bool,
     /// A `finish_reason` (or `[DONE]`) has ended the reply.
     stopped: bool,
-    /// Every call, in the order they started.
-    calls: Vec<Call>,
-    /// The latest call of each `index`, by its place in `calls`.
+    /// The upstream sends `finish_reason: ""`, which ends nothing: such a
+    /// reply may end with its body alone.
+    empty_reason: bool,
+    order: CallOrder,
+    /// The latest call of each `index`, by its place in `order`.
     by_index: HashMap<u64, usize>,
-    /// The last call handed out, by its place in `calls`: the calls after it
-    /// are held.
-    live: Option<usize>,
-    held: VecDeque<Held>,
-    held_bytes: usize,
-    /// Hold nothing: every event is handed out as it is read.
-    unordered: bool,
 }
 
 impl ChatDecoder {
+    /// Whether a tool call delta with an `id` starts a call. Some upstreams
+    /// repeat the id, and the name, on every delta of a call; others send
+    /// whole calls, all with one index and one id.
+    fn starts_call(&self, index: u64, id: &str, name: &str, arguments: &str) -> bool {
+        let Some(&pos) = self.by_index.get(&index) else {
+            return true;
+        };
+        if id.is_empty() {
+            return !name.is_empty();
+        }
+        id != self.order.id(pos) || self.order.has_ended(pos) && !arguments.trim().is_empty()
+    }
+
     /// A call starts at `index`.
     fn call_start(&mut self, index: u64, id: &str, name: &str, out: &mut Vec<StreamEvent>) {
-        let pos = self.calls.len();
-        if let Some(before) = self.by_index.insert(index, pos) {
+        if let Some(&before) = self.by_index.get(&index) {
             // Later deltas of this index are the new call's.
-            self.calls[before].end.ended = true;
+            self.order.end(before, out);
         }
-        self.held_bytes += id.len() + name.len();
-        self.calls.push(Call {
-            id: id.to_string(),
-            name: name.to_string(),
-            arguments: String::new(),
-            end: ValueEnd::default(),
-        });
-        self.held.push_back(Held::Call(pos));
-        self.release(self.unordered, out);
+        let pos = self.order.start(id, name, out);
+        self.by_index.insert(index, pos);
     }
 
     /// More arguments for the call at `index`.
     fn call_delta(&mut self, index: u64, arguments: &str, out: &mut Vec<StreamEvent>) {
-        let Some(&pos) = self.by_index.get(&index) else {
+        match self.by_index.get(&index) {
+            Some(&pos) => self.order.arguments(pos, arguments, out),
             // No call has started at this index.
-            let ev = StreamEvent::ToolCallDelta {
-                id: String::new(),
-                arguments: arguments.to_string(),
-            };
-            return self.content(ev, out);
-        };
-        let call = &mut self.calls[pos];
-        call.end.push(arguments);
-        if self.unordered || self.live == Some(pos) {
-            out.push(StreamEvent::ToolCallDelta {
-                id: call.id.clone(),
-                arguments: arguments.to_string(),
-            });
-        } else if self.live.is_none_or(|live| pos > live) {
-            call.arguments.push_str(arguments);
-            self.held_bytes += arguments.len();
+            None => self.order.content(
+                StreamEvent::ToolCallDelta {
+                    id: String::new(),
+                    arguments: arguments.to_string(),
+                },
+                out,
+            ),
         }
-        // Else a later call is open, and a writer would add this to that
-        // one: trailing space of a whole value, or more of a call that the
-        // end of the reply cut off.
-        self.release(false, out);
     }
 
-    /// Output that is not a call's: held too while a call is, to stay behind
-    /// it, and while it would cut the arguments of the call handed out last.
-    fn content(&mut self, ev: StreamEvent, out: &mut Vec<StreamEvent>) {
-        let inside = self.live.is_some_and(|live| self.calls[live].end.is_open());
-        let hold = !self.unordered && (inside || !self.held.is_empty());
-        if !hold || matches!(ev, StreamEvent::Progress) {
-            out.push(ev);
+    /// The reply ended without naming a reason: its one stop.
+    fn stop_unnamed(&mut self, out: &mut Vec<StreamEvent>) {
+        if !self.started || self.stopped {
+            return;
+        }
+        self.stopped = true;
+        let reason = if self.order.has_calls() {
+            "tool_use"
         } else {
-            self.held_bytes += content_len(&ev);
-            self.held.push_back(Held::Content(ev));
-        }
-    }
-
-    /// Hand out what is held, in order, up to the next call that has to wait
-    /// for the one before it (or everything, with `all`).
-    fn release(&mut self, all: bool, out: &mut Vec<StreamEvent>) {
-        while all || self.live.is_none_or(|live| self.calls[live].end.ended) {
-            match self.held.pop_front() {
-                Some(Held::Call(pos)) => {
-                    let call = &mut self.calls[pos];
-                    let arguments = std::mem::take(&mut call.arguments);
-                    self.held_bytes -= call.id.len() + call.name.len() + arguments.len();
-                    out.push(StreamEvent::ToolCallStart {
-                        id: call.id.clone(),
-                        name: call.name.clone(),
-                    });
-                    if !arguments.is_empty() {
-                        out.push(StreamEvent::ToolCallDelta {
-                            id: call.id.clone(),
-                            arguments,
-                        });
-                    }
-                    self.live = Some(pos);
-                }
-                Some(Held::Content(ev)) => {
-                    self.held_bytes -= content_len(&ev);
-                    out.push(ev);
-                }
-                None => return,
-            }
-        }
+            "end_turn"
+        };
+        out.push(StreamEvent::Stop {
+            reason: reason.into(),
+        });
     }
 }
 
@@ -953,27 +820,19 @@ impl Decoder for ChatDecoder {
     fn frame(&mut self, f: &SseFrame) -> Vec<StreamEvent> {
         let mut out = Vec::new();
         if f.data.trim() == "[DONE]" {
-            self.release(true, &mut out);
+            self.order.release_all(&mut out);
             // Some OpenAI-compatible upstreams never send a `finish_reason`:
             // `[DONE]` still ends the reply (never a second stop).
-            if self.started && !self.stopped {
-                self.stopped = true;
-                let reason = if self.calls.is_empty() {
-                    "end_turn"
-                } else {
-                    "tool_use"
-                };
-                out.push(StreamEvent::Stop {
-                    reason: reason.into(),
-                });
-            }
+            self.stop_unnamed(&mut out);
             return out;
         }
         let Ok(v) = serde_json::from_str::<Value>(&f.data) else {
             return out;
         };
         if v.get("error").is_some() {
-            self.release(true, &mut out);
+            self.order.release_all(&mut out);
+            // The end of the body no longer ends a reply.
+            self.empty_reason = false;
             out.push(error_event(&v));
             return out;
         }
@@ -984,8 +843,6 @@ impl Decoder for ChatDecoder {
                 model: v.get("model").and_then(Value::as_str).map(str::to_string),
             });
         }
-        // Whether the frame carried output, handed out or not.
-        let mut output = false;
         for choice in v
             .get("choices")
             .and_then(Value::as_array)
@@ -1005,9 +862,8 @@ impl Decoder for ChatDecoder {
                 });
             }
             refusal_event(d, &mut content);
-            output |= !content.is_empty();
             for ev in content {
-                self.content(ev, &mut out);
+                self.order.content(ev, &mut out);
             }
             for tc in d
                 .get("tool_calls")
@@ -1017,18 +873,15 @@ impl Decoder for ChatDecoder {
             {
                 let idx = tc.get("index").and_then(Value::as_u64).unwrap_or(0);
                 let f = tc.get("function").unwrap_or(&Value::Null);
-                if let Some(id) = tc.get("id").and_then(Value::as_str) {
-                    let name = f.get("name").and_then(Value::as_str).unwrap_or_default();
-                    self.call_start(idx, id, name, &mut out);
-                    output = true;
-                }
-                if let Some(a) = f
-                    .get("arguments")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
+                let text = |k: &str| f.get(k).and_then(Value::as_str).unwrap_or_default();
+                let (name, arguments) = (text("name"), text("arguments"));
+                if let Some(id) = tc.get("id").and_then(Value::as_str)
+                    && self.starts_call(idx, id, name, arguments)
                 {
-                    self.call_delta(idx, a, &mut out);
-                    output = true;
+                    self.call_start(idx, id, name, &mut out);
+                }
+                if !arguments.is_empty() {
+                    self.call_delta(idx, arguments, &mut out);
                 }
             }
             for ev in d
@@ -1038,25 +891,23 @@ impl Decoder for ChatDecoder {
                 .flatten()
                 .filter_map(image_event)
             {
-                self.content(ev, &mut out);
-                output = true;
+                self.order.content(ev, &mut out);
             }
-            if let Some(r) = choice.get("finish_reason").and_then(Value::as_str) {
-                self.stopped = true;
-                // Some upstreams send an empty reason with every chunk.
-                if !r.is_empty() {
-                    self.release(true, &mut out);
+            match choice.get("finish_reason").and_then(Value::as_str) {
+                // Some upstreams send an empty reason with every chunk: it
+                // ends nothing.
+                Some("") => self.empty_reason = true,
+                Some(r) => {
+                    self.stopped = true;
+                    self.order.release_all(&mut out);
+                    out.push(StreamEvent::Stop {
+                        reason: norm_stop(r),
+                    });
                 }
-                out.push(StreamEvent::Stop {
-                    reason: norm_stop(r),
-                });
+                None => {}
             }
         }
-        // Held output is still the upstream at work. Not `Progress`: that
-        // counts as output, and these bytes count once they are handed out.
-        if output && !out.iter().any(StreamEvent::is_progress) {
-            out.push(StreamEvent::Keepalive);
-        }
+        self.order.sign_of_life(&mut out);
         if let Some(u) = v.get("usage").filter(|u| u.is_object()) {
             out.push(StreamEvent::Usage {
                 usage: usage_from(u),
@@ -1067,17 +918,23 @@ impl Decoder for ChatDecoder {
 
     fn finish(&mut self) -> Vec<StreamEvent> {
         let mut out = Vec::new();
-        self.release(true, &mut out);
+        self.order.release_all(&mut out);
+        if self.empty_reason {
+            self.stop_unnamed(&mut out);
+        }
         out
     }
 
     fn held_bytes(&self) -> usize {
-        self.held_bytes
+        self.order.held_bytes()
+    }
+
+    fn held_output_bytes(&self) -> usize {
+        self.order.held_output_bytes()
     }
 
     fn stop_holding(&mut self) -> Vec<StreamEvent> {
-        self.unordered = true;
-        self.finish()
+        self.order.stop_holding()
     }
 }
 
@@ -1459,31 +1316,6 @@ mod done_tests {
 mod held_call_tests {
     use super::*;
 
-    /// Whether `pieces`, in order, end a value, and at which piece.
-    fn ends_at(pieces: &[&str]) -> Option<usize> {
-        let mut end = ValueEnd::default();
-        pieces.iter().position(|p| {
-            end.push(p);
-            end.ended
-        })
-    }
-
-    #[test]
-    fn a_value_ends_with_its_outer_bracket_quote_or_word() {
-        assert_eq!(ends_at(&["{", "\"a\": [1, {}]", "}"]), Some(2));
-        assert_eq!(ends_at(&[" [", "]"]), Some(1));
-        // Brackets and escaped quotes inside a string end nothing, wherever
-        // the pieces split.
-        assert_eq!(ends_at(&["{\"a\":\"}\\", "\"}", "\"", "}"]), Some(3));
-        assert_eq!(ends_at(&["\"a\\\\", "\""]), Some(1));
-        assert_eq!(ends_at(&["nu", "ll"]), Some(1));
-        assert_eq!(ends_at(&["true"]), Some(0));
-        // Nothing yet, or a number that may go on.
-        assert_eq!(ends_at(&["", " \n"]), None);
-        assert_eq!(ends_at(&["1", "2"]), None);
-        assert_eq!(ends_at(&["{\"a\": {}"]), None);
-    }
-
     #[test]
     fn the_end_of_the_stream_releases_what_is_held() {
         let frame = |tc: Value| SseFrame {
@@ -1496,8 +1328,9 @@ mod held_call_tests {
         assert_eq!(d.held_bytes(), 0);
         d.frame(&frame(json!({"index": 1, "id": "b",
             "function": {"name": "g", "arguments": "{}"}})));
-        // The id, the name and the arguments.
+        // The id, the name and the arguments; only those are output.
         assert_eq!(d.held_bytes(), 4);
+        assert_eq!(d.held_output_bytes(), 2);
         assert_eq!(
             d.finish(),
             [

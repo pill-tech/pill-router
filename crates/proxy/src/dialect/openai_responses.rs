@@ -4,6 +4,7 @@ use bytes::Bytes;
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 
+use super::call_order::CallOrder;
 use super::{
     Assembled, Decoder, OutPart, Writer, flatten_text, new_id, norm_stop, now_unix, refusal_text,
     thinking_effort, tool_choice_from_openai, tool_choice_to_openai,
@@ -781,12 +782,79 @@ fn completed_events(resp: &Value, saw_tool: bool, out: &mut Vec<StreamEvent>) {
     out.push(StreamEvent::Stop { reason });
 }
 
-#[derive(Default)]
+/// Decodes a Responses stream.
+///
+/// The wire tags each event with its item, so an upstream may send the
+/// function calls of one turn interleaved, with each other and with other
+/// output: [`CallOrder`] hands them out one after another. A call ends at
+/// its `function_call_arguments.done`, at its `output_item.done` or once its
+/// arguments are a whole JSON value, whichever comes first.
 pub struct ResponsesDecoder {
-    calls: HashMap<String, String>,
+    order: CallOrder,
+    /// The latest call of each item id, by its place in `order`.
+    by_item: HashMap<String, usize>,
+    /// The latest call of each `output_index`, for an upstream that sends no
+    /// item id, or another one with each event.
+    by_output: HashMap<u64, usize>,
     streamed_text: bool,
     streamed_refusal: bool,
     streamed_reasoning: bool,
+}
+
+impl Default for ResponsesDecoder {
+    fn default() -> Self {
+        Self {
+            order: CallOrder::with_told_ends(),
+            by_item: HashMap::new(),
+            by_output: HashMap::new(),
+            streamed_text: false,
+            streamed_refusal: false,
+            streamed_reasoning: false,
+        }
+    }
+}
+
+impl ResponsesDecoder {
+    /// The `function_call` item of an `output_item.added`.
+    fn call_start(&mut self, item: &Value, output: Option<u64>, out: &mut Vec<StreamEvent>) {
+        let s = |k: &str| item.get(k).and_then(Value::as_str);
+        let item_id = s("id").unwrap_or_default();
+        let before = match output {
+            Some(o) if item_id.is_empty() => self.by_output.get(&o),
+            _ => self.by_item.get(item_id),
+        };
+        if let Some(&before) = before {
+            // Later events of this item are the new call's.
+            self.order.end(before, out);
+        }
+        let call_id = s("call_id").or(s("id")).unwrap_or_default();
+        let name = s("name").unwrap_or_default();
+        let pos = self.order.start(call_id, name, out);
+        self.by_item.insert(item_id.to_string(), pos);
+        if let Some(o) = output {
+            self.by_output.insert(o, pos);
+        }
+    }
+
+    /// The call an event with this item id and `output_index` belongs to.
+    fn call_at(&self, item_id: &str, output: Option<u64>) -> Option<usize> {
+        let by_item = self.by_item.get(item_id);
+        let by_output = output.and_then(|o| self.by_output.get(&o));
+        if item_id.is_empty() {
+            by_output.or(by_item).copied()
+        } else {
+            by_item.or(by_output).copied()
+        }
+    }
+
+    /// The call at `pos` is finished, with these `arguments` in full: news
+    /// only when none streamed.
+    fn call_done(&mut self, pos: usize, arguments: &str, out: &mut Vec<StreamEvent>) {
+        if !arguments.is_empty() && !self.order.has_arguments(pos) {
+            self.order.arguments(pos, arguments, out);
+        }
+        self.order.end(pos, out);
+    }
 }
 
 impl Decoder for ResponsesDecoder {
@@ -806,7 +874,10 @@ impl Decoder for ResponsesDecoder {
                 .unwrap_or_default()
                 .to_string()
         };
+        let output = v.get("output_index").and_then(Value::as_u64);
         let mut out = Vec::new();
+        // Output that is not a call's, put in order below.
+        let mut content = Vec::new();
         match ty.as_str() {
             "response.created" => {
                 let r = v.get("response").unwrap_or(&Value::Null);
@@ -820,112 +891,119 @@ impl Decoder for ResponsesDecoder {
                 if !text.is_empty() {
                     self.streamed_text = true;
                 }
-                out.push(StreamEvent::TextDelta { text });
+                content.push(StreamEvent::TextDelta { text });
             }
             "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
                 self.streamed_reasoning = true;
-                out.push(StreamEvent::ThinkingDelta { text: s("delta") });
+                content.push(StreamEvent::ThinkingDelta { text: s("delta") });
             }
             "response.output_item.added" => {
                 let item = v.get("item").unwrap_or(&Value::Null);
                 let item_type = item.get("type").and_then(Value::as_str).unwrap_or_default();
                 if item_type == "function_call" {
-                    let call_id = item
-                        .get("call_id")
-                        .or_else(|| item.get("id"))
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_string();
-                    if let Some(item_id) = item.get("id").and_then(Value::as_str) {
-                        self.calls.insert(item_id.to_string(), call_id.clone());
-                    }
-                    out.push(StreamEvent::ToolCallStart {
-                        id: call_id,
-                        name: item
-                            .get("name")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .to_string(),
-                    });
+                    self.call_start(item, output, &mut out);
                 } else if is_opaque_item(item_type) {
                     // A tool/action item with no neutral translation. Empty
                     // `message`/`reasoning` shells are not progress yet, and an
                     // `image_generation_call` commits at its `done` (the image).
-                    out.push(StreamEvent::Progress);
+                    content.push(StreamEvent::Progress);
                 }
             }
             "response.function_call_arguments.delta" => {
                 let item_id = s("item_id");
-                out.push(StreamEvent::ToolCallDelta {
-                    id: self.calls.get(&item_id).cloned().unwrap_or(item_id),
-                    arguments: s("delta"),
-                });
+                match self.call_at(&item_id, output) {
+                    Some(pos) => self.order.arguments(pos, &s("delta"), &mut out),
+                    None => content.push(StreamEvent::ToolCallDelta {
+                        id: item_id,
+                        arguments: s("delta"),
+                    }),
+                }
+            }
+            "response.function_call_arguments.done" => {
+                if let Some(pos) = self.call_at(&s("item_id"), output) {
+                    self.call_done(pos, &s("arguments"), &mut out);
+                }
             }
             "response.custom_tool_call_input.delta"
             | "response.mcp_call_arguments.delta"
             | "response.code_interpreter_call_code.delta" => {
                 if !s("delta").is_empty() {
-                    out.push(StreamEvent::Progress);
+                    content.push(StreamEvent::Progress);
                 }
             }
             "response.refusal.delta" => {
                 let text = s("delta");
                 if !text.is_empty() {
                     self.streamed_refusal = true;
-                    out.push(StreamEvent::RefusalDelta { text });
+                    content.push(StreamEvent::RefusalDelta { text });
                 }
             }
             // A finished custom tool call is progress even with an empty input.
-            "response.custom_tool_call_input.done" => out.push(StreamEvent::Progress),
+            "response.custom_tool_call_input.done" => content.push(StreamEvent::Progress),
             "response.refusal.done" => {
                 let refusal = s("refusal");
                 if !refusal.is_empty() {
                     if self.streamed_refusal {
-                        out.push(StreamEvent::Progress);
+                        content.push(StreamEvent::Progress);
                     } else {
                         // Only the final text arrived: it is the refusal.
                         self.streamed_refusal = true;
-                        out.push(StreamEvent::RefusalDelta { text: refusal });
+                        content.push(StreamEvent::RefusalDelta { text: refusal });
                     }
                 }
             }
             "response.output_item.done" => {
                 let item = v.get("item").unwrap_or(&Value::Null);
                 match item.get("type").and_then(Value::as_str) {
+                    Some("function_call") => {
+                        let s = |k: &str| item.get(k).and_then(Value::as_str).unwrap_or_default();
+                        if let Some(pos) = self.call_at(s("id"), output) {
+                            self.call_done(pos, s("arguments"), &mut out);
+                        }
+                    }
                     Some("reasoning") => {
                         if !self.streamed_reasoning {
-                            item_events(item, &mut out);
+                            item_events(item, &mut content);
                         } else if let Some(sig) =
                             item.get("encrypted_content").and_then(Value::as_str)
                         {
-                            out.push(StreamEvent::SignatureDelta {
+                            content.push(StreamEvent::SignatureDelta {
                                 signature: sig.to_string(),
                             });
                             if !sig.is_empty() {
-                                out.push(StreamEvent::Progress);
+                                content.push(StreamEvent::Progress);
                             }
                         }
                         self.streamed_reasoning = false;
                     }
                     Some("message") => {
                         // Replay only the parts that did not stream.
-                        message_events(item, !self.streamed_text, !self.streamed_refusal, &mut out);
+                        message_events(
+                            item,
+                            !self.streamed_text,
+                            !self.streamed_refusal,
+                            &mut content,
+                        );
                         self.streamed_text = false;
                         self.streamed_refusal = false;
                     }
-                    Some("image_generation_call") => item_events(item, &mut out),
+                    Some("image_generation_call") => item_events(item, &mut content),
                     Some(t) if is_opaque_item(t) => {
-                        out.push(StreamEvent::RawItem { item: item.clone() })
+                        content.push(StreamEvent::RawItem { item: item.clone() })
                     }
                     _ => {}
                 }
             }
-            "response.completed" | "response.incomplete" => completed_events(
-                v.get("response").unwrap_or(&Value::Null),
-                !self.calls.is_empty(),
-                &mut out,
-            ),
+            "response.completed" | "response.incomplete" => {
+                self.order.release_all(&mut out);
+                completed_events(
+                    v.get("response").unwrap_or(&Value::Null),
+                    self.order.has_calls(),
+                    &mut out,
+                );
+            }
             "response.failed" => {
+                self.order.release_all(&mut out);
                 let e = v
                     .get("response")
                     .and_then(|r| r.get("error"))
@@ -933,10 +1011,35 @@ impl Decoder for ResponsesDecoder {
                     .unwrap_or_else(|| json!({"code": "failed", "message": "response failed"}));
                 out.push(error_from(&e));
             }
-            "error" => out.push(error_from(v.get("error").unwrap_or(&v))),
+            "error" => {
+                self.order.release_all(&mut out);
+                out.push(error_from(v.get("error").unwrap_or(&v)));
+            }
             _ => {}
         }
+        for ev in content {
+            self.order.content(ev, &mut out);
+        }
+        self.order.sign_of_life(&mut out);
         out
+    }
+
+    fn finish(&mut self) -> Vec<StreamEvent> {
+        let mut out = Vec::new();
+        self.order.release_all(&mut out);
+        out
+    }
+
+    fn held_bytes(&self) -> usize {
+        self.order.held_bytes()
+    }
+
+    fn held_output_bytes(&self) -> usize {
+        self.order.held_output_bytes()
+    }
+
+    fn stop_holding(&mut self) -> Vec<StreamEvent> {
+        self.order.stop_holding()
     }
 }
 
@@ -1475,7 +1578,14 @@ impl Writer for ResponsesWriter {
             StreamEvent::ImageOutput { media_type, data } => {
                 self.ensure_started(&mut out);
                 self.close(&mut out);
-                let item = json!({"type": "image_generation_call", "id": new_id("ig"),
+                let id = new_id("ig");
+                let idx = self.output_index;
+                out.push(self.ev(
+                    "response.output_item.added",
+                    json!({"output_index": idx, "item": {"type": "image_generation_call",
+                        "id": id, "status": "in_progress"}}),
+                ));
+                let item = json!({"type": "image_generation_call", "id": id,
                     "status": "completed", "output_format": media_type.trim_start_matches("image/"),
                     "result": data});
                 self.item_done(item, &mut out);

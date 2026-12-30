@@ -1637,14 +1637,34 @@ async fn interleaved_calls_are_estimated_like_calls_in_sequence() {
 /// and finishing that one would hand the client cut arguments to run.
 #[tokio::test]
 async fn a_reply_that_ends_while_a_call_is_held_is_charged_for_it() {
-    // `{"x":` and `{"y":"0123456789"}`; held back, `b` and `fn_b` count too.
-    ends_while_held(&["/v1/messages", "/v1/responses"], 5 + 18 + 5).await;
+    // `{"x":` and `{"y":"0123456789"}`, as when it had been handed out.
+    ends_while_held(&["/v1/messages", "/v1/responses"], 5 + 18).await;
 }
 
 /// Passed through as it came, nothing is held: only the arguments count.
 #[tokio::test]
 async fn a_passed_through_reply_that_ends_early_is_charged_what_came() {
     ends_while_held(&[CHAT], 5 + 18).await;
+}
+
+/// An upstream whose connection breaks after `frames`.
+async fn cut_off(frames: String) -> String {
+    spawn(Router::new().fallback(move || {
+        let frames = frames.clone();
+        async move {
+            let head = futures::stream::once(async move { Ok(frames) });
+            let cut = futures::stream::once(async {
+                // Once the frames are out.
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                Err(std::io::Error::other("cut"))
+            });
+            Response::builder()
+                .header("content-type", "text/event-stream")
+                .body(Body::from_stream(head.chain(cut)))
+                .unwrap()
+        }
+    }))
+    .await
 }
 
 /// Two interleaved calls, the first never finished: first the connection
@@ -1657,23 +1677,7 @@ async fn ends_while_held(paths: &[&str], bytes: u32) {
         let want = input_of(&body) + 2.0 * (f64::from(bytes) / 4.0).ceil();
 
         // The connection breaks.
-        let frames = data(&sent);
-        let base = spawn(Router::new().fallback(move || {
-            let frames = frames.clone();
-            async move {
-                let head = futures::stream::once(async move { Ok(frames) });
-                let cut = futures::stream::once(async {
-                    // Once the frames are out.
-                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-                    Err(std::io::Error::other("cut"))
-                });
-                Response::builder()
-                    .header("content-type", "text/event-stream")
-                    .body(Body::from_stream(head.chain(cut)))
-                    .unwrap()
-            }
-        }))
-        .await;
+        let base = cut_off(data(&sent)).await;
         let h = paid("openai_chat", &base);
         let app = as_key(&h, Some(1000.0));
         let resp = call(&app, path, &body).await;
@@ -1712,7 +1716,7 @@ async fn a_collected_reply_left_while_a_call_is_held_is_charged_for_it() {
     let left = tokio::time::timeout(std::time::Duration::from_secs(1), call(&app, path, &body));
     assert!(left.await.is_err(), "the reply has not ended");
     assert_eq!(rec.count(), 1);
-    assert_spent(&h, input_of(&body) + 2.0 * 7.0, "left a collected reply");
+    assert_spent(&h, input_of(&body) + 2.0 * 6.0, "left a collected reply");
 }
 
 /// A provider that reports usage as it goes has counted the held call.
@@ -1728,4 +1732,105 @@ async fn a_held_call_the_provider_reported_is_not_added() {
     let resp = call(&app, path, &prompt(path)).await;
     read_until(resp, "fn_a").await;
     assert_spent(&h, 5.0 + 2.0 * 7.0, "reported");
+}
+
+/// A held image is no output text: its bytes are not estimated as tokens.
+#[tokio::test]
+async fn a_held_image_is_not_estimated_as_text() {
+    let url = format!("data:image/png;base64,{}", "QUJD".repeat(10_000));
+    let frames = [
+        call_chunk(0, Some("a"), "{\"x\":"),
+        chat_chunk(
+            json!({"images": [{"type": "image_url", "image_url": {"url": url}}]}),
+            Value::Null,
+        ),
+        chat_chunk(json!({"content": "1234"}), Value::Null),
+    ];
+    let base = cut_off(data(&frames)).await;
+    let h = paid("openai_chat", &base);
+    let app = as_key(&h, Some(1e6));
+    let body = prompt("/v1/messages");
+    let resp = call(&app, "/v1/messages", &body).await;
+    assert_eq!(resp.status(), 200);
+    resp.into_body().collect().await.unwrap();
+    // `{"x":` and the text held behind the image: 9 bytes.
+    assert_spent(
+        &h,
+        input_of(&body) + 2.0 * 3.0,
+        "cut off with an image held",
+    );
+}
+
+/// An upstream that sends each of `frames` on its own, then ends.
+async fn one_by_one(frames: Vec<String>) -> String {
+    spawn(Router::new().fallback(move || {
+        let frames = frames.clone();
+        async move {
+            let body = futures::stream::iter(frames).then(|f| async move {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                Ok::<_, std::io::Error>(f)
+            });
+            Response::builder()
+                .header("content-type", "text/event-stream")
+                .body(Body::from_stream(body))
+                .unwrap()
+        }
+    }))
+    .await
+}
+
+/// A usage report covers what was held back as it came: only what is read
+/// after it is added, once the held call is handed out.
+#[tokio::test]
+async fn a_held_call_the_provider_reported_is_not_added_once_released() {
+    let mut frames = two_calls(true);
+    // The last but one chunk: `b` is whole and held, `a` is not yet closed.
+    let at = frames.len() - 2;
+    frames[at]["usage"] = json!({"prompt_tokens": 5, "completion_tokens": 7});
+    frames.push(chat_chunk(json!({}), json!("tool_calls")));
+    let end = "data: [DONE]\n\n".to_string();
+    let apart: Vec<String> = frames
+        .iter()
+        .map(|f| data(std::slice::from_ref(f)))
+        .collect();
+    for sent in [
+        vec![data(&frames) + &end],
+        [apart, vec![end.clone()]].concat(),
+    ] {
+        let chunks = sent.len();
+        let base = one_by_one(sent).await;
+        for path in ["/v1/messages", "/v1/responses"] {
+            for stream in [true, false] {
+                let h = paid("openai_chat", &base);
+                let app = as_key(&h, Some(1000.0));
+                let mut body = prompt(path);
+                body["stream"] = json!(stream);
+                let resp = call(&app, path, &body).await;
+                assert_eq!(resp.status(), 200);
+                resp.into_body().collect().await.unwrap();
+                // `1}` came after the report: one token.
+                let what = format!("{path}, stream: {stream}, {chunks} chunks");
+                assert_spent(&h, 5.0 + 2.0 * (7.0 + 1.0), &what);
+            }
+        }
+    }
+}
+
+/// A client that leaves while a released call is being written is charged
+/// for all of what was read, not only for what it was sent.
+#[tokio::test]
+async fn a_client_that_leaves_during_a_release_is_charged_for_all_of_it() {
+    let frames = two_calls(true);
+    let sent = vec![data(&frames[..1]), data(&frames[1..])];
+    let base = one_by_one(sent).await;
+    for path in ["/v1/messages", "/v1/responses"] {
+        let h = paid("openai_chat", &base);
+        let app = as_key(&h, Some(1000.0));
+        let body = prompt(path);
+        let resp = call(&app, path, &body).await;
+        // The start of `b`: its arguments are not written yet.
+        read_until(resp, "fn_b").await;
+        // `{"x":1}` and `{"y":"0123456789"}`: 25 bytes.
+        assert_spent(&h, input_of(&body) + 2.0 * 7.0, path);
+    }
 }
