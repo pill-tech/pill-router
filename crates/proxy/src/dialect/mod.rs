@@ -27,6 +27,11 @@ pub trait Decoder: Send {
     fn held_bytes(&self) -> usize {
         0
     }
+    /// Hold nothing back from now on, for a caller that writes none of the
+    /// events: the events held so far.
+    fn stop_holding(&mut self) -> Vec<StreamEvent> {
+        Vec::new()
+    }
 }
 
 /// Encodes neutral events into a client-dialect SSE stream.

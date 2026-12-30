@@ -756,6 +756,18 @@ struct ValueEnd {
 }
 
 impl ValueEnd {
+    /// The value has begun and more of it must come: a bracket or quote is
+    /// open, or a word is unfinished. Not so for a bare number.
+    fn is_open(&self) -> bool {
+        !self.ended
+            && (self.in_string
+                || self.depth > 0
+                || !self.word.is_empty()
+                    && ["true", "false", "null"]
+                        .iter()
+                        .any(|w| w.starts_with(&self.word)))
+    }
+
     fn push(&mut self, text: &str) {
         for c in text.chars() {
             if self.ended {
@@ -826,7 +838,9 @@ fn content_len(ev: &StreamEvent) -> usize {
 /// open call at a time, so the calls are handed out one after another: a
 /// call that starts before the arguments of the one before it are a whole
 /// JSON value is held, with everything after it, until they are, until
-/// another call takes over that `index`, or until the reply ends.
+/// another call takes over that `index`, or until the reply ends. Content
+/// that comes inside a call's arguments is held the same way: a writer would
+/// close the call for it.
 #[derive(Default)]
 pub struct ChatDecoder {
     started: bool,
@@ -841,6 +855,8 @@ pub struct ChatDecoder {
     live: Option<usize>,
     held: VecDeque<Held>,
     held_bytes: usize,
+    /// Hold nothing: every event is handed out as it is read.
+    unordered: bool,
 }
 
 impl ChatDecoder {
@@ -859,7 +875,7 @@ impl ChatDecoder {
             end: ValueEnd::default(),
         });
         self.held.push_back(Held::Call(pos));
-        self.release(false, out);
+        self.release(self.unordered, out);
     }
 
     /// More arguments for the call at `index`.
@@ -873,25 +889,28 @@ impl ChatDecoder {
             return self.content(ev, out);
         };
         let call = &mut self.calls[pos];
-        let ended = call.end.ended;
         call.end.push(arguments);
-        if self.live.is_none_or(|live| pos > live) {
-            call.arguments.push_str(arguments);
-            self.held_bytes += arguments.len();
-        } else if self.live == Some(pos) || !ended {
+        if self.unordered || self.live == Some(pos) {
             out.push(StreamEvent::ToolCallDelta {
                 id: call.id.clone(),
                 arguments: arguments.to_string(),
             });
+        } else if self.live.is_none_or(|live| pos > live) {
+            call.arguments.push_str(arguments);
+            self.held_bytes += arguments.len();
         }
-        // Else the value was whole and a later call is open: this can only
-        // be trailing space, and a writer would add it to that call.
+        // Else a later call is open, and a writer would add this to that
+        // one: trailing space of a whole value, or more of a call that the
+        // end of the reply cut off.
         self.release(false, out);
     }
 
-    /// Output that is not a call's: held too while a call is, to stay behind it.
+    /// Output that is not a call's: held too while a call is, to stay behind
+    /// it, and while it would cut the arguments of the call handed out last.
     fn content(&mut self, ev: StreamEvent, out: &mut Vec<StreamEvent>) {
-        if self.held.is_empty() || matches!(ev, StreamEvent::Progress) {
+        let inside = self.live.is_some_and(|live| self.calls[live].end.is_open());
+        let hold = !self.unordered && (inside || !self.held.is_empty());
+        if !hold || matches!(ev, StreamEvent::Progress) {
             out.push(ev);
         } else {
             self.held_bytes += content_len(&ev);
@@ -1024,15 +1043,19 @@ impl Decoder for ChatDecoder {
             }
             if let Some(r) = choice.get("finish_reason").and_then(Value::as_str) {
                 self.stopped = true;
-                self.release(true, &mut out);
+                // Some upstreams send an empty reason with every chunk.
+                if !r.is_empty() {
+                    self.release(true, &mut out);
+                }
                 out.push(StreamEvent::Stop {
                     reason: norm_stop(r),
                 });
             }
         }
-        // Held output is still the upstream at work.
+        // Held output is still the upstream at work. Not `Progress`: that
+        // counts as output, and these bytes count once they are handed out.
         if output && !out.iter().any(StreamEvent::is_progress) {
-            out.push(StreamEvent::Progress);
+            out.push(StreamEvent::Keepalive);
         }
         if let Some(u) = v.get("usage").filter(|u| u.is_object()) {
             out.push(StreamEvent::Usage {
@@ -1050,6 +1073,11 @@ impl Decoder for ChatDecoder {
 
     fn held_bytes(&self) -> usize {
         self.held_bytes
+    }
+
+    fn stop_holding(&mut self) -> Vec<StreamEvent> {
+        self.unordered = true;
+        self.finish()
     }
 }
 

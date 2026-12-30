@@ -96,7 +96,9 @@ pub const MAX_EMPTY_COMPLETION_ATTEMPTS: usize = 2;
 pub const BUSY_RETRY_FLOOR_SECS: i64 = 2;
 /// Most a non-streaming translated reply may hold in memory while the
 /// upstream stream is drained and assembled. Past it the request fails with a
-/// 502 instead of growing without bound.
+/// 502 instead of growing without bound. A translated stream may hold back as
+/// much of the reply ([`Source::held_bytes`]); past it the stream ends with an
+/// error.
 pub const MAX_NON_STREAM_ASSEMBLE_BYTES: usize = 32 * 1024 * 1024;
 
 /// Upstream timing budget for one attempt.
@@ -1581,6 +1583,15 @@ impl Source {
         }
     }
 
+    /// Hold no event back from now on; what was held so far, if anything.
+    fn stop_holding(&mut self) -> Option<Chunk> {
+        let Source::Sse { decoder, .. } = self else {
+            return None;
+        };
+        let events = decoder.stop_holding();
+        (!events.is_empty()).then_some(Chunk { raw: None, events })
+    }
+
     fn body_kind(&self) -> BodyKind {
         match self {
             Source::Sse { .. } => BodyKind::Sse,
@@ -1893,6 +1904,9 @@ struct Tracker {
     images: u64,
     /// Output bytes streamed since the last usage report.
     unreported_bytes: u64,
+    /// Output bytes read but still held back by the decoder: billed too if
+    /// the reply ends before they are handed out.
+    held_bytes: usize,
     /// Input tokens to assume when none are reported.
     input_estimate: u64,
     /// The upstream is done with the reply: it ended, broke off or reported
@@ -2042,6 +2056,11 @@ impl Drop for Tracker {
         self.report_cache_diag();
         if self.failed_over && self.usage == Usage::default() && self.images == 0 {
             return;
+        }
+        // A provider that has reported output reports it as it goes, held
+        // back here or not.
+        if self.usage.output_tokens == 0 {
+            self.unreported_bytes += self.held_bytes as u64;
         }
         // Billed though never reported: output without a usage report, or a
         // reply the client left, even before its first output.
@@ -3531,6 +3550,7 @@ enum Drained {
 /// Drain `buffered` and the rest of `source` for a non-streaming client,
 /// reducing events as they arrive. Signatures are kept only when
 /// `keep_signatures`. With `lossless`, the raw SSE bytes also feed it.
+/// `observe` gets each event, and the bytes the decoder holds back by then.
 ///
 /// `cap` bounds what a stream may buffer. A JSON body is exempt: it arrives
 /// whole, already bounded by `MAX_JSON_BODY`, so capping it again would save
@@ -3538,7 +3558,7 @@ enum Drained {
 async fn drain_non_stream(
     source: &mut Source,
     buffered: Vec<Chunk>,
-    mut observe: impl FnMut(&StreamEvent),
+    mut observe: impl FnMut(&StreamEvent, usize),
     keep_signatures: bool,
     mut lossless: Option<ResponsesCollector>,
     cap: usize,
@@ -3573,15 +3593,16 @@ async fn drain_non_stream(
             bytes += raw.len();
             c.push(raw);
         }
+        let held = source.held_bytes();
         for ev in &chunk.events {
             bytes += event_payload_len(ev);
-            observe(ev);
+            observe(ev, held);
             terminal |= matches!(ev, StreamEvent::Stop { .. } | StreamEvent::Error { .. });
             if keep_signatures || !matches!(ev, StreamEvent::SignatureDelta { .. }) {
                 assembled.push(ev);
             }
         }
-        if capped && bytes.saturating_add(source.held_bytes()) > cap {
+        if capped && bytes.saturating_add(held) > cap {
             return Drained::TooLarge;
         }
     }
@@ -3632,7 +3653,7 @@ fn drained_reply(
                 client,
                 StatusCode::BAD_GATEWAY,
                 "upstream_error",
-                "upstream response exceeded maximum buffered size",
+                TOO_LARGE_MSG,
             ),
             None,
         ),
@@ -3709,6 +3730,9 @@ fn drained_failover(d: &Drained) -> Option<(ErrorKind, &'static str, String)> {
 /// The first typed error a harness stream yielded (lock kind, reset time),
 /// which its in-band [`StreamEvent::Error`] only carries as text.
 type TypedErrorSlot = std::sync::Arc<std::sync::Mutex<Option<ExecError>>>;
+
+/// Message for a reply past [`MAX_NON_STREAM_ASSEMBLE_BYTES`].
+const TOO_LARGE_MSG: &str = "upstream response exceeded maximum buffered size";
 
 /// Message for a committed stream that ended without a terminal event.
 const TRUNCATED_STREAM_MSG: &str = "upstream stream ended before completion";
@@ -5139,7 +5163,7 @@ impl<'a> Engine<'a> {
         &mut self,
         t: &Target<'_>,
         mut source: Source,
-        buffered: Vec<Chunk>,
+        mut buffered: Vec<Chunk>,
         mode: Mode,
         sent_at: DateTime<Utc>,
         timing: CommitTiming,
@@ -5149,6 +5173,10 @@ impl<'a> Engine<'a> {
     ) -> Outcome {
         let state = self.state.clone();
         let drains = matches!(mode, Mode::Translate) && !self.ctx.client_stream;
+        if matches!(mode, Mode::Passthrough) {
+            // The upstream's bytes go out as they came: no event to put in order.
+            buffered.extend(source.stop_holding());
+        }
         let mut diag = self.commit_diag(t, matches!(mode, Mode::Passthrough), timing.ttft_ms);
         if !drains {
             self.note_committed(t);
@@ -5202,6 +5230,7 @@ impl<'a> Engine<'a> {
             usage: Usage::default(),
             images: 0,
             unreported_bytes: 0,
+            held_bytes: source.held_bytes(),
             input_estimate: self.ctx.body_len as u64 / BYTES_PER_TOKEN,
             ended: false,
             capture: SignatureCapture::new(producer),
@@ -5351,7 +5380,10 @@ impl<'a> Engine<'a> {
                         let (chunk, unseen) = match chunks.next() {
                             Some(c) => (c, false),
                             None => match source.next().await {
-                                Some(Ok(c)) => (c, true),
+                                Some(Ok(c)) => {
+                                    tracker.held_bytes = source.held_bytes();
+                                    (c, true)
+                                }
                                 // Completed already: finish cleanly below.
                                 Some(Err(_)) if terminal => break 'read,
                                 Some(Err(e)) => {
@@ -5380,6 +5412,18 @@ impl<'a> Engine<'a> {
                             let out = writer.write(ev);
                             tracker.note_client_message_id(writer.emitted_message_id());
                             for b in out { yield Ok(b); }
+                        }
+                        // As for a reply buffered whole: no verdict on the
+                        // target. What is held is not handed out: the call
+                        // before it is unfinished.
+                        if source.held_bytes() > MAX_NON_STREAM_ASSEMBLE_BYTES {
+                            failed = true;
+                            let ev = StreamEvent::Error {
+                                kind: ErrorKind::Transient,
+                                message: TOO_LARGE_MSG.into(),
+                            };
+                            for b in writer.write(&ev) { yield Ok(b); }
+                            break 'read;
                         }
                     }
                     tracker.ended = true;
@@ -5427,7 +5471,10 @@ impl<'a> Engine<'a> {
                 let drained = drain_non_stream(
                     &mut source,
                     buffered,
-                    |ev| tracker.observe(ev),
+                    |ev, held| {
+                        tracker.held_bytes = held;
+                        tracker.observe(ev);
+                    },
                     keep,
                     lossless,
                     MAX_NON_STREAM_ASSEMBLE_BYTES,
@@ -12455,7 +12502,7 @@ mod tests {
         drain_non_stream(
             src,
             Vec::new(),
-            |_| {},
+            |_, _| {},
             true,
             lossless.then(ResponsesCollector::default),
             cap,

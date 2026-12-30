@@ -84,7 +84,8 @@ fn stop() -> StreamEvent {
     }
 }
 
-const HELD: StreamEvent = StreamEvent::Progress;
+/// A sign of life, not output: held bytes count once they are handed out.
+const HELD: StreamEvent = StreamEvent::Keepalive;
 
 /// Two calls whose arguments arrive in turns.
 fn two() -> Vec<Value> {
@@ -279,6 +280,96 @@ fn sequential_calls_are_never_held() {
     assert_eq!(decode(&[args(4, "{}")]), [vec![a("", "{}")]]);
 }
 
+/// Content inside a call's arguments comes after the call: a writer would
+/// close the call for it.
+#[test]
+fn content_inside_the_arguments_waits_for_the_call() {
+    for (head, tail) in [("{\"x\":", "1}"), ("\"k", "\""), ("[", "]"), ("tr", "ue")] {
+        assert_eq!(
+            decode(&[
+                start(0, "a", head),
+                content("\n"),
+                args(0, tail),
+                content("bye"),
+                finish(),
+            ]),
+            [
+                vec![s("a"), a("a", head)],
+                vec![HELD],
+                vec![a("a", tail), t("\n")],
+                vec![t("bye")],
+                vec![stop()],
+            ],
+            "{head}"
+        );
+    }
+    // Arguments that have not begun, or that may be whole, hold no content.
+    for head in ["1", "-2.5e", " "] {
+        assert_eq!(
+            decode(&[start(0, "a", head), content("hi"), finish()]),
+            [vec![s("a"), a("a", head)], vec![t("hi")], vec![stop()]],
+            "{head}"
+        );
+    }
+    assert_eq!(
+        decode(&[start(0, "a", ""), content("hi"), finish()]),
+        [vec![s("a")], vec![t("hi")], vec![stop()]]
+    );
+    // The arguments never end: the content still comes, before the stop.
+    assert_eq!(
+        decode(&[start(0, "a", "{"), content("hi"), finish()])[2],
+        [t("hi"), stop()]
+    );
+}
+
+/// The end of the reply releases every call, whole or not. A late delta of
+/// one that is no longer the last would land on another call.
+#[test]
+fn a_late_delta_never_reaches_a_later_call() {
+    let evs = decode(&[
+        start(0, "a", "{"),
+        start(1, "b", "{"),
+        finish(),
+        args(0, "}"),
+        args(1, "}"),
+    ]);
+    assert_eq!(evs[2], [s("b"), a("b", "{"), stop()]);
+    assert_eq!(evs[3], [HELD]);
+    assert_eq!(evs[4], [a("b", "}")]);
+}
+
+/// Some upstreams send `finish_reason: ""` with every chunk: it ends nothing.
+#[test]
+fn an_empty_finish_reason_releases_nothing() {
+    let mut chunks = two();
+    for c in &mut chunks {
+        c["choices"][0]["finish_reason"] = json!("");
+    }
+    chunks.push(finish());
+    let evs: Vec<StreamEvent> = decode(&chunks)
+        .concat()
+        .into_iter()
+        .filter(|e| {
+            matches!(
+                e,
+                StreamEvent::ToolCallStart { .. } | StreamEvent::ToolCallDelta { .. }
+            )
+        })
+        .collect();
+    assert_eq!(
+        evs,
+        [
+            s("a"),
+            a("a", "{\"x\":"),
+            a("a", "\"}\""),
+            a("a", "}"),
+            s("b"),
+            a("b", "{\"y\":2"),
+            a("b", "}"),
+        ]
+    );
+}
+
 // ------------------------------------------------------------- end to end
 
 const MODEL: &str = "chat-only-model";
@@ -329,7 +420,10 @@ async fn responses_calls(chunks: &[Value]) -> Vec<(String, String)> {
     let fr: Vec<Value> = frames(&out).into_iter().map(|(_, v)| v).collect();
     let of = |ty: &'static str| fr.iter().filter(move |f| f["type"] == ty);
     let mut got = Vec::new();
-    for item in of("response.output_item.done").map(|f| &f["item"]) {
+    for item in of("response.output_item.done")
+        .map(|f| &f["item"])
+        .filter(|i| i["type"] == "function_call")
+    {
         let deltas: String = of("response.function_call_arguments.delta")
             .filter(|f| f["item_id"] == item["id"])
             .map(|f| f["delta"].as_str().unwrap())
@@ -399,6 +493,16 @@ fn replies() -> Vec<Reply> {
             ],
             vec![("a", "{\"x\":1}"), ("b", "{\"y\":2}")],
         ),
+        // Text inside the arguments of a call.
+        (
+            vec![
+                start(0, "a", "{\"x\":"),
+                content("\n"),
+                args(0, "1}"),
+                start(1, "b", "{}"),
+            ],
+            vec![("a", "{\"x\":1}"), ("b", "{}")],
+        ),
         // One after another: nothing to put right.
         (
             vec![
@@ -428,6 +532,59 @@ async fn an_anthropic_client_gets_every_argument() {
             assert_eq!(anthropic_calls(&chunks).await, owned(&want), "{chunks:?}");
         }
     }
+}
+
+/// Text inside a call's arguments reaches the client whole, after the call.
+#[tokio::test]
+async fn text_inside_a_call_follows_it() {
+    let chunks = [
+        start(0, "a", "{\"x\":"),
+        content("\n"),
+        args(0, "1}"),
+        finish(),
+        done(),
+    ];
+    let out = ask("/v1/responses", true, &chunks).await;
+    let last = frames(&out).pop().unwrap().1;
+    assert_eq!(last["type"], "response.completed");
+    let output = &last["response"]["output"];
+    assert_eq!(output[0]["arguments"], "{\"x\":1}", "{output}");
+    assert_eq!(output[1]["content"][0]["text"], "\n", "{output}");
+
+    let out = ask("/v1/messages", true, &chunks).await;
+    let blocks: Vec<Value> = frames(&out)
+        .into_iter()
+        .filter(|(_, f)| f["type"] == "content_block_start")
+        .map(|(_, f)| f["content_block"]["type"].clone())
+        .collect();
+    assert_eq!(blocks, ["tool_use", "text"]);
+}
+
+/// A translated stream holds back 32 MiB at most: past it the reply ends with
+/// an error, and nothing that was held is sent. A client of the upstream's
+/// own wire gets the bytes as they came, however long the reply.
+#[tokio::test]
+async fn a_stream_that_holds_too_much_ends_with_an_error() {
+    let mut chunks = vec![start(0, "a", "{"), start(1, "b", "{}")];
+    let mib = "x".repeat(1024 * 1024);
+    chunks.extend((0..33).map(|_| content(&mib)));
+    chunks.extend([args(0, "}"), finish(), done()]);
+    for path in ["/v1/responses", "/v1/messages"] {
+        let out = String::from_utf8(ask(path, true, &chunks).await).unwrap();
+        // Not the reply itself in the message: it is long.
+        assert!(out.len() < 64 * 1024, "{path}: {} bytes", out.len());
+        assert!(out.contains("exceeded maximum buffered size"), "{out}");
+        assert!(out.contains("fn_a") && !out.contains("fn_b"), "{out}");
+        for end in ["response.completed", "output_item.done", "message_stop"] {
+            assert!(!out.contains(end), "{out}");
+        }
+    }
+    let sent: String = chunks
+        .iter()
+        .map(|c| format!("data: {}\n\n", data(c)))
+        .collect();
+    let out = ask("/v1/chat/completions", true, &chunks).await;
+    assert!(out == sent.as_bytes(), "{} bytes", out.len());
 }
 
 /// The connection closes with no finish reason and no `[DONE]`: the reply is

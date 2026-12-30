@@ -1569,3 +1569,163 @@ async fn a_request_goes_upstream_with_its_length() {
         assert_eq!(headers["content-type"], "application/json", "{path}");
     }
 }
+
+/// A stream chunk for the tool call at `index`; `id` starts it.
+fn call_chunk(index: u64, id: Option<&str>, args: &str) -> Value {
+    let mut tc = json!({"index": index, "function": {"arguments": args}});
+    if let Some(id) = id {
+        tc["id"] = json!(id);
+        tc["function"]["name"] = json!(format!("fn_{id}"));
+    }
+    chat_chunk(json!({"tool_calls": [tc]}), Value::Null)
+}
+
+/// Two calls of one turn, the second one's arguments in small pieces, sent
+/// one after the other or interleaved.
+fn two_calls(interleaved: bool) -> Vec<Value> {
+    let first = [
+        call_chunk(0, Some("a"), "{\"x\":"),
+        call_chunk(0, None, "1}"),
+    ];
+    let mut second = vec![call_chunk(1, Some("b"), "{\"y\":\"")];
+    second.extend(
+        "0123456789"
+            .chars()
+            .map(|c| call_chunk(1, None, &c.to_string())),
+    );
+    second.push(call_chunk(1, None, "\"}"));
+    let [open, close] = first;
+    if interleaved {
+        [vec![open], second, vec![close]].concat()
+    } else {
+        [vec![open, close], second].concat()
+    }
+}
+
+/// A call held back until the one before it is whole is charged once: the
+/// order the upstream sent the calls in changes nothing.
+#[tokio::test]
+async fn interleaved_calls_are_estimated_like_calls_in_sequence() {
+    // `{"x":1}` and `{"y":"0123456789"}`: 25 bytes.
+    let output = 25_f64 / 4.0;
+    for path in ["/v1/messages", "/v1/responses", CHAT] {
+        for stream in [true, false] {
+            for interleaved in [false, true] {
+                let mut frames = two_calls(interleaved);
+                frames.push(chat_chunk(json!({}), json!("tool_calls")));
+                let frames = data(&frames) + "data: [DONE]\n\n";
+                let base = upstream(Recorder::default(), frames, false).await;
+                let h = paid("openai_chat", &base);
+                let app = as_key(&h, Some(1000.0));
+                let mut body = prompt(path);
+                body["stream"] = json!(stream);
+                let resp = call(&app, path, &body).await;
+                assert_eq!(resp.status(), 200);
+                resp.into_body().collect().await.unwrap();
+                assert_spent(
+                    &h,
+                    input_of(&body) + 2.0 * output.ceil(),
+                    &format!("{path}, stream: {stream}, interleaved: {interleaved}"),
+                );
+            }
+        }
+    }
+}
+
+/// A reply that ends while a call is held is charged for what was read of
+/// it, once. The held call is never sent: the one before it is unfinished,
+/// and finishing that one would hand the client cut arguments to run.
+#[tokio::test]
+async fn a_reply_that_ends_while_a_call_is_held_is_charged_for_it() {
+    // `{"x":` and `{"y":"0123456789"}`; held back, `b` and `fn_b` count too.
+    ends_while_held(&["/v1/messages", "/v1/responses"], 5 + 18 + 5).await;
+}
+
+/// Passed through as it came, nothing is held: only the arguments count.
+#[tokio::test]
+async fn a_passed_through_reply_that_ends_early_is_charged_what_came() {
+    ends_while_held(&[CHAT], 5 + 18).await;
+}
+
+/// Two interleaved calls, the first never finished: first the connection
+/// breaks, then the client leaves. Each is charged for `bytes` of output.
+async fn ends_while_held(paths: &[&str], bytes: u32) {
+    let mut sent = two_calls(true);
+    sent.pop();
+    for &path in paths {
+        let body = prompt(path);
+        let want = input_of(&body) + 2.0 * (f64::from(bytes) / 4.0).ceil();
+
+        // The connection breaks.
+        let frames = data(&sent);
+        let base = spawn(Router::new().fallback(move || {
+            let frames = frames.clone();
+            async move {
+                let head = futures::stream::once(async move { Ok(frames) });
+                let cut = futures::stream::once(async {
+                    // Once the frames are out.
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                    Err(std::io::Error::other("cut"))
+                });
+                Response::builder()
+                    .header("content-type", "text/event-stream")
+                    .body(Body::from_stream(head.chain(cut)))
+                    .unwrap()
+            }
+        }))
+        .await;
+        let h = paid("openai_chat", &base);
+        let app = as_key(&h, Some(1000.0));
+        let resp = call(&app, path, &body).await;
+        assert_eq!(resp.status(), 200);
+        let out = resp.into_body().collect().await.unwrap().to_bytes();
+        let out = String::from_utf8_lossy(&out);
+        assert!(out.contains("upstream stream error"), "{out}");
+        if path != CHAT {
+            assert!(out.contains("fn_a") && !out.contains("fn_b"), "{out}");
+            assert!(!out.contains("output_item.done"), "{out}");
+        }
+        assert_spent(&h, want, &format!("{path}, cut off"));
+
+        // The client leaves.
+        let base = upstream(Recorder::default(), data(&sent), true).await;
+        let h = paid("openai_chat", &base);
+        let app = as_key(&h, Some(1000.0));
+        let resp = call(&app, path, &body).await;
+        read_until(resp, "fn_a").await;
+        assert_spent(&h, want, &format!("{path}, left"));
+    }
+}
+
+/// The same when the client leaves while the reply is collected for it.
+#[tokio::test]
+async fn a_collected_reply_left_while_a_call_is_held_is_charged_for_it() {
+    let mut sent = two_calls(true);
+    sent.pop();
+    let path = "/v1/messages";
+    let mut body = prompt(path);
+    body["stream"] = json!(false);
+    let rec = Recorder::default();
+    let base = upstream(rec.clone(), data(&sent), true).await;
+    let h = paid("openai_chat", &base);
+    let app = as_key(&h, Some(1000.0));
+    let left = tokio::time::timeout(std::time::Duration::from_secs(1), call(&app, path, &body));
+    assert!(left.await.is_err(), "the reply has not ended");
+    assert_eq!(rec.count(), 1);
+    assert_spent(&h, input_of(&body) + 2.0 * 7.0, "left a collected reply");
+}
+
+/// A provider that reports usage as it goes has counted the held call.
+#[tokio::test]
+async fn a_held_call_the_provider_reported_is_not_added() {
+    let mut sent = two_calls(true);
+    sent.pop();
+    sent.last_mut().unwrap()["usage"] = json!({"prompt_tokens": 5, "completion_tokens": 7});
+    let base = upstream(Recorder::default(), data(&sent), true).await;
+    let h = paid("openai_chat", &base);
+    let app = as_key(&h, Some(1000.0));
+    let path = "/v1/messages";
+    let resp = call(&app, path, &prompt(path)).await;
+    read_until(resp, "fn_a").await;
+    assert_spent(&h, 5.0 + 2.0 * 7.0, "reported");
+}
