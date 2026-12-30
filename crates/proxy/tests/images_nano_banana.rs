@@ -1753,6 +1753,113 @@ async fn more_than_one_image_skips_gemini_for_the_next_tier() {
     assert_eq!(rec.count(), 0);
 }
 
+/// An OpenRouter-style images upstream that, like the real one, answers 400
+/// to an option value it does not spell that way.
+fn strict_openrouter(rec: Recorder) -> Router {
+    Router::new().route(
+        "/images/generations",
+        post(move |h: HeaderMap, b: Bytes| {
+            let rec = rec.clone();
+            async move {
+                rec.record(&h, &b);
+                let sent = body_json(&b);
+                for (field, allowed) in [
+                    ("background", &["auto", "transparent", "opaque"][..]),
+                    (
+                        "resolution",
+                        &["1K", "1.5K", "2K", "2.5K", "3.5K", "4K", "8K"][..],
+                    ),
+                    ("output_format", &["png", "jpeg", "webp", "svg", "gif"][..]),
+                ] {
+                    if let Some(v) = sent.get(field)
+                        && !v.as_str().is_some_and(|v| allowed.contains(&v))
+                    {
+                        let msg = format!("invalid_value: {field}: {v}");
+                        return json_resp(400, json!({"error": {"code": 400, "message": msg}}));
+                    }
+                }
+                json_resp(200, json!({"created": 1, "data": [{"b64_json": "QQ=="}]}))
+            }
+        }),
+    )
+}
+
+/// Gemini (strict, or answering `status`) then [`strict_openrouter`].
+async fn strict_two_tier_case(gemini_status: Option<u16>) -> (Harness, Recorder, Recorder) {
+    let (gem, or) = (Recorder::default(), Recorder::default());
+    let gem_app = match gemini_status {
+        Some(status) => failing_gemini(gem.clone(), status),
+        None => strict_gemini(gem.clone(), Arc::default()),
+    };
+    let gem_base = spawn(gem_app).await;
+    let or_base = spawn(strict_openrouter(or.clone())).await;
+    let h = Harness::new(&gemini_then_openrouter_cfg(&gem_base, &or_base));
+    (h, gem, or)
+}
+
+#[tokio::test]
+async fn openrouter_gets_its_own_option_spelling_when_gemini_does_not_serve() {
+    // Gemini fails over, then is skipped (`n` above one).
+    for (gemini_status, n, gemini_calls) in [(Some(500), 1, 1), (Some(429), 1, 1), (None, 2, 0)] {
+        let case = format!("{gemini_status:?} n={n}");
+        let (h, gem, or) = strict_two_tier_case(gemini_status).await;
+        let (s, _, body) = h
+            .post(
+                "/v1/images/generations",
+                json!({
+                    "model": MODEL, "prompt": "a sticker", "n": n,
+                    "background": "TRANSPARENT", "resolution": "2k", "output_format": "PNG"
+                }),
+            )
+            .await;
+        assert_eq!(s, 200, "{case}: {}", String::from_utf8_lossy(&body));
+        assert_eq!((gem.count(), or.count()), (gemini_calls, 1), "{case}");
+        // The whole body: nothing the client did not send is added.
+        assert_eq!(
+            or.last_body(),
+            json!({
+                "model": format!("google/{MODEL}"), "prompt": "a sticker", "n": n,
+                "background": "transparent", "resolution": "2K", "output_format": "png"
+            }),
+            "{case}"
+        );
+        // Gemini still gets its own spelling.
+        if gemini_calls > 0 {
+            assert_eq!(
+                gem.last_body()["generationConfig"]["imageConfig"],
+                json!({"imageSize": "2K", "background": "TRANSPARENT"}),
+                "{case}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn image_options_openrouter_does_not_document_pass_through_unchanged() {
+    let rec = Recorder::default();
+    let base = spawn(images_upstream(
+        rec.clone(),
+        json!({"data": [{"b64_json": "QQ=="}]}),
+    ))
+    .await;
+    let h = Harness::new(&openrouter_cfg(&base));
+    for options in [
+        json!({"background": " Checkerboard ", "resolution": "16k", "output_format": "AVIF"}),
+        json!({"background": null, "resolution": 2, "output_format": ["PNG"]}),
+        json!({"background": "", "quality": "HIGH", "aspect_ratio": " 16:9 "}),
+        json!({}),
+    ] {
+        let mut req = options.clone();
+        req["model"] = json!(MODEL);
+        req["prompt"] = json!("a cat");
+        let mut want = req.clone();
+        want["model"] = json!(format!("google/{MODEL}"));
+        let (s, _, body) = h.post("/v1/images/generations", req).await;
+        assert_eq!(s, 200, "{options}: {}", String::from_utf8_lossy(&body));
+        assert_eq!(rec.last_body(), want, "{options}");
+    }
+}
+
 #[tokio::test]
 async fn gemini_tasks_never_fall_back_to_other_providers() {
     let refs = json!([{"url": "https://example.invalid/small.png"}]);

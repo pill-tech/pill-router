@@ -340,6 +340,35 @@ fn gemini_enum(body: &Value, key: &str, allowed: &[&'static str]) -> Option<&'st
     allowed.iter().copied().find(|a| *a == v)
 }
 
+/// Option values as OpenRouter's images API spells them: it refuses any other
+/// spelling with a 400 (no failover), where Gemini native takes any case.
+const OPENROUTER_SPELLINGS: [(&str, &[&str]); 3] = [
+    ("background", &["auto", "transparent", "opaque"]),
+    (
+        "resolution",
+        &["1K", "1.5K", "2K", "2.5K", "3.5K", "4K", "8K"],
+    ),
+    ("output_format", &["png", "jpeg", "webp", "svg", "gif"]),
+];
+
+/// Respells the known option values of an OpenAI-style images body, ignoring
+/// case and surrounding blanks (`jpg` is `jpeg`). Anything else is left as
+/// the client sent it: another provider may take values of its own.
+fn respell_image_options(body: &mut Value) {
+    for (field, known) in OPENROUTER_SPELLINGS {
+        let Some(sent) = str_field(body, field) else {
+            continue;
+        };
+        let sent = match field {
+            "output_format" if sent.eq_ignore_ascii_case("jpg") => "jpeg",
+            _ => sent,
+        };
+        if let Some(v) = known.iter().find(|k| k.eq_ignore_ascii_case(sent)) {
+            body[field] = json!(v);
+        }
+    }
+}
+
 /// The request's task, if it is a Gemini one (`UPSCALE`, `SVG_LAYERING`).
 fn image_task(body: &Value) -> Option<&'static str> {
     gemini_enum(body, "task", &GEMINI_TASKS)
@@ -791,13 +820,15 @@ async fn try_provider(
             gemini_request(body, prompt, gemini_parts, &upstream_model),
         ),
         _ => {
-            // Every other field (`input_references` too) passes through
-            // untouched; `stream: true` was refused up front, so a leftover
-            // `stream` is a no-op to drop.
+            // Known option values are respelled; every other field
+            // (`input_references` too) passes through untouched.
+            // `stream: true` was refused up front, so a leftover `stream` is
+            // a no-op to drop.
             let mut b = body.clone();
             if let Some(o) = b.as_object_mut() {
                 o.remove("stream");
             }
+            respell_image_options(&mut b);
             b["model"] = json!(upstream_model);
             (format!("{base}/images/generations"), b)
         }
@@ -1908,6 +1939,53 @@ mod tests {
         assert_eq!(output_mime("svg").as_deref(), Some("image/svg+xml"));
         assert_eq!(output_mime("image/avif").as_deref(), Some("image/avif"));
         assert_eq!(output_mime("bmp"), None);
+    }
+
+    #[test]
+    fn known_image_options_are_respelled_and_the_rest_left_alone() {
+        let respelled = |mut body: Value| {
+            respell_image_options(&mut body);
+            body
+        };
+        for (field, sent, want) in [
+            ("background", "TRANSPARENT", "transparent"),
+            ("background", " Opaque\n", "opaque"),
+            ("background", "AUTO", "auto"),
+            ("resolution", "1k", "1K"),
+            ("resolution", "1.5k", "1.5K"),
+            ("resolution", " 2k ", "2K"),
+            ("resolution", "2.5k", "2.5K"),
+            ("resolution", "3.5k", "3.5K"),
+            ("resolution", "4K", "4K"),
+            ("resolution", "8k", "8K"),
+            ("output_format", "PNG", "png"),
+            ("output_format", "Jpeg", "jpeg"),
+            ("output_format", " JPG ", "jpeg"),
+            ("output_format", "WebP", "webp"),
+            ("output_format", "SVG", "svg"),
+            ("output_format", "GIF", "gif"),
+        ] {
+            assert_eq!(
+                respelled(json!({ field: sent })),
+                json!({ field: want }),
+                "{field}={sent:?}"
+            );
+        }
+        for body in [
+            json!({}),
+            json!({"prompt": "TRANSPARENT"}),
+            json!({"background": " Checkerboard ", "resolution": "16k", "output_format": "AVIF"}),
+            json!({"background": "", "resolution": "  ", "output_format": "image/PNG"}),
+            // A value of one field is not one of another's.
+            json!({"background": "PNG", "resolution": "AUTO", "output_format": "2k"}),
+            json!({"background": "JPG", "resolution": "512"}),
+            json!({"background": null, "resolution": 2, "output_format": ["PNG"]}),
+            // Out of scope: these keep the client's spelling.
+            json!({"quality": "HIGH", "size": "1024X1024", "aspect_ratio": " 16:9 ",
+                   "thinking_level": "HIGH", "task": "UPSCALE"}),
+        ] {
+            assert_eq!(respelled(body.clone()), body);
+        }
     }
 
     #[test]
