@@ -900,8 +900,10 @@ fn classify(m: &ModelRoute, f: &RouteFacts) -> (bool, Vec<&'static str>, Vec<&'s
         harnesses.push("opencode");
         harnesses.push("pi");
     }
-    // Muse Code speaks only the Responses API.
-    if http && responses {
+    // Muse Code speaks only the Responses API, and its tools (`namespace`
+    // entries) have no Chat form: a route without a native Responses target
+    // refuses them, even when its family gives it the `openai_responses` wire.
+    if f.has_codex_http_oauth || f.has_responses_api {
         harnesses.push("muse");
     }
     (http, wires, harnesses)
@@ -1949,8 +1951,19 @@ target = { kind = "api_provider_pool", providers = ["chat"] }
         assert_eq!(ids, vec!["alpha", "beta-latest"]);
     }
 
-    /// Non-Claude, non-OpenAI models on each native API dialect.
+    /// Models of each family on API dialects that are not their own, and one
+    /// with both a Codex HTTP OAuth tier and a Chat API tier.
     const DIALECTS: &str = r#"
+[[accounts]]
+id = "cx-oauth"
+provider = "codex"
+http_oauth_enabled = true
+
+[[api_providers]]
+id = "chat"
+dialect = "openai_chat"
+base_url = "http://127.0.0.1:9/v1"
+
 [[api_providers]]
 id = "anth"
 dialect = "anthropic_messages"
@@ -1970,6 +1983,23 @@ target = { kind = "api_provider_pool", providers = ["anth"] }
 model = "llama-4-responses"
 [[models.tiers]]
 target = { kind = "api_provider_pool", providers = ["resp"] }
+
+[[models]]
+model = "gpt-6-chat"
+[[models.tiers]]
+target = { kind = "api_provider_pool", providers = ["chat"] }
+
+[[models]]
+model = "claude-opus-responses"
+[[models.tiers]]
+target = { kind = "api_provider_pool", providers = ["resp"] }
+
+[[models]]
+model = "gpt-6-codex-chat"
+[[models.tiers]]
+target = { kind = "subscription_pool", provider = "codex", accounts = ["cx-oauth"] }
+[[models.tiers]]
+target = { kind = "api_provider_pool", providers = ["chat"] }
 "#;
 
     #[test]
@@ -1992,10 +2022,54 @@ target = { kind = "api_provider_pool", providers = ["resp"] }
         );
     }
 
-    /// Every recommended client can use one of the model's wires, and Muse
-    /// (Responses API only) is listed wherever that wire is.
+    /// Muse's tools have no Chat form, so it needs a target that speaks the
+    /// Responses API natively; the wire alone is not enough.
+    #[test]
+    fn muse_needs_a_native_responses_target() {
+        let s = state(DIALECTS);
+        let row = |c: &Capabilities, id: &str| {
+            let m = model(c, id);
+            (m.wires.clone(), m.recommended_harnesses.clone())
+        };
+        let native = (
+            vec!["openai_responses", "openai_chat"],
+            vec!["codex", "opencode", "pi", "muse"],
+        );
+        let chat_only = (
+            vec!["openai_responses", "openai_chat"],
+            vec!["codex", "opencode", "pi"],
+        );
+        let c = capabilities(&s, None);
+        // The family alone gives the wire, not Muse.
+        assert_eq!(row(&c, "gpt-6-chat"), chat_only);
+        // Any family on a Responses provider gets both.
+        assert_eq!(
+            row(&c, "claude-opus-responses"),
+            (
+                vec!["anthropic", "openai_responses", "openai_chat"],
+                vec!["claude-code", "codex", "opencode", "pi", "muse"]
+            )
+        );
+        // One native target is enough, whatever the other tiers speak...
+        assert_eq!(row(&c, "gpt-6-codex-chat"), native);
+        // ...until subscriptions are refused and only Chat is left.
+        s.set_subscription_gate(Arc::new(|| Some("refused".to_string())));
+        let c = capabilities(&s, None);
+        assert_eq!(row(&c, "gpt-6-codex-chat"), chat_only);
+    }
+
+    /// Every recommended client can use one of the model's wires, and each
+    /// list keeps the same order.
     #[test]
     fn recommended_harnesses_match_wires_on_the_shared_fixtures() {
+        const ORDER: [&str; 6] = [
+            "claude-code",
+            "codex",
+            "antigravity",
+            "opencode",
+            "pi",
+            "muse",
+        ];
         for toml in [BASE, DIALECTS, LEARNED, MEDIA, KINDS] {
             for refused in [false, true] {
                 let s = state(toml);
@@ -2013,12 +2087,11 @@ target = { kind = "api_provider_pool", providers = ["resp"] }
                         };
                         assert!(m.wires.contains(&wire), "{}: {h} without {wire}", m.id);
                     }
-                    assert_eq!(
-                        m.recommended_harnesses.contains(&"muse"),
-                        m.wires.contains(&"openai_responses"),
-                        "{}",
-                        m.id
-                    );
+                    let in_order: Vec<_> = ORDER
+                        .into_iter()
+                        .filter(|h| m.recommended_harnesses.contains(h))
+                        .collect();
+                    assert_eq!(m.recommended_harnesses, in_order, "{}", m.id);
                 }
             }
         }
