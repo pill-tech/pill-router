@@ -899,12 +899,10 @@ fn classify(m: &ModelRoute, f: &RouteFacts) -> (bool, Vec<&'static str>, Vec<&'s
     if http {
         harnesses.push("opencode");
         harnesses.push("pi");
-        if !matches!(family, ModelFamily::Claude | ModelFamily::Openai)
-            && !f.has_claude_http_oauth
-            && !f.has_codex_http_oauth
-        {
-            harnesses.push("muse");
-        }
+    }
+    // Muse Code speaks only the Responses API.
+    if http && responses {
+        harnesses.push("muse");
     }
     (http, wires, harnesses)
 }
@@ -1729,7 +1727,7 @@ target = { kind = "api_provider_pool", providers = ["gem"] }
             (
                 true,
                 vec!["openai_responses", "openai_chat"],
-                vec!["codex", "opencode", "pi"]
+                vec!["codex", "opencode", "pi", "muse"]
             )
         );
         assert_eq!(row("gpt-6-acp"), (false, vec![], vec![]));
@@ -1738,7 +1736,7 @@ target = { kind = "api_provider_pool", providers = ["gem"] }
             (
                 true,
                 vec!["openai_responses", "openai_chat"],
-                vec!["codex", "opencode", "pi"]
+                vec!["codex", "opencode", "pi", "muse"]
             )
         );
         assert_eq!(
@@ -1750,12 +1748,12 @@ target = { kind = "api_provider_pool", providers = ["gem"] }
             (
                 true,
                 vec!["openai_chat", "antigravity_grant"],
-                vec!["antigravity", "opencode", "pi", "muse"]
+                vec!["antigravity", "opencode", "pi"]
             )
         );
         assert_eq!(
             row("llama-4"),
-            (true, vec!["openai_chat"], vec!["opencode", "pi", "muse"])
+            (true, vec!["openai_chat"], vec!["opencode", "pi"])
         );
         assert_eq!(row("muse-1"), (false, vec![], vec![]));
         assert_eq!(row("gemini-image"), (false, vec![], vec![]));
@@ -1803,7 +1801,7 @@ target = { kind = "api_provider_pool", providers = ["gem"] }
         assert_eq!(c.grant_brokers.antigravity.models, vec!["gemini-4-neon"]);
         assert_eq!(
             model(&c, "gemini-4-hybrid").recommended_harnesses,
-            vec!["opencode", "pi", "muse"]
+            vec!["opencode", "pi"]
         );
         s.db.upsert_account("ag2", SubscriptionProvider::Antigravity, "", "disabled")
             .unwrap();
@@ -1884,7 +1882,7 @@ target = { kind = "api_provider_pool", providers = ["gem"] }
         let m = model(&c, "gemini-4-hybrid");
         assert!(!m.available);
         assert_eq!(m.wires, vec!["openai_chat"]);
-        assert_eq!(m.recommended_harnesses, vec!["opencode", "pi", "muse"]);
+        assert_eq!(m.recommended_harnesses, vec!["opencode", "pi"]);
         // Nothing was recorded.
         assert!(s.db.recent_errors(100).unwrap().is_empty());
     }
@@ -1951,10 +1949,8 @@ target = { kind = "api_provider_pool", providers = ["chat"] }
         assert_eq!(ids, vec!["alpha", "beta-latest"]);
     }
 
-    #[test]
-    fn api_dialects_set_wires_for_other_families() {
-        let s = state(
-            r#"
+    /// Non-Claude, non-OpenAI models on each native API dialect.
+    const DIALECTS: &str = r#"
 [[api_providers]]
 id = "anth"
 dialect = "anthropic_messages"
@@ -1974,15 +1970,18 @@ target = { kind = "api_provider_pool", providers = ["anth"] }
 model = "llama-4-responses"
 [[models.tiers]]
 target = { kind = "api_provider_pool", providers = ["resp"] }
-"#,
-        );
+"#;
+
+    #[test]
+    fn api_dialects_set_wires_for_other_families() {
+        let s = state(DIALECTS);
         let c = capabilities(&s, None);
         let m = model(&c, "llama-4-anthropic");
         assert!(m.http_tools_supported);
         assert_eq!(m.wires, vec!["anthropic", "openai_chat"]);
         assert_eq!(
             m.recommended_harnesses,
-            vec!["claude-code", "opencode", "pi", "muse"]
+            vec!["claude-code", "opencode", "pi"]
         );
         let m = model(&c, "llama-4-responses");
         assert!(m.http_tools_supported);
@@ -1991,6 +1990,38 @@ target = { kind = "api_provider_pool", providers = ["resp"] }
             m.recommended_harnesses,
             vec!["codex", "opencode", "pi", "muse"]
         );
+    }
+
+    /// Every recommended client can use one of the model's wires, and Muse
+    /// (Responses API only) is listed wherever that wire is.
+    #[test]
+    fn recommended_harnesses_match_wires_on_the_shared_fixtures() {
+        for toml in [BASE, DIALECTS, LEARNED, MEDIA, KINDS] {
+            for refused in [false, true] {
+                let s = state(toml);
+                if refused {
+                    s.set_subscription_gate(Arc::new(|| Some("refused".to_string())));
+                }
+                for m in &capabilities(&s, None).models {
+                    for h in &m.recommended_harnesses {
+                        let wire = match *h {
+                            "claude-code" => "anthropic",
+                            "codex" | "muse" => "openai_responses",
+                            "antigravity" => "antigravity_grant",
+                            "opencode" | "pi" => "openai_chat",
+                            other => panic!("{}: unknown harness {other}", m.id),
+                        };
+                        assert!(m.wires.contains(&wire), "{}: {h} without {wire}", m.id);
+                    }
+                    assert_eq!(
+                        m.recommended_harnesses.contains(&"muse"),
+                        m.wires.contains(&"openai_responses"),
+                        "{}",
+                        m.id
+                    );
+                }
+            }
+        }
     }
 
     #[test]

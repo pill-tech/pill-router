@@ -708,6 +708,7 @@ while every account is cooling down. `dry` and `available_at` say when a model o
 `grant_brokers.antigravity.available` only says that signed-in Antigravity accounts are set up, so it
 stays true through a cooldown. `wires` lists the HTTP APIs that accept client-side tools for that
 model, plus `antigravity_grant` when you can lease an Antigravity token for it.
+`recommended_harnesses` names only clients that can use one of the model's `wires`.
 `tier_kinds` lists the kinds of tier set up to serve a model, in route order: `subscription` (an
 enabled, signed-in subscription account; one that is rate limited or out of quota still counts)
 and/or `api` (an enabled API provider). It does not follow cooldowns; use `available` for that.
