@@ -98,7 +98,7 @@ async fn openrouter_passthrough_preserves_image_options_and_strips_stream() {
     assert_eq!(sent["n"], 1);
     assert_eq!(
         sent["input_references"],
-        json!([{"url": "https://example.invalid/ref.png"}])
+        json!([{"type": "image_url", "image_url": {"url": "https://example.invalid/ref.png"}}])
     );
     assert_eq!(sent["provider"], json!({"order": ["google"]}));
     assert_eq!(
@@ -1754,7 +1754,8 @@ async fn more_than_one_image_skips_gemini_for_the_next_tier() {
 }
 
 /// An OpenAI-style images upstream that, like OpenRouter, answers 400 to a
-/// `background` or `output_format` it does not spell that way. It takes any
+/// `background` or `output_format` it does not spell that way, and to an
+/// `input_references` entry not in the full `image_url` shape. It takes any
 /// `resolution`: on loopback it is not OpenRouter's host, so that one arrives
 /// as the client sent it.
 fn strict_openai_style(rec: Recorder) -> Router {
@@ -1773,6 +1774,13 @@ fn strict_openai_style(rec: Recorder) -> Router {
                         && !v.as_str().is_some_and(|v| allowed.contains(&v))
                     {
                         let msg = format!("invalid_value: {field}: {v}");
+                        return json_resp(400, json!({"error": {"code": 400, "message": msg}}));
+                    }
+                }
+                let refs = sent.get("input_references").and_then(Value::as_array);
+                for (i, r) in refs.into_iter().flatten().enumerate() {
+                    if r["type"] != "image_url" || !r["image_url"]["url"].is_string() {
+                        let msg = format!("invalid_value: input_references[{i}]: {r}");
                         return json_resp(400, json!({"error": {"code": 400, "message": msg}}));
                     }
                 }
@@ -1834,6 +1842,53 @@ async fn the_next_tier_gets_its_own_option_spelling_when_gemini_does_not_serve()
 }
 
 #[tokio::test]
+async fn the_next_tier_gets_full_shape_references_when_gemini_fails() {
+    // Gemini answers a 5xx, then cannot be reached at all.
+    for gemini_status in [Some(500), None] {
+        let case = format!("{gemini_status:?}");
+        let (gem, or) = (Recorder::default(), Recorder::default());
+        let gem_base = match gemini_status {
+            Some(status) => spawn(failing_gemini(gem.clone(), status)).await,
+            None => {
+                // A port nothing listens on: the connection is refused.
+                let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                format!("http://{}", l.local_addr().unwrap())
+            }
+        };
+        let or_base = spawn(strict_openai_style(or.clone())).await;
+        let h = Harness::new(&gemini_then_openrouter_cfg(&gem_base, &or_base));
+        let (s, _, body) = h
+            .post(
+                "/v1/images/generations",
+                json!({
+                    "model": MODEL, "prompt": "in this style",
+                    "input_references": [
+                        {"url": "data:image/png;base64,AAAA"},
+                        {"image_url": "https://example.invalid/b.png"}
+                    ]
+                }),
+            )
+            .await;
+        let out = body_json(&body);
+        assert_eq!(s, 200, "{case}: {out}");
+        assert_eq!(out["data"][0]["b64_json"], "QQ==", "{case}: {out}");
+        let gemini_calls = usize::from(gemini_status.is_some());
+        assert_eq!((gem.count(), or.count()), (gemini_calls, 1), "{case}");
+        assert_eq!(
+            or.last_body(),
+            json!({
+                "model": format!("google/{MODEL}"), "prompt": "in this style",
+                "input_references": [
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+                    {"type": "image_url", "image_url": {"url": "https://example.invalid/b.png"}}
+                ]
+            }),
+            "{case}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn undocumented_image_options_pass_through_unchanged() {
     let rec = Recorder::default();
     let base = spawn(images_upstream(
@@ -1891,7 +1946,8 @@ async fn references_gemini_cannot_take_skip_it() {
         "data:image/gif;base64,R0lGOD",
     ] {
         let refs = json!([{"url": "https://example.invalid/ok.png"}, {"url": url}]);
-        // An ordinary generation goes on to OpenRouter, references verbatim.
+        // An ordinary generation goes on to OpenRouter, every reference in its
+        // full shape and its URL as sent.
         let (h, gem, or) = two_tier_case(None, json!({"data": [{"b64_json": "QQ=="}]})).await;
         let (s, _, body) = h
             .post(
@@ -1901,7 +1957,14 @@ async fn references_gemini_cannot_take_skip_it() {
             .await;
         assert_eq!(s, 200, "{url}: {}", String::from_utf8_lossy(&body));
         assert_eq!((gem.count(), or.count()), (0, 1), "{url}");
-        assert_eq!(or.last_body()["input_references"], refs, "{url}");
+        assert_eq!(
+            or.last_body()["input_references"],
+            json!([
+                {"type": "image_url", "image_url": {"url": "https://example.invalid/ok.png"}},
+                {"type": "image_url", "image_url": {"url": url}}
+            ]),
+            "{url}"
+        );
 
         // An upscale has nowhere else to go.
         let (s, _, body) = h

@@ -608,6 +608,40 @@ fn reference_url(item: &Value) -> Option<&str> {
     Some(url.trim()).filter(|u| !u.is_empty())
 }
 
+/// Rewrites each `input_references` entry [`reference_url`] accepts to the
+/// full `{"type": "image_url", "image_url": {"url": ..}}`: OpenRouter refuses
+/// the shorter shapes with a 400 (no failover). Other keys, of the entry and
+/// of its `image_url` object, stay where they are.
+fn expand_input_references(body: &mut Value) {
+    let Some(items) = body
+        .get_mut("input_references")
+        .and_then(Value::as_array_mut)
+    else {
+        return;
+    };
+    for item in items {
+        let Some(url) = reference_url(item).map(str::to_string) else {
+            continue;
+        };
+        let Some(entry) = item.as_object_mut() else {
+            continue;
+        };
+        entry.insert("type".into(), json!("image_url"));
+        match entry.get_mut("image_url") {
+            Some(Value::Object(image)) => {
+                image.insert("url".into(), Value::String(url));
+            }
+            sent => {
+                // Without an `image_url`, the entry's own `url` was the image.
+                if sent.is_none() {
+                    entry.remove("url");
+                }
+                entry.insert("image_url".into(), json!({ "url": url }));
+            }
+        }
+    }
+}
+
 /// The request's `input_references` as image sources (none when absent).
 fn input_references(body: &Value) -> Result<Vec<ImageSource>, String> {
     let items = match body.get("input_references") {
@@ -836,8 +870,8 @@ async fn try_provider(
         ),
         _ => {
             // Known option values are respelled (`resolution` only for
-            // OpenRouter); every other field (`input_references` too) passes
-            // through untouched.
+            // OpenRouter) and `input_references` entries take their full
+            // shape; every other field passes through untouched.
             // `stream: true` was refused up front, so a leftover `stream` is
             // a no-op to drop.
             let mut b = body.clone();
@@ -845,6 +879,7 @@ async fn try_provider(
                 o.remove("stream");
             }
             respell_openai_style_options(&mut b, is_openrouter(&p.base_url));
+            expand_input_references(&mut b);
             b["model"] = json!(upstream_model);
             (format!("{base}/images/generations"), b)
         }
@@ -2227,6 +2262,110 @@ mod tests {
                 .len(),
             14
         );
+    }
+
+    #[test]
+    fn input_references_expand_to_the_full_shape() {
+        let expanded = |mut body: Value| {
+            expand_input_references(&mut body);
+            body
+        };
+        let full = |url: &str| json!({"type": "image_url", "image_url": {"url": url}});
+        let cases = [
+            // Every shape `input_references_accept_every_shape` accepts.
+            (
+                full("data:image/png;base64,AAAA"),
+                full("data:image/png;base64,AAAA"),
+            ),
+            (
+                json!({"type": "image_url", "image_url": " https://example.invalid/a.png "}),
+                full("https://example.invalid/a.png"),
+            ),
+            (
+                json!({"image_url": {"url": "HTTPS://example.invalid/b.jpg?w=1"}}),
+                full("HTTPS://example.invalid/b.jpg?w=1"),
+            ),
+            (
+                json!({"image_url": "https://example.invalid/c"}),
+                full("https://example.invalid/c"),
+            ),
+            // The URL itself is only trimmed, never rewritten.
+            (
+                json!({"url": "DATA:Image/WEBP;Charset=UTF-8;BASE64,BBBB"}),
+                full("DATA:Image/WEBP;Charset=UTF-8;BASE64,BBBB"),
+            ),
+            (
+                json!({"url": "data:image/jpg;base64,/9j/"}),
+                full("data:image/jpg;base64,/9j/"),
+            ),
+            (
+                json!({"url": "data:image/png;base64,AAAA\r\nBB BB\n\tCCCC\n"}),
+                full("data:image/png;base64,AAAA\r\nBB BB\n\tCCCC"),
+            ),
+            (
+                json!({"type": "image_url", "url": "https://example.invalid/d.png"}),
+                full("https://example.invalid/d.png"),
+            ),
+            (
+                json!({"image_url": {"url": "\thttps://example.invalid/e.png\n"}}),
+                full("https://example.invalid/e.png"),
+            ),
+            // Extra keys stay where they are, on the entry and inside
+            // `image_url`.
+            (
+                json!({"url": "https://example.invalid/f.png", "detail": "low", "id": 1}),
+                json!({"type": "image_url", "detail": "low", "id": 1,
+                       "image_url": {"url": "https://example.invalid/f.png"}}),
+            ),
+            (
+                json!({"image_url": "https://example.invalid/g.png", "id": 2}),
+                json!({"type": "image_url", "id": 2,
+                       "image_url": {"url": "https://example.invalid/g.png"}}),
+            ),
+            (
+                json!({"id": 3, "image_url": {"url": "https://example.invalid/h.png",
+                                             "detail": "high"}}),
+                json!({"type": "image_url", "id": 3,
+                       "image_url": {"url": "https://example.invalid/h.png", "detail": "high"}}),
+            ),
+            (
+                json!({"type": "image_url", "id": 4,
+                       "image_url": {"url": "https://example.invalid/i.png", "detail": "high"}}),
+                json!({"type": "image_url", "id": 4,
+                       "image_url": {"url": "https://example.invalid/i.png", "detail": "high"}}),
+            ),
+            // `image_url` wins; the unused `url` is left alone.
+            (
+                json!({"url": " unused ", "image_url": "https://example.invalid/j.png"}),
+                json!({"type": "image_url", "url": " unused ",
+                       "image_url": {"url": "https://example.invalid/j.png"}}),
+            ),
+            (
+                json!({"url": 5, "image_url": {"url": "https://example.invalid/k.png"}}),
+                json!({"type": "image_url", "url": 5,
+                       "image_url": {"url": "https://example.invalid/k.png"}}),
+            ),
+        ];
+        for (sent, want) in &cases {
+            let got = expanded(json!({ "input_references": [sent] }));
+            assert_eq!(got, json!({ "input_references": [want] }), "{sent}");
+            // The full shape is left as it is, and both arms read one URL.
+            assert_eq!(expanded(got.clone()), got, "{sent}");
+            assert_eq!(reference_url(sent), reference_url(want), "{sent}");
+        }
+        // Order and count are kept, and other fields are not touched.
+        let (sent, want): (Vec<Value>, Vec<Value>) = cases.into_iter().unzip();
+        assert_eq!(
+            expanded(json!({"prompt": "x", "url": "y", "input_references": sent})),
+            json!({"prompt": "x", "url": "y", "input_references": want})
+        );
+        for same in [
+            json!({"prompt": "x"}),
+            json!({"input_references": null}),
+            json!({"input_references": []}),
+        ] {
+            assert_eq!(expanded(same.clone()), same);
+        }
     }
 
     #[test]
