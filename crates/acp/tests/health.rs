@@ -11,7 +11,7 @@ use parking_lot::Mutex;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use pill_router_acp::account_identity::META_WORKSPACE_DOMAIN;
+use pill_router_acp::account_identity::{META_EMAIL, META_WORKSPACE_DOMAIN};
 use pill_router_acp::health::{
     HealthMonitor, ProbeRefusal, Prober, TRIGGER_MANUAL, TRIGGER_RECHECK,
 };
@@ -2139,6 +2139,15 @@ fn m(mins: i64) -> DateTime<Utc> {
 /// Five seats of one domain, a personal account on another plan and one seat
 /// of another domain; first evaluated at 00:00.
 fn cut_with(prober: FakeProber, tweak: impl FnOnce(&mut RouterConfig)) -> Fx {
+    cut_and(Vec::new(), prober, tweak)
+}
+
+/// [`cut_with`], and the accounts `more`.
+fn cut_and(
+    more: Vec<(AccountConfig, Option<&str>)>,
+    prober: FakeProber,
+    tweak: impl FnOnce(&mut RouterConfig),
+) -> Fx {
     let mut accounts: Vec<_> = CUT.iter().map(|id| (ws(id), Some("example.com"))).collect();
     let ultra = account(
         "ag-ultra",
@@ -2147,6 +2156,7 @@ fn cut_with(prober: FakeProber, tweak: impl FnOnce(&mut RouterConfig)) -> Fx {
     );
     accounts.push((ultra, None));
     accounts.push((ws("ws-other"), Some(TENANT_B)));
+    accounts.extend(more);
     let fx = fixture_with(accounts, prober, |c| {
         c.models
             .push(route(HEAVY, SubscriptionProvider::Antigravity));
@@ -3428,4 +3438,184 @@ fn a_flag_from_before_holds_looks_for_use_days_back() {
         after.evaluate(m(4 * day));
         assert_eq!(after.is_cut(), held, "{turn:?}");
     }
+}
+
+// ---------------------------------------------------------------- a seat with no stored domain
+
+/// A sixth seat of the cut domain, signed in before Google's name for its
+/// domain was kept.
+const MAILED: &str = "ws-mailed";
+
+/// [`cut`] with [`MAILED`], of which not even the email is known yet.
+fn cut_and_mailed() -> Fx {
+    cut_and(vec![(ws(MAILED), None)], FakeProber::default(), |_| {})
+}
+
+impl Fx {
+    fn set_email(&self, id: &str, email: &str) {
+        self.db.set_account_meta(id, META_EMAIL, email).unwrap();
+    }
+}
+
+#[test]
+fn a_seat_known_by_its_email_is_counted_held_and_released_with_its_domain() {
+    for serves in ["ws-4", MAILED] {
+        let fx = cut_and_mailed();
+        fx.set_email(MAILED, "Person@Example.com");
+        fx.refused_with_room("ws-1", m(60));
+        fx.refused_with_room("ws-2", m(80));
+        fx.used("ag-ultra", m(84), m(84), 500);
+        fx.evaluate(m(85));
+        assert!(!fx.is_cut(), "two of six");
+        // Its own refusal is the third, and three of six are enough.
+        fx.refused_with_room(MAILED, m(100));
+        fx.evaluate(m(105));
+        assert!(fx.is_cut());
+        let seats = || CUT.into_iter().chain([MAILED]);
+        for id in seats() {
+            let rec = fx.rec(id);
+            assert_eq!(fx.state(id), DRAINED, "{id}");
+            assert_eq!(rec.domain.as_deref(), Some("example.com"), "{id}");
+            assert_eq!(rec.drain.held_since, Some(m(105)), "{id}");
+            assert_eq!(rec.probe_due_at, Some(m(105 + 300)), "{id}");
+        }
+        let (summary, _) = fx.monitor.summary();
+        let flagged = summary["drained_domains"][0]["accounts"].as_array();
+        assert_eq!(flagged.unwrap().len(), 6, "{summary}");
+        fx.used(serves, m(120), m(121), 10);
+        fx.evaluate(m(122));
+        for id in seats() {
+            assert_eq!(fx.state(id), HEALTHY, "{serves}: {id}");
+        }
+        // Only the domain is kept or shown, never the email.
+        let events = fx
+            .db
+            .query_activity_events(&ActivityQuery {
+                limit: 100,
+                account_id: Some(MAILED.into()),
+                ..Default::default()
+            })
+            .unwrap()
+            .events;
+        assert!(!events.is_empty());
+        for shown in [
+            serde_json::to_string(&fx.rec(MAILED)).unwrap(),
+            fx.monitor.view(&fx.acct(MAILED)).to_string(),
+            summary.to_string(),
+            serde_json::to_string(&events).unwrap(),
+        ] {
+            assert!(shown.contains("example.com"), "{shown}");
+            assert!(!shown.to_lowercase().contains("person"), "{shown}");
+            assert!(!shown.contains('@'), "{shown}");
+        }
+        let hosted = fx.db.account_meta(MAILED, META_WORKSPACE_DOMAIN).unwrap();
+        assert_eq!(hosted, None);
+    }
+}
+
+#[test]
+fn use_of_a_seat_known_by_its_email_is_use_of_its_domain() {
+    let flagged = |refused: usize, what: &dyn Fn(&Fx)| {
+        let fx = cut_and_mailed();
+        fx.set_email(MAILED, "person@example.com");
+        for (i, id) in CUT.iter().take(refused).enumerate() {
+            fx.refused_with_room(id, m(60 + 20 * i as i64));
+        }
+        what(&fx);
+        fx.evaluate(m(130));
+        fx.is_cut()
+    };
+    // It served after three of the six were refused: the domain is alive.
+    let elsewhere = |fx: &Fx| fx.used("ag-ultra", m(110), m(110), 500);
+    assert!(flagged(3, &elsewhere));
+    assert!(!flagged(3, &|fx| {
+        elsewhere(fx);
+        fx.used(MAILED, m(105), m(106), 10);
+    }));
+    // It served after the first of four refusals. The other three are enough,
+    // but nobody outside the domain served: Google may be down.
+    let own = |fx: &Fx| fx.used(MAILED, m(70), m(71), 10);
+    assert!(!flagged(4, &own));
+    assert!(flagged(4, &|fx| {
+        own(fx);
+        elsewhere(fx);
+    }));
+}
+
+/// The records of a held domain, written while one of its seats counted as
+/// outside it.
+#[test]
+fn a_held_domain_takes_in_a_seat_known_by_its_email_after_a_restart() {
+    for served in [false, true] {
+        let fx = cut_and_mailed();
+        fx.cut_off();
+        if served {
+            fx.used(MAILED, m(110), m(111), 10);
+        }
+        fx.evaluate(m(115));
+        assert!(fx.is_cut());
+        let before = fx.rec(MAILED);
+        assert_eq!(fx.state(MAILED), HEALTHY);
+        assert_eq!((before.domain, before.drain.held_since), (None, None));
+        let hold = fx.rec("ws-1").drain;
+        assert_eq!(hold.held_since, Some(m(105)));
+
+        fx.set_email(MAILED, "person@example.com");
+        let fx = fx.restarted();
+        assert!(fx.is_cut(), "before the first evaluation");
+        fx.evaluate(m(120));
+        // Its use since the flag was the domain's all along.
+        assert_eq!(fx.is_cut(), !served);
+        for id in CUT.into_iter().chain([MAILED]) {
+            let rec = fx.rec(id);
+            assert_eq!(rec.domain.as_deref(), Some("example.com"), "{id}");
+            if served {
+                assert_eq!(fx.state(id), HEALTHY, "{id}");
+                continue;
+            }
+            assert_eq!(fx.state(id), DRAINED, "{id}");
+            assert_eq!(rec.drain.held_since, hold.held_since, "{id}");
+            assert_eq!(rec.drain.rests_on, hold.rests_on, "{id}");
+            assert_eq!(rec.probe_due_at, Some(m(105 + 300)), "{id}");
+        }
+        if !served {
+            assert!(fx.monitor.due_probes(m(404)).unwrap().is_empty());
+            assert_eq!(fx.monitor.due_probes(m(405)).unwrap().len(), 1);
+        }
+    }
+}
+
+#[test]
+fn an_email_names_a_domain_only_for_a_workspace_seat_without_a_stored_one() {
+    let claude = account("cc-1", SubscriptionProvider::ClaudeCode, "max_20x");
+    let accounts = vec![
+        (ws("ws-hosted"), Some("Example.com")),
+        (ws("ws-blank"), Some(" ")),
+        (ws("ws-broken"), None),
+        (g1("ag-personal"), None),
+        (g1("ag-hosted"), Some(TENANT_B)),
+        (claude, None),
+    ];
+    let fx = fixture(accounts, |_| {});
+    for a in &fx.config.current().accounts {
+        fx.set_email(&a.id, "person@mail.example.com");
+    }
+    fx.set_email("ws-broken", "person@");
+    fx.evaluate(m(0));
+    for (id, want) in [
+        ("ws-hosted", Some("example.com")),
+        ("ws-blank", Some("mail.example.com")),
+        ("ws-broken", None),
+        ("ag-personal", None),
+        ("ag-hosted", Some(TENANT_B)),
+        ("cc-1", None),
+    ] {
+        assert_eq!(fx.rec(id).domain.as_deref(), want, "{id}");
+    }
+    // A later sign-in stores the domain Google names, which takes over.
+    fx.db
+        .set_account_meta("ws-blank", META_WORKSPACE_DOMAIN, "example.com")
+        .unwrap();
+    fx.evaluate(m(1));
+    assert_eq!(fx.rec("ws-blank").domain.as_deref(), Some("example.com"));
 }

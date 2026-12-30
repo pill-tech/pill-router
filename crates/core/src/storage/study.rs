@@ -429,7 +429,8 @@ impl Database {
     }
 
     /// [`Self::newest_usage_hour`], but only of hours with output tokens: a
-    /// turn that failed before any output leaves a row with requests alone.
+    /// native turn that failed before any output leaves a row too, with its
+    /// request, estimated input tokens and their value.
     pub fn newest_output_hour(
         &self,
         target: &str,
@@ -767,6 +768,46 @@ mod tests {
             .unwrap(),
             1
         );
+    }
+
+    #[test]
+    fn the_newest_output_hour_skips_hours_without_output() {
+        let db = Database::open_in_memory().unwrap();
+        let turn = |at: &str, model: &str, target: &str, output_tokens| {
+            db.record_usage(&UsageRecord {
+                ts: t(at),
+                model: model.into(),
+                target: target.into(),
+                requests: 1,
+                input_tokens: 40,
+                output_tokens,
+                api_equiv_usd: 0.1,
+                ..Default::default()
+            })
+            .unwrap();
+        };
+        let from = t("2026-12-16T08:30:00Z");
+        let newest = |target: &str| {
+            let output = db.newest_output_hour(target, from).unwrap();
+            (db.newest_usage_hour(target, from).unwrap(), output)
+        };
+        let hour = |h: &str| Some(t(&format!("2026-12-16T{h}:00:00Z")));
+        assert_eq!(newest("acct:ws-1"), (None, None));
+        // Output from before `from`'s hour is not looked at.
+        turn("2026-12-16T07:59:00Z", "gemini-4-neon", "acct:ws-1", 9);
+        assert_eq!(newest("acct:ws-1"), (None, None));
+        // An older hour with output, a newer one of requests without any.
+        turn("2026-12-16T09:10:00Z", "gemini-4-neon", "acct:ws-1", 7);
+        turn("2026-12-16T11:20:00Z", "gemini-4-neon", "acct:ws-1", 0);
+        assert_eq!(newest("acct:ws-1"), (hour("11"), hour("09")));
+        // Two models in one hour, one of them with output.
+        turn("2026-12-16T10:05:00Z", "gemini-4-neon", "acct:ws-1", 0);
+        turn("2026-12-16T10:40:00Z", "gemini-4-carbon", "acct:ws-1", 3);
+        assert_eq!(newest("acct:ws-1"), (hour("11"), hour("10")));
+        // Another account's output is its own.
+        turn("2026-12-16T12:00:00Z", "gemini-4-neon", "acct:ws-2", 5);
+        assert_eq!(newest("acct:ws-1"), (hour("11"), hour("10")));
+        assert_eq!(newest("acct:ws-2"), (hour("12"), hour("12")));
     }
 
     fn feedback(at: DateTime<Utc>, outcome: &str, usage: Option<ReportedUsage>) -> NewLedgerEntry {
