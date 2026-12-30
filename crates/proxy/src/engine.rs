@@ -1253,14 +1253,14 @@ fn is_claude_code_account(cfg: &RouterConfig, key: &str) -> bool {
 fn oauth_transport_refused_response(client: ApiDialect, model: &str, has_tools: bool) -> Response {
     let msg = if has_tools {
         format!(
-            "Anthropic HTTP OAuth refused this request with client-side tools for `{model}` \
-             (terse 429) and no non-OAuth API provider is available; configure an API-key \
-             provider or send a tool-free request"
+            "Claude accounts can't serve this request with client-side tools for `{model}`, and no \
+             API provider is available for it. Add an API provider for this model, or send the \
+             request without tools."
         )
     } else {
         format!(
-            "Anthropic HTTP OAuth refused this request shape for `{model}` (terse 429) and no \
-             non-OAuth API provider is available"
+            "Claude accounts can't serve this kind of request for `{model}`, and no API provider \
+             is available for it. Add an API provider for this model."
         )
     };
     let mut resp = error_response(

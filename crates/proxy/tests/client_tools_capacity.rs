@@ -23,7 +23,8 @@ use pill_router_core::routing::{
 };
 use pill_router_core::usage::{ErrorEvent, ErrorProvenance, UsageRecord};
 use pill_router_core::{ClientFamily, Clock, ManualClock, OAuthCredential, SubscriptionProvider};
-use pill_router_proxy::CreditWarningKind;
+use pill_router_proxy::canonical::classify_error_text;
+use pill_router_proxy::{CreditWarningKind, ErrorKind};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 
@@ -1101,6 +1102,29 @@ fn assert_all_failed_503(st: u16, body: &str) {
     assert!(body.contains("every target failed"), "{body}");
 }
 
+/// The text of the 400 for a shape no Claude Code account serves: it names
+/// the requested model and no account or provider, and neither a client nor
+/// another router in front of this one can take it for a limit.
+fn assert_refusal_is_no_limit(body: &str, tools: bool, case: &str) {
+    let v: Value = serde_json::from_str(body).unwrap();
+    assert_eq!(v["error"]["type"], "invalid_request_error", "{case}");
+    let msg = v["error"]["message"].as_str().unwrap();
+    assert!(msg.contains(&format!("`{MODEL}`")), "{case}: {msg}");
+    assert_eq!(msg.contains("client-side tools"), tools, "{case}: {msg}");
+    let lower = msg.to_ascii_lowercase();
+    for word in ["429", "rate limit", "quota", OAUTH, SECOND, API] {
+        assert!(!lower.contains(word), "{case}: `{word}` in {msg}");
+    }
+    // By its words alone, with its error type, and as a whole body.
+    assert_eq!(classify_error_text("", msg), ErrorKind::Other, "{case}");
+    assert_eq!(
+        classify_error_text("invalid_request_error", msg),
+        ErrorKind::Invalid,
+        "{case}"
+    );
+    assert_eq!(classify_error_text("", body), ErrorKind::Invalid, "{case}");
+}
+
 /// C1 + C2. After the first Claude Code HTTP OAuth account's shape refusal,
 /// the plan-skipped Claude Code HTTP OAuth account (5s) would refuse alike:
 /// only the API provider (60s) counts, with or without tools (the sibling's
@@ -1280,6 +1304,7 @@ async fn after_a_claude_oauth_shape_refusal_a_paused_api_is_no_retry() {
             );
             assert_eq!(hd["x-should-retry"], "false", "{api_extra} / {label}");
             assert_eq!(retry_hint(&hd), None, "{api_extra} / {label}");
+            assert_refusal_is_no_limit(&body, label == "tools", &format!("{api_extra} / {label}"));
             assert_eq!(
                 rec.count(),
                 1,
@@ -1345,6 +1370,7 @@ async fn after_a_claude_oauth_shape_refusal_a_locked_paused_api_is_no_retry() {
             );
             assert_eq!(hd["x-should-retry"], "false", "{api_extra} / {label}");
             assert_eq!(retry_hint(&hd), None, "{api_extra} / {label}");
+            assert_refusal_is_no_limit(&body, label == "tools", &format!("{api_extra} / {label}"));
             assert_eq!(
                 rec.count(),
                 1,
