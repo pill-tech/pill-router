@@ -340,22 +340,37 @@ fn gemini_enum(body: &Value, key: &str, allowed: &[&'static str]) -> Option<&'st
     allowed.iter().copied().find(|a| *a == v)
 }
 
-/// Option values as OpenRouter's images API spells them: it refuses any other
-/// spelling with a 400 (no failover), where Gemini native takes any case.
-const OPENROUTER_SPELLINGS: [(&str, &[&str]); 3] = [
+/// Option values as OpenAI-style images APIs spell them. OpenRouter refuses
+/// any other spelling with a 400 (no failover), where Gemini native takes any
+/// case.
+const OPENAI_STYLE_SPELLINGS: [(&str, &[&str]); 2] = [
     ("background", &["auto", "transparent", "opaque"]),
-    (
-        "resolution",
-        &["1K", "1.5K", "2K", "2.5K", "3.5K", "4K", "8K"],
-    ),
     ("output_format", &["png", "jpeg", "webp", "svg", "gif"]),
 ];
+/// `resolution` as OpenRouter spells it. Others differ: xAI documents
+/// lowercase tiers (`1k`, `2k`).
+const OPENROUTER_RESOLUTIONS: (&str, &[&str]) = (
+    "resolution",
+    &["1K", "1.5K", "2K", "2.5K", "3.5K", "4K", "8K"],
+);
 
-/// Respells the known option values of an OpenAI-style images body, ignoring
+/// Whether a provider's `base_url` is on `openrouter.ai` or a subdomain of it.
+fn is_openrouter(base_url: &str) -> bool {
+    url::Url::parse(base_url).is_ok_and(|u| {
+        u.host_str().is_some_and(|h| {
+            let h = h.to_ascii_lowercase();
+            h == "openrouter.ai" || h.ends_with(".openrouter.ai")
+        })
+    })
+}
+
+/// Respells the known `background` and `output_format` values of an
+/// OpenAI-style images body, and `resolution` too for OpenRouter, ignoring
 /// case and surrounding blanks (`jpg` is `jpeg`). Anything else is left as
 /// the client sent it: another provider may take values of its own.
-fn respell_image_options(body: &mut Value) {
-    for (field, known) in OPENROUTER_SPELLINGS {
+fn respell_openai_style_options(body: &mut Value, openrouter: bool) {
+    let resolutions = openrouter.then_some(OPENROUTER_RESOLUTIONS);
+    for (field, known) in OPENAI_STYLE_SPELLINGS.into_iter().chain(resolutions) {
         let Some(sent) = str_field(body, field) else {
             continue;
         };
@@ -820,15 +835,16 @@ async fn try_provider(
             gemini_request(body, prompt, gemini_parts, &upstream_model),
         ),
         _ => {
-            // Known option values are respelled; every other field
-            // (`input_references` too) passes through untouched.
+            // Known option values are respelled (`resolution` only for
+            // OpenRouter); every other field (`input_references` too) passes
+            // through untouched.
             // `stream: true` was refused up front, so a leftover `stream` is
             // a no-op to drop.
             let mut b = body.clone();
             if let Some(o) = b.as_object_mut() {
                 o.remove("stream");
             }
-            respell_image_options(&mut b);
+            respell_openai_style_options(&mut b, is_openrouter(&p.base_url));
             b["model"] = json!(upstream_model);
             (format!("{base}/images/generations"), b)
         }
@@ -1943,8 +1959,8 @@ mod tests {
 
     #[test]
     fn known_image_options_are_respelled_and_the_rest_left_alone() {
-        let respelled = |mut body: Value| {
-            respell_image_options(&mut body);
+        let respelled = |mut body: Value, openrouter: bool| {
+            respell_openai_style_options(&mut body, openrouter);
             body
         };
         for (field, sent, want) in [
@@ -1966,9 +1982,16 @@ mod tests {
             ("output_format", "GIF", "gif"),
         ] {
             assert_eq!(
-                respelled(json!({ field: sent })),
+                respelled(json!({ field: sent }), true),
                 json!({ field: want }),
                 "{field}={sent:?}"
+            );
+            // Only OpenRouter gets its own `resolution` spelling.
+            let elsewhere = if field == "resolution" { sent } else { want };
+            assert_eq!(
+                respelled(json!({ field: sent }), false),
+                json!({ field: elsewhere }),
+                "{field}={sent:?}, not OpenRouter"
             );
         }
         for body in [
@@ -1984,7 +2007,27 @@ mod tests {
             json!({"quality": "HIGH", "size": "1024X1024", "aspect_ratio": " 16:9 ",
                    "thinking_level": "HIGH", "task": "UPSCALE"}),
         ] {
-            assert_eq!(respelled(body.clone()), body);
+            assert_eq!(respelled(body.clone(), true), body);
+            assert_eq!(respelled(body.clone(), false), body);
+        }
+    }
+
+    #[test]
+    fn openrouter_is_recognised_by_its_host_alone() {
+        for (base_url, want) in [
+            ("https://openrouter.ai/api/v1", true),
+            ("https://OpenRouter.AI/api/v1", true),
+            ("https://eu.openrouter.ai/api/v1", true),
+            ("https://api.x.ai/v1", false),
+            ("http://127.0.0.1:8080/v1", false),
+            ("https://openrouter.ai.example.com/v1", false),
+            ("https://notopenrouter.ai/v1", false),
+            ("https://example.com/openrouter.ai/v1", false),
+            ("https://openrouter.ai@example.com/v1", false),
+            ("openrouter.ai/api/v1", false),
+            ("", false),
+        ] {
+            assert_eq!(is_openrouter(base_url), want, "{base_url:?}");
         }
     }
 
