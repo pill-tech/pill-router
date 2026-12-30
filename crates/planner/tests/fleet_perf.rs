@@ -393,8 +393,8 @@ fn claude_and_codex_of_the_full_fleet_never_move_with_antigravity_sizes() {
 /// The small fleets as the router plans them, with Antigravity's recorded
 /// value left out, so it has no readings: `readings` are the only tiers with
 /// a history. `antigravity: false` takes its accounts out of the pool, with
-/// their quotas, resets and usage rows (else their Claude rows would count as
-/// Claude Code's demand).
+/// their quotas, resets and usage rows, so that nothing of them is left (rows
+/// kept would add no demand to Claude Code either: their value is 0 by then).
 fn unread_antigravity(
     shape: FleetShape,
     tweak: Tweak,

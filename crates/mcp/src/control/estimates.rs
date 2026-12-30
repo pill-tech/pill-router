@@ -118,6 +118,8 @@ impl ControlPlane {
             .iter()
             .filter(|a| a.provider == SubscriptionProvider::Antigravity)
         {
+            // The stored domain alone (unlike account health): the pools were
+            // sized without the seats that have none.
             let domain = self.db.account_meta(&a.id, META_WORKSPACE_DOMAIN)?;
             let q = quotas.get(&a.id);
             let rec = self.db.get_account(&a.id)?;

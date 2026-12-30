@@ -4,22 +4,29 @@
 //! - [`META_EMAIL`]: the signed-in identity's email, when the provider shared
 //!   it (an OIDC `email` claim, the token response, or Google's userinfo).
 //! - [`META_WORKSPACE_DOMAIN`]: the Google Workspace domain (`hd`) of an
-//!   Antigravity sign-in.
+//!   Antigravity sign-in. An account signed in before it was kept has none
+//!   until its next sign-in; [`health_domain`] then goes by the email.
 //! - [`META_WORKSPACE_TIER_PENDING`]: until when a freshly signed-in
 //!   Workspace account whose plan still reads as free is shown as pending
 //!   (Google can take a moment to report a new Workspace entitlement).
 //!
-//! The email and the Workspace domain are operator metadata for the portal's
-//! account list only: they are never logged and never leave the control
-//! plane (no data-plane header, capability listing or activity summary).
+//! Both are operator metadata: never logged, and never outside the control
+//! plane (no data-plane header, capability listing or activity summary). The
+//! email is for the portal's account list only. The domain is also what
+//! account health groups Workspace seats by, so it is kept in
+//! `account_health` and shown with an account's health and in the detail of
+//! its events. Of an email, [`health_domain`] gives account health the domain
+//! part alone.
 
 use chrono::{DateTime, Duration, Utc};
+use pill_router_core::quota::is_workspace_plan_tier;
 use pill_router_core::{CoreResult, Database};
 
 /// Account meta key holding the signed-in identity's email.
 pub const META_EMAIL: &str = "email";
 /// Account meta key holding the Google Workspace domain (`hd`) of an
-/// Antigravity sign-in.
+/// Antigravity sign-in. Written at sign-in only, and never from the email:
+/// read it through [`health_domain`] to cover accounts that have none.
 pub const META_WORKSPACE_DOMAIN: &str = "workspace_domain";
 /// Account meta key holding until when (RFC 3339) a just-signed-in Workspace
 /// account's free-looking plan is still being read.
@@ -68,6 +75,32 @@ pub fn account_email(db: &Database, account_id: &str) -> Option<String> {
         .ok()
         .flatten()
         .and_then(|e| clean_email(&e))
+}
+
+/// The Workspace domain account health counts an Antigravity account on
+/// `plan_tier` under: the stored [`META_WORKSPACE_DOMAIN`], else, for a
+/// Workspace plan (`ws-*`) only, the domain of the stored email. Derived on
+/// every read and never stored as the account's own, so the domain Google
+/// names at a later sign-in takes over.
+///
+/// An email on a secondary domain or an alias can name another domain than
+/// Google does: such an account stands apart from its domain until then.
+pub fn health_domain(
+    db: &Database,
+    account_id: &str,
+    plan_tier: &str,
+) -> CoreResult<Option<String>> {
+    let hosted = db
+        .account_meta(account_id, META_WORKSPACE_DOMAIN)?
+        .map(|d| d.trim().to_ascii_lowercase())
+        .filter(|d| !d.is_empty());
+    if hosted.is_some() || !is_workspace_plan_tier(plan_tier) {
+        return Ok(hosted);
+    }
+    Ok(db
+        .account_meta(account_id, META_EMAIL)?
+        .and_then(|e| clean_email(&e))
+        .and_then(|e| clean_domain(e.split_once('@')?.1)))
 }
 
 /// Mark a just-signed-in Workspace account's plan as pending until
@@ -179,6 +212,64 @@ mod tests {
             "x/y.invalid",
         ] {
             assert_eq!(clean_domain(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_health_domain_is_the_stored_one_else_a_workspace_emails() {
+        const WS: &str = "ws-gemini-teams-premium-tier";
+        let domain = |hosted: Option<&str>, email: Option<&str>, plan: &str| {
+            let db = Database::open_in_memory().unwrap();
+            let provider = pill_router_core::SubscriptionProvider::Antigravity;
+            db.upsert_account("ag-1", provider, "", "active").unwrap();
+            for (key, value) in [(META_WORKSPACE_DOMAIN, hosted), (META_EMAIL, email)] {
+                if let Some(v) = value {
+                    db.set_account_meta("ag-1", key, v).unwrap();
+                }
+            }
+            let got = health_domain(&db, "ag-1", plan).unwrap();
+            // Derived on read: the stored identity stays as it was.
+            let stored = |key| db.account_meta("ag-1", key).unwrap();
+            assert_eq!(stored(META_WORKSPACE_DOMAIN).as_deref(), hosted);
+            assert_eq!(stored(META_EMAIL).as_deref(), email);
+            got
+        };
+        let mail = Some("person@mail.example.com");
+        // The stored domain wins, on any plan.
+        for plan in [WS, "g1-ultra-tier", ""] {
+            assert_eq!(
+                domain(Some(" Example.COM "), mail, plan).as_deref(),
+                Some("example.com"),
+                "{plan}"
+            );
+        }
+        // Without one, or with a blank one, the email's: on a Workspace plan
+        // only.
+        for hosted in [None, Some(""), Some("  ")] {
+            for plan in [WS, "WS_gemini_teams_standard"] {
+                assert_eq!(
+                    domain(hosted, Some(" Person@Mail.Example.COM "), plan).as_deref(),
+                    Some("mail.example.com"),
+                    "{hosted:?} {plan}"
+                );
+            }
+            for plan in ["g1-ultra-tier", "free-tier", ""] {
+                assert_eq!(domain(hosted, mail, plan), None, "{hosted:?} {plan}");
+            }
+        }
+        for bad in [
+            None,
+            Some(""),
+            Some("  "),
+            Some("person"),
+            Some("person@"),
+            Some("@example.com"),
+            Some("person@localhost"),
+            Some("person@example.com@example.org"),
+            Some("a person@example.com"),
+            Some("person@exa_mple.com"),
+        ] {
+            assert_eq!(domain(None, bad, WS), None, "{bad:?}");
         }
     }
 }

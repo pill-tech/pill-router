@@ -844,7 +844,7 @@ pub struct DomainHold {
     /// The time its evidence rests on: use recorded at or after this, had it
     /// been known then, would have kept the domain from being flagged, so it
     /// ends the hold however late it is reported. Earlier use does not end it
-    /// (see [`domain_cutoff`] for the one case where it would have mattered).
+    /// (see [`domain_cutoff`] for a case where it would have mattered).
     pub rests_on: DateTime<Utc>,
 }
 

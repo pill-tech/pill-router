@@ -61,7 +61,7 @@ use pill_router_core::{
     AccountConfig, ConfigStore, CoreResult, Database, RouterConfig, SubscriptionProvider,
 };
 
-use crate::account_identity::META_WORKSPACE_DOMAIN;
+use crate::account_identity::health_domain;
 use crate::antigravity_project::META_PROJECT_ID;
 use crate::harness::HarnessManager;
 use crate::probe::{ModelFilter, ProbeModels, distinct_bases_first, offers, probe_rank};
@@ -486,7 +486,8 @@ impl HealthMonitor {
     /// Only hours with output tokens count: a native turn that failed without
     /// output leaves a row too, and while running such a turn is no use. So a
     /// turn that served but has no counted output (an image, say) is not
-    /// recovered, which only leaves a hold to its next test.
+    /// recovered: that can start a hold, or leave one standing, until its next
+    /// test.
     ///
     /// Only the hour a turn ended in is known, while use counts from when it
     /// began: so it is dated the longest a turn may take before that hour,
@@ -710,10 +711,7 @@ impl HealthMonitor {
             rec.enabled = true;
         }
         rec.domain = if acct.provider == SubscriptionProvider::Antigravity {
-            self.db
-                .account_meta(&acct.id, META_WORKSPACE_DOMAIN)?
-                .map(|d| norm(&d))
-                .filter(|d| !d.is_empty())
+            health_domain(&self.db, &acct.id, &acct.plan_tier)?
         } else {
             None
         };
