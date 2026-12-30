@@ -59,7 +59,7 @@ use crate::pool::{
 };
 use crate::sniff::{BodyKind, sniff_body};
 use crate::speed;
-use crate::sse::SseParser;
+use crate::sse::{SseFrame, SseParser};
 use crate::state::{AccountLock, ProxyState};
 use crate::thinking;
 use crate::thinking::{
@@ -1422,6 +1422,38 @@ pub(crate) fn shutdown_cut_response(client: ApiDialect) -> Response {
 pub(crate) struct Chunk {
     raw: Option<Bytes>,
     events: Vec<StreamEvent>,
+    /// Output bytes the decoder had read but not handed out by the end of
+    /// the chunk ([`Decoder::held_output_bytes`]).
+    held: usize,
+    /// The same as each usage report among `events` was read, in their
+    /// order: the report covers those bytes too. Empty for a source that
+    /// holds nothing back.
+    held_at_usage: Vec<usize>,
+}
+
+impl Chunk {
+    /// A chunk of a source that holds nothing back.
+    fn new(raw: Option<Bytes>, events: Vec<StreamEvent>) -> Self {
+        Self {
+            raw,
+            events,
+            held: 0,
+            held_at_usage: Vec::new(),
+        }
+    }
+
+    /// Decode `frame` into the chunk.
+    fn decode(&mut self, decoder: &mut dyn Decoder, frame: &SseFrame) {
+        let events = decoder.frame(frame);
+        // A usage report comes last in its frame, after all output.
+        let reports = events
+            .iter()
+            .filter(|e| matches!(e, StreamEvent::Usage { .. }))
+            .count();
+        self.held_at_usage
+            .extend(std::iter::repeat_n(decoder.held_output_bytes(), reports));
+        self.events.extend(events);
+    }
 }
 
 /// Re-read the kind of each in-stream error with the client-controlled
@@ -1485,19 +1517,20 @@ impl Source {
                 };
                 match next {
                     Some(Ok(bytes)) => {
-                        let events = parser
-                            .push(&bytes)
-                            .iter()
-                            .flat_map(|f| decoder.frame(f))
-                            .collect();
+                        let mut chunk = Chunk::new(None, Vec::new());
+                        for f in parser.push(&bytes) {
+                            chunk.decode(decoder.as_mut(), &f);
+                        }
+                        // Also when the read completed no frame: what was
+                        // held before it still is.
+                        chunk.held = decoder.held_output_bytes();
                         if parser.overflowed() {
                             *done = true;
                             return Some(Err("upstream SSE frame too large".into()));
                         }
-                        Some(Ok(Chunk {
-                            raw: Some(bytes),
-                            events: remask_errors(events, mask),
-                        }))
+                        chunk.raw = Some(bytes);
+                        chunk.events = remask_errors(chunk.events, mask);
+                        Some(Ok(chunk))
                     }
                     Some(Err(e)) => {
                         *done = true;
@@ -1505,18 +1538,17 @@ impl Source {
                     }
                     None => {
                         *done = true;
-                        let mut events: Vec<StreamEvent> = parser
-                            .finish()
-                            .map(|f| decoder.frame(&f))
-                            .unwrap_or_default();
-                        events.extend(decoder.finish());
-                        if events.is_empty() {
+                        let mut chunk = Chunk::new(None, Vec::new());
+                        if let Some(f) = parser.finish() {
+                            chunk.decode(decoder.as_mut(), &f);
+                        }
+                        chunk.events.extend(decoder.finish());
+                        chunk.held = decoder.held_output_bytes();
+                        if chunk.events.is_empty() {
                             None
                         } else {
-                            Some(Ok(Chunk {
-                                raw: None,
-                                events: remask_errors(events, mask),
-                            }))
+                            chunk.events = remask_errors(chunk.events, mask);
+                            Some(Ok(chunk))
                         }
                     }
                 }
@@ -1554,23 +1586,20 @@ impl Source {
                     Ok(v) => v,
                     Err(e) => return Some(Err(format!("upstream returned invalid JSON: {e}"))),
                 };
-                Some(Ok(Chunk {
-                    raw: Some(Bytes::from(buf)),
-                    events: remask_errors(dialect::decode_json(*dialect, &v), mask),
-                }))
+                Some(Ok(Chunk::new(
+                    Some(Bytes::from(buf)),
+                    remask_errors(dialect::decode_json(*dialect, &v), mask),
+                )))
             }
             Source::Events(s) => match s.next().await? {
-                Ok(ev) => Some(Ok(Chunk {
-                    raw: None,
-                    events: vec![ev],
-                })),
-                Err(e) => Some(Ok(Chunk {
-                    raw: None,
-                    events: vec![StreamEvent::Error {
+                Ok(ev) => Some(Ok(Chunk::new(None, vec![ev]))),
+                Err(e) => Some(Ok(Chunk::new(
+                    None,
+                    vec![StreamEvent::Error {
                         kind: e.kind(),
                         message: e.to_string(),
                     }],
-                })),
+                ))),
             },
         }
     }
@@ -1589,7 +1618,7 @@ impl Source {
             return None;
         };
         let events = decoder.stop_holding();
-        (!events.is_empty()).then_some(Chunk { raw: None, events })
+        (!events.is_empty()).then(|| Chunk::new(None, events))
     }
 
     fn body_kind(&self) -> BodyKind {
@@ -1902,11 +1931,14 @@ struct Tracker {
     ns: SignatureNamespace,
     usage: Usage,
     images: u64,
-    /// Output bytes streamed since the last usage report.
-    unreported_bytes: u64,
+    /// Output bytes of the events observed.
+    output_bytes: u64,
     /// Output bytes read but still held back by the decoder: billed too if
     /// the reply ends before they are handed out.
     held_bytes: usize,
+    /// Output bytes read by the last usage report with output tokens, handed
+    /// out or held: it covers them.
+    reported_bytes: u64,
     /// Input tokens to assume when none are reported.
     input_estimate: u64,
     /// The upstream is done with the reply: it ended, broke off or reported
@@ -1936,6 +1968,24 @@ struct Tracker {
 }
 
 impl Tracker {
+    /// Take in all of a chunk: what the provider streamed is billed whether
+    /// or not the client stays to read it.
+    fn observe_chunk(&mut self, chunk: &Chunk) {
+        let mut held_at_usage = chunk.held_at_usage.iter();
+        for ev in &chunk.events {
+            if matches!(ev, StreamEvent::Usage { .. }) {
+                self.held_bytes = held_at_usage.next().copied().unwrap_or(0);
+            }
+            self.observe(ev);
+        }
+        self.held_bytes = chunk.held;
+    }
+
+    /// Output bytes read since the last usage report.
+    fn unreported_bytes(&self) -> u64 {
+        (self.output_bytes + self.held_bytes as u64).saturating_sub(self.reported_bytes)
+    }
+
     fn observe(&mut self, ev: &StreamEvent) {
         if self.first_output_ms.is_none() && ev.is_output() {
             let ms = elapsed_ms(self.started);
@@ -1950,19 +2000,19 @@ impl Tracker {
             }
             StreamEvent::Usage { usage } => {
                 if usage.output_tokens > 0 {
-                    self.unreported_bytes = 0;
+                    self.reported_bytes = self.output_bytes + self.held_bytes as u64;
                 }
                 self.usage.merge(usage);
             }
             StreamEvent::ImageOutput { .. } => self.images += 1,
             StreamEvent::TextDelta { text }
             | StreamEvent::ThinkingDelta { text }
-            | StreamEvent::RefusalDelta { text } => self.unreported_bytes += text.len() as u64,
+            | StreamEvent::RefusalDelta { text } => self.output_bytes += text.len() as u64,
             StreamEvent::ToolCallDelta { arguments, .. } => {
-                self.unreported_bytes += arguments.len() as u64;
+                self.output_bytes += arguments.len() as u64;
             }
             // Output without a neutral form: about one token.
-            StreamEvent::Progress => self.unreported_bytes += BYTES_PER_TOKEN,
+            StreamEvent::Progress => self.output_bytes += BYTES_PER_TOKEN,
             StreamEvent::Error { .. } => self.ended = true,
             _ => {}
         }
@@ -2057,18 +2107,14 @@ impl Drop for Tracker {
         if self.failed_over && self.usage == Usage::default() && self.images == 0 {
             return;
         }
-        // A provider that has reported output reports it as it goes, held
-        // back here or not.
-        if self.usage.output_tokens == 0 {
-            self.unreported_bytes += self.held_bytes as u64;
-        }
+        let unreported = self.unreported_bytes();
         // Billed though never reported: output without a usage report, or a
         // reply the client left, even before its first output.
-        if (self.unreported_bytes > 0 || !self.ended)
+        if (unreported > 0 || !self.ended)
             && !self.failed_over
             && self.paid_pricing.as_ref().is_some_and(Pricing::is_priced)
         {
-            assume_unreported(&mut self.usage, self.unreported_bytes, self.input_estimate);
+            assume_unreported(&mut self.usage, unreported, self.input_estimate);
         }
         let actual = self
             .paid_pricing
@@ -3550,7 +3596,7 @@ enum Drained {
 /// Drain `buffered` and the rest of `source` for a non-streaming client,
 /// reducing events as they arrive. Signatures are kept only when
 /// `keep_signatures`. With `lossless`, the raw SSE bytes also feed it.
-/// `observe` gets each event, and the bytes the decoder holds back by then.
+/// `observe` gets each chunk.
 ///
 /// `cap` bounds what a stream may buffer. A JSON body is exempt: it arrives
 /// whole, already bounded by `MAX_JSON_BODY`, so capping it again would save
@@ -3558,7 +3604,7 @@ enum Drained {
 async fn drain_non_stream(
     source: &mut Source,
     buffered: Vec<Chunk>,
-    mut observe: impl FnMut(&StreamEvent, usize),
+    mut observe: impl FnMut(&Chunk),
     keep_signatures: bool,
     mut lossless: Option<ResponsesCollector>,
     cap: usize,
@@ -3576,8 +3622,13 @@ async fn drain_non_stream(
             None => match source.next().await {
                 Some(Ok(c)) => c,
                 // The reply already completed: a transport error after its
-                // stop event (a dropped final chunk, an idle peer) is no failure.
-                Some(Err(_)) if terminal && assembled.error.is_none() => break,
+                // stop event (a dropped final chunk, an idle peer) is no
+                // failure, unless a call is still held: that one is lost.
+                Some(Err(_))
+                    if terminal && assembled.error.is_none() && source.held_bytes() == 0 =>
+                {
+                    break;
+                }
                 Some(Err(e)) => {
                     assembled.push(&StreamEvent::Error {
                         kind: ErrorKind::Transient,
@@ -3593,16 +3644,15 @@ async fn drain_non_stream(
             bytes += raw.len();
             c.push(raw);
         }
-        let held = source.held_bytes();
+        observe(&chunk);
         for ev in &chunk.events {
             bytes += event_payload_len(ev);
-            observe(ev, held);
             terminal |= matches!(ev, StreamEvent::Stop { .. } | StreamEvent::Error { .. });
             if keep_signatures || !matches!(ev, StreamEvent::SignatureDelta { .. }) {
                 assembled.push(ev);
             }
         }
-        if capped && bytes.saturating_add(held) > cap {
+        if capped && bytes.saturating_add(source.held_bytes()) > cap {
             return Drained::TooLarge;
         }
     }
@@ -5229,8 +5279,9 @@ impl<'a> Engine<'a> {
             ns: self.ctx.ns(),
             usage: Usage::default(),
             images: 0,
-            unreported_bytes: 0,
-            held_bytes: source.held_bytes(),
+            output_bytes: 0,
+            held_bytes: 0,
+            reported_bytes: 0,
             input_estimate: self.ctx.body_len as u64 / BYTES_PER_TOKEN,
             ended: false,
             capture: SignatureCapture::new(producer),
@@ -5255,8 +5306,8 @@ impl<'a> Engine<'a> {
         if !drains {
             // What the peek read counts even if the client leaves before it
             // reads any of it. (A drain observes it all itself.)
-            for ev in buffered.iter().flat_map(|c| &c.events) {
-                tracker.observe(ev);
+            for chunk in &buffered {
+                tracker.observe_chunk(chunk);
             }
             // A JSON body was read whole by the peek.
             tracker.ended |= !expects_terminal;
@@ -5305,10 +5356,10 @@ impl<'a> Engine<'a> {
                                 None => break,
                             },
                         };
+                        if unseen {
+                            tracker.observe_chunk(&chunk);
+                        }
                         for ev in &chunk.events {
-                            if unseen {
-                                tracker.observe(ev);
-                            }
                             match ev {
                                 StreamEvent::Stop { .. } => terminal = true,
                                 StreamEvent::Error { kind, message } => {
@@ -5377,15 +5428,13 @@ impl<'a> Engine<'a> {
                     let mut chunks = buffered.into_iter();
                     'read: loop {
                         // Buffered chunks were observed at commit.
-                        let (chunk, unseen) = match chunks.next() {
+                        let (mut chunk, unseen) = match chunks.next() {
                             Some(c) => (c, false),
                             None => match source.next().await {
-                                Some(Ok(c)) => {
-                                    tracker.held_bytes = source.held_bytes();
-                                    (c, true)
-                                }
+                                Some(Ok(c)) => (c, true),
                                 // Completed already: finish cleanly below.
-                                Some(Err(_)) if terminal => break 'read,
+                                // Not while a call is held: it is lost.
+                                Some(Err(_)) if terminal && source.held_bytes() == 0 => break 'read,
                                 Some(Err(e)) => {
                                     failed = true;
                                     tracker.ended = true;
@@ -5397,10 +5446,16 @@ impl<'a> Engine<'a> {
                                 None => break 'read,
                             },
                         };
-                        for ev in &chunk.events {
-                            if unseen {
-                                tracker.observe(ev);
+                        // Before any of it is written: the client may leave
+                        // at each write. An error ends the reply below.
+                        if unseen {
+                            let error = |e: &StreamEvent| matches!(e, StreamEvent::Error { .. });
+                            if let Some(at) = chunk.events.iter().position(error) {
+                                chunk.events.truncate(at + 1);
                             }
+                            tracker.observe_chunk(&chunk);
+                        }
+                        for ev in &chunk.events {
                             if let StreamEvent::Error { kind, message } = ev {
                                 // An error ends the reply: never follow it with a clean stop.
                                 failed = true;
@@ -5471,10 +5526,7 @@ impl<'a> Engine<'a> {
                 let drained = drain_non_stream(
                     &mut source,
                     buffered,
-                    |ev, held| {
-                        tracker.held_bytes = held;
-                        tracker.observe(ev);
-                    },
+                    |chunk| tracker.observe_chunk(chunk),
                     keep,
                     lossless,
                     MAX_NON_STREAM_ASSEMBLE_BYTES,
@@ -12502,7 +12554,7 @@ mod tests {
         drain_non_stream(
             src,
             Vec::new(),
-            |_, _| {},
+            |_| {},
             true,
             lossless.then(ResponsesCollector::default),
             cap,

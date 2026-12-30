@@ -6,8 +6,11 @@
 mod common;
 
 use axum::Router;
+use axum::body::Body;
+use axum::response::Response;
 use axum::routing::post;
 use common::*;
+use futures::StreamExt;
 use pill_router_core::ApiDialect;
 use pill_router_proxy::canonical::StreamEvent;
 use pill_router_proxy::dialect::decoder_for;
@@ -216,11 +219,16 @@ fn trailing_space_never_reaches_the_next_call() {
         [
             vec![s("a"), a("a", "{}")],
             vec![s("b"), a("b", "{\"y\":\"")],
-            vec![HELD],
+            vec![],
             vec![a("b", "k\"}")],
             vec![stop()],
         ]
     );
+    // In one chunk with the end of the reply: the stop is the last event.
+    let mut last = args(0, " ");
+    last["choices"][0]["finish_reason"] = json!("tool_calls");
+    let evs = decode(&[start(0, "a", "{}"), start(1, "b", "{}"), last]);
+    assert_eq!(evs[2], [stop()]);
 }
 
 /// Calls sent one after another give the same events, chunk by chunk, as
@@ -334,7 +342,8 @@ fn a_late_delta_never_reaches_a_later_call() {
         args(1, "}"),
     ]);
     assert_eq!(evs[2], [s("b"), a("b", "{"), stop()]);
-    assert_eq!(evs[3], [HELD]);
+    // Dropped, not held: no sign of life after the stop.
+    assert_eq!(evs[3], []);
     assert_eq!(evs[4], [a("b", "}")]);
 }
 
@@ -370,12 +379,244 @@ fn an_empty_finish_reason_releases_nothing() {
     );
 }
 
+/// A `tool_calls` delta at index 0 with this id, name and arguments.
+fn at0(id: &str, name: &str, args: &str) -> Value {
+    calls(json!([{"index": 0, "id": id, "function": {"name": name, "arguments": args}}]))
+}
+
+/// Some upstreams repeat a call's id, and its name, on every delta.
+#[test]
+fn a_repeated_id_continues_an_unfinished_call() {
+    for name in ["fn_a", ""] {
+        assert_eq!(
+            decode(&[
+                at0("a", "fn_a", ""),
+                at0("a", name, "{\"x\":"),
+                at0("a", name, "1}"),
+                finish(),
+            ]),
+            [
+                vec![s("a")],
+                vec![a("a", "{\"x\":")],
+                vec![a("a", "1}")],
+                vec![stop()],
+            ],
+            "{name:?}"
+        );
+    }
+}
+
+/// A last delta that repeats the id of a whole call adds no empty call.
+#[test]
+fn a_repeated_id_without_arguments_starts_nothing() {
+    for tail in ["", " ", "\n"] {
+        let evs = decode(&[at0("a", "fn_a", "{}"), at0("a", "fn_a", tail), finish()]);
+        let starts = evs
+            .concat()
+            .iter()
+            .filter(|e| matches!(e, StreamEvent::ToolCallStart { .. }))
+            .count();
+        assert_eq!(starts, 1, "{tail:?}: {evs:?}");
+    }
+}
+
+/// Some upstreams send whole calls, all at index 0 with one id.
+#[test]
+fn a_repeated_id_with_new_arguments_after_a_whole_call_is_another_call() {
+    assert_eq!(
+        decode(&[
+            at0("a", "fn_a", "{\"x\":1}"),
+            at0("a", "fn_a", "{\"x\":2}"),
+            finish(),
+        ]),
+        [
+            vec![s("a"), a("a", "{\"x\":1}")],
+            vec![s("a"), a("a", "{\"x\":2}")],
+            vec![stop()],
+        ]
+    );
+}
+
+/// Some upstreams give every call one id, too: another name tells them
+/// apart, with the arguments or before them.
+#[test]
+fn a_repeated_id_with_another_name_is_another_call() {
+    let f = |name: &str| StreamEvent::ToolCallStart {
+        id: "a".into(),
+        name: name.into(),
+    };
+    assert_eq!(
+        decode(&[
+            at0("a", "f0", ""),
+            args(0, "{\"p\":1}"),
+            at0("a", "f1", ""),
+            args(0, "{\"q\":2}"),
+            finish(),
+        ]),
+        [
+            vec![f("f0")],
+            vec![a("a", "{\"p\":1}")],
+            vec![f("f1")],
+            vec![a("a", "{\"q\":2}")],
+            vec![stop()],
+        ]
+    );
+    assert_eq!(
+        decode(&[
+            at0("a", "f0", "{\"p\":1}"),
+            at0("a", "f1", ""),
+            at0("a", "", "{\"q\":2}"),
+            finish(),
+        ]),
+        [
+            vec![f("f0"), a("a", "{\"p\":1}")],
+            vec![f("f1")],
+            vec![a("a", "{\"q\":2}")],
+            vec![stop()],
+        ]
+    );
+}
+
+#[test]
+fn a_different_id_at_the_same_index_is_another_call() {
+    assert_eq!(
+        decode(&[at0("a", "fn_a", "{"), at0("b", "fn_b", "{}"), finish()]),
+        [
+            vec![s("a"), a("a", "{")],
+            vec![s("b"), a("b", "{}")],
+            vec![stop()],
+        ]
+    );
+}
+
+/// An empty id names no call: only a name with it starts one.
+#[test]
+fn an_empty_id_continues_the_call_unless_it_has_a_name() {
+    assert_eq!(
+        decode(&[
+            at0("a", "fn_a", ""),
+            at0("", "", "{\"x\":"),
+            at0("", "", "1}"),
+            at0("", "fn_", "{}"),
+            finish(),
+        ]),
+        [
+            vec![s("a")],
+            vec![a("a", "{\"x\":")],
+            vec![a("a", "1}")],
+            vec![s(""), a("", "{}")],
+            vec![stop()],
+        ]
+    );
+}
+
+/// `chunks` with `finish_reason: ""` in each, as some upstreams send it.
+fn empty_reasons(mut chunks: Vec<Value>) -> Vec<Value> {
+    for c in &mut chunks {
+        c["choices"][0]["finish_reason"] = json!("");
+    }
+    chunks
+}
+
+/// An empty reason is no stop: the reply ends with `[DONE]`, a real reason or
+/// the end of the body, once.
+#[test]
+fn an_empty_finish_reason_is_no_stop() {
+    let text = vec![content("a"), content("b")];
+    let real = json!({"id": "c", "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]});
+    let ends: [&[Value]; 5] = [
+        &[],
+        &[done()],
+        std::slice::from_ref(&real),
+        &[real.clone(), done()],
+        // A real reason is not undone by a last chunk with an empty one.
+        &[
+            real.clone(),
+            empty_reasons(vec![content("")]).remove(0),
+            done(),
+        ],
+    ];
+    for (body, want) in [(text, "end_turn"), (two(), "tool_use")] {
+        for end in ends {
+            // A real reason is taken at its word, calls or not.
+            let want = if end.first().is_some_and(Value::is_object) {
+                "end_turn"
+            } else {
+                want
+            };
+            let mut d = decoder_for(ApiDialect::OpenaiChat);
+            let mut evs = Vec::new();
+            for c in empty_reasons(body.clone()).iter().chain(end) {
+                evs.extend(d.frame(&SseFrame {
+                    event: None,
+                    data: data(c),
+                }));
+            }
+            evs.extend(d.finish());
+            evs.extend(d.finish());
+            let stops: Vec<&str> = evs
+                .iter()
+                .filter_map(|e| match e {
+                    StreamEvent::Stop { reason } => Some(reason.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(stops, [want], "{end:?}");
+            assert!(matches!(evs.last(), Some(StreamEvent::Stop { .. })));
+        }
+    }
+}
+
+/// Without an empty reason, a body that just ends has no stop: it was cut
+/// off. Nor has one that ended in an error.
+#[test]
+fn a_body_that_just_ends_has_no_stop() {
+    let error = json!({"error": {"message": "boom", "type": "server_error"}});
+    for chunks in [
+        vec![content("a")],
+        [empty_reasons(vec![content("a")]), vec![error]].concat(),
+    ] {
+        let mut d = decoder_for(ApiDialect::OpenaiChat);
+        for c in &chunks {
+            d.frame(&SseFrame {
+                event: None,
+                data: data(c),
+            });
+        }
+        assert_eq!(d.finish(), [], "{chunks:?}");
+    }
+}
+
+/// Holding nothing any more is not the end of the reply.
+#[test]
+fn stop_holding_never_stops_the_reply() {
+    let mut d = decoder_for(ApiDialect::OpenaiChat);
+    let mut chunks = two();
+    chunks.truncate(2);
+    for c in empty_reasons(chunks) {
+        d.frame(&SseFrame {
+            event: None,
+            data: data(&c),
+        });
+    }
+    assert_eq!(d.stop_holding(), [s("b"), a("b", "{\"y\":")]);
+    assert_eq!(d.finish(), [stop()]);
+}
+
 // ------------------------------------------------------------- end to end
 
 const MODEL: &str = "chat-only-model";
 
 /// What `path` answers when the Chat upstream streams `chunks`.
 async fn ask(path: &str, stream: bool, chunks: &[Value]) -> Vec<u8> {
+    let (status, out, _) = answer(path, stream, chunks, false).await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&out));
+    out
+}
+
+/// The same, whatever the status. With `cut`, the connection breaks after
+/// `chunks`.
+async fn answer(path: &str, stream: bool, chunks: &[Value], cut: bool) -> (u16, Vec<u8>, Harness) {
     let body: String = chunks
         .iter()
         .map(|c| format!("data: {}\n\n", data(c)))
@@ -384,7 +625,21 @@ async fn ask(path: &str, stream: bool, chunks: &[Value]) -> Vec<u8> {
         "/v1/chat/completions",
         post(move || {
             let body = body.clone();
-            async move { sse(body) }
+            async move {
+                if !cut {
+                    return sse(body);
+                }
+                let head = futures::stream::once(async move { Ok(body) });
+                let tail = futures::stream::once(async {
+                    // Once the chunks are out.
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                    Err(std::io::Error::other("cut"))
+                });
+                Response::builder()
+                    .header("content-type", "text/event-stream")
+                    .body(Body::from_stream(head.chain(tail)))
+                    .unwrap()
+            }
         }),
     ))
     .await;
@@ -409,8 +664,7 @@ async fn ask(path: &str, stream: bool, chunks: &[Value]) -> Vec<u8> {
             "messages": [{"role": "user", "content": "go"}]})
     };
     let (status, _, out) = h.post(path, req).await;
-    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&out));
-    out.to_vec()
+    (status.as_u16(), out.to_vec(), h)
 }
 
 /// `(call id, arguments)` of each call a Responses client streams: from the
@@ -502,6 +756,18 @@ fn replies() -> Vec<Reply> {
                 start(1, "b", "{}"),
             ],
             vec![("a", "{\"x\":1}"), ("b", "{}")],
+        ),
+        // The id and the name on every delta of a call.
+        (
+            vec![
+                start(0, "a", "{\"x\":"),
+                start(0, "a", "1}"),
+                start(0, "a", ""),
+                start(1, "b", ""),
+                start(1, "b", "{\"y\":"),
+                start(1, "b", "2}"),
+            ],
+            vec![("a", "{\"x\":1}"), ("b", "{\"y\":2}")],
         ),
         // One after another: nothing to put right.
         (
@@ -614,4 +880,93 @@ async fn a_whole_reply_is_assembled_from_interleaved_calls() {
         })
         .collect();
     assert_eq!(got, owned(&TWO));
+}
+
+/// A stream that ended as a reply, not an error, has one of these.
+const ENDS: [&str; 2] = ["response.completed", "message_stop"];
+
+/// Asserts that a reply cut off after `chunks` is an error for every
+/// translated client: in-band for a stream, a failed request otherwise.
+async fn assert_cut_is_an_error(chunks: &[Value], what: &str) {
+    for path in ["/v1/responses", "/v1/messages"] {
+        let (status, out, _) = answer(path, true, chunks, true).await;
+        let out = String::from_utf8(out).unwrap();
+        assert_eq!(status, 200, "{path}, {what}: {out}");
+        assert!(
+            out.contains("upstream stream error"),
+            "{path}, {what}: {out}"
+        );
+        for end in ENDS {
+            assert!(!out.contains(end), "{path}, {what}: {out}");
+        }
+        let (status, out, _) = answer(path, false, chunks, true).await;
+        let out = String::from_utf8(out).unwrap();
+        assert!(status >= 500, "{path}, {what}: {status} {out}");
+    }
+}
+
+/// A connection that breaks is an error wherever it breaks, also when every
+/// chunk carries `finish_reason: ""`.
+#[tokio::test]
+async fn a_cut_after_empty_finish_reasons_is_an_error() {
+    let held = two()[..4].to_vec();
+    for (what, chunks) in [
+        ("text", vec![content("a"), content("b")]),
+        ("call", vec![start(0, "a", "{\"x\":")]),
+        ("hold", held),
+    ] {
+        assert_cut_is_an_error(&empty_reasons(chunks), what).await;
+    }
+}
+
+/// So is one that breaks after a real stop while a later call is held.
+#[tokio::test]
+async fn a_cut_during_a_hold_after_a_stop_is_an_error() {
+    let chunks = [
+        start(0, "a", "{}"),
+        finish(),
+        start(1, "b", "{"),
+        start(2, "c", "{}"),
+    ];
+    assert_cut_is_an_error(&chunks, "after a stop").await;
+    // Also when the held call has nothing in it yet.
+    let empty = calls(json!([{"index": 1, "id": "", "function": {}}]));
+    let chunks = [start(0, "a", "{"), finish(), empty];
+    assert_cut_is_an_error(&chunks, "an empty call after a stop").await;
+}
+
+/// With nothing held, a connection that breaks after the stop loses nothing.
+#[tokio::test]
+async fn a_cut_after_a_whole_reply_is_no_error() {
+    let chunks = [two(), vec![finish()]].concat();
+    for (path, end) in ["/v1/responses", "/v1/messages"].into_iter().zip(ENDS) {
+        let (status, out, _) = answer(path, true, &chunks, true).await;
+        let out = String::from_utf8(out).unwrap();
+        assert!(status == 200 && out.contains(end), "{path}: {out}");
+        assert!(!out.contains("upstream stream error"), "{path}: {out}");
+        assert_eq!(answer(path, false, &chunks, true).await.0, 200, "{path}");
+    }
+}
+
+/// Upstreams that only ever send an empty reason still succeed, translated
+/// and passed through.
+#[tokio::test]
+async fn a_reply_with_only_empty_finish_reasons_succeeds() {
+    let chunks = empty_reasons(two());
+    assert_eq!(responses_calls(&chunks).await, owned(&TWO));
+    assert_eq!(anthropic_calls(&chunks).await, owned(&TWO));
+    for (path, end) in ["/v1/responses", "/v1/messages"].into_iter().zip(ENDS) {
+        let out = String::from_utf8(ask(path, true, &chunks).await).unwrap();
+        assert!(out.contains(end), "{path}: {out}");
+        ask(path, false, &chunks).await;
+    }
+    // The bytes as they came: no error added, and none recorded.
+    let sent: String = chunks
+        .iter()
+        .map(|c| format!("data: {}\n\n", data(c)))
+        .collect();
+    let (status, out, h) = answer("/v1/chat/completions", true, &chunks, false).await;
+    assert_eq!((status, out), (200, sent.into_bytes()));
+    let errors = h.db.recent_errors(10).unwrap();
+    assert!(errors.is_empty(), "{errors:?}");
 }

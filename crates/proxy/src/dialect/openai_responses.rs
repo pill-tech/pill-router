@@ -4,6 +4,7 @@ use bytes::Bytes;
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 
+use super::call_order::CallOrder;
 use super::{
     Assembled, Decoder, OutPart, Writer, flatten_text, new_id, norm_stop, now_unix, refusal_text,
     thinking_effort, tool_choice_from_openai, tool_choice_to_openai,
@@ -781,12 +782,198 @@ fn completed_events(resp: &Value, saw_tool: bool, out: &mut Vec<StreamEvent>) {
     out.push(StreamEvent::Stop { reason });
 }
 
+/// What an event of a Responses stream may name its function call by.
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum CallKey {
+    Item(String),
+    CallId(String),
+    Output(u64),
+    /// Any call of the reply, for an event that names none we know.
+    Any,
+}
+
+impl CallKey {
+    /// Those of a `function_call` item. Its `call_id` comes first: that is
+    /// the call's own, also where items share an id.
+    fn of_item(item: &Value, output: Option<u64>) -> Vec<Self> {
+        let s = |k: &str| item.get(k).and_then(Value::as_str).unwrap_or_default();
+        Self::list(
+            [
+                Self::CallId(s("call_id").into()),
+                Self::Item(s("id").into()),
+            ],
+            output,
+        )
+    }
+
+    /// Those of an event about an item: some upstreams give the `call_id` as
+    /// the `item_id`.
+    fn of_event(item_id: &str, output: Option<u64>) -> Vec<Self> {
+        Self::list(
+            [Self::Item(item_id.into()), Self::CallId(item_id.into())],
+            output,
+        )
+    }
+
+    /// The keys there are, the first to try first.
+    fn list(ids: [Self; 2], output: Option<u64>) -> Vec<Self> {
+        ids.into_iter()
+            .filter(|key| !matches!(key, Self::Item(id) | Self::CallId(id) if id.is_empty()))
+            .chain(output.map(Self::Output))
+            .chain([Self::Any])
+            .collect()
+    }
+}
+
+/// The two events that end a call, each with its arguments in full.
+#[derive(Clone, Copy)]
+enum Done {
+    Arguments,
+    Item,
+}
+
+/// The calls that share a [`CallKey`].
 #[derive(Default)]
+struct Keyed {
+    /// The latest, by its place in the order.
+    last: usize,
+    /// How many still wait for each [`Done`] event.
+    waiting: [usize; 2],
+}
+
+struct KnownCall {
+    keys: Vec<CallKey>,
+    /// Which [`Done`] events came.
+    done: [bool; 2],
+}
+
+/// Decodes a Responses stream.
+///
+/// The wire tags each event with its item, so an upstream may send the
+/// function calls of one turn interleaved, with each other and with other
+/// output: [`CallOrder`] hands them out one after another. A call ends at
+/// its `function_call_arguments.done`, at its `output_item.done` or once its
+/// arguments are a whole JSON value, whichever comes first.
+///
+/// OpenAI names a call by its item id and `output_index` in every event.
+/// Others leave out one or both, change the id from event to event, or send
+/// the `call_id` as the item id: [`CallKey`] tries each in turn.
 pub struct ResponsesDecoder {
-    calls: HashMap<String, String>,
+    order: CallOrder,
+    /// Every call, by its place in `order`.
+    calls: Vec<KnownCall>,
+    by_key: HashMap<CallKey, Keyed>,
     streamed_text: bool,
     streamed_refusal: bool,
     streamed_reasoning: bool,
+}
+
+impl Default for ResponsesDecoder {
+    fn default() -> Self {
+        Self {
+            order: CallOrder::with_told_ends(),
+            calls: Vec::new(),
+            by_key: HashMap::new(),
+            streamed_text: false,
+            streamed_refusal: false,
+            streamed_reasoning: false,
+        }
+    }
+}
+
+impl ResponsesDecoder {
+    /// The `function_call` item of an `output_item.added`.
+    fn call_start(&mut self, item: &Value, output: Option<u64>, out: &mut Vec<StreamEvent>) {
+        let s = |k: &str| item.get(k).and_then(Value::as_str);
+        let keys = CallKey::of_item(item, output);
+        if let Some(before) = self.by_key.get(&keys[0]) {
+            // Later events with this key are the new call's.
+            self.order.end(before.last, out);
+        }
+        let call_id = s("call_id").or(s("id")).unwrap_or_default();
+        let name = s("name").unwrap_or_default();
+        let pos = self.order.start(call_id, name, out);
+        for key in &keys {
+            let keyed = self.by_key.entry(key.clone()).or_default();
+            keyed.last = pos;
+            keyed.waiting = keyed.waiting.map(|n| n + 1);
+        }
+        self.calls.push(KnownCall {
+            keys,
+            done: [false; 2],
+        });
+    }
+
+    /// The call that more arguments belong to: the latest one of the first
+    /// key any call has. `None` only while the reply has no call.
+    fn call_at(&self, keys: &[CallKey]) -> Option<usize> {
+        keys.iter()
+            .find_map(|key| self.by_key.get(key))
+            .map(|keyed| keyed.last)
+    }
+
+    /// The call a `done` event ends. As [`ResponsesDecoder::call_at`], but a
+    /// key that an earlier call shares, still waiting for this event, does
+    /// not tell the two apart: the arguments could be that one's.
+    fn call_done_at(&self, done: Done, keys: &[CallKey]) -> Option<usize> {
+        keys.iter().find_map(|key| {
+            let keyed = self.by_key.get(key)?;
+            let own = usize::from(!self.calls[keyed.last].done[done as usize]);
+            (keyed.waiting[done as usize] == own).then_some(keyed.last)
+        })
+    }
+
+    /// A call is finished, with these `arguments` in full: news only when
+    /// none streamed.
+    fn call_done(
+        &mut self,
+        done: Done,
+        keys: &[CallKey],
+        arguments: &str,
+        out: &mut Vec<StreamEvent>,
+    ) {
+        let Some(pos) = self.call_done_at(done, keys) else {
+            return;
+        };
+        let call = &mut self.calls[pos];
+        if !std::mem::replace(&mut call.done[done as usize], true) {
+            for key in &call.keys {
+                if let Some(keyed) = self.by_key.get_mut(key) {
+                    keyed.waiting[done as usize] -= 1;
+                }
+            }
+        }
+        if !self.order.has_arguments(pos) {
+            if !arguments.is_empty() {
+                self.order.arguments(pos, arguments, out);
+            } else if matches!(done, Done::Arguments) {
+                // None so far: its `output_item.done` may still bring them.
+                return;
+            }
+        }
+        self.order.end(pos, out);
+    }
+
+    /// What a finished `item` names its call by. One with a `call_id` that no
+    /// call has is not given to another call just for its `output_index`.
+    fn done_item_keys(&self, item: &Value, output: Option<u64>) -> Vec<CallKey> {
+        let has_call_id = |keys: &[CallKey]| matches!(keys[0], CallKey::CallId(_));
+        let mut keys = CallKey::of_item(item, output);
+        if has_call_id(&keys) {
+            keys.retain(|key| match key {
+                CallKey::CallId(_) | CallKey::Item(_) => true,
+                CallKey::Output(_) => self
+                    .by_key
+                    .get(key)
+                    .is_some_and(|keyed| !has_call_id(&self.calls[keyed.last].keys)),
+                CallKey::Any => false,
+            });
+        } else if keys.len() > 1 {
+            // It names a call, if not one we know.
+            keys.pop();
+        }
+        keys
+    }
 }
 
 impl Decoder for ResponsesDecoder {
@@ -806,7 +993,10 @@ impl Decoder for ResponsesDecoder {
                 .unwrap_or_default()
                 .to_string()
         };
+        let output = v.get("output_index").and_then(Value::as_u64);
         let mut out = Vec::new();
+        // Output that is not a call's, put in order below.
+        let mut content = Vec::new();
         match ty.as_str() {
             "response.created" => {
                 let r = v.get("response").unwrap_or(&Value::Null);
@@ -820,112 +1010,118 @@ impl Decoder for ResponsesDecoder {
                 if !text.is_empty() {
                     self.streamed_text = true;
                 }
-                out.push(StreamEvent::TextDelta { text });
+                content.push(StreamEvent::TextDelta { text });
             }
             "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
                 self.streamed_reasoning = true;
-                out.push(StreamEvent::ThinkingDelta { text: s("delta") });
+                content.push(StreamEvent::ThinkingDelta { text: s("delta") });
             }
             "response.output_item.added" => {
                 let item = v.get("item").unwrap_or(&Value::Null);
                 let item_type = item.get("type").and_then(Value::as_str).unwrap_or_default();
                 if item_type == "function_call" {
-                    let call_id = item
-                        .get("call_id")
-                        .or_else(|| item.get("id"))
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_string();
-                    if let Some(item_id) = item.get("id").and_then(Value::as_str) {
-                        self.calls.insert(item_id.to_string(), call_id.clone());
-                    }
-                    out.push(StreamEvent::ToolCallStart {
-                        id: call_id,
-                        name: item
-                            .get("name")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .to_string(),
-                    });
+                    self.call_start(item, output, &mut out);
                 } else if is_opaque_item(item_type) {
                     // A tool/action item with no neutral translation. Empty
                     // `message`/`reasoning` shells are not progress yet, and an
                     // `image_generation_call` commits at its `done` (the image).
-                    out.push(StreamEvent::Progress);
+                    content.push(StreamEvent::Progress);
                 }
             }
             "response.function_call_arguments.delta" => {
                 let item_id = s("item_id");
-                out.push(StreamEvent::ToolCallDelta {
-                    id: self.calls.get(&item_id).cloned().unwrap_or(item_id),
-                    arguments: s("delta"),
-                });
+                match self.call_at(&CallKey::of_event(&item_id, output)) {
+                    Some(pos) => self.order.arguments(pos, &s("delta"), &mut out),
+                    None => content.push(StreamEvent::ToolCallDelta {
+                        id: item_id,
+                        arguments: s("delta"),
+                    }),
+                }
+            }
+            "response.function_call_arguments.done" => {
+                let item_id = s("item_id");
+                let keys = CallKey::of_event(&item_id, output);
+                self.call_done(Done::Arguments, &keys, &s("arguments"), &mut out);
             }
             "response.custom_tool_call_input.delta"
             | "response.mcp_call_arguments.delta"
             | "response.code_interpreter_call_code.delta" => {
                 if !s("delta").is_empty() {
-                    out.push(StreamEvent::Progress);
+                    content.push(StreamEvent::Progress);
                 }
             }
             "response.refusal.delta" => {
                 let text = s("delta");
                 if !text.is_empty() {
                     self.streamed_refusal = true;
-                    out.push(StreamEvent::RefusalDelta { text });
+                    content.push(StreamEvent::RefusalDelta { text });
                 }
             }
             // A finished custom tool call is progress even with an empty input.
-            "response.custom_tool_call_input.done" => out.push(StreamEvent::Progress),
+            "response.custom_tool_call_input.done" => content.push(StreamEvent::Progress),
             "response.refusal.done" => {
                 let refusal = s("refusal");
                 if !refusal.is_empty() {
                     if self.streamed_refusal {
-                        out.push(StreamEvent::Progress);
+                        content.push(StreamEvent::Progress);
                     } else {
                         // Only the final text arrived: it is the refusal.
                         self.streamed_refusal = true;
-                        out.push(StreamEvent::RefusalDelta { text: refusal });
+                        content.push(StreamEvent::RefusalDelta { text: refusal });
                     }
                 }
             }
             "response.output_item.done" => {
                 let item = v.get("item").unwrap_or(&Value::Null);
                 match item.get("type").and_then(Value::as_str) {
+                    Some("function_call") => {
+                        let arguments = item.get("arguments").and_then(Value::as_str);
+                        let keys = self.done_item_keys(item, output);
+                        self.call_done(Done::Item, &keys, arguments.unwrap_or_default(), &mut out);
+                    }
                     Some("reasoning") => {
                         if !self.streamed_reasoning {
-                            item_events(item, &mut out);
+                            item_events(item, &mut content);
                         } else if let Some(sig) =
                             item.get("encrypted_content").and_then(Value::as_str)
                         {
-                            out.push(StreamEvent::SignatureDelta {
+                            content.push(StreamEvent::SignatureDelta {
                                 signature: sig.to_string(),
                             });
                             if !sig.is_empty() {
-                                out.push(StreamEvent::Progress);
+                                content.push(StreamEvent::Progress);
                             }
                         }
                         self.streamed_reasoning = false;
                     }
                     Some("message") => {
                         // Replay only the parts that did not stream.
-                        message_events(item, !self.streamed_text, !self.streamed_refusal, &mut out);
+                        message_events(
+                            item,
+                            !self.streamed_text,
+                            !self.streamed_refusal,
+                            &mut content,
+                        );
                         self.streamed_text = false;
                         self.streamed_refusal = false;
                     }
-                    Some("image_generation_call") => item_events(item, &mut out),
+                    Some("image_generation_call") => item_events(item, &mut content),
                     Some(t) if is_opaque_item(t) => {
-                        out.push(StreamEvent::RawItem { item: item.clone() })
+                        content.push(StreamEvent::RawItem { item: item.clone() })
                     }
                     _ => {}
                 }
             }
-            "response.completed" | "response.incomplete" => completed_events(
-                v.get("response").unwrap_or(&Value::Null),
-                !self.calls.is_empty(),
-                &mut out,
-            ),
+            "response.completed" | "response.incomplete" => {
+                self.order.release_all(&mut out);
+                completed_events(
+                    v.get("response").unwrap_or(&Value::Null),
+                    self.order.has_calls(),
+                    &mut out,
+                );
+            }
             "response.failed" => {
+                self.order.release_all(&mut out);
                 let e = v
                     .get("response")
                     .and_then(|r| r.get("error"))
@@ -933,10 +1129,35 @@ impl Decoder for ResponsesDecoder {
                     .unwrap_or_else(|| json!({"code": "failed", "message": "response failed"}));
                 out.push(error_from(&e));
             }
-            "error" => out.push(error_from(v.get("error").unwrap_or(&v))),
+            "error" => {
+                self.order.release_all(&mut out);
+                out.push(error_from(v.get("error").unwrap_or(&v)));
+            }
             _ => {}
         }
+        for ev in content {
+            self.order.content(ev, &mut out);
+        }
+        self.order.sign_of_life(&mut out);
         out
+    }
+
+    fn finish(&mut self) -> Vec<StreamEvent> {
+        let mut out = Vec::new();
+        self.order.release_all(&mut out);
+        out
+    }
+
+    fn held_bytes(&self) -> usize {
+        self.order.held_bytes()
+    }
+
+    fn held_output_bytes(&self) -> usize {
+        self.order.held_output_bytes()
+    }
+
+    fn stop_holding(&mut self) -> Vec<StreamEvent> {
+        self.order.stop_holding()
     }
 }
 
@@ -1475,7 +1696,14 @@ impl Writer for ResponsesWriter {
             StreamEvent::ImageOutput { media_type, data } => {
                 self.ensure_started(&mut out);
                 self.close(&mut out);
-                let item = json!({"type": "image_generation_call", "id": new_id("ig"),
+                let id = new_id("ig");
+                let idx = self.output_index;
+                out.push(self.ev(
+                    "response.output_item.added",
+                    json!({"output_index": idx, "item": {"type": "image_generation_call",
+                        "id": id, "status": "in_progress"}}),
+                ));
+                let item = json!({"type": "image_generation_call", "id": id,
                     "status": "completed", "output_format": media_type.trim_start_matches("image/"),
                     "result": data});
                 self.item_done(item, &mut out);

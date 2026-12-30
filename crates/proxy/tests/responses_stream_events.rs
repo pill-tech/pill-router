@@ -343,13 +343,28 @@ fn images_and_raw_items_are_in_the_terminal_output_as_streamed() {
     assert_eq!(
         types(&f),
         (
-            vec!["output_item.added", "output_item.done", "output_item.done"],
+            vec![
+                "output_item.added",
+                "output_item.done",
+                "output_item.added",
+                "output_item.done",
+            ],
             "completed"
         )
     );
     let out = &f.last().unwrap()["response"]["output"];
     assert_eq!(out[0], raw);
     assert_eq!(out[1]["result"], "AAAA");
+    // The image is announced without its data.
+    let added = f
+        .iter()
+        .rfind(|f| f["type"] == "response.output_item.added")
+        .unwrap();
+    assert_eq!(
+        added["item"],
+        json!({"type": "image_generation_call", "id": out[1]["id"], "status": "in_progress"})
+    );
+    assert_eq!(added["output_index"], 1);
 }
 
 #[test]
