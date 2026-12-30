@@ -2415,6 +2415,7 @@ async fn terse_oauth_429_with_client_tools_does_not_lock_or_fanout_and_returns_4
         let msg = v["error"]["message"].as_str().unwrap();
         assert!(msg.contains("`claude-haiku-5-5`"), "{msg}");
         assert!(msg.contains("client-side tools"), "{msg}");
+        assert!(!msg.contains("429"), "{msg}");
         for id in ["cc1", "cc2", "cc3"] {
             assert!(!text.contains(id), "{text}");
         }
