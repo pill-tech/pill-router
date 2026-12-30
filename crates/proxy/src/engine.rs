@@ -1503,10 +1503,11 @@ impl Source {
                     }
                     None => {
                         *done = true;
-                        let events: Vec<StreamEvent> = parser
+                        let mut events: Vec<StreamEvent> = parser
                             .finish()
                             .map(|f| decoder.frame(&f))
                             .unwrap_or_default();
+                        events.extend(decoder.finish());
                         if events.is_empty() {
                             None
                         } else {
@@ -1569,6 +1570,14 @@ impl Source {
                     }],
                 })),
             },
+        }
+    }
+
+    /// Payload bytes the decoder read but has not handed out yet.
+    fn held_bytes(&self) -> usize {
+        match self {
+            Source::Sse { decoder, .. } => decoder.held_bytes(),
+            Source::Json { .. } | Source::Events(_) => 0,
         }
     }
 
@@ -3572,7 +3581,7 @@ async fn drain_non_stream(
                 assembled.push(ev);
             }
         }
-        if capped && bytes > cap {
+        if capped && bytes.saturating_add(source.held_bytes()) > cap {
             return Drained::TooLarge;
         }
     }
@@ -12514,6 +12523,35 @@ mod tests {
                 "lossless={lossless}"
             );
         }
+    }
+
+    /// What a decoder holds back (an interleaved tool call) counts toward the
+    /// cap as it is read, not only once it is handed out.
+    #[tokio::test]
+    async fn held_tool_calls_count_toward_the_assembly_cap() {
+        let call = |index: u64, args: &str| {
+            let v = json!({"id": "c", "choices": [{"index": 0, "delta": {"tool_calls": [
+                {"index": index, "id": format!("call_{index}"),
+                    "function": {"name": "f", "arguments": args}}]}}]});
+            format!("data: {v}\n\n")
+        };
+        let more = json!({"id": "c", "choices": [{"index": 0, "delta": {"tool_calls": [
+            {"index": 1, "function": {"arguments": "x".repeat(100)}}]}}]});
+        let mut frames = vec![call(0, "{"), call(1, "{\"")];
+        frames.extend((0..200).map(|_| format!("data: {more}\n\n")));
+        let parts: Vec<Result<Bytes, reqwest::Error>> =
+            frames.into_iter().map(|f| Ok(Bytes::from(f))).collect();
+        let mut src = Source::Sse {
+            body: futures::stream::iter(parts).boxed(),
+            parser: SseParser::new(),
+            decoder: dialect::decoder_for(ApiDialect::OpenaiChat),
+            done: false,
+            idle: std::time::Duration::from_secs(5),
+            mask: Vec::new(),
+        };
+        let d = drain(&mut src, false, 4 * 1024).await;
+        assert!(matches!(d, Drained::TooLarge));
+        assert!(src.next().await.is_some(), "drain read past the cap");
     }
 
     #[tokio::test]

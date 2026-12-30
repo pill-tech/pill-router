@@ -19,6 +19,14 @@ use crate::sse::SseFrame;
 /// Decodes upstream SSE frames into neutral events.
 pub trait Decoder: Send {
     fn frame(&mut self, frame: &SseFrame) -> Vec<StreamEvent>;
+    /// The stream ended: the events still held back.
+    fn finish(&mut self) -> Vec<StreamEvent> {
+        Vec::new()
+    }
+    /// Payload bytes held back so far, for a caller that caps what it buffers.
+    fn held_bytes(&self) -> usize {
+        0
+    }
 }
 
 /// Encodes neutral events into a client-dialect SSE stream.
