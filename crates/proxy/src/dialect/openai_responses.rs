@@ -1172,6 +1172,10 @@ pub struct ResponsesWriter {
     open_text: String,
     /// `(call_id, name)` of the open function call.
     open_call: Option<(String, String)>,
+    /// Every finished item, as its `response.output_item.done` sent it: the
+    /// terminal event's `output`.
+    items: Vec<Value>,
+    /// Usage and stop reason only: the output is in `items`.
     acc: Assembled,
     /// Forward `encrypted_content` only for OpenAI-produced reasoning.
     keep_signatures: bool,
@@ -1189,13 +1193,14 @@ impl ResponsesWriter {
             open: None,
             open_text: String::new(),
             open_call: None,
+            items: Vec::new(),
             acc: Assembled::default(),
             keep_signatures: true,
             keepalive: super::Keepalive::default(),
         }
     }
 
-    /// Keepalive comments at most every `every` (tests shorten it).
+    /// Keepalives at most every `every` (tests shorten it).
     #[cfg(test)]
     pub(crate) fn with_keepalive_every(mut self, every: std::time::Duration) -> Self {
         self.keepalive = super::Keepalive::every(every);
@@ -1207,33 +1212,6 @@ impl ResponsesWriter {
         let mut w = Self::new(model);
         w.keep_signatures = producer.compatible_with(&pill_router_core::ModelFamily::Openai);
         w
-    }
-
-    /// The completed item for the open slot, with its accumulated content.
-    fn done_item(&mut self, kind: Open, item_id: &str, signature: Option<&str>) -> Value {
-        let text = std::mem::take(&mut self.open_text);
-        let call = self.open_call.take();
-        match kind {
-            Open::Message => json!({"type": "message", "id": item_id, "role": "assistant",
-                "status": "completed",
-                "content": [{"type": "output_text", "text": text, "annotations": []}]}),
-            Open::Refusal => json!({"type": "message", "id": item_id, "role": "assistant",
-                "status": "completed",
-                "content": [{"type": "refusal", "refusal": text}]}),
-            Open::Reasoning => {
-                let mut it = json!({"type": "reasoning", "id": item_id,
-                    "summary": if text.is_empty() { json!([]) } else { json!([{"type": "summary_text", "text": text}]) }});
-                if let Some(sig) = signature {
-                    it["encrypted_content"] = json!(sig);
-                }
-                it
-            }
-            Open::Call => {
-                let (call_id, name) = call.unwrap_or_default();
-                json!({"type": "function_call", "id": item_id, "call_id": call_id,
-                    "name": name, "arguments": text, "status": "completed"})
-            }
-        }
     }
 
     fn ev(&mut self, ty: &str, mut data: Value) -> Bytes {
@@ -1248,35 +1226,106 @@ impl ResponsesWriter {
             self.started = true;
             let r = json!({"id": self.id, "object": "response", "created_at": now_unix(),
                 "model": self.model, "status": "in_progress", "output": []});
-            out.push(self.ev("response.created", json!({"response": r})));
+            out.push(self.ev("response.created", json!({"response": r.clone()})));
+            out.push(self.ev("response.in_progress", json!({"response": r})));
         }
     }
 
+    /// The upstream is at work with nothing to write. Some clients time out
+    /// on events and never see a comment, so a started stream gets an event
+    /// of a type they do not know and skip. Never a second
+    /// `response.in_progress`: its empty `output` resets the state some
+    /// clients build from the stream.
+    fn on_progress(&mut self, out: &mut Vec<Bytes>) {
+        if !self.started {
+            self.keepalive.on_progress(out);
+        } else if self.keepalive.due() {
+            out.push(self.ev("keepalive", json!({})));
+        }
+    }
+
+    /// Finish `item`: its `response.output_item.done`, and its place in the
+    /// terminal `output`.
+    fn item_done(&mut self, item: Value, out: &mut Vec<Bytes>) {
+        out.push(self.ev(
+            "response.output_item.done",
+            json!({"output_index": self.output_index, "item": item}),
+        ));
+        self.items.push(item);
+        self.output_index += 1;
+    }
+
     fn close(&mut self, out: &mut Vec<Bytes>) {
-        if let Some((kind, item_id)) = self.open.take() {
-            let idx = self.output_index;
-            if kind == Open::Call {
-                let args = self.open_text.clone();
+        self.close_signed(None, out);
+    }
+
+    /// Finish the open item, if any: the `done` events of its part, then the
+    /// item with its whole content. `signature` is a reasoning item's.
+    fn close_signed(&mut self, signature: Option<&str>, out: &mut Vec<Bytes>) {
+        let Some((kind, item_id)) = self.open.take() else {
+            return;
+        };
+        let idx = self.output_index;
+        let text = std::mem::take(&mut self.open_text);
+        let call = self.open_call.take();
+        let item = match kind {
+            Open::Message | Open::Refusal => {
+                let part = content_part(kind, &text);
+                out.push(if kind == Open::Refusal {
+                    self.ev(
+                        "response.refusal.done",
+                        json!({"item_id": item_id, "output_index": idx, "content_index": 0,
+                            "refusal": text}),
+                    )
+                } else {
+                    self.ev(
+                        "response.output_text.done",
+                        json!({"item_id": item_id, "output_index": idx, "content_index": 0,
+                            "text": text, "logprobs": []}),
+                    )
+                });
+                out.push(self.ev(
+                    "response.content_part.done",
+                    json!({"item_id": item_id, "output_index": idx, "content_index": 0,
+                        "part": part}),
+                ));
+                json!({"type": "message", "id": item_id, "role": "assistant",
+                    "status": "completed", "content": [part]})
+            }
+            Open::Reasoning => {
+                let mut summary = Vec::new();
+                // The first text opened the part: without any there is none.
+                if !text.is_empty() {
+                    let part = json!({"type": "summary_text", "text": text});
+                    out.push(self.ev(
+                        "response.reasoning_summary_text.done",
+                        json!({"item_id": item_id, "output_index": idx, "summary_index": 0,
+                            "text": text}),
+                    ));
+                    out.push(self.ev(
+                        "response.reasoning_summary_part.done",
+                        json!({"item_id": item_id, "output_index": idx, "summary_index": 0,
+                            "part": part}),
+                    ));
+                    summary.push(part);
+                }
+                let mut it = json!({"type": "reasoning", "id": item_id, "summary": summary});
+                if let Some(sig) = signature {
+                    it["encrypted_content"] = json!(sig);
+                }
+                it
+            }
+            Open::Call => {
                 out.push(self.ev(
                     "response.function_call_arguments.done",
-                    json!({"item_id": item_id, "output_index": idx, "arguments": args}),
+                    json!({"item_id": item_id, "output_index": idx, "arguments": text}),
                 ));
+                let (call_id, name) = call.unwrap_or_default();
+                json!({"type": "function_call", "id": item_id, "call_id": call_id,
+                    "name": name, "arguments": text, "status": "completed"})
             }
-            if kind == Open::Refusal {
-                let refusal = self.open_text.clone();
-                out.push(self.ev(
-                    "response.refusal.done",
-                    json!({"item_id": item_id, "output_index": idx, "content_index": 0,
-                        "refusal": refusal}),
-                ));
-            }
-            let item = self.done_item(kind, &item_id, None);
-            out.push(self.ev(
-                "response.output_item.done",
-                json!({"output_index": idx, "item": item}),
-            ));
-            self.output_index += 1;
-        }
+        };
+        self.item_done(item, out);
     }
 
     fn ensure_open(&mut self, kind: Open, out: &mut Vec<Bytes>) -> String {
@@ -1305,16 +1354,30 @@ impl ResponsesWriter {
             "response.output_item.added",
             json!({"output_index": idx, "item": item}),
         ));
+        if matches!(kind, Open::Message | Open::Refusal) {
+            out.push(self.ev(
+                "response.content_part.added",
+                json!({"item_id": item_id, "output_index": idx, "content_index": 0,
+                    "part": content_part(kind, "")}),
+            ));
+        }
         self.open = Some((kind, item_id.clone()));
         item_id
     }
 }
 
+/// The one content part of a message item: refusal text for
+/// [`Open::Refusal`], else output text.
+fn content_part(kind: Open, text: &str) -> Value {
+    if kind == Open::Refusal {
+        json!({"type": "refusal", "refusal": text})
+    } else {
+        json!({"type": "output_text", "text": text, "annotations": []})
+    }
+}
+
 impl Writer for ResponsesWriter {
     fn write(&mut self, ev: &StreamEvent) -> Vec<Bytes> {
-        if self.keep_signatures || !matches!(ev, StreamEvent::SignatureDelta { .. }) {
-            self.acc.push(ev);
-        }
         let mut out = Vec::new();
         match ev {
             StreamEvent::MessageStart { .. } => self.ensure_started(&mut out),
@@ -1325,7 +1388,8 @@ impl Writer for ResponsesWriter {
                 let idx = self.output_index;
                 out.push(self.ev(
                     "response.output_text.delta",
-                    json!({"item_id": item_id, "output_index": idx, "content_index": 0, "delta": text}),
+                    json!({"item_id": item_id, "output_index": idx, "content_index": 0,
+                        "delta": text, "logprobs": []}),
                 ));
             }
             StreamEvent::RefusalDelta { text } => {
@@ -1347,21 +1411,30 @@ impl Writer for ResponsesWriter {
                     "response.output_item.added",
                     json!({"output_index": idx, "item": item}),
                 ));
-                out.push(self.ev(
-                    "response.output_item.done",
-                    json!({"output_index": idx, "item": item}),
-                ));
-                self.output_index += 1;
+                self.item_done(item.clone(), &mut out);
             }
             StreamEvent::ThinkingDelta { text } => {
                 self.ensure_started(&mut out);
                 let item_id = self.ensure_open(Open::Reasoning, &mut out);
-                self.open_text.push_str(text);
-                let idx = self.output_index;
-                out.push(self.ev(
-                    "response.reasoning_summary_text.delta",
-                    json!({"item_id": item_id, "output_index": idx, "summary_index": 0, "delta": text}),
-                ));
+                // The summary part opens with its first text, so an item
+                // that only carries a signature has none.
+                if !text.is_empty() {
+                    let idx = self.output_index;
+                    if self.open_text.is_empty() {
+                        out.push(self.ev(
+                            "response.reasoning_summary_part.added",
+                            json!({"item_id": item_id, "output_index": idx, "summary_index": 0,
+                                "part": {"type": "summary_text", "text": ""}}),
+                        ));
+                    }
+                    self.open_text.push_str(text);
+                    out.push(self.ev(
+                        "response.reasoning_summary_text.delta",
+                        json!({"item_id": item_id, "output_index": idx, "summary_index": 0, "delta": text}),
+                    ));
+                } else if out.is_empty() {
+                    self.on_progress(&mut out);
+                }
             }
             StreamEvent::SignatureDelta { signature } => {
                 if !self.keep_signatures {
@@ -1372,15 +1445,8 @@ impl Writer for ResponsesWriter {
                     return out;
                 }
                 self.ensure_started(&mut out);
-                let item_id = self.ensure_open(Open::Reasoning, &mut out);
-                let idx = self.output_index;
-                self.open = None;
-                let item = self.done_item(Open::Reasoning, &item_id, Some(signature));
-                out.push(self.ev(
-                    "response.output_item.done",
-                    json!({"output_index": idx, "item": item}),
-                ));
-                self.output_index += 1;
+                self.ensure_open(Open::Reasoning, &mut out);
+                self.close_signed(Some(signature), &mut out);
             }
             StreamEvent::ToolCallStart { id, name } => {
                 self.ensure_started(&mut out);
@@ -1409,17 +1475,14 @@ impl Writer for ResponsesWriter {
             StreamEvent::ImageOutput { media_type, data } => {
                 self.ensure_started(&mut out);
                 self.close(&mut out);
-                let idx = self.output_index;
-                out.push(self.ev(
-                    "response.output_item.done",
-                    json!({"output_index": idx, "item": {"type": "image_generation_call", "id": new_id("ig"),
-                        "status": "completed", "output_format": media_type.trim_start_matches("image/"), "result": data}}),
-                ));
-                self.output_index += 1;
+                let item = json!({"type": "image_generation_call", "id": new_id("ig"),
+                    "status": "completed", "output_format": media_type.trim_start_matches("image/"),
+                    "result": data});
+                self.item_done(item, &mut out);
             }
-            StreamEvent::Usage { .. } | StreamEvent::Stop { .. } => {}
+            StreamEvent::Usage { .. } | StreamEvent::Stop { .. } => self.acc.push(ev),
             // Upstream still working (a silent think): keep the stream alive.
-            StreamEvent::Progress | StreamEvent::Keepalive => self.keepalive.on_progress(&mut out),
+            StreamEvent::Progress | StreamEvent::Keepalive => self.on_progress(&mut out),
             StreamEvent::Error { kind, message } => {
                 let code = super::in_band_error_type(*kind, "upstream_error");
                 out.push(self.ev("error", json!({"code": code, "message": message})));
@@ -1439,6 +1502,8 @@ impl Writer for ResponsesWriter {
         self.close(&mut out);
         let mut full = assemble(&self.acc, &self.model);
         full["id"] = json!(self.id);
+        // The streamed items themselves: `assemble` would mint new ids.
+        full["output"] = Value::Array(std::mem::take(&mut self.items));
         let terminal = if full["status"] == "incomplete" {
             "response.incomplete"
         } else {
