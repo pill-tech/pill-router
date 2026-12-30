@@ -1445,14 +1445,13 @@ impl Chunk {
     /// Decode `frame` into the chunk.
     fn decode(&mut self, decoder: &mut dyn Decoder, frame: &SseFrame) {
         let events = decoder.frame(frame);
-        self.held = decoder.held_output_bytes();
         // A usage report comes last in its frame, after all output.
         let reports = events
             .iter()
             .filter(|e| matches!(e, StreamEvent::Usage { .. }))
             .count();
         self.held_at_usage
-            .extend(std::iter::repeat_n(self.held, reports));
+            .extend(std::iter::repeat_n(decoder.held_output_bytes(), reports));
         self.events.extend(events);
     }
 }
@@ -1522,6 +1521,9 @@ impl Source {
                         for f in parser.push(&bytes) {
                             chunk.decode(decoder.as_mut(), &f);
                         }
+                        // Also when the read completed no frame: what was
+                        // held before it still is.
+                        chunk.held = decoder.held_output_bytes();
                         if parser.overflowed() {
                             *done = true;
                             return Some(Err("upstream SSE frame too large".into()));

@@ -763,7 +763,8 @@ pub struct ChatDecoder {
 impl ChatDecoder {
     /// Whether a tool call delta with an `id` starts a call. Some upstreams
     /// repeat the id, and the name, on every delta of a call; others send
-    /// whole calls, all with one index and one id.
+    /// whole calls, all with one index and one id. Another name is another
+    /// call.
     fn starts_call(&self, index: u64, id: &str, name: &str, arguments: &str) -> bool {
         let Some(&pos) = self.by_index.get(&index) else {
             return true;
@@ -771,7 +772,9 @@ impl ChatDecoder {
         if id.is_empty() {
             return !name.is_empty();
         }
-        id != self.order.id(pos) || self.order.has_ended(pos) && !arguments.trim().is_empty()
+        id != self.order.id(pos)
+            || !name.is_empty() && name != self.order.name(pos)
+            || self.order.has_ended(pos) && !arguments.trim().is_empty()
     }
 
     /// A call starts at `index`.
@@ -1328,8 +1331,9 @@ mod held_call_tests {
         assert_eq!(d.held_bytes(), 0);
         d.frame(&frame(json!({"index": 1, "id": "b",
             "function": {"name": "g", "arguments": "{}"}})));
-        // The id, the name and the arguments; only those are output.
-        assert_eq!(d.held_bytes(), 4);
+        // The entry, the id, the name and the arguments; only those are
+        // output.
+        assert_eq!(d.held_bytes(), 64 + 4);
         assert_eq!(d.held_output_bytes(), 2);
         assert_eq!(
             d.finish(),

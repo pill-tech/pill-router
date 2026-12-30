@@ -782,6 +782,71 @@ fn completed_events(resp: &Value, saw_tool: bool, out: &mut Vec<StreamEvent>) {
     out.push(StreamEvent::Stop { reason });
 }
 
+/// What an event of a Responses stream may name its function call by.
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum CallKey {
+    Item(String),
+    CallId(String),
+    Output(u64),
+    /// Any call of the reply, for an event that names none we know.
+    Any,
+}
+
+impl CallKey {
+    /// Those of a `function_call` item. Its `call_id` comes first: that is
+    /// the call's own, also where items share an id.
+    fn of_item(item: &Value, output: Option<u64>) -> Vec<Self> {
+        let s = |k: &str| item.get(k).and_then(Value::as_str).unwrap_or_default();
+        Self::list(
+            [
+                Self::CallId(s("call_id").into()),
+                Self::Item(s("id").into()),
+            ],
+            output,
+        )
+    }
+
+    /// Those of an event about an item: some upstreams give the `call_id` as
+    /// the `item_id`.
+    fn of_event(item_id: &str, output: Option<u64>) -> Vec<Self> {
+        Self::list(
+            [Self::Item(item_id.into()), Self::CallId(item_id.into())],
+            output,
+        )
+    }
+
+    /// The keys there are, the first to try first.
+    fn list(ids: [Self; 2], output: Option<u64>) -> Vec<Self> {
+        ids.into_iter()
+            .filter(|key| !matches!(key, Self::Item(id) | Self::CallId(id) if id.is_empty()))
+            .chain(output.map(Self::Output))
+            .chain([Self::Any])
+            .collect()
+    }
+}
+
+/// The two events that end a call, each with its arguments in full.
+#[derive(Clone, Copy)]
+enum Done {
+    Arguments,
+    Item,
+}
+
+/// The calls that share a [`CallKey`].
+#[derive(Default)]
+struct Keyed {
+    /// The latest, by its place in the order.
+    last: usize,
+    /// How many still wait for each [`Done`] event.
+    waiting: [usize; 2],
+}
+
+struct KnownCall {
+    keys: Vec<CallKey>,
+    /// Which [`Done`] events came.
+    done: [bool; 2],
+}
+
 /// Decodes a Responses stream.
 ///
 /// The wire tags each event with its item, so an upstream may send the
@@ -789,13 +854,15 @@ fn completed_events(resp: &Value, saw_tool: bool, out: &mut Vec<StreamEvent>) {
 /// output: [`CallOrder`] hands them out one after another. A call ends at
 /// its `function_call_arguments.done`, at its `output_item.done` or once its
 /// arguments are a whole JSON value, whichever comes first.
+///
+/// OpenAI names a call by its item id and `output_index` in every event.
+/// Others leave out one or both, change the id from event to event, or send
+/// the `call_id` as the item id: [`CallKey`] tries each in turn.
 pub struct ResponsesDecoder {
     order: CallOrder,
-    /// The latest call of each item id, by its place in `order`.
-    by_item: HashMap<String, usize>,
-    /// The latest call of each `output_index`, for an upstream that sends no
-    /// item id, or another one with each event.
-    by_output: HashMap<u64, usize>,
+    /// Every call, by its place in `order`.
+    calls: Vec<KnownCall>,
+    by_key: HashMap<CallKey, Keyed>,
     streamed_text: bool,
     streamed_refusal: bool,
     streamed_reasoning: bool,
@@ -805,8 +872,8 @@ impl Default for ResponsesDecoder {
     fn default() -> Self {
         Self {
             order: CallOrder::with_told_ends(),
-            by_item: HashMap::new(),
-            by_output: HashMap::new(),
+            calls: Vec::new(),
+            by_key: HashMap::new(),
             streamed_text: false,
             streamed_refusal: false,
             streamed_reasoning: false,
@@ -818,42 +885,94 @@ impl ResponsesDecoder {
     /// The `function_call` item of an `output_item.added`.
     fn call_start(&mut self, item: &Value, output: Option<u64>, out: &mut Vec<StreamEvent>) {
         let s = |k: &str| item.get(k).and_then(Value::as_str);
-        let item_id = s("id").unwrap_or_default();
-        let before = match output {
-            Some(o) if item_id.is_empty() => self.by_output.get(&o),
-            _ => self.by_item.get(item_id),
-        };
-        if let Some(&before) = before {
-            // Later events of this item are the new call's.
-            self.order.end(before, out);
+        let keys = CallKey::of_item(item, output);
+        if let Some(before) = self.by_key.get(&keys[0]) {
+            // Later events with this key are the new call's.
+            self.order.end(before.last, out);
         }
         let call_id = s("call_id").or(s("id")).unwrap_or_default();
         let name = s("name").unwrap_or_default();
         let pos = self.order.start(call_id, name, out);
-        self.by_item.insert(item_id.to_string(), pos);
-        if let Some(o) = output {
-            self.by_output.insert(o, pos);
+        for key in &keys {
+            let keyed = self.by_key.entry(key.clone()).or_default();
+            keyed.last = pos;
+            keyed.waiting = keyed.waiting.map(|n| n + 1);
         }
+        self.calls.push(KnownCall {
+            keys,
+            done: [false; 2],
+        });
     }
 
-    /// The call an event with this item id and `output_index` belongs to.
-    fn call_at(&self, item_id: &str, output: Option<u64>) -> Option<usize> {
-        let by_item = self.by_item.get(item_id);
-        let by_output = output.and_then(|o| self.by_output.get(&o));
-        if item_id.is_empty() {
-            by_output.or(by_item).copied()
-        } else {
-            by_item.or(by_output).copied()
-        }
+    /// The call that more arguments belong to: the latest one of the first
+    /// key any call has. `None` only while the reply has no call.
+    fn call_at(&self, keys: &[CallKey]) -> Option<usize> {
+        keys.iter()
+            .find_map(|key| self.by_key.get(key))
+            .map(|keyed| keyed.last)
     }
 
-    /// The call at `pos` is finished, with these `arguments` in full: news
-    /// only when none streamed.
-    fn call_done(&mut self, pos: usize, arguments: &str, out: &mut Vec<StreamEvent>) {
-        if !arguments.is_empty() && !self.order.has_arguments(pos) {
-            self.order.arguments(pos, arguments, out);
+    /// The call a `done` event ends. As [`ResponsesDecoder::call_at`], but a
+    /// key that an earlier call shares, still waiting for this event, does
+    /// not tell the two apart: the arguments could be that one's.
+    fn call_done_at(&self, done: Done, keys: &[CallKey]) -> Option<usize> {
+        keys.iter().find_map(|key| {
+            let keyed = self.by_key.get(key)?;
+            let own = usize::from(!self.calls[keyed.last].done[done as usize]);
+            (keyed.waiting[done as usize] == own).then_some(keyed.last)
+        })
+    }
+
+    /// A call is finished, with these `arguments` in full: news only when
+    /// none streamed.
+    fn call_done(
+        &mut self,
+        done: Done,
+        keys: &[CallKey],
+        arguments: &str,
+        out: &mut Vec<StreamEvent>,
+    ) {
+        let Some(pos) = self.call_done_at(done, keys) else {
+            return;
+        };
+        let call = &mut self.calls[pos];
+        if !std::mem::replace(&mut call.done[done as usize], true) {
+            for key in &call.keys {
+                if let Some(keyed) = self.by_key.get_mut(key) {
+                    keyed.waiting[done as usize] -= 1;
+                }
+            }
+        }
+        if !self.order.has_arguments(pos) {
+            if !arguments.is_empty() {
+                self.order.arguments(pos, arguments, out);
+            } else if matches!(done, Done::Arguments) {
+                // None so far: its `output_item.done` may still bring them.
+                return;
+            }
         }
         self.order.end(pos, out);
+    }
+
+    /// What a finished `item` names its call by. One with a `call_id` that no
+    /// call has is not given to another call just for its `output_index`.
+    fn done_item_keys(&self, item: &Value, output: Option<u64>) -> Vec<CallKey> {
+        let has_call_id = |keys: &[CallKey]| matches!(keys[0], CallKey::CallId(_));
+        let mut keys = CallKey::of_item(item, output);
+        if has_call_id(&keys) {
+            keys.retain(|key| match key {
+                CallKey::CallId(_) | CallKey::Item(_) => true,
+                CallKey::Output(_) => self
+                    .by_key
+                    .get(key)
+                    .is_some_and(|keyed| !has_call_id(&self.calls[keyed.last].keys)),
+                CallKey::Any => false,
+            });
+        } else if keys.len() > 1 {
+            // It names a call, if not one we know.
+            keys.pop();
+        }
+        keys
     }
 }
 
@@ -911,7 +1030,7 @@ impl Decoder for ResponsesDecoder {
             }
             "response.function_call_arguments.delta" => {
                 let item_id = s("item_id");
-                match self.call_at(&item_id, output) {
+                match self.call_at(&CallKey::of_event(&item_id, output)) {
                     Some(pos) => self.order.arguments(pos, &s("delta"), &mut out),
                     None => content.push(StreamEvent::ToolCallDelta {
                         id: item_id,
@@ -920,9 +1039,9 @@ impl Decoder for ResponsesDecoder {
                 }
             }
             "response.function_call_arguments.done" => {
-                if let Some(pos) = self.call_at(&s("item_id"), output) {
-                    self.call_done(pos, &s("arguments"), &mut out);
-                }
+                let item_id = s("item_id");
+                let keys = CallKey::of_event(&item_id, output);
+                self.call_done(Done::Arguments, &keys, &s("arguments"), &mut out);
             }
             "response.custom_tool_call_input.delta"
             | "response.mcp_call_arguments.delta"
@@ -956,10 +1075,9 @@ impl Decoder for ResponsesDecoder {
                 let item = v.get("item").unwrap_or(&Value::Null);
                 match item.get("type").and_then(Value::as_str) {
                     Some("function_call") => {
-                        let s = |k: &str| item.get(k).and_then(Value::as_str).unwrap_or_default();
-                        if let Some(pos) = self.call_at(s("id"), output) {
-                            self.call_done(pos, s("arguments"), &mut out);
-                        }
+                        let arguments = item.get("arguments").and_then(Value::as_str);
+                        let keys = self.done_item_keys(item, output);
+                        self.call_done(Done::Item, &keys, arguments.unwrap_or_default(), &mut out);
                     }
                     Some("reasoning") => {
                         if !self.streamed_reasoning {

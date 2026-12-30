@@ -1701,6 +1701,57 @@ async fn ends_while_held(paths: &[&str], bytes: u32) {
     }
 }
 
+/// A read that completes no frame changes nothing: what was held before it
+/// is charged when the reply ends there.
+#[tokio::test]
+async fn a_read_without_a_whole_frame_keeps_the_held_call_charged() {
+    let mut sent = two_calls(true);
+    sent.pop();
+    for tail in ["data: {\"id\"", ": comment\n\n"] {
+        for cut in [true, false] {
+            let reads = vec![data(&sent), tail.to_string()];
+            let base = spawn(Router::new().fallback(move || {
+                let reads = reads.clone();
+                async move {
+                    let pause = || tokio::time::sleep(std::time::Duration::from_millis(100));
+                    let reads = futures::stream::iter(reads).then(move |r| async move {
+                        pause().await;
+                        Ok(r)
+                    });
+                    let body = if cut {
+                        Body::from_stream(reads.chain(futures::stream::once(async move {
+                            pause().await;
+                            Err(std::io::Error::other("cut"))
+                        })))
+                    } else {
+                        let open = futures::stream::pending::<Result<String, std::io::Error>>();
+                        Body::from_stream(reads.chain(open))
+                    };
+                    Response::builder()
+                        .header("content-type", "text/event-stream")
+                        .body(body)
+                        .unwrap()
+                }
+            }))
+            .await;
+            for path in ["/v1/messages", "/v1/responses"] {
+                let h = paid("openai_chat", &base);
+                let app = as_key(&h, Some(1000.0));
+                let body = prompt(path);
+                let resp = call(&app, path, &body).await;
+                assert_eq!(resp.status(), 200);
+                // To the cut, or until the client leaves well after both reads.
+                let wait = std::time::Duration::from_secs(if cut { 10 } else { 1 });
+                let all = tokio::time::timeout(wait, resp.into_body().collect()).await;
+                assert_eq!(all.is_ok(), cut, "{path}, {tail:?}");
+                // `{"x":` and `{"y":"0123456789"}`: 23 bytes.
+                let what = format!("{path}, {tail:?}, cut: {cut}");
+                assert_spent(&h, input_of(&body) + 2.0 * 6.0, &what);
+            }
+        }
+    }
+}
+
 /// The same when the client leaves while the reply is collected for it.
 #[tokio::test]
 async fn a_collected_reply_left_while_a_call_is_held_is_charged_for_it() {

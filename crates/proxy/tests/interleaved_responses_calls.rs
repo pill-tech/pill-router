@@ -382,6 +382,18 @@ fn calls_are_told_apart_by_output_index_without_a_steady_item_id() {
     }
 }
 
+/// A finished call that never started is dropped: its `call_id` says that it
+/// is none of the others, whatever its `output_index`.
+#[test]
+fn a_done_event_never_fills_another_call() {
+    let evs = decode(&[added(0, "a"), call_done(0, "b", "{\"y\":2}")]);
+    assert_eq!(evs.concat(), [s("a")]);
+    // Without an item id, too.
+    let mut b = call_done(0, "b", "{\"y\":2}");
+    b["item"]["id"].take();
+    assert_eq!(decode(&[added(0, "a"), b]).concat(), [s("a")]);
+}
+
 /// A caller that writes no event gets each one as it is read.
 #[test]
 fn stop_holding_hands_out_everything_as_it_comes() {
@@ -396,7 +408,8 @@ fn stop_holding_hands_out_everything_as_it_comes() {
     read(args(0, "a", "{"));
     read(added(1, "b"));
     read(signed(2, "enc"));
-    assert_eq!(d.held_bytes(), "b".len() + "fn_b".len() + "enc".len());
+    // 64 for each of the two on top of what is in them.
+    assert_eq!(d.held_bytes(), 2 * 64 + "b".len() + "fn_b".len() + 3);
     assert_eq!(d.stop_holding(), [s("b"), sig("enc")]);
     assert_eq!(d.held_bytes(), 0);
     let mut read = |v: Value| {
@@ -497,6 +510,229 @@ fn streamed(client: ApiDialect, bytes: &[u8]) -> Vec<Got> {
     got
 }
 
+/// What the client's stream says for these events.
+fn written(client: ApiDialect, evs: &[StreamEvent]) -> Vec<u8> {
+    let mut w = writer_for(client, "m");
+    let mut bytes: Vec<_> = evs.iter().flat_map(|e| w.write(e)).collect();
+    bytes.extend(w.finish());
+    bytes.concat()
+}
+
+const CLIENTS: [ApiDialect; 2] = [ApiDialect::OpenaiResponses, ApiDialect::AnthropicMessages];
+
+/// What each client gets of `frames`, streamed and whole. A Messages reply
+/// has no empty input: `{}` stands for it.
+fn views(frames: &[Value]) -> Vec<(String, Vec<Got>)> {
+    let evs = decode(frames).concat();
+    let mut views = Vec::new();
+    for client in CLIENTS {
+        let got = streamed(client, &written(client, &evs));
+        views.push((format!("{client:?}, streamed"), got));
+        let reply = assemble(client, "m", &evs);
+        views.push((
+            format!("{client:?}, whole"),
+            whole(match client {
+                ApiDialect::OpenaiResponses => &reply["output"],
+                _ => &reply["content"],
+            }),
+        ));
+    }
+    views
+}
+
+fn call_got(id: &str, args: &str) -> Got {
+    Got::Call(id.into(), args.into())
+}
+
+/// The stream of llama.cpp's server: a call has a `call_id` only, its deltas
+/// give that as their item id, nothing has an `output_index`, and every
+/// `output_item.done` comes at the end.
+fn llama(calls: &[(&str, &str)]) -> Vec<Value> {
+    let item = |id: &str, args: &str| json!({"type": "function_call", "call_id": id, "name": format!("fn_{id}"), "arguments": args});
+    let mut frames = vec![created()];
+    for (id, args) in calls {
+        frames.push(json!({"type": "response.output_item.added", "item": item(id, "")}));
+        let (head, tail) = args.split_at(3);
+        frames.extend([head, tail].map(|d| {
+            json!({"type": "response.function_call_arguments.delta", "item_id": id, "delta": d})
+        }));
+    }
+    frames.extend(
+        calls
+            .iter()
+            .map(|(id, args)| json!({"type": "response.output_item.done", "item": item(id, args)})),
+    );
+    frames.push(ended("completed"));
+    frames
+}
+
+/// Each argument once, with its own call, and as it comes.
+#[test]
+fn calls_named_by_their_call_id_alone_get_their_arguments_once() {
+    let (a_args, b_args) = ("{\"path\":\"a\"}", "{\"cmd\":\"ls\"}");
+    for n in [1, 2] {
+        let frames = llama(&[("a", a_args), ("b", b_args)][..n]);
+        let want = [call_got("a", a_args), call_got("b", b_args)];
+        for (view, got) in views(&frames) {
+            assert_eq!(got, want[..n], "{view}");
+        }
+        assert_eq!(
+            decode(&frames)[1..4],
+            [
+                vec![s("a")],
+                vec![a("a", "{\"p")],
+                vec![a("a", "ath\":\"a\"}")]
+            ]
+        );
+    }
+}
+
+/// `arguments.done` without arguments leaves the call to its
+/// `output_item.done`: what comes between the two does not cut it.
+#[test]
+fn an_empty_arguments_done_does_not_end_a_call_without_arguments() {
+    let full = "{\"x\":1}";
+    let mut bare = args_done(0, "a", "");
+    bare.as_object_mut().unwrap().remove("arguments");
+    for empty in [args_done(0, "a", ""), bare] {
+        let frames = [
+            added(0, "a"),
+            empty,
+            text("hi"),
+            call_done(0, "a", full),
+            ended("completed"),
+        ];
+        for (view, got) in views(&frames) {
+            assert_eq!(got, [call_got("a", full), Got::Text("hi".into())], "{view}");
+        }
+    }
+}
+
+/// How an upstream may fill in an id: its own for each item, the `call_id`,
+/// one for all, another one in each event, or none.
+const IDS: [&str; 5] = ["own", "call_id", "same", "new", "none"];
+
+/// Two calls, one after the other, with text behind the first, from any
+/// upstream: whatever ids and indexes its events have and whenever its done
+/// events come, no call gets arguments that are not its own, and all that
+/// streamed is there. Before calls were held, that was so for a Responses
+/// client whatever the ids.
+#[test]
+fn sequential_calls_keep_their_arguments_whatever_their_events_name() {
+    let mut fresh = 0;
+    let mut id = |kind: &str, call: &str| match kind {
+        "own" => json!(format!("fc_{call}")),
+        "call_id" => json!(call),
+        "same" => json!("fc"),
+        "new" => {
+            fresh += 1;
+            json!(format!("opaque_{fresh}"))
+        }
+        _ => Value::Null,
+    };
+    let index = |kind: &str, n: usize| match kind {
+        "own" => json!(n),
+        "same" => json!(0),
+        _ => Value::Null,
+    };
+    // Which done events come (`arguments.done`, `output_item.done`), and
+    // whether each call's come at once or all at the end.
+    let ends = [
+        (false, false, false),
+        (true, false, false),
+        (false, true, false),
+        (true, true, false),
+        (true, false, true),
+        (false, true, true),
+        (true, true, true),
+    ];
+    let full = ["{\"path\":\"a\"}", "{\"cmd\":\"ls\"}"];
+    for (added_id, event_id, out) in IDS
+        .iter()
+        .flat_map(|a| IDS.map(|e| (*a, e)))
+        .flat_map(|(a, e)| ["own", "same", "none"].map(|o| (a, e, o)))
+    {
+        for (args_done, item_done, late) in ends {
+            for with_call_id in [true, false] {
+                if !with_call_id && !item_done {
+                    continue;
+                }
+                for given in [full, [full[0], ""], ["", full[1]]] {
+                    for streams in [true, false] {
+                        let mut frames = vec![created()];
+                        let mut last = Vec::new();
+                        for (n, call) in ["a", "b"].into_iter().enumerate() {
+                            let index = index(out, n);
+                            let item = |args: &str, id: Value| {
+                                json!({"type": "function_call", "id": id, "call_id": call,
+                                    "name": "f", "arguments": args})
+                            };
+                            frames.push(json!({"type": "response.output_item.added",
+                                "output_index": index, "item": item("", id(added_id, call))}));
+                            if streams && !given[n].is_empty() {
+                                let (head, tail) = given[n].split_at(4);
+                                for d in [head, tail] {
+                                    frames.push(json!({
+                                        "type": "response.function_call_arguments.delta",
+                                        "output_index": index, "item_id": id(event_id, call),
+                                        "delta": d}));
+                                }
+                            }
+                            let mut done = Vec::new();
+                            if args_done {
+                                done.push(json!({
+                                    "type": "response.function_call_arguments.done",
+                                    "output_index": index, "item_id": id(event_id, call),
+                                    "arguments": given[n]}));
+                            }
+                            if item_done {
+                                let mut item = item(given[n], id(added_id, call));
+                                if !with_call_id {
+                                    item["call_id"].take();
+                                }
+                                done.push(json!({"type": "response.output_item.done",
+                                    "output_index": index, "item": item}));
+                            }
+                            if late {
+                                last.extend(done);
+                            } else {
+                                frames.extend(done);
+                            }
+                            if n == 0 {
+                                frames.push(text("hi"));
+                            }
+                        }
+                        frames.extend(last);
+                        frames.push(ended("completed"));
+
+                        // Arguments that only a done event has are there when
+                        // it names its call, and never at another one.
+                        let certain = streams || item_done && with_call_id;
+                        let case = format!(
+                            "added: {added_id}, events: {event_id}, index: {out}, done: \
+                             {args_done} {item_done}, late: {late}, call_id: {with_call_id}, \
+                             streams: {streams}, {given:?}"
+                        );
+                        for (view, got) in views(&frames) {
+                            let [Got::Call(a, x), Got::Text(t), Got::Call(b, y)] = &got[..] else {
+                                panic!("{view}, {case}: {got:?}");
+                            };
+                            assert_eq!([a, t, b], ["a", "hi", "b"], "{view}, {case}");
+                            for (got, own) in [x, y].into_iter().zip(given) {
+                                let none = got.is_empty() || got == "{}";
+                                assert!(
+                                    got == own || none && (own.is_empty() || !certain),
+                                    "{view}, {case}: {got} for {own}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Cut `s` into random pieces.
 fn pieces(rng: &mut StdRng, s: &str) -> Vec<String> {
     let mut out = Vec::new();
@@ -566,17 +802,9 @@ fn any_interleaving_keeps_calls_whole_and_text_in_order() {
         let words = words.concat();
 
         let evs = decode(&frames).concat();
-        for client in [ApiDialect::OpenaiResponses, ApiDialect::AnthropicMessages] {
+        for client in CLIENTS {
             let what = || format!("seed {seed}, {client:?}: {frames:#?}");
-            let mut w = writer_for(client, "m");
-            let mut bytes = Vec::new();
-            for b in evs.iter().flat_map(|e| w.write(e)).collect::<Vec<_>>() {
-                bytes.extend_from_slice(&b);
-            }
-            for b in w.finish() {
-                bytes.extend_from_slice(&b);
-            }
-            let got = split(&streamed(client, &bytes));
+            let got = split(&streamed(client, &written(client, &evs)));
             assert_eq!(got, (want.clone(), words.clone()), "{}", what());
 
             let reply = assemble(client, "m", &evs);
@@ -666,6 +894,48 @@ async fn an_anthropic_client_gets_every_argument() {
     let out = ask("/v1/messages", false, sent(&frames)).await;
     let out: Value = serde_json::from_slice(&out).unwrap();
     assert_eq!(whole(&out["content"]), want);
+}
+
+/// The same for calls that have a `call_id` only.
+#[tokio::test]
+async fn clients_get_calls_named_by_their_call_id_alone() {
+    let (a_args, b_args) = ("{\"path\":\"a\"}", "{\"cmd\":\"ls\"}");
+    for n in [1, 2] {
+        let sent = sent(&llama(&[("a", a_args), ("b", b_args)][..n]));
+        let want = [call_got("a", a_args), call_got("b", b_args)];
+        let out = ask("/v1/messages", true, sent.clone()).await;
+        assert_eq!(streamed(ApiDialect::AnthropicMessages, &out), want[..n]);
+        let out = ask("/v1/messages", false, sent).await;
+        let out: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(whole(&out["content"]), want[..n]);
+    }
+}
+
+/// Everything held counts toward the limit: a great many empty deltas, and
+/// images that are all media type.
+#[tokio::test]
+async fn held_events_without_a_payload_count_toward_the_limit() {
+    // 64 bytes each: 34 MiB in all.
+    let part = json!({"type": "output_text", "text": ""});
+    let empty = item_done(
+        1,
+        json!({"type": "message", "content": vec![part; 16 * 1024]}),
+    );
+    let format = "x".repeat(1024 * 1024);
+    let image = item_done(
+        1,
+        json!({"type": "image_generation_call", "output_format": format, "result": ""}),
+    );
+    for big in [empty, image] {
+        let mut frames = vec![created(), added(0, "a"), args(0, "a", "{")];
+        frames.extend(std::iter::repeat_n(big, 34));
+        frames.extend([args(0, "a", "}"), ended("completed")]);
+        let out = ask("/v1/messages", true, sent(&frames)).await;
+        let out = String::from_utf8_lossy(&out);
+        assert!(out.len() < 64 * 1024, "{} bytes", out.len());
+        assert!(out.contains("exceeded maximum buffered size"), "{out}");
+        assert!(!out.contains("message_stop"), "{out}");
+    }
 }
 
 /// Held signatures and opaque items count toward the 32 MiB a stream may

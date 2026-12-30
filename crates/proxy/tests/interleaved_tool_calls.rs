@@ -219,11 +219,16 @@ fn trailing_space_never_reaches_the_next_call() {
         [
             vec![s("a"), a("a", "{}")],
             vec![s("b"), a("b", "{\"y\":\"")],
-            vec![HELD],
+            vec![],
             vec![a("b", "k\"}")],
             vec![stop()],
         ]
     );
+    // In one chunk with the end of the reply: the stop is the last event.
+    let mut last = args(0, " ");
+    last["choices"][0]["finish_reason"] = json!("tool_calls");
+    let evs = decode(&[start(0, "a", "{}"), start(1, "b", "{}"), last]);
+    assert_eq!(evs[2], [stop()]);
 }
 
 /// Calls sent one after another give the same events, chunk by chunk, as
@@ -337,7 +342,8 @@ fn a_late_delta_never_reaches_a_later_call() {
         args(1, "}"),
     ]);
     assert_eq!(evs[2], [s("b"), a("b", "{"), stop()]);
-    assert_eq!(evs[3], [HELD]);
+    // Dropped, not held: no sign of life after the stop.
+    assert_eq!(evs[3], []);
     assert_eq!(evs[4], [a("b", "}")]);
 }
 
@@ -381,7 +387,7 @@ fn at0(id: &str, name: &str, args: &str) -> Value {
 /// Some upstreams repeat a call's id, and its name, on every delta.
 #[test]
 fn a_repeated_id_continues_an_unfinished_call() {
-    for name in ["fn_a", "", "other"] {
+    for name in ["fn_a", ""] {
         assert_eq!(
             decode(&[
                 at0("a", "fn_a", ""),
@@ -426,6 +432,46 @@ fn a_repeated_id_with_new_arguments_after_a_whole_call_is_another_call() {
         [
             vec![s("a"), a("a", "{\"x\":1}")],
             vec![s("a"), a("a", "{\"x\":2}")],
+            vec![stop()],
+        ]
+    );
+}
+
+/// Some upstreams give every call one id, too: another name tells them
+/// apart, with the arguments or before them.
+#[test]
+fn a_repeated_id_with_another_name_is_another_call() {
+    let f = |name: &str| StreamEvent::ToolCallStart {
+        id: "a".into(),
+        name: name.into(),
+    };
+    assert_eq!(
+        decode(&[
+            at0("a", "f0", ""),
+            args(0, "{\"p\":1}"),
+            at0("a", "f1", ""),
+            args(0, "{\"q\":2}"),
+            finish(),
+        ]),
+        [
+            vec![f("f0")],
+            vec![a("a", "{\"p\":1}")],
+            vec![f("f1")],
+            vec![a("a", "{\"q\":2}")],
+            vec![stop()],
+        ]
+    );
+    assert_eq!(
+        decode(&[
+            at0("a", "f0", "{\"p\":1}"),
+            at0("a", "f1", ""),
+            at0("a", "", "{\"q\":2}"),
+            finish(),
+        ]),
+        [
+            vec![f("f0"), a("a", "{\"p\":1}")],
+            vec![f("f1")],
+            vec![a("a", "{\"q\":2}")],
             vec![stop()],
         ]
     );
@@ -883,6 +929,10 @@ async fn a_cut_during_a_hold_after_a_stop_is_an_error() {
         start(2, "c", "{}"),
     ];
     assert_cut_is_an_error(&chunks, "after a stop").await;
+    // Also when the held call has nothing in it yet.
+    let empty = calls(json!([{"index": 1, "id": "", "function": {}}]));
+    let chunks = [start(0, "a", "{"), finish(), empty];
+    assert_cut_is_an_error(&chunks, "an empty call after a stop").await;
 }
 
 /// With nothing held, a connection that breaks after the stop loses nothing.

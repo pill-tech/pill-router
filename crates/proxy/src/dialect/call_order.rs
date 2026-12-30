@@ -81,34 +81,36 @@ struct Call {
 enum Held {
     /// A call, by its place in [`CallOrder::calls`].
     Call(usize),
-    /// Anything else, and its payload bytes.
+    /// Anything else, and the bytes counted for it.
     Content(StreamEvent, usize),
 }
 
-/// Payload bytes of a content event.
+/// Counted for each held entry on top of its payload, so that a great many
+/// small or empty ones reach the cap too, and nothing held counts as 0.
+const ENTRY_BYTES: usize = 64;
+
+/// Bytes counted for a held content event.
 fn content_len(ev: &StreamEvent) -> usize {
+    let payload = match ev {
+        StreamEvent::SignatureDelta { signature } => signature.len(),
+        StreamEvent::ToolCallDelta { id, .. } => id.len() + output_len(ev),
+        StreamEvent::ImageOutput { media_type, data } => media_type.len() + data.len(),
+        StreamEvent::RawItem { item } => item.to_string().len(),
+        _ => output_len(ev),
+    };
+    ENTRY_BYTES + payload
+}
+
+/// The part of them that is output text or arguments. An image is billed by
+/// the piece; a signature or an opaque item is not the model's text.
+fn output_len(ev: &StreamEvent) -> usize {
     match ev {
         StreamEvent::TextDelta { text }
         | StreamEvent::ThinkingDelta { text }
         | StreamEvent::RefusalDelta { text } => text.len(),
-        StreamEvent::SignatureDelta { signature } => signature.len(),
         StreamEvent::ToolCallDelta { arguments, .. } => arguments.len(),
-        StreamEvent::ImageOutput { data, .. } => data.len(),
-        StreamEvent::RawItem { item } => item.to_string().len(),
         _ => 0,
     }
-}
-
-/// Whether the payload of a content event is output text. An image is billed
-/// by the piece; a signature or an opaque item is not the model's text.
-fn is_text(ev: &StreamEvent) -> bool {
-    matches!(
-        ev,
-        StreamEvent::TextDelta { .. }
-            | StreamEvent::ThinkingDelta { .. }
-            | StreamEvent::RefusalDelta { .. }
-            | StreamEvent::ToolCallDelta { .. }
-    )
 }
 
 /// Puts the events of a reply in an order the writers can write.
@@ -159,6 +161,10 @@ impl CallOrder {
         &self.calls[pos].id
     }
 
+    pub(super) fn name(&self, pos: usize) -> &str {
+        &self.calls[pos].name
+    }
+
     /// Whether the call at `pos` has any arguments yet.
     pub(super) fn has_arguments(&self, pos: usize) -> bool {
         self.calls[pos].begun
@@ -168,7 +174,7 @@ impl CallOrder {
         self.calls[pos].end.ended
     }
 
-    /// Payload bytes held back.
+    /// Bytes held back, everything included: 0 only when nothing is held.
     pub(super) fn held_bytes(&self) -> usize {
         self.held_bytes
     }
@@ -181,7 +187,7 @@ impl CallOrder {
     /// A call starts: its place, for its arguments and its end.
     pub(super) fn start(&mut self, id: &str, name: &str, out: &mut Vec<StreamEvent>) -> usize {
         let pos = self.calls.len();
-        self.held_bytes += id.len() + name.len();
+        self.held_bytes += ENTRY_BYTES + id.len() + name.len();
         self.calls.push(Call {
             id: id.to_string(),
             name: name.to_string(),
@@ -205,17 +211,15 @@ impl CallOrder {
                 id: call.id.clone(),
                 arguments: arguments.to_string(),
             });
-        } else {
-            if self.live.is_none_or(|live| pos > live) {
-                call.arguments.push_str(arguments);
-                self.held_bytes += arguments.len();
-                self.held_output_bytes += arguments.len();
-            }
-            // Else a later call is open, and a writer would add this to that
-            // one: trailing space of a whole value, or more of a call that
-            // the end of the reply cut off.
+        } else if self.live.is_none_or(|live| pos > live) {
+            call.arguments.push_str(arguments);
+            self.held_bytes += arguments.len();
+            self.held_output_bytes += arguments.len();
             self.kept_back = true;
         }
+        // Else a later call is open, and a writer would add this to that one:
+        // trailing space of a whole value, or more of a call that the end of
+        // the reply cut off. It is dropped.
         self.release(false, out);
     }
 
@@ -244,9 +248,7 @@ impl CallOrder {
         }
         let bytes = content_len(&ev);
         self.held_bytes += bytes;
-        if is_text(&ev) {
-            self.held_output_bytes += bytes;
-        }
+        self.held_output_bytes += output_len(&ev);
         self.held.push_back(Held::Content(ev, bytes));
         self.kept_back = true;
     }
@@ -281,7 +283,8 @@ impl CallOrder {
                 Some(Held::Call(pos)) => {
                     let call = &mut self.calls[pos];
                     let arguments = std::mem::take(&mut call.arguments);
-                    self.held_bytes -= call.id.len() + call.name.len() + arguments.len();
+                    self.held_bytes -=
+                        ENTRY_BYTES + call.id.len() + call.name.len() + arguments.len();
                     self.held_output_bytes -= arguments.len();
                     out.push(StreamEvent::ToolCallStart {
                         id: call.id.clone(),
@@ -297,9 +300,7 @@ impl CallOrder {
                 }
                 Some(Held::Content(ev, bytes)) => {
                     self.held_bytes -= bytes;
-                    if is_text(&ev) {
-                        self.held_output_bytes -= bytes;
-                    }
+                    self.held_output_bytes -= output_len(&ev);
                     out.push(ev);
                 }
                 None => return,
@@ -347,14 +348,30 @@ mod tests {
         order.arguments(call, "{", &mut out);
         let item = serde_json::json!({"type": "web_search_call"});
         let raw = item.to_string().len();
-        for (ev, bytes, output) in [
+        for (ev, payload, output) in [
             (StreamEvent::TextDelta { text: "abc".into() }, 3, 3),
+            // Empty, but an entry all the same.
+            (
+                StreamEvent::TextDelta {
+                    text: String::new(),
+                },
+                0,
+                0,
+            ),
+            (
+                StreamEvent::ToolCallDelta {
+                    id: "item".into(),
+                    arguments: "{}".into(),
+                },
+                6,
+                2,
+            ),
             (
                 StreamEvent::ImageOutput {
                     media_type: "image/png".into(),
                     data: "AAAA".into(),
                 },
-                4,
+                13,
                 0,
             ),
             (
@@ -368,12 +385,12 @@ mod tests {
         ] {
             let before = (order.held_bytes(), order.held_output_bytes());
             order.content(ev, &mut out);
-            assert_eq!(order.held_bytes() - before.0, bytes);
+            assert_eq!(order.held_bytes() - before.0, ENTRY_BYTES + payload);
             assert_eq!(order.held_output_bytes() - before.1, output);
         }
         out.clear();
         order.arguments(call, "}", &mut out);
-        assert_eq!(out.len(), 5);
+        assert_eq!(out.len(), 7);
         assert_eq!((order.held_bytes(), order.held_output_bytes()), (0, 0));
     }
 }
