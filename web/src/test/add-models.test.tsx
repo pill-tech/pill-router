@@ -1129,6 +1129,36 @@ describe("each row", () => {
     expect(dlg.querySelectorAll(".am-group")).toHaveLength(0)
     expect(within(dlg).queryByRole("button", { name: "Add all" })).toBeNull()
   })
+
+  test.each([
+    ["all five were added and the API's list now fails", { status: "failed", message: "credential was rejected" }, [...SUGGESTED_MODELS].sort()],
+    ["one was added by hand to an API without a model list", { status: "none" }, [SUGGESTED_MODELS[0]!]],
+  ] as const)("nothing is suggested when %s", async (_, list, ids) => {
+    const { dlg } = await openWith({ [LIST]: listOf(ids.map((id) => m(id, { state: "added", route: id, listed: false })), { list, total: undefined, fetched_at: undefined }) })
+    await grid(dlg)
+    // Each one once.
+    expect(rowNames(dlg)).toEqual(ids)
+    expect(dlg.querySelectorAll(".am-group")).toHaveLength(0)
+  })
+
+  test("a model the API doesn't list isn't suggested once removed, and Add all leaves it out", async () => {
+    const [gone, other] = [SUGGESTED_MODELS[0]!, SUGGESTED_MODELS[1]!]
+    const { dlg, user } = await openWith({
+      [LIST]: listOf([m(other), m("org/a"), m(gone, { state: "added", route: gone, listed: false })]),
+      [REMOVE]: { model: m(gone, { listed: false }) },
+      [ADD]: (c: Call) => ({ model: m((c.body as { model: string }).model, { state: "added" }) }),
+    })
+    await grid(dlg)
+    await user.click(within(dlg).getAllByRole("button", { name: `Remove ${gone}` })[0]!)
+    await waitFor(() => expect(within(dlg).getAllByRole("button", { name: `Add ${gone}` })[0]).not.toHaveAttribute("aria-busy"))
+    await user.click(btn(dlg, "Add all"))
+    await waitFor(() => expect(within(dlg).getAllByRole("button", { name: `Remove ${other}` })[0]).not.toHaveAttribute("aria-busy"))
+    expect(sent(ADD).map((c) => c.body)).toEqual([{ model: other }])
+    // The one it does list is still suggested; the removed one can be added back from its own row.
+    expect([...dlg.querySelectorAll(".am-group > span")].map((x) => x.textContent)).toEqual(["Suggested", "All models"])
+    expect(rowNames(dlg)).toEqual([other, other, "org/a", gone])
+    expect(btn(dlg, `Add ${gone}`)).toBeInTheDocument()
+  })
 })
 
 // ---------------------------------------------------------------- list states

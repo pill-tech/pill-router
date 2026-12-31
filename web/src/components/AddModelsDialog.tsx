@@ -449,7 +449,7 @@ function Body({
 
   const items: GridItem[] = []
   if (source && from.list && !loading) {
-    const first = isApi && text === "" ? suggested.flatMap((id) => models.filter((m) => m.id === id)) : []
+    const first = isApi && text === "" ? suggested.flatMap((id) => models.filter((m) => m.id === id && m.listed)) : []
     if (first.length > 0) {
       const open = first.filter((m) => m.state === "available")
       items.push(
