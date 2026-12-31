@@ -18,6 +18,13 @@ interface Load {
   problem: string | null
 }
 
+/** How a read ended. Cut off by a newer one or the window closing, it showed nothing: `problem` is what it had found. */
+interface ReadEnd {
+  cut: boolean
+  problem: string | null
+}
+const SHOWN: ReadEnd = { cut: false, problem: null }
+
 const start = (key: string | null): Load => ({ key, phase: "loading", list: null, late: [], problem: null })
 
 /** One source's models as the router lists them, with every change made here laid over them. */
@@ -36,38 +43,38 @@ export function useSourceModels(source: Source | null) {
     return [...models, ...[...(kept.current.get(from)?.values() ?? [])].flatMap((m) => (held.has(m.id) ? [] : [{ ...m, listed: false }]))].sort(byId)
   }
 
-  /** Reads the list. What went wrong is in `problem` and `list`; it is returned only when this read was cut off before it could show it. */
-  const read = useCallback(async (how: "open" | "refresh" | "again"): Promise<string | null> => {
+  /** Reads the list. `found` is what an earlier refresh of it ran into, to show with it. */
+  const read = useCallback(async (how: "open" | "refresh" | "again", found: string | null = null): Promise<ReadEnd> => {
     const s = current.current
-    if (!s) return null
+    if (!s) return SHOWN
     running.current?.abort()
     const ctl = new AbortController()
     running.current = ctl
     since.current = new Map()
     setLoad((l) => (how === "open" || l.key !== s.key ? start(s.key) : { ...l, phase: "loading", problem: null }))
-    let problem: string | null = null
+    let problem = found
     try {
       if (how === "refresh" && s.kind === "subscription") {
         problem = refreshProblem(await post<CatalogRefreshSummary>("/api/models/refresh", { source_kind: "subscription" }), s.accounts ?? [])
-        if (ctl.signal.aborted) return problem
+        if (ctl.signal.aborted) return { cut: true, problem }
       }
       const list = await get<ModelSourceList>(`${sourcePath(s)}/models${how === "refresh" && s.kind === "api_provider" ? "?refresh=1" : ""}`, { signal: ctl.signal })
-      if (ctl.signal.aborted) return problem
+      if (ctl.signal.aborted) return { cut: true, problem }
       const newer = since.current
       const held = new Set(list.models.map((m) => m.id))
       const models = list.models.map((m) => newer.get(m.id) ?? m)
       for (const m of newer.values()) if (!held.has(m.id) && m.state === "added") models.push(m)
       setLoad({ key: s.key, phase: "ready", list: { ...list, models: withKept(s.key, models) }, late: [], problem })
     } catch (e) {
-      if (ctl.signal.aborted) return e instanceof ApiError && e.kind === "aborted" ? problem : listReason(errorMessage(e))
+      if (ctl.signal.aborted) return { cut: true, problem: e instanceof ApiError && e.kind === "aborted" ? problem : listReason(errorMessage(e)) }
       if (e instanceof ApiError && (e.status === 404 || e.status === 405)) {
         setLoad({ ...start(s.key), phase: "unsupported" })
-        return null
+        return SHOWN
       }
       const failed = { status: "failed" as const, message: errorMessage(e) }
       setLoad((l) => ({ ...l, phase: "ready", list: { ...(l.list ?? { cached: false, truncated: false, models: withKept(s.key, []) }), list: failed } }))
     }
-    return null
+    return SHOWN
   }, [])
 
   useEffect(() => {
@@ -76,13 +83,31 @@ export function useSourceModels(source: Source | null) {
   }, [key, read])
 
   /**
+   * A model's name is one for the whole router: what a change at one source did to it holds for the rows kept under the
+   * others. Their own lists don't name it, so nothing else would tell them.
+   */
+  const settleKept = useCallback((from: string, id: string, now: { state: SourceState; route?: string }) => {
+    for (const [at, rows] of kept.current) {
+      const was = rows.get(id)
+      if (!was) continue
+      if (at === from && now.state === "added") {
+        rows.delete(id)
+        continue
+      }
+      const { route: _, ...rest } = was
+      const next: SourceModel = now.state === "available" ? { ...rest, state: "available" } : { ...rest, state: "elsewhere", route: now.route ?? id }
+      rows.set(id, next)
+      // The answer came after the window moved on to this source.
+      if (at !== from) setLoad((l) => (l.key === at && l.list ? { ...l, list: { ...l.list, models: l.list.models.map((m) => (m.id === id ? { ...next, listed: m.listed } : m)) } } : l))
+    }
+  }, [])
+
+  /**
    * Puts a model as the router now has it in its place. A removed route takes a name given by hand with it, but the row
    * keeps showing it: a search by that name would otherwise lose the row, and with it the way back.
    */
   const settle = useCallback((from: string, model: SourceModel) => {
-    const mine = kept.current.get(from)
-    if (model.state === "added") mine?.delete(model.id)
-    else if (mine?.has(model.id)) mine.set(model.id, model)
+    settleKept(from, model.id, model)
     if (current.current?.key !== from) return
     since.current.set(model.id, model)
     setLoad((l) => {
@@ -91,7 +116,7 @@ export function useSourceModels(source: Source | null) {
       if (l.list.models.some((m) => m.id === model.id)) return { ...l, list: { ...l.list, models: l.list.models.map(place) } }
       return { ...l, late: l.late.some((m) => m.id === model.id) ? l.late.map(place) : [...l.late, model] }
     })
-  }, [])
+  }, [settleKept])
 
   /** Keeps a model just removed on the list until the window closes, so it can be added back. */
   const keep = useCallback((from: string, model: SourceModel) => {
@@ -103,7 +128,7 @@ export function useSourceModels(source: Source | null) {
     setLoad((l) => (l.late.length === 0 || !l.list ? l : { ...l, late: [], list: { ...l.list, models: [...l.list.models, ...l.late].sort(byId) } }))
   }, [])
 
-  return { ...(load.key === key ? load : start(key)), read, settle, keep, mergeLate }
+  return { ...(load.key === key ? load : start(key)), read, settle, settleKept, keep, mergeLate }
 }
 
 /** What models.dev knows is off, or nothing at all, when this router has no lookup. */

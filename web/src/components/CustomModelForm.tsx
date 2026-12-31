@@ -80,6 +80,7 @@ export function CustomModelForm({
 
   // What the route has of its own; until it is read there is nothing to edit.
   const [saved, setSaved] = useState<SourceModel | null>(null)
+  const [tries, setTries] = useState(0)
   useEffect(() => {
     if (!edit) return
     const ctl = new AbortController()
@@ -92,7 +93,7 @@ export function CustomModelForm({
       }
     )
     return () => ctl.abort()
-  }, [edit])
+  }, [edit, tries])
   const reading = !!edit && !saved
 
   const clean = id.trim()
@@ -163,7 +164,7 @@ export function CustomModelForm({
           </DialogClose>
         </div>
       </div>
-      <div className="am-fields" aria-busy={reading && !error ? true : undefined}>
+      <div className="am-fields" aria-busy={reading && !error ? true : undefined} data-reading={reading ? "" : undefined}>
         <div className="form">
           <Field invalid={spaced}>
             <FieldLabel>Model ID</FieldLabel>
@@ -206,7 +207,7 @@ export function CustomModelForm({
                 return (
                   <Toggle
                     key={a.value}
-                    pressed={on}
+                    pressed={!reading && on}
                     disabled={reading}
                     onPressedChange={(next) => type({ accepts: next ? [...values.accepts.value.filter((x) => x !== a.value), a.value] : values.accepts.value.filter((x) => x !== a.value) })}
                   >
@@ -226,6 +227,22 @@ export function CustomModelForm({
         {error ? (
           <p className="inline-err" role="alert">
             {error}
+            {reading ? (
+              <>
+                {" "}
+                <Button
+                  className="am-retry"
+                  onClick={() => {
+                    setError(null)
+                    setTries((n) => n + 1)
+                    // The button goes while the route is read; the form keeps the focus.
+                    ;(touch ? titleRef : nameRef).current?.focus()
+                  }}
+                >
+                  Try again
+                </Button>
+              </>
+            ) : null}
           </p>
         ) : null}
         <Button type="submit" className="btn btn-inv" disabled={!ready || busy} focusableWhenDisabled={busy}>

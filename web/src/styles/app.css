@@ -4480,6 +4480,11 @@ pre.snippet {
   overflow-y: auto;
   overscroll-behavior: contain;
 }
+/* The model's own values aren't in yet, so nothing but its ID can be read or changed. */
+.am-fields[data-reading] .form > :not(:first-child) :is([data-slot="input"], [data-slot="toggle"]) {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
 /* As far under its label as a field is. */
 .am-accepts .pills {
   margin-top: 6px;
@@ -4534,6 +4539,10 @@ pre.snippet {
   /* Room for Try again's 44px. */
   .am-problem p {
     padding-block: 13px;
+  }
+  /* Room above the first line for its button's 44px. */
+  .am-blank {
+    padding-top: 12px;
   }
   .am .am-retry::after {
     content: "";

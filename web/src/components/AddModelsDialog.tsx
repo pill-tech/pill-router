@@ -325,15 +325,26 @@ function Body({
     else if (problem) notifyError(new Error(problem), failed)
   }
 
+  // Each provider's newest refresh: only that one says how it went.
+  const refreshes = useRef(new Map<string, number>())
   const refresh = async () => {
     if (!source) return
     const { key: at, name } = source
+    const turn = (refreshes.current.get(at) ?? 0) + 1
+    refreshes.current.set(at, turn)
     // A subscription's models are routed as soon as they are found, so the page behind changes too, again once all are in.
     if (!isApi) touchPage()
-    const problem = await from.read("refresh")
+    let end = await from.read("refresh")
     if (isApi) return
     touchPage()
-    if (problem && !showing(at)) notifyError(new Error(problem), `Couldn't refresh ${name}`)
+    while (end.cut && refreshes.current.get(at) === turn) {
+      if (!showing(at)) {
+        if (end.problem) notifyError(new Error(end.problem), `Couldn't refresh ${name}`)
+        return
+      }
+      // Left and back again meanwhile: the list on screen was read before this refresh was done.
+      end = await from.read("again", end.problem)
+    }
   }
   const back = (focus: string | null) => {
     setForm(null)
@@ -489,6 +500,7 @@ function Body({
         onState={(id, next) => {
           const m = models.find((x) => x.id === id)
           if (m) settleState(source.key, m, next)
+          else from.settleKept(source.key, id, next)
           directory.settle(id, next)
           touchPage()
         }}

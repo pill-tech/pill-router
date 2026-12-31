@@ -485,6 +485,110 @@ describe("each row", () => {
     expect([...dlg.querySelectorAll(".am-meta")].map((x) => x.textContent)).toEqual(["Not listed"])
   })
 
+  describe("a removed model's row, when another provider takes the model", () => {
+    const pickProvider = async (user: ReturnType<typeof userEvent.setup>, dlg: HTMLElement, name: RegExp) => {
+      await user.click(btn(dlg, /^Provider/))
+      await user.click(within(await screen.findByRole("menu")).getByRole("menuitemradio", { name }))
+    }
+    const id = "org/mine"
+    const had: ModelDetails = { display_name: "Mine", context_window: 9000, image_generation: false }
+    const added = m(id, { state: "added", route: id, listed: false })
+
+    test("says whose it is, and offers it again once that one lets go", async () => {
+      // As the router has it: a model neither API lists is only on the list of the one that has it.
+      let owner: "or" | "two" | null = "or"
+      const two = "/api/model-sources/api_provider/two"
+      const { dlg, user } = await openWith(
+        {
+          [LIST]: () => listOf([m("org/a"), ...(owner === "or" ? [{ ...added, display_name: "Mine" }] : [])]),
+          [`GET ${two}/models`]: () => listOf([m("org/b"), ...(owner === "two" ? [added] : [])]),
+          [DIR]: { status: "off", exact: false, models: [] },
+          [REMOVE]: () => ((owner = null), { model: m(id, { listed: false }), details: had }),
+          [ADD]: () => ((owner = "or"), { model: added }),
+          [`POST ${two}/add`]: () => ((owner = "two"), { model: added }),
+          [`POST ${two}/remove`]: () => ((owner = null), { model: m(id, { listed: false }) }),
+        },
+        { sources: [OR, TWO], initial: OR.key }
+      )
+      await grid(dlg)
+      await user.click(btn(dlg, "Remove Mine"))
+      await waitFor(() => expect(btn(dlg, "Add Mine")).not.toHaveAttribute("aria-busy"))
+
+      await pickProvider(user, dlg, /Second/)
+      await within(dlg).findByRole("button", { name: "Add org/b" })
+      await user.click(btn(dlg, "Custom model"))
+      await user.type(within(dlg).getByLabelText("Model ID"), id)
+      await user.click(btn(dlg, "Add"))
+      await within(dlg).findByRole("button", { name: `Remove ${id}` })
+
+      await pickProvider(user, dlg, /OpenRouter/)
+      expect(await within(dlg).findByRole("button", { name: `Edit route ${id}` })).toBeInTheDocument()
+      expect(rowNames(dlg)).toEqual(["org/a", "Mine"])
+      expect(within(dlg).queryByRole("button", { name: "Add Mine" })).toBeNull()
+
+      await pickProvider(user, dlg, /Second/)
+      await user.click(await within(dlg).findByRole("button", { name: `Remove ${id}` }))
+      await waitFor(() => expect(btn(dlg, `Add ${id}`)).not.toHaveAttribute("aria-busy"))
+      await pickProvider(user, dlg, /OpenRouter/)
+      await user.click(await within(dlg).findByRole("button", { name: "Add Mine" }))
+      await waitFor(() => expect(sent(ADD).map((c) => c.body)).toEqual([{ model: id, details: had }]))
+    })
+
+    test("a subscription's answer counts too, even once the window is back on the API", async () => {
+      const late = gate<unknown>()
+      let there = true
+      const sub = "/api/model-sources/subscription/codex"
+      const { dlg, user } = await openWith(
+        {
+          [LIST]: () => listOf([m("org/a"), ...(there ? [added] : [])]),
+          [REMOVE]: () => ((there = false), { model: m(id, { listed: false }) }),
+          [`GET ${sub}/models`]: listOf([m(id)]),
+          [`POST ${sub}/add`]: () => late.wait,
+        },
+        { sources: [GPT, OR], initial: OR.key }
+      )
+      await grid(dlg)
+      await user.click(btn(dlg, `Remove ${id}`))
+      await waitFor(() => expect(btn(dlg, `Add ${id}`)).not.toHaveAttribute("aria-busy"))
+      await pickProvider(user, dlg, /ChatGPT/)
+      await user.click(await within(dlg).findByRole("button", { name: `Add ${id}` }))
+      await pickProvider(user, dlg, /OpenRouter/)
+      await within(dlg).findByRole("button", { name: "Add org/a" })
+      expect(btn(dlg, `Add ${id}`)).toBeInTheDocument()
+      await act(async () => late.open({ model: m(id, { state: "added", route: id }) }))
+      expect(await within(dlg).findByRole("button", { name: `Edit route ${id}` })).toBeInTheDocument()
+    })
+
+    test("a custom model refused elsewhere, because a route has it, says so in the kept row", async () => {
+      let there = true
+      const two = "/api/model-sources/api_provider/two"
+      const { dlg, user } = await openWith(
+        {
+          [LIST]: () => listOf([m("org/a"), ...(there ? [added] : [])]),
+          [REMOVE]: () => ((there = false), { model: m(id, { listed: false }) }),
+          [`GET ${two}/models`]: listOf([m("org/b")]),
+          [`POST ${two}/add`]: conflict("route `nick` already has it", { state: "elsewhere", route: "nick" }),
+          [DIR]: { status: "off", exact: false, models: [] },
+        },
+        { sources: [OR, TWO], initial: OR.key }
+      )
+      await grid(dlg)
+      await user.click(btn(dlg, `Remove ${id}`))
+      await waitFor(() => expect(btn(dlg, `Add ${id}`)).not.toHaveAttribute("aria-busy"))
+      await pickProvider(user, dlg, /Second/)
+      await within(dlg).findByRole("button", { name: "Add org/b" })
+      await user.click(btn(dlg, "Custom model"))
+      await user.type(within(dlg).getByLabelText("Model ID"), id)
+      await user.click(btn(dlg, "Add"))
+      await within(dlg).findByRole("alert")
+      await user.click(btn(dlg, "Back"))
+      // No row here for a model this API neither lists nor has.
+      expect(rowNames(dlg)).toEqual(["org/b"])
+      await pickProvider(user, dlg, /OpenRouter/)
+      expect(await within(dlg).findByRole("button", { name: "Edit route nick" })).toBeInTheDocument()
+    })
+  })
+
   test("the same refusal twice is read out twice: the words go while it is asked again", async () => {
     const again = gate<unknown>()
     const no = conflict("no room")
@@ -959,6 +1063,31 @@ describe("the custom model form", () => {
     await waitFor(() => expect(search(dlg)).toHaveFocus())
   })
 
+  test("Edit never shows a value it hasn't read; a read that fails can be tried again", async () => {
+    const answers = [gate<unknown>(), gate<unknown>()]
+    let reads = 0
+    const { dlg, user } = await openWith({
+      [LIST]: listOf([m("org/a", { state: "added", route: "org/a", input_modalities: ["text"] })]),
+      "GET /api/models/org%2Fa": () => answers[reads++]!.wait,
+    })
+    await grid(dlg)
+    await user.click(btn(dlg, "org/a"))
+    await user.click(btn(dlg, "Edit org/a"))
+    const vision = btn(dlg, "Vision")
+    expect(vision).toHaveAttribute("aria-pressed", "false")
+    expect(within(dlg).queryByRole("button", { name: "Try again" })).toBeNull()
+    await act(async () => answers[0]!.open(reply(500, { error: { type: "internal", message: "no room" } })))
+    expect(await within(dlg).findByRole("alert")).toHaveTextContent("No room Try again")
+    expect(vision).toHaveAttribute("aria-pressed", "false")
+    await user.click(btn(dlg, "Try again"))
+    expect(within(dlg).queryByRole("alert")).toBeNull()
+    expect(within(dlg).getByLabelText("Name")).toHaveFocus()
+    await act(async () => answers[1]!.open({ model: "org/a", aliases: [], display_name: "Org A", image_generation: false, input_modalities: ["text"], tiers: [], source: { kind: "explicit" } }))
+    await waitFor(() => expect(within(dlg).getByLabelText("Name")).toHaveValue("Org A"))
+    expect(vision).toHaveAttribute("aria-pressed", "false")
+    expect(vision).not.toBeDisabled()
+  })
+
   test("a model removed before the edit opened can't be edited, and says so", async () => {
     const { dlg, user } = await openWith({
       [LIST]: listOf([m("gpt-x", { state: "added", route: "gpt-x" })]),
@@ -1088,6 +1217,52 @@ describe("Add all models automatically", () => {
     await waitFor(() => expect(sent(PAGE)).toHaveLength(3))
     expect(toastMock.error).toHaveBeenCalledWith("Couldn't refresh OpenRouter", { description: "Timed out" })
     expect(sent(LIST)).toHaveLength(1)
+  })
+
+  test("of a subscription's refreshes, only the newest says how it went", async () => {
+    const at = "GET /api/model-sources/subscription/codex/models"
+    const failed = sum({ errors: [{ source_kind: "subscription", source_id: "cx-1", message: "timed out after 15s" }] })
+    const worked = sum({ refreshed_sources: [{ source_kind: "subscription", source_id: "cx-1", models: 1 }] })
+    for (const [second, toasts] of [[failed, 1], [worked, 0]] as const) {
+      toastMock.error.mockClear()
+      const late = [gate<unknown>(), gate<unknown>()]
+      let asked = 0
+      const { dlg, user, view } = await openWith({ [at]: listOf([m("gpt-a")]), [FETCH]: () => late[asked++]!.wait, [PAGE]: {} }, { sources: [GPT] })
+      const page = render(<PageBehind />)
+      await grid(dlg)
+      await user.click(btn(dlg, "Refresh models"))
+      await user.click(btn(dlg, "Refresh models"))
+      await waitFor(() => expect(sent(FETCH)).toHaveLength(2))
+      view.unmount()
+      await act(async () => late[0]!.open(failed))
+      await act(async () => late[1]!.open(second))
+      // Closed, then once for each that ended.
+      await waitFor(() => expect(sent(PAGE)).toHaveLength(4))
+      expect(toastMock.error).toHaveBeenCalledTimes(toasts)
+      page.unmount()
+    }
+  })
+
+  test("a subscription's refresh that ends after leaving and coming back shows there", async () => {
+    const at = "GET /api/model-sources/subscription/codex/models"
+    const late = gate<unknown>()
+    let done = false
+    const { dlg, user } = await openWith({ [at]: () => listOf(done ? [m("gpt-a"), m("gpt-b")] : [m("gpt-a")]), [LIST]: listOf([m("org/a")]), [FETCH]: () => late.wait }, { sources: [GPT, OR], initial: GPT.key })
+    const pickProvider = async (name: RegExp) => {
+      await user.click(btn(dlg, /^Provider/))
+      await user.click(within(await screen.findByRole("menu")).getByRole("menuitemradio", { name }))
+    }
+    await grid(dlg)
+    await user.click(btn(dlg, "Refresh models"))
+    await pickProvider(/OpenRouter/)
+    await within(dlg).findByRole("button", { name: "Add org/a" })
+    await pickProvider(/ChatGPT/)
+    await within(dlg).findByRole("button", { name: "Add gpt-a" })
+    done = true
+    await act(async () => late.open(sum({ errors: [{ source_kind: "subscription", source_id: "cx-1", message: "timed out after 15s" }] })))
+    expect(await within(dlg).findByRole("button", { name: "Add gpt-b" })).toBeInTheDocument()
+    expect(problem(dlg)).toBe("Couldn't refresh · Timed out")
+    expect(toastMock.error).not.toHaveBeenCalled()
   })
 
   test("a subscription's Refresh does the same", async () => {
