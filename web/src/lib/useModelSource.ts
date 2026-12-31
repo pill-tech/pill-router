@@ -42,23 +42,13 @@ export function useSourceModels(source: Source | null) {
   const running = useRef<AbortController | null>(null)
   // The API whose list is being fetched anew.
   const renewing = useRef<string | null>(null)
+  // The subscription refresh on screen while its accounts are being asked. Cut off by a late read, it still runs and the
+  // list is read again after it, so until then the list isn't shown as ready. Any other read takes its place here.
+  const refreshing = useRef<object | null>(null)
   // Answers that came in since the list was last asked for: that list may have been read before them.
   const since = useRef(new Map<string, SourceModel>())
   // Removed in this window, by source and id. An API's list has no row for one it doesn't name, so it is put back here.
   const kept = useRef(new Map<string, Map<string, SourceModel>>())
-  /**
-   * The list's word on a kept row replaces what was made of another source's answer. One it has as added is free
-   * again if a later list drops it.
-   */
-  const heed = (from: string, models: readonly SourceModel[]) => {
-    const rows = kept.current.get(from)
-    for (const m of models) {
-      const was = rows?.get(m.id)
-      if (!was) continue
-      const { route: _, ...rest } = was
-      rows!.set(m.id, m.state === "elsewhere" ? { ...rest, state: "elsewhere", ...(m.route ? { route: m.route } : {}) } : { ...rest, state: "available" })
-    }
-  }
   const withKept = (from: string, models: readonly SourceModel[]) => {
     const held = new Set(models.map((m) => m.id))
     return [...models, ...[...(kept.current.get(from)?.values() ?? [])].flatMap((m) => (held.has(m.id) ? [] : [{ ...m, listed: false }]))].sort(byId)
@@ -79,11 +69,17 @@ export function useSourceModels(source: Source | null) {
     // A refresh that a late answer cuts off is asked for again, or pressing it would have done nothing.
     const anew = s.kind === "api_provider" && (how === "refresh" || (how === "late" && renewing.current === s.key))
     renewing.current = anew ? s.key : null
+    if (how !== "late") refreshing.current = null
     setLoad((l) => (how === "open" || l.key !== s.key ? start(s.key) : how === "late" ? l : { ...l, phase: "loading", problem: null }))
     let problem = found
     try {
       if (how === "refresh" && s.kind === "subscription") {
-        problem = refreshProblem(await post<CatalogRefreshSummary>("/api/models/refresh", { source_kind: "subscription" }), s.accounts ?? [])
+        const mine = (refreshing.current = {})
+        try {
+          problem = refreshProblem(await post<CatalogRefreshSummary>("/api/models/refresh", { source_kind: "subscription" }), s.accounts ?? [])
+        } finally {
+          if (refreshing.current === mine) refreshing.current = null
+        }
         if (ctl.signal.aborted) return { cut: true, problem }
       }
       const list = await get<ModelSourceList>(`${sourcePath(s)}/models${anew ? "?refresh=1" : ""}`, { signal: ctl.signal })
@@ -93,14 +89,15 @@ export function useSourceModels(source: Source | null) {
       const held = new Set(list.models.map((m) => m.id))
       const models = list.models.map((m) => newer.get(m.id) ?? m)
       for (const m of newer.values()) if (!held.has(m.id) && m.state === "added") models.push(m)
-      heed(s.key, models)
       const all = withKept(s.key, models)
+      const phase = refreshing.current ? "loading" : "ready"
       setLoad((l) => {
         if (how !== "late" || l.key !== s.key) return { key: s.key, phase: "ready", list: { ...list, models: all }, late: [], problem }
         const was = new Map(l.list?.models.map((m) => [m.id, m]))
         const waiting = new Set(l.late.map((m) => m.id))
-        const rows = all.map((m) => named(was.get(m.id), m))
-        return { ...l, phase: "ready", list: { ...list, models: rows.filter((m) => !waiting.has(m.id)) }, late: rows.filter((m) => waiting.has(m.id)) }
+        // An added row has its route's own name, or none.
+        const rows = all.map((m) => (m.state === "added" ? m : named(was.get(m.id), m)))
+        return { ...l, phase, list: { ...list, models: rows.filter((m) => !waiting.has(m.id)) }, late: rows.filter((m) => waiting.has(m.id)) }
       })
     } catch (e) {
       if (ctl.signal.aborted) return { cut: true, problem: e instanceof ApiError && e.kind === "aborted" ? problem : listReason(errorMessage(e)) }
@@ -110,7 +107,8 @@ export function useSourceModels(source: Source | null) {
         return SHOWN
       }
       const failed = { status: "failed" as const, message: errorMessage(e) }
-      setLoad((l) => ({ ...l, phase: "ready", list: { ...(l.list ?? { cached: false, truncated: false, models: withKept(s.key, []) }), list: failed } }))
+      const phase = refreshing.current ? "loading" : "ready"
+      setLoad((l) => ({ ...l, phase, list: { ...(l.list ?? { cached: false, truncated: false, models: withKept(s.key, []) }), list: failed } }))
     }
     return SHOWN
   }, [])
@@ -194,7 +192,8 @@ export function useDirectory(provider: string | null, query: { q: string } | { i
         (e: unknown) => {
           if (ctl.signal.aborted) return
           const missing = e instanceof ApiError && (e.status === 404 || e.status === 405)
-          setState({ ask, answer: missing ? NOTHING : { ...NOTHING, status: "unreachable" } })
+          // Asked again without an answer, what it said before still stands.
+          setState((s) => (missing ? { ask, answer: NOTHING } : s?.ask === ask ? s : { ask, answer: { ...NOTHING, status: "unreachable" } }))
         }
       )
     }, last.current === ask ? 0 : wait)

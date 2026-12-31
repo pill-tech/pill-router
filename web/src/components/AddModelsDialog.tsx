@@ -236,16 +236,19 @@ function Body({
   // ------------------------------------------------------------ changes
 
   /**
-   * What the router answered for a model at one provider. On screen, that changes its row alone. With another provider on
-   * screen by now, only the router can say how its rows stand: its list and what models.dev found there are read again.
+   * Something changed at a provider that isn't on screen by now. Only the router can say how the rows that are stand:
+   * their list and what models.dev found there are read again.
    */
+  const reread = () => {
+    if (!alive.current) return
+    void from.read("late")
+    directory.again()
+  }
+  /** What the router answered for a model at one provider. On screen, that changes its row alone. */
   const settle = (at: string, model: SourceModel) => {
     from.settle(at, model)
     if (showing(at)) directory.settle(model.id, model)
-    else if (alive.current) {
-      void from.read("late")
-      directory.again()
-    }
+    else reread()
   }
   const settleState = (at: string, m: SourceModel, next: { state: SourceState; route?: string }) => {
     const { route: _, ...rest } = m
@@ -326,6 +329,7 @@ function Body({
         touchPage()
       }
       if (showing(at)) void from.read("again")
+      else reread()
     } catch (e) {
       setDiscovery((d) => ({ ...d, [api.id]: before }))
       problem = plainReason(errorMessage(e))
@@ -350,6 +354,7 @@ function Body({
     while (end.cut && refreshes.current.get(at) === turn) {
       if (!showing(at)) {
         if (end.problem) notifyError(new Error(end.problem), `Couldn't refresh ${name}`)
+        reread()
         return
       }
       // Left and back again meanwhile: the list on screen was read before this refresh was done.
