@@ -137,6 +137,22 @@ async fn fixed(status: u16, reply: Value) -> (String, Recorder) {
     (spawn(app).await, rec)
 }
 
+/// An upstream answering any POST with the event stream `reply`.
+async fn streams(reply: String) -> (String, Recorder) {
+    let rec = Recorder::default();
+    let app = Router::new().fallback(post({
+        let rec = rec.clone();
+        move |h: HeaderMap, b: Bytes| {
+            let (rec, reply) = (rec.clone(), reply.clone());
+            async move {
+                rec.record(&h, &b);
+                sse(reply)
+            }
+        }
+    }));
+    (spawn(app).await, rec)
+}
+
 /// A route of [`MODEL`] on the providers `(id, dialect, base_url, extra
 /// TOML)`, in order.
 fn route(apis: &[(&str, &str, &str, &str)]) -> Harness {
@@ -275,6 +291,12 @@ fn assistants(up: &Value) -> Vec<Value> {
         .filter(|m| m["role"] == "assistant")
         .cloned()
         .collect()
+}
+
+/// The tool names of the calls in a reply's `items`.
+fn item_names(items: &[Value]) -> Vec<&str> {
+    let calls = items.iter().filter(|i| i["type"] == "function_call");
+    calls.map(|i| i["name"].as_str().unwrap()).collect()
 }
 
 fn assert_chat_names(names: &[String]) {
@@ -455,6 +477,115 @@ async fn names_are_safe_distinct_and_reversible() {
             assert_eq!(items[0]["name"], own);
         }
     }
+}
+
+/// The history calls `old.tool` and `old__tool`, or `tool_choice` names the
+/// second, and neither is declared: each goes out under a name of its own, and
+/// a call of either comes back as what it is.
+#[tokio::test]
+async fn undeclared_tools_never_share_a_name() {
+    const HASHED: &str = "old__tool_92563f344437";
+    let chosen = json!({"type": "function", "name": "old__tool"});
+    for (calls, choice, sent) in [
+        (
+            vec!["old__tool", "old.tool"],
+            None,
+            vec!["old__tool", HASHED],
+        ),
+        (
+            vec!["old.tool", "old__tool"],
+            None,
+            vec![HASHED, "old__tool"],
+        ),
+        (vec!["old.tool"], Some(chosen), vec![HASHED]),
+    ] {
+        let mut input = vec![user("go")];
+        for (i, name) in calls.iter().enumerate() {
+            let id = format!("h{i}");
+            input.extend([call(&id, name), output(&id)]);
+        }
+        let reply = Reply {
+            calls: vec![("c1", "old__tool", "{}"), ("c2", HASHED, "{}")],
+            ..Reply::default()
+        };
+        let (url, rec) = chat(vec![reply]).await;
+        let h = chat_route(&url, "");
+        for stream in [false, true] {
+            let tools = vec![namespace("muse", &["bash"])];
+            let mut body = request(json!(input), tools, stream);
+            if let Some(choice) = &choice {
+                body["tool_choice"] = choice.clone();
+            }
+            let items = ask(&h, body).await;
+            let up = rec.last_body();
+            assert_eq!(sent_tools(&up), ["muse__bash"]);
+            assert_eq!(sent_calls(&up), sent, "{calls:?}");
+            if choice.is_some() {
+                assert_eq!(up["tool_choice"]["function"]["name"], "old__tool");
+            }
+            assert_eq!(item_names(&items), ["old__tool", "old.tool"], "{calls:?}");
+        }
+    }
+}
+
+/// Two renamed calls whose arguments come in turns: each comes back whole, in
+/// order, under its tool's own name, also where that name was cut.
+#[tokio::test]
+async fn interleaved_calls_come_back_under_their_own_names() {
+    const CUT: &str = "mcp__synthetic__look_up_the_synthetic_inventory_rec_b7ba3057d4b4";
+    let calls = |tcs: Value| json!({"id": "c1", "model": "up", "choices": [{"index": 0, "delta": {"tool_calls": tcs}}]});
+    let start = |i: u64, id: &str, name: &str, args: &str| {
+        calls(json!([{"index": i, "id": id, "type": "function",
+            "function": {"name": name, "arguments": args}}]))
+    };
+    let args = |i: u64, a: &str| calls(json!([{"index": i, "function": {"arguments": a}}]));
+    let chunks = [
+        start(0, "c1", CUT, "{\"id\":"),
+        start(1, "c2", "muse__bash", "{\"cmd\":"),
+        args(0, "\"}\""),
+        args(1, "\"ls\""),
+        start(2, "c3", "mcp__synthetic__add_numbers", ""),
+        args(2, "{}"),
+        args(1, "}"),
+        args(0, "}"),
+        json!({"id": "c1", "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]}),
+    ];
+    let mut reply: String = chunks.iter().map(|c| format!("data: {c}\n\n")).collect();
+    reply.push_str("data: [DONE]\n\n");
+    let (url, rec) = streams(reply).await;
+    let h = chat_route(&url, "");
+    let body = request(json!("q"), muse_tools(), true);
+    let (status, _, out) = h.post("/v1/responses", body.clone()).await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&out));
+    // The names the provider was sent are those it calls.
+    let sent = sent_tools(&rec.last_body());
+    for name in [CUT, "muse__bash", "mcp__synthetic__add_numbers"] {
+        assert!(sent.iter().any(|s| s == name), "{name}: {sent:?}");
+    }
+    let want = [
+        ("c1", LONG, "{\"id\":\"}\"}"),
+        ("c2", "muse.bash", "{\"cmd\":\"ls\"}"),
+        ("c3", "mcp__synthetic.add_numbers", "{}"),
+    ];
+    // What the client puts together from the deltas, and the finished items.
+    let mut streamed: Vec<(Value, String, String)> = Vec::new();
+    for (_, f) in frames(&out) {
+        if f["type"] == "response.output_item.added" {
+            let name = f["item"]["name"].as_str().unwrap().to_string();
+            streamed.push((f["item"]["id"].clone(), name, String::new()));
+        } else if f["type"] == "response.function_call_arguments.delta" {
+            let call = streamed.iter_mut().find(|c| c.0 == f["item_id"]).unwrap();
+            call.2.push_str(f["delta"].as_str().unwrap());
+        }
+    }
+    let streamed: Vec<_> = streamed.iter().map(|c| (&c.1[..], &c.2[..])).collect();
+    assert_eq!(streamed, want.map(|(_, name, args)| (name, args)));
+    let items = ask(&h, body).await;
+    let items: Vec<_> = items
+        .iter()
+        .map(|i| ["call_id", "name", "arguments"].map(|k| i[k].as_str().unwrap()))
+        .collect();
+    assert_eq!(items, want.map(|(id, name, args)| [id, name, args]));
 }
 
 // ---------------------------------------------------------- what is refused
@@ -756,6 +887,19 @@ async fn codex() -> (Harness, Recorder) {
         .route("/backend-api/codex/responses", answer(false))
         .route("/backend-api/codex/responses/compact", answer(true));
     let base = spawn(app).await;
+    (codex_route(&base, "", &[CODEX_TIER]), rec)
+}
+
+const CODEX_TIER: &str = "{ kind = \"subscription_pool\", provider = \"codex\" }";
+const CHAT_TIER: &str = "{ kind = \"api_provider_pool\", providers = [\"chat\"] }";
+
+/// A route of [`MODEL`] on `tiers`, in order, with a Codex account signed in
+/// at `base`; `more` TOML goes before the model.
+fn codex_route(base: &str, more: &str, tiers: &[&str]) -> Harness {
+    let tiers: String = tiers
+        .iter()
+        .map(|t| format!("[[models.tiers]]\ntarget = {t}\n"))
+        .collect();
     let h = Harness::new(&format!(
         r#"
 [pollers]
@@ -764,11 +908,10 @@ openai_base_url = "{base}"
 id = "cx"
 provider = "codex"
 http_oauth_enabled = true
+{more}
 [[models]]
 model = "{MODEL}"
-[[models.tiers]]
-target = {{ kind = "subscription_pool", provider = "codex" }}
-"#
+{tiers}"#
     ));
     h.db.upsert_account("cx", SubscriptionProvider::Codex, "", "active")
         .unwrap();
@@ -779,7 +922,122 @@ target = {{ kind = "subscription_pool", provider = "codex" }}
     };
     h.db.set_account_credential(&h.vault, "cx", &cred.to_secret(), None)
         .unwrap();
-    (h, rec)
+    h
+}
+
+/// A turn of a tool loop, with plain reasoning in its history, that has a Chat
+/// provider and a Codex account to go to.
+fn loop_input() -> [Value; 5] {
+    [
+        user("a"),
+        plain_reasoning("Add first."),
+        call("c1", "mcp__synthetic.add_numbers"),
+        output("c1"),
+        user("b"),
+    ]
+}
+
+/// What a Chat provider is sent of [`loop_input`] and [`muse_tools`].
+fn assert_sent_to_chat(up: &Value) {
+    let names = sent_tools(up);
+    assert_chat_names(&names);
+    assert_eq!(
+        names[..3],
+        [
+            "muse__bash",
+            "muse__cron_list",
+            "mcp__synthetic__add_numbers"
+        ]
+    );
+    assert_eq!(sent_calls(up), ["mcp__synthetic__add_numbers"]);
+    assert_eq!(assistants(up)[0]["reasoning_content"], "Add first.");
+}
+
+/// What a Codex account is sent of them: all as the client wrote it, but for
+/// the plain reasoning.
+fn assert_sent_to_codex(up: &Value) {
+    let mut kept = loop_input().to_vec();
+    kept.remove(1);
+    assert_eq!(up["input"], json!(kept));
+    assert_eq!(up["tools"], json!(muse_tools()));
+}
+
+/// A Chat provider fails and a Codex account serves the same request: it gets
+/// the client's own tool names, and its reply is not read with the names the
+/// Chat provider was sent.
+#[tokio::test]
+async fn a_failed_chat_provider_fails_over_to_a_codex_account() {
+    let items = [
+        json!({"type": "reasoning", "id": "rs_2", "summary": [], "encrypted_content": "gAAA"}),
+        json!({"type": "function_call", "id": "fc_1", "call_id": "c2", "name": "muse.bash",
+            "arguments": "{}", "status": "completed"}),
+        // What the Chat provider knew `muse.cron_list` by.
+        json!({"type": "function_call", "id": "fc_2", "call_id": "c3", "name": "muse__cron_list",
+            "arguments": "{}", "status": "completed"}),
+    ];
+    let mut events = vec![json!({"type": "response.created",
+        "response": {"id": "r", "status": "in_progress", "output": []}})];
+    for (i, item) in items.iter().enumerate() {
+        for ty in ["response.output_item.added", "response.output_item.done"] {
+            events.push(json!({"type": ty, "output_index": i, "item": item}));
+        }
+    }
+    events.push(json!({"type": "response.completed", "response": {"id": "r",
+        "status": "completed", "output": items,
+        "usage": {"input_tokens": 5, "output_tokens": 2}}}));
+    let reply: String = events
+        .iter()
+        .map(|e| format!("event: {}\ndata: {e}\n\n", e["type"].as_str().unwrap()))
+        .collect();
+    for stream in [false, true] {
+        let (chat, first) = fixed(500, json!({"error": {"message": "boom"}})).await;
+        let (base, second) = streams(reply.clone()).await;
+        let provider = format!(
+            "[[api_providers]]\nid = \"chat\"\ndialect = \"openai_chat\"\nbase_url = \"{chat}\"\n{SEND}"
+        );
+        let h = codex_route(&base, &provider, &[CHAT_TIER, CODEX_TIER]);
+        let got = ask(&h, request(json!(loop_input()), muse_tools(), stream)).await;
+        assert!(first.count() > 0);
+        assert_sent_to_chat(&first.last_body());
+        assert_eq!(second.count(), 1);
+        assert_sent_to_codex(&second.last_body());
+        assert_eq!(item_names(&got), ["muse.bash", "muse__cron_list"]);
+        assert_eq!(got[0]["encrypted_content"], "gAAA");
+        assert!(got[0].get("content").is_none(), "{}", got[0]);
+    }
+}
+
+/// The reverse: the Chat provider gets safe names and the reasoning, and the
+/// client its own names and reasoning it can send back.
+#[tokio::test]
+async fn a_failed_codex_account_fails_over_to_a_chat_provider() {
+    for stream in [false, true] {
+        let (base, first) = fixed(500, json!({"error": {"message": "boom"}})).await;
+        let reply = Reply {
+            reasoning: "Now list.",
+            text: "",
+            calls: vec![
+                ("c2", "muse__cron_list", "{}"),
+                ("c3", "mcp__synthetic__add_numbers", "{}"),
+            ],
+        };
+        let (chat, second) = chat(vec![reply]).await;
+        let provider = format!(
+            "[[api_providers]]\nid = \"chat\"\ndialect = \"openai_chat\"\nbase_url = \"{chat}\"\n{SEND}"
+        );
+        let h = codex_route(&base, &provider, &[CODEX_TIER, CHAT_TIER]);
+        let got = ask(&h, request(json!(loop_input()), muse_tools(), stream)).await;
+        assert!(first.count() > 0);
+        assert_sent_to_codex(&first.last_body());
+        assert_eq!(second.count(), 1);
+        assert_sent_to_chat(&second.last_body());
+        assert_eq!(
+            item_names(&got),
+            ["muse.cron_list", "mcp__synthetic.add_numbers"]
+        );
+        assert_eq!(got[0]["content"][0]["text"], "Now list.");
+        assert!(got[0].get("encrypted_content").is_none(), "{}", got[0]);
+    }
 }
 
 /// After a switch to a GPT model, reasoning in plain text stays behind and

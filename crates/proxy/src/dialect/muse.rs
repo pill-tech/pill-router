@@ -92,9 +92,10 @@ impl ToolNames {
     ///
     /// The name follows from the tool's own alone, so it is the same every
     /// turn. Only where two would share one does the later get a hash: a
-    /// declared function whose name is safe always keeps it. So does a call in
-    /// the history, which may then share the name of a declared tool: a new
-    /// call is the declared one's.
+    /// declared function whose name is safe always keeps it. So does a tool
+    /// that only the history or `tool_choice` names. No declared tool makes
+    /// way for it: the two may share a name, and a new call is then the
+    /// declared one's.
     pub(crate) fn rename(req: &mut CanonicalRequest) -> Self {
         let mut taken: HashSet<String> = req
             .tools
@@ -103,7 +104,7 @@ impl ToolNames {
             .map(|t| t.name.clone())
             .collect();
         let mut sent: HashMap<String, String> = HashMap::new();
-        let mut rename = |name: &mut String| {
+        let mut rename = |name: &mut String, taken: &mut HashSet<String>| {
             if is_safe(name) {
                 return;
             }
@@ -111,21 +112,34 @@ impl ToolNames {
                 name.clone_from(wire);
                 return;
             }
-            let wire = Self::wire_name(name, &taken);
+            let wire = Self::wire_name(name, taken);
             taken.insert(wire.clone());
             sent.insert(std::mem::replace(name, wire.clone()), wire);
         };
         for t in &mut req.tools {
-            rename(&mut t.name);
+            rename(&mut t.name, &mut taken);
         }
+        // Only now, so that none of these changes a declared tool's name.
+        let calls = req.messages.iter().flat_map(|m| &m.content);
+        let called = calls.filter_map(|p| match p {
+            ContentPart::ToolUse { name, .. } => Some(name.as_str()),
+            _ => None,
+        });
+        let chosen = req.tool_choice.as_ref().and_then(|c| str_at(c, "name"));
+        taken.extend(
+            called
+                .chain(chosen)
+                .filter(|n| is_safe(n))
+                .map(str::to_string),
+        );
         for p in req.messages.iter_mut().flat_map(|m| &mut m.content) {
             if let ContentPart::ToolUse { name, .. } = p {
-                rename(name);
+                rename(name, &mut taken);
             }
         }
         if let Some(Value::String(name)) = req.tool_choice.as_mut().and_then(|c| c.get_mut("name"))
         {
-            rename(name);
+            rename(name, &mut taken);
         }
         Self {
             own: sent.into_iter().map(|(own, wire)| (wire, own)).collect(),
@@ -249,14 +263,11 @@ mod tests {
     fn a_name_follows_from_the_tools_own_alone() {
         let long = format!("mcp__x.{}", "t".repeat(90));
         let alone = names(&[&long], &[]);
-        // Fixed for good: a new form would lose every provider's prompt cache.
+        // Fixed for good: a new form, or another hash, would lose every
+        // provider's prompt cache.
         assert_eq!(
             alone,
-            [format!(
-                "mcp__x__{}_{}",
-                "t".repeat(43),
-                &signature_key(&long)[..12]
-            )]
+            ["mcp__x__ttttttttttttttttttttttttttttttttttttttttttt_b8a54a61aa6a"]
         );
         // Whatever else is declared, in any order, and in the history.
         assert_eq!(names(&["a.b", &long], &[])[1..], alone);
@@ -295,6 +306,29 @@ mod tests {
         // A flat name an earlier model was given changes nothing for the
         // declared tool, and nor is it changed.
         assert_eq!(names(&["mcp__x.f"], &["mcp__x__f"]), ["mcp__x__f"; 2]);
+    }
+
+    #[test]
+    fn a_safe_name_nobody_declared_is_kept_for_its_own_tool() {
+        // In either order, and beside a declared tool.
+        let hashed = "old__tool_92563f344437";
+        assert_eq!(
+            names(&["muse.bash"], &["old__tool", "old.tool"]),
+            ["muse__bash", "old__tool", hashed]
+        );
+        assert_eq!(
+            names(&["muse.bash"], &["old.tool", "old__tool"]),
+            ["muse__bash", hashed, "old__tool"]
+        );
+        // Also the hashed form.
+        let got = names(&["muse.bash"], &["old.tool", "old__tool", hashed]);
+        assert_eq!(got[2..], ["old__tool", hashed]);
+        assert!(!got[2..].contains(&got[1]) && is_safe(&got[1]), "{got:?}");
+        // A declared tool has its name first, whatever the history has.
+        assert_eq!(
+            names(&["old.tool"], &["old__tool", "old.tool"]),
+            ["old__tool"; 3]
+        );
     }
 
     #[test]
