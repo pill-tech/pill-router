@@ -21,8 +21,9 @@ use super::{ControlError, ControlPlane, arg, opt_arg};
 /// Shortest and longest text a directory search takes, in characters.
 const SEARCH_CHARS: std::ops::RangeInclusive<usize> = 2..=200;
 
-/// What a person may say about a model they add: `details` of an add, and
-/// of the answer to a remove, so that adding again brings it all back.
+/// What a person may say about a custom API's model they add: `details` of
+/// an add, and of the answer to a remove, so that adding again brings it all
+/// back.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ModelDetails {
@@ -228,23 +229,13 @@ impl ControlPlane {
         SourceStates::new(self.router.catalog(), cfg, source.clone(), now)
     }
 
-    /// What `source` listed when it was last asked for discovery, by id.
+    /// [`ModelSource::listed`] now.
     fn discovered_by(
         &self,
         cfg: &RouterConfig,
         source: &ModelSource,
     ) -> BTreeMap<String, (DiscoveredEntry, chrono::DateTime<chrono::Utc>)> {
-        self.router
-            .catalog()
-            .listed_by(cfg, self.router.now(), |kind, id| {
-                kind == source.kind()
-                    && match source {
-                        ModelSource::ApiProvider(p) => p == id,
-                        ModelSource::Subscription(p) => cfg
-                            .account(id)
-                            .is_some_and(|a| a.enabled && a.provider == *p),
-                    }
-            })
+        source.listed(self.router.catalog(), cfg, self.router.now())
     }
 
     /// `GET /api/model-sources/{kind}/{id}/models`: the source's models,
@@ -459,7 +450,9 @@ impl ControlPlane {
     /// routed plainly from the source ([`SourceState::Added`]). Its own
     /// route goes, and the name is remembered as removed whether or not
     /// anything lists it now, so that no later discovery pass and no wildcard
-    /// brings it back. Answers with the `details` that went with the route.
+    /// brings it back. A custom API's answer has the `details` that went with
+    /// the route; a subscription's has none: its route said no more than
+    /// discovery does, and its add takes none.
     pub async fn model_source_remove(
         &self,
         kind: &str,
@@ -505,7 +498,7 @@ impl ControlPlane {
         }
         let m = self.held_source_model(&cfg, &source, &model);
         let mut v = json!({"model": m.view(&self.source_states(&cfg, &source))});
-        if let Some(r) = &dropped {
+        if let (Some(r), ModelSource::ApiProvider(_)) = (&dropped, &source) {
             v["details"] = serde_json::to_value(ModelDetails::of(r))?;
         }
         Ok(v)

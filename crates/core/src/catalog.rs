@@ -1023,6 +1023,22 @@ impl ModelCatalog {
         discovered_route(cfg, model, g.get(model)?, now)
     }
 
+    /// The route discovery would give `model` if no explicit route were named
+    /// `model`. `None` when it would give none, or when another explicit
+    /// route has the name as an alias and so would get it first.
+    pub fn discovered_under(
+        &self,
+        cfg: &RouterConfig,
+        model: &str,
+        now: DateTime<Utc>,
+    ) -> Option<ResolvedRoute> {
+        if cfg.another_routes_alias(model) {
+            return None;
+        }
+        let g = self.discovered.read();
+        discovered_route(cfg, model, g.get(model)?, now)
+    }
+
     /// Explicit routes in config order, then active discovered routes that
     /// no explicit name or alias shadows, by model id. Never wildcards.
     pub fn effective_models(&self, cfg: &RouterConfig, now: DateTime<Utc>) -> Vec<ResolvedRoute> {

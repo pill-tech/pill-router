@@ -45,7 +45,9 @@ use pill_router_core::usage::{ErrorEvent, ErrorProvenance, UsageRecord};
 use pill_router_core::usage_study::{
     LedgerKind, NewLedgerEntry, SOURCE_DATA_PLANE, quoted_error_field,
 };
-use pill_router_core::{CallerIdentity, CallerPolicy, ConfigStore, Database, SubscriptionProvider};
+use pill_router_core::{
+    CallerIdentity, CallerPolicy, ConfigStore, Database, RouterConfig, SubscriptionProvider,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
@@ -977,7 +979,9 @@ struct RoutedSession {
     /// The model's route was discovered or matched a wildcard when the
     /// session opened. Such a route can stop resolving (negative cache,
     /// aged-out discovery, catalog switched off): a later bind then fails
-    /// instead of running the harness's default model under this name.
+    /// instead of running the harness's default model under this name (so
+    /// does one of an explicit route's name once it is removed: see
+    /// `AcpRouter::never_default`).
     dynamic_route: bool,
     /// Candidates whose harness rejected the model (at selection, or held
     /// off by an earlier rejection's pair lock).
@@ -2742,6 +2746,15 @@ impl AcpRouter {
             .is_some_and(|q| q.needs_signin)
     }
 
+    /// Whether the harness's own choice of model must not stand in for the
+    /// session's once nothing routes it: its route was never explicit, or
+    /// the name has since been removed from the shared list, its explicit
+    /// route with it.
+    /// `cfg` is the config the route was looked up in.
+    fn never_default(cfg: &RouterConfig, session: &RoutedSession) -> bool {
+        session.dynamic_route || cfg.catalog.is_removed(&session.model)
+    }
+
     /// Bind the session to the next usable candidate account. A session that
     /// was closed meanwhile starts nothing: [`AcpError::SessionNotFound`].
     async fn bind_next(self: &Arc<Self>, session: &Arc<RoutedSession>) -> AcpResult<Binding> {
@@ -2757,15 +2770,17 @@ impl AcpRouter {
         session: &Arc<RoutedSession>,
         mut reused: Option<(String, SessionPermit)>,
     ) -> AcpResult<Binding> {
-        // A discovered or wildcard route that no longer resolves: never
-        // bind (and so never run the harness's default model) under its name.
-        if session.dynamic_route {
-            let cfg = self.config.current();
-            if self.pool.resolve_route(&cfg, &session.model).is_none() {
-                drop(reused);
-                return Err(AcpError::UnknownModel(session.requested_model.clone()));
-            }
+        // A discovered or wildcard route that no longer resolves, or a
+        // removed name: never bind (and so never run the harness's default
+        // model) under it.
+        let cfg = self.config.current();
+        if Self::never_default(&cfg, session)
+            && self.pool.resolve_route(&cfg, &session.model).is_none()
+        {
+            drop(reused);
+            return Err(AcpError::UnknownModel(session.requested_model.clone()));
         }
+        drop(cfg);
         // Candidates that were at their concurrent session limit: skipped
         // for the others, and waited on only once those are used up.
         let mut deferred_full: Vec<Candidate> = Vec::new();
@@ -3022,9 +3037,9 @@ impl AcpRouter {
             // concurrent request negative-cached the name) or changed while
             // this bind waited for a slot or for `session/new`.
             let harness_model = match self.pool.resolve_route(&cfg, &session.model) {
-                // A dynamic name nobody routes any more: never run the
-                // harness's default model under it.
-                None if session.dynamic_route => {
+                // A dynamic or removed name nobody routes any more: never
+                // run the harness's default model under it.
+                None if Self::never_default(&cfg, session) => {
                     // A removed account takes the models it listed with it.
                     if self.config.current().account(&account.id).is_none() {
                         Self::skip_removed(session, &account.id)?;
