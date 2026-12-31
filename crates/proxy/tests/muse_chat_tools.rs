@@ -187,6 +187,11 @@ fn namespace(name: &str, tools: &[&str]) -> Value {
     json!({"type": "namespace", "name": name, "description": "", "tools": tools})
 }
 
+/// Muse Code's tools for a bare `gpt-*` id: plain functions, no namespace.
+fn flat_muse_tools() -> Vec<Value> {
+    vec![function("bash"), function("mcp__synthetic__add_numbers")]
+}
+
 /// Muse Code's tools: its own, and those of one MCP server.
 fn muse_tools() -> Vec<Value> {
     let (server, long) = LONG.split_once('.').unwrap();
@@ -404,12 +409,20 @@ async fn a_tool_loop_with_reasoning_runs_on_a_chat_provider() {
 }
 
 /// `/v1/capabilities` lists Muse for a model that only Chat providers serve,
-/// of either family it does so for, and that model then answers Muse.
+/// of either family it does so for, and that model then answers Muse, with the
+/// tools Muse declares for its id: plain functions for a bare `gpt-*` one, as
+/// any Responses client's, and namespaces for the others.
 #[tokio::test]
 async fn a_model_that_lists_muse_on_chat_alone_serves_it() {
-    for (model, codex) in [(MODEL, false), ("gpt-6-chat", true)] {
+    let namespaced = ("muse__bash", "muse.bash");
+    let flat = ("bash", "bash");
+    for (model, tools, (sent, own), codex) in [
+        (MODEL, muse_tools(), namespaced, false),
+        ("openai/gpt-5.6-luna", muse_tools(), namespaced, true),
+        ("gpt-6-luna", flat_muse_tools(), flat, true),
+    ] {
         let reply = Reply {
-            calls: vec![("c1", "muse__bash", "{}")],
+            calls: vec![("c1", sent, "{}")],
             ..Reply::default()
         };
         let (url, rec) = chat(vec![reply]).await;
@@ -426,10 +439,11 @@ target = {{ kind = "api_provider_pool", providers = ["chat"] }}
 "#
         ));
         for stream in [false, true] {
-            let mut body = request(json!([user("list")]), muse_tools(), stream);
+            let mut body = request(json!([user("list")]), tools.clone(), stream);
             body["model"] = json!(model);
             let items = ask(&h, body).await;
-            assert_eq!(item_names(&items), ["muse.bash"], "{model}");
+            assert_eq!(sent_tools(&rec.last_body())[0], sent, "{model}");
+            assert_eq!(item_names(&items), [own], "{model}");
         }
         assert_eq!(rec.count(), 2);
 

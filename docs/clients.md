@@ -712,10 +712,14 @@ model, plus `antigravity_grant` when you can lease an Antigravity token for it.
 Muse Code (`muse`) uses the Responses API. It is listed for a model with a Responses API provider or
 a Codex HTTP OAuth account, and also for one that only OpenAI Chat providers serve (GLM, Kimi and
 DeepSeek, for example): the router translates its requests for them, so such a model lists
-`openai_responses` too. Codex is not listed because of that translation: it asks for a hosted web
-search, which Chat providers don't take. Claude and Gemini models on Chat providers don't list Muse
-Code, and neither does a model that mixes Chat providers with another kind of tier, unless one of
-its tiers is a Responses API provider or a Codex HTTP OAuth account.
+`openai_responses` too. Some models, such as DeepSeek and Kimi, want their earlier reasoning back
+while they work with tools, and may refuse the next turn without it: for those, set
+`transforms = { send_reasoning_content = true }` on the provider in the router's config. Leave it
+off for a provider that refuses unknown fields. The listing does not depend on this setting.
+This translation does not add Codex, which asks for a hosted web search that Chat providers don't
+take. Claude and Gemini models on Chat providers don't list Muse Code, and neither does a model that
+mixes Chat providers with a subscription or another kind of API provider, unless it has a Responses
+API provider or a Codex HTTP OAuth account.
 `tier_kinds` lists the kinds of tier set up to serve a model, in route order: `subscription` (an
 enabled, signed-in subscription account; one that is rate limited or out of quota still counts)
 and/or `api` (an enabled API provider). It does not follow cooldowns; use `available` for that.
