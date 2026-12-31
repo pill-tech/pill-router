@@ -143,6 +143,13 @@ async fn discovery_on(h: &Harness) {
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
 }
 
+/// Make `model`'s explicit route by hand.
+async fn put_route(h: &Harness, model: &str, body: Value) {
+    let r = json_req("PUT", &format!("/api/models/{model}"), body, &[]);
+    let r = send(&h.app, r).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+}
+
 /// Whether `model` shows on `/v1/models`, `/v1/capabilities`, `/api/models`.
 async fn shown(h: &Harness, model: &str) -> [bool; 3] {
     let v1 = send(&h.app, get("/v1/models", &[])).await.body;
@@ -395,6 +402,157 @@ async fn removing_a_paid_route_never_hands_the_name_to_a_subscription() {
     assert_eq!(r.body["model"]["state"], "available");
     assert_eq!(removed(&h), ["gpt-shared"]);
     assert_eq!(shown(&h, "gpt-shared").await, [false; 3]);
+
+    // The same for a route made by hand, its tier named.
+    let tiers = json!([{"name": "first-pick",
+        "target": {"kind": "api_provider_pool", "providers": ["or"]}}]);
+    put_route(&h, "gpt-shared", json!({"tiers": tiers})).await;
+    assert_eq!(asked_upstream(&h, "gpt-shared").await, "gpt-shared");
+    let r = act(&h, sub, "remove", json!({"model": "gpt-shared"})).await;
+    assert_eq!(r.body["error"]["state"], "elsewhere", "{}", r.text);
+    let body = json!({"model": "gpt-shared"});
+    let r = act(&h, "api_provider/or", "remove", body).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(removed(&h), ["gpt-shared"]);
+    assert_eq!(shown(&h, "gpt-shared").await, [false; 3]);
+    let r = chat(&h, "gpt-shared").await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.text);
+    let (_, states) = list(&h, sub).await;
+    assert_eq!(
+        states,
+        [("gpt-shared".to_string(), "available".to_string())]
+    );
+}
+
+#[tokio::test]
+async fn an_api_route_with_a_named_tier_is_removed_and_added_again() {
+    let (h, _) = with_api().await;
+    // A wildcard would take the name.
+    h.services
+        .config
+        .update(|c| {
+            let tiers = json!([{"target": {"kind": "api_provider_pool", "providers": ["mock"]}}]);
+            c.catalog.wildcards = vec![pill_router_core::config::WildcardRoute {
+                pattern: "house-*".into(),
+                image_generation: false,
+                tiers: serde_json::from_value(tiers).unwrap(),
+            }];
+            Ok(())
+        })
+        .unwrap();
+    let tiers = json!([{"name": "first-pick",
+        "target": {"kind": "api_provider_pool", "providers": ["or"]}}]);
+    put_route(
+        &h,
+        "house-1",
+        json!({"tiers": tiers, "context_window": 9000}),
+    )
+    .await;
+    assert_eq!(asked_upstream(&h, "house-1").await, "house-1");
+    let resolved = || {
+        let cfg = h.services.config.current();
+        h.services.pool.resolve_route(&cfg, "house-1")
+    };
+    let mut before = resolved().unwrap();
+    let body = json!({"model": "house-1"});
+    let r = act(&h, "api_provider/mock", "remove", body.clone()).await;
+    assert_eq!(r.body["error"]["state"], "elsewhere", "{}", r.text);
+
+    let r = act(&h, "api_provider/or", "remove", body).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["model"]["state"], "available");
+    assert_eq!(removed(&h), ["house-1"]);
+    assert_eq!(shown(&h, "house-1").await, [false; 3]);
+    assert!(resolved().is_none());
+    let r2 = chat(&h, "house-1").await;
+    assert_eq!(r2.status, StatusCode::NOT_FOUND, "{}", r2.text);
+
+    let again = json!({"model": "house-1", "details": r.body["details"]});
+    let r = act(&h, "api_provider/or", "add", again).await;
+    assert_eq!(r.body["model"]["state"], "added", "{}", r.text);
+    assert!(removed(&h).is_empty());
+    assert_eq!(shown(&h, "house-1").await, [true; 3]);
+    assert_eq!(asked_upstream(&h, "house-1").await, "house-1");
+    // Nothing but the tier's name is lost; the default order is written out.
+    let after = resolved().unwrap();
+    let tier = &mut before.route.tiers[0];
+    assert_eq!(tier.name.take().as_deref(), Some("first-pick"));
+    tier.strategy = tier.strategy.resolve(None);
+    assert_eq!(after, before);
+}
+
+#[tokio::test]
+async fn a_subscription_route_that_repeats_discovery_is_removed_and_added_again() {
+    let h = harness().await;
+    h.services
+        .config
+        .update(|c| {
+            let mock = pill_router_core::config::HarnessBinary {
+                path: mock_bin(),
+                args: vec![],
+            };
+            let claude = pill_router_core::SubscriptionProvider::ClaudeCode;
+            c.harness.binaries.insert(claude, mock);
+            Ok(())
+        })
+        .unwrap();
+    const MODEL: &str = "claude-new-9";
+    let sub = "subscription/claude_code";
+    let body = json!({"model": MODEL});
+    // The model the harness was set to for a client's request.
+    let served = async || {
+        let ask = json!({"model": MODEL,
+            "messages": [{"role": "user", "content": "__echo_model__"}]});
+        let r = post(&h, "/v1/chat/completions", ask).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+        let said = &r.body["choices"][0]["message"]["content"];
+        assert!(said.as_str().unwrap().contains(MODEL), "{}", r.text);
+    };
+    let resolved = || {
+        let cfg = h.services.config.current();
+        h.services.pool.resolve_route(&cfg, MODEL)
+    };
+    let tiers = json!([{"name": "first-pick", "target": {
+        "kind": "subscription_pool", "provider": "claude_code", "harness_model": MODEL}}]);
+    put_route(&h, MODEL, json!({"tiers": tiers})).await;
+    // Nothing lists it yet, so an add could not bring it back.
+    let r = act(&h, sub, "remove", body.clone()).await;
+    assert_eq!(r.body["error"]["state"], "elsewhere", "{}", r.text);
+    discover(&h, SUB, "cc-1", &[MODEL]);
+    let (_, states) = list(&h, sub).await;
+    assert_eq!(states, [(MODEL.to_string(), "added".to_string())]);
+    served().await;
+    let mut before = resolved().unwrap();
+    for other in ["api_provider/mock", "subscription/antigravity"] {
+        let r = act(&h, other, "remove", body.clone()).await;
+        assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.text);
+        assert_eq!(r.body["error"]["state"], "elsewhere", "{other}");
+    }
+
+    let r = act(&h, sub, "remove", body.clone()).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["model"]["state"], "available");
+    assert!(r.body.get("details").is_none(), "{}", r.text);
+    assert_eq!(removed(&h), [MODEL]);
+    assert_eq!(shown(&h, MODEL).await, [false; 3]);
+    let stored = h.services.db.list_model_routes().unwrap();
+    assert!(stored.iter().all(|r| r.model != MODEL));
+    // The built-in `claude-*` rule does not take it either.
+    assert!(resolved().is_none());
+    let r = chat(&h, MODEL).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.text);
+
+    let r = act(&h, sub, "add", body).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["model"]["state"], "added");
+    assert!(removed(&h).is_empty());
+    assert_eq!(shown(&h, MODEL).await, [true; 3]);
+    let after = resolved().unwrap();
+    assert_eq!(after.source.label(), "discovered");
+    let name = before.route.tiers[0].name.take();
+    assert_eq!(name.as_deref(), Some("first-pick"));
+    assert_eq!(after.route, before.route);
+    served().await;
 }
 
 #[tokio::test]
@@ -776,7 +934,7 @@ async fn unknown_sources_and_what_a_subscription_refuses() {
     let add = json!({"model": "claude-new-9", "details": null});
     let r = act(&h, sub, "add", add).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
-    // An explicit route is edited, not removed.
+    // An explicit route discovery would not give is edited, not removed.
     let r = act(&h, sub, "remove", json!({"model": "claude-opus-5-5"})).await;
     assert_eq!(r.body["error"]["state"], "elsewhere", "{}", r.text);
     // A disabled account's list no longer counts.

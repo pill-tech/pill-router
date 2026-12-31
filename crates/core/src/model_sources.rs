@@ -96,7 +96,8 @@ pub fn plain_api_route(provider: &str, model: &str) -> ModelRoute {
 
 /// Whether the explicit route `r` is no more than [`plain_api_route`] of `p`
 /// with details (a name, efforts, a context window, input types, the image
-/// flag): nothing a remove would lose for good.
+/// flag) and maybe a tier name, which only labels it: nothing else a remove
+/// would lose for good.
 fn is_plain(r: &ModelRoute, p: &ApiProviderConfig) -> bool {
     let [tier] = r.tiers.as_slice() else {
         return false;
@@ -104,15 +105,31 @@ fn is_plain(r: &ModelRoute, p: &ApiProviderConfig) -> bool {
     matches!(&tier.target, TierTarget::ApiProviderPool { providers } if *providers == [p.id.as_str()])
         // The default of an API tier, written out (as the portal does) or not.
         && tier.strategy.resolve(None) == RoutingStrategy::StrictPriority
-        && tier.name.is_none()
         && r.aliases.is_empty()
         && r.speeds.is_empty()
         && r.default_speed.is_none()
         && p.upstream_model(&r.model) == r.model
 }
 
-/// The state of every model name for one source, from one config and one
-/// look at the catalog.
+/// Whether two routes differ in nothing but their tiers' names, which only
+/// label them. A default strategy equals the one it stands for.
+fn same_but_tier_names(a: &ModelRoute, b: &ModelRoute) -> bool {
+    let unnamed = |r: &ModelRoute| {
+        let mut r = r.clone();
+        for t in &mut r.tiers {
+            t.name = None;
+            t.strategy = t.strategy.resolve(match &t.target {
+                TierTarget::SubscriptionPool { provider, .. } => Some(*provider),
+                TierTarget::ApiProviderPool { .. } => None,
+            });
+        }
+        r
+    };
+    unnamed(a) == unnamed(b)
+}
+
+/// The state of every model name for one source, from one config and the
+/// catalog as it is now.
 pub struct SourceStates {
     source: ModelSource,
     routes: Vec<ResolvedRoute>,
@@ -156,7 +173,15 @@ impl SourceStates {
                 .map(|p| p.upstream_model(&r.route.model))
                 .filter(|u| *u != r.route.model);
             plain.push(match &r.source {
-                RouteSource::Explicit => api.is_some_and(|p| is_plain(&r.route, p)),
+                RouteSource::Explicit => match &source {
+                    ModelSource::ApiProvider(_) => api.is_some_and(|p| is_plain(&r.route, p)),
+                    // No more than discovery gives once it is gone.
+                    ModelSource::Subscription(_) => {
+                        here && catalog
+                            .discovered_under(cfg, &r.route.model, now)
+                            .is_some_and(|d| same_but_tier_names(&r.route, &d.route))
+                    }
+                },
                 // A mapping is an edit by hand, to be kept.
                 RouteSource::Discovered { .. } => here && upstream.is_none(),
                 RouteSource::Wildcard { .. } => false,
@@ -349,7 +374,8 @@ mod tests {
                 ("aliased", Elsewhere, Some("aliased")),
                 ("short", Elsewhere, Some("aliased")),
                 ("two-tiers", Elsewhere, Some("two-tiers")),
-                ("named-tier", Elsewhere, Some("named-tier")),
+                // A tier's name says nothing of where it goes.
+                ("named-tier", Added, Some("named-tier")),
                 ("other-order", Elsewhere, Some("other-order")),
                 ("fast", Elsewhere, Some("fast")),
                 ("gpt-9", Elsewhere, Some("gpt-9")),
@@ -364,7 +390,7 @@ mod tests {
                 ("claude-9", Elsewhere, Some("claude-9")),
                 ("llama-9", Elsewhere, Some("llama-9")),
                 ("plain", Elsewhere, Some("plain")),
-                // An explicit route is edited, not removed.
+                // An explicit route discovery would not give.
                 ("sub-made", Elsewhere, Some("sub-made")),
                 // Another API's mapping says nothing about a subscription.
                 ("org/real", Available, None),
@@ -372,7 +398,7 @@ mod tests {
         );
         let or = SourceStates::new(&cat, &c, ModelSource::ApiProvider("or".into()), t0());
         let added: Vec<_> = or.added().map(|r| r.route.model.as_str()).collect();
-        assert_eq!(added, ["plain", "self", "llama-9"]);
+        assert_eq!(added, ["plain", "self", "named-tier", "llama-9"]);
         assert!(is_plain(
             &plain_api_route("or", "x"),
             c.api_provider("or").unwrap()
@@ -398,5 +424,183 @@ mod tests {
             t0(),
         );
         assert_eq!(s.of("claude-9").0, SourceState::Elsewhere);
+    }
+
+    /// The state of `model` for the subscription `p`.
+    fn sub_state(
+        cat: &ModelCatalog,
+        c: &RouterConfig,
+        p: SubscriptionProvider,
+        model: &str,
+    ) -> SourceState {
+        SourceStates::new(cat, c, ModelSource::Subscription(p), t0())
+            .of(model)
+            .0
+    }
+
+    /// The explicit route equal to the one discovery gives a Codex `gpt-9`.
+    fn as_discovered() -> ModelRoute {
+        serde_json::from_value(serde_json::json!({
+            "model": "gpt-9",
+            "tiers": [{"target": {
+                "kind": "subscription_pool", "provider": "codex", "harness_model": "gpt-9"
+            }}]
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn an_explicit_subscription_route_equal_to_discoverys_is_added() {
+        use SourceState::{Added, Elsewhere};
+        use SubscriptionProvider::{ClaudeCode, Codex};
+        let cat = catalog(&[(DiscoveredSourceKind::Subscription, "cx-1", "gpt-9")]);
+        for name in [None, Some("mine")] {
+            for strategy in [
+                RoutingStrategy::OptimalDefault,
+                // What the default stands for on Codex.
+                RoutingStrategy::Soonest7dReset,
+            ] {
+                let mut c = cfg();
+                let mut r = as_discovered();
+                r.tiers[0].name = name.map(str::to_string);
+                r.tiers[0].strategy = strategy;
+                c.models.push(r);
+                let what = format!("{name:?} {strategy:?}");
+                assert_eq!(sub_state(&cat, &c, Codex, "gpt-9"), Added, "{what}");
+                assert_eq!(
+                    sub_state(&cat, &c, ClaudeCode, "gpt-9"),
+                    Elsewhere,
+                    "{what}"
+                );
+                let api = ModelSource::ApiProvider("or".into());
+                let api = SourceStates::new(&cat, &c, api, t0());
+                assert_eq!(api.of("gpt-9").0, Elsewhere, "{what}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_explicit_subscription_route_with_any_difference_is_elsewhere() {
+        type Edit = fn(&mut ModelRoute);
+        type ConfigEdit = fn(&mut RouterConfig);
+        fn pool(r: &mut ModelRoute) -> (&mut Vec<String>, &mut Option<String>) {
+            match &mut r.tiers[0].target {
+                TierTarget::SubscriptionPool {
+                    accounts,
+                    harness_model,
+                    ..
+                } => (accounts, harness_model),
+                TierTarget::ApiProviderPool { .. } => unreachable!(),
+            }
+        }
+        let cat = catalog(&[(DiscoveredSourceKind::Subscription, "cx-1", "gpt-9")]);
+        let state = |c: &RouterConfig| sub_state(&cat, c, SubscriptionProvider::Codex, "gpt-9");
+        let edits: [(&str, Edit); 15] = [
+            ("alias", |r| r.aliases = vec!["short".into()]),
+            ("display name", |r| r.display_name = Some("Nine".into())),
+            ("context window", |r| r.context_window = Some(9)),
+            ("image flag", |r| r.image_generation = true),
+            ("efforts", |r| r.efforts = vec!["low".into()]),
+            ("default effort", |r| r.default_effort = Some("low".into())),
+            ("speeds", |r| r.speeds = vec!["standard".into()]),
+            ("default speed", |r| {
+                r.default_speed = Some("standard".into())
+            }),
+            ("input types", |r| {
+                r.input_modalities = Some(vec![crate::Modality::Text])
+            }),
+            ("strategy", |r| {
+                r.tiers[0].strategy = RoutingStrategy::MostRemaining
+            }),
+            ("accounts", |r| *pool(r).0 = vec!["cx-1".into()]),
+            ("harness model", |r| *pool(r).1 = Some("gpt-8".into())),
+            ("no harness model", |r| *pool(r).1 = None),
+            ("same tier twice", |r| r.tiers.push(r.tiers[0].clone())),
+            ("API tier behind", |r| {
+                r.tiers.extend(plain_api_route("or", "gpt-9").tiers)
+            }),
+        ];
+        for (what, edit) in edits {
+            let mut c = cfg();
+            c.models.push(as_discovered());
+            assert_eq!(state(&c), SourceState::Added, "{what}");
+            edit(c.models.last_mut().unwrap());
+            assert_eq!(state(&c), SourceState::Elsewhere, "{what}");
+        }
+
+        // The same route, when discovery would not give it.
+        let edits: [(&str, ConfigEdit); 4] = [
+            ("discovery off", |c| c.catalog.enabled = false),
+            ("removed", |c| {
+                c.catalog.removed_models.insert("gpt-9".into());
+            }),
+            ("another route's alias", |c| {
+                c.models[0].aliases = vec!["gpt-9".into()]
+            }),
+            ("no enabled account", |c| c.accounts[0].enabled = false),
+        ];
+        for (what, edit) in edits {
+            let mut c = cfg();
+            c.models.push(as_discovered());
+            assert_eq!(state(&c), SourceState::Added, "{what}");
+            edit(&mut c);
+            assert_eq!(state(&c), SourceState::Elsewhere, "{what}");
+        }
+
+        let mut c = cfg();
+        c.models.push(as_discovered());
+        let codex = |cat: &ModelCatalog| sub_state(cat, &c, SubscriptionProvider::Codex, "gpt-9");
+        assert_eq!(codex(&ModelCatalog::new()), SourceState::Elsewhere);
+        // Listed by an API alone.
+        let api = [(DiscoveredSourceKind::ApiProvider, "or", "gpt-9")];
+        assert_eq!(codex(&catalog(&api)), SourceState::Elsewhere);
+        // Listed too long ago.
+        let old = t0() - chrono::Duration::days(3650);
+        let stale = ModelCatalog::new();
+        stale.upsert_models([DiscoveredEntry::new("gpt-9").into_row(
+            DiscoveredSourceKind::Subscription,
+            "cx-1",
+            old,
+        )]);
+        assert_eq!(codex(&stale), SourceState::Elsewhere);
+        // Listed as an image model.
+        let mut image = DiscoveredEntry::new("gpt-9");
+        image.image_generation = true;
+        let paints = ModelCatalog::new();
+        paints.upsert_models([image.into_row(DiscoveredSourceKind::Subscription, "cx-1", t0())]);
+        assert_eq!(codex(&paints), SourceState::Elsewhere);
+        c.models.last_mut().unwrap().image_generation = true;
+        assert_eq!(
+            sub_state(&paints, &c, SubscriptionProvider::Codex, "gpt-9"),
+            SourceState::Added
+        );
+    }
+
+    #[test]
+    fn an_explicit_route_with_one_of_discoverys_two_tiers_is_elsewhere() {
+        use SubscriptionProvider::{ClaudeCode, Codex};
+        // Codex lists it, and Claude Code owns the name: a tier each.
+        let cat = catalog(&[(DiscoveredSourceKind::Subscription, "cx-1", "claude-9")]);
+        let mut c = cfg();
+        let both = cat.resolve(&c, "claude-9", t0()).unwrap().route;
+        assert_eq!(both.tiers.len(), 2);
+        c.models.push(both.clone());
+        for i in 0..2 {
+            let mut one = both.clone();
+            one.tiers.remove(i);
+            *c.models.last_mut().unwrap() = one;
+            for p in [ClaudeCode, Codex] {
+                let state = sub_state(&cat, &c, p, "claude-9");
+                assert_eq!(state, SourceState::Elsewhere, "without tier {i}: {p}");
+            }
+        }
+        // Both, in the other order.
+        let mut turned = both;
+        turned.tiers.reverse();
+        *c.models.last_mut().unwrap() = turned;
+        for p in [ClaudeCode, Codex] {
+            let state = sub_state(&cat, &c, p, "claude-9");
+            assert_eq!(state, SourceState::Elsewhere, "{p}");
+        }
     }
 }
