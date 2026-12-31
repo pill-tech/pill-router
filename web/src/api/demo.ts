@@ -37,6 +37,13 @@ import type {
   ApiKeyRecord,
   ApiProvider,
   ApiProviderDiscovery,
+  DirectoryModel,
+  ModelDetails,
+  ModelDirectory,
+  ModelSourceChange,
+  ModelSourceList,
+  SourceModel,
+  SourceState,
   AuthSettings,
   CatalogRefreshSummary,
   CatalogStatus,
@@ -504,6 +511,51 @@ const DISCOVERED: DiscoveredSeed[] = [
   },
 ]
 
+/** What each subscription's accounts list, explicit routes included. */
+const SUBSCRIPTION_MODELS: Record<Provider, Array<[id: string, name: string, efforts?: string[]]>> = {
+  claude_code: [
+    ["claude-fable-5-2", "Claude Fable 5.2", ["low", "medium", "high", "xhigh", "max"]],
+    ["claude-haiku-5-5", "Claude Haiku 5.5"],
+    ["claude-opus-5-5", "Claude Opus 5.5", ["low", "medium", "high", "xhigh"]],
+    ["claude-opus-5-6", "Claude Opus 5.6", ["low", "medium", "high", "xhigh", "max"]],
+    ["claude-sonnet-5-5", "Claude Sonnet 5.5", ["low", "medium", "high"]],
+  ],
+  codex: [
+    ["gpt-6-astra", "GPT-6 Astra", ["low", "medium", "high"]],
+    ["gpt-6-astra-mini", "GPT-6 Astra mini"],
+    ["gpt-6.1-sol", "GPT-6.1 Sol", ["low", "medium", "high", "xhigh"]],
+    ["gpt-6.1-terra", "GPT-6.1 Terra", ["low", "medium", "high"]],
+    ["gpt-6.3-astra", "GPT-6.3 Astra"],
+    ["gpt-6.3-codex", "GPT-6.3 Codex", ["low", "medium", "high"]],
+  ],
+  antigravity: [
+    ["claude-opus-5-5", "Claude Opus 5.5"],
+    ["claude-sonnet-5-5", "Claude Sonnet 5.5"],
+    ["gemini-4-hybrid", "Gemini 4 Hybrid"],
+    ["gemini-4-neon", "Gemini 4 Neon"],
+    ["gemini-4-neon-lite", "Gemini 4 Neon Lite"],
+    ["gemini-nano-banana-3", "Nano Banana 3"],
+  ],
+  muse: [
+    ["muse-large", "Muse Large"],
+    ["muse-spark", "Muse Spark"],
+  ],
+}
+
+/** Everything else the subscriptions list is discovered too, and starts out removed, so there is something to add. */
+const REMOVED: string[] = []
+for (const provider of PROVIDERS) {
+  for (const [id, , efforts = []] of SUBSCRIPTION_MODELS[provider]) {
+    if (ROUTES.some((r) => r.model === id) || DISCOVERED.some((d) => d.route.model === id)) continue
+    REMOVED.push(id)
+    DISCOVERED.push({
+      route: { model: id, aliases: [], image_generation: /-image|banana/.test(id), efforts, default_effort: null, tiers: [{ name: null, strategy: "optimal_default", target: sub(provider) }] },
+      source_kind: "subscription",
+      sources: SEEDS.filter((a) => a.provider === provider).map((a) => a.id),
+    })
+  }
+}
+
 /** A custom `[[catalog.wildcards]]` rule with its own tiers. */
 interface CustomWildcard {
   pattern: string
@@ -525,7 +577,11 @@ const BUILTIN_WILDCARDS: Array<{ pattern: string; provider: Provider }> = [
 ]
 
 /** Models each subscription source lists on a refresh (its whole list, explicit routes included; Antigravity through its probe). Muse stays passive. */
-const LISTED: Partial<Record<Provider, number>> = { codex: 6, claude_code: 5, antigravity: 6 }
+const LISTED: Partial<Record<Provider, number>> = {
+  codex: SUBSCRIPTION_MODELS.codex.length,
+  claude_code: SUBSCRIPTION_MODELS.claude_code.length,
+  antigravity: SUBSCRIPTION_MODELS.antigravity.length,
+}
 
 interface ModelUsageSeed {
   model: string
@@ -683,6 +739,8 @@ const state = {
   providers: PROVIDER_SEEDS.map(seedProvider),
   routes: structuredClone(ROUTES),
   discovered: structuredClone(DISCOVERED),
+  /** Names taken off the list by hand: no discovery and no wildcard serves them. */
+  removed: new Set(REMOVED),
   customWildcards: structuredClone(CUSTOM_WILDCARDS),
   catalog: { enabled: true, wildcard_enabled: true, poll_interval_secs: 900, stale_ttl_secs: 604_800, last_refresh_at: at(-0.4) as string | null },
   autoConsume: true,
@@ -773,7 +831,6 @@ function openRouterModels(): ProviderModel[] {
 const PROVIDER_MODELS: Record<string, () => ProviderModel[]> = {
   openrouter: openRouterModels,
   "anthropic-api": () => [pm("claude-fable-5-2", "Claude Fable 5.2"), pm("claude-haiku-5", "Claude Haiku 5"), pm("claude-opus-5-5", "Claude Opus 5.5"), pm("claude-sonnet-5-5", "Claude Sonnet 5.5")],
-  "aws-bedrock": () => [pm("anthropic.claude-haiku-5-v1"), pm("anthropic.claude-opus-5-5-v1"), pm("anthropic.claude-sonnet-5-5-v1")],
   "openai-api": () => [
     pm("gpt-6-astra", "GPT-6 Astra", { efforts: ["low", "medium", "high"], default_effort: "medium" }),
     pm("gpt-6-image", "GPT-6 Image"),
@@ -783,11 +840,15 @@ const PROVIDER_MODELS: Record<string, () => ProviderModel[]> = {
   "gemini-api": () => [pm("gemini-4-hybrid", "Gemini 4 Hybrid"), pm("gemini-4-neon", "Gemini 4 Neon"), pm("gemini-nano-banana-3", "Nano Banana 3")],
 }
 
+/** APIs whose list can't be read: one is refused, one has no list. */
+const LIST_FAILS: Record<string, string> = { "aws-bedrock": "credential was rejected", "google-vertex": "upstream returned HTTP 404" }
+
 /** `GET /api/providers/{id}/models`: the same answer shape, cache and plain errors as the router. */
 function providerModels(id: string, refresh: boolean): ProviderModelsResponse {
   const p = state.providers.find((x) => x.id === id)
   if (!p) throw notFound(`api provider \`${id}\``)
-  if (p.keys.length === 0) throw new ApiError(502, "upstream_error", `could not list the models of \`${id}\`: credential was rejected`)
+  const why = p.keys.length === 0 ? "credential was rejected" : LIST_FAILS[id]
+  if (why) throw new ApiError(502, "upstream_error", `could not list the models of \`${id}\`: ${why}`)
   const prev = state.previews.get(id)
   if (!refresh && prev && prev.base === p.base_url && Date.now() - prev.at < PREVIEW_TTL_MS) return { ...prev.value, cached: true }
   const models = (PROVIDER_MODELS[id] ?? (() => []))()
@@ -2097,7 +2158,7 @@ function explicitRoute(name: string): ModelRoute | undefined {
 function liveDiscovered(): DiscoveredSeed[] {
   if (!state.catalog.enabled) return []
   return state.discovered.filter((d) => {
-    if (explicitRoute(d.route.model)) return false
+    if (explicitRoute(d.route.model) || state.removed.has(d.route.model)) return false
     if (d.source_kind === "subscription") return true
     return d.sources.some((id) => {
       const p = state.providers.find((x) => x.id === id)
@@ -2118,7 +2179,7 @@ function activeWildcards(): ActiveWildcard[] {
 }
 
 function catalogStatus(): CatalogStatus {
-  return { ...state.catalog, discovered_count: state.discovered.length }
+  return { ...state.catalog, discovered_count: state.discovered.filter((d) => !state.removed.has(d.route.model)).length }
 }
 
 const WILDCARD_NAME = /^[A-Za-z0-9._:@+-]+$/
@@ -2129,7 +2190,7 @@ function resolveRoute(name: string): { route: ModelRoute; source: RouteSource } 
   if (e) return { route: e, source: { kind: "explicit" } }
   const d = liveDiscovered().find((x) => x.route.model === name)
   if (d) return { route: d.route, source: { kind: "discovered", source_kind: d.source_kind, sources: d.sources } }
-  if (!WILDCARD_NAME.test(name) || name.includes("..")) return null
+  if (state.removed.has(name) || !WILDCARD_NAME.test(name) || name.includes("..")) return null
   const w = activeWildcards().find((x) => glob(x.pattern, name))
   if (!w) return null
   const tiers = w.builtin
@@ -2138,10 +2199,19 @@ function resolveRoute(name: string): { route: ModelRoute; source: RouteSource } 
   return { route: { model: name, aliases: [], image_generation: w.image_generation, efforts: [], default_effort: null, tiers }, source: { kind: "wildcard", pattern: w.pattern, builtin: w.builtin } }
 }
 
+/** The APIs and subscription providers a route's tiers use, each once. */
+function usedBy(r: ModelRoute): Pick<ModelListEntry, "api_providers" | "subscriptions"> {
+  const targets = r.tiers.map((t) => t.target)
+  return {
+    api_providers: [...new Set(targets.flatMap((t) => (t.kind === "api_provider_pool" ? t.providers : [])))],
+    subscriptions: [...new Set(targets.flatMap((t) => (t.kind === "subscription_pool" ? [t.provider] : [])))],
+  }
+}
+
 function modelsList(): ModelListEntry[] {
   const entry = (r: ModelRoute, source: "explicit" | "discovered"): ModelListEntry => {
     const t = routeTest(r.model)
-    return { model: r.model, aliases: r.aliases, image_generation: r.image_generation, tiers: r.tiers.length, source, health: { available: t.ok, targets: t.chain.length, first: t.chain[0] ?? null } }
+    return { model: r.model, aliases: r.aliases, image_generation: r.image_generation, tiers: r.tiers.length, source, health: { available: t.ok, targets: t.chain.length, first: t.chain[0] ?? null }, ...usedBy(r) }
   }
   return [
     ...state.routes.map((r) => entry(r, "explicit")),
@@ -2182,6 +2252,163 @@ function refreshCatalog(b: Record<string, unknown>): CatalogRefreshSummary {
 }
 
 const EFFORT = /^[a-z0-9_-]{1,32}$/
+
+// ---------------------------------------------------------------- model sources (Add models)
+
+interface DemoSource {
+  kind: DiscoveredSourceKind
+  id: string
+}
+
+function sourceOf(kind: string, id: string): DemoSource {
+  const known = kind === "api_provider" ? state.providers.some((p) => p.id === id) : kind === "subscription" && state.accounts.some((a) => a.enabled && a.provider === id)
+  if (!known) throw notFound(`model source \`${kind}/${id}\``)
+  return { kind: kind as DiscoveredSourceKind, id }
+}
+
+/** As the router decides it: routed plainly from this source, free, or some other route's. */
+function sourceState(s: DemoSource, model: string): { state: SourceState; route?: ModelRoute; explicit?: boolean } {
+  const api = s.kind === "api_provider" ? state.providers.find((p) => p.id === s.id) : undefined
+  const uses = (r: ModelRoute) => r.tiers.some((t) => (t.target.kind === "api_provider_pool" ? !!api && t.target.providers.includes(s.id) : !api && t.target.provider === s.id))
+  const upstream = (name: string) => api?.model_aliases[name] ?? name
+  const e = explicitRoute(model)
+  if (e) {
+    const [tier, ...more] = e.tiers
+    const plain =
+      !!api && e.model === model && !!tier && more.length === 0 && !tier.name && tier.strategy === "strict_priority" && tier.target.kind === "api_provider_pool" && tier.target.providers.length === 1 && uses(e) && e.aliases.length === 0 && upstream(model) === model
+    return { state: plain ? "added" : "elsewhere", route: e, explicit: true }
+  }
+  const d = liveDiscovered().find((x) => x.route.model === model)
+  if (d) return { state: uses(d.route) && upstream(model) === model ? "added" : "elsewhere", route: d.route }
+  const mapped = api && [...state.routes, ...liveDiscovered().map((x) => x.route)].find((r) => uses(r) && upstream(r.model) === model)
+  return mapped ? { state: "elsewhere", route: mapped } : { state: "available" }
+}
+
+/** What the source says of a model, under what its own route sets. */
+function sourceModel(s: DemoSource, model: string, listed: ProviderModel | undefined): SourceModel {
+  const { state: now, route, explicit } = sourceState(s, model)
+  const own = explicit && route?.model === model ? route : undefined
+  const efforts = own?.efforts?.length ? own.efforts : listed?.efforts
+  const default_effort = own?.default_effort ?? (own?.efforts?.length ? undefined : listed?.default_effort)
+  const display_name = own?.display_name ?? listed?.display_name
+  return {
+    id: model,
+    image_generation: own?.image_generation ?? listed?.image_generation ?? pm(model).image_generation,
+    listed: !!listed,
+    state: now,
+    ...(display_name ? { display_name } : {}),
+    ...(efforts?.length ? { efforts } : {}),
+    ...(default_effort ? { default_effort } : {}),
+    ...(own?.context_window ? { context_window: own.context_window } : {}),
+    ...(own?.input_modalities ? { input_modalities: own.input_modalities } : {}),
+    ...(route ? { route: route.model } : {}),
+  }
+}
+
+/** The source's own list: its models, or why there are none. */
+function sourceListing(s: DemoSource, refresh: boolean): { list: ModelSourceList["list"]; models: ProviderModel[]; fetched_at?: string; cached: boolean } {
+  if (s.kind === "subscription") {
+    const models = SUBSCRIPTION_MODELS[s.id as Provider].map(([id, name, efforts]) => pm(id, name, efforts ? { efforts } : {}))
+    return { list: { status: "ok" }, models, fetched_at: state.catalog.last_refresh_at ?? undefined, cached: true }
+  }
+  try {
+    const r = providerModels(s.id, refresh)
+    return { list: { status: "ok" }, models: r.models, fetched_at: r.fetched_at, cached: r.cached }
+  } catch (e) {
+    const message = (e as Error).message.split(": ").pop()!
+    return { list: message.endsWith("404") ? { status: "none" } : { status: "failed", message }, models: [], cached: false }
+  }
+}
+
+function sourceModels(s: DemoSource, refresh: boolean): ModelSourceList {
+  if (s.kind === "subscription" && refresh) throw invalid("a subscription's models are refreshed with POST /api/models/refresh")
+  const { models, ...said } = sourceListing(s, refresh)
+  const ids = new Set(models.map((m) => m.id))
+  const routed = s.kind === "subscription" ? [] : [...state.routes, ...liveDiscovered().map((d) => d.route)].map((r) => r.model).filter((m) => !ids.has(m) && sourceState(s, m).state === "added")
+  const all = [...models.map((m) => sourceModel(s, m.id, m)), ...routed.map((m) => sourceModel(s, m, undefined))]
+  return { ...said, truncated: false, ...(said.list.status === "ok" ? { total: models.length } : {}), models: all.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)) }
+}
+
+function changeSource(s: DemoSource, verb: "add" | "remove", b: Record<string, unknown>): ModelSourceChange {
+  const model = typeof b.model === "string" ? b.model : ""
+  if (!model || model.trim() !== model || model.length > 256) throw invalid("`model` must be 1-256 characters with no control characters and no leading or trailing whitespace")
+  const details = (b.details ?? null) as ModelDetails | null
+  if (s.kind === "subscription" && details) throw invalid("`details` can only be set on a custom API's model")
+  const listed = sourceListing(s, false).models.find((m) => m.id === model)
+  if (verb === "add" && s.kind === "subscription" && !listed) throw invalid(`no enabled ${s.id} account lists \`${model}\``)
+  const was = sourceState(s, model)
+  if (was.state !== (verb === "add" ? "available" : "added")) {
+    const why = was.state === "available" ? `\`${model}\` is not added` : was.state === "added" ? `\`${model}\` is already added` : `route \`${was.route!.model}\` already has \`${model}\``
+    throw new ApiError(409, "conflict", why, { state: was.state, ...(was.route ? { route: was.route.model } : {}) })
+  }
+  const api = s.kind === "api_provider" ? state.providers.find((p) => p.id === s.id)! : undefined
+  let gone: ModelDetails | undefined
+  if (verb === "add") {
+    state.removed.delete(model)
+    if (api) delete api.model_aliases[model]
+    if (api && (details || sourceState(s, model).state !== "added")) {
+      const said: ModelDetails = details ?? { efforts: listed?.efforts, default_effort: listed?.default_effort ?? undefined, image_generation: listed?.image_generation ?? pm(model).image_generation }
+      state.routes.push({
+        model,
+        aliases: [],
+        image_generation: said.image_generation ?? false,
+        efforts: said.efforts ?? [],
+        default_effort: said.default_effort ?? null,
+        ...(said.display_name ? { display_name: said.display_name } : {}),
+        ...(said.context_window ? { context_window: said.context_window } : {}),
+        ...(said.input_modalities ? { input_modalities: said.input_modalities } : {}),
+        tiers: [{ name: null, strategy: "strict_priority", target: apis(s.id) }],
+      })
+    }
+  } else {
+    const i = state.routes.findIndex((r) => r.model === model)
+    if (i >= 0) {
+      const [r] = state.routes.splice(i, 1)
+      if (api) delete api.model_aliases[model]
+      gone = {
+        ...(r!.display_name ? { display_name: r!.display_name } : {}),
+        ...(r!.context_window ? { context_window: r!.context_window } : {}),
+        ...(r!.input_modalities ? { input_modalities: r!.input_modalities } : {}),
+        ...(r!.efforts?.length ? { efforts: r!.efforts } : {}),
+        ...(r!.default_effort ? { default_effort: r!.default_effort } : {}),
+        image_generation: r!.image_generation,
+      }
+    }
+    state.removed.add(model)
+  }
+  return { model: sourceModel(s, model, listed), ...(gone ? { details: gone } : {}) }
+}
+
+type DirectorySeed = Omit<DirectoryModel, "state" | "route">
+
+/** A small models.dev: ids as OpenRouter names them, which makes OpenRouter the one API they are exact for. */
+const DIRECTORY: DirectorySeed[] = [
+  { id: "acme/atlas-2", display_name: "Atlas 2", image_generation: false, context_window: 400_000, input_modalities: ["text", "image", "pdf"], efforts: ["low", "medium", "high"] },
+  { id: "acme/atlas-2-mini", display_name: "Atlas 2 mini", image_generation: false, context_window: 128_000, input_modalities: ["text"] },
+  { id: "acme/atlas-2-omni", display_name: "Atlas 2 Omni", image_generation: false, context_window: 1_050_000, input_modalities: ["text", "image", "pdf", "audio", "video"] },
+  { id: "anthropic/claude-opus-5.6", display_name: "Claude Opus 5.6", image_generation: false, context_window: 1_000_000, input_modalities: ["text", "image", "pdf"], efforts: ["low", "medium", "high", "xhigh", "max"] },
+  { id: "anthropic/claude-haiku-5.5", display_name: "Claude Haiku 5.5", image_generation: false, context_window: 200_000, input_modalities: ["text", "image", "pdf"] },
+]
+
+function modelDirectory(q: URLSearchParams): ModelDirectory {
+  const provider = q.get("provider") ?? ""
+  if (!state.providers.some((p) => p.id === provider)) throw notFound(`api provider \`${provider}\``)
+  const text = q.get("q")?.trim()
+  const id = q.get("id")?.trim()
+  if (text === undefined ? !id : id !== undefined || text.length < 2 || text.length > 200) throw invalid(text === undefined ? "pass `q` or `id`" : "`q` must be 2-200 characters")
+  const words = (text ?? "").toLowerCase().split(/\s+/)
+  const found = DIRECTORY.filter((m) => (id ? m.id === id : words.every((w) => `${m.id} ${m.display_name}`.toLowerCase().includes(w))))
+  const s: DemoSource = { kind: "api_provider", id: provider }
+  return {
+    status: "ok",
+    exact: provider === "openrouter",
+    fetched_at: at(-2),
+    models: found.map((m) => {
+      const now = sourceState(s, m.id)
+      return { ...m, state: now.state, ...(now.route ? { route: now.route.model } : {}) }
+    }),
+  }
+}
 
 // ---------------------------------------------------------------- route test
 
@@ -2474,7 +2701,13 @@ function handle(method: string, path: string, seg: string[], q: URLSearchParams,
       for (const id of Object.keys(ups ?? {})) {
         if (!state.providers.some((p) => p.id === id)) throw invalid(`\`provider_upstream_models\` names unknown api provider \`${id}\``)
       }
-      const route: ModelRoute = { model: name, aliases: (b.aliases as string[]) ?? [], image_generation: !!b.image_generation, efforts, default_effort, tiers }
+      // Left out keeps, `null` clears.
+      const keep = <K extends "display_name" | "context_window" | "input_modalities">(k: K): Pick<ModelRoute, K> => {
+        const v = k in b ? (b[k] as ModelRoute[K]) : existing?.[k]
+        return (v == null ? {} : { [k]: v }) as Pick<ModelRoute, K>
+      }
+      const route: ModelRoute = { model: name, aliases: (b.aliases as string[]) ?? [], image_generation: !!b.image_generation, efforts, default_effort, ...keep("display_name"), ...keep("context_window"), ...keep("input_modalities"), tiers }
+      state.removed.delete(name)
       const i = state.routes.findIndex((m) => m.model === name)
       if (i >= 0) state.routes[i] = route
       else state.routes.push(route)
@@ -2645,6 +2878,19 @@ function handle(method: string, path: string, seg: string[], q: URLSearchParams,
     const r = q.get("refresh")
     if (r !== null && !["", "0", "false", "1", "true"].includes(r)) throw invalid("`refresh` must be 1, true, 0 or false")
     return providerModels(decodeURIComponent(seg[2]), r === "1" || r === "true")
+  }
+  if (seg[1] === "model-sources" && seg[2] && seg[3]) {
+    const s = sourceOf(seg[2], decodeURIComponent(seg[3]))
+    if (seg[4] === "models" && method === "GET") return sourceModels(s, ["1", "true"].includes(q.get("refresh") ?? ""))
+    if ((seg[4] === "add" || seg[4] === "remove") && method === "POST") return changeSource(s, seg[4], b)
+  }
+  if (path === "/api/model-directory" && method === "GET") return modelDirectory(q)
+  if (seg[1] === "providers" && seg[2] && seg[3] === "discovery" && method === "POST") {
+    const p = state.providers.find((x) => x.id === decodeURIComponent(seg[2]!))
+    if (!p) throw notFound(`api provider \`${seg[2]}\``)
+    if (typeof b.enabled !== "boolean") throw invalid("missing argument `enabled`")
+    p.discovery = { ...p.discovery, enabled: b.enabled }
+    return p
   }
   if (seg[1] === "providers" && (method === "POST" || method === "PUT")) {
     const id = String(seg[2] ?? b.id ?? "").trim()

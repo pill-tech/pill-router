@@ -837,6 +837,10 @@ export interface ModelRoute {
   /** Missing on routers older than model discovery. */
   efforts?: string[]
   default_effort?: string | null
+  /** Set by hand or from models.dev; missing when unset. */
+  display_name?: string | null
+  context_window?: number | null
+  input_modalities?: Modality[] | null
   source?: RouteSource
   /** Explicit routes only; missing on older routers. */
   unlisted_harness_models?: UnlistedHarnessModel[]
@@ -867,6 +871,10 @@ export interface ModelListEntry {
   /** Missing on routers older than model discovery (every route is then explicit). */
   source?: "explicit" | "discovered" | "wildcard"
   discovered_from?: { kind: DiscoveredSourceKind; sources: string[] }
+  /** The custom APIs its tiers use, each once. Missing on older routers. */
+  api_providers?: string[]
+  /** The subscription providers its tiers use, each once. Missing on older routers. */
+  subscriptions?: Provider[]
 }
 
 /** A wildcard rule in force. Wildcards route at request time and are never listed as models. */
@@ -972,7 +980,8 @@ export interface ProviderBody {
   dialect: Dialect
   base_url: string
   api_keys: string[]
-  model_aliases: Record<string, string>
+  /** Left out, the saved upstream names stay; they are edited on each route. */
+  model_aliases?: Record<string, string>
   daily_cap_usd?: number | null
   monthly_cap_usd?: number | null
   /** Left out, the saved weight stays. At least 1. */
@@ -1042,6 +1051,67 @@ export interface ProviderModelsResponse {
   truncated?: boolean
 }
 
+/** What a model takes as input. `file` is a file of a kind the router doesn't know. */
+export type Modality = "text" | "image" | "pdf" | "audio" | "video" | "file"
+
+/** What a source may do with a model name: remove it, add it, or leave it to the route that has it. */
+export type SourceState = "added" | "available" | "elsewhere"
+
+/** One model of a source, with the state the router gives it. */
+export interface SourceModel {
+  id: string
+  display_name?: string
+  image_generation: boolean
+  efforts?: string[]
+  default_effort?: string | null
+  context_window?: number
+  input_modalities?: Modality[]
+  /** On the source's own list. */
+  listed: boolean
+  state: SourceState
+  /** The route that has the name. */
+  route?: string
+}
+
+/** `GET /api/model-sources/{kind}/{id}/models`: a list that can't be read still answers with what is routed. */
+export interface ModelSourceList {
+  list: { status: "ok" | "failed" | "none"; message?: string }
+  fetched_at?: Iso
+  cached: boolean
+  truncated: boolean
+  /** How many models the source lists; more than `models` holds when `truncated`. */
+  total?: number
+  models: SourceModel[]
+}
+
+/** What can be said about a custom API's model as it is added; a remove answers with them, to add it back whole. */
+export interface ModelDetails {
+  display_name?: string
+  context_window?: number
+  input_modalities?: Modality[]
+  efforts?: string[]
+  default_effort?: string
+  image_generation?: boolean
+}
+
+/** Answer of `POST /api/model-sources/{kind}/{id}/add` and `/remove`. */
+export interface ModelSourceChange {
+  model: SourceModel
+  /** A remove of a model that had its own route. */
+  details?: ModelDetails
+}
+
+/** One models.dev model, with its state at the API asked for. */
+export type DirectoryModel = Omit<SourceModel, "listed" | "default_effort">
+
+/** `GET /api/model-directory`. `exact`: the ids are this API's own. */
+export interface ModelDirectory {
+  status: "ok" | "off" | "unreachable"
+  exact: boolean
+  fetched_at?: Iso
+  models: DirectoryModel[]
+}
+
 /** `PUT /api/models/{model}` body. */
 export interface ModelRouteSetBody {
   tiers: RouteTier[]
@@ -1049,6 +1119,10 @@ export interface ModelRouteSetBody {
   image_generation?: boolean
   efforts?: string[] | null
   default_effort?: string | null
+  /** Left out: unchanged; `null` clears. */
+  display_name?: string | null
+  context_window?: number | null
+  input_modalities?: Modality[] | null
   /** Per custom API, the model it is asked for under this route's name; `null` sends the name as it is. Left out: unchanged. */
   provider_upstream_models?: Record<string, string | null>
 }
