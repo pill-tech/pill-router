@@ -196,6 +196,10 @@ auto_consume_enabled = true
 # stale_ttl_secs = 86400          # a model not listed again for this long stops routing
 # negative_cache_ttl_secs = 300   # how long an unknown wildcard model fails fast
 # wildcard_enabled = true         # the built-in provider rules
+# removed_models = ["gpt-6-mini"] # exact names taken off the model list: only a
+#                                 # [[models]] route or alias still serves them
+# models_dev = true               # look models up in the public models.dev file when
+#                                 # the portal asks (false: it is never fetched)
 # [[catalog.wildcards]]           # custom rules, matched before the built-in ones
 # pattern = "gpt-*-mini"
 # [[catalog.wildcards.tiers]]

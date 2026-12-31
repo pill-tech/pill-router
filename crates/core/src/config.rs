@@ -852,10 +852,28 @@ pub struct CatalogConfig {
     /// Route unconfigured `gpt-*`, `claude-*`, `gemini-*` and `muse-*`
     /// models to their subscription provider when it has an enabled account.
     pub wildcard_enabled: bool,
+    /// Look models up in the public models.dev file when the portal asks
+    /// (`GET /api/model-directory`). Off: the file is never fetched.
+    #[serde(skip_serializing_if = "is_true")]
+    pub models_dev: bool,
+    /// Exact names removed from the shared model list: no discovered and no
+    /// wildcard route serves them. An explicit `[[models]]` name or alias
+    /// still does. At most [`MAX_REMOVED_MODELS`].
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub removed_models: BTreeSet<String>,
     /// Custom wildcard routes, matched in order before the built-in ones.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub wildcards: Vec<WildcardRoute>,
 }
+
+/// Most names `catalog.removed_models` holds.
+pub const MAX_REMOVED_MODELS: usize = 5000;
+/// Longest name in `catalog.removed_models`, in characters.
+pub const MAX_REMOVED_MODEL_CHARS: usize = 256;
+/// Longest `display_name` of a route, in characters.
+pub const MAX_ROUTE_DISPLAY_NAME_CHARS: usize = 128;
+/// Largest `context_window` of a route, in tokens.
+pub const MAX_CONTEXT_WINDOW: u64 = 100_000_000;
 
 impl Default for CatalogConfig {
     fn default() -> Self {
@@ -865,6 +883,8 @@ impl Default for CatalogConfig {
             stale_ttl_secs: 86_400,
             negative_cache_ttl_secs: 300,
             wildcard_enabled: true,
+            models_dev: true,
+            removed_models: BTreeSet::new(),
             wildcards: Vec::new(),
         }
     }
@@ -873,6 +893,11 @@ impl Default for CatalogConfig {
 impl CatalogConfig {
     pub fn is_default(&self) -> bool {
         *self == Self::default()
+    }
+
+    /// Whether `model` was removed from the shared list (an exact name).
+    pub fn is_removed(&self, model: &str) -> bool {
+        self.removed_models.contains(model)
     }
 }
 
@@ -1140,6 +1165,9 @@ where
     }))
 }
 
+fn is_true(b: &bool) -> bool {
+    *b
+}
 fn is_false(b: &bool) -> bool {
     !*b
 }
@@ -1405,11 +1433,21 @@ impl RouterConfig {
     /// Parse TOML or JSON (auto-detected by leading `{`). The error says where
     /// the mistake is, never what stands there: that can be a key.
     pub fn parse(text: &str) -> CoreResult<Self> {
-        let cfg: RouterConfig = if text.trim_start().starts_with('{') {
+        let mut cfg: RouterConfig = if text.trim_start().starts_with('{') {
             serde_json::from_str(text).map_err(|e| CoreError::Config(json_refusal(text, &e)))?
         } else {
             toml::from_str(text).map_err(|e| CoreError::Config(toml_refusal(text, &e)))?
         };
+        // Files that name an input type twice loaded before `validate` refused
+        // it, so they still do. A write that does is refused.
+        for inputs in cfg
+            .models
+            .iter_mut()
+            .filter_map(|m| m.input_modalities.as_mut())
+        {
+            let mut seen = BTreeSet::new();
+            inputs.retain(|t| seen.insert(*t));
+        }
         cfg.validate()?;
         Ok(cfg)
     }
@@ -1498,6 +1536,22 @@ impl RouterConfig {
             return Err(CoreError::Config(
                 "catalog.stale_ttl_secs must be > 0".into(),
             ));
+        }
+        if c.removed_models.len() > MAX_REMOVED_MODELS {
+            return Err(CoreError::Config(format!(
+                "catalog.removed_models holds more than {MAX_REMOVED_MODELS} names"
+            )));
+        }
+        for m in &c.removed_models {
+            if m.trim() != m
+                || m.is_empty()
+                || m.chars().count() > MAX_REMOVED_MODEL_CHARS
+                || m.chars().any(char::is_control)
+            {
+                return Err(CoreError::Config(format!(
+                    "catalog.removed_models names must be 1-{MAX_REMOVED_MODEL_CHARS} characters with no control characters and no leading or trailing whitespace"
+                )));
+            }
         }
         for w in &c.wildcards {
             let p = &w.pattern;
@@ -1678,6 +1732,7 @@ impl RouterConfig {
                 )));
             }
             self.validate_tiers(&format!("model `{}`", m.model), &m.tiers)?;
+            validate_route_details(m)?;
             validate_route_efforts(m)?;
             validate_route_speeds(m)?;
         }
@@ -1716,6 +1771,41 @@ fn validate_modality_globs(what: &str, map: &crate::modality::ModalityOverrides)
             return Err(CoreError::Config(format!(
                 "{what} glob is longer than {} bytes",
                 crate::catalog::MAX_PATTERN_LEN
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// A route's `display_name`, `context_window` and `input_modalities` (no
+/// duplicates).
+fn validate_route_details(m: &ModelRoute) -> CoreResult<()> {
+    if let Some(n) = &m.display_name
+        && (n.is_empty()
+            || n.trim() != n
+            || n.chars().count() > MAX_ROUTE_DISPLAY_NAME_CHARS
+            || n.chars().any(char::is_control))
+    {
+        return Err(CoreError::Config(format!(
+            "model `{}` display_name must be 1-{MAX_ROUTE_DISPLAY_NAME_CHARS} characters with no control characters and no leading or trailing whitespace",
+            m.model
+        )));
+    }
+    if let Some(w) = m.context_window
+        && !(1..=MAX_CONTEXT_WINDOW).contains(&w)
+    {
+        return Err(CoreError::Config(format!(
+            "model `{}` context_window must be 1..={MAX_CONTEXT_WINDOW} tokens, got {w}",
+            m.model
+        )));
+    }
+    let inputs = m.input_modalities.as_deref().unwrap_or_default();
+    for (i, t) in inputs.iter().enumerate() {
+        if inputs[..i].contains(t) {
+            return Err(CoreError::Config(format!(
+                "model `{}` lists input type `{}` twice",
+                m.model,
+                t.as_str()
             )));
         }
     }
@@ -3364,6 +3454,92 @@ mod tests {
         assert_eq!(again, cfg);
         let json = serde_json::to_string(&cfg).unwrap();
         assert_eq!(RouterConfig::parse(&json).unwrap(), cfg);
+    }
+
+    #[test]
+    fn removed_models_and_the_directory_switch_are_unwritten_by_default_and_checked() {
+        let mut cfg = sample();
+        for out in [
+            cfg.to_toml().unwrap(),
+            serde_json::to_string(&cfg).unwrap(),
+            {
+                cfg.catalog.stale_ttl_secs = 60;
+                cfg.to_toml().unwrap()
+            },
+        ] {
+            assert!(
+                !out.contains("removed_models") && !out.contains("models_dev"),
+                "{out}"
+            );
+        }
+        let cfg = RouterConfig::parse(
+            "[catalog]\nmodels_dev = false\nremoved_models = [\"org/b\", \"a\", \"a\"]\n",
+        )
+        .unwrap();
+        assert!(!cfg.catalog.models_dev);
+        assert!(cfg.catalog.is_removed("a") && cfg.catalog.is_removed("org/b"));
+        assert!(!cfg.catalog.is_removed("A") && !cfg.catalog.is_removed("org"));
+        assert_eq!(RouterConfig::parse(&cfg.to_toml().unwrap()).unwrap(), cfg);
+
+        let with = |names: Vec<String>| {
+            let mut c = RouterConfig::default();
+            c.catalog.removed_models = names.into_iter().collect();
+            c.validate()
+        };
+        let many = |n: usize| (0..n).map(|i| format!("m-{i}")).collect::<Vec<_>>();
+        assert!(with(many(MAX_REMOVED_MODELS)).is_ok());
+        assert!(with(many(MAX_REMOVED_MODELS + 1)).is_err());
+        for bad in ["", " a", "a ", "a\nb", &"x".repeat(257)] {
+            assert!(with(vec![bad.to_string()]).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_routes_name_and_context_window_are_unwritten_by_default_and_checked() {
+        let mut cfg = sample();
+        let out = cfg.to_toml().unwrap();
+        assert!(!out.contains("display_name") && !out.contains("context_window"));
+        cfg.models[0].display_name = Some("Größe 9".into());
+        cfg.models[0].context_window = Some(MAX_CONTEXT_WINDOW);
+        cfg.validate().unwrap();
+        let again = RouterConfig::parse(&cfg.to_toml().unwrap()).unwrap();
+        assert_eq!(again.models, cfg.models);
+        for bad in ["", " a", "a\tb", &"x".repeat(129)] {
+            let mut c = cfg.clone();
+            c.models[0].display_name = Some(bad.to_string());
+            assert!(c.validate().is_err(), "{bad:?}");
+        }
+        for bad in [0, MAX_CONTEXT_WINDOW + 1] {
+            let mut c = cfg.clone();
+            c.models[0].context_window = Some(bad);
+            assert!(c.validate().is_err(), "{bad}");
+        }
+        use crate::Modality::{Image, Pdf, Text};
+        for (inputs, ok) in [
+            (vec![], true),
+            (vec![Text, Image, Pdf], true),
+            (vec![Text, Pdf, Text], false),
+        ] {
+            let mut c = cfg.clone();
+            c.models[0].input_modalities = Some(inputs.clone());
+            assert_eq!(c.validate().is_ok(), ok, "{inputs:?}");
+        }
+    }
+
+    #[test]
+    fn a_file_that_repeats_an_input_type_loads_with_each_once() {
+        use crate::Modality::{Audio, Pdf, Text};
+        let mut cfg = sample();
+        // Keys are never written out, so they would not come back.
+        cfg.api_providers[0].api_keys.clear();
+        cfg.models[0].input_modalities = Some(vec![Pdf, Text, Pdf, Audio, Text]);
+        assert!(cfg.validate().is_err(), "a write is still refused");
+        let toml = cfg.to_toml().unwrap();
+        let json = serde_json::to_string(&cfg).unwrap();
+        cfg.models[0].input_modalities = Some(vec![Pdf, Text, Audio]);
+        for text in [toml, json] {
+            assert_eq!(RouterConfig::parse(&text).unwrap(), cfg, "{text}");
+        }
     }
 
     #[test]

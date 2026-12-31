@@ -6,6 +6,7 @@ mod dashboard;
 mod error;
 mod estimates;
 mod events;
+mod model_sources;
 mod plan_cache;
 mod planning;
 
@@ -49,6 +50,8 @@ pub struct ControlPlane {
     pub poller: Arc<PollerLoop>,
     /// Live model discovery (`models_catalog_refresh`, catalog status).
     pub catalog_sync: Arc<CatalogSync>,
+    /// The models.dev directory, fetched only when a lookup asks for it.
+    pub model_directory: pill_router_acp::ModelDirectory,
     pub harness: Arc<HarnessManager>,
     pub data_dir: PathBuf,
     /// Calibration state shared with the auto-consume scheduler, so
@@ -61,6 +64,9 @@ pub struct ControlPlane {
     /// concurrent changes to one account never leave storage and the live
     /// board disagreeing, or log one change twice.
     pub priority_writes: std::sync::Mutex<()>,
+    /// Serializes the copying of routes from the config to storage
+    /// ([`ControlPlane::sync_stored_route`]).
+    pub stored_routes: std::sync::Mutex<()>,
     /// Account health: evaluation, validation probes, API views.
     pub health: Arc<pill_router_acp::health::HealthMonitor>,
     /// Estimated Workspace Team quota, reused briefly by the view paths

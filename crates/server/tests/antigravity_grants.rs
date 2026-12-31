@@ -1142,6 +1142,8 @@ async fn image_only_keys_get_no_grant() {
             c.models.push(ModelRoute {
                 model: IMAGE_MODEL.into(),
                 aliases: vec![],
+                display_name: None,
+                context_window: None,
                 image_generation: true,
                 efforts: Vec::new(),
                 default_effort: None,
@@ -2958,6 +2960,65 @@ async fn catalog_models_get_grants_only_for_keys_that_allow_them() {
     // Discovery never reached the config file.
     let text = std::fs::read_to_string(h.s.config.path().unwrap()).unwrap();
     assert!(!text.contains("gemini-9-found"), "{text}");
+}
+
+/// A name removed from the shared list (`catalog.removed_models`) is one no
+/// catalog has: leases go on for the names a configured route covers and for
+/// open callers, and a restricted key gets none by a removed name alone.
+#[tokio::test]
+async fn a_removed_name_changes_no_grant_a_configured_route_covers() {
+    let h = harness(&["ag-a", "ag-b"]).await;
+    h.store_valid("ag-a");
+    h.store_valid("ag-b");
+    let reset = Utc::now() + Duration::minutes(40);
+    h.seed_families("ag-a", 100.0, reset);
+    h.seed_families("ag-b", 50.0, reset);
+    h.s.pool
+        .catalog()
+        .upsert_models([discovered_on("ag-b", "gemini-9-found")]);
+    let names = [MODEL, XHIGH, BASE, "gemini-9-found", "gemini-9-wild"];
+    let open = async || {
+        let mut out = Vec::new();
+        for m in names {
+            let r = h.grant(json!({"model": m})).await;
+            assert_eq!(r.status, StatusCode::OK, "{m}: {}", r.text);
+            out.push((m, r.body["account_id"].clone()));
+        }
+        out
+    };
+    let before = open().await;
+    assert!(before.iter().all(|(_, a)| a == "ag-b"), "{before:?}");
+    let remove = |names: &[&str]| {
+        let names = names.iter().map(|m| m.to_string()).collect();
+        h.s.config
+            .update(|c| {
+                c.catalog.removed_models = names;
+                Ok(())
+            })
+            .unwrap();
+    };
+    remove(&names);
+    assert_eq!(open().await, before);
+
+    remove(&[]);
+    api_keys_on(&h);
+    let keys = names.map(|m| (m, api_key(&h, m, &[m], None)));
+    for (gone, covered) in [(false, true), (true, false)] {
+        if gone {
+            remove(&names);
+        }
+        for (m, key) in &keys {
+            // A route, or a sibling effort of one, still covers these.
+            let ok = covered || [MODEL, XHIGH, BASE].contains(m);
+            let r = post_as(&h, GRANT, json!({"model": m}), key).await;
+            let want = if ok {
+                StatusCode::OK
+            } else {
+                StatusCode::FORBIDDEN
+            };
+            assert_eq!(r.status, want, "{m}, removed: {gone}: {}", r.text);
+        }
+    }
 }
 
 #[tokio::test]
