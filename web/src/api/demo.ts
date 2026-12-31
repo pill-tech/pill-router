@@ -786,6 +786,10 @@ function openRouterModels(): ProviderModel[] {
     pm("anthropic/claude-sonnet-5.5", "Claude Sonnet 5.5"),
     pm("google/gemini-nano-banana-3", "Nano Banana 3"),
     pm("qwen/qwen-4-coder", "Qwen 4 Coder"),
+    pm("qwen/qwen4-max", "Qwen4 Max"),
+    pm("z-ai/glm-5.4", "GLM-5.4"),
+    pm("moonshotai/kimi-k3.1-pro", "Kimi K3.1 Pro"),
+    pm("minimax/minimax-m4", "MiniMax M4"),
     pm("openai/gpt-6.3-astra", "GPT-6.3 Astra", { efforts: ["low", "medium", "high"], default_effort: "medium" }),
   ]
   const vendors: Array<[string, string]> = [

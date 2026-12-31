@@ -79,11 +79,14 @@ export function lastSource(): string | null {
   }
 }
 
-/**
- * Models shown first in the list of a custom API that has them, by id. Empty until the models are approved, which
- * keeps the group out of sight.
- */
-export const SUGGESTED_MODELS: readonly string[] = []
+/** Models approved by the owner, by id and in this order: shown first for a custom API, and only those it lists. */
+export const SUGGESTED_MODELS: readonly string[] = [
+  "z-ai/glm-5.4",
+  "moonshotai/kimi-k3.1-pro",
+  "qwen/qwen4-max",
+  "minimax/minimax-m4",
+  "deepseek/deepseek-v4.1-flash-1214",
+]
 
 // ---------------------------------------------------------------- words
 

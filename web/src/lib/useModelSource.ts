@@ -13,6 +13,12 @@ const byId = (a: SourceModel, b: SourceModel) => (a.id < b.id ? -1 : a.id > b.id
  */
 const named = (was: SourceModel | undefined, now: SourceModel): SourceModel => (was?.display_name && !now.display_name ? { ...now, display_name: was.display_name } : now)
 
+/** Why a refresh of a subscription brought nothing. `retry`: the request itself failed, so `Try again` stands beside it. */
+interface Problem {
+  reason: string
+  retry: boolean
+}
+
 interface Load {
   key: string | null
   /** `unsupported`: the router has no such endpoint (an older one). */
@@ -21,13 +27,13 @@ interface Load {
   /** Added in this window but not on the list as read: they join it at the next search, so no row moves. */
   late: SourceModel[]
   /** Why the last refresh of a subscription brought nothing. */
-  problem: string | null
+  problem: Problem | null
 }
 
 /** How a read ended. Cut off by a newer one or the window closing, it showed nothing: `problem` is what it had found. */
 interface ReadEnd {
   cut: boolean
-  problem: string | null
+  problem: Problem | null
 }
 const SHOWN: ReadEnd = { cut: false, problem: null }
 
@@ -59,7 +65,7 @@ export function useSourceModels(source: Source | null) {
    * another source that ended while this one is on screen: nobody here asked for it, so what is shown stays until the
    * list is in, and no row moves then.
    */
-  const read = useCallback(async (how: "open" | "refresh" | "again" | "late", found: string | null = null): Promise<ReadEnd> => {
+  const read = useCallback(async (how: "open" | "refresh" | "again" | "late", found: Problem | null = null): Promise<ReadEnd> => {
     const s = current.current
     if (!s) return SHOWN
     running.current?.abort()
@@ -76,7 +82,11 @@ export function useSourceModels(source: Source | null) {
       if (how === "refresh" && s.kind === "subscription") {
         const mine = (refreshing.current = {})
         try {
-          problem = refreshProblem(await post<CatalogRefreshSummary>("/api/models/refresh", { source_kind: "subscription" }), s.accounts ?? [])
+          const reason = refreshProblem(await post<CatalogRefreshSummary>("/api/models/refresh", { source_kind: "subscription" }), s.accounts ?? [])
+          problem = reason === null ? null : { reason, retry: false }
+        } catch (e) {
+          problem = { reason: listReason(errorMessage(e)), retry: true }
+          throw e
         } finally {
           if (refreshing.current === mine) refreshing.current = null
         }
@@ -100,7 +110,7 @@ export function useSourceModels(source: Source | null) {
         return { ...l, phase, list: { ...list, models: rows.filter((m) => !waiting.has(m.id)) }, late: rows.filter((m) => waiting.has(m.id)) }
       })
     } catch (e) {
-      if (ctl.signal.aborted) return { cut: true, problem: e instanceof ApiError && e.kind === "aborted" ? problem : listReason(errorMessage(e)) }
+      if (ctl.signal.aborted) return { cut: true, problem: e instanceof ApiError && e.kind === "aborted" ? problem : { reason: listReason(errorMessage(e)), retry: true } }
       renewing.current = null
       if (e instanceof ApiError && (e.status === 404 || e.status === 405)) {
         setLoad({ ...start(s.key), phase: "unsupported" })
@@ -108,7 +118,8 @@ export function useSourceModels(source: Source | null) {
       }
       const failed = { status: "failed" as const, message: errorMessage(e) }
       const phase = refreshing.current ? "loading" : "ready"
-      setLoad((l) => ({ ...l, phase, list: { ...(l.list ?? { cached: false, truncated: false, models: withKept(s.key, []) }), list: failed } }))
+      // The list's own reason is the one shown now. What the refresh ran into is kept for when a late read brings the list.
+      setLoad((l) => ({ ...l, phase, problem: problem ?? l.problem, list: { ...(l.list ?? { cached: false, truncated: false, models: withKept(s.key, []) }), list: failed } }))
     }
     return SHOWN
   }, [])

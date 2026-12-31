@@ -184,8 +184,8 @@ describe("words", () => {
     expect(routedAliases(["x", "y", "x"], new Set(routedNames(models)))).toEqual(["x"])
   })
 
-  test("no suggested model is shipped", () => {
-    expect(SUGGESTED_MODELS).toEqual([])
+  test("the suggested models are the five approved ones, in their order", () => {
+    expect(SUGGESTED_MODELS).toEqual(["z-ai/glm-5.4", "moonshotai/kimi-k3.1-pro", "qwen/qwen4-max", "minimax/minimax-m4", "deepseek/deepseek-v4.1-flash-1214"])
   })
 })
 
@@ -843,12 +843,12 @@ describe("each row", () => {
       const worked = { enabled: true, refreshed_sources: [{ source_kind: "subscription", source_id: "cx-1", models: 1 }], discovered_models: 1, pruned: 0, last_refresh_at: null, errors: [] }
       const done = { model: m("two/b", { state: "added", route: "two/b" }) }
       /** The window on the subscription, with an add at another provider still unanswered. */
-      const openOnPlan = async (plan: () => unknown) => {
+      const openOnPlan = async (plan: () => unknown, api: unknown = listOf([m("org/a")])) => {
         const late = gate<unknown>()
         const posts = [gate<unknown>(), gate<unknown>()]
         let asked = 0
         const opened = await openWith(
-          { [PLAN]: plan, [FETCH]: () => posts[asked++]!.wait, [LIST]: listOf([m("org/a")]), [`GET ${TWO_AT}/models`]: listOf([m("two/b")]), [`POST ${TWO_AT}/add`]: () => late.wait },
+          { [PLAN]: plan, [FETCH]: () => posts[asked++]!.wait, [LIST]: api, [`GET ${TWO_AT}/models`]: listOf([m("two/b")]), [`POST ${TWO_AT}/add`]: () => late.wait },
           { sources: [TWO, GPT, OR], initial: TWO.key }
         )
         await grid(opened.dlg)
@@ -896,6 +896,79 @@ describe("each row", () => {
         await act(async () => posts[1]!.open(worked))
         await waitFor(() => expect(when(dlg)).toBe("Listed just now"))
         expect(sent(PLAN)).toHaveLength(reads + 2)
+      })
+
+      test("the older of two ending before a late answer doesn't end the newer one", async () => {
+        const { dlg, user, late, posts } = await openOnPlan(() => listOf([m("gpt-a")]))
+        await user.click(btn(dlg, "Refresh models"))
+        await pickProvider(user, dlg, /OpenRouter/)
+        await within(dlg).findByRole("button", { name: "Add org/a" })
+        await pickProvider(user, dlg, /ChatGPT/)
+        await within(dlg).findByRole("button", { name: "Add gpt-a" })
+        await user.click(btn(dlg, "Refresh models"))
+        await waitFor(() => expect(sent(FETCH)).toHaveLength(2))
+        await act(async () => posts[0]!.open(worked))
+        await settled()
+        const reads = sent(PLAN).length
+        await act(async () => late.open(done))
+        await waitFor(() => expect(sent(PLAN)).toHaveLength(reads + 1))
+        await settled()
+        expect(when(dlg)).toBe("Listing models")
+        await act(async () => posts[1]!.open(worked))
+        await waitFor(() => expect(when(dlg)).toBe("Listed just now"))
+      })
+
+      test("an API's opening that a late answer cuts off ends, though the refresh left behind is still out", async () => {
+        let opens = 0
+        const { dlg, user, late } = await openOnPlan(
+          () => listOf([m("gpt-a")]),
+          () => (opens++ === 0 ? new Promise(() => {}) : listOf([m("org/a")]))
+        )
+        await user.click(btn(dlg, "Refresh models"))
+        await waitFor(() => expect(sent(FETCH)).toHaveLength(1))
+        await pickProvider(user, dlg, /OpenRouter/)
+        await waitFor(() => expect(sent(LIST)).toHaveLength(1))
+        expect(when(dlg)).toBe("Listing models")
+        await act(async () => late.open(done))
+        expect(await within(dlg).findByRole("button", { name: "Add org/a" })).toBeInTheDocument()
+        await settled()
+        expect(when(dlg)).toBe("Listed just now")
+        expect(sent(LIST)).toHaveLength(2)
+      })
+
+      describe("that fails, the reason and Try again stay, said once", () => {
+        const failed = reply(500, { error: { type: "internal", message: "no room" } })
+
+        test("when a late answer has the list read again after it, until trying again works", async () => {
+          const { dlg, user, late, posts } = await openOnPlan(() => listOf([m("gpt-a")]))
+          await user.click(btn(dlg, "Refresh models"))
+          await act(async () => posts[0]!.open(failed))
+          await waitFor(() => expect(problem(dlg)).toBe("Couldn't list models · No room Try again"))
+          const again = btn(dlg, "Try again")
+          act(() => again.focus())
+          const reads = sent(PLAN).length
+          await act(async () => late.open(done))
+          await waitFor(() => expect(problem(dlg)).toBe("Couldn't refresh · No room Try again"))
+          expect(sent(PLAN)).toHaveLength(reads + 1)
+          expect(when(dlg)).toBe("Listed just now")
+          expect(btn(dlg, "Try again")).toBe(again)
+          expect(again).toHaveFocus()
+          await user.click(again)
+          await waitFor(() => expect(sent(FETCH)).toHaveLength(2))
+          await act(async () => posts[1]!.open(worked))
+          await waitFor(() => expect(when(dlg)).toBe("Listed just now"))
+          expect(problem(dlg)).toBe("")
+        })
+
+        test("when the late answer came first", async () => {
+          const { dlg, user, late, posts } = await openOnPlan(() => listOf([m("gpt-a")]))
+          await user.click(btn(dlg, "Refresh models"))
+          await waitFor(() => expect(sent(FETCH)).toHaveLength(1))
+          await act(async () => late.open(done))
+          await act(async () => posts[0]!.open(failed))
+          await waitFor(() => expect(problem(dlg)).toBe("Couldn't refresh · No room Try again"))
+          expect(toastMock.error).not.toHaveBeenCalled()
+        })
       })
 
       test("an opening that a late answer cuts off still ends, though an older refresh is out", async () => {
@@ -1037,10 +1110,24 @@ describe("each row", () => {
     expect(rowNames(dlg)).toEqual(["org/a"])
   })
 
-  test("nothing is suggested by default", async () => {
-    const { dlg } = await openWith({ [LIST]: listOf([m("org/a")]) })
+  test("by default the approved ones are suggested, for an API that lists them", async () => {
+    const listed = [...SUGGESTED_MODELS, "org/a"].sort()
+    const { dlg } = await openWith({ [LIST]: listOf(listed.map((id) => m(id))) })
     await grid(dlg)
-    expect(within(dlg).queryByText("Suggested")).toBeNull()
+    expect([...dlg.querySelectorAll(".am-group > span")].map((x) => x.textContent)).toEqual(["Suggested", "All models"])
+    expect(rowNames(dlg)).toEqual([...SUGGESTED_MODELS, ...listed])
+    expect(calls.filter((c) => c.method === "POST")).toEqual([])
+  })
+
+  test.each([
+    ["an API that lists none of them", OR, LIST, ["org/a", "org/b"]],
+    ["a subscription that lists them", GPT, "GET /api/model-sources/subscription/codex/models", [...SUGGESTED_MODELS].sort()],
+  ])("nothing is suggested for %s", async (_, source, list, ids) => {
+    const { dlg } = await openWith({ [list]: listOf(ids.map((id) => m(id))) }, { sources: [source] })
+    await grid(dlg)
+    expect(rowNames(dlg)).toEqual(ids)
+    expect(dlg.querySelectorAll(".am-group")).toHaveLength(0)
+    expect(within(dlg).queryByRole("button", { name: "Add all" })).toBeNull()
   })
 })
 
