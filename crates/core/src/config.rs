@@ -962,7 +962,9 @@ pub struct ParamTransforms {
     /// Cap the number of `tool_calls` in a single assistant message sent to
     /// OpenAI Chat-compatible upstreams. Oversized assistant messages are split
     /// into consecutive chunks, each immediately followed by its matching
-    /// `role: "tool"` results. `None` or `Some(0)` disables splitting.
+    /// `role: "tool"` results. Every chunk repeats the message's
+    /// `reasoning_content`, if it has one, for every client and whatever
+    /// `send_reasoning_content` says. `None` or `Some(0)` disables splitting.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_tool_calls_per_message: Option<usize>,
     /// OpenAI Chat providers: send a Responses client's earlier reasoning back

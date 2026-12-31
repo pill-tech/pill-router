@@ -506,8 +506,9 @@ fn push_user_run(messages: &mut Vec<Value>, tools: &mut Vec<Value>, users: &mut 
 /// the original message's content and extra fields; later chunks carry empty
 /// content (`null` when the original's was `null` or absent) and the turn's
 /// `reasoning_content`, if any: an upstream that wants a turn's reasoning back
-/// wants it on every message with calls. Tool messages of the run that pair with no call follow the last chunk in their original
-/// order, so nothing is dropped. `max == 0` disables splitting.
+/// wants it on every message with calls. Tool messages of the run that pair
+/// with no call follow the last chunk in their original order, so nothing is
+/// dropped. `max == 0` disables splitting.
 pub fn split_oversized_tool_calls(body: &mut Value, max: usize) {
     if max == 0 {
         return;
