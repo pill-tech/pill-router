@@ -71,7 +71,7 @@ export function AddModelsDialog({
   /** Opens a route that has a model's name. */
   onEditRoute: (route: string) => void
   unloaded?: Unloaded | null
-  /** Ids of a custom API's models shown first. None are shipped yet, so the group stays hidden. */
+  /** Ids of a custom API's models shown first. Without one the API lists, the group stays hidden. */
   suggested?: readonly string[]
 }) {
   const [busy, setBusy] = useState(false)
@@ -353,7 +353,7 @@ function Body({
     touchPage()
     while (end.cut && refreshes.current.get(at) === turn) {
       if (!showing(at)) {
-        if (end.problem) notifyError(new Error(end.problem), `Couldn't refresh ${name}`)
+        if (end.problem) notifyError(new Error(end.problem.reason), `Couldn't refresh ${name}`)
         reread()
         return
       }
@@ -449,7 +449,7 @@ function Body({
 
   const items: GridItem[] = []
   if (source && from.list && !loading) {
-    const first = isApi && text === "" ? suggested.flatMap((id) => models.filter((m) => m.id === id)) : []
+    const first = isApi && text === "" ? suggested.flatMap((id) => models.filter((m) => m.id === id && m.listed)) : []
     if (first.length > 0) {
       const open = first.filter((m) => m.state === "available")
       items.push(
@@ -553,7 +553,8 @@ function Body({
     return `${num(models.length)} of ${modelsWord((from.list.total ?? models.length - unlisted) + unlisted)}`
   }
   const reason = listReason(from.list?.list.message)
-  const problem = read === "failed" ? ["Couldn't list models", reason] : read === "ok" && from.problem ? ["Couldn't refresh", from.problem] : []
+  const problem = read === "failed" ? ["Couldn't list models", reason] : read === "ok" && from.problem ? ["Couldn't refresh", from.problem.reason] : []
+  const retry = read === "failed" || (read === "ok" && !!from.problem?.retry)
   const elsewhere = isApi && !loading && (status === "failed" || status === "none") ? "Search models.dev" : "Search models"
 
   return (
@@ -677,7 +678,7 @@ function Body({
                 <p>
                   {problem[0]}
                   {problem[1] ? <span> · {problem[1]}</span> : null}
-                  {read === "failed" ? (
+                  {retry ? (
                     <>
                       {" "}
                       <Button
