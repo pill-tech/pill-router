@@ -449,6 +449,12 @@ async fn an_api_route_with_a_named_tier_is_removed_and_added_again() {
     )
     .await;
     assert_eq!(asked_upstream(&h, "house-1").await, "house-1");
+    let (body, _) = list(&h, "api_provider/or").await;
+    let m = entry(&body, "house-1");
+    assert_eq!(
+        (&m["state"], &m["listed"]),
+        (&json!("added"), &json!(false))
+    );
     let resolved = || {
         let cfg = h.services.config.current();
         h.services.pool.resolve_route(&cfg, "house-1")
@@ -499,7 +505,9 @@ async fn a_subscription_route_that_repeats_discovery_is_removed_and_added_again(
     const MODEL: &str = "claude-new-9";
     let sub = "subscription/claude_code";
     let body = json!({"model": MODEL});
-    // The model the harness was set to for a client's request.
+    // A client's request gets an answer under the model's name. The mock
+    // names the model its session was opened with, so this says nothing of
+    // the one selected after that: the routes compared below do.
     let served = async || {
         let ask = json!({"model": MODEL,
             "messages": [{"role": "user", "content": "__echo_model__"}]});
@@ -553,6 +561,102 @@ async fn a_subscription_route_that_repeats_discovery_is_removed_and_added_again(
     assert_eq!(name.as_deref(), Some("first-pick"));
     assert_eq!(after.route, before.route);
     served().await;
+}
+
+/// `source` may not remove `model`: a 409 that says where it is, and changes
+/// neither the config nor the stored routes.
+async fn refuses_to_remove(h: &Harness, source: &str, model: &str) {
+    let stored = || {
+        let routes = h.services.db.list_model_routes().unwrap();
+        routes.into_iter().map(|r| r.model).collect::<Vec<_>>()
+    };
+    let before = (h.services.config.current(), stored());
+    let r = act(h, source, "remove", json!({"model": model})).await;
+    assert_eq!(r.status, StatusCode::CONFLICT, "{source}: {}", r.text);
+    assert_eq!(r.body["error"]["state"], "elsewhere", "{source}");
+    assert_eq!(r.body["error"]["route"], model, "{source}");
+    assert_eq!((h.services.config.current(), stored()), before, "{source}");
+}
+
+#[tokio::test]
+async fn a_subscription_removes_only_a_route_its_enabled_accounts_can_bring_back() {
+    const MODEL: &str = "claude-new-9";
+    let claude = "subscription/claude_code";
+    let route = |h: &Harness| {
+        let cfg = h.services.config.current();
+        h.services.pool.resolve_route(&cfg, MODEL).unwrap().route
+    };
+
+    // The account that lists it is off; another of the provider is on, so
+    // discovery would still route it.
+    let h = harness().await;
+    discover(&h, SUB, "cc-1", &[MODEL]);
+    let discovered = route(&h);
+    let edit = |cc_1_on: bool| {
+        let (h, discovered) = (&h, discovered.clone());
+        let edit = move |c: &mut pill_router_core::RouterConfig| {
+            c.accounts[0].enabled = cc_1_on;
+            if c.account("cc-2").is_none() {
+                let mut other = c.accounts[0].clone();
+                other.id = "cc-2".into();
+                other.enabled = true;
+                c.accounts.push(other);
+                c.models.push(discovered);
+            }
+            Ok(())
+        };
+        h.services.config.update(edit).unwrap();
+    };
+    edit(true);
+    let (_, states) = list(&h, claude).await;
+    assert_eq!(states, [(MODEL.to_string(), "added".to_string())]);
+    edit(false);
+    assert!(list(&h, claude).await.1.is_empty());
+    refuses_to_remove(&h, claude, MODEL).await;
+
+    // Claude Code owns the name by its built-in pattern alone; Antigravity
+    // lists it.
+    let h = harness().await;
+    let antigravity = "subscription/antigravity";
+    discover(&h, SUB, "ag-1", &[MODEL]);
+    let both = route(&h);
+    assert_eq!(both.tiers.len(), 2);
+    h.services
+        .config
+        .update(|c| {
+            c.models.push(both.clone());
+            Ok(())
+        })
+        .unwrap();
+    refuses_to_remove(&h, claude, MODEL).await;
+    // The one that lists it takes it off and brings it back.
+    let (_, states) = list(&h, antigravity).await;
+    assert_eq!(states, [(MODEL.to_string(), "added".to_string())]);
+    for verb in ["remove", "add"] {
+        let r = act(&h, antigravity, verb, json!({"model": MODEL})).await;
+        assert_eq!(r.status, StatusCode::OK, "{verb}: {}", r.text);
+    }
+    assert!(h.services.config.current().route(MODEL).is_none());
+    assert_eq!(route(&h), both);
+}
+
+#[tokio::test]
+async fn an_api_route_another_route_has_as_an_alias_is_not_removed() {
+    let (h, _) = with_api().await;
+    let tier = json!({"target": {"kind": "api_provider_pool", "providers": ["or"]}});
+    let mut named = tier.clone();
+    named["name"] = json!("first-pick");
+    for tier in [&tier, &named] {
+        put_route(&h, "house-1", json!({"tiers": [tier]})).await;
+        put_route(&h, "other", json!({"tiers": [tier]})).await;
+        let (body, _) = list(&h, "api_provider/or").await;
+        assert_eq!(entry(&body, "house-1")["state"], "added", "{tier}");
+        // `other` would serve the name once its own route was gone.
+        let aliased = json!({"tiers": [tier], "aliases": ["house-1"]});
+        put_route(&h, "other", aliased).await;
+        refuses_to_remove(&h, "api_provider/or", "house-1").await;
+        assert_eq!(asked_upstream(&h, "house-1").await, "house-1", "{tier}");
+    }
 }
 
 #[tokio::test]

@@ -5,9 +5,12 @@
 
 use chrono::{DateTime, Utc};
 use serde::Serialize;
-use std::collections::HashMap;
+use std::cell::LazyCell;
+use std::collections::{BTreeMap, HashMap};
 
-use crate::catalog::{DiscoveredSourceKind, ModelCatalog, ResolvedRoute, RouteSource};
+use crate::catalog::{
+    DiscoveredEntry, DiscoveredSourceKind, ModelCatalog, ResolvedRoute, RouteSource,
+};
 use crate::config::{ApiProviderConfig, RouterConfig};
 use crate::provider::SubscriptionProvider;
 use crate::routing::{ModelRoute, RouteTier, RoutingStrategy, TierTarget};
@@ -34,6 +37,26 @@ impl ModelSource {
             Self::ApiProvider(id) => id,
             Self::Subscription(p) => p.as_str(),
         }
+    }
+
+    /// What the source listed when it was last asked for discovery, by id,
+    /// and when that was seen: a subscription's is what its enabled accounts
+    /// list. A subscription adds back only a model on it.
+    pub fn listed(
+        &self,
+        catalog: &ModelCatalog,
+        cfg: &RouterConfig,
+        now: DateTime<Utc>,
+    ) -> BTreeMap<String, (DiscoveredEntry, DateTime<Utc>)> {
+        catalog.listed_by(cfg, now, |kind, id| {
+            kind == self.kind()
+                && match self {
+                    Self::ApiProvider(p) => p == id,
+                    Self::Subscription(p) => cfg
+                        .account(id)
+                        .is_some_and(|a| a.enabled && a.provider == *p),
+                }
+        })
     }
 
     /// Whether `t` draws on this source.
@@ -164,6 +187,7 @@ impl SourceStates {
                 names.entry(a.clone()).or_insert(i);
             }
         }
+        let listed = LazyCell::new(|| source.listed(catalog, cfg, now));
         let mut plain = Vec::with_capacity(routes.len());
         let mut mapped = HashMap::new();
         for (i, r) in routes.iter().enumerate() {
@@ -174,12 +198,18 @@ impl SourceStates {
                 .filter(|u| *u != r.route.model);
             plain.push(match &r.source {
                 RouteSource::Explicit => match &source {
-                    ModelSource::ApiProvider(_) => api.is_some_and(|p| is_plain(&r.route, p)),
-                    // No more than discovery gives once it is gone.
+                    // Once it is gone, no other route has the name.
+                    ModelSource::ApiProvider(_) => {
+                        api.is_some_and(|p| is_plain(&r.route, p))
+                            && !cfg.another_routes_alias(&r.route.model)
+                    }
+                    // No more than discovery gives once it is gone, and an
+                    // add from here brings back.
                     ModelSource::Subscription(_) => {
                         here && catalog
                             .discovered_under(cfg, &r.route.model, now)
                             .is_some_and(|d| same_but_tier_names(&r.route, &d.route))
+                            && listed.contains_key(&r.route.model)
                     }
                 },
                 // A mapping is an edit by hand, to be kept.
@@ -190,6 +220,7 @@ impl SourceStates {
                 mapped.entry(u.to_string()).or_insert(i);
             }
         }
+        drop(listed);
         Self {
             source,
             routes,
@@ -287,8 +318,17 @@ mod tests {
             target = { kind = "api_provider_pool", providers = ["or"] }
             [[models]]
             model = "aliased"
-            aliases = ["short"]
+            aliases = ["short", "shadowed", "shadowed-named"]
             [[models.tiers]]
+            target = { kind = "api_provider_pool", providers = ["or"] }
+            [[models]]
+            model = "shadowed"
+            [[models.tiers]]
+            target = { kind = "api_provider_pool", providers = ["or"] }
+            [[models]]
+            model = "shadowed-named"
+            [[models.tiers]]
+            name = "mine"
             target = { kind = "api_provider_pool", providers = ["or"] }
             [[models]]
             model = "two-tiers"
@@ -373,6 +413,9 @@ mod tests {
                 ("org/stale", Available, None),
                 ("aliased", Elsewhere, Some("aliased")),
                 ("short", Elsewhere, Some("aliased")),
+                // Plain, but `aliased` would take the name after a remove.
+                ("shadowed", Elsewhere, Some("shadowed")),
+                ("shadowed-named", Elsewhere, Some("shadowed-named")),
                 ("two-tiers", Elsewhere, Some("two-tiers")),
                 // A tier's name says nothing of where it goes.
                 ("named-tier", Added, Some("named-tier")),
@@ -577,10 +620,56 @@ mod tests {
     }
 
     #[test]
+    fn an_explicit_subscription_route_no_enabled_account_lists_is_elsewhere() {
+        use SourceState::{Added, Elsewhere};
+        use SubscriptionProvider::Codex;
+        let cat = catalog(&[(DiscoveredSourceKind::Subscription, "cx-1", "gpt-9")]);
+        let mut c = cfg();
+        c.accounts.push(crate::config::AccountConfig {
+            id: "cx-2".into(),
+            ..c.accounts[0].clone()
+        });
+        c.models.push(as_discovered());
+        assert_eq!(sub_state(&cat, &c, Codex, "gpt-9"), Added);
+        // Discovery still routes it, by the other account.
+        c.accounts[0].enabled = false;
+        let under = cat.discovered_under(&c, "gpt-9", t0()).unwrap();
+        assert!(same_but_tier_names(&under.route, &as_discovered()));
+        assert_eq!(sub_state(&cat, &c, Codex, "gpt-9"), Elsewhere);
+        // A discovered route's state does not ask who lists it.
+        c.models.pop();
+        assert_eq!(sub_state(&cat, &c, Codex, "gpt-9"), Added);
+    }
+
+    #[test]
+    fn an_explicit_route_with_discoverys_two_tiers_is_added_where_it_is_listed() {
+        use DiscoveredSourceKind::Subscription;
+        use SourceState::{Added, Elsewhere};
+        use SubscriptionProvider::{ClaudeCode, Codex, Muse};
+        // Claude Code owns the name, whether or not it lists it.
+        let codex = (Subscription, "cx-1", "claude-9");
+        let claude = (Subscription, "cc-1", "claude-9");
+        for (rows, by_claude) in [(vec![codex], Elsewhere), (vec![codex, claude], Added)] {
+            let cat = catalog(&rows);
+            let mut c = cfg();
+            let both = cat.resolve(&c, "claude-9", t0()).unwrap().route;
+            assert_eq!(both.tiers.len(), 2);
+            c.models.push(both);
+            let state = |p| sub_state(&cat, &c, p, "claude-9");
+            assert_eq!(state(Codex), Added, "{rows:?}");
+            assert_eq!(state(ClaudeCode), by_claude, "{rows:?}");
+            assert_eq!(state(Muse), Elsewhere, "{rows:?}");
+        }
+    }
+
+    #[test]
     fn an_explicit_route_with_one_of_discoverys_two_tiers_is_elsewhere() {
         use SubscriptionProvider::{ClaudeCode, Codex};
-        // Codex lists it, and Claude Code owns the name: a tier each.
-        let cat = catalog(&[(DiscoveredSourceKind::Subscription, "cx-1", "claude-9")]);
+        // Both list it: a tier each.
+        let cat = catalog(&[
+            (DiscoveredSourceKind::Subscription, "cx-1", "claude-9"),
+            (DiscoveredSourceKind::Subscription, "cc-1", "claude-9"),
+        ]);
         let mut c = cfg();
         let both = cat.resolve(&c, "claude-9", t0()).unwrap().route;
         assert_eq!(both.tiers.len(), 2);

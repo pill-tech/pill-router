@@ -1478,6 +1478,14 @@ impl RouterConfig {
         })
     }
 
+    /// Whether a route of another name has `model` as an alias, and so would
+    /// serve it if the route named `model` were gone.
+    pub fn another_routes_alias(&self, model: &str) -> bool {
+        self.models
+            .iter()
+            .any(|m| m.model != model && m.aliases.iter().any(|a| a == model))
+    }
+
     /// The `harness_model` of the first subscription tier of `model`'s route
     /// that serves `account` (explicit routes only; see
     /// [`crate::routing::ModelPoolRouter::harness_model_for`]).

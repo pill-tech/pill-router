@@ -3330,6 +3330,113 @@ async fn rebind_of_a_wildcard_session_fails_once_its_route_stops_resolving() {
     }
 }
 
+/// Take the explicit route of `model` away as a remove does: the route goes,
+/// and the name is remembered as removed.
+fn remove_model(c: &mut RouterConfig, model: &str) {
+    c.models.retain(|m| m.model != model);
+    c.catalog.removed_models.insert(model.into());
+}
+
+/// How many sessions the mock harnesses of `a1` and `a2` were asked for.
+fn harness_sessions(e: &Env) -> usize {
+    let opened = |a: &str| {
+        let home = e.home(SubscriptionProvider::ClaudeCode, a);
+        std::fs::read_to_string(home.join("mock-methods.log"))
+            .unwrap_or_default()
+            .matches("session/new")
+            .count()
+    };
+    opened("a1") + opened("a2")
+}
+
+#[tokio::test]
+async fn rebind_of_an_explicit_session_fails_once_its_model_is_removed() {
+    const MODEL: &str = "claude-opus-5-5";
+    for removed in [true, false] {
+        let e = env("strict_priority");
+        let mut c = Client::new(e.router.clone());
+        let (sid, _) = c.new_session().await;
+        assert_eq!(e.router.sessions()[0].model, MODEL);
+        c.prompt(&sid, "hi").await.unwrap();
+        c.drain();
+        e.config
+            .update(|c| {
+                if removed {
+                    remove_model(c, MODEL);
+                } else {
+                    // Gone for another reason: nothing serves it either.
+                    c.models.clear();
+                    c.catalog.enabled = false;
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert!(
+            e.pool.resolve_route(&e.config.current(), MODEL).is_none(),
+            "removed: {removed}"
+        );
+        // The harness dies between turns: the next turn must rebind.
+        let account = e.router.sessions()[0].account_id.clone().unwrap();
+        e.harness.stop(&account).await;
+        assert_eq!(harness_sessions(&e), 1);
+        let r = c.prompt(&sid, "again").await;
+        let texts = chunk_texts(&c.drain()).join(" ");
+        if removed {
+            let err = r.unwrap_err();
+            assert_eq!(err.code, codes::NO_CAPACITY, "{err:?}");
+            let want = format!("unknown model `{MODEL}`");
+            assert!(err.message.contains(&want), "{}", err.message);
+            assert!(!texts.contains("echo:"), "{texts}");
+            // Refused before any harness was asked.
+            assert_eq!(harness_sessions(&e), 1);
+        } else {
+            // An explicit route may leave the model to the harness.
+            r.unwrap();
+            assert!(texts.contains("again"), "{texts}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_explicit_model_removed_while_its_session_waits_for_a_slot_is_never_run() {
+    const MODEL: &str = "claude-opus-5-5";
+    let mut cfg = base_config("strict_priority");
+    cfg.accounts[1].enabled = false;
+    cfg.acp.max_concurrent_sessions_per_account = 1;
+    let e = env_with(cfg);
+    let mut holder = Client::new(e.router.clone());
+    let (_held, _) = holder.new_session().await;
+    assert_eq!(e.router.sessions_in_use("a1"), 1);
+    assert_eq!(harness_sessions(&e), 1);
+
+    // Its route resolved when the bind began; then it waits for the slot.
+    let mut waiter = Client::new(e.router.clone());
+    let waiting = tokio::spawn(async move {
+        waiter
+            .call("session/new", json!({"cwd": "/tmp", "mcpServers": []}))
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!waiting.is_finished());
+    e.config
+        .update(|c| {
+            remove_model(c, MODEL);
+            c.acp.max_concurrent_sessions_per_account = 2;
+            Ok(())
+        })
+        .unwrap();
+    let err = tokio::time::timeout(Duration::from_secs(20), waiting)
+        .await
+        .expect("the wait ends")
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(err.code, codes::NO_CAPACITY, "{err:?}");
+    let want = format!("unknown model `{MODEL}`");
+    assert!(err.message.contains(&want), "{}", err.message);
+    // Refused by the check after the harness opened its session.
+    assert_eq!(harness_sessions(&e), 2);
+}
+
 #[tokio::test]
 async fn wildcard_name_every_harness_rejects_is_negative_cached_without_account_locks() {
     let mut cfg = common::base_config("strict_priority");

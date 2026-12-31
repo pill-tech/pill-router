@@ -229,23 +229,13 @@ impl ControlPlane {
         SourceStates::new(self.router.catalog(), cfg, source.clone(), now)
     }
 
-    /// What `source` listed when it was last asked for discovery, by id.
+    /// [`ModelSource::listed`] now.
     fn discovered_by(
         &self,
         cfg: &RouterConfig,
         source: &ModelSource,
     ) -> BTreeMap<String, (DiscoveredEntry, chrono::DateTime<chrono::Utc>)> {
-        self.router
-            .catalog()
-            .listed_by(cfg, self.router.now(), |kind, id| {
-                kind == source.kind()
-                    && match source {
-                        ModelSource::ApiProvider(p) => p == id,
-                        ModelSource::Subscription(p) => cfg
-                            .account(id)
-                            .is_some_and(|a| a.enabled && a.provider == *p),
-                    }
-            })
+        source.listed(self.router.catalog(), cfg, self.router.now())
     }
 
     /// `GET /api/model-sources/{kind}/{id}/models`: the source's models,

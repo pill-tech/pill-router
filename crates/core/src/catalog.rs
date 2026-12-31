@@ -1032,8 +1032,7 @@ impl ModelCatalog {
         model: &str,
         now: DateTime<Utc>,
     ) -> Option<ResolvedRoute> {
-        let aliased = |m: &ModelRoute| m.model != model && m.aliases.iter().any(|a| a == model);
-        if cfg.models.iter().any(aliased) {
+        if cfg.another_routes_alias(model) {
             return None;
         }
         let g = self.discovered.read();
