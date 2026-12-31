@@ -69,6 +69,12 @@ pub struct GrantBroker {
 pub struct ModelCapabilities {
     pub id: String,
     pub aliases: Vec<String>,
+    /// The route's readable name (omitted when it sets none).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    /// The route's context window in tokens (omitted when it sets none).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
     pub image_generation: bool,
     pub available: bool,
     /// The route's pool is dry: nothing serves it now, and the first target
@@ -947,6 +953,8 @@ pub fn capabilities(state: &ProxyState, caller: Option<&CallerIdentity>) -> Capa
         models.push(ModelCapabilities {
             id,
             aliases,
+            display_name: m.display_name.clone(),
+            context_window: m.context_window,
             image_generation: m.image_generation,
             available: report.ok && !(sub_refused && report.has_subscription_tier()),
             dry: dry_until.is_some(),

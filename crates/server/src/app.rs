@@ -526,6 +526,7 @@ pub fn bootstrap_with(
         signin: signin.clone(),
         poller: poller.clone(),
         catalog_sync: catalog_sync.clone(),
+        model_directory: pill_router_acp::ModelDirectory::new(http.clone(), clock.clone()),
         harness: harness.clone(),
         data_dir,
         calibration: calibration.clone(),

@@ -19,10 +19,11 @@ use pill_router_core::events::{
 use pill_router_core::grants::ConsumeMode;
 use pill_router_core::harness_offer::{UnlistedHarnessModel, unlisted_harness_models};
 use pill_router_core::routing::{
-    LockKind, ModelRoute, RouteTier, RoutingPriority, account_key, account_model_key, api_model_key,
+    LockKind, ModelRoute, RouteTier, RoutingPriority, TierTarget, account_key, account_model_key,
+    api_model_key,
 };
 use pill_router_core::usage::{ERROR_ROLLUP_MAX_HOURS, UsageTotals};
-use pill_router_core::{ApiDialect, CoreError, SecretString, SubscriptionProvider};
+use pill_router_core::{ApiDialect, CoreError, Modality, SecretString, SubscriptionProvider};
 use pill_router_proxy::pool::is_not_public;
 
 use super::{ControlError, ControlPlane, arg, opt_arg};
@@ -46,6 +47,17 @@ where
     D: Deserializer<'de>,
 {
     Option::<T>::deserialize(d).map(Some)
+}
+
+/// An update argument: absent `None` (keep), `null` `Some(None)` (clear).
+fn nullable_arg<T: serde::de::DeserializeOwned>(
+    args: &Value,
+    name: &str,
+) -> Result<Option<Option<T>>, ControlError> {
+    match args.get(name) {
+        None => Ok(None),
+        Some(_) => opt_arg(args, name).map(Some),
+    }
 }
 
 /// Longest account label accepted, in characters.
@@ -595,6 +607,26 @@ impl ControlPlane {
                 "source": r.source.label(),
                 "health": health,
             });
+            // Each source once, in tier order.
+            let (mut apis, mut subscriptions) = (Vec::new(), Vec::new());
+            for t in &m.tiers {
+                match &t.target {
+                    TierTarget::ApiProviderPool { providers } => {
+                        for p in providers {
+                            if !apis.contains(p) {
+                                apis.push(p.clone());
+                            }
+                        }
+                    }
+                    TierTarget::SubscriptionPool { provider, .. } => {
+                        if !subscriptions.contains(provider) {
+                            subscriptions.push(*provider);
+                        }
+                    }
+                }
+            }
+            v["api_providers"] = json!(apis);
+            v["subscriptions"] = json!(subscriptions);
             if let RouteSource::Discovered {
                 source_kind,
                 sources,
@@ -667,7 +699,8 @@ impl ControlPlane {
                 pill_router_acp::PreviewError::UnknownProvider(_) => {
                     ControlError::NotFound(format!("api provider `{id}`"))
                 }
-                pill_router_acp::PreviewError::Upstream(m) => {
+                pill_router_acp::PreviewError::NoList(m)
+                | pill_router_acp::PreviewError::Upstream(m) => {
                     ControlError::Upstream(format!("could not list the models of `{id}`: {m}"))
                 }
             })?;
@@ -727,6 +760,12 @@ impl ControlPlane {
             Some(Value::Null) => Some(None),
             Some(_) => Some(opt_arg(&args, "default_speed")?),
         };
+        // What the model is and takes, the same way.
+        let display_name: Option<Option<String>> = nullable_arg(&args, "display_name")?
+            .map(|n: Option<String>| n.map(|n| n.trim().to_string()));
+        let context_window: Option<Option<u64>> = nullable_arg(&args, "context_window")?;
+        let input_modalities: Option<Option<Vec<Modality>>> =
+            nullable_arg(&args, "input_modalities")?;
         // Per API provider, the upstream model this route's name maps to
         // (`model_aliases[model]`), set in the same write as the route.
         // Left out: every provider keeps its aliases. `null`, blank or the
@@ -800,11 +839,17 @@ impl ControlPlane {
                     }
                 }),
             };
-            // Not edited here: kept from the route being replaced.
-            let input_modalities = existing.and_then(|m| m.input_modalities.clone());
+            let display_name =
+                display_name.unwrap_or_else(|| existing.and_then(|m| m.display_name.clone()));
+            let context_window =
+                context_window.unwrap_or_else(|| existing.and_then(|m| m.context_window));
+            let input_modalities = input_modalities
+                .unwrap_or_else(|| existing.and_then(|m| m.input_modalities.clone()));
             let route = ModelRoute {
                 model: model.clone(),
                 aliases,
+                display_name,
+                context_window,
                 image_generation,
                 efforts,
                 default_effort,
@@ -813,6 +858,8 @@ impl ControlPlane {
                 input_modalities,
                 tiers,
             };
+            // An explicit route brings a removed name back.
+            c.catalog.removed_models.remove(&route.model);
             match c.models.iter_mut().find(|m| m.model == route.model) {
                 Some(m) => *m = route,
                 None => c.models.push(route),
@@ -1097,6 +1144,25 @@ impl ControlPlane {
         }
         // Its address, headers or keys may have changed: list it afresh.
         self.catalog_sync.invalidate_api_preview(&id);
+        self.provider_view(p)
+    }
+
+    /// `POST /api/providers/{id}/discovery`: switch one API's automatic
+    /// model discovery (`enabled`). Its include and exclude lists, its list
+    /// path and everything else stay.
+    pub async fn api_provider_discovery_set(&self, args: Value) -> Result<Value, ControlError> {
+        let id: String = arg(&args, "id")?;
+        validate_resource_id("api provider", &id)?;
+        let enabled: bool = arg(&args, "enabled")?;
+        let next = self.config.update(|c| {
+            let p = c.api_providers.iter_mut().find(|p| p.id == id);
+            let p = p.ok_or_else(|| CoreError::NotFound(format!("api provider `{id}`")))?;
+            p.discovery.enabled = enabled;
+            Ok(())
+        })?;
+        let p = next
+            .api_provider(&id)
+            .ok_or_else(|| ControlError::NotFound(format!("api provider `{id}`")))?;
         self.provider_view(p)
     }
 

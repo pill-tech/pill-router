@@ -220,6 +220,9 @@ pub struct ProviderModelsPreview {
     /// The list held more than [`PREVIEW_MAX_MODELS`] models.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub truncated: bool,
+    /// How many models the list held before the cap.
+    #[serde(skip)]
+    pub total: usize,
 }
 
 /// A model list preview that could not be made (no secrets in the words).
@@ -227,6 +230,9 @@ pub struct ProviderModelsPreview {
 pub enum PreviewError {
     #[error("unknown api provider `{0}`")]
     UnknownProvider(String),
+    /// The provider has no model list (a 404 or 405 on the list path).
+    #[error("{0}")]
+    NoList(String),
     #[error("{0}")]
     Upstream(String),
 }
@@ -259,8 +265,9 @@ fn preview_fingerprint(p: &ApiProviderConfig) -> String {
     )
 }
 
-/// Trimmed, non-empty ids, each once (first wins), sorted by id.
-fn preview_models(listed: Vec<DiscoveredEntry>) -> (Vec<PreviewModel>, bool) {
+/// Trimmed, non-empty ids, each once (first wins), sorted by id and capped,
+/// and how many there were before the cap.
+fn preview_models(listed: Vec<DiscoveredEntry>) -> (Vec<PreviewModel>, usize) {
     let mut by_id: std::collections::BTreeMap<String, PreviewModel> =
         std::collections::BTreeMap::new();
     for e in listed {
@@ -282,10 +289,10 @@ fn preview_models(listed: Vec<DiscoveredEntry>) -> (Vec<PreviewModel>, bool) {
             },
         );
     }
-    let truncated = by_id.len() > PREVIEW_MAX_MODELS;
+    let total = by_id.len();
     (
         by_id.into_values().take(PREVIEW_MAX_MODELS).collect(),
-        truncated,
+        total,
     )
 }
 
@@ -794,7 +801,7 @@ impl CatalogSync {
     async fn list(&self, cfg: &RouterConfig, src: &Source) -> Result<Vec<DiscoveredEntry>, String> {
         match src {
             Source::Account(a) => self.list_account(cfg, a).await,
-            Source::Api(p) => self.list_api(p).await,
+            Source::Api(p) => self.list_api(p).await.map_err(FetchError::into_message),
         }
     }
 
@@ -908,19 +915,19 @@ impl CatalogSync {
     /// completions use ([`api_auth_headers`]): dialect auth from the first
     /// stored key when there is one (a provider may authenticate with a
     /// custom header instead), custom headers replacing same-named ones.
-    async fn list_api(&self, p: &ApiProviderConfig) -> Result<Vec<DiscoveredEntry>, String> {
-        let target = discovery_url(p)?;
+    async fn list_api(&self, p: &ApiProviderConfig) -> Result<Vec<DiscoveredEntry>, FetchError> {
+        let target = discovery_url(p).map_err(FetchError::Other)?;
         // Refused here, before the key is read, when it can be.
         let mut rb = self
             .http
             .get(p.destination(), target)
-            .map_err(|why| why.to_string())?;
+            .map_err(FetchError::other)?;
         // `target` passed the host lock in `discovery_url`; only now is a
         // key read.
         let keys = self
             .db
             .api_provider_key_secrets(&self.vault, &p.id)
-            .map_err(|_| "could not read the provider key".to_string())?;
+            .map_err(|_| FetchError::Other("could not read the provider key".to_string()))?;
         let key = keys.first().map(|(_, k)| k.expose());
         for (k, v) in api_auth_headers(p, key, None) {
             rb = rb.header(k, v);
@@ -928,7 +935,7 @@ impl CatalogSync {
         if p.dialect == ApiDialect::GeminiNative {
             rb = rb.query(&[("pageSize", "1000")]);
         }
-        let v = send_json(rb).await.map_err(FetchError::into_message)?;
+        let v = send_json(rb).await?;
         Ok(match p.dialect {
             ApiDialect::OpenaiChat | ApiDialect::OpenaiResponses => parse_openai_models(&v),
             ApiDialect::AnthropicMessages => parse_anthropic_models(&v),
@@ -968,19 +975,29 @@ impl CatalogSync {
         let timeout = *self.source_timeout.lock();
         let listed = match tokio::time::timeout(timeout, self.list_api(p)).await {
             Ok(r) => r,
-            Err(_) => Err(format!("timed out after {}s", timeout.as_secs())),
+            Err(_) => Err(FetchError::Other(format!(
+                "timed out after {}s",
+                timeout.as_secs()
+            ))),
         }
-        .map_err(|message| {
+        .map_err(|e| {
+            let no_list = matches!(e, FetchError::NoList(_));
+            let message = e.into_message();
             tracing::info!(provider = %p.id, error = %message, "model list preview failed");
-            PreviewError::Upstream(message)
+            if no_list {
+                PreviewError::NoList(message)
+            } else {
+                PreviewError::Upstream(message)
+            }
         })?;
-        let (models, truncated) = preview_models(listed);
+        let (models, total) = preview_models(listed);
         let preview = ProviderModelsPreview {
             provider_id: p.id.clone(),
-            models,
             cached: false,
             fetched_at: now,
-            truncated,
+            truncated: total > models.len(),
+            models,
+            total,
         };
         let mut cache = self.preview_cache.lock();
         if cache.generation == generation {
@@ -1003,6 +1020,20 @@ impl CatalogSync {
             );
         }
         Ok(preview)
+    }
+
+    /// `model` as `provider_id`'s last list preview had it, however old,
+    /// without asking the provider. `None` when no list is held.
+    pub fn held_api_model(&self, provider_id: &str, model: &str) -> Option<Option<PreviewModel>> {
+        let cfg = self.config.current();
+        let p = cfg.api_provider(provider_id)?;
+        let cache = self.preview_cache.lock();
+        let e = cache.entries.get(&p.id)?;
+        (e.fingerprint == preview_fingerprint(p)).then(|| {
+            let models = &e.preview.models;
+            let at = models.binary_search_by(|m| m.id.as_str().cmp(model)).ok();
+            at.map(|i| models[i].clone())
+        })
     }
 
     /// Forget the model list preview of `provider_id` (after it was edited
@@ -1099,6 +1130,8 @@ fn record_outcome(
 
 enum FetchError {
     Unauthorized,
+    /// The status of an endpoint that is not there (404 or 405).
+    NoList(u16),
     Other(String),
 }
 
@@ -1110,6 +1143,7 @@ impl FetchError {
     fn into_message(self) -> String {
         match self {
             FetchError::Unauthorized => "credential was rejected".to_string(),
+            FetchError::NoList(status) => format!("upstream returned HTTP {status}"),
             FetchError::Other(m) => m,
         }
     }
@@ -1125,6 +1159,9 @@ async fn send_json(rb: reqwest::RequestBuilder) -> Result<Value, FetchError> {
     let status = resp.status();
     if matches!(status.as_u16(), 401 | 403) {
         return Err(FetchError::Unauthorized);
+    }
+    if matches!(status.as_u16(), 404 | 405) {
+        return Err(FetchError::NoList(status.as_u16()));
     }
     if !status.is_success() {
         return Err(FetchError::Other(format!(
@@ -2144,15 +2181,15 @@ mod tests {
                 .map(|i| entry(format!("m-{i:05}"), None, false, Vec::new(), None))
                 .collect()
         };
-        let (models, truncated) = preview_models(many(PREVIEW_MAX_MODELS));
+        let (models, total) = preview_models(many(PREVIEW_MAX_MODELS));
         assert_eq!(models.len(), PREVIEW_MAX_MODELS);
-        assert!(!truncated, "exactly the limit is not truncated");
+        assert_eq!(total, models.len(), "exactly the limit is not truncated");
 
         let mut listed = many(PREVIEW_MAX_MODELS + 1);
         listed.reverse();
-        let (models, truncated) = preview_models(listed);
+        let (models, total) = preview_models(listed);
         assert_eq!(models.len(), PREVIEW_MAX_MODELS);
-        assert!(truncated);
+        assert_eq!(total, PREVIEW_MAX_MODELS + 1);
         assert_eq!(models[0].id, "m-00000", "sorted before the cut");
         assert_eq!(
             models.last().unwrap().id,
@@ -2163,9 +2200,9 @@ mod tests {
         let mut padded = many(PREVIEW_MAX_MODELS);
         padded.extend(many(10));
         padded.push(entry("  ".into(), None, false, Vec::new(), None));
-        let (models, truncated) = preview_models(padded);
+        let (models, total) = preview_models(padded);
         assert_eq!(models.len(), PREVIEW_MAX_MODELS);
-        assert!(!truncated);
+        assert_eq!(total, PREVIEW_MAX_MODELS);
     }
 
     #[test]

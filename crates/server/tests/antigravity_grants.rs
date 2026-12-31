@@ -1142,6 +1142,8 @@ async fn image_only_keys_get_no_grant() {
             c.models.push(ModelRoute {
                 model: IMAGE_MODEL.into(),
                 aliases: vec![],
+                display_name: None,
+                context_window: None,
                 image_generation: true,
                 efforts: Vec::new(),
                 default_effort: None,

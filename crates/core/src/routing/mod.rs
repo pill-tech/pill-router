@@ -111,6 +111,14 @@ pub struct ModelRoute {
     pub model: String,
     #[serde(default)]
     pub aliases: Vec<String>,
+    /// A readable name for people (1-128 characters, trimmed, no control
+    /// characters), reported by `/v1/capabilities`. Never used to route.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    /// The context window in tokens (1 to 100,000,000), reported by
+    /// `/v1/capabilities`. The router never enforces it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
     /// The model produces images (served by `/v1/images/generations`).
     #[serde(default)]
     pub image_generation: bool,

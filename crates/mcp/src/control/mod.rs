@@ -6,6 +6,7 @@ mod dashboard;
 mod error;
 mod estimates;
 mod events;
+mod model_sources;
 mod plan_cache;
 mod planning;
 
@@ -49,6 +50,8 @@ pub struct ControlPlane {
     pub poller: Arc<PollerLoop>,
     /// Live model discovery (`models_catalog_refresh`, catalog status).
     pub catalog_sync: Arc<CatalogSync>,
+    /// The models.dev directory, fetched only when a lookup asks for it.
+    pub model_directory: pill_router_acp::ModelDirectory,
     pub harness: Arc<HarnessManager>,
     pub data_dir: PathBuf,
     /// Calibration state shared with the auto-consume scheduler, so
