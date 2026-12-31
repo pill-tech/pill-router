@@ -33,7 +33,7 @@ export function useSourceModels(source: Source | null) {
   const kept = useRef(new Map<string, Map<string, SourceModel>>())
   const withKept = (from: string, models: readonly SourceModel[]) => {
     const held = new Set(models.map((m) => m.id))
-    return [...models, ...[...(kept.current.get(from)?.values() ?? [])].filter((m) => !held.has(m.id))].sort(byId)
+    return [...models, ...[...(kept.current.get(from)?.values() ?? [])].flatMap((m) => (held.has(m.id) ? [] : [{ ...m, listed: false }]))].sort(byId)
   }
 
   /** Reads the list. What went wrong is in `problem` and `list`; it is returned only when this read was cut off before it could show it. */

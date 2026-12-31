@@ -465,6 +465,26 @@ describe("each row", () => {
     expect(rowNames(next.dlg)).toEqual(["org/a", "org/z"])
   })
 
+  test("a removed model its API stops listing keeps its row too, as not listed; one it still lists is as the list says", async () => {
+    let reads = 0
+    const { dlg, user } = await openWith({
+      [LIST]: () => listOf(reads++ === 0 ? [m("org/a", { state: "added", route: "org/a" }), m("org/b", { state: "added", route: "org/b" })] : [m("org/b", { state: "elsewhere", route: "nick" })]),
+      // Neither had details to give back.
+      [REMOVE]: (c: Call) => ({ model: m((c.body as { model: string }).model) }),
+    })
+    await grid(dlg)
+    for (const id of ["org/a", "org/b"]) {
+      await user.click(btn(dlg, `Remove ${id}`))
+      await waitFor(() => expect(btn(dlg, `Add ${id}`)).not.toHaveAttribute("aria-busy"))
+    }
+    expect(dlg.querySelector(".am-meta")).toBeNull()
+    await user.click(btn(dlg, "Refresh models"))
+    expect(await within(dlg).findByRole("button", { name: "Edit route nick" })).toBeInTheDocument()
+    expect(rowNames(dlg)).toEqual(["org/a", "org/b"])
+    expect(btn(dlg, "Add org/a")).toBeInTheDocument()
+    expect([...dlg.querySelectorAll(".am-meta")].map((x) => x.textContent)).toEqual(["Not listed"])
+  })
+
   test("the same refusal twice is read out twice: the words go while it is asked again", async () => {
     const again = gate<unknown>()
     const no = conflict("no room")
