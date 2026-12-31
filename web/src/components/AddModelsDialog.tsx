@@ -261,6 +261,8 @@ function Body({
       else if (r.details) removed.current.set(slot, r.details)
       else removed.current.delete(slot)
       from.settle(at, r.model)
+      // By the name it had here. A subscription only takes back what it lists, and its list says that itself.
+      if (!adding && source.kind === "api_provider") from.keep(at, m.display_name && !r.model.display_name ? { ...r.model, display_name: m.display_name } : r.model)
       directory.settle(m.id, r.model)
       setSaid(`${modelName(m)} ${adding ? "added" : "removed"}`)
       touchPage()

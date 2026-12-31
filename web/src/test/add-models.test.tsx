@@ -412,6 +412,59 @@ describe("each row", () => {
     expect(sent(ADD)[1]!.body).toEqual({ model: "org/a" })
   })
 
+  test("a removed model its API doesn't list keeps its row and its details until the window closes", async () => {
+    const had: ModelDetails = { display_name: "Mine", context_window: 9000, image_generation: false }
+    const mine = m("org/mine", { display_name: "Mine", state: "added", route: "org/mine", listed: false })
+    let added = true
+    // As the router has it: a model that isn't listed is on the list only while it is routed.
+    const over = {
+      [LIST]: () => listOf([m("org/a"), ...(added ? [mine] : []), m("org/z")]),
+      "GET /api/model-sources/api_provider/two/models": listOf([m("org/b")]),
+      [REMOVE]: () => ((added = false), { model: m("org/mine", { listed: false }), details: had }),
+      [ADD]: () => ((added = true), { model: mine }),
+      "POST /api/providers/or/discovery": { ...OR.api, discovery: { enabled: true } },
+      "POST /api/models/refresh": { enabled: true, refreshed_sources: [], discovered_models: 0, pruned: 0, last_refresh_at: null, errors: [] },
+    }
+    const props = { sources: [OR, TWO], initial: OR.key }
+    const { dlg, user, view } = await openWith(over, props)
+    await grid(dlg)
+    const whole = ["org/a", "Mine", "org/z"]
+    const pickProvider = async (name: RegExp) => {
+      await user.click(btn(dlg, /^Provider/))
+      await user.click(within(await screen.findByRole("menu")).getByRole("menuitemradio", { name }))
+    }
+    await user.click(btn(dlg, "Remove Mine"))
+    await waitFor(() => expect(btn(dlg, "Add Mine")).not.toHaveAttribute("aria-busy"))
+
+    await user.click(btn(dlg, "Refresh models"))
+    await waitFor(() => expect(sent(LIST)).toHaveLength(2))
+    await waitFor(() => expect(when(dlg)).toBe("Listed just now"))
+    expect(rowNames(dlg)).toEqual(whole)
+
+    await user.click(within(dlg).getByRole("switch"))
+    await waitFor(() => expect(sent(LIST)).toHaveLength(3))
+    await waitFor(() => expect(when(dlg)).toBe("Listed just now"))
+    expect(rowNames(dlg)).toEqual(whole)
+
+    await pickProvider(/Second/)
+    await within(dlg).findByRole("button", { name: "Add org/b" })
+    expect(rowNames(dlg)).toEqual(["org/b"])
+    await pickProvider(/OpenRouter/)
+    await user.click(await within(dlg).findByRole("button", { name: "Add Mine" }))
+    await waitFor(() => expect(sent(ADD).map((c) => c.body)).toEqual([{ model: "org/mine", details: had }]))
+    await user.click(btn(dlg, "Refresh models"))
+    await waitFor(() => expect(sent(LIST)).toHaveLength(5))
+    await waitFor(() => expect(when(dlg)).toBe("Listed just now"))
+    expect(rowNames(dlg)).toEqual(whole)
+
+    await user.click(btn(dlg, "Remove Mine"))
+    await waitFor(() => expect(btn(dlg, "Add Mine")).not.toHaveAttribute("aria-busy"))
+    view.unmount()
+    const next = await openWith(over, props)
+    await grid(next.dlg)
+    expect(rowNames(next.dlg)).toEqual(["org/a", "org/z"])
+  })
+
   test("the same refusal twice is read out twice: the words go while it is asked again", async () => {
     const again = gate<unknown>()
     const no = conflict("no room")

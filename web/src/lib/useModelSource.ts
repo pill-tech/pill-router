@@ -29,6 +29,12 @@ export function useSourceModels(source: Source | null) {
   const running = useRef<AbortController | null>(null)
   // Answers that came in since the list was last asked for: that list may have been read before them.
   const since = useRef(new Map<string, SourceModel>())
+  // Removed in this window, by source and id. An API's list has no row for one it doesn't name, so it is put back here.
+  const kept = useRef(new Map<string, Map<string, SourceModel>>())
+  const withKept = (from: string, models: readonly SourceModel[]) => {
+    const held = new Set(models.map((m) => m.id))
+    return [...models, ...[...(kept.current.get(from)?.values() ?? [])].filter((m) => !held.has(m.id))].sort(byId)
+  }
 
   /** Reads the list. What went wrong is in `problem` and `list`; it is returned only when this read was cut off before it could show it. */
   const read = useCallback(async (how: "open" | "refresh" | "again"): Promise<string | null> => {
@@ -51,7 +57,7 @@ export function useSourceModels(source: Source | null) {
       const held = new Set(list.models.map((m) => m.id))
       const models = list.models.map((m) => newer.get(m.id) ?? m)
       for (const m of newer.values()) if (!held.has(m.id) && m.state === "added") models.push(m)
-      setLoad({ key: s.key, phase: "ready", list: { ...list, models: models.sort(byId) }, late: [], problem })
+      setLoad({ key: s.key, phase: "ready", list: { ...list, models: withKept(s.key, models) }, late: [], problem })
     } catch (e) {
       if (ctl.signal.aborted) return e instanceof ApiError && e.kind === "aborted" ? problem : listReason(errorMessage(e))
       if (e instanceof ApiError && (e.status === 404 || e.status === 405)) {
@@ -59,7 +65,7 @@ export function useSourceModels(source: Source | null) {
         return null
       }
       const failed = { status: "failed" as const, message: errorMessage(e) }
-      setLoad((l) => ({ ...l, phase: "ready", list: { ...(l.list ?? { cached: false, truncated: false, models: [] }), list: failed } }))
+      setLoad((l) => ({ ...l, phase: "ready", list: { ...(l.list ?? { cached: false, truncated: false, models: withKept(s.key, []) }), list: failed } }))
     }
     return null
   }, [])
@@ -74,6 +80,9 @@ export function useSourceModels(source: Source | null) {
    * keeps showing it: a search by that name would otherwise lose the row, and with it the way back.
    */
   const settle = useCallback((from: string, model: SourceModel) => {
+    const mine = kept.current.get(from)
+    if (model.state === "added") mine?.delete(model.id)
+    else if (mine?.has(model.id)) mine.set(model.id, model)
     if (current.current?.key !== from) return
     since.current.set(model.id, model)
     setLoad((l) => {
@@ -84,11 +93,17 @@ export function useSourceModels(source: Source | null) {
     })
   }, [])
 
+  /** Keeps a model just removed on the list until the window closes, so it can be added back. */
+  const keep = useCallback((from: string, model: SourceModel) => {
+    const mine = kept.current.get(from) ?? new Map<string, SourceModel>()
+    kept.current.set(from, mine.set(model.id, model))
+  }, [])
+
   const mergeLate = useCallback(() => {
     setLoad((l) => (l.late.length === 0 || !l.list ? l : { ...l, late: [], list: { ...l.list, models: [...l.list.models, ...l.late].sort(byId) } }))
   }, [])
 
-  return { ...(load.key === key ? load : start(key)), read, settle, mergeLate }
+  return { ...(load.key === key ? load : start(key)), read, settle, keep, mergeLate }
 }
 
 /** What models.dev knows is off, or nothing at all, when this router has no lookup. */
