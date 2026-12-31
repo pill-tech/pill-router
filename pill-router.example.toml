@@ -223,6 +223,11 @@ monthly_cap_usd = 100.0
 # only to providers that opt in, of the family that issued them. Set it only
 # on the provider whose keys made the uploads (default false).
 # file_ids = true
+# Changes to what this provider is sent, all off by default. For a Chat
+# provider (`openai_chat`) of a reasoning model that wants its earlier
+# reasoning back in a tool loop, such as DeepSeek or Kimi: a Responses client's
+# reasoning goes along as `reasoning_content`. A strict host refuses the field.
+# transforms = { send_reasoning_content = true }
 # Opt in to routing the models this provider lists (off by default).
 # [api_providers.discovery]
 # enabled = true

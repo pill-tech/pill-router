@@ -5,6 +5,7 @@ use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 
 use super::call_order::CallOrder;
+use super::muse::{self, MuseReply};
 use super::{
     Assembled, Decoder, OutPart, Writer, flatten_text, new_id, norm_stop, now_unix, refusal_text,
     thinking_effort, tool_choice_from_openai, tool_choice_to_openai,
@@ -148,8 +149,10 @@ pub fn parse_request(body: &Value) -> Result<CanonicalRequest, String> {
                     // The thinking text: each `summary` element's string
                     // `text`, then each `content` element's (such as a
                     // `reasoning_text`), in order, joined by "\n", empties
-                    // skipped. Words in any other shape mark the request
-                    // `wire_items` ([`super::MediaShape::wire_items`]).
+                    // skipped, and once when the two say the same (the
+                    // router's own shape for Muse Code). Words in any other
+                    // shape mark the request `wire_items`
+                    // ([`super::MediaShape::wire_items`]).
                     "reasoning" => {
                         let words = |key: &str| {
                             item.get(key)
@@ -157,12 +160,18 @@ pub fn parse_request(body: &Value) -> Result<CanonicalRequest, String> {
                                 .into_iter()
                                 .flatten()
                                 .filter_map(|x| x.get("text").and_then(Value::as_str))
+                                .filter(|t| !t.is_empty())
+                                .collect::<Vec<_>>()
+                                .join("\n")
                         };
-                        let text = words("summary")
-                            .chain(words("content"))
-                            .filter(|t| !t.is_empty())
-                            .collect::<Vec<_>>()
-                            .join("\n");
+                        let (summary, content) = (words("summary"), words("content"));
+                        let text = if summary.is_empty() || summary == content {
+                            content
+                        } else if content.is_empty() {
+                            summary
+                        } else {
+                            format!("{summary}\n{content}")
+                        };
                         push_part(
                             &mut item_out,
                             Role::Assistant,
@@ -343,28 +352,36 @@ pub fn parse_request(body: &Value) -> Result<CanonicalRequest, String> {
         }
         _ => {}
     }
-    let tools = obj
-        .get("tools")
-        .and_then(Value::as_array)
-        .map(|ts| {
-            ts.iter()
-                .filter(|t| t.get("type").and_then(Value::as_str) == Some("function"))
-                .filter_map(|t| {
-                    Some(CanonTool {
-                        name: t.get("name")?.as_str()?.to_string(),
-                        description: t
-                            .get("description")
-                            .and_then(Value::as_str)
-                            .map(str::to_string),
-                        input_schema: t
-                            .get("parameters")
-                            .cloned()
-                            .unwrap_or_else(|| json!({"type": "object"})),
-                    })
-                })
-                .collect()
+    let function = |t: &Value| {
+        if t.get("type").and_then(Value::as_str) != Some("function") {
+            return None;
+        }
+        Some(CanonTool {
+            name: t.get("name")?.as_str()?.to_string(),
+            description: t
+                .get("description")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            input_schema: t
+                .get("parameters")
+                .cloned()
+                .unwrap_or_else(|| json!({"type": "object"})),
         })
-        .unwrap_or_default();
+    };
+    // Muse Code's namespaces: each tool under the name its history has.
+    let is_muse = muse::is_muse_request(body);
+    let mut tools = Vec::new();
+    for t in super::arr(obj.get("tools")) {
+        match muse::function_namespace(t).filter(|_| is_muse) {
+            Some((namespace, inner)) => {
+                tools.extend(inner.iter().filter_map(function).map(|t| CanonTool {
+                    name: format!("{namespace}.{}", t.name),
+                    ..t
+                }))
+            }
+            None => tools.extend(function(t)),
+        }
+    }
     let extra: Map<String, Value> = obj
         .iter()
         .filter(|(k, _)| !KNOWN.contains(&k.as_str()))
@@ -1431,6 +1448,8 @@ pub struct ResponsesWriter {
     acc: Assembled,
     /// Forward `encrypted_content` only for OpenAI-produced reasoning.
     keep_signatures: bool,
+    /// The client is Muse Code.
+    muse: Option<MuseReply>,
     keepalive: super::Keepalive,
 }
 
@@ -1448,6 +1467,7 @@ impl ResponsesWriter {
             items: Vec::new(),
             acc: Assembled::default(),
             keep_signatures: true,
+            muse: None,
             keepalive: super::Keepalive::default(),
         }
     }
@@ -1464,6 +1484,12 @@ impl ResponsesWriter {
         let mut w = Self::new(model);
         w.keep_signatures = producer.compatible_with(&pill_router_core::ModelFamily::Openai);
         w
+    }
+
+    /// The same writer for a reply to Muse Code.
+    pub(super) fn for_muse(mut self, muse: MuseReply) -> Self {
+        self.muse = Some(muse);
+        self
     }
 
     fn ev(&mut self, ty: &str, mut data: Value) -> Bytes {
@@ -1498,7 +1524,10 @@ impl ResponsesWriter {
 
     /// Finish `item`: its `response.output_item.done`, and its place in the
     /// terminal `output`.
-    fn item_done(&mut self, item: Value, out: &mut Vec<Bytes>) {
+    fn item_done(&mut self, mut item: Value, out: &mut Vec<Bytes>) {
+        if let Some(muse) = &self.muse {
+            muse.finish_item(&mut item);
+        }
         out.push(self.ev(
             "response.output_item.done",
             json!({"output_index": self.output_index, "item": item}),
@@ -1703,6 +1732,10 @@ impl Writer for ResponsesWriter {
             StreamEvent::ToolCallStart { id, name } => {
                 self.ensure_started(&mut out);
                 self.close(&mut out);
+                let name = match &self.muse {
+                    Some(muse) => muse.tool_name(name).to_string(),
+                    None => name.clone(),
+                };
                 let item_id = new_id("fc");
                 let idx = self.output_index;
                 out.push(self.ev(
@@ -1712,7 +1745,7 @@ impl Writer for ResponsesWriter {
                 ));
                 self.open = Some((Open::Call, item_id));
                 self.open_text.clear();
-                self.open_call = Some((id.clone(), name.clone()));
+                self.open_call = Some((id.clone(), name));
             }
             StreamEvent::ToolCallDelta { arguments, .. } => {
                 if let Some((Open::Call, item_id)) = self.open.clone() {

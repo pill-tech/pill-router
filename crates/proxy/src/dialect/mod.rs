@@ -5,6 +5,7 @@ pub mod anthropic;
 mod call_order;
 pub mod gemini;
 pub mod media_wire;
+pub(crate) mod muse;
 pub mod openai_chat;
 pub mod openai_responses;
 
@@ -104,6 +105,22 @@ pub fn writer_for_producer(
     }
 }
 
+/// As [`writer_for_producer`], for a reply to Muse Code (a Responses client)
+/// when `muse`.
+pub(crate) fn writer_for_reply(
+    client: ApiDialect,
+    model: &str,
+    producer: pill_router_core::ModelFamily,
+    muse: Option<muse::MuseReply>,
+) -> Box<dyn Writer> {
+    match muse {
+        Some(muse) if client == ApiDialect::OpenaiResponses => Box::new(
+            openai_responses::ResponsesWriter::for_producer(model, producer).for_muse(muse),
+        ),
+        _ => writer_for_producer(client, model, producer),
+    }
+}
+
 /// Whether signatures produced by `producer` may be shown to a `client`-dialect client.
 pub fn client_keeps_signatures(
     client: ApiDialect,
@@ -159,6 +176,20 @@ pub fn build_request(
     req: &CanonicalRequest,
     upstream_model: &str,
 ) -> Result<Value, BuildError> {
+    build_request_with(upstream, req, upstream_model, false)
+}
+
+/// As [`build_request`]. With `send_reasoning`, a Responses client's earlier
+/// reasoning goes to a Chat provider as `reasoning_content`
+/// ([`pill_router_core::ParamTransforms::send_reasoning_content`]); no other
+/// client's and no other wire's body changes.
+pub(crate) fn build_request_with(
+    upstream: ApiDialect,
+    req: &CanonicalRequest,
+    upstream_model: &str,
+    send_reasoning: bool,
+) -> Result<Value, BuildError> {
+    let send_reasoning = send_reasoning && req.origin == Some(ApiDialect::OpenaiResponses);
     // A Responses stored prompt (`prompt`) or conversation state
     // (`previous_response_id`, `conversation`) has no form on any other
     // wire: the router never plans such a target
@@ -171,7 +202,7 @@ pub fn build_request(
     }
     let mut v = match upstream {
         ApiDialect::AnthropicMessages => anthropic::build_request(req, upstream_model)?,
-        ApiDialect::OpenaiChat => openai_chat::build_request(req, upstream_model)?,
+        ApiDialect::OpenaiChat => openai_chat::build_request(req, upstream_model, send_reasoning)?,
         ApiDialect::OpenaiResponses => openai_responses::build_request(req, upstream_model)?,
         ApiDialect::GeminiNative => gemini::build_request(req, upstream_model)?,
     };
@@ -682,7 +713,18 @@ pub struct MediaShape {
     /// ([`crate::media::same_wire`]), an `inline_remote_images` API
     /// provider included. A translation and every ACP harness never do.
     /// Not conversation state.
+    ///
+    /// The one exception is [`Self::chat_tools`].
     pub wire_tools: bool,
+    /// The [`Self::wire_tools`] of a Muse Code request that are all named
+    /// functions in namespaces, with a canonical `tool_choice`: an API
+    /// provider on the Chat wire takes them too, translated ([`muse`]). Set
+    /// only beside [`Self::wire_tools`]; its rule is
+    /// [`crate::media::wire_tools_ok`].
+    pub chat_tools: bool,
+    /// The request is Muse Code's ([`muse::is_muse_request`]), whose replies
+    /// have a form of their own ([`muse::MuseReply`]).
+    pub muse: bool,
 }
 
 /// The pre-W2 name of [`MediaShape`].
@@ -998,6 +1040,8 @@ pub fn scan_media(client: ApiDialect, body: &Value) -> MediaShape {
                 || body
                     .get("tool_choice")
                     .is_some_and(is_uncanonical_tool_choice);
+            s.muse = muse::is_muse_request(body);
+            s.chat_tools = s.wire_tools && s.muse && muse::tools_translate(body);
         }
         ApiDialect::GeminiNative => {
             let contents = arr(body.get("contents")).chain(
@@ -2278,13 +2322,26 @@ fn scan_instructions(instructions: Option<&Value>, s: &mut MediaShape) {
 /// like any reasoning (a translation restores its signature by its text,
 /// else drops it as unsigned). A reasoning item with `encrypted_content`
 /// (the `store: false` shape Codex CLI sends) carries its own state and is
-/// not one. The one test [`scan_media`] marks
-/// [`MediaShape::reasoning_ids`] by, whose target rule is
-/// [`crate::media::reasoning_ids_ok`].
+/// not one, and neither is one that holds its text in plain
+/// ([`is_plain_reasoning`]): nothing needs to be stored for it. The one test
+/// [`scan_media`] marks [`MediaShape::reasoning_ids`] by, whose target rule
+/// is [`crate::media::reasoning_ids_ok`].
 pub(crate) fn is_reasoning_by_id(item: &Value) -> bool {
     item.get("type").and_then(Value::as_str) == Some("reasoning")
         && present(item, "id")
         && !present(item, "encrypted_content")
+        && !is_plain_reasoning(item)
+}
+
+/// Whether Responses input item `item` is a `reasoning` item with a
+/// non-empty `content` array and no `encrypted_content` (null counts as
+/// none): another model's reasoning in plain text. OpenAI refuses it in an
+/// `input`, so a Codex account is sent the request without it
+/// ([`crate::oauth::normalize_oauth_body`]).
+pub(crate) fn is_plain_reasoning(item: &Value) -> bool {
+    item.get("type").and_then(Value::as_str) == Some("reasoning")
+        && !present(item, "encrypted_content")
+        && arr(item.get("content")).next().is_some()
 }
 
 /// Whether `item` has key `k` with a non-null value.

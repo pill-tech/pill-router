@@ -900,9 +900,9 @@ fn classify(m: &ModelRoute, f: &RouteFacts) -> (bool, Vec<&'static str>, Vec<&'s
         harnesses.push("opencode");
         harnesses.push("pi");
     }
-    // Muse Code speaks only the Responses API, and its tools (`namespace`
-    // entries) have no Chat form: a route without a native Responses target
-    // refuses them, even when its family gives it the `openai_responses` wire.
+    // Muse Code speaks only the Responses API. It is listed where a target
+    // does so natively; a Chat provider takes its tools too, translated
+    // (`MediaShape::chat_tools`), but a route of those alone does not list it.
     if f.has_codex_http_oauth || f.has_responses_api {
         harnesses.push("muse");
     }
@@ -2022,8 +2022,8 @@ target = { kind = "api_provider_pool", providers = ["chat"] }
         );
     }
 
-    /// Muse's tools have no Chat form, so it needs a target that speaks the
-    /// Responses API natively; the wire alone is not enough.
+    /// Muse is listed only with a target that speaks the Responses API
+    /// natively; the wire alone is not enough.
     #[test]
     fn muse_needs_a_native_responses_target() {
         let s = state(DIALECTS);

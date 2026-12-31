@@ -310,12 +310,20 @@ const REASONING_ENCRYPTED_CONTENT: &str = "reasoning.encrypted_content";
 
 /// Apply provider-specific body rules to an outgoing HTTP OAuth request body.
 ///
-/// Only Codex `/responses` requests are changed (see
-/// [`normalize_codex_responses_body`]). Compaction (`/responses/compact`),
-/// web search (`/alpha/search`) and every other provider are left exactly as
-/// built.
+/// Only Codex requests are changed. A turn and a compaction
+/// (`/responses/compact`) go without another model's plain reasoning
+/// ([`crate::dialect::is_plain_reasoning`]): the upstream refuses the whole
+/// request for it. A turn is also shaped by
+/// [`normalize_codex_responses_body`]. Web search (`/alpha/search`) and every
+/// other provider are left exactly as built.
 pub fn normalize_oauth_body(provider: SubscriptionProvider, route: CodexRoute, body: &mut Value) {
-    if provider == SubscriptionProvider::Codex && route == CodexRoute::Responses {
+    if provider != SubscriptionProvider::Codex || route == CodexRoute::Search {
+        return;
+    }
+    if let Some(input) = body.get_mut("input").and_then(Value::as_array_mut) {
+        input.retain(|item| !crate::dialect::is_plain_reasoning(item));
+    }
+    if route == CodexRoute::Responses {
         normalize_codex_responses_body(body);
     }
 }

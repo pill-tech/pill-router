@@ -965,6 +965,11 @@ pub struct ParamTransforms {
     /// `role: "tool"` results. `None` or `Some(0)` disables splitting.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_tool_calls_per_message: Option<usize>,
+    /// OpenAI Chat providers: send a Responses client's earlier reasoning back
+    /// as `reasoning_content` on the assistant messages. DeepSeek and Kimi
+    /// want it in a tool loop; a strict host refuses the unknown field.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub send_reasoning_content: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -3179,6 +3184,33 @@ mod tests {
             serde_json::from_value(serde_json::json!({"max_tool_calls_per_message": 8})).unwrap();
         assert_eq!(partial.max_tool_calls_per_message, Some(8));
         assert!(!partial.strip_thinking_fields);
+    }
+
+    #[test]
+    fn send_reasoning_content_is_off_and_unwritten_by_default() {
+        let toml = |extra: &str| {
+            format!(
+                "[[api_providers]]\nid = \"chat\"\ndialect = \"openai_chat\"\n\
+                 base_url = \"http://127.0.0.1:1/v1\"\n[api_providers.transforms]\n{extra}"
+            )
+        };
+        for off in ["", "send_reasoning_content = false"] {
+            let cfg = RouterConfig::parse(&toml(off)).unwrap();
+            let t = &cfg.api_providers[0].transforms;
+            assert_eq!(*t, ParamTransforms::default());
+            assert!(!cfg.to_toml().unwrap().contains("send_reasoning_content"));
+            let j = serde_json::to_value(t).unwrap();
+            assert!(j.get("send_reasoning_content").is_none());
+        }
+        let cfg = RouterConfig::parse(&toml("send_reasoning_content = true")).unwrap();
+        let t = &cfg.api_providers[0].transforms;
+        assert!(t.send_reasoning_content);
+        let again = RouterConfig::parse(&cfg.to_toml().unwrap()).unwrap();
+        assert_eq!(again.api_providers[0].transforms, *t);
+        assert_eq!(
+            serde_json::to_value(t).unwrap()["send_reasoning_content"],
+            true
+        );
     }
 
     #[test]
