@@ -788,7 +788,8 @@ enum CallKey {
     Item(String),
     CallId(String),
     Output(u64),
-    /// Any call of the reply, for an event that names none we know.
+    /// Any call of the reply, for an event that names none we know: the
+    /// latest, while it goes on.
     Any,
 }
 
@@ -813,6 +814,14 @@ impl CallKey {
             [Self::Item(item_id.into()), Self::CallId(item_id.into())],
             output,
         )
+    }
+
+    /// Bytes of text in one copy of the key.
+    fn len(&self) -> usize {
+        match self {
+            Self::Item(id) | Self::CallId(id) => id.len(),
+            Self::Output(_) | Self::Any => 0,
+        }
     }
 
     /// The keys there are, the first to try first.
@@ -892,7 +901,12 @@ impl ResponsesDecoder {
         }
         let call_id = s("call_id").or(s("id")).unwrap_or_default();
         let name = s("name").unwrap_or_default();
-        let pos = self.order.start(call_id, name, out);
+        // Kept once with the call, and once in `by_key` when new there.
+        let key_bytes = keys
+            .iter()
+            .map(|key| key.len() * (1 + usize::from(!self.by_key.contains_key(key))))
+            .sum();
+        let pos = self.order.start_keyed(call_id, name, key_bytes, out);
         for key in &keys {
             let keyed = self.by_key.entry(key.clone()).or_default();
             keyed.last = pos;
@@ -905,21 +919,30 @@ impl ResponsesDecoder {
     }
 
     /// The call that more arguments belong to: the latest one of the first
-    /// key any call has. `None` only while the reply has no call.
+    /// key any call has. `None` when the reply has no call, or when the event
+    /// names none we know and the latest has ended.
     fn call_at(&self, keys: &[CallKey]) -> Option<usize> {
-        keys.iter()
-            .find_map(|key| self.by_key.get(key))
-            .map(|keyed| keyed.last)
+        let (key, keyed) = keys
+            .iter()
+            .find_map(|key| Some((key, self.by_key.get(key)?)))?;
+        (!self.is_past(key, keyed.last)).then_some(keyed.last)
+    }
+
+    /// Whether `key` finds the call at `pos` only for being the latest, and
+    /// that one has ended: the event is about a call that never started.
+    fn is_past(&self, key: &CallKey, pos: usize) -> bool {
+        *key == CallKey::Any && self.order.has_ended(pos)
     }
 
     /// The call a `done` event ends. As [`ResponsesDecoder::call_at`], but a
     /// key that an earlier call shares, still waiting for this event, does
-    /// not tell the two apart: the arguments could be that one's.
-    fn call_done_at(&self, done: Done, keys: &[CallKey]) -> Option<usize> {
+    /// not tell the two apart: the arguments could be that one's. Also the
+    /// key that found it.
+    fn call_done_at<'k>(&self, done: Done, keys: &'k [CallKey]) -> Option<(&'k CallKey, usize)> {
         keys.iter().find_map(|key| {
             let keyed = self.by_key.get(key)?;
             let own = usize::from(!self.calls[keyed.last].done[done as usize]);
-            (keyed.waiting[done as usize] == own).then_some(keyed.last)
+            (keyed.waiting[done as usize] == own).then_some((key, keyed.last))
         })
     }
 
@@ -932,9 +955,10 @@ impl ResponsesDecoder {
         arguments: &str,
         out: &mut Vec<StreamEvent>,
     ) {
-        let Some(pos) = self.call_done_at(done, keys) else {
+        let Some((key, pos)) = self.call_done_at(done, keys) else {
             return;
         };
+        let past = self.is_past(key, pos);
         let call = &mut self.calls[pos];
         if !std::mem::replace(&mut call.done[done as usize], true) {
             for key in &call.keys {
@@ -942,6 +966,11 @@ impl ResponsesDecoder {
                     keyed.waiting[done as usize] -= 1;
                 }
             }
+        }
+        // Counted above all the same: it may be the late `done` of this call,
+        // whose arguments were whole before it. Any it brings are not.
+        if past {
+            return;
         }
         if !self.order.has_arguments(pos) {
             if !arguments.is_empty() {
@@ -1032,6 +1061,8 @@ impl Decoder for ResponsesDecoder {
                 let item_id = s("item_id");
                 match self.call_at(&CallKey::of_event(&item_id, output)) {
                     Some(pos) => self.order.arguments(pos, &s("delta"), &mut out),
+                    // For a call that never started: none it could join.
+                    None if self.order.has_calls() => {}
                     None => content.push(StreamEvent::ToolCallDelta {
                         id: item_id,
                         arguments: s("delta"),

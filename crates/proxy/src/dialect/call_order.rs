@@ -74,6 +74,8 @@ struct Call {
     arguments: String,
     /// Some arguments were read, held or not.
     begun: bool,
+    /// Bytes its decoder keeps to find the call by, counted while it is held.
+    key_bytes: usize,
     end: ValueEnd,
 }
 
@@ -186,13 +188,26 @@ impl CallOrder {
 
     /// A call starts: its place, for its arguments and its end.
     pub(super) fn start(&mut self, id: &str, name: &str, out: &mut Vec<StreamEvent>) -> usize {
+        self.start_keyed(id, name, 0, out)
+    }
+
+    /// As [`CallOrder::start`], for a decoder that keeps `key_bytes` of its
+    /// own to find the call by: they count toward the cap while it is held.
+    pub(super) fn start_keyed(
+        &mut self,
+        id: &str,
+        name: &str,
+        key_bytes: usize,
+        out: &mut Vec<StreamEvent>,
+    ) -> usize {
         let pos = self.calls.len();
-        self.held_bytes += ENTRY_BYTES + id.len() + name.len();
+        self.held_bytes += ENTRY_BYTES + id.len() + name.len() + key_bytes;
         self.calls.push(Call {
             id: id.to_string(),
             name: name.to_string(),
             arguments: String::new(),
             begun: false,
+            key_bytes,
             end: ValueEnd::default(),
         });
         self.held.push_back(Held::Call(pos));
@@ -283,8 +298,11 @@ impl CallOrder {
                 Some(Held::Call(pos)) => {
                     let call = &mut self.calls[pos];
                     let arguments = std::mem::take(&mut call.arguments);
-                    self.held_bytes -=
-                        ENTRY_BYTES + call.id.len() + call.name.len() + arguments.len();
+                    self.held_bytes -= ENTRY_BYTES
+                        + call.id.len()
+                        + call.name.len()
+                        + call.key_bytes
+                        + arguments.len();
                     self.held_output_bytes -= arguments.len();
                     out.push(StreamEvent::ToolCallStart {
                         id: call.id.clone(),

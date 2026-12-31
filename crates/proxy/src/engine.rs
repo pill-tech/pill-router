@@ -3589,8 +3589,15 @@ enum Drained {
     },
     /// The stream ended cleanly without a terminal event.
     Truncated,
-    /// More than the assembly cap was buffered.
-    TooLarge,
+    /// More than the assembly cap was buffered: this many bytes.
+    TooLarge(usize),
+}
+
+/// A reply of `target` was given up for its size, `held_bytes` of it held in
+/// memory. The client gets an error, but it is no verdict on the target (no
+/// error row, lock or breaker failure), so this line is its only trace.
+fn log_too_large(target: &str, model: &str, held_bytes: usize) {
+    tracing::warn!(target = %target, model = %model, held_bytes, "{TOO_LARGE_MSG}");
 }
 
 /// Drain `buffered` and the rest of `source` for a non-streaming client,
@@ -3652,8 +3659,9 @@ async fn drain_non_stream(
                 assembled.push(ev);
             }
         }
-        if capped && bytes.saturating_add(source.held_bytes()) > cap {
-            return Drained::TooLarge;
+        let held = bytes.saturating_add(source.held_bytes());
+        if capped && held > cap {
+            return Drained::TooLarge(held);
         }
     }
     if let Some(c) = lossless.as_mut() {
@@ -3698,7 +3706,7 @@ fn drained_reply(
             ),
             None,
         ),
-        Drained::TooLarge => (
+        Drained::TooLarge(_) => (
             error_response(
                 client,
                 StatusCode::BAD_GATEWAY,
@@ -3773,7 +3781,7 @@ fn drained_failover(d: &Drained) -> Option<(ErrorKind, &'static str, String)> {
                 None
             }
         },
-        Drained::TooLarge => None,
+        Drained::TooLarge(_) => None,
     }
 }
 
@@ -5471,7 +5479,9 @@ impl<'a> Engine<'a> {
                         // As for a reply buffered whole: no verdict on the
                         // target. What is held is not handed out: the call
                         // before it is unfinished.
-                        if source.held_bytes() > MAX_NON_STREAM_ASSEMBLE_BYTES {
+                        let held = source.held_bytes();
+                        if held > MAX_NON_STREAM_ASSEMBLE_BYTES {
+                            log_too_large(&settle.target_key, &settle.model, held);
                             failed = true;
                             let ev = StreamEvent::Error {
                                 kind: ErrorKind::Transient,
@@ -5584,7 +5594,7 @@ impl<'a> Engine<'a> {
                         None => settle.record_clean_success(tracker.first_output_ms),
                     },
                     // Too large to assemble is no verdict on the target.
-                    Drained::TooLarge => {}
+                    Drained::TooLarge(held) => log_too_large(&t.key, &self.plan.model, *held),
                     // Always failed over above; settled the same way regardless.
                     Drained::Truncated => settle.penalize(
                         ErrorKind::Transient,
@@ -10111,7 +10121,7 @@ mod tests {
             );
         }
         assert_eq!(drained_failover(&drained_with(None)), None);
-        assert_eq!(drained_failover(&Drained::TooLarge), None);
+        assert_eq!(drained_failover(&Drained::TooLarge(1)), None);
     }
 
     #[test]
@@ -12600,7 +12610,7 @@ mod tests {
         for lossless in [false, true] {
             let mut src = sse_source(&frames, 512);
             let d = drain(&mut src, lossless, 4 * 1024).await;
-            assert!(matches!(d, Drained::TooLarge));
+            assert!(matches!(d, Drained::TooLarge(_)));
             // Reading stopped at the cap: the rest of the body is still unread.
             assert!(src.next().await.is_some(), "drain read past the cap");
             let r = drained_response(ApiDialect::OpenaiResponses, "m", true, d);
@@ -12649,7 +12659,7 @@ mod tests {
             mask: Vec::new(),
         };
         let d = drain(&mut src, false, 4 * 1024).await;
-        assert!(matches!(d, Drained::TooLarge));
+        assert!(matches!(d, Drained::TooLarge(_)));
         assert!(src.next().await.is_some(), "drain read past the cap");
     }
 
@@ -12719,7 +12729,7 @@ mod tests {
         ];
         let mut src = sse_source(&frames, 512);
         let d = drain(&mut src, false, cap).await;
-        assert!(matches!(d, Drained::TooLarge));
+        assert!(matches!(d, Drained::TooLarge(_)));
         let r = drained_response(ApiDialect::OpenaiChat, "m", true, d);
         assert_eq!(r.status(), StatusCode::BAD_GATEWAY);
     }
