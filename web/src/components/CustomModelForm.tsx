@@ -23,13 +23,20 @@ export interface FormSeed {
   directory?: DirectoryModel
 }
 
+/** The model was removed since: reading it again can't help. */
+class NoLongerAdded extends Error {
+  constructor() {
+    super("No longer added")
+  }
+}
+
 /** The route of an added model as saved now. One removed since is refused, so an edit never makes it anew. */
 async function addedRoute(id: string, signal?: AbortSignal): Promise<ModelRoute> {
   const route = await get<ModelRoute>(`/api/models/${encodeURIComponent(id)}`, { signal }).catch((e: unknown) => {
     if (e instanceof ApiError && e.status === 404) return null
     throw e
   })
-  if (!route || route.model !== id || route.source?.kind === "wildcard") throw new Error("No longer added")
+  if (!route || route.model !== id || route.source?.kind === "wildcard") throw new NoLongerAdded()
   return route
 }
 
@@ -81,6 +88,7 @@ export function CustomModelForm({
   // What the route has of its own; until it is read there is nothing to edit.
   const [saved, setSaved] = useState<SourceModel | null>(null)
   const [tries, setTries] = useState(0)
+  const [gone, setGone] = useState(false)
   useEffect(() => {
     if (!edit) return
     const ctl = new AbortController()
@@ -89,7 +97,9 @@ export function CustomModelForm({
         if (!ctl.signal.aborted) setSaved(routedModel(edit, route))
       },
       (e: unknown) => {
-        if (!ctl.signal.aborted) setError(refusal(e).reason)
+        if (ctl.signal.aborted) return
+        setGone(e instanceof NoLongerAdded)
+        setError(refusal(e).reason)
       }
     )
     return () => ctl.abort()
@@ -227,7 +237,7 @@ export function CustomModelForm({
         {error ? (
           <p className="inline-err" role="alert">
             {error}
-            {reading ? (
+            {reading && !gone ? (
               <>
                 {" "}
                 <Button

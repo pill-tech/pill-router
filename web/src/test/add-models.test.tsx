@@ -78,6 +78,8 @@ const listOf = (models: SourceModel[], over: Partial<ModelSourceList> = {}): Mod
   ...over,
 })
 const conflict = (message: string, info: object = {}) => reply(409, { error: { type: "conflict", message, ...info } })
+/** Long enough for an answer already given to reach the window. */
+const settled = () => act(() => new Promise<void>((r) => setTimeout(r, 20)))
 /** An answer that waits until it is let go. */
 function gate<T>() {
   let open!: (v: T) => void
@@ -100,6 +102,10 @@ const search = (dlg: HTMLElement) => within(dlg).getByRole("searchbox")
 const count = (dlg: HTMLElement) => dlg.querySelector(".am-count")!.textContent
 const when = (dlg: HTMLElement) => dlg.querySelector(".am-when")!.textContent
 const problem = (dlg: HTMLElement) => dlg.querySelector(".am-problem")!.textContent
+const pickProvider = async (user: ReturnType<typeof userEvent.setup>, dlg: HTMLElement, name: RegExp) => {
+  await user.click(btn(dlg, /^Provider/))
+  await user.click(within(await screen.findByRole("menu")).getByRole("menuitemradio", { name }))
+}
 const rowNames = (dlg: HTMLElement) => [...dlg.querySelectorAll(".am-item-row .am-name")].map((x) => x.textContent)
 /** Stands for the page behind the window: it loads again whenever the window tells the pages to. */
 function PageBehind() {
@@ -486,10 +492,6 @@ describe("each row", () => {
   })
 
   describe("a removed model's row, when another provider takes the model", () => {
-    const pickProvider = async (user: ReturnType<typeof userEvent.setup>, dlg: HTMLElement, name: RegExp) => {
-      await user.click(btn(dlg, /^Provider/))
-      await user.click(within(await screen.findByRole("menu")).getByRole("menuitemradio", { name }))
-    }
     const id = "org/mine"
     const had: ModelDetails = { display_name: "Mine", context_window: 9000, image_generation: false }
     const added = m(id, { state: "added", route: id, listed: false })
@@ -586,6 +588,335 @@ describe("each row", () => {
       expect(rowNames(dlg)).toEqual(["org/b"])
       await pickProvider(user, dlg, /OpenRouter/)
       expect(await within(dlg).findByRole("button", { name: "Edit route nick" })).toBeInTheDocument()
+    })
+  })
+
+  describe("an answer that comes once the window shows another provider", () => {
+    const id = "org/x"
+    const TWO_AT = "/api/model-sources/api_provider/two"
+    const added = m(id, { state: "added", route: id })
+    /** How the other provider's add ends: done, or refused because the model was added elsewhere meanwhile. */
+    const ENDS = [
+      ["done", { model: added }],
+      ["refused", conflict("`org/x` is already added", { state: "added", route: id })],
+    ] as const
+
+    test.each(ENDS)("a kept row both providers list is as its own list says (add %s)", async (_, answer) => {
+      const late = gate<unknown>()
+      // Both add what they list on their own: a model is added at both, or taken off at both.
+      let on = true
+      const both = () => listOf([m("org/a"), on ? added : m(id)])
+      const { dlg, user } = await openWith(
+        { [LIST]: both, [`GET ${TWO_AT}/models`]: both, [REMOVE]: () => ((on = false), { model: m(id) }), [`POST ${TWO_AT}/add`]: () => late.wait },
+        { sources: [OR, TWO], initial: OR.key }
+      )
+      await grid(dlg)
+      await user.click(btn(dlg, `Remove ${id}`))
+      await waitFor(() => expect(btn(dlg, `Add ${id}`)).not.toHaveAttribute("aria-busy"))
+      await pickProvider(user, dlg, /Second/)
+      await user.click(await within(dlg).findByRole("button", { name: `Add ${id}` }))
+      await pickProvider(user, dlg, /OpenRouter/)
+      expect(await within(dlg).findByRole("button", { name: `Add ${id}` })).toBeInTheDocument()
+      on = true
+      await act(async () => late.open(answer))
+      expect(await within(dlg).findByRole("button", { name: `Remove ${id}` })).toBeInTheDocument()
+      expect(within(dlg).queryByRole("button", { name: /^Edit route/ })).toBeNull()
+      expect(rowNames(dlg)).toEqual(["org/a", id])
+      expect(sent(LIST)).toHaveLength(3)
+    })
+
+    test.each(ENDS)("a models.dev row is as the router has it for the provider on screen (add %s)", async (_, answer) => {
+      const late = gate<unknown>()
+      let on = false
+      const { dlg, user } = await openWith(
+        {
+          [LIST]: listOf([], { list: { status: "none" }, total: undefined }),
+          [`GET ${TWO_AT}/models`]: () => listOf([on ? added : m(id)]),
+          [`POST ${TWO_AT}/add`]: () => late.wait,
+          // Only the other provider has it.
+          [DIR]: () => ({ status: "ok", exact: true, models: [{ id, image_generation: false, ...(on ? { state: "elsewhere", route: id } : { state: "available" }) }] }),
+        },
+        { sources: [OR, TWO], initial: TWO.key }
+      )
+      await grid(dlg)
+      await user.click(btn(dlg, `Add ${id}`))
+      await pickProvider(user, dlg, /OpenRouter/)
+      await waitFor(() => expect(search(dlg)).toHaveAccessibleName("Search models.dev"))
+      await user.type(search(dlg), "org")
+      expect(await within(dlg).findByRole("button", { name: `Add ${id}` })).toBeInTheDocument()
+      const before = sent(DIR).length
+      on = true
+      await act(async () => late.open(answer))
+      expect(await within(dlg).findByRole("button", { name: `Edit route ${id}` })).toBeInTheDocument()
+      expect(within(dlg).queryByRole("button", { name: `Remove ${id}` })).toBeNull()
+      expect(sent(DIR)).toHaveLength(before + 1)
+      expect(search(dlg)).toHaveValue("org")
+    })
+
+    test("the list on screen is read again quietly: the search, focus and rows stay, and so does a name given by hand", async () => {
+      const late = gate<unknown>()
+      const again = gate<void>()
+      let on = true
+      let reads = 0
+      const { dlg, user } = await openWith(
+        {
+          [LIST]: async () => {
+            if (reads++ === 2) await again.wait
+            return listOf([m("org/a"), on ? { ...added, display_name: "Mine" } : m(id), m("org/z")])
+          },
+          [REMOVE]: () => ((on = false), { model: m(id) }),
+          [ADD]: (c: Call) => ({ model: m((c.body as { model: string }).model, { state: "added" }) }),
+          [`GET ${TWO_AT}/models`]: listOf([m("two/b")]),
+          [`POST ${TWO_AT}/add`]: () => late.wait,
+        },
+        { sources: [TWO, OR], initial: TWO.key }
+      )
+      await grid(dlg)
+      await user.click(btn(dlg, "Add two/b"))
+      await pickProvider(user, dlg, /OpenRouter/)
+      await user.click(await within(dlg).findByRole("button", { name: "Remove Mine" }))
+      await waitFor(() => expect(btn(dlg, "Add Mine")).not.toHaveAttribute("aria-busy"))
+      // A change at the provider on screen reads nothing again.
+      expect(sent(LIST)).toHaveLength(1)
+      reads = 2
+      await user.type(search(dlg), "mine")
+      const button = btn(dlg, "Add Mine")
+      act(() => button.focus())
+      await act(async () => late.open({ model: m("two/b", { state: "added", route: "two/b" }) }))
+      await waitFor(() => expect(sent(LIST)).toHaveLength(2))
+      expect(when(dlg)).toBe("Listed just now")
+      expect(btn(dlg, "Add Mine")).toBe(button)
+      await act(async () => again.open())
+      expect(btn(dlg, "Add Mine")).toBe(button)
+      expect(button).toHaveFocus()
+      expect(search(dlg)).toHaveValue("mine")
+      expect(count(dlg)).toBe("1 of 3")
+    })
+
+    test("a model just added from models.dev keeps its place and the focus through that read", async () => {
+      const late = gate<unknown>()
+      let on = false
+      const { dlg, user } = await openWith(
+        {
+          [LIST]: () => listOf([m("org/a"), ...(on ? [{ ...added, listed: false }] : [])]),
+          [ADD]: () => ((on = true), { model: { ...added, listed: false } }),
+          [`GET ${TWO_AT}/models`]: listOf([m("two/b")]),
+          [`POST ${TWO_AT}/add`]: () => late.wait,
+          [DIR]: () => ({ status: "ok", exact: true, models: [{ id, image_generation: false, ...(on ? { state: "added", route: id } : { state: "available" }) }] }),
+        },
+        { sources: [TWO, OR], initial: TWO.key }
+      )
+      await grid(dlg)
+      await user.click(btn(dlg, "Add two/b"))
+      await pickProvider(user, dlg, /OpenRouter/)
+      await within(dlg).findByRole("button", { name: "Add org/a" })
+      await user.type(search(dlg), id)
+      const button = await within(dlg).findByRole("button", { name: `Add ${id}` })
+      await user.click(button)
+      await waitFor(() => expect(button).not.toHaveAttribute("aria-busy"))
+      const asked = sent(DIR).length
+      await act(async () => late.open({ model: m("two/b", { state: "added", route: "two/b" }) }))
+      await waitFor(() => expect(sent(DIR)).toHaveLength(asked + 1))
+      expect(sent(LIST)).toHaveLength(2)
+      expect(btn(dlg, `Remove ${id}`)).toBe(button)
+      expect(button).toHaveFocus()
+      // At the next search it joins the list.
+      await user.clear(search(dlg))
+      expect(rowNames(dlg)).toEqual(["org/a", id])
+    })
+
+    test("leaving during that read doesn't leave a list loading, and a closed window reads nothing", async () => {
+      const lates = [gate<unknown>(), gate<unknown>()]
+      let adds = 0
+      let reads = 0
+      const { dlg, user, view } = await openWith(
+        {
+          [LIST]: () => (reads++ === 1 ? new Promise(() => {}) : listOf([m("org/a")])),
+          [`GET ${TWO_AT}/models`]: listOf([m("two/b"), m("two/c")]),
+          [`POST ${TWO_AT}/add`]: () => lates[adds++]!.wait,
+        },
+        { sources: [TWO, OR], initial: TWO.key }
+      )
+      await grid(dlg)
+      await user.click(btn(dlg, "Add two/b"))
+      await user.click(btn(dlg, "Add two/c"))
+      await pickProvider(user, dlg, /OpenRouter/)
+      await within(dlg).findByRole("button", { name: "Add org/a" })
+      await act(async () => lates[0]!.open({ model: m("two/b", { state: "added", route: "two/b" }) }))
+      await waitFor(() => expect(sent(LIST)).toHaveLength(2))
+      await pickProvider(user, dlg, /Second/)
+      await within(dlg).findByRole("button", { name: "Add two/b" })
+      await pickProvider(user, dlg, /OpenRouter/)
+      await within(dlg).findByRole("button", { name: "Add org/a" })
+      expect(when(dlg)).toBe("Listed just now")
+      expect(sent(LIST)).toHaveLength(3)
+      view.unmount()
+      await act(async () => lates[1]!.open({ model: m("two/c", { state: "added", route: "two/c" }) }))
+      expect(sent(LIST)).toHaveLength(3)
+    })
+
+    test("a refresh it cuts off is asked for again", async () => {
+      const late = gate<unknown>()
+      let refreshes = 0
+      const { dlg, user } = await openWith(
+        {
+          [LIST]: (c: Call) => (!c.url.endsWith("?refresh=1") ? listOf([m("org/a")]) : refreshes++ === 0 ? new Promise(() => {}) : listOf([m("org/a"), m("org/new")])),
+          [`GET ${TWO_AT}/models`]: listOf([m("two/b")]),
+          [`POST ${TWO_AT}/add`]: () => late.wait,
+        },
+        { sources: [TWO, OR], initial: TWO.key }
+      )
+      await grid(dlg)
+      await user.click(btn(dlg, "Add two/b"))
+      await pickProvider(user, dlg, /OpenRouter/)
+      await within(dlg).findByRole("button", { name: "Add org/a" })
+      await user.click(btn(dlg, "Refresh models"))
+      await waitFor(() => expect(refreshes).toBe(1))
+      await act(async () => late.open({ model: m("two/b", { state: "added", route: "two/b" }) }))
+      expect(await within(dlg).findByRole("button", { name: "Add org/new" })).toBeInTheDocument()
+      expect(when(dlg)).toBe("Listed just now")
+    })
+
+    test("a models.dev answer stays when asking again fails; a first ask that fails says unreachable", async () => {
+      const late = gate<unknown>()
+      let down = true
+      const { dlg, user } = await openWith(
+        {
+          [LIST]: listOf([], { list: { status: "none" }, total: undefined }),
+          [`GET ${TWO_AT}/models`]: listOf([m("two/b")]),
+          [`POST ${TWO_AT}/add`]: () => late.wait,
+          [DIR]: () => (down ? reply(502, { error: { type: "internal", message: "no answer" } }) : { status: "ok", exact: true, models: [{ id, image_generation: false, state: "available" }] }),
+        },
+        { sources: [TWO, OR], initial: TWO.key }
+      )
+      await grid(dlg)
+      await user.click(btn(dlg, "Add two/b"))
+      await pickProvider(user, dlg, /OpenRouter/)
+      await waitFor(() => expect(search(dlg)).toHaveAccessibleName("Search models.dev"))
+      await user.type(search(dlg), "org")
+      expect(await within(dlg).findByText("models.dev unreachable")).toBeInTheDocument()
+      down = false
+      await user.type(search(dlg), "/")
+      const button = await within(dlg).findByRole("button", { name: `Add ${id}` })
+      down = true
+      const asked = sent(DIR).length
+      await act(async () => late.open({ model: m("two/b", { state: "added", route: "two/b" }) }))
+      await waitFor(() => expect(sent(DIR)).toHaveLength(asked + 1))
+      await settled()
+      expect(btn(dlg, `Add ${id}`)).toBe(button)
+      expect(within(dlg).queryByText("models.dev unreachable")).toBeNull()
+    })
+
+    test("a name cleared in the edit form doesn't come back when the read after it is cut off", async () => {
+      const late = gate<unknown>()
+      const tiers = [{ name: null, strategy: "strict_priority", target: { kind: "api_provider_pool", providers: ["or"] } }]
+      const route = { model: id, aliases: [], display_name: "Mine", image_generation: false, tiers, source: { kind: "explicit" } }
+      let reads = 0
+      const { dlg, user } = await openWith(
+        {
+          [LIST]: () => (reads++ === 0 ? listOf([{ ...added, display_name: "Mine" }]) : reads === 2 ? new Promise(() => {}) : listOf([added])),
+          [`GET /api/models/${encodeURIComponent(id)}`]: route,
+          [`PUT /api/models/${encodeURIComponent(id)}`]: route,
+          [`GET ${TWO_AT}/models`]: listOf([m("two/b")]),
+          [`POST ${TWO_AT}/add`]: () => late.wait,
+        },
+        { sources: [TWO, OR], initial: TWO.key }
+      )
+      await grid(dlg)
+      await user.click(btn(dlg, "Add two/b"))
+      await pickProvider(user, dlg, /OpenRouter/)
+      await user.click(await within(dlg).findByRole("button", { name: /^Mine/ }))
+      await user.click(btn(dlg, "Edit Mine"))
+      await waitFor(() => expect(within(dlg).getByLabelText("Name")).not.toHaveAttribute("readonly"))
+      await user.clear(within(dlg).getByLabelText("Name"))
+      await user.click(btn(dlg, "Save"))
+      await waitFor(() => expect(sent(LIST)).toHaveLength(2))
+      await act(async () => late.open({ model: m("two/b", { state: "added", route: "two/b" }) }))
+      await waitFor(() => expect(when(dlg)).toBe("Listed just now"))
+      expect(sent(LIST)).toHaveLength(3)
+      expect(rowNames(dlg)).toEqual([id])
+    })
+
+    describe("during a subscription's refresh", () => {
+      const PLAN = "GET /api/model-sources/subscription/codex/models"
+      const FETCH = "POST /api/models/refresh"
+      const worked = { enabled: true, refreshed_sources: [{ source_kind: "subscription", source_id: "cx-1", models: 1 }], discovered_models: 1, pruned: 0, last_refresh_at: null, errors: [] }
+      const done = { model: m("two/b", { state: "added", route: "two/b" }) }
+      /** The window on the subscription, with an add at another provider still unanswered. */
+      const openOnPlan = async (plan: () => unknown) => {
+        const late = gate<unknown>()
+        const posts = [gate<unknown>(), gate<unknown>()]
+        let asked = 0
+        const opened = await openWith(
+          { [PLAN]: plan, [FETCH]: () => posts[asked++]!.wait, [LIST]: listOf([m("org/a")]), [`GET ${TWO_AT}/models`]: listOf([m("two/b")]), [`POST ${TWO_AT}/add`]: () => late.wait },
+          { sources: [TWO, GPT, OR], initial: TWO.key }
+        )
+        await grid(opened.dlg)
+        await opened.user.click(btn(opened.dlg, "Add two/b"))
+        await pickProvider(opened.user, opened.dlg, /ChatGPT/)
+        await within(opened.dlg).findByRole("button", { name: "Add gpt-a" })
+        return { ...opened, late, posts }
+      }
+
+      test.each([
+        ["works", listOf([m("gpt-a")])],
+        ["fails", reply(502, { error: { type: "internal", message: "no answer" } })],
+      ])("the window says it is listing until the refresh is done, when the quiet read %s", async (_, quiet) => {
+        const answers = [listOf([m("gpt-a")]), quiet, listOf([m("gpt-a"), m("gpt-b")])]
+        const { dlg, user, late, posts } = await openOnPlan(() => answers.shift())
+        await user.click(btn(dlg, "Refresh models"))
+        await waitFor(() => expect(sent(FETCH)).toHaveLength(1))
+        await act(async () => late.open(done))
+        await waitFor(() => expect(sent(PLAN)).toHaveLength(2))
+        await settled()
+        expect(when(dlg)).toBe("Listing models")
+        expect(problem(dlg)).toBe("")
+        expect(btn(dlg, "Add gpt-a")).toBeInTheDocument()
+        await act(async () => posts[0]!.open(worked))
+        expect(await within(dlg).findByRole("button", { name: "Add gpt-b" })).toBeInTheDocument()
+        expect(when(dlg)).toBe("Listed just now")
+        expect(sent(PLAN)).toHaveLength(3)
+      })
+
+      test("of two that overlap after leaving and coming back, the newest one's end is what ends it", async () => {
+        const { dlg, user, late, posts } = await openOnPlan(() => listOf([m("gpt-a")]))
+        await user.click(btn(dlg, "Refresh models"))
+        await pickProvider(user, dlg, /OpenRouter/)
+        await within(dlg).findByRole("button", { name: "Add org/a" })
+        await pickProvider(user, dlg, /ChatGPT/)
+        await within(dlg).findByRole("button", { name: "Add gpt-a" })
+        await user.click(btn(dlg, "Refresh models"))
+        await waitFor(() => expect(sent(FETCH)).toHaveLength(2))
+        const reads = sent(PLAN).length
+        await act(async () => late.open(done))
+        await waitFor(() => expect(sent(PLAN)).toHaveLength(reads + 1))
+        await act(async () => posts[0]!.open(worked))
+        await settled()
+        expect(when(dlg)).toBe("Listing models")
+        await act(async () => posts[1]!.open(worked))
+        await waitFor(() => expect(when(dlg)).toBe("Listed just now"))
+        expect(sent(PLAN)).toHaveLength(reads + 2)
+      })
+
+      test("an opening that a late answer cuts off still ends, though an older refresh is out", async () => {
+        let hang = false
+        const { dlg, user, late, posts } = await openOnPlan(() => (hang ? ((hang = false), new Promise(() => {})) : listOf([m("gpt-a")])))
+        await user.click(btn(dlg, "Refresh models"))
+        await user.click(btn(dlg, "Refresh models"))
+        await waitFor(() => expect(sent(FETCH)).toHaveLength(2))
+        await act(async () => posts[1]!.open(worked))
+        await waitFor(() => expect(when(dlg)).toBe("Listed just now"))
+        await pickProvider(user, dlg, /OpenRouter/)
+        await within(dlg).findByRole("button", { name: "Add org/a" })
+        hang = true
+        await pickProvider(user, dlg, /ChatGPT/)
+        await waitFor(() => expect(when(dlg)).toBe("Listing models"))
+        await act(async () => late.open(done))
+        await waitFor(() => expect(when(dlg)).toBe("Listed just now"))
+        await act(async () => posts[0]!.open(worked))
+        await settled()
+        expect(when(dlg)).toBe("Listed just now")
+      })
     })
   })
 
@@ -1099,6 +1430,26 @@ describe("the custom model form", () => {
     expect(await within(dlg).findByRole("alert")).toHaveTextContent("No longer added")
     expect(within(dlg).getByLabelText("Name")).toHaveAttribute("readonly")
     expect(btn(dlg, "Save")).toBeDisabled()
+    // Reading it again can't bring it back.
+    expect(within(dlg).queryByRole("button", { name: "Try again" })).toBeNull()
+    expect(within(dlg).getByLabelText("Name")).toHaveFocus()
+    await user.click(btn(dlg, "Back"))
+    await waitFor(() => expect(btn(dlg, "Remove gpt-x")).toHaveFocus())
+  })
+
+  test("Try again shows for a read that failed, and goes once the model turns out to be removed", async () => {
+    let reads = 0
+    const { dlg, user } = await openWith({
+      [LIST]: listOf([m("gpt-x", { state: "added", route: "gpt-x" })]),
+      "GET /api/models/gpt-x": () => (reads++ === 0 ? reply(502, { error: { type: "internal", message: "no answer" } }) : reply(404, { error: { type: "not_found", message: "model `gpt-x`" } })),
+    })
+    await grid(dlg)
+    await user.click(btn(dlg, "gpt-x"))
+    await user.click(btn(dlg, "Edit gpt-x"))
+    await user.click(await within(dlg).findByRole("button", { name: "Try again" }))
+    await waitFor(() => expect(within(dlg).getByRole("alert")).toHaveTextContent(/^No longer added$/))
+    expect(within(dlg).queryByRole("button", { name: "Try again" })).toBeNull()
+    expect(within(dlg).getByLabelText("Name")).toHaveFocus()
   })
 
   test("a model removed since is not made anew by an edit", async () => {
@@ -1190,8 +1541,9 @@ describe("Add all models automatically", () => {
 
   test("a switch refused after another provider was picked says so, and not under that one", async () => {
     const late = gate<unknown>()
+    const other = "GET /api/model-sources/api_provider/two/models"
     const { dlg, user } = await openWith(
-      { [LIST]: listOf([m("org/a")]), "GET /api/model-sources/api_provider/two/models": listOf([m("org/b")]), [SWITCH]: () => late.wait },
+      { [LIST]: listOf([m("org/a")]), [other]: listOf([m("org/b")]), [SWITCH]: () => late.wait },
       { sources: [OR, TWO], initial: OR.key }
     )
     await grid(dlg)
@@ -1202,6 +1554,54 @@ describe("Add all models automatically", () => {
     await act(async () => late.open(reply(500, { error: { type: "internal", message: "no room" } })))
     await waitFor(() => expect(toastMock.error).toHaveBeenCalledWith("Couldn't turn on automatic adding for OpenRouter", { description: "No room" }))
     expect(within(dlg).queryByRole("alert")).toBeNull()
+    // Nothing changed, so nothing is read again.
+    expect(sent(other)).toHaveLength(1)
+  })
+
+  describe("ending once another provider is on screen, that one's rows are read again", () => {
+    const other = "GET /api/model-sources/api_provider/two/models"
+    test.each([
+      ["done", sum(), null],
+      ["its refresh failed", reply(500, { error: { type: "internal", message: "no room" } }), "No room"],
+    ])("a switch turned on: %s", async (_, answer, said) => {
+      const late = gate<unknown>()
+      let routed = false
+      const { dlg, user } = await openWith(
+        { [LIST]: listOf([m("org/x")]), [other]: () => listOf([routed ? m("org/x", { state: "elsewhere", route: "org/x" }) : m("org/x")]), [SWITCH]: on, [FETCH]: () => late.wait },
+        { sources: [OR, TWO], initial: OR.key }
+      )
+      await grid(dlg)
+      await user.click(within(dlg).getByRole("switch"))
+      await waitFor(() => expect(sent(FETCH)).toHaveLength(1))
+      await pickProvider(user, dlg, /Second/)
+      expect(await within(dlg).findByRole("button", { name: "Add org/x" })).toBeInTheDocument()
+      routed = true
+      await act(async () => late.open(answer))
+      expect(await within(dlg).findByRole("button", { name: "Edit route org/x" })).toBeInTheDocument()
+      expect(sent(other)).toHaveLength(2)
+      expect(toastMock.error.mock.calls).toEqual(said ? [["Couldn't refresh OpenRouter", { description: said }]] : [])
+    })
+
+    test.each([
+      ["done", sum({ refreshed_sources: [{ source_kind: "subscription", source_id: "cx-1", models: 1 }] }), null],
+      ["with a problem", sum({ errors: [{ source_kind: "subscription", source_id: "cx-1", message: "timed out after 15s" }] }), "Timed out"],
+    ])("a subscription's refresh: %s", async (_, answer, said) => {
+      const late = gate<unknown>()
+      let routed = false
+      const { dlg, user } = await openWith(
+        { "GET /api/model-sources/subscription/codex/models": listOf([m("gpt-a")]), [other]: () => listOf([routed ? m("gpt-b", { state: "elsewhere", route: "gpt-b" }) : m("gpt-b")]), [FETCH]: () => late.wait },
+        { sources: [GPT, TWO], initial: GPT.key }
+      )
+      await grid(dlg)
+      await user.click(btn(dlg, "Refresh models"))
+      await pickProvider(user, dlg, /Second/)
+      expect(await within(dlg).findByRole("button", { name: "Add gpt-b" })).toBeInTheDocument()
+      routed = true
+      await act(async () => late.open(answer))
+      expect(await within(dlg).findByRole("button", { name: "Edit route gpt-b" })).toBeInTheDocument()
+      expect(sent(other)).toHaveLength(2)
+      expect(toastMock.error.mock.calls).toEqual(said ? [["Couldn't refresh ChatGPT Plus", { description: said }]] : [])
+    })
   })
 
   test("closed while its models are being listed, the page behind loads again once they are in, and a failure is said", async () => {
@@ -1282,6 +1682,7 @@ describe("Add all models automatically", () => {
       await act(async () => late.open(answer))
       await waitFor(() => expect(sent(PAGE)).toHaveLength(3))
       expect(toastMock.error.mock.calls).toEqual(said[i])
+      expect(sent(at)).toHaveLength(1)
       page.unmount()
     }
   })
