@@ -41,10 +41,11 @@ pub fn signature_key(content: &str) -> String {
 }
 
 /// Families whose signatures can be replayed, in deterministic lookup order.
-const REPLAYABLE_FAMILIES: [ModelFamily; 3] = [
+const REPLAYABLE_FAMILIES: [ModelFamily; 4] = [
     ModelFamily::Claude,
     ModelFamily::Gemini,
     ModelFamily::Openai,
+    ModelFamily::Grok,
 ];
 
 /// Content keys whose recent captured-signature misses are remembered.

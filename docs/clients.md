@@ -724,6 +724,7 @@ This translation does not add Codex, which asks for a hosted web search that Cha
 take. Claude and Gemini models on Chat providers don't list Muse Code, and neither does a model that
 mixes Chat providers with a subscription or another kind of API provider, unless it has a Responses
 API provider or a Codex HTTP OAuth account.
+Grok CLI (`grok`) is listed for Grok models only, whichever kind of API provider serves them.
 `tier_kinds` lists the kinds of tier set up to serve a model, in route order: `subscription` (an
 enabled, signed-in subscription account; one that is rate limited or out of quota still counts)
 and/or `api` (an enabled API provider). It does not follow cooldowns; use `available` for that.

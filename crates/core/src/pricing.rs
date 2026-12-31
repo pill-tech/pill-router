@@ -7,6 +7,7 @@
 //! family is used instead. Built-in prices never override configured ones.
 
 use crate::config::{Pricing, RouterConfig};
+use crate::provider::grok_release;
 use crate::routing::TierTarget;
 use crate::usage::UsageRollup;
 
@@ -106,6 +107,20 @@ fn builtin_rates(model: &str) -> (f64, f64) {
     }
 }
 
+/// xAI's list prices for a Grok model: `(input, cached input, output)` USD
+/// per 1M tokens, without its beta discount or its higher long-context
+/// prices. A Grok id of no known price takes the flagship's. `None` for
+/// other models.
+fn grok_rates(model: &str) -> Option<(f64, f64, f64)> {
+    Some(match grok_release(model)?.as_str() {
+        "grok-5-beta" => (2.0, 0.20, 6.0),
+        "grok-4.5" => (2.0, 0.30, 6.0),
+        "grok-4.3" => (1.25, 0.20, 2.50),
+        // `grok-4.7` and `grok-4.6` too.
+        _ => (2.0, 0.50, 6.0),
+    })
+}
+
 /// Typical list price of one generated image, for image models.
 fn builtin_per_image(model: &str) -> f64 {
     let m = model.to_ascii_lowercase();
@@ -118,6 +133,16 @@ fn builtin_per_image(model: &str) -> f64 {
 
 /// Built-in list pricing for `model` (never all-zero).
 pub fn builtin_reference_pricing(model: &str) -> Pricing {
+    if let Some((input, cached, output)) = grok_rates(model) {
+        return Pricing {
+            input_per_mtok: input,
+            output_per_mtok: output,
+            cache_read_per_mtok: cached,
+            // xAI lists no cache write price: a write costs plain input.
+            cache_write_per_mtok: input,
+            per_image: builtin_per_image(model),
+        };
+    }
     let (input, output) = builtin_rates(model);
     // `Pricing` has one cache write price: the 5-minute one (125% of
     // input), which is what a cache write without a TTL split is billed at.
@@ -328,6 +353,44 @@ mod tests {
                 p.cache_write_per_mtok
             );
         }
+    }
+
+    #[test]
+    fn grok_models_are_valued_at_xai_list_prices() {
+        for (m, input, cached, output) in [
+            ("grok-5-beta", 2.0, 0.20, 6.0),
+            ("x-ai/grok-5-beta", 2.0, 0.20, 6.0),
+            ("grok-4.7", 2.0, 0.50, 6.0),
+            ("grok-4.7-latest", 2.0, 0.50, 6.0),
+            ("grok-4.6", 2.0, 0.50, 6.0),
+            ("grok-4.5", 2.0, 0.30, 6.0),
+            ("grok-4.3", 1.25, 0.20, 2.50),
+            ("grok-4.3-0415", 1.25, 0.20, 2.50),
+            // Any other Grok id.
+            ("grok-5", 2.0, 0.50, 6.0),
+            ("grok-4.20-multi-agent", 2.0, 0.50, 6.0),
+        ] {
+            let p = builtin_reference_pricing(m);
+            assert_eq!(
+                (
+                    p.input_per_mtok,
+                    p.cache_read_per_mtok,
+                    p.output_per_mtok,
+                    p.cache_write_per_mtok
+                ),
+                (input, cached, output, input),
+                "{m}"
+            );
+            // A cache write is billed as input, not at 125% of it.
+            let write = token_cost_usd(&p, 0, 0, 0, 1_000_000);
+            assert!((write - input).abs() < 1e-12, "{m}: {write}");
+        }
+        let set = Pricing {
+            input_per_mtok: 1.0,
+            output_per_mtok: 3.0,
+            ..Default::default()
+        };
+        assert_eq!(effective_pricing(Some(set.clone()), "grok-5-beta"), set);
     }
 
     #[test]

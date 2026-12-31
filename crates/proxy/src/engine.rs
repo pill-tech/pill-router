@@ -63,7 +63,8 @@ use crate::sse::{SseFrame, SseParser};
 use crate::state::{AccountLock, ProxyState};
 use crate::thinking;
 use crate::thinking::{
-    SignatureCapture, producing_family, sanitize_passthrough_json, sanitize_signatures,
+    SignatureCapture, producing_family, reply_family, sanitize_passthrough_json,
+    sanitize_signatures,
 };
 
 const MAX_JSON_BODY: usize = 64 * 1024 * 1024;
@@ -4777,8 +4778,13 @@ impl<'a> Engine<'a> {
         let wire = dialect::media_wire::MediaWire::Api(dialect);
         dialect::media_wire::precheck(wire, &c).map_err(BodyError::from)?;
         c.stream = self.ctx.client_stream || dialect == ApiDialect::AnthropicMessages;
-        self.sanitizer_modified =
-            sanitize_signatures(&mut c, producer, self.ctx.ns(), &self.state.signatures) > 0;
+        self.sanitizer_modified = sanitize_signatures(
+            &mut c,
+            producer,
+            upstream_model,
+            self.ctx.ns(),
+            &self.state.signatures,
+        ) > 0;
         self.prefetch_media(
             &mut c,
             wire,
@@ -5322,6 +5328,7 @@ impl<'a> Engine<'a> {
             _admission: admission,
         };
         let client = self.client();
+        let shown = reply_family(producer, t.upstream_dialect, client);
         // A translated reply always names the model the client asked for
         // (its alias, never the canonical or upstream id), whatever upstream
         // reports; passthrough streams upstream bytes verbatim.
@@ -5452,7 +5459,7 @@ impl<'a> Engine<'a> {
                 Outcome::Done(resp)
             }
             Mode::Translate if self.ctx.client_stream => {
-                let mut writer = dialect::writer_for_reply(client, &model, producer, muse);
+                let mut writer = dialect::writer_for_reply(client, &model, shown, muse);
                 let body = async_stream::stream! {
                     let mut terminal = false;
                     let mut failed = false;
@@ -5548,7 +5555,7 @@ impl<'a> Engine<'a> {
                 // Non-stream client: drain everything first so an upstream error
                 // becomes an error response, never a 200 with an empty `stop`;
                 // a stream cut short or too large to buffer is a 502 too.
-                let keep = dialect::client_keeps_signatures(client, producer);
+                let keep = dialect::client_keeps_signatures(client, shown);
                 // Responses SSE for a Responses client (Codex's forced
                 // `stream: true`): rebuild the upstream's own object instead of
                 // re-assembling it from neutral events.
@@ -5702,8 +5709,10 @@ impl<'a> Engine<'a> {
         if matches!(
             self.client(),
             ApiDialect::AnthropicMessages | ApiDialect::OpenaiResponses
-        ) && !dialect::client_keeps_signatures(self.client(), producer)
-        {
+        ) && !dialect::client_keeps_signatures(
+            self.client(),
+            reply_family(producer, Some(upstream), self.client()),
+        ) {
             return Mode::Translate;
         }
         let upstream_streams = kind == BodyKind::Sse;
@@ -7406,6 +7415,7 @@ impl<'a> Engine<'a> {
         self.sanitizer_modified = sanitize_signatures(
             &mut req,
             target.family(),
+            &target.upstream_model,
             self.ctx.ns(),
             &self.state.signatures,
         ) > 0;

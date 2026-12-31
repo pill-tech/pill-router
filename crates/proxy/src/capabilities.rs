@@ -402,7 +402,9 @@ pub fn route_efforts(
 ///    [`EffortClampMemo`](crate::state::EffortClampMemo)), learned under
 ///    `config_rev`, with no default;
 /// 4. the built-in ladder of a known Claude model the route or its tiers
-///    name (see [`builtin_claude_efforts`]), with its default.
+///    name (see [`builtin_claude_efforts`]), else of a known Grok model an
+///    API provider of the route serves (see [`builtin_grok_efforts`]), with
+///    its default.
 ///
 /// An explicit `default_effort` applies to any of them when listed.
 pub fn route_efforts_at(
@@ -446,6 +448,11 @@ pub fn route_efforts_at(
         && let Some((ladder, default)) = anthropic_wire_ids(cfg, m)
             .iter()
             .find_map(|id| builtin_claude_efforts(id))
+            .or_else(|| {
+                api_model_ids(cfg, m)
+                    .into_iter()
+                    .find_map(builtin_grok_efforts)
+            })
     {
         efforts = ladder.iter().map(|e| e.to_string()).collect();
         default_effort = Some(default.to_string());
@@ -487,6 +494,35 @@ fn anthropic_wire_ids<'a>(cfg: &'a RouterConfig, m: &'a ModelRoute) -> Vec<&'a s
         }
     }
     ids
+}
+
+/// The upstream model of each API provider in a route.
+fn api_model_ids<'a>(cfg: &'a RouterConfig, m: &'a ModelRoute) -> Vec<&'a str> {
+    m.tiers
+        .iter()
+        .filter_map(|t| match &t.target {
+            TierTarget::ApiProviderPool { providers } => Some(providers),
+            TierTarget::SubscriptionPool { .. } => None,
+        })
+        .flatten()
+        .filter_map(|id| cfg.api_provider(id))
+        .map(|p| p.upstream_model(&m.model))
+        .collect()
+}
+
+/// The effort ladder and default effort of a known Grok model, from xAI's
+/// reasoning page (its model list names none). `None` for any other Grok
+/// model: its efforts are unknown. Explicit, discovered and learned ladders
+/// always win.
+fn builtin_grok_efforts(model: &str) -> Option<(&'static [&'static str], &'static str)> {
+    match pill_router_core::provider::grok_release(model)?.as_str() {
+        // The beta takes no `xhigh`.
+        "grok-5-beta" => Some((&["low", "medium", "high", "max"], "medium")),
+        "grok-4.7" | "grok-4.6" => Some((&["low", "medium", "high", "xhigh"], "high")),
+        "grok-4.5" => Some((&["low", "medium", "high"], "high")),
+        "grok-4.3" => Some((&["none", "low", "medium"], "low")),
+        _ => None,
+    }
 }
 
 /// The effort ladder and default effort of a known Claude model, for routes
@@ -898,7 +934,10 @@ fn classify(
     // listed for Claude and Gemini models, whose tool loops from Muse are
     // untested there, nor beside any other tier: OpenCode and Pi would then
     // move to this wire on a route that is not Chat's alone.
-    let translated = matches!(family, ModelFamily::Other | ModelFamily::Openai) && chat_only(tiers);
+    let translated = matches!(
+        family,
+        ModelFamily::Other | ModelFamily::Openai | ModelFamily::Grok
+    ) && chat_only(tiers);
 
     let mut wires = Vec::new();
     if http {
@@ -934,6 +973,11 @@ fn classify(
     // natively, or where the router translates for Chat providers alone.
     if f.has_codex_http_oauth || f.has_responses_api || translated {
         harnesses.push("muse");
+    }
+    // Grok CLI speaks every client API; it is its maker's app, so it is
+    // listed for Grok models alone.
+    if http && family == ModelFamily::Grok {
+        harnesses.push("grok");
     }
     (http, wires, harnesses)
 }
@@ -1425,6 +1469,116 @@ target = { kind = "api_provider_pool", providers = ["anthropic-wire"] }
             .unwrap();
         assert_eq!(opus["efforts"], json!(full));
         assert_eq!(opus["default_effort"], "medium");
+    }
+
+    #[test]
+    fn grok_routes_without_listed_efforts_get_the_built_in_ladder() {
+        use pill_router_core::catalog::{DiscoveredModel, DiscoveredSourceKind};
+        let route = |id: &str, extra: &str| {
+            format!(
+                "[[models]]\nmodel = \"{id}\"\n{extra}\n[[models.tiers]]\n\
+                 target = {{ kind = \"api_provider_pool\", providers = [\"xai\"] }}\n"
+            )
+        };
+        let toml = [
+            r#"
+[[api_providers]]
+id = "xai"
+dialect = "openai_responses"
+base_url = "http://127.0.0.1:9/v1"
+model_aliases = { "grok-alias" = "x-ai/grok-4.6" }
+[api_providers.discovery]
+enabled = true
+
+"#
+            .to_string(),
+            route("grok-5-beta", ""),
+            route("x-ai/grok-4.7", ""),
+            route("grok-alias", ""),
+            route("grok-4.5", ""),
+            route("grok-4.3", ""),
+            route("grok-4.20-multi-agent", ""),
+            route("grok-4.7-latest", "efforts = [\"high\", \"low\"]"),
+            route("grok-4.5-latest", "default_effort = \"low\""),
+        ]
+        .concat();
+        let s = state(&toml);
+        let row = |id: &str| {
+            let c = capabilities(&s, None);
+            let m = model(&c, id);
+            (m.efforts.join(" "), m.default_effort.clone())
+        };
+        for (id, efforts, default) in [
+            ("grok-5-beta", "low medium high max", Some("medium")),
+            ("x-ai/grok-4.7", "low medium high xhigh", Some("high")),
+            ("grok-alias", "low medium high xhigh", Some("high")),
+            ("grok-4.5", "low medium high", Some("high")),
+            ("grok-4.3", "none low medium", Some("low")),
+            // Unknown: left out.
+            ("grok-4.20-multi-agent", "", None),
+            // Explicit settings win.
+            ("grok-4.7-latest", "low high", None),
+            ("grok-4.5-latest", "low medium high", Some("low")),
+        ] {
+            assert_eq!(
+                row(id),
+                (efforts.to_string(), default.map(str::to_string)),
+                "{id}"
+            );
+        }
+        // So does what the provider lists for the model, or named in a refusal.
+        let now = s.router.now();
+        s.router.catalog().upsert_models([DiscoveredModel {
+            source_kind: DiscoveredSourceKind::ApiProvider,
+            source_id: "xai".into(),
+            origin: Default::default(),
+            model_id: "grok-4.5".into(),
+            display_name: None,
+            image_generation: false,
+            efforts: vec!["low".into(), "xhigh".into()],
+            default_effort: None,
+            speeds: Vec::new(),
+            default_speed: None,
+            first_seen_at: now,
+            last_seen_at: now,
+        }]);
+        assert_eq!(row("grok-4.5").0, "low xhigh");
+        assert!(s.effort_clamp_memo.record(
+            "xai",
+            "grok-4.3",
+            "high",
+            "medium",
+            &["low", "medium"],
+            now,
+            s.config.revision(),
+        ));
+        assert_eq!(row("grok-4.3"), ("low medium".to_string(), None));
+    }
+
+    #[test]
+    fn built_in_grok_ladders_follow_the_model() {
+        for (id, want) in [
+            (
+                "grok-5-beta",
+                Some((&["low", "medium", "high", "max"][..], "medium")),
+            ),
+            (
+                "grok-4.7",
+                Some((&["low", "medium", "high", "xhigh"][..], "high")),
+            ),
+            (
+                "x-ai/grok-4.6",
+                Some((&["low", "medium", "high", "xhigh"][..], "high")),
+            ),
+            ("grok-4.5", Some((&["low", "medium", "high"][..], "high"))),
+            ("grok-4.3", Some((&["none", "low", "medium"][..], "low"))),
+            ("grok-5", None),
+            ("grok-4", None),
+            ("grok-4.7-fast", None),
+            ("gpt-6-astra", None),
+        ] {
+            assert_eq!(builtin_grok_efforts(id), want, "{id}");
+        }
     }
 
     #[test]
@@ -2241,6 +2395,33 @@ target = { kind = "api_provider_pool", providers = ["resp-off", "chat", "gem-off
 target = { kind = "api_provider_pool", providers = ["anth-off"] }
 
 [[models]]
+model = "x-ai/grok-chat"
+[[models.tiers]]
+target = { kind = "api_provider_pool", providers = ["chat"] }
+
+[[models]]
+model = "grok-responses"
+[[models.tiers]]
+target = { kind = "api_provider_pool", providers = ["resp"] }
+
+[[models]]
+model = "grok-anthropic"
+[[models.tiers]]
+target = { kind = "api_provider_pool", providers = ["anth"] }
+
+[[models]]
+model = "grok-chat-and-claude-code"
+[[models.tiers]]
+target = { kind = "api_provider_pool", providers = ["chat"] }
+[[models.tiers]]
+target = { kind = "subscription_pool", provider = "claude_code" }
+
+[[models]]
+model = "grok-off"
+[[models.tiers]]
+target = { kind = "api_provider_pool", providers = ["resp-off"] }
+
+[[models]]
 model = "gpt-6-chat"
 [[models.tiers]]
 target = { kind = "api_provider_pool", providers = ["chat"] }
@@ -2353,6 +2534,45 @@ target = { kind = "api_provider_pool", providers = ["resp-off"] }
                 vec!["codex", "opencode", "pi", "muse"]
             )
         );
+    }
+
+    /// Grok CLI is listed last, for Grok models with an HTTP target only.
+    #[test]
+    fn grok_routes_list_the_grok_harness_last() {
+        let s = state(CHAT_ONLY);
+        for (id, wires, harnesses) in [
+            (
+                "grok-responses",
+                vec!["openai_responses", "openai_chat"],
+                vec!["codex", "opencode", "pi", "muse", "grok"],
+            ),
+            (
+                "x-ai/grok-chat",
+                vec!["openai_responses", "openai_chat"],
+                vec!["opencode", "pi", "muse", "grok"],
+            ),
+            (
+                "grok-anthropic",
+                vec!["anthropic", "openai_chat"],
+                vec!["claude-code", "opencode", "pi", "grok"],
+            ),
+            (
+                "grok-chat-and-claude-code",
+                vec!["openai_chat"],
+                vec!["opencode", "pi", "grok"],
+            ),
+            ("grok-off", vec![], vec![]),
+        ] {
+            assert_eq!(lists(&s, id), (wires, harnesses), "{id}");
+        }
+        for m in &capabilities(&s, None).models {
+            assert_eq!(
+                m.recommended_harnesses.contains(&"grok"),
+                m.id.contains("grok") && m.id != "grok-off",
+                "{}",
+                m.id
+            );
+        }
     }
 
     #[test]
@@ -2519,13 +2739,14 @@ target = { kind = "api_provider_pool", providers = ["resp-off"] }
     /// list keeps the same order.
     #[test]
     fn recommended_harnesses_match_wires_on_the_shared_fixtures() {
-        const ORDER: [&str; 6] = [
+        const ORDER: [&str; 7] = [
             "claude-code",
             "codex",
             "antigravity",
             "opencode",
             "pi",
             "muse",
+            "grok",
         ];
         for toml in SHARED {
             for refused in [false, true] {
@@ -2539,7 +2760,7 @@ target = { kind = "api_provider_pool", providers = ["resp-off"] }
                             "claude-code" => "anthropic",
                             "codex" | "muse" => "openai_responses",
                             "antigravity" => "antigravity_grant",
-                            "opencode" | "pi" => "openai_chat",
+                            "opencode" | "pi" | "grok" => "openai_chat",
                             other => panic!("{}: unknown harness {other}", m.id),
                         };
                         assert!(m.wires.contains(&wire), "{}: {h} without {wire}", m.id);
