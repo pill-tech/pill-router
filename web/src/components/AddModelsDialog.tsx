@@ -235,10 +235,21 @@ function Body({
 
   // ------------------------------------------------------------ changes
 
+  /**
+   * What the router answered for a model at one provider. On screen, that changes its row alone. With another provider on
+   * screen by now, only the router can say how its rows stand: its list and what models.dev found there are read again.
+   */
+  const settle = (at: string, model: SourceModel) => {
+    from.settle(at, model)
+    if (showing(at)) directory.settle(model.id, model)
+    else if (alive.current) {
+      void from.read("late")
+      directory.again()
+    }
+  }
   const settleState = (at: string, m: SourceModel, next: { state: SourceState; route?: string }) => {
     const { route: _, ...rest } = m
-    from.settle(at, { ...rest, state: next.state, ...(next.route ? { route: next.route } : {}) })
-    directory.settle(m.id, next)
+    settle(at, { ...rest, state: next.state, ...(next.route ? { route: next.route } : {}) })
   }
 
   const change = async ({ model: m, directory: found }: Row) => {
@@ -260,10 +271,9 @@ function Body({
       if (adding) removed.current.delete(slot)
       else if (r.details) removed.current.set(slot, r.details)
       else removed.current.delete(slot)
-      from.settle(at, r.model)
+      settle(at, r.model)
       // By the name it had here. A subscription only takes back what it lists, and its list says that itself.
       if (!adding && source.kind === "api_provider") from.keep(at, m.display_name && !r.model.display_name ? { ...r.model, display_name: m.display_name } : r.model)
-      directory.settle(m.id, r.model)
       setSaid(`${modelName(m)} ${adding ? "added" : "removed"}`)
       touchPage()
     } catch (e) {

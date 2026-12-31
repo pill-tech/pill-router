@@ -1,11 +1,17 @@
 import { useCallback, useEffect, useRef, useState } from "react"
 import { ApiError, errorMessage, get, post } from "../api/client"
-import type { CatalogRefreshSummary, ModelDirectory, ModelSourceList, SourceModel, SourceState } from "../api/types"
+import type { CatalogRefreshSummary, DirectoryModel, ModelDirectory, ModelSourceList, SourceModel, SourceState } from "../api/types"
 import { listReason, refreshProblem, type Source } from "./modelSources"
 
 export const sourcePath = (s: Pick<Source, "kind" | "id">) => `/api/model-sources/${s.kind}/${encodeURIComponent(s.id)}`
 
 const byId = (a: SourceModel, b: SourceModel) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
+
+/**
+ * A removed route takes a name given by hand with it, but the row keeps showing it: a search by that name would
+ * otherwise lose the row, and with it the way back.
+ */
+const named = (was: SourceModel | undefined, now: SourceModel): SourceModel => (was?.display_name && !now.display_name ? { ...now, display_name: was.display_name } : now)
 
 interface Load {
   key: string | null
@@ -34,39 +40,71 @@ export function useSourceModels(source: Source | null) {
   const current = useRef(source)
   current.current = source
   const running = useRef<AbortController | null>(null)
+  // The API whose list is being fetched anew.
+  const renewing = useRef<string | null>(null)
   // Answers that came in since the list was last asked for: that list may have been read before them.
   const since = useRef(new Map<string, SourceModel>())
   // Removed in this window, by source and id. An API's list has no row for one it doesn't name, so it is put back here.
   const kept = useRef(new Map<string, Map<string, SourceModel>>())
+  /**
+   * The list's word on a kept row replaces what was made of another source's answer. One it has as added is free
+   * again if a later list drops it.
+   */
+  const heed = (from: string, models: readonly SourceModel[]) => {
+    const rows = kept.current.get(from)
+    for (const m of models) {
+      const was = rows?.get(m.id)
+      if (!was) continue
+      const { route: _, ...rest } = was
+      rows!.set(m.id, m.state === "elsewhere" ? { ...rest, state: "elsewhere", ...(m.route ? { route: m.route } : {}) } : { ...rest, state: "available" })
+    }
+  }
   const withKept = (from: string, models: readonly SourceModel[]) => {
     const held = new Set(models.map((m) => m.id))
     return [...models, ...[...(kept.current.get(from)?.values() ?? [])].flatMap((m) => (held.has(m.id) ? [] : [{ ...m, listed: false }]))].sort(byId)
   }
 
-  /** Reads the list. `found` is what an earlier refresh of it ran into, to show with it. */
-  const read = useCallback(async (how: "open" | "refresh" | "again", found: string | null = null): Promise<ReadEnd> => {
+  /**
+   * Reads the list. `found` is what an earlier refresh of it ran into, to show with it. `late` is for a change made at
+   * another source that ended while this one is on screen: nobody here asked for it, so what is shown stays until the
+   * list is in, and no row moves then.
+   */
+  const read = useCallback(async (how: "open" | "refresh" | "again" | "late", found: string | null = null): Promise<ReadEnd> => {
     const s = current.current
     if (!s) return SHOWN
     running.current?.abort()
     const ctl = new AbortController()
     running.current = ctl
     since.current = new Map()
-    setLoad((l) => (how === "open" || l.key !== s.key ? start(s.key) : { ...l, phase: "loading", problem: null }))
+    // A refresh that a late answer cuts off is asked for again, or pressing it would have done nothing.
+    const anew = s.kind === "api_provider" && (how === "refresh" || (how === "late" && renewing.current === s.key))
+    renewing.current = anew ? s.key : null
+    setLoad((l) => (how === "open" || l.key !== s.key ? start(s.key) : how === "late" ? l : { ...l, phase: "loading", problem: null }))
     let problem = found
     try {
       if (how === "refresh" && s.kind === "subscription") {
         problem = refreshProblem(await post<CatalogRefreshSummary>("/api/models/refresh", { source_kind: "subscription" }), s.accounts ?? [])
         if (ctl.signal.aborted) return { cut: true, problem }
       }
-      const list = await get<ModelSourceList>(`${sourcePath(s)}/models${how === "refresh" && s.kind === "api_provider" ? "?refresh=1" : ""}`, { signal: ctl.signal })
+      const list = await get<ModelSourceList>(`${sourcePath(s)}/models${anew ? "?refresh=1" : ""}`, { signal: ctl.signal })
       if (ctl.signal.aborted) return { cut: true, problem }
+      renewing.current = null
       const newer = since.current
       const held = new Set(list.models.map((m) => m.id))
       const models = list.models.map((m) => newer.get(m.id) ?? m)
       for (const m of newer.values()) if (!held.has(m.id) && m.state === "added") models.push(m)
-      setLoad({ key: s.key, phase: "ready", list: { ...list, models: withKept(s.key, models) }, late: [], problem })
+      heed(s.key, models)
+      const all = withKept(s.key, models)
+      setLoad((l) => {
+        if (how !== "late" || l.key !== s.key) return { key: s.key, phase: "ready", list: { ...list, models: all }, late: [], problem }
+        const was = new Map(l.list?.models.map((m) => [m.id, m]))
+        const waiting = new Set(l.late.map((m) => m.id))
+        const rows = all.map((m) => named(was.get(m.id), m))
+        return { ...l, phase: "ready", list: { ...list, models: rows.filter((m) => !waiting.has(m.id)) }, late: rows.filter((m) => waiting.has(m.id)) }
+      })
     } catch (e) {
       if (ctl.signal.aborted) return { cut: true, problem: e instanceof ApiError && e.kind === "aborted" ? problem : listReason(errorMessage(e)) }
+      renewing.current = null
       if (e instanceof ApiError && (e.status === 404 || e.status === 405)) {
         setLoad({ ...start(s.key), phase: "unsupported" })
         return SHOWN
@@ -83,8 +121,8 @@ export function useSourceModels(source: Source | null) {
   }, [key, read])
 
   /**
-   * A model's name is one for the whole router: what a change at one source did to it holds for the rows kept under the
-   * others. Their own lists don't name it, so nothing else would tell them.
+   * A model's name is one for the whole router: what a change at one source did to it is noted for the rows kept under
+   * the others. It only counts while their own lists don't name the model; one that does says itself how it stands.
    */
   const settleKept = useCallback((from: string, id: string, now: { state: SourceState; route?: string }) => {
     for (const [at, rows] of kept.current) {
@@ -95,24 +133,18 @@ export function useSourceModels(source: Source | null) {
         continue
       }
       const { route: _, ...rest } = was
-      const next: SourceModel = now.state === "available" ? { ...rest, state: "available" } : { ...rest, state: "elsewhere", route: now.route ?? id }
-      rows.set(id, next)
-      // The answer came after the window moved on to this source.
-      if (at !== from) setLoad((l) => (l.key === at && l.list ? { ...l, list: { ...l.list, models: l.list.models.map((m) => (m.id === id ? { ...next, listed: m.listed } : m)) } } : l))
+      rows.set(id, now.state === "available" ? { ...rest, state: "available" } : { ...rest, state: "elsewhere", route: now.route ?? id })
     }
   }, [])
 
-  /**
-   * Puts a model as the router now has it in its place. A removed route takes a name given by hand with it, but the row
-   * keeps showing it: a search by that name would otherwise lose the row, and with it the way back.
-   */
+  /** Puts a model as the router now has it in its place, while its source is on screen. */
   const settle = useCallback((from: string, model: SourceModel) => {
     settleKept(from, model.id, model)
     if (current.current?.key !== from) return
     since.current.set(model.id, model)
     setLoad((l) => {
       if (l.key !== from || !l.list) return l
-      const place = (m: SourceModel) => (m.id !== model.id ? m : m.display_name && !model.display_name ? { ...model, display_name: m.display_name } : model)
+      const place = (m: SourceModel) => (m.id !== model.id ? m : named(m, model))
       if (l.list.models.some((m) => m.id === model.id)) return { ...l, list: { ...l.list, models: l.list.models.map(place) } }
       return { ...l, late: l.late.some((m) => m.id === model.id) ? l.late.map(place) : [...l.late, model] }
     })
@@ -134,6 +166,8 @@ export function useSourceModels(source: Source | null) {
 /** What models.dev knows is off, or nothing at all, when this router has no lookup. */
 const NOTHING: ModelDirectory = { status: "off", exact: false, models: [] }
 
+const stated = (m: DirectoryModel, now: { state: SourceState; route?: string } | undefined): DirectoryModel => (now ? { ...m, state: now.state, route: now.route } : m)
+
 /** Waits this long after the last key before asking. */
 const TYPING_MS = 250
 
@@ -141,13 +175,21 @@ const TYPING_MS = 250
 export function useDirectory(provider: string | null, query: { q: string } | { id: string } | null, wait = TYPING_MS) {
   const ask = provider === null || query === null ? null : `/api/model-directory?${new URLSearchParams({ provider, ...query })}`
   const [state, setState] = useState<{ ask: string; answer: ModelDirectory } | null>(null)
+  const [turn, setTurn] = useState(0)
+  // Changes made since models.dev was last asked: that answer may have been put together before them.
+  const since = useRef(new Map<string, { state: SourceState; route?: string }>())
+  const last = useRef<string | null>(null)
+  last.current = state?.ask ?? null
   useEffect(() => {
     if (ask === null) return
     const ctl = new AbortController()
+    // For the answer on screen, asked for again, nobody is typing.
     const t = setTimeout(() => {
+      const newer: typeof since.current = new Map()
+      since.current = newer
       get<ModelDirectory>(ask, { signal: ctl.signal }).then(
         (answer) => {
-          if (!ctl.signal.aborted) setState({ ask, answer })
+          if (!ctl.signal.aborted) setState({ ask, answer: { ...answer, models: answer.models.map((m) => stated(m, newer.get(m.id))) } })
         },
         (e: unknown) => {
           if (ctl.signal.aborted) return
@@ -155,18 +197,20 @@ export function useDirectory(provider: string | null, query: { q: string } | { i
           setState({ ask, answer: missing ? NOTHING : { ...NOTHING, status: "unreachable" } })
         }
       )
-    }, wait)
+    }, last.current === ask ? 0 : wait)
     return () => {
       clearTimeout(t)
       ctl.abort()
     }
-  }, [ask, wait])
+  }, [ask, wait, turn])
   const settle = useCallback((id: string, now: { state: SourceState; route?: string }) => {
+    since.current.set(id, now)
     setState((s) => {
       if (!s?.answer.models.some((m) => m.id === id)) return s
-      const models = s.answer.models.map((m) => (m.id === id ? { ...m, state: now.state, route: now.route } : m))
-      return { ...s, answer: { ...s.answer, models } }
+      return { ...s, answer: { ...s.answer, models: s.answer.models.map((m) => (m.id === id ? stated(m, now) : m)) } }
     })
   }, [])
-  return { answer: ask !== null && state?.ask === ask ? state.answer : null, asking: ask !== null && state?.ask !== ask, settle }
+  /** Asks the same again; the answer on screen stays until the new one is in. */
+  const again = useCallback(() => setTurn((n) => n + 1), [])
+  return { answer: ask !== null && state?.ask === ask ? state.answer : null, asking: ask !== null && state?.ask !== ask, settle, again }
 }
