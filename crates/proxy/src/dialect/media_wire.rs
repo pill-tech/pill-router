@@ -1446,6 +1446,9 @@ mod tests {
             json!({"type": "code_interpreter", "container": {"type": "auto"}}),
             json!({"type": "computer_use_preview", "display_width": 1024,
                    "display_height": 768, "environment": "browser"}),
+            // Codex's MCP tools and Muse Code's.
+            json!({"type": "namespace", "name": "mcp__x", "tools": [func]}),
+            json!({"type": "namespace", "name": "muse", "tools": [func]}),
             // Any future type, a non-string or missing `type`, an entry
             // that is not an object, a function with no string name.
             json!({"type": "future_tool"}),

@@ -2058,6 +2058,61 @@ target = { kind = "api_provider_pool", providers = ["chat"] }
         assert_eq!(row(&c, "gpt-6-codex-chat"), chat_only);
     }
 
+    /// What a Responses target that cannot serve now does to the hint, beside
+    /// a Chat provider that can.
+    #[test]
+    fn muse_beside_chat_when_the_native_target_is_out_of_service() {
+        let base = |native: &str| {
+            format!(
+                r#"
+{native}
+[[api_providers]]
+id = "chat"
+dialect = "openai_chat"
+base_url = "http://127.0.0.1:9/v1"
+[[models]]
+model = "gpt-6-mixed"
+"#
+            )
+        };
+        let provider = |more: &str| {
+            base(&format!(
+                "[[api_providers]]\nid = \"resp\"\ndialect = \"openai_responses\"\n\
+                 base_url = \"http://127.0.0.1:9/v1\"\n{more}"
+            )) + "[[models.tiers]]\n\
+                  target = { kind = \"api_provider_pool\", providers = [\"resp\", \"chat\"] }"
+        };
+        let account = |more: &str| {
+            base(&format!(
+                "[[accounts]]\nid = \"cx\"\nprovider = \"codex\"\nhttp_oauth_enabled = true\n{more}"
+            )) + "[[models.tiers]]\n\
+                  target = { kind = \"subscription_pool\", provider = \"codex\" }\n\
+                  [[models.tiers]]\n\
+                  target = { kind = \"api_provider_pool\", providers = [\"chat\"] }"
+        };
+        let hint = |s: &ProxyState| {
+            let c = capabilities(s, None);
+            let m = model(&c, "gpt-6-mixed");
+            assert_eq!(m.wires, vec!["openai_responses", "openai_chat"]);
+            m.recommended_harnesses.clone()
+        };
+        let with = vec!["codex", "opencode", "pi", "muse"];
+        let without = vec!["codex", "opencode", "pi"];
+
+        assert_eq!(hint(&state(&provider(""))), with);
+        assert_eq!(hint(&state(&provider("enabled = false"))), without);
+        // Only `enabled` is read: a $0 cap pauses the provider all the same,
+        // but the hint stays.
+        assert_eq!(hint(&state(&provider("monthly_cap_usd = 0.0"))), with);
+
+        assert_eq!(hint(&state(&account(""))), with);
+        assert_eq!(hint(&state(&account("enabled = false"))), without);
+        let s = state(&account(""));
+        s.db.upsert_account("cx", SubscriptionProvider::Codex, "", "needs_signin")
+            .unwrap();
+        assert_eq!(hint(&s), without);
+    }
+
     /// Every recommended client can use one of the model's wires, and each
     /// list keeps the same order.
     #[test]
