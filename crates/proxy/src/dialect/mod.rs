@@ -1,6 +1,7 @@
 //! Wire dialects: request parsing/serialization, upstream stream decoders,
 //! client stream writers and non-stream assemblers.
 
+pub(crate) mod answer_format;
 pub mod anthropic;
 mod call_order;
 pub mod gemini;
@@ -11,6 +12,7 @@ pub mod openai_responses;
 
 use bytes::Bytes;
 use pill_router_core::ApiDialect;
+use pill_router_core::config::ResponseFormat;
 use serde_json::{Value, json};
 
 use crate::canonical::{
@@ -176,20 +178,33 @@ pub fn build_request(
     req: &CanonicalRequest,
     upstream_model: &str,
 ) -> Result<Value, BuildError> {
-    build_request_with(upstream, req, upstream_model, false)
+    build_request_with(upstream, req, upstream_model, ChatExtras::default())
 }
 
-/// As [`build_request`]. With `send_reasoning`, a Responses client's earlier
-/// reasoning goes to a Chat provider as `reasoning_content`
-/// ([`pill_router_core::ParamTransforms::send_reasoning_content`]); no other
-/// client's and no other wire's body changes.
+/// What a Chat provider is sent of a Responses client's request only when its
+/// settings say so: nothing by default.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct ChatExtras {
+    /// Earlier reasoning, as `reasoning_content`
+    /// ([`pill_router_core::config::ParamTransforms::send_reasoning_content`]).
+    pub send_reasoning: bool,
+    /// The answer format, as the `response_format` the model takes
+    /// ([`pill_router_core::config::ParamTransforms::response_format`]).
+    pub response_format: Option<ResponseFormat>,
+}
+
+/// As [`build_request`], with `extras` for a Responses client on a Chat
+/// provider; no other client's and no other wire's body changes.
 pub(crate) fn build_request_with(
     upstream: ApiDialect,
     req: &CanonicalRequest,
     upstream_model: &str,
-    send_reasoning: bool,
+    extras: ChatExtras,
 ) -> Result<Value, BuildError> {
-    let send_reasoning = send_reasoning && req.origin == Some(ApiDialect::OpenaiResponses);
+    let extras = match req.origin {
+        Some(ApiDialect::OpenaiResponses) => extras,
+        _ => ChatExtras::default(),
+    };
     // A Responses stored prompt (`prompt`) or conversation state
     // (`previous_response_id`, `conversation`) has no form on any other
     // wire: the router never plans such a target
@@ -202,7 +217,7 @@ pub(crate) fn build_request_with(
     }
     let mut v = match upstream {
         ApiDialect::AnthropicMessages => anthropic::build_request(req, upstream_model)?,
-        ApiDialect::OpenaiChat => openai_chat::build_request(req, upstream_model, send_reasoning)?,
+        ApiDialect::OpenaiChat => openai_chat::build_request(req, upstream_model, extras)?,
         ApiDialect::OpenaiResponses => openai_responses::build_request(req, upstream_model)?,
         ApiDialect::GeminiNative => gemini::build_request(req, upstream_model)?,
     };

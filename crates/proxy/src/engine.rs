@@ -4717,7 +4717,7 @@ impl<'a> Engine<'a> {
     /// `inline_images`: the upstream cannot fetch remote images, so they are
     /// sent inline (in a passthrough, which only a Responses body is then,
     /// where they are).
-    /// `send_reasoning`: the provider wants earlier reasoning back
+    /// `extras`: what the provider takes besides
     /// ([`dialect::build_request_with`]).
     ///
     /// Also returns whether the router chose the body's `max_tokens` (a
@@ -4737,7 +4737,7 @@ impl<'a> Engine<'a> {
         producer: pill_router_core::ModelFamily,
         passthrough: bool,
         inline_images: bool,
-        send_reasoning: bool,
+        extras: dialect::ChatExtras,
     ) -> Result<(Value, bool), BodyError> {
         self.strip_usage_chunk = false;
         self.thinking_recovered = false;
@@ -4788,7 +4788,7 @@ impl<'a> Engine<'a> {
         // After the signatures are looked up, which the client's names key.
         self.tool_names = (self.media.muse && dialect == ApiDialect::OpenaiChat)
             .then(|| dialect::muse::ToolNames::rename(&mut c).into());
-        let mut body = dialect::build_request_with(dialect, &c, upstream_model, send_reasoning)?;
+        let mut body = dialect::build_request_with(dialect, &c, upstream_model, extras)?;
         if self.builds_uncapped(dialect) {
             dialect::gemini::drop_output_cap(&mut body);
         }
@@ -5949,6 +5949,10 @@ impl<'a> Engine<'a> {
         if self.media_blocked(&target.key, passthrough, false) {
             return self.media_skip(&target.key);
         }
+        let extras = dialect::ChatExtras {
+            send_reasoning: p.transforms.send_reasoning_content,
+            response_format: p.transforms.response_format_for(&upstream_model),
+        };
         let (mut body, defaulted) = match self
             .upstream_body(
                 p.dialect,
@@ -5956,13 +5960,25 @@ impl<'a> Engine<'a> {
                 target.family(),
                 passthrough,
                 p.transforms.inline_remote_images && !search,
-                p.transforms.send_reasoning_content,
+                extras,
             )
             .await
         {
             Ok(b) => b,
             Err(e) => return self.body_error(&api_key(&p.id), e, true),
         };
+        if self.client() == ApiDialect::OpenaiResponses
+            && p.dialect == ApiDialect::OpenaiChat
+            && let Some(format) =
+                dialect::answer_format::unsent(self.ctx.body.get("text"), extras.response_format)
+        {
+            tracing::warn!(
+                provider = %p.id,
+                model = %upstream_model,
+                format = ?format,
+                "the client's answer format is not sent to this provider: the model may answer in free text"
+            );
+        }
         // The requested speed, in this provider's own field (web search
         // never has one: its body goes as sent).
         let speed_pick = self.speed_pick(Some(p.dialect), None, true, &upstream_model);
@@ -6723,7 +6739,7 @@ impl<'a> Engine<'a> {
                 target.family(),
                 passthrough,
                 false,
-                false,
+                dialect::ChatExtras::default(),
             )
             .await
         {
