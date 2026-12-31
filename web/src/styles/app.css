@@ -3909,8 +3909,8 @@ pre.snippet {
   color: var(--mu);
   overflow-wrap: anywhere;
 }
-/* Add models: a provider, a search inside it, a ledger of its models with one button each. Text starts on the title's
-   edge; a row's hover fill reaches 12px past it on both sides. */
+/* Add models: a provider, a search inside it, a ledger of its models with one button each. Every control and every line
+   of text starts on the title's edge or ends on Close's; a row's hover fill reaches 12px past both. */
 [data-slot="dialog-content"].am {
   display: flex;
   flex-direction: column;
@@ -3955,7 +3955,7 @@ pre.snippet {
 }
 .am-bar {
   display: grid;
-  grid-template-columns: fit-content(46%) minmax(0, 1fr) auto;
+  grid-template-columns: fit-content(40%) minmax(0, 1fr) auto auto;
   align-items: center;
   gap: 8px;
 }
@@ -3977,6 +3977,11 @@ pre.snippet {
 .am .am-source:hover,
 .am .am-source[data-open] {
   background: var(--s3);
+}
+/* Muted text is too faint on that fill. */
+.am-source:hover .am-kind,
+.am-source[data-open] .am-kind {
+  color: var(--tx);
 }
 .am-source-name,
 .am-mi-name {
@@ -4025,6 +4030,7 @@ pre.snippet {
   background: transparent;
   font-size: 14px;
   line-height: 20px;
+  text-overflow: ellipsis;
 }
 .am .am-q:focus-visible {
   outline: none;
@@ -4044,23 +4050,13 @@ pre.snippet {
 .am-count:empty {
   display: none;
 }
-.am-status {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 4px 16px;
-  min-height: 20px;
-}
-.am-facts {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 0 5px;
-  min-width: 0;
+/* How old the list is, beside the button that asks for it again. */
+.am-when {
+  margin-inline: 4px -4px;
   font-size: 13px;
   line-height: 18px;
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
   color: var(--mu);
 }
 .am-auto {
@@ -4069,6 +4065,9 @@ pre.snippet {
   align-items: center;
   gap: 4px 16px;
   min-width: 0;
+}
+.am-auto .am-reason {
+  flex: 1 0 100%;
 }
 .am-patterns {
   display: flex;
@@ -4092,6 +4091,19 @@ pre.snippet {
   margin: 0;
   font-size: 12px;
   overflow-wrap: anywhere;
+}
+/* Why there is no list, or no newer one: the line above where it would be. */
+.am-problem {
+  font-size: 13px;
+  line-height: 18px;
+  overflow-wrap: anywhere;
+}
+/* Still in the page, so what comes into it is read out, but takes no room. */
+.am-problem:empty {
+  position: absolute;
+}
+.am-problem span {
+  color: var(--mu);
 }
 .am .am-retry {
   position: relative;
@@ -4231,6 +4243,7 @@ pre.snippet {
   height: 100%;
 }
 .am .am-open {
+  position: relative;
   flex: 1 1 auto;
   display: flex;
   flex-direction: column;
@@ -4246,7 +4259,16 @@ pre.snippet {
   text-align: start;
   cursor: pointer;
 }
+/* The ring stands clear of the text, in the row's own padding. */
 .am .am-open:focus-visible {
+  outline: none;
+}
+.am .am-open:focus-visible::before {
+  content: "";
+  position: absolute;
+  inset: 2px -8px;
+  border-radius: 8px;
+  outline: 2px solid var(--sig);
   outline-offset: -2px;
 }
 .am-name,
@@ -4274,14 +4296,32 @@ pre.snippet {
   color: var(--mu);
   white-space: nowrap;
 }
-/* One width for Add, Remove and Edit route, so a press never moves anything. */
+/* One width for Add, Remove and Edit route, so a press never moves anything. Each pill is as wide as its word, and the
+   whole slot, as tall as the row, is where it is pressed. */
 .am-act {
   flex: none;
+  display: flex;
+  justify-content: flex-end;
   width: 92px;
 }
-.am .am-act .btn {
-  width: 100%;
-  padding-inline: 0;
+.am .am-act .btn,
+.am .am-details .btn,
+.am .am-custom .btn {
+  position: relative;
+}
+.am .am-act .btn::after {
+  content: "";
+  position: absolute;
+  inset-block: calc((100% - var(--am-row)) / 2);
+  inset-inline: auto 0;
+  width: 92px;
+}
+/* On an open row's fill, one tone step up, as on the ground. */
+.am-item[data-open] .btn:not(.btn-ghost) {
+  background: var(--s3);
+}
+.am-item[data-open] .btn:not(.btn-ghost):hover {
+  background: var(--edge-strong);
 }
 .am-item-row:hover .btn-ghost:hover,
 .am-item[data-open] .btn-ghost:hover {
@@ -4329,6 +4369,11 @@ pre.snippet {
 .am-details .mono {
   font-size: 12px;
 }
+.am-details p {
+  font-size: 13px;
+  line-height: 18px;
+  color: var(--mu);
+}
 .am-group,
 .am-line {
   display: flex;
@@ -4347,6 +4392,23 @@ pre.snippet {
 .am-custom {
   height: var(--am-row);
   padding: 0 12px;
+}
+.am-custom .btn {
+  min-width: 0;
+  max-width: 100%;
+  flex: 0 1 auto;
+}
+/* A long id is what gives way, not what the button does. */
+.am-custom-words {
+  display: flex;
+  min-width: 0;
+  line-height: 20px;
+  white-space: pre;
+}
+.am-custom-id {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .am-skel {
   display: flex;
@@ -4382,7 +4444,7 @@ pre.snippet {
   width: 30cqi;
 }
 .am-skel .am-skel-act {
-  width: 60px;
+  width: 50px;
   height: 28px;
 }
 @keyframes am-pulse {
@@ -4393,13 +4455,17 @@ pre.snippet {
 .am-foot {
   flex: none;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
   padding: 14px 24px;
   border-top: 1px solid var(--edge); /* taste-skill-ignore: the dialog's one rule, above its action */
 }
-.am-foot .am-done {
-  margin-inline-start: auto;
+/* Why the form was refused, above the button that was pressed, so it shows however far the fields scroll. */
+.am-foot .inline-err {
+  flex: 1 0 100%;
+  margin: 0 0 4px;
+  overflow-wrap: anywhere;
 }
 .am-form {
   flex: 1 1 auto;
@@ -4414,6 +4480,10 @@ pre.snippet {
   overflow-y: auto;
   overscroll-behavior: contain;
 }
+/* As far under its label as a field is. */
+.am-accepts .pills {
+  margin-top: 6px;
+}
 /* Touch and narrow windows: 44px controls, and 16px type in the search so iOS never zooms on focus. */
 @media (pointer: coarse), (max-width: 768px) {
   .am-list {
@@ -4427,8 +4497,24 @@ pre.snippet {
   .am .am-q {
     font-size: 16px;
   }
-  .am-act {
-    width: 104px;
+  .am-act,
+  .am .am-act .btn::after {
+    width: 96px;
+  }
+  /* In the list the pill stays small and the press is 44px. */
+  .am .am-act .btn,
+  .am .am-details .btn,
+  .am .am-custom .btn {
+    min-width: 0;
+    height: 32px;
+    padding-inline: 14px;
+    font-size: 14px;
+  }
+  .am .am-details .btn::after,
+  .am .am-custom .btn::after {
+    content: "";
+    position: absolute;
+    inset: calc(50% - 22px) 0;
   }
   .am-mi {
     min-height: 44px;
@@ -4445,8 +4531,9 @@ pre.snippet {
   .am .am-refresh {
     margin-inline-end: -13px;
   }
-  .am-facts:has(.am-retry) {
-    min-height: 44px;
+  /* Room for Try again's 44px. */
+  .am-problem p {
+    padding-block: 13px;
   }
   .am .am-retry::after {
     content: "";
@@ -4470,11 +4557,11 @@ pre.snippet {
     padding: env(safe-area-inset-top) env(safe-area-inset-right) 0 env(safe-area-inset-left);
   }
   .am-top {
-    gap: 8px;
-    padding: 10px 16px 4px;
+    gap: 2px;
+    padding: 6px 16px 2px;
   }
   .am-bar {
-    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-columns: minmax(0, 1fr) auto auto;
   }
   .am .am-source {
     justify-self: start;
@@ -4483,20 +4570,33 @@ pre.snippet {
     grid-row: 2;
     grid-column: 1 / -1;
   }
-  .am-status {
-    gap: 0 16px;
+  /* Under the switch's words, in what its 44px leaves. */
+  .am-patterns {
+    margin-top: -14px;
+    padding-inline-start: 44px;
   }
   .am-list {
-    padding-inline: 4px;
+    padding: 4px 4px 8px;
   }
   .am-blank {
-    padding-inline: 16px;
+    padding: 12px 16px 24px;
+  }
+  /* Beside its button the time says enough, and the provider's name keeps its room. */
+  .am-when-word {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
   }
   .am-fields {
     padding-inline: 16px;
   }
   .am-foot {
-    padding: 12px 16px calc(16px + env(safe-area-inset-bottom));
+    padding: 8px 16px calc(12px + env(safe-area-inset-bottom));
+  }
+  .am-foot > .btn {
+    flex: 1 1 auto;
   }
 }
 /* A phone with its keyboard up, or a very small one: the sheet scrolls past three rows of list, and the footer leaves
@@ -4514,11 +4614,12 @@ pre.snippet {
     display: none;
   }
 }
-/* Short, wide screens (a phone on its side, a laptop zoomed in): the dialog is as tall as its content, up to the
-   screen, and only the list shrinks to fit, so Done shows without scrolling. */
+/* Short, wide screens (a phone on its side, a laptop zoomed in): the title and the controls share one line, the dialog is
+   as tall as its content, up to the screen, and only the list shrinks to fit, so Done shows without scrolling. */
 @media (max-height: 560px) and (min-width: 641px) {
   [data-slot="dialog-content"].am,
   [data-slot="dialog-content"].am:has(input:focus, textarea:focus, select:focus) {
+    width: min(760px, calc(100vw - 16px));
     height: fit-content;
     max-height: calc(100vh - 16px); /* taste-skill-ignore: fallback before dvh */
     max-height: calc(100dvh - 16px - env(safe-area-inset-top) - env(safe-area-inset-bottom));
@@ -4526,9 +4627,55 @@ pre.snippet {
     overflow-y: auto;
   }
   .am-top {
-    gap: 6px;
-    padding-top: 10px;
-    padding-bottom: 4px;
+    padding-block: 10px 2px;
+  }
+  .am-fields .form-row {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .am-controls {
+    display: grid;
+    grid-template-columns: auto fit-content(200px) minmax(0, 1fr) auto auto;
+    align-items: center;
+    gap: 4px 12px;
+  }
+  .am-controls .am-head,
+  .am-controls .am-bar {
+    display: contents;
+  }
+  .am-controls [data-slot="dialog-title"],
+  .am-controls .am-source,
+  .am-controls .am-field,
+  .am-controls .am-refresh,
+  .am-controls .am-close {
+    grid-row: 1;
+  }
+  .am-controls .am-close {
+    grid-column: 5;
+  }
+  .am-controls .am-refresh {
+    margin-inline-end: -12px;
+  }
+  /* The list's age ends the switch's line. */
+  .am-controls .am-auto,
+  .am-controls .am-when {
+    grid-row: 2;
+    grid-column: 1 / -1;
+  }
+  .am-controls .am-auto {
+    padding-inline-end: 112px;
+  }
+  .am-controls .am-when {
+    justify-self: end;
+    margin: 0;
+  }
+  /* On the switch's own line, whatever wraps under it. */
+  .am-controls:has(.am-auto) .am-when {
+    align-self: start;
+    line-height: 20px;
+  }
+  .am-controls .am-problem {
+    grid-row: 3;
+    grid-column: 1 / -1;
   }
   .am-list {
     flex: 0 1 280px;
@@ -4536,6 +4683,11 @@ pre.snippet {
   }
   .am-foot {
     padding-block: 8px;
+  }
+}
+@media (pointer: coarse) and (max-height: 560px) and (min-width: 641px), (max-height: 560px) and (min-width: 641px) and (max-width: 768px) {
+  .am-controls:has(.am-auto) .am-when {
+    line-height: 44px;
   }
 }
 @media (prefers-reduced-motion: reduce) {
@@ -4549,25 +4701,42 @@ pre.snippet {
   max-width: 100%;
   padding-inline-end: 10px;
 }
-/* An API's model count: a value that leads to its routes. */
-.row .prov-models {
-  display: block;
-  width: fit-content;
-  margin-top: 2px;
+/* An API's name, then its model count: a value that leads to its routes. */
+.prov-name {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0 10px;
+}
+.prov-name b {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.prov-name a {
+  flex: none;
   font-size: 13px;
   line-height: 18px;
   font-variant-numeric: tabular-nums;
+  color: var(--mu);
   text-decoration: underline;
   text-decoration-color: var(--edge-strong);
   text-underline-offset: 2px;
 }
-.row .prov-models:hover {
+.prov-name a:hover {
+  color: var(--tx);
   text-decoration-color: currentColor;
 }
 @media (pointer: coarse), (max-width: 768px) {
-  .row .prov-models {
+  .prov-name a {
+    min-width: 44px;
     padding-block: 13px;
-    margin-block: -9px -13px;
+    margin-block: -13px;
+  }
+}
+/* One column: the count ends on the edge the health tag does. */
+@media (max-width: 900px) {
+  .prov-name {
+    justify-content: space-between;
   }
 }
 

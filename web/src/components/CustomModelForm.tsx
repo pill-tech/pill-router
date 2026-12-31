@@ -194,14 +194,14 @@ export function CustomModelForm({
             <FieldLabel>Efforts</FieldLabel>
             <Input className="mono" value={values.efforts.value} onValueChange={(v) => type({ efforts: v })} placeholder="low, medium, high…" autoComplete="off" autoCapitalize="none" spellCheck={false} />
           </Field>
-          {error ? (
-            <p className="inline-err" role="alert">
-              {error}
-            </p>
-          ) : null}
         </div>
       </div>
       <div className="am-foot">
+        {error ? (
+          <p className="inline-err" role="alert">
+            {error}
+          </p>
+        ) : null}
         <Button type="submit" className="btn btn-inv" disabled={!ready || busy} focusableWhenDisabled={busy}>
           {edit ? "Save" : "Add"}
         </Button>

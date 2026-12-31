@@ -95,7 +95,10 @@ async function openWith(overrides: Record<string, unknown>, props: Partial<Param
 const grid = (dlg: HTMLElement) => within(dlg).findByRole("grid", { name: "Models" })
 const btn = (dlg: HTMLElement, name: string | RegExp) => within(dlg).getByRole("button", { name })
 const search = (dlg: HTMLElement) => within(dlg).getByRole("searchbox")
-const facts = (dlg: HTMLElement) => dlg.querySelector(".am-facts")!.textContent
+/** What the window says of the list: how many models, how old it is or what it is doing, and what went wrong. */
+const count = (dlg: HTMLElement) => dlg.querySelector(".am-count")!.textContent
+const when = (dlg: HTMLElement) => dlg.querySelector(".am-when")!.textContent
+const problem = (dlg: HTMLElement) => dlg.querySelector(".am-problem")!.textContent
 const rowNames = (dlg: HTMLElement) => [...dlg.querySelectorAll(".am-item-row .am-name")].map((x) => x.textContent)
 const sent = (key: string) => calls.filter((c) => `${c.method} ${c.url.split("?")[0]}` === key)
 
@@ -280,7 +283,8 @@ describe("each row", () => {
     expect(btn(dlg, "Edit route nick")).toHaveTextContent("Edit route")
     expect([...dlg.querySelectorAll(".am-meta")].map((x) => x.textContent)).toEqual(["Not listed"])
     expect(dlg.textContent).not.toMatch(/Reasoning|Images|Vision|Tools/)
-    expect(facts(dlg)).toBe("3 models· Listed just now")
+    expect(count(dlg)).toBe("4 models")
+    expect(when(dlg)).toBe("Listed just now")
     await user.click(btn(dlg, "Edit route nick"))
     expect(onEditRoute).toHaveBeenCalledWith("nick")
     expect(calls.filter((c) => c.method === "POST")).toEqual([])
@@ -411,14 +415,38 @@ describe("each row", () => {
     expect(name).toHaveAttribute("aria-expanded", "false")
     await user.click(name)
     expect(name).toHaveAttribute("aria-expanded", "true")
-    expect(pairs()).toEqual([["ID", "org/a"], ["Context", "1M"], ["Accepts", "Vision, PDF"], ["Efforts", "low, high"], ["Default effort", "low"]])
+    // The row shows the name and the id: neither is said twice.
+    expect(pairs()).toEqual([["Context", "1M"], ["Accepts", "Vision, PDF"], ["Efforts", "low, high"], ["Default effort", "low"]])
     expect(btn(dlg, "Edit Org A")).toBeInTheDocument()
     // One at a time.
     await user.click(btn(dlg, "org/pic"))
-    expect(pairs()).toEqual([["ID", "org/pic"], ["Creates", "Images"]])
+    expect(pairs()).toEqual([["Creates", "Images"]])
     expect(within(dlg).queryByRole("button", { name: /^Edit org/ })).toBeNull()
     await user.click(btn(dlg, "org/c"))
-    expect(pairs()).toEqual([["ID", "org/c"], ["Route", "nick"]])
+    expect(pairs()).toEqual([["Route", "nick"]])
+  })
+
+  test("a name or id cut short in its row is whole in the details; a model nothing is known of says so", async () => {
+    const wide = vi.spyOn(Element.prototype, "scrollWidth", "get").mockImplementation(function (this: Element) {
+      return (this.textContent ?? "").length > 20 ? 500 : 0
+    })
+    try {
+      const long = "vendor/a-model-id-that-is-far-too-long"
+      const { dlg, user } = await openWith({ [LIST]: listOf([m("org/a", { display_name: "A" }), m(long, { display_name: "A model name that is far too long" }), m("org/mine", { state: "added", route: "org/mine" })]) })
+      await grid(dlg)
+      const pairs = () => [...dlg.querySelectorAll(".am-details dl > div")].map((d) => [...d.children].map((x) => x.textContent))
+      await user.click(btn(dlg, /^A model name/))
+      expect(pairs()).toEqual([["Name", "A model name that is far too long"], ["ID", long]])
+      await user.click(btn(dlg, /^A ?org/))
+      expect(pairs()).toEqual([])
+      expect(within(dlg).getByText("No details")).toBeInTheDocument()
+      // With something to press there, nothing needs saying.
+      await user.click(btn(dlg, "org/mine"))
+      expect(btn(dlg, "Edit org/mine")).toBeInTheDocument()
+      expect(within(dlg).queryByText("No details")).toBeNull()
+    } finally {
+      wide.mockRestore()
+    }
   })
 
   test("suggested models come first with Add all, only for ids the API has, and not while searching", async () => {
@@ -448,7 +476,8 @@ describe("each row", () => {
 describe("each list state", () => {
   test("loading: placeholder rows and Listing models", async () => {
     const { dlg } = await openWith({ [LIST]: () => new Promise(() => {}) })
-    expect(facts(dlg)).toBe("Listing models")
+    expect(when(dlg)).toBe("Listing models")
+    expect(count(dlg)).toBe("")
     expect(dlg.querySelectorAll(".am-skel").length).toBeGreaterThan(3)
     expect(within(dlg).queryByRole("grid")).toBeNull()
     expect(within(dlg).queryByRole("button", { name: "Custom model" })).toBeNull()
@@ -460,13 +489,17 @@ describe("each list state", () => {
       [LIST]: () => (n++ === 0 ? listOf([m("org/a", { state: "added", listed: false })], { list: { status: "failed", message: "credential was rejected" }, total: undefined }) : listOf([m("org/a", { state: "added" })])),
     })
     await grid(dlg)
-    expect(facts(dlg)).toBe("Couldn't list models· Key rejectedTry again")
+    expect(problem(dlg)).toBe("Couldn't list models · Key rejected Try again")
+    // Nor say how many there are.
+    expect(count(dlg)).toBe("")
     expect(search(dlg)).toHaveAccessibleName("Search models.dev")
     expect(btn(dlg, "Remove org/a")).toBeInTheDocument()
     // An unread list can't say what isn't on it.
     expect(within(dlg).queryByText("Not listed")).toBeNull()
     await user.click(btn(dlg, "Try again"))
-    await waitFor(() => expect(facts(dlg)).toMatch(/^1 model·/))
+    await waitFor(() => expect(count(dlg)).toBe("1 model"))
+    expect(problem(dlg)).toBe("")
+    expect(when(dlg)).toBe("Listed just now")
     expect(calls.filter((c) => c.url.startsWith(BASE)).map((c) => c.url)).toEqual([`${BASE}/models`, `${BASE}/models?refresh=1`])
     expect(search(dlg)).toHaveFocus()
     expect(search(dlg)).toHaveAccessibleName("Search models")
@@ -474,15 +507,20 @@ describe("each list state", () => {
 
   test("none: No model list, and a search of models.dev", async () => {
     const { dlg } = await openWith({ [LIST]: listOf([], { list: { status: "none" }, total: undefined, fetched_at: undefined }) })
-    await waitFor(() => expect(facts(dlg)).toBe("No model list"))
+    await waitFor(() => expect(when(dlg)).toBe("No model list"))
+    expect(problem(dlg)).toBe("")
     expect(search(dlg)).toHaveAttribute("placeholder", "Search models.dev")
     expect(btn(dlg, "Custom model")).toBeInTheDocument()
   })
 
   test("part of a long list: how many of how many", async () => {
-    const { dlg } = await openWith({ [LIST]: listOf(Array.from({ length: 400 }, (_, i) => m(`org/m-${String(i).padStart(3, "0")}`)), { truncated: true, total: 1214 }) })
+    const { dlg, user } = await openWith({ [LIST]: listOf(Array.from({ length: 400 }, (_, i) => m(`org/m-${String(i).padStart(3, "0")}`)), { truncated: true, total: 1214 }) })
     await grid(dlg)
-    expect(facts(dlg)).toMatch(/^400 of 1,214 models·/)
+    expect(count(dlg)).toBe("400 of 1,214 models")
+    // A search is of the ones held.
+    await user.type(search(dlg), "m-39")
+    expect(count(dlg)).toBe("10 of 400")
+    await user.clear(search(dlg))
     expect(dlg.querySelectorAll(".am-item").length).toBeLessThan(60)
   })
 
@@ -491,7 +529,7 @@ describe("each list state", () => {
     expect(await within(empty.dlg).findByText("No models")).toBeInTheDocument()
     empty.view.unmount()
     const { dlg } = await openWith({ [LIST]: reply(500, { error: { type: "internal", message: "database is locked" } }) })
-    await waitFor(() => expect(facts(dlg)).toBe("Couldn't list models· Database is lockedTry again"))
+    await waitFor(() => expect(problem(dlg)).toBe("Couldn't list models · Database is locked Try again"))
   })
 
   test("an older router: models can't be changed here, and the rest of the window still works", async () => {
@@ -522,7 +560,8 @@ describe("each list state", () => {
     expect(within(dlg).queryByRole("button", { name: "Edit gpt-a" })).toBeNull()
     calls.length = 0
     await user.click(btn(dlg, "Refresh models"))
-    await waitFor(() => expect(facts(dlg)).toMatch(/^1 model· Couldn't refresh· Timed out/))
+    await waitFor(() => expect(problem(dlg)).toBe("Couldn't refresh · Timed out"))
+    expect(count(dlg)).toBe("1 model")
     expect(calls.map((c) => `${c.method} ${c.url}`)).toEqual(["POST /api/models/refresh", `GET ${at}`])
     expect(calls[0]!.body).toEqual({ source_kind: "subscription" })
   })
@@ -556,9 +595,10 @@ describe("search", () => {
       [ADD]: { model: m("acme/atlas", { display_name: "Atlas", state: "added", listed: false }) },
     })
     await grid(dlg)
+    expect(count(dlg)).toBe("2 models")
     await user.type(search(dlg), "one alpha")
     expect(rowNames(dlg)).toEqual(["Alpha One"])
-    expect(dlg.querySelector(".am-count")).toHaveTextContent("1 of 2")
+    expect(count(dlg)).toBe("1 of 2")
     await user.clear(search(dlg))
     await user.type(search(dlg), "z")
     expect(within(dlg).getByText("No matches")).toBeInTheDocument()
@@ -618,6 +658,14 @@ describe("search", () => {
     await user.type(search(dlg), "atlas")
     expect(await within(dlg).findByText("models.dev")).toBeInTheDocument()
     expect(within(dlg).queryByText(/^Not listed/)).toBeNull()
+  })
+
+  test("one total, searching or not: a model added by hand counts though the API doesn't list it", async () => {
+    const { dlg, user } = await openWith({ [LIST]: listOf([m("org/a"), m("org/b"), m("org/own", { state: "added", listed: false })]) })
+    await grid(dlg)
+    expect(count(dlg)).toBe("3 models")
+    await user.type(search(dlg), "own")
+    expect(count(dlg)).toBe("1 of 3")
   })
 
   test("a list that failed or doesn't exist searches models.dev beside what is routed, under its own name", async () => {
@@ -1088,11 +1136,20 @@ describe("sizes", () => {
     const wide = media("(max-height: 560px) and (min-width: 641px)")
     expect(rule(wide, '[data-slot="dialog-content"].am:has(input:focus, textarea:focus, select:focus)')).toMatch(/height: fit-content;[\s\S]*max-height: calc\(100dvh - 16px/)
     expect(rule(wide, ".am-list")).toMatch(/flex: 0 1 280px;\s*min-height: 96px/)
+    // The title shares the controls' line, which is what leaves room for a third row.
+    for (const part of ['.am-controls [data-slot="dialog-title"]', ".am-controls .am-source", ".am-controls .am-field", ".am-controls .am-refresh"]) expect(wide.slice(wide.indexOf(part))).toMatch(/^[^{]*\{\s*grid-row: 1;/)
     for (const part of ["\n.am-top", "\n.am-foot"]) expect(rule(css, part)).toMatch(/flex: none/)
   })
 
   test("a row fills only under a pointer that hovers, and Add, Remove and Edit route share one width", () => {
     expect(rule(media("(hover: hover)", ".am-item-row"), ".am-item-row:hover")).toMatch(/background: var\(--s1\)/)
     expect(rule(css, "\n.am-act")).toMatch(/width: 92px/)
+  })
+
+  test("on touch a row's button looks small and takes a press the height of its row", () => {
+    const touch = media("(pointer: coarse), (max-width: 768px)", ".am-field")
+    expect(rule(touch, ".am .am-custom .btn")).toMatch(/height: 32px/)
+    expect(rule(css, "\n.am .am-act .btn::after")).toMatch(/inset-block: calc\(\(100% - var\(--am-row\)\) \/ 2\)/)
+    expect(rule(touch, ".am .am-act .btn::after")).toMatch(/width: 96px/)
   })
 })

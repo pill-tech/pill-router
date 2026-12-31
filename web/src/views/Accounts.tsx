@@ -909,15 +909,17 @@ export function ProviderRow({
   return (
     <div className="row prov">
       <div className="t">
-        <b>{p.name || p.id}</b>
+        <div className="prov-name">
+          <b>{p.name || p.id}</b>
+          {models === undefined ? null : (
+            <Link to={`/routes?api=${encodeURIComponent(p.id)}`} aria-label={`${modelsWord(models)} from ${p.name || p.id}`}>
+              {modelsWord(models)}
+            </Link>
+          )}
+        </div>
         <span className="sub">
           {dialectName[p.dialect]} · <span className="mono" translate="no">{p.base_url}</span>
         </span>
-        {models === undefined ? null : (
-          <Link className="prov-models" to={`/routes?api=${encodeURIComponent(p.id)}`} aria-label={`${modelsWord(models)} from ${p.name || p.id}`}>
-            {modelsWord(models)}
-          </Link>
-        )}
       </div>
       <div className="c2 fig">
         {`${usd(h?.spend_today_usd ?? 0)} today`}

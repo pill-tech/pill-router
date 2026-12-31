@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type ReactNode, type RefObject } from "react"
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode, type RefObject } from "react"
 import { Dialog, DialogBackdrop, DialogClose, DialogContent, DialogTitle } from "@ui-sdk/react/dialog"
 import { Input } from "@ui-sdk/react/input"
 import { Menu, MenuContent, MenuItem, MenuItemIndicator, MenuRadioGroup, MenuRadioItem, MenuSeparator, MenuTrigger } from "@ui-sdk/react/menu"
@@ -33,7 +33,8 @@ const SKELETON_ROWS = 7
 /** The shortest and longest text models.dev is searched for. */
 const DIRECTORY_CHARS = [2, 200] as const
 
-const count = (n: number, of?: number) => `${of === undefined ? "" : `${n.toLocaleString("en-US")} of `}${(of ?? n).toLocaleString("en-US")} ${(of ?? n) === 1 ? "model" : "models"}`
+const num = (n: number) => n.toLocaleString("en-US")
+const modelsWord = (n: number) => `${num(n)} ${n === 1 ? "model" : "models"}`
 
 /** On touch the search doesn't take focus on open: the keyboard would cover the list. */
 const isTouch = () => typeof window !== "undefined" && !!window.matchMedia?.("(pointer: coarse)").matches
@@ -413,9 +414,14 @@ function Body({
         stop: true,
         render: ({ tabIndex }) => (
           <div role="gridcell" aria-colspan={2} className="am-cell am-custom">
-            <Button className="am-open" data-col="act" tabIndex={tabIndex} onClick={() => setForm({ id: text })}>
-              <span className="am-name">
-                Add “<span translate="no">{text}</span>” as a custom model
+            <Button className="btn btn-sm btn-line" data-col="act" tabIndex={tabIndex} aria-label={`Add “${text}” as a custom model`} onClick={() => setForm({ id: text })}>
+              <Icon name="plus" size="sm" />
+              <span className="am-custom-words">
+                <span>Add “</span>
+                <span className="am-custom-id" translate="no">
+                  {text}
+                </span>
+                <span>” as a custom model</span>
               </span>
             </Button>
           </div>
@@ -462,25 +468,24 @@ function Body({
     )
   }
 
-  const listed = models.filter((m) => m.listed).length
-  const total = from.list?.total ?? listed
-  const reason = listReason(from.list?.list.message)
-  const facts: string[] = loading || from.phase === "loading" ? ["Listing models"] : []
-  if (facts.length === 0 && !gone && from.list) {
-    if (status === "failed") facts.push("Couldn't list models", ...(reason ? [reason] : []))
-    else if (status === "none") facts.push("No model list")
-    else {
-      facts.push(from.list.truncated ? count(listed, total) : count(total))
-      if (from.problem) facts.push("Couldn't refresh", from.problem)
-      if (from.list.fetched_at) facts.push(`Listed ${ago(from.list.fetched_at, now)}`)
-    }
+  const listing = loading || from.phase === "loading"
+  const read = listing || gone ? undefined : status
+  // One count, always of the list's own rows: those that match, or all of them.
+  const tally = () => {
+    if (loading || models.length === 0) return ""
+    if (text) return `${num(own.length)} of ${num(models.length)}`
+    if (status !== "ok") return ""
+    if (!from.list?.truncated) return modelsWord(models.length)
+    const unlisted = models.filter((m) => !m.listed).length
+    return `${num(models.length)} of ${modelsWord((from.list.total ?? models.length - unlisted) + unlisted)}`
   }
-  const retry = facts[0] === "Couldn't list models"
+  const reason = listReason(from.list?.list.message)
+  const problem = read === "failed" ? ["Couldn't list models", reason] : read === "ok" && from.problem ? ["Couldn't refresh", from.problem] : []
   const elsewhere = isApi && !loading && (status === "failed" || status === "none") ? "Search models.dev" : "Search models"
 
   return (
     <>
-      <div className="am-top">
+      <div className="am-top am-controls">
         <div className="am-head">
           <DialogTitle ref={titleRef} tabIndex={-1}>
             Add models
@@ -546,69 +551,77 @@ function Body({
                       spellCheck={false}
                     />
                     <span className="am-count" aria-live="polite">
-                      {text && models.length > 0 ? `${own.length.toLocaleString("en-US")} of ${models.length.toLocaleString("en-US")}` : ""}
+                      {tally()}
                     </span>
                   </div>
+                  <p className="am-when">
+                    <span aria-live="polite">{listing ? "Listing models" : read === "none" ? "No model list" : ""}</span>
+                    {read === "ok" && from.list?.fetched_at ? (
+                      <>
+                        <span className="am-when-word">Listed </span>
+                        {ago(from.list.fetched_at, now)}
+                      </>
+                    ) : null}
+                  </p>
                   <Button className="btn btn-ghost btn-icon am-icon am-refresh" aria-label="Refresh models" title="Refresh models" onClick={refresh}>
                     <Icon name="refresh" />
                   </Button>
                 </>
               )}
             </div>
-            {gone ? null : (
-              <div className="am-status">
-                <p className="am-facts" aria-live="polite">
-                  {facts.map((f, i) => (
-                    <span key={f}>
-                      {i > 0 ? <span aria-hidden="true">· </span> : null}
-                      {f}
-                    </span>
-                  ))}
-                  {retry ? (
-                    <Button
-                      className="am-retry"
-                      onClick={() => {
-                        refresh()
-                        // The button goes while the list reloads; the search keeps the focus in the window.
-                        searchRef.current?.focus()
-                      }}
-                    >
-                      Try again
-                    </Button>
-                  ) : null}
-                </p>
-                {api && !loading ? (
-                  <div className="am-auto">
-                    <SwitchRow label="Add all models automatically" checked={auto?.enabled ?? false} onChange={switchAuto} />
-                    {auto?.include?.length || auto?.exclude?.length ? (
-                      <dl className="am-patterns">
-                        {auto.include?.length ? (
-                          <div>
-                            <dt>Include</dt>
-                            <dd className="mono" translate="no">
-                              {auto.include.join(", ")}
-                            </dd>
-                          </div>
-                        ) : null}
-                        {auto.exclude?.length ? (
-                          <div>
-                            <dt>Exclude</dt>
-                            <dd className="mono" translate="no">
-                              {auto.exclude.join(", ")}
-                            </dd>
-                          </div>
-                        ) : null}
-                      </dl>
+            {api && !gone && !loading ? (
+              <div className="am-auto">
+                <SwitchRow label="Add all models automatically" checked={auto?.enabled ?? false} onChange={switchAuto} />
+                {auto?.include?.length || auto?.exclude?.length ? (
+                  <dl className="am-patterns">
+                    {auto.include?.length ? (
+                      <div>
+                        <dt>Include</dt>
+                        <dd className="mono" translate="no">
+                          {auto.include.join(", ")}
+                        </dd>
+                      </div>
                     ) : null}
-                    {discoveryError ? (
-                      <p className="am-reason" role="alert">
-                        {discoveryError}
-                      </p>
+                    {auto.exclude?.length ? (
+                      <div>
+                        <dt>Exclude</dt>
+                        <dd className="mono" translate="no">
+                          {auto.exclude.join(", ")}
+                        </dd>
+                      </div>
                     ) : null}
-                  </div>
+                  </dl>
+                ) : null}
+                {discoveryError ? (
+                  <p className="am-reason" role="alert">
+                    {discoveryError}
+                  </p>
                 ) : null}
               </div>
-            )}
+            ) : null}
+            <div className="am-problem" aria-live="polite">
+              {problem.length > 0 ? (
+                <p>
+                  {problem[0]}
+                  {problem[1] ? <span> · {problem[1]}</span> : null}
+                  {read === "failed" ? (
+                    <>
+                      {" "}
+                      <Button
+                        className="am-retry"
+                        onClick={() => {
+                          refresh()
+                          // The button goes while the list reloads; the search keeps the focus in the window.
+                          searchRef.current?.focus()
+                        }}
+                      >
+                        Try again
+                      </Button>
+                    </>
+                  ) : null}
+                </p>
+              ) : null}
+            </div>
           </>
         ) : null}
       </div>
@@ -654,27 +667,45 @@ function Body({
         />
       )}
       <div className="am-foot">
+        <DialogClose className="btn btn-inv">Done</DialogClose>
         {isApi && !gone && !loading ? (
           <Button className="btn btn-line" onClick={() => setForm({ id: /\s/.test(text) ? "" : text })}>
             Custom model
           </Button>
         ) : null}
-        <DialogClose className="btn btn-inv am-done">Done</DialogClose>
       </div>
     </>
   )
 }
 
-/** What is known of one model, in labelled values. */
+/** What is known of one model, in labelled values. The row above has its name and id: they are here only when cut short there. */
 function Details({ model: m, onEdit }: { model: SourceModel; onEdit?: () => void }) {
-  const facts: Array<[string, ReactNode]> = [
-    [
+  const ref = useRef<HTMLDivElement>(null)
+  const [cut, setCut] = useState({ name: false, id: false })
+  useLayoutEffect(() => {
+    const row = ref.current?.closest(".am-item")?.querySelector<HTMLElement>(".am-open")
+    if (!row) return
+    const measure = () => {
+      const isCut = (part: string) => {
+        const el = row.querySelector(part)
+        return !!el && el.scrollWidth > el.clientWidth
+      }
+      setCut({ name: isCut(".am-name:not(.mono)"), id: isCut(".mono") })
+    }
+    measure()
+    const ro = new ResizeObserver(measure)
+    ro.observe(row)
+    return () => ro.disconnect()
+  }, [])
+  const facts: Array<[string, ReactNode]> = []
+  if (cut.name) facts.push(["Name", modelName(m)])
+  if (cut.id)
+    facts.push([
       "ID",
-      <span key="id" className="mono am-copy" translate="no">
+      <span key="id" className="mono" translate="no">
         {m.id}
       </span>,
-    ],
-  ]
+    ])
   if (m.context_window) facts.push(["Context", formatContext(m.context_window)])
   if (m.input_modalities?.length) facts.push(["Accepts", acceptsWords(m.input_modalities)])
   if (m.image_generation) facts.push(["Creates", "Images"])
@@ -688,15 +719,19 @@ function Details({ model: m, onEdit }: { model: SourceModel; onEdit?: () => void
       </span>,
     ])
   return (
-    <div className="am-details">
-      <dl>
-        {facts.map(([k, v]) => (
-          <div key={k}>
-            <dt>{k}</dt>
-            <dd>{v}</dd>
-          </div>
-        ))}
-      </dl>
+    <div ref={ref} className="am-details">
+      {facts.length > 0 ? (
+        <dl>
+          {facts.map(([k, v]) => (
+            <div key={k}>
+              <dt>{k}</dt>
+              <dd>{v}</dd>
+            </div>
+          ))}
+        </dl>
+      ) : onEdit ? null : (
+        <p>No details</p>
+      )}
       {onEdit ? (
         <Button className="btn btn-sm" aria-label={`Edit ${modelName(m)}`} onClick={onEdit}>
           Edit
