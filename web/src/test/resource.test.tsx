@@ -182,9 +182,12 @@ describe("CopyButton", () => {
     Object.defineProperty(navigator, "clipboard", { value: { writeText: vi.fn(async () => {}) }, configurable: true })
     return user
   }
+  // The click goes inside `act`, so the render that follows the clipboard write is flushed before `act` returns.
+  // Outside it, that render waits on React's scheduler, which puts it off when the machine is slow.
   const copy = async (user: ReturnType<typeof userEvent.setup>) => {
-    await user.click(button())
-    await act(async () => {})
+    await act(async () => {
+      await user.click(button())
+    })
   }
 
   /** The copy reset (1600ms) timers, as set and cleared; ui-sdk's own timers are left out. */
