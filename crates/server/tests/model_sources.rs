@@ -660,6 +660,34 @@ async fn an_api_route_another_route_has_as_an_alias_is_not_removed() {
 }
 
 #[tokio::test]
+async fn an_api_route_another_route_is_mapped_to_is_not_removed() {
+    let (h, _) = with_api().await;
+    let or = "api_provider/or";
+    let tier = json!({"target": {"kind": "api_provider_pool", "providers": ["or"]}});
+    let mut named = tier.clone();
+    named["name"] = json!("first-pick");
+    for tier in [&tier, &named] {
+        let plain = json!({"tiers": [tier], "display_name": "House"});
+        put_route(&h, "house-1", plain).await;
+        let mapped = json!({"tiers": [tier], "provider_upstream_models": {"or": "house-1"}});
+        put_route(&h, "other", mapped).await;
+        // An add would be refused after it: `other` has the id here.
+        refuses_to_remove(&h, or, "house-1").await;
+        // Without `other`, its mapping left behind blocks neither.
+        let r = json_req("DELETE", "/api/models/other", json!({}), &[]);
+        assert_eq!(send(&h.app, r).await.status, StatusCode::OK);
+        let r = act(&h, or, "remove", json!({"model": "house-1"})).await;
+        assert_eq!(r.status, StatusCode::OK, "{tier}: {}", r.text);
+        let back = json!({"model": "house-1", "details": r.body["details"]});
+        let r = act(&h, or, "add", back).await;
+        assert_eq!(r.status, StatusCode::OK, "{tier}: {}", r.text);
+        let cfg = h.services.config.current();
+        let name = cfg.route("house-1").unwrap().display_name.as_deref();
+        assert_eq!(name, Some("House"), "{tier}");
+    }
+}
+
+#[tokio::test]
 async fn an_api_with_discovery_on_needs_no_route_of_its_own() {
     let (h, _) = with_api().await;
     discovery_on(&h).await;

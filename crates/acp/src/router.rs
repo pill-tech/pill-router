@@ -45,7 +45,9 @@ use pill_router_core::usage::{ErrorEvent, ErrorProvenance, UsageRecord};
 use pill_router_core::usage_study::{
     LedgerKind, NewLedgerEntry, SOURCE_DATA_PLANE, quoted_error_field,
 };
-use pill_router_core::{CallerIdentity, CallerPolicy, ConfigStore, Database, SubscriptionProvider};
+use pill_router_core::{
+    CallerIdentity, CallerPolicy, ConfigStore, Database, RouterConfig, SubscriptionProvider,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
@@ -2748,8 +2750,9 @@ impl AcpRouter {
     /// session's once nothing routes it: its route was never explicit, or
     /// the name has since been removed from the shared list, its explicit
     /// route with it.
-    fn never_default(&self, session: &RoutedSession) -> bool {
-        session.dynamic_route || self.config.current().catalog.is_removed(&session.model)
+    /// `cfg` is the config the route was looked up in.
+    fn never_default(cfg: &RouterConfig, session: &RoutedSession) -> bool {
+        session.dynamic_route || cfg.catalog.is_removed(&session.model)
     }
 
     /// Bind the session to the next usable candidate account. A session that
@@ -2770,13 +2773,14 @@ impl AcpRouter {
         // A discovered or wildcard route that no longer resolves, or a
         // removed name: never bind (and so never run the harness's default
         // model) under it.
-        if self.never_default(session) {
-            let cfg = self.config.current();
-            if self.pool.resolve_route(&cfg, &session.model).is_none() {
-                drop(reused);
-                return Err(AcpError::UnknownModel(session.requested_model.clone()));
-            }
+        let cfg = self.config.current();
+        if Self::never_default(&cfg, session)
+            && self.pool.resolve_route(&cfg, &session.model).is_none()
+        {
+            drop(reused);
+            return Err(AcpError::UnknownModel(session.requested_model.clone()));
         }
+        drop(cfg);
         // Candidates that were at their concurrent session limit: skipped
         // for the others, and waited on only once those are used up.
         let mut deferred_full: Vec<Candidate> = Vec::new();
@@ -3035,7 +3039,7 @@ impl AcpRouter {
             let harness_model = match self.pool.resolve_route(&cfg, &session.model) {
                 // A dynamic or removed name nobody routes any more: never
                 // run the harness's default model under it.
-                None if self.never_default(session) => {
+                None if Self::never_default(&cfg, session) => {
                     // A removed account takes the models it listed with it.
                     if self.config.current().account(&account.id).is_none() {
                         Self::skip_removed(session, &account.id)?;

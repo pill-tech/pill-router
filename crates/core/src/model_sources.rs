@@ -221,6 +221,14 @@ impl SourceStates {
             }
         }
         drop(listed);
+        // An explicit route whose name another route is mapped to here could
+        // not be added back once it is gone. (No mapping counts for a
+        // subscription.) Only now are all the mappings known.
+        for (plain, r) in plain.iter_mut().zip(&routes) {
+            if r.source == RouteSource::Explicit && mapped.contains_key(&r.route.model) {
+                *plain = false;
+            }
+        }
         Self {
             source,
             routes,
@@ -286,7 +294,7 @@ mod tests {
             id = "or"
             dialect = "openai_chat"
             base_url = "https://or.example.invalid/v1"
-            model_aliases = { "nick" = "org/real", "gone" = "org/stale", "self" = "self", "renamed" = "org/other", "found" = "org/found-up", "gpt-9" = "org/unused" }
+            model_aliases = { "nick" = "org/real", "gone" = "org/stale", "self" = "self", "renamed" = "org/other", "found" = "org/found-up", "gpt-9" = "org/unused", "maps-1" = "taken-1", "maps-2" = "taken-2", "maps-3" = "llama-9" }
             [api_providers.discovery]
             enabled = true
             [[api_providers]]
@@ -352,6 +360,27 @@ mod tests {
             [[models.tiers]]
             target = { kind = "api_provider_pool", providers = ["or"] }
             [[models]]
+            model = "maps-1"
+            [[models.tiers]]
+            target = { kind = "api_provider_pool", providers = ["or"] }
+            [[models]]
+            model = "taken-1"
+            [[models.tiers]]
+            target = { kind = "api_provider_pool", providers = ["or"] }
+            [[models]]
+            model = "taken-2"
+            [[models.tiers]]
+            name = "mine"
+            target = { kind = "api_provider_pool", providers = ["or"] }
+            [[models]]
+            model = "maps-2"
+            [[models.tiers]]
+            target = { kind = "api_provider_pool", providers = ["or"] }
+            [[models]]
+            model = "maps-3"
+            [[models.tiers]]
+            target = { kind = "api_provider_pool", providers = ["or"] }
+            [[models]]
             model = "sub-made"
             [[models.tiers]]
             target = { kind = "subscription_pool", provider = "codex" }
@@ -396,6 +425,7 @@ mod tests {
             &[
                 ("plain", Added, Some("plain")),
                 ("self", Added, Some("self")),
+                // `maps-3` is mapped to it, which a discovered route ignores.
                 ("llama-9", Added, Some("llama-9")),
                 ("never-seen", Available, None),
                 ("dropped", Available, None),
@@ -416,6 +446,10 @@ mod tests {
                 // Plain, but `aliased` would take the name after a remove.
                 ("shadowed", Elsewhere, Some("shadowed")),
                 ("shadowed-named", Elsewhere, Some("shadowed-named")),
+                // Plain, but a route before it, or after it, is mapped to
+                // its name: an add after a remove would be refused.
+                ("taken-1", Elsewhere, Some("taken-1")),
+                ("taken-2", Elsewhere, Some("taken-2")),
                 ("two-tiers", Elsewhere, Some("two-tiers")),
                 // A tier's name says nothing of where it goes.
                 ("named-tier", Added, Some("named-tier")),
