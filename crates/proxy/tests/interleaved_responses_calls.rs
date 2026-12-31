@@ -10,6 +10,7 @@ use axum::Router;
 use axum::routing::post;
 use common::*;
 use pill_router_core::ApiDialect;
+use pill_router_proxy::BreakerState;
 use pill_router_proxy::canonical::StreamEvent;
 use pill_router_proxy::dialect::{assemble, decoder_for, writer_for};
 use pill_router_proxy::sse::{SseFrame, SseParser};
@@ -394,6 +395,81 @@ fn a_done_event_never_fills_another_call() {
     assert_eq!(decode(&[added(0, "a"), b]).concat(), [s("a")]);
 }
 
+/// Events of a call that was never added join no other: not the one before,
+/// which has ended, whether it had arguments or not.
+#[test]
+fn events_of_a_call_never_added_leave_an_ended_call_alone() {
+    for full in ["{\"path\":\"a\"}", ""] {
+        let mut frames = vec![added(0, "a")];
+        let mut want = vec![s("a")];
+        if !full.is_empty() {
+            frames.push(args(0, "a", full));
+            want.push(a("a", full));
+        }
+        frames.extend([args_done(0, "a", full), call_done(0, "a", full)]);
+        frames.extend([
+            args(1, "b", "{\"cmd\":"),
+            args(1, "b", "\"ls\"}"),
+            args_done(1, "b", "{\"cmd\":\"ls\"}"),
+        ]);
+        // Without an index, too.
+        let mut bare = args(1, "b", "{\"cmd\":\"ls\"}");
+        bare["output_index"].take();
+        frames.push(bare);
+        assert_eq!(decode(&frames).concat(), want, "{full:?}");
+        // What follows is written as ever.
+        frames.push(text("hi"));
+        want.push(t("hi"));
+        assert_eq!(decode(&frames).concat(), want, "{full:?}");
+    }
+}
+
+/// While the latest call goes on, an event that names none we know is still
+/// that call's.
+#[test]
+fn events_that_name_no_known_call_belong_to_the_open_one() {
+    let frames = [
+        added(0, "a"),
+        args(7, "x", "{\"path\":"),
+        args(8, "y", "\"a\"}"),
+        args_done(9, "z", "{\"path\":\"a\"}"),
+    ];
+    assert_eq!(
+        decode(&frames).concat(),
+        [s("a"), a("a", "{\"path\":"), a("a", "\"a\"}")]
+    );
+}
+
+/// Both copies of each id a held call is found by count while it is held, a
+/// shared one once less, and nothing does afterwards.
+#[test]
+fn the_ids_a_held_call_is_found_by_are_counted() {
+    let big = "i".repeat(1000);
+    let call = |n: u64, id: &str| {
+        let mut v = added(n, "b");
+        v["item"]["id"] = json!(id);
+        v["item"]["call_id"] = json!(format!("c{n}"));
+        v
+    };
+    let mut d = decoder_for(ApiDialect::OpenaiResponses);
+    let mut read = |v: Value| {
+        d.frame(&SseFrame {
+            event: None,
+            data: v.to_string(),
+        });
+        (d.held_bytes(), d.held_output_bytes())
+    };
+    assert_eq!(read(added(0, "a")), (0, 0));
+    read(args(0, "a", "{"));
+    // The entry, `call_id` three times, the name, and the item id twice.
+    let one = 64 + 3 * 2 + "fn_b".len() + 2 * big.len();
+    assert_eq!(read(call(1, &big)), (one, 0));
+    // The same item id again: only the call's own copy is new.
+    assert_eq!(read(call(2, &big)), (2 * one - big.len(), 0));
+    assert_eq!(read(args(0, "a", "}")), (one - big.len(), 0));
+    assert_eq!(read(ended("completed")), (0, 0));
+}
+
 /// A caller that writes no event gets each one as it is read.
 #[test]
 fn stop_holding_hands_out_everything_as_it_comes() {
@@ -408,8 +484,10 @@ fn stop_holding_hands_out_everything_as_it_comes() {
     read(args(0, "a", "{"));
     read(added(1, "b"));
     read(signed(2, "enc"));
-    // 64 for each of the two on top of what is in them.
-    assert_eq!(d.held_bytes(), 2 * 64 + "b".len() + "fn_b".len() + 3);
+    // 64 for each of the two on top of what is in them, and two copies each
+    // of the ids the call is found by.
+    let keys = 2 * ("b".len() + "fc_b".len());
+    assert_eq!(d.held_bytes(), 2 * 64 + "b".len() + "fn_b".len() + keys + 3);
     assert_eq!(d.stop_holding(), [s("b"), sig("enc")]);
     assert_eq!(d.held_bytes(), 0);
     let mut read = |v: Value| {
@@ -831,6 +909,13 @@ const MODEL: &str = "responses-only-model";
 
 /// What `path` answers when the Responses upstream streams `body`.
 async fn ask(path: &str, stream: bool, body: String) -> Vec<u8> {
+    let (_, status, out) = ask_router(path, stream, body).await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&out));
+    out
+}
+
+/// As [`ask`], with the router that answered and its status.
+async fn ask_router(path: &str, stream: bool, body: String) -> (Harness, u16, Vec<u8>) {
     let base = spawn(Router::new().route(
         "/v1/responses",
         post(move || {
@@ -860,8 +945,7 @@ async fn ask(path: &str, stream: bool, body: String) -> Vec<u8> {
             "messages": [{"role": "user", "content": "go"}]})
     };
     let (status, _, out) = h.post(path, req).await;
-    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&out));
-    out.to_vec()
+    (h, status.as_u16(), out.to_vec())
 }
 
 fn sent(frames: &[Value]) -> String {
@@ -959,5 +1043,62 @@ async fn held_signatures_and_opaque_items_count_toward_the_limit() {
         assert!(!out.contains("message_stop"), "{out}");
         let out = ask("/v1/responses", true, sent.clone()).await;
         assert!(out == sent.as_bytes(), "{} bytes", out.len());
+    }
+}
+
+/// Item ids count toward the 32 MiB too: many held calls with large ones.
+#[tokio::test]
+async fn held_item_ids_count_toward_the_limit() {
+    let id = "i".repeat(1024 * 1024);
+    let mut frames = vec![created(), added(0, "a"), args(0, "a", "{")];
+    frames.extend((1..=20).map(|n| {
+        let mut v = added(n, "b");
+        v["item"]["id"] = json!(format!("{n}{id}"));
+        v["item"]["call_id"] = json!(format!("c{n}"));
+        v
+    }));
+    frames.extend([args(0, "a", "}"), ended("completed")]);
+    let out = String::from_utf8(ask("/v1/messages", true, sent(&frames)).await).unwrap();
+    assert!(out.contains("exceeded maximum buffered size"), "{out}");
+    assert!(!out.contains("message_stop"), "{out}");
+}
+
+/// A reply given up at the limit leaves one line in the log, with sizes and
+/// names only. The answer is as ever, and the target gets no blame.
+#[tokio::test]
+async fn a_reply_given_up_for_its_size_is_logged() {
+    let mib = "x".repeat(1024 * 1024);
+    let mut frames = vec![created(), added(0, "a"), args(0, "a", "{")];
+    frames.extend(std::iter::repeat_n(signed(1, &mib), 34));
+    frames.extend([args(0, "a", "}"), ended("completed")]);
+    for stream in [true, false] {
+        let (log, _guard) = LogCapture::start();
+        let (h, status, out) = ask_router("/v1/messages", stream, sent(&frames)).await;
+        let out = String::from_utf8(out).unwrap();
+        assert_eq!(status, if stream { 200 } else { 502 }, "{out}");
+        assert!(out.contains("exceeded maximum buffered size"), "{out}");
+
+        let log = log.text();
+        let lines: Vec<&str> = log
+            .lines()
+            .filter(|l| l.contains("exceeded maximum buffered size"))
+            .collect();
+        let [line] = lines[..] else {
+            panic!("stream={stream}: {} lines", lines.len());
+        };
+        assert!(line.contains("WARN"), "{line}");
+        assert!(line.contains("target=api:up"), "{line}");
+        assert!(line.contains(&format!("model={MODEL}")), "{line}");
+        let held = line.split("held_bytes=").nth(1).expect(line);
+        let held: usize = held.split(' ').next().unwrap().parse().expect(line);
+        assert!(held > 32 * 1024 * 1024, "{line}");
+        assert!(line.len() < 400 && !line.contains("xxx"), "{line}");
+
+        let rows = h.db.recent_errors(100).unwrap();
+        assert!(rows.is_empty(), "{rows:?}");
+        let now = h.router.now();
+        assert!(h.router.locks().snapshot(now).is_empty());
+        let health = h.state.pool.status(&h.state.config.current());
+        assert!(health.iter().all(|p| p.breaker == BreakerState::Closed));
     }
 }

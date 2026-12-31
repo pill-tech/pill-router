@@ -335,9 +335,12 @@ fn tool_images(content: &Value) -> impl Iterator<Item = ContentPart> + '_ {
         })
 }
 
-pub fn build_request(
+/// `send_reasoning`: each assistant message also carries its turn's thinking
+/// text, signed or not, as `reasoning_content`.
+pub(crate) fn build_request(
     req: &CanonicalRequest,
     upstream_model: &str,
+    send_reasoning: bool,
 ) -> Result<Value, super::BuildError> {
     let mut messages = Vec::new();
     if let Some(s) = &req.system {
@@ -395,10 +398,16 @@ pub fn build_request(
             }
             Role::Assistant => {
                 let mut text = String::new();
+                let mut thinking: Vec<&str> = Vec::new();
                 let mut calls = Vec::new();
                 for p in &m.content {
                     match p {
                         ContentPart::Text { text: t } => text.push_str(t),
+                        ContentPart::Thinking { text: t, .. }
+                            if send_reasoning && !t.trim().is_empty() =>
+                        {
+                            thinking.push(t)
+                        }
                         ContentPart::ToolUse {
                             id, name, input, ..
                         } => calls.push(json!({
@@ -413,7 +422,7 @@ pub fn build_request(
                     }
                 }
                 // An assistant turn with neither text nor calls (only
-                // thinking, which this wire cannot carry) adds no message:
+                // thinking, which this wire cannot carry alone) adds no message:
                 // an empty assistant message between the `tool` messages
                 // answering one turn's calls would orphan the later ones.
                 if text.is_empty() && calls.is_empty() {
@@ -421,6 +430,10 @@ pub fn build_request(
                 }
                 push_user_run(&mut messages, &mut tools, &mut users);
                 let mut msg = json!({"role": "assistant", "content": text});
+                // Never empty: some upstreams refuse that.
+                if !thinking.is_empty() {
+                    msg["reasoning_content"] = json!(thinking.join("\n"));
+                }
                 if !calls.is_empty() {
                     msg["tool_calls"] = Value::Array(calls);
                 }
@@ -491,8 +504,9 @@ fn push_user_run(messages: &mut Vec<Value>, tools: &mut Vec<Value>, users: &mut 
 /// original assistant message (whatever their order there; repeated
 /// `tool_call_id`s are paired first in, first out). Only the first chunk keeps
 /// the original message's content and extra fields; later chunks carry empty
-/// content (`null` when the original's was `null` or absent). Tool messages of
-/// the run that pair with no call follow the last chunk in their original
+/// content (`null` when the original's was `null` or absent) and the turn's
+/// `reasoning_content`, if any: an upstream that wants a turn's reasoning back
+/// wants it on every message with calls. Tool messages of the run that pair with no call follow the last chunk in their original
 /// order, so nothing is dropped. `max == 0` disables splitting.
 pub fn split_oversized_tool_calls(body: &mut Value, max: usize) {
     if max == 0 {
@@ -544,6 +558,14 @@ pub fn split_oversized_tool_calls(body: &mut Value, max: usize) {
         } else {
             Value::String(String::new())
         };
+        let reasoning = non_empty(msg.get("reasoning_content")).map(str::to_string);
+        let continuation = || {
+            let mut m = json!({"role": "assistant", "content": continuation_content.clone()});
+            if let Some(r) = &reasoning {
+                m["reasoning_content"] = json!(r);
+            }
+            m
+        };
         let mut first = Some(msg);
         let mut calls = calls.into_iter().peekable();
         while calls.peek().is_some() {
@@ -552,9 +574,7 @@ pub fn split_oversized_tool_calls(body: &mut Value, max: usize) {
                 .iter()
                 .filter_map(|c| c.get("id").and_then(Value::as_str).map(str::to_string))
                 .collect();
-            let mut m = first.take().unwrap_or_else(
-                || json!({"role": "assistant", "content": continuation_content.clone()}),
-            );
+            let mut m = first.take().unwrap_or_else(continuation);
             m["tool_calls"] = Value::Array(chunk);
             out.push(m);
             for id in ids {
@@ -1655,7 +1675,7 @@ mod split_tests {
                 assert_eq!(a["vendor_extra"], json!({"k": 1}));
             } else {
                 assert_eq!(a["content"], "");
-                assert!(a.get("reasoning_content").is_none());
+                assert_eq!(a["reasoning_content"], "why");
                 assert!(a.get("vendor_extra").is_none());
             }
             for (k, id) in all[lo..hi].iter().enumerate() {

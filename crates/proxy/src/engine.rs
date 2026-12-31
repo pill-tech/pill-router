@@ -3589,8 +3589,15 @@ enum Drained {
     },
     /// The stream ended cleanly without a terminal event.
     Truncated,
-    /// More than the assembly cap was buffered.
-    TooLarge,
+    /// More than the assembly cap was buffered: this many bytes.
+    TooLarge(usize),
+}
+
+/// A reply of `target` was given up for its size, `held_bytes` of it held in
+/// memory. The client gets an error, but it is no verdict on the target (no
+/// error row, lock or breaker failure), so this line is its only trace.
+fn log_too_large(target: &str, model: &str, held_bytes: usize) {
+    tracing::warn!(target = %target, model = %model, held_bytes, "{TOO_LARGE_MSG}");
 }
 
 /// Drain `buffered` and the rest of `source` for a non-streaming client,
@@ -3652,8 +3659,9 @@ async fn drain_non_stream(
                 assembled.push(ev);
             }
         }
-        if capped && bytes.saturating_add(source.held_bytes()) > cap {
-            return Drained::TooLarge;
+        let held = bytes.saturating_add(source.held_bytes());
+        if capped && held > cap {
+            return Drained::TooLarge(held);
         }
     }
     if let Some(c) = lossless.as_mut() {
@@ -3676,15 +3684,16 @@ fn drained_response(
     keep_signatures: bool,
     d: Drained,
 ) -> Response {
-    drained_reply(client, model, keep_signatures, d).0
+    drained_reply(client, model, keep_signatures, None, d).0
 }
 
 /// Client response for a drained reply, and the message id its body carries
-/// (`None` for an error response).
+/// (`None` for an error response). `muse`: the client is Muse Code.
 fn drained_reply(
     client: ApiDialect,
     model: &str,
     keep_signatures: bool,
+    muse: Option<&dialect::muse::MuseReply>,
     d: Drained,
 ) -> (Response, Option<String>) {
     let body_id = |v: &Value| v.get("id").and_then(Value::as_str).map(str::to_string);
@@ -3698,7 +3707,7 @@ fn drained_reply(
             ),
             None,
         ),
-        Drained::TooLarge => (
+        Drained::TooLarge(_) => (
             error_response(
                 client,
                 StatusCode::BAD_GATEWAY,
@@ -3714,16 +3723,23 @@ fn drained_reply(
             if assembled.error.is_some() {
                 return (assembled_response(client, model, &assembled), None);
             }
-            if let Some(v) = lossless.and_then(|c| c.into_response(model, keep_signatures)) {
+            let for_client = |v: &mut Value| {
+                if let Some(muse) = muse {
+                    muse.finish(v);
+                }
+            };
+            if let Some(mut v) = lossless.and_then(|c| c.into_response(model, keep_signatures)) {
                 // An upstream object with no output items (deltas only,
                 // no `output_item.done`) must not hide what streamed.
                 let has_items = v["output"].as_array().is_some_and(|o| !o.is_empty());
                 if has_items || !assembled.has_output() {
+                    for_client(&mut v);
                     let id = body_id(&v);
                     return (json_response(StatusCode::OK, v), id);
                 }
             }
-            let v = dialect::assemble_parts(client, model, &assembled);
+            let mut v = dialect::assemble_parts(client, model, &assembled);
+            for_client(&mut v);
             let id = body_id(&v);
             (assembled_json_response(v), id)
         }
@@ -3773,7 +3789,7 @@ fn drained_failover(d: &Drained) -> Option<(ErrorKind, &'static str, String)> {
                 None
             }
         },
-        Drained::TooLarge => None,
+        Drained::TooLarge(_) => None,
     }
 }
 
@@ -4085,6 +4101,9 @@ struct Engine<'a> {
     search_tally: SearchTally,
     /// The request's media ([`dialect::scan_media`]; none for web search).
     media: MediaShape,
+    /// The names the current attempt sent Muse Code's tools under, on the
+    /// Chat wire: its reply is read with them.
+    tool_names: Option<std::sync::Arc<dialect::muse::ToolNames>>,
     /// Remote parts this request already fetched: failover attempts reuse
     /// them instead of fetching again.
     prefetched: crate::prefetch::PrefetchMemo,
@@ -4223,6 +4242,7 @@ impl<'a> Engine<'a> {
         self.headers_late_rejection.store(false, Ordering::Relaxed);
         self.turn_state = None;
         self.harness_attempt = false;
+        self.tool_names = None;
     }
 
     /// The upstream turn-state to return to the client on commit, recorded
@@ -4386,13 +4406,14 @@ impl<'a> Engine<'a> {
     /// client's signed or encrypted reasoning) `key` would send on without
     /// the reasoning it points at
     /// ([`media::reasoning_ids_ok`], the plan-time rule), or tool
-    /// definitions with no canonical form ([`MediaShape::wire_tools`]) off
-    /// the client's wire (`same_wire`: the target's upstream wire is the
-    /// client's, a rebuild included; never a harness).
+    /// definitions with no canonical form ([`MediaShape::wire_tools`]) that
+    /// `key` cannot take ([`media::wire_tools_ok`], the plan-time rule; a
+    /// `harness`, also one that stands in for an HTTP account, never can).
     /// The builder decides every other part ([`BodyError::MediaUnmapped`]).
-    fn media_blocked(&self, key: &str, passthrough: bool, same_wire: bool) -> bool {
+    fn media_blocked(&self, key: &str, passthrough: bool, harness: bool) -> bool {
         (!passthrough && self.media.passthrough_only())
-            || (!same_wire && self.media.wire_tools)
+            || (harness && self.media.wire_tools)
+            || !media::wire_tools_ok(self.cfg, self.client(), key, &self.media)
             || !media::file_ids_ok(self.cfg, key, self.media.file_ids)
             || !media::responses_only_ok(self.cfg, key, &self.media)
             || !media::reasoning_ids_ok(self.cfg, self.client(), key, &self.media)
@@ -4696,6 +4717,8 @@ impl<'a> Engine<'a> {
     /// `inline_images`: the upstream cannot fetch remote images, so they are
     /// sent inline (in a passthrough, which only a Responses body is then,
     /// where they are).
+    /// `send_reasoning`: the provider wants earlier reasoning back
+    /// ([`dialect::build_request_with`]).
     ///
     /// Also returns whether the router chose the body's `max_tokens` (a
     /// translation whose client set no cap); a client's own cap is never
@@ -4714,6 +4737,7 @@ impl<'a> Engine<'a> {
         producer: pill_router_core::ModelFamily,
         passthrough: bool,
         inline_images: bool,
+        send_reasoning: bool,
     ) -> Result<(Value, bool), BodyError> {
         self.strip_usage_chunk = false;
         self.thinking_recovered = false;
@@ -4761,7 +4785,10 @@ impl<'a> Engine<'a> {
             inline_images || dialect == ApiDialect::GeminiNative,
         )
         .await?;
-        let mut body = dialect::build_request(dialect, &c, upstream_model)?;
+        // After the signatures are looked up, which the client's names key.
+        self.tool_names = (self.media.muse && dialect == ApiDialect::OpenaiChat)
+            .then(|| dialect::muse::ToolNames::rename(&mut c).into());
+        let mut body = dialect::build_request_with(dialect, &c, upstream_model, send_reasoning)?;
         if self.builds_uncapped(dialect) {
             dialect::gemini::drop_output_cap(&mut body);
         }
@@ -5299,6 +5326,10 @@ impl<'a> Engine<'a> {
         // (its alias, never the canonical or upstream id), whatever upstream
         // reports; passthrough streams upstream bytes verbatim.
         let model = self.ctx.model.clone();
+        let muse = self
+            .media
+            .muse
+            .then(|| dialect::muse::MuseReply::new(self.tool_names.clone()));
         let kind = source.body_kind();
         // A stream must end with a stop or an error event; a whole JSON body
         // needs none.
@@ -5421,7 +5452,7 @@ impl<'a> Engine<'a> {
                 Outcome::Done(resp)
             }
             Mode::Translate if self.ctx.client_stream => {
-                let mut writer = dialect::writer_for_producer(client, &model, producer);
+                let mut writer = dialect::writer_for_reply(client, &model, producer, muse);
                 let body = async_stream::stream! {
                     let mut terminal = false;
                     let mut failed = false;
@@ -5471,7 +5502,9 @@ impl<'a> Engine<'a> {
                         // As for a reply buffered whole: no verdict on the
                         // target. What is held is not handed out: the call
                         // before it is unfinished.
-                        if source.held_bytes() > MAX_NON_STREAM_ASSEMBLE_BYTES {
+                        let held = source.held_bytes();
+                        if held > MAX_NON_STREAM_ASSEMBLE_BYTES {
+                            log_too_large(&settle.target_key, &settle.model, held);
                             failed = true;
                             let ev = StreamEvent::Error {
                                 kind: ErrorKind::Transient,
@@ -5584,7 +5617,7 @@ impl<'a> Engine<'a> {
                         None => settle.record_clean_success(tracker.first_output_ms),
                     },
                     // Too large to assemble is no verdict on the target.
-                    Drained::TooLarge => {}
+                    Drained::TooLarge(held) => log_too_large(&t.key, &self.plan.model, *held),
                     // Always failed over above; settled the same way regardless.
                     Drained::Truncated => settle.penalize(
                         ErrorKind::Transient,
@@ -5592,7 +5625,7 @@ impl<'a> Engine<'a> {
                         TRUNCATED_STREAM_MSG,
                     ),
                 }
-                let (mut resp, id) = drained_reply(client, &model, keep, drained);
+                let (mut resp, id) = drained_reply(client, &model, keep, muse.as_ref(), drained);
                 tracker.note_client_message_id(id.as_deref());
                 drop(tracker);
                 if let Some(ts) = self.client_turn_state(t) {
@@ -5913,7 +5946,7 @@ impl<'a> Engine<'a> {
         // translated (`api_url` has none for any other dialect).
         let search = self.ctx.endpoint == Endpoint::Search;
         let passthrough = forwards_body(self.ctx.endpoint, p);
-        if self.media_blocked(&target.key, passthrough, p.dialect == self.client()) {
+        if self.media_blocked(&target.key, passthrough, false) {
             return self.media_skip(&target.key);
         }
         let (mut body, defaulted) = match self
@@ -5923,6 +5956,7 @@ impl<'a> Engine<'a> {
                 target.family(),
                 passthrough,
                 p.transforms.inline_remote_images && !search,
+                p.transforms.send_reasoning_content,
             )
             .await
         {
@@ -6554,7 +6588,7 @@ impl<'a> Engine<'a> {
         // credential: file ids (never a subscription's), a passthrough-only
         // part on a translation, or a part its wire's builder cannot map.
         let own_wire = oauth_dialect(acct.provider) == Some(self.client());
-        if self.media_blocked(&key, own_wire, own_wire) {
+        if self.media_blocked(&key, own_wire, false) {
             return self.media_skip(&key);
         }
         if !own_wire
@@ -6679,7 +6713,7 @@ impl<'a> Engine<'a> {
             account: Some(acct),
         };
         let passthrough = ot.dialect == self.client();
-        if self.media_blocked(&key, passthrough, passthrough) {
+        if self.media_blocked(&key, passthrough, false) {
             return self.media_skip(&key);
         }
         let (mut body, _) = match self
@@ -6688,6 +6722,7 @@ impl<'a> Engine<'a> {
                 &self.plan.model.clone(),
                 target.family(),
                 passthrough,
+                false,
                 false,
             )
             .await
@@ -7263,7 +7298,7 @@ impl<'a> Engine<'a> {
         // A harness never takes file ids or a passthrough-only part; the
         // prompt build decides every other part (by the caps the harness
         // advertised).
-        if self.media_blocked(&key, false, false) {
+        if self.media_blocked(&key, false, true) {
             return Ok(self.media_skip(&key));
         }
         // Search skips before anything is recorded; compaction keeps its old
@@ -8385,6 +8420,7 @@ async fn route_request(state: &ProxyState, ctx: RequestCtx) -> Response {
         config_rev,
         search_tally: SearchTally::default(),
         media,
+        tool_names: None,
         prefetched: Default::default(),
         // The side endpoints (compaction, web search) go upstream as sent.
         speed: (!ctx.endpoint.is_json_passthrough())
@@ -10111,7 +10147,7 @@ mod tests {
             );
         }
         assert_eq!(drained_failover(&drained_with(None)), None);
-        assert_eq!(drained_failover(&Drained::TooLarge), None);
+        assert_eq!(drained_failover(&Drained::TooLarge(1)), None);
     }
 
     #[test]
@@ -12600,7 +12636,7 @@ mod tests {
         for lossless in [false, true] {
             let mut src = sse_source(&frames, 512);
             let d = drain(&mut src, lossless, 4 * 1024).await;
-            assert!(matches!(d, Drained::TooLarge));
+            assert!(matches!(d, Drained::TooLarge(_)));
             // Reading stopped at the cap: the rest of the body is still unread.
             assert!(src.next().await.is_some(), "drain read past the cap");
             let r = drained_response(ApiDialect::OpenaiResponses, "m", true, d);
@@ -12649,7 +12685,7 @@ mod tests {
             mask: Vec::new(),
         };
         let d = drain(&mut src, false, 4 * 1024).await;
-        assert!(matches!(d, Drained::TooLarge));
+        assert!(matches!(d, Drained::TooLarge(_)));
         assert!(src.next().await.is_some(), "drain read past the cap");
     }
 
@@ -12719,7 +12755,7 @@ mod tests {
         ];
         let mut src = sse_source(&frames, 512);
         let d = drain(&mut src, false, cap).await;
-        assert!(matches!(d, Drained::TooLarge));
+        assert!(matches!(d, Drained::TooLarge(_)));
         let r = drained_response(ApiDialect::OpenaiChat, "m", true, d);
         assert_eq!(r.status(), StatusCode::BAD_GATEWAY);
     }

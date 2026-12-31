@@ -2799,6 +2799,29 @@ async fn uncanonical_tools_on_a_chat_only_route_are_a_400_never_a_drop() {
     }
 }
 
+/// Muse Code's `namespace` tools never reach a harness: the Chat provider
+/// after it takes them, and without one they are a 400.
+#[tokio::test]
+async fn muse_tools_skip_a_harness_for_a_chat_provider() {
+    let (chat_url, chat) = mock(chat_reply(), 0).await;
+    let sent = json!({"model": MODEL, "input": responses_input(false), "tools": [
+        {"type": "namespace", "name": "muse", "tools": [
+            {"type": "function", "name": "bash", "parameters": {"type": "object"}}]}]});
+    let e = env("", &[], "");
+    let (st, _, b) = e.h.post("/v1/responses", sent.clone()).await;
+    assert_unsupported(st, &body_json(&b), "Responses-only tools");
+    assert_eq!(e.backend.calls("acp"), 0);
+    let e = env("", &[("chat", "openai_chat", &chat_url, "")], "");
+    let (st, _, b) = e.h.post("/v1/responses", sent).await;
+    assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+    assert_eq!((e.backend.calls("acp"), chat.count()), (0, 1));
+    assert_eq!(
+        chat.last_body()["tools"][0]["function"]["name"],
+        "muse__bash"
+    );
+    assert_no_side_effects(&e);
+}
+
 /// (e2) On a route of an Anthropic provider, then a Responses one: the
 /// Anthropic provider is skipped (`media_unsupported`: no call, no lock)
 /// and the Responses provider gets the client's `tools` and `tool_choice`

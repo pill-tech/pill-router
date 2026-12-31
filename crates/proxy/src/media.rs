@@ -111,6 +111,27 @@ pub(crate) fn same_wire(cfg: &RouterConfig, client: ApiDialect, key: &str) -> bo
     }
 }
 
+/// Whether target `key` can take the request's tool definitions with no
+/// canonical form ([`MediaShape::wire_tools`]): any on the client's wire
+/// ([`same_wire`]), and Muse Code's namespaces of functions
+/// ([`MediaShape::chat_tools`]) also an API provider on the Chat wire. Never
+/// an ACP harness. The one rule, for planning ([`can_carry`]) and for sending
+/// (the engine's safety net).
+pub(crate) fn wire_tools_ok(
+    cfg: &RouterConfig,
+    client: ApiDialect,
+    key: &str,
+    media: &MediaShape,
+) -> bool {
+    !media.wire_tools
+        || same_wire(cfg, client, key)
+        || (media.chat_tools
+            && key
+                .strip_prefix("api:")
+                .and_then(|id| cfg.api_provider(id))
+                .is_some_and(|p| p.dialect == ApiDialect::OpenaiChat))
+}
+
 /// The prompt capabilities account `id`'s harness last advertised (none
 /// until one initialized, or with no board).
 fn caps_of(caps: Option<&PromptCapsBoard>, id: &str) -> Option<PromptCaps> {
@@ -271,8 +292,8 @@ pub(crate) fn reasoning_ids_ok(
 /// [`responses_only_ok`]; reasoning pinned by `id` (a Responses item by
 /// `id`, an Anthropic `redacted_thinking`, or a chat client's signed or
 /// encrypted reasoning) only per [`reasoning_ids_ok`]; tool definitions
-/// with no canonical form ([`MediaShape::wire_tools`]) only on the
-/// client's wire ([`same_wire`]). Plan-time skips, `may_serve`, the
+/// with no canonical form ([`MediaShape::wire_tools`]) only per
+/// [`wire_tools_ok`]. Plan-time skips, `may_serve`, the
 /// `Retry-After` logic, the 400 and the capabilities all read this one
 /// rule. A compaction is judged as the turn it is made of, so the provider
 /// that serves it can take the turn that follows.
@@ -295,7 +316,7 @@ pub fn can_carry(
         && file_ids_ok(cfg, key, media.file_ids)
         && responses_only_ok(cfg, key, media)
         && reasoning_ids_ok(cfg, client, key, media)
-        && (!media.wire_tools || same_wire(cfg, client, key))
+        && wire_tools_ok(cfg, client, key, media)
 }
 
 /// Whether an HTTP OAuth account's ACP harness could take the request's
@@ -547,8 +568,8 @@ pub(crate) fn modality_disabled_response(
 /// are they with no media kind at all. Content with no canonical form
 /// ([`MediaShape::wire_items`]) is named where an opaque part is, by the
 /// client's wire ([`wire_items_noun`]), and so are tool definitions with none
-/// ([`MediaShape::wire_tools`]) when no target that takes every kind is on
-/// the client's wire ([`same_wire`]), both together as one noun. Tool
+/// ([`MediaShape::wire_tools`]) when no target that takes every kind takes
+/// them ([`wire_tools_ok`]), both together as one noun. Tool
 /// definitions with none are also named when their taker on the client's wire
 /// is out of service (disabled, paused by a $0 cap, refusing the model) where
 /// the kinds would otherwise be named, and when the request has no media kind
@@ -600,7 +621,7 @@ pub(crate) fn uncarried(
         if need.is_subset_of(e) && keeps(k) {
             all_kinds = true;
             pinned |= file_ids_ok(cfg, k, media.file_ids);
-            wire_tools_taken |= same_wire(cfg, client, k);
+            wire_tools_taken |= wire_tools_ok(cfg, client, k, media);
         }
     }
     let missing = need.minus(taken);
