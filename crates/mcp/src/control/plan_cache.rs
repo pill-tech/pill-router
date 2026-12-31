@@ -210,6 +210,15 @@ fn copy_err(e: &ControlError) -> ControlError {
         ControlError::Upstream(m) => ControlError::Upstream(m.clone()),
         ControlError::Internal(m) => ControlError::Internal(m.clone()),
         ControlError::NotImplemented(m) => ControlError::NotImplemented(m.clone()),
+        ControlError::ModelState {
+            message,
+            state,
+            route,
+        } => ControlError::ModelState {
+            message: message.clone(),
+            state: *state,
+            route: route.clone(),
+        },
     }
 }
 

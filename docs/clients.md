@@ -47,6 +47,10 @@ Any other ID gets `404`. A model ID routed by a wildcard that every account reje
 (5 minutes by default). Wildcard IDs may only use letters, digits and `. _ : @ + -`. `/v1/models`
 lists configured and discovered models, never wildcards.
 
+A model you removed from the list (its exact name is then in `catalog.removed_models`) also gets
+`404`: neither a provider listing it nor a wildcard rule brings it back. A configured route or alias
+of that name still works, and creating a route of that name takes it off the list of removed names.
+
 **Tools over HTTP.** Subscription accounts serve through their official ACP harness by default,
 and the harness runs its own tools (a Claude Code harness runs none for `/v1/*`). A `/v1/*`
 request that carries client-side `tools` (coding CLIs send them by default) gets `400` when the

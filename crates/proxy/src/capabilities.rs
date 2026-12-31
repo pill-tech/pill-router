@@ -69,6 +69,13 @@ pub struct GrantBroker {
 pub struct ModelCapabilities {
     pub id: String,
     pub aliases: Vec<String>,
+    /// The route's readable name (omitted when it sets none, and for a
+    /// caller that only knows an alias: it tells which model is behind it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    /// The route's context window in tokens (omitted when it sets none).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
     pub image_generation: bool,
     pub available: bool,
     /// The route's pool is dry: nothing serves it now, and the first target
@@ -966,9 +973,12 @@ pub fn capabilities(state: &ProxyState, caller: Option<&CallerIdentity>) -> Capa
             route_speeds(state, &usable, &cfg, m, sub_refused)
         };
         let input = (!m.image_generation).then(|| input_capabilities(state, &cfg, m, &tiers));
+        let display_name = m.display_name.clone().filter(|_| id == m.model);
         models.push(ModelCapabilities {
             id,
             aliases,
+            display_name,
+            context_window: m.context_window,
             image_generation: m.image_generation,
             available: report.ok && !(sub_refused && report.has_subscription_tier()),
             dry: dry_until.is_some(),
@@ -1856,7 +1866,9 @@ target = { kind = "api_provider_pool", providers = ["gem"] }
 
     #[test]
     fn restricted_callers_see_only_their_models() {
-        let s = state(BASE);
+        let named =
+            "aliases = [\"opus\"]\ndisplay_name = \"Claude Opus 5.5\"\ncontext_window = 200000";
+        let s = state(&BASE.replacen("aliases = [\"opus\"]", named, 1));
         // Non-Antigravity model: no grant broker.
         let c = capabilities(&s, Some(&caller(&["llama-4"])));
         assert_eq!(c.models.len(), 1);
@@ -1875,17 +1887,21 @@ target = { kind = "api_provider_pool", providers = ["gem"] }
         assert_eq!(c.grant_brokers.antigravity.models, vec!["gemini-4-hybrid"]);
         let c = capabilities(&s, Some(&caller(&["gemini-4-neon"])));
         assert_eq!(c.grant_brokers.antigravity.active_accounts, 2);
-        // Alias only: the alias is the id, the canonical name never shows.
+        // Alias only: the alias is the id, the canonical name never shows,
+        // nor does the readable one that would give it away.
         let c = capabilities(&s, Some(&caller(&["opus"])));
         assert_eq!(c.models.len(), 1);
         assert_eq!(c.models[0].id, "opus");
         assert!(c.models[0].aliases.is_empty());
+        assert_eq!(c.models[0].context_window, Some(200_000));
         let body = serde_json::to_string(&c).unwrap();
         assert!(!body.contains("claude-opus-5-5"), "{body}");
+        assert!(!body.contains("display_name"), "{body}");
         // Canonical plus alias: both shown.
         let c = capabilities(&s, Some(&caller(&["claude-opus-5-5", "opus"])));
         assert_eq!(c.models[0].id, "claude-opus-5-5");
         assert_eq!(c.models[0].aliases, vec!["opus"]);
+        assert_eq!(c.models[0].display_name.as_deref(), Some("Claude Opus 5.5"));
         // An unrestricted identity sees everything.
         assert_eq!(capabilities(&s, Some(&caller(&[]))).models.len(), 10);
     }

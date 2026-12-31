@@ -990,6 +990,8 @@ impl ModelPoolRouter {
             route: ModelRoute {
                 model: label.to_string(),
                 aliases: Vec::new(),
+                display_name: None,
+                context_window: None,
                 image_generation: false,
                 efforts: Vec::new(),
                 default_effort: None,

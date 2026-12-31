@@ -1,4 +1,6 @@
 use pill_router_core::CoreError;
+use pill_router_core::model_sources::SourceState;
+use serde_json::{Value, json};
 use thiserror::Error;
 
 /// Errors from control-plane operations, shared by MCP and the Admin API.
@@ -12,6 +14,14 @@ pub enum ControlError {
     Compliance(String),
     #[error("{0}")]
     Conflict(String),
+    /// A model is not in a state its source can add or remove it from: what
+    /// it is now, and the route that has it.
+    #[error("{message}")]
+    ModelState {
+        message: String,
+        state: SourceState,
+        route: Option<String>,
+    },
     #[error("{0}")]
     Upstream(String),
     #[error("{0}")]
@@ -28,11 +38,23 @@ impl ControlError {
             ControlError::Invalid(_) => "invalid_request",
             ControlError::NotFound(_) => "not_found",
             ControlError::Compliance(_) => "compliance_violation",
-            ControlError::Conflict(_) => "conflict",
+            ControlError::Conflict(_) | ControlError::ModelState { .. } => "conflict",
             ControlError::Upstream(_) => "upstream_error",
             ControlError::Internal(_) => "internal_error",
             ControlError::NotImplemented(_) => "not_implemented",
         }
+    }
+
+    /// The Admin API's `error` object.
+    pub fn body(&self) -> Value {
+        let mut v = json!({"type": self.kind(), "message": self.to_string()});
+        if let ControlError::ModelState { state, route, .. } = self {
+            v["state"] = json!(state);
+            if let Some(r) = route {
+                v["route"] = json!(r);
+            }
+        }
+        v
     }
 
     pub fn http_status(&self) -> u16 {
@@ -40,7 +62,7 @@ impl ControlError {
             ControlError::Invalid(_) => 400,
             ControlError::NotFound(_) => 404,
             ControlError::Compliance(_) => 422,
-            ControlError::Conflict(_) => 409,
+            ControlError::Conflict(_) | ControlError::ModelState { .. } => 409,
             ControlError::Upstream(_) => 502,
             ControlError::Internal(_) => 500,
             ControlError::NotImplemented(_) => 501,

@@ -127,6 +127,8 @@ fn route(model: &str, provider: SubscriptionProvider) -> ModelRoute {
     ModelRoute {
         model: model.into(),
         aliases: Vec::new(),
+        display_name: None,
+        context_window: None,
         image_generation: false,
         efforts: Vec::new(),
         default_effort: None,

@@ -17,6 +17,9 @@
 //!    an upstream definitively does not know is held in a bounded negative
 //!    cache so repeat requests fail fast without reaching the upstream.
 //!
+//! A name in `catalog.removed_models` has neither a discovered route nor a
+//! wildcard one; only an explicit route or alias serves it.
+//!
 //! Discovered models live in storage (`discovered_models`) and in memory
 //! here; they are never written to the config file. Each row records how it
 //! was learned ([`DiscoveredOrigin`]): a poll replaces only the source's
@@ -1054,7 +1057,7 @@ impl ModelCatalog {
         model: &str,
         now: DateTime<Utc>,
     ) -> Option<ResolvedRoute> {
-        if !cfg.catalog.enabled || !wildcard_model_name_ok(model) {
+        if !cfg.catalog.enabled || !wildcard_model_name_ok(model) || cfg.catalog.is_removed(model) {
             return None;
         }
         if self.is_negative(model, now) {
@@ -1078,6 +1081,8 @@ impl ModelCatalog {
             route: ModelRoute {
                 model: model.to_string(),
                 aliases: Vec::new(),
+                display_name: None,
+                context_window: None,
                 image_generation: false,
                 efforts: Vec::new(),
                 default_effort: None,
@@ -1371,6 +1376,45 @@ impl ModelCatalog {
             .map(|r| (r.speeds, r.default_speed))
     }
 
+    /// What the sources `wanted` accepts listed, by model id, from their
+    /// fresh rows: each id once, with the first display name, the union of
+    /// the efforts and the first default among them, and when a row was last
+    /// seen. Removed models are included. Empty while the catalog is off.
+    pub fn listed_by(
+        &self,
+        cfg: &RouterConfig,
+        now: DateTime<Utc>,
+        wanted: impl Fn(DiscoveredSourceKind, &str) -> bool,
+    ) -> BTreeMap<String, (DiscoveredEntry, DateTime<Utc>)> {
+        let mut out = BTreeMap::new();
+        if !cfg.catalog.enabled {
+            return out;
+        }
+        let cutoff = stale_cutoff(cfg, now);
+        let g = self.discovered.read();
+        for (id, rows) in g.iter() {
+            let mut merged: Option<(DiscoveredEntry, DateTime<Utc>)> = None;
+            for r in merged_rows(rows, cutoff) {
+                if !wanted(r.source_kind, &r.source_id) {
+                    continue;
+                }
+                let (e, seen) = merged
+                    .get_or_insert_with(|| (DiscoveredEntry::new(id.clone()), r.last_seen_at));
+                *seen = (*seen).max(r.last_seen_at);
+                e.image_generation |= r.image_generation;
+                e.display_name = e.display_name.take().or(r.display_name);
+                e.default_effort = e.default_effort.take().or(r.default_effort);
+                e.efforts.extend(r.efforts);
+            }
+            if let Some((mut e, seen)) = merged {
+                (e.efforts, e.default_effort) =
+                    normalize_effort_pair(e.efforts, e.default_effort.as_deref());
+                out.insert(id.clone(), (e, seen));
+            }
+        }
+        out
+    }
+
     /// How many distinct models are discovered (any freshness).
     pub fn discovered_model_count(&self) -> usize {
         self.discovered.read().len()
@@ -1543,6 +1587,8 @@ fn custom_wildcard_route(w: &WildcardRoute, model: &str) -> ResolvedRoute {
         route: ModelRoute {
             model: model.to_string(),
             aliases: Vec::new(),
+            display_name: None,
+            context_window: None,
             image_generation: w.image_generation,
             efforts: Vec::new(),
             default_effort: None,
@@ -1559,14 +1605,15 @@ fn custom_wildcard_route(w: &WildcardRoute, model: &str) -> ResolvedRoute {
 }
 
 /// The route discovered rows synthesize for `model`, or `None` when no
-/// active row from an enabled source may serve it.
+/// active row from an enabled source may serve it, or the name was removed
+/// from the shared list (`catalog.removed_models`).
 fn discovered_route(
     cfg: &RouterConfig,
     model: &str,
     rows: &BTreeMap<SourceKey, DiscoveredModel>,
     now: DateTime<Utc>,
 ) -> Option<ResolvedRoute> {
-    if !cfg.catalog.enabled {
+    if !cfg.catalog.enabled || cfg.catalog.is_removed(model) {
         return None;
     }
     let cutoff = stale_cutoff(cfg, now);
@@ -1617,6 +1664,8 @@ fn discovered_route(
             route: ModelRoute {
                 model: model.to_string(),
                 aliases: Vec::new(),
+                display_name: None,
+                context_window: None,
                 image_generation: sub_image,
                 efforts: Vec::new(),
                 default_effort: None,
@@ -1655,6 +1704,8 @@ fn discovered_route(
         route: ModelRoute {
             model: model.to_string(),
             aliases: Vec::new(),
+            display_name: None,
+            context_window: None,
             image_generation,
             efforts: Vec::new(),
             default_effort: None,
@@ -1679,6 +1730,53 @@ fn discovered_route(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_removed_name_has_no_route_but_an_explicit_one() {
+        let mut c = cfg();
+        c.catalog.wildcards = vec![WildcardRoute {
+            pattern: "house-*".into(),
+            image_generation: false,
+            tiers: vec![subscription_tier(SubscriptionProvider::Codex, "x")],
+        }];
+        let cat = ModelCatalog::new();
+        let row = |k, s: &str, m: &str| DiscoveredEntry::new(m).into_row(k, s, t0());
+        cat.upsert_models([
+            row(DiscoveredSourceKind::Subscription, "cx-1", "gpt-9"),
+            row(DiscoveredSourceKind::ApiProvider, "paid-a", "llama-9"),
+            row(DiscoveredSourceKind::Subscription, "cc-1", "opus"),
+        ]);
+        // Discovered twice over, a built-in and a custom wildcard name.
+        let names = ["gpt-9", "llama-9", "claude-unseen", "house-1"];
+        for m in names {
+            assert!(cat.resolve(&c, m, t0()).is_some(), "{m}");
+        }
+        let explicit = ["claude-opus-5-5", "opus"];
+        c.catalog.removed_models = names
+            .iter()
+            .chain(&explicit)
+            .map(|m| m.to_string())
+            .collect();
+        for m in names {
+            assert!(cat.resolve_listed(&c, m, t0()).is_none(), "{m}");
+            assert!(cat.resolve_wildcard(&c, m, t0()).is_none(), "{m}");
+            assert!(cat.resolve(&c, m, t0()).is_none(), "{m}");
+        }
+        let listed = cat.effective_models(&c, t0());
+        assert_eq!(listed.len(), 1);
+        for m in explicit {
+            let r = cat.resolve(&c, m, t0()).unwrap();
+            assert_eq!(r.route.model, "claude-opus-5-5", "{m}");
+        }
+        // Exact names only.
+        assert!(cat.resolve(&c, "house-10", t0()).is_some());
+        assert!(cat.resolve(&c, "gpt-9-mini", t0()).is_some());
+        // What a source listed still says so.
+        let by = cat.listed_by(&c, t0(), |k, id| {
+            k == DiscoveredSourceKind::Subscription && id == "cx-1"
+        });
+        assert_eq!(by.keys().collect::<Vec<_>>(), ["gpt-9"]);
+    }
 
     #[test]
     fn effort_suffixes_are_stripped_once() {

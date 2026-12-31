@@ -8,6 +8,8 @@
 //! - [`signin::SigninManager`] runs PKCE and device sign-in for headless servers.
 //! - [`pollers`] keeps quota buckets and banked grants fresh and redeems grants.
 //! - [`catalog_sync::CatalogSync`] asks providers which models they serve.
+//! - [`model_directory::ModelDirectory`] looks models up in the public
+//!   models.dev file.
 
 pub mod account_identity;
 pub mod antigravity_project;
@@ -16,6 +18,7 @@ pub mod credentials;
 pub mod error;
 pub mod harness;
 pub mod health;
+pub mod model_directory;
 mod outbound;
 pub mod pollers;
 pub mod probe;
@@ -43,6 +46,7 @@ pub use harness::{
     HarnessMetrics, account_home, renew_expiring_antigravity_token,
     renew_expiring_antigravity_token_with_skew, renew_rejected_antigravity_token,
 };
+pub use model_directory::{Directory, DirectoryModel, Lookup, ModelDirectory};
 pub use outbound::{ClientQueue, ClientSink};
 pub use pollers::{
     AccountHealth, AnthropicPoller, AnthropicRedeemer, AntigravityPoller, ListedModels, MusePoller,

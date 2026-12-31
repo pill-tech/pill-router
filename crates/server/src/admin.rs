@@ -35,11 +35,7 @@ pub(crate) fn ok(mut v: Value) -> Response {
 
 pub(crate) fn err(e: ControlError) -> Response {
     let status = StatusCode::from_u16(e.http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-    (
-        status,
-        Json(json!({"error": {"type": e.kind(), "message": e.to_string()}})),
-    )
-        .into_response()
+    (status, Json(json!({"error": e.body()}))).into_response()
 }
 
 /// Admin handlers merge path params into JSON bodies; anything but an object
@@ -109,6 +105,11 @@ pub fn protected_routes(state: AdminState) -> axum::Router {
             axum::routing::put(provider_put).delete(provider_delete),
         )
         .route("/api/providers/{id}/models", get(provider_models))
+        .route("/api/providers/{id}/discovery", post(provider_discovery))
+        .route("/api/model-sources/{kind}/{id}/models", get(source_models))
+        .route("/api/model-sources/{kind}/{id}/add", post(source_add))
+        .route("/api/model-sources/{kind}/{id}/remove", post(source_remove))
+        .route("/api/model-directory", get(model_directory))
         .route("/api/route/test", post(route_test))
         .route("/api/route/preview", get(route_preview))
         .route("/api/usage", get(usage))
@@ -422,6 +423,18 @@ struct RefreshQ {
     refresh: Option<String>,
 }
 
+impl RefreshQ {
+    fn asked(&self) -> Result<bool, ControlError> {
+        match self.refresh.as_deref().map(str::trim) {
+            None | Some("" | "0" | "false") => Ok(false),
+            Some("1" | "true") => Ok(true),
+            Some(_) => Err(ControlError::Invalid(
+                "`refresh` must be 1, true, 0 or false".into(),
+            )),
+        }
+    }
+}
+
 /// `GET /api/providers/{id}/models[?refresh=1]`: the provider's model list
 /// now, for picking a model by hand (see `api_provider_models`).
 async fn provider_models(
@@ -429,20 +442,87 @@ async fn provider_models(
     Path(id): Path<String>,
     Query(q): Query<RefreshQ>,
 ) -> Response {
-    let refresh = match q.refresh.as_deref().map(str::trim) {
-        None | Some("" | "0" | "false") => false,
-        Some("1" | "true") => true,
-        Some(_) => {
-            return err(ControlError::Invalid(
-                "`refresh` must be 1, true, 0 or false".into(),
-            ));
-        }
+    let refresh = match q.asked() {
+        Ok(r) => r,
+        Err(e) => return err(e),
     };
-    let mut resp = respond(
+    no_store(respond(
         s.control
             .api_provider_models(json!({"id": id, "refresh": refresh}))
             .await,
-    );
+    ))
+}
+
+/// `POST /api/providers/{id}/discovery` `{"enabled": bool}`: switch the
+/// provider's automatic model discovery, and nothing else.
+async fn provider_discovery(
+    State(s): State<AdminState>,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    let mut body = match object_body(body) {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    body["id"] = json!(id);
+    respond(s.control.api_provider_discovery_set(body).await)
+}
+
+/// `GET /api/model-sources/{kind}/{id}/models[?refresh=1]`: a source's
+/// models, each with whether it can be added or removed.
+async fn source_models(
+    State(s): State<AdminState>,
+    Path((kind, id)): Path<(String, String)>,
+    Query(q): Query<RefreshQ>,
+) -> Response {
+    no_store(respond(match q.asked() {
+        Ok(refresh) => s.control.model_source_models(&kind, &id, refresh).await,
+        Err(e) => Err(e),
+    }))
+}
+
+/// `POST /api/model-sources/{kind}/{id}/add` `{"model", "details"?}`
+async fn source_add(
+    State(s): State<AdminState>,
+    Path((kind, id)): Path<(String, String)>,
+    Json(body): Json<Value>,
+) -> Response {
+    match object_body(body) {
+        Ok(body) => respond(s.control.model_source_add(&kind, &id, body).await),
+        Err(r) => r,
+    }
+}
+
+/// `POST /api/model-sources/{kind}/{id}/remove` `{"model"}`
+async fn source_remove(
+    State(s): State<AdminState>,
+    Path((kind, id)): Path<(String, String)>,
+    Json(body): Json<Value>,
+) -> Response {
+    match object_body(body) {
+        Ok(body) => respond(s.control.model_source_remove(&kind, &id, body).await),
+        Err(r) => r,
+    }
+}
+
+#[derive(Deserialize)]
+struct DirectoryQ {
+    provider: Option<String>,
+    q: Option<String>,
+    id: Option<String>,
+}
+
+/// `GET /api/model-directory?provider=<api id>&q=<text>` or `&id=<exact id>`:
+/// a lookup in the models.dev directory.
+async fn model_directory(State(s): State<AdminState>, Query(q): Query<DirectoryQ>) -> Response {
+    no_store(respond(
+        s.control
+            .model_directory_find(json!({"provider": q.provider, "q": q.q, "id": q.id}))
+            .await,
+    ))
+}
+
+fn no_store(mut resp: Response) -> Response {
     resp.headers_mut().insert(
         header::CACHE_CONTROL,
         axum::http::HeaderValue::from_static("no-store"),
