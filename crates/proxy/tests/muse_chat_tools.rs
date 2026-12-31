@@ -187,6 +187,11 @@ fn namespace(name: &str, tools: &[&str]) -> Value {
     json!({"type": "namespace", "name": name, "description": "", "tools": tools})
 }
 
+/// Muse Code's tools for a bare `gpt-*` id: plain functions, no namespace.
+fn flat_muse_tools() -> Vec<Value> {
+    vec![function("bash"), function("mcp__synthetic__add_numbers")]
+}
+
 /// Muse Code's tools: its own, and those of one MCP server.
 fn muse_tools() -> Vec<Value> {
     let (server, long) = LONG.split_once('.').unwrap();
@@ -400,6 +405,57 @@ async fn a_tool_loop_with_reasoning_runs_on_a_chat_provider() {
             );
         }
         input.clear();
+    }
+}
+
+/// `/v1/capabilities` lists Muse for a model that only Chat providers serve,
+/// of either family it does so for, and that model then answers Muse, with the
+/// tools Muse declares for its id: plain functions for a bare `gpt-*` one, as
+/// any Responses client's, and namespaces for the others.
+#[tokio::test]
+async fn a_model_that_lists_muse_on_chat_alone_serves_it() {
+    let namespaced = ("muse__bash", "muse.bash");
+    let flat = ("bash", "bash");
+    for (model, tools, (sent, own), codex) in [
+        (MODEL, muse_tools(), namespaced, false),
+        ("openai/gpt-5.6-luna", muse_tools(), namespaced, true),
+        ("gpt-6-luna", flat_muse_tools(), flat, true),
+    ] {
+        let reply = Reply {
+            calls: vec![("c1", sent, "{}")],
+            ..Reply::default()
+        };
+        let (url, rec) = chat(vec![reply]).await;
+        let h = Harness::new(&format!(
+            r#"
+[[api_providers]]
+id = "chat"
+dialect = "openai_chat"
+base_url = "{url}"
+[[models]]
+model = "{model}"
+[[models.tiers]]
+target = {{ kind = "api_provider_pool", providers = ["chat"] }}
+"#
+        ));
+        for stream in [false, true] {
+            let mut body = request(json!([user("list")]), tools.clone(), stream);
+            body["model"] = json!(model);
+            let items = ask(&h, body).await;
+            assert_eq!(sent_tools(&rec.last_body())[0], sent, "{model}");
+            assert_eq!(item_names(&items), [own], "{model}");
+        }
+        assert_eq!(rec.count(), 2);
+
+        let (status, _, out) = h.get("/v1/capabilities").await;
+        assert_eq!(status, 200);
+        let caps: Value = serde_json::from_slice(&out).unwrap();
+        let models = caps["models"].as_array().unwrap();
+        let listed = models.iter().find(|m| m["id"] == model).unwrap();
+        assert_eq!(listed["wires"], json!(["openai_responses", "openai_chat"]));
+        let harnesses = listed["recommended_harnesses"].as_array().unwrap();
+        assert!(harnesses.contains(&json!("muse")), "{listed}");
+        assert_eq!(harnesses.contains(&json!("codex")), codex, "{listed}");
     }
 }
 
