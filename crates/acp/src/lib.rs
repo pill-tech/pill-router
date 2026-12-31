@@ -16,6 +16,7 @@ pub mod antigravity_project;
 pub mod catalog_sync;
 pub mod credentials;
 pub mod error;
+pub mod grok;
 pub mod harness;
 pub mod health;
 pub mod model_directory;
@@ -49,9 +50,9 @@ pub use harness::{
 pub use model_directory::{Directory, DirectoryModel, Lookup, ModelDirectory};
 pub use outbound::{ClientQueue, ClientSink};
 pub use pollers::{
-    AccountHealth, AnthropicPoller, AnthropicRedeemer, AntigravityPoller, ListedModels, MusePoller,
-    OpenAiPoller, OpenAiRedeemer, PollError, PollResult, PollerLoop, PollerRegistry, PostPollHook,
-    QuotaPoller, backfill_emails_from_vault, backfill_plan_tiers_from_vault,
+    AccountHealth, AnthropicPoller, AnthropicRedeemer, AntigravityPoller, GrokPoller, ListedModels,
+    MusePoller, OpenAiPoller, OpenAiRedeemer, PollError, PollResult, PollerLoop, PollerRegistry,
+    PostPollHook, QuotaPoller, backfill_emails_from_vault, backfill_plan_tiers_from_vault,
 };
 pub use probe::{
     MAX_PROBE_MODEL_TRIES, ModelFilter, ProbeModels, probe_account, probe_account_filtered,
@@ -59,7 +60,9 @@ pub use probe::{
 };
 pub use protocol::{Message, RequestId, RpcError, TurnUsage};
 pub use removal::{HomeWork, sweep_ownerless_homes};
-pub use router::{AcpRouter, ConnCtx, PromptEvent, PromptEvents, ScratchDir, SessionInfo};
+pub use router::{
+    AcpRouter, ConnCtx, PromptEvent, PromptEvents, ScratchDir, SessionInfo, TurnWishes,
+};
 pub use signin::{
     SigninEndpoints, SigninKind, SigninManager, SigninProviderStatus, SigninResult, SigninSettings,
     SigninSettingsSource, SigninStart,

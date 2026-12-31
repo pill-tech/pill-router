@@ -116,9 +116,9 @@ fn parse_opt(s: Option<String>) -> Option<DateTime<Utc>> {
 /// Upsert discovered rows inside `tx`, keyed by (kind, source, origin,
 /// model): an existing row keeps its `first_seen_at`; every other column
 /// takes the new values, except that with `keep_efforts` a row bringing no
-/// efforts keeps the stored efforts and default, and one bringing no speeds
-/// keeps the stored speeds and default speed (a writer that did not read a
-/// model's efforts or speeds never clears them).
+/// efforts keeps the stored efforts and default, one bringing no speeds keeps
+/// the stored speeds and default speed, and one bringing no context window
+/// keeps the stored one (a writer that did not read them never clears them).
 fn upsert_discovered_rows(
     tx: &rusqlite::Transaction<'_>,
     rows: &[DiscoveredModel],
@@ -136,8 +136,8 @@ fn upsert_discovered_rows(
             serde_json::to_string(&m.speeds).ok()
         };
         tx.execute(
-            "INSERT INTO discovered_models(source_kind, source_id, model_id, display_name, image_generation, first_seen_at, last_seen_at, efforts_json, default_effort, origin, speeds_json, default_speed)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?12,?13)
+            "INSERT INTO discovered_models(source_kind, source_id, model_id, display_name, image_generation, first_seen_at, last_seen_at, efforts_json, default_effort, origin, speeds_json, default_speed, context_window)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?12,?13,?14)
              ON CONFLICT(source_kind, source_id, origin, model_id) DO UPDATE SET
                 display_name=excluded.display_name,
                 image_generation=excluded.image_generation,
@@ -149,7 +149,9 @@ fn upsert_discovered_rows(
                 speeds_json=CASE WHEN ?11 AND excluded.speeds_json IS NULL
                     THEN discovered_models.speeds_json ELSE excluded.speeds_json END,
                 default_speed=CASE WHEN ?11 AND excluded.speeds_json IS NULL
-                    THEN discovered_models.default_speed ELSE excluded.default_speed END",
+                    THEN discovered_models.default_speed ELSE excluded.default_speed END,
+                context_window=CASE WHEN ?11 AND excluded.context_window IS NULL
+                    THEN discovered_models.context_window ELSE excluded.context_window END",
             params![
                 m.source_kind.as_str(),
                 m.source_id,
@@ -164,6 +166,7 @@ fn upsert_discovered_rows(
                 keep_efforts,
                 speeds_json,
                 m.default_speed,
+                m.context_window.and_then(|w| i64::try_from(w).ok()),
             ],
         )?;
     }
@@ -1683,10 +1686,11 @@ impl Database {
             origin: String,
             speeds_json: Option<String>,
             default_speed: Option<String>,
+            context_window: Option<i64>,
         }
         let rows: Vec<Row> = self.with(|c| {
             let mut st = c.prepare(
-                "SELECT source_kind, source_id, model_id, display_name, image_generation, first_seen_at, last_seen_at, efforts_json, default_effort, origin, speeds_json, default_speed
+                "SELECT source_kind, source_id, model_id, display_name, image_generation, first_seen_at, last_seen_at, efforts_json, default_effort, origin, speeds_json, default_speed, context_window
                  FROM discovered_models ORDER BY model_id, source_kind, source_id, origin",
             )?;
             let rows = st.query_map([], |r| {
@@ -1703,6 +1707,7 @@ impl Database {
                     origin: r.get(9)?,
                     speeds_json: r.get(10)?,
                     default_speed: r.get(11)?,
+                    context_window: r.get(12)?,
                 })
             })?;
             rows.collect()
@@ -1735,6 +1740,7 @@ impl Database {
                     default_effort,
                     speeds,
                     default_speed,
+                    context_window: r.context_window.and_then(|w| u64::try_from(w).ok()),
                     first_seen_at: parse_ts(&r.first)?,
                     last_seen_at: parse_ts(&r.last)?,
                 })
@@ -3676,6 +3682,7 @@ mod tests {
                 default_effort: def.map(str::to_string),
                 speeds: Vec::new(),
                 default_speed: None,
+                context_window: None,
                 first_seen_at: at,
                 last_seen_at: at,
             }
@@ -3750,6 +3757,7 @@ mod tests {
             default_effort: def.map(str::to_string),
             speeds: Vec::new(),
             default_speed: None,
+            context_window: None,
             first_seen_at: t0,
             last_seen_at: t0,
         };
@@ -3824,6 +3832,7 @@ mod tests {
             default_effort: None,
             speeds: Vec::new(),
             default_speed: None,
+            context_window: None,
             first_seen_at: at,
             last_seen_at: at,
         };
@@ -3876,6 +3885,7 @@ mod tests {
             default_effort: def.map(str::to_string),
             speeds: Vec::new(),
             default_speed: None,
+            context_window: None,
             first_seen_at: at,
             last_seen_at: at,
         };
@@ -3923,6 +3933,7 @@ mod tests {
             default_effort: None,
             speeds,
             default_speed: def.map(str::to_string),
+            context_window: None,
             first_seen_at: at,
             last_seen_at: at,
         };

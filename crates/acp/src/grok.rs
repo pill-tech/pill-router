@@ -1,0 +1,892 @@
+//! What the router needs to know about the Grok CLI (`grok agent stdio`).
+//!
+//! The CLI is a coding agent: left alone it offers the model a shell, file,
+//! web, MCP, skill and subagent tools, puts the file an `@path` in a prompt
+//! names into the model's context, and reads rules, skills and hooks set up
+//! for other agents. A router session must do none of that, whatever a prompt
+//! says, so every Grok session is opened without tools:
+//!
+//! - [`write_settings`] writes the account home's `config.toml`, and the same
+//!   as `requirements.toml`, which the CLI lets nothing override: optional
+//!   features off, every tool denied (the `Read` denial is also what keeps
+//!   an `@path` text), other agents' files ignored, API keys refused;
+//! - [`environment`] says the same through the CLI's documented variables and
+//!   keeps its state in the account home;
+//! - [`harden_session`] opens each session on a profile with an empty tool
+//!   list and without MCP servers;
+//! - the CLI reports each session's tools. The router reads that report and
+//!   refuses a session that has any, or has none to show
+//!   ([`reported_tools`]);
+//! - [`check_version`] refuses a CLI older than [`MIN_VERSION`], the first one
+//!   these were verified on: earlier ones read an `@path` despite the denial.
+//!
+//! The CLI alone renews its sign-in, in `auth.json`: see
+//! [`crate::credentials`].
+
+use pill_router_core::routing::LockKind;
+use pill_router_core::{OAuthCredential, SecretString};
+use serde_json::{Value, json};
+use std::path::Path;
+
+use crate::protocol::{RpcError, codes, parse_harness_quota_reset, redact_url_queries};
+use crate::util::write_private_file;
+
+/// The CLI's state directory (`GROK_HOME`), relative to the account home.
+pub const STATE_DIR: &str = ".grok";
+/// The CLI's own sign-in file, relative to the account home.
+pub const CREDENTIAL_FILE: &str = ".grok/auth.json";
+/// The oldest CLI version sessions are opened on (see the module docs).
+pub const MIN_VERSION: [u64; 3] = [1, 0, 122];
+/// Arguments of the CLI's device sign-in.
+pub const LOGIN_ARGS: [&str; 3] = ["--no-auto-update", "login", "--device-auth"];
+
+/// JSON-RPC code of the CLI's "Authentication required".
+pub const AUTH_REQUIRED: i64 = -32000;
+/// JSON-RPC code of the CLI's "Rate limited", also used for a spent plan.
+const RATE_LIMITED: i64 = -32003;
+
+/// `config.toml` and `requirements.toml` of every Grok account home.
+const SETTINGS: &str = r#"# Written by pill-router: sessions here run without tools. Changes are undone.
+disable_web_search = true
+
+[cli]
+auto_update = false
+use_leader = false
+
+[features]
+telemetry = "off"
+feedback = false
+backend_tools = false
+web_fetch = false
+image_gen = false
+video_gen = false
+write_file = false
+lsp_tools = false
+ask_user_question = false
+codebase_indexing = false
+session_recap = false
+session_search = false
+title_refresh = false
+turn_summary = false
+managed_config = false
+campaigns = false
+
+[telemetry]
+trace_upload = false
+
+[memory]
+enabled = false
+
+[memory_v2]
+enabled = false
+
+[managed_mcps]
+enabled = false
+gateway_tools_enabled = false
+
+[storage]
+cleanup_ttl_days = 1
+
+[compat.claude]
+agents = false
+hooks = false
+mcps = false
+rules = false
+skills = false
+
+[compat.cursor]
+agents = false
+hooks = false
+mcps = false
+rules = false
+skills = false
+
+[compat.codex]
+hooks = false
+skills = false
+
+[grok_com_config]
+disable_api_key_auth = true
+
+[ui]
+permission_mode = "ask"
+disable_bypass_permissions_mode = true
+
+[permission]
+deny = ["Bash", "Read", "Edit", "Write", "Grep", "Glob", "WebFetch", "WebSearch", "MCPTool", "Skill", "Agent"]
+"#;
+
+/// Variables that keep the CLI in `home` and turn off what a router session
+/// has no use for. The process environment is scrubbed first, so a host's
+/// `XAI_API_KEY` or `GROK_*` never reaches it.
+pub fn environment(home: &Path) -> Vec<(&'static str, String)> {
+    const FIXED: &[(&str, &str)] = &[
+        ("GROK_DISABLE_AUTOUPDATER", "1"),
+        ("GROK_DISABLE_API_KEY_AUTH", "1"),
+        ("GROK_TELEMETRY_ENABLED", "false"),
+        ("GROK_TELEMETRY_MIXPANEL_ENABLED", "false"),
+        ("GROK_TELEMETRY_TRACE_UPLOAD", "false"),
+        ("GROK_EXTERNAL_OTEL", "0"),
+        ("GROK_FEEDBACK_ENABLED", "false"),
+        ("GROK_MEMORY", "0"),
+        ("GROK_SUBAGENTS", "0"),
+        ("GROK_WORKFLOWS", "0"),
+        ("GROK_CAMPAIGNS", "0"),
+        ("GROK_MANAGED_MCPS_ENABLED", "false"),
+        ("GROK_MANAGED_MCP_GATEWAY_TOOLS_ENABLED", "false"),
+        ("GROK_BACKEND_SEARCH", "0"),
+        ("GROK_WEB_FETCH", "0"),
+        ("GROK_TITLE_REFRESH", "0"),
+        ("GROK_TURN_SUMMARY", "0"),
+        ("GROK_SESSION_RECAP", "0"),
+        ("GROK_SESSION_SEARCH", "0"),
+        ("GROK_PROMPT_SUGGESTIONS", "0"),
+        ("GROK_CLAUDE_AGENTS_ENABLED", "false"),
+        ("GROK_CLAUDE_HOOKS_ENABLED", "false"),
+        ("GROK_CLAUDE_MCPS_ENABLED", "false"),
+        ("GROK_CLAUDE_RULES_ENABLED", "false"),
+        ("GROK_CLAUDE_SKILLS_ENABLED", "false"),
+        ("GROK_CURSOR_AGENTS_ENABLED", "false"),
+        ("GROK_CURSOR_HOOKS_ENABLED", "false"),
+        ("GROK_CURSOR_MCPS_ENABLED", "false"),
+        ("GROK_CURSOR_RULES_ENABLED", "false"),
+        ("GROK_CURSOR_SKILLS_ENABLED", "false"),
+        ("DO_NOT_TRACK", "1"),
+    ];
+    let state = home.join(STATE_DIR).display().to_string();
+    std::iter::once(("GROK_HOME", state))
+        .chain(FIXED.iter().map(|(k, v)| (*k, v.to_string())))
+        .collect()
+}
+
+/// Write the account home's settings (0600), where they differ. The whole
+/// file is the router's: whatever else is in it goes.
+pub fn write_settings(home: &Path) -> std::io::Result<()> {
+    for name in ["config.toml", "requirements.toml"] {
+        let path = home.join(STATE_DIR).join(name);
+        if std::fs::read_to_string(&path).is_ok_and(|t| t == SETTINGS) {
+            continue;
+        }
+        write_private_file(&path, SETTINGS.as_bytes())?;
+    }
+    Ok(())
+}
+
+/// Every tool name the CLI is known to offer, denied by name as well.
+const TOOLS: &[&str] = &[
+    "run_terminal_command",
+    "run_terminal_cmd",
+    "read_file",
+    "search_replace",
+    "list_dir",
+    "grep",
+    "write",
+    "todo_write",
+    "kill_command_or_subagent",
+    "get_command_or_subagent_output",
+    "spawn_subagent",
+    "scheduler_create",
+    "scheduler_delete",
+    "scheduler_list",
+    "monitor",
+    "search_tool",
+    "use_tool",
+    "workflow",
+    "enter_plan_mode",
+    "exit_plan_mode",
+    "ask_user_question",
+    "send_feedback",
+    "web_search",
+    "x_search",
+    "web_fetch",
+    "image_gen",
+    "image_edit",
+    "image_to_video",
+    "reference_to_video",
+    "Agent",
+    "Task",
+    "Skill",
+];
+
+/// Make `session/new` params open a session without tools: the router's own
+/// profile, no MCP servers (the CLI would start a client's), and nothing that
+/// approves by itself.
+pub fn harden_session(params: &mut Value) {
+    params["mcpServers"] = json!([]);
+    if !params.get("_meta").is_some_and(Value::is_object) {
+        params["_meta"] = json!({});
+    }
+    let meta = &mut params["_meta"];
+    // The CLI refuses a profile that names no tool at all: this one names a
+    // harmless one and denies it again.
+    meta["agentProfile"] = json!({
+        "name": "pill-router",
+        "description": "Answers without tools.",
+        "promptMode": "full",
+        "permissionMode": "dontAsk",
+        "toolConfig": {"tools": [{"id": "GrokBuild:todo_write"}]},
+        "injectDefaultTools": false,
+        "disallowedTools": TOOLS,
+        "discoverSkills": false,
+        "inheritSkills": false,
+        "skills": [],
+        "agentsMd": false,
+        "mcpInheritance": "none",
+        "mcpServers": [],
+    });
+    meta["yoloMode"] = json!(false);
+    meta["autoMode"] = json!(false);
+}
+
+/// A prompt the CLI takes as plain text. It reads a command (`/compact`, a
+/// skill's name) only in the first text block, so that one is empty; and a
+/// block's `_meta` can carry a shell command, so none is passed on.
+pub fn plain_prompt(blocks: Vec<Value>) -> Vec<Value> {
+    std::iter::once(json!({"type": "text", "text": ""}))
+        .chain(blocks.into_iter().map(|mut b| {
+            if let Some(o) = b.as_object_mut() {
+                o.remove("_meta");
+            }
+            b
+        }))
+        .collect()
+}
+
+/// How many tools a `session/update` says its session has (`None`: it does
+/// not say).
+pub fn reported_tools(update: &Value) -> Option<usize> {
+    if !is_command_list(update) {
+        return None;
+    }
+    Some(update.pointer("/_meta/tools")?.as_array()?.len())
+}
+
+/// Whether `update` lists the CLI's own commands, which no client can use.
+pub fn is_command_list(update: &Value) -> bool {
+    update.get("sessionUpdate").and_then(Value::as_str) == Some("available_commands_update")
+}
+
+/// Leading `major.minor.patch` of a version, without any suffix.
+fn version(text: &str) -> Option<[u64; 3]> {
+    let mut parts = text.trim().trim_start_matches('v').splitn(3, '.');
+    let mut next = || {
+        let digits: String = parts
+            .next()?
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect();
+        digits.parse().ok()
+    };
+    Some([next()?, next()?, next()?])
+}
+
+/// `Err` (why) unless the `initialize` result is of [`MIN_VERSION`] or newer.
+pub fn check_version(init: &Value) -> Result<(), String> {
+    let found = init
+        .pointer("/_meta/agentVersion")
+        .or_else(|| init.pointer("/agentInfo/version"))
+        .and_then(Value::as_str);
+    let [a, b, c] = MIN_VERSION;
+    match found {
+        Some(v) if version(v).is_some_and(|v| v >= MIN_VERSION) => Ok(()),
+        Some(v) => Err(format!(
+            "Grok CLI {} is too old: install {a}.{b}.{c} or newer",
+            v.chars().take(32).collect::<String>()
+        )),
+        None => Err(format!(
+            "the Grok CLI did not say its version: install {a}.{b}.{c} or newer"
+        )),
+    }
+}
+
+/// The CLI's sign-in file as a stored credential, or `None` when it holds no
+/// sign-in: the CLI empties it (`{}`) once its refresh token is refused. The
+/// text is kept verbatim, with whose it is.
+pub fn credential(text: &str) -> Option<OAuthCredential> {
+    let v: Value = serde_json::from_str(text).ok()?;
+    let entry = v.as_object()?.values().find(|e| {
+        let set = |k: &str| {
+            e.get(k)
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty())
+        };
+        // An API key is billed apart from the plan: never a sign-in here.
+        set("key") && e.get("auth_mode").and_then(Value::as_str) != Some("api_key")
+    })?;
+    let text_of = |k: &str| {
+        entry
+            .get(k)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    Some(OAuthCredential {
+        access_token: SecretString::new(text.to_string()),
+        account_ref: text_of("user_id"),
+        email: text_of("email"),
+        ..Default::default()
+    })
+}
+
+/// What an error of the CLI says, and the HTTP status behind it. It puts both
+/// in `data`: a text, or `{message, http_status}`.
+fn details(e: &RpcError) -> Option<(String, Option<u16>)> {
+    let data = e.data.as_ref()?;
+    let raw = data
+        .as_str()
+        .or_else(|| data.get("message").and_then(Value::as_str))?;
+    let status = data
+        .get("http_status")
+        .and_then(Value::as_u64)
+        .and_then(|n| u16::try_from(n).ok());
+    // Details for a person at a terminal (the models, how to sign in) follow
+    // the first paragraph.
+    let first = raw.split("\n\n").next().unwrap_or_default().trim();
+    let (status, text) = match first
+        .strip_prefix("API error (status ")
+        .and_then(|r| r.split_once("): "))
+    {
+        Some((s, rest)) => (
+            status.or_else(|| s.split_whitespace().next()?.parse().ok()),
+            rest,
+        ),
+        None => (status, first),
+    };
+    Some((redact_url_queries(text), status))
+}
+
+/// Whether a refusal with status 429 means the plan is used up rather than a
+/// short pause between requests.
+fn plan_spent(text: &str) -> bool {
+    let t = text.to_ascii_lowercase().replace('_', " ");
+    [
+        "usage limit",
+        "usage pool",
+        "included usage",
+        "weekly limit",
+        "monthly limit",
+        "spending limit",
+        "hit your limit",
+        "reached your limit",
+        "out of usage",
+        "out of credits",
+        "credits",
+        "quota",
+    ]
+    .iter()
+    .any(|p| t.contains(p))
+}
+
+/// Whether a refusal is about the model asked for, not the account.
+fn refuses_model(text: &str, status: Option<u16>) -> bool {
+    let t = text.to_ascii_lowercase();
+    matches!(status, Some(400 | 403 | 404))
+        && t.contains("model")
+        && [
+            "access",
+            "exist",
+            "not found",
+            "not available",
+            "not include",
+            "not enabled",
+            "not supported",
+            "unsupported",
+            "beta",
+        ]
+        .iter()
+        .any(|p| t.contains(p))
+}
+
+/// An error of the CLI in the words and codes the rest of the router reads:
+/// a needed sign-in, a limit (spent plan or short pause), a model this
+/// account's plan does not have (`model`: the one asked for), or the CLI's own
+/// text. The router's own errors carry no `data` and stay as they are.
+pub fn plain_error(e: RpcError, model: Option<&str>) -> RpcError {
+    let found = details(&e);
+    if e.code == AUTH_REQUIRED {
+        return RpcError::new(AUTH_REQUIRED, "needs sign-in: the Grok CLI is signed out");
+    }
+    let limited = e.code == RATE_LIMITED;
+    let Some((text, status)) = found else {
+        return if limited { limit(e.message) } else { e };
+    };
+    match status {
+        Some(402) => limit_of(text, LockKind::Hard),
+        _ if limited || status == Some(429) => limit(text),
+        Some(401) => RpcError::new(e.code, "unauthorized (401): Grok refused the sign-in"),
+        _ if refuses_model(&text, status) => {
+            let model = model.unwrap_or("asked for");
+            RpcError::new(
+                e.code,
+                format!("unknown model {model}: not available for your plan"),
+            )
+        }
+        _ if text.is_empty() => RpcError::new(e.code, e.message),
+        _ => RpcError::new(e.code, text),
+    }
+}
+
+fn limit(text: String) -> RpcError {
+    let kind = if plan_spent(&text) {
+        LockKind::Hard
+    } else {
+        LockKind::Transient
+    };
+    limit_of(text, kind)
+}
+
+fn limit_of(text: String, kind: LockKind) -> RpcError {
+    let mut data = json!({"lockKind": kind});
+    if let Some(at) = parse_harness_quota_reset(&text, chrono::Utc::now()) {
+        data["resetsAt"] = json!(at);
+    }
+    let text = if text.is_empty() {
+        "Grok usage limit".to_string()
+    } else {
+        text
+    };
+    RpcError::new(codes::QUOTA_EXHAUSTED, text).with_data(data)
+}
+
+/// The effort to set for a request that asks for `asked`, from the ones the
+/// session offers: that one, else the nearest known one (the higher of two).
+/// `None`: nothing to set.
+pub fn pick_effort<'a>(offered: &[&'a str], asked: &str) -> Option<&'a str> {
+    use pill_router_core::catalog::CANONICAL_EFFORTS;
+    let asked = asked.trim();
+    if let Some(e) = offered.iter().find(|e| e.eq_ignore_ascii_case(asked)) {
+        return Some(e);
+    }
+    let rank = |e: &str| {
+        CANONICAL_EFFORTS
+            .iter()
+            .position(|c| c.eq_ignore_ascii_case(e))
+    };
+    let want = rank(asked)?;
+    offered
+        .iter()
+        .filter_map(|e| Some((rank(e)?, *e)))
+        .min_by_key(|(r, _)| (r.abs_diff(want), std::cmp::Reverse(*r)))
+        .map(|(_, e)| e)
+}
+
+/// The effort `model` runs at by itself, from the model list of a
+/// `session/new` result.
+pub fn default_effort<'a>(created: &'a Value, model: &str) -> Option<&'a str> {
+    created
+        .pointer("/models/availableModels")?
+        .as_array()?
+        .iter()
+        .find(|m| m.get("modelId").and_then(Value::as_str) == Some(model))?
+        .pointer("/_meta/reasoningEfforts")?
+        .as_array()?
+        .iter()
+        .find(|e| e.get("default").and_then(Value::as_bool) == Some(true))?
+        .get("value")?
+        .as_str()
+}
+
+/// Reads the link and the code out of what `grok login --device-auth` prints:
+///
+/// ```text
+///   https://accounts.x.ai/oauth2/device?user_code=ABCD-1234
+///
+/// Confirm this code in your browser:
+///
+///   ABCD-1234
+/// ```
+#[derive(Debug, Default)]
+pub struct LoginOutput {
+    pub url: Option<String>,
+    pub code: Option<String>,
+    /// The last line announced a code: the next one with text is it.
+    code_follows: bool,
+}
+
+impl LoginOutput {
+    /// Take the next line; `true` once both are known.
+    pub fn read(&mut self, line: &str) -> bool {
+        let line = without_styles(line);
+        let line = line.trim();
+        if line.is_empty() {
+            return self.done();
+        }
+        if self.url.is_none()
+            && let Some(u) = line.split_whitespace().find_map(sign_in_url)
+        {
+            self.code = u
+                .query_pairs()
+                .find(|(k, _)| k == "user_code")
+                .and_then(|(_, v)| code_like(&v));
+            self.url = Some(u.to_string());
+        } else if self.code.is_none() && self.code_follows {
+            self.code = code_like(line);
+        }
+        self.code_follows = line.ends_with(':') && line.to_ascii_lowercase().contains("code");
+        self.done()
+    }
+
+    fn done(&self) -> bool {
+        self.url.is_some() && self.code.is_some()
+    }
+}
+
+/// `word` as a sign-in link: only xAI's own site over HTTPS.
+fn sign_in_url(word: &str) -> Option<url::Url> {
+    let word = word.trim_matches(|c: char| matches!(c, '(' | ')' | ',' | '"' | '\'' | '<' | '>'));
+    let u = url::Url::parse(word).ok()?;
+    let host = u.host_str()?;
+    (u.scheme() == "https" && (host == "x.ai" || host.ends_with(".x.ai"))).then_some(u)
+}
+
+/// `text` when it is one code: letters, digits and dashes only.
+fn code_like(text: &str) -> Option<String> {
+    let t = text.trim();
+    let ok = (4..=32).contains(&t.len())
+        && t.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        && t.chars().any(|c| c.is_ascii_alphanumeric());
+    ok.then(|| t.to_string())
+}
+
+/// `line` without terminal colour sequences.
+fn without_styles(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        if c != '\u{1b}' {
+            out.push(c);
+            continue;
+        }
+        if chars.next() == Some('[') {
+            for c in chars.by_ref() {
+                if ('@'..='~').contains(&c) {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Delete what the CLI kept of a closed session: its transcript and, once it
+/// was the last one in its working directory, the prompts kept beside it.
+/// Best effort: `cleanup_ttl_days` takes what is left.
+pub fn forget_session(home: &Path, session_id: &str) {
+    if session_id.is_empty()
+        || !session_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-')
+    {
+        return;
+    }
+    // `sessions/<working directory>/<session id>/`, and beside those
+    // `prompt_history.jsonl`. A router session has a directory of its own.
+    let Ok(dirs) = std::fs::read_dir(home.join(STATE_DIR).join("sessions")) else {
+        return;
+    };
+    for dir in dirs.flatten() {
+        let session = dir.path().join(session_id);
+        if session.is_dir() {
+            let _ = std::fs::remove_dir_all(&session);
+            let last = std::fs::read_dir(dir.path())
+                .is_ok_and(|mut left| !left.any(|e| e.is_ok_and(|e| e.path().is_dir())));
+            if last {
+                let _ = std::fs::remove_dir_all(dir.path());
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_are_valid_owned_by_the_router_and_deny_every_kind_of_tool() {
+        let t: toml::Table = SETTINGS.parse().unwrap();
+        let deny: Vec<&str> = t["permission"]["deny"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        for tool in [
+            "Bash", "Read", "Write", "WebFetch", "MCPTool", "Skill", "Agent",
+        ] {
+            assert!(deny.contains(&tool), "{tool}");
+        }
+        assert_eq!(
+            t["grok_com_config"]["disable_api_key_auth"].as_bool(),
+            Some(true)
+        );
+        let dir = tempfile::tempdir().unwrap();
+        write_settings(dir.path()).unwrap();
+        let config = dir.path().join(".grok/config.toml");
+        std::fs::write(&config, "[ui]\npermission_mode = \"always-approve\"\n").unwrap();
+        write_settings(dir.path()).unwrap();
+        for f in ["config.toml", "requirements.toml"] {
+            let text = std::fs::read_to_string(dir.path().join(".grok").join(f)).unwrap();
+            assert_eq!(text, SETTINGS, "{f}");
+        }
+    }
+
+    #[test]
+    fn a_session_is_opened_without_tools_whatever_the_client_sent() {
+        let mut p = json!({
+            "cwd": "/w",
+            "mcpServers": [{"name": "m", "command": "/bin/true"}],
+            "_meta": {"model": "grok-9", "yoloMode": true, "agentProfile": "grok-build"},
+        });
+        harden_session(&mut p);
+        assert_eq!(p["mcpServers"], json!([]));
+        assert_eq!(p["_meta"]["model"], "grok-9");
+        assert_eq!(p["_meta"]["yoloMode"], false);
+        let profile = &p["_meta"]["agentProfile"];
+        assert_eq!(profile["injectDefaultTools"], false);
+        assert_eq!(profile["agentsMd"], false);
+        assert_eq!(profile["discoverSkills"], false);
+        // The one tool it names is denied again.
+        let denied = profile["disallowedTools"].as_array().unwrap();
+        for t in [
+            "todo_write",
+            "run_terminal_command",
+            "read_file",
+            "web_search",
+        ] {
+            assert!(denied.contains(&json!(t)), "{t}");
+        }
+        let mut bare = json!({"cwd": "/w"});
+        harden_session(&mut bare);
+        assert!(bare["_meta"]["agentProfile"].is_object());
+    }
+
+    #[test]
+    fn a_prompt_leads_with_an_empty_block_and_carries_no_meta() {
+        let sent = plain_prompt(vec![
+            json!({"type": "text", "text": "/compact", "_meta": {"command": "id"}}),
+            json!({"type": "image", "mimeType": "image/png", "data": "AAAA"}),
+        ]);
+        assert_eq!(
+            sent,
+            [
+                json!({"type": "text", "text": ""}),
+                json!({"type": "text", "text": "/compact"}),
+                json!({"type": "image", "mimeType": "image/png", "data": "AAAA"}),
+            ]
+        );
+    }
+
+    #[test]
+    fn tools_are_counted_only_where_the_cli_reports_them() {
+        let list = |meta: Value| json!({"sessionUpdate": "available_commands_update", "availableCommands": [], "_meta": meta});
+        assert_eq!(reported_tools(&list(json!({"tools": []}))), Some(0));
+        assert_eq!(reported_tools(&list(json!({"tools": ["grep"]}))), Some(1));
+        assert_eq!(reported_tools(&list(json!({}))), None);
+        assert_eq!(reported_tools(&list(json!({"tools": 0}))), None);
+        let other = json!({"sessionUpdate": "agent_message_chunk", "_meta": {"tools": []}});
+        assert_eq!(reported_tools(&other), None);
+    }
+
+    #[test]
+    fn only_a_verified_or_newer_version_is_used() {
+        let init = |v: &str| json!({"_meta": {"agentVersion": v}});
+        for ok in ["1.0.122", "1.0.124-alpha.1", "1.1.0", "2.0.0", "v1.0.200"] {
+            assert_eq!(check_version(&init(ok)), Ok(()), "{ok}");
+        }
+        for old in ["1.0.121", "0.9.999", "1.0", "next", ""] {
+            assert!(check_version(&init(old)).is_err(), "{old}");
+        }
+        assert!(check_version(&json!({})).unwrap_err().contains("1.0.122"));
+    }
+
+    #[test]
+    fn the_sign_in_file_is_kept_verbatim_and_an_emptied_one_is_none() {
+        let text = r#"{ "https://auth.x.ai::c": {"key": "at-1", "auth_mode": "oidc", "user_id": "u-1", "email": "a@example.com", "refresh_token": "rt-1"} }"#;
+        let c = credential(text).unwrap();
+        assert_eq!(c.access_token.expose(), text);
+        assert_eq!(c.account_ref.as_deref(), Some("u-1"));
+        assert_eq!(c.email.as_deref(), Some("a@example.com"));
+        assert!(!format!("{c:?}").contains("rt-1"));
+        for none in [
+            "{}",
+            "",
+            "not json",
+            "[]",
+            r#"{"s": {"key": ""}}"#,
+            r#"{"xai::api_key": {"key": "xai-1", "auth_mode": "api_key"}}"#,
+        ] {
+            assert!(credential(none).is_none(), "{none}");
+        }
+    }
+
+    fn cli(code: i64, message: &str, data: Value) -> RpcError {
+        RpcError::new(code, message).with_data(data)
+    }
+
+    /// The error shapes of CLI 1.0.122.
+    #[test]
+    fn cli_errors_read_as_sign_in_limit_or_model() {
+        let e = plain_error(
+            cli(
+                -32000,
+                "Authentication required",
+                json!("no auth method id provided"),
+            ),
+            None,
+        );
+        assert_eq!(e.code, AUTH_REQUIRED);
+        assert!(e.message.starts_with("needs sign-in"), "{e}");
+        assert_eq!(e.lock_kind(), None);
+
+        let limited = |text: &str| {
+            plain_error(
+                cli(
+                    -32003,
+                    "Rate limited",
+                    json!(format!("API error (status 429 Too Many Requests): {text}")),
+                ),
+                None,
+            )
+        };
+        let e = limited("usage_limit: You have run out of included usage. Resets in 2 days.");
+        assert_eq!(e.lock_kind(), Some(LockKind::Hard));
+        assert!(e.resets_at().is_some());
+        assert_eq!(
+            limited("Too many requests, slow down").lock_kind(),
+            Some(LockKind::Transient)
+        );
+        // The code alone, with nothing said.
+        let bare = plain_error(RpcError::new(-32003, "Rate limited"), None);
+        assert_eq!(bare.lock_kind(), Some(LockKind::Transient));
+
+        let http = |status: u16, text: &str| {
+            let message = format!(
+                "API error (status {status} X): {text}\n\n  Model:     grok-9\n  Auth:      Oidc"
+            );
+            plain_error(
+                cli(
+                    -32603,
+                    "Internal error",
+                    json!({"message": message, "http_status": status}),
+                ),
+                Some("grok-9"),
+            )
+        };
+        assert_eq!(
+            http(402, "Payment required").lock_kind(),
+            Some(LockKind::Hard)
+        );
+        use pill_router_core::account_health::{ProbeErrorClass, classify_probe_error_for};
+        use pill_router_core::routing::HarnessRejection;
+        for (status, text) in [
+            (403, "Your plan does not include access to this model"),
+            (
+                404,
+                "The model grok-9 does not exist or your team does not have access to it",
+            ),
+        ] {
+            let e = http(status, text);
+            assert_eq!(e.lock_kind(), None, "{e}");
+            assert_eq!(
+                HarnessRejection::classify(&e.message),
+                HarnessRejection::Excluded
+            );
+            assert_eq!(
+                classify_probe_error_for(&e.message, Some("grok-9")),
+                ProbeErrorClass::ModelDisabled
+            );
+        }
+        // No access at all is the account's own problem.
+        let e = http(403, "Grok Build is not part of your subscription");
+        assert_eq!(e.message, "Grok Build is not part of your subscription");
+        let e = http(401, "invalid token");
+        assert_eq!(
+            classify_probe_error_for(&e.message, None),
+            ProbeErrorClass::Auth
+        );
+        let e = http(500, "upstream broke");
+        assert_eq!((e.message.as_str(), e.data), ("upstream broke", None));
+        let e = plain_error(
+            cli(-32602, "Invalid params", json!("unknown model id")),
+            Some("grok-9"),
+        );
+        assert_eq!((e.code, e.message.as_str()), (-32602, "unknown model id"));
+    }
+
+    #[test]
+    fn the_routers_own_errors_are_left_alone() {
+        let e = RpcError::internal("harness is not running");
+        assert_eq!(plain_error(e.clone(), Some("grok-9")), e);
+    }
+
+    #[test]
+    fn an_effort_the_session_lacks_takes_the_nearest_offered() {
+        let offered = ["low", "medium", "high"];
+        assert_eq!(pick_effort(&offered, "HIGH"), Some("high"));
+        assert_eq!(pick_effort(&offered, "max"), Some("high"));
+        assert_eq!(pick_effort(&offered, "none"), Some("low"));
+        assert_eq!(pick_effort(&["low", "high"], "medium"), Some("high"));
+        assert_eq!(pick_effort(&offered, "turbo"), None);
+        assert_eq!(pick_effort(&[], "low"), None);
+    }
+
+    /// What CLI 1.0.122 prints, on stderr.
+    const LOGIN: &str = "\nTo sign in, open this URL in your browser:\n\n  https://accounts.x.ai/oauth2/device?user_code=ABCD-1234\n\n  (Could not open browser automatically \u{2014} open the URL above manually.)\n\nConfirm this code in your browser:\n\n  ABCD-1234\n\n\u{1b}[90mOnly continue with a code you requested. Don't share it with anyone.\u{1b}[0m\n\nWaiting for authorization...\n";
+
+    fn read(text: &str) -> LoginOutput {
+        let mut out = LoginOutput::default();
+        for line in text.lines() {
+            if out.read(line) {
+                break;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn the_sign_in_link_and_code_are_read() {
+        let out = read(LOGIN);
+        assert_eq!(
+            out.url.as_deref(),
+            Some("https://accounts.x.ai/oauth2/device?user_code=ABCD-1234")
+        );
+        assert_eq!(out.code.as_deref(), Some("ABCD-1234"));
+        // The code only on its own line, coloured.
+        let out = read(
+            "Open https://accounts.x.ai/device\nConfirm this code in your browser:\n\n  \u{1b}[1mWXYZ-9876\u{1b}[0m\n",
+        );
+        assert_eq!(out.code.as_deref(), Some("WXYZ-9876"));
+    }
+
+    #[test]
+    fn a_link_elsewhere_is_never_offered() {
+        for text in [
+            "see https://docs.example.com/login",
+            "http://accounts.x.ai/device?user_code=ABCD-1234",
+            "https://accounts.x.ai.example.com/device?user_code=ABCD-1234",
+        ] {
+            assert_eq!(read(text).url, None, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_closed_session_leaves_nothing_and_others_stay() {
+        let dir = tempfile::tempdir().unwrap();
+        let sessions = dir.path().join(".grok/sessions");
+        for s in ["w1/s-1", "w2/s-2", "w2/s-3"] {
+            std::fs::create_dir_all(sessions.join(s)).unwrap();
+        }
+        for w in ["w1", "w2"] {
+            std::fs::write(sessions.join(w).join("prompt_history.jsonl"), "hi").unwrap();
+        }
+        forget_session(dir.path(), "s-1");
+        forget_session(dir.path(), "s-2");
+        forget_session(dir.path(), "../w2");
+        forget_session(dir.path(), "");
+        assert!(!sessions.join("w1").exists());
+        assert!(!sessions.join("w2/s-2").exists());
+        assert!(sessions.join("w2/s-3").exists());
+        assert!(sessions.join("w2/prompt_history.jsonl").exists());
+    }
+}

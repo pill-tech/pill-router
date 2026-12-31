@@ -230,7 +230,8 @@ pub fn headless_mode_select(
         SubscriptionProvider::ClaudeCode => CLAUDE_HEADLESS_MODES,
         SubscriptionProvider::Codex
         | SubscriptionProvider::Antigravity
-        | SubscriptionProvider::Muse => HEADLESS_MODES,
+        | SubscriptionProvider::Muse
+        | SubscriptionProvider::Grok => HEADLESS_MODES,
     };
     if let Some(opt) = config_option(session_new, "mode") {
         let values = config_option_values(opt);
@@ -1010,6 +1011,10 @@ struct RoutedSession {
     /// `claude-agent-acp` harness session through its `speed` config option
     /// (see [`crate::speed`]); other harnesses run at standard.
     speed: Option<&'static str>,
+    /// The reasoning effort asked for (else the model's default), set on a
+    /// Grok session through the option it offers for it; other harnesses
+    /// choose their own.
+    effort: Option<String>,
     /// The speed the current harness session runs at (when one was asked).
     speed_used: Mutex<Option<&'static str>>,
     /// Completed turns (user text, assistant text) for failover replay.
@@ -1382,7 +1387,10 @@ impl AcpRouter {
         asked_at: DateTime<Utc>,
     ) {
         use std::hash::{Hash, Hasher};
-        if !self.config.current().catalog.enabled {
+        // Grok's poller lists them: a session may offer the CLI's built-in
+        // models, which the account need not have.
+        if !self.config.current().catalog.enabled || account.provider == SubscriptionProvider::Grok
+        {
             return;
         }
         let models = crate::catalog_sync::parse_session_models(created);
@@ -1704,6 +1712,7 @@ impl AcpRouter {
                             owner_key: ctx.caller.api_key_id.clone(),
                             headless: false,
                             speed: None,
+                            effort: None,
                         },
                     )
                     .await
@@ -2055,6 +2064,7 @@ impl AcpRouter {
             owner_key: opts.owner_key,
             headless: opts.headless,
             speed: opts.speed,
+            effort: opts.effort,
             speed_used: Mutex::new(None),
             history: Mutex::new(Vec::new()),
             turn_text: Mutex::new(String::new()),
@@ -2507,6 +2517,41 @@ impl AcpRouter {
         })
     }
 
+    /// `account`'s credential was rejected: keep every later session off it
+    /// until it is signed in again (the planner skips accounts flagged
+    /// `needs_signin`).
+    fn note_needs_signin(
+        &self,
+        session: &RoutedSession,
+        account: &AccountConfig,
+        reason: String,
+    ) -> AcpResult<()> {
+        let full = AcpError::NeedsSignin {
+            account_id: account.id.clone(),
+            reason: reason.clone(),
+        }
+        .to_string();
+        let now = self.pool.now();
+        self.unless_account_removed(session, &account.id, || {
+            self.pool
+                .quotas()
+                .update(&account.id, account.provider, now, |q| {
+                    q.needs_signin = true;
+                    q.updated_at = now;
+                });
+            self.record_error(
+                &session.model,
+                &account_key(&account.id),
+                "needs_signin",
+                ErrorProvenance::Local,
+                &full,
+            );
+            // The client sees the reason, never the internal account id.
+            *session.last_error.lock() =
+                Some(Failure::Other(format!("account needs sign-in: {reason}")));
+        })
+    }
+
     /// Record a failure of `account_id` with `note`, in the account's turn,
     /// unless it has left the config: then it is nobody's failure, see
     /// [`AcpRouter::skip_removed`].
@@ -2889,7 +2934,6 @@ impl AcpRouter {
                 }
             };
             let key = account_key(&cand.account_id);
-            let now = self.pool.now();
             let cfg = self.config.current();
             if first_tried.is_none() {
                 first_tried = Some(account.id.clone());
@@ -2907,34 +2951,8 @@ impl AcpRouter {
                     Self::skip_removed(session, &account_id)?;
                     continue;
                 }
-                Err(AcpError::NeedsSignin { account_id, reason }) => {
-                    let full = AcpError::NeedsSignin {
-                        account_id,
-                        reason: reason.clone(),
-                    }
-                    .to_string();
-                    self.unless_account_removed(session, &account.id, || {
-                        // The credential was rejected: keep every later
-                        // session off this account until it is signed in again
-                        // (the planner skips accounts flagged `needs_signin`).
-                        self.pool
-                            .quotas()
-                            .update(&account.id, account.provider, now, |q| {
-                                q.needs_signin = true;
-                                q.updated_at = now;
-                            });
-                        self.record_error(
-                            &session.model,
-                            &key,
-                            "needs_signin",
-                            ErrorProvenance::Local,
-                            &full,
-                        );
-                        // The client sees the reason, never the internal
-                        // account id.
-                        *session.last_error.lock() =
-                            Some(Failure::Other(format!("account needs sign-in: {reason}")));
-                    })?;
+                Err(AcpError::NeedsSignin { reason, .. }) => {
+                    self.note_needs_signin(session, &account, reason)?;
                     continue;
                 }
                 Err(e) => {
@@ -2981,16 +2999,12 @@ impl AcpRouter {
             };
             let created = tokio::time::timeout(
                 SESSION_NEW_TIMEOUT,
-                child.request(
-                    methods::SESSION_NEW,
-                    json!({
-                        "cwd": session.cwd,
-                        "mcpServers": session.mcp_servers,
-                        "model": session.model,
-                        "_meta": meta,
-                    }),
-                    None,
-                ),
+                child.new_session(json!({
+                    "cwd": session.cwd,
+                    "mcpServers": session.mcp_servers,
+                    "model": session.model,
+                    "_meta": meta,
+                })),
             )
             .await;
             let created = match created {
@@ -3027,6 +3041,15 @@ impl AcpRouter {
                         continue;
                     }
                 },
+                // The Grok CLI is the one to say that its sign-in is gone.
+                Err(e)
+                    if account.provider == SubscriptionProvider::Grok
+                        && e.code == crate::grok::AUTH_REQUIRED =>
+                {
+                    let reason = "the Grok CLI is signed out".to_string();
+                    self.note_needs_signin(session, &account, reason)?;
+                    continue;
+                }
                 Err(e) => {
                     let kind = session.limit_kind(&e, None);
                     self.note_failure(session, &account.id, "session_new", &e, kind, None)?;
@@ -3241,8 +3264,8 @@ impl AcpRouter {
             // the forwarder watches the option and notes a refusal (see
             // `forward_events`). The proxy asks a Claude Code harness for
             // standard when fast mode is not allowed for the client's wire
-            // (`anthropic_fast_allowed`). Antigravity and Muse are never
-            // set a speed.
+            // (`anthropic_fast_allowed`). Antigravity, Muse and Grok are
+            // never set a speed.
             let speed_capable = matches!(
                 account.provider,
                 SubscriptionProvider::Codex | SubscriptionProvider::ClaudeCode
@@ -3302,6 +3325,21 @@ impl AcpRouter {
                     );
                 }
                 *session.speed_used.lock() = Some(used);
+            }
+            // Also when none was asked for: the CLI starts a session at the
+            // effort last set on another one. Best effort, like the mode.
+            if account.provider == SubscriptionProvider::Grok
+                && options_current
+                && let Some(params) = effort_params(&child_sid, &created, session.effort.as_deref())
+                && let Err(e) = child
+                    .request(
+                        methods::SESSION_SET_CONFIG_OPTION,
+                        params,
+                        Some(Duration::from_secs(10)),
+                    )
+                    .await
+            {
+                tracing::info!(code = e.code, "harness refused the requested effort");
             }
             let rx = child.subscribe(&child_sid);
             let gate = Arc::new(Gate {
@@ -3456,15 +3494,11 @@ impl AcpRouter {
                 }
                 let key = account_key(&b.account.id);
                 let sent_at = self.pool.now();
-                let req = b.child.request(
-                    methods::SESSION_PROMPT,
-                    json!({
-                        "sessionId": b.child_sid,
-                        "prompt": blocks,
-                        "_meta": {"model": session.model},
-                    }),
-                    None,
-                );
+                let req = b.child.prompt(json!({
+                    "sessionId": b.child_sid,
+                    "prompt": blocks,
+                    "_meta": {"model": session.model},
+                }));
                 tokio::pin!(req);
                 // The first poll queues the prompt. A close from now on finds
                 // it queued; one before may have sent its `session/cancel`
@@ -3734,6 +3768,7 @@ impl AcpRouter {
                     owner_key: None,
                     headless: true,
                     speed: None,
+                    effort: None,
                 },
             )
             .await?;
@@ -3791,8 +3826,26 @@ impl AcpRouter {
         speed: Option<&'static str>,
         prompt: Vec<Value>,
     ) -> AcpResult<(PromptEvents, Option<&'static str>)> {
+        let wishes = TurnWishes {
+            speed,
+            effort: None,
+        };
+        self.run_prompt_on_account_as_wished(account_id, model, requested_model, wishes, prompt)
+            .await
+    }
+
+    /// [`AcpRouter::run_prompt_on_account_at_speed`] with everything the
+    /// caller wants of the turn.
+    pub async fn run_prompt_on_account_as_wished(
+        self: &Arc<Self>,
+        account_id: &str,
+        model: &str,
+        requested_model: &str,
+        wishes: TurnWishes,
+        prompt: Vec<Value>,
+    ) -> AcpResult<(PromptEvents, Option<&'static str>)> {
         let (session, sink_rx) = self
-            .open_pinned_session(account_id, model, requested_model, speed)
+            .open_pinned_session(account_id, model, requested_model, wishes)
             .await?;
         let used = *session.speed_used.lock();
         Ok((self.stream_session(session, sink_rx, prompt), used))
@@ -3812,23 +3865,29 @@ impl AcpRouter {
         build: impl FnOnce(PromptCaps) -> Result<Vec<Value>, E>,
     ) -> AcpResult<Result<PromptEvents, E>> {
         Ok(self
-            .run_built_prompt_on_account_at_speed(account_id, model, requested_model, None, build)
+            .run_built_prompt_on_account_as_wished(
+                account_id,
+                model,
+                requested_model,
+                TurnWishes::default(),
+                build,
+            )
             .await?
             .map(|(rx, _)| rx))
     }
 
-    /// [`AcpRouter::run_built_prompt_on_account_for_client`] at a requested
-    /// speed, as [`AcpRouter::run_prompt_on_account_at_speed`].
-    pub async fn run_built_prompt_on_account_at_speed<E>(
+    /// [`AcpRouter::run_built_prompt_on_account_for_client`], as
+    /// [`AcpRouter::run_prompt_on_account_as_wished`].
+    pub async fn run_built_prompt_on_account_as_wished<E>(
         self: &Arc<Self>,
         account_id: &str,
         model: &str,
         requested_model: &str,
-        speed: Option<&'static str>,
+        wishes: TurnWishes,
         build: impl FnOnce(PromptCaps) -> Result<Vec<Value>, E>,
     ) -> AcpResult<Result<(PromptEvents, Option<&'static str>), E>> {
         let (session, sink_rx) = self
-            .open_pinned_session(account_id, model, requested_model, speed)
+            .open_pinned_session(account_id, model, requested_model, wishes)
             .await?;
         let used = *session.speed_used.lock();
         // The session is registered now: nothing below may yield until it
@@ -3868,7 +3927,7 @@ impl AcpRouter {
         account_id: &str,
         model: &str,
         requested_model: &str,
-        speed: Option<&'static str>,
+        wishes: TurnWishes,
     ) -> AcpResult<(Arc<RoutedSession>, ClientQueue)> {
         let cfg = self.config.current();
         let account = cfg
@@ -3901,7 +3960,8 @@ impl AcpRouter {
                     owner_notices: Weak::new(),
                     owner_key: None,
                     headless: true,
-                    speed,
+                    speed: wishes.speed,
+                    effort: wishes.effort,
                 },
                 VecDeque::from([cand]),
                 true,
@@ -4078,6 +4138,25 @@ async fn apply_speed(
     }
 }
 
+/// The `session/set_config_option` that runs a Grok session at `asked` (or the
+/// nearest effort it offers), else at its model's default. `None`: it offers
+/// none, or is there already.
+fn effort_params(child_sid: &str, created: &Value, asked: Option<&str>) -> Option<Value> {
+    let opt = config_option(created, "thought_level")?;
+    let offered = config_option_values(opt);
+    let value = asked
+        .and_then(|a| crate::grok::pick_effort(&offered, a))
+        .or_else(|| {
+            let model = crate::probe::current_model(created)?;
+            let default = crate::grok::default_effort(created, &model)?;
+            offered.contains(&default).then_some(default)
+        })?;
+    let current = opt.get("currentValue").and_then(Value::as_str);
+    (current != Some(value)).then_some(())?;
+    let id = opt.get("id").and_then(Value::as_str)?;
+    Some(json!({"sessionId": child_sid, "configId": id, "value": value}))
+}
+
 /// Options for opening a routed session.
 struct SessionOpts {
     cwd: String,
@@ -4093,6 +4172,18 @@ struct SessionOpts {
     /// The canonical speed the caller asked for (`None`: none; the
     /// harness's speed option is then left alone).
     speed: Option<&'static str>,
+    /// The reasoning effort the caller asked for (`None`: none).
+    effort: Option<String>,
+}
+
+/// How the caller of a one-shot prompt wants its turn run.
+#[derive(Debug, Clone, Default)]
+pub struct TurnWishes {
+    /// The canonical speed (see [`AcpRouter::run_prompt_on_account_at_speed`]).
+    pub speed: Option<&'static str>,
+    /// The reasoning effort. Only a Grok session has it set: the one asked
+    /// for, or the nearest it offers.
+    pub effort: Option<String>,
 }
 
 /// The error a pinned session gets when its account needs verification: a
@@ -4638,6 +4729,7 @@ mod tests {
             owner_key: None,
             headless: false,
             speed: None,
+            effort: None,
             speed_used: Mutex::new(None),
             history: Mutex::new(Vec::new()),
             turn_text: Mutex::new(String::new()),

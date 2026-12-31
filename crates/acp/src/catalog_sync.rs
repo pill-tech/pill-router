@@ -44,10 +44,13 @@
 //! refresh always probes. Without an Antigravity poller or server,
 //! the accounts stay passive.
 //!
+//! **Grok** accounts are listed in that same pass, through the harness that
+//! serves them: its CLI's own list of the account's models, without a session.
+//!
 //! **Muse** accounts are never asked over HTTP either: their models arrive
 //! passively, from the models a harness offers in `session/new`.
 //!
-//! Models also arrive for both from a quota poll's probe (its
+//! Models also arrive from a quota poll's probe (its
 //! `fetchAvailableModels` list as poll rows, its offered models as passive
 //! rows) and from every routed `session/new` (passive). A refresh reports
 //! the sources it could not list actively under `passive_sources`.
@@ -509,7 +512,9 @@ impl CatalogSync {
                 SubscriptionProvider::Codex | SubscriptionProvider::ClaudeCode => {
                     sources.push(Source::Account(a.clone()))
                 }
-                SubscriptionProvider::Antigravity => acp_accounts.push(a.clone()),
+                SubscriptionProvider::Antigravity | SubscriptionProvider::Grok => {
+                    acp_accounts.push(a.clone())
+                }
                 SubscriptionProvider::Muse => summary.passive_sources.push(PassiveSource {
                     source_kind: DiscoveredSourceKind::Subscription,
                     source_id: a.id.clone(),
@@ -815,7 +820,7 @@ impl CatalogSync {
     async fn list_acp_account(&self, a: &AccountConfig) -> AcpListed {
         use crate::pollers::{MODELS_NEED_SIGNIN, MODELS_NONE_LISTED, MODELS_SESSION_REFUSED};
         self.poller.list_account_models(a).await.map_err(|e| {
-            tracing::info!(account = %a.id, error = %e, "antigravity model probe failed");
+            tracing::info!(account = %a.id, provider = %a.provider, error = %e, "model probe failed");
             match e {
                 PollError::Other(m)
                     if [
@@ -847,7 +852,9 @@ impl CatalogSync {
         let parse: fn(&Value) -> Vec<DiscoveredEntry> = match a.provider {
             SubscriptionProvider::Codex => parse_codex_models,
             SubscriptionProvider::ClaudeCode => parse_anthropic_models,
-            SubscriptionProvider::Antigravity | SubscriptionProvider::Muse => {
+            SubscriptionProvider::Antigravity
+            | SubscriptionProvider::Muse
+            | SubscriptionProvider::Grok => {
                 return Err("models arrive passively for this provider".to_string());
             }
         };
@@ -905,7 +912,9 @@ impl CatalogSync {
                     .header("accept", "application/json")
             }
             // ACP-only: never sent anywhere over HTTP.
-            SubscriptionProvider::Antigravity | SubscriptionProvider::Muse => {
+            SubscriptionProvider::Antigravity
+            | SubscriptionProvider::Muse
+            | SubscriptionProvider::Grok => {
                 return Err(FetchError::Other(
                     "models arrive passively for this provider".to_string(),
                 ));
@@ -1345,6 +1354,7 @@ fn entry(
         default_effort,
         speeds: Vec::new(),
         default_speed: None,
+        context_window: None,
     }
 }
 
@@ -1673,6 +1683,7 @@ pub fn parse_session_models(created: &Value) -> Vec<DiscoveredEntry> {
                 default_effort: None,
                 speeds: Vec::new(),
                 default_speed: None,
+                context_window: None,
             }),
         }
     }

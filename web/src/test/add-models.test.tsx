@@ -2048,7 +2048,7 @@ describe("on Routes", () => {
     const dlg = await openAdd()
     await user.click(btn(dlg, /^Provider/))
     const items = within(await screen.findByRole("menu")).getAllByRole("menuitemradio").map((x) => x.textContent)
-    expect(items.slice(0, 5)).toEqual(["Claude Max 20xPlan", "ChatGPT ProPlan", "Antigravity subscriptionPlan", "Muse StandardPlan", "Anthropic APIAPI"])
+    expect(items.slice(0, 6)).toEqual(["Claude Max 20xPlan", "ChatGPT ProPlan", "Antigravity subscriptionPlan", "Muse StandardPlan", "Grok SuperGrokPlan", "Anthropic APIAPI"])
   })
 
   test("?api= shows only that API's routes, with a filter that clears; picking a route keeps it", async () => {

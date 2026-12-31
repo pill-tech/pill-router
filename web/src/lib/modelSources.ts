@@ -35,7 +35,7 @@ export interface Source {
 export const sourceKey = (kind: DiscoveredSourceKind, id: string) => `${kind}:${id}`
 
 /** What each subscription is sold as. */
-const BRAND: Record<Provider, string> = { claude_code: "Claude", codex: "ChatGPT", antigravity: "Antigravity", muse: "Muse" }
+const BRAND: Record<Provider, string> = { claude_code: "Claude", codex: "ChatGPT", antigravity: "Antigravity", muse: "Muse", grok: "Grok" }
 
 /** `ChatGPT Plus` when every enabled account has that plan, else `ChatGPT subscription`. */
 export function subscriptionName(provider: Provider, accounts: readonly Account[]): string {

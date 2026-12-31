@@ -19,7 +19,8 @@ use serde_json::Value;
 use std::collections::HashMap;
 
 /// Compliance guard: the HTTP OAuth path is only for Claude Code / Codex
-/// accounts that explicitly opted in. Antigravity and Muse are refused always.
+/// accounts that explicitly opted in. Antigravity, Muse and Grok are
+/// refused always.
 pub fn http_oauth_allowed(account: &AccountConfig) -> Result<(), CoreError> {
     if !account.provider.supports_http_oauth() {
         return Err(CoreError::Compliance(format!(
@@ -247,7 +248,9 @@ pub fn oauth_dialect(provider: SubscriptionProvider) -> Option<ApiDialect> {
     match provider {
         SubscriptionProvider::ClaudeCode => Some(ApiDialect::AnthropicMessages),
         SubscriptionProvider::Codex => Some(ApiDialect::OpenaiResponses),
-        SubscriptionProvider::Antigravity | SubscriptionProvider::Muse => None,
+        SubscriptionProvider::Antigravity
+        | SubscriptionProvider::Muse
+        | SubscriptionProvider::Grok => None,
     }
 }
 
@@ -295,9 +298,9 @@ pub fn oauth_target(
             })
         }
         // Unreachable: guarded above, kept explicit for the compliance invariant.
-        SubscriptionProvider::Antigravity | SubscriptionProvider::Muse => {
-            Err(CoreError::Compliance("ACP-only provider".into()))
-        }
+        SubscriptionProvider::Antigravity
+        | SubscriptionProvider::Muse
+        | SubscriptionProvider::Grok => Err(CoreError::Compliance("ACP-only provider".into())),
     }
 }
 
@@ -1232,6 +1235,7 @@ mod tests {
             SubscriptionProvider::Codex,
             SubscriptionProvider::Antigravity,
             SubscriptionProvider::Muse,
+            SubscriptionProvider::Grok,
         ] {
             assert!(
                 !is_anthropic_terse_oauth_429(p, &HeaderMap::new(), TERSE),
@@ -1542,6 +1546,7 @@ mod tests {
             (SubscriptionProvider::ClaudeCode, CodexRoute::Compact),
             (SubscriptionProvider::Antigravity, CodexRoute::Responses),
             (SubscriptionProvider::Muse, CodexRoute::Responses),
+            (SubscriptionProvider::Grok, CodexRoute::Responses),
         ];
         for (p, route) in cases {
             let mut b = original.clone();
@@ -1613,6 +1618,7 @@ mod tests {
             (SubscriptionProvider::ClaudeCode, CodexRoute::Responses),
             (SubscriptionProvider::Antigravity, CodexRoute::Responses),
             (SubscriptionProvider::Muse, CodexRoute::Responses),
+            (SubscriptionProvider::Grok, CodexRoute::Responses),
         ];
         for (p, route) in cases {
             let mut b = json!({"model": "m", "input": "hello"});

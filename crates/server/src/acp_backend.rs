@@ -13,7 +13,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
-use pill_router_acp::{ACCOUNT_GONE, AcpError, AcpRouter, PromptEvent, TurnUsage};
+use pill_router_acp::{ACCOUNT_GONE, AcpError, AcpRouter, PromptEvent, TurnUsage, TurnWishes};
 use pill_router_core::AccountConfig;
 use pill_router_core::modality::PromptCaps;
 use pill_router_core::routing::{HarnessRejection, LockKind};
@@ -512,14 +512,18 @@ impl AcpBackend {
         // cannot carry the part).
         let known = self.acp.pool().prompt_caps().get(&account.id);
         let built = to_acp_prompt(req, known.unwrap_or_default());
+        let wishes = TurnWishes {
+            speed: ctx.speed,
+            effort: req.reasoning_effort(),
+        };
         let (events, speed_used) = match built {
             Err(BuildError::MediaUnmapped { .. }) if known.is_none() => self
                 .acp
-                .run_built_prompt_on_account_at_speed(
+                .run_built_prompt_on_account_as_wished(
                     &account.id,
                     &ctx.model,
                     &ctx.requested_model,
-                    ctx.speed,
+                    wishes,
                     |caps| to_acp_prompt(req, caps),
                 )
                 .await
@@ -528,11 +532,11 @@ impl AcpBackend {
             built => {
                 let prompt = built.map_err(build_exec_error)?;
                 self.acp
-                    .run_prompt_on_account_at_speed(
+                    .run_prompt_on_account_as_wished(
                         &account.id,
                         &ctx.model,
                         &ctx.requested_model,
-                        ctx.speed,
+                        wishes,
                         prompt,
                     )
                     .await

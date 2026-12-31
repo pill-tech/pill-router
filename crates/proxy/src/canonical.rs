@@ -540,6 +540,14 @@ pub struct CanonicalRequest {
 }
 
 impl CanonicalRequest {
+    /// The reasoning effort the client asked for, by name or as a thinking
+    /// budget. `None`: it asked for none.
+    pub fn reasoning_effort(&self) -> Option<String> {
+        self.thinking
+            .as_ref()
+            .and_then(crate::dialect::thinking_effort)
+    }
+
     /// Whether a build writes the one-call-per-turn setting: the client
     /// asked for it ([`Self::parallel_tool_calls`] is `Some(false)`) and the
     /// request has a tool to call. Chat, Responses and Anthropic refuse the

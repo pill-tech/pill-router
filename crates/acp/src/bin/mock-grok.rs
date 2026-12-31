@@ -1,0 +1,331 @@
+//! A stand-in for the Grok CLI, for the integration tests. It answers as
+//! version 1.0.122 was seen to, where the router depends on it.
+//!
+//! `mock-grok --no-auto-update login --device-auth` prints the link and code
+//! on stderr, then writes `$GROK_HOME/auth.json`. `$HOME/mock-login`, or else
+//! `mock-login` in the directory `--mock-dir=<dir>` names, changes that:
+//! `hang` (never approved), `fail` (exits 1), `empty` (exits 0, signed in to
+//! nothing), or the user to sign in as (`user-1` without the file).
+//!
+//! `mock-grok --no-auto-update agent --no-leader stdio` speaks ACP. A session
+//! has no tools only if its profile takes them all away and it has no MCP
+//! server; an `@path` in a prompt is replaced by the file unless
+//! `requirements.toml` denies `Read`; a prompt whose first text block starts
+//! with `/` is a command. Files in `$HOME` change what it does:
+//!
+//! - `mock-version`: the version it reports;
+//! - `mock-tools`: `some` (reports a tool whatever the profile says), `silent`
+//!   (reports none at all) or `late` (reports one after the first turn);
+//! - `mock-prompt-error`, `mock-billing-error`: a JSON-RPC error to answer
+//!   with; `mock-billing`: the usage reply;
+//! - `mock-models`: the account's models; without it none can be read, and the
+//!   built-in ones are offered instead;
+//! - `mock-rotate`: a usage request writes this as the new access token;
+//! - `mock-revoke`: a usage request has its refresh token refused.
+//!
+//! Every request is appended to `$HOME/mock-requests` (one JSON a line), the
+//! environment of the last start is in `$HOME/mock-env`, and each start adds
+//! a line to `$HOME/mock-starts`.
+
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::io::{BufRead, Write};
+use std::path::PathBuf;
+
+fn home() -> PathBuf {
+    PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into()))
+}
+
+fn state() -> PathBuf {
+    std::env::var_os("GROK_HOME").map_or_else(|| home().join(".grok"), PathBuf::from)
+}
+
+fn file(name: &str) -> Option<String> {
+    std::fs::read_to_string(home().join(name)).ok()
+}
+
+fn append(name: &str, line: &str) {
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(home().join(name))
+        .expect("a writable home");
+    let _ = writeln!(f, "{line}");
+}
+
+/// The one sign-in in `auth.json`.
+fn signed_in() -> Option<Value> {
+    let text = std::fs::read_to_string(state().join("auth.json")).ok()?;
+    let v: Value = serde_json::from_str(&text).ok()?;
+    v.as_object()?.values().next().cloned()
+}
+
+fn write_auth(key: &str, user: &str) {
+    let auth = json!({"https://auth.x.ai::mock": {
+        "key": key, "auth_mode": "oidc", "user_id": user,
+        "email": format!("{user}@example.invalid"), "refresh_token": format!("rt-{key}"),
+    }});
+    std::fs::create_dir_all(state()).expect("a state directory");
+    std::fs::write(state().join("auth.json"), auth.to_string()).expect("a sign-in file");
+}
+
+fn login(args: &[String]) {
+    let mode = file("mock-login").or_else(|| {
+        let dir = args.iter().find_map(|a| a.strip_prefix("--mock-dir="))?;
+        std::fs::read_to_string(PathBuf::from(dir).join("mock-login")).ok()
+    });
+    eprint!(
+        "\nTo sign in, open this URL in your browser:\n\n  https://accounts.x.ai/oauth2/device?user_code=ABCD-1234\n\n  (Could not open browser automatically \u{2014} open the URL above manually.)\n\nConfirm this code in your browser:\n\n  ABCD-1234\n\n\u{1b}[90mOnly continue with a code you requested. Don't share it with anyone.\u{1b}[0m\n\nWaiting for authorization...\n"
+    );
+    match mode.as_deref().map(str::trim) {
+        Some("hang") => std::thread::sleep(std::time::Duration::from_secs(600)),
+        Some("fail") => std::process::exit(1),
+        Some("empty") => {
+            std::fs::create_dir_all(state()).expect("a state directory");
+            std::fs::write(state().join("auth.json"), "{}").expect("a sign-in file");
+        }
+        user => write_auth("at-login", user.unwrap_or("user-1")),
+    }
+}
+
+fn send(v: Value) {
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "{v}");
+    let _ = out.flush();
+}
+
+fn update(sid: &str, update: Value) {
+    send(json!({"jsonrpc": "2.0", "method": "session/update",
+        "params": {"sessionId": sid, "update": update}}));
+}
+
+fn tools(sid: &str, tools: &[&str]) {
+    update(
+        sid,
+        json!({"sessionUpdate": "available_commands_update",
+            "availableCommands": [{"name": "compact", "description": "x", "input": null}],
+            "_meta": {"tools": tools}}),
+    );
+}
+
+fn error(code: i64, message: &str, data: Value) -> Value {
+    json!({"code": code, "message": message, "data": data})
+}
+
+/// The account's models (kept as the CLI keeps them), else the built-in ones.
+fn models() -> Value {
+    let own = file("mock-models").filter(|_| signed_in().is_some());
+    let list: Value = match own {
+        Some(t) => {
+            let list: Value = serde_json::from_str(&t).expect("mock-models is JSON");
+            let ids: serde_json::Map<String, Value> = list
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|m| Some((m["modelId"].as_str()?.to_string(), json!({}))))
+                .collect();
+            let cache = json!({"models": ids}).to_string();
+            std::fs::write(state().join("models_cache.json"), cache).expect("a model cache");
+            list
+        }
+        None => json!([{"modelId": "grok-built-in", "name": "Built in"}]),
+    };
+    json!({"currentModelId": list[0]["modelId"], "availableModels": list})
+}
+
+fn options(model: &str, effort: &str) -> Value {
+    let models = models();
+    let list = models["availableModels"].as_array().expect("a list");
+    let of = |k: &str| -> Vec<Value> {
+        list.iter()
+            .map(|m| json!({"value": m[k], "name": m[k]}))
+            .collect()
+    };
+    let efforts: Vec<Value> = list
+        .iter()
+        .find(|m| m["modelId"] == model)
+        .and_then(|m| m["_meta"]["reasoningEfforts"].as_array().cloned())
+        .unwrap_or_default();
+    let mut out = vec![json!({"id": "model", "category": "model", "type": "select",
+        "currentValue": model, "options": of("modelId")})];
+    if !efforts.is_empty() {
+        out.push(
+            json!({"id": "reasoning_effort", "category": "thought_level",
+            "type": "select", "currentValue": effort, "options": efforts}),
+        );
+    }
+    json!(out)
+}
+
+/// The text the model would get: with each `@path` file in place of its name.
+fn expand(text: &str) -> String {
+    let settings = std::fs::read_to_string(state().join("requirements.toml")).unwrap_or_default();
+    if settings.contains("\"Read\"") {
+        return text.to_string();
+    }
+    text.split(' ')
+        .map(|w| {
+            w.strip_prefix('@')
+                .and_then(|p| std::fs::read_to_string(p).ok())
+                .unwrap_or_else(|| w.to_string())
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[derive(Clone)]
+struct Session {
+    model: String,
+    effort: String,
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "login") {
+        return login(&args);
+    }
+    let env: Vec<String> = std::env::vars().map(|(k, v)| format!("{k}={v}")).collect();
+    std::fs::write(home().join("mock-env"), env.join("\n")).expect("a writable home");
+    append("mock-starts", &args.join(" "));
+
+    let mut sessions: HashMap<String, Session> = HashMap::new();
+    let mut opened = 0;
+    // Set on one session, the next ones start at it.
+    let mut last_effort = "high".to_string();
+    for line in std::io::stdin().lock().lines() {
+        let Ok(line) = line else { break };
+        let Ok(m) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        append("mock-requests", &m.to_string());
+        let params = &m["params"];
+        let sid = params["sessionId"].as_str().unwrap_or_default().to_string();
+        let signed_out = || error(-32000, "Authentication required", json!("no auth method"));
+        let answer: Result<Value, Value> = match m["method"].as_str().unwrap_or_default() {
+            "initialize" => Ok(json!({
+                "protocolVersion": 1,
+                "agentCapabilities": {
+                    "promptCapabilities": {"image": true},
+                    "sessionCapabilities": {"close": {}},
+                },
+                "_meta": {
+                    "agentVersion": file("mock-version").unwrap_or_else(|| "1.0.122".into()).trim(),
+                    "modelState": models(),
+                },
+            })),
+            "session/new" if signed_in().is_none() => Err(signed_out()),
+            "session/new" => {
+                opened += 1;
+                let sid = format!("s-{opened}");
+                let profile = &params["_meta"]["agentProfile"];
+                let denied = profile["disallowedTools"].as_array();
+                let bare = profile["injectDefaultTools"] == false
+                    && denied.is_some_and(|d| d.contains(&json!("todo_write")))
+                    && params["mcpServers"] == json!([]);
+                match file("mock-tools").as_deref().map(str::trim) {
+                    Some("silent") => {}
+                    Some("some") => tools(&sid, &["run_terminal_command"]),
+                    _ if bare => tools(&sid, &[]),
+                    _ => tools(&sid, &["run_terminal_command", "read_file"]),
+                }
+                let kept = state().join("sessions").join("cwd").join(&sid);
+                std::fs::create_dir_all(&kept).expect("a session directory");
+                let history = kept.with_file_name("prompt_history.jsonl");
+                std::fs::write(history, "").expect("a history file");
+                let models = models();
+                let s = Session {
+                    model: models["currentModelId"].as_str().unwrap_or_default().into(),
+                    effort: last_effort.clone(),
+                };
+                let options = options(&s.model, &s.effort);
+                sessions.insert(sid.clone(), s);
+                Ok(json!({"sessionId": sid, "models": models, "configOptions": options}))
+            }
+            "session/set_config_option" | "session/set_model" => {
+                let value = params["value"].as_str().or(params["modelId"].as_str());
+                let value = value.unwrap_or_default().to_string();
+                let known = models()["availableModels"]
+                    .as_array()
+                    .is_some_and(|l| l.iter().any(|m| m["modelId"] == value.as_str()));
+                match sessions.get_mut(&sid) {
+                    None => Err(error(-32002, "no such session", Value::Null)),
+                    Some(s) if params["configId"] == "reasoning_effort" => {
+                        last_effort.clone_from(&value);
+                        s.effort = value;
+                        Ok(json!({"configOptions": options(&s.model, &s.effort)}))
+                    }
+                    Some(s) if known => {
+                        s.model = value;
+                        Ok(json!({"configOptions": options(&s.model, &s.effort)}))
+                    }
+                    Some(_) => Err(error(-32602, "Invalid params", json!("unknown model id"))),
+                }
+            }
+            "session/prompt" => {
+                let blocks = params["prompt"].as_array().cloned().unwrap_or_default();
+                let texts: Vec<&str> = blocks.iter().filter_map(|b| b["text"].as_str()).collect();
+                let command = texts.first().is_some_and(|t| t.trim().starts_with('/'));
+                match file("mock-prompt-error") {
+                    Some(e) => Err(serde_json::from_str(&e).expect("an error")),
+                    None => {
+                        let s = sessions.get(&sid).cloned();
+                        let (model, effort) = s.map(|s| (s.model, s.effort)).unwrap_or_default();
+                        let said = match command {
+                            true => "ran a command".to_string(),
+                            false => expand(&texts.join(" ")),
+                        };
+                        let text = format!("[{model} {effort}] {said}");
+                        update(
+                            &sid,
+                            json!({"sessionUpdate": "agent_message_chunk",
+                                "content": {"type": "text", "text": text}}),
+                        );
+                        send(
+                            json!({"jsonrpc": "2.0", "method": "_x.ai/session/prompt_complete",
+                            "params": {"sessionId": sid}}),
+                        );
+                        if file("mock-tools").is_some_and(|t| t.trim() == "late") {
+                            tools(&sid, &["use_tool"]);
+                        }
+                        Ok(json!({"stopReason": "end_turn", "_meta": {"usage": {
+                            "inputTokens": 111, "outputTokens": 22, "totalTokens": 133,
+                            "cachedReadTokens": 11, "reasoningTokens": 7}}}))
+                    }
+                }
+            }
+            "session/close" => Ok(json!({})),
+            "_x.ai/auth/info" => {
+                let who = signed_in();
+                Ok(json!({
+                    "methodId": who.as_ref().map(|_| "cached_token"),
+                    "email": who.as_ref().map(|w| w["email"].clone()),
+                }))
+            }
+            "_x.ai/models/list" => Ok(json!({"result": models()})),
+            "_x.ai/billing" => {
+                if file("mock-revoke").is_some() {
+                    std::fs::write(state().join("auth.json"), "{}").expect("a sign-in file");
+                }
+                match (signed_in(), file("mock-billing-error")) {
+                    (None, _) => Err(signed_out()),
+                    (_, Some(e)) => Err(serde_json::from_str(&e).expect("an error")),
+                    (Some(who), None) => {
+                        if let Some(key) = file("mock-rotate") {
+                            write_auth(key.trim(), who["user_id"].as_str().unwrap_or_default());
+                        }
+                        let b = file("mock-billing").unwrap_or_else(|| "{}".into());
+                        Ok(serde_json::from_str(&b).expect("mock-billing is JSON"))
+                    }
+                }
+            }
+            other => Err(error(-32601, "Method not found", json!(other))),
+        };
+        if m.get("id").is_none() {
+            continue;
+        }
+        send(match answer {
+            Ok(r) => json!({"jsonrpc": "2.0", "id": m["id"], "result": r}),
+            Err(e) => json!({"jsonrpc": "2.0", "id": m["id"], "error": e}),
+        });
+    }
+}

@@ -150,7 +150,7 @@ pub const TOOLS: &[ToolDef] = &[
     },
     ToolDef {
         name: "account_toggle",
-        description: "Rename an account, enable/disable it, set its routing priority, or toggle opt-in http_oauth_enabled (rejected for Antigravity and Muse). Pass any combination; status and credentials are kept.",
+        description: "Rename an account, enable/disable it, set its routing priority, or toggle opt-in http_oauth_enabled (rejected for Antigravity, Muse and Grok). Pass any combination; status and credentials are kept.",
         admin: true,
         schema: || {
             json!({"type": "object", "required": ["account_id"], "properties": {
@@ -432,7 +432,10 @@ mod tests {
             .iter()
             .map(|v| v.as_str().unwrap())
             .collect();
-        assert_eq!(base, ["claude_code", "codex", "antigravity", "muse"]);
+        assert_eq!(
+            base,
+            ["claude_code", "codex", "antigravity", "muse", "grok"]
+        );
         assert_eq!(
             forecast,
             [
@@ -441,7 +444,8 @@ mod tests {
                 "antigravity",
                 "antigravity:gemini",
                 "antigravity:claude_gpt",
-                "muse"
+                "muse",
+                "grok"
             ]
         );
     }

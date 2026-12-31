@@ -31,6 +31,7 @@ use_keychain = false  # macOS Keychain for the master key (else PILL_ROUTER_MAST
 #   codex       -> codex-acp
 #   antigravity -> agy_acp_server.par (or $ANTIGRAVITY_ACP_EXECUTABLE; `--uid=` on Linux)
 #   muse        -> muse acp
+#   grok        -> grok --no-auto-update agent --no-leader stdio (or $GROK_EXECUTABLE)
 # A configured entry is used exactly as written.
 # [harness.binaries.claude_code]
 # path = "/usr/local/bin/claude-agent-acp"
@@ -43,6 +44,9 @@ use_keychain = false  # macOS Keychain for the master key (else PILL_ROUTER_MAST
 # [harness.binaries.muse]
 # path = "muse"
 # args = ["acp"]
+# [harness.binaries.grok]
+# path = "grok"
+# args = ["--no-auto-update", "agent", "--no-leader", "stdio"]
 
 # Remote sign-in OAuth clients. Claude Code and Codex use their public PKCE
 # clients by default. Antigravity (Google) needs your own OAuth client ID and
@@ -188,8 +192,8 @@ auto_consume_enabled = true
 
 # Dynamic model catalog (on by default). Explicit [[models]] always win;
 # models providers list come next (kept in the database, never written to
-# this file); unconfigured gpt-*, o1*/o3*/o4*, codex-*, claude-*, gemini-*
-# and muse-* models then route by name to that provider's enabled accounts.
+# this file); unconfigured gpt-*, o1*/o3*/o4*, codex-*, claude-*, gemini-*,
+# muse-* and grok-* models then route by name to that provider's enabled accounts.
 # [catalog]
 # enabled = true
 # poll_interval_secs = 900       # how often providers are asked for their model lists

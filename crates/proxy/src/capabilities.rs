@@ -384,6 +384,23 @@ fn input_capabilities(
     }
 }
 
+/// A route's own context window, else the one its subscription sources list
+/// for the model (or for the harness models its tiers select).
+fn route_context_window(state: &ProxyState, cfg: &RouterConfig, m: &ModelRoute) -> Option<u64> {
+    m.context_window.or_else(|| {
+        let mut ids = vec![m.model.as_str()];
+        ids.extend(m.tiers.iter().filter_map(|t| match &t.target {
+            TierTarget::SubscriptionPool { harness_model, .. } => harness_model.as_deref(),
+            TierTarget::ApiProviderPool { .. } => None,
+        }));
+        let now = state.router.now();
+        state
+            .router
+            .catalog()
+            .discovered_context_window(cfg, &ids, now)
+    })
+}
+
 /// [`route_efforts_at`] under the configuration revision current now.
 pub fn route_efforts(
     state: &ProxyState,
@@ -1023,7 +1040,7 @@ pub fn capabilities(state: &ProxyState, caller: Option<&CallerIdentity>) -> Capa
             id,
             aliases,
             display_name,
-            context_window: m.context_window,
+            context_window: route_context_window(state, &cfg, m),
             image_generation: m.image_generation,
             available: report.ok && !(sub_refused && report.has_subscription_tier()),
             dry: dry_until.is_some(),
@@ -1270,6 +1287,7 @@ target = { kind = "api_provider_pool", providers = ["paid"] }
                 default_effort: def.map(str::to_string),
                 speeds: Vec::new(),
                 default_speed: None,
+                context_window: None,
                 first_seen_at: now,
                 last_seen_at: now,
             };
@@ -1540,6 +1558,7 @@ enabled = true
             default_effort: None,
             speeds: Vec::new(),
             default_speed: None,
+            context_window: None,
             first_seen_at: now,
             last_seen_at: now,
         }]);
@@ -1592,6 +1611,45 @@ target = { kind = "api_provider_pool", providers = ["off", "on"] }
             ["low", "medium", "high", "xhigh"]
         );
         assert!(model(&c, "gone").efforts.is_empty());
+    }
+
+    /// A route without a context window of its own reports the one its
+    /// subscription's accounts list, by the harness model it selects.
+    #[test]
+    fn a_context_window_comes_from_the_route_then_the_subscription() {
+        let s = state(
+            r#"
+[[accounts]]
+id = "g1"
+provider = "grok"
+[[models]]
+model = "house"
+[[models.tiers]]
+target = { kind = "subscription_pool", provider = "grok", harness_model = "grok-9" }
+[[models]]
+model = "own"
+context_window = 5
+[[models.tiers]]
+target = { kind = "subscription_pool", provider = "grok", harness_model = "grok-9" }
+"#,
+        );
+        let now = s.router.now();
+        let mut row = pill_router_core::catalog::DiscoveredEntry::new("grok-9").into_row(
+            pill_router_core::catalog::DiscoveredSourceKind::Subscription,
+            "g1",
+            now,
+        );
+        let window = |id: &str| {
+            let caps = capabilities(&s, None);
+            let m = caps.models.iter().find(|m| m.id == id).unwrap();
+            m.context_window
+        };
+        s.router.catalog().upsert_models([row.clone()]);
+        assert_eq!((window("house"), window("own")), (None, Some(5)));
+        row.context_window = Some(300_000);
+        s.router.catalog().upsert_models([row]);
+        assert_eq!((window("house"), window("own")), (Some(300_000), Some(5)));
+        assert_eq!(window("grok-9"), Some(300_000));
     }
 
     #[test]
@@ -1761,6 +1819,7 @@ target = { kind = "api_provider_pool", providers = ["gem"] }
                 default_effort: None,
                 speeds: tiers.iter().map(|(s, w)| SpeedTier::new(*s, *w)).collect(),
                 default_speed: def.map(str::to_string),
+                context_window: None,
                 first_seen_at: now,
                 last_seen_at: now,
             };
@@ -2935,6 +2994,7 @@ target = { kind = "api_provider_pool", providers = ["ladder-prov-off"] }
             default_effort: Some("medium".into()),
             speeds: Vec::new(),
             default_speed: None,
+            context_window: None,
             first_seen_at: t0,
             last_seen_at: t0,
         }]);

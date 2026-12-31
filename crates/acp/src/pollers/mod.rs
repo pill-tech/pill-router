@@ -8,6 +8,7 @@
 mod anthropic;
 mod antigravity;
 mod antigravity_plan;
+mod grok;
 mod muse;
 mod openai;
 mod poll_loop;
@@ -28,6 +29,7 @@ pub use antigravity_plan::{
     BankedResetInfo, Credit, META_PLAN_DETAILS, ModelAvailability, PlanDetails, QuotaOverride,
     parse_plan_details, redacted_dump, stored_plan_details,
 };
+pub use grok::{GrokPoller, parse_grok_billing, parse_grok_models};
 pub use muse::{MusePoller, parse_muse_usage_json, parse_muse_usage_text};
 pub use openai::{OpenAiPoller, parse_openai_credits, parse_openai_usage};
 pub use pill_router_core::quota::POLL_CLEAR_MAX_GENERAL_PCT;

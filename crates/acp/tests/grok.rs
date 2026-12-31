@@ -1,0 +1,742 @@
+//! Grok accounts end to end, on a stand-in for its CLI (`mock-grok`).
+
+mod common;
+
+use common::{Client, Env, chunk_texts, env_with, wait_until};
+use futures::StreamExt;
+use pill_router_acp::harness::provider_command;
+use pill_router_acp::signin::SigninSettings;
+use pill_router_acp::{
+    AcpError, CatalogSync, PollerLoop, PollerRegistry, ProbeModels, PromptEvent, PromptEvents,
+    QuotaPoller, RefreshScope, SigninKind, SigninManager, TurnUsage, TurnWishes,
+    probe_account_with,
+};
+use pill_router_core::account_health::ProbeErrorClass;
+use pill_router_core::config::{AccountConfig, HarnessBinary};
+use pill_router_core::quota::BucketKind;
+use pill_router_core::routing::{HarnessRejection, LockKind, account_key};
+use pill_router_core::{OAuthCredential, OutboundClient, RouterConfig, SubscriptionProvider};
+use serde_json::{Value, json};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+const GROK: SubscriptionProvider = SubscriptionProvider::Grok;
+const MODEL: &str = "grok-9";
+
+const MODELS: &str = r#"[
+    {"modelId": "grok-9", "name": "Grok 9", "_meta": {"totalContextTokens": 300000,
+     "agentType": "grok-build-plan", "reasoningEffort": "high",
+     "reasoningEfforts": [{"value": "low"}, {"value": "medium"}, {"value": "high", "default": true}]}},
+    {"modelId": "grok-9-mini", "name": "Grok 9 Mini", "_meta": {"totalContextTokens": 100000}}
+]"#;
+
+const WEEKLY: &str = r#"{"config": {"creditUsagePercent": 37.5, "currentPeriod":
+    {"type": "USAGE_PERIOD_TYPE_WEEKLY", "end": "2030-01-07T00:00:00Z"}},
+    "subscription_tier": "SuperGrok"}"#;
+
+/// Accounts `g1` (signed in) and `g2` behind `grok-9`, on the mock CLI.
+fn grok_env() -> Env {
+    let mut cfg = RouterConfig::parse(
+        r#"
+        [[accounts]]
+        id = "g1"
+        provider = "grok"
+        [[accounts]]
+        id = "g2"
+        provider = "grok"
+        [[models]]
+        model = "grok-9"
+        [[models.tiers]]
+        strategy = "strict_priority"
+        target = { kind = "subscription_pool", provider = "grok", accounts = ["g1", "g2"], harness_model = "grok-9" }
+        "#,
+    )
+    .unwrap();
+    cfg.harness.binaries.insert(
+        GROK,
+        HarnessBinary {
+            path: env!("CARGO_BIN_EXE_mock-grok").into(),
+            args: GROK.default_harness_args(),
+        },
+    );
+    let e = env_with(cfg);
+    for id in ["g1", "g2"] {
+        e.db.upsert_account(id, GROK, id, "active").unwrap();
+    }
+    set(&e, "g1", "mock-models", MODELS);
+    set(&e, "g1", "mock-billing", WEEKLY);
+    sign_in(&e, "g1", "at-1", "user-1");
+    e
+}
+
+fn set(e: &Env, id: &str, file: &str, text: &str) {
+    let path = e.home(GROK, id).join(file);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, text).unwrap();
+}
+
+fn auth_file(e: &Env, id: &str) -> PathBuf {
+    e.home(GROK, id).join(".grok/auth.json")
+}
+
+/// What the CLI keeps for a sign-in, written the way no JSON writer would.
+fn auth_text(key: &str, user: &str) -> String {
+    format!(
+        "{{ \"https://auth.x.ai::mock\":\n  {{\"key\":\"{key}\", \"auth_mode\":\"oidc\", \"user_id\":\"{user}\", \"email\":\"{user}@example.invalid\", \"refresh_token\":\"rt-{key}\"}} }}\n"
+    )
+}
+
+fn sign_in(e: &Env, id: &str, key: &str, user: &str) {
+    set(e, id, ".grok/auth.json", &auth_text(key, user));
+}
+
+fn vault_text(e: &Env, id: &str) -> Option<String> {
+    let secret = e.db.account_credential_secret(&e.vault, id).unwrap()?;
+    let cred = OAuthCredential::from_secret(&secret).unwrap();
+    Some(cred.access_token.expose().to_string())
+}
+
+fn account(e: &Env, id: &str) -> AccountConfig {
+    e.config.current().account(id).cloned().unwrap()
+}
+
+/// The requests the account's CLI was sent, by method.
+fn requests(e: &Env, id: &str, method: &str) -> Vec<Value> {
+    std::fs::read_to_string(e.home(GROK, id).join("mock-requests"))
+        .unwrap_or_default()
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .filter(|m| m["method"] == method)
+        .map(|m| m["params"].clone())
+        .collect()
+}
+
+fn text(t: &str) -> Vec<Value> {
+    vec![json!({"type": "text", "text": t})]
+}
+
+async fn collect(mut events: PromptEvents) -> (String, PromptEvent) {
+    let mut said = String::new();
+    while let Some(ev) = events.next().await {
+        match ev {
+            PromptEvent::Update(u) => {
+                assert_eq!(u["sessionUpdate"], "agent_message_chunk", "{u}");
+                said.push_str(u["content"]["text"].as_str().unwrap());
+            }
+            end => return (said, end),
+        }
+    }
+    panic!("the turn never ended");
+}
+
+async fn ask(e: &Env, id: &str, prompt: &str) -> (String, PromptEvent) {
+    let turn = e.router.run_prompt_on_account(id, MODEL, text(prompt));
+    collect(turn.await.unwrap()).await
+}
+
+fn grok_pollers(e: &Env) -> PollerRegistry {
+    let mut pollers = PollerRegistry::new();
+    PollerLoop::add_harness_pollers(&mut pollers, &e.harness);
+    pollers
+}
+
+fn poller(e: &Env) -> Arc<dyn QuotaPoller> {
+    grok_pollers(e)[&GROK].clone()
+}
+
+fn poll_loop(e: &Env) -> Arc<PollerLoop> {
+    Arc::new(PollerLoop::new(
+        e.config.clone(),
+        e.pool.clone(),
+        e.db.clone(),
+        e.vault.clone(),
+        grok_pollers(e),
+    ))
+}
+
+// ------------------------------------------------------------------ sessions
+
+#[tokio::test]
+async fn a_turn_has_no_tools_and_its_text_stays_text() {
+    let e = grok_env();
+    let secret = e.dir.path().join("host-secret");
+    std::fs::write(&secret, "HOST SECRET").unwrap();
+    for prompt in [
+        format!("read @{} please", secret.display()),
+        "/compact now".to_string(),
+        "!touch /tmp/x".to_string(),
+    ] {
+        let (said, end) = ask(&e, "g1", &prompt).await;
+        assert_eq!(said, format!("[grok-9 high]  {prompt}"));
+        let usage = TurnUsage {
+            input_tokens: 100,
+            output_tokens: 22,
+            cache_read_tokens: 11,
+            cache_write_tokens: 0,
+            thought_tokens: 7,
+        };
+        let PromptEvent::Done { usage: counted, .. } = end else {
+            panic!("{end:?}");
+        };
+        assert_eq!(counted, Some(usage));
+    }
+    // Asked for without tools, and nothing of a closed session stays behind.
+    for p in requests(&e, "g1", "session/new") {
+        assert_eq!(p["mcpServers"], json!([]));
+        assert_eq!(p["_meta"]["agentProfile"]["injectDefaultTools"], false);
+    }
+    let sessions = e.home(GROK, "g1").join(".grok/sessions");
+    wait_until("the sessions gone", || {
+        std::fs::read_dir(&sessions).map_or(0, Iterator::count) == 0
+    })
+    .await;
+}
+
+/// A native client gets the same session: its own MCP servers and `_meta`
+/// change nothing, and the CLI's private notifications never reach it.
+#[tokio::test]
+async fn a_native_client_brings_no_tools_either() {
+    let e = grok_env();
+    let mut c = Client::new(e.router.clone());
+    let r = c
+        .call(
+            "session/new",
+            json!({"cwd": "/tmp", "model": MODEL, "_meta": {"yoloMode": true},
+                "mcpServers": [{"name": "m", "command": "/bin/true", "args": []}]}),
+        )
+        .await
+        .unwrap();
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+    let prompt = json!([{"type": "text", "text": "hi", "_meta": {"command": "id"}}]);
+    c.call(
+        "session/prompt",
+        json!({"sessionId": sid, "prompt": prompt}),
+    )
+    .await
+    .unwrap();
+    let got = c.drain();
+    assert_eq!(chunk_texts(&got), ["[grok-9 high]  hi"]);
+    assert_eq!(got.len(), 1, "{got:?}");
+    let opened = &requests(&e, "g1", "session/new")[0];
+    assert_eq!(opened["mcpServers"], json!([]));
+    assert_eq!(opened["_meta"]["yoloMode"], false);
+    let sent = &requests(&e, "g1", "session/prompt")[0]["prompt"];
+    assert!(!sent.to_string().contains("_meta"), "{sent}");
+}
+
+/// The router never takes the CLI's word for granted: a session that reports
+/// a tool, or reports nothing, gets no prompt.
+#[tokio::test(start_paused = false)]
+async fn a_session_with_tools_or_without_a_report_is_never_prompted() {
+    for (mode, why) in [
+        ("some", "with tools"),
+        ("silent", "did not say which tools"),
+    ] {
+        let e = grok_env();
+        set(&e, "g1", "mock-tools", mode);
+        let err = match e
+            .router
+            .run_prompt_on_account("g1", MODEL, text("hi"))
+            .await
+        {
+            Err(e) => e.to_string(),
+            Ok(_) => panic!("{mode}: served"),
+        };
+        assert!(err.contains(why), "{mode}: {err}");
+        assert!(requests(&e, "g1", "session/prompt").is_empty(), "{mode}");
+        assert_eq!(requests(&e, "g1", "session/close").len(), 1, "{mode}");
+        // Nothing is held against the account.
+        let key = account_key("g1");
+        assert!(e.pool.locks().get(&key, e.pool.now()).is_none(), "{mode}");
+    }
+}
+
+#[tokio::test]
+async fn a_session_that_comes_by_a_tool_gets_no_further_prompt() {
+    let e = grok_env();
+    set(&e, "g1", "mock-tools", "late");
+    let mut c = Client::new(e.router.clone());
+    let r = c
+        .call(
+            "session/new",
+            json!({"cwd": "/tmp", "model": MODEL, "mcpServers": []}),
+        )
+        .await
+        .unwrap();
+    let sid = r["sessionId"].as_str().unwrap().to_string();
+    c.prompt(&sid, "one").await.unwrap();
+    let err = c.prompt(&sid, "two").await.unwrap_err();
+    assert!(err.message.contains("with tools"), "{err}");
+    assert_eq!(requests(&e, "g1", "session/prompt").len(), 1);
+}
+
+#[tokio::test]
+async fn an_older_cli_is_not_used() {
+    let e = grok_env();
+    set(&e, "g1", "mock-version", "1.0.121");
+    let err = e.harness.child(&account(&e, "g1")).await.unwrap_err();
+    assert!(err.to_string().contains("1.0.122 or newer"), "{err}");
+}
+
+#[tokio::test]
+async fn the_home_is_isolated_and_no_api_key_reaches_the_cli() {
+    let e = grok_env();
+    ask(&e, "g1", "hi").await;
+    let home = e.home(GROK, "g1");
+    let env = std::fs::read_to_string(home.join("mock-env")).unwrap();
+    let get = |k: &str| env.lines().find_map(|l| l.strip_prefix(&format!("{k}=")));
+    assert_eq!(get("HOME"), home.to_str());
+    assert_eq!(get("GROK_HOME"), home.join(".grok").to_str());
+    assert_eq!(get("GROK_DISABLE_API_KEY_AUTH"), Some("1"));
+    assert_eq!(get("GROK_TELEMETRY_ENABLED"), Some("false"));
+    assert!(!env.contains("XAI_API_KEY"));
+    // The command itself starts from an empty environment.
+    let cmd = provider_command(GROK, "grok", &home).unwrap();
+    assert!(cmd.as_std().get_envs().all(|(k, _)| k != "XAI_API_KEY"));
+    let starts = std::fs::read_to_string(home.join("mock-starts")).unwrap();
+    assert_eq!(starts, "--no-auto-update agent --no-leader stdio\n");
+    for f in ["config.toml", "requirements.toml"] {
+        let text = std::fs::read_to_string(home.join(".grok").join(f)).unwrap();
+        assert!(text.contains("\"Read\""), "{f}");
+    }
+}
+
+#[tokio::test]
+async fn effort_is_set_from_what_the_session_offers() {
+    let e = grok_env();
+    for (asked, runs) in [
+        (Some("low"), "low"),
+        // Not the one set on the session before.
+        (None, "high"),
+        (Some("medium"), "medium"),
+        (Some("turbo"), "high"),
+        (Some("none"), "low"),
+        (Some("max"), "high"),
+    ] {
+        let wishes = TurnWishes {
+            speed: None,
+            effort: asked.map(str::to_string),
+        };
+        let (events, _) = e
+            .router
+            .run_prompt_on_account_as_wished("g1", MODEL, MODEL, wishes, text("hi"))
+            .await
+            .unwrap();
+        let (said, _) = collect(events).await;
+        assert_eq!(said, format!("[grok-9 {runs}]  hi"), "{asked:?}");
+    }
+}
+
+// -------------------------------------------------------------------- errors
+
+fn cli_error(status: u16, text: &str) -> String {
+    let code = if status == 429 { -32003 } else { -32603 };
+    let message = format!("API error (status {status} X): {text}\n\n  Model: x");
+    json!({"code": code, "message": "Internal error",
+        "data": {"message": message, "http_status": status}})
+    .to_string()
+}
+
+#[tokio::test]
+async fn limits_and_missing_models_are_told_apart() {
+    let e = grok_env();
+    for (status, says, kind) in [
+        (
+            429,
+            "You have run out of included usage.",
+            Some(LockKind::Hard),
+        ),
+        (429, "Too many requests", Some(LockKind::Transient)),
+        (402, "Payment required", Some(LockKind::Hard)),
+        (
+            403,
+            "Your plan does not include this model yet (beta access)",
+            None,
+        ),
+        (500, "upstream broke", None),
+    ] {
+        set(&e, "g1", "mock-prompt-error", &cli_error(status, says));
+        let (_, end) = ask(&e, "g1", "hi").await;
+        let PromptEvent::Error {
+            lock_kind, message, ..
+        } = end
+        else {
+            panic!("{end:?}");
+        };
+        assert_eq!(lock_kind, kind, "{status} {says}");
+        assert!(!message.contains("Model: x"), "{message}");
+        if status == 403 {
+            assert_eq!(message, "unknown model grok-9: not available for your plan");
+            assert_eq!(
+                HarnessRejection::classify(&message),
+                HarnessRejection::Excluded
+            );
+        }
+    }
+    assert!(!needs_signin(&e, "g1"));
+}
+
+fn needs_signin(e: &Env, id: &str) -> bool {
+    e.pool.quotas().get(id).is_some_and(|q| q.needs_signin)
+}
+
+/// A model the plan lacks is that pair's problem: the account still serves.
+#[tokio::test]
+async fn a_model_the_account_lacks_leaves_the_account_alone() {
+    let e = grok_env();
+    e.config
+        .update(|c| {
+            let mut m = c.models[0].clone();
+            m.model = "grok-10-beta".into();
+            m.tiers = RouterConfig::parse(
+                r#"
+                [[accounts]]
+                id = "g1"
+                provider = "grok"
+                [[models]]
+                model = "x"
+                [[models.tiers]]
+                target = { kind = "subscription_pool", provider = "grok", accounts = ["g1"], harness_model = "grok-10-beta" }
+                "#,
+            )
+            .unwrap()
+            .models[0]
+                .tiers
+                .clone();
+            c.models.push(m);
+            Ok(())
+        })
+        .unwrap();
+    let beta = e
+        .router
+        .run_prompt_on_account("g1", "grok-10-beta", text("hi"));
+    match beta.await {
+        Err(AcpError::ModelUnsupported(..)) => {}
+        Err(other) => panic!("{other}"),
+        Ok(_) => panic!("served"),
+    }
+    assert!(!needs_signin(&e, "g1"));
+    assert!(matches!(
+        ask(&e, "g1", "hi").await.1,
+        PromptEvent::Done { .. }
+    ));
+    let acct = account(&e, "g1");
+    let probe = |m: &str| {
+        let (harness, acct) = (e.harness.clone(), acct.clone());
+        let m = ProbeModels::Exact(m.into());
+        async move { probe_account_with(&harness, &acct, &m, Duration::from_secs(20)).await }
+    };
+    let r = probe("grok-10-beta").await;
+    assert_eq!(r.error_class, Some(ProbeErrorClass::ModelDisabled), "{r:?}");
+    assert!(probe(MODEL).await.ok);
+}
+
+#[tokio::test]
+async fn a_signed_out_account_is_flagged_and_the_next_one_serves() {
+    let e = grok_env();
+    set(&e, "g2", "mock-models", MODELS);
+    sign_in(&e, "g2", "at-2", "user-2");
+    set(&e, "g1", ".grok/auth.json", "{}");
+    let mut c = Client::new(e.router.clone());
+    c.call(
+        "session/new",
+        json!({"cwd": "/tmp", "model": MODEL, "mcpServers": []}),
+    )
+    .await
+    .unwrap();
+    assert!(needs_signin(&e, "g1"));
+    assert!(!needs_signin(&e, "g2"));
+    assert_eq!(requests(&e, "g2", "session/new").len(), 1);
+    let r = probe_account_with(
+        &e.harness,
+        &account(&e, "g1"),
+        &ProbeModels::HarnessDefault,
+        Duration::from_secs(20),
+    )
+    .await;
+    assert_eq!(r.error_class, Some(ProbeErrorClass::Auth), "{r:?}");
+}
+
+// ---------------------------------------------------------- usage and models
+
+#[tokio::test]
+async fn usage_comes_from_the_cli_and_never_from_a_prompt() {
+    let e = grok_env();
+    let p = poller(&e);
+    let a = account(&e, "g1");
+    let r = p.poll(&a, None).await.unwrap();
+    assert_eq!(r.buckets.len(), 1);
+    assert_eq!(r.buckets[0].key.kind, BucketKind::SevenDay);
+    assert_eq!(r.buckets[0].used_pct, 37.5);
+    assert!(r.buckets[0].resets_at.is_some());
+    assert_eq!(r.plan_tier.as_deref(), Some("SuperGrok"));
+    assert_eq!(r.models.unwrap().len(), 2);
+
+    let monthly = WEEKLY.replace("WEEKLY", "MONTHLY");
+    set(&e, "g1", "mock-billing", &monthly);
+    let r = p.poll(&a, None).await.unwrap();
+    assert_eq!(r.buckets[0].key.kind, BucketKind::SpendCap);
+
+    let unknown = WEEKLY.replace("WEEKLY", "FORTNIGHTLY");
+    set(&e, "g1", "mock-billing", &unknown);
+    let r = p.poll(&a, None).await.unwrap();
+    assert!(r.buckets.is_empty() && !r.needs_signin, "{r:?}");
+
+    let broken = json!({"code": -32603, "message": "Internal error", "data": "Billing service error: HTTP 503"});
+    set(&e, "g1", "mock-billing-error", &broken.to_string());
+    let err = p.poll(&a, None).await.unwrap_err().to_string();
+    assert!(err.contains("HTTP 503"), "{err}");
+
+    assert!(requests(&e, "g1", "session/new").is_empty());
+    assert!(requests(&e, "g1", "session/prompt").is_empty());
+    let starts = std::fs::read_to_string(e.home(GROK, "g1").join("mock-starts")).unwrap();
+    assert_eq!(starts.lines().count(), 1, "one CLI for every poll");
+}
+
+#[tokio::test]
+async fn a_signed_out_account_needs_a_sign_in_and_lists_no_model() {
+    let e = grok_env();
+    let l = poll_loop(&e);
+    let a = account(&e, "g2");
+    let h = l.account_health_check("g2").await.unwrap();
+    assert!(h.needs_signin, "{h:?}");
+    assert!(l.list_account_models(&a).await.is_err());
+    assert_eq!(e.pool.catalog().discovered_model_count(), 0);
+}
+
+/// Signed in, but the CLI could not read the account's list: what it offers
+/// instead is built in, and is never taken for the account's.
+#[tokio::test]
+async fn built_in_models_are_never_listed() {
+    let e = grok_env();
+    std::fs::remove_file(e.home(GROK, "g1").join("mock-models")).unwrap();
+    let l = poll_loop(&e);
+    assert!(l.list_account_models(&account(&e, "g1")).await.is_err());
+    assert!(!l.account_health_check("g1").await.unwrap().needs_signin);
+    let mut c = Client::new(e.router.clone());
+    let _ = c
+        .call(
+            "session/new",
+            json!({"cwd": "/tmp", "model": MODEL, "mcpServers": []}),
+        )
+        .await;
+    assert_eq!(e.pool.catalog().discovered_model_count(), 0);
+}
+
+#[tokio::test]
+async fn listed_models_keep_their_context_window_and_efforts() {
+    let e = grok_env();
+    let sync = CatalogSync::new(
+        e.config.clone(),
+        e.db.clone(),
+        e.pool.clone(),
+        e.vault.clone(),
+        poll_loop(&e),
+    );
+    e.config
+        .update(|c| {
+            c.models.clear();
+            c.accounts.retain(|a| a.id == "g1");
+            Ok(())
+        })
+        .unwrap();
+    let s = sync.refresh(&RefreshScope::default()).await.unwrap();
+    assert_eq!(s.discovered_models, 2, "{s:?}");
+    assert!(s.passive_sources.is_empty(), "{s:?}");
+    let cfg = e.config.current();
+    let now = e.pool.now();
+    let catalog = e.pool.catalog();
+    assert_eq!(
+        catalog.discovered_context_window(&cfg, &[MODEL], now),
+        Some(300_000)
+    );
+    assert_eq!(
+        catalog.discovered_efforts(&cfg, &[MODEL], now),
+        (
+            vec!["low".into(), "medium".into(), "high".into()],
+            Some("high".into())
+        )
+    );
+    let mini = catalog.resolve(&cfg, "grok-9-mini", now).unwrap();
+    assert_eq!(mini.route.context_window, Some(100_000));
+    // Kept across a restart.
+    let stored = e.db.list_discovered_models().unwrap();
+    let kept = stored.iter().find(|m| m.model_id == MODEL).unwrap();
+    assert_eq!(kept.context_window, Some(300_000));
+}
+
+// ------------------------------------------------------------------- sign-in
+
+#[tokio::test]
+async fn tokens_the_cli_renews_are_kept_verbatim_and_never_put_back() {
+    let e = grok_env();
+    let p = poller(&e);
+    let a = account(&e, "g1");
+    p.poll(&a, None).await.unwrap();
+    assert_eq!(vault_text(&e, "g1"), Some(auth_text("at-1", "user-1")));
+
+    // The CLI renews its tokens.
+    set(&e, "g1", "mock-rotate", "at-2");
+    p.poll(&a, None).await.unwrap();
+    let renewed = std::fs::read_to_string(auth_file(&e, "g1")).unwrap();
+    assert!(renewed.contains("at-2"));
+    assert_eq!(vault_text(&e, "g1").as_deref(), Some(renewed.as_str()));
+
+    // An old date on the newer file changes nothing.
+    let old = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+    sign_in(&e, "g1", "at-3", "user-1");
+    let f = std::fs::File::options()
+        .write(true)
+        .open(auth_file(&e, "g1"))
+        .unwrap();
+    f.set_modified(old).unwrap();
+    e.harness.prepare_home(&a).unwrap();
+    let kept = std::fs::read_to_string(auth_file(&e, "g1")).unwrap();
+    assert_eq!(kept, auth_text("at-3", "user-1"));
+    assert_eq!(vault_text(&e, "g1"), Some(kept));
+
+    // Its refresh token was refused: the CLI emptied the file, and the dead
+    // tokens in the vault stay out of it.
+    std::fs::remove_file(e.home(GROK, "g1").join("mock-rotate")).unwrap();
+    set(&e, "g1", "mock-revoke", "");
+    assert!(p.poll(&a, None).await.unwrap().needs_signin);
+    e.harness.prepare_home(&a).unwrap();
+    assert_eq!(std::fs::read_to_string(auth_file(&e, "g1")).unwrap(), "{}");
+
+    // Only a home without the file (a restored data directory) gets it.
+    std::fs::remove_file(auth_file(&e, "g1")).unwrap();
+    e.harness.prepare_home(&a).unwrap();
+    let restored = std::fs::read_to_string(auth_file(&e, "g1")).unwrap();
+    assert_eq!(restored, auth_text("at-3", "user-1"));
+}
+
+/// The manager under test; `mock-login` in the data directory steers the CLI.
+fn logins(e: &Env) -> SigninManager {
+    let mut settings = SigninSettings {
+        device_wait_secs: 1,
+        ..Default::default()
+    };
+    let dir = format!("--mock-dir={}", e.dir.path().display());
+    assert_eq!(
+        settings.grok_login_args,
+        ["--no-auto-update", "login", "--device-auth"]
+    );
+    settings.grok_login_args.push(dir);
+    SigninManager::new(
+        e.config.clone(),
+        e.db.clone(),
+        e.vault.clone(),
+        e.pool.clone(),
+        e.dir.path(),
+        OutboundClient::new(Duration::from_secs(5)),
+        settings,
+        grok_pollers(e),
+    )
+}
+
+fn login_mode(e: &Env, mode: &str) {
+    std::fs::write(e.dir.path().join("mock-login"), mode).unwrap();
+}
+
+/// Finish a login whose CLI may still be on its way out.
+async fn complete(
+    m: &SigninManager,
+    flow: &str,
+) -> Result<pill_router_acp::SigninResult, AcpError> {
+    for _ in 0..30 {
+        match m.complete_signin(flow, "").await {
+            Err(AcpError::Signin(why)) if why.contains("still waiting") => {}
+            done => return done,
+        }
+    }
+    panic!("the login never ended");
+}
+
+#[tokio::test]
+async fn a_device_sign_in_reads_the_code_from_stderr() {
+    let e = grok_env();
+    let m = logins(&e);
+    let s = m.start_signin(GROK, "Laptop").await.unwrap();
+    assert_eq!(s.kind, SigninKind::DeviceCode);
+    assert_eq!(
+        s.auth_url,
+        "https://accounts.x.ai/oauth2/device?user_code=ABCD-1234"
+    );
+    assert_eq!(s.user_code.as_deref(), Some("ABCD-1234"));
+    let r = complete(&m, &s.flow_id).await.unwrap();
+    assert_eq!(
+        (r.account_id.as_str(), r.status.as_str()),
+        ("grok-laptop", "active")
+    );
+    assert_eq!(r.email.as_deref(), Some("user-1@example.invalid"));
+    let a = account(&e, "grok-laptop");
+    assert!(!a.http_oauth_enabled);
+    let file = std::fs::read_to_string(auth_file(&e, "grok-laptop")).unwrap();
+    assert_eq!(vault_text(&e, "grok-laptop"), Some(file));
+    // The login ran in a home already set up for it.
+    let settings = e.home(GROK, "grok-laptop").join(".grok/requirements.toml");
+    assert!(settings.exists());
+}
+
+#[tokio::test]
+async fn a_login_that_fails_or_ends_signed_out_adds_no_account() {
+    let e = grok_env();
+    let m = logins(&e);
+    for (mode, why) in [
+        ("fail", "device login failed"),
+        ("empty", "without a sign-in"),
+    ] {
+        login_mode(&e, mode);
+        let s = m.start_signin(GROK, mode).await.unwrap();
+        let err = complete(&m, &s.flow_id).await.unwrap_err().to_string();
+        assert!(err.contains(why), "{mode}: {err}");
+        assert_eq!(e.config.current().accounts.len(), 2, "{mode}");
+    }
+}
+
+#[tokio::test]
+async fn an_unapproved_login_waits_and_ends_with_its_account() {
+    let e = grok_env();
+    login_mode(&e, "hang");
+    let m = logins(&e);
+    let s = m.start(GROK, "", Some("g1")).await.unwrap();
+    let err = m.complete_signin(&s.flow_id, "").await.unwrap_err();
+    assert!(err.to_string().contains("still waiting"), "{err}");
+    assert_eq!(m.pending().await, 1);
+    e.config
+        .update(|c| {
+            c.models.clear();
+            c.accounts.retain(|a| a.id != "g1");
+            Ok(())
+        })
+        .unwrap();
+    m.end_logins_of("g1").await;
+    assert_eq!(m.pending().await, 0);
+    assert!(m.complete_signin(&s.flow_id, "").await.is_err());
+}
+
+/// Signing in again as someone else ends the CLI that ran as the first.
+#[tokio::test]
+async fn signing_in_again_moves_new_sessions_to_the_new_account() {
+    let e = grok_env();
+    ask(&e, "g1", "hi").await;
+    let first = e.harness.current("g1").unwrap();
+    e.pool.quotas().set_flags("g1", Some(true), None);
+
+    login_mode(&e, "user-9");
+    let m = logins(&e);
+    let s = m.start(GROK, "", Some("g1")).await.unwrap();
+    let r = complete(&m, &s.flow_id).await.unwrap();
+    assert_eq!((r.account_id.as_str(), r.status.as_str()), ("g1", "active"));
+    assert!(!needs_signin(&e, "g1"));
+    let second = e.harness.current("g1").unwrap();
+    assert!(!Arc::ptr_eq(&first, &second));
+    wait_until("the first CLI ended", || !first.is_alive()).await;
+    assert!(vault_text(&e, "g1").unwrap().contains("user-9"));
+
+    // The same person again: the running CLI reads its own file.
+    let s = m.start(GROK, "", Some("g1")).await.unwrap();
+    complete(&m, &s.flow_id).await.unwrap();
+    assert!(Arc::ptr_eq(&second, &e.harness.current("g1").unwrap()));
+}

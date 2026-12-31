@@ -34,10 +34,11 @@ use tokio::task::JoinHandle;
 
 use super::antigravity::ANTIGRAVITY_PROBE_CONCURRENCY;
 use super::{
-    AnthropicPoller, AntigravityPoller, GrantsRead, META_ORG_REF, META_PLAN_DETAILS, MusePoller,
-    OpenAiPoller, PollError, PollResult, PollerRegistry, QuotaPoller,
+    AnthropicPoller, AntigravityPoller, GrantsRead, GrokPoller, META_ORG_REF, META_PLAN_DETAILS,
+    MusePoller, OpenAiPoller, PollError, PollResult, PollerRegistry, QuotaPoller,
 };
 use crate::antigravity_project::{LOCK_REASON_NO_PROJECT, META_PROJECT_ID, NO_PROJECT_PROBLEM};
+use crate::harness::HarnessManager;
 
 /// Default per-account poll budget: one slow upstream cannot stall a pass.
 /// Also how long the grant check before a repeated reset may take
@@ -50,6 +51,8 @@ pub const DEFAULT_POLL_TIMEOUT: Duration = pill_router_core::grants::GRANT_CHECK
 /// budget starts only once the account holds a probe slot, so accounts queued
 /// behind others never burn it while waiting.
 pub const ANTIGRAVITY_POLL_TIMEOUT: Duration = Duration::from_secs(120);
+/// Least per-account budget for Grok, whose poll may start its CLI first.
+const GROK_POLL_TIMEOUT: Duration = Duration::from_secs(75);
 use crate::error::{AccountWork, AcpError, AcpResult};
 use crate::removal::{configured, unless_removed};
 
@@ -749,12 +752,13 @@ impl PollerLoop {
         *self.antigravity_timeout.lock() = timeout;
     }
 
-    /// The budget for one account of `provider`: Antigravity gets at least
-    /// its own budget for the ACP probe.
+    /// The budget for one account of `provider`: Antigravity and Grok get at
+    /// least their own, for the harness they may have to start.
     fn timeout_for(&self, provider: SubscriptionProvider) -> Duration {
         let t = *self.poll_timeout.lock();
         match provider {
             SubscriptionProvider::Antigravity => t.max(*self.antigravity_timeout.lock()),
+            SubscriptionProvider::Grok => t.max(GROK_POLL_TIMEOUT),
             _ => t,
         }
     }
@@ -771,8 +775,10 @@ impl PollerLoop {
         self.antigravity_slots.clone().acquire_owned().await.ok()
     }
 
-    /// The standard pollers for all four providers. `db` and `vault` let the
-    /// Antigravity poller renew an expiring token before its ACP probe.
+    /// The standard pollers of the providers polled over HTTP or through a
+    /// process of the poller's own. `db` and `vault` let the Antigravity
+    /// poller renew an expiring token before its ACP probe. Grok's asks the
+    /// serving harness: add it with [`PollerLoop::add_harness_pollers`].
     pub fn default_pollers(
         config: &ConfigStore,
         data_dir: &Path,
@@ -804,6 +810,14 @@ impl PollerLoop {
             Arc::new(MusePoller::new(config.clone(), db.clone(), data_dir)),
         );
         reg
+    }
+
+    /// Add the pollers that ask an account's serving harness (Grok).
+    pub fn add_harness_pollers(reg: &mut PollerRegistry, harness: &Arc<HarnessManager>) {
+        reg.insert(
+            SubscriptionProvider::Grok,
+            Arc::new(GrokPoller::new(harness.clone())),
+        );
     }
 
     pub fn set_hook(&self, hook: Arc<dyn PostPollHook>) {

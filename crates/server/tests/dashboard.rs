@@ -1062,6 +1062,7 @@ fn discover(h: &Harness, account: &str, model: &str) {
             default_effort: None,
             speeds: Vec::new(),
             default_speed: None,
+            context_window: None,
             first_seen_at: now,
             last_seen_at: now,
         }]);

@@ -452,6 +452,13 @@ CREATE INDEX idx_portal_signed_out_expires ON portal_signed_out(expires_at);
 ALTER TABLE portal_auth ADD COLUMN signed_out_rev INTEGER NOT NULL DEFAULT 0;
 "#,
     ),
+    (
+        13,
+        r#"
+-- Context window a source advertises for a model, in tokens; NULL: none.
+ALTER TABLE discovered_models ADD COLUMN context_window INTEGER;
+"#,
+    ),
 ];
 
 /// Schema version that added the usage study tables.

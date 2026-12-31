@@ -14,23 +14,37 @@ pub enum SubscriptionProvider {
     Codex,
     Antigravity,
     Muse,
+    Grok,
 }
 
 impl SubscriptionProvider {
-    pub const ALL: [SubscriptionProvider; 4] = [
+    pub const ALL: [SubscriptionProvider; 5] = [
         SubscriptionProvider::ClaudeCode,
         SubscriptionProvider::Codex,
         SubscriptionProvider::Antigravity,
         SubscriptionProvider::Muse,
+        SubscriptionProvider::Grok,
     ];
 
     /// Compliance invariant: only Claude Code and Codex may ever run through the
-    /// opt-in raw HTTP OAuth executors. Antigravity and Muse are strictly ACP-only.
+    /// opt-in raw HTTP OAuth executors. Antigravity, Muse and Grok are strictly
+    /// ACP-only.
     pub const fn supports_http_oauth(&self) -> bool {
         match self {
             SubscriptionProvider::ClaudeCode | SubscriptionProvider::Codex => true,
-            SubscriptionProvider::Antigravity | SubscriptionProvider::Muse => false,
+            SubscriptionProvider::Antigravity
+            | SubscriptionProvider::Muse
+            | SubscriptionProvider::Grok => false,
         }
+    }
+
+    /// Whether an account signs in through the provider's own CLI, which
+    /// writes (and later renews) the credential file in the account's home.
+    pub const fn signs_in_with_cli(&self) -> bool {
+        matches!(
+            self,
+            SubscriptionProvider::Muse | SubscriptionProvider::Grok
+        )
     }
 
     /// `http_oauth_enabled` for an account a sign-in adds, when the caller
@@ -57,6 +71,7 @@ impl SubscriptionProvider {
             SubscriptionProvider::Codex => "codex",
             SubscriptionProvider::Antigravity => "antigravity",
             SubscriptionProvider::Muse => "muse",
+            SubscriptionProvider::Grok => "grok",
         }
     }
 
@@ -74,6 +89,7 @@ impl SubscriptionProvider {
                 }
             }
             SubscriptionProvider::Muse => "muse",
+            SubscriptionProvider::Grok => "grok",
         }
     }
 
@@ -90,6 +106,7 @@ impl SubscriptionProvider {
                 }
             }
             SubscriptionProvider::Muse => &["muse"],
+            SubscriptionProvider::Grok => &["grok"],
         }
     }
 
@@ -97,6 +114,7 @@ impl SubscriptionProvider {
     pub const fn harness_binary_env(&self) -> Option<&'static str> {
         match self {
             SubscriptionProvider::Antigravity => Some("ANTIGRAVITY_ACP_EXECUTABLE"),
+            SubscriptionProvider::Grok => Some("GROK_EXECUTABLE"),
             _ => None,
         }
     }
@@ -105,6 +123,11 @@ impl SubscriptionProvider {
     pub fn default_harness_args(&self) -> Vec<String> {
         match self {
             SubscriptionProvider::Muse => vec!["acp".to_string()],
+            // `--no-leader`: a process of its own, never one shared with
+            // another account (or left running) in the background.
+            SubscriptionProvider::Grok => ["--no-auto-update", "agent", "--no-leader", "stdio"]
+                .map(String::from)
+                .to_vec(),
             // Linux builds run as the invoking user only with an empty `--uid`.
             SubscriptionProvider::Antigravity if cfg!(target_os = "linux") => {
                 vec!["--uid=".to_string()]
@@ -133,6 +156,7 @@ impl FromStr for SubscriptionProvider {
             "codex" => Ok(Self::Codex),
             "antigravity" => Ok(Self::Antigravity),
             "muse" => Ok(Self::Muse),
+            "grok" => Ok(Self::Grok),
             other => Err(CoreError::Invalid(format!("unknown provider `{other}`"))),
         }
     }
@@ -268,6 +292,8 @@ mod tests {
         assert!(SubscriptionProvider::Codex.supports_http_oauth());
         assert!(!SubscriptionProvider::Antigravity.supports_http_oauth());
         assert!(!SubscriptionProvider::Muse.supports_http_oauth());
+        assert!(!SubscriptionProvider::Grok.supports_http_oauth());
+        assert!(SubscriptionProvider::Grok.check_http_oauth(true).is_err());
         assert!(
             SubscriptionProvider::Antigravity
                 .check_http_oauth(true)
@@ -397,6 +423,12 @@ mod tests {
         assert!(Codex.default_harness_args().is_empty());
         assert_eq!(Muse.default_harness_binary(), "muse");
         assert_eq!(Muse.default_harness_args(), vec!["acp"]);
+        assert_eq!(Grok.default_harness_binary(), "grok");
+        assert_eq!(
+            Grok.default_harness_args(),
+            ["--no-auto-update", "agent", "--no-leader", "stdio"]
+        );
+        assert_eq!(Grok.harness_binary_env(), Some("GROK_EXECUTABLE"));
         assert_eq!(
             Antigravity.harness_binary_env(),
             Some("ANTIGRAVITY_ACP_EXECUTABLE")

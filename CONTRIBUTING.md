@@ -9,7 +9,7 @@ Your commits are merged under your own name and email.
 - `crates/core`: Configuration, SQLite WAL storage, single-writer lockfile, AES-256-GCM vault, Quota Bucket Graph, model pool routing, session affinity, and thought-signature store.
 - `crates/planner`: Capacity calibration, demand forecasting, multi-account simulator, and the just-in-time banked-reset optimizer.
 - `crates/proxy`: HTTP data plane (`/v1/messages`, `/v1/responses`, `/v1/responses/compact`, `/v1/alpha/search`, `/v1/chat/completions`, `/v1/images/generations`, `/v1/models`), custom API provider pool, protocol fidelity, and opt-in Claude/Codex OAuth HTTP executors.
-- `crates/acp`: ACP-first subscription router and isolated per-account harness manager (`claude`, `codex`, `antigravity`, `muse acp`), remote OAuth/device sign-in state machine, and live quota pollers.
+- `crates/acp`: ACP-first subscription router and isolated per-account harness manager (`claude`, `codex`, `antigravity`, `muse acp`, `grok agent stdio`), remote OAuth/device sign-in state machine, and live quota pollers.
 - `crates/mcp`: Hosted Streamable HTTP MCP server (`/mcp`) and local stdio bridge (`pill-router mcp-stdio`).
 - `crates/server`: Single-binary entrypoint (`pill-router`), Axum router, independent auth middleware, hot config reload, and embedded Web Portal assets.
 - `web/`: React + Vite + TypeScript Web Portal styled with the `pill.dev` design system (`DESIGN.md`).

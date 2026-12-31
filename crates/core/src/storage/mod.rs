@@ -341,6 +341,7 @@ mod tests {
             default_effort: None,
             speeds: Vec::new(),
             default_speed: None,
+            context_window: None,
             first_seen_at: at,
             last_seen_at: at,
         }])
@@ -443,7 +444,7 @@ mod tests {
             assert_eq!(v, 3);
         }
         let db = Database::init(Connection::open(&path).unwrap(), None, None).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 12);
+        assert_eq!(db.schema_version().unwrap(), 13);
         assert!(db.list_discovered_models().unwrap().is_empty());
         let kept: i64 = db
             .with(|c| c.query_row("SELECT COUNT(*) FROM session_affinity", [], |r| r.get(0)))
@@ -466,7 +467,7 @@ mod tests {
             .unwrap();
         }
         let db = Database::init(Connection::open(&path).unwrap(), None, None).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 12);
+        assert_eq!(db.schema_version().unwrap(), 13);
         let rows = db.list_discovered_models().unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].model_id, "gpt-9");
@@ -519,7 +520,7 @@ mod tests {
             assert_eq!(missing, 0);
         }
         let db = Database::init(Connection::open(&path).unwrap(), None, None).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 12);
+        assert_eq!(db.schema_version().unwrap(), 13);
         let kept: i64 = db
             .with(|c| c.query_row("SELECT COUNT(*) FROM session_affinity", [], |r| r.get(0)))
             .unwrap();
@@ -571,7 +572,7 @@ mod tests {
             assert_eq!(has_client, 0);
         }
         let db = Database::init(Connection::open(&path).unwrap(), None, None).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 12);
+        assert_eq!(db.schema_version().unwrap(), 13);
         // Old rows stay readable, with no caller.
         let old = db.recent_errors(10).unwrap();
         assert_eq!(old.len(), 2);
@@ -600,7 +601,7 @@ mod tests {
         // Reopening applies nothing twice.
         drop(db);
         let db = Database::init(Connection::open(&path).unwrap(), None, None).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 12);
+        assert_eq!(db.schema_version().unwrap(), 13);
         assert_eq!(db.recent_errors(10).unwrap().len(), 3);
     }
 
@@ -629,7 +630,7 @@ mod tests {
             }
         }
         let db = Database::init(Connection::open(&path).unwrap(), None, None).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 12);
+        assert_eq!(db.schema_version().unwrap(), 13);
         // Oldest first: every row kept, only the Debug spelling rewritten.
         let mut rows = db.recent_errors(10).unwrap();
         rows.reverse();
@@ -653,7 +654,7 @@ mod tests {
         // Reopening applies nothing twice.
         drop(db);
         let db = Database::init(Connection::open(&path).unwrap(), None, None).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 12);
+        assert_eq!(db.schema_version().unwrap(), 13);
         assert_eq!(db.recent_errors(10).unwrap().len(), 5);
     }
 
@@ -671,7 +672,7 @@ mod tests {
             .unwrap();
         }
         let db = Database::init(Connection::open(&path).unwrap(), None, None).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 12);
+        assert_eq!(db.schema_version().unwrap(), 13);
         let rows = db.list_discovered_models().unwrap();
         assert_eq!(rows.len(), 1);
         // The old row keeps its efforts; its speeds read as unknown.
@@ -715,7 +716,7 @@ mod tests {
             .unwrap();
         }
         let db = Database::init(Connection::open(&path).unwrap(), None, None).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 12);
+        assert_eq!(db.schema_version().unwrap(), 13);
         assert_eq!(db.portal_password_hash().unwrap().as_deref(), Some("h"));
         let state = db.portal_session_state().unwrap();
         assert_eq!((state.epoch, state.signed_out_rev), (7, 0));
@@ -736,7 +737,7 @@ mod tests {
             .unwrap();
         drop(db);
         let db = Database::init(Connection::open(&path).unwrap(), None, None).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 12);
+        assert_eq!(db.schema_version().unwrap(), 13);
         assert_eq!(db.portal_signed_out().unwrap().0.len(), 1);
     }
 

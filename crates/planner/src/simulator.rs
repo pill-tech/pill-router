@@ -277,7 +277,7 @@ pub fn clear_targets(acct: &SimAccount, grant: &BankedGrant) -> Vec<(usize, Wind
             // a model-launch reset) clears the one shared (unscoped) 5h
             // window, never another lane's weekly one. Only Claude Code has
             // that shape: Antigravity families each have their own 5h window,
-            // and Codex / Muse scoped grants are not known to touch it. A
+            // and Codex / Muse / Grok scoped grants are not known to touch it. A
             // full shared 5h window then also satisfies `requires_limit`,
             // since it is a limit the grant clears.
             if scoped_grant
@@ -2273,7 +2273,11 @@ pub(crate) mod tests {
 
     #[test]
     fn codex_and_muse_scoped_grants_leave_the_shared_five_hour_alone() {
-        for p in [SubscriptionProvider::Codex, SubscriptionProvider::Muse] {
+        for p in [
+            SubscriptionProvider::Codex,
+            SubscriptionProvider::Muse,
+            SubscriptionProvider::Grok,
+        ] {
             let acct = scoped_lanes_account(p);
             let g = grant_of(
                 p,

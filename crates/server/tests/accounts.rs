@@ -177,7 +177,7 @@ async fn signin_start_http_oauth_choice_is_kept_and_checked() {
 
     let pending = h.services.signin.pending().await;
     // ACP-only providers can never start on HTTP OAuth.
-    for provider in ["antigravity", "muse"] {
+    for provider in ["antigravity", "muse", "grok"] {
         let r = send(
             &h.app,
             signin_start(json!({"provider": provider, "label": "x", "http_oauth_enabled": true})),

@@ -395,6 +395,7 @@ fn harness(m: &Mock) -> Harness {
             SpeedTier::new("fast", "priority"),
         ],
         default_speed: Some("fast".into()),
+        context_window: None,
         first_seen_at: now,
         last_seen_at: now,
     }]);

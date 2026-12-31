@@ -21,12 +21,17 @@
 //! (a sign-in replaced it, or the account was removed) is left as it is (see
 //! [`replaced_since`]).
 //!
-//! Antigravity and Muse are strictly ACP-only: the refresher never contacts an
-//! OAuth token endpoint for them and never marks them `needs_signin` (their
+//! Antigravity, Muse and Grok are strictly ACP-only: the refresher never
+//! contacts an OAuth token endpoint for them and never marks them `needs_signin` (their
 //! harness rotates its own credential and reports auth state over ACP). The
 //! one exception lives in the harness manager, which renews an expired
 //! Antigravity access token right before spawning its harness (see
 //! `HarnessManager::child`).
+//!
+//! Grok's sign-in belongs to its CLI: every copy in the vault came from the
+//! `auth.json` in the account's home, which the CLI renews and, once its
+//! refresh token is refused, empties. So that file always wins, whatever its
+//! age, and the vault copy is only written into a home that has none.
 //!
 //! A refresh rejected with `invalid_grant` first re-reads the harness home: a
 //! harness that rotated the single-use refresh token on disk wins the race,
@@ -73,7 +78,8 @@ fn meta_time(db: &Database, id: &str, key: &str) -> Option<DateTime<Utc>> {
         .map(|d| d.with_timezone(&Utc))
 }
 
-/// Decrypt an account's vault credential (Muse stores the CLI file verbatim).
+/// Decrypt an account's vault credential (Muse and Grok store the CLI file
+/// verbatim).
 pub fn load_vault_credential(
     db: &Database,
     vault: &Vault,
@@ -266,6 +272,9 @@ pub(crate) fn reconcile_in_turn(
     home: &Path,
     oauth: Option<&SigninEndpoints>,
 ) -> CoreResult<Option<OAuthCredential>> {
+    if provider == SubscriptionProvider::Grok {
+        return reconcile_cli_file(db, vault, provider, account_id, home);
+    }
     let v = load_vault_credential(db, vault, provider, account_id)?;
     let h = read_home_credential(provider, home);
     match (v, h) {
@@ -305,6 +314,32 @@ pub(crate) fn reconcile_in_turn(
             }
         }
     }
+}
+
+/// [`reconcile_in_turn`] where the file in the home is the only source (Grok,
+/// see the module docs). `None` when it holds no sign-in: the vault copy it
+/// once had is of no more use, and is not put back.
+fn reconcile_cli_file(
+    db: &Database,
+    vault: &Vault,
+    provider: SubscriptionProvider,
+    account_id: &str,
+    home: &Path,
+) -> CoreResult<Option<OAuthCredential>> {
+    let stored = load_vault_credential(db, vault, provider, account_id)?;
+    if !crate::harness::credential_path(provider, home).try_exists()? {
+        if let Some(v) = &stored {
+            write_home(db, provider, account_id, home, v, None)?;
+        }
+        return Ok(stored);
+    }
+    let Some((current, _)) = read_home_credential(provider, home) else {
+        return Ok(None);
+    };
+    if !stored.is_some_and(|v| same_tokens(&v, &current)) {
+        store_vault_credential(db, vault, account_id, &current)?;
+    }
+    Ok(Some(current))
 }
 
 /// Whether a harness process is currently live for an account id.

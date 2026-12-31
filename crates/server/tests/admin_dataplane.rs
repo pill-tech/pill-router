@@ -444,7 +444,7 @@ async fn signin_providers_report_readiness_and_follow_live_config() {
     let r = send(&h.app, get("/api/accounts/signin/providers", &[])).await;
     assert_eq!(r.status, 200, "{}", r.text);
     let providers = r.body["providers"].as_array().unwrap();
-    assert_eq!(providers.len(), 4);
+    assert_eq!(providers.len(), 5);
     let find = |body: &serde_json::Value, p: &str| {
         body["providers"]
             .as_array()
@@ -471,6 +471,9 @@ async fn signin_providers_report_readiness_and_follow_live_config() {
     let muse = find(&r.body, "muse");
     assert_eq!(muse["kind"], "device_code");
     assert_eq!(muse["ready"], true);
+    let grok = find(&r.body, "grok");
+    assert_eq!(grok["kind"], "device_code");
+    assert_eq!(grok["ready"], true);
 
     // A Google client added to the live config makes Antigravity ready
     // without a restart, and its secret never leaves the config file.

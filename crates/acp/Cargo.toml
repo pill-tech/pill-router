@@ -14,6 +14,13 @@ path = "src/bin/mock-acp-harness.rs"
 test = false
 doc = false
 
+[[bin]]
+# Test fixture: a stand-in for the Grok CLI, used by the integration tests.
+name = "mock-grok"
+path = "src/bin/mock-grok.rs"
+test = false
+doc = false
+
 [dependencies]
 pill-router-core.workspace = true
 async-trait.workspace = true

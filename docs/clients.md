@@ -37,8 +37,8 @@ pill-router resolves a request's model in this order:
 1. a configured route, by exact name or alias;
 2. a model one of your providers has listed (discovered models);
 3. a wildcard rule. Built in, IDs starting with `gpt-`, `o1`, `o3`, `o4` or `codex-` go to Codex
-   accounts, `claude-` to Claude Code, `gemini-` to Antigravity (image models excluded) and `muse-`
-   to Muse, each only when you have an enabled account of that provider. Prefixes match exactly,
+   accounts, `claude-` to Claude Code, `gemini-` to Antigravity (image models excluded), `muse-`
+   to Muse and `grok-` to Grok, each only when you have an enabled account of that provider. Prefixes match exactly,
    case included. Add your own rules under `[[catalog.wildcards]]`, or turn the built-in ones off
    with `catalog.wildcard_enabled = false`.
 
@@ -61,7 +61,7 @@ is a `503` instead (**When no target can serve** below says when it says not to 
 coding CLI over `/v1/*`, give the model an API provider tier, or turn on **HTTP OAuth**
 (`http_oauth_enabled = true`) for a Claude Code or Codex account (Codex's own tools need more:
 see **Codex · Models** below). A Claude Code account added by sign-in starts with it on, unless
-the sign-in passes `http_oauth_enabled: false`. Antigravity and Muse are ACP-only: use them in
+the sign-in passes `http_oauth_enabled: false`. Antigravity, Muse and Grok are ACP-only: use them in
 tool-using sessions through `pill-router acp-stdio`.
 
 **Company-managed computers.** If an administrator has installed a `managed-mcp.json` for Claude

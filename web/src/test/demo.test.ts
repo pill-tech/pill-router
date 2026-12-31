@@ -7,11 +7,11 @@ import type { DetailedForecast, OverviewResponse, ResetsResponse, UsageResponse,
 describe("demo data adds up", () => {
   test("the capacity snapshot covers every account and pools them by plan weight", async () => {
     const ov = await demoFetch<OverviewResponse>("GET", "/api/overview")
-    expect(ov.accounts).toHaveLength(25)
+    expect(ov.accounts).toHaveLength(26)
     const cap = ov.capacity!
     expect(cap.accounts.map((a) => a.account_id).sort()).toEqual(ov.accounts.map((a) => a.id).sort())
     // Antigravity comes as two lanes, each pooled over the accounts that report quota for it.
-    expect(cap.providers.map((p) => (p.group ? `${p.provider}:${p.group}` : p.provider))).toEqual(["claude_code", "codex", "antigravity:gemini", "antigravity:claude_gpt", "muse"])
+    expect(cap.providers.map((p) => (p.group ? `${p.provider}:${p.group}` : p.provider))).toEqual(["claude_code", "codex", "antigravity:gemini", "antigravity:claude_gpt", "muse", "grok"])
     for (const p of cap.providers) {
       const lane = laneAccounts(cap.accounts, p)
       const mine = lane.filter((a) => a.enabled && (!p.group || a.quota_known))
@@ -126,9 +126,10 @@ describe("demo data adds up", () => {
     ).rejects.toMatchObject({ status: 400 })
   })
 
-  test("Antigravity and Muse refuse HTTP OAuth", async () => {
+  test("Antigravity, Muse and Grok refuse HTTP OAuth", async () => {
     await expect(demoFetch("PATCH", "/api/accounts/ag-ultra-1", { http_oauth_enabled: true })).rejects.toMatchObject({ status: 422 })
     await expect(demoFetch("PATCH", "/api/accounts/muse-1", { http_oauth_enabled: true })).rejects.toMatchObject({ status: 422 })
+    await expect(demoFetch("PATCH", "/api/accounts/grok-1", { http_oauth_enabled: true })).rejects.toMatchObject({ status: 422 })
   })
 
   test("renames validate like the router", async () => {

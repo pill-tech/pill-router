@@ -88,7 +88,7 @@ pub fn probe_preference(provider: SubscriptionProvider) -> &'static [&'static st
         SubscriptionProvider::Antigravity => &["flash-lite", "flash", "gemini"],
         SubscriptionProvider::ClaudeCode => &["haiku", "sonnet"],
         SubscriptionProvider::Codex => &["mini", "spark"],
-        SubscriptionProvider::Muse => &[],
+        SubscriptionProvider::Muse | SubscriptionProvider::Grok => &[],
     }
 }
 
@@ -398,7 +398,7 @@ async fn run_turn(
             params["_meta"] = meta;
         }
         lease.opening = true;
-        let created = child.request(methods::SESSION_NEW, params, None).await;
+        let created = child.new_session(params).await;
         lease.opening = false;
         match created {
             Ok(c) => break c,
@@ -560,7 +560,7 @@ async fn attempt(
         params["_meta"] = json!({"model": m});
     }
     lease.cancel_first = true;
-    let prompt = child.request(methods::SESSION_PROMPT, params, None);
+    let prompt = child.prompt(params);
     tokio::pin!(prompt);
     let mut signal: Option<String> = None;
     let answer = loop {

@@ -1,4 +1,4 @@
-export type Provider = "claude_code" | "codex" | "antigravity" | "muse"
+export type Provider = "claude_code" | "codex" | "antigravity" | "muse" | "grok"
 export type Dialect = "openai_chat" | "openai_responses" | "anthropic_messages" | "gemini_native"
 export type Strategy =
   | "optimal_default"

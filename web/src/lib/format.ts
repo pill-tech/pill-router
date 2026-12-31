@@ -1,12 +1,13 @@
 import type { Account, AccountHealth, Dialect, HealthReason, HealthState, ProbeErrorClass, Provider, Strategy } from "../api/types"
 
-export const PROVIDERS: Provider[] = ["claude_code", "codex", "antigravity", "muse"]
+export const PROVIDERS: Provider[] = ["claude_code", "codex", "antigravity", "muse", "grok"]
 
 export const providerName: Record<Provider, string> = {
   claude_code: "Claude Code",
   codex: "Codex",
   antigravity: "Antigravity",
   muse: "Muse",
+  grok: "Grok",
 }
 
 export const providerShort: Record<Provider, string> = {
@@ -14,6 +15,7 @@ export const providerShort: Record<Provider, string> = {
   codex: "Codex",
   antigravity: "Antigravity",
   muse: "Muse",
+  grok: "Grok",
 }
 
 /** What each Antigravity model lane is called: Gemini, and the Claude and GPT models it also serves. */
@@ -92,7 +94,7 @@ export function bucketLabel(key: string, provider?: Provider): string {
     case "family_seven_day":
       return `${scopeName(scope ?? "")} weekly`
     case "spend_cap":
-      return "Spend cap"
+      return provider === "grok" ? "Monthly" : "Spend cap"
     default:
       return key
   }
