@@ -379,6 +379,24 @@ describe("each row", () => {
     expect(sent(ADD)[1]!.body).toEqual({ model: "org/plain" })
   })
 
+  test("a subscription's add never sends details, even after a remove that answered with some", async () => {
+    const at = "/api/model-sources/subscription/codex"
+    const { dlg, user } = await openWith(
+      {
+        [`GET ${at}/models`]: listOf([m("gpt-a", { state: "added", route: "gpt-a" })]),
+        // A router that takes an explicit subscription route away says what went with it.
+        [`POST ${at}/remove`]: { model: m("gpt-a"), details: { display_name: "Mine", image_generation: false } },
+        [`POST ${at}/add`]: { model: m("gpt-a", { state: "added", route: "gpt-a" }) },
+      },
+      { sources: [GPT] }
+    )
+    await grid(dlg)
+    await user.click(btn(dlg, "Remove gpt-a"))
+    await waitFor(() => expect(btn(dlg, "Add gpt-a")).not.toHaveAttribute("aria-busy"))
+    await user.click(btn(dlg, "Add gpt-a"))
+    await waitFor(() => expect(sent(`POST ${at}/add`).map((c) => c.body)).toEqual([{ model: "gpt-a" }]))
+  })
+
   test("the details open from the name, with Edit only on an added API model", async () => {
     const { dlg, user } = await openWith({
       [LIST]: listOf([
