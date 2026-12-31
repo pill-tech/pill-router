@@ -3288,12 +3288,14 @@ mod tests {
         let back: ParamTransforms = serde_json::from_value(j).unwrap();
         assert_eq!(back, *t);
 
-        let map = r#"response_format = { "*" = "json_object", "kimi-*" = "json_object", "kimi-k3" = "json_schema" }"#;
+        let map = r#"response_format = { "*" = "json_object", "kimi-*" = "json_schema", "kimi-k3" = "json_schema" }"#;
         let cfg = RouterConfig::parse(&toml(map)).unwrap();
         let t = &cfg.api_providers[0].transforms;
         let of = |m| t.response_format_for(m);
         assert_eq!(of("kimi-k3"), Some(ResponseFormat::JsonSchema));
         assert_eq!(of("glm-5.3"), Some(ResponseFormat::JsonObject));
+        // `"kimi-*"` is the id it spells, no wildcard: `"*"` decides.
+        assert_eq!(of("kimi-k3-fast"), Some(ResponseFormat::JsonObject));
 
         for bad in ["\"text\"", "\"JSON_SCHEMA\"", "\"\"", "true"] {
             let map = format!("response_format = {{ \"m\" = {bad} }}");

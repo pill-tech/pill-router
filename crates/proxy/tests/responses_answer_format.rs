@@ -40,6 +40,12 @@ impl Upstream {
     /// Answers any POST with `status` and `reply`, or a streamed request with
     /// `stream` when that is not empty.
     async fn new(status: u16, reply: Value, stream: String) -> Self {
+        Self::after(None, status, reply, stream).await
+    }
+
+    /// As [`Self::new`], but the first request gets the error `first`.
+    async fn after(first: Option<(u16, &str)>, status: u16, reply: Value, stream: String) -> Self {
+        let first = first.map(|(status, message)| (status, refusal(message)));
         let (rec, raw) = (Recorder::default(), Arc::<Mutex<Vec<String>>>::default());
         let app = Router::new().fallback(post({
             let (rec, raw) = (rec.clone(), raw.clone());
@@ -47,7 +53,11 @@ impl Upstream {
                 rec.record(&h, &b);
                 raw.lock().push(String::from_utf8(b.to_vec()).unwrap());
                 let streams = rec.last_body()["stream"] == true && !stream.is_empty();
-                let resp = if streams {
+                let resp = if let Some((status, error)) = &first
+                    && rec.count() == 1
+                {
+                    json_resp(*status, error.clone())
+                } else if streams {
                     sse(stream.clone())
                 } else {
                     json_resp(status, reply.clone())
@@ -61,6 +71,11 @@ impl Upstream {
 
     /// A Chat provider that answers `ok`.
     async fn chat() -> Self {
+        Self::chat_after(None).await
+    }
+
+    /// As [`Self::chat`], but the first request gets the error `first`.
+    async fn chat_after(first: Option<(u16, &str)>) -> Self {
         let reply = json!({"id": "c1", "object": "chat.completion", "model": "up",
             "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"},
                 "finish_reason": "stop"}],
@@ -72,12 +87,11 @@ impl Upstream {
         ];
         let mut stream: String = frames.iter().map(|f| format!("data: {f}\n\n")).collect();
         stream.push_str("data: [DONE]\n\n");
-        Self::new(200, reply, stream).await
+        Self::after(first, 200, reply, stream).await
     }
 
     async fn failing(status: u16, message: &str) -> Self {
-        let reply = json!({"error": {"message": message, "type": "invalid_request_error"}});
-        Self::new(status, reply, String::new()).await
+        Self::new(status, refusal(message), String::new()).await
     }
 
     fn body(&self) -> Value {
@@ -87,6 +101,10 @@ impl Upstream {
     fn raw(&self) -> String {
         self.raw.lock().last().cloned().unwrap()
     }
+}
+
+fn refusal(message: &str) -> Value {
+    json!({"error": {"message": message, "type": "invalid_request_error"}})
 }
 
 /// A route of [`MODEL`] on the providers `(id, dialect, upstream,
@@ -440,6 +458,40 @@ async fn a_responses_provider_gets_the_format_as_sent() {
     }
 }
 
+/// Anthropic and Gemini providers: a format, even half of one, changes
+/// nothing of what they are sent, whatever the setting says.
+#[tokio::test]
+async fn anthropic_and_gemini_providers_are_sent_no_format() {
+    let gemini = json!({"candidates": [{"index": 0, "finishReason": "STOP",
+            "content": {"role": "model", "parts": [{"text": "ok"}]}}],
+        "usageMetadata": {"promptTokenCount": 5, "candidatesTokenCount": 2}});
+    for (dialect, reply, events) in [
+        ("anthropic_messages", Value::Null, anthropic_text_sse("ok")),
+        ("gemini_native", gemini, String::new()),
+    ] {
+        for stream in [false, true] {
+            let mut sent = Vec::new();
+            for setting in ["", SCHEMA, OBJECT] {
+                let up = Upstream::new(200, reply.clone(), events.clone()).await;
+                let h = route(&[("other", dialect, &up, setting)]);
+                for format in [
+                    Value::Null,
+                    schema_format(),
+                    json!({"type": "json_object"}),
+                    json!({"type": "json_schema"}),
+                ] {
+                    ask(&h, RESPONSES, request(format, stream)).await;
+                    sent.push(up.raw());
+                }
+            }
+            assert!(sent[0].contains("Be brief."), "{}", sent[0]);
+            for body in &sent {
+                assert_eq!(*body, sent[0], "{dialect} {stream}");
+            }
+        }
+    }
+}
+
 /// Chat and Anthropic clients: the setting changes nothing, in a body sent on
 /// as it is or built anew. A Chat client's own `response_format` stays.
 #[tokio::test]
@@ -579,16 +631,80 @@ async fn a_refused_format_is_not_dropped_on_a_retry() {
     }
 }
 
-/// `drop_fields` runs last.
+/// A second try on the same key, at an effort the model takes, changes the
+/// effort alone.
+#[tokio::test]
+async fn an_effort_retry_keeps_the_format() {
+    const REFUSAL: &str =
+        "Unsupported reasoning_effort for this model. Supported values: low, high.";
+    for setting in [SCHEMA, OBJECT] {
+        for stream in [false, true] {
+            let up = Upstream::chat_after(Some((400, REFUSAL))).await;
+            let h = chat_route(&up, setting);
+            let mut body = request(schema_format(), stream);
+            body["reasoning"] = json!({"effort": "medium"});
+            ask(&h, RESPONSES, body).await;
+            let sent = up.raw.lock().clone();
+            let [first, second] = &sent[..] else {
+                panic!("{sent:?}");
+            };
+            assert!(first.contains("\"response_format\":{"), "{first}");
+            let (medium, high) = (
+                r#""reasoning_effort":"medium""#,
+                r#""reasoning_effort":"high""#,
+            );
+            assert!(first.contains(medium), "{first}");
+            assert_eq!(*second, first.replace(medium, high));
+        }
+    }
+}
+
+/// A key without the credit for a request passes it to the next key whole.
+/// The router picks no `max_tokens` for a Chat provider, so it has none to
+/// make smaller.
+#[tokio::test]
+async fn the_next_key_after_a_402_gets_the_format() {
+    const SHORT: &str = "Insufficient USDC credit for the request reservation: requires 1371669 micro-USDC, available 1151431 (input bound 1048576, output bound 65536 tokens)";
+    for setting in [SCHEMA, OBJECT] {
+        for stream in [false, true] {
+            let up = Upstream::chat_after(Some((402, SHORT))).await;
+            let h = chat_route(&up, setting);
+            h.add_key("chat", "chat-key-1");
+            h.add_key("chat", "chat-key-2");
+            let mut body = request(schema_format(), stream);
+            body.as_object_mut().unwrap().remove("max_output_tokens");
+            ask(&h, RESPONSES, body).await;
+            let sent = up.raw.lock().clone();
+            let [first, second] = &sent[..] else {
+                panic!("{sent:?}");
+            };
+            assert!(first.contains("\"response_format\":{"), "{first}");
+            assert!(!first.contains("max_tokens"), "{first}");
+            assert_eq!(first, second);
+            let headers = up.rec.headers.lock();
+            assert_ne!(headers[0]["authorization"], headers[1]["authorization"]);
+        }
+    }
+}
+
+/// `drop_fields` runs last. It drops the field alone: a schema that went in
+/// the system message stays there.
 #[tokio::test]
 async fn drop_fields_still_wins() {
-    let up = Upstream::chat().await;
-    let h = chat_route(
-        &up,
-        &format!("drop_fields = [\"response_format\"], {SCHEMA}"),
-    );
-    for stream in [false, true] {
-        ask(&h, RESPONSES, request(schema_format(), stream)).await;
-        assert_eq!(up.raw(), plain(stream));
+    for (setting, prompt) in [
+        (SCHEMA, "Be brief.".to_string()),
+        (OBJECT, format!("Be brief.\n\n{PROMPT}\n{COMPACT}")),
+    ] {
+        let up = Upstream::chat().await;
+        let h = chat_route(
+            &up,
+            &format!("drop_fields = [\"response_format\"], {setting}"),
+        );
+        for stream in [false, true] {
+            ask(&h, RESPONSES, request(schema_format(), stream)).await;
+            let mut want: Value = serde_json::from_str(&plain(stream)).unwrap();
+            want["messages"][0]["content"] = json!(prompt);
+            assert_eq!(up.raw(), want.to_string(), "{setting}");
+        }
     }
 }
