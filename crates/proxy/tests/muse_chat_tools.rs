@@ -479,26 +479,53 @@ async fn names_are_safe_distinct_and_reversible() {
     }
 }
 
-/// The history calls `old.tool` and `old__tool`, or `tool_choice` names the
-/// second, and neither is declared: each goes out under a name of its own, and
-/// a call of either comes back as what it is.
+/// `old.tool` and `old__tool` are both in the history, or one there and the
+/// other in `tool_choice`, and neither is declared: each goes out under a name
+/// of its own, and a call of either comes back as what it is. `old.tool` alone
+/// needs no hash.
 #[tokio::test]
 async fn undeclared_tools_never_share_a_name() {
     const HASHED: &str = "old__tool_92563f344437";
-    let chosen = json!({"type": "function", "name": "old__tool"});
-    for (calls, choice, sent) in [
+    let both = ["old__tool", "old.tool"];
+    for (calls, choice, sent, sent_choice, back) in [
         (
             vec!["old__tool", "old.tool"],
             None,
             vec!["old__tool", HASHED],
+            None,
+            both,
         ),
         (
             vec!["old.tool", "old__tool"],
             None,
             vec![HASHED, "old__tool"],
+            None,
+            both,
         ),
-        (vec!["old.tool"], Some(chosen), vec![HASHED]),
+        (
+            vec!["old.tool"],
+            Some("old__tool"),
+            vec![HASHED],
+            Some("old__tool"),
+            both,
+        ),
+        (
+            vec!["old__tool"],
+            Some("old.tool"),
+            vec!["old__tool"],
+            Some(HASHED),
+            both,
+        ),
+        // No tool was sent as `HASHED`: a call of it is left as it is.
+        (
+            vec![],
+            Some("old.tool"),
+            vec![],
+            Some("old__tool"),
+            ["old.tool", HASHED],
+        ),
     ] {
+        let case = format!("{calls:?}, {choice:?}");
         let mut input = vec![user("go")];
         for (i, name) in calls.iter().enumerate() {
             let id = format!("h{i}");
@@ -513,22 +540,21 @@ async fn undeclared_tools_never_share_a_name() {
         for stream in [false, true] {
             let tools = vec![namespace("muse", &["bash"])];
             let mut body = request(json!(input), tools, stream);
-            if let Some(choice) = &choice {
-                body["tool_choice"] = choice.clone();
+            if let Some(name) = choice {
+                body["tool_choice"] = json!({"type": "function", "name": name});
             }
             let items = ask(&h, body).await;
             let up = rec.last_body();
             assert_eq!(sent_tools(&up), ["muse__bash"]);
-            assert_eq!(sent_calls(&up), sent, "{calls:?}");
-            if choice.is_some() {
-                assert_eq!(up["tool_choice"]["function"]["name"], "old__tool");
-            }
-            assert_eq!(item_names(&items), ["old__tool", "old.tool"], "{calls:?}");
+            assert_eq!(sent_calls(&up), sent, "{case}");
+            let chosen = up["tool_choice"]["function"]["name"].as_str();
+            assert_eq!(chosen, sent_choice, "{case}");
+            assert_eq!(item_names(&items), back, "{case}");
         }
     }
 }
 
-/// Two renamed calls whose arguments come in turns: each comes back whole, in
+/// Three renamed calls whose arguments come in turns: each comes back whole, in
 /// order, under its tool's own name, also where that name was cut.
 #[tokio::test]
 async fn interleaved_calls_come_back_under_their_own_names() {

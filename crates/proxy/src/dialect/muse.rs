@@ -90,12 +90,17 @@ impl ToolNames {
     /// Give every tool of `req` a name Chat takes, in `tools`, in the calls of
     /// its history (also of tools no longer declared) and in `tool_choice`.
     ///
-    /// The name follows from the tool's own alone, so it is the same every
-    /// turn. Only where two would share one does the later get a hash: a
-    /// declared function whose name is safe always keeps it. So does a tool
-    /// that only the history or `tool_choice` names. No declared tool makes
-    /// way for it: the two may share a name, and a new call is then the
-    /// declared one's.
+    /// The name follows from the tool's own alone, unless two would share
+    /// one: a safe name is then kept, and an unsafe one gets a hash (of two
+    /// unsafe ones, the later). The history never changes a declared tool's
+    /// name, so with the same tools it is the same every turn. A tool that
+    /// only the history or `tool_choice` names, and whose name is unsafe, has
+    /// no such promise: it gets a hash from the turn on which a safe name it
+    /// would share appears there.
+    ///
+    /// A tool that only the history or `tool_choice` names, and whose name is
+    /// safe, keeps it. No declared tool makes way for it: the two may share a
+    /// name, and a new call is then the declared one's.
     pub(crate) fn rename(req: &mut CanonicalRequest) -> Self {
         let mut taken: HashSet<String> = req
             .tools
