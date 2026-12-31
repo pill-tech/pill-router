@@ -877,7 +877,7 @@ impl ControlPlane {
         for name in std::iter::once(&route.model).chain(&route.aliases) {
             catalog.evict_negative(name);
         }
-        self.db.save_model_route(&route)?;
+        self.sync_stored_route(&route.model);
         let mut v = serde_json::to_value(&route)?;
         if let Some(map) = upstream_given {
             // What each named provider now sends upstream for this name.
@@ -896,6 +896,27 @@ impl ControlPlane {
             v["provider_upstream_models"] = Value::Object(applied);
         }
         Ok(v)
+    }
+
+    /// Make the stored copy of the route named `model` match the live config,
+    /// after a write that set or deleted it. The config is what routes; the
+    /// copy only follows it. So it goes by the config as it is now, one
+    /// caller at a time: whichever of two racing writes gets here last still
+    /// stores what is live. A copy that cannot be written is logged and no
+    /// more, for the change itself is made.
+    pub fn sync_stored_route(&self, model: &str) {
+        let _serial = self
+            .stored_routes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let cfg = self.config.current();
+        let stored = match cfg.models.iter().find(|m| m.model == model) {
+            Some(r) => self.db.save_model_route(r),
+            None => self.db.delete_model_route(model).map(|_| ()),
+        };
+        if let Err(e) = stored {
+            tracing::warn!(model = ?model, error = %e, "could not update the stored copy of a model route");
+        }
     }
 
     pub async fn model_route_delete(&self, args: Value) -> Result<Value, ControlError> {
@@ -920,7 +941,7 @@ impl ControlPlane {
         if !existed {
             return Err(ControlError::NotFound(format!("model `{model}`")));
         }
-        self.db.delete_model_route(&model)?;
+        self.sync_stored_route(&model);
         Ok(json!({"deleted": true, "model": model}))
     }
 

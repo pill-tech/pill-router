@@ -333,7 +333,8 @@ impl ControlPlane {
             ModelSource::ApiProvider(id) => self.catalog_sync.held_api_model(id, model),
             ModelSource::Subscription(_) => None,
         };
-        // With no list held, discovery's own look at it says what is listed.
+        // Nothing known of the list: discovery's own look at it says what is
+        // on it. A list that failed has nothing, as the list endpoint says.
         let listed = held.is_none();
         if let Some(m) = held.flatten() {
             return SourceModel::listed(m);
@@ -357,16 +358,18 @@ impl ControlPlane {
         let cfg = self.config.current();
         let source = source_of(&cfg, kind, id)?;
         let model = model_arg(&args)?;
+        if matches!(source, ModelSource::Subscription(_))
+            && args.get("details").is_some_and(|d| !d.is_null())
+        {
+            return Err(ControlError::Invalid(
+                "`details` can only be set on a custom API's model".into(),
+            ));
+        }
         let details: Option<ModelDetails> =
             opt_arg(&args, "details")?.filter(|d| *d != ModelDetails::default());
         let mut extras = ModelDetails::default();
         match &source {
             ModelSource::Subscription(p) => {
-                if details.is_some() {
-                    return Err(ControlError::Invalid(
-                        "`details` can only be set on a custom API's model".into(),
-                    ));
-                }
                 if !cfg.catalog.enabled {
                     return Err(ControlError::Invalid(DISCOVERY_OFF.into()));
                 }
@@ -398,7 +401,7 @@ impl ControlPlane {
             }
         }
         let mut refused = None;
-        let mut created = None;
+        let mut created = false;
         let res = self.config.update(|c| {
             let mut add = || -> Result<(), ControlError> {
                 let source = source_of(c, kind, id)?;
@@ -408,6 +411,13 @@ impl ControlPlane {
                     SourceState::Available,
                 )?;
                 c.catalog.removed_models.remove(&model);
+                // Asked for by its own name, by discovery's route or its own,
+                // whatever an earlier route of this name was mapped to.
+                if let ModelSource::ApiProvider(id) = &source
+                    && let Some(p) = c.api_providers.iter_mut().find(|p| p.id == *id)
+                {
+                    p.model_aliases.remove(&model);
+                }
                 // What discovery routes from here again needs no route of
                 // its own, unless there is more to say about it.
                 if details.is_none()
@@ -423,13 +433,8 @@ impl ControlPlane {
                 };
                 let mut route = plain_api_route(id, &model);
                 extras.clone().apply(&mut route);
-                // Asked for by its own name, whatever an earlier route of
-                // this name was mapped to.
-                if let Some(p) = c.api_providers.iter_mut().find(|p| p.id == *id) {
-                    p.model_aliases.remove(&model);
-                }
-                c.models.push(route.clone());
-                created = Some(route);
+                c.models.push(route);
+                created = true;
                 Ok(())
             };
             add().map_err(|e| {
@@ -443,8 +448,8 @@ impl ControlPlane {
         let cfg = res?;
         // The name routes now: forget any earlier "no such model".
         self.router.catalog().evict_negative(&model);
-        if let Some(r) = &created {
-            self.db.save_model_route(r)?;
+        if created {
+            self.sync_stored_route(&model);
         }
         let m = self.held_source_model(&cfg, &source, &model);
         Ok(json!({"model": m.view(&self.source_states(&cfg, &source))}))
@@ -452,8 +457,9 @@ impl ControlPlane {
 
     /// `POST /api/model-sources/{kind}/{id}/remove` `{model}`: only a model
     /// routed plainly from the source ([`SourceState::Added`]). Its own
-    /// route goes, and a name discovery would still list is remembered as
-    /// removed. Answers with the `details` that went with the route.
+    /// route goes, and the name is remembered as removed whether or not
+    /// anything lists it now, so that no later discovery pass and no wildcard
+    /// brings it back. Answers with the `details` that went with the route.
     pub async fn model_source_remove(
         &self,
         kind: &str,
@@ -476,16 +482,13 @@ impl ControlPlane {
                         p.model_aliases.remove(&model);
                     }
                 }
-                let now = self.router.now();
-                let left = self.router.catalog().resolve_listed(c, &model, now);
-                if left.is_some_and(|r| matches!(r.source, RouteSource::Discovered { .. })) {
-                    if c.catalog.removed_models.len() >= MAX_REMOVED_MODELS {
-                        return Err(ControlError::Conflict(format!(
-                            "{MAX_REMOVED_MODELS} models are removed already, the most there can be"
-                        )));
-                    }
-                    c.catalog.removed_models.insert(model.clone());
+                let names = &mut c.catalog.removed_models;
+                if names.len() >= MAX_REMOVED_MODELS && !names.contains(&model) {
+                    return Err(ControlError::Conflict(format!(
+                        "{MAX_REMOVED_MODELS} models are removed already, the most there can be"
+                    )));
                 }
+                names.insert(model.clone());
                 Ok(())
             };
             remove().map_err(|e| {
@@ -498,7 +501,7 @@ impl ControlPlane {
         }
         let cfg = res?;
         if dropped.is_some() {
-            self.db.delete_model_route(&model)?;
+            self.sync_stored_route(&model);
         }
         let m = self.held_source_model(&cfg, &source, &model);
         let mut v = json!({"model": m.view(&self.source_states(&cfg, &source))});

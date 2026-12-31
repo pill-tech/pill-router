@@ -1767,7 +1767,8 @@ fn validate_modality_globs(what: &str, map: &crate::modality::ModalityOverrides)
     Ok(())
 }
 
-/// A route's `display_name` and `context_window`.
+/// A route's `display_name`, `context_window` and `input_modalities` (no
+/// duplicates).
 fn validate_route_details(m: &ModelRoute) -> CoreResult<()> {
     if let Some(n) = &m.display_name
         && (n.is_empty()
@@ -1787,6 +1788,16 @@ fn validate_route_details(m: &ModelRoute) -> CoreResult<()> {
             "model `{}` context_window must be 1..={MAX_CONTEXT_WINDOW} tokens, got {w}",
             m.model
         )));
+    }
+    let inputs = m.input_modalities.as_deref().unwrap_or_default();
+    for (i, t) in inputs.iter().enumerate() {
+        if inputs[..i].contains(t) {
+            return Err(CoreError::Config(format!(
+                "model `{}` lists input type `{}` twice",
+                m.model,
+                t.as_str()
+            )));
+        }
     }
     Ok(())
 }
@@ -3492,6 +3503,16 @@ mod tests {
             let mut c = cfg.clone();
             c.models[0].context_window = Some(bad);
             assert!(c.validate().is_err(), "{bad}");
+        }
+        use crate::Modality::{Image, Pdf, Text};
+        for (inputs, ok) in [
+            (vec![], true),
+            (vec![Text, Image, Pdf], true),
+            (vec![Text, Pdf, Text], false),
+        ] {
+            let mut c = cfg.clone();
+            c.models[0].input_modalities = Some(inputs.clone());
+            assert_eq!(c.validate().is_ok(), ok, "{inputs:?}");
         }
     }
 

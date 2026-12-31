@@ -23,8 +23,9 @@ async fn serve(app: axum::Router) -> String {
     format!("http://{addr}")
 }
 
-/// The harness with an API `or` listing `org/a` (with efforts) and
-/// `org/paint-image`.
+/// The harness with an API `or` listing `org/a` (with efforts),
+/// `org/paint-image` and `gpt-shared`. Its chat answers with the model id it
+/// was asked for.
 async fn with_api() -> (Harness, Listing) {
     let listing: Listing = Arc::new(Mutex::new((
         StatusCode::OK,
@@ -35,20 +36,30 @@ async fn with_api() -> (Harness, Listing) {
         ]}),
     )));
     let l = listing.clone();
-    let base = serve(axum::Router::new().route(
-        "/v1/models",
-        axum::routing::get(move |hm: HeaderMap| {
-            let l = l.clone();
-            async move {
-                assert_eq!(
-                    hm["authorization"],
-                    format!("Bearer {PROVIDER_SECRET}").as_str()
-                );
-                let (status, body) = l.lock().clone();
-                (status, axum::Json(body))
-            }
-        }),
-    ))
+    let list = move |hm: HeaderMap| {
+        let l = l.clone();
+        async move {
+            assert_eq!(
+                hm["authorization"],
+                format!("Bearer {PROVIDER_SECRET}").as_str()
+            );
+            let (status, body) = l.lock().clone();
+            (status, axum::Json(body))
+        }
+    };
+    let chat = |axum::Json(body): axum::Json<Value>| async move {
+        let message = json!({"role": "assistant", "content": body["model"]});
+        axum::Json(json!({
+            "id": "c-1", "object": "chat.completion", "model": body["model"],
+            "choices": [{"index": 0, "message": message, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+        }))
+    };
+    let base = serve(
+        axum::Router::new()
+            .route("/v1/models", axum::routing::get(list))
+            .route("/v1/chat/completions", axum::routing::post(chat)),
+    )
     .await;
     let h = harness().await;
     let r = post(
@@ -117,6 +128,19 @@ async fn chat(h: &Harness, model: &str) -> Resp {
         json!({"model": model, "messages": [{"role": "user", "content": "hi"}]}),
     )
     .await
+}
+
+/// The model id `or` was asked for when a client asked for `model`.
+async fn asked_upstream(h: &Harness, model: &str) -> Value {
+    let r = chat(h, model).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    r.body["choices"][0]["message"]["content"].clone()
+}
+
+/// Switch discovery of `or` on.
+async fn discovery_on(h: &Harness) {
+    let r = post(h, "/api/providers/or/discovery", json!({"enabled": true})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
 }
 
 /// Whether `model` shows on `/v1/models`, `/v1/capabilities`, `/api/models`.
@@ -291,7 +315,7 @@ async fn an_api_model_round_trips_with_its_details() {
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
     assert_eq!(r.body["details"], details);
     assert_eq!(r.body["model"]["state"], "available");
-    assert!(removed(&h).is_empty(), "nothing lists it");
+    assert_eq!(removed(&h), ["org/custom"], "listed or not");
     assert_eq!(shown(&h, "org/custom").await, [false; 3]);
     let stored = h.services.db.list_model_routes().unwrap();
     assert!(stored.iter().all(|r| r.model != "org/custom"));
@@ -302,6 +326,7 @@ async fn an_api_model_round_trips_with_its_details() {
         h.services.config.current().route("org/custom").cloned(),
         before
     );
+    assert!(removed(&h).is_empty());
 
     // Bad details change nothing.
     for bad in [
@@ -312,6 +337,7 @@ async fn an_api_model_round_trips_with_its_details() {
         json!({"context_window": 100_000_001}),
         json!({"efforts": ["Not OK"]}),
         json!({"input_modalities": ["smell"]}),
+        json!({"input_modalities": ["text", "pdf", "text"]}),
         json!({"tiers": []}),
         json!("x"),
     ] {
@@ -374,8 +400,7 @@ async fn removing_a_paid_route_never_hands_the_name_to_a_subscription() {
 #[tokio::test]
 async fn an_api_with_discovery_on_needs_no_route_of_its_own() {
     let (h, _) = with_api().await;
-    let r = post(&h, "/api/providers/or/discovery", json!({"enabled": true})).await;
-    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    discovery_on(&h).await;
     discover(&h, API, "or", &["org/a"]);
     let body = json!({"model": "org/a"});
     let r = act(&h, "api_provider/or", "remove", body.clone()).await;
@@ -398,6 +423,228 @@ async fn an_api_with_discovery_on_needs_no_route_of_its_own() {
         json!({"context_window": 9, "image_generation": false})
     );
     assert_eq!(removed(&h), ["org/a"], "discovery would list it again");
+}
+
+#[tokio::test]
+async fn a_removed_model_stays_gone_when_a_later_pass_lists_it() {
+    let (h, _) = with_api().await;
+    discovery_on(&h).await;
+    // No pass has run: the model gets a route of its own.
+    let body = json!({"model": "org/a"});
+    let r = act(&h, "api_provider/or", "add", body.clone()).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert!(h.services.config.current().route("org/a").is_some());
+    let r = act(&h, "api_provider/or", "remove", body.clone()).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(removed(&h), ["org/a"]);
+
+    let pass = json!({"source_kind": "api_provider", "source_id": "or"});
+    let r = post(&h, "/api/models/refresh", pass).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(shown(&h, "org/paint-image").await, [true; 3], "it did list");
+    assert_eq!(shown(&h, "org/a").await, [false; 3]);
+    let r = chat(&h, "org/a").await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.text);
+
+    // Added again, discovery routes it.
+    let r = act(&h, "api_provider/or", "add", body).await;
+    assert_eq!(r.body["model"]["state"], "added", "{}", r.text);
+    assert!(removed(&h).is_empty());
+    assert_eq!(shown(&h, "org/a").await, [true; 3]);
+    assert_eq!(asked_upstream(&h, "org/a").await, "org/a");
+    assert!(h.services.config.current().route("org/a").is_none());
+}
+
+#[tokio::test]
+async fn a_wildcard_never_takes_over_a_removed_api_model() {
+    let (h, _) = with_api().await;
+    h.services
+        .config
+        .update(|c| {
+            let mut codex = c.accounts[0].clone();
+            codex.id = "cx-1".into();
+            codex.provider = pill_router_core::SubscriptionProvider::Codex;
+            c.accounts.push(codex);
+            Ok(())
+        })
+        .unwrap();
+    let resolves = |model: &str| {
+        let cfg = h.services.config.current();
+        h.services.pool.resolve_route(&cfg, model).is_some()
+    };
+    let body = json!({"model": "gpt-house-1"});
+    assert!(resolves("gpt-house-1"), "by `gpt-*`");
+    for _ in 0..2 {
+        let r = act(&h, "api_provider/or", "add", body.clone()).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+        assert!(removed(&h).is_empty());
+        assert_eq!(asked_upstream(&h, "gpt-house-1").await, "gpt-house-1");
+        let r = act(&h, "api_provider/or", "remove", body.clone()).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+        assert_eq!(removed(&h), ["gpt-house-1"]);
+        assert!(!resolves("gpt-house-1") && resolves("gpt-house-2"));
+        let r = chat(&h, "gpt-house-1").await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.text);
+    }
+}
+
+#[tokio::test]
+async fn a_full_list_of_removed_models_refuses_one_more() {
+    use pill_router_core::config::MAX_REMOVED_MODELS;
+    let (h, _) = with_api().await;
+    let body = json!({"model": "org/a"});
+    act(&h, "api_provider/or", "add", body.clone()).await;
+    h.services
+        .config
+        .update(|c| {
+            c.catalog.removed_models = (0..MAX_REMOVED_MODELS).map(|i| format!("m-{i}")).collect();
+            Ok(())
+        })
+        .unwrap();
+    let r = act(&h, "api_provider/or", "remove", body).await;
+    assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.text);
+    assert!(h.services.config.current().route("org/a").is_some());
+    assert_eq!(removed(&h).len(), MAX_REMOVED_MODELS);
+}
+
+#[tokio::test]
+async fn a_mapping_on_a_discovered_route_is_kept_until_the_model_is_added() {
+    let (h, _) = with_api().await;
+    discovery_on(&h).await;
+    discover(&h, API, "or", &["org/a"]);
+    let edit = |f: fn(&mut pill_router_core::RouterConfig)| {
+        let f = move |c: &mut pill_router_core::RouterConfig| {
+            f(c);
+            Ok(())
+        };
+        h.services.config.update(f).unwrap();
+    };
+    edit(|c| {
+        let p = c.api_providers.iter_mut().find(|p| p.id == "or").unwrap();
+        p.model_aliases.insert("org/a".into(), "org/b".into());
+    });
+    assert_eq!(asked_upstream(&h, "org/a").await, "org/b");
+    // Edited by hand, as an explicit route with a mapping is.
+    let (body, _) = list(&h, "api_provider/or").await;
+    let m = entry(&body, "org/a");
+    assert_eq!(
+        (&m["state"], &m["route"]),
+        (&json!("elsewhere"), &json!("org/a"))
+    );
+    let body = json!({"model": "org/a"});
+    let before = h.services.config.current();
+    for verb in ["add", "remove"] {
+        let r = act(&h, "api_provider/or", verb, body.clone()).await;
+        assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.text);
+        assert_eq!(r.body["error"]["state"], "elsewhere");
+        assert_eq!(r.body["error"]["route"], "org/a");
+    }
+    assert_eq!(*h.services.config.current(), *before);
+
+    // Removed with the mapping left behind, then added: its own name again,
+    // still with no route of its own.
+    edit(|c| {
+        c.catalog.removed_models.insert("org/a".into());
+    });
+    let r = act(&h, "api_provider/or", "add", body).await;
+    assert_eq!(r.body["model"]["state"], "added", "{}", r.text);
+    let cfg = h.services.config.current();
+    assert!(cfg.api_provider("or").unwrap().model_aliases.is_empty());
+    assert!(cfg.route("org/a").is_none());
+    assert_eq!(asked_upstream(&h, "org/a").await, "org/a");
+}
+
+#[tokio::test]
+async fn the_stored_copy_of_a_route_follows_the_config() {
+    let (h, _) = with_api().await;
+    let control = &h.services.control;
+    let stored = || {
+        let all = h.services.db.list_model_routes().unwrap();
+        all.into_iter().find(|r| r.model == "org/a")
+    };
+    let body = json!({"model": "org/a"});
+    act(&h, "api_provider/or", "add", body.clone()).await;
+    let route = h.services.config.current().route("org/a").cloned();
+    assert!(route.is_some());
+    assert_eq!(stored(), route);
+
+    // An add's copy that comes after a remove was made, and the reverse.
+    let set = |r: Option<pill_router_core::routing::ModelRoute>| {
+        let edit = |c: &mut pill_router_core::RouterConfig| {
+            c.models.retain(|m| m.model != "org/a");
+            c.models.extend(r);
+            Ok(())
+        };
+        h.services.config.update(edit).unwrap();
+    };
+    set(None);
+    control.sync_stored_route("org/a");
+    assert_eq!(stored(), None);
+    set(route.clone());
+    control.sync_stored_route("org/a");
+    assert_eq!(stored(), route);
+    control.sync_stored_route("org/a");
+    assert_eq!(stored(), route);
+}
+
+#[tokio::test]
+async fn a_change_that_is_live_succeeds_when_its_stored_copy_fails() {
+    let (h, _) = with_api().await;
+    h.services
+        .db
+        .with(|c| c.execute_batch("DROP TABLE model_routes"))
+        .unwrap();
+    let has = |model: &str| h.services.config.current().route(model).is_some();
+    let details = json!({"context_window": 7, "image_generation": false});
+    let add = json!({"model": "org/z", "details": details});
+    let r = act(&h, "api_provider/or", "add", add).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["model"]["state"], "added");
+    assert!(has("org/z"));
+    let r = act(&h, "api_provider/or", "remove", json!({"model": "org/z"})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(r.body["details"], details);
+    assert!(!has("org/z"));
+
+    let tiers = json!([{"target": {"kind": "api_provider_pool", "providers": ["or"]}}]);
+    let r = json_req("PUT", "/api/models/by-hand", json!({"tiers": tiers}), &[]);
+    let r = send(&h.app, r).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert!(has("by-hand"));
+    let r = json_req("DELETE", "/api/models/by-hand", json!({}), &[]);
+    let r = send(&h.app, r).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert!(!has("by-hand"));
+}
+
+#[tokio::test]
+async fn listed_says_the_same_after_a_write_as_on_the_list() {
+    let (h, listing) = with_api().await;
+    discovery_on(&h).await;
+    discover(&h, API, "or", &["org/a"]);
+    let good = listing.lock().clone();
+    let body = json!({"model": "org/a"});
+    for (answer, listed) in [
+        (good.clone(), true),
+        ((StatusCode::INTERNAL_SERVER_ERROR, json!({})), false),
+        ((StatusCode::NOT_FOUND, json!({})), false),
+        (good, true),
+    ] {
+        let status = answer.0;
+        *listing.lock() = answer;
+        let uri = "/api/model-sources/api_provider/or/models?refresh=1";
+        let r = send(&h.app, get(uri, &[])).await;
+        let m = entry(&r.body, "org/a");
+        assert_eq!(
+            (&m["state"], &m["listed"]),
+            (&json!("added"), &json!(listed))
+        );
+        for verb in ["remove", "add"] {
+            let r = act(&h, "api_provider/or", verb, body.clone()).await;
+            assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+            assert_eq!(r.body["model"]["listed"], listed, "{status} {verb}");
+        }
+    }
 }
 
 #[tokio::test]
@@ -516,10 +763,19 @@ async fn unknown_sources_and_what_a_subscription_refuses() {
     for body in [
         json!({"model": "claude-unlisted"}),
         json!({"model": "claude-new-9", "details": {"context_window": 1}}),
+        json!({"model": "claude-new-9", "details": {"display_name": null}}),
+        json!({"model": "claude-new-9", "details": {}}),
+        json!({"model": "claude-new-9", "details": "x"}),
     ] {
         let r = act(&h, sub, "add", body.clone()).await;
         assert_eq!(r.status, StatusCode::BAD_REQUEST, "{body}: {}", r.text);
     }
+    // `null` is none at all.
+    let r = act(&h, sub, "remove", json!({"model": "claude-new-9"})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let add = json!({"model": "claude-new-9", "details": null});
+    let r = act(&h, sub, "add", add).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
     // An explicit route is edited, not removed.
     let r = act(&h, sub, "remove", json!({"model": "claude-opus-5-5"})).await;
     assert_eq!(r.body["error"]["state"], "elsewhere", "{}", r.text);
@@ -567,6 +823,7 @@ async fn a_routes_name_context_and_inputs_keep_clear_and_are_checked() {
         json!({"context_window": 0}),
         json!({"context_window": -1}),
         json!({"input_modalities": ["smell"]}),
+        json!({"input_modalities": ["pdf", "pdf"]}),
     ] {
         let r = put(bad.clone()).await;
         assert_eq!(r.status, StatusCode::BAD_REQUEST, "{bad}: {}", r.text);
@@ -728,6 +985,23 @@ async fn every_new_endpoint_needs_the_admin_sign_in_and_the_csrf_check() {
         "/api/model-sources/api_provider/mock/remove",
         "/api/providers/mock/discovery",
     ];
+    let gets = [
+        "/api/model-sources/api_provider/mock/models",
+        "/api/model-directory?provider=mock&q=org",
+    ];
+    // A page of another site, whatever it sends.
+    let evil = [("origin", "https://evil.example")];
+    let body = json!({"model": "m", "enabled": true});
+    let foreign = posts
+        .map(|uri| json_req("POST", uri, body.clone(), &evil))
+        .into_iter()
+        .chain(gets.map(|uri| get(uri, &evil)));
+    for req in foreign {
+        let uri = req.uri().clone();
+        let r = send(&h.app, req).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{uri}: {}", r.text);
+        assert_eq!(r.body["error"]["type"], "cross_origin_forbidden", "{uri}");
+    }
     // A form post from another page.
     for uri in posts {
         let req = axum::http::Request::post(uri)
@@ -735,9 +1009,9 @@ async fn every_new_endpoint_needs_the_admin_sign_in_and_the_csrf_check() {
             .body(axum::body::Body::from(r#"{"model":"m","enabled":true}"#))
             .unwrap();
         let r = send(&h.app, req).await;
-        assert!(r.status.is_client_error(), "{uri}: {}", r.status);
-        let own = json_req("POST", "/api/route/test", json!({"model": "gpt-test"}), &[]);
-        assert_eq!(send(&h.app, own).await.status, StatusCode::OK);
+        assert_eq!(r.status, StatusCode::UNSUPPORTED_MEDIA_TYPE, "{uri}");
+        // The guard's own words: a handler's refusal has no such error.
+        assert_eq!(r.body["error"]["type"], "unsupported_media_type", "{uri}");
     }
     assert!(h.services.config.current().route("m").is_none());
 
@@ -754,10 +1028,7 @@ async fn every_new_endpoint_needs_the_admin_sign_in_and_the_csrf_check() {
         let r = post(&h, uri, json!({"model": "m", "enabled": true})).await;
         assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{uri}: {}", r.text);
     }
-    for uri in [
-        "/api/model-sources/api_provider/mock/models",
-        "/api/model-directory?provider=mock&q=org",
-    ] {
+    for uri in gets {
         let r = send(&h.app, get(uri, &[])).await;
         assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{uri}: {}", r.text);
     }

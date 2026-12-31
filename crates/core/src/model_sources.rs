@@ -151,16 +151,18 @@ impl SourceStates {
         let mut mapped = HashMap::new();
         for (i, r) in routes.iter().enumerate() {
             let here = r.route.tiers.iter().any(|t| source.in_tier(t));
+            let upstream = api
+                .filter(|_| here)
+                .map(|p| p.upstream_model(&r.route.model))
+                .filter(|u| *u != r.route.model);
             plain.push(match &r.source {
                 RouteSource::Explicit => api.is_some_and(|p| is_plain(&r.route, p)),
-                RouteSource::Discovered { .. } => here,
+                // A mapping is an edit by hand, to be kept.
+                RouteSource::Discovered { .. } => here && upstream.is_none(),
                 RouteSource::Wildcard { .. } => false,
             });
-            if let Some(p) = api.filter(|_| here) {
-                let upstream = p.upstream_model(&r.route.model);
-                if upstream != r.route.model {
-                    mapped.entry(upstream.to_string()).or_insert(i);
-                }
+            if let Some(u) = upstream {
+                mapped.entry(u.to_string()).or_insert(i);
             }
         }
         Self {
@@ -228,7 +230,7 @@ mod tests {
             id = "or"
             dialect = "openai_chat"
             base_url = "https://or.example.invalid/v1"
-            model_aliases = { "nick" = "org/real", "gone" = "org/stale", "self" = "self", "renamed" = "org/other" }
+            model_aliases = { "nick" = "org/real", "gone" = "org/stale", "self" = "self", "renamed" = "org/other", "found" = "org/found-up", "gpt-9" = "org/unused" }
             [api_providers.discovery]
             enabled = true
             [[api_providers]]
@@ -314,6 +316,7 @@ mod tests {
             (Subscription, "cx-1", "plain"),
             (Subscription, "cc-1", "claude-9"),
             (ApiProvider, "or", "llama-9"),
+            (ApiProvider, "or", "found"),
         ]);
         let check = |source: ModelSource, want: &[(&str, SourceState, Option<&str>)]| {
             let s = SourceStates::new(&cat, &c, source, t0());
@@ -334,6 +337,11 @@ mod tests {
                 // Its route maps the name to another id, and has that id.
                 ("renamed", Elsewhere, Some("renamed")),
                 ("org/other", Elsewhere, Some("renamed")),
+                // So does a discovered one.
+                ("found", Elsewhere, Some("found")),
+                ("org/found-up", Elsewhere, Some("found")),
+                // A mapping here says nothing about a subscription's route.
+                ("org/unused", Available, None),
                 ("nick", Elsewhere, Some("nick")),
                 ("org/real", Elsewhere, Some("nick")),
                 // The mapping's route is gone.

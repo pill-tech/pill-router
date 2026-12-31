@@ -11,7 +11,8 @@
 //! [`DIRECTORY_RETRY`].
 //!
 //! The file is not trusted: every entry is read on its own with its strings,
-//! lists and depth bounded, and one that makes no sense is skipped.
+//! lists and depth bounded, and one that makes no sense is skipped. Only what
+//! the JSON parser itself refuses fails the whole file, as any failed fetch.
 
 use chrono::{DateTime, Utc};
 use parking_lot::Mutex;
@@ -104,6 +105,11 @@ fn api_address(raw: &str) -> Option<String> {
     Some(format!("{}{port}{path}", url.host_str()?).to_ascii_lowercase())
 }
 
+/// An [`api_address`] without the `/v1` some write at its end.
+fn without_v1(address: &str) -> &str {
+    address.strip_suffix("/v1").unwrap_or(address)
+}
+
 /// The section of an official API whose address the file leaves out.
 fn official_section(base_url: &str) -> Option<&'static str> {
     let url = Url::parse(base_url.trim()).ok()?;
@@ -122,15 +128,22 @@ impl Directory {
     /// API spells them is not known).
     pub fn find(&self, base_url: &str, lookup: Lookup<'_>) -> (bool, Vec<&DirectoryModel>) {
         let official = official_section(base_url);
-        let address = api_address(base_url);
-        let own: Vec<&Section> = self
-            .sections
-            .iter()
-            .filter(|s| match official {
-                Some(id) => s.id == id,
-                None => address.is_some() && s.api == address,
-            })
-            .collect();
+        let sections = |own: &dyn Fn(&Section) -> bool| -> Vec<&Section> {
+            self.sections.iter().filter(|s| own(s)).collect()
+        };
+        let own = match (official, api_address(base_url)) {
+            (Some(id), _) => sections(&|s| s.id == id),
+            (None, None) => Vec::new(),
+            (None, Some(at)) => {
+                let same = sections(&|s| s.api.as_ref() == Some(&at));
+                if same.is_empty() {
+                    let at = Some(without_v1(&at));
+                    sections(&|s| s.api.as_deref().map(without_v1) == at)
+                } else {
+                    same
+                }
+            }
+        };
         let exact = !own.is_empty();
         let mut seen: HashSet<&str> = HashSet::new();
         let mut found: Vec<(u8, &DirectoryModel)> = Vec::new();
@@ -269,7 +282,10 @@ impl<'de> Deserialize<'de> for RawFile {
 }
 
 /// Visitor methods that accept every scalar as `$none`, and read a list to
-/// its end for the same: whatever an entry holds, the file goes on.
+/// its end for the same, so a value of the wrong type never stops the file.
+/// A value the parser itself refuses does, wherever it is read: a number out
+/// of range (`1e999`), or a string with half a surrogate pair (`"\ud800"`).
+/// The fetch then failed, and the old copy stays.
 macro_rules! anything_else {
     ($none:expr) => {
         fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
@@ -684,6 +700,30 @@ mod tests {
             assert!(found.0, "{base}");
             assert_eq!(ids(&found), ["acme/big-1", "acme/small-1:free"], "{base}");
         }
+        // A `/v1` at the end counts only between two that differ in it.
+        let mut v = file();
+        v["bare"] = json!({"api": "https://bare.example", "models": {"b-1": {}}});
+        v["both"] = json!({"api": "https://both.example/v1", "models": {"with": {}}});
+        v["both-bare"] = json!({"api": "https://both.example", "models": {"without": {}}});
+        let twin = directory(&v);
+        for (base, want) in [
+            ("https://bare.example/v1", Some("b-1")),
+            ("https://bare.example/v1/", Some("b-1")),
+            ("https://bare.example", Some("b-1")),
+            ("https://api.acme.example", Some("big-1")),
+            ("https://both.example/v1", Some("with")),
+            ("https://both.example/", Some("without")),
+            ("https://bare.example/v2", None),
+            ("https://bare.example/v1/v1", None),
+            ("https://bare.example/api/v1", None),
+        ] {
+            let (exact, found) = twin.find(base, Lookup::Search(want.unwrap_or("b-1")));
+            assert_eq!(exact, want.is_some(), "{base}");
+            if let Some(id) = want {
+                assert_eq!(found.len(), 1, "{base}");
+                assert_eq!(found[0].id, id, "{base}");
+            }
+        }
         // The file has no address for these.
         let found = d.find("https://api.openai.com/v1", Lookup::Search("gpt"));
         assert_eq!((found.0, ids(&found)), (true, vec!["gpt-9".to_string()]));
@@ -799,7 +839,17 @@ mod tests {
         let m = d.find("", Lookup::Id("m")).1[0];
         assert_eq!(m.display_name.as_deref(), Some("B"));
 
-        for bad in ["", "[]", "{}", "null", "{\"p\":", "<html>"] {
+        for bad in [
+            "",
+            "[]",
+            "{}",
+            "null",
+            "{\"p\":",
+            "<html>",
+            // Refused by the parser itself, not read as a bad entry.
+            r#"{"p":{"models":{"ok":{},"m":{"x":1e999}}}}"#,
+            r#"{"p":{"models":{"ok":{},"m":{"x":"\ud800"}}}}"#,
+        ] {
             assert_eq!(Directory::parse(bad.as_bytes(), now()), None, "{bad}");
         }
     }
@@ -808,29 +858,42 @@ mod tests {
     #[derive(Clone)]
     struct Site {
         hits: Arc<AtomicUsize>,
+        /// How often the address every answer's `Location` names was asked.
+        moved: Arc<AtomicUsize>,
         answer: Arc<Mutex<(StatusCode, Vec<u8>)>>,
     }
 
     async fn site() -> (Site, ModelDirectory, ManualClock) {
         let site = Site {
             hits: Arc::default(),
+            moved: Arc::default(),
             answer: Arc::new(Mutex::new((
                 StatusCode::OK,
                 file().to_string().into_bytes(),
             ))),
         };
         let s = site.clone();
-        let app = axum::Router::new().route(
-            "/api.json",
-            axum::routing::get(move || {
-                let s = s.clone();
-                async move {
-                    s.hits.fetch_add(1, Ordering::SeqCst);
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                    s.answer.lock().clone()
-                }
-            }),
-        );
+        let moved = site.moved.clone();
+        let app = axum::Router::new()
+            .route(
+                "/api.json",
+                axum::routing::get(move || {
+                    let s = s.clone();
+                    async move {
+                        s.hits.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        let (status, body) = s.answer.lock().clone();
+                        (status, [("location", "/moved.json")], body)
+                    }
+                }),
+            )
+            .route(
+                "/moved.json",
+                axum::routing::get(move || {
+                    moved.fetch_add(1, Ordering::SeqCst);
+                    std::future::ready(file().to_string())
+                }),
+            );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -874,11 +937,17 @@ mod tests {
         let (site, d, clock) = site().await;
         let first = d.get().await.unwrap();
         clock.advance(chrono::Duration::hours(25));
+        // A good file but for its length, padded to `len` bytes.
+        let padded = |len: usize| {
+            let mut body = file().to_string().into_bytes();
+            body.resize(len, b' ');
+            body
+        };
         for (status, body) in [
             (StatusCode::INTERNAL_SERVER_ERROR, b"{}".to_vec()),
             (StatusCode::FOUND, b"{}".to_vec()),
             (StatusCode::OK, b"<html>".to_vec()),
-            (StatusCode::OK, vec![b' '; DIRECTORY_MAX_BYTES + 1]),
+            (StatusCode::OK, padded(DIRECTORY_MAX_BYTES + 1)),
         ] {
             *site.answer.lock() = (status, body);
             let before = site.hits.load(Ordering::SeqCst);
@@ -887,7 +956,9 @@ mod tests {
             assert_eq!(site.hits.load(Ordering::SeqCst), before + 1, "{status}");
             clock.advance(chrono::Duration::seconds(61));
         }
-        *site.answer.lock() = (StatusCode::OK, file().to_string().into_bytes());
+        assert_eq!(site.moved.load(Ordering::SeqCst), 0, "a redirect followed");
+        // One byte less is read.
+        *site.answer.lock() = (StatusCode::OK, padded(DIRECTORY_MAX_BYTES));
         assert_eq!(d.get().await.unwrap().fetched_at, clock.now());
     }
 

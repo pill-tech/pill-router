@@ -532,6 +532,7 @@ pub fn bootstrap_with(
         calibration: calibration.clone(),
         scheduler: std::sync::OnceLock::new(),
         priority_writes: std::sync::Mutex::new(()),
+        stored_routes: std::sync::Mutex::new(()),
         health: health.clone(),
         estimates_cache: Default::default(),
         plan_cache: Default::default(),

@@ -245,6 +245,9 @@ struct PreviewEntry {
 #[derive(Default)]
 struct PreviewCache {
     entries: HashMap<String, PreviewEntry>,
+    /// Providers whose list could not be read when last asked for, by
+    /// fingerprint.
+    failed: HashMap<String, String>,
     /// Bumped by every invalidation, so a list asked before a provider
     /// changed is never stored after the change.
     generation: u64,
@@ -984,6 +987,10 @@ impl CatalogSync {
             let no_list = matches!(e, FetchError::NoList(_));
             let message = e.into_message();
             tracing::info!(provider = %p.id, error = %message, "model list preview failed");
+            let mut cache = self.preview_cache.lock();
+            if cache.generation == generation {
+                cache.failed.insert(p.id.clone(), fingerprint.clone());
+            }
             if no_list {
                 PreviewError::NoList(message)
             } else {
@@ -1011,6 +1018,7 @@ impl CatalogSync {
                     cache.entries.remove(&k);
                 }
             }
+            cache.failed.remove(&p.id);
             cache.entries.insert(
                 p.id.clone(),
                 PreviewEntry {
@@ -1023,13 +1031,17 @@ impl CatalogSync {
     }
 
     /// `model` as `provider_id`'s last list preview had it, however old,
-    /// without asking the provider. `None` when no list is held.
+    /// without asking the provider: `Some(None)` when that list lacked it or
+    /// could not be read, `None` when none was asked for.
     pub fn held_api_model(&self, provider_id: &str, model: &str) -> Option<Option<PreviewModel>> {
         let cfg = self.config.current();
         let p = cfg.api_provider(provider_id)?;
+        let fingerprint = preview_fingerprint(p);
         let cache = self.preview_cache.lock();
-        let e = cache.entries.get(&p.id)?;
-        (e.fingerprint == preview_fingerprint(p)).then(|| {
+        let Some(e) = cache.entries.get(&p.id) else {
+            return (cache.failed.get(&p.id) == Some(&fingerprint)).then_some(None);
+        };
+        (e.fingerprint == fingerprint).then(|| {
             let models = &e.preview.models;
             let at = models.binary_search_by(|m| m.id.as_str().cmp(model)).ok();
             at.map(|i| models[i].clone())
@@ -1041,6 +1053,7 @@ impl CatalogSync {
     pub fn invalidate_api_preview(&self, provider_id: &str) {
         let mut cache = self.preview_cache.lock();
         cache.entries.remove(provider_id);
+        cache.failed.remove(provider_id);
         cache.generation = cache.generation.wrapping_add(1);
     }
 
