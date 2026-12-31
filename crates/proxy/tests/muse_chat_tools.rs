@@ -403,6 +403,48 @@ async fn a_tool_loop_with_reasoning_runs_on_a_chat_provider() {
     }
 }
 
+/// `/v1/capabilities` lists Muse for a model that only Chat providers serve,
+/// of either family it does so for, and that model then answers Muse.
+#[tokio::test]
+async fn a_model_that_lists_muse_on_chat_alone_serves_it() {
+    for (model, codex) in [(MODEL, false), ("gpt-6-chat", true)] {
+        let reply = Reply {
+            calls: vec![("c1", "muse__bash", "{}")],
+            ..Reply::default()
+        };
+        let (url, rec) = chat(vec![reply]).await;
+        let h = Harness::new(&format!(
+            r#"
+[[api_providers]]
+id = "chat"
+dialect = "openai_chat"
+base_url = "{url}"
+[[models]]
+model = "{model}"
+[[models.tiers]]
+target = {{ kind = "api_provider_pool", providers = ["chat"] }}
+"#
+        ));
+        for stream in [false, true] {
+            let mut body = request(json!([user("list")]), muse_tools(), stream);
+            body["model"] = json!(model);
+            let items = ask(&h, body).await;
+            assert_eq!(item_names(&items), ["muse.bash"], "{model}");
+        }
+        assert_eq!(rec.count(), 2);
+
+        let (status, _, out) = h.get("/v1/capabilities").await;
+        assert_eq!(status, 200);
+        let caps: Value = serde_json::from_slice(&out).unwrap();
+        let models = caps["models"].as_array().unwrap();
+        let listed = models.iter().find(|m| m["id"] == model).unwrap();
+        assert_eq!(listed["wires"], json!(["openai_responses", "openai_chat"]));
+        let harnesses = listed["recommended_harnesses"].as_array().unwrap();
+        assert!(harnesses.contains(&json!("muse")), "{listed}");
+        assert_eq!(harnesses.contains(&json!("codex")), codex, "{listed}");
+    }
+}
+
 /// Every tool gets a name Chat takes, all different; a plain function keeps
 /// its own. The same names stand for calls of tools no longer declared and
 /// for a chosen tool, and each finds its way back.

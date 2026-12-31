@@ -709,6 +709,13 @@ while every account is cooling down. `dry` and `available_at` say when a model o
 stays true through a cooldown. `wires` lists the HTTP APIs that accept client-side tools for that
 model, plus `antigravity_grant` when you can lease an Antigravity token for it.
 `recommended_harnesses` names only clients that can use one of the model's `wires`.
+Muse Code (`muse`) uses the Responses API. It is listed for a model with a Responses API provider or
+a Codex HTTP OAuth account, and also for one that only OpenAI Chat providers serve (GLM, Kimi and
+DeepSeek, for example): the router translates its requests for them, so such a model lists
+`openai_responses` too. Codex is not listed because of that translation: it asks for a hosted web
+search, which Chat providers don't take. Claude and Gemini models on Chat providers don't list Muse
+Code, and neither does a model that mixes Chat providers with another kind of tier, unless one of
+its tiers is a Responses API provider or a Codex HTTP OAuth account.
 `tier_kinds` lists the kinds of tier set up to serve a model, in route order: `subscription` (an
 enabled, signed-in subscription account; one that is rate limited or out of quota still counts)
 and/or `api` (an enabled API provider). It does not follow cooldowns; use `available` for that.

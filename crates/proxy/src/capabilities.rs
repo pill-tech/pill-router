@@ -221,8 +221,8 @@ impl UsableTier<'_> {
     }
 }
 
-/// The usable tiers of route `m`, the one filter behind both `input.tiers`
-/// and `tier_kinds`.
+/// The usable tiers of route `m`, the one filter behind `input.tiers`,
+/// `tier_kinds` and [`chat_only`].
 fn usable_tiers<'a>(
     usable: &UsableAccounts<'_>,
     cfg: &'a RouterConfig,
@@ -256,6 +256,16 @@ fn usable_tiers<'a>(
         }
     }
     out
+}
+
+/// Whether every one of a route's [`usable_tiers`] is an API provider on the
+/// Chat wire, and there is one. Read from the list behind `input.tiers`, so a
+/// client that decides by those tiers never disagrees.
+fn chat_only(tiers: &[UsableTier<'_>]) -> bool {
+    !tiers.is_empty()
+        && tiers
+            .iter()
+            .all(|t| matches!(t, UsableTier::Api(p) if p.dialect == ApiDialect::OpenaiChat))
 }
 
 /// `ModelCapabilities.tier_kinds`: the kinds of `tiers`, deduplicated in
@@ -862,8 +872,13 @@ fn route_facts(
     }
 }
 
-/// `(http_tools_supported, wires, recommended_harnesses)` of a route.
-fn classify(m: &ModelRoute, f: &RouteFacts) -> (bool, Vec<&'static str>, Vec<&'static str>) {
+/// `(http_tools_supported, wires, recommended_harnesses)` of a route with the
+/// [`usable_tiers`] `tiers`.
+fn classify(
+    m: &ModelRoute,
+    f: &RouteFacts,
+    tiers: &[UsableTier<'_>],
+) -> (bool, Vec<&'static str>, Vec<&'static str>) {
     if m.image_generation {
         return (false, Vec::new(), Vec::new());
     }
@@ -871,13 +886,19 @@ fn classify(m: &ModelRoute, f: &RouteFacts) -> (bool, Vec<&'static str>, Vec<&'s
     let http = f.has_api_tier || f.has_claude_http_oauth || f.has_codex_http_oauth;
     let anthropic = family == ModelFamily::Claude || f.has_claude_http_oauth || f.has_anthropic_api;
     let responses = family == ModelFamily::Openai || f.has_codex_http_oauth || f.has_responses_api;
+    // Chat providers alone take Responses requests too, Muse Code's tools
+    // included: the router translates them (`MediaShape::chat_tools`). Not
+    // listed for Claude and Gemini models, whose tool loops from Muse are
+    // untested there, nor beside any other tier: OpenCode and Pi would then
+    // move to this wire on a route that is not Chat's alone.
+    let translated = matches!(family, ModelFamily::Other | ModelFamily::Openai) && chat_only(tiers);
 
     let mut wires = Vec::new();
     if http {
         if anthropic {
             wires.push("anthropic");
         }
-        if responses {
+        if responses || translated {
             wires.push("openai_responses");
         }
         wires.push("openai_chat");
@@ -890,6 +911,8 @@ fn classify(m: &ModelRoute, f: &RouteFacts) -> (bool, Vec<&'static str>, Vec<&'s
     if http && anthropic {
         harnesses.push("claude-code");
     }
+    // Not where the wire is only `translated`: Codex sends a hosted
+    // `web_search`, which no Chat provider takes.
     if http && responses {
         harnesses.push("codex");
     }
@@ -900,10 +923,9 @@ fn classify(m: &ModelRoute, f: &RouteFacts) -> (bool, Vec<&'static str>, Vec<&'s
         harnesses.push("opencode");
         harnesses.push("pi");
     }
-    // Muse Code speaks only the Responses API. It is listed where a target
-    // does so natively; a Chat provider takes its tools too, translated
-    // (`MediaShape::chat_tools`), but a route of those alone does not list it.
-    if f.has_codex_http_oauth || f.has_responses_api {
+    // Muse Code speaks only the Responses API: listed where a target does so
+    // natively, or where the router translates for Chat providers alone.
+    if f.has_codex_http_oauth || f.has_responses_api || translated {
         harnesses.push("muse");
     }
     (http, wires, harnesses)
@@ -935,14 +957,14 @@ pub fn capabilities(state: &ProxyState, caller: Option<&CallerIdentity>) -> Capa
         }
         let report = route_test_summary(state, &cfg, &m.model);
         let dry_until = route_dry_until(state, &cfg, &report, sub_refused);
-        let (http_tools_supported, wires, recommended_harnesses) = classify(m, &facts);
+        let tiers = usable_tiers(&usable, &cfg, m, sub_refused);
+        let (http_tools_supported, wires, recommended_harnesses) = classify(m, &facts, &tiers);
         let (efforts, default_effort) = route_efforts_at(state, &cfg, m, config_rev);
         let (speeds, default_speed) = if m.image_generation {
             (Vec::new(), None)
         } else {
             route_speeds(state, &usable, &cfg, m, sub_refused)
         };
-        let tiers = usable_tiers(&usable, &cfg, m, sub_refused);
         let input = (!m.image_generation).then(|| input_capabilities(state, &cfg, m, &tiers));
         models.push(ModelCapabilities {
             id,
@@ -1755,7 +1777,11 @@ target = { kind = "api_provider_pool", providers = ["gem"] }
         );
         assert_eq!(
             row("llama-4"),
-            (true, vec!["openai_chat"], vec!["opencode", "pi"])
+            (
+                true,
+                vec!["openai_responses", "openai_chat"],
+                vec!["opencode", "pi", "muse"]
+            )
         );
         assert_eq!(row("muse-1"), (false, vec![], vec![]));
         assert_eq!(row("gemini-image"), (false, vec![], vec![]));
@@ -2022,26 +2048,22 @@ target = { kind = "api_provider_pool", providers = ["chat"] }
         );
     }
 
-    /// Muse is listed only with a target that speaks the Responses API
-    /// natively; the wire alone is not enough.
+    /// Muse is listed with a target that speaks the Responses API natively,
+    /// whatever serves beside it, and where Chat providers alone serve.
     #[test]
-    fn muse_needs_a_native_responses_target() {
+    fn muse_with_a_native_responses_target_or_chat_alone() {
         let s = state(DIALECTS);
         let row = |c: &Capabilities, id: &str| {
             let m = model(c, id);
             (m.wires.clone(), m.recommended_harnesses.clone())
         };
-        let native = (
+        let openai = (
             vec!["openai_responses", "openai_chat"],
             vec!["codex", "opencode", "pi", "muse"],
         );
-        let chat_only = (
-            vec!["openai_responses", "openai_chat"],
-            vec!["codex", "opencode", "pi"],
-        );
         let c = capabilities(&s, None);
-        // The family alone gives the wire, not Muse.
-        assert_eq!(row(&c, "gpt-6-chat"), chat_only);
+        // The router translates for a Chat provider.
+        assert_eq!(row(&c, "gpt-6-chat"), openai);
         // Any family on a Responses provider gets both.
         assert_eq!(
             row(&c, "claude-opus-responses"),
@@ -2051,15 +2073,15 @@ target = { kind = "api_provider_pool", providers = ["chat"] }
             )
         );
         // One native target is enough, whatever the other tiers speak...
-        assert_eq!(row(&c, "gpt-6-codex-chat"), native);
-        // ...until subscriptions are refused and only Chat is left.
+        assert_eq!(row(&c, "gpt-6-codex-chat"), openai);
+        // ...and so is Chat alone, once subscriptions are refused.
         s.set_subscription_gate(Arc::new(|| Some("refused".to_string())));
         let c = capabilities(&s, None);
-        assert_eq!(row(&c, "gpt-6-codex-chat"), chat_only);
+        assert_eq!(row(&c, "gpt-6-codex-chat"), openai);
     }
 
-    /// What a Responses target that cannot serve now does to the hint, beside
-    /// a Chat provider that can.
+    /// A Responses target that cannot serve now leaves the hint as it is
+    /// beside a Chat provider that can: natively or translated, Muse works.
     #[test]
     fn muse_beside_chat_when_the_native_target_is_out_of_service() {
         let base = |native: &str| {
@@ -2097,21 +2119,385 @@ model = "gpt-6-mixed"
             m.recommended_harnesses.clone()
         };
         let with = vec!["codex", "opencode", "pi", "muse"];
-        let without = vec!["codex", "opencode", "pi"];
 
         assert_eq!(hint(&state(&provider(""))), with);
-        assert_eq!(hint(&state(&provider("enabled = false"))), without);
-        // Only `enabled` is read: a $0 cap pauses the provider all the same,
-        // but the hint stays.
+        assert_eq!(hint(&state(&provider("enabled = false"))), with);
         assert_eq!(hint(&state(&provider("monthly_cap_usd = 0.0"))), with);
 
         assert_eq!(hint(&state(&account(""))), with);
-        assert_eq!(hint(&state(&account("enabled = false"))), without);
+        assert_eq!(hint(&state(&account("enabled = false"))), with);
         let s = state(&account(""));
         s.db.upsert_account("cx", SubscriptionProvider::Codex, "", "needs_signin")
             .unwrap();
-        assert_eq!(hint(&s), without);
+        assert_eq!(hint(&s), with);
     }
+
+    /// Routes that only Chat providers serve, and the same models beside each
+    /// other kind of tier.
+    const CHAT_ONLY: &str = r#"
+[[accounts]]
+id = "cc"
+provider = "claude_code"
+
+[[accounts]]
+id = "cx-oauth"
+provider = "codex"
+http_oauth_enabled = true
+
+[[accounts]]
+id = "cx-acp"
+provider = "codex"
+
+[[accounts]]
+id = "ag"
+provider = "antigravity"
+
+[[api_providers]]
+id = "chat"
+dialect = "openai_chat"
+base_url = "http://127.0.0.1:9/v1"
+
+[[api_providers]]
+id = "chat2"
+dialect = "openai_chat"
+base_url = "http://127.0.0.1:9/second/v1"
+
+[[api_providers]]
+id = "resp"
+dialect = "openai_responses"
+base_url = "http://127.0.0.1:9/v1"
+
+[[api_providers]]
+id = "anth"
+dialect = "anthropic_messages"
+base_url = "http://127.0.0.1:9"
+
+[[api_providers]]
+id = "gem"
+dialect = "gemini_native"
+base_url = "http://127.0.0.1:9"
+
+[[api_providers]]
+id = "resp-off"
+dialect = "openai_responses"
+base_url = "http://127.0.0.1:9/v1"
+enabled = false
+
+[[api_providers]]
+id = "anth-off"
+dialect = "anthropic_messages"
+base_url = "http://127.0.0.1:9"
+enabled = false
+
+[[api_providers]]
+id = "gem-off"
+dialect = "gemini_native"
+base_url = "http://127.0.0.1:9"
+enabled = false
+
+[[models]]
+model = "glm-5.3"
+[[models.tiers]]
+target = { kind = "api_provider_pool", providers = ["chat"] }
+
+[[models]]
+model = "z-ai/glm-5.3"
+[[models.tiers]]
+target = { kind = "api_provider_pool", providers = ["chat", "chat2"] }
+
+[[models]]
+model = "moonshotai/kimi-k3"
+[[models.tiers]]
+target = { kind = "api_provider_pool", providers = ["chat"] }
+[[models.tiers]]
+target = { kind = "api_provider_pool", providers = ["chat2"] }
+
+[[models]]
+model = "deepseek/deepseek-v4.1-flash"
+[[models.tiers]]
+target = { kind = "api_provider_pool", providers = ["chat"] }
+
+[[models]]
+model = "glm-beside-off"
+[[models.tiers]]
+target = { kind = "api_provider_pool", providers = ["resp-off", "chat", "gem-off"] }
+[[models.tiers]]
+target = { kind = "api_provider_pool", providers = ["anth-off"] }
+
+[[models]]
+model = "gpt-6-chat"
+[[models.tiers]]
+target = { kind = "api_provider_pool", providers = ["chat"] }
+
+[[models]]
+model = "claude-opus-chat"
+[[models.tiers]]
+target = { kind = "api_provider_pool", providers = ["chat"] }
+
+[[models]]
+model = "google/gemini-4-chat"
+[[models.tiers]]
+target = { kind = "api_provider_pool", providers = ["chat"] }
+
+[[models]]
+model = "glm-and-claude-code"
+[[models.tiers]]
+target = { kind = "api_provider_pool", providers = ["chat"] }
+[[models.tiers]]
+target = { kind = "subscription_pool", provider = "claude_code" }
+
+[[models]]
+model = "glm-and-antigravity"
+[[models.tiers]]
+target = { kind = "subscription_pool", provider = "antigravity" }
+[[models.tiers]]
+target = { kind = "api_provider_pool", providers = ["chat"] }
+
+[[models]]
+model = "glm-and-codex"
+[[models.tiers]]
+target = { kind = "subscription_pool", provider = "codex", accounts = ["cx-oauth"] }
+[[models.tiers]]
+target = { kind = "api_provider_pool", providers = ["chat"] }
+
+[[models]]
+model = "glm-and-codex-acp"
+[[models.tiers]]
+target = { kind = "subscription_pool", provider = "codex", accounts = ["cx-acp"] }
+[[models.tiers]]
+target = { kind = "api_provider_pool", providers = ["chat"] }
+
+[[models]]
+model = "gpt-and-codex-acp"
+[[models.tiers]]
+target = { kind = "subscription_pool", provider = "codex", accounts = ["cx-acp"] }
+[[models.tiers]]
+target = { kind = "api_provider_pool", providers = ["chat"] }
+
+[[models]]
+model = "glm-and-anthropic"
+[[models.tiers]]
+target = { kind = "api_provider_pool", providers = ["chat", "anth"] }
+
+[[models]]
+model = "glm-and-gemini"
+[[models.tiers]]
+target = { kind = "api_provider_pool", providers = ["chat"] }
+[[models.tiers]]
+target = { kind = "api_provider_pool", providers = ["gem"] }
+
+[[models]]
+model = "glm-and-responses"
+[[models.tiers]]
+target = { kind = "api_provider_pool", providers = ["chat", "resp"] }
+
+[[models]]
+model = "glm-image"
+image_generation = true
+[[models.tiers]]
+target = { kind = "api_provider_pool", providers = ["chat"] }
+
+[[models]]
+model = "glm-off"
+[[models.tiers]]
+target = { kind = "api_provider_pool", providers = ["resp-off"] }
+"#;
+
+    /// `(wires, recommended_harnesses)` of model `id`.
+    fn lists(s: &ProxyState, id: &str) -> (Vec<&'static str>, Vec<&'static str>) {
+        let c = capabilities(s, None);
+        let m = model(&c, id);
+        (m.wires.clone(), m.recommended_harnesses.clone())
+    }
+
+    #[test]
+    fn chat_providers_alone_list_responses_and_muse() {
+        let s = state(CHAT_ONLY);
+        // No `codex`: its hosted `web_search` is not for a Chat provider.
+        let translated = (
+            vec!["openai_responses", "openai_chat"],
+            vec!["opencode", "pi", "muse"],
+        );
+        for id in [
+            "glm-5.3",
+            // Two Chat providers in one tier, then in two.
+            "z-ai/glm-5.3",
+            "moonshotai/kimi-k3",
+            "deepseek/deepseek-v4.1-flash",
+            // A disabled provider of another dialect is no tier.
+            "glm-beside-off",
+        ] {
+            assert_eq!(ModelFamily::classify(id), ModelFamily::Other, "{id}");
+            assert_eq!(lists(&s, id), translated, "{id}");
+        }
+        assert_eq!(
+            lists(&s, "gpt-6-chat"),
+            (
+                vec!["openai_responses", "openai_chat"],
+                vec!["codex", "opencode", "pi", "muse"]
+            )
+        );
+    }
+
+    #[test]
+    fn other_routes_with_a_chat_provider_list_what_they_did() {
+        let s = state(CHAT_ONLY);
+        for (id, wires, harnesses) in [
+            (
+                "claude-opus-chat",
+                vec!["anthropic", "openai_chat"],
+                vec!["claude-code", "opencode", "pi"],
+            ),
+            (
+                "google/gemini-4-chat",
+                vec!["openai_chat"],
+                vec!["opencode", "pi"],
+            ),
+            (
+                "glm-and-claude-code",
+                vec!["openai_chat"],
+                vec!["opencode", "pi"],
+            ),
+            (
+                "glm-and-antigravity",
+                vec!["openai_chat", "antigravity_grant"],
+                vec!["antigravity", "opencode", "pi"],
+            ),
+            (
+                "glm-and-codex",
+                vec!["openai_responses", "openai_chat"],
+                vec!["codex", "opencode", "pi", "muse"],
+            ),
+            (
+                "glm-and-codex-acp",
+                vec!["openai_chat"],
+                vec!["opencode", "pi"],
+            ),
+            // The family's wire, but a tier Muse's tools cannot use.
+            (
+                "gpt-and-codex-acp",
+                vec!["openai_responses", "openai_chat"],
+                vec!["codex", "opencode", "pi"],
+            ),
+            (
+                "glm-and-anthropic",
+                vec!["anthropic", "openai_chat"],
+                vec!["claude-code", "opencode", "pi"],
+            ),
+            (
+                "glm-and-gemini",
+                vec!["openai_chat"],
+                vec!["opencode", "pi"],
+            ),
+            (
+                "glm-and-responses",
+                vec!["openai_responses", "openai_chat"],
+                vec!["codex", "opencode", "pi", "muse"],
+            ),
+            ("glm-image", vec![], vec![]),
+            ("glm-off", vec![], vec![]),
+        ] {
+            assert_eq!(lists(&s, id), (wires, harnesses), "{id}");
+        }
+    }
+
+    /// A mixed route is Chat's alone while its subscription is refused or its
+    /// account waits for a sign-in, and mixed again after.
+    #[test]
+    fn a_mixed_route_follows_its_subscription_in_and_out() {
+        let mixed = (vec!["openai_chat"], vec!["opencode", "pi"]);
+        let alone = (
+            vec!["openai_responses", "openai_chat"],
+            vec!["opencode", "pi", "muse"],
+        );
+        let s = state(CHAT_ONLY);
+        let id = "glm-and-claude-code";
+        assert_eq!(lists(&s, id), mixed);
+
+        s.set_subscription_gate(Arc::new(|| Some("refused".to_string())));
+        assert_eq!(lists(&s, id), alone);
+        s.set_subscription_gate(Arc::new(|| None));
+        assert_eq!(lists(&s, id), mixed);
+
+        for (status, want) in [("needs_signin", &alone), ("active", &mixed)] {
+            s.db.upsert_account("cc", SubscriptionProvider::ClaudeCode, "", status)
+                .unwrap();
+            assert_eq!(lists(&s, id), *want, "{status}");
+        }
+
+        s.router
+            .quotas()
+            .upsert(pill_router_core::quota::AccountQuota::new(
+                "cc",
+                SubscriptionProvider::ClaudeCode,
+                chrono::Utc::now(),
+            ));
+        for (needs_signin, want) in [(true, &alone), (false, &mixed)] {
+            s.router.quotas().set_flags("cc", Some(needs_signin), None);
+            assert_eq!(lists(&s, id), *want, "{needs_signin}");
+        }
+    }
+
+    /// A client that keeps OpenCode and Pi on Chat by `input.tiers` agrees
+    /// with `wires`: the Responses wire of a model that is not OpenAI's comes
+    /// from a target that speaks it, or every tier is a Chat provider.
+    #[test]
+    fn a_translated_responses_wire_agrees_with_the_input_tiers() {
+        let mut translated = 0;
+        for toml in SHARED {
+            for refused in [false, true] {
+                let s = state(toml);
+                if refused {
+                    s.set_subscription_gate(Arc::new(|| Some("refused".to_string())));
+                }
+                let cfg = s.config.current();
+                for m in &capabilities(&s, None).models {
+                    let route = cfg.route(&m.id).unwrap();
+                    if !m.wires.contains(&"openai_responses")
+                        || ModelFamily::classify(&route.model) == ModelFamily::Openai
+                    {
+                        continue;
+                    }
+                    let native = route.tiers.iter().any(|t| match &t.target {
+                        TierTarget::SubscriptionPool {
+                            provider, accounts, ..
+                        } => {
+                            !refused
+                                && *provider == SubscriptionProvider::Codex
+                                && cfg.accounts.iter().any(|a| {
+                                    a.provider == *provider
+                                        && a.enabled
+                                        && a.http_oauth_enabled
+                                        && (accounts.is_empty() || accounts.contains(&a.id))
+                                })
+                        }
+                        TierTarget::ApiProviderPool { providers } => providers
+                            .iter()
+                            .filter_map(|id| cfg.api_provider(id))
+                            .any(|p| p.enabled && p.dialect == ApiDialect::OpenaiResponses),
+                    });
+                    if native {
+                        continue;
+                    }
+                    translated += 1;
+                    let tiers = &m.input.as_ref().expect("input").tiers;
+                    assert!(!tiers.is_empty(), "{}", m.id);
+                    for t in tiers {
+                        assert_eq!(
+                            (t.kind, t.dialect),
+                            ("api", Some("openai_chat")),
+                            "{}: {t:?}",
+                            m.id
+                        );
+                    }
+                }
+            }
+        }
+        assert!(translated > 0);
+    }
+
+    /// The fixtures the rules that hold for every route are checked on.
+    const SHARED: [&str; 6] = [BASE, DIALECTS, CHAT_ONLY, LEARNED, MEDIA, KINDS];
 
     /// Every recommended client can use one of the model's wires, and each
     /// list keeps the same order.
@@ -2125,7 +2511,7 @@ model = "gpt-6-mixed"
             "pi",
             "muse",
         ];
-        for toml in [BASE, DIALECTS, LEARNED, MEDIA, KINDS] {
+        for toml in SHARED {
             for refused in [false, true] {
                 let s = state(toml);
                 if refused {
