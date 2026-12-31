@@ -1,11 +1,10 @@
-import { Fragment, type KeyboardEvent, useEffect, useMemo, useRef, useState } from "react"
+import { Fragment, type KeyboardEvent, useEffect, useRef, useState } from "react"
 import { Dialog, DialogBackdrop, DialogClose, DialogContent, DialogDescription, DialogTitle } from "@ui-sdk/react/dialog"
 import { Field, FieldDescription, FieldLabel } from "@ui-sdk/react/field"
 import { Input } from "@ui-sdk/react/input"
 import { NumberInput, NumberInputControl, NumberInputGroup } from "@ui-sdk/react/number-input"
 import { PasswordInput, PasswordInputControl, PasswordInputToggle } from "@ui-sdk/react/password-input"
-import { Textarea } from "@ui-sdk/react/textarea"
-import { ApiError, del, errorMessage, isDemo, patch, post, put } from "../api/client"
+import { ApiError, del, errorMessage, get, isDemo, patch, post, put } from "../api/client"
 import type {
   Account,
   AccountCapacity,
@@ -26,17 +25,16 @@ import type {
   Runway,
 } from "../api/types"
 import { AccountDrawer } from "../components/AccountDrawer"
-import { AddModelsDialog } from "../components/AddModelsDialog"
 import { AccountList, ProviderHead, plansName, type RowAction } from "../components/Capacity"
 import { Icon } from "../components/Icon"
-import { BlockError, Button, Confirm, CopyButton, Empty, Loading, Pick, ReloadNotice, Seg, Stamp, SwitchRow, notifyOk } from "../components/ui"
+import { BlockError, Button, Confirm, CopyButton, Empty, Loading, Pick, ReloadNotice, Seg, Stamp, notifyOk } from "../components/ui"
 import { capacityFor, deriveProviderCapacity, inProviderLane, laneAccounts, lanesOf, poolOfSeat, providerDomId, providerKey, providerLabel, runwayFor, withHealth, type Lane } from "../lib/capacity"
-import { refreshCatalog, splitList } from "../lib/catalog"
-import { compileGlob, globText, patternProblem } from "../lib/providerModels"
 import { HEALTH_REASON_WORD, PROVIDERS, capParts, capSkip, dialectName, pausedTitle, plural, providerName, statusLabel, usd, when } from "../lib/format"
 import { domainKey, drainedDomains, type DomainDrain } from "../lib/health"
+import { rememberSource, sourceKey } from "../lib/modelSources"
 import { invalidate, useNow, useResource } from "../lib/resource"
-import { navigate, useQuery } from "../lib/router"
+import { Link, navigate, useQuery } from "../lib/router"
+import { useRoutes } from "../lib/routes"
 
 // ------------------------------------------------------------------ sign-in
 
@@ -216,6 +214,7 @@ function SigninDialog({ seed, readiness, onClose }: { seed: SigninSeed | null; r
                     invalidate()
                     const name = r.account?.label || r.result.account_id
                     notifyOk(seed?.accountId ? `${name} signed in` : `${name} added`, r.result.probe_error ?? undefined)
+                    if (!seed?.accountId) rememberSource(sourceKey("subscription", flow.provider))
                     onClose()
                   } catch (e) {
                     setError(errorMessage(e))
@@ -439,15 +438,6 @@ export function DomainNotice({ d, now }: { d: DomainDrain; now: number }) {
 
 const DIALECTS: Dialect[] = ["openai_chat", "openai_responses", "anthropic_messages", "gemini_native"]
 
-function parseAliases(text: string): Record<string, string> {
-  const out: Record<string, string> = {}
-  for (const line of text.split("\n")) {
-    const [k, v] = line.split("=").map((s) => s.trim())
-    if (k && v) out[k] = v
-  }
-  return out
-}
-
 export const PROVIDER_ID = /^[a-z0-9][a-z0-9_-]{0,63}$/
 
 export function providerSlug(s: string): string {
@@ -587,6 +577,24 @@ export function balanceBody(saved: ApiProvider | null, b: Balance): Pick<Provide
   return out
 }
 
+/**
+ * What a save says of model discovery: only a changed list path, with the rest as saved. Left out, the router keeps
+ * everything; whether models are added on their own is switched in Add models.
+ */
+export function discoveryBody(saved: ApiProvider | null, modelsPath: string): Pick<ProviderBody, "discovery"> {
+  const path = modelsPath.trim() || null
+  if (path === (saved?.discovery?.models_path || null)) return {}
+  return { discovery: { ...(saved?.discovery ?? { enabled: false }), models_path: path } }
+}
+
+/** One API as the router has it now. */
+async function savedApi(id: string): Promise<ApiProvider> {
+  const { providers } = await get<{ providers: ApiProvider[] }>("/api/providers")
+  const found = providers.find((p) => p.id === id)
+  if (!found) throw new Error("API was already deleted")
+  return found
+}
+
 function ProviderDialog({
   editing,
   open,
@@ -607,15 +615,10 @@ function ProviderDialog({
   const [dialect, setDialect] = useState<Dialect>("openai_chat")
   const [baseUrl, setBaseUrl] = useState("")
   const [key, setKey] = useState("")
-  const [aliases, setAliases] = useState("")
   const [daily, setDaily] = useState<number | null>(null)
   const [monthly, setMonthly] = useState<number | null>(null)
   const [balance, setBalance] = useState<Balance>(() => balanceOf(null))
-  const [discover, setDiscover] = useState(false)
-  const [include, setInclude] = useState("")
-  const [exclude, setExclude] = useState("")
   const [modelsPath, setModelsPath] = useState("")
-  const [choosing, setChoosing] = useState(false)
   const [error, setError] = useState<string | null>(null)
   // An ID the router said is saved (409) though the list here didn't have it yet.
   const [serverTaken, setServerTaken] = useState<string | null>(null)
@@ -633,27 +636,14 @@ function ProviderDialog({
     setDialect(editing?.dialect ?? "openai_chat")
     setBaseUrl(editing?.base_url ?? "")
     setKey("")
-    setAliases(
-      Object.entries(editing?.model_aliases ?? {})
-        .map(([k, v]) => `${k} = ${v}`)
-        .join("\n")
-    )
     setDaily(editing?.daily_cap_usd ?? null)
     setMonthly(editing?.monthly_cap_usd ?? null)
     setBalance(balanceOf(editing))
-    setDiscover(editing?.discovery?.enabled ?? false)
-    setInclude((editing?.discovery?.include ?? []).join(", "))
-    setExclude((editing?.discovery?.exclude ?? []).join(", "))
     setModelsPath(editing?.discovery?.models_path ?? "")
-    setChoosing(false)
     setError(null)
     setServerTaken(null)
   }, [open, editing])
 
-  const includeList = useMemo(() => splitList(include), [include])
-  const excludeList = useMemo(() => splitList(exclude), [exclude])
-  const discoveryStatus = useMemo(() => includeStatus(includeList, excludeList), [includeList, excludeList])
-  const chooseFrom = useMemo(() => (editing ? [editing] : []), [editing])
   const finalId = editing ? editing.id : id.trim() || providerSlug(name)
   const idsUnknown = !editing && takenIds === undefined
   const idError =
@@ -737,11 +727,6 @@ function ProviderDialog({
               <PasswordInputToggle aria-label="Show key">Show</PasswordInputToggle>
             </PasswordInput>
           </Field>
-          <Field>
-            <FieldLabel>Model aliases</FieldLabel>
-            <Textarea value={aliases} onValueChange={(v: string) => setAliases(v)} placeholder="claude-opus-5-5 = anthropic/claude-opus-5.5…" spellCheck={false} />
-            <FieldDescription>One per line: route model = upstream model</FieldDescription>
-          </Field>
           <div className="form-row">
             <CapField label="Daily cap, USD" agentNote="Changes the daily spending cap" value={daily} onChange={setDaily} />
             <CapField label="Monthly cap, USD" agentNote="Changes the monthly spending cap" value={monthly} onChange={setMonthly} />
@@ -785,48 +770,10 @@ function ProviderDialog({
               </NumberInput>
             </Field>
           </div>
-          <SwitchRow label="Discover models automatically" checked={discover} onChange={setDiscover} />
-          {discover ? (
-            <>
-              <div className="form-row">
-                <Field>
-                  <FieldLabel>Include patterns</FieldLabel>
-                  <Input className="mono" value={include} onValueChange={(v) => setInclude(v)} placeholder="All models" autoComplete="off" spellCheck={false} />
-                  <FieldDescription>Comma separated, like gpt-*</FieldDescription>
-                </Field>
-                <Field>
-                  <FieldLabel>Exclude patterns</FieldLabel>
-                  <Input className="mono" value={exclude} onValueChange={(v) => setExclude(v)} placeholder="None" autoComplete="off" spellCheck={false} />
-                </Field>
-              </div>
-              {editing ? (
-                <>
-                  <div className="form-acts">
-                    <Button className="btn btn-sm btn-line" onClick={() => setChoosing(true)}>
-                      Choose models
-                    </Button>
-                  </div>
-                  <AddModelsDialog
-                    open={choosing}
-                    onOpenChange={setChoosing}
-                    title={`Choose ${editing.name || editing.id} models`}
-                    providers={chooseFrom}
-                    unavailable={discoveryStatus}
-                    note={includeList.length === 0 ? "Every model is discovered now. Picking limits discovery to your picks." : null}
-                    actionLabel={(n) => (n > 0 ? `Include ${n.toLocaleString()} ${n === 1 ? "model" : "models"}` : "Include models")}
-                    onAdd={(picks) => {
-                      setInclude((cur) => appendPatterns(cur, picks.map((p) => p.model.id)))
-                      return { failed: [] }
-                    }}
-                  />
-                </>
-              ) : null}
-              <Field>
-                <FieldLabel>Models path</FieldLabel>
-                <Input className="mono" value={modelsPath} onValueChange={(v) => setModelsPath(v)} placeholder="Default" autoComplete="off" spellCheck={false} />
-              </Field>
-            </>
-          ) : null}
+          <Field>
+            <FieldLabel>Models path</FieldLabel>
+            <Input className="mono" value={modelsPath} onValueChange={(v) => setModelsPath(v)} placeholder="Default" autoComplete="off" spellCheck={false} />
+          </Field>
           {error ? (
             <p className="inline-err" role="alert">
               {error}
@@ -840,25 +787,29 @@ function ProviderDialog({
               onClick={async () => {
                 setError(null)
                 // Edit sends an emptied cap as null so the router clears it. Add leaves an empty cap out.
-                const body: ProviderBody = {
+                const body = (saved: ApiProvider | null): ProviderBody => ({
                   id: finalId,
                   name: name.trim() || finalId,
                   dialect,
                   base_url: baseUrl.trim(),
                   api_keys: key.trim() ? [key.trim()] : [],
-                  model_aliases: parseAliases(aliases),
                   ...(editing || daily != null ? { daily_cap_usd: daily } : {}),
                   ...(editing || monthly != null ? { monthly_cap_usd: monthly } : {}),
                   ...balanceBody(editing, balance),
-                  // Always sent, so turning discovery off is saved too.
-                  discovery: { enabled: discover, include: splitList(include), exclude: splitList(exclude), models_path: modelsPath.trim() || null },
-                }
+                  // Left as the form opened with it, the path isn't sent: it may have changed elsewhere since.
+                  ...(modelsPath === (editing?.discovery?.models_path ?? "") ? {} : discoveryBody(saved, modelsPath)),
+                })
                 try {
-                  if (editing) await put(`/api/providers/${encodeURIComponent(editing.id)}`, body)
-                  else await post("/api/providers", body)
+                  if (editing) {
+                    // A changed path takes the other discovery settings with it: read now, so a switch made elsewhere holds.
+                    const saved = modelsPath === (editing.discovery?.models_path ?? "") ? editing : await savedApi(editing.id)
+                    await put(`/api/providers/${encodeURIComponent(editing.id)}`, body(saved))
+                  } else await post("/api/providers", body(null))
                   setKey("")
                   invalidate()
                   notifyOk(editing ? "API saved" : "API added")
+                  // Add models opens on it next.
+                  if (!editing) rememberSource(sourceKey("api_provider", finalId))
                   onClose()
                 } catch (e) {
                   if (!editing && e instanceof ApiError && e.status === 409) {
@@ -948,49 +899,32 @@ function DegradedModels({ models, providerName }: { models: string[]; providerNa
   )
 }
 
-/**
- * How discovery treats a model id under these patterns, matched as the router matches them: "Excluded", "Included"
- * (only when Include lists something; empty means everything), an id that can't be a pattern, or null when picking it
- * would add it.
- */
-export function includeStatus(include: readonly string[], exclude: readonly string[]) {
-  const inc = include.map(compileGlob)
-  const exc = exclude.map(compileGlob)
-  return (_: ApiProvider, id: string): string | null => {
-    const t = globText(id)
-    if (exc.some((m) => m(t))) return "Excluded"
-    if (inc.some((m) => m(t))) return "Included"
-    return patternProblem(id, t)
-  }
-}
-
-/** The Include list with `ids` added at its end, each once, comma separated as the field reads. */
-export function appendPatterns(current: string, ids: readonly string[]): string {
-  const list = splitList(current)
-  for (const id of ids) if (!list.includes(id)) list.push(id)
-  return list.join(", ")
-}
-
-/** Hover text for the Discovery tag: the include and exclude patterns, when set. */
-export function discoveryTitle(p: ApiProvider): string | undefined {
-  const inc = p.discovery?.include ?? []
-  const exc = p.discovery?.exclude ?? []
-  const parts = [inc.length ? `Includes ${inc.join(", ")}` : "", exc.length ? `Excludes ${exc.join(", ")}` : ""].filter(Boolean)
-  return parts.length ? parts.join("; ") : undefined
-}
-
-export function ProviderRow({ p, onEdit }: { p: ApiProvider; onEdit: (p: ApiProvider) => void }) {
+export function ProviderRow({
+  p,
+  models,
+  onEdit,
+}: {
+  p: ApiProvider
+  /** How many models use this API; undefined when the router doesn't say. */
+  models?: number
+  onEdit: (p: ApiProvider) => void
+}) {
   const b = breakerLabel(p)
   // Beside a tag that isn't Paused itself; never on a disabled API. Live $0-cap health always carries a spend-cap skip
   // (see breakerLabel), so this only shows on health without one: fixtures and the demo's keyless APIs.
   const paused = p.enabled && !b.paused ? pausedTitle(p) : undefined
   const h = p.health
-  const name = p.name || p.id
-  const [refreshing, setRefreshing] = useState(false)
   return (
     <div className="row prov">
       <div className="t">
-        <b>{p.name || p.id}</b>
+        <div className="prov-name">
+          <b>{p.name || p.id}</b>
+          {models === undefined ? null : (
+            <Link to={`/routes?api=${encodeURIComponent(p.id)}`} aria-label={`${modelsWord(models)} from ${p.name || p.id}`}>
+              {modelsWord(models)}
+            </Link>
+          )}
+        </div>
         <span className="sub">
           {dialectName[p.dialect]} · <span className="mono" translate="no">{p.base_url}</span>
         </span>
@@ -1021,11 +955,6 @@ export function ProviderRow({ p, onEdit }: { p: ApiProvider; onEdit: (p: ApiProv
             {h.credit_warning.kind === "exhausted" ? "Out of credit" : "Low credit"}
           </span>
         ) : null}
-        {p.discovery?.enabled ? (
-          <span className="tag tag-mu" title={discoveryTitle(p)}>
-            Discovery
-          </span>
-        ) : null}
       </div>
       <div className="acts">
         <Button className="btn btn-sm" aria-label={`Edit ${p.name || p.id}`} onClick={() => onEdit(p)}>
@@ -1043,33 +972,6 @@ export function ProviderRow({ p, onEdit }: { p: ApiProvider; onEdit: (p: ApiProv
             notifyOk(`${p.name || p.id} deleted`)
           }}
         />
-        {/* After Edit and Delete, so they keep their place when the actions wrap. */}
-        {p.enabled ? (
-          <Button
-            className="btn btn-sm btn-ghost"
-            aria-label={`Add models from ${name}`}
-            onClick={() => navigate(`/routes?add=1&provider=${encodeURIComponent(p.id)}`)}
-          >
-            Add models
-          </Button>
-        ) : null}
-        {p.enabled && p.discovery?.enabled ? (
-          <Button
-            className="btn btn-sm btn-ghost"
-            aria-label={`Refresh models for ${name}`}
-            disabled={refreshing}
-            onClick={async () => {
-              setRefreshing(true)
-              try {
-                await refreshCatalog({ source_kind: "api_provider", source_id: p.id })
-              } finally {
-                setRefreshing(false)
-              }
-            }}
-          >
-            Refresh
-          </Button>
-        ) : null}
       </div>
     </div>
   )
@@ -1084,6 +986,7 @@ export function Accounts() {
   const overview = useResource<OverviewResponse>("/api/overview")
   const providers = useResource<{ providers: ApiProvider[] }>("/api/providers")
   const signinProviders = useResource<SigninProviders>("/api/accounts/signin/providers")
+  const routes = useRoutes()
   const [signin, setSignin] = useState<SigninSeed | null>(null)
   const [renaming, setRenaming] = useState<Account | null>(null)
   const [openId, setOpenId] = useState<string | null>(null)
@@ -1123,6 +1026,9 @@ export function Accounts() {
     if (provOpen) reloadProviders()
   }, [provOpen, reloadProviders])
 
+  // An older router doesn't name each route's APIs.
+  const routed = routes.data?.models
+  const modelsOf = (id: string) => (routed?.every((m) => m.api_providers) ? routed.filter((m) => m.api_providers!.includes(id)).length : undefined)
   const groups = providerGroups(list)
   // The router's snapshot, with the accounts' own health applied (an excluded account never reads as ready or locked).
   const routerSnapshot = overview.data?.capacity ?? null
@@ -1216,7 +1122,7 @@ export function Accounts() {
               <span />
             </div>
             {providers.data.providers.map((p) => (
-              <ProviderRow key={p.id} p={p} onEdit={(x) => setProvDialog({ open: true, editing: x })} />
+              <ProviderRow key={p.id} p={p} models={modelsOf(p.id)} onEdit={(x) => setProvDialog({ open: true, editing: x })} />
             ))}
           </div>
         )}

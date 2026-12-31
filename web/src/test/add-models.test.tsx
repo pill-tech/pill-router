@@ -1,30 +1,34 @@
 import { readFileSync } from "node:fs"
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react"
+import { act, render, screen, waitFor, within } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest"
 import { demoFetch } from "../api/demo"
 import { ApiError } from "../api/errors"
-import type { ApiProvider, ModelListEntry, ModelsListResponse, ProviderModel } from "../api/types"
+import type { Account, ApiProvider, DirectoryModel, ModelDetails, ModelRoute, ModelSourceList, ModelsListResponse, SourceModel } from "../api/types"
+import { AddModelsDialog } from "../components/AddModelsDialog"
+import { lineTops, lineWindow, moveActive } from "../components/ModelGrid"
 import {
-  AddModelsDialog,
-  buildRows,
-  livePicks,
-  moveActive,
-  offeredCapabilities,
-  pickKey,
-  picksAfterAdd,
-  pressSelectedText,
-  revealsOnFocus,
-  rowWindow,
-  togglePick,
-  type AddOutcome,
-  type ModelPick,
-  type Unavailable,
-} from "../components/AddModelsDialog"
-import { globMatch, patternProblem, type ModelLoad } from "../lib/providerModels"
-import { Accounts, appendPatterns, includeStatus } from "../views/Accounts"
-import { Routes, addRoutes, routeBatch, routeTaken, routedAliases, routedNames } from "../views/Routes"
-import { reply, stubFetchWithDemo, type Call } from "./fetch-demo"
+  SUGGESTED_MODELS,
+  addDetails,
+  directoryDetails,
+  editBody,
+  editedFields,
+  formValues,
+  formatContext,
+  inputTypes,
+  lastSource,
+  parseContext,
+  plainReason,
+  refreshProblem,
+  refusal,
+  rememberSource,
+  sourcesOf,
+  subscriptionName,
+  type Source,
+} from "../lib/modelSources"
+import { useResource } from "../lib/resource"
+import { Routes, routedAliases, routedNames } from "../views/Routes"
+import { reply, stubFetchWithDemo, undoAtEnd, type Call } from "./fetch-demo"
 
 const toastMock = vi.hoisted(() => Object.assign(vi.fn(), { error: vi.fn(), warning: vi.fn(), info: vi.fn(), success: vi.fn() }))
 vi.mock("@ui-sdk/react/toast", async (orig) => ({ ...(await orig<object>()), toast: toastMock }))
@@ -32,1244 +36,1632 @@ vi.mock("@ui-sdk/react/toast", async (orig) => ({ ...(await orig<object>()), toa
 // Held in a variable so Vite leaves `new URL(…, import.meta.url)` alone (see brand-assets.test.tsx).
 const HERE = import.meta.url
 
-const JARGON = /\b(ACP|SSE|SQLite|TOML|PKCE|CSRF|SSRF|mutex)\b/
-
 let calls: Call[] = []
 beforeEach(() => {
   vi.clearAllMocks()
+  localStorage.clear()
   window.history.replaceState(null, "", "/routes")
 })
-afterEach(async () => {
+afterEach(() => {
   vi.unstubAllGlobals()
+  localStorage.clear()
   window.history.replaceState(null, "", "/")
-  // Routes a test created leave the shared demo, so the next test starts from the same routes.
-  for (const c of calls) if (c.method === "PUT" && c.url.startsWith("/api/models/")) await demoFetch("DELETE", c.url).catch(() => {})
-  calls = []
 })
 
-const prov = (id: string, name = id, aliases: Record<string, string> = {}): ApiProvider => ({ id, name, model_aliases: aliases, enabled: true }) as unknown as ApiProvider
-const model = (id: string, extra: Partial<ProviderModel> = {}): ProviderModel => ({ id, image_generation: false, ...extra })
-const ready = (models: ProviderModel[]): ModelLoad => ({ state: "ready", models, truncated: false })
-const never: Unavailable = () => null
+// ---------------------------------------------------------------- a source of our own
 
-const OR = prov("openrouter", "OpenRouter", { "claude-opus-5-5": "anthropic/claude-opus-5.5" })
-const AN = prov("anthropic-api", "Anthropic API")
-const OR_MODELS = [
-  model("anthropic/claude-opus-5.5", { display_name: "Claude Opus 5.5", efforts: ["low", "high"], default_effort: "high" }),
-  model("deepseek/deepseek-v4.1-pro", { display_name: "DeepSeek V4.1 Pro", efforts: ["low", "medium", "high"], default_effort: "medium" }),
-  model("google/gemini-nano-banana-3", { display_name: "Nano Banana 3", image_generation: true }),
-  model("qwen/qwen-4-coder", { display_name: "Qwen 4 Coder", efforts: [] }),
-]
-const AN_MODELS = [model("claude-haiku-5", { display_name: "Claude Haiku 5" }), model("claude-opus-5-5", { display_name: "Claude Opus 5.5" })]
+const OR: Source = {
+  kind: "api_provider",
+  id: "or",
+  key: "api_provider:or",
+  name: "OpenRouter",
+  tag: "API",
+  api: { id: "or", name: "OpenRouter", discovery: { enabled: false } } as ApiProvider,
+}
+const TWO: Source = { ...OR, id: "two", key: "api_provider:two", name: "Second", api: { id: "two", name: "Second", discovery: { enabled: false } } as ApiProvider }
+const GPT: Source = { kind: "subscription", id: "codex", key: "subscription:codex", name: "ChatGPT Plus", tag: "Plan", accounts: ["cx-1", "cx-2"] }
 
-describe("rows: search and capability filters", () => {
-  const loads = { openrouter: ready(OR_MODELS), "anthropic-api": ready(AN_MODELS) }
+const BASE = "/api/model-sources/api_provider/or"
+const LIST = `GET ${BASE}/models`
+const ADD = `POST ${BASE}/add`
+const REMOVE = `POST ${BASE}/remove`
+const DIR = "GET /api/model-directory"
 
-  test("every word must match the id or name, ignoring case; unchosen or unloaded APIs add nothing", () => {
-    expect(buildRows([OR, AN], loads, ["openrouter"], "", [], never).map((r) => r.model.id)).toEqual(OR_MODELS.map((m) => m.id))
-    expect(buildRows([OR, AN], loads, ["openrouter"], "OPUS 5.5", [], never).map((r) => r.model.id)).toEqual(["anthropic/claude-opus-5.5"])
-    expect(buildRows([OR, AN], loads, ["openrouter"], "opus haiku", [], never)).toEqual([])
-    expect(buildRows([OR, AN], { openrouter: { state: "loading" } }, ["openrouter", "anthropic-api"], "", [], never)).toEqual([])
+const m = (id: string, over: Partial<SourceModel> = {}): SourceModel => ({ id, image_generation: false, listed: true, state: "available", ...over })
+const listOf = (models: SourceModel[], over: Partial<ModelSourceList> = {}): ModelSourceList => ({
+  list: { status: "ok" },
+  fetched_at: new Date().toISOString(),
+  cached: false,
+  truncated: false,
+  total: models.filter((x) => x.listed).length,
+  models,
+  ...over,
+})
+const conflict = (message: string, info: object = {}) => reply(409, { error: { type: "conflict", message, ...info } })
+/** An answer that waits until it is let go. */
+function gate<T>() {
+  let open!: (v: T) => void
+  const wait = new Promise<T>((r) => (open = r))
+  return { wait, open }
+}
+
+async function openWith(overrides: Record<string, unknown>, props: Partial<Parameters<typeof AddModelsDialog>[0]> = {}) {
+  calls = stubFetchWithDemo(overrides)
+  const onOpenChange = vi.fn()
+  const onEditRoute = vi.fn()
+  const view = render(<AddModelsDialog open onOpenChange={onOpenChange} sources={[OR]} onEditRoute={onEditRoute} {...props} />)
+  const dlg = await screen.findByRole("dialog")
+  return { dlg, onOpenChange, onEditRoute, view, user: userEvent.setup() }
+}
+const grid = (dlg: HTMLElement) => within(dlg).findByRole("grid", { name: "Models" })
+const btn = (dlg: HTMLElement, name: string | RegExp) => within(dlg).getByRole("button", { name })
+const search = (dlg: HTMLElement) => within(dlg).getByRole("searchbox")
+/** What the window says of the list: how many models, how old it is or what it is doing, and what went wrong. */
+const count = (dlg: HTMLElement) => dlg.querySelector(".am-count")!.textContent
+const when = (dlg: HTMLElement) => dlg.querySelector(".am-when")!.textContent
+const problem = (dlg: HTMLElement) => dlg.querySelector(".am-problem")!.textContent
+const rowNames = (dlg: HTMLElement) => [...dlg.querySelectorAll(".am-item-row .am-name")].map((x) => x.textContent)
+/** Stands for the page behind the window: it loads again whenever the window tells the pages to. */
+function PageBehind() {
+  useResource("/api/page-behind")
+  return null
+}
+const PAGE = "GET /api/page-behind"
+const sent = (key: string) => calls.filter((c) => `${c.method} ${c.url.split("?")[0]}` === key)
+
+// ---------------------------------------------------------------- the rules
+
+describe("the provider menu", () => {
+  const acct = (id: string, provider: string, plan_tier: string, over: Partial<Account> = {}) => ({ id, provider, plan_tier, enabled: true, ...over }) as Account
+
+  test("a subscription is named by its plan only when every enabled account has the same one", () => {
+    expect(subscriptionName("codex", [acct("a", "codex", "plus"), acct("b", "codex", "plus")])).toBe("ChatGPT Plus")
+    expect(subscriptionName("claude_code", [acct("a", "claude_code", "max_20x")])).toBe("Claude Max 20x")
+    expect(subscriptionName("codex", [acct("a", "codex", "plus"), acct("b", "codex", "pro")])).toBe("ChatGPT subscription")
+    expect(subscriptionName("claude_code", [acct("a", "claude_code", "")])).toBe("Claude subscription")
+    expect(subscriptionName("codex", [acct("a", "codex", "free", { plan_tier_pending: true })])).toBe("ChatGPT subscription")
   })
 
-  test("two APIs interleave by id and each row keeps its API", () => {
-    const rows = buildRows([OR, AN], loads, ["openrouter", "anthropic-api"], "opus", [], never)
-    expect(rows.map((r) => [r.provider.id, r.model.id])).toEqual([
-      ["openrouter", "anthropic/claude-opus-5.5"],
-      ["anthropic-api", "claude-opus-5-5"],
+  test("subscriptions with an enabled account come first, once each, then enabled APIs", () => {
+    const accounts = [acct("m", "muse", "standard"), acct("c1", "codex", "plus"), acct("c2", "codex", "plus"), acct("c3", "codex", "pro", { enabled: false }), acct("a", "antigravity", "ultra", { enabled: false })]
+    const apis = [
+      { id: "or", name: "OpenRouter", enabled: true },
+      { id: "off", name: "Off", enabled: false },
+      { id: "bare", name: "", enabled: true },
+    ] as ApiProvider[]
+    expect(sourcesOf(accounts, apis).map((s) => [s.name, s.tag, s.key])).toEqual([
+      ["ChatGPT Plus", "Plan", "subscription:codex"],
+      ["Muse Standard", "Plan", "subscription:muse"],
+      ["OpenRouter", "API", "api_provider:or"],
+      ["bare", "API", "api_provider:bare"],
     ])
-    expect(rows[0]!.key).toBe(pickKey("openrouter", "anthropic/claude-opus-5.5"))
-  })
-
-  test("capabilities come only from the list: image flag and listed efforts", () => {
-    expect(offeredCapabilities(loads, ["openrouter"])).toEqual(["image", "reasoning"])
-    expect(offeredCapabilities(loads, ["anthropic-api"])).toEqual([])
-    expect(buildRows([OR], loads, ["openrouter"], "", ["image"], never).map((r) => r.model.id)).toEqual(["google/gemini-nano-banana-3"])
-    // An empty efforts list is not reasoning.
-    expect(buildRows([OR], loads, ["openrouter"], "", ["reasoning"], never).map((r) => r.model.id)).toEqual(["anthropic/claude-opus-5.5", "deepseek/deepseek-v4.1-pro"])
-    expect(buildRows([OR], loads, ["openrouter"], "", ["image", "reasoning"], never)).toEqual([])
+    expect(sourcesOf(accounts, apis)[0]!.accounts).toEqual(["c1", "c2"])
   })
 })
 
-describe("selection", () => {
-  const routed = routeTaken(["claude-opus-5-5"])
-  const taken: Unavailable = (p, id) => (routed(p, id) ? "Routed" : null)
-  const entry = (model: string, source: ModelListEntry["source"], aliases: string[] = []): ModelListEntry => ({
-    model,
-    aliases,
-    image_generation: false,
-    tiers: 1,
-    health: { available: true, targets: 1 },
-    source,
+describe("words", () => {
+  test("a refusal says why without code marks, and only a 409 that names a state carries one", () => {
+    expect(plainReason("route `nick` already has `org/b`")).toBe("Route nick already has org/b")
+    expect(plainReason("`org/a` is already added")).toBe("org/a is already added")
+    const e = (status: number, info: Record<string, unknown>) => new ApiError(status, "conflict", "no", info)
+    expect(refusal(e(409, { state: "elsewhere", route: "nick" }))).toEqual({ reason: "No", now: { state: "elsewhere", route: "nick" } })
+    expect(refusal(e(409, { state: "available" }))).toEqual({ reason: "No", now: { state: "available" } })
+    expect(refusal(e(409, {}))).toEqual({ reason: "No" })
+    expect(refusal(e(409, { state: "odd" }))).toEqual({ reason: "No" })
+    expect(refusal(e(400, { state: "added" }))).toEqual({ reason: "No" })
   })
 
-  test("a model already routed, by name or as an API's upstream model, is taken", () => {
-    expect(routed(AN, "claude-opus-5-5")).toBe(true)
-    expect(routed(OR, "anthropic/claude-opus-5.5")).toBe(true)
-    expect(routed(OR, "qwen/qwen-4-coder")).toBe(false)
+  test("a subscription's refresh is a problem only when none of its own accounts answered", () => {
+    const sum = { enabled: true, refreshed_sources: [{ source_kind: "subscription" as const, source_id: "x", models: 1 }], discovered_models: 1, pruned: 0, last_refresh_at: null, errors: [{ source_kind: "subscription" as const, source_id: "a", message: "timed out after 15s" }] }
+    expect(refreshProblem(sum, ["a", "b"])).toBe("Timed out")
+    expect(refreshProblem(sum, ["a", "x"])).toBeNull()
+    expect(refreshProblem(sum, ["b"])).toBeNull()
+    expect(refreshProblem({ ...sum, enabled: false }, ["x"])).toBe("Model discovery is off")
   })
 
-  test("every listed name counts, custom or discovered, and every alias", () => {
-    const names = routedNames([entry("claude-opus-5-5", "explicit", ["opus"]), entry("qwen/qwen-4-coder", "discovered"), entry("old-route", undefined, ["deepseek/deepseek-v4.1-pro"])])
-    expect(names).toEqual(["claude-opus-5-5", "opus", "qwen/qwen-4-coder", "old-route", "deepseek/deepseek-v4.1-pro"])
-    const t = routeTaken(names)
-    expect(t(OR, "qwen/qwen-4-coder")).toBe(true)
-    expect(t(OR, "deepseek/deepseek-v4.1-pro")).toBe(true)
-    expect(t(OR, "opus")).toBe(true)
-    expect(t(OR, "google/gemini-nano-banana-3")).toBe(false)
+  test("a context window reads and writes the same size", () => {
+    for (const [text, n] of [["200K", 200_000], ["200k", 200_000], ["1M", 1_000_000], ["1.05M", 1_050_000], ["131072", 131_072], ["131,072", 131_072], [" 8 K ", 8000]] as const) expect(parseContext(text)).toBe(n)
+    expect(parseContext("  ")).toBeNull()
+    for (const bad of ["0", "big", "1.5", "-1", "200KB", "101M", "1,2"]) expect(parseContext(bad)).toBeUndefined()
+    for (const n of [1, 999, 1000, 8192, 128_000, 131_072, 200_000, 1_000_000, 1_048_576, 1_050_000, 2_000_000]) expect(parseContext(formatContext(n))).toBe(n)
+    expect([1_000_000, 200_000, 1_050_000, 131_072].map(formatContext)).toEqual(["1M", "200K", "1.05M", "131,072"])
   })
 
-  test("every pick still pickable counts and gets sent, whichever API is in view", () => {
-    const rows = buildRows([OR, AN], { openrouter: ready(OR_MODELS), "anthropic-api": ready(AN_MODELS) }, ["openrouter", "anthropic-api"], "", [], never)
-    let s = new Map<string, ModelPick>()
-    for (const r of rows) s = togglePick(s, r)
-    // Routed since it was picked: it drops out. Picks under both APIs stay.
-    const live = livePicks(s, [OR, AN], (_, id) => (id === "qwen/qwen-4-coder" ? "Routed" : null))
-    expect(live.map((p) => p.model.id).sort()).toEqual(["anthropic/claude-opus-5.5", "claude-haiku-5", "claude-opus-5-5", "deepseek/deepseek-v4.1-pro", "google/gemini-nano-banana-3"])
+  test("input types always hold text, each once", () => {
+    expect(inputTypes([])).toEqual(["text"])
+    expect(inputTypes(["pdf", "image", "pdf", "text"])).toEqual(["text", "image", "pdf"])
   })
 
-  test("a pick whose API went away mid-session no longer counts and isn't sent", () => {
-    const rows = buildRows([OR, AN], { openrouter: ready(OR_MODELS), "anthropic-api": ready(AN_MODELS) }, ["openrouter", "anthropic-api"], "", [], never)
-    let s = new Map<string, ModelPick>()
-    for (const r of rows) s = togglePick(s, r)
-    expect(livePicks(s, [OR, AN], never)).toHaveLength(6)
-    // Anthropic API was disabled or deleted (another tab), so only OpenRouter's picks remain.
-    const live = livePicks(s, [OR], never)
-    expect(live.map((p) => p.provider.id)).toEqual(["openrouter", "openrouter", "openrouter", "openrouter"])
-    expect(live.map((p) => p.model.id).sort()).toEqual(OR_MODELS.map((m) => m.id).sort())
+  test("names a client can already call: every route and alias, each refused alias once", () => {
+    const models = [{ model: "a", aliases: ["x"] }, { model: "b", aliases: [] }] as unknown as ModelsListResponse["models"]
+    expect(routedNames(models)).toEqual(["a", "x", "b"])
+    expect(routedAliases(["x", "y", "x"], new Set(routedNames(models)))).toEqual(["x"])
   })
 
-  test("after a partial failure only the failed picks stay", () => {
-    const rows = buildRows([OR, AN], { openrouter: ready(OR_MODELS), "anthropic-api": ready(AN_MODELS) }, ["openrouter", "anthropic-api"], "", [], never)
-    let s = new Map<string, ModelPick>()
-    for (const r of rows) s = togglePick(s, r)
-    const sent = livePicks(s, [OR, AN], never)
-    expect(sent).toHaveLength(6)
-    const left = picksAfterAdd(s, sent, [{ model: "qwen/qwen-4-coder", message: "no" }])
-    expect([...left.values()].map((p) => p.model.id)).toEqual(["qwen/qwen-4-coder"])
-  })
-
-  test("toggling picks and unpicks; a taken row never changes", () => {
-    const rows = buildRows([OR], { openrouter: ready(OR_MODELS) }, ["openrouter"], "", [], taken)
-    expect(rows.map((r) => r.tag)).toEqual(["Routed", null, null, null])
-    let s = togglePick(new Map(), rows[1]!)
-    s = togglePick(s, rows[3]!)
-    expect([...s.values()].map((p) => p.model.id)).toEqual(["deepseek/deepseek-v4.1-pro", "qwen/qwen-4-coder"])
-    expect(togglePick(s, rows[0]!).size).toBe(2)
-    expect([...togglePick(s, rows[1]!).values()].map((p) => p.model.id)).toEqual(["qwen/qwen-4-coder"])
+  test("no suggested model is shipped", () => {
+    expect(SUGGESTED_MODELS).toEqual([])
   })
 })
 
-describe("list keys and window", () => {
+describe("the custom model form's rules", () => {
+  const details = (typed: Parameters<typeof formValues>[0], known: Parameters<typeof formValues>[1] = {}, id = "acme/foo") => addDetails(id, formValues(typed, known), known)
+  const DEV: DirectoryModel = { id: "acme/foo", display_name: "Foo", image_generation: false, context_window: 400_000, input_modalities: ["text", "pdf"], efforts: ["low", "high"], state: "available" }
+
+  test("Vision starts on, and is left unsaid while nobody touched Accepts and nothing is known", () => {
+    expect(formValues({}, {}).accepts.value).toEqual(["image"])
+    expect(details({})).toBeUndefined()
+    expect(details({ name: "Foo" })).toEqual({ display_name: "Foo" })
+    expect(details({ accepts: ["image", "pdf"] })).toEqual({ input_modalities: ["text", "image", "pdf"] })
+    expect(details({ accepts: [] })).toEqual({ input_modalities: ["text"] })
+  })
+
+  test("models.dev fills whatever wasn't typed", () => {
+    expect(details({}, { directory: DEV })).toEqual({ display_name: "Foo", context_window: 400_000, input_modalities: ["text", "pdf"], efforts: ["low", "high"], image_generation: false })
+    expect(details({ name: "Mine", context: "" }, { directory: DEV })).toEqual({ display_name: "Mine", input_modalities: ["text", "pdf"], efforts: ["low", "high"], image_generation: false })
+    // A name that is only the id says nothing.
+    expect(details({ name: "acme/foo", context: "8K" })).toEqual({ context_window: 8000 })
+  })
+
+  test("what the API's own list says is left to the router, unless there is more to say; then it goes along", () => {
+    const listed = m("acme/foo", { display_name: "Listed", efforts: ["low", "high"], default_effort: "low", image_generation: true })
+    expect(details({}, { listed })).toBeUndefined()
+    expect(details({ context: "8K" }, { listed })).toEqual({ display_name: "Listed", context_window: 8000, efforts: ["low", "high"], default_effort: "low", image_generation: true })
+    // Efforts emptied by hand must not come back from the list.
+    expect(details({ efforts: "" }, { listed })).toEqual({ display_name: "Listed", image_generation: true })
+    expect(details({}, { listed, directory: DEV })).toMatchObject({ display_name: "Listed", context_window: 400_000 })
+  })
+
+  test("what a model had when it was removed here comes first", () => {
+    const removed: ModelDetails = { display_name: "Old", input_modalities: ["text", "file"], default_effort: "high", efforts: ["high"], image_generation: true }
+    expect(details({}, { removed, directory: DEV })).toEqual({ ...removed, context_window: 400_000 })
+  })
+
+  test("a models.dev model added as it is takes its facts with it", () => {
+    expect(directoryDetails({ ...DEV, input_modalities: ["pdf", "pdf"] })).toEqual({ display_name: "Foo", context_window: 400_000, input_modalities: ["text", "pdf"], efforts: ["low", "high"], image_generation: false })
+    expect(directoryDetails({ id: "x", image_generation: true, state: "available" })).toEqual({ image_generation: true })
+  })
+
+  test("an edit sends only what changed; an emptied field is null", () => {
+    const model = m("acme/foo", { display_name: "Foo", context_window: 1000, input_modalities: ["text", "image", "file"], efforts: ["low"], state: "added" })
+    expect(editedFields(model, {})).toEqual({})
+    expect(editedFields(model, { name: "Foo ", context: "1K", accepts: ["file", "image"], efforts: "low" })).toEqual({})
+    expect(editedFields(model, { name: "", context: "", efforts: " " })).toEqual({ display_name: null, context_window: null, efforts: null })
+    // A type the form has no chip for stays.
+    expect(editedFields(model, { accepts: ["image", "pdf"] })).toEqual({ input_modalities: ["text", "image", "pdf", "file"] })
+  })
+
+  test("an edit gives tiers, aliases and the image flag back as they are, and a discovered route's efforts too", () => {
+    const route: ModelRoute = {
+      model: "acme/foo",
+      aliases: ["foo"],
+      image_generation: true,
+      efforts: ["low", "high"],
+      default_effort: "high",
+      tiers: [{ name: "mine", strategy: "lowest_cost", target: { kind: "api_provider_pool", providers: ["or"] } }],
+      source: { kind: "explicit" },
+    }
+    const kept = { tiers: route.tiers, aliases: ["foo"], image_generation: true }
+    expect(editBody(route, { context_window: 5 })).toEqual({ ...kept, context_window: 5 })
+    const found: ModelRoute = { ...route, source: { kind: "discovered", source_kind: "api_provider", sources: ["or"] } }
+    expect(editBody(found, { context_window: 5 })).toEqual({ ...kept, context_window: 5, efforts: ["low", "high"], default_effort: "high" })
+    expect(editBody(found, { efforts: ["low"] })).toEqual({ ...kept, efforts: ["low"] })
+    expect(editBody(found, { efforts: null })).toEqual({ ...kept, efforts: null })
+  })
+})
+
+describe("the list's window", () => {
+  test("only the lines in view, plus a margin, render, whatever their heights", () => {
+    const tops = lineTops([36, 52, 152, 52, 52])
+    expect(tops).toEqual([0, 36, 88, 240, 292, 344])
+    expect(lineWindow(tops, 0, 80, 0)).toEqual([0, 2])
+    expect(lineWindow(tops, 100, 100, 0)).toEqual([2, 3])
+    expect(lineWindow(tops, 250, 500, 0)).toEqual([3, 5])
+    expect(lineWindow([0], 0, 100, 0)).toEqual([0, 0])
+    const [a, b] = lineWindow(lineTops(Array.from({ length: 5000 }, () => 52)), 52_000, 520, 416)
+    expect([a, b]).toEqual([992, 1019])
+  })
+
   test("arrows, Home, End and pages stay inside the list", () => {
     expect(moveActive(0, 5, "ArrowDown")).toBe(1)
     expect(moveActive(4, 5, "ArrowDown")).toBe(4)
     expect(moveActive(0, 5, "ArrowUp")).toBe(0)
-    expect(moveActive(3, 5, "Home")).toBe(0)
-    expect(moveActive(0, 5, "End")).toBe(4)
-    expect(moveActive(0, 100, "PageDown", 10)).toBe(10)
-    expect(moveActive(5, 100, "PageUp", 10)).toBe(0)
-    // An active row past a shrunk list moves from the last one.
-    expect(moveActive(50, 5, "ArrowUp")).toBe(3)
-    expect(moveActive(0, 0, "ArrowDown")).toBeNull()
+    expect(moveActive(2, 5, "End")).toBe(4)
+    expect(moveActive(4, 50, "PageDown", 10)).toBe(14)
+    expect(moveActive(0, 0, "Home")).toBeNull()
     expect(moveActive(0, 5, "a")).toBeNull()
-    expect(moveActive(0, 5, " ")).toBeNull()
-  })
-
-  test("only keyboard focus scrolls to the active row; a tap's focus never moves the list", () => {
-    expect(revealsOnFocus({ matches: (q: string): boolean => q === ":focus-visible" })).toBe(true)
-    expect(revealsOnFocus({ matches: () => false })).toBe(false)
-    // A browser that can't answer the question never scrolls.
-    expect(
-      revealsOnFocus({
-        matches: () => {
-          throw new SyntaxError("unsupported")
-        },
-      })
-    ).toBe(false)
-  })
-
-  test("a click skips the toggle only when that press made a text selection", () => {
-    expect(pressSelectedText("", "")).toBe(false)
-    expect(pressSelectedText("", "qwen/qwen-4-coder")).toBe(true)
-    // Text selected before the press (somewhere else) doesn't block picking.
-    expect(pressSelectedText("older", "older")).toBe(false)
-  })
-
-  test("only the rows in view, plus a margin, render", () => {
-    expect(rowWindow(0, 520, 52, 5000, 8)).toEqual([0, 19])
-    expect(rowWindow(52 * 1000, 520, 52, 5000, 8)).toEqual([992, 1019])
-    expect(rowWindow(52 * 4999, 520, 52, 5000, 8)).toEqual([4991, 5000])
-    expect(rowWindow(0, 520, 52, 0)).toEqual([0, 0])
   })
 })
 
-describe("batch bodies", () => {
-  const pick = (provider: ApiProvider, id: string): ModelPick => ({ provider, model: [...OR_MODELS, ...AN_MODELS].find((m) => m.id === id)! })
+// ---------------------------------------------------------------- rows
 
-  test("one route per model, built as New route builds one", () => {
-    expect(routeBatch([pick(OR, "deepseek/deepseek-v4.1-pro"), pick(OR, "google/gemini-nano-banana-3")])).toEqual([
-      {
-        model: "deepseek/deepseek-v4.1-pro",
-        body: {
-          tiers: [{ name: null, strategy: "strict_priority", target: { kind: "api_provider_pool", providers: ["openrouter"] } }],
-          aliases: [],
-          image_generation: false,
-          efforts: ["low", "medium", "high"],
-          default_effort: "medium",
-          provider_upstream_models: { openrouter: "deepseek/deepseek-v4.1-pro" },
-        },
-      },
-      {
-        model: "google/gemini-nano-banana-3",
-        body: {
-          tiers: [{ name: null, strategy: "strict_priority", target: { kind: "api_provider_pool", providers: ["openrouter"] } }],
-          aliases: [],
-          image_generation: true,
-          provider_upstream_models: { openrouter: "google/gemini-nano-banana-3" },
-        },
-      },
-    ])
-  })
-
-  test("the same id from two APIs is one route served by both, never two that overwrite each other", () => {
-    const both = { ...pick(AN, "claude-haiku-5") }
-    const batch = routeBatch([both, { provider: OR, model: both.model }, both])
-    expect(batch).toHaveLength(1)
-    expect(batch[0]!.body.tiers[0]!.target).toEqual({ kind: "api_provider_pool", providers: ["anthropic-api", "openrouter"] })
-    expect(batch[0]!.body.provider_upstream_models).toEqual({ "anthropic-api": "claude-haiku-5", openrouter: "claude-haiku-5" })
-  })
-
-  test("a failure keeps the successes and says why in plain words", async () => {
-    const sent: string[] = []
-    const out = await addRoutes([pick(OR, "deepseek/deepseek-v4.1-pro"), pick(OR, "qwen/qwen-4-coder"), pick(OR, "google/gemini-nano-banana-3")], async (m) => {
-      sent.push(m)
-      if (m === "qwen/qwen-4-coder") throw new ApiError(409, "conflict", "a route named `qwen/qwen-4-coder` already exists")
+describe("each row", () => {
+  test("shows the state the router gives it, and nothing about what the model can do", async () => {
+    const { dlg, onEditRoute, user } = await openWith({
+      [LIST]: listOf([
+        m("org/a", { display_name: "Org A", efforts: ["low", "high"], image_generation: true }),
+        m("org/b", { state: "added", route: "org/b" }),
+        m("org/c", { state: "elsewhere", route: "nick" }),
+        m("org/mine", { state: "added", route: "org/mine", listed: false }),
+      ]),
     })
-    expect(sent).toEqual(["deepseek/deepseek-v4.1-pro", "qwen/qwen-4-coder", "google/gemini-nano-banana-3"])
-    expect(out.created).toEqual(["deepseek/deepseek-v4.1-pro", "google/gemini-nano-banana-3"])
-    expect(out.failed).toHaveLength(1)
-    expect(out.failed[0]!.model).toBe("qwen/qwen-4-coder")
-    expect(out.failed[0]!.message).toMatch(/already exists/)
+    await grid(dlg)
+    expect(btn(dlg, "Add Org A")).toHaveTextContent("Add")
+    expect(btn(dlg, "Remove org/b")).toHaveTextContent("Remove")
+    expect(btn(dlg, "Edit route nick")).toHaveTextContent("Edit route")
+    expect([...dlg.querySelectorAll(".am-meta")].map((x) => x.textContent)).toEqual(["Not listed"])
+    expect(dlg.textContent).not.toMatch(/Reasoning|Images|Vision|Tools/)
+    expect(count(dlg)).toBe("4 models")
+    expect(when(dlg)).toBe("Listed just now")
+    await user.click(btn(dlg, "Edit route nick"))
+    expect(onEditRoute).toHaveBeenCalledWith("nick")
+    expect(calls.filter((c) => c.method === "POST")).toEqual([])
   })
 
-  test("progress counts routes, not picks, and ends at the total", async () => {
-    const seen: Array<[number, number]> = []
-    await addRoutes([pick(AN, "claude-haiku-5"), { provider: OR, model: pick(AN, "claude-haiku-5").model }, pick(OR, "qwen/qwen-4-coder")], async () => {}, (d, t) => seen.push([d, t]))
-    expect(seen).toEqual([
-      [0, 2],
-      [1, 2],
-      [2, 2],
-    ])
+  test("Add and Remove apply at once, in place; after a second it says Saving", async () => {
+    const add = gate<unknown>()
+    const { dlg, user } = await openWith({
+      [LIST]: listOf([m("org/a"), m("org/b"), m("org/c")]),
+      [ADD]: () => add.wait,
+      [REMOVE]: { model: m("org/b") },
+    })
+    await grid(dlg)
+    const button = btn(dlg, "Add org/b")
+    await user.click(button)
+    // The same button, already flipped, before the router answers.
+    expect(btn(dlg, "Remove org/b")).toBe(button)
+    expect(button).toHaveFocus()
+    expect(button).toHaveAttribute("aria-busy", "true")
+    // Pressing again while it is being saved sends nothing.
+    await user.click(button)
+    expect(sent(ADD).map((c) => c.body)).toEqual([{ model: "org/b" }])
+    expect(sent(REMOVE)).toHaveLength(0)
+    expect(within(dlg).queryByText("Saving")).toBeNull()
+    expect(await within(dlg).findByText("Saving", undefined, { timeout: 5000 })).toBeInTheDocument()
+    await act(async () => add.open({ model: m("org/b", { state: "added", route: "org/b" }) }))
+    await waitFor(() => expect(button).not.toHaveAttribute("aria-busy"))
+    expect(within(dlg).queryByText("Saving")).toBeNull()
+    expect(rowNames(dlg)).toEqual(["org/a", "org/b", "org/c"])
+    expect(lastSource()).toBe("api_provider:or")
+    await user.click(button)
+    await waitFor(() => expect(sent(REMOVE).map((c) => c.body)).toEqual([{ model: "org/b" }]))
+    await waitFor(() => expect(btn(dlg, "Add org/b")).not.toHaveAttribute("aria-busy"))
   })
 
-  test("discovery patterns match as the router matches: * only, ASCII case-insensitive", () => {
-    expect(globMatch("qwen-*", "QWEN-4")).toBe(true)
-    expect(globMatch("qwen-*", "qwen/qwen-4")).toBe(false)
-    expect(globMatch("*coder*", "qwen/qwen-4-coder")).toBe(true)
-    expect(globMatch("a?c", "abc")).toBe(false)
-    expect(globMatch("**", "")).toBe(true)
-    expect(globMatch("a*b*c", "a".repeat(200) + "c")).toBe(false)
-    const status = includeStatus(["*coder*"], ["*banana*"])
-    expect(status(OR, "qwen/qwen-4-coder")).toBe("Included")
-    expect(status(OR, "google/gemini-nano-banana-3")).toBe("Excluded")
-    expect(status(OR, "deepseek/deepseek-v4.1-pro")).toBeNull()
-    // An empty Include lets everything through, but nothing reads as included: picking narrows it.
-    expect(includeStatus([], [])(OR, "deepseek/deepseek-v4.1-pro")).toBeNull()
-    expect(patternProblem("x".repeat(128))).toBeNull()
-    expect(patternProblem("x".repeat(129))).toBe("Too long")
-    expect(patternProblem("é".repeat(65))).toBe("Too long")
-    expect(patternProblem("a,b")).toBe("Can't include")
+  test("a 409 with a state puts the row in it and says why", async () => {
+    const { dlg, onEditRoute, user } = await openWith({
+      [LIST]: listOf([m("org/a"), m("org/b"), m("org/c", { state: "added", route: "org/c" })]),
+      [ADD]: (c: Call) =>
+        (c.body as { model: string }).model === "org/a" ? conflict("route `nick` already has `org/a`", { state: "elsewhere", route: "nick" }) : conflict("`org/b` is already added", { state: "added", route: "org/b" }),
+      [REMOVE]: conflict("`org/c` is not added", { state: "available" }),
+    })
+    await grid(dlg)
+    await user.click(btn(dlg, "Add org/a"))
+    expect(await within(dlg).findByText("Route nick already has org/a", { selector: ".am-reason" })).toBeInTheDocument()
+    await user.click(btn(dlg, "Edit route nick"))
+    expect(onEditRoute).toHaveBeenCalledWith("nick")
+    await user.click(btn(dlg, "Add org/b"))
+    expect(await within(dlg).findByText("org/b is already added", { selector: ".am-reason" })).toBeInTheDocument()
+    expect(btn(dlg, "Remove org/b")).toBeInTheDocument()
+    await user.click(btn(dlg, "Remove org/c"))
+    expect(await within(dlg).findByText("org/c is not added", { selector: ".am-reason" })).toBeInTheDocument()
+    expect(btn(dlg, "Add org/c")).toBeInTheDocument()
   })
 
-  test("each row's id is encoded once, however many patterns it is matched against", () => {
-    const status = includeStatus(["a-*", "b-*", "*coder*"], ["*banana*", "*nano*"])
-    const encode = vi.spyOn(TextEncoder.prototype, "encode")
+  test("a 409 without one, or any other error, puts the row back and says why; the next press clears it", async () => {
+    let next: unknown = conflict("10000 models are removed already, the most there can be")
+    const { dlg, user } = await openWith({
+      [LIST]: listOf([m("org/a", { state: "added", route: "org/a" }), m("org/b")]),
+      [REMOVE]: () => next,
+      [ADD]: reply(500, { error: { type: "internal", message: "could not write the config" } }),
+    })
+    await grid(dlg)
+    await user.click(btn(dlg, "Remove org/a"))
+    expect(await within(dlg).findByText("10000 models are removed already, the most there can be", { selector: ".am-reason" })).toBeInTheDocument()
+    expect(btn(dlg, "Remove org/a")).toBeInTheDocument()
+    await user.click(btn(dlg, "Add org/b"))
+    expect(await within(dlg).findByText("Could not write the config", { selector: ".am-reason" })).toBeInTheDocument()
+    expect(btn(dlg, "Add org/b")).toBeInTheDocument()
+    next = { model: m("org/a") }
+    await user.click(btn(dlg, "Remove org/a"))
+    await waitFor(() => expect(btn(dlg, "Add org/a")).not.toHaveAttribute("aria-busy"))
+    expect(within(dlg).queryByText(/most there can be/, { selector: ".am-reason" })).toBeNull()
+  })
+
+  test("adding again after a remove sends back what the model had, once", async () => {
+    const had: ModelDetails = { display_name: "Mine", context_window: 9000, input_modalities: ["text", "pdf"], image_generation: false }
+    const on = m("org/mine", { display_name: "Mine", state: "added", route: "org/mine", listed: false })
+    const { dlg, user } = await openWith({
+      [LIST]: listOf([on, m("org/plain", { state: "added", route: "org/plain" })]),
+      [REMOVE]: (c: Call) => ((c.body as { model: string }).model === "org/mine" ? { model: m("org/mine", { listed: false }), details: had } : { model: m("org/plain") }),
+      [ADD]: (c: Call) => ({ model: { ...on, id: (c.body as { model: string }).model } }),
+    })
+    await grid(dlg)
+    // Found by the name it was given, which goes with its route: the row stays, and so does the way back.
+    await user.type(search(dlg), "mine")
+    await user.click(btn(dlg, "Remove Mine"))
+    await waitFor(() => expect(btn(dlg, "Add Mine")).not.toHaveAttribute("aria-busy"))
+    await user.click(btn(dlg, "Add Mine"))
+    await waitFor(() => expect(sent(ADD).map((c) => c.body)).toEqual([{ model: "org/mine", details: had }]))
+    await user.clear(search(dlg))
+    await user.click(btn(dlg, "Remove org/plain"))
+    await waitFor(() => expect(btn(dlg, "Add org/plain")).not.toHaveAttribute("aria-busy"))
+    await user.click(btn(dlg, "Add org/plain"))
+    await waitFor(() => expect(sent(ADD)).toHaveLength(2))
+    expect(sent(ADD)[1]!.body).toEqual({ model: "org/plain" })
+  })
+
+  test("a remove that answers without details forgets the ones kept from an earlier remove", async () => {
+    const added = m("org/a", { state: "added", route: "org/a" })
+    let removes = 0
+    let adds = 0
+    const { dlg, user } = await openWith({
+      [LIST]: listOf([added]),
+      [REMOVE]: () => (removes++ === 0 ? { model: m("org/a"), details: { display_name: "Old", image_generation: false } } : { model: m("org/a") }),
+      // Another tab added it back meanwhile, plainly.
+      [ADD]: () => (adds++ === 0 ? conflict("`org/a` is already added", { state: "added", route: "org/a" }) : { model: added }),
+    })
+    await grid(dlg)
+    await user.click(btn(dlg, "Remove org/a"))
+    await waitFor(() => expect(btn(dlg, "Add org/a")).not.toHaveAttribute("aria-busy"))
+    await user.click(btn(dlg, "Add org/a"))
+    await waitFor(() => expect(btn(dlg, "Remove org/a")).not.toHaveAttribute("aria-busy"))
+    await user.click(btn(dlg, "Remove org/a"))
+    await waitFor(() => expect(btn(dlg, "Add org/a")).not.toHaveAttribute("aria-busy"))
+    await user.click(btn(dlg, "Add org/a"))
+    await waitFor(() => expect(sent(ADD)).toHaveLength(2))
+    expect(sent(ADD)[1]!.body).toEqual({ model: "org/a" })
+  })
+
+  test("a removed model its API doesn't list keeps its row and its details until the window closes", async () => {
+    const had: ModelDetails = { display_name: "Mine", context_window: 9000, image_generation: false }
+    const mine = m("org/mine", { display_name: "Mine", state: "added", route: "org/mine", listed: false })
+    let added = true
+    // As the router has it: a model that isn't listed is on the list only while it is routed.
+    const over = {
+      [LIST]: () => listOf([m("org/a"), ...(added ? [mine] : []), m("org/z")]),
+      "GET /api/model-sources/api_provider/two/models": listOf([m("org/b")]),
+      [REMOVE]: () => ((added = false), { model: m("org/mine", { listed: false }), details: had }),
+      [ADD]: () => ((added = true), { model: mine }),
+      "POST /api/providers/or/discovery": { ...OR.api, discovery: { enabled: true } },
+      "POST /api/models/refresh": { enabled: true, refreshed_sources: [], discovered_models: 0, pruned: 0, last_refresh_at: null, errors: [] },
+    }
+    const props = { sources: [OR, TWO], initial: OR.key }
+    const { dlg, user, view } = await openWith(over, props)
+    await grid(dlg)
+    const whole = ["org/a", "Mine", "org/z"]
+    const pickProvider = async (name: RegExp) => {
+      await user.click(btn(dlg, /^Provider/))
+      await user.click(within(await screen.findByRole("menu")).getByRole("menuitemradio", { name }))
+    }
+    await user.click(btn(dlg, "Remove Mine"))
+    await waitFor(() => expect(btn(dlg, "Add Mine")).not.toHaveAttribute("aria-busy"))
+
+    await user.click(btn(dlg, "Refresh models"))
+    await waitFor(() => expect(sent(LIST)).toHaveLength(2))
+    await waitFor(() => expect(when(dlg)).toBe("Listed just now"))
+    expect(rowNames(dlg)).toEqual(whole)
+
+    await user.click(within(dlg).getByRole("switch"))
+    await waitFor(() => expect(sent(LIST)).toHaveLength(3))
+    await waitFor(() => expect(when(dlg)).toBe("Listed just now"))
+    expect(rowNames(dlg)).toEqual(whole)
+
+    await pickProvider(/Second/)
+    await within(dlg).findByRole("button", { name: "Add org/b" })
+    expect(rowNames(dlg)).toEqual(["org/b"])
+    await pickProvider(/OpenRouter/)
+    await user.click(await within(dlg).findByRole("button", { name: "Add Mine" }))
+    await waitFor(() => expect(sent(ADD).map((c) => c.body)).toEqual([{ model: "org/mine", details: had }]))
+    await user.click(btn(dlg, "Refresh models"))
+    await waitFor(() => expect(sent(LIST)).toHaveLength(5))
+    await waitFor(() => expect(when(dlg)).toBe("Listed just now"))
+    expect(rowNames(dlg)).toEqual(whole)
+
+    await user.click(btn(dlg, "Remove Mine"))
+    await waitFor(() => expect(btn(dlg, "Add Mine")).not.toHaveAttribute("aria-busy"))
+    view.unmount()
+    const next = await openWith(over, props)
+    await grid(next.dlg)
+    expect(rowNames(next.dlg)).toEqual(["org/a", "org/z"])
+  })
+
+  test("a removed model its API stops listing keeps its row too, as not listed; one it still lists is as the list says", async () => {
+    let reads = 0
+    const { dlg, user } = await openWith({
+      [LIST]: () => listOf(reads++ === 0 ? [m("org/a", { state: "added", route: "org/a" }), m("org/b", { state: "added", route: "org/b" })] : [m("org/b", { state: "elsewhere", route: "nick" })]),
+      // Neither had details to give back.
+      [REMOVE]: (c: Call) => ({ model: m((c.body as { model: string }).model) }),
+    })
+    await grid(dlg)
+    for (const id of ["org/a", "org/b"]) {
+      await user.click(btn(dlg, `Remove ${id}`))
+      await waitFor(() => expect(btn(dlg, `Add ${id}`)).not.toHaveAttribute("aria-busy"))
+    }
+    expect(dlg.querySelector(".am-meta")).toBeNull()
+    await user.click(btn(dlg, "Refresh models"))
+    expect(await within(dlg).findByRole("button", { name: "Edit route nick" })).toBeInTheDocument()
+    expect(rowNames(dlg)).toEqual(["org/a", "org/b"])
+    expect(btn(dlg, "Add org/a")).toBeInTheDocument()
+    expect([...dlg.querySelectorAll(".am-meta")].map((x) => x.textContent)).toEqual(["Not listed"])
+  })
+
+  describe("a removed model's row, when another provider takes the model", () => {
+    const pickProvider = async (user: ReturnType<typeof userEvent.setup>, dlg: HTMLElement, name: RegExp) => {
+      await user.click(btn(dlg, /^Provider/))
+      await user.click(within(await screen.findByRole("menu")).getByRole("menuitemradio", { name }))
+    }
+    const id = "org/mine"
+    const had: ModelDetails = { display_name: "Mine", context_window: 9000, image_generation: false }
+    const added = m(id, { state: "added", route: id, listed: false })
+
+    test("says whose it is, and offers it again once that one lets go", async () => {
+      // As the router has it: a model neither API lists is only on the list of the one that has it.
+      let owner: "or" | "two" | null = "or"
+      const two = "/api/model-sources/api_provider/two"
+      const { dlg, user } = await openWith(
+        {
+          [LIST]: () => listOf([m("org/a"), ...(owner === "or" ? [{ ...added, display_name: "Mine" }] : [])]),
+          [`GET ${two}/models`]: () => listOf([m("org/b"), ...(owner === "two" ? [added] : [])]),
+          [DIR]: { status: "off", exact: false, models: [] },
+          [REMOVE]: () => ((owner = null), { model: m(id, { listed: false }), details: had }),
+          [ADD]: () => ((owner = "or"), { model: added }),
+          [`POST ${two}/add`]: () => ((owner = "two"), { model: added }),
+          [`POST ${two}/remove`]: () => ((owner = null), { model: m(id, { listed: false }) }),
+        },
+        { sources: [OR, TWO], initial: OR.key }
+      )
+      await grid(dlg)
+      await user.click(btn(dlg, "Remove Mine"))
+      await waitFor(() => expect(btn(dlg, "Add Mine")).not.toHaveAttribute("aria-busy"))
+
+      await pickProvider(user, dlg, /Second/)
+      await within(dlg).findByRole("button", { name: "Add org/b" })
+      await user.click(btn(dlg, "Custom model"))
+      await user.type(within(dlg).getByLabelText("Model ID"), id)
+      await user.click(btn(dlg, "Add"))
+      await within(dlg).findByRole("button", { name: `Remove ${id}` })
+
+      await pickProvider(user, dlg, /OpenRouter/)
+      expect(await within(dlg).findByRole("button", { name: `Edit route ${id}` })).toBeInTheDocument()
+      expect(rowNames(dlg)).toEqual(["org/a", "Mine"])
+      expect(within(dlg).queryByRole("button", { name: "Add Mine" })).toBeNull()
+
+      await pickProvider(user, dlg, /Second/)
+      await user.click(await within(dlg).findByRole("button", { name: `Remove ${id}` }))
+      await waitFor(() => expect(btn(dlg, `Add ${id}`)).not.toHaveAttribute("aria-busy"))
+      await pickProvider(user, dlg, /OpenRouter/)
+      await user.click(await within(dlg).findByRole("button", { name: "Add Mine" }))
+      await waitFor(() => expect(sent(ADD).map((c) => c.body)).toEqual([{ model: id, details: had }]))
+    })
+
+    test("a subscription's answer counts too, even once the window is back on the API", async () => {
+      const late = gate<unknown>()
+      let there = true
+      const sub = "/api/model-sources/subscription/codex"
+      const { dlg, user } = await openWith(
+        {
+          [LIST]: () => listOf([m("org/a"), ...(there ? [added] : [])]),
+          [REMOVE]: () => ((there = false), { model: m(id, { listed: false }) }),
+          [`GET ${sub}/models`]: listOf([m(id)]),
+          [`POST ${sub}/add`]: () => late.wait,
+        },
+        { sources: [GPT, OR], initial: OR.key }
+      )
+      await grid(dlg)
+      await user.click(btn(dlg, `Remove ${id}`))
+      await waitFor(() => expect(btn(dlg, `Add ${id}`)).not.toHaveAttribute("aria-busy"))
+      await pickProvider(user, dlg, /ChatGPT/)
+      await user.click(await within(dlg).findByRole("button", { name: `Add ${id}` }))
+      await pickProvider(user, dlg, /OpenRouter/)
+      await within(dlg).findByRole("button", { name: "Add org/a" })
+      expect(btn(dlg, `Add ${id}`)).toBeInTheDocument()
+      await act(async () => late.open({ model: m(id, { state: "added", route: id }) }))
+      expect(await within(dlg).findByRole("button", { name: `Edit route ${id}` })).toBeInTheDocument()
+    })
+
+    test("a custom model refused elsewhere, because a route has it, says so in the kept row", async () => {
+      let there = true
+      const two = "/api/model-sources/api_provider/two"
+      const { dlg, user } = await openWith(
+        {
+          [LIST]: () => listOf([m("org/a"), ...(there ? [added] : [])]),
+          [REMOVE]: () => ((there = false), { model: m(id, { listed: false }) }),
+          [`GET ${two}/models`]: listOf([m("org/b")]),
+          [`POST ${two}/add`]: conflict("route `nick` already has it", { state: "elsewhere", route: "nick" }),
+          [DIR]: { status: "off", exact: false, models: [] },
+        },
+        { sources: [OR, TWO], initial: OR.key }
+      )
+      await grid(dlg)
+      await user.click(btn(dlg, `Remove ${id}`))
+      await waitFor(() => expect(btn(dlg, `Add ${id}`)).not.toHaveAttribute("aria-busy"))
+      await pickProvider(user, dlg, /Second/)
+      await within(dlg).findByRole("button", { name: "Add org/b" })
+      await user.click(btn(dlg, "Custom model"))
+      await user.type(within(dlg).getByLabelText("Model ID"), id)
+      await user.click(btn(dlg, "Add"))
+      await within(dlg).findByRole("alert")
+      await user.click(btn(dlg, "Back"))
+      // No row here for a model this API neither lists nor has.
+      expect(rowNames(dlg)).toEqual(["org/b"])
+      await pickProvider(user, dlg, /OpenRouter/)
+      expect(await within(dlg).findByRole("button", { name: "Edit route nick" })).toBeInTheDocument()
+    })
+  })
+
+  test("the same refusal twice is read out twice: the words go while it is asked again", async () => {
+    const again = gate<unknown>()
+    const no = conflict("no room")
+    let asked = 0
+    const { dlg, user } = await openWith({ [LIST]: listOf([m("org/a")]), [ADD]: () => (asked++ === 0 ? no : again.wait) })
+    await grid(dlg)
+    const said = () => dlg.querySelector("p.sr-only")!.textContent
+    await user.click(btn(dlg, "Add org/a"))
+    await waitFor(() => expect(said()).toBe("org/a: No room"))
+    await user.click(btn(dlg, "Add org/a"))
+    expect(said()).toBe("")
+    await act(async () => again.open(no))
+    await waitFor(() => expect(said()).toBe("org/a: No room"))
+  })
+
+  test("a 409 that names a state reloads the page behind when the window closes; one without doesn't", async () => {
+    let info: object = {}
+    const { dlg, user, view } = await openWith({ [LIST]: listOf([m("org/a")]), [ADD]: () => conflict("no", info), [PAGE]: {} })
+    render(<PageBehind />)
+    await grid(dlg)
+    await user.click(btn(dlg, "Add org/a"))
+    await within(dlg).findByText("No", { selector: ".am-reason" })
+    view.unmount()
+    expect(sent(PAGE)).toHaveLength(1)
+
+    info = { state: "elsewhere", route: "nick" }
+    const next = render(<AddModelsDialog open onOpenChange={() => {}} sources={[OR]} onEditRoute={() => {}} />)
+    const again = await screen.findByRole("dialog")
+    await grid(again)
+    await user.click(btn(again, "Add org/a"))
+    await within(again).findByRole("button", { name: "Edit route nick" })
+    expect(sent(PAGE)).toHaveLength(1)
+    next.unmount()
+    await waitFor(() => expect(sent(PAGE)).toHaveLength(2))
+  })
+
+  test("a subscription's add never sends details, even after a remove that answered with some", async () => {
+    const at = "/api/model-sources/subscription/codex"
+    const { dlg, user } = await openWith(
+      {
+        [`GET ${at}/models`]: listOf([m("gpt-a", { state: "added", route: "gpt-a" })]),
+        // A router that takes an explicit subscription route away says what went with it.
+        [`POST ${at}/remove`]: { model: m("gpt-a"), details: { display_name: "Mine", image_generation: false } },
+        [`POST ${at}/add`]: { model: m("gpt-a", { state: "added", route: "gpt-a" }) },
+      },
+      { sources: [GPT] }
+    )
+    await grid(dlg)
+    await user.click(btn(dlg, "Remove gpt-a"))
+    await waitFor(() => expect(btn(dlg, "Add gpt-a")).not.toHaveAttribute("aria-busy"))
+    await user.click(btn(dlg, "Add gpt-a"))
+    await waitFor(() => expect(sent(`POST ${at}/add`).map((c) => c.body)).toEqual([{ model: "gpt-a" }]))
+  })
+
+  test("the details open from the name, with Edit only on an added API model", async () => {
+    const { dlg, user } = await openWith({
+      [LIST]: listOf([
+        m("org/a", { display_name: "Org A", state: "added", route: "org/a", context_window: 1_000_000, input_modalities: ["text", "image", "pdf"], efforts: ["low", "high"], default_effort: "low" }),
+        m("org/pic", { image_generation: true }),
+        m("org/c", { state: "elsewhere", route: "nick" }),
+      ]),
+    })
+    await grid(dlg)
+    const pairs = () => [...dlg.querySelectorAll(".am-details dl > div")].map((d) => [...d.children].map((x) => x.textContent))
+    const name = btn(dlg, /^Org A/)
+    expect(name).toHaveAttribute("aria-expanded", "false")
+    await user.click(name)
+    expect(name).toHaveAttribute("aria-expanded", "true")
+    // The row shows the name and the id: neither is said twice.
+    expect(pairs()).toEqual([["Context", "1M"], ["Accepts", "Vision, PDF"], ["Efforts", "low, high"], ["Default effort", "low"]])
+    expect(btn(dlg, "Edit Org A")).toBeInTheDocument()
+    // One at a time.
+    await user.click(btn(dlg, "org/pic"))
+    expect(pairs()).toEqual([["Creates", "Images"]])
+    expect(within(dlg).queryByRole("button", { name: /^Edit org/ })).toBeNull()
+    await user.click(btn(dlg, "org/c"))
+    expect(pairs()).toEqual([["Route", "nick"]])
+  })
+
+  test("a name or id cut short in its row is whole in the details; a model nothing is known of says so", async () => {
+    const wide = vi.spyOn(Element.prototype, "scrollWidth", "get").mockImplementation(function (this: Element) {
+      return (this.textContent ?? "").length > 20 ? 500 : 0
+    })
     try {
-      expect(status(OR, "qwen/qwen-4-coder")).toBe("Included")
-      expect(status(OR, "deepseek/deepseek-v4.1-pro")).toBeNull()
-      expect(encode).toHaveBeenCalledTimes(2)
+      const long = "vendor/a-model-id-that-is-far-too-long"
+      const { dlg, user } = await openWith({ [LIST]: listOf([m("org/a", { display_name: "A" }), m(long, { display_name: "A model name that is far too long" }), m("org/mine", { state: "added", route: "org/mine" })]) })
+      await grid(dlg)
+      const pairs = () => [...dlg.querySelectorAll(".am-details dl > div")].map((d) => [...d.children].map((x) => x.textContent))
+      await user.click(btn(dlg, /^A model name/))
+      expect(pairs()).toEqual([["Name", "A model name that is far too long"], ["ID", long]])
+      await user.click(btn(dlg, /^A ?org/))
+      expect(pairs()).toEqual([])
+      expect(within(dlg).getByText("No details")).toBeInTheDocument()
+      // With something to press there, nothing needs saying.
+      await user.click(btn(dlg, "org/mine"))
+      expect(btn(dlg, "Edit org/mine")).toBeInTheDocument()
+      expect(within(dlg).queryByText("No details")).toBeNull()
     } finally {
-      encode.mockRestore()
+      wide.mockRestore()
     }
   })
 
-  test("a new route's aliases that a client can already call are named, each once", () => {
-    const routed = new Set(["claude-opus-5-5", "opus", "qwen/qwen-4-coder"])
-    expect(routedAliases(["opus", "fresh", "claude-opus-5-5", "qwen/qwen-4-coder", "opus"], routed)).toEqual(["opus", "claude-opus-5-5", "qwen/qwen-4-coder"])
-    expect(routedAliases(["fresh", "opus-latest"], routed)).toEqual([])
+  test("suggested models come first with Add all, only for ids the API has, and not while searching", async () => {
+    const { dlg, user } = await openWith(
+      { [LIST]: listOf([m("org/a"), m("org/b", { state: "added", route: "org/b" }), m("org/c")]), [ADD]: (c: Call) => ({ model: m((c.body as { model: string }).model, { state: "added" }) }) },
+      { suggested: ["org/c", "org/b", "org/ghost", "org/a"] }
+    )
+    await grid(dlg)
+    expect(rowNames(dlg)).toEqual(["org/c", "org/b", "org/a", "org/a", "org/b", "org/c"])
+    expect([...dlg.querySelectorAll(".am-group > span")].map((x) => x.textContent)).toEqual(["Suggested", "All models"])
+    expect(sent(ADD)).toHaveLength(0)
+    await user.click(btn(dlg, "Add all"))
+    await waitFor(() => expect(sent(ADD).map((c) => c.body)).toEqual([{ model: "org/c" }, { model: "org/a" }]))
+    await user.type(search(dlg), "org/a")
+    expect(rowNames(dlg)).toEqual(["org/a"])
   })
 
-  test("chosen ids append to Include once each, keeping its patterns", () => {
-    expect(appendPatterns("", ["a/b"])).toBe("a/b")
-    expect(appendPatterns("deepseek-*, qwen-*", ["qwen/qwen-4-coder", "deepseek-*", "qwen/qwen-4-coder"])).toBe("deepseek-*, qwen-*, qwen/qwen-4-coder")
+  test("nothing is suggested by default", async () => {
+    const { dlg } = await openWith({ [LIST]: listOf([m("org/a")]) })
+    await grid(dlg)
+    expect(within(dlg).queryByText("Suggested")).toBeNull()
   })
 })
 
-// ---------------------------------------------------------------- the dialog, against the demo router
+// ---------------------------------------------------------------- list states
 
-const puts = () => calls.filter((c) => c.method === "PUT" && c.url.startsWith("/api/models/"))
-const modelLists = () => calls.filter((c) => c.method === "GET" && /^\/api\/providers\/[^/]+\/models/.test(c.url))
+describe("each list state", () => {
+  test("loading: placeholder rows and Listing models", async () => {
+    const { dlg } = await openWith({ [LIST]: () => new Promise(() => {}) })
+    expect(when(dlg)).toBe("Listing models")
+    expect(count(dlg)).toBe("")
+    expect(dlg.querySelectorAll(".am-skel").length).toBeGreaterThan(3)
+    expect(within(dlg).queryByRole("grid")).toBeNull()
+    expect(within(dlg).queryByRole("button", { name: "Custom model" })).toBeNull()
+  })
 
-async function openAdd(provider: string | null = "openrouter") {
-  window.history.replaceState(null, "", provider ? `/routes?add=1&provider=${provider}` : "/routes?add=1")
-  render(<Routes />)
-  return screen.findByRole("dialog", { name: "Add models" })
-}
-/** The demo router with only these custom APIs enabled, in its own order. */
-async function onlyApis(ids: string[]) {
-  const all = await demoFetch<{ providers: ApiProvider[] }>("GET", "/api/providers")
-  return { "GET /api/providers": { ...all, providers: all.providers.filter((p) => ids.includes(p.id)) } }
-}
-const listbox = (dlg: HTMLElement) => within(dlg).findByRole("listbox", { name: "Models" })
-const option = (dlg: HTMLElement, id: RegExp) => within(dlg).getByRole("option", { name: id })
-const optAt = (list: HTMLElement, i: number) => document.getElementById(`${list.id}-opt-${i}`)
-const activeOf = (list: HTMLElement) => list.getAttribute("aria-activedescendant")
-const optId = (list: HTMLElement, i: number) => `${list.id}-opt-${i}`
+  test("failed: says why, tries again, and searches models.dev; what is routed still shows", async () => {
+    let n = 0
+    const { dlg, user } = await openWith({
+      [LIST]: () => (n++ === 0 ? listOf([m("org/a", { state: "added", listed: false })], { list: { status: "failed", message: "credential was rejected" }, total: undefined }) : listOf([m("org/a", { state: "added" })])),
+    })
+    await grid(dlg)
+    expect(problem(dlg)).toBe("Couldn't list models · Key rejected Try again")
+    // Nor say how many there are.
+    expect(count(dlg)).toBe("")
+    expect(search(dlg)).toHaveAccessibleName("Search models.dev")
+    expect(btn(dlg, "Remove org/a")).toBeInTheDocument()
+    // An unread list can't say what isn't on it.
+    expect(within(dlg).queryByText("Not listed")).toBeNull()
+    await user.click(btn(dlg, "Try again"))
+    await waitFor(() => expect(count(dlg)).toBe("1 model"))
+    expect(problem(dlg)).toBe("")
+    expect(when(dlg)).toBe("Listed just now")
+    expect(calls.filter((c) => c.url.startsWith(BASE)).map((c) => c.url)).toEqual([`${BASE}/models`, `${BASE}/models?refresh=1`])
+    expect(search(dlg)).toHaveFocus()
+    expect(search(dlg)).toHaveAccessibleName("Search models")
+  })
 
-describe("Add models dialog", () => {
-  test("opens on the linked API with the search focused, and adds the picked models as routes", async () => {
+  test("none: No model list, and a search of models.dev", async () => {
+    const { dlg } = await openWith({ [LIST]: listOf([], { list: { status: "none" }, total: undefined, fetched_at: undefined }) })
+    await waitFor(() => expect(when(dlg)).toBe("No model list"))
+    expect(problem(dlg)).toBe("")
+    expect(search(dlg)).toHaveAttribute("placeholder", "Search models.dev")
+    expect(btn(dlg, "Custom model")).toBeInTheDocument()
+  })
+
+  test("part of a long list: how many of how many", async () => {
+    const { dlg, user } = await openWith({ [LIST]: listOf(Array.from({ length: 400 }, (_, i) => m(`org/m-${String(i).padStart(3, "0")}`)), { truncated: true, total: 1214 }) })
+    await grid(dlg)
+    expect(count(dlg)).toBe("400 of 1,214 models")
+    // A search is of the ones held.
+    await user.type(search(dlg), "m-39")
+    expect(count(dlg)).toBe("10 of 400")
+    await user.clear(search(dlg))
+    expect(dlg.querySelectorAll(".am-item").length).toBeLessThan(60)
+  })
+
+  test("an API with nothing on its list, and a list that can't be reached", async () => {
+    const empty = await openWith({ [LIST]: listOf([]) })
+    expect(await within(empty.dlg).findByText("No models")).toBeInTheDocument()
+    empty.view.unmount()
+    const { dlg } = await openWith({ [LIST]: reply(500, { error: { type: "internal", message: "database is locked" } }) })
+    await waitFor(() => expect(problem(dlg)).toBe("Couldn't list models · Database is locked Try again"))
+  })
+
+  test("an older router: models can't be changed here, and the rest of the window still works", async () => {
+    const { dlg, user } = await openWith({ [LIST]: reply(404, { error: { type: "not_found", message: "unknown admin endpoint" } }) }, { sources: [OR, TWO], initial: OR.key })
+    expect(await within(dlg).findByText("Models can't be changed here")).toBeInTheDocument()
+    for (const role of ["searchbox", "switch", "grid"]) expect(within(dlg).queryByRole(role)).toBeNull()
+    for (const name of ["Custom model", "Refresh models"]) expect(within(dlg).queryByRole("button", { name })).toBeNull()
+    await user.click(btn(dlg, /^Provider: OpenRouter/))
+    expect(await screen.findByRole("menuitemradio", { name: /Second/ })).toBeInTheDocument()
+    await user.keyboard("{Escape}")
+    expect(btn(dlg, "Done")).toBeInTheDocument()
+  })
+
+  test("a subscription refreshes its accounts, then reads the list again, never with ?refresh", async () => {
+    const at = "/api/model-sources/subscription/codex/models"
+    const { dlg, user } = await openWith(
+      {
+        [`GET ${at}`]: listOf([m("gpt-a", { state: "added" })]),
+        "POST /api/models/refresh": { enabled: true, refreshed_sources: [], discovered_models: 0, pruned: 0, last_refresh_at: null, errors: [{ source_kind: "subscription", source_id: "cx-1", message: "timed out after 15s" }] },
+      },
+      { sources: [GPT] }
+    )
+    await grid(dlg)
+    // Nothing of an API's: no custom model, no automatic adding, no Edit.
+    expect(within(dlg).queryByRole("button", { name: "Custom model" })).toBeNull()
+    expect(within(dlg).queryByRole("switch")).toBeNull()
+    await user.click(btn(dlg, "gpt-a"))
+    expect(within(dlg).queryByRole("button", { name: "Edit gpt-a" })).toBeNull()
+    calls.length = 0
+    await user.click(btn(dlg, "Refresh models"))
+    await waitFor(() => expect(problem(dlg)).toBe("Couldn't refresh · Timed out"))
+    expect(count(dlg)).toBe("1 model")
+    expect(calls.map((c) => `${c.method} ${c.url}`)).toEqual(["POST /api/models/refresh", `GET ${at}`])
+    expect(calls[0]!.body).toEqual({ source_kind: "subscription" })
+  })
+
+  test("a change answered while the list is read again is not undone by the older list", async () => {
+    const list = gate<unknown>()
+    let n = 0
+    const { dlg, user } = await openWith({
+      [LIST]: () => (n++ === 0 ? listOf([m("org/a"), m("org/b")]) : list.wait),
+      [ADD]: { model: m("org/a", { state: "added", route: "org/a" }) },
+    })
+    await grid(dlg)
+    await user.click(btn(dlg, "Refresh models"))
+    await user.click(btn(dlg, "Add org/a"))
+    await waitFor(() => expect(btn(dlg, "Remove org/a")).not.toHaveAttribute("aria-busy"))
+    await act(async () => list.open(listOf([m("org/a"), m("org/b"), m("org/new")])))
+    await waitFor(() => expect(btn(dlg, "Add org/new")).toBeInTheDocument())
+    expect(btn(dlg, "Remove org/a")).toBeInTheDocument()
+  })
+})
+
+// ---------------------------------------------------------------- search
+
+describe("search", () => {
+  const dir = (models: Array<Partial<DirectoryModel> & { id: string }>, over: object = {}) => ({ status: "ok", exact: true, models: models.map((x) => ({ image_generation: false, state: "available", ...x })), ...over })
+
+  test("the API's own list first; models.dev only from two characters and only without a match", async () => {
+    const { dlg, user } = await openWith({
+      [LIST]: listOf([m("org/alpha", { display_name: "Alpha One" }), m("org/beta")]),
+      [DIR]: dir([{ id: "acme/atlas", display_name: "Atlas", context_window: 5000, input_modalities: ["pdf"] }, { id: "acme/atlas-9", state: "elsewhere", route: "nine" }]),
+      [ADD]: { model: m("acme/atlas", { display_name: "Atlas", state: "added", listed: false }) },
+    })
+    await grid(dlg)
+    expect(count(dlg)).toBe("2 models")
+    await user.type(search(dlg), "one alpha")
+    expect(rowNames(dlg)).toEqual(["Alpha One"])
+    expect(count(dlg)).toBe("1 of 2")
+    await user.clear(search(dlg))
+    await user.type(search(dlg), "z")
+    expect(within(dlg).getByText("No matches")).toBeInTheDocument()
+    await new Promise((r) => setTimeout(r, 350))
+    expect(sent(DIR)).toHaveLength(0)
+
+    await user.clear(search(dlg))
+    await user.type(search(dlg), "atlas")
+    expect(await within(dlg).findByText("Not listed by OpenRouter")).toBeInTheDocument()
+    expect(sent(DIR).at(-1)!.url).toBe("/api/model-directory?provider=or&q=atlas")
+    expect(btn(dlg, "Edit route nine")).toBeInTheDocument()
+    // Known to be this API's own id: added at once, with what models.dev says of it. The row stays where it is.
+    await user.click(btn(dlg, "Add Atlas"))
+    await waitFor(() => expect(sent(ADD).map((c) => c.body)).toEqual([{ model: "acme/atlas", details: { display_name: "Atlas", context_window: 5000, input_modalities: ["text", "pdf"], image_generation: false } }]))
+    expect(await within(dlg).findByRole("button", { name: "Remove Atlas" })).toBeInTheDocument()
+    expect(within(dlg).getByText("Not listed by OpenRouter")).toBeInTheDocument()
+    // The next search finds it in the list.
+    await user.type(search(dlg), " acme")
+    expect(rowNames(dlg)).toEqual(["Atlas"])
+    expect(within(dlg).queryByText("Not listed by OpenRouter")).toBeNull()
+    expect(within(dlg).getByText("Not listed")).toBeInTheDocument()
+  })
+
+  test("ids that aren't known to be this API's open the form, filled in", async () => {
+    const { dlg, user } = await openWith({ [LIST]: listOf([m("org/a")]), [DIR]: dir([{ id: "acme/atlas", display_name: "Atlas", context_window: 400_000, input_modalities: ["text"], efforts: ["low"] }], { exact: false }) })
+    await grid(dlg)
+    await user.type(search(dlg), "atlas")
+    await user.click(await within(dlg).findByRole("button", { name: "Add Atlas" }))
+    expect(sent(ADD)).toHaveLength(0)
+    expect(await screen.findByRole("dialog", { name: "Custom model" })).toBe(dlg)
+    expect(within(dlg).getByLabelText("Model ID")).toHaveValue("acme/atlas")
+    expect(within(dlg).getByLabelText("Name")).toHaveValue("Atlas")
+    expect(within(dlg).getByLabelText("Context window")).toHaveValue("400K")
+    expect(within(dlg).getByLabelText("Efforts")).toHaveValue("low")
+    expect(btn(dlg, "Vision")).toHaveAttribute("aria-pressed", "false")
+    // Back to the search as it was.
+    await user.click(btn(dlg, "Back"))
+    expect(search(dlg)).toHaveValue("atlas")
+    expect(search(dlg)).toHaveFocus()
+  })
+
+  test("models.dev unreachable or off: the custom row is still offered", async () => {
+    for (const [status, line] of [["unreachable", "models.dev unreachable"], ["off", "No matches"]] as const) {
+      const { dlg, user, view } = await openWith({ [LIST]: listOf([m("org/a")]), [DIR]: { status, exact: false, models: [] } })
+      await grid(dlg)
+      await user.type(search(dlg), "acme/foo")
+      expect(await within(dlg).findByText(line)).toBeInTheDocument()
+      await user.click(btn(dlg, "Add “acme/foo” as a custom model"))
+      expect(within(dlg).getByLabelText("Model ID")).toHaveValue("acme/foo")
+      view.unmount()
+    }
+  })
+
+  test("a list cut short can't say what isn't on it", async () => {
+    const { dlg, user } = await openWith({ [LIST]: listOf([m("org/a"), m("org/own", { state: "added", listed: false })], { truncated: true, total: 9000 }), [DIR]: dir([{ id: "acme/atlas" }]) })
+    await grid(dlg)
+    await user.type(search(dlg), "atlas")
+    expect(await within(dlg).findByText("models.dev")).toBeInTheDocument()
+    expect(within(dlg).queryByText(/^Not listed/)).toBeNull()
+  })
+
+  test("one total, searching or not: a model added by hand counts though the API doesn't list it", async () => {
+    const { dlg, user } = await openWith({ [LIST]: listOf([m("org/a"), m("org/b"), m("org/own", { state: "added", listed: false })]) })
+    await grid(dlg)
+    expect(count(dlg)).toBe("3 models")
+    await user.type(search(dlg), "own")
+    expect(count(dlg)).toBe("1 of 3")
+  })
+
+  test("a list that failed or doesn't exist searches models.dev beside what is routed, under its own name", async () => {
+    const { dlg, user } = await openWith({
+      [LIST]: listOf([m("acme/atlas", { state: "added", listed: false })], { list: { status: "none" }, total: undefined }),
+      [DIR]: dir([{ id: "acme/atlas", state: "added" }, { id: "acme/atlas-2" }]),
+    })
+    await grid(dlg)
+    await user.type(search(dlg), "atlas")
+    expect(await within(dlg).findByText("models.dev")).toBeInTheDocument()
+    expect(rowNames(dlg).slice(0, 2)).toEqual(["acme/atlas", "acme/atlas-2"])
+    expect(within(dlg).queryByText(/^Not listed/)).toBeNull()
+  })
+
+  test("a subscription is never searched on models.dev and takes no custom model", async () => {
+    const { dlg, user } = await openWith({ "GET /api/model-sources/subscription/codex/models": listOf([m("gpt-a")]) }, { sources: [GPT] })
+    await grid(dlg)
+    await user.type(search(dlg), "acme/foo")
+    expect(within(dlg).getByText("No matches")).toBeInTheDocument()
+    await new Promise((r) => setTimeout(r, 350))
+    expect(sent(DIR)).toHaveLength(0)
+    expect(within(dlg).queryByText(/as a custom model/)).toBeNull()
+  })
+})
+
+// ---------------------------------------------------------------- the form
+
+describe("the custom model form", () => {
+  test("an id alone sends no details; no Tools, Reasoning or Small and fast; an id with a space can't be added", async () => {
+    const { dlg, user } = await openWith({ [LIST]: listOf([m("org/a")]), [DIR]: { status: "ok", exact: true, models: [] }, [ADD]: { model: m("acme/foo", { state: "added", listed: false }) } })
+    await grid(dlg)
+    await user.click(btn(dlg, "Custom model"))
+    const id = within(dlg).getByLabelText("Model ID")
+    expect(id).toHaveFocus()
+    expect(btn(dlg, "Add")).toBeDisabled()
+    expect(btn(dlg, "Vision")).toHaveAttribute("aria-pressed", "true")
+    for (const name of ["PDF", "Audio", "Video"]) expect(btn(dlg, name)).toHaveAttribute("aria-pressed", "false")
+    expect(dlg.textContent).not.toMatch(/Tools|Reasoning|Small and fast/)
+    await user.type(id, "acme/ foo")
+    expect(within(dlg).getByText("No spaces")).toBeInTheDocument()
+    expect(btn(dlg, "Add")).toBeDisabled()
+    await user.clear(id)
+    await user.type(id, "acme/foo")
+    await user.click(btn(dlg, "Add"))
+    await waitFor(() => expect(sent(ADD).map((c) => c.body)).toEqual([{ model: "acme/foo" }]))
+    // Back in the list, on the new row.
+    await waitFor(() => expect(btn(dlg, "Remove acme/foo")).toHaveFocus())
+    expect(rowNames(dlg)).toEqual(["acme/foo", "org/a"])
+  })
+
+  test("models.dev fills what isn't typed, by exact id, and what is typed stays", async () => {
+    const { dlg, user } = await openWith({
+      [LIST]: listOf([]),
+      [DIR]: { status: "ok", exact: false, models: [{ id: "acme/foo", display_name: "Foo", image_generation: false, context_window: 1_050_000, input_modalities: ["text", "image", "pdf"], state: "available" }] },
+      [ADD]: { model: m("acme/foo", { state: "added", listed: false }) },
+    })
+    await user.click(await within(dlg).findByRole("button", { name: "Custom model" }))
+    await user.type(within(dlg).getByLabelText("Name"), "Mine")
+    await user.type(within(dlg).getByLabelText("Model ID"), "acme/foo")
+    await waitFor(() => expect(within(dlg).getByLabelText("Context window")).toHaveValue("1.05M"))
+    expect(sent(DIR).at(-1)!.url).toBe("/api/model-directory?provider=or&id=acme%2Ffoo")
+    expect(within(dlg).getByLabelText("Name")).toHaveValue("Mine")
+    expect(btn(dlg, "PDF")).toHaveAttribute("aria-pressed", "true")
+    await user.click(btn(dlg, "Audio"))
+    const size = within(dlg).getByLabelText("Context window")
+    await user.clear(size)
+    await user.type(size, "lots")
+    expect(within(dlg).getByText("Tokens, like 200K or 1M")).toBeInTheDocument()
+    expect(btn(dlg, "Add")).toBeDisabled()
+    await user.clear(size)
+    await user.type(size, "200K")
+    await user.click(btn(dlg, "Add"))
+    await waitFor(() => expect(sent(ADD)).toHaveLength(1))
+    expect(sent(ADD)[0]!.body).toEqual({ model: "acme/foo", details: { display_name: "Mine", context_window: 200_000, input_modalities: ["text", "image", "pdf", "audio"], image_generation: false } })
+  })
+
+  test("a refused add keeps the form and says why", async () => {
+    const { dlg, user } = await openWith({ [LIST]: listOf([m("org/a")]), [DIR]: { status: "off", exact: false, models: [] }, [ADD]: conflict("route `nick` already has `org/a`", { state: "elsewhere", route: "nick" }) })
+    await grid(dlg)
+    await user.type(search(dlg), "org/a")
+    await user.click(btn(dlg, "Custom model"))
+    await user.click(btn(dlg, "Add"))
+    expect(await within(dlg).findByRole("alert")).toHaveTextContent("Route nick already has org/a")
+    expect(within(dlg).getByLabelText("Model ID")).toHaveValue("org/a")
+    await user.click(btn(dlg, "Back"))
+    expect(btn(dlg, "Edit route nick")).toBeInTheDocument()
+  })
+
+  test("Edit saves only what changed and gives the route back whole", async () => {
+    const tiers = [{ name: null, strategy: "strict_priority", target: { kind: "api_provider_pool", providers: ["or"] } }]
+    const route = { model: "org/a", aliases: [], display_name: "Org A", context_window: 1000, image_generation: true, efforts: ["low"], default_effort: null, tiers, source: { kind: "explicit" } }
+    const { dlg, user } = await openWith({
+      [LIST]: listOf([m("org/a", { display_name: "Org A", state: "added", route: "org/a", context_window: 1000, efforts: ["low"] })]),
+      "GET /api/models/org%2Fa": route,
+      "PUT /api/models/org%2Fa": route,
+    })
+    await grid(dlg)
+    await user.click(btn(dlg, /^Org A/))
+    await user.click(btn(dlg, "Edit Org A"))
+    expect(await screen.findByRole("dialog", { name: "Edit Org A" })).toBe(dlg)
+    expect(within(dlg).getByLabelText("Model ID")).toHaveAttribute("readonly")
+    await waitFor(() => expect(within(dlg).getByLabelText("Context window")).toHaveValue("1K"))
+    expect(btn(dlg, "Save")).toBeDisabled()
+    await user.clear(within(dlg).getByLabelText("Name"))
+    await user.click(btn(dlg, "PDF"))
+    await user.click(btn(dlg, "Save"))
+    await waitFor(() => expect(sent("PUT /api/models/org%2Fa")).toHaveLength(1))
+    expect(sent("PUT /api/models/org%2Fa")[0]!.body).toEqual({ tiers, aliases: [], image_generation: true, display_name: null, input_modalities: ["text", "image", "pdf"] })
+    // An edit asks models.dev nothing.
+    expect(sent(DIR)).toHaveLength(0)
+    await waitFor(() => expect(sent(LIST)).toHaveLength(2))
+    expect(await screen.findByRole("dialog", { name: "Add models" })).toBe(dlg)
+  })
+
+  test("Edit shows what the route has, not what the API lists where the route has nothing", async () => {
+    const tiers = [{ name: null, strategy: "strict_priority", target: { kind: "api_provider_pool", providers: ["or"] } }]
+    const read = gate<unknown>()
+    let reads = 0
+    const route = { model: "org/a", aliases: [], image_generation: false, efforts: [], default_effort: null, tiers, source: { kind: "explicit" } }
+    const { dlg, user } = await openWith({
+      // Its efforts were cleared: the list fills them in from the API's own.
+      [LIST]: listOf([m("org/a", { state: "added", route: "org/a", efforts: ["low", "high"], default_effort: "low" })]),
+      "GET /api/models/org%2Fa": () => (reads++ === 0 ? read.wait : route),
+      "PUT /api/models/org%2Fa": route,
+    })
+    await grid(dlg)
+    await user.click(btn(dlg, "org/a"))
+    await user.click(btn(dlg, "Edit org/a"))
+    const efforts = within(dlg).getByLabelText("Efforts")
+    // Nothing to edit until the route is in.
+    expect(efforts).toHaveAttribute("readonly")
+    expect(btn(dlg, "PDF")).toBeDisabled()
+    await act(async () => read.open(route))
+    await waitFor(() => expect(efforts).not.toHaveAttribute("readonly"))
+    expect(efforts).toHaveValue("")
+    await user.type(efforts, "low, high")
+    await user.click(btn(dlg, "Save"))
+    await waitFor(() => expect(sent("PUT /api/models/org%2Fa").map((c) => c.body)).toEqual([{ tiers, aliases: [], image_generation: false, efforts: ["low", "high"] }]))
+  })
+
+  test("Back from Edit returns to the model's row; from Custom model, to the search", async () => {
+    const { dlg, user } = await openWith({
+      [LIST]: listOf([m("org/a"), m("org/b", { state: "added", route: "org/b" })]),
+      "GET /api/models/org%2Fb": { model: "org/b", aliases: [], image_generation: false, tiers: [], source: { kind: "explicit" } },
+    })
+    await grid(dlg)
+    await user.click(btn(dlg, "org/b"))
+    await user.click(btn(dlg, "Edit org/b"))
+    await user.click(btn(dlg, "Back"))
+    await waitFor(() => expect(btn(dlg, "Remove org/b")).toHaveFocus())
+    await user.click(btn(dlg, "Custom model"))
+    await user.click(btn(dlg, "Back"))
+    await waitFor(() => expect(search(dlg)).toHaveFocus())
+  })
+
+  test("Edit never shows a value it hasn't read; a read that fails can be tried again", async () => {
+    const answers = [gate<unknown>(), gate<unknown>()]
+    let reads = 0
+    const { dlg, user } = await openWith({
+      [LIST]: listOf([m("org/a", { state: "added", route: "org/a", input_modalities: ["text"] })]),
+      "GET /api/models/org%2Fa": () => answers[reads++]!.wait,
+    })
+    await grid(dlg)
+    await user.click(btn(dlg, "org/a"))
+    await user.click(btn(dlg, "Edit org/a"))
+    const vision = btn(dlg, "Vision")
+    expect(vision).toHaveAttribute("aria-pressed", "false")
+    expect(within(dlg).queryByRole("button", { name: "Try again" })).toBeNull()
+    await act(async () => answers[0]!.open(reply(500, { error: { type: "internal", message: "no room" } })))
+    expect(await within(dlg).findByRole("alert")).toHaveTextContent("No room Try again")
+    expect(vision).toHaveAttribute("aria-pressed", "false")
+    await user.click(btn(dlg, "Try again"))
+    expect(within(dlg).queryByRole("alert")).toBeNull()
+    expect(within(dlg).getByLabelText("Name")).toHaveFocus()
+    await act(async () => answers[1]!.open({ model: "org/a", aliases: [], display_name: "Org A", image_generation: false, input_modalities: ["text"], tiers: [], source: { kind: "explicit" } }))
+    await waitFor(() => expect(within(dlg).getByLabelText("Name")).toHaveValue("Org A"))
+    expect(vision).toHaveAttribute("aria-pressed", "false")
+    expect(vision).not.toBeDisabled()
+  })
+
+  test("a model removed before the edit opened can't be edited, and says so", async () => {
+    const { dlg, user } = await openWith({
+      [LIST]: listOf([m("gpt-x", { state: "added", route: "gpt-x" })]),
+      "GET /api/models/gpt-x": reply(404, { error: { type: "not_found", message: "model `gpt-x`" } }),
+    })
+    await grid(dlg)
+    await user.click(btn(dlg, "gpt-x"))
+    await user.click(btn(dlg, "Edit gpt-x"))
+    expect(await within(dlg).findByRole("alert")).toHaveTextContent("No longer added")
+    expect(within(dlg).getByLabelText("Name")).toHaveAttribute("readonly")
+    expect(btn(dlg, "Save")).toBeDisabled()
+  })
+
+  test("a model removed since is not made anew by an edit", async () => {
+    const route = { model: "gpt-x", aliases: [], image_generation: false, tiers: [] }
+    let reads = 0
+    const { dlg, user } = await openWith({
+      [LIST]: listOf([m("gpt-x", { state: "added", route: "gpt-x" })]),
+      "GET /api/models/gpt-x": () => ({ ...route, source: reads++ === 0 ? { kind: "explicit" } : { kind: "wildcard", pattern: "gpt-*", builtin: true } }),
+    })
+    await grid(dlg)
+    await user.click(btn(dlg, "gpt-x"))
+    await user.click(btn(dlg, "Edit gpt-x"))
+    await waitFor(() => expect(within(dlg).getByLabelText("Name")).not.toHaveAttribute("readonly"))
+    await user.type(within(dlg).getByLabelText("Name"), "X")
+    await user.click(btn(dlg, "Save"))
+    expect(await within(dlg).findByRole("alert")).toHaveTextContent("No longer added")
+    expect(calls.some((c) => c.method === "PUT")).toBe(false)
+  })
+})
+
+// ---------------------------------------------------------------- automatic adding
+
+describe("Add all models automatically", () => {
+  const withPatterns: Source = { ...OR, api: { ...OR.api!, discovery: { enabled: false, include: ["deepseek-*", "qwen-*"], exclude: ["*-old"] } } }
+
+  test("switches discovery alone, adds what is listed now, and shows the saved patterns as values", async () => {
+    const { dlg, user } = await openWith(
+      {
+        [LIST]: listOf([m("org/a")]),
+        "POST /api/providers/or/discovery": { ...withPatterns.api, discovery: { ...withPatterns.api!.discovery, enabled: true } },
+        "POST /api/models/refresh": { enabled: true, refreshed_sources: [], discovered_models: 0, pruned: 0, last_refresh_at: null, errors: [] },
+      },
+      { sources: [withPatterns] }
+    )
+    await grid(dlg)
+    expect([...dlg.querySelectorAll(".am-patterns > div")].map((d) => [...d.children].map((x) => x.textContent))).toEqual([["Include", "deepseek-*, qwen-*"], ["Exclude", "*-old"]])
+    const sw = within(dlg).getByRole("switch", { name: "Add all models automatically" })
+    expect(sw).not.toBeChecked()
+    await user.click(sw)
+    await waitFor(() => expect(sent(LIST)).toHaveLength(2))
+    expect(sent("POST /api/providers/or/discovery").map((c) => c.body)).toEqual([{ enabled: true }])
+    expect(sent("POST /api/models/refresh").map((c) => c.body)).toEqual([{ source_kind: "api_provider", source_id: "or" }])
+    expect(sw).toBeChecked()
+    expect(calls.some((c) => c.method === "PUT")).toBe(false)
+  })
+
+  test("while the models are still being asked for, it can be switched off again", async () => {
+    const asked = gate<unknown>()
+    const { dlg, user } = await openWith({
+      [LIST]: listOf([m("org/a")]),
+      "POST /api/providers/or/discovery": (c: Call) => ({ ...OR.api, discovery: { enabled: (c.body as { enabled: boolean }).enabled } }),
+      "POST /api/models/refresh": () => asked.wait,
+    })
+    await grid(dlg)
+    const sw = within(dlg).getByRole("switch")
+    await user.click(sw)
+    await waitFor(() => expect(sent("POST /api/models/refresh")).toHaveLength(1))
+    await user.click(sw)
+    await waitFor(() => expect(sent("POST /api/providers/or/discovery").map((c) => c.body)).toEqual([{ enabled: true }, { enabled: false }]))
+    expect(sw).not.toBeChecked()
+    await act(async () => asked.open({ enabled: true, refreshed_sources: [], discovered_models: 0, pruned: 0, last_refresh_at: null, errors: [] }))
+    expect(sw).not.toBeChecked()
+  })
+
+  test("a refused switch goes back and says why; an API without patterns shows none", async () => {
+    const { dlg, user } = await openWith({ [LIST]: listOf([m("org/a")]), "POST /api/providers/or/discovery": reply(500, { error: { type: "internal", message: "could not write the config" } }) })
+    await grid(dlg)
+    expect(dlg.querySelector(".am-patterns")).toBeNull()
+    const sw = within(dlg).getByRole("switch")
+    await user.click(sw)
+    expect(await within(dlg).findByRole("alert")).toHaveTextContent("Could not write the config")
+    expect(sw).not.toBeChecked()
+  })
+
+  const SWITCH = "POST /api/providers/or/discovery"
+  const FETCH = "POST /api/models/refresh"
+  const on = { ...OR.api, discovery: { enabled: true } }
+  const sum = (over: object = {}) => ({ enabled: true, refreshed_sources: [], discovered_models: 0, pruned: 0, last_refresh_at: null, errors: [], ...over })
+
+  test("a switch refused after the window closed says so", async () => {
+    const late = gate<unknown>()
+    const { dlg, user, view } = await openWith({ [LIST]: listOf([m("org/a")]), [SWITCH]: () => late.wait })
+    await grid(dlg)
+    await user.click(within(dlg).getByRole("switch"))
+    view.unmount()
+    await act(async () => late.open(reply(500, { error: { type: "internal", message: "no room" } })))
+    await waitFor(() => expect(toastMock.error).toHaveBeenCalledWith("Couldn't turn on automatic adding for OpenRouter", { description: "No room" }))
+  })
+
+  test("a switch refused after another provider was picked says so, and not under that one", async () => {
+    const late = gate<unknown>()
+    const { dlg, user } = await openWith(
+      { [LIST]: listOf([m("org/a")]), "GET /api/model-sources/api_provider/two/models": listOf([m("org/b")]), [SWITCH]: () => late.wait },
+      { sources: [OR, TWO], initial: OR.key }
+    )
+    await grid(dlg)
+    await user.click(within(dlg).getByRole("switch"))
+    await user.click(btn(dlg, /^Provider/))
+    await user.click(within(await screen.findByRole("menu")).getByRole("menuitemradio", { name: /Second/ }))
+    await within(dlg).findByRole("button", { name: "Add org/b" })
+    await act(async () => late.open(reply(500, { error: { type: "internal", message: "no room" } })))
+    await waitFor(() => expect(toastMock.error).toHaveBeenCalledWith("Couldn't turn on automatic adding for OpenRouter", { description: "No room" }))
+    expect(within(dlg).queryByRole("alert")).toBeNull()
+  })
+
+  test("closed while its models are being listed, the page behind loads again once they are in, and a failure is said", async () => {
+    const late = gate<unknown>()
+    const { dlg, user, view } = await openWith({ [LIST]: listOf([m("org/a")]), [SWITCH]: on, [FETCH]: () => late.wait, [PAGE]: {} })
+    render(<PageBehind />)
+    await grid(dlg)
+    await user.click(within(dlg).getByRole("switch"))
+    await waitFor(() => expect(sent(FETCH)).toHaveLength(1))
+    view.unmount()
+    await waitFor(() => expect(sent(PAGE)).toHaveLength(2))
+    await act(async () => late.open(sum({ errors: [{ source_kind: "api_provider", source_id: "or", message: "timed out after 15s" }] })))
+    await waitFor(() => expect(sent(PAGE)).toHaveLength(3))
+    expect(toastMock.error).toHaveBeenCalledWith("Couldn't refresh OpenRouter", { description: "Timed out" })
+    expect(sent(LIST)).toHaveLength(1)
+  })
+
+  test("of a subscription's refreshes, only the newest says how it went", async () => {
+    const at = "GET /api/model-sources/subscription/codex/models"
+    const failed = sum({ errors: [{ source_kind: "subscription", source_id: "cx-1", message: "timed out after 15s" }] })
+    const worked = sum({ refreshed_sources: [{ source_kind: "subscription", source_id: "cx-1", models: 1 }] })
+    for (const [second, toasts] of [[failed, 1], [worked, 0]] as const) {
+      toastMock.error.mockClear()
+      const late = [gate<unknown>(), gate<unknown>()]
+      let asked = 0
+      const { dlg, user, view } = await openWith({ [at]: listOf([m("gpt-a")]), [FETCH]: () => late[asked++]!.wait, [PAGE]: {} }, { sources: [GPT] })
+      const page = render(<PageBehind />)
+      await grid(dlg)
+      await user.click(btn(dlg, "Refresh models"))
+      await user.click(btn(dlg, "Refresh models"))
+      await waitFor(() => expect(sent(FETCH)).toHaveLength(2))
+      view.unmount()
+      await act(async () => late[0]!.open(failed))
+      await act(async () => late[1]!.open(second))
+      // Closed, then once for each that ended.
+      await waitFor(() => expect(sent(PAGE)).toHaveLength(4))
+      expect(toastMock.error).toHaveBeenCalledTimes(toasts)
+      page.unmount()
+    }
+  })
+
+  test("a subscription's refresh that ends after leaving and coming back shows there", async () => {
+    const at = "GET /api/model-sources/subscription/codex/models"
+    const late = gate<unknown>()
+    let done = false
+    const { dlg, user } = await openWith({ [at]: () => listOf(done ? [m("gpt-a"), m("gpt-b")] : [m("gpt-a")]), [LIST]: listOf([m("org/a")]), [FETCH]: () => late.wait }, { sources: [GPT, OR], initial: GPT.key })
+    const pickProvider = async (name: RegExp) => {
+      await user.click(btn(dlg, /^Provider/))
+      await user.click(within(await screen.findByRole("menu")).getByRole("menuitemradio", { name }))
+    }
+    await grid(dlg)
+    await user.click(btn(dlg, "Refresh models"))
+    await pickProvider(/OpenRouter/)
+    await within(dlg).findByRole("button", { name: "Add org/a" })
+    await pickProvider(/ChatGPT/)
+    await within(dlg).findByRole("button", { name: "Add gpt-a" })
+    done = true
+    await act(async () => late.open(sum({ errors: [{ source_kind: "subscription", source_id: "cx-1", message: "timed out after 15s" }] })))
+    expect(await within(dlg).findByRole("button", { name: "Add gpt-b" })).toBeInTheDocument()
+    expect(problem(dlg)).toBe("Couldn't refresh · Timed out")
+    expect(toastMock.error).not.toHaveBeenCalled()
+  })
+
+  test("a subscription's Refresh does the same", async () => {
+    const at = "GET /api/model-sources/subscription/codex/models"
+    const answers = [sum({ errors: [{ source_kind: "subscription", source_id: "cx-1", message: "timed out after 15s" }] }), reply(500, { error: { type: "internal", message: "no room" } }), sum({ refreshed_sources: [{ source_kind: "subscription", source_id: "cx-1", models: 1 }] })]
+    const said = [[["Couldn't refresh ChatGPT Plus", { description: "Timed out" }]], [["Couldn't refresh ChatGPT Plus", { description: "No room" }]], []]
+    for (const [i, answer] of answers.entries()) {
+      toastMock.error.mockClear()
+      const late = gate<unknown>()
+      const { dlg, user, view } = await openWith({ [at]: listOf([m("gpt-a")]), [FETCH]: () => late.wait, [PAGE]: {} }, { sources: [GPT] })
+      const page = render(<PageBehind />)
+      await grid(dlg)
+      await user.click(btn(dlg, "Refresh models"))
+      await waitFor(() => expect(sent(FETCH)).toHaveLength(1))
+      view.unmount()
+      await waitFor(() => expect(sent(PAGE)).toHaveLength(2))
+      await act(async () => late.open(answer))
+      await waitFor(() => expect(sent(PAGE)).toHaveLength(3))
+      expect(toastMock.error.mock.calls).toEqual(said[i])
+      page.unmount()
+    }
+  })
+})
+
+// ---------------------------------------------------------------- keys, opening, closing
+
+describe("keys", () => {
+  test("Down enters the list, arrows move, Enter presses the row's button, Up leaves, typing searches", async () => {
+    const { dlg, user } = await openWith({ [LIST]: listOf([m("org/a"), m("org/b"), m("org/c")]), [ADD]: (c: Call) => ({ model: m((c.body as { model: string }).model, { state: "added" }) }) })
+    const list = await grid(dlg)
+    expect(search(dlg)).toHaveFocus()
+    expect(list).toHaveAttribute("aria-rowcount", "3")
+    await user.keyboard("{Enter}")
+    expect(sent(ADD)).toHaveLength(0)
+    await user.keyboard("{ArrowDown}")
+    expect(btn(dlg, "Add org/a")).toHaveFocus()
+    await user.keyboard("{ArrowDown}")
+    await waitFor(() => expect(btn(dlg, "Add org/b")).toHaveFocus())
+    // One tab stop for the buttons, one for the names.
+    expect([...list.querySelectorAll('[tabindex="0"]')].map((x) => (x as HTMLElement).dataset.col)).toEqual(["name", "act"])
+    await user.keyboard("{Enter}")
+    await waitFor(() => expect(sent(ADD).map((c) => c.body)).toEqual([{ model: "org/b" }]))
+    expect(btn(dlg, "Remove org/b")).toHaveFocus()
+    await user.keyboard("{ArrowLeft}")
+    expect(btn(dlg, "org/b")).toHaveFocus()
+    await user.keyboard("{End}")
+    await waitFor(() => expect(btn(dlg, "org/c")).toHaveFocus())
+    await user.keyboard("{ArrowRight}{Home}")
+    await waitFor(() => expect(btn(dlg, "Add org/a")).toHaveFocus())
+    await user.keyboard("{ArrowUp}")
+    expect(search(dlg)).toHaveFocus()
+    await user.keyboard("{ArrowDown}c")
+    expect(search(dlg)).toHaveFocus()
+    expect(search(dlg)).toHaveValue("c")
+    expect(rowNames(dlg)[0]).toBe("org/c")
+  })
+
+  test("End reaches the last of thousands", async () => {
+    const { dlg, user } = await openWith({ [LIST]: listOf(Array.from({ length: 5000 }, (_, i) => m(`org/m-${String(i).padStart(4, "0")}`))) })
+    await grid(dlg)
+    await user.keyboard("{ArrowDown}{End}")
+    await waitFor(() => expect(btn(dlg, "Add org/m-4999")).toHaveFocus())
+    expect(dlg.querySelectorAll(".am-item").length).toBeLessThan(60)
+  })
+
+  test("on touch the search doesn't take the focus on open", async () => {
+    vi.stubGlobal("matchMedia", (q: string) => ({ matches: q.includes("coarse"), media: q, addEventListener() {}, removeEventListener() {} }))
+    const { dlg } = await openWith({ [LIST]: listOf([m("org/a")]) })
+    await grid(dlg)
+    expect(search(dlg)).not.toHaveFocus()
+    expect(dlg.contains(document.activeElement)).toBe(true)
+  })
+})
+
+describe("where it opens", () => {
+  const two = (first: SourceModel[], second: SourceModel[]) => ({ [LIST]: listOf(first), "GET /api/model-sources/api_provider/two/models": listOf(second) })
+
+  test("on the one asked for, else the last used, else the first with something to add", async () => {
+    const both = { sources: [OR, TWO] }
+    const lists = two([m("org/a", { state: "added" })], [m("org/b")])
+    const asked = await openWith(lists, { ...both, initial: OR.key })
+    expect(btn(asked.dlg, "Provider: OpenRouter, API")).toBeInTheDocument()
+    asked.view.unmount()
+
+    rememberSource(OR.key)
+    const last = await openWith(lists, both)
+    await grid(last.dlg)
+    expect(btn(last.dlg, "Provider: OpenRouter, API")).toBeInTheDocument()
+    last.view.unmount()
+
+    localStorage.clear()
+    const first = await openWith(lists, both)
+    expect(await within(first.dlg).findByRole("button", { name: "Add org/b" })).toBeInTheDocument()
+    expect(btn(first.dlg, "Provider: Second, API")).toBeInTheDocument()
+    first.view.unmount()
+
+    const none = await openWith(two([m("org/a", { state: "added" })], [m("org/b", { state: "added" })]), both)
+    expect(await within(none.dlg).findByRole("button", { name: "Remove org/a" })).toBeInTheDocument()
+  })
+
+  test("picking another provider asks for its list afresh, clears the search, and is remembered", async () => {
+    const { dlg, user } = await openWith(two([m("org/a")], [m("org/b")]), { sources: [OR, TWO], initial: OR.key })
+    await grid(dlg)
+    await user.type(search(dlg), "org")
+    await user.click(btn(dlg, /^Provider/))
+    const menu = await screen.findByRole("menu")
+    expect(within(menu).getAllByRole("menuitemradio").map((x) => x.textContent)).toEqual(["OpenRouterAPI", "SecondAPI"])
+    expect(within(menu).getByRole("menuitem", { name: "Add provider" })).toBeInTheDocument()
+    await user.click(within(menu).getByRole("menuitemradio", { name: /Second/ }))
+    expect(await within(dlg).findByRole("button", { name: "Add org/b" })).toBeInTheDocument()
+    expect(search(dlg)).toHaveValue("")
+    expect(lastSource()).toBe(TWO.key)
+    await user.click(btn(dlg, /^Provider/))
+    await user.click(within(await screen.findByRole("menu")).getByRole("menuitemradio", { name: /OpenRouter/ }))
+    await waitFor(() => expect(sent(LIST)).toHaveLength(2))
+  })
+
+  test("Add provider goes to Accounts; with no provider at all it is the only thing to do", async () => {
+    const some = await openWith({ [LIST]: listOf([m("org/a")]) })
+    await some.user.click(btn(some.dlg, /^Provider/))
+    await some.user.click(await screen.findByRole("menuitem", { name: "Add provider" }))
+    expect(some.onOpenChange).toHaveBeenCalledWith(false)
+    expect(window.location.pathname).toBe("/accounts")
+    some.view.unmount()
+    const { dlg } = await openWith({}, { sources: [] })
+    expect(within(dlg).getByText("No providers yet")).toBeInTheDocument()
+    expect(within(dlg).getByRole("link", { name: "Add provider" })).toHaveAttribute("href", "/accounts")
+  })
+
+  test("a change that fails after the window closed still says so", async () => {
+    const late = gate<unknown>()
+    const { dlg, user, view } = await openWith({ [LIST]: listOf([m("org/a")]), [ADD]: () => late.wait })
+    await grid(dlg)
+    await user.click(btn(dlg, "Add org/a"))
+    view.unmount()
+    await act(async () => late.open(reply(500, { error: { type: "internal", message: "no room" } })))
+    await waitFor(() => expect(toastMock.error).toHaveBeenCalledWith("Couldn't add org/a", { description: "no room" }))
+  })
+})
+
+// ---------------------------------------------------------------- on Routes, with the demo router
+
+describe("on Routes", () => {
+  const routeNow = (id: string) => demoFetch<ModelRoute>("GET", `/api/models/${encodeURIComponent(id)}`)
+  async function openAdd(query = "?add=1&provider=openrouter") {
+    window.history.replaceState(null, "", `/routes${query}`)
+    render(<Routes />)
+    return screen.findByRole("dialog", { name: "Add models" })
+  }
+
+  test("a link opens it on that API; a model added there routes, and one removed is gone for the whole router", async () => {
+    const id = "qwen/qwen-4-coder"
+    undoAtEnd(() => demoFetch("POST", "/api/model-sources/api_provider/openrouter/remove", { model: id }).catch(() => {}))
     calls = stubFetchWithDemo()
     const user = userEvent.setup()
     const dlg = await openAdd()
     await waitFor(() => expect(window.location.search).toBe(""))
-    const search = within(dlg).getByRole("searchbox", { name: "Search models" })
-    await waitFor(() => expect(document.activeElement).toBe(search))
-    // Seven APIs: one API menu, opened on the linked one.
-    const group = within(dlg).getByRole("group", { name: "Custom APIs" })
-    expect(within(group).getByRole("button", { name: "API: OpenRouter" })).toHaveAttribute("aria-haspopup", "menu")
-
-    const list = await listbox(dlg)
-    expect(list).toHaveAttribute("aria-multiselectable", "true")
-    // 400+ models, only a window of them in the page.
-    const total = Number(within(list).getAllByRole("option")[0]!.getAttribute("aria-setsize"))
-    expect(total).toBeGreaterThan(400)
-    expect(within(list).getAllByRole("option").length).toBeLessThan(60)
-    expect(modelLists().map((c) => c.url)).toEqual(["/api/providers/openrouter/models"])
-    expect(within(dlg).getByRole("button", { name: "Add models" })).toBeDisabled()
-
-    await user.type(search, "v4.1 pro")
-    expect(within(dlg).getByText(`1 of ${total.toLocaleString()}`)).toBeInTheDocument()
-    await user.click(option(dlg, /deepseek\/deepseek-v4\.1-pro/))
-    expect(option(dlg, /deepseek\/deepseek-v4\.1-pro/)).toHaveAttribute("aria-selected", "true")
-    await user.clear(search)
-    await user.type(search, "qwen coder")
-    await user.click(option(dlg, /qwen\/qwen-4-coder/))
-    expect(within(dlg).getByRole("button", { name: "Add 2 models" })).toBeEnabled()
-    expect(within(dlg).queryByText(/selected/)).toBeNull()
-
-    // Already routed: shown as routed, and clicking it picks nothing.
-    await user.clear(search)
-    await user.type(search, "claude opus 5.5")
-    const opus = option(dlg, /anthropic\/claude-opus-5\.5/)
-    expect(opus).toHaveAttribute("aria-disabled", "true")
-    expect(within(opus).getByText("Routed")).toBeInTheDocument()
-    await user.click(opus)
-    expect(within(dlg).getByRole("button", { name: "Add 2 models" })).toBeEnabled()
-
-    await user.click(within(dlg).getByRole("button", { name: "Add 2 models" }))
-    await waitFor(() => expect(toastMock).toHaveBeenCalledWith("2 routes created", undefined))
-    expect(puts().map((c) => c.url)).toEqual(["/api/models/deepseek%2Fdeepseek-v4.1-pro", "/api/models/qwen%2Fqwen-4-coder"])
-    expect(puts()[0]!.body).toMatchObject({ efforts: ["low", "medium", "high"], default_effort: "medium", provider_upstream_models: { openrouter: "deepseek/deepseek-v4.1-pro" } })
-    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Add models" })).toBeNull())
-  })
-
-  test("keyboard: down into the list, arrows move, Space picks, up out to the search, Enter adds", async () => {
-    calls = stubFetchWithDemo()
-    const user = userEvent.setup()
-    const dlg = await openAdd()
-    const list = await listbox(dlg)
-    const search = within(dlg).getByRole("searchbox", { name: "Search models" })
-    await user.click(search)
-    await user.type(search, "deepseek v4.1")
-    await user.keyboard("{ArrowDown}")
-    expect(document.activeElement).toBe(list)
-    expect(activeOf(list)).toBe(optId(list, 0))
-    await user.keyboard("{ArrowDown}")
-    expect(activeOf(list)).toBe(optId(list, 1))
-    await user.keyboard(" ")
-    expect(optAt(list, 1)).toHaveAttribute("aria-selected", "true")
-    expect(optAt(list, 0)).toHaveAttribute("aria-selected", "false")
-    await user.keyboard("{End}")
-    const last = Number(optAt(list, 0)!.getAttribute("aria-setsize")) - 1
-    expect(activeOf(list)).toBe(optId(list, last))
-    await user.keyboard("{Home}{ArrowUp}")
-    expect(document.activeElement).toBe(search)
-    // Typing ahead from the list goes to the search and starts again from the top.
-    await user.keyboard("{ArrowDown}{ArrowDown}")
-    expect(activeOf(list)).toBe(optId(list, 1))
-    await user.keyboard("x")
-    expect(document.activeElement).toBe(search)
-    expect((search as HTMLInputElement).value).toBe("deepseek v4.1x")
-    await user.keyboard("{Backspace}{ArrowDown}")
-    expect(activeOf(list)).toBe(optId(list, 0))
-    await user.click(list)
-    await user.keyboard("{Enter}")
-    await waitFor(() => expect(toastMock).toHaveBeenCalledWith("Route created", undefined))
-    expect(puts().map((c) => c.url)).toEqual(["/api/models/deepseek%2Fdeepseek-v4.1-pro"])
-    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Add models" })).toBeNull())
-  })
-
-  test("Escape closes it without adding anything", async () => {
-    calls = stubFetchWithDemo()
-    const user = userEvent.setup()
-    const dlg = await openAdd()
-    await listbox(dlg)
-    await user.keyboard("{Escape}")
-    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Add models" })).toBeNull())
-    expect(puts()).toHaveLength(0)
-  })
-
-  test("a partial failure keeps the successes and lists what failed", async () => {
-    // A simulated refusal: the router has no create-only guard (PUT replaces a route), which is why the dialog
-    // never offers a routed name in the first place.
-    calls = stubFetchWithDemo({ "PUT /api/models/qwen%2Fqwen-4-coder": reply(409, { error: { type: "conflict", message: "a route named `qwen/qwen-4-coder` already exists" } }) })
-    const user = userEvent.setup()
-    const dlg = await openAdd()
-    await listbox(dlg)
-    const search = within(dlg).getByRole("searchbox", { name: "Search models" })
-    await user.type(search, "v4.1 pro")
-    await user.click(option(dlg, /deepseek\/deepseek-v4\.1-pro/))
-    await user.clear(search)
-    await user.type(search, "qwen coder")
-    await user.click(option(dlg, /qwen\/qwen-4-coder/))
-    await user.click(within(dlg).getByRole("button", { name: "Add 2 models" }))
-    const alert = await within(dlg).findByRole("alert")
-    expect(alert.textContent).toContain("Couldn't add 1 model")
-    expect(alert.textContent).toContain("qwen/qwen-4-coder")
-    expect(alert.textContent).toMatch(/already exists/)
-    expect(toastMock).toHaveBeenCalledWith("Route created", undefined)
-    // The failed one stays picked; the added one now reads as added.
-    expect(within(dlg).getByRole("button", { name: "Add 1 model" })).toBeEnabled()
-    await user.clear(search)
-    await user.type(search, "v4.1 pro")
-    expect(option(dlg, /deepseek\/deepseek-v4\.1-pro/)).toHaveAttribute("aria-disabled", "true")
-    expect(option(dlg, /deepseek\/deepseek-v4\.1-pro/)).toHaveAccessibleName(/(Added|Routed)$/)
-    expect(screen.getByRole("dialog", { name: "Add models" })).toBe(dlg)
-  })
-
-  test("one API failing never blocks the others; each refreshes on its own", async () => {
-    calls = stubFetchWithDemo({
-      "GET /api/providers/openrouter/models": reply(502, { error: { type: "upstream_error", message: "could not list the models of `openrouter`: credential was rejected" } }),
-      "GET /api/providers/openai-api/models": reply(404, { error: { type: "not_found", message: "no route" } }),
-    })
-    const user = userEvent.setup()
-    const dlg = await openAdd(null)
-    expect(await within(dlg).findByText("OpenRouter: Its key was rejected.")).toBeInTheDocument()
-    expect(await within(dlg).findByText("OpenAI API can't list its models here.")).toBeInTheDocument()
-    const list = await listbox(dlg)
-    expect(within(list).getByRole("option", { name: "claude-haiku-5, Claude Haiku 5, Anthropic API" })).toBeInTheDocument()
-    expect(dlg.textContent).not.toMatch(JARGON)
-    // One quiet line, no loading notes; each failed API has its own Try again.
-    const line = dlg.querySelector(".am-note")!
-    expect(line.textContent).toContain("OpenRouter: Its key was rejected. Try again")
-    expect(line.textContent).toContain(" · OpenAI API can't list its models here. Try again")
-    expect(within(dlg).queryByText(/Loading/)).toBeNull()
-    const retries = within(line as HTMLElement).getAllByRole("button", { name: "Try again" })
-    expect(retries.length).toBe(line.textContent!.split(" · ").length)
-    const orRetry = within(line as HTMLElement).getByText("OpenRouter: Its key was rejected.").nextElementSibling!
-    expect(orRetry).toHaveTextContent("Try again")
-    await user.click(orRetry)
-    // The button goes while its list reloads; focus lands on the search, not the page.
-    expect(document.activeElement).toBe(within(dlg).getByRole("searchbox", { name: "Search models" }))
-    await waitFor(() => expect(modelLists().map((c) => c.url)).toContain("/api/providers/openrouter/models?refresh=1"))
-    expect(modelLists().filter((c) => c.url.includes("refresh=1")).map((c) => c.url)).toEqual(["/api/providers/openrouter/models?refresh=1"])
-    // No per-API refresh buttons: one refreshes every list in view.
-    expect(within(dlg).queryByRole("button", { name: /Refresh models from/ })).toBeNull()
-    const enabled = new Set(modelLists().filter((c) => !c.url.includes("refresh=1")).map((c) => c.url))
-    await user.click(within(dlg).getByRole("button", { name: "Refresh model lists" }))
-    await waitFor(() => expect(modelLists().filter((c) => c.url.includes("refresh=1")).length).toBe(enabled.size + 1))
-    expect(new Set(modelLists().filter((c) => c.url.includes("refresh=1")).map((c) => c.url.replace("?refresh=1", "")))).toEqual(enabled)
-  })
-
-  test("capabilities live in one menu: its label follows what's on, each toggle filters at once and keeps it open", async () => {
-    calls = stubFetchWithDemo()
-    const user = userEvent.setup()
-    const dlg = await openAdd()
-    await listbox(dlg)
-    expect(within(dlg).queryByRole("group", { name: "Capabilities" })).toBeNull()
-    const trigger = within(dlg).getByRole("button", { name: "Capabilities" })
-    expect(trigger).toHaveAttribute("aria-haspopup", "menu")
-    expect(trigger).toHaveAttribute("aria-expanded", "false")
-    await user.click(trigger)
-    expect(trigger).toHaveAttribute("aria-expanded", "true")
-    const menu = await screen.findByRole("menu")
-    expect(within(menu).getAllByRole("menuitemcheckbox").map((b) => b.textContent)).toEqual(["Image generation", "Reasoning"])
-    await user.click(within(menu).getByRole("menuitemcheckbox", { name: "Reasoning" }))
-    expect(within(menu).getByRole("menuitemcheckbox", { name: "Reasoning" })).toHaveAttribute("aria-checked", "true")
-    expect(screen.getByRole("menu")).toBe(menu)
-    expect(trigger).toHaveTextContent(/^Reasoning$/)
-    expect(trigger).toHaveAccessibleName("Capabilities: Reasoning")
-    expect(trigger).toHaveClass("is-on")
-    const ids = within(await listbox(dlg)).getAllByRole("option").map((o) => o.querySelector(".am-id")!.textContent)
-    expect(ids).toEqual(["anthropic/claude-opus-5.5", "deepseek/deepseek-v4.1-pro", "openai/gpt-6.3-astra"])
-    expect(dlg.querySelector(".am-count")!.textContent).toMatch(/^3 of \d{1,3}(,\d{3})*$/)
-    await user.click(within(menu).getByRole("menuitemcheckbox", { name: "Image generation" }))
-    expect(trigger).toHaveTextContent(/^2 capabilities$/)
-    expect(trigger).toHaveAccessibleName("Capabilities: 2 capabilities")
-    expect(within(dlg).getByText("No models match these filters.")).toBeInTheDocument()
-    // Escape closes the menu only, and focus goes back to its trigger.
-    expect(menu).toContainElement(document.activeElement as HTMLElement)
-    await user.keyboard("{Escape}")
-    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull())
-    expect(screen.getByRole("dialog", { name: "Add models" })).toBe(dlg)
-    expect(document.activeElement).toBe(trigger)
-    expect(trigger).toHaveAttribute("aria-expanded", "false")
-    // From the keyboard too: Enter opens it on its first item, Space toggles and keeps it open.
-    await user.keyboard("{Enter}")
-    const again = await screen.findByRole("menu")
-    await waitFor(() => expect(document.activeElement).toBe(within(again).getByRole("menuitemcheckbox", { name: "Image generation" })))
-    await user.keyboard(" ")
-    expect(trigger).toHaveTextContent(/^Reasoning$/)
-    expect(screen.getByRole("menu")).toBe(again)
-    await user.keyboard("{Escape}")
-    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull())
-    expect(document.activeElement).toBe(trigger)
-    expect(screen.getByRole("dialog", { name: "Add models" })).toBe(dlg)
-    await user.click(trigger)
-    await user.click(within(await screen.findByRole("menu")).getByRole("menuitemcheckbox", { name: "Image generation" }))
-    await user.keyboard("{Escape}")
-    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull())
-    await user.click(within(dlg).getByRole("button", { name: "Clear filters" }))
-    expect(trigger).toHaveTextContent(/^Capabilities$/)
-    expect(trigger).toHaveAccessibleName("Capabilities")
-    expect(trigger).not.toHaveClass("is-on")
-    expect(document.activeElement).toBe(within(dlg).getByRole("searchbox", { name: "Search models" }))
-    expect(Number(within(await listbox(dlg)).getAllByRole("option")[0]!.getAttribute("aria-setsize"))).toBeGreaterThan(400)
-    // An outside press closes the menu, never the dialog.
-    await user.click(trigger)
-    await screen.findByRole("menu")
-    await user.click(dlg.querySelector('[data-slot="dialog-title"]')!)
-    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull())
-    expect(screen.getByRole("dialog", { name: "Add models" })).toBe(dlg)
-  })
-
-  test("thousands of models stay a window; End reaches the last one; a cut-short list says so", async () => {
-    const big = Array.from({ length: 5000 }, (_, i) => model(`vendor/model-${String(i).padStart(4, "0")}`))
-    calls = stubFetchWithDemo({ "GET /api/providers/openrouter/models": { provider_id: "openrouter", models: big, cached: false, truncated: true, fetched_at: new Date().toISOString() } })
-    const user = userEvent.setup()
-    const dlg = await openAdd()
-    const list = await listbox(dlg)
-    expect(within(list).getAllByRole("option").length).toBeLessThan(60)
-    expect(dlg.querySelector(".am-count")!.textContent).toBe("5,000")
-    // The cut-short note is the list's last line, inside the scroller.
-    const cut = within(dlg).getByText("Showing the first 5,000 OpenRouter models.")
-    expect(list).toContainElement(cut)
-    expect(list.lastElementChild).toBe(cut)
-    await user.click(list)
-    await user.keyboard("{End}")
-    expect(activeOf(list)).toBe(optId(list, 4999))
-    expect(optAt(list, 4999)).toHaveTextContent("vendor/model-4999")
-    expect(within(optAt(list, 4999)!).getByText("vendor/model-4999")).toHaveAttribute("title", "vendor/model-4999")
-    await user.keyboard(" ")
-    expect(within(dlg).getByRole("button", { name: "Add 1 model" })).toBeEnabled()
-  })
-})
-
-describe("Add models: one field, one list, one button", () => {
-  const searchOf = (dlg: HTMLElement) => within(dlg).getByRole("searchbox", { name: "Search models" }) as HTMLInputElement
-
-  test("up to three APIs: chips, All by default; the API filter changes the view, never the picks", async () => {
-    calls = stubFetchWithDemo(await onlyApis(["anthropic-api", "aws-bedrock", "openrouter"]))
-    const user = userEvent.setup()
-    const dlg = await openAdd(null)
-    const group = within(dlg).getByRole("group", { name: "Custom APIs" })
-    const chips = within(group).getAllByRole("button")
-    expect(chips.map((c) => c.textContent)).toEqual(["All", "Anthropic API", "AWS Bedrock", "OpenRouter"])
-    expect(within(dlg).queryByRole("button", { name: /^API:/ })).toBeNull()
-    expect(chips[0]).toHaveTextContent(/^All$/)
-    expect(chips[0]).toHaveAttribute("aria-pressed", "true")
-    for (const c of chips.slice(1)) expect(c).toHaveAttribute("aria-pressed", "false")
-    // No counts inside chips.
-    expect(within(group).getByRole("button", { name: "OpenRouter" }).textContent).toBe("OpenRouter")
-    await listbox(dlg)
-    await user.type(searchOf(dlg), "claude haiku 5")
-    await user.click(within(dlg).getByRole("option", { name: /^claude-haiku-5, Claude Haiku 5, Anthropic API$/ }))
-    expect(within(dlg).getByRole("button", { name: "Add 1 model" })).toBeEnabled()
-
-    await user.click(within(group).getByRole("button", { name: "Anthropic API" }))
-    expect(within(group).getByRole("button", { name: "Anthropic API" })).toHaveAttribute("aria-pressed", "true")
-    expect(chips[0]).toHaveAttribute("aria-pressed", "false")
-    // Pressing the pressed chip again keeps it: one is always on.
-    await user.click(within(group).getByRole("button", { name: "Anthropic API" }))
-    expect(within(group).getByRole("button", { name: "Anthropic API" })).toHaveAttribute("aria-pressed", "true")
-    const one = await listbox(dlg)
-    expect(within(one).getAllByRole("option").map((o) => o.getAttribute("aria-label"))).toEqual(["claude-haiku-5, Claude Haiku 5"])
-    // One API in view: rows don't name it.
-    expect(one.querySelector(".am-meta")).toBeNull()
-
-    // Another API in view: the pick under Anthropic API still counts, and a pick here adds to it.
-    await user.click(within(group).getByRole("button", { name: "OpenRouter" }))
-    expect(within(dlg).getByRole("button", { name: "Add 1 model" })).toBeEnabled()
-    expect(within(dlg).getByRole("button", { name: "Clear" })).toBeEnabled()
-    await user.clear(searchOf(dlg))
-    await user.type(searchOf(dlg), "v4.1 pro")
-    await user.click(option(dlg, /deepseek\/deepseek-v4\.1-pro/))
-    await user.click(within(group).getByRole("button", { name: "All" }))
-    await user.clear(searchOf(dlg))
-    await user.type(searchOf(dlg), "claude haiku 5")
-    expect(within(dlg).getByRole("option", { name: /^claude-haiku-5, Claude Haiku 5, Anthropic API$/ })).toHaveAttribute("aria-selected", "true")
-    await user.click(within(group).getByRole("button", { name: "AWS Bedrock" }))
-    await user.click(within(dlg).getByRole("button", { name: "Add 2 models" }))
-    await waitFor(() => expect(toastMock).toHaveBeenCalledWith("2 routes created", undefined))
-    expect(puts().map((c) => c.url).sort()).toEqual(["/api/models/claude-haiku-5", "/api/models/deepseek%2Fdeepseek-v4.1-pro"])
-  })
-
-  test("past three APIs the chips fold into one API menu: single choice, it closes on a pick, focus goes back", async () => {
-    calls = stubFetchWithDemo()
-    const user = userEvent.setup()
-    const dlg = await openAdd(null)
-    await listbox(dlg)
-    const group = within(dlg).getByRole("group", { name: "Custom APIs" })
-    const trigger = within(group).getByRole("button", { name: "API: All APIs" })
-    expect(trigger).toHaveAttribute("aria-haspopup", "menu")
-    expect(trigger).toHaveTextContent(/^All APIs$/)
-    expect(trigger).not.toHaveClass("is-on")
-    expect(within(dlg).queryByRole("button", { name: "OpenRouter" })).toBeNull()
-    await user.click(trigger)
-    let menu = await screen.findByRole("menu")
-    const items = within(menu).getAllByRole("menuitemradio")
-    expect(items.length).toBeGreaterThan(4)
-    expect(items[0]).toHaveTextContent(/^All APIs$/)
-    expect(items[0]).toHaveAttribute("aria-checked", "true")
-    expect(items.filter((i) => i.getAttribute("aria-checked") === "true")).toHaveLength(1)
-    // An outside press closes the menu, never the dialog.
-    await user.click(dlg.querySelector('[data-slot="dialog-title"]')!)
-    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull())
-    expect(screen.getByRole("dialog", { name: "Add models" })).toBe(dlg)
-
-    await user.click(trigger)
-    menu = await screen.findByRole("menu")
-    await user.click(within(menu).getByRole("menuitemradio", { name: "OpenRouter" }))
-    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull())
-    expect(trigger).toHaveAccessibleName("API: OpenRouter")
-    expect(trigger).toHaveTextContent(/^OpenRouter$/)
-    expect(trigger).toHaveClass("is-on")
-    expect(document.activeElement).toBe(trigger)
-    expect(modelLists().map((c) => c.url)).toContain("/api/providers/openrouter/models")
-    for (const m of (await listbox(dlg)).querySelectorAll(".am-meta")) expect(m.textContent).not.toBe("OpenRouter")
-
-    // From the keyboard: Enter opens it, Escape closes it and focus stays on the trigger.
-    await user.keyboard("{Enter}")
-    menu = await screen.findByRole("menu")
-    expect(within(menu).getByRole("menuitemradio", { name: "OpenRouter" })).toHaveAttribute("aria-checked", "true")
-    await user.keyboard("{Escape}")
-    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull())
-    expect(document.activeElement).toBe(trigger)
-    expect(screen.getByRole("dialog", { name: "Add models" })).toBe(dlg)
-  })
-
-  test("rows lead with the display name, fall back to the id, and name only their API", async () => {
-    calls = stubFetchWithDemo()
-    const user = userEvent.setup()
-    const dlg = await openAdd(null)
-    await listbox(dlg)
-    await user.type(searchOf(dlg), "haiku 5")
-    const named = within(dlg).getByRole("option", { name: /^claude-haiku-5, Claude Haiku 5, Anthropic API$/ })
-    const txt = named.querySelector(".am-txt")!
-    expect(txt.children[0]).toHaveClass("am-name")
-    expect(txt.children[0]).toHaveTextContent(/^Claude Haiku 5$/)
-    expect(txt.children[1]).toHaveClass("am-id")
-    expect(txt.children[1]).toHaveTextContent(/^claude-haiku-5$/)
-    expect(txt.children[1]).toHaveAttribute("translate", "no")
-    expect(named.querySelector(".am-meta")).toHaveTextContent(/^Anthropic API$/)
-    // No display name: the id alone, as the only line.
-    const bare = within(dlg).getByRole("option", { name: /^anthropic\.claude-haiku-5-v1, AWS Bedrock$/ })
-    expect(bare.querySelector(".am-name")).toBeNull()
-    expect(bare.querySelector(".am-txt")!.children).toHaveLength(1)
-    expect(bare.querySelector(".am-id")).toHaveClass("am-id-only")
-
-    // Capabilities stay off the rows; only the option's name says them.
-    await user.clear(searchOf(dlg))
-    await user.type(searchOf(dlg), "v4.1 pro")
-    const reasoning = within(dlg).getByRole("option", { name: /^deepseek\/deepseek-v4\.1-pro, DeepSeek V4\.1 Pro, OpenRouter, Reasoning$/ })
-    expect(reasoning.textContent).toBe("DeepSeek V4.1 Prodeepseek/deepseek-v4.1-proOpenRouter")
-    for (const o of within(dlg).getAllByRole("option")) expect(o.textContent).not.toMatch(/Reasoning|Image generation/)
-  })
-
-  test("Clear drops every pick; there's no Cancel", async () => {
-    calls = stubFetchWithDemo()
-    const user = userEvent.setup()
-    const dlg = await openAdd()
-    await listbox(dlg)
-    expect(within(dlg).queryByRole("button", { name: "Cancel" })).toBeNull()
-    expect(within(dlg).queryByRole("button", { name: "Clear" })).toBeNull()
-    await user.type(searchOf(dlg), "v4.1 pro")
-    await user.click(option(dlg, /deepseek\/deepseek-v4\.1-pro/))
-    await user.clear(searchOf(dlg))
-    await user.type(searchOf(dlg), "qwen coder")
-    await user.click(option(dlg, /qwen\/qwen-4-coder/))
-    await user.click(within(dlg).getByRole("button", { name: "Clear" }))
-    expect(within(dlg).getByRole("button", { name: "Add models" })).toBeDisabled()
-    expect(within(dlg).queryByRole("button", { name: "Clear" })).toBeNull()
-    // Clear goes with the picks; focus lands on the search, not the page.
-    expect(document.activeElement).toBe(searchOf(dlg))
-    expect(option(dlg, /qwen\/qwen-4-coder/)).toHaveAttribute("aria-selected", "false")
-    expect(screen.getByRole("dialog", { name: "Add models" })).toBe(dlg)
-  })
-
-  test("no matches: Clear search empties the search and the capabilities, and goes back to the search", async () => {
-    calls = stubFetchWithDemo()
-    const user = userEvent.setup()
-    const dlg = await openAdd()
-    await listbox(dlg)
-    const trigger = within(dlg).getByRole("button", { name: "Capabilities" })
-    await user.click(trigger)
-    await user.click(within(await screen.findByRole("menu")).getByRole("menuitemcheckbox", { name: "Reasoning" }))
-    await user.keyboard("{Escape}")
-    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull())
-    await user.type(searchOf(dlg), "zzz nothing")
-    expect(within(dlg).getByText("No models match “zzz nothing”.")).toBeInTheDocument()
-    expect(within(dlg).queryByRole("listbox")).toBeNull()
-    // The empty list is the plain list: its message starts on the content edge, with no class of its own.
-    expect(dlg.querySelector(".am-list")!.className).toBe("am-list")
-    await user.click(within(dlg).getByRole("button", { name: "Clear search" }))
-    expect(searchOf(dlg).value).toBe("")
-    expect(document.activeElement).toBe(searchOf(dlg))
-    expect(trigger).toHaveTextContent(/^Capabilities$/)
-    expect(Number(within(await listbox(dlg)).getAllByRole("option")[0]!.getAttribute("aria-setsize"))).toBeGreaterThan(400)
-  })
-
-  test("a link to one API opens on it; with nothing to filter by there's no Capabilities menu", async () => {
-    calls = stubFetchWithDemo()
-    const dlg = await openAdd("anthropic-api")
-    await listbox(dlg)
-    expect(within(within(dlg).getByRole("group", { name: "Custom APIs" })).getByRole("button", { name: "API: Anthropic API" })).toHaveClass("is-on")
-    expect(within(dlg).queryByRole("button", { name: "Capabilities" })).toBeNull()
-    expect(dlg.querySelector(".am-count")!.textContent).toBe("4")
-  })
-
-  test("while lists load: placeholder rows, no count; an API that lists nothing says so in the list", async () => {
-    calls = stubFetchWithDemo({ "GET /api/providers/openrouter/models": { provider_id: "openrouter", models: [], cached: false, fetched_at: new Date().toISOString() } })
-    const inner = globalThis.fetch
-    let release!: () => void
-    const gate = new Promise<void>((r) => (release = r))
-    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
-      if (String(input).startsWith("/api/providers/openrouter/models")) await gate
-      return inner(input, init)
-    })
-    const dlg = await openAdd()
-    const busy = await waitFor(() => {
-      const el = dlg.querySelector('.am-list[aria-busy="true"]')
-      expect(el).not.toBeNull()
-      return el as HTMLElement
-    })
-    expect(busy.querySelectorAll(".am-skel")).toHaveLength(7)
-    expect(within(busy).getByText("Loading models")).toHaveClass("sr-only")
-    expect(dlg.querySelector(".am-count")!.textContent).toBe("")
-    expect(dlg.querySelector(".am-note")).toBeNull()
-    release()
-    expect(await within(dlg).findByText("OpenRouter lists no models.")).toBeInTheDocument()
-    expect(dlg.querySelector(".am-list")).not.toHaveAttribute("aria-busy")
-    expect(dlg.querySelector(".am-note")).toBeNull()
-  })
-})
-
-describe("Add models: the ledger look", () => {
-  const sheet = () =>
-    new TextDecoder().decode(readFileSync(decodeURIComponent(new URL("../styles/app.css", HERE).pathname))).replace(/\/\*[\s\S]*?\*\//g, "")
-  const rule = (css: string, selector: string) => {
-    const at = css.indexOf(`\n${selector} {`)
-    if (at < 0) throw new Error(`no rule ${selector}`)
-    return css.slice(css.indexOf("{", at) + 1, css.indexOf("}", at))
-  }
-
-  /** The first `@media <query>` block holding `marker`. */
-  const block = (css: string, query: string, marker: string) => {
-    for (let at = css.indexOf(`@media ${query} {`); at >= 0; at = css.indexOf(`@media ${query} {`, at + 1)) {
-      const end = css.indexOf("\n}", at)
-      const body = css.slice(css.indexOf("{", at) + 1, end)
-      if (body.includes(marker)) return { at, body }
-    }
-    throw new Error(`no @media ${query} block holding ${marker}`)
-  }
-
-  test("up to three APIs sit in the segmented tray", async () => {
-    calls = stubFetchWithDemo(await onlyApis(["anthropic-api", "aws-bedrock", "openrouter"]))
-    const dlg = await openAdd(null)
-    expect(within(dlg).getByRole("group", { name: "Custom APIs" })).toHaveClass("am-apis", "am-seg")
-  })
-
-  test("past three APIs the menu trigger stands alone, and the menu ticks the end of the line in view", async () => {
-    calls = stubFetchWithDemo()
-    const user = userEvent.setup()
-    const dlg = await openAdd(null)
-    await listbox(dlg)
-    const group = within(dlg).getByRole("group", { name: "Custom APIs" })
-    expect(group).not.toHaveClass("am-seg")
-    await user.click(within(group).getByRole("button", { name: "API: All APIs" }))
-    const items = within(await screen.findByRole("menu")).getAllByRole("menuitemradio")
-    for (const i of items) {
-      expect(i.lastElementChild).toHaveClass("am-mi-check")
-      expect(i.querySelector(".am-mi-box")).toBeNull()
-    }
-    // The tick shows only on the item that says it is checked.
-    expect(items[0]!.lastElementChild).toHaveAttribute("data-checked")
-    expect(items[1]!.lastElementChild).not.toHaveAttribute("data-checked")
-    const css = sheet()
-    expect(rule(css, ".am-mi-check svg")).toMatch(/visibility: hidden;/)
-    expect(rule(css, ".am-mi-check[data-checked] svg")).toMatch(/visibility: visible;/)
-  })
-
-  test("a capability is a tick box in its menu, the same box the list ticks", async () => {
-    calls = stubFetchWithDemo()
-    const user = userEvent.setup()
-    const dlg = await openAdd()
-    const list = await listbox(dlg)
-    await user.click(within(dlg).getByRole("button", { name: "Capabilities" }))
-    const menu = await screen.findByRole("menu")
-    const reasoning = within(menu).getByRole("menuitemcheckbox", { name: "Reasoning" })
-    expect(reasoning.firstElementChild).toHaveClass("am-mi-box")
-    expect(reasoning.firstElementChild).not.toHaveAttribute("data-checked")
-    await user.click(reasoning)
-    expect(reasoning.firstElementChild).toHaveAttribute("data-checked")
-    expect(within(list).getAllByRole("option")[0]!.firstElementChild).toHaveClass("am-check")
-    const css = sheet()
-    // Hollow unless told otherwise: a row or item that says nothing about its state never reads as picked.
-    expect(rule(css, ".am-check,\n.am-mi-box")).toMatch(/width: 16px;[\s\S]*border: 1\.5px solid var\(--ctrl-edge\);\s*border-radius: 5px;\s*background: transparent;/)
-    expect(rule(css, '.am-opt[aria-selected="true"] .am-check,\n.am-mi-box[data-checked]')).toMatch(/border-color: var\(--inv\);\s*background: var\(--inv\);/)
-    expect(rule(css, ".am-mi-box svg")).toMatch(/visibility: hidden;/)
-    expect(rule(css, ".am-mi-box[data-checked] svg")).toMatch(/visibility: visible;/)
-    expect(css).not.toMatch(/aria-selected="false"|\.am-mi-(box|check)\[data-unchecked\]/)
-  })
-
-  test("the list rules its top edge only while rows are scrolled under the filters", async () => {
-    calls = stubFetchWithDemo()
-    const dlg = await openAdd()
-    const list = await listbox(dlg)
-    expect(list).not.toHaveAttribute("data-scrolled")
-    list.scrollTop = 120
-    fireEvent.scroll(list)
-    expect(list).toHaveAttribute("data-scrolled")
-    list.scrollTop = 0
-    fireEvent.scroll(list)
-    expect(list).not.toHaveAttribute("data-scrolled")
-    const css = sheet()
-    expect(rule(css, ".am-list")).toMatch(/border-top: 1px solid transparent;/)
-    expect(rule(css, ".am-list[data-scrolled]")).toMatch(/border-top-color: var\(--edge\);/)
-    // Where scrollbars take room, the list's is the portal's thin one, so rows end as near the field's edge as
-    // they can.
-    expect(rule(css, "*")).toMatch(/scrollbar-width: thin;/)
-    expect(rule(css, ".am-list")).not.toMatch(/scrollbar-width/)
-  })
-
-  test("one line a model at dialog widths, names and ids each on one edge; two lines on phones", () => {
-    const css = sheet()
-    // The name column is a share of the list, not of its own row, so every id starts on the same edge.
-    expect(rule(css, ".am-list")).toMatch(/--am-row: 40px;/)
-    expect(rule(css, ".am-list")).toMatch(/container-type: inline-size;/)
-    expect(rule(css, ".am-name")).toMatch(/flex: 0 0 34cqi;/)
-    expect(rule(css, ".am-txt")).toMatch(/align-items: baseline;/)
-    expect(rule(css, ".am-txt")).not.toMatch(/flex-direction/)
-    // Touch rows are 44px; phones stack the name over the id in a 56px row.
-    const touch = block(css, "(pointer: coarse), (max-width: 768px)", ".am-list")
-    expect(touch.body).toMatch(/\.am-list \{\s*--am-row: 44px;/)
-    const phone = block(css, "(max-width: 640px)", ".am-top")
-    expect(phone.body).toMatch(/\.am-list \{\s*--am-row: 56px;/)
-    expect(phone.body).toMatch(/\.am-txt \{\s*flex-direction: column;/)
-    // Same specificity, so the phone block comes last to win.
-    expect(phone.at).toBeGreaterThan(touch.at)
-  })
-
-  test("every box starts on the title's edge and the focused search keeps its footprint", () => {
-    const css = sheet()
-    // Field, filters, rows and footer share the top block's 24px inset; glyph and tick share the next column in.
-    expect(rule(css, ".am-top")).toMatch(/padding: 18px 24px 8px;/)
-    expect(rule(css, ".am-list")).toMatch(/padding: 2px 24px 8px;/)
-    expect(rule(css, ".am-foot")).toMatch(/padding: 14px 24px;/)
-    expect(rule(css, ".am-opt")).toMatch(/padding: 0 12px;/)
-    expect(rule(css, ".am-field > svg.ic")).toMatch(/inset-inline-start: 11px;/)
-    expect(rule(css, ".am-field")).toMatch(/border: 1px solid var\(--ctrl-edge\);/)
-    // Read from the sheet, so moving any one of them breaks this: a row's inset + its tick + its gap is the field's
-    // border + its text inset, and the glyph's centre is the tick's.
-    const n = (selector: string, re: RegExp) => Number(rule(css, selector).match(re)![1])
-    const rowInset = n(".am-opt", /padding: 0 (\d+)px;/)
-    const tick = n(".am-check,\n.am-mi-box", /\bwidth: (\d+)px;/)
-    const border = n(".am-field", /border: (\d+)px solid/)
-    expect(rowInset + tick + n(".am-opt", /gap: (\d+)px;/)).toBe(border + n(".am .am-q", /padding-inline: (\d+)px \d+px;/))
-    expect(rowInset + tick / 2).toBe(border + n(".am-field > svg.ic", /inset-inline-start: (\d+)px;/) + n("svg.ic.sm", /\bwidth: (\d+)px;/) / 2)
-    // The count ends where the API names end: the field's border + its end inset is a row's end inset.
-    expect(border + n(".am-count", /padding-inline-end: (\d+)px;/)).toBe(rowInset)
-    // The Signal ring replaces the border inside the field's own box.
-    expect(rule(css, ".am-field:focus-within")).toMatch(/border-color: transparent;\s*outline: 2px solid var\(--sig\);\s*outline-offset: -2px;/)
-    // A menu trigger is a visible pill, so its box (not just its words) starts on that edge.
-    expect(rule(css, '.am [data-slot="menu-trigger"].am-chip')).toMatch(/background: var\(--s1\);/)
-    expect(rule(css, ".am-seg")).toMatch(/background: var\(--s1\);/)
-  })
-
-  test("a tap leaves no fill behind, and a long id that failed wraps inside its block", () => {
-    const css = sheet()
-    // Rows fill only under a pointer that hovers; on touch the row last pressed would keep the fill.
-    expect(css).not.toMatch(/\n\.am-opt:hover \{/)
-    const hover = block(css, "(hover: hover)", ".am-opt:hover")
-    expect(hover.body).toMatch(/\.am-opt:hover \{\s*background: var\(--s1\);/)
-    expect(hover.body).toMatch(/\.am-opt\[aria-disabled="true"\]:hover \{\s*background: transparent;/)
-    // The keyboard's active row is not a hover: it keeps its fill and ring at every pointer.
-    expect(rule(css, ".am-list:focus-visible .am-opt[data-active]")).toMatch(/background: var\(--s1\);\s*outline: 2px solid var\(--sig\);/)
-    expect(css.indexOf("\n.am-list:focus-visible .am-opt[data-active] {")).toBeGreaterThan(hover.at)
-    const id = rule(css, ".am-failed .mono")
-    expect(id).toMatch(/min-width: 0;/)
-    expect(id).toMatch(/overflow-wrap: anywhere;/)
-    expect(rule(css, ".am-failed li")).toMatch(/flex-wrap: wrap;/)
-  })
-})
-
-describe("Add models: never overwrites, never half-finishes", () => {
-  test("if the routes can't load, it says so and adds nothing", async () => {
-    calls = stubFetchWithDemo({ "GET /api/models": reply(500, { error: { type: "internal", message: "boom" } }) })
-    const user = userEvent.setup()
-    const dlg = await openAdd()
-    expect(within(dlg).getByText("Couldn't load your routes, so nothing can be added yet.")).toBeInTheDocument()
-    await listbox(dlg)
-    await user.type(within(dlg).getByRole("searchbox", { name: "Search models" }), "v4.1 pro")
-    await user.click(option(dlg, /deepseek\/deepseek-v4\.1-pro/))
-    expect(within(dlg).getByRole("button", { name: "Add 1 model" })).toBeDisabled()
-    await user.keyboard("{Enter}")
-    expect(puts()).toHaveLength(0)
-  })
-
-  test("discovered models and every alias read as routed and can't be picked", async () => {
-    const live = await demoFetch<ModelsListResponse>("GET", "/api/models")
-    const extra: ModelListEntry[] = [
-      { model: "qwen/qwen-4-coder", aliases: [], image_generation: false, tiers: 1, health: { available: true, targets: 1 }, source: "discovered" },
-      { model: "my-pro", aliases: ["deepseek/deepseek-v4.1-pro"], image_generation: false, tiers: 1, health: { available: true, targets: 1 }, source: "explicit" },
-    ]
-    calls = stubFetchWithDemo({ "GET /api/models": { ...live, models: [...live.models, ...extra] } })
-    const user = userEvent.setup()
-    const dlg = await openAdd()
-    await listbox(dlg)
-    const search = within(dlg).getByRole("searchbox", { name: "Search models" })
-    await user.type(search, "qwen coder")
-    expect(option(dlg, /qwen\/qwen-4-coder/)).toHaveAttribute("aria-disabled", "true")
-    expect(within(option(dlg, /qwen\/qwen-4-coder/)).getByText("Routed")).toBeInTheDocument()
-    await user.clear(search)
-    await user.type(search, "v4.1 pro")
-    await user.click(option(dlg, /deepseek\/deepseek-v4\.1-pro/))
-    expect(option(dlg, /deepseek\/deepseek-v4\.1-pro/)).toHaveAttribute("aria-selected", "false")
-    expect(within(dlg).getByRole("button", { name: "Add models" })).toBeDisabled()
-  })
-
-  test("while adding it shows progress and can't be closed; then it closes itself", async () => {
-    calls = stubFetchWithDemo()
-    const inner = globalThis.fetch
-    let release!: () => void
-    const gate = new Promise<void>((r) => (release = r))
-    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
-      if ((init?.method ?? "GET").toUpperCase() === "PUT") await gate
-      return inner(input, init)
-    })
-    const user = userEvent.setup()
-    const dlg = await openAdd()
-    await listbox(dlg)
-    const search = within(dlg).getByRole("searchbox", { name: "Search models" })
-    await user.type(search, "v4.1 pro")
-    await user.click(option(dlg, /deepseek\/deepseek-v4\.1-pro/))
-    await user.clear(search)
-    await user.type(search, "qwen coder")
-    await user.click(option(dlg, /qwen\/qwen-4-coder/))
-    await user.click(within(dlg).getByRole("button", { name: "Add 2 models" }))
-    const busy = await within(dlg).findByRole("button", { name: "Adding 1 of 2…" })
-    // Disabled, yet it keeps focus rather than dropping it to the page.
-    expect(busy).toHaveAttribute("aria-disabled", "true")
-    expect(document.activeElement).toBe(busy)
-    expect(within(dlg).getAllByText("Adding 1 of 2…")).toHaveLength(2)
-    expect(within(dlg).queryByRole("button", { name: "Cancel" })).toBeNull()
-    expect(within(dlg).getByRole("button", { name: "Close" })).toBeDisabled()
-    expect(within(dlg).getByRole("button", { name: "Clear" })).toBeDisabled()
-    await user.keyboard("{Escape}")
-    expect(screen.getByRole("dialog", { name: "Add models" })).toBe(dlg)
-    release()
-    await waitFor(() => expect(toastMock).toHaveBeenCalledWith("2 routes created", undefined))
-    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Add models" })).toBeNull())
-  })
-
-  test("a model added from one API reads as added from every API", async () => {
-    // The 409 below only simulates a refusal; the router itself has no create-only guard.
-    const or = await demoFetch<{ models: ProviderModel[] }>("GET", "/api/providers/openrouter/models")
-    const pro = or.models.find((m) => m.id === "deepseek/deepseek-v4.1-pro")!
-    // The routes list stays as it was before the add, so only the dialog's own record can mark the second API's row.
-    const frozen = await demoFetch<ModelsListResponse>("GET", "/api/models")
-    calls = stubFetchWithDemo({
-      "GET /api/models": frozen,
-      "GET /api/providers/anthropic-api/models": { provider_id: "anthropic-api", models: [pro], cached: false, fetched_at: new Date().toISOString() },
-      "PUT /api/models/qwen%2Fqwen-4-coder": reply(409, { error: { type: "conflict", message: "simulated refusal" } }),
-    })
-    const user = userEvent.setup()
-    const dlg = await openAdd()
-    await listbox(dlg)
-    const search = within(dlg).getByRole("searchbox", { name: "Search models" })
-    await user.type(search, "v4.1 pro")
-    await user.click(option(dlg, /deepseek\/deepseek-v4\.1-pro/))
-    await user.clear(search)
-    await user.type(search, "qwen coder")
-    await user.click(option(dlg, /qwen\/qwen-4-coder/))
-    await user.click(within(dlg).getByRole("button", { name: "Add 2 models" }))
-    await within(dlg).findByRole("alert")
-    await user.click(within(dlg).getByRole("button", { name: "API: OpenRouter" }))
-    await user.click(within(await screen.findByRole("menu")).getByRole("menuitemradio", { name: "All APIs" }))
-    await user.clear(search)
-    await user.type(search, "v4.1 pro")
-    const rows = within(await listbox(dlg)).getAllByRole("option")
-    expect(rows).toHaveLength(2)
-    for (const r of rows) {
-      expect(r).toHaveAttribute("aria-disabled", "true")
-      expect(r).toHaveAttribute("aria-selected", "false")
-      expect(r).toHaveAccessibleName(/, Added$/)
-    }
-  })
-
-  test("an add that ends after the dialog was closed and opened again never closes the new one", async () => {
-    calls = stubFetchWithDemo()
-    const user = userEvent.setup()
-    let finish!: (o: AddOutcome) => void
-    const onAdd = vi.fn(() => new Promise<AddOutcome>((r) => (finish = r)))
-    const onOpenChange = vi.fn()
-    const props = { title: "Add models", providers: [OR], unavailable: never, onAdd, onOpenChange }
-    const { rerender } = render(<AddModelsDialog open {...props} />)
-    let dlg = await screen.findByRole("dialog", { name: "Add models" })
-    await user.click(within(await listbox(dlg)).getAllByRole("option")[0]!)
-    await user.click(within(dlg).getByRole("button", { name: "Add 1 model" }))
-    expect(onAdd).toHaveBeenCalledTimes(1)
-    // The page closes it (a route change, say), then it opens again before the add answers.
-    rerender(<AddModelsDialog open={false} {...props} />)
+    expect(btn(dlg, "Provider: OpenRouter, API")).toBeInTheDocument()
+    await grid(dlg)
+    await user.type(search(dlg), "qwen coder")
+    await user.click(btn(dlg, "Add Qwen 4 Coder"))
+    await waitFor(() => expect(btn(dlg, "Remove Qwen 4 Coder")).not.toHaveAttribute("aria-busy"))
+    expect((await routeNow(id)).tiers).toEqual([{ name: null, strategy: "strict_priority", target: { kind: "api_provider_pool", providers: ["openrouter"] } }])
+    // The page behind loads again once, when the window closes.
+    const loads = () => calls.filter((c) => c.method === "GET" && c.url === "/api/models").length
+    expect(loads()).toBe(1)
+    await user.click(btn(dlg, "Remove Qwen 4 Coder"))
+    await waitFor(() => expect(btn(dlg, "Add Qwen 4 Coder")).not.toHaveAttribute("aria-busy"))
+    await expect(routeNow(id)).rejects.toMatchObject({ status: 404 })
+    await user.click(btn(dlg, "Done"))
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull())
-    rerender(<AddModelsDialog open {...props} />)
-    dlg = await screen.findByRole("dialog", { name: "Add models" })
-    const before = onOpenChange.mock.calls.length
-    finish({ failed: [] })
-    await new Promise((r) => setTimeout(r, 50))
-    expect(onOpenChange.mock.calls.slice(before)).toEqual([])
-    expect(screen.getByRole("dialog", { name: "Add models" })).toBe(dlg)
-    // The new session starts fresh: nothing picked.
-    expect(within(dlg).getByRole("button", { name: "Add models" })).toBeDisabled()
+    await waitFor(() => expect(loads()).toBe(2))
   })
 
-  test("with no enabled custom API it points to Accounts", async () => {
-    calls = stubFetchWithDemo({ "GET /api/providers": { providers: [] } })
+  test("Edit route opens the route that has the model", async () => {
+    calls = stubFetchWithDemo()
+    const user = userEvent.setup()
     const dlg = await openAdd()
-    expect(within(dlg).getByText("No custom APIs yet.")).toBeInTheDocument()
-    expect(within(dlg).getByRole("link", { name: "Add one in Accounts" })).toHaveAttribute("href", "/accounts")
-    expect(within(dlg).queryByRole("group", { name: "Custom APIs" })).toBeNull()
-    expect(within(dlg).queryByRole("button", { name: "Capabilities" })).toBeNull()
-    expect(within(dlg).queryByRole("button", { name: "Refresh model lists" })).toBeNull()
-    expect(dlg.querySelector(".am-count")!.textContent).toBe("")
+    await grid(dlg)
+    await user.type(search(dlg), "claude opus 5.5")
+    await user.click(btn(dlg, "Edit route claude-opus-5-5"))
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull())
+    expect(await screen.findByRole("list", { name: "Tiers for claude-opus-5-5" })).toBeInTheDocument()
+    expect(window.location.search).toBe("?model=claude-opus-5-5")
+  })
+
+  describe("Edit route on a route made since the page loaded", () => {
+    const NEW = "claude-opus-5-5"
+    /** The page's first list lacks the route; `next` answers the ones after it. */
+    async function editNew(next: (whole: ModelsListResponse) => unknown) {
+      const whole = await demoFetch<ModelsListResponse>("GET", "/api/models")
+      const old = { ...whole, models: whole.models.filter((x) => x.model !== NEW) }
+      let loads = 0
+      calls = stubFetchWithDemo({ "GET /api/models": () => (loads++ === 0 ? old : next(whole)) })
+      const user = userEvent.setup()
+      const dlg = await openAdd()
+      await grid(dlg)
+      await user.type(search(dlg), "claude opus 5.5")
+      await user.click(btn(dlg, `Edit route ${NEW}`))
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull())
+      return { user, old }
+    }
+    const steps = () => screen.queryByRole("list", { name: /^Tiers for/ })
+
+    test("waits for it, showing no other route meanwhile", async () => {
+      const late = gate<unknown>()
+      let whole!: ModelsListResponse
+      await editNew((w) => ((whole = w), late.wait))
+      expect(screen.getByLabelText("Loading route")).toBeInTheDocument()
+      expect(steps()).toBeNull()
+      expect(screen.queryByRole("button", { name: "Edit" })).toBeNull()
+      await act(async () => late.open(whole))
+      expect(await screen.findByRole("list", { name: `Tiers for ${NEW}` })).toBeInTheDocument()
+      expect(window.location.search).toBe(`?model=${NEW}`)
+    })
+
+    test("says so when it is still missing, until another route is picked", async () => {
+      let old!: ModelsListResponse
+      const { user } = await editNew((w) => (old = { ...w, models: w.models.filter((x) => x.model !== NEW) }))
+      expect(await screen.findByText(/^No route named/)).toHaveTextContent(`No route named ${NEW}`)
+      expect(steps()).toBeNull()
+      await user.click(screen.getByRole("combobox", { name: "Model" }))
+      const other = old.models[1]!.model
+      await user.click(await screen.findByRole("option", { name: other }))
+      expect(await screen.findByRole("list", { name: `Tiers for ${other}` })).toBeInTheDocument()
+      expect(screen.queryByText(/^No route named/)).toBeNull()
+    })
+
+    test("a reload that fails says that instead, and can be tried again", async () => {
+      let up = false
+      const { user } = await editNew((w) => (up ? w : reply(500, { error: { type: "internal", message: "no room" } })))
+      expect(await screen.findByRole("alert")).toHaveTextContent("Couldn't load this route. no room")
+      expect(steps()).toBeNull()
+      up = true
+      await user.click(within(screen.getByRole("alert")).getByRole("button", { name: "Retry" }))
+      expect(await screen.findByRole("list", { name: `Tiers for ${NEW}` })).toBeInTheDocument()
+    })
+  })
+
+  test("providers that couldn't be loaded are not `No providers yet`, and can be tried again", async () => {
+    const whole = await demoFetch<{ providers: ApiProvider[] }>("GET", "/api/providers")
+    let up = false
+    calls = stubFetchWithDemo({ "GET /api/accounts": { accounts: [] }, "GET /api/providers": () => (up ? whole : reply(500, { error: { type: "internal", message: "no room" } })) })
+    const user = userEvent.setup()
+    const dlg = await openAdd("?add=1")
+    expect(dlg.querySelector(".am-blank")).toHaveTextContent("Couldn't load custom APIs · No room Try again")
+    expect(within(dlg).queryByText("No providers yet")).toBeNull()
+    up = true
+    await user.click(btn(dlg, "Try again"))
+    expect(await within(dlg).findByRole("button", { name: /^Provider: .*, API$/ })).toBeInTheDocument()
+    expect(dlg).not.toHaveTextContent("Couldn't load")
+    await waitFor(() => expect(search(dlg)).toHaveFocus())
+  })
+
+  test("with only some providers loaded, the window names the ones that weren't", async () => {
+    calls = stubFetchWithDemo({ "GET /api/accounts": reply(500, { error: { type: "internal", message: "no room" } }) })
+    const dlg = await openAdd()
+    await grid(dlg)
+    expect(problem(dlg)).toBe("Couldn't load accounts · No room Try again")
+  })
+
+  test("the menu lists the demo's subscriptions by plan, then its APIs", async () => {
+    calls = stubFetchWithDemo()
+    const user = userEvent.setup()
+    const dlg = await openAdd()
+    await user.click(btn(dlg, /^Provider/))
+    const items = within(await screen.findByRole("menu")).getAllByRole("menuitemradio").map((x) => x.textContent)
+    expect(items.slice(0, 5)).toEqual(["Claude Max 20xPlan", "ChatGPT ProPlan", "Antigravity subscriptionPlan", "Muse StandardPlan", "Anthropic APIAPI"])
+  })
+
+  test("?api= shows only that API's routes, with a filter that clears; picking a route keeps it", async () => {
+    calls = stubFetchWithDemo()
+    const user = userEvent.setup()
+    window.history.replaceState(null, "", "/routes?api=gemini-api")
+    render(<Routes />)
+    expect(await screen.findByRole("list", { name: "Tiers for gemini-4-neon" })).toBeInTheDocument()
+    const picker = () => screen.getByRole("combobox", { name: "Model" })
+    await user.click(picker())
+    const only = (await screen.findAllByRole("option")).map((o) => o.textContent)
+    expect(only).toEqual(["gemini-4-neon"])
+    await user.click(screen.getByRole("option", { name: "gemini-4-neon" }))
+    expect(new URLSearchParams(window.location.search).get("api")).toBe("gemini-api")
+    // Add models starts on the API in view.
+    await user.click(screen.getByRole("button", { name: "Add models" }))
+    const dlg = await screen.findByRole("dialog", { name: "Add models" })
+    expect(btn(dlg, "Provider: Gemini API, API")).toBeInTheDocument()
+    await user.click(btn(dlg, "Done"))
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull())
+    await user.click(screen.getByRole("button", { name: "Clear filter: Gemini API" }))
+    expect(screen.queryByRole("button", { name: /^Clear filter/ })).toBeNull()
+    expect(window.location.search).toBe("")
+    await user.click(picker())
+    expect((await screen.findAllByRole("option")).length).toBeGreaterThan(4)
+  })
+
+  test("an API nothing uses, and a router that doesn't name each route's APIs", async () => {
+    const { models } = await demoFetch<ModelsListResponse>("GET", "/api/models")
+    calls = stubFetchWithDemo()
+    window.history.replaceState(null, "", "/routes?api=nobody")
+    const none = render(<Routes />)
+    expect(await screen.findByText("No models from this API")).toBeInTheDocument()
+    none.unmount()
+    vi.unstubAllGlobals()
+    calls = stubFetchWithDemo({ "GET /api/models": { models: models.map(({ api_providers: _, subscriptions: __, ...x }) => x) } })
+    render(<Routes />)
+    expect(await screen.findByRole("list", { name: /^Tiers for/ })).toBeInTheDocument()
+    expect(screen.queryByRole("button", { name: /^Clear filter/ })).toBeNull()
   })
 })
 
-describe("Accounts: Choose models", () => {
-  test("picks exact ids from the saved API and appends them to Include", async () => {
-    calls = stubFetchWithDemo()
-    const user = userEvent.setup()
-    window.history.replaceState(null, "", "/accounts")
-    render(<Accounts />)
-    await screen.findByText("OpenRouter")
-    await user.click(screen.getByRole("button", { name: "Edit OpenRouter" }))
-    const editor = await screen.findByRole("dialog", { name: "Edit OpenRouter" })
-    const include = within(editor).getByLabelText("Include patterns") as HTMLInputElement
-    expect(include.value).toBe("deepseek-*, qwen-*")
-    await user.click(within(editor).getByRole("button", { name: "Choose models" }))
-    const dlg = await screen.findByRole("dialog", { name: "Choose OpenRouter models" })
-    // One API: no API chips, the refresh still there.
-    expect(within(dlg).queryByRole("button", { name: "OpenRouter" })).toBeNull()
-    expect(within(dlg).queryByRole("group", { name: "Custom APIs" })).toBeNull()
-    expect(within(dlg).getByRole("button", { name: "Refresh model lists" })).toBeInTheDocument()
-    await listbox(dlg)
-    await user.type(within(dlg).getByRole("searchbox", { name: "Search models" }), "nano banana")
-    await user.click(option(dlg, /google\/gemini-nano-banana-3/))
-    await user.click(within(dlg).getByRole("button", { name: "Include 1 model" }))
-    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Choose OpenRouter models" })).toBeNull())
-    expect(include.value).toBe("deepseek-*, qwen-*, google/gemini-nano-banana-3")
-    expect(calls.some((c) => c.method === "PUT")).toBe(false)
-    // Exclude stays a free-text field for patterns.
-    expect(within(editor).getByLabelText("Exclude patterns")).toBeInTheDocument()
+describe("the demo router's model sources", () => {
+  const at = (s: string) => `/api/model-sources/${s}`
+
+  test("answers and refuses like the router", async () => {
+    const codex = await demoFetch<ModelSourceList>("GET", at("subscription/codex/models"))
+    expect(codex.models.map((x) => [x.id, x.state])).toEqual([
+      ["gpt-6-astra", "elsewhere"],
+      ["gpt-6-astra-mini", "elsewhere"],
+      ["gpt-6.1-sol", "available"],
+      ["gpt-6.1-terra", "available"],
+      ["gpt-6.3-astra", "added"],
+      ["gpt-6.3-codex", "available"],
+    ])
+    await expect(demoFetch("GET", at("subscription/codex/models?refresh=1"))).rejects.toMatchObject({ status: 400 })
+    await expect(demoFetch("GET", at("api_provider/ghost/models"))).rejects.toMatchObject({ status: 404 })
+    await expect(demoFetch("POST", at("subscription/codex/add"), { model: "gpt-6.1-sol", details: { context_window: 1 } })).rejects.toMatchObject({ status: 400 })
+    await expect(demoFetch("POST", at("subscription/codex/add"), { model: "gpt-6-astra" })).rejects.toMatchObject({ status: 409, info: { state: "elsewhere", route: "gpt-6-astra" } })
+    expect((await demoFetch<ModelSourceList>("GET", at("api_provider/aws-bedrock/models"))).list).toEqual({ status: "failed", message: "credential was rejected" })
+    expect((await demoFetch<ModelSourceList>("GET", at("api_provider/google-vertex/models"))).list).toEqual({ status: "none" })
   })
 
-  test("marks models by the router's own matching; an empty Include says picking narrows it", async () => {
-    calls = stubFetchWithDemo()
-    const user = userEvent.setup()
-    window.history.replaceState(null, "", "/accounts")
-    render(<Accounts />)
-    await screen.findByText("OpenRouter")
-    await user.click(screen.getByRole("button", { name: "Edit OpenRouter" }))
-    const editor = await screen.findByRole("dialog", { name: "Edit OpenRouter" })
-    const include = within(editor).getByLabelText("Include patterns") as HTMLInputElement
-    await user.clear(include)
-    await user.type(include, "*CODER*")
-    await user.type(within(editor).getByLabelText("Exclude patterns"), "*banana*")
-    await user.click(within(editor).getByRole("button", { name: "Choose models" }))
-    let dlg = await screen.findByRole("dialog", { name: "Choose OpenRouter models" })
-    await listbox(dlg)
-    expect(within(dlg).queryByText(/Picking limits discovery/)).toBeNull()
-    const search = within(dlg).getByRole("searchbox", { name: "Search models" })
-    await user.type(search, "qwen coder")
-    expect(option(dlg, /qwen\/qwen-4-coder/)).toHaveAccessibleName(/Included$/)
-    expect(option(dlg, /qwen\/qwen-4-coder/)).toHaveAttribute("aria-disabled", "true")
-    await user.clear(search)
-    await user.type(search, "nano banana")
-    expect(option(dlg, /google\/gemini-nano-banana-3/)).toHaveAccessibleName(/Excluded$/)
-    await user.click(option(dlg, /google\/gemini-nano-banana-3/))
-    expect(within(dlg).getByRole("button", { name: "Include models" })).toBeDisabled()
-    await user.click(within(dlg).getByRole("button", { name: "Close" }))
-    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Choose OpenRouter models" })).toBeNull())
-
-    await user.clear(include)
-    await user.click(within(editor).getByRole("button", { name: "Choose models" }))
-    dlg = await screen.findByRole("dialog", { name: "Choose OpenRouter models" })
-    expect(within(dlg).getByText("Every model is discovered now. Picking limits discovery to your picks.")).toBeInTheDocument()
-    expect(calls.some((c) => c.method === "PUT")).toBe(false)
+  test("a removed model comes back whole, and is served by nothing meanwhile", async () => {
+    const details: ModelDetails = { display_name: "Mine", context_window: 5000, input_modalities: ["text", "pdf"], efforts: ["low"], default_effort: "low", image_generation: false }
+    const model = "gpt-house"
+    await demoFetch("GET", `/api/models/${model}`)
+    await demoFetch("POST", at("api_provider/openai-api/add"), { model, details })
+    undoAtEnd(() => demoFetch("DELETE", `/api/models/${model}`))
+    const gone = await demoFetch<{ details: ModelDetails; model: SourceModel }>("POST", at("api_provider/openai-api/remove"), { model })
+    expect(gone.details).toEqual(details)
+    expect(gone.model).toMatchObject({ state: "available", listed: false })
+    // Not by the `gpt-*` rule either.
+    await expect(demoFetch("GET", `/api/models/${model}`)).rejects.toMatchObject({ status: 404 })
+    const back = await demoFetch<{ model: SourceModel }>("POST", at("api_provider/openai-api/add"), { model, details: gone.details })
+    expect(back.model).toMatchObject({ ...details, state: "added", route: model })
   })
 })
 
-// ---------------------------------------------------------------- small, short phones
+// ---------------------------------------------------------------- the sheet
 
-describe("Add models on a small, short phone", () => {
-  /** The body of the first `@media <query>` block (holding `marker`, when given), comments stripped. */
-  const mediaBody = (query: string, marker = "") => {
-    const css = new TextDecoder()
-      .decode(readFileSync(decodeURIComponent(new URL("../styles/app.css", HERE).pathname)))
-      .replace(/\/\*[\s\S]*?\*\//g, "")
+describe("sizes", () => {
+  const css = new TextDecoder().decode(readFileSync(decodeURIComponent(new URL("../styles/app.css", HERE).pathname))).replace(/\/\*[\s\S]*?\*\//g, "")
+  /** The first `@media <query>` block that holds `marker`. */
+  const media = (query: string, marker = ".am-") => {
     for (let at = css.indexOf(`@media ${query} {`); at >= 0; at = css.indexOf(`@media ${query} {`, at + 1)) {
-      let depth = 1
-      let i = css.indexOf("{", at) + 1
-      const open = i
-      for (; depth > 0 && i < css.length; i++) depth += css[i] === "{" ? 1 : css[i] === "}" ? -1 : 0
-      const body = css.slice(open, i - 1)
-      if (body.includes(marker)) return { css, at, body }
+      const body = css.slice(at, css.indexOf("\n}", at))
+      if (body.includes(marker)) return body
     }
     throw new Error(`no @media ${query} block holding ${marker}`)
   }
+  const rule = (body: string, selector: string) => {
+    const at = body.indexOf(`${selector} {`)
+    if (at < 0) throw new Error(`no rule ${selector}`)
+    return body.slice(at, body.indexOf("}", at))
+  }
 
-  test("at ≤640 px wide and ≤520 px tall the sheet scrolls and the list gives up height, so Add stays reachable", () => {
-    const { css, at, body } = mediaBody("(max-width: 640px) and (max-height: 520px)")
-    const sheet = body.match(/\[data-slot="dialog-content"\]\.am,\s*\[data-slot="dialog-content"\]\.am:has\([^)]*\)\s*\{([^}]*)\}/)![1]!
-    expect(sheet).toMatch(/overflow-y: auto;/)
-    // The full-height sheet stays: only its overflow changes.
-    expect(sheet).not.toMatch(/height/)
-    // The list fills what the controls leave but never shrinks below its floor, so the sheet scrolls instead.
-    const list = body.match(/\.am-list \{([^}]*)\}/)![1]!
-    expect(list).toMatch(/flex: 1 0 auto;/)
-    expect(list).toMatch(/min-height: 96px;/)
-    expect(list).toMatch(/height: max\(96px, calc\(100dvh - 300px\)\);/)
-    // Same specificity as the ≤640 px sheet, so it must come after it to win.
-    expect(at).toBeGreaterThan(mediaBody("(max-width: 640px)", ".am-top").at)
-    expect(css.slice(0, at).match(/\[data-slot="dialog-content"\]\.am \{[^}]*overflow-y: auto;/)).not.toBeNull()
+  test("touch and narrow windows get 44px controls and 16px type in the search", () => {
+    const touch = media("(pointer: coarse), (max-width: 768px)", ".am-field")
+    expect(rule(touch, ".am .am-source")).toMatch(/height: 44px/)
+    expect(rule(touch, ".am .am-q")).toMatch(/font-size: 16px/)
+    expect(rule(touch, ".am .am-icon")).toMatch(/width: 44px;\s*height: 44px/)
+    expect(rule(touch, ".am-mi")).toMatch(/min-height: 44px/)
+    expect(rule(touch, ".am .am-retry::after")).toMatch(/height: 44px/)
+    expect(Number(/--am-row: (\d+)px/.exec(touch)![1])).toBeGreaterThanOrEqual(44)
   })
 
-  test("short, wide screens: the dialog is as tall as its content up to the screen, and only the list shrinks", () => {
-    const { css, body } = mediaBody("(max-height: 560px) and (min-width: 641px)")
-    const dialog = body.match(/\[data-slot="dialog-content"\]\.am,\s*\[data-slot="dialog-content"\]\.am:has\([^)]*\)\s*\{([^}]*)\}/)![1]!
-    // Content height, capped by the screen and its safe areas: the cap is what makes the list give way.
-    expect(dialog).toMatch(/\bheight: fit-content;/)
-    expect(dialog).toMatch(/max-height: calc\(100dvh - 16px - env\(safe-area-inset-top\) - env\(safe-area-inset-bottom\)\);/)
-    expect(dialog).toMatch(/overflow-y: auto;/)
-    expect(css.match(/\[data-slot="dialog-content"\]\.am \{([^}]*)\}/)![1]!).toMatch(/display: flex;\s*flex-direction: column;/)
-    // The list is the one part that shrinks: up to 280px, never under 96px, and no fixed height to keep in step
-    // with the rest (a touch-height field, 44px buttons up to 768px wide, a note line all just take from it).
-    const list = body.match(/\.am-list \{([^}]*)\}/)![1]!
-    expect(list).toMatch(/flex: 0 1 280px;/)
-    expect(list).toMatch(/min-height: 96px;/)
-    expect(list).not.toMatch(/(^|[^-])\bheight:|calc\(/)
-    // Under a note (its line, plus the room Try again's 44px touch box needs) the floor gives 12px, so a 740x360
-    // screen still shows Add without scrolling.
-    expect(body.match(/\n  \.am:has\(\.am-note\) \.am-list \{([^}]*)\}/)![1]!.trim()).toBe("min-height: 84px;")
-    // Nothing else in the dialog may shrink or grow, or the list would not be the part that gives.
-    for (const part of [".am-top", ".am-failed", ".am-foot"]) expect(css.match(new RegExp(`\\n\\${part} \\{([^}]*)\\}`))![1]!).toMatch(/flex: none;/)
-    // Short screens trade padding for rows.
-    expect(body.match(/\.am-top \{([^}]*)\}/)![1]!).toMatch(/padding-top: 12px;/)
-    expect(body.match(/\.am-foot \{([^}]*)\}/)![1]!).toMatch(/padding-block: 10px;/)
-    // The filter row is one line however many APIs there are.
-    const filters = css.match(/\n\.am-filters \{([^}]*)\}/)![1]!
-    expect(filters).toMatch(/flex-wrap: nowrap;/)
-    expect(filters).toMatch(/overflow-x: auto;/)
-    // Up to 768px wide the portal's own touch rule makes every button 44px, the footer's included: nothing under
-    // `.am` sizes the footer's buttons at dialog widths, so no rule here may assume a 32px one.
-    expect(css.slice(0, css.indexOf("@media (max-width: 640px) {", css.indexOf("\n.am-foot {")))).not.toMatch(/\.am \.am-foot \.btn \{[^}]*height/)
-    expect(css).toMatch(/@media \(max-width: 768px\) \{[\s\S]*?\n  \.btn,\n  \.btn-sm,\n  \.btn-lg \{[^}]*height: 44px;/)
+  test("with the keyboard up the footer leaves and three rows stay", () => {
+    const short = media("(max-width: 640px) and (max-height: 520px)")
+    expect(rule(short, ".am:has(.am-q:focus) .am-foot")).toMatch(/display: none/)
+    expect(Number(/min-height: (\d+)px/.exec(rule(short, ".am-list"))![1])).toBeGreaterThanOrEqual(3 * 56)
   })
 
-  test("coarse pointers at dialog widths: the filter scroller leaves room for the chips' 8 px hit boxes", () => {
-    const { css, body } = mediaBody("(pointer: coarse) and (min-width: 641px)", ".am-chip")
-    const after = body.match(/\.am \.am-chip::after \{([^}]*)\}/)![1]!
-    expect(after).toMatch(/inset: -8px -2px;/)
-    // overflow-x makes the scroller clip vertically too, so its padding must cover the 8 px the hit boxes reach.
-    const filters = body.match(/\.am-filters \{([^}]*)\}/)![1]!
-    expect(filters).toMatch(/padding: 8px 4px;/)
-    expect(filters).toMatch(/margin: -8px -4px;/)
-    // A tray chip's hit box starts inside its 3 px border, so it reaches 3 px further to net the same 8 px.
-    expect(body.match(/\.am \.am-seg \.am-chip::after \{([^}]*)\}/)![1]!).toMatch(/inset: -11px -5px;/)
-    expect(css.match(/\n\.am \.am-seg \.am-chip \{([^}]*)\}/)![1]!).toMatch(/border: 3px solid transparent;/)
-    // The hit boxes end inside the top block's own bottom padding (8 px, at every pointer), so the top block never
-    // stacks over the list: a press on a scrolled row's top edge reaches the row, not the scroller's padding or a
-    // chip. 8 + 1 (the list's rule) + 2 keeps a row's box 11 px under the chips.
-    expect(css.match(/\n\.am-list \{([^}]*)\}/)![1]!).toMatch(/padding: 2px 24px 8px;/)
-    const top = css.match(/\n\.am-top \{([^}]*)\}/)![1]!
-    expect(top).toMatch(/padding: 18px 24px 8px;/)
-    expect(top).not.toMatch(/z-index/)
-    expect(top).not.toMatch(/position/)
-    expect(body).not.toMatch(/\.am-top \{/)
-    expect(body).not.toMatch(/z-index/)
+  test("short, wide screens: only the list gives way", () => {
+    const wide = media("(max-height: 560px) and (min-width: 641px)")
+    expect(rule(wide, '[data-slot="dialog-content"].am:has(input:focus, textarea:focus, select:focus)')).toMatch(/height: fit-content;[\s\S]*max-height: calc\(100dvh - 16px/)
+    expect(rule(wide, ".am-list")).toMatch(/flex: 0 1 280px;\s*min-height: 96px/)
+    // The title shares the controls' line, which is what leaves room for a third row.
+    for (const part of ['.am-controls [data-slot="dialog-title"]', ".am-controls .am-source", ".am-controls .am-field", ".am-controls .am-refresh"]) expect(wide.slice(wide.indexOf(part))).toMatch(/^[^{]*\{\s*grid-row: 1;/)
+    for (const part of ["\n.am-top", "\n.am-foot"]) expect(rule(css, part)).toMatch(/flex: none/)
   })
 
-  test("coarse pointers change no box at dialog widths but a note line's, and short screens need no coarse-only rule", () => {
-    const { css, body } = mediaBody("(pointer: coarse) and (min-width: 641px)", ".am-chip")
-    // The scroller's padding is paid back by its margin.
-    expect(body.match(/\.am-filters \{([^}]*)\}/)![1]!).toMatch(/margin: -8px -4px;\s*padding: 8px 4px;/)
-    // Every other rule in the block is a hit box or a 44px target, except the note's margins, which hold Try again's
-    // 44px box: centred on its 18px line it reaches 13px each side, past the chips' 8px boxes in the 10px gap above
-    // and short of the list's top edge, 8px (the top block's padding) below.
-    const sized = [...body.matchAll(/([^{}]+)\{([^{}]*)\}/g)]
-      .filter(([, , decls = ""]) => /(^|[\s;])(margin|padding|height|min-height|border)[a-z-]*:/.test(decls))
-      .map(([, sel = ""]) => sel.trim())
-    expect(sized).toEqual([".am-filters", ".am-note", ".am .am-retry::after", ".am-mi"])
-    expect(body.match(/\.am-note \{([^}]*)\}/)![1]!.trim()).toBe("margin: 12px 0 6px;")
-    expect(css.match(/\n\.am-top \{([^}]*)\}/)![1]!).toMatch(/gap: 10px;/)
-    expect(css.match(/\n\.am-top \{([^}]*)\}/)![1]!).toMatch(/padding: 18px 24px 8px;/)
-    expect(css.match(/\n\.am-note \{([^}]*)\}/)![1]!).toMatch(/line-height: 18px;/)
-    expect(body).toMatch(/\n  \.am \.am-retry::after \{\s*inset: calc\(50% - 22px\) -4px auto;\s*height: 44px;\s*\}/)
-    const reach = (44 - 18) / 2
-    expect(8 + reach).toBeLessThan(10 + 12)
-    expect(reach).toBeLessThan(6 + 8)
-    // The shrinking list absorbs that line, so short screens have no coarse-only block to keep in step.
-    expect(css).not.toContain("@media (pointer: coarse) and (max-height: 560px) and (min-width: 641px)")
+  test("a row fills only under a pointer that hovers, and Add, Remove and Edit route share one width", () => {
+    expect(rule(media("(hover: hover)", ".am-item-row"), ".am-item-row:hover")).toMatch(/background: var\(--s1\)/)
+    expect(rule(css, "\n.am-act")).toMatch(/width: 92px/)
   })
 
-  test("both menus scroll inside the room beside their trigger", () => {
-    const { css } = mediaBody("(max-width: 640px)", ".am-top")
-    const menu = css.match(/\n\.am-menu \{([^}]*)\}/)![1]!
-    expect(menu).toMatch(/max-height: min\(360px, var\(--available-height, 360px\)\);/)
-    expect(menu).toMatch(/overflow-y: auto;/)
-    expect(menu).toMatch(/overscroll-behavior: contain;/)
-  })
-
-  test("Try again is a 44 px target on phones, clear of the chips above and the list's top edge below", () => {
-    const { css, body } = mediaBody("(max-width: 640px)", ".am-chip")
-    // A phone chip is its own 44 px box and the filter row's padding is paid back by its margin, so the 10 px gap
-    // plus the note's 4 px clears Try again's box (13 px past its 18 px line); 6 px plus the top block's 8 px
-    // bottom padding keep it off the list.
-    expect(body.match(/\.am-filters \{([^}]*)\}/)![1]!).toMatch(/margin: -4px -16px;\s*padding: 4px 16px;/)
-    expect(body.match(/\.am-top \{([^}]*)\}/)![1]!).toMatch(/padding: 10px 16px 8px;/)
-    expect(body.match(/\.am-note \{([^}]*)\}/)![1]!.trim()).toBe("margin: 4px 0 6px;")
-    expect(body).toMatch(
-      /\n  \.am \.am-retry::after \{\s*content: "";\s*position: absolute;\s*inset: calc\(50% - 22px\) -4px auto;\s*height: 44px;\s*\}/
-    )
-    const reach = (44 - 18) / 2
-    expect(reach).toBeLessThan(10 + 4)
-    expect(reach).toBeLessThan(6 + 8)
-    // The box hangs off the button itself, which never breaks across lines, so it is always one box.
-    const retry = css.match(/\n\.am \.am-retry \{([^}]*)\}/)![1]!
-    expect(retry).toMatch(/position: relative;/)
-    expect(retry).toMatch(/white-space: nowrap;/)
-  })
-
-  test("on phones every chip and menu trigger is itself a 44 px target", () => {
-    const { body } = mediaBody("(max-width: 640px)", ".am-chip")
-    const chip = body.match(/\.am \.am-chip \{([^}]*)\}/)![1]!
-    expect(chip).toMatch(/min-width: 44px;/)
-    expect(chip).toMatch(/min-height: 44px;/)
-    expect(chip).toMatch(/\bheight: 44px;/)
-    // The pill drawn inside stays 36 px: transparent borders inset the paint, never the box.
-    expect(body.match(/\.am \[data-slot="menu-trigger"\]\.am-chip \{([^}]*)\}/)![1]!).toMatch(/border-width: 4px 0;\s*background-clip: padding-box;/)
-    expect(body.match(/\.am-seg::before \{([^}]*)\}/)![1]!).toMatch(/inset: 4px 0;/)
-    expect(body).not.toMatch(/\.am \.am-chip \{[^}]*(?:max-height|padding-block)/)
+  test("on touch a row's button looks small and takes a press the height of its row", () => {
+    const touch = media("(pointer: coarse), (max-width: 768px)", ".am-field")
+    expect(rule(touch, ".am .am-custom .btn")).toMatch(/height: 32px/)
+    expect(rule(css, "\n.am .am-act .btn::after")).toMatch(/inset-block: calc\(\(100% - var\(--am-row\)\) \/ 2\)/)
+    expect(rule(touch, ".am .am-act .btn::after")).toMatch(/width: 96px/)
   })
 })

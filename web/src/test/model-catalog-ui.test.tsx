@@ -4,7 +4,9 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest"
 import { demoFetch } from "../api/demo"
 import type { ApiProvider, CatalogRefreshSummary, ModelRoute, ModelsListResponse, RouteTestReport } from "../api/types"
 import { refreshCatalog } from "../lib/catalog"
-import { Accounts, ProviderRow, discoveryTitle } from "../views/Accounts"
+import { lastSource } from "../lib/modelSources"
+import { invalidate } from "../lib/resource"
+import { Accounts, discoveryBody } from "../views/Accounts"
 import { Routes } from "../views/Routes"
 import { reply, stubFetchWithDemo, undoAtEnd, type Call } from "./fetch-demo"
 
@@ -432,104 +434,118 @@ describe("Wildcard fallbacks", () => {
   })
 })
 
-describe("API provider discovery", () => {
-  const provider = (over: Partial<ApiProvider> = {}): ApiProvider => ({
-    id: "openrouter",
-    name: "OpenRouter",
-    dialect: "openai_chat",
-    base_url: "https://openrouter.ai/api/v1",
-    enabled: true,
-    headers: {},
-    model_aliases: {},
-    daily_cap_usd: null,
-    monthly_cap_usd: null,
-    weight: 1,
-    priority: 0,
-    keys: [],
-    discovery: { enabled: true, include: ["deepseek-*", "qwen-*"] },
-    ...over,
+describe("saving an API", () => {
+  const apiNow = async (id: string) => (await demoFetch<{ providers: ApiProvider[] }>("GET", "/api/providers")).providers.find((p) => p.id === id)!
+  const sent = (method: string, url: string) => calls.find((c) => c.method === method && c.url === url)!.body as Record<string, unknown>
+
+  async function openEditor(name: string) {
+    window.history.replaceState(null, "", "/accounts")
+    render(<Accounts />)
+    await userEvent.setup().click(await screen.findByRole("button", { name }))
+    return screen.findByRole("dialog")
+  }
+
+  test("has no model settings but the list path, which always shows", async () => {
+    calls = stubFetchWithDemo()
+    const dlg = await openEditor("Edit OpenRouter")
+    expect(within(dlg).queryByRole("switch")).toBeNull()
+    for (const label of ["Include patterns", "Exclude patterns", "Model aliases"]) expect(within(dlg).queryByLabelText(label)).toBeNull()
+    expect(within(dlg).queryByRole("button", { name: "Choose models" })).toBeNull()
+    expect(within(dlg).getByLabelText("Models path")).toHaveAttribute("placeholder", "Default")
   })
 
-  test("the row tags discovery and refreshes only that provider", async () => {
+  test("keeps its discovery settings and aliases: neither is sent unless the list path changes, and then only that differs", async () => {
+    const before = structuredClone(await apiNow("openrouter"))
+    expect(before.discovery).toEqual({ enabled: true, include: ["deepseek-*", "qwen-*"] })
+    expect(before.model_aliases).toEqual({ "claude-opus-5-5": "anthropic/claude-opus-5.5" })
+    undoAtEnd(() => demoFetch("PUT", "/api/providers/openrouter", { ...before, api_keys: [] }))
     calls = stubFetchWithDemo()
     const user = userEvent.setup()
-    render(<ProviderRow p={provider()} onEdit={() => {}} />)
-    expect(screen.getByText("Discovery")).toHaveAttribute("title", "Includes deepseek-*, qwen-*")
-    await user.click(screen.getByRole("button", { name: "Refresh models for OpenRouter" }))
-    await waitFor(() => expect(toastMock).toHaveBeenCalledWith("Catalog refreshed", { description: "1 model from 1 source" }))
-    expect(calls.find((c) => c.url === "/api/models/refresh")?.body).toEqual({ source_kind: "api_provider", source_id: "openrouter" })
+    const dlg = await openEditor("Edit OpenRouter")
+    const name = within(dlg).getByLabelText("Name")
+    await user.clear(name)
+    await user.type(name, "Router two")
+    await user.click(within(dlg).getByRole("button", { name: "Save" }))
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull())
+    expect(sent("PUT", "/api/providers/openrouter")).not.toHaveProperty("model_aliases")
+    expect(sent("PUT", "/api/providers/openrouter")).not.toHaveProperty("discovery")
+    let now = await apiNow("openrouter")
+    expect(now).toMatchObject({ name: "Router two", discovery: before.discovery, model_aliases: before.model_aliases })
+
+    calls.length = 0
+    await user.click(await screen.findByRole("button", { name: "Edit Router two" }))
+    const again = await screen.findByRole("dialog")
+    await user.type(within(again).getByLabelText("Models path"), " /models ")
+    await user.click(within(again).getByRole("button", { name: "Save" }))
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull())
+    expect(sent("PUT", "/api/providers/openrouter")).not.toHaveProperty("model_aliases")
+    expect(sent("PUT", "/api/providers/openrouter").discovery).toEqual({ enabled: true, include: ["deepseek-*", "qwen-*"], models_path: "/models" })
+    now = await apiNow("openrouter")
+    expect(now.discovery).toEqual({ ...before.discovery, models_path: "/models" })
+    expect(now.model_aliases).toEqual(before.model_aliases)
   })
 
-  test("no Refresh while the provider or its discovery is off; no tag without discovery", () => {
-    const off = render(<ProviderRow p={provider({ enabled: false })} onEdit={() => {}} />)
-    expect(screen.getByText("Discovery")).toBeInTheDocument()
-    expect(screen.queryByRole("button", { name: /^Refresh models/ })).toBeNull()
-    off.unmount()
-    render(<ProviderRow p={provider({ discovery: { enabled: false } })} onEdit={() => {}} />)
-    expect(screen.queryByText("Discovery")).toBeNull()
-    expect(screen.queryByRole("button", { name: /^Refresh models/ })).toBeNull()
-    expect(discoveryTitle(provider({ discovery: { enabled: true, exclude: ["*-preview"] } }))).toBe("Excludes *-preview")
-    expect(discoveryTitle(provider({ discovery: { enabled: true } }))).toBeUndefined()
+  test("a list path or a switch changed elsewhere while the form was open is not put back", async () => {
+    const before = structuredClone(await apiNow("openrouter"))
+    undoAtEnd(() => demoFetch("PUT", "/api/providers/openrouter", { ...before, api_keys: [] }))
+    calls = stubFetchWithDemo()
+    const user = userEvent.setup()
+    const dlg = await openEditor("Edit OpenRouter")
+    await demoFetch("PUT", "/api/providers/openrouter", { ...before, api_keys: [], discovery: { enabled: false, models_path: "/elsewhere" } })
+    act(() => invalidate())
+    await waitFor(() => expect(calls.filter((c) => c.url === "/api/providers").length).toBeGreaterThan(2))
+    await user.click(within(dlg).getByRole("button", { name: "Save" }))
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull())
+    expect(sent("PUT", "/api/providers/openrouter")).not.toHaveProperty("discovery")
+    expect((await apiNow("openrouter")).discovery).toEqual({ enabled: false, models_path: "/elsewhere" })
   })
 
-  test("a new API can opt in with patterns and a models path", async () => {
+  test("a changed list path goes with the discovery settings as they are now, not as the page loaded them", async () => {
+    const before = structuredClone(await apiNow("openrouter"))
+    undoAtEnd(() => demoFetch("PUT", "/api/providers/openrouter", { ...before, api_keys: [] }))
+    calls = stubFetchWithDemo()
+    const user = userEvent.setup()
+    const dlg = await openEditor("Edit OpenRouter")
+    // The form's own reload is in; then the switch is turned off in another tab, which nothing here hears of.
+    await waitFor(() => expect(calls.filter((c) => c.url === "/api/providers").length).toBeGreaterThan(1))
+    await demoFetch("POST", "/api/providers/openrouter/discovery", { enabled: false })
+    await user.type(within(dlg).getByLabelText("Models path"), "/models")
+    await user.click(within(dlg).getByRole("button", { name: "Save" }))
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull())
+    expect(sent("PUT", "/api/providers/openrouter").discovery).toEqual({ ...before.discovery, enabled: false, models_path: "/models" })
+  })
+
+  test("a list path emptied is cleared, and every other saved setting goes back as it was", () => {
+    const saved = { discovery: { enabled: false, include: ["a-*"], exclude: ["*-old"], models_path: "/list" } } as ApiProvider
+    expect(discoveryBody(saved, "/list")).toEqual({})
+    expect(discoveryBody(saved, " ")).toEqual({ discovery: { enabled: false, include: ["a-*"], exclude: ["*-old"], models_path: null } })
+    expect(discoveryBody(null, "")).toEqual({})
+    expect(discoveryBody(null, "/m")).toEqual({ discovery: { enabled: false, models_path: "/m" } })
+  })
+
+  test("a new API sends no model settings, and Add models opens on it next", async () => {
     undoAtEnd(() => demoFetch("DELETE", "/api/providers/together"))
     calls = stubFetchWithDemo()
     const user = userEvent.setup()
-    window.history.replaceState(null, "", "/accounts")
-    render(<Accounts />)
-    await screen.findByText("Anthropic API")
-    await user.click(screen.getByRole("button", { name: "Add API" }))
-    const dlg = await screen.findByRole("dialog")
-    const sw = within(dlg).getByRole("switch", { name: "Discover models automatically" })
-    expect(sw).not.toBeChecked()
-    expect(within(dlg).queryByLabelText("Include patterns")).toBeNull()
+    const dlg = await openEditor("Add API")
     await user.type(within(dlg).getByLabelText("Name"), "Together")
     await user.type(within(dlg).getByLabelText("Base URL"), "https://api.together.example/v1")
     await user.type(within(dlg).getByLabelText("API key"), "tg-secret-0000")
-    await user.click(sw)
-    await user.type(within(dlg).getByLabelText("Include patterns"), "qwen-*, kimi-*")
-    await user.type(within(dlg).getByLabelText("Exclude patterns"), "*-preview")
-    // Blank means the router's own default, which already fits a base URL ending in /v1.
-    expect(within(dlg).getByLabelText("Models path")).toHaveAttribute("placeholder", "Default")
-    await user.type(within(dlg).getByLabelText("Models path"), " /models ")
     await user.click(within(dlg).getByRole("button", { name: "Add API" }))
-    await waitFor(() => expect(calls.some((c) => c.method === "POST" && c.url === "/api/providers")).toBe(true))
-    const body = calls.find((c) => c.method === "POST" && c.url === "/api/providers")!.body as Record<string, unknown>
-    expect(body.discovery).toEqual({ enabled: true, include: ["qwen-*", "kimi-*"], exclude: ["*-preview"], models_path: "/models" })
-    const saved = (await demoFetch<{ providers: ApiProvider[] }>("GET", "/api/providers")).providers.find((p) => p.id === "together")!
-    expect(saved.discovery).toEqual({ enabled: true, include: ["qwen-*", "kimi-*"], exclude: ["*-preview"], models_path: "/models" })
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull())
+    expect(sent("POST", "/api/providers")).not.toHaveProperty("model_aliases")
+    expect(sent("POST", "/api/providers")).not.toHaveProperty("discovery")
+    expect(lastSource()).toBe("api_provider:together")
+    localStorage.clear()
   })
 
-  test("editing shows saved settings, and turning discovery off is saved and drops its models", async () => {
-    const restore = async () => {
-      const or = (await demoFetch<{ providers: ApiProvider[] }>("GET", "/api/providers")).providers.find((p) => p.id === "openrouter")!
-      await demoFetch("PUT", "/api/providers/openrouter", { ...or, discovery: { enabled: true, include: ["deepseek-*", "qwen-*"] } })
-    }
-    undoAtEnd(restore)
+  test("every API row counts the models that use it", async () => {
     calls = stubFetchWithDemo()
-    const user = userEvent.setup()
     window.history.replaceState(null, "", "/accounts")
     render(<Accounts />)
-    await screen.findByText("OpenRouter")
-    expect(screen.getByRole("button", { name: "Refresh models for OpenRouter" })).toBeInTheDocument()
-    await user.click(screen.getByRole("button", { name: "Edit OpenRouter" }))
-    const dlg = await screen.findByRole("dialog")
-    const sw = within(dlg).getByRole("switch", { name: "Discover models automatically" })
-    expect(sw).toBeChecked()
-    expect((within(dlg).getByLabelText("Include patterns") as HTMLInputElement).value).toBe("deepseek-*, qwen-*")
-    expect((within(dlg).getByLabelText("Exclude patterns") as HTMLInputElement).value).toBe("")
-    await user.click(sw)
-    expect(within(dlg).queryByLabelText("Include patterns")).toBeNull()
-    await user.click(within(dlg).getByRole("button", { name: "Save" }))
-    await waitFor(() => expect(calls.some((c) => c.method === "PUT" && c.url === "/api/providers/openrouter")).toBe(true))
-    const body = calls.find((c) => c.method === "PUT")!.body as Record<string, unknown>
-    expect(body.discovery).toEqual({ enabled: false, include: ["deepseek-*", "qwen-*"], exclude: [], models_path: null })
-    const list = await demoFetch<ModelsListResponse>("GET", "/api/models")
-    expect(list.models.some((m) => m.model === "deepseek-v4")).toBe(false)
-    await expect(demoFetch("POST", "/api/models/refresh", { source_kind: "api_provider", source_id: "openrouter" })).rejects.toMatchObject({ status: 400 })
-    // Turning it back on brings them back.
-    await restore()
-    expect((await demoFetch<ModelsListResponse>("GET", "/api/models")).models.some((m) => m.model === "deepseek-v4")).toBe(true)
+    const { models } = await demoFetch<ModelsListResponse>("GET", "/api/models")
+    const n = models.filter((m) => m.api_providers!.includes("openai-api")).length
+    expect(n).toBeGreaterThan(1)
+    expect(await screen.findByRole("link", { name: `${n} models from OpenAI API` })).toHaveAttribute("href", "/routes?api=openai-api")
   })
 })

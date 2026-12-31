@@ -30,7 +30,9 @@ export function stubFetchWithDemo(overrides: Record<string, unknown> = {}) {
     calls.push({ method, url, headers, body })
     const key = `${method} ${url.split("?")[0]}`
     if (key in overrides) {
-      const o = overrides[key]
+      const set = overrides[key]
+      // A function answers each call on its own, and may wait first.
+      const o = typeof set === "function" ? await (set as (c: Call) => unknown)(calls[calls.length - 1]!) : set
       if (o instanceof Reply) return new Response(JSON.stringify(o.body), { status: o.status })
       return new Response(JSON.stringify(o), { status: 200 })
     }
@@ -39,7 +41,7 @@ export function stubFetchWithDemo(overrides: Record<string, unknown> = {}) {
       return new Response(JSON.stringify(data), { status: 200, headers: { "Content-Type": "application/json" } })
     } catch (e) {
       const err = e as ApiError
-      return new Response(JSON.stringify({ error: { type: err.kind, message: err.message } }), { status: err.status || 500 })
+      return new Response(JSON.stringify({ error: { ...err.info, type: err.kind, message: err.message } }), { status: err.status || 500 })
     }
   })
   vi.stubGlobal("fetch", fn)

@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest"
 import { demoFetch } from "../api/demo"
 import { ApiError } from "../api/errors"
 import type { ApiProvider, ModelRoute, ProviderModel, ProviderModelsResponse } from "../api/types"
-import { failureWords, filterModels } from "../lib/providerModels"
+import { filterModels, listReason } from "../lib/modelSources"
 import { ProviderRow } from "../views/Accounts"
 import { Routes, upstreamBody, upstreamOf } from "../views/Routes"
 import { stubFetchWithDemo, undoAtEnd, type Call } from "./fetch-demo"
@@ -27,7 +27,7 @@ afterEach(() => {
 const providersNow = async () => (await demoFetch<{ providers: ApiProvider[] }>("GET", "/api/providers")).providers
 const puts = () => calls.filter((c) => c.method === "PUT" && c.url.startsWith("/api/models/"))
 
-/** Open New route from a `/routes?new=1&provider=<id>` link (Accounts itself now opens Add models). */
+/** Open New route from a `/routes?new=1&provider=<id>` link (nothing in the portal makes one now). */
 async function openFromAccounts(provider: string | null = "openrouter") {
   window.history.replaceState(null, "", provider ? `/routes?new=1&provider=${provider}` : "/routes?new=1")
   render(<Routes />)
@@ -75,15 +75,15 @@ describe("prototype keys", () => {
   })
 })
 
-describe("failure words", () => {
-  test("the router's plain reason becomes a short sentence", () => {
-    const e = (msg: string, status = 502) => new ApiError(status, "upstream_error", msg)
-    expect(failureWords(e("could not list the models of `or`: credential was rejected"))).toBe("Its key was rejected.")
-    expect(failureWords(e("could not list the models of `or`: timed out after 15s"))).toBe("Timed out loading models.")
-    expect(failureWords(e("could not list the models of `or`: could not connect"))).toBe("Couldn't reach the API.")
-    expect(failureWords(e("could not list the models of `or`: upstream returned HTTP 404"))).toBe("Couldn't load its models.")
-    expect(failureWords(new ApiError(0, "network", "Can't reach the router"))).toBe("Can't reach the router.")
-    expect(failureWords("weird")).toBe("Couldn't load its models.")
+describe("why a list couldn't be read", () => {
+  test("the router's reason becomes a few plain words", () => {
+    expect(listReason("credential was rejected")).toBe("Key rejected")
+    expect(listReason("timed out after 15s")).toBe("Timed out")
+    expect(listReason("could not connect")).toBe("Couldn't connect")
+    expect(listReason("upstream returned HTTP 500")).toBe("HTTP 500")
+    expect(listReason("model discovery is off (`[catalog] enabled = false`)")).toBe("Model discovery is off")
+    expect(listReason("the answer was not a list")).toBe("The answer was not a list")
+    expect(listReason(undefined)).toBe("")
   })
 })
 
@@ -122,18 +122,19 @@ describe("demo model lists", () => {
   })
 })
 
-describe("Accounts: Add models", () => {
-  test("an enabled custom API opens Add models on it; a disabled one has no button", async () => {
+describe("Accounts: an API's model count", () => {
+  test("is a value that leads to its routes; a router that doesn't say shows none; nothing about models is set here", async () => {
     const p = (await providersNow()).find((x) => x.id === "openrouter")!
-    const user = userEvent.setup()
-    const on = render(<ProviderRow p={p} onEdit={() => {}} />)
-    await user.click(screen.getByRole("button", { name: "Add models from OpenRouter" }))
-    expect(window.location.pathname).toBe("/routes")
-    expect(new URLSearchParams(window.location.search).get("add")).toBe("1")
-    expect(new URLSearchParams(window.location.search).get("provider")).toBe("openrouter")
-    on.unmount()
-    render(<ProviderRow p={{ ...p, enabled: false }} onEdit={() => {}} />)
-    expect(screen.queryByRole("button", { name: /^Add models/ })).toBeNull()
+    const one = render(<ProviderRow p={p} models={12} onEdit={() => {}} />)
+    expect(screen.getByText("12 models")).toHaveAttribute("href", "/routes?api=openrouter")
+    for (const name of [/^Add models/, /^Refresh/]) expect(screen.queryByRole("button", { name })).toBeNull()
+    expect(screen.queryByText("Discovery")).toBeNull()
+    one.unmount()
+    const single = render(<ProviderRow p={p} models={1} onEdit={() => {}} />)
+    expect(screen.getByText("1 model")).toBeInTheDocument()
+    single.unmount()
+    render(<ProviderRow p={p} onEdit={() => {}} />)
+    expect(screen.queryByText(/models?$/)).toBeNull()
   })
 })
 

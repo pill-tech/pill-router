@@ -1,666 +1,747 @@
-import { Fragment, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode, type RefObject } from "react"
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode, type RefObject } from "react"
 import { Dialog, DialogBackdrop, DialogClose, DialogContent, DialogTitle } from "@ui-sdk/react/dialog"
 import { Input } from "@ui-sdk/react/input"
-import { Menu, MenuCheckboxItem, MenuContent, MenuItemIndicator, MenuRadioGroup, MenuRadioItem, MenuTrigger } from "@ui-sdk/react/menu"
-import { Toggle, ToggleGroup } from "@ui-sdk/react/toggle"
-import { errorMessage } from "../api/client"
-import type { ApiProvider, ProviderModel } from "../api/types"
-import { CAPABILITIES, failureWords, filterModels, hasCapability, loadProviderModels, type Capability, type ModelLoad } from "../lib/providerModels"
-import { Link } from "../lib/router"
-import { Button } from "./ui"
+import { Menu, MenuContent, MenuItem, MenuItemIndicator, MenuRadioGroup, MenuRadioItem, MenuSeparator, MenuTrigger } from "@ui-sdk/react/menu"
+import { errorMessage, post } from "../api/client"
+import type { ApiProvider, ApiProviderDiscovery, CatalogRefreshSummary, DirectoryModel, ModelDetails, ModelSourceChange, SourceModel, SourceState } from "../api/types"
+import { ago } from "../lib/format"
+import {
+  SUGGESTED_MODELS,
+  acceptsWords,
+  directoryDetails,
+  filterModels,
+  formatContext,
+  lastSource,
+  listReason,
+  modelName,
+  plainReason,
+  refusal,
+  rememberSource,
+  type Source,
+} from "../lib/modelSources"
+import { invalidate, useNow } from "../lib/resource"
+import { Link, navigate } from "../lib/router"
+import { sourcePath, useDirectory, useSourceModels } from "../lib/useModelSource"
+import { CustomModelForm, type FormSeed } from "./CustomModelForm"
 import { Icon } from "./Icon"
+import { ModelGrid, enterGrid, type GridItem } from "./ModelGrid"
+import { Button, SwitchRow, notifyError } from "./ui"
 
-/** A model picked from one custom API's list. */
-export interface ModelPick {
-  provider: ApiProvider
-  model: ProviderModel
-}
-
-/** What adding the picks did: the models that failed stay picked, with why. */
-export interface AddOutcome {
-  failed: Array<{ model: string; message: string }>
-}
-
-/** Why a model can't be picked (shown as its tag, like "Routed"), or null when it can. */
-export type Unavailable = (p: ApiProvider, id: string) => string | null
-
-export interface ModelRow {
-  key: string
-  provider: ApiProvider
-  model: ProviderModel
-  /** Why it can't be picked, or null. */
-  tag: string | null
-}
-
-export const pickKey = (provider: string, model: string) => `${provider}\n${model}`
-
-const byId = (a: ModelRow, b: ModelRow) => (a.model.id < b.model.id ? -1 : a.model.id > b.model.id ? 1 : 0)
-
-/**
- * The rows the list shows: each chosen API's loaded models that match every search word and every capability.
- * With more than one API they interleave by id (a stable sort, so the same id keeps the APIs' order).
- */
-export function buildRows(
-  providers: ApiProvider[],
-  loads: Readonly<Record<string, ModelLoad | undefined>>,
-  chosen: readonly string[],
-  query: string,
-  caps: readonly Capability[],
-  unavailable: Unavailable
-): ModelRow[] {
-  const rows: ModelRow[] = []
-  let sources = 0
-  for (const p of providers) {
-    const l = loads[p.id]
-    if (!chosen.includes(p.id) || l?.state !== "ready") continue
-    sources++
-    for (const m of filterModels(l.models, query)) {
-      if (!caps.every((c) => hasCapability(m, c))) continue
-      rows.push({ key: pickKey(p.id, m.id), provider: p, model: m, tag: unavailable(p, m.id) })
-    }
-  }
-  return sources > 1 ? rows.sort(byId) : rows
-}
-
-/** The capabilities at least one loaded model of a chosen API has; a filter nothing could match is left out. */
-export function offeredCapabilities(loads: Readonly<Record<string, ModelLoad | undefined>>, chosen: readonly string[]): Capability[] {
-  return CAPABILITIES.filter((c) =>
-    chosen.some((id) => {
-      const l = loads[id]
-      return l?.state === "ready" && l.models.some(c.has)
-    })
-  ).map((c) => c.value)
-}
-
-/**
- * The picks that would be added now: every pick from an API the dialog still offers and still pickable, whichever
- * API is in view (the API filter changes the view, not the picks). A model that became routed since it was picked
- * (another tab, a reload), or whose API went away, drops out of both the count and the add.
- */
-export function livePicks(picked: ReadonlyMap<string, ModelPick>, providers: readonly ApiProvider[], unavailable: Unavailable): ModelPick[] {
-  return [...picked.values()].filter((p) => providers.some((x) => x.id === p.provider.id) && unavailable(p.provider, p.model.id) === null)
-}
-
-/** The picks left after an add: the ones that failed, and any that weren't sent. */
-export function picksAfterAdd(picked: ReadonlyMap<string, ModelPick>, sent: readonly ModelPick[], failed: AddOutcome["failed"]): Map<string, ModelPick> {
-  const bad = new Set(failed.map((f) => f.model))
-  const sentKeys = new Set(sent.map((p) => pickKey(p.provider.id, p.model.id)))
-  return new Map([...picked].filter(([k, p]) => !sentKeys.has(k) || bad.has(p.model.id)))
-}
-
-/** Where a list key moves the active row, or null for a key the list doesn't move on. */
-export function moveActive(active: number, count: number, key: string, page = 10): number | null {
-  if (count === 0) return null
-  const last = count - 1
-  const at = Math.max(0, Math.min(active, last))
-  switch (key) {
-    case "ArrowDown":
-      return Math.min(at + 1, last)
-    case "ArrowUp":
-      return Math.max(at - 1, 0)
-    case "Home":
-      return 0
-    case "End":
-      return last
-    case "PageDown":
-      return Math.min(at + page, last)
-    case "PageUp":
-      return Math.max(at - page, 0)
-    default:
-      return null
-  }
-}
-
-/** Picks `row`, or unpicks it if picked. A row that can't be picked never changes. */
-export function togglePick(picked: ReadonlyMap<string, ModelPick>, row: ModelRow): Map<string, ModelPick> {
-  const next = new Map(picked)
-  if (row.tag) return next
-  if (next.has(row.key)) next.delete(row.key)
-  else next.set(row.key, { provider: row.provider, model: row.model })
-  return next
-}
-
-/** The rows a scrolled list renders: what's in view plus `overscan` either side. */
-export function rowWindow(scrollTop: number, viewport: number, rowHeight: number, count: number, overscan = 8): [number, number] {
-  if (count === 0 || rowHeight <= 0) return [0, 0]
-  const first = Math.floor(Math.max(0, scrollTop) / rowHeight)
-  const seen = Math.ceil(Math.max(viewport, rowHeight) / rowHeight)
-  return [Math.max(0, first - overscan), Math.min(count, first + seen + 1 + overscan)]
-}
-
-/** Whether focus arriving on the list came from the keyboard (or script after a key), so it may scroll the list. */
-export function revealsOnFocus(el: { matches(selectors: string): boolean }): boolean {
-  try {
-    return el.matches(":focus-visible")
-  } catch {
-    return false
-  }
-}
-
-const selectedText = () => (typeof window === "undefined" ? "" : (window.getSelection()?.toString() ?? ""))
-
-/** A press made a text selection of its own (dragging across an id to copy it), so its click is not a pick. */
-export const pressSelectedText = (atPress: string, atClick: string) => atClick !== "" && atClick !== atPress
-
-const plural = (n: number, one: string, many = `${one}s`) => `${n.toLocaleString()} ${n === 1 ? one : many}`
-
-/** The capabilities menu's trigger: its name, the one capability that's on, or how many are. */
-export function capabilitiesLabel(on: readonly Capability[]): string {
-  if (on.length === 0) return "Capabilities"
-  if (on.length === 1) return CAPABILITIES.find((c) => c.value === on[0])?.label ?? "Capabilities"
-  return `${on.length} capabilities`
-}
-
-/** The API chip pressed on open: a link to exactly one known API opens on it, anything else on All (null). */
-export function initialScope(providers: readonly ApiProvider[], initial: readonly string[] | null | undefined): string | null {
-  const known = (initial ?? []).filter((id) => providers.some((p) => p.id === id))
-  return known.length === 1 ? known[0]! : null
-}
-
-/** The search field's count: every loaded model, or how many of them match. Null while nothing has loaded. */
-export function countLabel(shown: number, total: number, filtered: boolean): string | null {
-  if (total === 0) return null
-  return filtered ? `${shown.toLocaleString()} of ${total.toLocaleString()}` : total.toLocaleString()
-}
-
-/** Before the list has a size of its own (or in tests), it renders this many pixels of rows. */
-const FALLBACK_VIEWPORT = 480
-const FALLBACK_ROW = 40
+/** A change that takes longer than this says so. */
+const SLOW_MS = 1000
 const SKELETON_ROWS = 7
-/** The All choice's value: no API id is a lone `*`. */
-const ALL = "*"
-/** More APIs than this fold their chips into one menu, so the filter row stays one line. */
-const CHIP_LIMIT = 3
+/** The shortest and longest text models.dev is searched for. */
+const DIRECTORY_CHARS = [2, 200] as const
 
-type AddFn = (picks: ModelPick[], progress: (done: number, total: number) => void) => AddOutcome | Promise<AddOutcome>
+/** Providers that couldn't be loaded, so the menu lacks them. */
+export interface Unloaded {
+  /** Which ones: `accounts`, `custom APIs` or both. */
+  what: string
+  reason: string
+  retry: () => void
+  /** They are being loaded again. */
+  busy: boolean
+}
+
+const num = (n: number) => n.toLocaleString("en-US")
+const modelsWord = (n: number) => `${num(n)} ${n === 1 ? "model" : "models"}`
+
+/** On touch the search doesn't take focus on open: the keyboard would cover the list. */
+const isTouch = () => typeof window !== "undefined" && !!window.matchMedia?.("(pointer: coarse)").matches
 
 /**
- * Search, filter and pick models from one or more custom APIs' live lists, then hand the picks to `onAdd`.
- * Every list loads on its own, so one API failing never blocks the others. While `onAdd` runs the dialog can't be
- * dismissed, so a batch never half-finishes out of sight.
+ * Adds and removes the models one provider lists, each at once by its own button. The router says what may be done
+ * with each; this only shows it.
  */
 export function AddModelsDialog({
   open,
   onOpenChange,
-  title,
-  providers,
+  sources,
   initial,
-  unavailable,
-  addedLabel = "Added",
-  blocked = null,
-  note = null,
-  actionLabel = (n) => (n > 0 ? `Add ${plural(n, "model")}` : "Add models"),
-  onAdd,
+  onEditRoute,
+  unloaded = null,
+  suggested = SUGGESTED_MODELS,
 }: {
   open: boolean
   onOpenChange: (open: boolean) => void
-  title: string
-  /** The custom APIs to browse. */
-  providers: ApiProvider[]
-  /** A link's APIs: exactly one opens on its chip; otherwise it opens on All. */
-  initial?: readonly string[] | null
-  unavailable: Unavailable
-  /** The tag of a model added in this dialog, until `unavailable` catches up. */
-  addedLabel?: string
-  /** Why nothing can be added right now, shown as a note; null when adding is open. */
-  blocked?: string | null
-  /** A note shown above the list. */
-  note?: string | null
-  actionLabel?: (n: number) => string
-  onAdd: AddFn
+  /** The provider menu, in its order. */
+  sources: readonly Source[]
+  /** The provider to open on, by key; otherwise the last one used here. */
+  initial?: string | null
+  /** Opens a route that has a model's name. */
+  onEditRoute: (route: string) => void
+  unloaded?: Unloaded | null
+  /** Ids of a custom API's models shown first. None are shipped yet, so the group stays hidden. */
+  suggested?: readonly string[]
 }) {
-  const searchRef = useRef<HTMLInputElement>(null)
   const [busy, setBusy] = useState(false)
-  // Each open is its own session: a late answer from an earlier one never closes a dialog opened since.
-  const session = useRef(0)
-  const wasOpen = useRef(false)
-  if (open && !wasOpen.current) session.current++
-  wasOpen.current = open
-  const openRef = useRef(open)
-  openRef.current = open
-  const done = useCallback(
-    (from: number) => {
-      if (from === session.current && openRef.current) onOpenChange(false)
-    },
-    [onOpenChange]
-  )
+  const searchRef = useRef<HTMLInputElement>(null)
+  const titleRef = useRef<HTMLHeadingElement>(null)
   useEffect(() => {
     if (!open) setBusy(false)
   }, [open])
+  // The first providers came in after a retry: the window starts over on them, and its button took the focus with it.
+  const none = sources.length === 0
+  const wasNone = useRef(none)
+  useEffect(() => {
+    if (open && wasNone.current && !none) (isTouch() ? titleRef : searchRef).current?.focus()
+    wasNone.current = none
+  }, [open, none])
   return (
     <Dialog open={open} onOpenChange={onOpenChange} dismissible={!busy}>
       <DialogBackdrop />
-      <DialogContent className="am" initialFocus={() => searchRef.current}>
-        <AddModelsBody
-          session={session.current}
-          title={title}
-          providers={providers}
-          initial={initial}
-          unavailable={unavailable}
-          addedLabel={addedLabel}
-          blocked={blocked}
-          note={note}
-          actionLabel={actionLabel}
-          onAdd={onAdd}
-          onDone={done}
-          busy={busy}
+      <DialogContent className="am" initialFocus={() => (isTouch() ? titleRef.current : (searchRef.current ?? titleRef.current))}>
+        <Body
+          key={none ? "none" : "some"}
+          sources={sources}
+          unloaded={unloaded}
+          initial={initial ?? null}
+          suggested={suggested}
           onBusy={setBusy}
+          onClose={() => onOpenChange(false)}
+          onEditRoute={onEditRoute}
           searchRef={searchRef}
+          titleRef={titleRef}
         />
       </DialogContent>
     </Dialog>
   )
 }
 
-/** The dialog's inside: mounted on open, so every open starts fresh and closing cancels its loads. */
-function AddModelsBody({
-  session,
-  title,
-  providers,
+interface Pending {
+  to: SourceState
+  slow: boolean
+}
+
+/** A row: a listed model, or one models.dev knows. */
+interface Row {
+  model: SourceModel
+  directory?: DirectoryModel
+  /** Its id is only models.dev's, not known to be this API's: adding it goes through the form. */
+  inexact?: boolean
+}
+
+/** Mounted on open, so every open starts fresh and closing cancels its loads. */
+function Body({
+  sources,
+  unloaded,
   initial,
-  unavailable,
-  addedLabel,
-  blocked,
-  note,
-  actionLabel,
-  onAdd,
-  onDone,
-  busy,
+  suggested,
   onBusy,
+  onClose,
+  onEditRoute,
   searchRef,
+  titleRef,
 }: {
-  session: number
-  title: string
-  providers: ApiProvider[]
-  initial?: readonly string[] | null
-  unavailable: Unavailable
-  addedLabel: string
-  blocked: string | null
-  note: string | null
-  actionLabel: (n: number) => string
-  onAdd: AddFn
-  onDone: (session: number) => void
-  busy: boolean
+  sources: readonly Source[]
+  unloaded: Unloaded | null
+  initial: string | null
+  suggested: readonly string[]
   onBusy: (busy: boolean) => void
+  onClose: () => void
+  onEditRoute: (route: string) => void
   searchRef: RefObject<HTMLInputElement | null>
+  titleRef: RefObject<HTMLHeadingElement | null>
 }) {
   const uid = useId()
   const listId = `${uid}-list`
-  const [mySession] = useState(session)
-  // The API chip pressed, or null for All.
-  const [scope, setScope] = useState<string | null>(() => initialScope(providers, initial))
-  const scoped = scope !== null && providers.some((p) => p.id === scope)
-  const chosen = useMemo(() => (scope !== null && scoped ? [scope] : providers.map((p) => p.id)), [scoped, scope, providers])
-  const apiRef = useRef<HTMLButtonElement>(null)
-  const capsRef = useRef<HTMLButtonElement>(null)
-  const [loads, setLoads] = useState<Record<string, ModelLoad>>({})
-  const [query, setQuery] = useState("")
-  const [caps, setCaps] = useState<Capability[]>([])
-  const [picked, setPicked] = useState<Map<string, ModelPick>>(() => new Map())
-  // Model ids added in this dialog: the router's lists catch up after it reloads.
-  const [added, setAdded] = useState<Set<string>>(() => new Set())
-  const [failed, setFailed] = useState<AddOutcome["failed"]>([])
-  const [error, setError] = useState<string | null>(null)
-  const [progress, setProgress] = useState<{ done: number; total: number } | null>(null)
-  const [active, setActive] = useState(0)
-  const controllers = useRef(new Map<string, AbortController>())
+  const now = useNow()
+  const [touch] = useState(isTouch)
+  const [opening] = useState(() => [initial, lastSource()].find((k) => k !== null && sources.some((s) => s.key === k)) ?? null)
+  const [key, setKey] = useState<string | null>(opening ?? sources[0]?.key ?? null)
+  // Nothing says where to start: the first provider with something to add, looked for in the menu's order.
+  const [scanning, setScanning] = useState(opening === null && sources.length > 1)
+  const source = sources.find((s) => s.key === key) ?? sources[0] ?? null
+  const isApi = source?.kind === "api_provider"
+  const from = useSourceModels(source)
+  const models = useMemo(() => from.list?.models ?? [], [from.list])
+  const status = from.list?.list.status
+  const gone = from.phase === "unsupported"
 
-  const load = useCallback((id: string, refresh: boolean) => {
-    controllers.current.get(id)?.abort()
-    const ctl = new AbortController()
-    controllers.current.set(id, ctl)
-    setLoads((l) => ({ ...l, [id]: { state: "loading" } }))
-    loadProviderModels(id, refresh, ctl.signal).then(
-      (r) => {
-        if (!ctl.signal.aborted) setLoads((l) => ({ ...l, [id]: r }))
-      },
-      (e: unknown) => {
-        if (!ctl.signal.aborted) setLoads((l) => ({ ...l, [id]: { state: "failed", message: failureWords(e) } }))
-      }
-    )
+  const [query, setQueryText] = useState("")
+  const [details, setDetails] = useState<string | null>(null)
+  const [form, setForm] = useState<FormSeed | null>(null)
+  const [focusOn, setFocusOn] = useState<string | null>(null)
+  const [pending, setPending] = useState<Readonly<Record<string, Pending>>>({})
+  const [refused, setRefused] = useState<Readonly<Record<string, string>>>({})
+  const [said, setSaid] = useState("")
+  const [discovery, setDiscovery] = useState<Readonly<Record<string, ApiProviderDiscovery | undefined>>>({})
+  const [discoveryError, setDiscoveryError] = useState<string | null>(null)
+  const scroll = useRef(0)
+  const sourceRef = useRef<HTMLButtonElement>(null)
+  // What each model had when it was removed here, to send back if it is added again.
+  const removed = useRef(new Map<string, ModelDetails>())
+  const inFlight = useRef(new Set<string>())
+
+  // The page behind reloads once, when the window closes; a change that ends after that reloads it itself.
+  const alive = useRef(true)
+  const changed = useRef(false)
+  const touchPage = useCallback(() => {
+    if (alive.current) changed.current = true
+    else invalidate()
   }, [])
   useEffect(() => {
-    for (const id of chosen) if (!loads[id]) load(id, false)
-  }, [chosen, loads, load])
-  useEffect(() => {
-    const all = controllers.current
-    return () => all.forEach((c) => c.abort())
+    alive.current = true
+    return () => {
+      alive.current = false
+      if (changed.current) invalidate()
+      changed.current = false
+    }
   }, [])
+  const shownKey = useRef(key)
+  shownKey.current = source?.key ?? null
+  /** The window is open on this provider, so what happened to it can be said there. */
+  const showing = (at: string) => alive.current && shownKey.current === at
 
-  const isUnavailable = useCallback<Unavailable>((p, id) => (added.has(id) ? addedLabel : unavailable(p, id)), [added, addedLabel, unavailable])
-  const offered = useMemo(() => offeredCapabilities(loads, chosen), [loads, chosen])
-  const activeCaps = useMemo(() => caps.filter((c) => offered.includes(c)), [caps, offered])
-  const rows = useMemo(() => buildRows(providers, loads, chosen, query, activeCaps, isUnavailable), [providers, loads, chosen, query, activeCaps, isUnavailable])
-  const total = useMemo(
-    () => chosen.reduce((n, id) => (loads[id]?.state === "ready" ? n + (loads[id] as { models: unknown[] }).models.length : n), 0),
-    [chosen, loads]
-  )
-  // Every pick still pickable counts, whichever API is in view.
-  const picks = useMemo(() => livePicks(picked, providers, isUnavailable), [picked, providers, isUnavailable])
-  const multi = chosen.length > 1
-  const nameOf = (id: string) => {
-    const p = providers.find((x) => x.id === id)
-    return p ? p.name || p.id : id
-  }
-  // The API in view, or ALL.
-  const view = scoped && scope !== null ? scope : ALL
-  const scopeName = view === ALL ? "All APIs" : nameOf(view)
+  useEffect(() => {
+    if (!scanning || from.phase === "loading") return
+    const at = sources.findIndex((s) => s.key === source?.key)
+    if (models.some((m) => m.state === "available")) setScanning(false)
+    else if (at + 1 < sources.length) setKey(sources[at + 1]!.key)
+    else {
+      setScanning(false)
+      setKey(sources[0]?.key ?? null)
+    }
+  }, [scanning, from.phase, models, sources, source])
+  const loading = scanning || (from.phase === "loading" && !from.list)
 
-  const toggleRow = (row: ModelRow | undefined) => {
-    if (!row || row.tag || busy) return
-    setPicked((s) => togglePick(s, row))
-    setFailed([])
-    setError(null)
+  const setQuery = (text: string) => {
+    setQueryText(text)
+    setDetails(null)
+    setFocusOn(null)
+    from.mergeLate()
+    scroll.current = 0
   }
-  const submit = async () => {
-    if (busy || blocked || picks.length === 0) return
-    const sent = picks
-    onBusy(true)
-    setFailed([])
-    setError(null)
-    setProgress({ done: 0, total: sent.length })
+  const pickSource = (next: string) => {
+    setScanning(false)
+    rememberSource(next)
+    if (next === source?.key) return
+    setKey(next)
+    setFocusOn(null)
+    setQueryText("")
+    setDetails(null)
+    setRefused({})
+    setDiscoveryError(null)
+    scroll.current = 0
+  }
+
+  const text = query.trim()
+  const own = useMemo(() => filterModels(models, text), [models, text])
+  const ownIds = useMemo(() => new Set(models.map((m) => m.id)), [models])
+  // models.dev only helps where the API's own list doesn't: no match in it, or no list.
+  const short = own.length === 0 || status !== "ok"
+  const askDirectory = isApi && !!from.list && !loading && short && text.length >= DIRECTORY_CHARS[0] && text.length <= DIRECTORY_CHARS[1]
+  const directory = useDirectory(source?.id ?? null, askDirectory ? { q: text } : null)
+
+  // ------------------------------------------------------------ changes
+
+  const settleState = (at: string, m: SourceModel, next: { state: SourceState; route?: string }) => {
+    const { route: _, ...rest } = m
+    from.settle(at, { ...rest, state: next.state, ...(next.route ? { route: next.route } : {}) })
+    directory.settle(m.id, next)
+  }
+
+  const change = async ({ model: m, directory: found }: Row) => {
+    if (!source) return
+    const at = source.key
+    const slot = `${at}\n${m.id}`
+    if (inFlight.current.has(slot)) return
+    const adding = m.state !== "added"
+    inFlight.current.add(slot)
+    rememberSource(at)
+    setRefused(({ [m.id]: _, ...rest }) => rest)
+    // Emptied, so the same words are read out again.
+    setSaid("")
+    setPending((p) => ({ ...p, [slot]: { to: adding ? "added" : "available", slow: false } }))
+    const timer = setTimeout(() => setPending((p) => (p[slot] ? { ...p, [slot]: { ...p[slot], slow: true } } : p)), SLOW_MS)
     try {
-      const out = await onAdd(sent, (d, t) => setProgress({ done: d, total: t }))
-      const bad = new Set(out.failed.map((f) => f.model))
-      if (bad.size === 0) {
-        onDone(mySession)
+      const say = source.kind === "api_provider" && adding ? (removed.current.get(slot) ?? (found ? directoryDetails(found) : undefined)) : undefined
+      const r = await post<ModelSourceChange>(`${sourcePath(source)}/${adding ? "add" : "remove"}`, { model: m.id, ...(say ? { details: say } : {}) })
+      if (adding) removed.current.delete(slot)
+      else if (r.details) removed.current.set(slot, r.details)
+      else removed.current.delete(slot)
+      from.settle(at, r.model)
+      // By the name it had here. A subscription only takes back what it lists, and its list says that itself.
+      if (!adding && source.kind === "api_provider") from.keep(at, m.display_name && !r.model.display_name ? { ...r.model, display_name: m.display_name } : r.model)
+      directory.settle(m.id, r.model)
+      setSaid(`${modelName(m)} ${adding ? "added" : "removed"}`)
+      touchPage()
+    } catch (e) {
+      const { reason, now: state } = refusal(e)
+      if (state) {
+        settleState(at, m, state)
+        // Changed elsewhere since the page behind loaded.
+        touchPage()
+      }
+      if (showing(at)) {
+        setRefused((r) => ({ ...r, [m.id]: reason }))
+        setSaid(`${modelName(m)}: ${reason}`)
+      } else notifyError(e, `Couldn't ${adding ? "add" : "remove"} ${modelName(m)}`)
+    } finally {
+      clearTimeout(timer)
+      inFlight.current.delete(slot)
+      setPending(({ [slot]: _, ...rest }) => rest)
+    }
+  }
+
+  const api: ApiProvider | undefined = source?.api
+  const auto = api ? (discovery[api.id] ?? api.discovery) : undefined
+  const switchAuto = async (on: boolean) => {
+    if (!api || !source) return
+    const slot = `auto\n${api.id}`
+    if (inFlight.current.has(slot)) return
+    const at = source.key
+    const before = auto
+    inFlight.current.add(slot)
+    setDiscoveryError(null)
+    setDiscovery((d) => ({ ...d, [api.id]: { ...before, enabled: on } }))
+    let problem: string | null = null
+    let failed = `Couldn't turn ${on ? "on" : "off"} automatic adding for ${source.name}`
+    try {
+      const saved = await post<ApiProvider>(`/api/providers/${encodeURIComponent(api.id)}/discovery`, { enabled: on })
+      setDiscovery((d) => ({ ...d, [api.id]: saved.discovery ?? { ...before, enabled: on } }))
+      touchPage()
+      // Saved: it can be switched again while the list below is still being asked for.
+      inFlight.current.delete(slot)
+      // Turned on, it adds what is listed now rather than at the next round.
+      if (on) {
+        failed = `Couldn't refresh ${source.name}`
+        try {
+          const sum = await post<CatalogRefreshSummary>("/api/models/refresh", { source_kind: "api_provider", source_id: api.id })
+          problem = !sum.enabled ? "Model discovery is off" : sum.errors[0] ? listReason(sum.errors[0].message) : null
+        } catch (e) {
+          problem = plainReason(errorMessage(e))
+        }
+        // Only now does the page behind have what it added.
+        touchPage()
+      }
+      if (showing(at)) void from.read("again")
+    } catch (e) {
+      setDiscovery((d) => ({ ...d, [api.id]: before }))
+      problem = plainReason(errorMessage(e))
+    }
+    inFlight.current.delete(slot)
+    if (showing(at)) setDiscoveryError(problem)
+    else if (problem) notifyError(new Error(problem), failed)
+  }
+
+  // Each provider's newest refresh: only that one says how it went.
+  const refreshes = useRef(new Map<string, number>())
+  const refresh = async () => {
+    if (!source) return
+    const { key: at, name } = source
+    const turn = (refreshes.current.get(at) ?? 0) + 1
+    refreshes.current.set(at, turn)
+    // A subscription's models are routed as soon as they are found, so the page behind changes too, again once all are in.
+    if (!isApi) touchPage()
+    let end = await from.read("refresh")
+    if (isApi) return
+    touchPage()
+    while (end.cut && refreshes.current.get(at) === turn) {
+      if (!showing(at)) {
+        if (end.problem) notifyError(new Error(end.problem), `Couldn't refresh ${name}`)
         return
       }
-      setAdded((a) => new Set([...a, ...sent.filter((p) => !bad.has(p.model.id)).map((p) => p.model.id)]))
-      setPicked((s) => picksAfterAdd(s, sent, out.failed))
-      setFailed(out.failed)
-    } catch (e) {
-      setError(errorMessage(e))
-    } finally {
-      onBusy(false)
-      setProgress(null)
+      // Left and back again meanwhile: the list on screen was read before this refresh was done.
+      end = await from.read("again", end.problem)
     }
   }
-  const clearFilters = (alsoQuery: boolean) => {
-    if (alsoQuery) setQuery("")
-    setCaps([])
-    setActive(0)
-    searchRef.current?.focus()
+  const back = (focus: string | null) => {
+    setForm(null)
+    setFocusOn(focus)
+  }
+  // Back from the form, the search takes the focus unless a row does.
+  const wasForm = useRef(false)
+  useEffect(() => {
+    if (wasForm.current && !form && !focusOn) (touch ? titleRef : searchRef).current?.focus()
+    wasForm.current = form !== null
+  }, [form, focusOn, touch, titleRef, searchRef])
+
+  // ------------------------------------------------------------ rows
+
+  const row = (prefix: string, r: Row): GridItem => {
+    const m = r.model
+    const wait = source ? pending[`${source.key}\n${m.id}`] : undefined
+    const state = wait?.to ?? m.state
+    const rowKey = `${prefix}${m.id}`
+    const opened = details === rowKey
+    const reason = refused[m.id]
+    const named = modelName(m) !== m.id
+    // A list cut short, or one that couldn't be read, can't say what isn't on it.
+    const unlisted = !r.directory && !m.listed && status === "ok" && !from.list?.truncated
+    const meta = wait?.slow ? "Saving" : unlisted ? "Not listed" : null
+    const act = (() => {
+      if (state === "elsewhere") return { text: "Edit route", cls: "btn btn-sm btn-ghost", run: () => m.route && onEditRoute(m.route) }
+      if (state === "added") return { text: "Remove", cls: "btn btn-sm btn-ghost", run: () => void change(r) }
+      return { text: "Add", cls: "btn btn-sm", run: r.inexact ? () => setForm({ id: m.id, directory: r.directory }) : () => void change(r) }
+    })()
+    return {
+      key: rowKey,
+      kind: "row",
+      stop: true,
+      render: ({ tabIndex }) => (
+        <div className="am-row" role="presentation">
+          <div role="gridcell" className="am-cell">
+            <Button className="am-open" data-col="name" tabIndex={tabIndex} aria-expanded={opened} onClick={() => setDetails(opened ? null : rowKey)}>
+              <span className={named ? "am-name" : "am-name mono"} translate="no">
+                {modelName(m)}
+              </span>
+              {named ? (
+                <span className="am-id mono" translate="no">
+                  {m.id}
+                </span>
+              ) : null}
+            </Button>
+            {meta ? <span className="am-meta">{meta}</span> : null}
+          </div>
+          <div role="gridcell" className="am-act">
+            <Button className={act.cls} data-col="act" tabIndex={tabIndex} aria-label={`${act.text} ${state === "elsewhere" && m.route ? m.route : modelName(m)}`} aria-busy={wait ? true : undefined} onClick={act.run}>
+              {act.text}
+            </Button>
+          </div>
+        </div>
+      ),
+      extra:
+        reason || opened ? (
+          <>
+            {reason ? <p className="am-reason">{reason}</p> : null}
+            {opened ? <Details model={m} onEdit={isApi && state === "added" && !wait ? () => setForm({ id: m.id, edit: m, row: rowKey }) : undefined} /> : null}
+          </>
+        ) : undefined,
+    }
+  }
+  const line = (lineKey: string, words: string): GridItem => ({
+    key: lineKey,
+    kind: "line",
+    stop: false,
+    render: () => (
+      <div role="gridcell" aria-colspan={2} className="am-line">
+        {words}
+      </div>
+    ),
+  })
+  const head = (headKey: string, words: string, end?: ReactNode): GridItem => ({
+    key: headKey,
+    kind: "head",
+    stop: false,
+    render: () => (
+      <div role="gridcell" aria-colspan={2} className="am-group">
+        <span>{words}</span>
+        {end}
+      </div>
+    ),
+  })
+
+  const items: GridItem[] = []
+  if (source && from.list && !loading) {
+    const first = isApi && text === "" ? suggested.flatMap((id) => models.filter((m) => m.id === id)) : []
+    if (first.length > 0) {
+      const open = first.filter((m) => m.state === "available")
+      items.push(
+        head(
+          "h:suggested",
+          "Suggested",
+          open.length > 0 ? (
+            <Button className="btn btn-sm btn-ghost" onClick={() => open.forEach((m) => void change({ model: m }))}>
+              Add all
+            </Button>
+          ) : null
+        ),
+        ...first.map((m) => row("s:", { model: m })),
+        head("h:all", "All models")
+      )
+    }
+    for (const m of own) items.push(row("m:", { model: m }))
+    const found = directory.answer?.status === "ok" ? directory.answer.models.filter((m) => !ownIds.has(m.id)) : []
+    if (found.length > 0) {
+      const inexact = !directory.answer!.exact
+      items.push(head("h:directory", status === "ok" && !from.list.truncated ? `Not listed by ${source.name}` : "models.dev"))
+      for (const m of found) items.push(row("d:", { model: { ...m, listed: false }, directory: m, inexact }))
+    }
+    if (directory.asking) items.push(line("l:asking", "Searching models.dev"))
+    else if (askDirectory && directory.answer?.status === "unreachable") items.push(line("l:unreachable", "models.dev unreachable"))
+    else if (own.length + found.length === 0 && text !== "") items.push(line("l:none", "No matches"))
+    else if (models.length === 0 && status === "ok") items.push(line("l:empty", "No models"))
+    const exact = [...models, ...from.late, ...found].some((m) => m.id === text)
+    if (isApi && short && text !== "" && !/\s/.test(text) && !directory.asking && !exact) {
+      items.push({
+        key: "custom",
+        kind: "row",
+        stop: true,
+        render: ({ tabIndex }) => (
+          <div role="gridcell" aria-colspan={2} className="am-cell am-custom">
+            <Button className="btn btn-sm btn-line" data-col="act" tabIndex={tabIndex} aria-label={`Add “${text}” as a custom model`} onClick={() => setForm({ id: text })}>
+              <Icon name="plus" size="sm" />
+              <span className="am-custom-words">
+                <span>Add “</span>
+                <span className="am-custom-id" translate="no">
+                  {text}
+                </span>
+                <span>” as a custom model</span>
+              </span>
+            </Button>
+          </div>
+        ),
+      })
+    }
   }
 
-  // APIs in view whose list couldn't be read; each can be tried again.
-  const problems = chosen.flatMap((id) => {
-    const l = loads[id]
-    if (l?.state === "unsupported") return [{ id, text: `${nameOf(id)} can't list its models here.` }]
-    if (l?.state === "failed") return [{ id, text: `${nameOf(id)}: ${l.message}` }]
-    return []
-  })
-  const lead = blocked || note
-  const readyIds = chosen.filter((id) => loads[id]?.state === "ready")
-  const anyReady = readyIds.length > 0
-  // Placeholder rows until some list in view has models to show.
-  const loading = total === 0 && chosen.some((id) => !loads[id] || loads[id]!.state === "loading")
-  const filtered = query.trim() !== "" || activeCaps.length > 0
-  const countText = anyReady ? countLabel(rows.length, total, filtered) : null
-  const truncated = readyIds.flatMap((id) => {
-    const l = loads[id]
-    return l?.state === "ready" && l.truncated ? [`Showing the first ${l.models.length.toLocaleString()} ${nameOf(id)} models.`] : []
-  })
-  const label = progress ? `Adding ${Math.min(progress.done + 1, progress.total).toLocaleString()} of ${progress.total.toLocaleString()}…` : actionLabel(picks.length)
+  // ------------------------------------------------------------ view
 
-  let empty: ReactNode = null
-  if (providers.length === 0) {
-    empty = (
-      <>
-        <p>No custom APIs yet.</p>
-        <Link className="btn" to="/accounts">
-          Add one in Accounts
-        </Link>
-      </>
+  if (form && source) {
+    return (
+      <CustomModelForm
+        source={source}
+        seed={form}
+        models={models}
+        removed={(id) => removed.current.get(`${source.key}\n${id}`)}
+        touch={touch}
+        onBusy={onBusy}
+        onState={(id, next) => {
+          const m = models.find((x) => x.id === id)
+          if (m) settleState(source.key, m, next)
+          else from.settleKept(source.key, id, next)
+          directory.settle(id, next)
+          touchPage()
+        }}
+        onBack={() => back(form.row ?? null)}
+        onAdded={(m) => {
+          rememberSource(source.key)
+          removed.current.delete(`${source.key}\n${m.id}`)
+          from.settle(source.key, m)
+          from.mergeLate()
+          if (filterModels([m], text).length === 0) setQueryText("")
+          setSaid(`${modelName(m)} added`)
+          setRefused(({ [m.id]: _, ...rest }) => rest)
+          touchPage()
+          back(`m:${m.id}`)
+        }}
+        onEdited={(id) => {
+          setSaid("Saved")
+          touchPage()
+          void from.read("again")
+          back(`m:${id}`)
+        }}
+      />
     )
-  } else if (anyReady && !loading && rows.length === 0) {
-    if (total === 0) {
-      empty = <p>{readyIds.map((id) => `${nameOf(id)} lists no models.`).join(" · ")}</p>
-    } else if (query.trim() !== "") {
-      empty = (
-        <>
-          <p>No models match “{query.trim()}”.</p>
-          <Button className="btn" onClick={() => clearFilters(true)}>
-            Clear search
-          </Button>
-        </>
-      )
-    } else {
-      empty = (
-        <>
-          <p>No models match these filters.</p>
-          <Button className="btn" onClick={() => clearFilters(false)}>
-            Clear filters
-          </Button>
-        </>
-      )
-    }
   }
+
+  const listing = loading || from.phase === "loading"
+  const read = listing || gone ? undefined : status
+  // One count, always of the list's own rows: those that match, or all of them.
+  const tally = () => {
+    if (loading || models.length === 0) return ""
+    if (text) return `${num(own.length)} of ${num(models.length)}`
+    if (status !== "ok") return ""
+    if (!from.list?.truncated) return modelsWord(models.length)
+    const unlisted = models.filter((m) => !m.listed).length
+    return `${num(models.length)} of ${modelsWord((from.list.total ?? models.length - unlisted) + unlisted)}`
+  }
+  const reason = listReason(from.list?.list.message)
+  const problem = read === "failed" ? ["Couldn't list models", reason] : read === "ok" && from.problem ? ["Couldn't refresh", from.problem] : []
+  const elsewhere = isApi && !loading && (status === "failed" || status === "none") ? "Search models.dev" : "Search models"
 
   return (
     <>
-      <div className="am-top">
+      <div className="am-top am-controls">
         <div className="am-head">
-          <DialogTitle>{title}</DialogTitle>
-          {providers.length > 0 ? (
-            <Button
-              className="btn btn-ghost btn-icon am-icon"
-              aria-label="Refresh model lists"
-              title="Refresh model lists"
-              disabled={busy}
-              onClick={() => chosen.forEach((id) => load(id, true))}
-            >
-              <Icon name="refresh" />
-            </Button>
-          ) : null}
-          <DialogClose className="btn btn-ghost btn-icon am-icon am-close" aria-label="Close" disabled={busy}>
+          <DialogTitle ref={titleRef} tabIndex={-1}>
+            Add models
+          </DialogTitle>
+          <DialogClose className="btn btn-ghost btn-icon am-icon am-close" aria-label="Close">
             <Icon name="close" />
           </DialogClose>
         </div>
-        <div className="am-field">
-          <Icon name="search" size="sm" />
-          <Input
-            ref={searchRef}
-            className="am-q"
-            type="search"
-            value={query}
-            onValueChange={(v) => {
-              setQuery(v)
-              setActive(0)
-            }}
-            onKeyDown={(e: KeyboardEvent<HTMLInputElement>) => {
-              if (e.key === "ArrowDown" && rows.length > 0) {
-                e.preventDefault()
-                document.getElementById(listId)?.focus()
-              } else if (e.key === "Enter") {
-                e.preventDefault()
-                void submit()
-              }
-            }}
-            placeholder="Search models"
-            aria-label="Search models"
-            aria-controls={listId}
-            autoComplete="off"
-            spellCheck={false}
-          />
-          <span className="am-count" aria-live="polite">
-            {providers.length > 0 ? (countText ?? "") : ""}
-          </span>
-        </div>
-        {providers.length > 1 || offered.length > 0 ? (
-          <div className="am-filters">
-            {providers.length > CHIP_LIMIT ? (
-              <div className="am-apis" role="group" aria-label="Custom APIs">
-                <Menu>
-                  <MenuTrigger ref={apiRef} className={scoped ? "am-chip is-on" : "am-chip"} aria-label={`API: ${scopeName}`} disabled={busy}>
-                    {scopeName}
-                    <Icon name="down" size="sm" />
-                  </MenuTrigger>
-                  <MenuContent className="am-menu" side="bottom" align="start" sideOffset={6} collisionPadding={8} finalFocus={() => apiRef.current}>
-                    <MenuRadioGroup
-                      value={view}
-                      onValueChange={(v) => {
-                        setScope(v === ALL ? null : v)
-                        setActive(0)
-                      }}
-                    >
-                      {[{ id: ALL, name: "All APIs" }, ...providers.map((p) => ({ id: p.id, name: p.name || p.id }))].map((o) => (
-                        <MenuRadioItem key={o.id} className="am-mi" value={o.id} closeOnSelect>
-                          {o.name}
-                          <MenuItemIndicator className="am-mi-check" keepMounted>
-                            <Icon name="check" size="sm" />
-                          </MenuItemIndicator>
-                        </MenuRadioItem>
-                      ))}
-                    </MenuRadioGroup>
-                  </MenuContent>
-                </Menu>
-              </div>
-            ) : providers.length > 1 ? (
-              <ToggleGroup
-                className="am-apis am-seg"
-                aria-label="Custom APIs"
-                value={[view]}
-                deselectable={false}
-                disabled={busy}
-                onValueChange={(v) => {
-                  const next = v[0]
-                  if (next === undefined) return
-                  setScope(next === ALL ? null : next)
-                  setActive(0)
-                }}
-              >
-                <Toggle className="am-chip" value={ALL}>
-                  All
-                </Toggle>
-                {providers.map((p) => (
-                  <Toggle key={p.id} className="am-chip" value={p.id}>
-                    {p.name || p.id}
-                  </Toggle>
-                ))}
-              </ToggleGroup>
-            ) : null}
-            {offered.length > 0 ? (
+        {source ? (
+          <>
+            <div className="am-bar">
               <Menu>
-                <MenuTrigger
-                  ref={capsRef}
-                  className={activeCaps.length > 0 ? "am-chip is-on" : "am-chip"}
-                  aria-label={activeCaps.length > 0 ? `Capabilities: ${capabilitiesLabel(activeCaps)}` : undefined}
-                  disabled={busy}
-                >
-                  {capabilitiesLabel(activeCaps)}
+                <MenuTrigger ref={sourceRef} className="am-source" aria-label={`Provider: ${source.name}, ${source.tag}`}>
+                  <span className="am-source-name">{source.name}</span>
+                  <span className="am-kind">{source.tag}</span>
                   <Icon name="down" size="sm" />
                 </MenuTrigger>
-                <MenuContent className="am-menu" side="bottom" align="start" sideOffset={6} collisionPadding={8} finalFocus={() => capsRef.current}>
-                  {CAPABILITIES.filter((c) => offered.includes(c.value)).map((c) => (
-                    <MenuCheckboxItem
-                      key={c.value}
-                      className="am-mi"
-                      value={c.value}
-                      checked={activeCaps.includes(c.value)}
-                      onCheckedChange={(on) => {
-                        setCaps((cs) => (on ? [...cs.filter((x) => x !== c.value), c.value] : cs.filter((x) => x !== c.value)))
-                        setActive(0)
-                      }}
-                    >
-                      <MenuItemIndicator className="am-mi-box" keepMounted>
-                        <Icon name="check" size="sm" />
-                      </MenuItemIndicator>
-                      {c.label}
-                    </MenuCheckboxItem>
-                  ))}
+                <MenuContent className="am-menu" side="bottom" align="start" sideOffset={6} collisionPadding={8} finalFocus={() => sourceRef.current}>
+                  <MenuRadioGroup value={source.key} onValueChange={(v) => pickSource(v)}>
+                    {sources.map((s) => (
+                      <MenuRadioItem key={s.key} className="am-mi" value={s.key} label={s.name} closeOnSelect>
+                        <span className="am-mi-name">{s.name}</span>
+                        <span className="am-kind">{s.tag}</span>
+                        <MenuItemIndicator className="am-mi-check" keepMounted>
+                          <Icon name="check" size="sm" />
+                        </MenuItemIndicator>
+                      </MenuRadioItem>
+                    ))}
+                  </MenuRadioGroup>
+                  <MenuSeparator className="am-sep" />
+                  <MenuItem
+                    className="am-mi"
+                    onSelect={() => {
+                      onClose()
+                      navigate("/accounts")
+                    }}
+                  >
+                    Add provider
+                  </MenuItem>
                 </MenuContent>
               </Menu>
+              {gone ? null : (
+                <>
+                  <div className="am-field">
+                    <Icon name="search" size="sm" />
+                    <Input
+                      ref={searchRef}
+                      className="am-q"
+                      type="search"
+                      value={query}
+                      onValueChange={(v) => {
+                        setScanning(false)
+                        setQuery(v)
+                      }}
+                      onKeyDown={(e: KeyboardEvent<HTMLInputElement>) => {
+                        if (e.key === "ArrowDown" && enterGrid(listId)) e.preventDefault()
+                      }}
+                      placeholder={elsewhere}
+                      aria-label={elsewhere}
+                      aria-controls={listId}
+                      autoComplete="off"
+                      autoCapitalize="none"
+                      spellCheck={false}
+                    />
+                    <span className="am-count" aria-live="polite">
+                      {tally()}
+                    </span>
+                  </div>
+                  <p className="am-when">
+                    <span aria-live="polite">{listing ? "Listing models" : read === "none" ? "No model list" : ""}</span>
+                    {read === "ok" && from.list?.fetched_at ? (
+                      <>
+                        <span className="am-when-word">Listed </span>
+                        {ago(from.list.fetched_at, now)}
+                      </>
+                    ) : null}
+                  </p>
+                  <Button className="btn btn-ghost btn-icon am-icon am-refresh" aria-label="Refresh models" title="Refresh models" onClick={() => void refresh()}>
+                    <Icon name="refresh" />
+                  </Button>
+                </>
+              )}
+            </div>
+            {api && !gone && !loading ? (
+              <div className="am-auto">
+                <SwitchRow label="Add all models automatically" checked={auto?.enabled ?? false} onChange={switchAuto} />
+                {auto?.include?.length || auto?.exclude?.length ? (
+                  <dl className="am-patterns">
+                    {auto.include?.length ? (
+                      <div>
+                        <dt>Include</dt>
+                        <dd className="mono" translate="no">
+                          {auto.include.join(", ")}
+                        </dd>
+                      </div>
+                    ) : null}
+                    {auto.exclude?.length ? (
+                      <div>
+                        <dt>Exclude</dt>
+                        <dd className="mono" translate="no">
+                          {auto.exclude.join(", ")}
+                        </dd>
+                      </div>
+                    ) : null}
+                  </dl>
+                ) : null}
+                {discoveryError ? (
+                  <p className="am-reason" role="alert">
+                    {discoveryError}
+                  </p>
+                ) : null}
+              </div>
             ) : null}
-          </div>
-        ) : null}
-        {lead || problems.length > 0 ? (
-          <p className="am-note" aria-live="polite">
-            {lead ? <span>{lead}</span> : null}
-            {problems.map((x, i) => (
-              <Fragment key={x.id}>
-                {lead || i > 0 ? " · " : null}
-                <span>{x.text}</span>{" "}
-                <Button
-                  className="am-retry"
-                  disabled={busy}
-                  onClick={() => {
-                    load(x.id, true)
-                    // The button goes while the list reloads; the search keeps focus in the dialog.
+            <div className="am-problem" aria-live="polite">
+              {problem.length > 0 ? (
+                <p>
+                  {problem[0]}
+                  {problem[1] ? <span> · {problem[1]}</span> : null}
+                  {read === "failed" ? (
+                    <>
+                      {" "}
+                      <Button
+                        className="am-retry"
+                        onClick={() => {
+                          void refresh()
+                          // The button goes while the list reloads; the search keeps the focus in the window.
+                          searchRef.current?.focus()
+                        }}
+                      >
+                        Try again
+                      </Button>
+                    </>
+                  ) : null}
+                </p>
+              ) : null}
+              {unloaded ? (
+                <NotLoaded
+                  {...unloaded}
+                  retry={() => {
+                    unloaded.retry()
                     searchRef.current?.focus()
                   }}
-                >
-                  Try again
-                </Button>
-              </Fragment>
-            ))}
-          </p>
+                />
+              ) : null}
+            </div>
+          </>
         ) : null}
       </div>
       <p className="sr-only" aria-live="polite">
-        {progress ? label : ""}
+        {said}
       </p>
-      <ModelList
-        id={listId}
-        rows={rows}
-        picked={picked}
-        active={active}
-        multi={multi}
-        loading={loading}
-        empty={empty}
-        tail={truncated}
-        resetKey={`${query}\n${chosen.join(",")}\n${activeCaps.join(",")}`}
-        onActive={setActive}
-        onToggle={toggleRow}
-        onSubmit={() => void submit()}
-        onSearch={(typed) => {
-          if (typed !== null) {
-            setQuery((q) => q + typed)
-            setActive(0)
-          }
-          searchRef.current?.focus()
-        }}
-      />
-      {failed.length > 0 || error ? (
-        <div className="am-failed" role="alert">
-          {error ? <p className="inline-err am-failed-head">{error}</p> : null}
-          {failed.length > 0 ? (
-            <>
-              <p className="inline-err am-failed-head">Couldn't add {plural(failed.length, "model")}:</p>
-              <ul>
-                {failed.map((f) => (
-                  <li key={f.model}>
-                    <span className="mono" translate="no">
-                      {f.model}
-                    </span>
-                    <span className="mu">{f.message}</span>
-                  </li>
-                ))}
-              </ul>
-            </>
-          ) : null}
+      {!source && unloaded ? (
+        <div className="am-list am-blank">
+          <NotLoaded {...unloaded} />
         </div>
-      ) : null}
+      ) : !source ? (
+        <div className="am-list am-blank">
+          <p>No providers yet</p>
+          <Link className="btn" to="/accounts">
+            Add provider
+          </Link>
+        </div>
+      ) : gone ? (
+        <div className="am-list am-blank">
+          <p>Models can't be changed here</p>
+        </div>
+      ) : loading ? (
+        <div id={listId} className="am-list am-list-loading" aria-busy="true">
+          {Array.from({ length: SKELETON_ROWS }, (_, i) => (
+            <div key={i} className="am-skel" aria-hidden="true">
+              <span>
+                <i />
+                <i />
+              </span>
+              <i className="am-skel-act" />
+            </div>
+          ))}
+        </div>
+      ) : items.length === 0 ? (
+        <div id={listId} className="am-list" />
+      ) : (
+        <ModelGrid
+          id={listId}
+          items={items}
+          resetKey={`${source.key}\n${text}`}
+          scroll={scroll}
+          focusOn={focusOn}
+          onSearch={(typed) => {
+            if (typed !== null) setQuery(query + typed)
+            searchRef.current?.focus()
+          }}
+        />
+      )}
       <div className="am-foot">
-        <Button
-          className="btn btn-inv"
-          disabled={picks.length === 0 || busy || !!blocked}
-          // Keeps focus on the button while it reads "Adding N of M…", so it isn't dropped to the page.
-          focusableWhenDisabled={busy}
-          onClick={() => void submit()}
-        >
-          {label}
-        </Button>
-        {picks.length > 0 ? (
-          <Button
-            className="btn btn-ghost"
-            disabled={busy}
-            onClick={() => {
-              setPicked(new Map())
-              searchRef.current?.focus()
-            }}
-          >
-            Clear
+        <DialogClose className="btn btn-inv">Done</DialogClose>
+        {isApi && !gone && !loading ? (
+          <Button className="btn btn-line" onClick={() => setForm({ id: /\s/.test(text) ? "" : text })}>
+            Custom model
           </Button>
         ) : null}
       </div>
@@ -668,222 +749,78 @@ function AddModelsBody({
   )
 }
 
-/**
- * The model list: one tab stop, an ARIA listbox that only renders the rows in view, so thousands scroll smoothly.
- * Arrows, Page Up/Down, Home and End move the active row; Space picks it; Enter adds the picks.
- */
-function ModelList({
-  id,
-  rows,
-  picked,
-  active,
-  multi,
-  loading,
-  empty,
-  tail,
-  resetKey,
-  onActive,
-  onToggle,
-  onSubmit,
-  onSearch,
-}: {
-  id: string
-  rows: ModelRow[]
-  picked: ReadonlyMap<string, ModelPick>
-  active: number
-  /** More than one API in view: each row names its API. */
-  multi: boolean
-  /** Nothing has loaded yet: placeholder rows. */
-  loading: boolean
-  /** What an empty list says, if anything. */
-  empty: ReactNode
-  /** Lines after the last row, like a list cut short. */
-  tail: readonly string[]
-  /** Changes when the person changes what the list shows, which scrolls it back to the top. */
-  resetKey: string
-  onActive: (i: number) => void
-  onToggle: (row: ModelRow | undefined) => void
-  onSubmit: () => void
-  /** Typing in the list goes to the search; null just moves there. */
-  onSearch: (typed: string | null) => void
-}) {
-  const ref = useRef<HTMLDivElement>(null)
-  // The text selected when a press began: a press that selects text (to copy an id) is not a pick.
-  const selectedAtPress = useRef("")
-  const [scrollTop, setScrollTop] = useState(0)
-  const [viewport, setViewport] = useState(0)
-  const [rowHeight, setRowHeight] = useState(FALLBACK_ROW)
-  const count = rows.length
-  const current = Math.max(0, Math.min(active, count - 1))
+/** Which providers couldn't be loaded, and why. */
+function NotLoaded({ what, reason, retry, busy }: Unloaded) {
+  return (
+    <p>
+      Couldn't load {what}
+      {reason ? <span> · {reason}</span> : null}{" "}
+      <Button className="am-retry" disabled={busy} focusableWhenDisabled onClick={retry}>
+        Try again
+      </Button>
+    </p>
+  )
+}
 
+/** What is known of one model, in labelled values. The row above has its name and id: they are here only when cut short there. */
+function Details({ model: m, onEdit }: { model: SourceModel; onEdit?: () => void }) {
+  const ref = useRef<HTMLDivElement>(null)
+  const [cut, setCut] = useState({ name: false, id: false })
   useLayoutEffect(() => {
-    const el = ref.current
-    if (!el) return
+    const row = ref.current?.closest(".am-item")?.querySelector<HTMLElement>(".am-open")
+    if (!row) return
     const measure = () => {
-      const cs = getComputedStyle(el)
-      const h = parseFloat(cs.getPropertyValue("--am-row"))
-      setRowHeight(h > 0 ? h : FALLBACK_ROW)
-      // Rows sit inside the list's padding, so only the space between it counts as view.
-      const pad = (parseFloat(cs.paddingTop) || 0) + (parseFloat(cs.paddingBottom) || 0)
-      setViewport(Math.max(0, el.clientHeight - pad))
+      const isCut = (part: string) => {
+        const el = row.querySelector(part)
+        return !!el && el.scrollWidth > el.clientWidth
+      }
+      setCut({ name: isCut(".am-name:not(.mono)"), id: isCut(".mono") })
     }
     measure()
     const ro = new ResizeObserver(measure)
-    ro.observe(el)
+    ro.observe(row)
     return () => ro.disconnect()
   }, [])
-  // A new search or filter starts from the top; a reload of the same view keeps its place.
-  useLayoutEffect(() => {
-    if (ref.current) ref.current.scrollTop = 0
-    setScrollTop(0)
-  }, [resetKey])
-
-  const view = viewport > 0 ? viewport : FALLBACK_VIEWPORT
-  const [start, end] = rowWindow(scrollTop, view, rowHeight, count)
-  const shown: number[] = []
-  for (let i = start; i < end; i++) shown.push(i)
-  // The active row stays in the page, so aria-activedescendant always points at a real row.
-  if (count > 0 && (current < start || current >= end)) shown.push(current)
-  const optId = (i: number) => `${id}-opt-${i}`
-
-  const reveal = (i: number) => {
-    const el = ref.current
-    if (!el) return
-    const top = i * rowHeight
-    let next = el.scrollTop
-    if (top < next) next = top
-    else if (top + rowHeight > next + view) next = top + rowHeight - view
-    if (next !== el.scrollTop) {
-      el.scrollTop = next
-      setScrollTop(next)
-    }
-  }
-  const onKey = (e: KeyboardEvent<HTMLDivElement>) => {
-    if (e.altKey || e.ctrlKey || e.metaKey) return
-    if (e.key === "ArrowUp" && current === 0) {
-      e.preventDefault()
-      onSearch(null)
-      return
-    }
-    const to = moveActive(current, count, e.key, Math.max(1, Math.floor(view / rowHeight) - 1))
-    if (to !== null) {
-      e.preventDefault()
-      onActive(to)
-      reveal(to)
-    } else if (e.key === " ") {
-      e.preventDefault()
-      onToggle(rows[current])
-    } else if (e.key === "Enter") {
-      e.preventDefault()
-      onSubmit()
-    } else if (e.key.length === 1 && e.key.trim()) {
-      e.preventDefault()
-      onSearch(e.key)
-    }
-  }
-
-  const blank = count === 0
-  const cls = loading && blank ? "am-list am-list-loading" : "am-list"
+  const facts: Array<[string, ReactNode]> = []
+  if (cut.name) facts.push(["Name", modelName(m)])
+  if (cut.id)
+    facts.push([
+      "ID",
+      <span key="id" className="mono" translate="no">
+        {m.id}
+      </span>,
+    ])
+  if (m.context_window) facts.push(["Context", formatContext(m.context_window)])
+  if (m.input_modalities?.length) facts.push(["Accepts", acceptsWords(m.input_modalities)])
+  if (m.image_generation) facts.push(["Creates", "Images"])
+  if (m.efforts?.length) facts.push(["Efforts", m.efforts.join(", ")])
+  if (m.default_effort) facts.push(["Default effort", m.default_effort])
+  if (m.state === "elsewhere" && m.route)
+    facts.push([
+      "Route",
+      <span key="route" className="mono" translate="no">
+        {m.route}
+      </span>,
+    ])
   return (
-    <div
-      id={id}
-      ref={ref}
-      className={cls}
-      role={blank ? undefined : "listbox"}
-      aria-label={blank ? undefined : "Models"}
-      aria-multiselectable={blank ? undefined : true}
-      aria-activedescendant={blank ? undefined : optId(current)}
-      aria-busy={loading && blank ? true : undefined}
-      // Rows have scrolled under the filters: the list draws its top rule.
-      data-scrolled={!blank && scrollTop > 0 ? "" : undefined}
-      tabIndex={blank ? undefined : 0}
-      onKeyDown={blank ? undefined : onKey}
-      // Arriving by keyboard shows the active row wherever the list was scrolled. A tap or click focuses the list
-      // too (on touch, after pointerup), and must never scroll it out from under the finger.
-      onFocus={blank ? undefined : (e) => (revealsOnFocus(e.currentTarget) ? reveal(current) : undefined)}
-      onPointerDown={() => {
-        selectedAtPress.current = selectedText()
-      }}
-      onScroll={(e) => setScrollTop(e.currentTarget.scrollTop)}
-    >
-      {blank ? (
-        loading ? (
-          <>
-            <span className="sr-only">Loading models</span>
-            {Array.from({ length: SKELETON_ROWS }, (_, i) => (
-              <div key={i} className="am-skel" aria-hidden="true">
-                <i className="am-skel-check" />
-                <span>
-                  <i />
-                  <i />
-                </span>
-              </div>
-            ))}
-          </>
-        ) : empty ? (
-          <div className="am-empty">{empty}</div>
-        ) : null
-      ) : (
-        <>
-          <div className="am-space" style={{ height: count * rowHeight }}>
-            {shown.map((i) => {
-              const row = rows[i]!
-              const on = picked.has(row.key) && !row.tag
-              const m = row.model
-              const named = !!m.display_name && m.display_name !== m.id
-              const api = row.provider.name || row.provider.id
-              const said = [
-                m.id,
-                named ? m.display_name : null,
-                multi ? api : null,
-                m.image_generation ? "Image generation" : null,
-                m.efforts?.length ? "Reasoning" : null,
-                row.tag,
-              ].filter(Boolean)
-              return (
-                <div
-                  key={row.key}
-                  id={optId(i)}
-                  role="option"
-                  className="am-opt"
-                  aria-label={said.join(", ")}
-                  aria-selected={on}
-                  aria-disabled={row.tag ? true : undefined}
-                  aria-posinset={i + 1}
-                  aria-setsize={count}
-                  data-active={i === current ? "" : undefined}
-                  style={{ transform: `translateY(${i * rowHeight}px)` }}
-                  onClick={() => {
-                    if (pressSelectedText(selectedAtPress.current, selectedText())) return
-                    onActive(i)
-                    onToggle(row)
-                  }}
-                >
-                  <span className="am-check" aria-hidden="true">
-                    {on ? <Icon name="check" size="sm" /> : null}
-                  </span>
-                  <span className="am-txt">
-                    {named ? (
-                      <span className="am-name" title={m.display_name}>
-                        {m.display_name}
-                      </span>
-                    ) : null}
-                    <span className={named ? "am-id mono" : "am-id am-id-only mono"} translate="no" title={m.id}>
-                      {m.id}
-                    </span>
-                  </span>
-                  {row.tag ? <span className="am-meta">{row.tag}</span> : multi ? <span className="am-meta">{api}</span> : null}
-                </div>
-              )
-            })}
-          </div>
-          {tail.map((t) => (
-            <p key={t} className="am-tail">
-              {t}
-            </p>
+    <div ref={ref} className="am-details">
+      {facts.length > 0 ? (
+        <dl>
+          {facts.map(([k, v]) => (
+            <div key={k}>
+              <dt>{k}</dt>
+              <dd>{v}</dd>
+            </div>
           ))}
-        </>
+        </dl>
+      ) : onEdit ? null : (
+        <p>No details</p>
       )}
+      {onEdit ? (
+        <Button className="btn btn-sm" aria-label={`Edit ${modelName(m)}`} onClick={onEdit}>
+          Edit
+        </Button>
+      ) : null}
     </div>
   )
 }

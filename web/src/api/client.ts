@@ -81,7 +81,7 @@ export async function api<T>(method: Method, path: string, body?: unknown, opts:
     const err = (data as { error?: { type?: string; message?: string } } | null)?.error
     if (res.status === 401 && !path.startsWith("/api/auth/login")) listeners.forEach((fn) => fn())
     if (res.status === 405) throw new ApiError(405, "unsupported", "This router version doesn't support that yet")
-    throw new ApiError(res.status, err?.type ?? "http_error", err?.message ?? `Request failed (${res.status})`)
+    throw new ApiError(res.status, err?.type ?? "http_error", err?.message ?? `Request failed (${res.status})`, err)
   }
   return data as T
 }
