@@ -1433,11 +1433,21 @@ impl RouterConfig {
     /// Parse TOML or JSON (auto-detected by leading `{`). The error says where
     /// the mistake is, never what stands there: that can be a key.
     pub fn parse(text: &str) -> CoreResult<Self> {
-        let cfg: RouterConfig = if text.trim_start().starts_with('{') {
+        let mut cfg: RouterConfig = if text.trim_start().starts_with('{') {
             serde_json::from_str(text).map_err(|e| CoreError::Config(json_refusal(text, &e)))?
         } else {
             toml::from_str(text).map_err(|e| CoreError::Config(toml_refusal(text, &e)))?
         };
+        // Files that name an input type twice loaded before `validate` refused
+        // it, so they still do. A write that does is refused.
+        for inputs in cfg
+            .models
+            .iter_mut()
+            .filter_map(|m| m.input_modalities.as_mut())
+        {
+            let mut seen = BTreeSet::new();
+            inputs.retain(|t| seen.insert(*t));
+        }
         cfg.validate()?;
         Ok(cfg)
     }
@@ -3513,6 +3523,22 @@ mod tests {
             let mut c = cfg.clone();
             c.models[0].input_modalities = Some(inputs.clone());
             assert_eq!(c.validate().is_ok(), ok, "{inputs:?}");
+        }
+    }
+
+    #[test]
+    fn a_file_that_repeats_an_input_type_loads_with_each_once() {
+        use crate::Modality::{Audio, Pdf, Text};
+        let mut cfg = sample();
+        // Keys are never written out, so they would not come back.
+        cfg.api_providers[0].api_keys.clear();
+        cfg.models[0].input_modalities = Some(vec![Pdf, Text, Pdf, Audio, Text]);
+        assert!(cfg.validate().is_err(), "a write is still refused");
+        let toml = cfg.to_toml().unwrap();
+        let json = serde_json::to_string(&cfg).unwrap();
+        cfg.models[0].input_modalities = Some(vec![Pdf, Text, Audio]);
+        for text in [toml, json] {
+            assert_eq!(RouterConfig::parse(&text).unwrap(), cfg, "{text}");
         }
     }
 
