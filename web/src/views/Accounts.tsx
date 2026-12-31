@@ -4,7 +4,7 @@ import { Field, FieldDescription, FieldLabel } from "@ui-sdk/react/field"
 import { Input } from "@ui-sdk/react/input"
 import { NumberInput, NumberInputControl, NumberInputGroup } from "@ui-sdk/react/number-input"
 import { PasswordInput, PasswordInputControl, PasswordInputToggle } from "@ui-sdk/react/password-input"
-import { ApiError, del, errorMessage, isDemo, patch, post, put } from "../api/client"
+import { ApiError, del, errorMessage, get, isDemo, patch, post, put } from "../api/client"
 import type {
   Account,
   AccountCapacity,
@@ -587,16 +587,21 @@ export function discoveryBody(saved: ApiProvider | null, modelsPath: string): Pi
   return { discovery: { ...(saved?.discovery ?? { enabled: false }), models_path: path } }
 }
 
+/** One API as the router has it now. */
+async function savedApi(id: string): Promise<ApiProvider> {
+  const { providers } = await get<{ providers: ApiProvider[] }>("/api/providers")
+  const found = providers.find((p) => p.id === id)
+  if (!found) throw new Error("API was already deleted")
+  return found
+}
+
 function ProviderDialog({
   editing,
-  saved,
   open,
   onClose,
   takenIds,
 }: {
   editing: ApiProvider | null
-  /** The API being edited as the last load has it, which can be newer than when the dialog opened. */
-  saved: ApiProvider | null
   open: boolean
   onClose: () => void
   /**
@@ -782,7 +787,7 @@ function ProviderDialog({
               onClick={async () => {
                 setError(null)
                 // Edit sends an emptied cap as null so the router clears it. Add leaves an empty cap out.
-                const body: ProviderBody = {
+                const body = (saved: ApiProvider | null): ProviderBody => ({
                   id: finalId,
                   name: name.trim() || finalId,
                   dialect,
@@ -793,10 +798,13 @@ function ProviderDialog({
                   ...balanceBody(editing, balance),
                   // Left as the form opened with it, the path isn't sent: it may have changed elsewhere since.
                   ...(modelsPath === (editing?.discovery?.models_path ?? "") ? {} : discoveryBody(saved, modelsPath)),
-                }
+                })
                 try {
-                  if (editing) await put(`/api/providers/${encodeURIComponent(editing.id)}`, body)
-                  else await post("/api/providers", body)
+                  if (editing) {
+                    // A changed path takes the other discovery settings with it: read now, so a switch made elsewhere holds.
+                    const saved = modelsPath === (editing.discovery?.models_path ?? "") ? editing : await savedApi(editing.id)
+                    await put(`/api/providers/${encodeURIComponent(editing.id)}`, body(saved))
+                  } else await post("/api/providers", body(null))
                   setKey("")
                   invalidate()
                   notifyOk(editing ? "API saved" : "API added")
@@ -1126,7 +1134,6 @@ export function Accounts() {
       <ProviderDialog
         open={provDialog.open}
         editing={provDialog.editing}
-        saved={providers.data?.providers.find((p) => p.id === provDialog.editing?.id) ?? provDialog.editing}
         takenIds={providers.data?.providers.map((p) => p.id)}
         onClose={() => setProvDialog({ open: false, editing: null })}
       />

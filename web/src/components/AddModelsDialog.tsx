@@ -33,6 +33,16 @@ const SKELETON_ROWS = 7
 /** The shortest and longest text models.dev is searched for. */
 const DIRECTORY_CHARS = [2, 200] as const
 
+/** Providers that couldn't be loaded, so the menu lacks them. */
+export interface Unloaded {
+  /** Which ones: `accounts`, `custom APIs` or both. */
+  what: string
+  reason: string
+  retry: () => void
+  /** They are being loaded again. */
+  busy: boolean
+}
+
 const num = (n: number) => n.toLocaleString("en-US")
 const modelsWord = (n: number) => `${num(n)} ${n === 1 ? "model" : "models"}`
 
@@ -49,6 +59,7 @@ export function AddModelsDialog({
   sources,
   initial,
   onEditRoute,
+  unloaded = null,
   suggested = SUGGESTED_MODELS,
 }: {
   open: boolean
@@ -59,6 +70,7 @@ export function AddModelsDialog({
   initial?: string | null
   /** Opens a route that has a model's name. */
   onEditRoute: (route: string) => void
+  unloaded?: Unloaded | null
   /** Ids of a custom API's models shown first. None are shipped yet, so the group stays hidden. */
   suggested?: readonly string[]
 }) {
@@ -68,12 +80,21 @@ export function AddModelsDialog({
   useEffect(() => {
     if (!open) setBusy(false)
   }, [open])
+  // The first providers came in after a retry: the window starts over on them, and its button took the focus with it.
+  const none = sources.length === 0
+  const wasNone = useRef(none)
+  useEffect(() => {
+    if (open && wasNone.current && !none) (isTouch() ? titleRef : searchRef).current?.focus()
+    wasNone.current = none
+  }, [open, none])
   return (
     <Dialog open={open} onOpenChange={onOpenChange} dismissible={!busy}>
       <DialogBackdrop />
       <DialogContent className="am" initialFocus={() => (isTouch() ? titleRef.current : (searchRef.current ?? titleRef.current))}>
         <Body
+          key={none ? "none" : "some"}
           sources={sources}
+          unloaded={unloaded}
           initial={initial ?? null}
           suggested={suggested}
           onBusy={setBusy}
@@ -103,6 +124,7 @@ interface Row {
 /** Mounted on open, so every open starts fresh and closing cancels its loads. */
 function Body({
   sources,
+  unloaded,
   initial,
   suggested,
   onBusy,
@@ -112,6 +134,7 @@ function Body({
   titleRef,
 }: {
   sources: readonly Source[]
+  unloaded: Unloaded | null
   initial: string | null
   suggested: readonly string[]
   onBusy: (busy: boolean) => void
@@ -167,6 +190,8 @@ function Body({
   }, [])
   const shownKey = useRef(key)
   shownKey.current = source?.key ?? null
+  /** The window is open on this provider, so what happened to it can be said there. */
+  const showing = (at: string) => alive.current && shownKey.current === at
 
   useEffect(() => {
     if (!scanning || from.phase === "loading") return
@@ -225,6 +250,8 @@ function Body({
     inFlight.current.add(slot)
     rememberSource(at)
     setRefused(({ [m.id]: _, ...rest }) => rest)
+    // Emptied, so the same words are read out again.
+    setSaid("")
     setPending((p) => ({ ...p, [slot]: { to: adding ? "added" : "available", slow: false } }))
     const timer = setTimeout(() => setPending((p) => (p[slot] ? { ...p, [slot]: { ...p[slot], slow: true } } : p)), SLOW_MS)
     try {
@@ -232,14 +259,19 @@ function Body({
       const r = await post<ModelSourceChange>(`${sourcePath(source)}/${adding ? "add" : "remove"}`, { model: m.id, ...(say ? { details: say } : {}) })
       if (adding) removed.current.delete(slot)
       else if (r.details) removed.current.set(slot, r.details)
+      else removed.current.delete(slot)
       from.settle(at, r.model)
       directory.settle(m.id, r.model)
       setSaid(`${modelName(m)} ${adding ? "added" : "removed"}`)
       touchPage()
     } catch (e) {
       const { reason, now: state } = refusal(e)
-      if (state) settleState(at, m, state)
-      if (alive.current && shownKey.current === at) {
+      if (state) {
+        settleState(at, m, state)
+        // Changed elsewhere since the page behind loaded.
+        touchPage()
+      }
+      if (showing(at)) {
         setRefused((r) => ({ ...r, [m.id]: reason }))
         setSaid(`${modelName(m)}: ${reason}`)
       } else notifyError(e, `Couldn't ${adding ? "add" : "remove"} ${modelName(m)}`)
@@ -256,11 +288,13 @@ function Body({
     if (!api || !source) return
     const slot = `auto\n${api.id}`
     if (inFlight.current.has(slot)) return
+    const at = source.key
     const before = auto
     inFlight.current.add(slot)
     setDiscoveryError(null)
     setDiscovery((d) => ({ ...d, [api.id]: { ...before, enabled: on } }))
     let problem: string | null = null
+    let failed = `Couldn't turn ${on ? "on" : "off"} automatic adding for ${source.name}`
     try {
       const saved = await post<ApiProvider>(`/api/providers/${encodeURIComponent(api.id)}/discovery`, { enabled: on })
       setDiscovery((d) => ({ ...d, [api.id]: saved.discovery ?? { ...before, enabled: on } }))
@@ -269,26 +303,35 @@ function Body({
       inFlight.current.delete(slot)
       // Turned on, it adds what is listed now rather than at the next round.
       if (on) {
+        failed = `Couldn't refresh ${source.name}`
         try {
           const sum = await post<CatalogRefreshSummary>("/api/models/refresh", { source_kind: "api_provider", source_id: api.id })
           problem = !sum.enabled ? "Model discovery is off" : sum.errors[0] ? listReason(sum.errors[0].message) : null
         } catch (e) {
           problem = plainReason(errorMessage(e))
         }
+        // Only now does the page behind have what it added.
+        touchPage()
       }
-      if (shownKey.current === source.key) void from.read("again")
+      if (showing(at)) void from.read("again")
     } catch (e) {
       setDiscovery((d) => ({ ...d, [api.id]: before }))
       problem = plainReason(errorMessage(e))
     }
     inFlight.current.delete(slot)
-    if (shownKey.current === source.key) setDiscoveryError(problem)
+    if (showing(at)) setDiscoveryError(problem)
+    else if (problem) notifyError(new Error(problem), failed)
   }
 
-  const refresh = () => {
-    // A subscription's models are routed as soon as they are found, so the page behind changes too.
+  const refresh = async () => {
+    if (!source) return
+    const { key: at, name } = source
+    // A subscription's models are routed as soon as they are found, so the page behind changes too, again once all are in.
     if (!isApi) touchPage()
-    void from.read("refresh")
+    const problem = await from.read("refresh")
+    if (isApi) return
+    touchPage()
+    if (problem && !showing(at)) notifyError(new Error(problem), `Couldn't refresh ${name}`)
   }
   const back = (focus: string | null) => {
     setForm(null)
@@ -349,7 +392,7 @@ function Body({
         reason || opened ? (
           <>
             {reason ? <p className="am-reason">{reason}</p> : null}
-            {opened ? <Details model={m} onEdit={isApi && state === "added" && !wait ? () => setForm({ id: m.id, edit: m }) : undefined} /> : null}
+            {opened ? <Details model={m} onEdit={isApi && state === "added" && !wait ? () => setForm({ id: m.id, edit: m, row: rowKey }) : undefined} /> : null}
           </>
         ) : undefined,
     }
@@ -445,8 +488,9 @@ function Body({
           const m = models.find((x) => x.id === id)
           if (m) settleState(source.key, m, next)
           directory.settle(id, next)
+          touchPage()
         }}
-        onBack={() => back(null)}
+        onBack={() => back(form.row ?? null)}
         onAdded={(m) => {
           rememberSource(source.key)
           removed.current.delete(`${source.key}\n${m.id}`)
@@ -563,7 +607,7 @@ function Body({
                       </>
                     ) : null}
                   </p>
-                  <Button className="btn btn-ghost btn-icon am-icon am-refresh" aria-label="Refresh models" title="Refresh models" onClick={refresh}>
+                  <Button className="btn btn-ghost btn-icon am-icon am-refresh" aria-label="Refresh models" title="Refresh models" onClick={() => void refresh()}>
                     <Icon name="refresh" />
                   </Button>
                 </>
@@ -610,7 +654,7 @@ function Body({
                       <Button
                         className="am-retry"
                         onClick={() => {
-                          refresh()
+                          void refresh()
                           // The button goes while the list reloads; the search keeps the focus in the window.
                           searchRef.current?.focus()
                         }}
@@ -621,6 +665,15 @@ function Body({
                   ) : null}
                 </p>
               ) : null}
+              {unloaded ? (
+                <NotLoaded
+                  {...unloaded}
+                  retry={() => {
+                    unloaded.retry()
+                    searchRef.current?.focus()
+                  }}
+                />
+              ) : null}
             </div>
           </>
         ) : null}
@@ -628,7 +681,11 @@ function Body({
       <p className="sr-only" aria-live="polite">
         {said}
       </p>
-      {!source ? (
+      {!source && unloaded ? (
+        <div className="am-list am-blank">
+          <NotLoaded {...unloaded} />
+        </div>
+      ) : !source ? (
         <div className="am-list am-blank">
           <p>No providers yet</p>
           <Link className="btn" to="/accounts">
@@ -675,6 +732,19 @@ function Body({
         ) : null}
       </div>
     </>
+  )
+}
+
+/** Which providers couldn't be loaded, and why. */
+function NotLoaded({ what, reason, retry, busy }: Unloaded) {
+  return (
+    <p>
+      Couldn't load {what}
+      {reason ? <span> · {reason}</span> : null}{" "}
+      <Button className="am-retry" disabled={busy} focusableWhenDisabled onClick={retry}>
+        Try again
+      </Button>
+    </p>
   )
 }
 

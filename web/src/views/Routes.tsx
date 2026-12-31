@@ -20,7 +20,7 @@ import type {
   UnlistedHarnessModel,
 } from "../api/types"
 import { Icon } from "../components/Icon"
-import { AddModelsDialog } from "../components/AddModelsDialog"
+import { AddModelsDialog, type Unloaded } from "../components/AddModelsDialog"
 import { Bar, BlockError, Button, Confirm, Empty, Loading, Pick, ReloadNotice, Seg, Stamp, notifyOk, run } from "../components/ui"
 import { refreshCatalog, sourceLabels, splitList } from "../lib/catalog"
 import {
@@ -41,7 +41,7 @@ import {
   usd,
 } from "../lib/format"
 import { modelBreakerOpen } from "../lib/breakers"
-import { sourceKey, sourcesOf } from "../lib/modelSources"
+import { plainReason, sourceKey, sourcesOf } from "../lib/modelSources"
 import { invalidate, useNow, useResource } from "../lib/resource"
 import { Link, navigate, useQuery } from "../lib/router"
 import { useRoute, useRoutes } from "../lib/routes"
@@ -916,8 +916,19 @@ export function Routes() {
     [models, filtering, filter]
   )
   const [selected, setSelected] = useState<string | null>(q.get("model"))
-  // A filter that hides the selected model falls back to the first one it shows.
-  const model = selected && visible.some((m) => m.model === selected) ? selected : (visible[0]?.model ?? null)
+  // A route to show that the list didn't have when asked, with that load's outcome: the next one settles it.
+  const [wanted, setWanted] = useState<{ model: string; updatedAt: Date | null; error: unknown } | null>(null)
+  const wantedIn = wanted !== null && all.some((m) => m.model === wanted.model)
+  const lost = wantedIn ? null : wanted
+  const lostSettled = lost !== null && (list.updatedAt !== lost.updatedAt || list.error !== lost.error)
+  useEffect(() => {
+    if (wantedIn) setWanted(null)
+  }, [wantedIn])
+  // The list as it is when a save answers, not when it was sent.
+  const listNow = useRef(list)
+  listNow.current = list
+  // A filter that hides the selected model falls back to the first one it shows; a route still to come never does.
+  const model = lost ? null : selected && visible.some((m) => m.model === selected) ? selected : (visible[0]?.model ?? null)
   const picked = useRoute(model, list.updatedAt)
   const route: ModelRoute | undefined = picked.route
   const [draft, setDraft] = useState<RouteTier[] | null>(null)
@@ -966,6 +977,19 @@ export function Routes() {
   // The provider menu needs both lists before it can say what there is to add from.
   const sourcesReady = providersReady && (accounts.data !== undefined || accounts.error !== undefined)
   const sources = useMemo(() => sourcesOf(accts, provs), [accts, provs])
+  const failed = [
+    { what: "accounts", r: accounts },
+    { what: "custom APIs", r: providers },
+  ].filter(({ r }) => r.error !== undefined && r.data === undefined)
+  const unloaded: Unloaded | null =
+    failed.length === 0
+      ? null
+      : {
+          what: failed.map((f) => f.what).join(" and "),
+          reason: plainReason(errorMessage(failed[0]!.r.error)),
+          retry: () => failed.forEach((f) => f.r.reload()),
+          busy: failed.some((f) => f.r.loading),
+        }
   const explicit = useMemo(() => all.filter((m) => entrySource(m) === "explicit").map((m) => m.model), [all])
   const routedSet = useMemo(() => new Set(routedNames(all)), [all])
   useEffect(stopEditing, [model])
@@ -977,11 +1001,15 @@ export function Routes() {
   }, [editing])
 
   const pick = (v: string) => {
+    setWanted(null)
     setSelected(v)
     navigate(`/routes?${new URLSearchParams({ ...(apiParam ? { api: apiParam } : {}), model: v })}`, { replace: true })
   }
+  const awaitRoute = (v: string) => setWanted({ model: v, updatedAt: listNow.current.updatedAt, error: listNow.current.error })
   // A pinned or new route is custom, and may use another API: show every route so no filter can hide it.
   const keepInView = (v: string) => {
+    if (listNow.current.data?.models.some((m) => m.model === v)) setWanted(null)
+    else awaitRoute(v)
     setFilter("all")
     setSelected(v)
     navigate(`/routes?${new URLSearchParams({ model: v })}`, { replace: true })
@@ -1022,7 +1050,10 @@ export function Routes() {
         onEditRoute={(v) => {
           setAdding(null)
           keepInView(v)
+          // The window's list is newer than the page's: the route may have been made since.
+          if (!all.some((m) => m.model === v)) list.reload()
         }}
+        unloaded={unloaded}
       />
 
       {list.error && !list.data ? (
@@ -1047,7 +1078,7 @@ export function Routes() {
               </Button>
             ) : null}
             {filtering ? <Seg label="Route source" value={filter} items={SOURCE_FILTERS} onChange={setFilter} /> : null}
-            {visible.length > 0 ? <Pick label="Model" mono value={model} items={options} onChange={pick} /> : null}
+            {visible.length > 0 ? <Pick label="Model" mono value={model} placeholder={lost?.model} items={options} onChange={pick} /> : null}
             {route && !editing ? (
               <Button className="btn" onClick={() => setDraft(structuredClone(route.tiers))}>
                 {unpinned ? "Pin route" : "Edit"}
@@ -1069,7 +1100,27 @@ export function Routes() {
 
           {route ? <RouteMeta route={route} accounts={accts} providers={provs} /> : null}
 
-          {all.length === 0 ? (
+          {lost ? (
+            !lostSettled ? (
+              <Loading label="Loading route" />
+            ) : list.error ? (
+              <BlockError
+                error={list.error}
+                what="this route"
+                onRetry={() => {
+                  awaitRoute(lost.model)
+                  list.reload()
+                }}
+              />
+            ) : (
+              <Empty>
+                No route named{" "}
+                <span className="mono" translate="no">
+                  {lost.model}
+                </span>
+              </Empty>
+            )
+          ) : all.length === 0 ? (
             <Empty>No routes yet. Create one to give clients a model name.</Empty>
           ) : models.length === 0 ? (
             <Empty>No models from this API</Empty>

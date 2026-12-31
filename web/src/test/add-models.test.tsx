@@ -26,6 +26,7 @@ import {
   subscriptionName,
   type Source,
 } from "../lib/modelSources"
+import { useResource } from "../lib/resource"
 import { Routes, routedAliases, routedNames } from "../views/Routes"
 import { reply, stubFetchWithDemo, undoAtEnd, type Call } from "./fetch-demo"
 
@@ -100,6 +101,12 @@ const count = (dlg: HTMLElement) => dlg.querySelector(".am-count")!.textContent
 const when = (dlg: HTMLElement) => dlg.querySelector(".am-when")!.textContent
 const problem = (dlg: HTMLElement) => dlg.querySelector(".am-problem")!.textContent
 const rowNames = (dlg: HTMLElement) => [...dlg.querySelectorAll(".am-item-row .am-name")].map((x) => x.textContent)
+/** Stands for the page behind the window: it loads again whenever the window tells the pages to. */
+function PageBehind() {
+  useResource("/api/page-behind")
+  return null
+}
+const PAGE = "GET /api/page-behind"
 const sent = (key: string) => calls.filter((c) => `${c.method} ${c.url.split("?")[0]}` === key)
 
 // ---------------------------------------------------------------- the rules
@@ -381,6 +388,64 @@ describe("each row", () => {
     await user.click(btn(dlg, "Add org/plain"))
     await waitFor(() => expect(sent(ADD)).toHaveLength(2))
     expect(sent(ADD)[1]!.body).toEqual({ model: "org/plain" })
+  })
+
+  test("a remove that answers without details forgets the ones kept from an earlier remove", async () => {
+    const added = m("org/a", { state: "added", route: "org/a" })
+    let removes = 0
+    let adds = 0
+    const { dlg, user } = await openWith({
+      [LIST]: listOf([added]),
+      [REMOVE]: () => (removes++ === 0 ? { model: m("org/a"), details: { display_name: "Old", image_generation: false } } : { model: m("org/a") }),
+      // Another tab added it back meanwhile, plainly.
+      [ADD]: () => (adds++ === 0 ? conflict("`org/a` is already added", { state: "added", route: "org/a" }) : { model: added }),
+    })
+    await grid(dlg)
+    await user.click(btn(dlg, "Remove org/a"))
+    await waitFor(() => expect(btn(dlg, "Add org/a")).not.toHaveAttribute("aria-busy"))
+    await user.click(btn(dlg, "Add org/a"))
+    await waitFor(() => expect(btn(dlg, "Remove org/a")).not.toHaveAttribute("aria-busy"))
+    await user.click(btn(dlg, "Remove org/a"))
+    await waitFor(() => expect(btn(dlg, "Add org/a")).not.toHaveAttribute("aria-busy"))
+    await user.click(btn(dlg, "Add org/a"))
+    await waitFor(() => expect(sent(ADD)).toHaveLength(2))
+    expect(sent(ADD)[1]!.body).toEqual({ model: "org/a" })
+  })
+
+  test("the same refusal twice is read out twice: the words go while it is asked again", async () => {
+    const again = gate<unknown>()
+    const no = conflict("no room")
+    let asked = 0
+    const { dlg, user } = await openWith({ [LIST]: listOf([m("org/a")]), [ADD]: () => (asked++ === 0 ? no : again.wait) })
+    await grid(dlg)
+    const said = () => dlg.querySelector("p.sr-only")!.textContent
+    await user.click(btn(dlg, "Add org/a"))
+    await waitFor(() => expect(said()).toBe("org/a: No room"))
+    await user.click(btn(dlg, "Add org/a"))
+    expect(said()).toBe("")
+    await act(async () => again.open(no))
+    await waitFor(() => expect(said()).toBe("org/a: No room"))
+  })
+
+  test("a 409 that names a state reloads the page behind when the window closes; one without doesn't", async () => {
+    let info: object = {}
+    const { dlg, user, view } = await openWith({ [LIST]: listOf([m("org/a")]), [ADD]: () => conflict("no", info), [PAGE]: {} })
+    render(<PageBehind />)
+    await grid(dlg)
+    await user.click(btn(dlg, "Add org/a"))
+    await within(dlg).findByText("No", { selector: ".am-reason" })
+    view.unmount()
+    expect(sent(PAGE)).toHaveLength(1)
+
+    info = { state: "elsewhere", route: "nick" }
+    const next = render(<AddModelsDialog open onOpenChange={() => {}} sources={[OR]} onEditRoute={() => {}} />)
+    const again = await screen.findByRole("dialog")
+    await grid(again)
+    await user.click(btn(again, "Add org/a"))
+    await within(again).findByRole("button", { name: "Edit route nick" })
+    expect(sent(PAGE)).toHaveLength(1)
+    next.unmount()
+    await waitFor(() => expect(sent(PAGE)).toHaveLength(2))
   })
 
   test("a subscription's add never sends details, even after a remove that answered with some", async () => {
@@ -756,7 +821,7 @@ describe("the custom model form", () => {
 
   test("Edit saves only what changed and gives the route back whole", async () => {
     const tiers = [{ name: null, strategy: "strict_priority", target: { kind: "api_provider_pool", providers: ["or"] } }]
-    const route = { model: "org/a", aliases: [], image_generation: true, efforts: ["low"], default_effort: null, tiers, source: { kind: "explicit" } }
+    const route = { model: "org/a", aliases: [], display_name: "Org A", context_window: 1000, image_generation: true, efforts: ["low"], default_effort: null, tiers, source: { kind: "explicit" } }
     const { dlg, user } = await openWith({
       [LIST]: listOf([m("org/a", { display_name: "Org A", state: "added", route: "org/a", context_window: 1000, efforts: ["low"] })]),
       "GET /api/models/org%2Fa": route,
@@ -767,7 +832,7 @@ describe("the custom model form", () => {
     await user.click(btn(dlg, "Edit Org A"))
     expect(await screen.findByRole("dialog", { name: "Edit Org A" })).toBe(dlg)
     expect(within(dlg).getByLabelText("Model ID")).toHaveAttribute("readonly")
-    expect(within(dlg).getByLabelText("Context window")).toHaveValue("1K")
+    await waitFor(() => expect(within(dlg).getByLabelText("Context window")).toHaveValue("1K"))
     expect(btn(dlg, "Save")).toBeDisabled()
     await user.clear(within(dlg).getByLabelText("Name"))
     await user.click(btn(dlg, "PDF"))
@@ -780,14 +845,71 @@ describe("the custom model form", () => {
     expect(await screen.findByRole("dialog", { name: "Add models" })).toBe(dlg)
   })
 
-  test("a model removed since is not made anew by an edit", async () => {
+  test("Edit shows what the route has, not what the API lists where the route has nothing", async () => {
+    const tiers = [{ name: null, strategy: "strict_priority", target: { kind: "api_provider_pool", providers: ["or"] } }]
+    const read = gate<unknown>()
+    let reads = 0
+    const route = { model: "org/a", aliases: [], image_generation: false, efforts: [], default_effort: null, tiers, source: { kind: "explicit" } }
+    const { dlg, user } = await openWith({
+      // Its efforts were cleared: the list fills them in from the API's own.
+      [LIST]: listOf([m("org/a", { state: "added", route: "org/a", efforts: ["low", "high"], default_effort: "low" })]),
+      "GET /api/models/org%2Fa": () => (reads++ === 0 ? read.wait : route),
+      "PUT /api/models/org%2Fa": route,
+    })
+    await grid(dlg)
+    await user.click(btn(dlg, "org/a"))
+    await user.click(btn(dlg, "Edit org/a"))
+    const efforts = within(dlg).getByLabelText("Efforts")
+    // Nothing to edit until the route is in.
+    expect(efforts).toHaveAttribute("readonly")
+    expect(btn(dlg, "PDF")).toBeDisabled()
+    await act(async () => read.open(route))
+    await waitFor(() => expect(efforts).not.toHaveAttribute("readonly"))
+    expect(efforts).toHaveValue("")
+    await user.type(efforts, "low, high")
+    await user.click(btn(dlg, "Save"))
+    await waitFor(() => expect(sent("PUT /api/models/org%2Fa").map((c) => c.body)).toEqual([{ tiers, aliases: [], image_generation: false, efforts: ["low", "high"] }]))
+  })
+
+  test("Back from Edit returns to the model's row; from Custom model, to the search", async () => {
+    const { dlg, user } = await openWith({
+      [LIST]: listOf([m("org/a"), m("org/b", { state: "added", route: "org/b" })]),
+      "GET /api/models/org%2Fb": { model: "org/b", aliases: [], image_generation: false, tiers: [], source: { kind: "explicit" } },
+    })
+    await grid(dlg)
+    await user.click(btn(dlg, "org/b"))
+    await user.click(btn(dlg, "Edit org/b"))
+    await user.click(btn(dlg, "Back"))
+    await waitFor(() => expect(btn(dlg, "Remove org/b")).toHaveFocus())
+    await user.click(btn(dlg, "Custom model"))
+    await user.click(btn(dlg, "Back"))
+    await waitFor(() => expect(search(dlg)).toHaveFocus())
+  })
+
+  test("a model removed before the edit opened can't be edited, and says so", async () => {
     const { dlg, user } = await openWith({
       [LIST]: listOf([m("gpt-x", { state: "added", route: "gpt-x" })]),
-      "GET /api/models/gpt-x": { model: "gpt-x", aliases: [], image_generation: false, tiers: [], source: { kind: "wildcard", pattern: "gpt-*", builtin: true } },
+      "GET /api/models/gpt-x": reply(404, { error: { type: "not_found", message: "model `gpt-x`" } }),
     })
     await grid(dlg)
     await user.click(btn(dlg, "gpt-x"))
     await user.click(btn(dlg, "Edit gpt-x"))
+    expect(await within(dlg).findByRole("alert")).toHaveTextContent("No longer added")
+    expect(within(dlg).getByLabelText("Name")).toHaveAttribute("readonly")
+    expect(btn(dlg, "Save")).toBeDisabled()
+  })
+
+  test("a model removed since is not made anew by an edit", async () => {
+    const route = { model: "gpt-x", aliases: [], image_generation: false, tiers: [] }
+    let reads = 0
+    const { dlg, user } = await openWith({
+      [LIST]: listOf([m("gpt-x", { state: "added", route: "gpt-x" })]),
+      "GET /api/models/gpt-x": () => ({ ...route, source: reads++ === 0 ? { kind: "explicit" } : { kind: "wildcard", pattern: "gpt-*", builtin: true } }),
+    })
+    await grid(dlg)
+    await user.click(btn(dlg, "gpt-x"))
+    await user.click(btn(dlg, "Edit gpt-x"))
+    await waitFor(() => expect(within(dlg).getByLabelText("Name")).not.toHaveAttribute("readonly"))
     await user.type(within(dlg).getByLabelText("Name"), "X")
     await user.click(btn(dlg, "Save"))
     expect(await within(dlg).findByRole("alert")).toHaveTextContent("No longer added")
@@ -847,6 +969,73 @@ describe("Add all models automatically", () => {
     await user.click(sw)
     expect(await within(dlg).findByRole("alert")).toHaveTextContent("Could not write the config")
     expect(sw).not.toBeChecked()
+  })
+
+  const SWITCH = "POST /api/providers/or/discovery"
+  const FETCH = "POST /api/models/refresh"
+  const on = { ...OR.api, discovery: { enabled: true } }
+  const sum = (over: object = {}) => ({ enabled: true, refreshed_sources: [], discovered_models: 0, pruned: 0, last_refresh_at: null, errors: [], ...over })
+
+  test("a switch refused after the window closed says so", async () => {
+    const late = gate<unknown>()
+    const { dlg, user, view } = await openWith({ [LIST]: listOf([m("org/a")]), [SWITCH]: () => late.wait })
+    await grid(dlg)
+    await user.click(within(dlg).getByRole("switch"))
+    view.unmount()
+    await act(async () => late.open(reply(500, { error: { type: "internal", message: "no room" } })))
+    await waitFor(() => expect(toastMock.error).toHaveBeenCalledWith("Couldn't turn on automatic adding for OpenRouter", { description: "No room" }))
+  })
+
+  test("a switch refused after another provider was picked says so, and not under that one", async () => {
+    const late = gate<unknown>()
+    const { dlg, user } = await openWith(
+      { [LIST]: listOf([m("org/a")]), "GET /api/model-sources/api_provider/two/models": listOf([m("org/b")]), [SWITCH]: () => late.wait },
+      { sources: [OR, TWO], initial: OR.key }
+    )
+    await grid(dlg)
+    await user.click(within(dlg).getByRole("switch"))
+    await user.click(btn(dlg, /^Provider/))
+    await user.click(within(await screen.findByRole("menu")).getByRole("menuitemradio", { name: /Second/ }))
+    await within(dlg).findByRole("button", { name: "Add org/b" })
+    await act(async () => late.open(reply(500, { error: { type: "internal", message: "no room" } })))
+    await waitFor(() => expect(toastMock.error).toHaveBeenCalledWith("Couldn't turn on automatic adding for OpenRouter", { description: "No room" }))
+    expect(within(dlg).queryByRole("alert")).toBeNull()
+  })
+
+  test("closed while its models are being listed, the page behind loads again once they are in, and a failure is said", async () => {
+    const late = gate<unknown>()
+    const { dlg, user, view } = await openWith({ [LIST]: listOf([m("org/a")]), [SWITCH]: on, [FETCH]: () => late.wait, [PAGE]: {} })
+    render(<PageBehind />)
+    await grid(dlg)
+    await user.click(within(dlg).getByRole("switch"))
+    await waitFor(() => expect(sent(FETCH)).toHaveLength(1))
+    view.unmount()
+    await waitFor(() => expect(sent(PAGE)).toHaveLength(2))
+    await act(async () => late.open(sum({ errors: [{ source_kind: "api_provider", source_id: "or", message: "timed out after 15s" }] })))
+    await waitFor(() => expect(sent(PAGE)).toHaveLength(3))
+    expect(toastMock.error).toHaveBeenCalledWith("Couldn't refresh OpenRouter", { description: "Timed out" })
+    expect(sent(LIST)).toHaveLength(1)
+  })
+
+  test("a subscription's Refresh does the same", async () => {
+    const at = "GET /api/model-sources/subscription/codex/models"
+    const answers = [sum({ errors: [{ source_kind: "subscription", source_id: "cx-1", message: "timed out after 15s" }] }), reply(500, { error: { type: "internal", message: "no room" } }), sum({ refreshed_sources: [{ source_kind: "subscription", source_id: "cx-1", models: 1 }] })]
+    const said = [[["Couldn't refresh ChatGPT Plus", { description: "Timed out" }]], [["Couldn't refresh ChatGPT Plus", { description: "No room" }]], []]
+    for (const [i, answer] of answers.entries()) {
+      toastMock.error.mockClear()
+      const late = gate<unknown>()
+      const { dlg, user, view } = await openWith({ [at]: listOf([m("gpt-a")]), [FETCH]: () => late.wait, [PAGE]: {} }, { sources: [GPT] })
+      const page = render(<PageBehind />)
+      await grid(dlg)
+      await user.click(btn(dlg, "Refresh models"))
+      await waitFor(() => expect(sent(FETCH)).toHaveLength(1))
+      view.unmount()
+      await waitFor(() => expect(sent(PAGE)).toHaveLength(2))
+      await act(async () => late.open(answer))
+      await waitFor(() => expect(sent(PAGE)).toHaveLength(3))
+      expect(toastMock.error.mock.calls).toEqual(said[i])
+      page.unmount()
+    }
   })
 })
 
@@ -1010,6 +1199,81 @@ describe("on Routes", () => {
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull())
     expect(await screen.findByRole("list", { name: "Tiers for claude-opus-5-5" })).toBeInTheDocument()
     expect(window.location.search).toBe("?model=claude-opus-5-5")
+  })
+
+  describe("Edit route on a route made since the page loaded", () => {
+    const NEW = "claude-opus-5-5"
+    /** The page's first list lacks the route; `next` answers the ones after it. */
+    async function editNew(next: (whole: ModelsListResponse) => unknown) {
+      const whole = await demoFetch<ModelsListResponse>("GET", "/api/models")
+      const old = { ...whole, models: whole.models.filter((x) => x.model !== NEW) }
+      let loads = 0
+      calls = stubFetchWithDemo({ "GET /api/models": () => (loads++ === 0 ? old : next(whole)) })
+      const user = userEvent.setup()
+      const dlg = await openAdd()
+      await grid(dlg)
+      await user.type(search(dlg), "claude opus 5.5")
+      await user.click(btn(dlg, `Edit route ${NEW}`))
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull())
+      return { user, old }
+    }
+    const steps = () => screen.queryByRole("list", { name: /^Tiers for/ })
+
+    test("waits for it, showing no other route meanwhile", async () => {
+      const late = gate<unknown>()
+      let whole!: ModelsListResponse
+      await editNew((w) => ((whole = w), late.wait))
+      expect(screen.getByLabelText("Loading route")).toBeInTheDocument()
+      expect(steps()).toBeNull()
+      expect(screen.queryByRole("button", { name: "Edit" })).toBeNull()
+      await act(async () => late.open(whole))
+      expect(await screen.findByRole("list", { name: `Tiers for ${NEW}` })).toBeInTheDocument()
+      expect(window.location.search).toBe(`?model=${NEW}`)
+    })
+
+    test("says so when it is still missing, until another route is picked", async () => {
+      let old!: ModelsListResponse
+      const { user } = await editNew((w) => (old = { ...w, models: w.models.filter((x) => x.model !== NEW) }))
+      expect(await screen.findByText(/^No route named/)).toHaveTextContent(`No route named ${NEW}`)
+      expect(steps()).toBeNull()
+      await user.click(screen.getByRole("combobox", { name: "Model" }))
+      const other = old.models[1]!.model
+      await user.click(await screen.findByRole("option", { name: other }))
+      expect(await screen.findByRole("list", { name: `Tiers for ${other}` })).toBeInTheDocument()
+      expect(screen.queryByText(/^No route named/)).toBeNull()
+    })
+
+    test("a reload that fails says that instead, and can be tried again", async () => {
+      let up = false
+      const { user } = await editNew((w) => (up ? w : reply(500, { error: { type: "internal", message: "no room" } })))
+      expect(await screen.findByRole("alert")).toHaveTextContent("Couldn't load this route. no room")
+      expect(steps()).toBeNull()
+      up = true
+      await user.click(within(screen.getByRole("alert")).getByRole("button", { name: "Retry" }))
+      expect(await screen.findByRole("list", { name: `Tiers for ${NEW}` })).toBeInTheDocument()
+    })
+  })
+
+  test("providers that couldn't be loaded are not `No providers yet`, and can be tried again", async () => {
+    const whole = await demoFetch<{ providers: ApiProvider[] }>("GET", "/api/providers")
+    let up = false
+    calls = stubFetchWithDemo({ "GET /api/accounts": { accounts: [] }, "GET /api/providers": () => (up ? whole : reply(500, { error: { type: "internal", message: "no room" } })) })
+    const user = userEvent.setup()
+    const dlg = await openAdd("?add=1")
+    expect(dlg.querySelector(".am-blank")).toHaveTextContent("Couldn't load custom APIs · No room Try again")
+    expect(within(dlg).queryByText("No providers yet")).toBeNull()
+    up = true
+    await user.click(btn(dlg, "Try again"))
+    expect(await within(dlg).findByRole("button", { name: /^Provider: .*, API$/ })).toBeInTheDocument()
+    expect(dlg).not.toHaveTextContent("Couldn't load")
+    await waitFor(() => expect(search(dlg)).toHaveFocus())
+  })
+
+  test("with only some providers loaded, the window names the ones that weren't", async () => {
+    calls = stubFetchWithDemo({ "GET /api/accounts": reply(500, { error: { type: "internal", message: "no room" } }) })
+    const dlg = await openAdd()
+    await grid(dlg)
+    expect(problem(dlg)).toBe("Couldn't load accounts · No room Try again")
   })
 
   test("the menu lists the demo's subscriptions by plan, then its APIs", async () => {

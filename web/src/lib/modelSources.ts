@@ -280,6 +280,24 @@ export function directoryDetails(m: DirectoryModel): ModelDetails {
   }
 }
 
+/**
+ * An added model as its own route has it, for the edit form. The list lays the API's own values under whatever the
+ * route leaves out, so a value cleared on the route would still show there.
+ */
+export function routedModel(m: SourceModel, r: ModelRoute): SourceModel {
+  return {
+    id: m.id,
+    listed: m.listed,
+    state: m.state,
+    image_generation: r.image_generation,
+    ...(r.display_name ? { display_name: r.display_name } : {}),
+    ...(r.context_window ? { context_window: r.context_window } : {}),
+    ...(r.input_modalities ? { input_modalities: r.input_modalities } : {}),
+    ...(r.efforts?.length ? { efforts: r.efforts } : {}),
+    ...(r.default_effort ? { default_effort: r.default_effort } : {}),
+  }
+}
+
 const same = (a: readonly string[], b: readonly string[]) => a.length === b.length && a.every((x, i) => x === b[i])
 
 /** The fields an edit changes, in the words of `PUT /api/models/{model}`: a field left as it was isn't here. */

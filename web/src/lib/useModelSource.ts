@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react"
 import { ApiError, errorMessage, get, post } from "../api/client"
 import type { CatalogRefreshSummary, ModelDirectory, ModelSourceList, SourceModel, SourceState } from "../api/types"
-import { refreshProblem, type Source } from "./modelSources"
+import { listReason, refreshProblem, type Source } from "./modelSources"
 
 export const sourcePath = (s: Pick<Source, "kind" | "id">) => `/api/model-sources/${s.kind}/${encodeURIComponent(s.id)}`
 
@@ -30,36 +30,38 @@ export function useSourceModels(source: Source | null) {
   // Answers that came in since the list was last asked for: that list may have been read before them.
   const since = useRef(new Map<string, SourceModel>())
 
-  const read = useCallback(async (how: "open" | "refresh" | "again") => {
+  /** Reads the list. What went wrong is in `problem` and `list`; it is returned only when this read was cut off before it could show it. */
+  const read = useCallback(async (how: "open" | "refresh" | "again"): Promise<string | null> => {
     const s = current.current
-    if (!s) return
+    if (!s) return null
     running.current?.abort()
     const ctl = new AbortController()
     running.current = ctl
     since.current = new Map()
     setLoad((l) => (how === "open" || l.key !== s.key ? start(s.key) : { ...l, phase: "loading", problem: null }))
+    let problem: string | null = null
     try {
-      let problem: string | null = null
       if (how === "refresh" && s.kind === "subscription") {
         problem = refreshProblem(await post<CatalogRefreshSummary>("/api/models/refresh", { source_kind: "subscription" }), s.accounts ?? [])
-        if (ctl.signal.aborted) return
+        if (ctl.signal.aborted) return problem
       }
       const list = await get<ModelSourceList>(`${sourcePath(s)}/models${how === "refresh" && s.kind === "api_provider" ? "?refresh=1" : ""}`, { signal: ctl.signal })
-      if (ctl.signal.aborted) return
+      if (ctl.signal.aborted) return problem
       const newer = since.current
       const held = new Set(list.models.map((m) => m.id))
       const models = list.models.map((m) => newer.get(m.id) ?? m)
       for (const m of newer.values()) if (!held.has(m.id) && m.state === "added") models.push(m)
       setLoad({ key: s.key, phase: "ready", list: { ...list, models: models.sort(byId) }, late: [], problem })
     } catch (e) {
-      if (ctl.signal.aborted) return
+      if (ctl.signal.aborted) return e instanceof ApiError && e.kind === "aborted" ? problem : listReason(errorMessage(e))
       if (e instanceof ApiError && (e.status === 404 || e.status === 405)) {
         setLoad({ ...start(s.key), phase: "unsupported" })
-        return
+        return null
       }
       const failed = { status: "failed" as const, message: errorMessage(e) }
       setLoad((l) => ({ ...l, phase: "ready", list: { ...(l.list ?? { cached: false, truncated: false, models: [] }), list: failed } }))
     }
+    return null
   }, [])
 
   useEffect(() => {

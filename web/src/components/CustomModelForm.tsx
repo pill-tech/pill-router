@@ -5,7 +5,7 @@ import { Input } from "@ui-sdk/react/input"
 import { Toggle } from "@ui-sdk/react/toggle"
 import { ApiError, get, post, put } from "../api/client"
 import type { DirectoryModel, ModelDetails, ModelRoute, ModelSourceChange, SourceModel, SourceState } from "../api/types"
-import { ACCEPTS, addDetails, editBody, editedFields, formValues, modelName, parseContext, refusal, type Source, type Typed } from "../lib/modelSources"
+import { ACCEPTS, addDetails, editBody, editedFields, formValues, modelName, parseContext, refusal, routedModel, type Source, type Typed } from "../lib/modelSources"
 import { sourcePath, useDirectory } from "../lib/useModelSource"
 import { Icon } from "./Icon"
 import { Button } from "./ui"
@@ -18,12 +18,25 @@ const NAME_MAX = 128
 export interface FormSeed {
   id: string
   edit?: SourceModel
+  /** The row `Edit` was pressed in, by key: `Back` returns to it. */
+  row?: string
   directory?: DirectoryModel
+}
+
+/** The route of an added model as saved now. One removed since is refused, so an edit never makes it anew. */
+async function addedRoute(id: string, signal?: AbortSignal): Promise<ModelRoute> {
+  const route = await get<ModelRoute>(`/api/models/${encodeURIComponent(id)}`, { signal }).catch((e: unknown) => {
+    if (e instanceof ApiError && e.status === 404) return null
+    throw e
+  })
+  if (!route || route.model !== id || route.source?.kind === "wildcard") throw new Error("No longer added")
+  return route
 }
 
 /**
  * One custom API model, added by hand or edited. It takes the list's place in the window. Whatever isn't typed is
- * filled from what is known of the id: details removed in this window, the API's own list, then models.dev.
+ * filled from what is known of the id: details removed in this window, the API's own list, then models.dev. An edit is
+ * filled from the model's route alone.
  */
 export function CustomModelForm({
   source,
@@ -65,6 +78,23 @@ export function CustomModelForm({
     ;(touch ? titleRef : field).current?.focus()
   }, [seed.id, touch])
 
+  // What the route has of its own; until it is read there is nothing to edit.
+  const [saved, setSaved] = useState<SourceModel | null>(null)
+  useEffect(() => {
+    if (!edit) return
+    const ctl = new AbortController()
+    addedRoute(edit.id, ctl.signal).then(
+      (route) => {
+        if (!ctl.signal.aborted) setSaved(routedModel(edit, route))
+      },
+      (e: unknown) => {
+        if (!ctl.signal.aborted) setError(refusal(e).reason)
+      }
+    )
+    return () => ctl.abort()
+  }, [edit])
+  const reading = !!edit && !saved
+
   const clean = id.trim()
   const spaced = /\s/.test(clean)
   const known = !!seed.directory && seed.directory.id === clean
@@ -72,18 +102,18 @@ export function CustomModelForm({
   const facts = useMemo(
     () =>
       edit
-        ? { listed: edit }
+        ? { listed: saved ?? undefined }
         : {
             removed: removed(clean),
             listed: models.find((m) => m.id === clean),
             directory: known ? seed.directory : lookup.answer?.models.find((m) => m.id === clean),
           },
-    [edit, removed, clean, models, known, seed.directory, lookup.answer]
+    [edit, saved, removed, clean, models, known, seed.directory, lookup.answer]
   )
   const values = formValues(typed, facts)
   const badContext = parseContext(values.context.value) === undefined
-  const fields = edit ? editedFields(edit, typed) : null
-  const ready = !!clean && !spaced && !badContext && (!fields || Object.keys(fields).length > 0)
+  const fields = saved ? editedFields(saved, typed) : null
+  const ready = !reading && !!clean && !spaced && !badContext && (!fields || Object.keys(fields).length > 0)
   const type = (t: Typed) => {
     setTyped((s) => ({ ...s, ...t }))
     setError(null)
@@ -96,14 +126,9 @@ export function CustomModelForm({
     setError(null)
     try {
       if (edit && fields) {
-        const path = `/api/models/${encodeURIComponent(edit.id)}`
-        // Read again now: tiers and aliases go back as they are, and a model removed since is not made anew.
-        const route = await get<ModelRoute>(path).catch((e: unknown) => {
-          if (e instanceof ApiError && e.status === 404) return null
-          throw e
-        })
-        if (!route || route.model !== edit.id || route.source?.kind === "wildcard") throw new Error("No longer added")
-        await put(path, editBody(route, fields))
+        // Read again now: tiers and aliases go back as they are.
+        const route = await addedRoute(edit.id)
+        await put(`/api/models/${encodeURIComponent(edit.id)}`, editBody(route, fields))
         onEdited(edit.id)
       } else {
         const details = addDetails(clean, values, facts)
@@ -138,7 +163,7 @@ export function CustomModelForm({
           </DialogClose>
         </div>
       </div>
-      <div className="am-fields">
+      <div className="am-fields" aria-busy={reading && !error ? true : undefined}>
         <div className="form">
           <Field invalid={spaced}>
             <FieldLabel>Model ID</FieldLabel>
@@ -163,11 +188,11 @@ export function CustomModelForm({
           <div className="form-row">
             <Field>
               <FieldLabel>Name</FieldLabel>
-              <Input ref={nameRef} value={values.name.value} onValueChange={(v) => type({ name: v })} placeholder={clean} maxLength={NAME_MAX} autoComplete="off" spellCheck={false} />
+              <Input ref={nameRef} readOnly={reading} value={values.name.value} onValueChange={(v) => type({ name: v })} placeholder={clean} maxLength={NAME_MAX} autoComplete="off" spellCheck={false} />
             </Field>
             <Field invalid={badContext}>
               <FieldLabel>Context window</FieldLabel>
-              <Input value={values.context.value} onValueChange={(v) => type({ context: v })} placeholder="200K" autoComplete="off" spellCheck={false} />
+              <Input readOnly={reading} value={values.context.value} onValueChange={(v) => type({ context: v })} placeholder="200K" autoComplete="off" spellCheck={false} />
               {badContext ? <FieldDescription>Tokens, like 200K or 1M</FieldDescription> : null}
             </Field>
           </div>
@@ -182,6 +207,7 @@ export function CustomModelForm({
                   <Toggle
                     key={a.value}
                     pressed={on}
+                    disabled={reading}
                     onPressedChange={(next) => type({ accepts: next ? [...values.accepts.value.filter((x) => x !== a.value), a.value] : values.accepts.value.filter((x) => x !== a.value) })}
                   >
                     {a.label}
@@ -192,7 +218,7 @@ export function CustomModelForm({
           </div>
           <Field>
             <FieldLabel>Efforts</FieldLabel>
-            <Input className="mono" value={values.efforts.value} onValueChange={(v) => type({ efforts: v })} placeholder="low, medium, high…" autoComplete="off" autoCapitalize="none" spellCheck={false} />
+            <Input className="mono" readOnly={reading} value={values.efforts.value} onValueChange={(v) => type({ efforts: v })} placeholder="low, medium, high…" autoComplete="off" autoCapitalize="none" spellCheck={false} />
           </Field>
         </div>
       </div>

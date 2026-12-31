@@ -500,6 +500,21 @@ describe("saving an API", () => {
     expect((await apiNow("openrouter")).discovery).toEqual({ enabled: false, models_path: "/elsewhere" })
   })
 
+  test("a changed list path goes with the discovery settings as they are now, not as the page loaded them", async () => {
+    const before = structuredClone(await apiNow("openrouter"))
+    undoAtEnd(() => demoFetch("PUT", "/api/providers/openrouter", { ...before, api_keys: [] }))
+    calls = stubFetchWithDemo()
+    const user = userEvent.setup()
+    const dlg = await openEditor("Edit OpenRouter")
+    // The form's own reload is in; then the switch is turned off in another tab, which nothing here hears of.
+    await waitFor(() => expect(calls.filter((c) => c.url === "/api/providers").length).toBeGreaterThan(1))
+    await demoFetch("POST", "/api/providers/openrouter/discovery", { enabled: false })
+    await user.type(within(dlg).getByLabelText("Models path"), "/models")
+    await user.click(within(dlg).getByRole("button", { name: "Save" }))
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull())
+    expect(sent("PUT", "/api/providers/openrouter").discovery).toEqual({ ...before.discovery, enabled: false, models_path: "/models" })
+  })
+
   test("a list path emptied is cleared, and every other saved setting goes back as it was", () => {
     const saved = { discovery: { enabled: false, include: ["a-*"], exclude: ["*-old"], models_path: "/list" } } as ApiProvider
     expect(discoveryBody(saved, "/list")).toEqual({})
