@@ -972,6 +972,34 @@ pub struct ParamTransforms {
     /// want it in a tool loop; a strict host refuses the unknown field.
     #[serde(default, skip_serializing_if = "is_false")]
     pub send_reasoning_content: bool,
+    /// OpenAI Chat providers: what `response_format` each upstream model
+    /// takes, by its upstream id (`"*"`: every model not listed). A Responses
+    /// client's `text.format` is sent as that. A model with no entry is sent
+    /// none: support differs by provider and model, and a host may refuse the
+    /// field or ignore it without a word.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub response_format: BTreeMap<String, ResponseFormat>,
+}
+
+impl ParamTransforms {
+    /// What `response_format` upstream model `upstream_model` takes: its own
+    /// entry, else that of `"*"`.
+    pub fn response_format_for(&self, upstream_model: &str) -> Option<ResponseFormat> {
+        self.response_format
+            .get(upstream_model)
+            .or_else(|| self.response_format.get("*"))
+            .copied()
+    }
+}
+
+/// The strictest `response_format` a Chat model takes.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ResponseFormat {
+    /// A JSON schema, and JSON mode.
+    JsonSchema,
+    /// JSON mode alone: a client's schema goes in the system message.
+    JsonObject,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -2007,7 +2035,7 @@ fn has_unknown_setting(text: &str) -> bool {
 }
 
 /// Settings whose entries are named in the file, not by this version.
-const NAMED_IN_THE_FILE: [&str; 9] = [
+const NAMED_IN_THE_FILE: [&str; 10] = [
     "acp_input_modalities",
     "domains",
     "headers",
@@ -2016,6 +2044,7 @@ const NAMED_IN_THE_FILE: [&str; 9] = [
     "per_grant",
     "probe_models",
     "profiles",
+    "response_format",
     "tiers",
 ];
 
@@ -3213,6 +3242,63 @@ mod tests {
             serde_json::to_value(t).unwrap()["send_reasoning_content"],
             true
         );
+    }
+
+    #[test]
+    fn response_format_is_unwritten_by_default_and_checked() {
+        let toml = |extra: &str| {
+            format!(
+                "[[api_providers]]\nid = \"chat\"\ndialect = \"openai_chat\"\n\
+                 base_url = \"http://127.0.0.1:1/v1\"\ntransforms = {{ {extra} }}\n"
+            )
+        };
+        for off in ["", "response_format = {}"] {
+            let cfg = RouterConfig::parse(&toml(off)).unwrap();
+            let t = &cfg.api_providers[0].transforms;
+            assert_eq!(*t, ParamTransforms::default());
+            assert_eq!(t.response_format_for("kimi-k3"), None);
+            assert!(!cfg.to_toml().unwrap().contains("response_format"));
+            let j = serde_json::to_value(t).unwrap();
+            assert!(j.get("response_format").is_none());
+        }
+
+        let map =
+            r#"response_format = { "kimi-k3" = "json_schema", "z-ai/glm-5.3" = "json_object" }"#;
+        let cfg = RouterConfig::parse(&toml(map)).unwrap();
+        let t = &cfg.api_providers[0].transforms;
+        assert_eq!(
+            t.response_format_for("kimi-k3"),
+            Some(ResponseFormat::JsonSchema)
+        );
+        assert_eq!(
+            t.response_format_for("z-ai/glm-5.3"),
+            Some(ResponseFormat::JsonObject)
+        );
+        // No pattern but `"*"`, and that one is not set.
+        for other in ["glm-5.3", "kimi-k3-fast", "KIMI-K3", "*"] {
+            assert_eq!(t.response_format_for(other), None, "{other}");
+        }
+        let again = RouterConfig::parse(&cfg.to_toml().unwrap()).unwrap();
+        assert_eq!(again.api_providers[0].transforms, *t);
+        let j = serde_json::to_value(t).unwrap();
+        assert_eq!(
+            j["response_format"],
+            serde_json::json!({"kimi-k3": "json_schema", "z-ai/glm-5.3": "json_object"})
+        );
+        let back: ParamTransforms = serde_json::from_value(j).unwrap();
+        assert_eq!(back, *t);
+
+        let map = r#"response_format = { "*" = "json_object", "kimi-*" = "json_object", "kimi-k3" = "json_schema" }"#;
+        let cfg = RouterConfig::parse(&toml(map)).unwrap();
+        let t = &cfg.api_providers[0].transforms;
+        let of = |m| t.response_format_for(m);
+        assert_eq!(of("kimi-k3"), Some(ResponseFormat::JsonSchema));
+        assert_eq!(of("glm-5.3"), Some(ResponseFormat::JsonObject));
+
+        for bad in ["\"text\"", "\"JSON_SCHEMA\"", "\"\"", "true"] {
+            let map = format!("response_format = {{ \"m\" = {bad} }}");
+            assert!(RouterConfig::parse(&toml(&map)).is_err(), "{bad}");
+        }
     }
 
     #[test]

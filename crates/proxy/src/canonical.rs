@@ -531,7 +531,9 @@ pub struct CanonicalRequest {
     pub parallel_tool_calls: Option<bool>,
     /// Reasoning/thinking configuration in the client's original shape.
     pub thinking: Option<Value>,
-    /// Unknown top-level fields, forwarded only to the same dialect they came from.
+    /// Unknown top-level fields, forwarded only to the same dialect they came
+    /// from (but a Chat provider can opt in to a Responses `text.format`, as
+    /// `response_format`).
     pub extra: Map<String, Value>,
     /// Dialect the client spoke (decides where `extra` and signatures may go).
     pub origin: Option<ApiDialect>,

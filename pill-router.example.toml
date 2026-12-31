@@ -228,6 +228,12 @@ monthly_cap_usd = 100.0
 # reasoning back in a tool loop, such as DeepSeek or Kimi: a Responses client's
 # reasoning goes along as `reasoning_content`. A strict host refuses the field.
 # transforms = { send_reasoning_content = true }
+# Also for a Chat provider: how each model takes a Responses client's answer
+# format (`text.format`), by the provider's own model id, or "*" for the rest.
+# "json_schema": it takes a schema. "json_object": JSON mode only, so the schema
+# goes in the system message. A model not covered is sent no format, and may
+# answer in free text (logged as a warning). Goes in the same `transforms`.
+# transforms = { response_format = { "kimi-k3" = "json_schema", "glm-5.3" = "json_object" } }
 # Opt in to routing the models this provider lists (off by default).
 # [api_providers.discovery]
 # enabled = true

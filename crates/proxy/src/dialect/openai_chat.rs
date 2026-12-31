@@ -4,6 +4,7 @@ use bytes::Bytes;
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, VecDeque};
 
+use super::answer_format::AnswerFormat;
 use super::call_order::CallOrder;
 use super::{
     Assembled, Decoder, OutPart, Writer, flatten_text, new_id, norm_stop, now_unix,
@@ -335,15 +336,18 @@ fn tool_images(content: &Value) -> impl Iterator<Item = ContentPart> + '_ {
         })
 }
 
-/// `send_reasoning`: each assistant message also carries its turn's thinking
-/// text, signed or not, as `reasoning_content`.
+/// With `extras.send_reasoning`, each assistant message also carries its
+/// turn's thinking text, signed or not, as `reasoning_content`. With
+/// `extras.response_format`, a Responses `text.format` goes along
+/// ([`super::answer_format`]).
 pub(crate) fn build_request(
     req: &CanonicalRequest,
     upstream_model: &str,
-    send_reasoning: bool,
+    extras: super::ChatExtras,
 ) -> Result<Value, super::BuildError> {
+    let format = AnswerFormat::new(req.extra.get("text"), extras.response_format)?;
     let mut messages = Vec::new();
-    if let Some(s) = &req.system {
+    if let Some(s) = format.system(req.system.as_deref()) {
         messages.push(json!({"role": "system", "content": s}));
     }
     // The run of consecutive user messages since the last assistant
@@ -404,7 +408,7 @@ pub(crate) fn build_request(
                     match p {
                         ContentPart::Text { text: t } => text.push_str(t),
                         ContentPart::Thinking { text: t, .. }
-                            if send_reasoning && !t.trim().is_empty() =>
+                            if extras.send_reasoning && !t.trim().is_empty() =>
                         {
                             thinking.push(t)
                         }
@@ -477,6 +481,9 @@ pub(crate) fn build_request(
     }
     if let Some(e) = req.thinking.as_ref().and_then(thinking_effort) {
         o.insert("reasoning_effort".into(), json!(e));
+    }
+    if let Some(f) = format.response_format {
+        o.insert("response_format".into(), f);
     }
     Ok(out)
 }
