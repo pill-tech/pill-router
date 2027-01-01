@@ -10,6 +10,7 @@
 //! The body carries no secrets and no account identity: no keys, tokens,
 //! account ids, labels or emails, provider base URLs or headers.
 
+use pill_router_core::catalog::{ResolvedRoute, RouteSource};
 use pill_router_core::config::ApiAuthMode;
 use pill_router_core::modality::{ModalitySource, TargetRef, verified};
 use pill_router_core::routing::{ModelRoute, TierTarget, account_key, api_key};
@@ -384,21 +385,47 @@ fn input_capabilities(
     }
 }
 
-/// A route's own context window, else the one its subscription sources list
-/// for the model (or for the harness models its tiers select).
-fn route_context_window(state: &ProxyState, cfg: &RouterConfig, m: &ModelRoute) -> Option<u64> {
-    m.context_window.or_else(|| {
-        let mut ids = vec![m.model.as_str()];
-        ids.extend(m.tiers.iter().filter_map(|t| match &t.target {
-            TierTarget::SubscriptionPool { harness_model, .. } => harness_model.as_deref(),
+/// The context window set on a route, else the smallest one the usable
+/// accounts of its subscription tiers list for the model each tier selects.
+/// `None` for a route no subscription serves: what a plan offers says nothing
+/// about an API provider. (`r.route` of a discovered route carries a window
+/// taken from every account that lists the model, usable or not: it is read
+/// again here.)
+fn route_context_window(
+    state: &ProxyState,
+    usable: &UsableAccounts<'_>,
+    cfg: &RouterConfig,
+    r: &ResolvedRoute,
+    sub_refused: bool,
+) -> Option<u64> {
+    let m = &r.route;
+    if r.source == RouteSource::Explicit && m.context_window.is_some() {
+        return m.context_window;
+    }
+    if sub_refused {
+        return None;
+    }
+    let now = state.router.now();
+    m.tiers
+        .iter()
+        .filter_map(|t| match &t.target {
+            TierTarget::SubscriptionPool {
+                provider,
+                accounts,
+                harness_model,
+            } => {
+                let ids: Vec<&str> = tier_accounts(cfg, *provider, accounts)
+                    .into_iter()
+                    .filter(|a| usable.check(a))
+                    .map(|a| a.id.as_str())
+                    .collect();
+                let model = harness_model.as_deref().unwrap_or(&m.model);
+                let catalog = state.router.catalog();
+                catalog.discovered_context_window(cfg, &ids, model, now)
+            }
             TierTarget::ApiProviderPool { .. } => None,
-        }));
-        let now = state.router.now();
-        state
-            .router
-            .catalog()
-            .discovered_context_window(cfg, &ids, now)
-    })
+        })
+        .min()
 }
 
 /// [`route_efforts_at`] under the configuration revision current now.
@@ -1040,7 +1067,7 @@ pub fn capabilities(state: &ProxyState, caller: Option<&CallerIdentity>) -> Capa
             id,
             aliases,
             display_name,
-            context_window: route_context_window(state, &cfg, m),
+            context_window: route_context_window(state, &usable, &cfg, &resolved, sub_refused),
             image_generation: m.image_generation,
             available: report.ok && !(sub_refused && report.has_subscription_tier()),
             dry: dry_until.is_some(),
@@ -1650,6 +1677,97 @@ target = { kind = "subscription_pool", provider = "grok", harness_model = "grok-
         s.router.catalog().upsert_models([row]);
         assert_eq!((window("house"), window("own")), (Some(300_000), Some(5)));
         assert_eq!(window("grok-9"), Some(300_000));
+    }
+
+    /// What one plan offers says nothing about another account, an API
+    /// provider, or a caller no subscription serves.
+    #[test]
+    fn a_context_window_is_only_that_of_the_accounts_that_can_serve() {
+        let s = state(
+            r#"
+[[accounts]]
+id = "g1"
+provider = "grok"
+[[accounts]]
+id = "g2"
+provider = "grok"
+[[api_providers]]
+id = "xai"
+dialect = "openai_responses"
+base_url = "http://127.0.0.1:9/v1"
+[[models]]
+model = "grok-9"
+[[models.tiers]]
+target = { kind = "api_provider_pool", providers = ["xai"] }
+[[models]]
+model = "second"
+[[models.tiers]]
+target = { kind = "subscription_pool", provider = "grok", accounts = ["g2"], harness_model = "grok-9" }
+[[models]]
+model = "both"
+[[models.tiers]]
+target = { kind = "subscription_pool", provider = "grok", harness_model = "grok-9" }
+[[models]]
+model = "claude"
+[[models.tiers]]
+target = { kind = "subscription_pool", provider = "claude_code", harness_model = "grok-9" }
+[[models]]
+model = "own"
+context_window = 5
+[[models.tiers]]
+target = { kind = "subscription_pool", provider = "grok", harness_model = "grok-9" }
+"#,
+        );
+        for (account, model, window) in [
+            ("g1", "grok-9", 100_000),
+            ("g2", "grok-9", 300_000),
+            ("g1", "grok-listed", 100_000),
+            ("g2", "grok-listed", 300_000),
+        ] {
+            let mut row = pill_router_core::catalog::DiscoveredEntry::new(model).into_row(
+                pill_router_core::catalog::DiscoveredSourceKind::Subscription,
+                account,
+                s.router.now(),
+            );
+            row.context_window = Some(window);
+            s.router.catalog().upsert_models([row]);
+        }
+        let windows = || {
+            let c = capabilities(&s, None);
+            ["grok-9", "second", "both", "claude", "own", "grok-listed"]
+                .map(|id| model(&c, id).context_window)
+        };
+        let (one, two) = (Some(100_000), Some(300_000));
+        assert_eq!(windows(), [None, two, one, None, Some(5), one]);
+        // Signed out, an account serves nobody.
+        s.db.upsert_account("g1", SubscriptionProvider::Grok, "", "needs_signin")
+            .unwrap();
+        assert_eq!(windows(), [None, two, two, None, Some(5), two]);
+        s.set_subscription_gate(Arc::new(|| Some("refused".to_string())));
+        assert_eq!(windows(), [None, None, None, None, Some(5), None]);
+    }
+
+    /// Pill reads this: a Grok plan has no HTTP API and no tools, so no
+    /// client app can be pointed at it.
+    #[test]
+    fn a_grok_model_served_by_a_plan_alone_lists_no_wire_and_no_app() {
+        let s = state(
+            r#"
+[[accounts]]
+id = "g1"
+provider = "grok"
+[[models]]
+model = "grok-9"
+[[models.tiers]]
+target = { kind = "subscription_pool", provider = "grok" }
+"#,
+        );
+        let c = capabilities(&s, None);
+        let m = model(&c, "grok-9");
+        assert!(m.available && !m.http_tools_supported);
+        assert_eq!(m.wires, Vec::<&str>::new());
+        assert_eq!(m.recommended_harnesses, Vec::<&str>::new());
+        assert_eq!(m.tier_kinds, ["subscription"]);
     }
 
     #[test]

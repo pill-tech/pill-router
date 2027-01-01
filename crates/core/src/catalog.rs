@@ -1384,13 +1384,14 @@ impl ModelCatalog {
         (efforts, default_effort)
     }
 
-    /// The smallest context window an enabled subscription source lists for a
-    /// model under any of `ids` (its own id, plus the harness ids its route
-    /// selects), from fresh rows. `None`: no source names one.
+    /// The smallest context window the subscription accounts `accounts` list
+    /// for `model` (the id their harness is asked for), from fresh rows.
+    /// `None`: none of them names one.
     pub fn discovered_context_window(
         &self,
         cfg: &RouterConfig,
-        ids: &[&str],
+        accounts: &[&str],
+        model: &str,
         now: DateTime<Utc>,
     ) -> Option<u64> {
         if !cfg.catalog.enabled {
@@ -1398,12 +1399,11 @@ impl ModelCatalog {
         }
         let cutoff = stale_cutoff(cfg, now);
         let g = self.discovered.read();
-        ids.iter()
-            .filter(|id| !id.is_empty())
-            .filter_map(|id| g.get(*id))
-            .flat_map(|rows| merged_rows(rows, cutoff))
+        merged_rows(g.get(model)?, cutoff)
+            .into_iter()
             .filter(|r| {
                 r.source_kind == DiscoveredSourceKind::Subscription
+                    && accounts.contains(&r.source_id.as_str())
                     && subscription_row_serves(cfg, r)
             })
             .filter_map(|r| r.context_window)

@@ -905,7 +905,7 @@ async fn listed_models_keep_their_context_window_and_efforts() {
     let now = e.pool.now();
     let catalog = e.pool.catalog();
     assert_eq!(
-        catalog.discovered_context_window(&cfg, &[MODEL], now),
+        catalog.discovered_context_window(&cfg, &["g1"], MODEL, now),
         Some(300_000)
     );
     assert_eq!(
