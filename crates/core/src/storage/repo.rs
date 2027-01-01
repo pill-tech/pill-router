@@ -37,6 +37,10 @@ fn ts(t: DateTime<Utc>) -> String {
     t.to_rfc3339()
 }
 
+/// [`Database::prune_signatures`]. Served by an index: it runs every minute on
+/// the one connection there is.
+pub(super) const PRUNE_SIGNATURES: &str = "DELETE FROM thought_signatures WHERE created_at < ?1";
+
 /// What a portal session check compares a token against.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PortalSessionState {
@@ -1503,12 +1507,7 @@ impl Database {
     }
 
     pub fn prune_signatures(&self, older_than: DateTime<Utc>) -> CoreResult<usize> {
-        self.with(|c| {
-            c.execute(
-                "DELETE FROM thought_signatures WHERE created_at < ?1",
-                params![ts(older_than)],
-            )
-        })
+        self.with(|c| c.execute(PRUNE_SIGNATURES, params![ts(older_than)]))
     }
 
     // ------------------------------------------------------------ session affinity

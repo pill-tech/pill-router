@@ -457,6 +457,8 @@ ALTER TABLE portal_auth ADD COLUMN signed_out_rev INTEGER NOT NULL DEFAULT 0;
         r#"
 -- Context window a source advertises for a model, in tokens; NULL: none.
 ALTER TABLE discovered_models ADD COLUMN context_window INTEGER;
+-- For the prune by age, which runs every minute and else reads every row.
+CREATE INDEX idx_thought_signatures_created ON thought_signatures(created_at);
 "#,
     ),
 ];

@@ -741,6 +741,44 @@ mod tests {
         assert_eq!(db.portal_signed_out().unwrap().0.len(), 1);
     }
 
+    /// A new database and an upgraded one find old signatures by their age.
+    #[test]
+    fn v13_prunes_signatures_through_an_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v12.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            migrations::migrate_to(&conn, 12).unwrap();
+            conn.execute_batch(
+                "INSERT INTO thought_signatures(family, sig_key, signature, created_at) VALUES
+                     ('claude', 'old', 's', '2026-12-01T00:00:00+00:00'),
+                     ('claude', 'new', 's', '2026-12-31T00:00:00+00:00');",
+            )
+            .unwrap();
+        }
+        let upgraded = Database::init(Connection::open(&path).unwrap(), None, None).unwrap();
+        for db in [&upgraded, &Database::open_in_memory().unwrap()] {
+            assert_eq!(db.schema_version().unwrap(), 13);
+            let plan: Vec<String> = db
+                .with(|c| {
+                    let sql = format!("EXPLAIN QUERY PLAN {}", repo::PRUNE_SIGNATURES);
+                    let mut st = c.prepare(&sql)?;
+                    let rows = st.query_map(["2026-12-15"], |r| r.get(3))?;
+                    rows.collect()
+                })
+                .unwrap();
+            assert_eq!(plan.len(), 1, "{plan:?}");
+            assert!(
+                plan[0].starts_with("SEARCH")
+                    && plan[0].contains("idx_thought_signatures_created (created_at<?)"),
+                "{plan:?}"
+            );
+        }
+        let cutoff = "2026-12-15T00:00:00Z".parse().unwrap();
+        assert_eq!(upgraded.prune_signatures(cutoff).unwrap(), 1);
+        assert_eq!(upgraded.prune_signatures(cutoff).unwrap(), 0);
+    }
+
     #[test]
     fn reopen_is_idempotent_for_migrations() {
         let dir = tempfile::tempdir().unwrap();
