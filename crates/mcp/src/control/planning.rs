@@ -230,9 +230,9 @@ impl ControlPlane {
         input.active_model_locks = self.hard_model_locks();
         // Resting accounts serve nothing and get no grant schedule.
         input.routing_priorities = self.router.priorities().snapshot();
-        // Broken accounts health excludes serve nothing either; capacity
-        // counts them on their own.
-        input.health_excluded = self.health.excluded_until(input.now).into_keys().collect();
+        // Excluded accounts serve nothing either; capacity counts them on
+        // their own.
+        input.health_excluded = self.excluded_accounts(input.now);
         Ok(input)
     }
 
@@ -304,9 +304,12 @@ impl ControlPlane {
             if let Ok(plan) = self.router.plan_readonly(&cfg, &m.model, None) {
                 for t in &plan.tiers {
                     match &t.kind {
-                        PlannedTierKind::Subscription { candidates, .. } => {
-                            remaining.extend(candidates.iter().map(|c| c.remaining_pct))
-                        }
+                        PlannedTierKind::Subscription { candidates, .. } => remaining.extend(
+                            candidates
+                                .iter()
+                                .filter(|c| !capacity.excludes(&c.account_id))
+                                .map(|c| c.remaining_pct),
+                        ),
                         PlannedTierKind::Api { providers } => api_tiers += providers.len(),
                     }
                 }
@@ -363,10 +366,11 @@ impl ControlPlane {
             if v["validation_required"].as_bool() == Some(true) {
                 attention.push(json!({"kind": "validation_required", "account_id": a.id, "provider": a.provider}));
             }
-            // A broken account health excludes is flagged by health, never
-            // also as locked.
+            // An excluded account is never flagged as locked: account health
+            // flags a broken one, `direct_problem` is on the account itself.
             if self.router.locks().get(&account_key(&a.id), now).is_some()
                 && self.router.health().excluded(&a.id).is_none()
+                && v["direct_problem"].is_null()
             {
                 attention
                     .push(json!({"kind": "locked", "account_id": a.id, "provider": a.provider}));

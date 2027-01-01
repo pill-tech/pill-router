@@ -400,7 +400,7 @@ export function AccountDrawer({
   onRename: (a: Account) => void
 }) {
   const open = account !== null
-  // Excluded by account health whichever of the capacity and the account says so: the header never reads Ready.
+  // Excluded whichever of the capacity and the account says so: the header never reads Ready.
   const cap = raw ? healthCap(raw, account) : undefined
   const usage = useResource<UsageResponse>(open ? "/api/usage?hours=24" : null)
   const series = useResource<UsageSeries>(open ? "/api/usage/series?hours=24&group=target" : null)

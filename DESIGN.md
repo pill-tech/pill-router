@@ -333,7 +333,8 @@ first, plain sentences in ink, Signal kept for the one number that matters.
   button only where the provider has a probe.
 - **Direct Grok connection:** a Grok account connected straight to xAI that the router can't use that way
   carries one critical tag on its row, beside the plan: `Grok CLI too old` or `Bad sign-in file`. Its
-  drawer says what to do about it under Last error. Its quota state and bars stay as they are.
+  drawer says what to do about it under Last error. It reads `Excluded` in every way a broken account
+  the router excludes does.
 - **Questions before a switch goes on:** a switch whose on position carries a risk asks first, in the
   shared confirmation. The title names the account, the button repeats the title's verb, and the focus
   starts on Cancel. Turning it off never asks.

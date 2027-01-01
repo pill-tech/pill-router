@@ -97,7 +97,7 @@ export function isResting(a: Pick<AccountCapacity, "state" | "binding" | "routin
 }
 
 /**
- * Excluded: broken, and account health leaves it out of routing (the router's `excluded`, or its `excluded` binding).
+ * Excluded: broken, or its direct connection can't be used (the router's `excluded`, or its `excluded` binding).
  * A switch-off or a needed sign-in wins over it; a lock or a rest does not. `state` keeps its quota reading.
  */
 export function isExcluded(a: Pick<AccountCapacity, "state" | "binding" | "excluded">): boolean {
@@ -111,7 +111,7 @@ export function servesNothing(a: Pick<AccountCapacity, "state" | "binding" | "ro
 }
 
 /**
- * An account account health leaves out, read as the router reads it: its quota state kept, nothing usable, its weekly
+ * An account the router counts as excluded, read as the router reads it: its quota state kept, nothing usable, its weekly
  * room trapped, never low, never the next unlock or the next account. A switch-off or a needed sign-in stays as it is.
  */
 export function asExcluded(c: AccountCapacity): AccountCapacity {
@@ -121,9 +121,12 @@ export function asExcluded(c: AccountCapacity): AccountCapacity {
   return { ...c, excluded: true, binding: "excluded", low: false, usable_now_pct: 0, trapped_week_pct: round1(room), unlock_at: null, unlock_adds_pct: 0, route_rank: null }
 }
 
-/** An account's capacity with its health applied: excluded when the capacity or the account's `account_health` says so. */
-export function healthCap(c: AccountCapacity, a: Pick<Account, "account_health"> | null | undefined): AccountCapacity {
-  return c.excluded === true || c.binding === "excluded" || a?.account_health?.excluded === true ? asExcluded(c) : c
+/** Whether the account itself says it serves nothing: account health excludes it, or its direct connection can't be used. */
+const saysExcluded = (a: Pick<Account, "account_health" | "direct_problem"> | null | undefined) => a?.account_health?.excluded === true || !!a?.direct_problem
+
+/** An account's capacity with its health applied: excluded when the capacity or the account itself says so. */
+export function healthCap(c: AccountCapacity, a: Pick<Account, "account_health" | "direct_problem"> | null | undefined): AccountCapacity {
+  return c.excluded === true || c.binding === "excluded" || saysExcluded(a) ? asExcluded(c) : c
 }
 
 /** Plain words for each priority. */
@@ -752,8 +755,8 @@ export function deriveAccountCapacity(a: Account, now: number, routeRank: number
     trapped = a.enabled ? (weekLeft ?? 0) : 0
     usable = 0
   }
-  // Left out by account health (only a switch-off or a needed sign-in wins): serves nothing, as the router reads it.
-  const excluded = a.account_health?.excluded === true && gate !== "disabled" && gate !== "needs_signin"
+  // Excluded (only a switch-off or a needed sign-in wins): serves nothing, as the router reads it.
+  const excluded = saysExcluded(a) && gate !== "disabled" && gate !== "needs_signin"
   // Set to rest (and no gate or exclusion wins): serves nothing now, its weekly room is trapped, it never unlocks on its own.
   const resting = !gate && !excluded && (a.routing_priority ?? "normal") === "rest"
   if (resting || excluded) {
@@ -882,16 +885,17 @@ export function providerOrder(list: Provider[]): Provider[] {
   return [...known, ...[...new Set(list)].filter((p) => !PROVIDERS.includes(p))]
 }
 
-/** The router's snapshot (with account health applied) when it sends one, else the same numbers worked out here from the accounts. */
+/** The router's snapshot (with `withHealth` applied) when it sends one, else the same numbers worked out here from the accounts. */
 export function snapshotOf(ov: OverviewResponse, now: number): PoolCapacitySnapshot {
   if (ov.capacity && Array.isArray(ov.capacity.accounts)) return withHealth(ov.capacity, ov.accounts)
   return deriveSnapshot(ov.accounts, ov.summary.runway, now)
 }
 
 /**
- * The router's snapshot with account health applied: an account its `account_health` excludes reads as excluded even
- * where the snapshot (an older router) has it locked or serving, and its pool counts it under excluded. Where the
- * router counted its room as usable, or names it as the next unlock, those figures are worked out again without it.
+ * The router's snapshot with what the accounts say applied: one its `account_health` excludes, or with a
+ * `direct_problem`, reads as excluded even where the snapshot (an older one, or an older router's) has it locked or
+ * serving, and its pool counts it under excluded. Where the router counted its room as usable, or names it as the
+ * next unlock, those figures are worked out again without it.
  */
 export function withHealth(snapshot: PoolCapacitySnapshot, accounts: Account[]): PoolCapacitySnapshot {
   const byId = new Map(accounts.map((a) => [a.id, a]))
@@ -936,8 +940,8 @@ function gateOf(a: Account): AccountState | null {
 
 /**
  * Capacity of each account: the snapshot's entry while it agrees with the account's own flags (a sign-in or
- * a switch can land before the next snapshot), otherwise one worked out from the account; excluded whenever its
- * account health says so.
+ * a switch can land before the next snapshot), otherwise one worked out from the account; excluded whenever the
+ * account itself says so.
  */
 export function capacityFor(accounts: Account[], snapshot: PoolCapacitySnapshot | null | undefined, now: number): Map<string, AccountCapacity> {
   const out = new Map<string, AccountCapacity>()
@@ -946,7 +950,9 @@ export function capacityFor(accounts: Account[], snapshot: PoolCapacitySnapshot 
     const gate = gateOf(a)
     // A priority change lands before the next snapshot too.
     const samePriority = !c || a.routing_priority === undefined || priorityOf(c) === a.routing_priority
-    const agrees = c && samePriority && c.enabled === a.enabled && (gate === null ? c.state !== "disabled" && c.state !== "needs_signin" : c.state === gate)
+    // So does the end of an exclusion. An older router gives no `direct_problem`: its snapshot stands.
+    const cleared = !!c && isExcluded(c) && a.direct_problem === null && !saysExcluded(a)
+    const agrees = c && samePriority && !cleared && c.enabled === a.enabled && (gate === null ? c.state !== "disabled" && c.state !== "needs_signin" : c.state === gate)
     out.set(a.id, healthCap(agrees ? c : deriveAccountCapacity(a, now), a))
   }
   return out

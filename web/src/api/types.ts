@@ -84,6 +84,8 @@ export interface Account {
   validation_required: boolean
   expiring_soon: boolean
   last_error: string | null
+  /** Why a Grok account connected straight to xAI serves nothing: it then counts as excluded. Missing on older routers. */
+  direct_problem?: "cli_too_old" | "bad_sign_in_file" | null
   last_checked_at: Iso | null
   credential_expires_at: Iso | null
   buckets: QuotaBucket[]
@@ -354,7 +356,7 @@ export interface AccountCapacity {
   /** The operator's priority. Missing on older routers (reads as `normal`). A resting account serves nothing. */
   routing_priority?: RoutingPriority
   /**
-   * Broken and left out of routing by account health: serves nothing (`binding` "excluded", usable 0, its room
+   * Broken and left out of routing by account health, or with a `direct_problem`: serves nothing (`binding` "excluded", usable 0, its room
    * trapped, never low, never the next unlock). Missing on older routers; the portal also reads `account_health`.
    */
   excluded?: boolean
@@ -377,7 +379,7 @@ export interface StateCounts {
   disabled: number
   /** Accounts set to rest (and not disabled, needing sign-in or locked), counted here instead of under their quota state. */
   resting?: number
-  /** Accounts account health leaves out of routing, counted here instead of under locked, resting or their quota state. */
+  /** Excluded accounts (see `AccountCapacity.excluded`), counted here instead of under locked, resting or their quota state. */
   excluded?: number
 }
 

@@ -238,7 +238,7 @@ export interface AccountRowProps {
 
 /** One account as a flat 4-column ledger row: who, twin bars, state, one action. */
 export function AccountRow({ cap: raw, account, now, isNext, onOpen, action, shortHours }: AccountRowProps) {
-  // Excluded by account health whichever of the capacity and the account says so: nothing usable, never Ready.
+  // Excluded whichever of the capacity and the account says so: nothing usable, never Ready.
   const held = healthCap(raw, account)
   const win = planWindow(held)
   const cap = withMonth(held, account, now)

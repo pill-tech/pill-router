@@ -24,6 +24,7 @@
 /api/overview.accounts[].buckets[].resets_at
 /api/overview.accounts[].buckets[].used_pct
 /api/overview.accounts[].credential_expires_at
+/api/overview.accounts[].direct_problem
 /api/overview.accounts[].email
 /api/overview.accounts[].enabled
 /api/overview.accounts[].expiring_soon
@@ -225,6 +226,7 @@
 /api/quotas.accounts[].buckets[].resets_at
 /api/quotas.accounts[].buckets[].used_pct
 /api/quotas.accounts[].credential_expires_at
+/api/quotas.accounts[].direct_problem
 /api/quotas.accounts[].email
 /api/quotas.accounts[].enabled
 /api/quotas.accounts[].expiring_soon
