@@ -4,9 +4,10 @@ export { ApiError }
 
 /**
  * `?demo=1` runs the portal on its built-in demo; `?demo=workspace` on the demo's Workspace QA scenario,
- * `?demo=health` on its account-health QA scenario and `?demo=estimates` on its estimated Team quota QA scenario.
+ * `?demo=health` on its account-health QA scenario, `?demo=estimates` on its estimated Team quota QA scenario and
+ * `?demo=grok` on its Grok connection QA scenario.
  */
-export const DEMO_VALUES: readonly string[] = ["1", "workspace", "health", "estimates"]
+export const DEMO_VALUES: readonly string[] = ["1", "workspace", "health", "estimates", "grok"]
 
 export const isDemo = (() => {
   if (typeof window === "undefined") return false

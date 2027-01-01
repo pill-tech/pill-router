@@ -261,6 +261,19 @@ export function statusLabel(a: Account): string {
   return "Active"
 }
 
+/**
+ * Why a Grok account connected straight to xAI gets no requests, which its own checks don't show (they ask its CLI):
+ * short for its row, in full for its drawer. Read from the router's two reasons; null when neither stands.
+ */
+export function directProblem(a: Account): { short: string; full: string } | null {
+  if (a.provider !== "grok" || !a.http_oauth_enabled || a.status !== "error" || !a.last_error) return null
+  if (a.last_error.startsWith("xAI refused this Grok CLI version"))
+    return { short: "Grok CLI too old", full: "xAI refuses this version of the Grok CLI. Update it on the router's computer." }
+  if (a.last_error.startsWith("no usable Grok token"))
+    return { short: "Bad sign-in file", full: "The router can't use this account's sign-in file. Turn HTTP OAuth off, or remove the account and add it again." }
+  return null
+}
+
 export function remainingOf(a: Account, keyPrefix: string): number | null {
   const b = a.buckets.find((x) => x.key === keyPrefix || x.key.startsWith(`${keyPrefix}:`))
   return b ? clamp(100 - b.used_pct) : null

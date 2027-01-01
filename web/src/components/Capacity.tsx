@@ -28,7 +28,7 @@ import {
   type BarFill,
   type PlanWindow,
 } from "../lib/capacity"
-import { HEALTH_STATE_WORD, ago, clock, healthLabel, pct, plural, providerName, when } from "../lib/format"
+import { HEALTH_STATE_WORD, ago, clock, directProblem, healthLabel, pct, plural, providerName, when } from "../lib/format"
 import { Icon } from "./Icon"
 import { Button, Seg } from "./ui"
 
@@ -253,6 +253,7 @@ export function AccountRow({ cap: raw, account, now, isNext, onOpen, action, sho
   const tone = excluded ? "excluded" : resting ? "resting" : STATE_TONE[cap.state]
   const plan = planName(cap.plan_tier || account?.plan_tier, account?.plan_tier_pending === true)
   const prio = priorityTag(cap)
+  const problem = account ? directProblem(account) : null
   // An account routing leaves out never carries Next, whatever its quota says.
   const left = excluded || account?.account_health?.excluded === true
   return (
@@ -267,6 +268,7 @@ export function AccountRow({ cap: raw, account, now, isNext, onOpen, action, sho
           {prio ? <span className="tag tag-mu a-prio">{prio}</span> : null}
           {cap.quota_estimated ? <EstChip /> : null}
           <HealthChip health={account?.account_health} />
+          {problem ? <span className="tag tag-crit">{problem.short}</span> : null}
         </span>
       </div>
       <div className="a-bars">

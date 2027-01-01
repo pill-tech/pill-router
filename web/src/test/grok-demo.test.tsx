@@ -1,0 +1,119 @@
+import { readFileSync } from "node:fs"
+import { render, screen, waitFor, within } from "@testing-library/react"
+import userEvent from "@testing-library/user-event"
+import { afterAll, beforeAll, describe, expect, test, vi } from "vitest"
+import { isDemo } from "../api/client"
+import { GROK_QA, SLOW_SWITCH, demoFetch } from "../api/demo"
+import type { Account } from "../api/types"
+import { AccountDrawer } from "../components/AccountDrawer"
+import { AccountRow } from "../components/Capacity"
+import { deriveAccountCapacity } from "../lib/capacity"
+import { directProblem } from "../lib/format"
+
+// Hoisted above the imports: the demo loads under `?demo=grok`, as in the browser.
+vi.hoisted(() => window.history.replaceState(null, "", "/?demo=grok"))
+
+beforeAll(() => {
+  SLOW_SWITCH.ms = 0
+})
+afterAll(() => window.history.replaceState(null, "", "/"))
+
+const HERE = import.meta.url
+
+async function account(id: string): Promise<Account> {
+  const { accounts } = await demoFetch<{ accounts: Account[] }>("GET", "/api/accounts")
+  return accounts.find((a) => a.id === id)!
+}
+
+describe("the ?demo=grok QA scenario", () => {
+  test("has a Grok account in each state of the direct connection", async () => {
+    expect(isDemo).toBe(true)
+    expect(await account(GROK_QA.off)).toMatchObject({ http_oauth_enabled: false, status: "active", last_error: null })
+    expect(await account(GROK_QA.on)).toMatchObject({ http_oauth_enabled: true, status: "active", last_error: null })
+    expect(await account(GROK_QA.oldCli)).toMatchObject({ http_oauth_enabled: true, status: "error", needs_signin: false })
+    expect(await account(GROK_QA.badFile)).toMatchObject({ http_oauth_enabled: true, status: "error", needs_signin: false })
+  })
+
+  test("the reason goes with the direct connection, and comes back with it", async () => {
+    const path = `/api/accounts/${GROK_QA.oldCli}`
+    await demoFetch("PATCH", path, { http_oauth_enabled: false })
+    expect(await account(GROK_QA.oldCli)).toMatchObject({ status: "active", last_error: null })
+    await demoFetch("PATCH", path, { http_oauth_enabled: true })
+    expect((await account(GROK_QA.oldCli)).status).toBe("error")
+  })
+
+  test("one account's switch never saves", async () => {
+    await expect(demoFetch("PATCH", `/api/accounts/${GROK_QA.unsaved}`, { http_oauth_enabled: true })).rejects.toMatchObject({ kind: "network" })
+    expect((await account(GROK_QA.unsaved)).http_oauth_enabled).toBe(false)
+  })
+})
+
+function openDrawer(a: Account) {
+  const now = Date.now()
+  render(<AccountDrawer account={a} cap={deriveAccountCapacity(a, now)} now={now} onClose={() => {}} onSignin={() => {}} onRename={() => {}} />)
+  return screen.findByRole("switch", { name: `HTTP OAuth for ${a.label}` })
+}
+
+describe("a Grok account the router can't connect straight to xAI", () => {
+  test.each([
+    [GROK_QA.oldCli, "Grok CLI too old", "xAI refuses this version of the Grok CLI. Update it on the router's computer."],
+    [GROK_QA.badFile, "Bad sign-in file", "The router can't use this account's sign-in file. Turn HTTP OAuth off, or remove the account and add it again."],
+  ])("%s says so on its row, and what to do in its drawer", async (id, short, full) => {
+    const a = await account(id)
+    const now = Date.now()
+    const { container, unmount } = render(<AccountRow cap={deriveAccountCapacity(a, now)} account={a} now={now} onOpen={() => {}} />)
+    expect(container.querySelector(".a-tags .tag-crit")).toHaveTextContent(short)
+    unmount()
+    await openDrawer(a)
+    expect(screen.getByText("Last error", { selector: "dt" }).nextElementSibling).toHaveTextContent(full)
+  })
+
+  test("nothing else carries the tag: another error, the switch off, another provider, a working account", async () => {
+    const a = await account(GROK_QA.oldCli)
+    expect(directProblem({ ...a, last_error: "poll timed out" })).toBeNull()
+    expect(directProblem({ ...a, http_oauth_enabled: false })).toBeNull()
+    expect(directProblem({ ...a, provider: "codex" })).toBeNull()
+    expect(directProblem(await account(GROK_QA.on))).toBeNull()
+  })
+
+  // The router sends words, not codes: new ones in the router would drop the tag without a sound.
+  test("the router still gives its reasons in the words read here", () => {
+    const rust = new TextDecoder().decode(readFileSync(decodeURIComponent(new URL("../../../crates/core/src/grok.rs", HERE).pathname)))
+    expect(rust).toContain('CLI_TOO_OLD: &str = "xAI refused this Grok CLI version')
+    expect(rust).toContain('"no usable Grok token: {why}"')
+  })
+})
+
+describe("the question before a Grok account connects straight to xAI", () => {
+  test("opens on Cancel, so a second press of the key turns nothing on", async () => {
+    const user = userEvent.setup()
+    const control = await openDrawer(await account(GROK_QA.off))
+    control.focus()
+    await user.keyboard(" ")
+    const ask = await screen.findByRole("alertdialog", { name: "Connect Grok #1 straight to xAI?" })
+    await waitFor(() => expect(within(ask).getByRole("button", { name: "Cancel" })).toHaveFocus())
+    await user.keyboard(" ")
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull())
+    expect((await account(GROK_QA.off)).http_oauth_enabled).toBe(false)
+  })
+
+  test("a save that fails is shown in it, and the switch stays off", async () => {
+    const user = userEvent.setup()
+    const a = await account(GROK_QA.unsaved)
+    const control = await openDrawer(a)
+    await user.click(control)
+    const ask = await screen.findByRole("alertdialog", { name: `Connect ${a.label} straight to xAI?` })
+    await user.click(within(ask).getByRole("button", { name: "Connect" }))
+    expect(await within(ask).findByRole("alert")).toHaveTextContent("Can't reach the router")
+    expect(control).not.toBeChecked()
+  })
+
+  test("the portal's other questions open as before, on their first button", async () => {
+    const user = userEvent.setup()
+    await openDrawer(await account(GROK_QA.off))
+    screen.getByRole("button", { name: "Remove Grok #1" }).focus()
+    await user.keyboard("{Enter}")
+    const ask = await screen.findByRole("alertdialog", { name: "Remove Grok #1?" })
+    await waitFor(() => expect(within(ask).getByRole("button", { name: "Remove" })).toHaveFocus())
+  })
+})
