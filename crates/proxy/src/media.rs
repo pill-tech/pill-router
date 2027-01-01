@@ -150,12 +150,12 @@ fn caps_of(caps: Option<&PromptCapsBoard>, id: &str) -> Option<PromptCaps> {
 }
 
 /// What can reach target `key` intact from a `client`-dialect request, by
-/// kind: text and images always (text alone for a Grok account connected to
-/// xAI directly); every kind through same-dialect passthrough; else the kinds the target's wire maps from inline bytes
-/// (a translation to an API provider's or an HTTP OAuth account's wire),
-/// or, for an ACP harness, those its advertised capabilities allow (all
-/// while none are known: the prompt-time build decides). `caps` is the
-/// router's [`PromptCapsBoard`].
+/// kind: text and images always, and nothing else for a Grok account connected
+/// to xAI directly; every kind through same-dialect passthrough; else the
+/// kinds the target's wire maps from inline bytes (a translation to an API
+/// provider's or an HTTP OAuth account's wire), or, for an ACP harness, those
+/// its advertised capabilities allow (all while none are known: the
+/// prompt-time build decides). `caps` is the router's [`PromptCapsBoard`].
 pub fn carriable(
     cfg: &RouterConfig,
     caps: Option<&PromptCapsBoard>,
@@ -165,9 +165,9 @@ pub fn carriable(
     if passes_through(cfg, client, key) {
         return pill_router_core::Modality::ALL.into_iter().collect();
     }
-    // Only text goes to xAI directly, not even images.
+    // No audio or files, which the Responses wire could hold.
     if is_direct_grok(cfg, key) {
-        return ModalitySet::of(&[pill_router_core::Modality::Text]);
+        return ModalitySet::LEGACY;
     }
     let wire = if let Some(id) = key.strip_prefix("acct:") {
         match cfg.account(id) {
@@ -806,7 +806,7 @@ target = { kind = "api_provider_pool", providers = ["anth", "anth-inline", "chat
     }
 
     #[test]
-    fn a_grok_account_connected_directly_takes_text_alone() {
+    fn a_grok_account_connected_directly_takes_text_and_images_alone() {
         let cfg = RouterConfig::parse(CFG).unwrap();
         let (on, off) = ("acct:gk-oauth", "acct:gk-acp");
         for client in [
@@ -817,11 +817,28 @@ target = { kind = "api_provider_pool", providers = ["anth", "anth-inline", "chat
             assert!(!passes_through(&cfg, client, on));
             assert!(!same_wire(&cfg, client, on));
             let set = |key| carriable(&cfg, None, client, key);
-            assert_eq!(set(on).names(), ["text"]);
+            assert_eq!(set(on).names(), ["text", "image"]);
             assert!(set(off).contains(Modality::Image));
             let image = MediaShape::of_kinds(MediaSet::of(&[Modality::Image]));
-            assert!(!can_carry(&cfg, None, "grok-9", client, on, &image));
+            assert!(can_carry(&cfg, None, "grok-9", client, on, &image));
             assert!(can_carry(&cfg, None, "grok-9", client, off, &image));
+            for other in [Modality::Audio, Modality::Pdf, Modality::File] {
+                let media = MediaShape::of_kinds(MediaSet::of(&[Modality::Image, other]));
+                assert!(!can_carry(&cfg, None, "grok-9", client, on, &media));
+            }
+            // By file id, or in system text, it has no inline form.
+            for shape in [
+                MediaShape {
+                    opaque: true,
+                    ..image
+                },
+                MediaShape {
+                    system_images: true,
+                    ..image
+                },
+            ] {
+                assert!(!can_carry(&cfg, None, "grok-9", client, on, &shape));
+            }
             let hosted = MediaShape {
                 wire_tools: true,
                 chat_tools: true,

@@ -59,7 +59,7 @@ use tokio::time::Instant;
 use tracing::Instrument;
 
 use crate::harness::{account_home, materialize_credential_with, read_home_credential};
-use crate::removal::unless_removed;
+use crate::removal::{configured, unless_removed};
 use crate::signin::{SigninEndpoints, SigninSettingsSource, TokenFormat};
 
 /// Account meta key: when pill-router last sealed a credential into the vault.
@@ -721,33 +721,29 @@ impl OAuthRefresher {
 
 /// The direct connection to xAI, for a Grok account that has it on.
 impl OAuthRefresher {
-    /// Whether `account_id` is a Grok account connected to xAI directly.
-    fn connects_directly(&self, provider: SubscriptionProvider, account_id: &str) -> bool {
-        provider == SubscriptionProvider::Grok
-            && self
-                .config
-                .current()
-                .account(account_id)
-                .is_some_and(|a| a.http_oauth_enabled)
-    }
-
     /// The sign-in as the account's CLI has it now, and the token in it.
-    /// [`CoreError::NoCredential`] only when the CLI is signed out. An account
-    /// that was removed is not stored again.
+    /// [`CoreError::NoCredential`] only when the CLI is signed out. Nothing is
+    /// read or stored for an account that was removed
+    /// ([`CoreError::NotFound`]) or is not connected directly
+    /// ([`CoreError::Compliance`]), as it is configured now.
     fn cli_sign_in(&self, account_id: &str) -> CoreResult<(OAuthCredential, Token)> {
         let provider = SubscriptionProvider::Grok;
         let home = account_home(&self.data_dir, provider, account_id);
-        let read = unless_removed(&self.config, account_id, |_| {
+        let read = unless_removed(&self.config, account_id, |a| {
+            if a.provider != provider || !a.http_oauth_enabled {
+                return Err(CoreError::Compliance(format!(
+                    "account `{account_id}` is not connected to xAI directly"
+                )));
+            }
             if !home.exists() {
                 return load_vault_credential(&self.db, &self.vault, provider, account_id);
             }
             let cred = reconcile_in_turn(&self.db, &self.vault, provider, account_id, &home, None)?;
             // None is also what a file that cannot be read gives: no sign-out.
             if cred.is_none()
-                && let Ok(text) = std::fs::read_to_string(home.join(crate::grok::CREDENTIAL_FILE))
-                && let Err(e @ NoToken::Unusable(_)) = pill_router_core::grok::token(&text)
+                && let Some(why) = unusable_sign_in(&home)
             {
-                return Err(CoreError::Invalid(format!("account `{account_id}`: {e}")));
+                return Err(CoreError::Invalid(format!("account `{account_id}`: {why}")));
             }
             Ok(cred)
         });
@@ -807,7 +803,7 @@ impl OAuthRefresher {
         };
         let ask = self.cli.lock().clone();
         if !due {
-            return Ok(cred);
+            return still_counts(account_id, cred, &token, None);
         }
         let Some(ask) =
             ask.filter(|_| !self.asked_already(account_id, &token, refused.is_some(), since))
@@ -817,14 +813,16 @@ impl OAuthRefresher {
         let (this, id, refused) = (self.clone(), account_id.to_string(), refused.is_some());
         run_to_end(turn, async move {
             let asked = ask(id.clone()).await;
-            this.asked.lock().insert(
-                id.clone(),
-                Asked {
-                    about: token.key,
-                    refused,
-                    answered: Instant::now(),
-                },
-            );
+            if configured(&this.config, &id) {
+                this.asked.lock().insert(
+                    id.clone(),
+                    Asked {
+                        about: token.key,
+                        refused,
+                        answered: Instant::now(),
+                    },
+                );
+            }
             // Whatever the answer: what is in the file now decides.
             let (cred, token) = this.cli_sign_in(&id)?;
             still_counts(&id, cred, &token, asked.err())
@@ -835,6 +833,19 @@ impl OAuthRefresher {
                 "renewing the token of account `{account_id}` ended unexpectedly"
             )))
         })
+    }
+}
+
+/// Why the sign-in file in a Grok account's `home` gives no token though the
+/// CLI is not signed out, if that is so: it cannot be read, or what it holds
+/// is not for xAI's plan endpoint. Nothing of the file is in the answer.
+pub fn unusable_sign_in(home: &Path) -> Option<NoToken> {
+    match std::fs::read_to_string(home.join(crate::grok::CREDENTIAL_FILE)) {
+        Ok(text) => pill_router_core::grok::token(&text)
+            .err()
+            .filter(|e| matches!(e, NoToken::Unusable(_))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => Some(NoToken::Unusable("its sign-in file cannot be read")),
     }
 }
 
@@ -867,7 +878,8 @@ fn needs_refresh(c: &OAuthCredential, now: DateTime<Utc>) -> bool {
 impl CredentialRefresher for OAuthRefresher {
     async fn fresh(&self, account_id: &str) -> CoreResult<OAuthCredential> {
         let provider = self.provider_of(account_id)?;
-        if self.connects_directly(provider, account_id) {
+        // Only a direct request asks for a Grok token.
+        if provider == SubscriptionProvider::Grok {
             return self.cli_token(account_id, None).await;
         }
         let turn = self.lock_for(account_id).lock_owned().await;
@@ -893,7 +905,7 @@ impl CredentialRefresher for OAuthRefresher {
         rejected_access_token: &str,
     ) -> CoreResult<OAuthCredential> {
         let provider = self.provider_of(account_id)?;
-        if self.connects_directly(provider, account_id) {
+        if provider == SubscriptionProvider::Grok {
             return self
                 .cli_token(account_id, Some(rejected_access_token))
                 .await;
@@ -911,6 +923,10 @@ impl CredentialRefresher for OAuthRefresher {
             )));
         }
         self.refresh(turn, provider, account_id, cred).await
+    }
+
+    fn forget(&self, account_id: &str) {
+        self.asked.lock().remove(account_id);
     }
 }
 

@@ -510,6 +510,17 @@ impl TurnStateMemo {
         self.issuer(token, now).as_deref() == Some(account)
     }
 
+    /// `account` was removed: what it issued is nobody's from here, and stays
+    /// known as issued, so it goes neither to a later account of that id nor
+    /// to anyone else.
+    pub fn disown(&self, account: &str) {
+        for (by, _) in self.entries.lock().values_mut() {
+            if by == account {
+                by.clear();
+            }
+        }
+    }
+
     /// Tokens remembered (live or not yet swept).
     pub fn len(&self) -> usize {
         self.entries.lock().len()
@@ -752,6 +763,16 @@ impl ProxyState {
             last.insert(account_id.to_string(), now);
         }
         check(account_id);
+    }
+
+    /// Drop what the direct connection of `account_id` left in memory, once the
+    /// account is removed: a later one under its id starts clean.
+    pub fn forget_account(&self, account_id: &str) {
+        self.reasoning_issuer.disown(account_id);
+        self.0.refused_checks.lock().remove(account_id);
+        if let Some(r) = self.refresher() {
+            r.forget(account_id);
+        }
     }
 
     /// A request was turned away for lack of capacity: tell the hook.
@@ -1045,6 +1066,14 @@ mod tests {
         assert!(m.issued_by("tok-a", "a", t0()));
         assert!(!m.issued_by("tok-a", "b", t0()));
         assert!(!m.issued_by("tok-b", "a", t0()));
+        // Of a removed account: known, and nobody's.
+        let removed = TurnStateMemo::default();
+        removed.record("tok-a", "a", t0());
+        removed.record("tok-b", "b", t0());
+        removed.disown("a");
+        assert!(!removed.issued_by("tok-a", "a", t0()));
+        assert!(removed.issuer("tok-a", t0()).is_some());
+        assert!(removed.issued_by("tok-b", "b", t0()));
         // Only the digest is held, never the token.
         assert!(!m.entries.lock().contains_key("tok-a"));
         let ttl = ChronoDuration::seconds(TURN_STATE_MEMO_TTL_SECS);

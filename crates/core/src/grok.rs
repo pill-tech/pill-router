@@ -103,10 +103,16 @@ pub fn token(file: &str) -> Result<Token, NoToken> {
     })
 }
 
-/// The CLI version each account's harness last reported (in memory).
+/// What an account shows while xAI takes no direct request from the version of
+/// its CLI.
+pub const CLI_TOO_OLD: &str = "xAI refused this Grok CLI version: update the Grok CLI";
+
+/// The CLI version each account's harness last reported, and the one xAI last
+/// refused a direct request for (in memory).
 #[derive(Debug, Default)]
 pub struct CliVersions {
     map: RwLock<HashMap<String, String>>,
+    refused: RwLock<HashMap<String, String>>,
 }
 
 impl CliVersions {
@@ -128,6 +134,32 @@ impl CliVersions {
     pub fn get(&self, account_id: &str) -> String {
         let reported = self.map.read().get(account_id).cloned();
         reported.unwrap_or_else(|| MIN_VERSION.map(|n| n.to_string()).join("."))
+    }
+
+    /// xAI refused a direct request of `account_id` for naming `version`.
+    pub fn refused(&self, account_id: &str, version: &str) {
+        let mut refused = self.refused.write();
+        refused.insert(account_id.into(), version.into());
+    }
+
+    /// xAI took a direct request of `account_id`.
+    pub fn accepted(&self, account_id: &str) {
+        if self.refused.read().contains_key(account_id) {
+            self.refused.write().remove(account_id);
+        }
+    }
+
+    /// Whether xAI refused the version `account_id` has now, and has taken no
+    /// direct request of it since.
+    pub fn too_old(&self, account_id: &str) -> bool {
+        let refused = self.refused.read().get(account_id).cloned();
+        refused.is_some_and(|v| v == self.get(account_id))
+    }
+
+    /// Forget an account that was removed.
+    pub fn remove(&self, account_id: &str) {
+        self.map.write().remove(account_id);
+        self.refused.write().remove(account_id);
     }
 }
 
@@ -261,7 +293,15 @@ fn refused_request(text: &str, status: Option<u16>) -> Option<&str> {
     if status != Some(403) {
         return None;
     }
-    let said = text.strip_prefix("permission-denied:").unwrap_or(text);
+    let said = match text.split_once(':') {
+        Some((code, said))
+            if !code.contains(char::is_whitespace)
+                && code.to_ascii_lowercase().contains("permission") =>
+        {
+            said
+        }
+        _ => text,
+    };
     let t = said.to_ascii_lowercase().replace('\u{2019}', "'");
     let mut t = t.trim().trim_end_matches(['.', '!']);
     for sorry in ["i'm sorry", "i am sorry", "sorry"] {
@@ -392,6 +432,29 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_version_counts_until_another_or_until_a_request_works() {
+        let v = CliVersions::default();
+        v.set("g", "1.0.122");
+        assert!(!v.too_old("g"));
+        v.refused("g", "1.0.122");
+        assert!(v.too_old("g") && !v.too_old("h"));
+        // The same version again says nothing new, another one does.
+        v.set("g", "1.0.122");
+        assert!(v.too_old("g"));
+        v.set("g", "1.0.123");
+        assert!(!v.too_old("g"));
+        v.refused("g", "1.0.123");
+        v.accepted("g");
+        assert!(!v.too_old("g"));
+        v.refused("g", "1.0.123");
+        v.remove("g");
+        assert!(!v.too_old("g"));
+        assert_eq!(v.get("g"), "1.0.122");
+        v.set("g", "1.0.123");
+        assert!(!v.too_old("g"));
+    }
+
+    #[test]
     fn error_bodies_read_in_both_shapes() {
         let of = |b: Value| error_words(&b.to_string());
         let some = |c: &str, w: &str| (Some(c.to_string()), w.to_string());
@@ -441,6 +504,21 @@ mod tests {
         }
         assert_eq!(refusal(sorry, Some(403), false, true), Refusal::Other);
         assert_eq!(refusal("wait", None, true, false), Refusal::Short);
+        // Its code in front, in any case; nothing else in front.
+        for code in [
+            "permission-denied",
+            "Permission-Denied",
+            "PERMISSION_DENIED",
+        ] {
+            let text = format!("{code}: {sorry}");
+            let said = refusal(&text, Some(403), false, false);
+            assert_eq!(said, Refusal::Prompt(sorry), "{code}");
+        }
+        for front in ["invalid-argument", "Your account lacks permission"] {
+            let text = format!("{front}: {sorry}");
+            let said = refusal(&text, Some(403), false, false);
+            assert_eq!(said, Refusal::Other, "{front}");
+        }
     }
 
     #[test]

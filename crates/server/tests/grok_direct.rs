@@ -61,6 +61,8 @@ struct Direct {
     h: Harness,
     seen: Arc<Mutex<Vec<Seen>>>,
     answers: Answers,
+    /// The endpoint answers nothing while this is held for writing.
+    gate: Arc<tokio::sync::RwLock<()>>,
 }
 
 fn sse(events: &[Value]) -> Answer {
@@ -126,10 +128,11 @@ fn refused(status: u16, body: Value) -> Answer {
 async fn direct(on: bool) -> Direct {
     let seen: Arc<Mutex<Vec<Seen>>> = Arc::default();
     let answers: Answers = Arc::new(Mutex::new(Box::new(|_| streamed(&[says("pong")]))));
+    let gate: Arc<tokio::sync::RwLock<()>> = Arc::default();
     let app = {
-        let (seen, answers) = (seen.clone(), answers.clone());
+        let (seen, answers, gate) = (seen.clone(), answers.clone(), gate.clone());
         axum::Router::new().fallback(move |req: axum::extract::Request| {
-            let (seen, answers) = (seen.clone(), answers.clone());
+            let (seen, answers, gate) = (seen.clone(), answers.clone(), gate.clone());
             async move {
                 let (parts, body) = req.into_parts();
                 let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();
@@ -142,6 +145,7 @@ async fn direct(on: bool) -> Direct {
                     body: serde_json::from_slice(&bytes).unwrap_or_default(),
                 };
                 seen.lock().push(one.clone());
+                let _open = gate.read().await;
                 let (status, headers, text) = (*answers.lock())(&one);
                 let mut r = axum::http::Response::builder().status(status);
                 for (k, v) in headers {
@@ -189,7 +193,12 @@ async fn direct(on: bool) -> Direct {
             Ok(())
         })
         .unwrap();
-    let d = Direct { h, seen, answers };
+    let d = Direct {
+        h,
+        seen,
+        answers,
+        gate,
+    };
     for id in ["g1", "g2"] {
         let db = &d.h.services.db;
         db.upsert_account(id, GROK, id, "active").unwrap();
@@ -267,6 +276,27 @@ impl Direct {
     fn lock(&self, key: &str) -> Option<QuotaLock> {
         let pool = &self.h.services.pool;
         pool.locks().get(key, pool.now())
+    }
+
+    /// The account as the portal shows it.
+    async fn view(&self, id: &str) -> Value {
+        let r = send(&self.h.app, get("/api/accounts", &[])).await;
+        let all = r.body["accounts"].as_array().unwrap().clone();
+        all.into_iter().find(|a| a["id"] == id).unwrap()
+    }
+
+    /// Nothing a person or a client can read has any of `parts`.
+    async fn assert_nowhere(&self, parts: &[&str], answer: &str) {
+        let pool = &self.h.services.pool;
+        let kept = format!(
+            "{answer} {:?} {:?} {}",
+            self.h.services.db.recent_errors(1000).unwrap(),
+            pool.locks().snapshot_prefix("acct:", pool.now()),
+            self.view("g1").await,
+        );
+        for part in parts {
+            assert!(!kept.contains(part), "{part}: {kept}");
+        }
     }
 
     fn needs_signin(&self, id: &str) -> bool {
@@ -646,19 +676,26 @@ async fn compaction_search_hosted_tools_and_media_are_declined_before_the_sign_i
         (
             "/v1/responses",
             json!({"model": "grok-9", "input": [{"type": "message", "role": "user",
-                "content": [{"type": "input_image", "image_url": image}]}]}),
+                "content": [{"type": "input_image", "file_id": "file-1"}]}]}),
+        ),
+        (
+            "/v1/responses",
+            json!({"model": "grok-9", "input": [
+                {"type": "message", "role": "system",
+                    "content": [{"type": "input_image", "image_url": image}]},
+                {"type": "message", "role": "user", "content": "x"}]}),
         ),
         (
             "/v1/chat/completions",
             ask(json!({"messages": [{"role": "user", "content": [
-                {"type": "text", "text": "x"},
-                {"type": "image_url", "image_url": {"url": image}}]}]})),
+                {"type": "image_url", "image_url": {"url": image}},
+                {"type": "input_audio", "input_audio": {"data": "UklGRg==", "format": "wav"}}]}]})),
         ),
         (
             "/v1/messages",
             json!({"model": "grok-9", "max_tokens": 9, "messages": [{"role": "user", "content": [
-                {"type": "image", "source": {"type": "base64", "media_type": "image/png",
-                    "data": "iVBORw0KGgo="}}]}]}),
+                {"type": "document", "source": {"type": "base64",
+                    "media_type": "application/pdf", "data": "JVBERi0="}}]}]}),
         ),
     ] {
         let r = d.post(path, body.clone(), &[]).await;
@@ -865,6 +902,8 @@ async fn a_model_outside_the_plan_is_kept_off_that_account_alone() {
             404,
             "The model grok-9 does not exist or your team does not have access to it",
         ),
+        (400, "Model 'grok-9' not found"),
+        (400, "Your team does not have access to model grok-9."),
     ] {
         let d = direct(true).await;
         d.answer_g1(refused(status, json!({"code": "x", "error": words})));
@@ -884,6 +923,9 @@ async fn a_bad_request_is_answered_and_held_against_nobody() {
     for words in [
         "Argument not supported on this model: frequency_penalty",
         "Model grok-9 does not support parameter stop: unsupported",
+        "Invalid schema for function 'access_mcp_resource' on model grok-9",
+        "Model grok-9: tool_choice function 'read_file' not found in tools",
+        "The model grok-9-fast does not exist",
     ] {
         let d = direct(true).await;
         d.answer_g1(refused(
@@ -919,8 +961,7 @@ async fn an_old_cli_version_and_any_other_403_pause_the_account() {
         assert_eq!(r.status, StatusCode::OK, "{words}: {}", r.text);
         assert_eq!(d.asked(), ["g1", "g2"], "{words}");
         d.assert_paused(words);
-        let row = d.h.services.db.get_account("g1").unwrap().unwrap();
-        let told = row.last_error.unwrap_or_default();
+        let told = d.view("g1").await["last_error"].to_string();
         assert_eq!(
             told.contains("update the Grok CLI"),
             status == 426,
@@ -983,7 +1024,7 @@ async fn capabilities_follow_the_switch_of_a_usable_account() {
     assert_eq!(tools, true);
     assert_eq!(wires, json!(["openai_responses", "openai_chat"]));
     assert_eq!(harnesses, json!(["opencode", "pi", "grok"]));
-    assert_eq!(input, json!(["text"]));
+    assert_eq!(input, json!(["text", "image"]));
 
     // Nobody left to serve it that way.
     for id in ["g1", "g2"] {
@@ -994,6 +1035,45 @@ async fn capabilities_follow_the_switch_of_a_usable_account() {
     }
     let (tools, wires, harnesses, _) = of(&send(&d.h.app, get("/v1/capabilities", &[])).await);
     assert_eq!((tools, wires, harnesses), none);
+}
+
+/// A route with an API tier says what that tier can do, whatever the switch.
+#[tokio::test]
+async fn an_api_tier_speaks_for_its_route() {
+    let mut told = Vec::new();
+    for on in [false, true] {
+        let d = direct(on).await;
+        let tier = pill_router_core::RouterConfig::parse(
+            r#"
+            [[api_providers]]
+            id = "xai"
+            dialect = "openai_chat"
+            base_url = "http://127.0.0.1:9/v1"
+            api_keys = ["sk-made-up-0123456789"]
+            [[models]]
+            model = "grok-9"
+            [[models.tiers]]
+            target = { kind = "api_provider_pool", providers = ["xai"] }
+            "#,
+        )
+        .unwrap();
+        d.h.services
+            .config
+            .update(|c| {
+                c.api_providers.extend(tier.api_providers.iter().cloned());
+                let route = c.models.iter_mut().find(|m| m.model == "grok-9").unwrap();
+                route.tiers.extend(tier.models[0].tiers.iter().cloned());
+                Ok(())
+            })
+            .unwrap();
+        let r = send(&d.h.app, get("/v1/capabilities", &[])).await;
+        let all = r.body["models"].as_array().unwrap().clone();
+        let m = all.into_iter().find(|m| m["id"] == "grok-9").unwrap();
+        assert_eq!(m["http_tools_supported"], true);
+        assert_eq!(m["wires"], json!(["openai_chat"]), "{on}");
+        told.push((m["wires"].clone(), m["recommended_harnesses"].clone()));
+    }
+    assert_eq!(told[0], told[1]);
 }
 
 /// The switch itself, as the portal and an admin agent flip it.
@@ -1044,4 +1124,563 @@ async fn an_account_removed_during_its_renewal_is_gone() {
     let s = &d.h.services;
     let kept = s.db.account_credential_secret(&s.vault, "g1").unwrap();
     assert!(kept.is_none());
+}
+
+// ------------------------------------------------------- errors in a reply
+
+/// A reply that breaks off with `error`, after some output if `late`.
+fn breaks(error: Value, late: bool) -> Answer {
+    let mut events = vec![json!({"type": "response.created",
+        "response": {"id": "r", "model": "grok-9", "status": "in_progress", "output": []}})];
+    if late {
+        events.push(
+            json!({"type": "response.output_text.delta", "output_index": 0,
+            "content_index": 0, "item_id": "m", "delta": "partly"}),
+        );
+    }
+    events.push(json!({"type": "response.failed",
+        "response": {"id": "r", "status": "failed", "error": error}}));
+    sse(&events)
+}
+
+fn code(code: &str, message: &str) -> Value {
+    json!({"code": code, "message": message})
+}
+
+/// xAI's words may repeat the token it was sent: the one it refused, the one
+/// that replaced it, and either of them written with JSON escapes.
+#[tokio::test]
+async fn a_token_xai_repeats_is_kept_and_shown_nowhere() {
+    let first = "g1-access-first/0123+45";
+    let second = "g1-access-second/6789+0";
+    let parts = ["first", "0123", "second", "6789"];
+    let escaped = |t: &str| t.replace('/', "\\/").replace('+', "\\u002b");
+    for stream in [false, true] {
+        for late in [false, true] {
+            let d = direct(true).await;
+            d.sign_in("g1", first, 3600);
+            d.set("g1", "mock-bearer", second);
+            d.answer(move |s| match s.by() {
+                "g1" if s.header("authorization").unwrap().ends_with(first) => (
+                    401,
+                    vec![],
+                    format!("{{\"error\": \"no: {}\"}}", escaped(first)),
+                ),
+                "g1" => {
+                    let said = format!("no such region for {first} nor {second}");
+                    let (status, headers, text) = breaks(code("permission-denied", &said), late);
+                    let text = text.replace(first, &escaped(first));
+                    (status, headers, text.replace(second, &escaped(second)))
+                }
+                _ => streamed(&[says("pong")]),
+            });
+            for path in ["/v1/responses", "/v1/chat/completions"] {
+                d.h.services.pool.locks().clear(&account_key("g1"));
+                d.sign_in("g1", first, 3600);
+                let mut body = ask(json!({"stream": stream}));
+                if path == "/v1/responses" {
+                    body = json!({"model": "grok-9", "input": "ping", "stream": stream});
+                }
+                let r = d.post(path, body, &[]).await;
+                d.assert_paused("the error");
+                d.assert_nowhere(&parts, &r.text).await;
+                let rows = format!("{:?}", d.h.services.db.recent_errors(1000).unwrap());
+                assert!(rows.contains("no such region for [REDACTED]"), "{rows}");
+            }
+            d.assert_safe();
+        }
+    }
+    // An error body that does not parse, and one that ends within the token.
+    for text in [
+        format!("<p>{{\"no\": \"{}\"}}", escaped(first)),
+        format!("{{\"error\": \"no: {}", &first[..20]),
+    ] {
+        let d = direct(true).await;
+        d.sign_in("g1", first, 3600);
+        d.answer_g1((500, vec![], text));
+        let r = d.chat().await;
+        assert_eq!(d.asked(), ["g1", "g2"]);
+        d.assert_nowhere(&["first", "0123"], &r.text).await;
+    }
+}
+
+/// A refused prompt is the client's own error wherever in the reply it comes.
+#[tokio::test]
+async fn a_prompt_refused_inside_a_reply_is_answered_once() {
+    const SORRY: &str = "I'm sorry, I can't help with that request.";
+    for late in [false, true] {
+        let d = direct(true).await;
+        d.answer_g1(breaks(code("permission-denied", SORRY), late));
+        let r = d.chat().await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{late}: {}", r.text);
+        assert_eq!(r.headers["x-should-retry"], "false");
+        assert_eq!(r.body["error"]["type"], "invalid_request_error");
+        assert!(r.text.contains(SORRY), "{}", r.text);
+        assert_eq!(d.asked(), ["g1"], "{late}");
+        d.assert_untouched("refused prompt");
+        let streaming = ask(json!({"stream": true}));
+        let r = d.post("/v1/chat/completions", streaming, &[]).await;
+        assert!(r.text.contains("invalid_request_error"), "{}", r.text);
+        assert_eq!(d.asked(), ["g1", "g1"], "{late}");
+        d.assert_untouched("refused prompt, streamed");
+        d.assert_safe();
+    }
+}
+
+#[tokio::test]
+async fn a_limit_inside_a_reply_locks_until_it_resets_and_moves_on() {
+    for late in [false, true] {
+        for stream in [false, true] {
+            let what = format!("late {late}, stream {stream}");
+            let d = direct(true).await;
+            let words = "You have hit your limit. Resets in 2 days.";
+            d.answer_g1(breaks(code("unknown", words), late));
+            let body = ask(json!({"stream": stream}));
+            let r = d.post("/v1/chat/completions", body, &[]).await;
+            assert_eq!(r.status, StatusCode::OK, "{what}: {}", r.text);
+            // What was streamed already cannot be taken back.
+            let moved = !(late && stream);
+            assert_eq!(r.text.contains("pong"), moved, "{what}: {}", r.text);
+            let want: &[&str] = if moved { &["g1", "g2"] } else { &["g1"] };
+            assert_eq!(d.asked(), want, "{what}");
+            let lock = d.lock(&account_key("g1")).expect(&what);
+            assert_eq!(lock.kind, LockKind::Hard, "{what}");
+            let left = lock.until - d.h.services.pool.now();
+            assert!(left > chrono::Duration::hours(47), "{what}: {left}");
+            d.assert_safe();
+        }
+    }
+}
+
+/// Only a plan that lacks the model keeps it off, and only the model.
+#[tokio::test]
+async fn a_model_refused_inside_a_reply_is_told_from_one_that_is_busy() {
+    for late in [false, true] {
+        let d = direct(true).await;
+        let words = "The model 'grok-9' requires a Grok subscription.";
+        d.answer_g1(breaks(code("permission-denied", words), late));
+        let r = d.chat().await;
+        assert_eq!(r.status, StatusCode::OK, "{late}: {}", r.text);
+        assert_eq!(d.asked(), ["g1", "g2"], "{late}");
+        assert_eq!(d.lock(&account_key("g1")), None, "{late}");
+        let pair = d.lock(&account_model_key("g1", "grok-9")).expect(words);
+        assert_eq!(pair.kind, LockKind::Hard);
+        // No plan has it: the client is told so, and not to try again later.
+        let d = direct(true).await;
+        d.answer(move |_| breaks(code("permission-denied", words), late));
+        let r = d.chat().await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{late}: {}", r.text);
+        assert_eq!(d.asked(), ["g1", "g2"], "{late}");
+        d.assert_safe();
+
+        for words in [
+            "The model is not available right now, please try again later.",
+            "The model grok-5-beta is overloaded",
+        ] {
+            for kind in ["server_error", "unknown"] {
+                let d = direct(true).await;
+                d.answer_g1(breaks(code(kind, words), late));
+                let r = d.chat().await;
+                assert_eq!(r.status, StatusCode::OK, "{late} {words}: {}", r.text);
+                assert_eq!(d.asked(), ["g1", "g2"], "{late} {words}");
+                d.assert_paused(words);
+                d.assert_safe();
+            }
+        }
+    }
+    // Streamed, after some output: the same lock.
+    let d = direct(true).await;
+    let words = "The model 'grok-9' requires a Grok subscription.";
+    d.answer_g1(breaks(code("permission-denied", words), true));
+    let streaming = ask(json!({"stream": true}));
+    d.post("/v1/chat/completions", streaming, &[]).await;
+    assert_eq!(d.lock(&account_key("g1")), None);
+    assert!(d.lock(&account_model_key("g1", "grok-9")).is_some());
+}
+
+// --------------------------------------- a switch flipped during a request
+
+/// Ask with the endpoint holding its answer, a 401, until `change` is done.
+async fn changed_while_held<F: Future<Output = ()>>(
+    d: &Direct,
+    change: impl FnOnce() -> F,
+) -> Resp {
+    d.set("g1", "mock-bearer", "keep");
+    d.answer_g1(refused(401, json!({"error": "bad token"})));
+    let held = d.gate.clone().write_owned().await;
+    let (app, body) = (d.h.app.clone(), ask(json!({})));
+    let asked = tokio::spawn(async move {
+        send(&app, json_req("POST", "/v1/chat/completions", body, &[])).await
+    });
+    wait_for("the request", || d.seen().len() == 1).await;
+    change().await;
+    drop(held);
+    asked.await.unwrap()
+}
+
+fn switch_off(d: &Direct, ids: &[&str]) {
+    let off = |c: &mut pill_router_core::RouterConfig| {
+        for a in c
+            .accounts
+            .iter_mut()
+            .filter(|a| ids.contains(&a.id.as_str()))
+        {
+            a.http_oauth_enabled = false;
+        }
+        Ok(())
+    };
+    d.h.services.config.update(off).unwrap();
+}
+
+#[tokio::test]
+async fn a_switch_turned_off_during_a_request_blames_nobody() {
+    // The next account still serves.
+    let d = direct(true).await;
+    let r = changed_while_held(&d, || async { switch_off(&d, &["g1"]) }).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(d.asked(), ["g1", "g2"]);
+    d.assert_untouched("switched off");
+    assert_eq!(d.cli("g1", "_x.ai/auth/getBearerToken"), 0);
+    let row = d.h.services.db.get_account("g1").unwrap().unwrap();
+    assert_eq!((row.status.as_str(), row.last_error), ("active", None));
+    d.assert_safe();
+
+    // Its switch is off too by then: its token is not sent either.
+    let d = direct(true).await;
+    let r = changed_while_held(&d, || async { switch_off(&d, &["g1", "g2"]) }).await;
+    assert!(!r.status.is_success(), "{}", r.text);
+    assert_eq!(d.asked(), ["g1"]);
+    for id in ["g1", "g2"] {
+        assert_eq!(d.lock(&account_key(id)), None, "{id}");
+        assert!(!d.needs_signin(id), "{id}");
+    }
+    d.assert_safe();
+}
+
+/// The same while the CLI is asked for another token: the one it gets is not
+/// sent, and one it lost flags nobody.
+#[tokio::test]
+async fn a_switch_turned_off_during_a_renewal_sends_nothing_more() {
+    for (bearer, left) in [
+        ("g1-access-late", 3600),
+        ("refused", 3600),
+        ("g1-access-late", -60),
+    ] {
+        let d = direct(true).await;
+        d.sign_in("g1", &access("g1"), left);
+        d.set("g1", "mock-bearer", bearer);
+        d.set("g1", "mock-bearer-ms", "500");
+        d.answer_g1(refused(401, json!({"error": "bad token"})));
+        let (app, body) = (d.h.app.clone(), ask(json!({})));
+        let asked = tokio::spawn(async move {
+            send(&app, json_req("POST", "/v1/chat/completions", body, &[])).await
+        });
+        wait_for("the question", || {
+            d.cli("g1", "_x.ai/auth/getBearerToken") == 1
+        })
+        .await;
+        switch_off(&d, &["g1"]);
+        let r = asked.await.unwrap();
+        assert_eq!(r.status, StatusCode::OK, "{bearer} {left}: {}", r.text);
+        let want: &[&str] = if left > 0 { &["g1", "g2"] } else { &["g2"] };
+        assert_eq!(d.asked(), want, "{bearer} {left}");
+        d.assert_untouched("switched off");
+        d.assert_safe();
+    }
+}
+
+#[tokio::test]
+async fn an_account_removed_during_a_request_is_gone() {
+    let d = direct(true).await;
+    let remove = || async {
+        let gone = json!({"account_id": "g1"});
+        d.h.services.control.account_remove(gone).await.unwrap();
+    };
+    let r = changed_while_held(&d, remove).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_eq!(d.asked(), ["g1", "g2"]);
+    d.assert_untouched("removed");
+    assert!(!d.home("g1").exists());
+    let s = &d.h.services;
+    assert!(s.db.get_account("g1").unwrap().is_none());
+    let kept = s.db.account_credential_secret(&s.vault, "g1").unwrap();
+    assert!(kept.is_none());
+}
+
+/// An account under the id of a removed one starts clean.
+#[tokio::test]
+async fn a_removed_account_leaves_nothing_of_its_direct_connection() {
+    let d = direct(true).await;
+    let s = &d.h.services;
+    let now = s.pool.now();
+    let issued = |id: &str| s.proxy.reasoning_issuer.issued_by(id, id, now);
+    for id in ["g1", "g2"] {
+        s.pool.cli_versions().set(id, "9.9.9");
+        s.pool.cli_versions().refused(id, "9.9.9");
+        s.proxy.reasoning_issuer.record(id, id, now);
+    }
+    let gone = json!({"account_id": "g1"});
+    s.control.account_remove(gone).await.unwrap();
+    assert_eq!(s.pool.cli_versions().get("g1"), "1.0.122");
+    assert!(!s.pool.cli_versions().too_old("g1") && !issued("g1"));
+    assert!(s.pool.cli_versions().too_old("g2") && issued("g2"));
+}
+
+// ------------------------------------------- what the account itself shows
+
+/// A file that is there and cannot be used says nothing of the sign-in: a
+/// short pause, and the account says why.
+#[tokio::test]
+async fn an_unusable_sign_in_file_pauses_the_account_and_says_why() {
+    let second = json!({"key": "x", "auth_mode": "oidc", "refresh_token": "y"});
+    for (what, why) in [
+        ("not text", "cannot be read"),
+        ("a directory", "cannot be read"),
+        ("two sign-ins", "more than one sign-in"),
+        ("another issuer", "another issuer"),
+    ] {
+        let d = direct(true).await;
+        // It served before: its sign-in is stored.
+        d.chat().await;
+        assert_eq!(d.view("g1").await["last_error"], Value::Null);
+        let path = d.home("g1").join(".grok/auth.json");
+        let text = std::fs::read_to_string(&path).unwrap();
+        match what {
+            "not text" => std::fs::write(&path, b"{\"key\": \"\xff\xfe\"}").unwrap(),
+            "a directory" => {
+                std::fs::remove_file(&path).unwrap();
+                std::fs::create_dir(&path).unwrap();
+            }
+            "two sign-ins" => {
+                let mut two: Value = serde_json::from_str(&text).unwrap();
+                two["https://auth.x.ai::other"] = second.clone();
+                std::fs::write(&path, two.to_string()).unwrap();
+            }
+            _ => {
+                let other = text.replace("auth.x.ai", "auth.example.test");
+                std::fs::write(&path, other).unwrap();
+            }
+        }
+        let r = d.chat().await;
+        assert_eq!(r.status, StatusCode::OK, "{what}: {}", r.text);
+        assert_eq!(d.asked(), ["g1", "g2"], "{what}");
+        d.assert_paused(what);
+        let shown = d.view("g1").await;
+        assert_eq!(shown["status"], "error", "{what}");
+        assert_eq!(shown["needs_signin"], false, "{what}");
+        let told = shown["last_error"].as_str().unwrap();
+        assert!(told.contains(why), "{what}: {told}");
+        // Behind its CLI it is the CLI's own matter.
+        switch_off(&d, &["g1"]);
+        assert_eq!(d.view("g1").await["last_error"], Value::Null, "{what}");
+        d.assert_safe();
+    }
+}
+
+#[tokio::test]
+async fn a_cli_xai_finds_too_old_is_shown_until_a_request_works() {
+    let d = direct(true).await;
+    d.answer_g1(refused(426, json!({"error": "Upgrade required"})));
+    d.chat().await;
+    let told = |v: Value| v["last_error"].to_string().contains("update the Grok CLI");
+    assert!(told(d.view("g1").await));
+    // The CLI's own check still goes well, which says nothing of it.
+    let polled = d.h.services.poller.account_health_check("g1").await;
+    assert!(polled.unwrap().error.is_none());
+    let shown = d.view("g1").await;
+    assert_eq!(shown["status"], "error");
+    assert!(told(shown));
+    d.answer(|_| streamed(&[says("pong")]));
+    d.h.services.pool.locks().clear(&account_key("g1"));
+    d.chat().await;
+    assert_eq!(d.asked(), ["g1", "g2", "g1"]);
+    let shown = d.view("g1").await;
+    assert_eq!(shown["status"], "active");
+    assert_eq!(shown["last_error"], Value::Null);
+    d.assert_safe();
+}
+
+/// A request waits for the CLI no longer than it may take itself. The renewal
+/// goes on.
+#[tokio::test]
+async fn a_slow_renewal_does_not_outlast_the_request() {
+    let d = direct(true).await;
+    let set = |c: &mut pill_router_core::RouterConfig| {
+        c.server.first_output_deadline_secs = 2;
+        Ok(())
+    };
+    d.h.services.config.update(set).unwrap();
+    d.sign_in("g1", &access("g1"), -60);
+    d.set("g1", "mock-bearer", "g1-access-late");
+    d.set("g1", "mock-bearer-ms", "6000");
+    let started = std::time::Instant::now();
+    let r = d.chat().await;
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(r.status, StatusCode::GATEWAY_TIMEOUT, "{}", r.text);
+    assert!(d.seen().is_empty());
+    d.assert_untouched("the deadline");
+    wait_for("the renewal", || {
+        let s = &d.h.services;
+        let kept = s.db.account_credential_secret(&s.vault, "g1").unwrap();
+        kept.is_some_and(|k| k.expose().contains("g1-access-late"))
+    })
+    .await;
+    d.assert_safe();
+}
+
+// ------------------------------------------------------------------ images
+
+/// 1x1, the smallest whole PNG.
+const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+
+fn inline() -> String {
+    format!("data:image/png;base64,{PNG}")
+}
+
+/// The images of the last request, each as the CLI sends one.
+fn images(d: &Direct) -> Vec<Value> {
+    let s = d.seen().pop().unwrap();
+    let parts = s.input("message");
+    let parts = parts
+        .iter()
+        .filter_map(|m| m["content"].as_array())
+        .flatten();
+    parts
+        .filter(|p| p["type"] == "input_image")
+        .cloned()
+        .collect()
+}
+
+#[tokio::test]
+async fn images_go_inline_from_every_client_api() {
+    let d = direct(true).await;
+    let want = json!({"type": "input_image", "detail": "auto", "image_url": inline()});
+    for (path, body) in [
+        (
+            "/v1/responses",
+            json!({"model": "grok-9", "input": [{"type": "message", "role": "user", "content": [
+                {"type": "input_text", "text": "what is this?"},
+                {"type": "input_image", "image_url": inline()}]}]}),
+        ),
+        (
+            "/v1/chat/completions",
+            ask(json!({"messages": [{"role": "user", "content": [
+                {"type": "text", "text": "what is this?"},
+                {"type": "image_url", "image_url": {"url": inline()}}]}]})),
+        ),
+        (
+            "/v1/messages",
+            json!({"model": "grok-9", "max_tokens": 9, "messages": [{"role": "user", "content": [
+                {"type": "text", "text": "what is this?"},
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png",
+                    "data": PNG}}]}]}),
+        ),
+    ] {
+        let r = d.post(path, body, &[]).await;
+        assert_eq!(r.status, StatusCode::OK, "{path}: {}", r.text);
+        assert_eq!(images(&d), std::slice::from_ref(&want), "{path}");
+        assert!(
+            d.seen()
+                .pop()
+                .unwrap()
+                .body
+                .to_string()
+                .contains("what is this?")
+        );
+    }
+    assert_eq!(d.asked(), ["g1", "g1", "g1"]);
+    d.assert_safe();
+}
+
+/// A coding app's tool loop: the screenshot is in the tool's result.
+#[tokio::test]
+async fn a_screenshot_in_a_tool_result_goes_along() {
+    let d = direct(true).await;
+    let items = json!([{"type": "message", "role": "user", "content": "look"},
+        {"type": "function_call", "call_id": "call_1", "name": "get_weather", "arguments": "{}"},
+        {"type": "function_call_output", "call_id": "call_1", "output": [
+            {"type": "input_text", "text": "taken"},
+            {"type": "input_image", "image_url": inline()}]}]);
+    let blocks = json!([{"role": "user", "content": "look"},
+        {"role": "assistant", "content": [{"type": "tool_use", "id": "call_1",
+            "name": "get_weather", "input": {}}]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "call_1", "content": [
+            {"type": "text", "text": "taken"},
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png",
+                "data": PNG}}]}]}]);
+    for (path, body) in [
+        (
+            "/v1/responses",
+            json!({"model": "grok-9", "input": items, "tools": [{"type": "function",
+                "name": "get_weather", "parameters": weather()}]}),
+        ),
+        (
+            "/v1/messages",
+            json!({"model": "grok-9", "max_tokens": 9, "messages": blocks,
+                "tools": [{"name": "get_weather", "input_schema": weather()}]}),
+        ),
+    ] {
+        let r = d.post(path, body, &[]).await;
+        assert_eq!(r.status, StatusCode::OK, "{path}: {}", r.text);
+        let s = d.seen().pop().unwrap();
+        let out = s.input("function_call_output");
+        assert_eq!(out[0]["call_id"], "call_1", "{path}");
+        assert!(out[0]["output"].to_string().contains("taken"), "{path}");
+        let got = images(&d);
+        assert_eq!(got.len(), 1, "{path}: {}", s.body);
+        assert_eq!(got[0]["image_url"], inline(), "{path}");
+    }
+    d.assert_safe();
+}
+
+/// An image nobody can use is the client's to fix: no lock, no other account,
+/// and nothing of the image in the log.
+#[tokio::test]
+async fn an_image_that_is_refused_is_the_clients_error() {
+    let image = |url: String| {
+        ask(json!({"messages": [{"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": url}}]}]}))
+    };
+    for (status, words) in [
+        (400, format!("Invalid image: {} is too large", inline())),
+        (
+            400,
+            "Image format not supported by this model: image/bmp".to_string(),
+        ),
+        (413, "Image too large".to_string()),
+    ] {
+        let d = direct(true).await;
+        d.answer_g1(refused(
+            status,
+            json!({"code": "invalid-argument", "error": words}),
+        ));
+        let r = d.post("/v1/chat/completions", image(inline()), &[]).await;
+        assert_eq!(r.status.as_u16(), status, "{}", r.text);
+        assert_eq!(d.asked(), ["g1"], "{words}");
+        d.assert_untouched(&words);
+        d.assert_nowhere(&[&PNG[..24]], &r.text).await;
+        d.assert_safe();
+    }
+    // Said inside the reply, and by a lock's reason.
+    for (kind, paused) in [("invalid-argument", false), ("server_error", true)] {
+        let d = direct(true).await;
+        let words = format!("cannot decode {}", inline());
+        d.answer_g1(breaks(code(kind, &words), true));
+        let r = d.post("/v1/chat/completions", image(inline()), &[]).await;
+        assert_eq!(r.status.is_success(), paused, "{kind}: {}", r.text);
+        assert_eq!(d.lock(&account_key("g1")).is_some(), paused, "{kind}");
+        d.assert_nowhere(&[&PNG[..24]], &r.text).await;
+        d.assert_safe();
+    }
+    // A link the router may not fetch itself is never passed on.
+    let d = direct(true).await;
+    let link = "http://127.0.0.1:9/a.png?sig=mine".to_string();
+    let r = d.post("/v1/chat/completions", image(link), &[]).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text);
+    assert!(d.seen().is_empty());
+    d.assert_untouched("the link");
 }

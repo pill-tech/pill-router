@@ -290,6 +290,93 @@ pub fn scrub_text(s: &str) -> Option<String> {
     changed.then_some(out)
 }
 
+/// Fewest characters of a secret that count as it where the text breaks off.
+const CUT_SECRET_MIN: usize = 8;
+
+/// `text` with every copy of `secret` replaced by [`REDACTED`]: also one
+/// written with JSON escapes (`\/`, `\u002f`), which a body that does not parse
+/// still has, and one the end of the text cuts off.
+pub fn redact_secret(text: &str, secret: &str) -> String {
+    if secret.is_empty() {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let (mut copied, mut i) = (0, 0);
+    while i < text.len() {
+        match secret_at(&text.as_bytes()[i..], secret.as_bytes()) {
+            // It starts and ends with whole characters of `secret` or of an
+            // escape, so both ends are character boundaries.
+            Some(len) => {
+                out.push_str(&text[copied..i]);
+                out.push_str(REDACTED);
+                i += len;
+                copied = i;
+            }
+            None => i += 1,
+        }
+    }
+    out.push_str(&text[copied..]);
+    out
+}
+
+/// How many bytes of `text` are `secret`, read from its start.
+fn secret_at(text: &[u8], secret: &[u8]) -> Option<usize> {
+    let mut at = 0;
+    for (n, want) in secret.iter().enumerate() {
+        let rest = &text[at..];
+        if rest.first() == Some(want) {
+            at += 1;
+            continue;
+        }
+        // Escaped, perhaps more than once. Bounded: each byte is looked at a
+        // few times at most.
+        let slashes = rest.iter().take(8).take_while(|b| **b == b'\\').count();
+        let escaped = &rest[slashes..];
+        let cut = escaped.is_empty() || escaped[0] == b'u' && escaped.len() < 5;
+        if cut && (slashes > 0 || rest.is_empty()) {
+            return (n >= CUT_SECRET_MIN).then_some(text.len());
+        }
+        let hex = escaped.strip_prefix(b"u").and_then(|h| {
+            let hex = std::str::from_utf8(h.get(..4)?).ok()?;
+            u8::from_str_radix(hex, 16).ok()
+        });
+        let (byte, len) = hex.map_or((escaped[0], 1), |b| (b, 5));
+        if slashes == 0 || byte != *want {
+            return None;
+        }
+        at += slashes + len;
+    }
+    Some(at)
+}
+
+/// `text` with what every `data:` link holds cut out (`data:[redacted]`): an
+/// upstream may quote the image it refuses.
+pub fn redact_data_urls(text: &str) -> String {
+    const SCHEME: &str = "data:";
+    // Byte offsets in `lower` index `text` too.
+    let lower = text.to_ascii_lowercase();
+    let mut out = String::with_capacity(text.len().min(4096));
+    let mut i = 0;
+    while let Some(off) = lower[i..].find(SCHEME) {
+        let at = i + off;
+        let held = at + SCHEME.len();
+        let end = text[held..]
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '`' | ')'))
+            .map_or(text.len(), |e| held + e);
+        // Not the end of another word, nor a field of an event stream.
+        let whole = !text[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_');
+        out.push_str(&text[i..held]);
+        if whole && end > held {
+            out.push_str("[redacted]");
+            i = end;
+        } else {
+            i = held;
+        }
+    }
+    out.push_str(&text[i..]);
+    out
+}
+
 /// `text` with the query string and fragment of every `http(s)://` link cut
 /// off (replaced by `?[redacted]`) and any bare `plt=` value masked, so
 /// one-time sign-in tokens never reach a lock reason, log or stored error.
@@ -359,6 +446,59 @@ fn mask_bare_plt(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_secret_is_cut_out_however_it_is_written() {
+        let secret = "at-1/ab+u=Zz0123456789";
+        let cut = |t: &str| redact_secret(t, secret);
+        for copy in [
+            secret.to_string(),
+            secret.replace('/', "\\/"),
+            secret.replace('/', "\\\\\\/"),
+            secret.replace('/', "\\u002f").replace('=', "\\u003D"),
+            secret.replace('u', "\\u0075"),
+            secret.replace('a', "\\\\u0061"),
+        ] {
+            let text = format!("Bearer {copy} was refused, \"{copy}\"é{copy}");
+            let want = format!("Bearer {REDACTED} was refused, \"{REDACTED}\"é{REDACTED}");
+            assert_eq!(cut(&text), want, "{copy}");
+        }
+        // Cut off by the end of the text, also within an escape.
+        assert_eq!(cut("no at-1/ab+u"), format!("no {REDACTED}"));
+        assert_eq!(cut("no at-1/ab+u\\u00"), format!("no {REDACTED}"));
+        // Anything else stays.
+        for text in [
+            "",
+            "at-1/",
+            "at-1/ab+u=zz0123456789",
+            "é\\",
+            "\\u00",
+            "at-1/ab \\x",
+        ] {
+            assert_eq!(cut(text), text);
+        }
+        assert_eq!(redact_secret("as it is", ""), "as it is");
+    }
+
+    #[test]
+    fn what_a_data_link_holds_is_cut_out() {
+        for (text, want) in [
+            (
+                "bad image data:image/png;base64,iVBORw0KGgo= at 1",
+                "bad image data:[redacted] at 1",
+            ),
+            (
+                "{\"url\":\"DATA:image\\/png;base64,iVBO\",\"x\":1}",
+                "{\"url\":\"DATA:[redacted]\",\"x\":1}",
+            ),
+            ("(data:,a) 'data:b'", "(data:[redacted]) 'data:[redacted]'"),
+            ("cut data:image/png;base64,iVB", "cut data:[redacted]"),
+            ("metadata:x and data: x", "metadata:x and data: x"),
+            ("no link é", "no link é"),
+        ] {
+            assert_eq!(redact_data_urls(text), want);
+        }
+    }
 
     #[test]
     fn debug_display_and_json_are_redacted() {

@@ -72,8 +72,9 @@ limit or suspend your account. With it on:
 
 - OpenCode, pi and the Grok CLI work with their own tools, over Chat or Responses. Codex and Muse
   Code are not listed for it: their tools are untested there.
-- Requests are text only. Images, other files, hosted tools (web search), compaction and stored
-  conversations are refused, or go to another tier of the model. Every request runs at standard speed.
+- Requests can hold text and images, but not an image by file id or one in system text. Other files,
+  audio, hosted tools (web search), compaction and stored conversations are refused, or go to another
+  tier of the model. Every request runs at standard speed.
 - The Grok CLI must stay installed on the router's machine. It alone renews the sign-in.
 - A request that fails goes to the next account or tier, never to the CLI instead.
 

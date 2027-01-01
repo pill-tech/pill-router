@@ -1693,6 +1693,10 @@ async fn a_token_the_cli_keeps_is_used_and_not_asked_about_again() {
     token_ends(&e, "at-2", 200);
     assert_eq!(key_of(&rf.fresh("g1").await.unwrap()), "at-2");
     assert_eq!(asked(&e), 2);
+    // So is the same one of an account that was removed since.
+    rf.forget("g1");
+    rf.fresh("g1").await.unwrap();
+    assert_eq!(asked(&e), 3);
 }
 
 #[tokio::test]
@@ -1757,6 +1761,15 @@ async fn a_file_without_a_plan_token_of_xai_gives_none_and_says_nothing_of_the_s
         let err = rf.fresh("g1").await.unwrap_err();
         assert!(matches!(err, CoreError::Invalid(_)), "{text}: {err}");
     }
+    // Nor does one that is there and cannot be read.
+    std::fs::write(auth_file(&e, "g1"), b"{\"\xff\": 1}").unwrap();
+    let err = rf.fresh("g1").await.unwrap_err();
+    assert!(matches!(err, CoreError::Invalid(_)), "{err}");
+    std::fs::remove_file(auth_file(&e, "g1")).unwrap();
+    std::fs::create_dir(auth_file(&e, "g1")).unwrap();
+    let err = rf.fresh("g1").await.unwrap_err();
+    assert!(matches!(err, CoreError::Invalid(_)), "{err}");
+    std::fs::remove_dir(auth_file(&e, "g1")).unwrap();
     let api_key = r#"{"xai::api_key": {"key": "xai-1", "auth_mode": "api_key"}}"#;
     set(&e, "g1", ".grok/auth.json", api_key);
     let err = rf.fresh("g1").await.unwrap_err();
@@ -1848,6 +1861,11 @@ async fn a_refused_token_is_read_again_then_asked_about_once() {
     token_ends(&e, "at-2", 3600);
     let c = rf.refresh_after_unauthorized("g1", sent).await.unwrap();
     assert_eq!((key_of(&c).as_str(), asked(&e)), ("at-2", 0));
+    // One that has ended meanwhile is no better than the refused one.
+    token_ends(&e, "at-old", -60);
+    let err = rf.refresh_after_unauthorized("g1", sent).await.unwrap_err();
+    assert!(matches!(err, CoreError::Invalid(_)), "{err}");
+    token_ends(&e, "at-2", 3600);
     // It has no other: one question, however many requests were refused. The
     // file around the same token does not count as another.
     let sent = c.access_token.expose().replace("\n", " ");
@@ -1877,10 +1895,17 @@ async fn an_account_behind_its_cli_is_never_asked_about_its_token() {
         })
         .unwrap();
     let rf = refresher(&e);
-    let c = rf.fresh("g1").await.unwrap();
-    assert_eq!(key_of(&c), "at-1");
-    let sent = c.access_token.expose();
-    assert!(rf.refresh_after_unauthorized("g1", sent).await.is_err());
+    let before = vault_text(&e, "g1");
+    // Nor is its token given out, or anything stored for it.
+    for got in [
+        rf.fresh("g1").await,
+        rf.refresh_after_unauthorized("g1", &auth_text("at-1", "user-1"))
+            .await,
+    ] {
+        let err = got.unwrap_err();
+        assert!(matches!(err, CoreError::Compliance(_)), "{err}");
+    }
+    assert_eq!(vault_text(&e, "g1"), before);
     assert!(!e.home(GROK, "g1").join("mock-starts").exists());
 }
 

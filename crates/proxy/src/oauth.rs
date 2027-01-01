@@ -414,6 +414,7 @@ const GROK_FIELDS: &[&str] = &[
 /// - the system text is a `system` item that leads the `input`;
 /// - of earlier reasoning only what `issued` accepts stays: the encrypted
 ///   content this same account was given. Plain reasoning goes;
+/// - an image says `detail: auto`, as the CLI's do. Its caller made it inline;
 /// - an effort not in `efforts` (the model's; empty: not known) becomes the
 ///   nearest one ([`pill_router_core::grok::pick_effort`]);
 /// - no speed, and no field outside [`GROK_FIELDS`]. `max_output_tokens` stays.
@@ -440,6 +441,17 @@ pub fn normalize_grok_body(body: &mut Value, efforts: &[&str], issued: impl Fn(&
             }
             true
         });
+        for part in input
+            .iter_mut()
+            .filter_map(|item| item.get_mut("content")?.as_array_mut())
+            .flatten()
+        {
+            if part.get("type").and_then(Value::as_str) == Some("input_image")
+                && part.get("detail").is_none()
+            {
+                part["detail"] = Value::String("auto".into());
+            }
+        }
         if let Some(text) = system.as_ref().and_then(Value::as_str)
             && !text.trim().is_empty()
         {

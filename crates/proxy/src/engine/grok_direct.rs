@@ -2,18 +2,23 @@
 //! `http_oauth_enabled` is on): one `/v1/responses` request on the plan
 //! endpoint the Grok CLI itself uses.
 //!
-//! Text and function tools only. Compaction, web search, hosted tools, file
-//! ids, images and other media are declined before the account's sign-in is
-//! read. A failure moves on to the next target like any other: the request is
-//! never handed to the account's CLI instead.
+//! Text, images and function tools only. Images go inline, as the CLI sends
+//! them: the router fetches a remote one first. Compaction, web search, hosted
+//! tools, file ids and other media are declined before the account's sign-in
+//! is read. A failure moves on to the next target like any other: the request
+//! is never handed to the account's CLI instead.
+//!
+//! The account may be removed, or its switch turned off, while a request is on
+//! its way: the live config is asked before each step that reads the sign-in,
+//! sends it or blames the account ([`Engine::grok_cut_off`]).
 //!
 //! What xAI answers was not seen on the wire: the error shapes are from its
 //! public CLI source, and the rules for its words are those the CLI's own
 //! errors are read by ([`pill_router_core::grok::refusal`]).
 
-use pill_router_core::grok::{Refusal, error_words, refusal, token};
+use pill_router_core::grok::{CLI_TOO_OLD, Refusal, error_words, refusal, token};
 use pill_router_core::routing::HarnessRejection;
-use pill_router_core::secret::redact_url_queries;
+use pill_router_core::secret::{redact_data_urls, redact_secret, redact_url_queries};
 use pill_router_core::times::reset_in_text;
 
 use super::*;
@@ -21,42 +26,131 @@ use crate::oauth::{GrokCall, OAuthTarget, grok_target, normalize_grok_body};
 
 const WIRE: ApiDialect = ApiDialect::OpenaiResponses;
 
-/// What an account shows when xAI no longer takes the version of its CLI.
-const CLI_TOO_OLD: &str = "xAI refused this Grok CLI version: update the Grok CLI";
-
-/// What an error inside a reply is about. It has no HTTP status, so it is read
-/// as strictly as a 403, where a single word never counts.
-fn read_stream_error(msg: &str) -> Refusal<'_> {
-    refusal(msg, Some(403), false, false)
+/// What xAI said of a request, as it may be kept and shown: without the access
+/// tokens it was sent with, link queries or the images it held.
+fn cleaned(text: &str, tokens: &[SecretString]) -> String {
+    let text = tokens.iter().fold(text.to_string(), |text, token| {
+        redact_secret(&text, token.expose())
+    });
+    redact_data_urls(&redact_url_queries(&text))
 }
 
-/// The kind of an error inside a reply that began, from what the stream's
-/// decoder made of it. Never [`ErrorKind::Auth`]: only the CLI says that an
-/// account is signed out.
-pub(super) fn stream_error_kind(kind: ErrorKind, msg: &str) -> ErrorKind {
-    if matches!(kind, ErrorKind::Invalid | ErrorKind::CallerStalled) {
-        return kind;
+/// The kind and words of an error inside a reply, from what the stream's
+/// decoder made of it. It has no HTTP status, so a limit is read as strictly
+/// as with a 403, where a single word never counts. Never
+/// [`ErrorKind::Auth`]: only the CLI says that an account is signed out.
+pub(super) fn settle_error(
+    kind: ErrorKind,
+    msg: &str,
+    tokens: &[SecretString],
+) -> (ErrorKind, String) {
+    let msg = cleaned(msg, tokens);
+    let code = msg.split_once(": ").map_or("", |(code, _)| code);
+    // xAI writes its codes with hyphens, which the decoder does not know.
+    let invalid = ["invalid-argument", "invalid-request"]
+        .iter()
+        .any(|c| code.eq_ignore_ascii_case(c));
+    if invalid || matches!(kind, ErrorKind::Invalid | ErrorKind::CallerStalled) {
+        let kind = match invalid {
+            true => ErrorKind::Invalid,
+            false => kind,
+        };
+        return (kind, msg);
     }
-    match read_stream_error(msg) {
+    let kind = match refusal(&msg, Some(403), false, false) {
         Refusal::Spent => ErrorKind::QuotaExhausted,
         Refusal::Prompt(_) => ErrorKind::Invalid,
-        _ => match kind {
+        about => match kind {
             ErrorKind::CreditReservation | ErrorKind::CreditExhausted => ErrorKind::QuotaExhausted,
             ErrorKind::Auth => ErrorKind::Transient,
+            // About the model, for now or for good ([`refuses_model`]):
+            // another account may have it.
+            ErrorKind::Other if about == Refusal::Model => ErrorKind::Transient,
             kind => kind,
         },
-    }
+    };
+    (kind, msg)
 }
 
-/// Whether a 400 that reads like a model refusal is one: it names `model` and
-/// says the account cannot have it. One about a parameter the model does not
-/// take is the client's to fix, and must not keep the account off the model.
+/// Whether a settled error inside a reply says that the plan does not have the
+/// model. "The model is not available right now" does not: that passes.
+pub(super) fn refuses_model(kind: ErrorKind, msg: &str) -> bool {
+    kind == ErrorKind::Transient && refusal(msg, None, false, false) == Refusal::Model
+}
+
+/// Keep `model` off an account whose plan does not have it, as when its CLI
+/// says so, and only that model. `on`: the account's id, its target key and
+/// the model.
+pub(super) fn keep_model_off(
+    state: &ProxyState,
+    caller: ErrorCaller,
+    on: (&str, &str, &str),
+    status: Option<StatusCode>,
+    text: &str,
+) {
+    let (account_id, target_key, model) = on;
+    record_error(
+        state,
+        caller,
+        ErrorProvenance::Upstream,
+        model,
+        Some(target_key),
+        status.map(|s| s.as_u16()),
+        "model_unsupported",
+        text,
+    );
+    let (lock_for, reason) = HarnessRejection::Excluded.lock();
+    state.router.observe_rejection(
+        &account_model_key(account_id, model),
+        LockKind::Hard,
+        Some(lock_for),
+        None,
+        reason,
+    );
+}
+
+/// Whether a 400 that reads like a model refusal is one: it says of `model`
+/// itself that it does not exist, is not found or is not the account's to use.
+/// One about a parameter or a tool is the client's to fix, and must not keep
+/// the account off the model.
 fn names_missing_model(text: &str, model: &str) -> bool {
-    let t = text.to_ascii_lowercase();
-    t.contains(&model.to_ascii_lowercase())
-        && ["exist", "not found", "access"]
-            .iter()
-            .any(|p| t.contains(p))
+    const QUOTES: [char; 3] = ['\'', '"', '`'];
+    let (text, model) = (text.to_ascii_lowercase(), model.to_ascii_lowercase());
+    if model.is_empty() {
+        return false;
+    }
+    text.match_indices(&model).any(|(at, _)| {
+        let (before, rest) = text.split_at(at);
+        let word = rest.split_whitespace().next().unwrap_or_default();
+        // All of the id, not the start of a longer one.
+        if !crate::canonical::mentions_model_id(word, &model) {
+            return false;
+        }
+        let before = before.trim_end_matches(QUOTES).trim_end();
+        let after = rest[model.len()..].trim_start_matches(QUOTES);
+        let lacks = ["model not found:", "model does not exist:"];
+        if lacks.iter().any(|p| before.ends_with(p)) {
+            return true;
+        }
+        let before = before.trim_end_matches(':');
+        if !before.ends_with("model") {
+            return false;
+        }
+        let says = [
+            " does not exist",
+            " not found",
+            " was not found",
+            " is not found",
+        ];
+        // "The model x does not exist or your team does not have access to
+        // it": of the model as long as nothing else was named since.
+        let same = after.split(['.', ';', ':', '\'', '"', '`']).next();
+        says.iter().any(|p| after.starts_with(p))
+            || ["access to model", "access to the model"]
+                .iter()
+                .any(|p| before.ends_with(p))
+            || same.is_some_and(|s| s.contains("access to it"))
+    })
 }
 
 /// What xAI said, as the rest of the router is told it.
@@ -71,10 +165,13 @@ struct Words {
 }
 
 impl Words {
-    fn of(body: &str) -> Self {
+    fn of(body: &str, tokens: &[SecretString]) -> Self {
+        // Cleaned once its JSON is read: a token may be escaped in it.
         let (code, words) = error_words(body);
+        let code = code.map(|c| cleaned(&c, tokens));
+        let words = cleaned(&words, tokens);
         let (first, rest) = words.split_once("\n\n").unwrap_or((&words, ""));
-        let first = redact_url_queries(first.trim());
+        let first = first.trim().to_string();
         let text = match &code {
             Some(c) if first.is_empty() => c.clone(),
             Some(c) => format!("{c}: {first}"),
@@ -112,7 +209,8 @@ impl<'a> Engine<'a> {
             self.passthrough_declined = true;
             return Outcome::Next(self.ctx.endpoint.unsupported("on this account type"));
         }
-        if !self.media.kinds.media().is_empty() || self.media_blocked(&key, false, false) {
+        let taken = pill_router_core::ModalitySet::LEGACY;
+        if !self.media.kinds.media().is_subset_of(taken) || self.media_blocked(&key, false, false) {
             return self.media_skip(&key);
         }
         let (state, cfg, ctx) = (self.state, self.cfg, self.ctx);
@@ -134,8 +232,9 @@ impl<'a> Engine<'a> {
                 &model,
                 family,
                 false,
-                false,
+                true,
                 dialect::ChatExtras::default(),
+                Some(&acct.id),
             )
             .await;
         let mut body = match built {
@@ -180,7 +279,11 @@ impl<'a> Engine<'a> {
         let bytes = body.to_string().into_bytes();
         let timeouts = Timeouts::for_secs(600);
         let mut asked_again = false;
+        let mut tokens = vec![token_of(&cred)];
         loop {
+            if let Some(o) = self.grok_cut_off(acct) {
+                return o;
+            }
             let sent_at = state.router.now();
             let started = tokio::time::Instant::now();
             let (deadline, _) = self.attempt_deadline(timeouts.first_progress);
@@ -194,35 +297,52 @@ impl<'a> Engine<'a> {
                 None,
             )
             .await;
+            let refused_token = matches!(&sent, Sent::Status(StatusCode::UNAUTHORIZED, ..));
+            if refused_token && let Some(o) = self.grok_cut_off(acct) {
+                return o;
+            }
             // One resend, and only with another token.
-            if let Sent::Status(StatusCode::UNAUTHORIZED, ..) = &sent
+            if refused_token
                 && !std::mem::replace(&mut asked_again, true)
                 && let Some(r) = state.refresher()
             {
-                match r
-                    .refresh_after_unauthorized(&acct.id, cred.access_token.expose())
-                    .await
-                {
-                    Ok(fresh) if another_token(&fresh, &cred) => {
+                use pill_router_core::CoreError;
+                let sent_with = cred.access_token.expose();
+                let other = r.refresh_after_unauthorized(&acct.id, sent_with);
+                let other = self.before_deadline(other).await;
+                match other {
+                    Ok(Ok(fresh)) if another_token(&fresh, &cred) => {
                         cred = fresh;
                         match build(&cred) {
                             Ok(t) => to = t,
                             Err(e) => return Outcome::Next(e.to_string()),
                         }
+                        tokens.push(token_of(&cred));
                         continue;
                     }
-                    Ok(_) => {}
-                    Err(e @ pill_router_core::CoreError::NoCredential(_)) => {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(e @ CoreError::NoCredential(_))) => {
                         return self.grok_signed_out(acct, &e.to_string());
                     }
-                    Err(e) => {
+                    Ok(Err(e)) => {
                         tracing::warn!(account = %acct.id, error = %e, "no other Grok token after a 401");
                     }
+                    Err(late) => return late,
+                }
+                if let Some(o) = self.grok_cut_off(acct) {
+                    return o;
                 }
             }
-            if let Sent::Status(status, headers, text) = &sent {
-                let refusal = (*status, headers, text.as_str());
-                return self.grok_refused(acct, &target, sent_at, &cred, refusal);
+            match &sent {
+                Sent::Status(status, headers, text) => {
+                    if *status == StatusCode::UPGRADE_REQUIRED {
+                        state.router.cli_versions().refused(&acct.id, &version);
+                    }
+                    let refusal = (*status, headers, text.as_str());
+                    return self.grok_refused(acct, &target, sent_at, &tokens, refusal);
+                }
+                Sent::Ok(_) => state.router.cli_versions().accepted(&acct.id),
+                Sent::Network(_) => {}
             }
             let result = self
                 .finish_http(
@@ -237,16 +357,43 @@ impl<'a> Engine<'a> {
                     None,
                     timeouts,
                     deadline,
+                    &tokens,
                 )
                 .await;
             return match result {
                 Ok(o) => o,
                 Err((kind, _, _, text)) => {
-                    let text = without_token(&text, &cred);
                     self.grok_stream_failed(acct, &target, sent_at, kind, &text)
                 }
             };
         }
+    }
+
+    /// Why nothing more is done with `acct`, if the route it was planned on is
+    /// out of date: it was removed, or is no longer connected directly. The
+    /// next target is tried, and the account is not blamed for anything.
+    fn grok_cut_off(&self, acct: &AccountConfig) -> Option<Outcome> {
+        let live = self.state.config.current();
+        let why = match live.account(&acct.id) {
+            None => "the account was removed",
+            Some(a) if a.provider != acct.provider || !a.http_oauth_enabled => {
+                "the account is no longer connected directly"
+            }
+            Some(_) => return None,
+        };
+        Some(Outcome::Next(why.into()))
+    }
+
+    /// Wait for the account's CLI no longer than the request itself may take.
+    /// A renewal that has begun goes on without it.
+    async fn before_deadline<T>(&self, asked: impl Future<Output = T>) -> Result<T, Outcome> {
+        let Some(deadline) = self.request_deadline else {
+            return Ok(asked.await);
+        };
+        let late = "request deadline passed while waiting for the Grok CLI to renew its token";
+        tokio::time::timeout_at(deadline, asked)
+            .await
+            .map_err(|_| Outcome::Next(late.into()))
     }
 
     /// The account's sign-in with a token that has not ended, renewed by its
@@ -259,8 +406,11 @@ impl<'a> Engine<'a> {
     ) -> Result<OAuthCredential, Outcome> {
         use pill_router_core::CoreError;
         let state = self.state;
+        if let Some(o) = self.grok_cut_off(acct) {
+            return Err(o);
+        }
         let read = match state.refresher() {
-            Some(r) => r.fresh(&acct.id).await,
+            Some(r) => self.before_deadline(r.fresh(&acct.id)).await?,
             None => state
                 .db
                 .account_credential_secret(&state.vault, &acct.id)
@@ -278,10 +428,12 @@ impl<'a> Engine<'a> {
             Err(e @ CoreError::NoCredential(_)) => {
                 return Err(self.grok_signed_out(acct, &e.to_string()));
             }
-            // Removed since the route was planned: nothing to lock.
-            Err(e @ CoreError::NotFound(_)) => return Err(Outcome::Next(e.to_string())),
             Err(e) => e.to_string(),
         };
+        // Nothing to lock for what the route did not know yet.
+        if let Some(o) = self.grok_cut_off(acct) {
+            return Err(o);
+        }
         let now = state.router.now();
         self.reject(target, now, ErrorKind::Transient, None, None, &why);
         Err(Outcome::Next(why))
@@ -290,16 +442,19 @@ impl<'a> Engine<'a> {
     /// The account's CLI is signed out: it needs a sign-in. The check that
     /// starts with it is what stores that and tells its owner.
     fn grok_signed_out(&self, acct: &AccountConfig, why: &str) -> Outcome {
+        if let Some(o) = self.grok_cut_off(acct) {
+            return o;
+        }
         let state = self.state;
-        if state.config.current().account(&acct.id).is_some() {
-            let now = state.router.now();
-            let quotas = state.router.quotas();
-            quotas.update(&acct.id, acct.provider, now, |q| {
+        let now = state.router.now();
+        state
+            .router
+            .quotas()
+            .update(&acct.id, acct.provider, now, |q| {
                 q.needs_signin = true;
                 q.updated_at = now;
             });
-            state.check_refused_account(&acct.id);
-        }
+        state.check_refused_account(&acct.id);
         record_error(
             state,
             self.ctx.error_caller,
@@ -319,11 +474,10 @@ impl<'a> Engine<'a> {
         acct: &AccountConfig,
         target: &Target<'_>,
         sent_at: DateTime<Utc>,
-        cred: &OAuthCredential,
+        tokens: &[SecretString],
         (status, headers, body): (StatusCode, &HeaderMap, &str),
     ) -> Outcome {
-        let body = &without_token(body, cred);
-        let words = Words::of(body);
+        let words = Words::of(body, tokens);
         let text = words.text.as_str();
         let now = self.state.router.now();
         let reject = |kind, retry, msg: &str| {
@@ -350,14 +504,7 @@ impl<'a> Engine<'a> {
                 self.grok_model_refused(acct, target, Some(status), text)
             }
             Refusal::Model | Refusal::Other => match status {
-                StatusCode::UPGRADE_REQUIRED => {
-                    // Shown until the next good check.
-                    let _ = self
-                        .state
-                        .db
-                        .set_account_check_failed(&acct.id, CLI_TOO_OLD);
-                    reject(ErrorKind::Transient, None, CLI_TOO_OLD)
-                }
+                StatusCode::UPGRADE_REQUIRED => reject(ErrorKind::Transient, None, CLI_TOO_OLD),
                 // Never a needed sign-in by itself.
                 StatusCode::FORBIDDEN => reject(ErrorKind::Transient, retry, text),
                 _ => match self.status_kind(target, status, headers, body, &[]) {
@@ -376,7 +523,8 @@ impl<'a> Engine<'a> {
         }
     }
 
-    /// The request never got an answer, or the reply began with an error.
+    /// The request never got an answer, or the reply began with an error, which
+    /// [`settle_error`] has read.
     fn grok_stream_failed(
         &self,
         acct: &AccountConfig,
@@ -385,20 +533,22 @@ impl<'a> Engine<'a> {
         kind: ErrorKind,
         msg: &str,
     ) -> Outcome {
-        match read_stream_error(msg) {
-            Refusal::Prompt(said) => return self.grok_refused_prompt(target, None, said),
-            Refusal::Model if kind != ErrorKind::Invalid => {
-                return self.grok_model_refused(acct, target, None, msg);
-            }
-            _ => {}
+        if kind == ErrorKind::Invalid {
+            let said = match refusal(msg, Some(403), false, false) {
+                Refusal::Prompt(said) => said,
+                _ => msg,
+            };
+            return self.grok_refused_prompt(target, None, said);
         }
-        match stream_error_kind(kind, msg) {
-            ErrorKind::Invalid => self.grok_refused_prompt(target, None, msg),
-            kind => {
-                self.reject(target, sent_at, kind, None, None, msg);
-                Outcome::Next(msg.to_string())
-            }
+        if refuses_model(kind, msg) {
+            return self.grok_model_refused(acct, target, None, msg);
         }
+        let now = self.state.router.now();
+        let retry = reset_in_text(msg, now)
+            .filter(|_| kind == ErrorKind::QuotaExhausted)
+            .map(|at| at - now);
+        self.reject(target, sent_at, kind, None, retry, msg);
+        Outcome::Next(msg.to_string())
     }
 
     /// The request itself was refused: answered, with no lock and no other
@@ -414,7 +564,7 @@ impl<'a> Engine<'a> {
     }
 
     /// The plan does not have the model: only this model is kept off the
-    /// account, as when its CLI says so.
+    /// account.
     fn grok_model_refused(
         &self,
         acct: &AccountConfig,
@@ -422,24 +572,13 @@ impl<'a> Engine<'a> {
         status: Option<StatusCode>,
         text: &str,
     ) -> Outcome {
-        record_error(
-            self.state,
-            self.ctx.error_caller,
-            ErrorProvenance::Upstream,
-            &self.plan.model,
-            Some(&target.key),
-            status.map(|s| s.as_u16()),
-            "model_unsupported",
-            text,
-        );
-        let (lock_for, reason) = HarnessRejection::Excluded.lock();
-        self.state.router.observe_rejection(
-            &account_model_key(&acct.id, &self.plan.model),
-            LockKind::Hard,
-            Some(lock_for),
-            None,
-            reason,
-        );
+        let on = (acct.id.as_str(), target.key.as_str(), &*self.plan.model);
+        keep_model_off(self.state, self.ctx.error_caller, on, status, text);
+        self.grok_model_unsupported()
+    }
+
+    /// What the client is told when no other account has the model either.
+    pub(super) fn grok_model_unsupported(&self) -> Outcome {
         Outcome::ModelUnsupported {
             response: error_response(
                 self.client(),
@@ -447,18 +586,14 @@ impl<'a> Engine<'a> {
                 "invalid_request_error",
                 &format!("this Grok plan does not have model `{}`", self.ctx.model),
             ),
-            reason: reason.to_string(),
+            reason: HarnessRejection::Excluded.lock().1.to_string(),
         }
     }
 }
 
-/// `text` with the access token it may repeat taken out: what xAI says of a
-/// token goes to the error log and may reach a client.
-fn without_token(text: &str, cred: &OAuthCredential) -> String {
-    match token(cred.access_token.expose()) {
-        Ok(t) => text.replace(t.key.expose(), pill_router_core::REDACTED),
-        Err(_) => text.to_string(),
-    }
+/// The access token in `cred`, or nothing: then there was no request with it.
+fn token_of(cred: &OAuthCredential) -> SecretString {
+    token(cred.access_token.expose()).map_or_else(|_| SecretString::new(""), |t| t.key)
 }
 
 /// Whether two sign-in files hold different tokens. The CLI also rewrites the
@@ -470,5 +605,93 @@ fn another_token(a: &OAuthCredential, b: &OAuthCredential) -> bool {
     ) {
         (Ok(a), Ok(b)) => a.key.expose() != b.key.expose(),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_error_inside_a_reply_has_one_kind_and_holds_no_secret() {
+        use ErrorKind::*;
+        let of = |kind, msg: &str| settle_error(kind, msg, &["at-1/0123456789".into()]);
+        for (raw, msg, want) in [
+            (
+                Auth,
+                "permission-denied: I'm sorry, I can't help with that.",
+                Invalid,
+            ),
+            (Auth, "permission-denied: unauthorized region", Transient),
+            (Other, "unknown: You have hit your limit", QuotaExhausted),
+            (CreditExhausted, "x: out of it", QuotaExhausted),
+            (Other, "invalid-argument: image is too large", Invalid),
+            (Other, "x: The model is not available right now", Transient),
+            (
+                Transient,
+                "server_error: The model g-beta is overloaded",
+                Transient,
+            ),
+            (
+                Other,
+                "x: The model 'g' requires a Grok subscription.",
+                Transient,
+            ),
+            (Other, "x: something else", Other),
+            (CallerStalled, "You have hit your limit", CallerStalled),
+        ] {
+            let (kind, text) = of(raw, msg);
+            assert_eq!((kind, text.as_str()), (want, msg));
+            // Settled once: reading it again changes nothing.
+            assert_eq!(of(kind, &text), (kind, text), "{msg}");
+        }
+        let held = "x: at-1\\/0123456789 of data:image/png;base64,iVBO at https://x.test/a?b=c";
+        let (_, text) = of(Other, held);
+        assert_eq!(
+            text,
+            "x: [REDACTED] of data:[redacted] at https://x.test/a?[redacted]"
+        );
+    }
+
+    #[test]
+    fn only_a_plan_without_the_model_keeps_it_off() {
+        let lacks = |m: &str| refuses_model(ErrorKind::Transient, m);
+        assert!(lacks("x: The model 'g' requires a Grok subscription."));
+        for passing in [
+            "server_error: The model is not available right now, please try again later.",
+            "server_error: The model grok-5-beta is overloaded",
+            "x: No access to this model today",
+        ] {
+            assert!(!lacks(passing), "{passing}");
+        }
+    }
+
+    #[test]
+    fn a_400_is_about_the_model_only_if_it_says_so_of_that_model() {
+        for text in [
+            "The model grok-5 does not exist",
+            "x: The model `grok-5` does not exist or your team does not have access to it.",
+            "Model 'Grok-5' not found",
+            "Model grok-5 was not found.",
+            "Model not found: grok-5",
+            "Your team does not have access to model grok-5.",
+            "No access to the model \"grok-5\"",
+        ] {
+            assert!(names_missing_model(text, "grok-5"), "{text}");
+        }
+        for text in [
+            "The model grok-5-fast does not exist",
+            "The model grok-5.1 does not exist",
+            "No access to model grok-5-fast",
+            "Invalid schema for function 'access_mcp_resource' on model grok-5",
+            "Model grok-5: tool_choice function 'read_file' not found in tools",
+            "Model grok-5 cannot call 'f': it has no access to it",
+            "Argument not supported on this model: grok-5",
+            "function 'grok-5' not found",
+            "",
+        ] {
+            assert!(!names_missing_model(text, "grok-5"), "{text}");
+        }
+        assert!(!names_missing_model("The model  does not exist", ""));
     }
 }

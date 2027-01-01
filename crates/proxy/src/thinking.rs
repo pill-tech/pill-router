@@ -451,6 +451,35 @@ pub fn sanitize_passthrough_json(
     changed
 }
 
+/// Drop the reasoning items of a Responses `body` whose encrypted content
+/// `sealed` names, whole. How many went.
+pub fn drop_sealed_items(body: &mut Value, sealed: impl Fn(&str) -> bool) -> usize {
+    let Some(items) = body.get_mut("input").and_then(Value::as_array_mut) else {
+        return 0;
+    };
+    let before = items.len();
+    items.retain(|item| {
+        let blob = item.get("encrypted_content").and_then(Value::as_str);
+        item.get("type").and_then(Value::as_str) != Some("reasoning") || !blob.is_some_and(&sealed)
+    });
+    before - items.len()
+}
+
+/// [`drop_sealed_items`] for a request in neutral form: the thinking stays
+/// unsigned, as another family's does. How many signatures went.
+pub fn drop_sealed_signatures(req: &mut CanonicalRequest, sealed: impl Fn(&str) -> bool) -> usize {
+    let mut dropped = 0;
+    for part in req.messages.iter_mut().flat_map(|m| &mut m.content) {
+        if let ContentPart::Thinking { signature, .. } = part
+            && signature.as_deref().is_some_and(&sealed)
+        {
+            *signature = None;
+            dropped += 1;
+        }
+    }
+    dropped
+}
+
 /// Whether `upstream_model` thinks even when `thinking` is left out (Claude
 /// 5.x, Fable, Mythos).
 fn thinks_by_default(upstream_model: &str) -> bool {

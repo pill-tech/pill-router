@@ -197,6 +197,13 @@ impl ControlPlane {
             || quota.as_ref().is_some_and(|q| q.needs_signin);
         let validation_required = status == "validation_required"
             || quota.as_ref().is_some_and(|q| q.validation_required);
+        // What keeps requests off a direct connection, which the account's
+        // checks go around: they ask its CLI.
+        let skipped = self.direct_connection_problem(acct);
+        let (status, last_error) = match skipped {
+            Some(why) if !needs_signin && !validation_required => ("error".to_string(), Some(why)),
+            _ => (status, rec.as_ref().and_then(|r| r.last_error.clone())),
+        };
         Ok(json!({
             "id": acct.id,
             "provider": acct.provider,
@@ -219,7 +226,7 @@ impl ControlPlane {
             "needs_signin": needs_signin,
             "validation_required": validation_required,
             "expiring_soon": expiring_soon,
-            "last_error": rec.as_ref().and_then(|r| r.last_error.clone()),
+            "last_error": last_error,
             "last_checked_at": rec.as_ref().and_then(|r| r.last_checked_at),
             "credential_expires_at": rec.as_ref().and_then(|r| r.credential_expires_at),
             "buckets": quota.as_ref().map(|q| q.buckets.clone()).unwrap_or_default(),
@@ -236,6 +243,20 @@ impl ControlPlane {
             // Whether the account actually serves (see `account_health`).
             "account_health": self.health.view(acct),
         }))
+    }
+
+    /// Why requests skip `acct`, a Grok account connected to xAI directly, as
+    /// far as its owner can do something about it.
+    fn direct_connection_problem(&self, acct: &AccountConfig) -> Option<String> {
+        if acct.provider != SubscriptionProvider::Grok || !acct.enabled || !acct.http_oauth_enabled
+        {
+            return None;
+        }
+        if self.router.cli_versions().too_old(&acct.id) {
+            return Some(pill_router_core::grok::CLI_TOO_OLD.to_string());
+        }
+        let home = pill_router_acp::harness::account_home(&self.data_dir, acct.provider, &acct.id);
+        pill_router_acp::credentials::unusable_sign_in(&home).map(|why| why.to_string())
     }
 
     pub async fn accounts_list(&self) -> Result<Value, ControlError> {
@@ -555,6 +576,9 @@ impl ControlPlane {
         // The prompt capabilities its harness advertised: an account
         // re-added under this id reports its own once its harness starts.
         self.router.prompt_caps().remove(&id);
+        // So does its Grok CLI's version, and what its direct connection left.
+        self.router.cli_versions().remove(&id);
+        self.proxy.forget_account(&id);
         self.router.locks().clear(&account_key(&id));
         // Its per-model locks too, so a later account with this id starts clean.
         self.router
