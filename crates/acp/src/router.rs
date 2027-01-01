@@ -4292,7 +4292,7 @@ impl<'a> EffortPlan<'a> {
         let mut choices: Vec<&str> = Vec::new();
         let wanted = wanted.into_iter().flatten();
         for c in wanted
-            .filter_map(|w| crate::grok::pick_effort(&offered, w))
+            .filter_map(|w| pill_router_core::grok::pick_effort(&offered, w))
             .chain(default.filter(|d| offered.contains(d)))
         {
             if !choices.contains(&c) {

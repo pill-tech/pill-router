@@ -74,12 +74,13 @@ pub(crate) fn gets_own_body(client: ApiDialect, p: &ApiProviderConfig) -> bool {
 /// Whether target `key` gets a `client`-dialect body as the client sent it
 /// (same-dialect passthrough): an API provider by [`gets_own_body`], or an
 /// HTTP OAuth account whose wire is the client's (Claude Code: Anthropic
-/// Messages; Codex: OpenAI Responses). ACP harnesses never do.
+/// Messages; Codex: OpenAI Responses; never Grok, see
+/// [`crate::oauth::relays_client_body`]). ACP harnesses never do.
 pub(crate) fn passes_through(cfg: &RouterConfig, client: ApiDialect, key: &str) -> bool {
     if let Some(id) = key.strip_prefix("acct:") {
         cfg.account(id).is_some_and(|a| {
             crate::oauth::http_oauth_allowed(a).is_ok()
-                && crate::oauth::oauth_dialect(a.provider) == Some(client)
+                && crate::oauth::relays_client_body(a.provider, client)
         })
     } else if let Some(id) = key.strip_prefix("api:") {
         cfg.api_provider(id)
@@ -102,7 +103,7 @@ pub(crate) fn same_wire(cfg: &RouterConfig, client: ApiDialect, key: &str) -> bo
     if let Some(id) = key.strip_prefix("acct:") {
         cfg.account(id).is_some_and(|a| {
             crate::oauth::http_oauth_allowed(a).is_ok()
-                && crate::oauth::oauth_dialect(a.provider) == Some(client)
+                && crate::oauth::relays_client_body(a.provider, client)
         })
     } else if let Some(id) = key.strip_prefix("api:") {
         cfg.api_provider(id).is_some_and(|p| p.dialect == client)
@@ -132,6 +133,16 @@ pub(crate) fn wire_tools_ok(
                 .is_some_and(|p| p.dialect == ApiDialect::OpenaiChat))
 }
 
+/// Whether target `key` is a Grok account connected to xAI directly.
+fn is_direct_grok(cfg: &RouterConfig, key: &str) -> bool {
+    key.strip_prefix("acct:")
+        .and_then(|id| cfg.account(id))
+        .is_some_and(|a| {
+            a.provider == pill_router_core::SubscriptionProvider::Grok
+                && account_transport(a) == SubTransport::HttpOauth
+        })
+}
+
 /// The prompt capabilities account `id`'s harness last advertised (none
 /// until one initialized, or with no board).
 fn caps_of(caps: Option<&PromptCapsBoard>, id: &str) -> Option<PromptCaps> {
@@ -139,8 +150,8 @@ fn caps_of(caps: Option<&PromptCapsBoard>, id: &str) -> Option<PromptCaps> {
 }
 
 /// What can reach target `key` intact from a `client`-dialect request, by
-/// kind: text and images always; every kind through same-dialect
-/// passthrough; else the kinds the target's wire maps from inline bytes
+/// kind: text and images always (text alone for a Grok account connected to
+/// xAI directly); every kind through same-dialect passthrough; else the kinds the target's wire maps from inline bytes
 /// (a translation to an API provider's or an HTTP OAuth account's wire),
 /// or, for an ACP harness, those its advertised capabilities allow (all
 /// while none are known: the prompt-time build decides). `caps` is the
@@ -153,6 +164,10 @@ pub fn carriable(
 ) -> ModalitySet {
     if passes_through(cfg, client, key) {
         return pill_router_core::Modality::ALL.into_iter().collect();
+    }
+    // Only text goes to xAI directly, not even images.
+    if is_direct_grok(cfg, key) {
+        return ModalitySet::of(&[pill_router_core::Modality::Text]);
     }
     let wire = if let Some(id) = key.strip_prefix("acct:") {
         match cfg.account(id) {
@@ -281,7 +296,7 @@ pub(crate) fn reasoning_ids_ok(
         .and_then(|id| cfg.account(id))
         .is_some_and(|a| {
             account_transport(a) == SubTransport::HttpOauth
-                && crate::oauth::oauth_dialect(a.provider) == Some(ApiDialect::OpenaiResponses)
+                && crate::oauth::relays_client_body(a.provider, ApiDialect::OpenaiResponses)
         })
 }
 
@@ -722,6 +737,15 @@ provider = "codex"
 http_oauth_enabled = true
 
 [[accounts]]
+id = "gk-oauth"
+provider = "grok"
+http_oauth_enabled = true
+
+[[accounts]]
+id = "gk-acp"
+provider = "grok"
+
+[[accounts]]
 id = "ag"
 provider = "antigravity"
 
@@ -779,6 +803,34 @@ target = { kind = "api_provider_pool", providers = ["anth", "anth-inline", "chat
 
     fn kinds(ms: &[Modality]) -> MediaShape {
         MediaShape::of_kinds(ModalitySet::of(ms))
+    }
+
+    #[test]
+    fn a_grok_account_connected_directly_takes_text_alone() {
+        let cfg = RouterConfig::parse(CFG).unwrap();
+        let (on, off) = ("acct:gk-oauth", "acct:gk-acp");
+        for client in [
+            ApiDialect::OpenaiResponses,
+            ApiDialect::OpenaiChat,
+            ApiDialect::AnthropicMessages,
+        ] {
+            assert!(!passes_through(&cfg, client, on));
+            assert!(!same_wire(&cfg, client, on));
+            let set = |key| carriable(&cfg, None, client, key);
+            assert_eq!(set(on).names(), ["text"]);
+            assert!(set(off).contains(Modality::Image));
+            let image = MediaShape::of_kinds(MediaSet::of(&[Modality::Image]));
+            assert!(!can_carry(&cfg, None, "grok-9", client, on, &image));
+            assert!(can_carry(&cfg, None, "grok-9", client, off, &image));
+            let hosted = MediaShape {
+                wire_tools: true,
+                chat_tools: true,
+                ..Default::default()
+            };
+            assert!(!wire_tools_ok(&cfg, client, on, &hosted));
+            let text = MediaShape::default();
+            assert!(can_carry(&cfg, None, "grok-9", client, on, &text));
+        }
     }
 
     #[test]

@@ -655,6 +655,21 @@ export function AccountDrawer({
                   label={`HTTP OAuth for ${name}`}
                   checked={a.http_oauth_enabled}
                   agentConfirm={`Switches ${name} between HTTP OAuth and the app connection`}
+                  confirmOn={
+                    a.provider === "grok"
+                      ? {
+                          title: "Connect straight to xAI?",
+                          description:
+                            "Coding apps can then use their tools with this Grok plan. xAI hasn't said apps like this one may do that. It could limit or suspend your account.",
+                          confirmLabel: "Turn on",
+                          onConfirm: async () => {
+                            await patch(`/api/accounts/${encodeURIComponent(a.id)}`, { http_oauth_enabled: true })
+                            invalidate()
+                            notifyOk("HTTP OAuth on")
+                          },
+                        }
+                      : undefined
+                  }
                   onChange={(v) => toggle({ http_oauth_enabled: v }, v ? "HTTP OAuth on" : "Back to the app connection")}
                 >
                   <span>{a.http_oauth_enabled ? "HTTP OAuth" : "Through the app"}</span>

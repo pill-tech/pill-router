@@ -1440,6 +1440,30 @@ impl ModelCatalog {
             .map(|r| (r.speeds, r.default_speed))
     }
 
+    /// The efforts subscription account `account_id` lists for `model`, the id
+    /// it is asked for, from its freshest row with any. `None`: not known (the
+    /// catalog is off, or no fresh row of the account lists any).
+    pub fn account_efforts(
+        &self,
+        cfg: &RouterConfig,
+        account_id: &str,
+        model: &str,
+        now: DateTime<Utc>,
+    ) -> Option<Vec<String>> {
+        if !cfg.catalog.enabled {
+            return None;
+        }
+        let g = self.discovered.read();
+        merged_rows(g.get(model)?, stale_cutoff(cfg, now))
+            .into_iter()
+            .find(|r| {
+                r.source_kind == DiscoveredSourceKind::Subscription
+                    && r.source_id == account_id
+                    && !r.efforts.is_empty()
+            })
+            .map(|r| r.efforts)
+    }
+
     /// What the sources `wanted` accepts listed, by model id, from their
     /// fresh rows: each id once, with the first display name, the union of
     /// the efforts and the first default among them, and when a row was last

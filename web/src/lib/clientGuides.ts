@@ -49,11 +49,11 @@ export const MCP_TOKEN_PLACEHOLDER = "<mcp-token>"
 export const NODE_PLACEHOLDER = "<node-id>"
 /** Any non-empty key satisfies clients that insist on one while the data plane is open. */
 export const OPEN_KEY = "pill-router"
-/** Coding CLIs send tools; ACP-only subscription accounts reject them over `/v1/*`. */
+/** Coding CLIs send tools; subscription accounts behind their app reject them over `/v1/*`. */
 export const TOOLS_NOTE: NotePart[] = [
   "Tool calls over HTTP need an API tier, or ",
   { to: "/accounts", text: "HTTP OAuth" },
-  " on a Claude Code or Codex account.",
+  " on a Claude Code, Codex or Grok account.",
 ]
 /** Codex declares its own tools in a shape only the OpenAI Responses wire keeps. */
 export const CODEX_TOOLS_NOTE: NotePart[] = [

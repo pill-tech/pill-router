@@ -12,6 +12,7 @@ pub mod credentials;
 pub mod error;
 pub mod events;
 pub mod grants;
+pub mod grok;
 pub mod harness_offer;
 pub mod layout;
 pub mod modality;

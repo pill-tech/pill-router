@@ -2227,6 +2227,8 @@ pub struct HarnessManager {
     /// Where each account's harness `promptCapabilities` are recorded once
     /// it initializes (see [`prompt_capabilities`]).
     prompt_caps: Option<Arc<pill_router_core::modality::PromptCapsBoard>>,
+    /// Where the version each Grok account's CLI reported is noted.
+    cli_versions: Option<Arc<pill_router_core::grok::CliVersions>>,
     /// Grok accounts whose models were waited for in vain (see
     /// [`HarnessManager::note_models_read`]). Written under the `children` lock.
     models_unread: Mutex<HashSet<String>>,
@@ -2255,6 +2257,7 @@ impl HarnessManager {
             ending: Mutex::new(Vec::new()),
             init_locks: Mutex::new(HashMap::new()),
             prompt_caps: None,
+            cli_versions: None,
             models_unread: Mutex::default(),
             shutdown: ShutdownFlag::new(),
         }
@@ -2278,6 +2281,12 @@ impl HarnessManager {
         board: Arc<pill_router_core::modality::PromptCapsBoard>,
     ) -> Self {
         self.prompt_caps = Some(board);
+        self
+    }
+
+    /// Note the version each Grok account's CLI reports on `board`.
+    pub fn with_cli_versions(mut self, board: Arc<pill_router_core::grok::CliVersions>) -> Self {
+        self.cli_versions = Some(board);
         self
     }
 
@@ -2583,6 +2592,12 @@ impl HarnessManager {
             if !down && !removed {
                 if let Some(board) = &self.prompt_caps {
                     board.set(account.id.clone(), prompt_capabilities(&child.agent_info()));
+                }
+                if account.provider == SubscriptionProvider::Grok
+                    && let Some(board) = &self.cli_versions
+                    && let Some(v) = grok::reported_version(&child.agent_info())
+                {
+                    board.set(&account.id, v);
                 }
                 // A dead one, which an open session may still hold. It stays
                 // in sight until `end_dead` ends it.

@@ -25,11 +25,16 @@
 //! The CLI alone renews its sign-in, in `auth.json`: see
 //! [`crate::credentials`].
 
+use pill_router_core::grok::{Refusal, refusal};
 use pill_router_core::routing::LockKind;
-use pill_router_core::{OAuthCredential, SecretString};
+use pill_router_core::{
+    CoreError, CoreResult, OAuthCredential, SecretString, SubscriptionProvider,
+};
 use serde_json::{Value, json};
 use std::path::Path;
+use std::time::Duration;
 
+use crate::harness::HarnessManager;
 use crate::protocol::{
     NO_LIMIT, RpcError, classify_limit_text, codes, parse_harness_quota_reset, redact_url_queries,
 };
@@ -40,7 +45,7 @@ pub const STATE_DIR: &str = ".grok";
 /// The CLI's own sign-in file, relative to the account home.
 pub const CREDENTIAL_FILE: &str = ".grok/auth.json";
 /// The oldest CLI version sessions are opened on (see the module docs).
-pub const MIN_VERSION: [u64; 3] = [1, 0, 122];
+pub use pill_router_core::grok::MIN_VERSION;
 /// Arguments of the CLI's device sign-in.
 pub const LOGIN_ARGS: [&str; 3] = ["--no-auto-update", "login", "--device-auth"];
 
@@ -315,12 +320,8 @@ fn version(text: &str) -> Option<[u64; 3]> {
 
 /// `Err` (why) unless the `initialize` result is of [`MIN_VERSION`] or newer.
 pub fn check_version(init: &Value) -> Result<(), String> {
-    let found = init
-        .pointer("/_meta/agentVersion")
-        .or_else(|| init.pointer("/agentInfo/version"))
-        .and_then(Value::as_str);
     let [a, b, c] = MIN_VERSION;
-    match found {
+    match reported_version(init) {
         Some(v) if version(v).is_some_and(|v| v >= MIN_VERSION) => Ok(()),
         Some(v) => Err(format!(
             "Grok CLI {} is too old: install {a}.{b}.{c} or newer",
@@ -330,6 +331,43 @@ pub fn check_version(init: &Value) -> Result<(), String> {
             "the Grok CLI did not say its version: install {a}.{b}.{c} or newer"
         )),
     }
+}
+
+/// The version an `initialize` result names.
+pub fn reported_version(init: &Value) -> Option<&str> {
+    init.pointer("/_meta/agentVersion")
+        .or_else(|| init.pointer("/agentInfo/version"))
+        .and_then(Value::as_str)
+}
+
+/// The CLI's request for a valid access token. It renews one that is due and
+/// saves its file before it answers (seen with 1.0.122). The answer holds the
+/// token: the router reads the file instead, and drops it unread.
+const RENEW: &str = "_x.ai/auth/getBearerToken";
+/// How long the CLI may take to answer [`RENEW`]: it waits up to 25 s for
+/// another process that renews the same sign-in.
+const RENEW_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Have `account_id`'s CLI renew its token if it is due, starting the CLI when
+/// none runs (one that starts renews a token about to end by itself).
+pub async fn renew_sign_in(harness: &HarnessManager, account_id: &str) -> CoreResult<()> {
+    let cfg = harness.config().current();
+    let account = cfg
+        .account(account_id)
+        .filter(|a| a.provider == SubscriptionProvider::Grok)
+        .ok_or_else(|| CoreError::NotFound(format!("Grok account `{account_id}`")))?;
+    let child = harness
+        .child(account)
+        .await
+        .map_err(|e| CoreError::Invalid(e.to_string()))?;
+    let answer = child.send(RENEW, json!({}), Some(RENEW_TIMEOUT)).await;
+    answer.map(drop).map_err(|e| {
+        CoreError::Invalid(if e.code == codes::METHOD_NOT_FOUND {
+            "this Grok CLI version cannot renew its token when asked; update it".into()
+        } else {
+            plain_error(e, None).message
+        })
+    })
 }
 
 /// The CLI's sign-in file as a stored credential, or `None` when it holds no
@@ -417,31 +455,6 @@ fn details(e: &RpcError) -> Option<(String, Option<u16>)> {
     Some((redact_url_queries(text), status))
 }
 
-/// Whether a refusal means the plan is used up: not a short pause between
-/// requests (status 429), nor something the plan never had (403).
-fn plan_spent(text: &str, status: Option<u16>) -> bool {
-    let t = text.to_ascii_lowercase().replace('_', " ");
-    // With a 403 these may as well say how to get what the plan lacks.
-    let alone = ["credits", "quota"];
-    status != Some(403) && alone.iter().any(|p| t.contains(p))
-        || [
-            "usage limit",
-            "usage pool",
-            "included usage",
-            "weekly limit",
-            "monthly limit",
-            "spending limit",
-            "hit your limit",
-            "reached your limit",
-            "out of usage",
-            "out of credits",
-            // The code of a used-up free allowance, whatever follows it.
-            "free-usage-exhausted",
-        ]
-        .iter()
-        .any(|p| t.contains(p))
-}
-
 /// What the CLI says of a usage request xAI refused for its token, from the
 /// error as the CLI sent it; `None` for any other error. The sign-in may well
 /// be fine: the CLI asks with the token it has, even an expired one it can
@@ -472,83 +485,8 @@ pub fn refused_usage(e: &RpcError) -> Option<String> {
     refused.then_some(text)
 }
 
-/// Whether `text` (lowercase) says a model it names takes a subscription:
-/// "The model 'x' requires a Grok subscription." Without a name it is about
-/// the account.
-fn needs_plan_for_model(text: &str) -> bool {
-    text.split_once("model ").is_some_and(|(_, named)| {
-        named.starts_with(['\'', '"', '`'])
-            && named
-                .split_once(" requires a")
-                .is_some_and(|(_, what)| what.contains("subscription"))
-    })
-}
-
-/// Whether a refusal is about the model asked for, not the account.
-fn refuses_model(text: &str, status: Option<u16>) -> bool {
-    let t = text.to_ascii_lowercase();
-    // The CLI may pass this one on without its status (403).
-    if matches!(status, None | Some(403)) && needs_plan_for_model(&t) {
-        return true;
-    }
-    matches!(status, Some(400 | 403 | 404))
-        && t.contains("model")
-        && [
-            "access",
-            "exist",
-            "not found",
-            "not available",
-            "not include",
-            "not enabled",
-            "not supported",
-            "unsupported",
-            "beta",
-        ]
-        .iter()
-        .any(|p| t.contains(p))
-}
-
-/// What xAI says when it refuses what a prompt asks for, without its code:
-/// "permission-denied: I'm sorry, I can't help with that request." (403).
-/// An account that may not do something gets the same code and status, so
-/// only this sentence counts, and only with nothing beside it.
-fn refused_request(text: &str, status: Option<u16>) -> Option<&str> {
-    if status != Some(403) {
-        return None;
-    }
-    let said = text.strip_prefix("permission-denied:").unwrap_or(text);
-    let t = said.to_ascii_lowercase().replace('\u{2019}', "'");
-    let mut t = t.trim().trim_end_matches(['.', '!']);
-    for sorry in ["i'm sorry", "i am sorry", "sorry"] {
-        if let Some(rest) = t.strip_prefix(sorry) {
-            t = rest.trim_start_matches([',', '.', ' ']);
-            t = t.strip_prefix("but ").unwrap_or(t);
-            break;
-        }
-    }
-    let (_, what) = ["i can't ", "i cannot ", "i can not ", "i'm unable to "]
-        .iter()
-        .find_map(|no| Some((no, t.strip_prefix(no)?)))?;
-    let (_, what) = ["help with ", "assist with "]
-        .iter()
-        .find_map(|verb| Some((verb, what.strip_prefix(verb)?)))?;
-    [
-        "that",
-        "this",
-        "that request",
-        "this request",
-        "your request",
-    ]
-    .contains(&what)
-    .then(|| said.trim())
-}
-
-/// An error that is about neither the sign-in, a limit nor the model. `more`:
-/// the CLI said more than `text`.
-fn other_error(code: i64, text: String, status: Option<u16>, more: bool) -> RpcError {
-    if let Some(said) = refused_request(&text, status).filter(|_| !more) {
-        return RpcError::new(codes::REQUEST_REFUSED, said);
-    }
+/// An error that is about neither the sign-in, a limit nor the model.
+fn other_error(code: i64, text: String, status: Option<u16>) -> RpcError {
     // The router reads "quota" as a limit wherever it stands.
     let only_the_word = status == Some(403)
         && classify_limit_text(&text).is_some()
@@ -563,8 +501,9 @@ fn other_error(code: i64, text: String, status: Option<u16>, more: bool) -> RpcE
 /// An error of the CLI in the words and codes the rest of the router reads:
 /// a needed sign-in, a limit (spent plan or short pause), a model this
 /// account's plan does not have (`model`: the one asked for), a prompt xAI
-/// refuses ([`codes::REQUEST_REFUSED`]), or the CLI's own text. The router's
-/// own errors carry no `data` and stay as they are.
+/// refuses ([`codes::REQUEST_REFUSED`]), or the CLI's own text. What xAI's
+/// words mean is decided in [`refusal`], for the direct connection too. The
+/// router's own errors carry no `data` and stay as they are.
 pub fn plain_error(e: RpcError, model: Option<&str>) -> RpcError {
     let found = details(&e);
     let more = says_more(&e);
@@ -573,40 +512,30 @@ pub fn plain_error(e: RpcError, model: Option<&str>) -> RpcError {
     }
     let limited = e.code == RATE_LIMITED;
     let Some((text, status)) = found else {
-        return if limited { limit(e.message, None) } else { e };
+        return match refusal(&e.message, None, limited, false) {
+            Refusal::Spent if limited => limit_of(e.message, LockKind::Hard),
+            _ if limited => limit_of(e.message, LockKind::Transient),
+            _ => e,
+        };
     };
-    match status {
-        Some(402) => limit_of(text, LockKind::Hard),
-        _ if limited || status == Some(429) => limit(text, status),
-        Some(401) => RpcError::new(
+    match refusal(&text, status, limited, more) {
+        Refusal::Spent => limit_of(text, LockKind::Hard),
+        Refusal::Short => limit_of(text, LockKind::Transient),
+        Refusal::SignIn => RpcError::new(
             AUTH_REQUIRED,
             "unauthorized (401): Grok refused the sign-in",
         ),
-        // It may name the model it keeps from answering.
-        Some(403)
-            if plan_spent(&text, status) && !needs_plan_for_model(&text.to_ascii_lowercase()) =>
-        {
-            limit_of(text, LockKind::Hard)
-        }
-        _ if refuses_model(&text, status) => {
+        Refusal::Model => {
             let model = model.unwrap_or("asked for");
             RpcError::new(
                 e.code,
                 format!("unknown model {model}: not available for your plan"),
             )
         }
-        _ if text.is_empty() => RpcError::new(e.code, e.message),
-        _ => other_error(e.code, text, status, more),
+        Refusal::Prompt(said) => RpcError::new(codes::REQUEST_REFUSED, said),
+        Refusal::Other if text.is_empty() => RpcError::new(e.code, e.message),
+        Refusal::Other => other_error(e.code, text, status),
     }
-}
-
-fn limit(text: String, status: Option<u16>) -> RpcError {
-    let kind = if plan_spent(&text, status) {
-        LockKind::Hard
-    } else {
-        LockKind::Transient
-    };
-    limit_of(text, kind)
 }
 
 fn limit_of(text: String, kind: LockKind) -> RpcError {
@@ -620,28 +549,6 @@ fn limit_of(text: String, kind: LockKind) -> RpcError {
         text
     };
     RpcError::new(codes::QUOTA_EXHAUSTED, text).with_data(data)
-}
-
-/// The effort to set for a request that asks for `asked`, from the ones the
-/// session offers: that one, else the nearest known one (the higher of two).
-/// `None`: nothing to set.
-pub fn pick_effort<'a>(offered: &[&'a str], asked: &str) -> Option<&'a str> {
-    use pill_router_core::catalog::CANONICAL_EFFORTS;
-    let asked = asked.trim();
-    if let Some(e) = offered.iter().find(|e| e.eq_ignore_ascii_case(asked)) {
-        return Some(e);
-    }
-    let rank = |e: &str| {
-        CANONICAL_EFFORTS
-            .iter()
-            .position(|c| c.eq_ignore_ascii_case(e))
-    };
-    let want = rank(asked)?;
-    offered
-        .iter()
-        .filter_map(|e| Some((rank(e)?, *e)))
-        .min_by_key(|(r, _)| (r.abs_diff(want), std::cmp::Reverse(*r)))
-        .map(|(_, e)| e)
 }
 
 /// Id of the session option that sets the effort.
@@ -1193,17 +1100,6 @@ mod tests {
         assert_eq!(of("b"), Some((both, None)));
         assert_eq!(of("c"), Some((vec![], None)));
         assert_eq!(of("d"), None);
-    }
-
-    #[test]
-    fn an_effort_the_session_lacks_takes_the_nearest_offered() {
-        let offered = ["low", "medium", "high"];
-        assert_eq!(pick_effort(&offered, "HIGH"), Some("high"));
-        assert_eq!(pick_effort(&offered, "max"), Some("high"));
-        assert_eq!(pick_effort(&offered, "none"), Some("low"));
-        assert_eq!(pick_effort(&["low", "high"], "medium"), Some("high"));
-        assert_eq!(pick_effort(&offered, "turbo"), None);
-        assert_eq!(pick_effort(&[], "low"), None);
     }
 
     /// What CLI 1.0.122 prints, on stderr.

@@ -116,7 +116,7 @@ pub const TOOLS: &[ToolDef] = &[
                 "provider": provider_enum(),
                 "label": {"type": "string", "maxLength": 128, "description": "Label for a new account (trimmed; no control characters; unique per provider, ignoring case). Blank uses the generated account id; ignored when re-signing."},
                 "account_id": {"type": "string", "description": "Existing account of the same provider to re-sign instead of adding a new one."},
-                "http_oauth_enabled": {"type": "boolean", "description": "Whether the new account runs over HTTP OAuth. Left out: on for claude_code, off for every other provider. Refused with account_id (a re-sign keeps the account's setting) and when true for antigravity or muse."}
+                "http_oauth_enabled": {"type": "boolean", "description": "Whether the new account runs over HTTP OAuth. Left out: on for claude_code, off for every other provider. Refused with account_id (a re-sign keeps the account's setting) and when true for antigravity or muse. For grok, on sends its /v1 chats straight to xAI with the plan's token, which xAI has not said apps like this one may do: it could limit or suspend the account."}
             }})
         },
     },
@@ -150,7 +150,7 @@ pub const TOOLS: &[ToolDef] = &[
     },
     ToolDef {
         name: "account_toggle",
-        description: "Rename an account, enable/disable it, set its routing priority, or toggle opt-in http_oauth_enabled (rejected for Antigravity, Muse and Grok). Pass any combination; status and credentials are kept.",
+        description: "Rename an account, enable/disable it, set its routing priority, or toggle opt-in http_oauth_enabled (rejected for Antigravity and Muse). Pass any combination; status and credentials are kept. For grok, on sends its /v1 chats straight to xAI with the plan's token, which xAI has not said apps like this one may do: it could limit or suspend the account.",
         admin: true,
         schema: || {
             json!({"type": "object", "required": ["account_id"], "properties": {

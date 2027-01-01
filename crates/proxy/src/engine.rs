@@ -62,6 +62,8 @@ use crate::speed;
 use crate::sse::{SseFrame, SseParser};
 use crate::state::{AccountLock, ProxyState};
 use crate::thinking;
+mod grok_direct;
+
 use crate::thinking::{
     SignatureCapture, producing_family, reply_family, sanitize_passthrough_json,
     sanitize_signatures,
@@ -1952,6 +1954,9 @@ struct Tracker {
     /// an error. Dropped before that, the client left.
     ended: bool,
     capture: SignatureCapture,
+    /// The Grok account that answers directly: the encrypted reasoning in its
+    /// reply goes back to it alone.
+    grok_account: Option<String>,
     /// The message id the client received (`msg_...`, `chatcmpl-...`,
     /// `resp_...`), for joining the cache diagnostic log line with client
     /// transcripts.
@@ -2025,6 +2030,12 @@ impl Tracker {
             // Output without a neutral form: about one token.
             StreamEvent::Progress => self.output_bytes += BYTES_PER_TOKEN,
             StreamEvent::Error { .. } => self.ended = true,
+            StreamEvent::SignatureDelta { signature } => {
+                if let Some(id) = &self.grok_account {
+                    let now = self.state.router.now();
+                    self.state.reasoning_issuer.record(signature, id, now);
+                }
+            }
             _ => {}
         }
         self.capture.observe(ev, self.ns, &self.state.signatures);
@@ -2362,6 +2373,15 @@ struct Target<'a> {
 }
 
 impl Target<'_> {
+    /// Whether this is a Grok account asked directly, not through its CLI
+    /// (a harness target has no upstream dialect).
+    fn is_direct_grok(&self) -> bool {
+        self.upstream_dialect.is_some()
+            && self
+                .account
+                .is_some_and(|a| a.provider == SubscriptionProvider::Grok)
+    }
+
     /// Expected producing family of this target's responses.
     fn family(&self) -> pill_router_core::ModelFamily {
         producing_family(
@@ -3930,6 +3950,13 @@ impl Settle {
         if std::mem::replace(&mut self.settled, true) || kind == ErrorKind::CallerStalled {
             return;
         }
+        // xAI's words decide, by the rules for the rest of its errors.
+        let kind = match self.account_provider {
+            Some(SubscriptionProvider::Grok) if !self.harness => {
+                grok_direct::stream_error_kind(kind, msg)
+            }
+            _ => kind,
+        };
         // The router's own shutdown cut the stream: no verdict on the target.
         if shutdown_cuts(&self.state, self.harness, msg) {
             note_shutdown_cut(
@@ -5382,6 +5409,10 @@ impl<'a> Engine<'a> {
             input_estimate: self.ctx.body_len as u64 / BYTES_PER_TOKEN,
             ended: false,
             capture: SignatureCapture::new(producer).on_wire(t.upstream_dialect),
+            grok_account: t
+                .account
+                .filter(|_| t.is_direct_grok())
+                .map(|a| a.id.clone()),
             message_id: None,
             translated: matches!(mode, Mode::Translate),
             diag: diag.clone(),
@@ -6666,6 +6697,9 @@ impl<'a> Engine<'a> {
     /// `client_tools`: the request carries client-side tools, which the
     /// harness backend cannot run, so it never falls back there.
     async fn attempt_oauth(&mut self, acct: &'a AccountConfig, client_tools: bool) -> Outcome {
+        if acct.provider == SubscriptionProvider::Grok {
+            return self.attempt_grok(acct).await;
+        }
         let key = account_key(&acct.id);
         self.trying(&key, Transport::Http);
         // Compaction or web search: JSON passthrough no harness can take.
@@ -9780,7 +9814,7 @@ fn redact_target_names(cfg: &RouterConfig, requested: &str, canonical: &str, tex
 /// every API provider's id, name and upstream model ids; every route's
 /// canonical model id and its tiers' harness model ids; `canonical`; the
 /// host of every API provider's base URL and of the quota pollers'
-/// Anthropic and OpenAI base URLs, and the path of each such base URL that
+/// Anthropic, OpenAI and Grok base URLs, and the path of each such base URL that
 /// holds a segment not in [`GENERIC_PATH_SEGMENTS`]. Trimmed, never empty,
 /// never `requested` (ASCII case aside), each once, the longest first (so a
 /// name never leaves part of a longer one).
@@ -9792,6 +9826,7 @@ fn target_names(cfg: &RouterConfig, requested: &str, canonical: &str) -> Vec<Str
     let mut base_urls: Vec<&str> = vec![
         cfg.pollers.anthropic_base_url.as_str(),
         cfg.pollers.openai_base_url.as_str(),
+        cfg.pollers.grok_base_url.as_str(),
     ];
     for p in &cfg.api_providers {
         names.extend([p.id.clone(), p.name.clone()]);

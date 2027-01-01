@@ -191,6 +191,11 @@ auto_consume_enabled = true
 # antigravity_quota_summary). false keeps those plans unmetered.
 # antigravity_workspace_user_quota = true
 
+# Where a Grok account with http_oauth_enabled = true is asked. That switch is
+# off by default: xAI hasn't said that apps like this one may connect to a plan
+# directly, and it could limit or suspend the account.
+# grok_base_url = "https://cli-chat-proxy.grok.com"
+
 # Dynamic model catalog (on by default). Explicit [[models]] always win;
 # models providers list come next (kept in the database, never written to
 # this file); unconfigured gpt-*, o1*/o3*/o4*, codex-*, claude-*, gemini-*,

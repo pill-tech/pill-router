@@ -40,7 +40,15 @@
 //! - `mock-revoke`: a usage request has its refresh token refused;
 //! - `mock-renewal`: what it has made of its sign-in when it is asked for it
 //!   after a `mock-billing-error`: `refused` (signed out), `broken` (it gives
-//!   an error) or the access token it got.
+//!   an error) or the access token it got;
+//! - `mock-bearer`: what it makes of a request for a valid token: `keep` (the
+//!   one it has), `down` (it cannot renew now), `refused` (signed out),
+//!   `missing` (no such request), `lies` (names a token it did not save) or
+//!   the access token it gets. Without the file it renews a token with less
+//!   than five minutes left, when asked and as it starts;
+//! - `mock-bearer-ms`: how long that takes it.
+//!
+//! Each renewal it is asked for adds a line to `$HOME/mock-renewals`.
 //!
 //! Like the CLI, it empties `requirements.toml` as it starts, unless
 //! `GROK_MANAGED_CONFIG` is `false`.
@@ -49,6 +57,7 @@
 //! environment of the last start is in `$HOME/mock-env`, and each start adds
 //! a line to `$HOME/mock-starts`.
 
+use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::{BufRead, Write};
@@ -86,12 +95,58 @@ fn signed_in() -> Option<Value> {
 }
 
 fn write_auth(key: &str, user: &str) {
-    let auth = json!({"https://auth.x.ai::mock": {
+    write_auth_until(key, user, None);
+}
+
+fn write_auth_until(key: &str, user: &str, ends: Option<DateTime<Utc>>) {
+    let mut auth = json!({"https://auth.x.ai::mock": {
         "key": key, "auth_mode": "oidc", "user_id": user,
         "email": format!("{user}@example.invalid"), "refresh_token": format!("rt-{key}"),
     }});
+    if let Some(at) = ends {
+        auth["https://auth.x.ai::mock"]["expires_at"] = json!(at.to_rfc3339());
+    }
     std::fs::create_dir_all(state()).expect("a state directory");
-    std::fs::write(state().join("auth.json"), auth.to_string()).expect("a sign-in file");
+    // In one step, as the CLI does.
+    let new = state().join("auth.json.new");
+    std::fs::write(&new, auth.to_string()).expect("a sign-in file");
+    std::fs::rename(new, state().join("auth.json")).expect("a sign-in file");
+}
+
+/// Whether the token says it ends within `secs`.
+fn ends_within(secs: i64) -> bool {
+    signed_in().is_some_and(|who| {
+        let at = who["expires_at"]
+            .as_str()
+            .and_then(|t| DateTime::parse_from_rfc3339(t).ok());
+        at.is_some_and(|at| at <= Utc::now() + chrono::Duration::seconds(secs))
+    })
+}
+
+/// Renew the token if it is due, as `mock-bearer` says: the token to answer
+/// with.
+fn bearer() -> Value {
+    let wait = file("mock-bearer-ms").map_or(0, |ms| ms.trim().parse().expect("a number"));
+    std::thread::sleep(Duration::from_millis(wait));
+    let mode = file("mock-bearer");
+    let new = match mode.as_deref().map(str::trim) {
+        Some("keep" | "down") => None,
+        Some("lies") => return json!("at-never-saved"),
+        Some("refused") => {
+            std::fs::write(state().join("auth.json"), "{}").expect("a sign-in file");
+            None
+        }
+        None if !ends_within(300) => None,
+        given => Some(given.unwrap_or("at-renewed").to_string()),
+    };
+    if let (Some(key), Some(who)) = (new, signed_in()) {
+        append("mock-renewals", &key);
+        let user = who["user_id"].as_str().unwrap_or_default();
+        write_auth_until(&key, user, Some(Utc::now() + chrono::Duration::hours(6)));
+    }
+    signed_in()
+        .filter(|_| !ends_within(0))
+        .map_or(Value::Null, |who| who["key"].clone())
 }
 
 fn login(args: &[String]) {
@@ -287,6 +342,10 @@ fn main() {
         std::fs::write(policy, "").expect("a writable home");
     }
 
+    if file("mock-bearer").is_none() && ends_within(300) {
+        bearer();
+    }
+
     let mut sessions: HashMap<String, Session> = HashMap::new();
     let mut opened = 0;
     // Set on one session, the next ones start at it.
@@ -448,6 +507,11 @@ fn main() {
                         "email": who.as_ref().map(|w| w["email"].clone()),
                     })),
                 }
+            }
+            "_x.ai/auth/getBearerToken"
+                if file("mock-bearer").is_none_or(|m| m.trim() != "missing") =>
+            {
+                Ok(json!({"result": {"token": bearer()}}))
             }
             "_x.ai/models/list" => Ok(json!({"result": model_list()})),
             "_x.ai/billing" => {

@@ -2,7 +2,7 @@ import { describe, expect, test } from "vitest"
 import { demoFetch } from "../api/demo"
 import { runwayLabel } from "../lib/runway"
 import { laneAccounts } from "../lib/capacity"
-import type { DetailedForecast, OverviewResponse, ResetsResponse, UsageResponse, UsageSeries } from "../api/types"
+import type { Account, DetailedForecast, OverviewResponse, ResetsResponse, UsageResponse, UsageSeries } from "../api/types"
 
 describe("demo data adds up", () => {
   test("the capacity snapshot covers every account and pools them by plan weight", async () => {
@@ -120,16 +120,21 @@ describe("demo data adds up", () => {
     expect((await add({ provider: "claude_code", label: "Fresh" })).http_oauth_enabled).toBe(true)
     expect((await add({ provider: "claude_code", label: "Opt out", http_oauth_enabled: false })).http_oauth_enabled).toBe(false)
     expect((await add({ provider: "codex", label: "Fresh" })).http_oauth_enabled).toBe(false)
+    expect((await add({ provider: "grok", label: "Fresh" })).http_oauth_enabled).toBe(false)
     await expect(demoFetch("POST", "/api/accounts/signin/start", { provider: "muse", label: "x", http_oauth_enabled: true })).rejects.toMatchObject({ status: 422 })
     await expect(
       demoFetch("POST", "/api/accounts/signin/start", { provider: "claude_code", account_id: "cc-max-4", http_oauth_enabled: true }),
     ).rejects.toMatchObject({ status: 400 })
   })
 
-  test("Antigravity, Muse and Grok refuse HTTP OAuth", async () => {
+  test("Antigravity and Muse refuse HTTP OAuth; a Grok account starts without it and takes it", async () => {
     await expect(demoFetch("PATCH", "/api/accounts/ag-ultra-1", { http_oauth_enabled: true })).rejects.toMatchObject({ status: 422 })
     await expect(demoFetch("PATCH", "/api/accounts/muse-1", { http_oauth_enabled: true })).rejects.toMatchObject({ status: 422 })
-    await expect(demoFetch("PATCH", "/api/accounts/grok-1", { http_oauth_enabled: true })).rejects.toMatchObject({ status: 422 })
+    const grok = async () =>
+      (await demoFetch<{ accounts: Account[] }>("GET", "/api/accounts")).accounts.find((a) => a.id === "grok-1")!
+    expect(await grok()).toMatchObject({ http_oauth_supported: true, http_oauth_enabled: false })
+    await demoFetch("PATCH", "/api/accounts/grok-1", { http_oauth_enabled: true })
+    expect((await grok()).http_oauth_enabled).toBe(true)
   })
 
   test("renames validate like the router", async () => {

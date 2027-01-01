@@ -1,5 +1,6 @@
 //! Grok usage poller: asks the account's own CLI over ACP. Never a prompt,
-//! and never xAI's servers directly (Grok is ACP-only).
+//! and never xAI's servers directly, also for an account whose chats go there
+//! (`http_oauth_enabled`).
 //!
 //! - `_x.ai/auth/info`: whether anyone is signed in;
 //! - `_x.ai/billing`: how much of the plan's included usage is spent, over a

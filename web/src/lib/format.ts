@@ -32,7 +32,8 @@ export function laneName(provider: Provider, group?: string | null, short = fals
   return `${name} (${lane ?? scopeName(group)})`
 }
 
-export const httpOauthAllowed = (p: Provider) => p === "claude_code" || p === "codex"
+/** The providers whose accounts may connect without the app. Never Antigravity or Muse. */
+export const httpOauthAllowed = (p: Provider) => p === "claude_code" || p === "codex" || p === "grok"
 
 export const dialectName: Record<Dialect, string> = {
   openai_chat: "OpenAI Chat",

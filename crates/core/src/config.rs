@@ -761,6 +761,9 @@ pub struct PollerConfig {
     pub interval_secs: u64,
     pub anthropic_base_url: String,
     pub openai_base_url: String,
+    /// The plan endpoint a Grok account with `http_oauth_enabled` is asked at
+    /// (`/v1/responses`). Its access token goes nowhere else.
+    pub grok_base_url: String,
     /// Optional official Antigravity status probe (e.g. a CLI subcommand that
     /// prints quota JSON). When set it is the only Antigravity quota source.
     /// Antigravity completions are ACP-only; quota is otherwise read from the
@@ -821,6 +824,7 @@ impl Default for PollerConfig {
             interval_secs: 300,
             anthropic_base_url: "https://api.anthropic.com".to_string(),
             openai_base_url: "https://chatgpt.com".to_string(),
+            grok_base_url: "https://cli-chat-proxy.grok.com".to_string(),
             antigravity_status_command: None,
             antigravity_quota_summary: true,
             antigravity_workspace_user_quota: true,
@@ -951,7 +955,8 @@ pub struct AccountConfig {
     pub label: String,
     #[serde(default = "default_true")]
     pub enabled: bool,
-    /// Opt-in raw HTTP OAuth execution (Claude Code / Codex only).
+    /// Opt-in raw HTTP OAuth execution (Claude Code, Codex and Grok only; for
+    /// Grok at the owner's risk: xAI has not said that it may be done).
     #[serde(default)]
     pub http_oauth_enabled: bool,
     /// Plan tier, e.g. `pro`, `max_5x`, `max_20x`, `plus`, `business`.
@@ -1296,6 +1301,7 @@ fn account_url_problem(name: &str, raw: &str, base: bool) -> Option<String> {
 
 const ANTHROPIC_BASE: &str = "pollers.anthropic_base_url";
 const OPENAI_BASE: &str = "pollers.openai_base_url";
+const GROK_BASE: &str = "pollers.grok_base_url";
 const QUOTA_BASE: &str = "pollers.antigravity_quota_base_url";
 
 impl PollerConfig {
@@ -1320,6 +1326,12 @@ impl PollerConfig {
         validate_account_url(OPENAI_BASE, &self.openai_base_url, true)
             .map_err(CoreError::Config)?;
         Ok(self.openai_base_url.trim().trim_end_matches('/'))
+    }
+
+    /// As [`Self::anthropic_base`], of `grok_base_url`.
+    pub fn grok_base(&self) -> CoreResult<&str> {
+        validate_account_url(GROK_BASE, &self.grok_base_url, true).map_err(CoreError::Config)?;
+        Ok(self.grok_base_url.trim().trim_end_matches('/'))
     }
 }
 
@@ -1389,6 +1401,7 @@ impl RouterConfig {
                 pollers.openai_base_url.as_str(),
                 true,
             ),
+            (GROK_BASE.to_string(), pollers.grok_base_url.as_str(), true),
         ];
         account_urls.extend(
             pollers
@@ -2416,15 +2429,19 @@ mod tests {
 
     #[test]
     fn rejects_http_oauth_on_acp_only_providers() {
-        for p in ["antigravity", "muse", "grok"] {
+        for p in ["antigravity", "muse"] {
             let text = format!(
                 "[[accounts]]\nid = \"x\"\nprovider = \"{p}\"\nhttp_oauth_enabled = true\n"
             );
             let err = RouterConfig::parse(&text).unwrap_err();
             assert!(matches!(err, CoreError::Compliance(_)), "{p}: {err}");
         }
-        let ok = "[[accounts]]\nid = \"x\"\nprovider = \"codex\"\nhttp_oauth_enabled = true\n";
-        assert!(RouterConfig::parse(ok).is_ok());
+        for p in ["claude_code", "codex", "grok"] {
+            let text = format!(
+                "[[accounts]]\nid = \"x\"\nprovider = \"{p}\"\nhttp_oauth_enabled = true\n"
+            );
+            assert!(RouterConfig::parse(&text).is_ok(), "{p}");
+        }
     }
 
     #[test]
@@ -2531,6 +2548,7 @@ mod tests {
         [pollers]
         anthropic_base_url = "http://usage.example.test"
         openai_base_url = "https://169.254.169.254"
+        grok_base_url = "http://plan.example.test"
         [signin.codex]
         token_url = "http://192.168.1.10/token"
         [[api_providers]]
@@ -2559,6 +2577,7 @@ mod tests {
                 "api provider `literal` base_url",
                 "pollers.anthropic_base_url",
                 "pollers.openai_base_url",
+                "pollers.grok_base_url",
                 "signin.codex.token_url",
             ]
         );
@@ -2573,6 +2592,7 @@ mod tests {
         }
         // Account tokens go nowhere meanwhile.
         assert!(store.current().pollers.anthropic_base().is_err());
+        assert!(store.current().pollers.grok_base().is_err());
 
         // Any other edit still works, before and after a reload.
         for weight in [2, 3] {
@@ -2586,7 +2606,7 @@ mod tests {
         }
         // Another bad value, in place of a bad one or a good one, is refused.
         type Edit = fn(&mut RouterConfig);
-        let edits: [(&str, Edit); 6] = [
+        let edits: [(&str, Edit); 7] = [
             ("api provider `literal` base_url", |c| {
                 c.api_providers[1].base_url = "http://169.254.169.254/v1".into();
             }),
@@ -2598,6 +2618,9 @@ mod tests {
             }),
             ("pollers.openai_base_url", |c| {
                 c.pollers.openai_base_url = "http://192.168.1.10".into();
+            }),
+            ("pollers.grok_base_url", |c| {
+                c.pollers.grok_base_url = "https://plan.example.test/#x".into();
             }),
             ("pollers.antigravity_quota_base_url", |c| {
                 c.pollers.antigravity_quota_base_url = Some("https://[fe80::1]".into());
@@ -2623,6 +2646,7 @@ mod tests {
             .update(|c| {
                 c.pollers.anthropic_base_url = "http://127.0.0.1:9".into();
                 c.pollers.openai_base_url = "https://192.168.1.10/".into();
+                c.pollers.grok_base_url = "http://localhost:9/".into();
                 c.signin.codex.as_mut().unwrap().token_url =
                     Some("https://sso.example.test/token?tenant=1".into());
                 c.api_providers[0].base_url = "http://192.168.1.10:8000/v1".into();
@@ -2633,6 +2657,7 @@ mod tests {
         let cfg = store.current();
         assert!(cfg.url_problems().is_empty());
         assert_eq!(cfg.pollers.openai_base().unwrap(), "https://192.168.1.10");
+        assert_eq!(cfg.pollers.grok_base().unwrap(), "http://localhost:9");
     }
 
     #[test]

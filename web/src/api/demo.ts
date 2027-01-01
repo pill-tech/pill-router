@@ -14,7 +14,7 @@ import {
   runwayFor,
   tierWeight,
 } from "../lib/capacity"
-import { PROVIDERS, capSkip, healthReason, laneName, providerName } from "../lib/format"
+import { PROVIDERS, capSkip, healthReason, httpOauthAllowed, laneName, providerName } from "../lib/format"
 import { runwayLabel, sortRunway } from "../lib/runway"
 import { ApiError, networkError } from "./errors"
 import type {
@@ -967,7 +967,7 @@ function seedAccount(s: Seed): Account {
     enabled: true,
     routing_priority: s.priority ?? "normal",
     http_oauth_enabled: !!s.http,
-    http_oauth_supported: s.provider === "claude_code" || s.provider === "codex",
+    http_oauth_supported: httpOauthAllowed(s.provider),
     status: s.signin ? "needs_signin" : s.verify ? "validation_required" : "active",
     needs_signin: !!s.signin,
     validation_required: !!s.verify,
@@ -2754,7 +2754,7 @@ function handle(method: string, path: string, seg: string[], q: URLSearchParams,
     const httpChoice = typeof b.http_oauth_enabled === "boolean" ? b.http_oauth_enabled : undefined
     if (accountId && httpChoice !== undefined) throw invalid("http_oauth_enabled applies only to a new account")
     const http = httpChoice ?? provider === "claude_code"
-    if (http && provider !== "claude_code" && provider !== "codex") throw new ApiError(422, "compliance_violation", `${provider} is ACP-only`)
+    if (http && !httpOauthAllowed(provider)) throw new ApiError(422, "compliance_violation", `${provider} is ACP-only`)
     if (accountId) {
       const existing = state.accounts.find((a) => a.id === accountId)
       if (!existing) throw notFound(`account \`${accountId}\``)

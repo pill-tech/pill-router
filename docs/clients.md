@@ -59,11 +59,23 @@ an API provider paused by a $0 spend cap (locked or not). While a target that ca
 only out for now (locked, used up, or past a nonzero spend cap until it rolls over), the answer
 is a `503` instead (**When no target can serve** below says when it says not to retry). For a
 coding CLI over `/v1/*`, give the model an API provider tier, or turn on **HTTP OAuth**
-(`http_oauth_enabled = true`) for a Claude Code or Codex account (Codex's own tools need more:
+(`http_oauth_enabled = true`) for a Claude Code, Codex or Grok account (Codex's own tools need more:
 see **Codex · Models** below). A Claude Code account added by sign-in starts with it on, unless
-the sign-in passes `http_oauth_enabled: false`. Antigravity, Muse and Grok are ACP-only: use Antigravity
-and Muse in tool-using sessions through `pill-router acp-stdio`. A Grok subscription has no tools there
-either: for a coding CLI on Grok models, add an xAI API key as an API provider.
+the sign-in passes `http_oauth_enabled: false`. Antigravity and Muse are ACP-only: use them in
+tool-using sessions through `pill-router acp-stdio`.
+
+**Grok plans and tools.** A Grok account goes through the Grok CLI by default, without any tools, in
+`acp-stdio` sessions too. For a coding CLI on Grok models, either add an xAI API key as an API
+provider, or turn on HTTP OAuth for the account: all its `/v1/*` chats then go straight to xAI's plan
+endpoint. **The risk is yours:** xAI hasn't said that apps like this one may do that, and it could
+limit or suspend your account. With it on:
+
+- OpenCode, pi and the Grok CLI work with their own tools, over Chat or Responses. Codex and Muse
+  Code are not listed for it: their tools are untested there.
+- Requests are text only. Images, other files, hosted tools (web search), compaction and stored
+  conversations are refused, or go to another tier of the model. Every request runs at standard speed.
+- The Grok CLI must stay installed on the router's machine. It alone renews the sign-in.
+- A request that fails goes to the next account or tier, never to the CLI instead.
 
 **Company-managed computers.** If an administrator has installed a `managed-mcp.json` for Claude
 Code on the router's computer (in `/etc/claude-code/` on Linux, or
@@ -725,7 +737,9 @@ This translation does not add Codex, which asks for a hosted web search that Cha
 take. Claude and Gemini models on Chat providers don't list Muse Code, and neither does a model that
 mixes Chat providers with a subscription or another kind of API provider, unless it has a Responses
 API provider or a Codex HTTP OAuth account.
-Grok CLI (`grok`) is listed for Grok models only, whichever kind of API provider serves them.
+Grok CLI (`grok`) is listed for Grok models only, whichever kind of API provider serves them. A model
+that only Grok plans serve lists it, `opencode` and `pi`, with `openai_responses` and `openai_chat`,
+while one of its accounts has HTTP OAuth on; with it off it lists no client and no wire.
 `tier_kinds` lists the kinds of tier set up to serve a model, in route order: `subscription` (an
 enabled, signed-in subscription account; one that is rate limited or out of quota still counts)
 and/or `api` (an enabled API provider). It does not follow cooldowns; use `available` for that.

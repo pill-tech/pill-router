@@ -547,6 +547,7 @@ pub struct ModelPoolRouter {
     reset_lists: ResetListBoard,
     health: Arc<HealthBoard>,
     prompt_caps: Arc<crate::modality::PromptCapsBoard>,
+    cli_versions: Arc<crate::grok::CliVersions>,
     harness_speeds: Arc<crate::catalog::HarnessSpeedBoard>,
 }
 
@@ -567,6 +568,7 @@ impl ModelPoolRouter {
             reset_lists: ResetListBoard::default(),
             health: Arc::new(HealthBoard::new()),
             prompt_caps: Arc::new(crate::modality::PromptCapsBoard::new()),
+            cli_versions: Arc::default(),
             harness_speeds: Arc::new(crate::catalog::HarnessSpeedBoard::new()),
         }
     }
@@ -581,6 +583,11 @@ impl ModelPoolRouter {
     /// (a hint only; see [`crate::modality::PromptCaps`]).
     pub fn prompt_caps(&self) -> &Arc<crate::modality::PromptCapsBoard> {
         &self.prompt_caps
+    }
+
+    /// The version each Grok account's CLI reported.
+    pub fn cli_versions(&self) -> &Arc<crate::grok::CliVersions> {
+        &self.cli_versions
     }
 
     /// Live account health (broken accounts excluded, unverified and suspect

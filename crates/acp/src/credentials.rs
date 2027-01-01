@@ -21,17 +21,19 @@
 //! (a sign-in replaced it, or the account was removed) is left as it is (see
 //! [`replaced_since`]).
 //!
-//! Antigravity, Muse and Grok are strictly ACP-only: the refresher never
-//! contacts an OAuth token endpoint for them and never marks them `needs_signin` (their
-//! harness rotates its own credential and reports auth state over ACP). The
-//! one exception lives in the harness manager, which renews an expired
-//! Antigravity access token right before spawning its harness (see
-//! `HarnessManager::child`).
+//! The refresher never contacts an OAuth token endpoint for Antigravity, Muse
+//! or Grok, and never marks them `needs_signin`: their harness rotates its own
+//! credential and reports auth state over ACP. The one exception lives in the
+//! harness manager, which renews an expired Antigravity access token right
+//! before spawning its harness (see `HarnessManager::child`).
 //!
 //! Grok's sign-in belongs to its CLI: every copy in the vault came from the
 //! `auth.json` in the account's home, which the CLI renews and, once its
 //! refresh token is refused, empties. So that file always wins, whatever its
-//! age, and the vault copy is only written into a home that has none.
+//! age, and the vault copy is only written into a home that has none. For an
+//! account connected to xAI directly (`http_oauth_enabled`), the refresher
+//! asks the CLI to renew a token about to end ([`CliRenewal`]), then reads the
+//! file again: what the CLI answers is never used.
 //!
 //! A refresh rejected with `invalid_grant` first re-reads the harness home: a
 //! harness that rotated the single-use refresh token on disk wins the race,
@@ -41,7 +43,9 @@
 
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
+use futures::future::BoxFuture;
 use parking_lot::Mutex;
+use pill_router_core::grok::{NoToken, Token};
 use pill_router_core::netguard::{Destination, OutboundClient, error_text};
 use pill_router_core::{
     ConfigStore, CoreError, CoreResult, CredentialRefresher, Database, OAuthCredential,
@@ -51,9 +55,11 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use tokio::time::Instant;
 use tracing::Instrument;
 
 use crate::harness::{account_home, materialize_credential_with, read_home_credential};
+use crate::removal::unless_removed;
 use crate::signin::{SigninEndpoints, SigninSettingsSource, TokenFormat};
 
 /// Account meta key: when pill-router last sealed a credential into the vault.
@@ -345,6 +351,25 @@ fn reconcile_cli_file(
 /// Whether a harness process is currently live for an account id.
 pub type LiveHarnessProbe = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
+/// Asks the CLI of an account (by id) to renew its sign-in if it is due, and
+/// returns once the CLI has answered. It starts the CLI when none runs. What
+/// the CLI made of it is in its own file, not in the result.
+pub type CliRenewal = Arc<dyn Fn(String) -> BoxFuture<'static, CoreResult<()>> + Send + Sync>;
+
+/// How long a CLI that kept a token, though asked about it, is not asked about
+/// it again: it renews by its own clock, which may be later than
+/// [`REFRESH_SKEW_SECS`].
+const ASK_AGAIN_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The last time an account's CLI was asked to renew its token.
+struct Asked {
+    /// The token it was asked about.
+    about: SecretString,
+    /// Because xAI refused it, not for its age.
+    refused: bool,
+    answered: Instant,
+}
+
 /// Result of one token-endpoint exchange.
 enum Exchange {
     Fresh(OAuthCredential),
@@ -387,6 +412,8 @@ pub struct OAuthRefresher {
     settings: SigninSettingsSource,
     locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     live: Arc<Mutex<Option<LiveHarnessProbe>>>,
+    cli: Arc<Mutex<Option<CliRenewal>>>,
+    asked: Arc<Mutex<HashMap<String, Asked>>>,
 }
 
 impl OAuthRefresher {
@@ -407,7 +434,15 @@ impl OAuthRefresher {
             settings: settings.into(),
             locks: Arc::default(),
             live: Arc::default(),
+            cli: Arc::default(),
+            asked: Arc::default(),
         }
+    }
+
+    /// How a Grok account's CLI is asked to renew its sign-in. Without it, a
+    /// token is used until it ends.
+    pub fn set_cli_renewal(&self, ask: CliRenewal) {
+        *self.cli.lock() = Some(ask);
     }
 
     /// Skip proactive refresh while `probe(account_id)` reports a live harness.
@@ -516,9 +551,9 @@ impl OAuthRefresher {
         provider: SubscriptionProvider,
         old: &OAuthCredential,
     ) -> CoreResult<Exchange> {
-        if !provider.supports_http_oauth() {
+        if !provider.renews_over_http() {
             return Err(CoreError::Compliance(format!(
-                "{provider} is ACP-only; its credential is never refreshed over HTTP"
+                "a {provider} credential is renewed by its own harness, never over HTTP"
             )));
         }
         let Some(refresh) = old.refresh_token.as_ref() else {
@@ -684,6 +719,145 @@ impl OAuthRefresher {
     }
 }
 
+/// The direct connection to xAI, for a Grok account that has it on.
+impl OAuthRefresher {
+    /// Whether `account_id` is a Grok account connected to xAI directly.
+    fn connects_directly(&self, provider: SubscriptionProvider, account_id: &str) -> bool {
+        provider == SubscriptionProvider::Grok
+            && self
+                .config
+                .current()
+                .account(account_id)
+                .is_some_and(|a| a.http_oauth_enabled)
+    }
+
+    /// The sign-in as the account's CLI has it now, and the token in it.
+    /// [`CoreError::NoCredential`] only when the CLI is signed out. An account
+    /// that was removed is not stored again.
+    fn cli_sign_in(&self, account_id: &str) -> CoreResult<(OAuthCredential, Token)> {
+        let provider = SubscriptionProvider::Grok;
+        let home = account_home(&self.data_dir, provider, account_id);
+        let read = unless_removed(&self.config, account_id, |_| {
+            if !home.exists() {
+                return load_vault_credential(&self.db, &self.vault, provider, account_id);
+            }
+            let cred = reconcile_in_turn(&self.db, &self.vault, provider, account_id, &home, None)?;
+            // None is also what a file that cannot be read gives: no sign-out.
+            if cred.is_none()
+                && let Ok(text) = std::fs::read_to_string(home.join(crate::grok::CREDENTIAL_FILE))
+                && let Err(e @ NoToken::Unusable(_)) = pill_router_core::grok::token(&text)
+            {
+                return Err(CoreError::Invalid(format!("account `{account_id}`: {e}")));
+            }
+            Ok(cred)
+        });
+        let cred = read.ok_or_else(|| {
+            CoreError::NotFound(format!("account `{account_id}`: it was removed"))
+        })??;
+        let signed_out = || {
+            CoreError::NoCredential(format!(
+                "needs_signin: account `{account_id}`: {}",
+                NoToken::SignedOut
+            ))
+        };
+        let cred = cred.ok_or_else(signed_out)?;
+        match pill_router_core::grok::token(cred.access_token.expose()) {
+            Ok(token) => Ok((cred, token)),
+            Err(NoToken::SignedOut) => Err(signed_out()),
+            Err(e) => Err(CoreError::Invalid(format!("account `{account_id}`: {e}"))),
+        }
+    }
+
+    /// Whether the CLI was asked about `token` too recently to be asked
+    /// again: since `since`, by a call this one waited for; or a moment ago,
+    /// and the token still counts.
+    fn asked_already(
+        &self,
+        account_id: &str,
+        token: &Token,
+        refused: bool,
+        since: Instant,
+    ) -> bool {
+        self.asked.lock().get(account_id).is_some_and(|a| {
+            a.about.expose() == token.key.expose()
+                && (a.refused || !refused)
+                && (a.answered >= since
+                    || !token.ends_by(Utc::now()) && a.answered.elapsed() < ASK_AGAIN_AFTER)
+        })
+    }
+
+    /// A token that has not ended, asking the account's CLI for a new one when
+    /// this one is about to end, or when xAI refused it (`refused`: the
+    /// credential it was sent from). One such question at a time per account,
+    /// and it runs to its end even if the caller leaves.
+    ///
+    /// The CLI may keep a token that still counts: that one is returned.
+    async fn cli_token(
+        &self,
+        account_id: &str,
+        refused: Option<&str>,
+    ) -> CoreResult<OAuthCredential> {
+        let since = Instant::now();
+        let turn = self.lock_for(account_id).lock_owned().await;
+        let (cred, token) = self.cli_sign_in(account_id)?;
+        let due = match refused {
+            Some(sent) => pill_router_core::grok::token(sent)
+                .is_ok_and(|t| t.key.expose() == token.key.expose()),
+            None => token.ends_by(Utc::now() + Duration::seconds(REFRESH_SKEW_SECS)),
+        };
+        let ask = self.cli.lock().clone();
+        if !due {
+            return Ok(cred);
+        }
+        let Some(ask) =
+            ask.filter(|_| !self.asked_already(account_id, &token, refused.is_some(), since))
+        else {
+            return still_counts(account_id, cred, &token, None);
+        };
+        let (this, id, refused) = (self.clone(), account_id.to_string(), refused.is_some());
+        run_to_end(turn, async move {
+            let asked = ask(id.clone()).await;
+            this.asked.lock().insert(
+                id.clone(),
+                Asked {
+                    about: token.key,
+                    refused,
+                    answered: Instant::now(),
+                },
+            );
+            // Whatever the answer: what is in the file now decides.
+            let (cred, token) = this.cli_sign_in(&id)?;
+            still_counts(&id, cred, &token, asked.err())
+        })
+        .await
+        .unwrap_or_else(|| {
+            Err(CoreError::Invalid(format!(
+                "renewing the token of account `{account_id}` ended unexpectedly"
+            )))
+        })
+    }
+}
+
+/// `cred`, unless its `token` is known to have ended (`why`: what became of
+/// asking the CLI for another).
+fn still_counts(
+    account_id: &str,
+    cred: OAuthCredential,
+    token: &Token,
+    why: Option<CoreError>,
+) -> CoreResult<OAuthCredential> {
+    if !token.ends_by(Utc::now()) {
+        if let Some(why) = why {
+            tracing::warn!(account = account_id, error = %why, "the Grok CLI could not be asked to renew its token; using the one it has");
+        }
+        return Ok(cred);
+    }
+    let why = why.map(|e| format!(": {e}")).unwrap_or_default();
+    Err(CoreError::Invalid(format!(
+        "account `{account_id}`: its Grok token has ended and the Grok CLI did not renew it{why}"
+    )))
+}
+
 fn needs_refresh(c: &OAuthCredential, now: DateTime<Utc>) -> bool {
     c.expires_at
         .is_some_and(|e| e <= now + Duration::seconds(REFRESH_SKEW_SECS))
@@ -693,10 +867,13 @@ fn needs_refresh(c: &OAuthCredential, now: DateTime<Utc>) -> bool {
 impl CredentialRefresher for OAuthRefresher {
     async fn fresh(&self, account_id: &str) -> CoreResult<OAuthCredential> {
         let provider = self.provider_of(account_id)?;
+        if self.connects_directly(provider, account_id) {
+            return self.cli_token(account_id, None).await;
+        }
         let turn = self.lock_for(account_id).lock_owned().await;
         let cred = self.current(provider, account_id)?;
-        // ACP-only providers: the harness owns its credential lifecycle.
-        if !provider.supports_http_oauth() {
+        // The harness owns its credential lifecycle.
+        if !provider.renews_over_http() {
             return Ok(cred);
         }
         let now = Utc::now();
@@ -716,16 +893,21 @@ impl CredentialRefresher for OAuthRefresher {
         rejected_access_token: &str,
     ) -> CoreResult<OAuthCredential> {
         let provider = self.provider_of(account_id)?;
+        if self.connects_directly(provider, account_id) {
+            return self
+                .cli_token(account_id, Some(rejected_access_token))
+                .await;
+        }
         let turn = self.lock_for(account_id).lock_owned().await;
         let cred = self.current(provider, account_id)?;
         if cred.access_token.expose() != rejected_access_token {
             // Someone else already rotated it while we waited.
             return Ok(cred);
         }
-        if !provider.supports_http_oauth() {
-            // Auth state of ACP-only providers comes from their harness.
+        if !provider.renews_over_http() {
+            // Its auth state comes from its harness.
             return Err(CoreError::NoCredential(format!(
-                "{provider} is ACP-only; its harness refreshes its own credential"
+                "a {provider} credential is renewed by its own harness"
             )));
         }
         self.refresh(turn, provider, account_id, cred).await

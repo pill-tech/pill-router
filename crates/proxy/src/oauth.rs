@@ -1,4 +1,4 @@
-//! Opt-in HTTP OAuth executors (Claude Code and Codex only) and provider
+//! Opt-in HTTP OAuth executors (Claude Code, Codex and Grok) and provider
 //! rate-limit header handling with the monotonic `sent_at` guard.
 
 use chrono::{DateTime, Duration, TimeZone, Utc};
@@ -18,9 +18,9 @@ use serde::Serialize;
 use serde_json::Value;
 use std::collections::HashMap;
 
-/// Compliance guard: the HTTP OAuth path is only for Claude Code / Codex
-/// accounts that explicitly opted in. Antigravity, Muse and Grok are
-/// refused always.
+/// Compliance guard: the HTTP OAuth path is only for Claude Code, Codex and
+/// Grok accounts that explicitly opted in. Antigravity and Muse are refused
+/// always.
 pub fn http_oauth_allowed(account: &AccountConfig) -> Result<(), CoreError> {
     if !account.provider.supports_http_oauth() {
         return Err(CoreError::Compliance(format!(
@@ -247,15 +247,26 @@ pub fn codex_turn_identity_headers(
 pub fn oauth_dialect(provider: SubscriptionProvider) -> Option<ApiDialect> {
     match provider {
         SubscriptionProvider::ClaudeCode => Some(ApiDialect::AnthropicMessages),
-        SubscriptionProvider::Codex => Some(ApiDialect::OpenaiResponses),
-        SubscriptionProvider::Antigravity
-        | SubscriptionProvider::Muse
-        | SubscriptionProvider::Grok => None,
+        SubscriptionProvider::Codex | SubscriptionProvider::Grok => {
+            Some(ApiDialect::OpenaiResponses)
+        }
+        SubscriptionProvider::Antigravity | SubscriptionProvider::Muse => None,
     }
+}
+
+/// Whether an HTTP OAuth account of `provider` is sent a `client`-dialect
+/// request as the client's own body: its wire is the client's. Never Grok,
+/// though it speaks Responses: its requests are always built by the router,
+/// so nothing a Responses client alone can say (hosted tools, media, file
+/// ids, compaction, web search) ever reaches xAI with a plan's token.
+pub fn relays_client_body(provider: SubscriptionProvider, client: ApiDialect) -> bool {
+    provider != SubscriptionProvider::Grok && oauth_dialect(provider) == Some(client)
 }
 
 /// Build the endpoint, dialect and headers for an opted-in subscription account.
 /// `route` picks the Codex endpoint; Claude Code always uses `/v1/messages`.
+/// Refused for Grok, whose stored credential is its CLI's whole sign-in file:
+/// see [`grok_target`].
 pub fn oauth_target(
     account: &AccountConfig,
     cred: &OAuthCredential,
@@ -297,11 +308,178 @@ pub fn oauth_target(
                 headers,
             })
         }
+        // Its access token is not `cred.access_token`.
+        SubscriptionProvider::Grok => Err(CoreError::Compliance(
+            "a Grok request is built by grok_target alone".into(),
+        )),
         // Unreachable: guarded above, kept explicit for the compliance invariant.
-        SubscriptionProvider::Antigravity
-        | SubscriptionProvider::Muse
-        | SubscriptionProvider::Grok => Err(CoreError::Compliance("ACP-only provider".into())),
+        SubscriptionProvider::Antigravity | SubscriptionProvider::Muse => {
+            Err(CoreError::Compliance("ACP-only provider".into()))
+        }
     }
+}
+
+/// What a direct Grok request names beside its token.
+#[derive(Clone, Copy)]
+pub struct GrokCall<'a> {
+    /// The model id: the plan endpoint routes by this header, not by the body.
+    pub model: &'a str,
+    /// The version of the account's own CLI: the endpoint refuses old ones.
+    pub client_version: &'a str,
+    /// The router's key of the conversation, if it has one.
+    pub session: Option<&'a str>,
+}
+
+/// The endpoint and headers of a direct request on the Grok plan of `account`.
+///
+/// The endpoint and header names are from xAI's public CLI source, and were
+/// seen sent by CLI 1.0.122 to a fake server. Nobody has seen xAI answer the
+/// router's own request. These are all the headers there are: the CLI's
+/// `User-Agent` and client identifier are not claimed, and no client header
+/// is passed on.
+///
+/// `cred` is the CLI's whole sign-in file, refresh token included. Only the
+/// access token in it is used, and without one ([`pill_router_core::grok::token`])
+/// there is no request.
+pub fn grok_target(
+    account: &AccountConfig,
+    cred: &OAuthCredential,
+    pollers: &PollerConfig,
+    call: GrokCall<'_>,
+) -> Result<OAuthTarget, CoreError> {
+    http_oauth_allowed(account)?;
+    if account.provider != SubscriptionProvider::Grok {
+        return Err(CoreError::Compliance("not a Grok account".into()));
+    }
+    let token = pill_router_core::grok::token(cred.access_token.expose())
+        .map_err(|e| CoreError::NoCredential(e.to_string()))?;
+    let plain = |v: &str| !v.is_empty() && v.bytes().all(|b| b.is_ascii_graphic());
+    if !plain(call.model) || !plain(call.client_version) {
+        return Err(CoreError::Invalid("not a Grok model id".into()));
+    }
+    let mut headers: Vec<(String, String)> = vec![
+        (
+            "authorization".into(),
+            format!("Bearer {}", token.key.expose()),
+        ),
+        ("x-xai-token-auth".into(), "xai-grok-cli".into()),
+        // The CLI's source calls this one required beside the one above.
+        (
+            "x-authenticateresponse".into(),
+            "authenticate-response".into(),
+        ),
+        ("x-grok-model-override".into(), call.model.into()),
+        ("x-grok-client-version".into(), call.client_version.into()),
+    ];
+    if let Some(session) = call.session {
+        headers.push(("x-grok-conv-id".into(), grok_conv_id(&account.id, session)));
+    }
+    Ok(OAuthTarget {
+        url: format!("{}/v1/responses", pollers.grok_base()?),
+        dialect: ApiDialect::OpenaiResponses,
+        headers,
+    })
+}
+
+/// The conversation id xAI is told: a hash of the router's own key for it,
+/// another one for each account, in the shape of the ids the CLI sends. Never
+/// a client's own id.
+pub fn grok_conv_id(account_id: &str, session: &str) -> String {
+    let digest = pill_router_core::storage::hash_token(&format!(
+        "grok-conversation\u{0}{account_id}\u{0}{session}"
+    ));
+    uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, digest.as_bytes()).to_string()
+}
+
+/// The fields a direct Grok request may hold. Everything else a Responses
+/// client sent is its own business with OpenAI (ids, metadata, tiers).
+const GROK_FIELDS: &[&str] = &[
+    "model",
+    "input",
+    "tools",
+    "tool_choice",
+    "parallel_tool_calls",
+    "max_output_tokens",
+    "temperature",
+    "top_p",
+    "text",
+    "reasoning",
+];
+
+/// Shape a Responses `body` the router built for the Grok plan endpoint, as
+/// the CLI shapes its own (seen with 1.0.122):
+///
+/// - `stream: true`, `store: false`, and `include` asks for the encrypted
+///   reasoning. A client that wants JSON still gets it;
+/// - the system text is a `system` item that leads the `input`;
+/// - of earlier reasoning only what `issued` accepts stays: the encrypted
+///   content this same account was given. Plain reasoning goes;
+/// - an effort not in `efforts` (the model's; empty: not known) becomes the
+///   nearest one ([`pill_router_core::grok::pick_effort`]);
+/// - no speed, and no field outside [`GROK_FIELDS`]. `max_output_tokens` stays.
+pub fn normalize_grok_body(body: &mut Value, efforts: &[&str], issued: impl Fn(&str) -> bool) {
+    let Some(o) = body.as_object_mut() else {
+        return;
+    };
+    let system = o.remove("instructions");
+    o.retain(|k, v| GROK_FIELDS.contains(&k.as_str()) && !v.is_null());
+    if let Some(input) = o.get_mut("input").and_then(Value::as_array_mut) {
+        input.retain_mut(|item| {
+            if item.get("type").and_then(Value::as_str) != Some("reasoning") {
+                return true;
+            }
+            let Some(sealed) = item.get("encrypted_content").and_then(Value::as_str) else {
+                return false;
+            };
+            if !issued(sealed) {
+                return false;
+            }
+            // Most of xAI's reasoning comes without text: no empty part.
+            if let Some(s) = item.get_mut("summary").and_then(Value::as_array_mut) {
+                s.retain(|p| p.get("text").and_then(Value::as_str) != Some(""));
+            }
+            true
+        });
+        if let Some(text) = system.as_ref().and_then(Value::as_str)
+            && !text.trim().is_empty()
+        {
+            input.insert(
+                0,
+                serde_json::json!({"type": "message", "role": "system", "content": text}),
+            );
+        }
+    }
+    for tool in o
+        .get_mut("tools")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        if let Some(t) = tool.as_object_mut() {
+            t.retain(|_, v| !v.is_null());
+        }
+    }
+    let asked = o
+        .get("reasoning")
+        .and_then(|r| r.get("effort"))
+        .and_then(Value::as_str);
+    let effort = match asked {
+        Some(e) if !efforts.is_empty() => {
+            pill_router_core::grok::pick_effort(efforts, e).map(str::to_string)
+        }
+        e => e.map(str::to_string),
+    };
+    let mut reasoning = serde_json::json!({"summary": "concise"});
+    if let Some(e) = effort {
+        reasoning["effort"] = Value::String(e);
+    }
+    o.insert("reasoning".into(), reasoning);
+    o.insert("stream".into(), Value::Bool(true));
+    o.insert("store".into(), Value::Bool(false));
+    o.insert(
+        "include".into(),
+        serde_json::json!([REASONING_ENCRYPTED_CONTENT]),
+    );
 }
 
 /// Token-limit fields the Codex `/backend-api/codex/responses` endpoint rejects.
@@ -313,7 +491,7 @@ const REASONING_ENCRYPTED_CONTENT: &str = "reasoning.encrypted_content";
 
 /// Apply provider-specific body rules to an outgoing HTTP OAuth request body.
 ///
-/// Only Codex requests are changed. A turn and a compaction
+/// Only Codex requests are changed (Grok's have [`normalize_grok_body`]). A turn and a compaction
 /// (`/responses/compact`) go without another model's plain reasoning
 /// ([`crate::dialect::is_plain_reasoning`]): the upstream refuses the whole
 /// request for it. A turn is also shaped by
@@ -1085,13 +1263,128 @@ mod tests {
                 CodexRoute::Compact,
                 CodexRoute::Search,
             ] {
-                let built = oauth_target(&acct, &cred, &pollers, None, route).ok();
+                let built = oauth_target(&acct, &cred, &pollers, None, route);
+                if provider == SubscriptionProvider::Grok {
+                    // Its credential is a whole file, which this would send.
+                    assert!(matches!(built, Err(CoreError::Compliance(_))));
+                    continue;
+                }
                 assert_eq!(
-                    built.map(|t| t.dialect),
+                    built.ok().map(|t| t.dialect),
                     oauth_dialect(provider),
                     "{provider}"
                 );
             }
+        }
+    }
+
+    fn grok_account(on: bool) -> AccountConfig {
+        AccountConfig {
+            id: "g".into(),
+            provider: SubscriptionProvider::Grok,
+            label: String::new(),
+            enabled: true,
+            http_oauth_enabled: on,
+            plan_tier: String::new(),
+            priority: 0,
+            weight: 1,
+        }
+    }
+
+    const GROK_CALL: GrokCall<'static> = GrokCall {
+        model: "grok-9",
+        client_version: "1.0.122",
+        session: None,
+    };
+
+    #[test]
+    fn a_grok_request_takes_one_field_of_the_sign_in_or_is_none() {
+        let pollers = PollerConfig::default();
+        let cred = |text: String| OAuthCredential {
+            access_token: text.into(),
+            ..Default::default()
+        };
+        let file = json!({"https://auth.x.ai::c": {"key": "at-1", "refresh_token": "rt-1"}});
+        let file = file.to_string();
+        let acct = grok_account(true);
+        let t = grok_target(&acct, &cred(file.clone()), &pollers, GROK_CALL).unwrap();
+        assert_eq!(t.url, "https://cli-chat-proxy.grok.com/v1/responses");
+        assert_eq!(t.dialect, oauth_dialect(acct.provider).unwrap());
+        assert_eq!(t.headers[0].1, "Bearer at-1");
+        assert!(t.headers.iter().all(|(k, v)| !v.contains("rt-1")
+            && !k.contains("user-agent")
+            && k != "x-grok-conv-id"));
+        assert!(!format!("{t:?}").contains("at-1"));
+
+        for bad in [
+            "at-1".to_string(),
+            "{}".into(),
+            file.replace("auth.x.ai", "x.ai"),
+        ] {
+            let e = grok_target(&acct, &cred(bad.clone()), &pollers, GROK_CALL).unwrap_err();
+            assert!(!e.to_string().contains("at-1"), "{bad}: {e}");
+        }
+        let off = grok_target(
+            &grok_account(false),
+            &cred(file.clone()),
+            &pollers,
+            GROK_CALL,
+        );
+        assert!(matches!(off, Err(CoreError::Compliance(_))));
+        for model in ["", "grok 9", "grok-9\r\nx: y"] {
+            let call = GrokCall { model, ..GROK_CALL };
+            assert!(grok_target(&acct, &cred(file.clone()), &pollers, call).is_err());
+        }
+        let plain = PollerConfig {
+            grok_base_url: "http://plan.example.test".into(),
+            ..Default::default()
+        };
+        assert!(grok_target(&acct, &cred(file), &plain, GROK_CALL).is_err());
+    }
+
+    #[test]
+    fn a_grok_conversation_id_is_the_accounts_own_and_never_the_clients() {
+        let id = grok_conv_id("g1", "client-session");
+        assert_eq!(id, grok_conv_id("g1", "client-session"));
+        assert_ne!(id, grok_conv_id("g2", "client-session"));
+        assert_ne!(id, grok_conv_id("g1", "client-session-2"));
+        assert!(uuid::Uuid::parse_str(&id).is_ok());
+    }
+
+    #[test]
+    fn a_grok_body_keeps_only_what_the_endpoint_is_to_get() {
+        let mut b = json!({"model": "grok-9", "instructions": "Be brief.", "input": [
+                {"type": "message", "role": "user", "content": "hi"},
+                {"type": "reasoning", "summary": [{"type": "summary_text", "text": ""}], "encrypted_content": "mine"},
+                {"type": "reasoning", "summary": [], "encrypted_content": "theirs"},
+                {"type": "reasoning", "summary": [{"type": "summary_text", "text": "plain"}]}],
+            "tools": [{"type": "function", "name": "f", "description": null, "parameters": {}}],
+            "tool_choice": "auto", "max_output_tokens": 5, "temperature": 0.5, "top_p": null,
+            "service_tier": "priority", "prompt_cache_key": "k", "user": "u", "metadata": {},
+            "include": ["web_search_call.action.sources"], "store": true, "stream": false,
+            "reasoning": {"effort": "max", "summary": "auto"}});
+        normalize_grok_body(&mut b, &["low", "high"], |s| s == "mine");
+        assert_eq!(
+            b,
+            json!({"model": "grok-9", "input": [
+                    {"type": "message", "role": "system", "content": "Be brief."},
+                    {"type": "message", "role": "user", "content": "hi"},
+                    {"type": "reasoning", "summary": [], "encrypted_content": "mine"}],
+                "tools": [{"type": "function", "name": "f", "parameters": {}}],
+                "tool_choice": "auto", "max_output_tokens": 5, "temperature": 0.5,
+                "include": ["reasoning.encrypted_content"], "store": false, "stream": true,
+                "reasoning": {"effort": "high", "summary": "concise"}})
+        );
+        // Nothing asked for, nothing known: the model's own effort.
+        for (efforts, asked, want) in [
+            (&["low"][..], Value::Null, Value::Null),
+            (&[][..], json!("max"), json!("max")),
+            (&["low"][..], json!("turbo"), Value::Null),
+        ] {
+            let mut b = json!({"input": [], "reasoning": {"effort": asked}});
+            normalize_grok_body(&mut b, efforts, |_| true);
+            assert_eq!(b["reasoning"]["effort"], want);
+            assert_eq!(b["input"], json!([]));
         }
     }
 
