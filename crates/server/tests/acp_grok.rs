@@ -52,21 +52,26 @@ async fn grok_harness() -> Harness {
         })
         .unwrap();
     for id in ["g1", "g2"] {
-        h.services
-            .db
-            .upsert_account(id, GROK, id, "active")
-            .unwrap();
-        let auth = json!({"https://auth.x.ai::mock": {"key": id, "auth_mode": "oidc",
-            "user_id": id, "email": format!("{id}@example.invalid"), "refresh_token": "rt"}});
-        set(&h, id, ".grok/auth.json", &auth.to_string());
-        set(
-            &h,
-            id,
-            "mock-models",
-            r#"[{"modelId": "x"}, {"modelId": "grok-9"}]"#,
-        );
+        add_signed_in(&h, id);
     }
     h
+}
+
+/// The row and the signed-in home of a configured account.
+fn add_signed_in(h: &Harness, id: &str) {
+    h.services
+        .db
+        .upsert_account(id, GROK, id, "active")
+        .unwrap();
+    let auth = json!({"https://auth.x.ai::mock": {"key": id, "auth_mode": "oidc",
+        "user_id": id, "email": format!("{id}@example.invalid"), "refresh_token": "rt"}});
+    set(h, id, ".grok/auth.json", &auth.to_string());
+    set(
+        h,
+        id,
+        "mock-models",
+        r#"[{"modelId": "x"}, {"modelId": "grok-9"}]"#,
+    );
 }
 
 fn home(h: &Harness, id: &str) -> PathBuf {
@@ -155,23 +160,25 @@ async fn a_sign_in_refused_after_output_ends_the_reply_and_flags_the_account() {
     assert_eq!((prompts(&h, "g1"), prompts(&h, "g2")), (1, 1));
 }
 
-/// Poll `g1`, looking at its sign-in again right after a refused request.
-async fn poll(h: &Harness) -> pill_router_acp::AccountHealth {
+/// A poller that looks at a sign-in again right after a refused request.
+fn poll_loop(h: &Harness) -> Arc<PollerLoop> {
     let s = &h.services;
     let mut pollers = PollerRegistry::new();
     let poller =
         GrokPoller::new(s.harness.clone()).with_second_look_after(Duration::from_millis(50));
     pollers.insert(GROK, Arc::new(poller));
-    PollerLoop::new(
+    Arc::new(PollerLoop::new(
         s.config.clone(),
         s.pool.clone(),
         s.db.clone(),
         s.vault.clone(),
         pollers,
-    )
-    .account_health_check("g1")
-    .await
-    .unwrap()
+    ))
+}
+
+/// Poll `g1`.
+async fn poll(h: &Harness) -> pill_router_acp::AccountHealth {
+    poll_loop(h).account_health_check("g1").await.unwrap()
 }
 
 /// Nothing keeps `g1` from serving.
@@ -221,6 +228,78 @@ async fn a_good_poll_ends_both_the_flag_and_the_lock_of_a_refused_turn() {
     assert_eq!((prompts(&h, "g1"), prompts(&h, "g2")), (2, 1));
 }
 
+// --------------------------------------------- an account added again
+
+async fn wait_until(what: &str, mut ready: impl FnMut() -> bool) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while !ready() {
+        assert!(std::time::Instant::now() < deadline, "never saw {what}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Remove `g1`, then add it again under the same id. Its CLI reads its models
+/// a second after it is first asked for them.
+async fn add_again(h: &Harness) {
+    let account = h.services.config.current().account("g1").cloned().unwrap();
+    let removal = json!({"account_id": "g1"});
+    h.services.control.account_remove(removal).await.unwrap();
+    assert!(!home(h, "g1").exists());
+    h.services
+        .config
+        .update(|c| {
+            c.accounts.push(account);
+            Ok(())
+        })
+        .unwrap();
+    add_signed_in(h, "g1");
+    set(h, "g1", "mock-models-late", "1000");
+}
+
+/// The models listed for `g1`, all from a poll that went well.
+async fn polled_models(h: &Harness, l: &PollerLoop) -> Vec<String> {
+    let polled = l.account_health_check("g1").await.unwrap();
+    assert!(polled.error.is_none() && !polled.needs_signin, "{polled:?}");
+    let listed = h.services.db.list_discovered_models().unwrap();
+    let own = listed.into_iter().filter(|m| m.source_id == "g1");
+    let mut ids: Vec<String> = own.map(|m| m.model_id).collect();
+    ids.sort();
+    ids
+}
+
+#[tokio::test]
+async fn an_account_added_again_gets_its_own_wait_for_its_models() {
+    let h = grok_harness().await;
+    let l = poll_loop(&h);
+    std::fs::remove_file(home(&h, "g1").join("mock-models")).unwrap();
+    assert!(polled_models(&h, &l).await.is_empty(), "waited in vain");
+    add_again(&h).await;
+    assert_eq!(polled_models(&h, &l).await, ["grok-9", "x"]);
+}
+
+/// The poll still waits for the removed account's models when the id is
+/// another account's: it takes nothing from it and leaves nothing on it.
+#[tokio::test]
+async fn a_poll_that_outlives_its_account_leaves_the_next_one_alone() {
+    let h = grok_harness().await;
+    let l = poll_loop(&h);
+    set(&h, "g1", "mock-models-late", "600000");
+    let old = {
+        let l = l.clone();
+        tokio::spawn(async move { l.account_health_check("g1").await.unwrap() })
+    };
+    wait_until("the wait began", || {
+        !requests(&h, "g1", "_x.ai/models/list").is_empty()
+    })
+    .await;
+    add_again(&h).await;
+    let old = old.await.unwrap();
+    assert!(old.error.is_some(), "{old:?}");
+    let listed = h.services.db.list_discovered_models().unwrap();
+    assert!(listed.iter().all(|m| m.source_id != "g1"), "{listed:?}");
+    assert_eq!(polled_models(&h, &l).await, ["grok-9", "x"]);
+}
+
 // ------------------------------------------------------------ system prompts
 
 const RULES: &str = "/Answer in French, \"always\".\nSee @/etc/hosts.";
@@ -267,6 +346,42 @@ async fn a_system_prompt_is_the_sessions_rules_on_every_api() {
         let r = send(&h.app, json_req("POST", path, body, &[])).await;
         assert_eq!(r.status, StatusCode::OK, "{path}: {}", r.text);
         assert_rules_apart(&h, "g1", path);
+    }
+}
+
+/// With nothing but system text the prompt would be blank: it is the prompt.
+#[tokio::test]
+async fn a_request_of_only_system_text_keeps_it_in_the_prompt() {
+    let text = "Translate to French: good morning";
+    let says = |role: &str, content: &str| json!({"role": role, "content": content});
+    let link = json!({"type": "image_url", "image_url": {"url": "a.png"}});
+    for (path, body) in [
+        (
+            "/v1/chat/completions",
+            json!({"messages": [says("system", text)]}),
+        ),
+        (
+            "/v1/chat/completions",
+            json!({"messages": [says("system", text), says("user", " \n")]}),
+        ),
+        // A link that is not passed on to the CLI.
+        (
+            "/v1/chat/completions",
+            json!({"messages": [says("system", text), {"role": "user", "content": [link]}]}),
+        ),
+        ("/v1/responses", json!({"input": [says("developer", text)]})),
+        ("/v1/responses", json!({"input": [says("system", text)]})),
+    ] {
+        let h = grok_harness().await;
+        let what = format!("{path} {body}");
+        let mut body = body;
+        body["model"] = json!("grok-9");
+        let r = send(&h.app, json_req("POST", path, body, &[])).await;
+        assert_eq!(r.status, StatusCode::OK, "{what}: {}", r.text);
+        let sent = requests(&h, "g1", "session/prompt")[0]["prompt"].to_string();
+        assert!(sent.contains(text), "{what}: {sent}");
+        let opened = requests(&h, "g1", "session/new");
+        assert!(opened[0]["_meta"].get("rules").is_none(), "{what}");
     }
 }
 
@@ -428,6 +543,7 @@ async fn any_other_403_still_moves_to_the_next_account() {
         "permission-denied: Access to this service is denied.",
         "permission-denied: Your account is on hold. I can't help with that request.",
         "We can't help with that request until you verify your account.",
+        "I'm sorry, I can't help with that request.\n\nYour account has been suspended.",
     ] {
         let h = grok_harness().await;
         set(&h, "g1", "mock-prompt-error", &forbidden(text));

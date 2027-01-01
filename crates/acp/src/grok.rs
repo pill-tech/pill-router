@@ -276,8 +276,13 @@ fn links_to_a_file(block: &Value) -> bool {
         && !block
             .get("uri")
             .and_then(Value::as_str)
-            .and_then(|u| url::Url::parse(u.trim()).ok())
-            .is_some_and(|u| matches!(u.scheme(), "http" | "https"))
+            .is_some_and(is_web_link)
+}
+
+/// Whether `link` is an `http(s)` address: the only kind [`plain_prompt`]
+/// passes on.
+pub fn is_web_link(link: &str) -> bool {
+    url::Url::parse(link.trim()).is_ok_and(|u| matches!(u.scheme(), "http" | "https"))
 }
 
 /// How many tools a `session/update` says its session has (`None`: it does
@@ -372,15 +377,28 @@ fn field(entry: &Value, name: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+/// The text an error of the CLI carries: its `data`, or the `message` in it.
+fn raw_text(e: &RpcError) -> Option<&str> {
+    let data = e.data.as_ref()?;
+    data.as_str()
+        .or_else(|| data.get("message").and_then(Value::as_str))
+}
+
+/// Whether an error says more than the first paragraph [`details`] reads.
+fn says_more(e: &RpcError) -> bool {
+    raw_text(e)
+        .and_then(|raw| raw.split_once("\n\n"))
+        .is_some_and(|(_, rest)| !rest.trim().is_empty())
+}
+
 /// What an error of the CLI says, and the HTTP status behind it. It puts both
 /// in `data`: a text, or `{message, http_status}`.
 fn details(e: &RpcError) -> Option<(String, Option<u16>)> {
-    let data = e.data.as_ref()?;
-    let raw = data
-        .as_str()
-        .or_else(|| data.get("message").and_then(Value::as_str))?;
-    let status = data
-        .get("http_status")
+    let raw = raw_text(e)?;
+    let status = e
+        .data
+        .as_ref()
+        .and_then(|data| data.get("http_status"))
         .and_then(Value::as_u64)
         .and_then(|n| u16::try_from(n).ok());
     // Details for a person at a terminal (the models, how to sign in) follow
@@ -525,9 +543,10 @@ fn refused_request(text: &str, status: Option<u16>) -> Option<&str> {
     .then(|| said.trim())
 }
 
-/// An error that is about neither the sign-in, a limit nor the model.
-fn other_error(code: i64, text: String, status: Option<u16>) -> RpcError {
-    if let Some(said) = refused_request(&text, status) {
+/// An error that is about neither the sign-in, a limit nor the model. `more`:
+/// the CLI said more than `text`.
+fn other_error(code: i64, text: String, status: Option<u16>, more: bool) -> RpcError {
+    if let Some(said) = refused_request(&text, status).filter(|_| !more) {
         return RpcError::new(codes::REQUEST_REFUSED, said);
     }
     // The router reads "quota" as a limit wherever it stands.
@@ -548,6 +567,7 @@ fn other_error(code: i64, text: String, status: Option<u16>) -> RpcError {
 /// own errors carry no `data` and stay as they are.
 pub fn plain_error(e: RpcError, model: Option<&str>) -> RpcError {
     let found = details(&e);
+    let more = says_more(&e);
     if e.code == AUTH_REQUIRED {
         return RpcError::new(AUTH_REQUIRED, "needs sign-in: the Grok CLI is signed out");
     }
@@ -576,7 +596,7 @@ pub fn plain_error(e: RpcError, model: Option<&str>) -> RpcError {
             )
         }
         _ if text.is_empty() => RpcError::new(e.code, e.message),
-        _ => other_error(e.code, text, status),
+        _ => other_error(e.code, text, status, more),
     }
 }
 
@@ -1113,6 +1133,15 @@ mod tests {
             assert_eq!((e.code, e.message.as_str()), (-32603, text));
             assert_eq!(e.data, None);
         }
+        // Nor with more in another paragraph; blank lines are not more.
+        let refusal = "I'm sorry, I can't help with that request.";
+        let e = http(
+            403,
+            &format!("{refusal}\n\nYour account has been suspended."),
+        );
+        assert_eq!((e.code, e.message.as_str()), (-32603, refusal));
+        let e = http(403, &format!("{refusal}\n\n \n"));
+        assert_eq!(e.code, codes::REQUEST_REFUSED);
     }
 
     #[test]

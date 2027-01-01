@@ -26,6 +26,7 @@
 
 use base64::Engine;
 use chrono::{DateTime, Duration, Utc};
+use pill_router_core::catalog::DiscoveredSourceKind;
 use pill_router_core::config::{AccountConfig, SigninConfig, SigninProviderConfig};
 use pill_router_core::netguard::{Destination, OutboundClient, error_text};
 use pill_router_core::routing::{ModelPoolRouter, account_key};
@@ -1901,7 +1902,11 @@ impl SigninManager {
                         // on, not from the next poll.
                         let listed = || {
                             let rows = self.pool.catalog().discovered();
-                            rows.iter().any(|m| m.source_id == live.id)
+                            // An API provider may have the same id.
+                            rows.iter().any(|m| {
+                                m.source_kind == DiscoveredSourceKind::Subscription
+                                    && m.source_id == live.id
+                            })
                         };
                         if provider == SubscriptionProvider::Grok && !listed() {
                             record_polled_models(

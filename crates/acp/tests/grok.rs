@@ -12,6 +12,7 @@ use pill_router_acp::{
     probe_account_with,
 };
 use pill_router_core::account_health::ProbeErrorClass;
+use pill_router_core::catalog::{DiscoveredEntry, DiscoveredSourceKind};
 use pill_router_core::config::{AccountConfig, HarnessBinary};
 use pill_router_core::quota::BucketKind;
 use pill_router_core::routing::{HarnessRejection, LockKind, account_key, account_model_key};
@@ -1144,6 +1145,128 @@ async fn the_first_poll_of_a_new_account_lists_its_models() {
     assert_eq!(listed, ["grok-9", "grok-built-in"]);
 }
 
+/// How often `g1`'s CLI was asked for its models.
+fn asked_for_models(e: &Env) -> usize {
+    requests(e, "g1", "_x.ai/models/list").len()
+}
+
+/// End `g1`'s CLI as soon as no request is open on it.
+async fn end_cli(e: &Env) {
+    let child = e.harness.current("g1").unwrap();
+    while !e.harness.retire_if_idle("g1", &child).await {
+        assert!(child.is_alive());
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// The file is there before the CLI is first asked, and its answer is still
+/// the built-in list: the one model both have is not all there is.
+#[tokio::test]
+async fn a_poll_waits_for_an_answer_that_is_behind_the_file() {
+    let e = grok_env();
+    set(&e, "g1", "mock-models-late", "0");
+    let with_built_in = MODELS.replace("grok-9-mini", "grok-built-in");
+    set(&e, "g1", "mock-models", &with_built_in);
+    let cache = r#"{"models": {"grok-9": {}, "grok-built-in": {}}}"#;
+    set(&e, "g1", ".grok/models_cache.json", cache);
+    let listed = listed_after_a_poll(&e, &poll_loop(&e)).await;
+    assert_eq!(listed, ["grok-9", "grok-built-in"]);
+}
+
+/// Read while the first question is answered: that answer is right, and the
+/// model the router leaves out of it is no reason to wait.
+#[tokio::test]
+async fn a_first_answer_that_is_right_is_not_waited_for() {
+    let e = grok_env();
+    set(&e, "g1", "mock-models-late", "0");
+    set(&e, "g1", "mock-models-behind", "0");
+    let mut models: Value = serde_json::from_str(MODELS).unwrap();
+    let other = json!({"modelId": "grok-other", "_meta": {"agentType": "codex"}});
+    models.as_array_mut().unwrap().push(other);
+    set(&e, "g1", "mock-models", &models.to_string());
+    let listed = listed_after_a_poll(&e, &poll_loop(&e)).await;
+    assert_eq!(listed, ["grok-9", "grok-9-mini"]);
+    assert_eq!(asked_for_models(&e), 1);
+}
+
+/// The file names a model the CLI never answers with: waited for once, and
+/// the latest answer counts.
+#[tokio::test]
+async fn an_answer_that_never_holds_every_model_is_waited_for_once() {
+    let e = grok_env();
+    set(&e, "g1", "mock-models-late", "0");
+    set(&e, "g1", "mock-models-extra", "grok-hidden");
+    let l = poll_loop(&e);
+    let listed = listed_after_a_poll(&e, &l).await;
+    assert_eq!(listed, ["grok-9", "grok-9-mini"]);
+    let asked = asked_for_models(&e);
+    assert!(asked > 2, "{asked}");
+    assert_eq!(listed_after_a_poll(&e, &l).await, listed);
+    // Not another wait: one more question, and maybe the last of the first
+    // poll, cut off at its limit and written down late.
+    let again = asked_for_models(&e) - asked;
+    assert!(again <= 2, "{again}");
+}
+
+/// A file still being written is no list: the built-in models are not taken
+/// for the account's, and the whole one is waited for.
+#[tokio::test]
+async fn a_half_written_model_file_is_not_read_yet() {
+    for half in ["", r#"{"models": {"gro"#] {
+        let e = grok_env();
+        set(&e, "g1", "mock-models-late", "1000");
+        set(&e, "g1", ".grok/models_cache.json", half);
+        let listed = listed_after_a_poll(&e, &poll_loop(&e)).await;
+        assert_eq!(listed, ["grok-9", "grok-9-mini"], "{half:?}");
+    }
+}
+
+/// The CLI ends while its models are waited for: the poll fails at once, and
+/// the next one waits as the first would have.
+#[tokio::test]
+async fn a_cli_that_ends_during_the_wait_ends_the_poll() {
+    let e = grok_env();
+    set(&e, "g1", "mock-models-late", "600000");
+    let l = poll_loop(&e);
+    let polled = {
+        let l = l.clone();
+        tokio::spawn(async move { l.account_health_check("g1").await.unwrap() })
+    };
+    wait_until("the wait began", || asked_for_models(&e) > 0).await;
+    end_cli(&e).await;
+    let h = polled.await.unwrap();
+    let why = h.error.expect("a failed poll");
+    assert!(why.contains("ended while its models were read"), "{why}");
+    assert!(h.buckets.is_empty() && h.plan_tier.is_none());
+    assert_eq!(e.pool.catalog().discovered_model_count(), 0);
+
+    set(&e, "g1", "mock-models-late", "1000");
+    let listed = listed_after_a_poll(&e, &l).await;
+    assert_eq!(listed, ["grok-9", "grok-9-mini"]);
+}
+
+/// A wait in vain counts until the models are read, not for good.
+#[tokio::test]
+async fn models_once_read_are_waited_for_again() {
+    let e = grok_env();
+    std::fs::remove_file(e.home(GROK, "g1").join("mock-models")).unwrap();
+    let l = poll_loop(&e);
+    assert!(listed_after_a_poll(&e, &l).await.is_empty());
+    set(&e, "g1", "mock-models", MODELS);
+    assert_eq!(listed_after_a_poll(&e, &l).await.len(), 2);
+
+    // A new CLI that has to read them again, and a third model with them.
+    end_cli(&e).await;
+    std::fs::remove_file(e.home(GROK, "g1").join(".grok/models_cache.json")).unwrap();
+    let mut models: Value = serde_json::from_str(MODELS).unwrap();
+    let third = json!({"modelId": "grok-10"});
+    models.as_array_mut().unwrap().push(third);
+    set(&e, "g1", "mock-models", &models.to_string());
+    set(&e, "g1", "mock-models-late", "1000");
+    let listed = listed_after_a_poll(&e, &l).await;
+    assert_eq!(listed, ["grok-10", "grok-9", "grok-9-mini"]);
+}
+
 #[tokio::test]
 async fn listed_models_keep_their_context_window_and_efforts() {
     let e = grok_env();
@@ -1321,6 +1444,58 @@ async fn a_sign_in_ends_with_the_accounts_models_listed() {
     let s = m.start(GROK, "", Some("grok-laptop")).await.unwrap();
     complete(&m, &s.flow_id).await.unwrap();
     assert_eq!(e.db.list_discovered_models().unwrap(), listed);
+}
+
+/// An API provider may have the id a new account gets: its models are not the
+/// account's.
+#[tokio::test]
+async fn a_sign_in_lists_its_models_beside_a_provider_of_the_same_id() {
+    let e = grok_env();
+    let parsed = RouterConfig::parse(
+        r#"
+        [[api_providers]]
+        id = "grok-laptop"
+        dialect = "openai_chat"
+        base_url = "https://api.example.invalid/v1"
+        "#,
+    )
+    .unwrap();
+    e.config
+        .update(|c| {
+            c.api_providers.extend(parsed.api_providers.iter().cloned());
+            Ok(())
+        })
+        .unwrap();
+    let entry = DiscoveredEntry::new("house-model".to_string());
+    let api = DiscoveredSourceKind::ApiProvider;
+    e.pool
+        .catalog()
+        .replace_discovery(&e.db, api, "grok-laptop", vec![entry], e.pool.now())
+        .unwrap();
+
+    let m = logins(&e);
+    let s = m.start_signin(GROK, "Laptop").await.unwrap();
+    set(&e, "grok-laptop", "mock-models", MODELS);
+    let r = complete(&m, &s.flow_id).await.unwrap();
+    assert_eq!(
+        (r.account_id.as_str(), r.status.as_str()),
+        ("grok-laptop", "active")
+    );
+    let listed = e.db.list_discovered_models().unwrap();
+    let of = |kind: DiscoveredSourceKind| {
+        let mut ids: Vec<&str> = listed
+            .iter()
+            .filter(|m| m.source_kind == kind)
+            .map(|m| m.model_id.as_str())
+            .collect();
+        ids.sort();
+        ids
+    };
+    assert_eq!(
+        of(DiscoveredSourceKind::Subscription),
+        ["grok-9", "grok-9-mini"]
+    );
+    assert_eq!(of(api), ["house-model"]);
 }
 
 #[tokio::test]

@@ -28,9 +28,13 @@
 //!   terminal, and waits for the answers (kept in `mock-answers`);
 //! - `mock-models`: the account's models; without it none can be read, and the
 //!   built-in ones are offered instead;
-//! - `mock-models-late`: how many milliseconds after its start it has read
-//!   them. As in the CLI, `models_cache.json` is there a moment before the
-//!   list it answers with changes;
+//! - `mock-models-late`: how many milliseconds after it is first asked for its
+//!   model list it has read them and written `models_cache.json` (`0`: before
+//!   it answers);
+//! - `mock-models-behind`: how many times it is asked with that file there and
+//!   still answers with the built-in ones, as the CLI does for a moment
+//!   (`1` without the file; only with `mock-models-late`);
+//! - `mock-models-extra`: a model that is in `models_cache.json` only;
 //! - `mock-embeds`: it takes files inside a prompt (`embeddedContext`);
 //! - `mock-rotate`: a usage request writes this as the new access token;
 //! - `mock-revoke`: a usage request has its refresh token refused;
@@ -49,8 +53,8 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
-use std::sync::OnceLock;
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
 
 fn home() -> PathBuf {
     PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into()))
@@ -133,9 +137,13 @@ fn error(code: i64, message: &str, data: Value) -> Value {
     json!({"code": code, "message": message, "data": data})
 }
 
-static STARTED: OnceLock<Instant> = OnceLock::new();
+/// With `mock-models-late`: whether it was asked for its model list, whether
+/// it has read the account's, and how many answers are still behind that.
+static ASKED: AtomicBool = AtomicBool::new(false);
+static FETCHED: AtomicBool = AtomicBool::new(false);
+static BEHIND: AtomicUsize = AtomicUsize::new(1);
 
-/// How long after its start the CLI has read the account's models.
+/// How long after it is first asked the CLI has read the account's models.
 fn models_late() -> Option<Duration> {
     let ms = file("mock-models-late")?;
     Some(Duration::from_millis(ms.trim().parse().expect("a number")))
@@ -145,12 +153,13 @@ fn models_late() -> Option<Duration> {
 fn fetch_models() -> Option<Value> {
     let text = file("mock-models").filter(|_| signed_in().is_some())?;
     let list: Value = serde_json::from_str(&text).expect("mock-models is JSON");
-    let ids: serde_json::Map<String, Value> = list
+    let mut ids: serde_json::Map<String, Value> = list
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|m| Some((m["modelId"].as_str()?.to_string(), json!({}))))
         .collect();
+    ids.extend(file("mock-models-extra").map(|id| (id, json!({}))));
     let cache = json!({"models": ids}).to_string();
     std::fs::write(state().join("models_cache.json"), cache).expect("a model cache");
     Some(list)
@@ -158,14 +167,41 @@ fn fetch_models() -> Option<Value> {
 
 /// The account's models once they are read, else the built-in ones.
 fn models() -> Value {
-    let started = STARTED.get_or_init(Instant::now);
-    let moment = Duration::from_millis(300);
-    let read = models_late().is_none_or(|late| started.elapsed() >= late + moment);
+    let now = || FETCHED.load(Ordering::SeqCst) && BEHIND.load(Ordering::SeqCst) == 0;
+    let read = models_late().is_none() || now();
     let list = match read.then(fetch_models).flatten() {
         Some(list) => list,
         None => json!([{"modelId": "grok-built-in", "name": "Built in"}]),
     };
     json!({"currentModelId": list[0]["modelId"], "availableModels": list})
+}
+
+/// The answer to a request for the model list.
+fn model_list() -> Value {
+    if let Some(late) = models_late() {
+        if !ASKED.swap(true, Ordering::SeqCst) {
+            if let Some(n) = file("mock-models-behind") {
+                BEHIND.store(n.trim().parse().expect("a number"), Ordering::SeqCst);
+            }
+            let read = move || {
+                std::thread::sleep(late);
+                fetch_models();
+                FETCHED.store(true, Ordering::SeqCst);
+            };
+            if late.is_zero() {
+                read();
+            } else {
+                std::thread::spawn(read);
+            }
+        }
+        let behind = BEHIND.load(Ordering::SeqCst);
+        if FETCHED.load(Ordering::SeqCst) && behind > 0 {
+            let built_in = models();
+            BEHIND.store(behind - 1, Ordering::SeqCst);
+            return built_in;
+        }
+    }
+    models()
 }
 
 fn options(model: &str, effort: &str) -> Value {
@@ -246,13 +282,6 @@ fn main() {
     let env: Vec<String> = std::env::vars().map(|(k, v)| format!("{k}={v}")).collect();
     std::fs::write(home().join("mock-env"), env.join("\n")).expect("a writable home");
     append("mock-starts", &args.join(" "));
-    STARTED.get_or_init(Instant::now);
-    if let Some(late) = models_late() {
-        std::thread::spawn(move || {
-            std::thread::sleep(late);
-            fetch_models();
-        });
-    }
     let policy = state().join("requirements.toml");
     if std::env::var("GROK_MANAGED_CONFIG").as_deref() != Ok("false") && policy.exists() {
         std::fs::write(policy, "").expect("a writable home");
@@ -420,7 +449,7 @@ fn main() {
                     })),
                 }
             }
-            "_x.ai/models/list" => Ok(json!({"result": models()})),
+            "_x.ai/models/list" => Ok(json!({"result": model_list()})),
             "_x.ai/billing" => {
                 if file("mock-revoke").is_some() {
                     std::fs::write(state().join("auth.json"), "{}").expect("a sign-in file");

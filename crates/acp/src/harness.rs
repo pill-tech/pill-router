@@ -17,7 +17,7 @@ use pill_router_core::shutdown::{HARNESS_SHUTDOWN_MSG, STOP_RACE, ShutdownFlag};
 use pill_router_core::{ConfigStore, Database, OAuthCredential, SubscriptionProvider, Vault};
 
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
@@ -2227,6 +2227,9 @@ pub struct HarnessManager {
     /// Where each account's harness `promptCapabilities` are recorded once
     /// it initializes (see [`prompt_capabilities`]).
     prompt_caps: Option<Arc<pill_router_core::modality::PromptCapsBoard>>,
+    /// Grok accounts whose models were waited for in vain (see
+    /// [`HarnessManager::note_models_read`]). Written under the `children` lock.
+    models_unread: Mutex<HashSet<String>>,
     /// Set by [`HarnessManager::shutdown`]: no harness starts after it, and
     /// the stopped ones fail their pending calls with
     /// [`HARNESS_SHUTDOWN_MSG`]. Shared with the proxy (see
@@ -2252,6 +2255,7 @@ impl HarnessManager {
             ending: Mutex::new(Vec::new()),
             init_locks: Mutex::new(HashMap::new()),
             prompt_caps: None,
+            models_unread: Mutex::default(),
             shutdown: ShutdownFlag::new(),
         }
     }
@@ -2457,6 +2461,29 @@ impl HarnessManager {
     /// The live, cached harness of `account_id`, without spawning one.
     pub fn current(&self, account_id: &str) -> Option<Arc<AcpChild>> {
         self.live(account_id)
+    }
+
+    /// Whether the account's models were waited for in vain, and not read
+    /// since.
+    pub(crate) fn models_unread(&self, account_id: &str) -> bool {
+        self.models_unread.lock().contains(account_id)
+    }
+
+    /// Note whether `child` had its account's models read in time. Nothing
+    /// for a harness that is no longer the account's: after
+    /// [`HarnessManager::stop`] the id may be another account's.
+    pub(crate) fn note_models_read(&self, child: &Arc<AcpChild>, read: bool) {
+        let id = child.account_id();
+        let children = self.children.lock();
+        if !children.get(id).is_some_and(|c| Arc::ptr_eq(c, child)) {
+            return;
+        }
+        let mut unread = self.models_unread.lock();
+        if read {
+            unread.remove(id);
+        } else {
+            unread.insert(id.to_string());
+        }
     }
 
     fn init_lock(&self, account_id: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -2863,7 +2890,9 @@ impl HarnessManager {
 
     /// Stop one account's harness (e.g. after removal or sign-out), and
     /// everything it started. The prompt capabilities it advertised go too:
-    /// the next harness started for the account reports its own.
+    /// the next harness started for the account reports its own. So does the
+    /// note that its models were waited for in vain: an account added again
+    /// under this id gets its own wait.
     pub async fn stop(&self, account_id: &str) {
         let mut children: Vec<Arc<AcpChild>> = {
             let mut children = self.children.lock();
@@ -2871,6 +2900,7 @@ impl HarnessManager {
             if let Some(board) = &self.prompt_caps {
                 board.remove(account_id);
             }
+            self.models_unread.lock().remove(account_id);
             let found = children.remove(account_id);
             if let Some(c) = &found {
                 note_ending(&mut self.ending.lock(), c);

@@ -66,6 +66,21 @@ fn system_text(req: &CanonicalRequest) -> Option<&str> {
     req.system.as_deref().filter(|s| !s.trim().is_empty())
 }
 
+/// Whether the messages alone leave something in a Grok prompt: no blank text,
+/// no prior reasoning, and no image link that
+/// [`plain_prompt`](pill_router_acp::grok::plain_prompt) drops.
+fn asks_grok(req: &CanonicalRequest) -> bool {
+    let mut parts = req.messages.iter().flat_map(|m| &m.content);
+    parts.any(|part| match part {
+        ContentPart::Text { text } => !text.trim().is_empty(),
+        ContentPart::Thinking { .. } => false,
+        ContentPart::Image {
+            source: ImageSource::Url { url },
+        } => starts_like_command(url) || pill_router_acp::grok::is_web_link(url),
+        _ => true,
+    })
+}
+
 /// [`to_acp_prompt`] with `system` as the system text in the prompt (`None`
 /// when the harness is given it another way).
 fn prompt_blocks(
@@ -546,9 +561,10 @@ impl AcpBackend {
         // cannot carry the part).
         let known = self.acp.pool().prompt_caps().get(&account.id);
         // Grok takes a system text inside the prompt for an injection, and
-        // follows it as its session's rules.
+        // follows it as its session's rules. With nothing else to ask, it is
+        // the prompt.
         let (system, rules) = match account.provider {
-            SubscriptionProvider::Grok => (None, system_text(req)),
+            SubscriptionProvider::Grok if asks_grok(req) => (None, system_text(req)),
             _ => (system_text(req), None),
         };
         let built = prompt_blocks(req, system, known.unwrap_or_default());
