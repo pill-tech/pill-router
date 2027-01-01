@@ -179,13 +179,18 @@ pub(crate) fn is_model_exclusion_lock(reason: &str) -> bool {
 }
 
 impl ControlPlane {
-    /// Account-wide locks active now (account id -> end).
-    pub(crate) fn active_account_locks(&self) -> BTreeMap<String, DateTime<Utc>> {
+    /// Account-wide locks active now (account id -> end), without those of
+    /// the accounts in `excluded` ([`PlannerInput::health_excluded`]):
+    /// capacity shows these as excluded (their own count), not locked.
+    pub(crate) fn active_account_locks(
+        &self,
+        excluded: &BTreeSet<String>,
+    ) -> BTreeMap<String, DateTime<Utc>> {
         let cfg = self.config.current();
         let now = self.clock.now();
-        let mut out: BTreeMap<String, DateTime<Utc>> = cfg
-            .accounts
+        cfg.accounts
             .iter()
+            .filter(|a| !excluded.contains(&a.id))
             .filter_map(|a| {
                 self.router
                     .locks()
@@ -193,11 +198,7 @@ impl ControlPlane {
                     .filter(|l| l.until > now)
                     .map(|l| (a.id.clone(), l.until))
             })
-            .collect();
-        // Capacity shows a broken account as excluded (its own count), not
-        // locked: `PlannerInput::health_excluded`.
-        out.retain(|id, _| self.router.health().excluded(id).is_none());
-        out
+            .collect()
     }
 
     /// Hard (quota-exhausted) account-wide locks active now (account id ->
@@ -420,7 +421,7 @@ impl ControlPlane {
             &folded,
             calibration,
             runway,
-            &self.active_account_locks(),
+            &self.active_account_locks(&input.health_excluded),
             &self.route_ranks(&cfg, lead, &input.health_excluded),
             &self.router.priorities().snapshot(),
             family_demand,
@@ -741,11 +742,13 @@ impl ControlPlane {
                 remaining.contains_key(&a.account_id) && a.state == AccountState::Ready
             })
             .count();
-        // A resting account keeps its quota state, but it is not waiting to
-        // come back: it stays out until the operator puts it back.
+        // A resting or excluded account keeps its quota state, but it is not
+        // waiting to come back: the end of its window does not bring it back.
         let waiting = members
             .iter()
-            .filter(|(a, _)| a.state == AccountState::Waiting5h && !a.routing_priority.is_rest())
+            .filter(|(a, _)| {
+                a.state == AccountState::Waiting5h && !a.routing_priority.is_rest() && !a.excluded
+            })
             .count();
         let mut out = json!({
             "pooled_remaining_pct": (share.pooled * 10.0).round() / 10.0,
@@ -995,10 +998,9 @@ impl ControlPlane {
         group: Option<String>,
         what_if: ForecastOptions,
     ) -> Result<Value, ControlError> {
-        let opts = ForecastOptions {
+        let mut opts = ForecastOptions {
             provider,
             group: group.filter(|g| !g.trim().is_empty()),
-            active_locks: self.active_account_locks(),
             ..what_if
         };
         let horizon = |input_days: u32| match horizon_hours {
@@ -1008,6 +1010,7 @@ impl ControlPlane {
         let f = if opts.what_if_active() {
             let mut input = self.view_input(days)?;
             input.horizon_hours = Some(horizon(input.config.horizon_days));
+            opts.active_locks = self.active_account_locks(&input.health_excluded);
             let spend = self.api_provider_spend(&input.usage, input.now);
             build_detailed_forecast(&input, &spend, &opts)
         } else {
@@ -1037,6 +1040,7 @@ impl ControlPlane {
             };
             let t = std::time::Instant::now();
             let input = &cached.input;
+            opts.active_locks = self.active_account_locks(&input.health_excluded);
             let spend = self.api_provider_spend(&input.usage, input.now);
             let f = build_detailed_forecast_from_run(input, &cached.run, &spend, &opts);
             tracing::debug!(

@@ -366,10 +366,11 @@ impl ControlPlane {
             if v["validation_required"].as_bool() == Some(true) {
                 attention.push(json!({"kind": "validation_required", "account_id": a.id, "provider": a.provider}));
             }
-            // A broken account health excludes is flagged by health, never
-            // also as locked.
+            // An excluded account is never flagged as locked: account health
+            // flags a broken one, `direct_problem` is on the account itself.
             if self.router.locks().get(&account_key(&a.id), now).is_some()
                 && self.router.health().excluded(&a.id).is_none()
+                && v["direct_problem"].is_null()
             {
                 attention
                     .push(json!({"kind": "locked", "account_id": a.id, "provider": a.provider}));

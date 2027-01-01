@@ -1697,7 +1697,8 @@ fn flag(d: &Direct, id: &str, used: f64, f: impl Fn(&mut AccountQuota)) {
 
 /// `g1` counts as `state` and has the code `problem`: only a ready one is
 /// usable, has a place in the order and serves in the forecast. `g2` always
-/// does, and is next without it.
+/// does, and is next without it. An excluded one keeps its quota state, and is
+/// never called locked.
 async fn assert_counts(d: &Direct, state: &str, problem: Option<&str>, what: &str) {
     let control = &d.h.services.control;
     let ready = state == "ready";
@@ -1721,8 +1722,14 @@ async fn assert_counts(d: &Direct, state: &str, problem: Option<&str>, what: &st
     };
     assert_eq!(pool["usable_now_pct"], usable, "{what}");
 
+    let flags = v["attention"].as_array().unwrap();
+    let locked = |f: &Value| f["kind"] == "locked" && f["account_id"] == "g1";
+    assert!(!flags.iter().any(locked), "{what}: {flags:?}");
+
     let account = |id| of(&v["capacity"]["accounts"], "account_id", id);
     let (g1, g2) = (account("g1"), account("g2"));
+    let quota = if state == "excluded" { "ready" } else { state };
+    assert_eq!(g1["state"], quota, "{what}");
     assert_eq!(
         g1["usable_now_pct"],
         if ready { 60.0 } else { 0.0 },
@@ -1791,6 +1798,30 @@ async fn an_unusable_direct_connection_is_no_capacity() {
     assert_eq!(d.asked(), ["g1", "g2", "g1"]);
     assert_counts(&d, "ready", None, "tried again").await;
     d.assert_safe();
+}
+
+/// Its full 5 hour window is no wait: the window's end does not bring it back.
+#[tokio::test]
+async fn an_unusable_direct_connection_waits_for_nothing() {
+    let d = polled().await;
+    flag(&d, "g1", 40.0, |q| {
+        let ends = Utc::now() + chrono::Duration::hours(2);
+        let key = BucketKey::new(BucketKind::FiveHour);
+        q.upsert_bucket(QuotaBucket::new(key, 100.0, Some(ends)));
+    });
+    for excluded in [false, true] {
+        if excluded {
+            d.set("g1", ".grok/auth.json", "no sign-in");
+        }
+        let v = d.h.services.control.quotas_summary().await.unwrap();
+        let all = v["capacity"]["accounts"].as_array().unwrap();
+        let g1 = all.iter().find(|a| a["account_id"] == "g1").unwrap();
+        assert_eq!(g1["state"], "waiting_5h");
+        assert_eq!(g1["excluded"], excluded);
+        let models = v["models"].as_array().unwrap();
+        let model = models.iter().find(|m| m["model"] == "grok-9").unwrap();
+        assert_eq!(model["waiting_accounts"], usize::from(!excluded));
+    }
 }
 
 /// What an account is counted as without it stays: behind its CLI, switched
