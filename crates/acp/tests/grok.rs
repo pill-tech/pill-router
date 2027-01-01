@@ -141,12 +141,21 @@ fn account(e: &Env, id: &str) -> AccountConfig {
     e.config.current().account(id).cloned().unwrap()
 }
 
+/// The JSON lines the account's CLI wrote to `file`, without one it is still
+/// writing.
+fn lines(e: &Env, id: &str, file: &str) -> Vec<Value> {
+    let text = std::fs::read_to_string(e.home(GROK, id).join(file)).unwrap_or_default();
+    let whole = text.rsplit_once('\n').map_or("", |(whole, _)| whole);
+    whole
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
 /// The requests the account's CLI was sent, by method.
 fn requests(e: &Env, id: &str, method: &str) -> Vec<Value> {
-    std::fs::read_to_string(e.home(GROK, id).join("mock-requests"))
-        .unwrap_or_default()
-        .lines()
-        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+    lines(e, id, "mock-requests")
+        .into_iter()
         .filter(|m| m["method"] == method)
         .map(|m| m["params"].clone())
         .collect()
@@ -282,11 +291,7 @@ async fn a_native_client_is_never_asked_anything() {
     let got = c.drain();
     assert_eq!(chunk_texts(&got), ["[grok-9 high]  one"]);
     assert_eq!(got.len(), 1, "{got:?}");
-    let answers = std::fs::read_to_string(e.home(GROK, "g1").join("mock-answers")).unwrap();
-    let answers: Vec<Value> = answers
-        .lines()
-        .map(|l| serde_json::from_str(l).unwrap())
-        .collect();
+    let answers = lines(&e, "g1", "mock-answers");
     assert_eq!(answers.len(), 3, "{answers:?}");
     assert_eq!(answers[0]["result"]["outcome"]["outcome"], "cancelled");
     assert_eq!(answers[1]["error"]["code"], -32001);

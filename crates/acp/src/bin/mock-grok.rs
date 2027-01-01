@@ -59,7 +59,8 @@ fn append(name: &str, line: &str) {
         .append(true)
         .open(home().join(name))
         .expect("a writable home");
-    let _ = writeln!(f, "{line}");
+    // In one write: a test may read the file meanwhile.
+    let _ = f.write_all(format!("{line}\n").as_bytes());
 }
 
 /// The one sign-in in `auth.json`.

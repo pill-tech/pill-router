@@ -83,8 +83,10 @@ async fn chat(h: &Harness, stream: bool) -> Resp {
 }
 
 fn prompts(h: &Harness, id: &str) -> usize {
-    std::fs::read_to_string(home(h, id).join("mock-requests"))
-        .unwrap_or_default()
+    let text = std::fs::read_to_string(home(h, id).join("mock-requests")).unwrap_or_default();
+    // Without a line the CLI is still writing.
+    let whole = text.rsplit_once('\n').map_or("", |(whole, _)| whole);
+    whole
         .lines()
         .filter(|l| {
             let m: Value = serde_json::from_str(l).unwrap();
