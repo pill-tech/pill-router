@@ -3,26 +3,27 @@ import userEvent from "@testing-library/user-event"
 import { afterAll, beforeAll, describe, expect, onTestFinished, test, vi } from "vitest"
 import { isDemo } from "../api/client"
 import { GROK_QA, SLOW_SWITCH, demoFetch } from "../api/demo"
-import type { Account } from "../api/types"
+import type { Account, AccountHealth, OverviewResponse, PoolCapacitySnapshot } from "../api/types"
 import { AccountDrawer } from "../components/AccountDrawer"
 import { AccountRow } from "../components/Capacity"
-import { deriveAccountCapacity } from "../lib/capacity"
+import { capacityFor, deriveAccountCapacity, isExcluded } from "../lib/capacity"
 import { directProblem } from "../lib/format"
 import { Accounts } from "../views/Accounts"
-import { Overview } from "../views/Overview"
+import { Overview, overviewAlerts } from "../views/Overview"
 import { showList } from "./fetch-demo"
 
 // Hoisted above the imports: the demo loads under `?demo=grok`, as in the browser.
 vi.hoisted(() => window.history.replaceState(null, "", "/?demo=grok"))
 
-/** The account the router tries first for a Grok model, as the overview then gives it. */
-const tried = vi.hoisted(() => ({ first: null as string | null }))
+/** The accounts the router tries for each of its busiest Grok models, in order, as the overview then gives them. */
+const tried = vi.hoisted(() => ({ models: [] as string[][] }))
 vi.mock("../api/demo", async (orig) => {
   const demo = await orig<typeof import("../api/demo")>()
-  const next = () => ({ target: `acct:${tried.first}`, kind: "subscription", account_id: tried.first, label: tried.first, provider: "grok" })
+  const target = (id: string) => ({ target: `acct:${id}`, kind: "subscription", account_id: id, label: id, provider: "grok" })
+  const entry = (ids: string[], i: number) => ({ model: `grok-${i}`, resolved: `grok-${i}`, next: target(ids[0]!), alternates: ids.slice(1).map(target), skipped: [] })
   const demoFetch: typeof demo.demoFetch = async <T,>(...args: Parameters<typeof demo.demoFetch>) => {
     const r = await demo.demoFetch<T>(...args)
-    return tried.first && args[1] === "/api/overview" ? { ...r, next_up: [{ model: "grok-4.6", resolved: "grok-4.6", next: next(), alternates: [], skipped: [] }] } : r
+    return tried.models.length && args[1] === "/api/overview" ? { ...r, next_up: tried.models.map(entry) } : r
   }
   return { ...demo, demoFetch }
 })
@@ -91,8 +92,8 @@ describe("a Grok account the router can't connect straight to xAI", () => {
     expect(directProblem(await account(GROK_QA.on))).toBeNull()
   })
 
-  /** Both rows read Excluded with their tag, and the one Next is on the working account whose week ends first. */
-  async function expectLeftOut() {
+  /** Both rows read Excluded with their tag, and the one Next is on `nextId`: the working account whose week ends first. */
+  async function expectLeftOut(nextId: string = GROK_QA.off) {
     const grok = await screen.findByRole("region", { name: "Grok" })
     expect(grok.querySelector(".phead-t .mu")).toHaveTextContent("3 ready · 2 excluded")
     await showList("Grok")
@@ -102,7 +103,7 @@ describe("a Grok account the router can't connect straight to xAI", () => {
       expect(row.querySelector(".tag-crit")).toHaveTextContent(tag!)
     }
     const next = [...grok.querySelectorAll(".a-next")].map((x) => x.closest<HTMLElement>(".arow2")!.dataset.account)
-    expect(next).toEqual([GROK_QA.off])
+    expect(next).toEqual([nextId])
   }
 
   test("Accounts counts it as excluded, and never as next", async () => {
@@ -110,11 +111,35 @@ describe("a Grok account the router can't connect straight to xAI", () => {
     await expectLeftOut()
   })
 
-  test("Overview does too, also while the router would still try it first", async () => {
-    onTestFinished(() => void (tried.first = null))
-    tried.first = GROK_QA.oldCli
+  test.each([
+    ["the one behind it is next", [[GROK_QA.oldCli, GROK_QA.badFile, GROK_QA.on], [GROK_QA.unsaved]], GROK_QA.on],
+    ["with none behind it, the best placed one is, not another model's", [[GROK_QA.oldCli, GROK_QA.badFile], [GROK_QA.on]], GROK_QA.off],
+  ])("Overview does too, also while the router would still try it first: %s", async (_, models, nextId) => {
+    onTestFinished(() => void (tried.models = []))
+    tried.models = models
     render(<Overview />)
-    await expectLeftOut()
+    await expectLeftOut(nextId)
+  })
+
+  test("a lock it still holds is no alert", async () => {
+    const ov = await demoFetch<OverviewResponse>("GET", "/api/overview")
+    const capacity = { ...ov.capacity!, accounts: ov.capacity!.accounts.map((c) => (c.account_id === GROK_QA.oldCli ? { ...c, excluded: false, binding: "lock", state: "locked" as const } : c)) }
+    const locked = (snapshot: PoolCapacitySnapshot) => overviewAlerts(ov, snapshot, [], 20).shown.find((a) => a.key === "locked")?.text
+    expect(locked(capacity)).toBe(locked(ov.capacity!))
+  })
+
+  test("its row is back as soon as the account says so, before the next overview", async () => {
+    const now = Date.now()
+    const { capacity } = await demoFetch<OverviewResponse>("GET", "/api/overview")
+    const bad = await account(GROK_QA.oldCli)
+    const row = (over: Partial<Account>) => capacityFor([{ ...bad, ...over }], capacity, now).get(bad.id)!
+    expect(isExcluded(row({}))).toBe(true)
+    const back = row({ direct_problem: null })
+    expect(isExcluded(back)).toBe(false)
+    expect(back).toMatchObject({ state: "ready", usable_now_pct: 55 })
+    // Account health still excludes it, or an older router that doesn't say: the overview's word stands.
+    expect(isExcluded(row({ direct_problem: null, account_health: { excluded: true } as AccountHealth }))).toBe(true)
+    expect(isExcluded(row({ direct_problem: undefined }))).toBe(true)
   })
 })
 

@@ -1032,7 +1032,7 @@ export function Accounts() {
   const routed = routes.data?.models
   const modelsOf = (id: string) => (routed?.every((m) => m.api_providers) ? routed.filter((m) => m.api_providers!.includes(id)).length : undefined)
   const groups = providerGroups(list)
-  // The router's snapshot, with the accounts' own health applied (an excluded account never reads as ready or locked).
+  // The router's snapshot, with what the accounts themselves say applied (an excluded account never reads as ready or locked).
   const routerSnapshot = overview.data?.capacity ?? null
   const snapshot = routerSnapshot ? withHealth(routerSnapshot, list) : null
   const caps = capacityFor(list, snapshot, now)

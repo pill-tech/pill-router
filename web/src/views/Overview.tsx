@@ -87,8 +87,8 @@ export function overviewAlerts(ov: OverviewResponse, snapshot: PoolCapacitySnaps
     const detail = [broken ? `${broken} broken` : null, health.length - broken ? `${health.length - broken} suspect` : null].filter(Boolean).join(" · ")
     out.push({ key: "health", rank: broken ? 3.5 : 4.5, text: `${health.length} accounts are unhealthy`, detail, to: "/accounts", action: "Open accounts" })
   }
-  // An excluded account (which can still hold a lock) already has its health alert.
-  const excluded = new Set(ov.accounts.filter((a) => a.account_health?.excluded === true).map((a) => a.id))
+  // An excluded account can still hold a lock, which is not why it serves nothing.
+  const excluded = new Set(ov.accounts.filter((a) => a.account_health?.excluded === true || !!a.direct_problem).map((a) => a.id))
   const locked = snapshot.accounts.filter((a) => a.state === "locked" && !isExcluded(a) && !excluded.has(a.account_id))
   if (locked.length === 1) out.push({ key: "locked", rank: 4, text: `${locked[0]!.label} is locked`, to: "/accounts", action: "Open accounts" })
   else if (locked.length > 1) out.push({ key: "locked", rank: 4, text: `${locked.length} accounts are locked`, to: "/accounts", action: "Open accounts" })
@@ -270,13 +270,16 @@ export function Overview() {
                 // Each Antigravity lane is a pool of its own: its accounts, read on its families alone.
                 const caps = laneAccounts(snapshot.accounts, p)
                 if (caps.length === 0) return null
-                // The next account for a model this pool serves (a Gemini model for the Gemini lane). The router may still
-                // try an excluded account first: that one is never next.
+                // The next account for the first model this pool serves (a Gemini model for the Gemini lane). The router may
+                // still try an excluded account first: the one behind it is next.
                 const out = new Set(caps.filter(isExcluded).map((c) => c.account_id))
-                const next = (data.next_up ?? []).find(
-                  (n) => n.next?.kind === "subscription" && n.next.provider === p.provider && !out.has(n.next.account_id ?? "") && (!p.group || laneOfModel(n.resolved || n.model) === p.group),
+                const first = (data.next_up ?? []).find(
+                  (n) => n.next?.kind === "subscription" && n.next.provider === p.provider && (!p.group || laneOfModel(n.resolved || n.model) === p.group),
                 )
-                const nextId = next?.next?.kind === "subscription" ? next.next.account_id : null
+                const nextId =
+                  [first?.next, ...(first?.alternates ?? [])]
+                    .map((t) => (t?.kind === "subscription" && t.provider === p.provider ? t.account_id : null))
+                    .find((id) => id && !out.has(id)) ?? null
                 return (
                   <section className="pblock" key={providerKey(p)} aria-labelledby={providerDomId(p)}>
                     <ProviderHead cap={p} accounts={caps} pools={snapshot.estimates} now={now} />
