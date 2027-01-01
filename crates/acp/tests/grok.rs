@@ -14,7 +14,7 @@ use pill_router_acp::{
 use pill_router_core::account_health::ProbeErrorClass;
 use pill_router_core::config::{AccountConfig, HarnessBinary};
 use pill_router_core::quota::BucketKind;
-use pill_router_core::routing::{HarnessRejection, LockKind, account_key};
+use pill_router_core::routing::{HarnessRejection, LockKind, account_key, account_model_key};
 use pill_router_core::{OAuthCredential, OutboundClient, RouterConfig, SubscriptionProvider};
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -29,6 +29,17 @@ const MODELS: &str = r#"[
      "agentType": "grok-build-plan", "reasoningEffort": "high",
      "reasoningEfforts": [{"value": "low"}, {"value": "medium"}, {"value": "high", "default": true}]}},
     {"modelId": "grok-9-mini", "name": "Grok 9 Mini", "_meta": {"totalContextTokens": 100000}}
+]"#;
+
+/// Three models that run at different efforts by themselves; the last one does
+/// not say at which.
+const EFFORT_MODELS: &str = r#"[
+    {"modelId": "grok-9", "_meta": {"reasoningEffort": "low", "reasoningEfforts":
+        [{"value": "low"}, {"value": "medium"}, {"value": "high", "default": true}]}},
+    {"modelId": "grok-9-fast", "_meta": {"reasoningEffort": "high", "reasoningEfforts":
+        [{"value": "low", "default": true}, {"value": "medium"}, {"value": "high"}]}},
+    {"modelId": "grok-9-plain", "_meta": {"reasoningEffort": "low", "reasoningEfforts":
+        [{"value": "low"}, {"value": "medium"}, {"value": "high"}]}}
 ]"#;
 
 const WEEKLY: &str = r#"{"config": {"creditUsagePercent": 37.5, "currentPeriod":
@@ -89,6 +100,35 @@ fn auth_text(key: &str, user: &str) -> String {
 
 fn sign_in(e: &Env, id: &str, key: &str, user: &str) {
     set(e, id, ".grok/auth.json", &auth_text(key, user));
+}
+
+/// `g2` signed in too, with the same models.
+fn sign_in_second(e: &Env) {
+    set(e, "g2", "mock-models", MODELS);
+    sign_in(e, "g2", "at-2", "user-2");
+}
+
+/// Route `model` to `g1`, as configured by `more`.
+fn add_route(e: &Env, model: &str, more: &str) {
+    let parsed = RouterConfig::parse(&format!(
+        r#"
+        [[accounts]]
+        id = "g1"
+        provider = "grok"
+        [[models]]
+        model = "{model}"
+        {more}
+        [[models.tiers]]
+        target = {{ kind = "subscription_pool", provider = "grok", accounts = ["g1"], harness_model = "{model}" }}
+        "#
+    ))
+    .unwrap();
+    e.config
+        .update(|c| {
+            c.models.extend(parsed.models.iter().cloned());
+            Ok(())
+        })
+        .unwrap();
 }
 
 fn vault_text(e: &Env, id: &str) -> Option<String> {
@@ -225,6 +265,72 @@ async fn a_native_client_brings_no_tools_either() {
     assert!(!sent.to_string().contains("_meta"), "{sent}");
 }
 
+/// A session without tools has nothing to ask its client: each request is
+/// refused at once, never shown, and the turn can still move elsewhere.
+#[tokio::test]
+async fn a_native_client_is_never_asked_anything() {
+    let e = grok_env();
+    sign_in_second(&e);
+    set(&e, "g1", "mock-asks", "");
+    let mut c = Client::new(e.router.clone());
+    let (sid, _) = c.new_session().await;
+    // Asked, this client would never answer.
+    tokio::time::timeout(Duration::from_secs(20), c.prompt(&sid, "one"))
+        .await
+        .expect("the turn waits for nobody")
+        .unwrap();
+    let got = c.drain();
+    assert_eq!(chunk_texts(&got), ["[grok-9 high]  one"]);
+    assert_eq!(got.len(), 1, "{got:?}");
+    let answers = std::fs::read_to_string(e.home(GROK, "g1").join("mock-answers")).unwrap();
+    let answers: Vec<Value> = answers
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(answers.len(), 3, "{answers:?}");
+    assert_eq!(answers[0]["result"]["outcome"]["outcome"], "cancelled");
+    assert_eq!(answers[1]["error"]["code"], -32001);
+    assert_eq!(answers[2]["error"]["code"], -32601);
+
+    let spent = cli_error(429, "You have run out of included usage.");
+    set(&e, "g1", "mock-prompt-error", &spent);
+    c.prompt(&sid, "two").await.unwrap();
+    assert!(chunk_texts(&c.drain())[0].ends_with("two"));
+    assert_eq!(requests(&e, "g2", "session/prompt").len(), 1);
+}
+
+/// It could only read settings out of a client's directory.
+#[tokio::test]
+async fn a_client_directory_is_never_the_sessions() {
+    let e = grok_env();
+    e.config
+        .update(|c| {
+            c.acp.allow_client_cwd = true;
+            Ok(())
+        })
+        .unwrap();
+    let mine = tempfile::tempdir().unwrap();
+    let mut c = Client::new(e.router.clone());
+    let mut dirs = Vec::new();
+    for _ in 0..2 {
+        let params = json!({"cwd": mine.path(), "mcpServers": []});
+        let r = c.call("session/new", params).await.unwrap();
+        let sid = r["sessionId"].as_str().unwrap().to_string();
+        let opened = requests(&e, "g1", "session/new");
+        let cwd = PathBuf::from(opened.last().unwrap()["cwd"].as_str().unwrap());
+        assert!(cwd.is_dir());
+        let name = cwd.file_name().unwrap().to_str().unwrap();
+        assert!(name.starts_with("sess-"), "{name}");
+        dirs.push((sid, cwd));
+    }
+    assert_ne!(dirs[0].1, dirs[1].1);
+    for (sid, cwd) in dirs {
+        assert!(e.router.close_session(&sid));
+        wait_until("the directory gone", || !cwd.exists()).await;
+    }
+    assert!(mine.path().is_dir());
+}
+
 /// The router never takes the CLI's word for granted: a session that reports
 /// a tool, or reports nothing, gets no prompt.
 #[tokio::test(start_paused = false)]
@@ -271,6 +377,21 @@ async fn a_session_that_comes_by_a_tool_gets_no_further_prompt() {
     assert_eq!(requests(&e, "g1", "session/prompt").len(), 1);
 }
 
+/// Nobody waits for the report of a CLI that is gone.
+#[tokio::test]
+async fn a_cli_that_dies_before_its_report_fails_the_session_at_once() {
+    let e = grok_env();
+    set(&e, "g1", "mock-tools", "die");
+    let child = e.harness.child(&account(&e, "g1")).await.unwrap();
+    let began = std::time::Instant::now();
+    let err = child
+        .new_session(json!({"cwd": "/tmp", "mcpServers": []}))
+        .await
+        .unwrap_err();
+    assert!(began.elapsed() < Duration::from_secs(5), "{err}");
+    assert!(!err.message.contains("which tools"), "{err}");
+}
+
 #[tokio::test]
 async fn an_older_cli_is_not_used() {
     let e = grok_env();
@@ -279,8 +400,32 @@ async fn an_older_cli_is_not_used() {
     assert!(err.to_string().contains("1.0.122 or newer"), "{err}");
 }
 
+/// What a host's own environment must not change.
+const HOSTILE: [(&str, &str); 5] = [
+    ("XAI_API_KEY", "xai-of-the-host"),
+    ("GROK_MODEL", "model-of-the-host"),
+    ("GROK_HOME", "/home-of-the-host"),
+    ("GROK_MANAGED_CONFIG", "true"),
+    ("GROK_FOLDER_TRUST", "0"),
+];
+
+/// Runs itself again with [`HOSTILE`] set: a test cannot change its own
+/// environment without `unsafe`.
 #[tokio::test]
 async fn the_home_is_isolated_and_no_api_key_reaches_the_cli() {
+    if std::env::var("XAI_API_KEY").as_deref() != Ok(HOSTILE[0].1) {
+        let name = "the_home_is_isolated_and_no_api_key_reaches_the_cli";
+        let out = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name])
+            .envs(HOSTILE)
+            .output()
+            .await
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{said}");
+        assert!(said.contains("1 passed"), "{said}");
+        return;
+    }
     let e = grok_env();
     ask(&e, "g1", "hi").await;
     let home = e.home(GROK, "g1");
@@ -290,7 +435,12 @@ async fn the_home_is_isolated_and_no_api_key_reaches_the_cli() {
     assert_eq!(get("GROK_HOME"), home.join(".grok").to_str());
     assert_eq!(get("GROK_DISABLE_API_KEY_AUTH"), Some("1"));
     assert_eq!(get("GROK_TELEMETRY_ENABLED"), Some("false"));
-    assert!(!env.contains("XAI_API_KEY"));
+    assert_eq!(get("GROK_MANAGED_CONFIG"), Some("false"));
+    assert_eq!(get("GROK_FOLDER_TRUST"), Some("1"));
+    for (name, value) in HOSTILE {
+        assert!(!env.contains(&format!("{name}={value}")), "{name}");
+    }
+    assert!(!env.contains("XAI_API_KEY") && !env.contains("GROK_MODEL="));
     // The command itself starts from an empty environment.
     let cmd = provider_command(GROK, "grok", &home).unwrap();
     assert!(cmd.as_std().get_envs().all(|(k, _)| k != "XAI_API_KEY"));
@@ -328,6 +478,59 @@ async fn effort_is_set_from_what_the_session_offers() {
     }
 }
 
+/// The CLI starts a session at the effort last set on any other. None may
+/// reach a request that did not ask for it, however the model is selected.
+#[tokio::test]
+async fn an_effort_never_carries_over_from_an_earlier_request() {
+    for old_select in [false, true] {
+        let e = grok_env();
+        set(&e, "g1", "mock-models", EFFORT_MODELS);
+        if old_select {
+            set(&e, "g1", "mock-old-select", "");
+        }
+        add_route(&e, "grok-9-fast", "");
+        add_route(&e, "grok-9-plain", "default_effort = \"high\"");
+        for (model, asked, runs) in [
+            (MODEL, Some("medium"), "medium"),
+            ("grok-9-fast", None, "low"),
+            (MODEL, None, "high"),
+            ("grok-9-fast", Some("high"), "high"),
+            ("grok-9-fast", None, "low"),
+            // Only its route says what it runs at.
+            ("grok-9-plain", None, "high"),
+            ("grok-9-plain", Some("low"), "low"),
+            ("grok-9-plain", None, "high"),
+        ] {
+            let said = ask_at(&e, model, asked).await;
+            let want = format!("[{model} {runs}]  hi");
+            assert_eq!(said, want, "{asked:?} old_select={old_select}");
+        }
+    }
+}
+
+/// A refused effort does not leave the one before it in place.
+#[tokio::test]
+async fn a_refused_effort_falls_back_to_the_default() {
+    let e = grok_env();
+    assert_eq!(
+        ask_at(&e, MODEL, Some("medium")).await,
+        "[grok-9 medium]  hi"
+    );
+    set(&e, "g1", "mock-effort-error", "low");
+    assert_eq!(ask_at(&e, MODEL, Some("low")).await, "[grok-9 high]  hi");
+}
+
+async fn ask_at(e: &Env, model: &str, effort: Option<&str>) -> String {
+    let wishes = TurnWishes {
+        speed: None,
+        effort: effort.map(str::to_string),
+    };
+    let turn = e
+        .router
+        .run_prompt_on_account_as_wished("g1", model, model, wishes, text("hi"));
+    collect(turn.await.unwrap().0).await.0
+}
+
 // -------------------------------------------------------------------- errors
 
 fn cli_error(status: u16, text: &str) -> String {
@@ -347,11 +550,21 @@ async fn limits_and_missing_models_are_told_apart() {
             "You have run out of included usage.",
             Some(LockKind::Hard),
         ),
+        (
+            429,
+            "subscription:free-usage-exhausted: Come back later.",
+            Some(LockKind::Hard),
+        ),
         (429, "Too many requests", Some(LockKind::Transient)),
         (402, "Payment required", Some(LockKind::Hard)),
         (
             403,
             "Your plan does not include this model yet (beta access)",
+            None,
+        ),
+        (
+            403,
+            "The model 'grok-9' requires a Grok subscription.",
             None,
         ),
         (500, "upstream broke", None),
@@ -375,6 +588,150 @@ async fn limits_and_missing_models_are_told_apart() {
         }
     }
     assert!(!needs_signin(&e, "g1"));
+}
+
+/// The two ways the CLI says that xAI refused the sign-in.
+fn sign_in_refusals() -> [String; 2] {
+    let own = json!({"code": -32000, "message": "Authentication required", "data": "bad token"});
+    [cli_error(401, "invalid token"), own.to_string()]
+}
+
+/// Nothing but the sign-in flag is held against `g1`.
+fn assert_only_flagged(e: &Env) {
+    assert!(needs_signin(e, "g1") && !needs_signin(e, "g2"));
+    let (locks, now) = (e.pool.locks(), e.pool.now());
+    assert!(locks.get(&account_key("g1"), now).is_none());
+    assert!(locks.get(&account_model_key("g1", MODEL), now).is_none());
+}
+
+/// Refused on a turn with no output yet: the next account answers it, and a
+/// later good poll clears the flag.
+#[tokio::test]
+async fn a_sign_in_refused_by_a_turn_flags_the_account_and_the_next_one_answers() {
+    for refusal in sign_in_refusals() {
+        let e = grok_env();
+        sign_in_second(&e);
+        set(&e, "g1", "mock-prompt-error", &refusal);
+        let mut c = Client::new(e.router.clone());
+        let (sid, _) = c.new_session().await;
+        assert!(!needs_signin(&e, "g1"));
+        c.prompt(&sid, "hi").await.unwrap();
+        assert_eq!(chunk_texts(&c.drain()), ["[grok-9 high]  hi"]);
+        assert_eq!(requests(&e, "g2", "session/prompt").len(), 1);
+        assert_only_flagged(&e);
+
+        // A new session skips it.
+        c.new_session().await;
+        assert_eq!(requests(&e, "g1", "session/new").len(), 1);
+        let h = poll_loop(&e).account_health_check("g1").await.unwrap();
+        assert!(!h.needs_signin && !needs_signin(&e, "g1"), "{h:?}");
+    }
+}
+
+/// With nobody left to answer, the client learns why.
+#[tokio::test]
+async fn a_client_learns_that_the_last_account_needs_a_sign_in() {
+    let e = grok_env();
+    set(&e, "g1", "mock-prompt-error", &sign_in_refusals()[0]);
+    let mut c = Client::new(e.router.clone());
+    let (sid, _) = c.new_session().await;
+    let err = c.prompt(&sid, "hi").await.unwrap_err();
+    assert!(err.message.contains("needs sign-in"), "{err}");
+    assert!(!err.message.contains("g1"), "{err}");
+}
+
+/// Refused while the model is selected, it says nothing about the model.
+#[tokio::test]
+async fn a_sign_in_refused_at_model_selection_is_no_model_refusal() {
+    for refusal in sign_in_refusals() {
+        let e = grok_env();
+        sign_in_second(&e);
+        // Opens on another model, so one has to be selected.
+        set(
+            &e,
+            "g1",
+            "mock-models",
+            r#"[{"modelId": "x"}, {"modelId": "grok-9"}]"#,
+        );
+        set(&e, "g1", "mock-select-error", &refusal);
+        let mut c = Client::new(e.router.clone());
+        let (sid, _) = c.new_session().await;
+        c.prompt(&sid, "hi").await.unwrap();
+        assert_eq!(requests(&e, "g2", "session/prompt").len(), 1);
+        assert_only_flagged(&e);
+
+        e.pool.quotas().set_flags("g1", Some(false), None);
+        let turn = e.router.run_prompt_on_account("g1", MODEL, text("hi"));
+        match turn.await {
+            Err(AcpError::NeedsSignin { .. }) => {}
+            Err(other) => panic!("{other}"),
+            Ok(_) => panic!("served"),
+        }
+        assert_only_flagged(&e);
+    }
+}
+
+/// After output was shown the turn cannot move, but the next one does.
+#[tokio::test]
+async fn a_sign_in_refused_after_output_fails_the_turn_and_flags_the_account() {
+    for refusal in sign_in_refusals() {
+        let e = grok_env();
+        sign_in_second(&e);
+        set(&e, "g1", "mock-prompt-error", &refusal);
+        set(&e, "g1", "mock-fail-late", "");
+        let mut c = Client::new(e.router.clone());
+        let (sid, _) = c.new_session().await;
+        let err = c.prompt(&sid, "one").await.unwrap_err();
+        assert!(err.message.contains("needs sign-in"), "{err}");
+        assert_eq!(chunk_texts(&c.drain()), ["partly"]);
+        assert!(requests(&e, "g2", "session/new").is_empty());
+        assert_only_flagged(&e);
+        c.prompt(&sid, "two").await.unwrap();
+        assert!(chunk_texts(&c.drain())[0].ends_with("two"));
+        assert_eq!(requests(&e, "g2", "session/prompt").len(), 1);
+    }
+}
+
+/// The proxy is told, whether or not output came first; the lock is its own.
+#[tokio::test]
+async fn a_pinned_turn_reports_a_refused_sign_in() {
+    for late in [false, true] {
+        for refusal in sign_in_refusals() {
+            let e = grok_env();
+            set(&e, "g1", "mock-prompt-error", &refusal);
+            if late {
+                set(&e, "g1", "mock-fail-late", "");
+            }
+            let (said, end) = ask(&e, "g1", "hi").await;
+            assert_eq!(said, if late { "partly" } else { "" });
+            let PromptEvent::Error {
+                needs_signin: told,
+                quota,
+                ..
+            } = end
+            else {
+                panic!("{end:?}");
+            };
+            assert!(told && !quota);
+            assert_only_flagged(&e);
+        }
+    }
+}
+
+/// A sign-in xAI no longer takes, though the CLI still has it.
+#[tokio::test]
+async fn a_refused_usage_request_means_a_sign_in_is_needed() {
+    let e = grok_env();
+    let l = poll_loop(&e);
+    let plain = json!({"code": -32603, "message": "Internal error", "data": "Billing service error: HTTP 401"});
+    for refusal in [cli_error(401, "invalid token"), plain.to_string()] {
+        set(&e, "g1", "mock-billing-error", &refusal);
+        let h = l.account_health_check("g1").await.unwrap();
+        assert!(h.needs_signin && needs_signin(&e, "g1"), "{h:?}");
+        std::fs::remove_file(e.home(GROK, "g1").join("mock-billing-error")).unwrap();
+        let h = l.account_health_check("g1").await.unwrap();
+        assert!(!h.needs_signin && !needs_signin(&e, "g1"), "{h:?}");
+    }
 }
 
 fn needs_signin(e: &Env, id: &str) -> bool {
@@ -714,6 +1071,26 @@ async fn an_unapproved_login_waits_and_ends_with_its_account() {
     m.end_logins_of("g1").await;
     assert_eq!(m.pending().await, 0);
     assert!(m.complete_signin(&s.flow_id, "").await.is_err());
+}
+
+/// A sign-in without a user id is still someone's.
+#[tokio::test]
+async fn another_person_gets_a_new_cli_even_without_a_user_id() {
+    let e = grok_env();
+    let a = account(&e, "g1");
+    let sign_in_as = |email: &str, key: &str| {
+        let auth = json!({"https://auth.x.ai::mock": {"key": key, "auth_mode": "oidc",
+            "user_id": "", "email": email, "refresh_token": format!("rt-{key}")}});
+        set(&e, "g1", ".grok/auth.json", &auth.to_string());
+    };
+    sign_in_as("one@example.invalid", "at-1");
+    let first = e.harness.child(&a).await.unwrap();
+    sign_in_as("one@example.invalid", "at-2");
+    let renewed = e.harness.child(&a).await.unwrap();
+    assert!(Arc::ptr_eq(&first, &renewed));
+    sign_in_as("two@example.invalid", "at-3");
+    let second = e.harness.child(&a).await.unwrap();
+    assert!(!Arc::ptr_eq(&first, &second));
 }
 
 /// Signing in again as someone else ends the CLI that ran as the first.

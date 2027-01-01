@@ -789,6 +789,8 @@ struct Shared {
 #[derive(Default)]
 struct ToolReports {
     counts: Mutex<HashMap<String, usize>>,
+    /// Why the harness is over, once it is: it reports nothing any more.
+    over: OnceLock<String>,
     news: tokio::sync::Notify,
 }
 
@@ -802,6 +804,12 @@ impl ToolReports {
         }
     }
 
+    /// The harness is over, for the reason its open calls fail with.
+    fn end(&self, why: &str) {
+        let _ = self.over.set(why.to_string());
+        self.news.notify_waiters();
+    }
+
     /// `Err` when `session_id` has a tool, `None` before it said anything.
     fn verdict(&self, session_id: &str) -> Option<Result<(), RpcError>> {
         self.counts.lock().get(session_id).map(|n| match n {
@@ -810,8 +818,8 @@ impl ToolReports {
         })
     }
 
-    /// The verdict, waited for up to `wait`: a session that never says which
-    /// tools it has is refused too.
+    /// The verdict, waited for up to `wait` while the harness runs: a session
+    /// that never says which tools it has is refused too.
     async fn wait(&self, session_id: &str, wait: Duration) -> Result<(), RpcError> {
         let said = async {
             loop {
@@ -819,6 +827,9 @@ impl ToolReports {
                 news.as_mut().enable();
                 if let Some(v) = self.verdict(session_id) {
                     return v;
+                }
+                if let Some(why) = self.over.get() {
+                    return Err(RpcError::internal(why.clone()));
                 }
                 news.await;
             }
@@ -930,6 +941,9 @@ impl Shared {
         for (_, tx) in failed {
             let _ = tx.send(Err(RpcError::internal(why.to_string())));
         }
+        if let Some(tools) = self.tools.get() {
+            tools.end(why);
+        }
     }
 
     async fn dispatch(&self, line: &str) {
@@ -965,6 +979,13 @@ impl Shared {
                     // Bounded: a slow consumer applies backpressure to the harness.
                     let _ = tx.send(ChildEvent::Notification { method, params }).await;
                 }
+            }
+            // A Grok session has nothing to ask for: no tools to approve, no
+            // files, no terminal. Refused here, no client sees it and it does
+            // not count as output of the turn.
+            Message::Request { id, method, .. } if self.tools.get().is_some() => {
+                let answer = crate::router::headless_answer(&method);
+                self.tell(Message::response(id, answer).to_line());
             }
             Message::Request { id, method, params } => {
                 let target = params
@@ -1763,12 +1784,12 @@ fn offers_auth_method(provider: SubscriptionProvider, init: &Value) -> bool {
 }
 
 /// Whose sign-in is in a Grok account's `home` (`None` for other providers,
-/// and while signed out).
+/// and while signed out): see [`grok::identity`].
 fn grok_identity(provider: SubscriptionProvider, home: &Path) -> Option<String> {
     if provider != SubscriptionProvider::Grok {
         return None;
     }
-    read_home_credential(provider, home).and_then(|(c, _)| c.account_ref)
+    grok::identity(&std::fs::read_to_string(home.join(grok::CREDENTIAL_FILE)).ok()?)
 }
 
 /// Connect and request timeout of the pre-spawn Antigravity token renewal.

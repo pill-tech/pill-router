@@ -45,6 +45,8 @@ pub mod codes {
     /// The provider wants the account verified (e.g. Google account
     /// verification for Antigravity) before it serves.
     pub const VALIDATION_REQUIRED: i64 = -32005;
+    /// The account's sign-in was refused: it serves again once signed in.
+    pub const SIGNIN_REQUIRED: i64 = -32006;
 }
 
 /// The tokens one turn used, as the harness counted them: the `usage` of a

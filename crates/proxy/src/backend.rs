@@ -68,6 +68,9 @@ pub enum ExecError {
     MediaUnsupported(String),
     #[error("transient upstream failure: {0}")]
     Transient(String),
+    /// The account's sign-in was refused: the proxy flags it and moves on.
+    #[error("{0}")]
+    Auth(String),
     /// The target's harness rejected the requested model (its model
     /// selection refused it, or the turn failed naming the model as
     /// unknown). Scoped to the (account, model) pair: the proxy locks only
@@ -107,6 +110,7 @@ impl ExecError {
             ExecError::Transient(_) | ExecError::RateLimited { .. } | ExecError::Busy(_) => {
                 ErrorKind::Transient
             }
+            ExecError::Auth(_) => ErrorKind::Auth,
             ExecError::Fatal(_) | ExecError::Unsupported(_) | ExecError::MediaUnsupported(_) => {
                 ErrorKind::Other
             }

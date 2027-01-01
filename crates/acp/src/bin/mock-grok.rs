@@ -15,13 +15,22 @@
 //!
 //! - `mock-version`: the version it reports;
 //! - `mock-tools`: `some` (reports a tool whatever the profile says), `silent`
-//!   (reports none at all) or `late` (reports one after the first turn);
-//! - `mock-prompt-error`, `mock-billing-error`: a JSON-RPC error to answer
-//!   with; `mock-billing`: the usage reply;
+//!   (reports none at all), `late` (reports one after the first turn) or `die`
+//!   (reports none and exits once the session is open);
+//! - `mock-prompt-error`, `mock-billing-error`, `mock-select-error`: a JSON-RPC
+//!   error to answer with; `mock-billing`: the usage reply;
+//! - `mock-fail-late`: the prompt error comes after some output;
+//! - `mock-old-select`: only `session/set_model` changes the model;
+//! - `mock-effort-error`: an effort it refuses to set;
+//! - `mock-asks`: a turn first asks its client for a permission, a file and a
+//!   terminal, and waits for the answers (kept in `mock-answers`);
 //! - `mock-models`: the account's models; without it none can be read, and the
 //!   built-in ones are offered instead;
 //! - `mock-rotate`: a usage request writes this as the new access token;
 //! - `mock-revoke`: a usage request has its refresh token refused.
+//!
+//! Like the CLI, it empties `requirements.toml` as it starts, unless
+//! `GROK_MANAGED_CONFIG` is `false`.
 //!
 //! Every request is appended to `$HOME/mock-requests` (one JSON a line), the
 //! environment of the last start is in `$HOME/mock-env`, and each start adds
@@ -173,6 +182,30 @@ fn expand(text: &str) -> String {
         .join(" ")
 }
 
+/// Ask the client for what a session with tools would, and wait for each
+/// answer.
+fn ask_client(sid: &str, lines: &mut impl Iterator<Item = std::io::Result<String>>) {
+    for (i, method) in [
+        "session/request_permission",
+        "fs/read_text_file",
+        "terminal/create",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let params = json!({"sessionId": sid, "path": "/etc/hosts", "options": []});
+        let id = format!("ask-{i}");
+        send(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
+        for line in lines.by_ref().map_while(Result::ok) {
+            let m: Value = serde_json::from_str(&line).unwrap_or_default();
+            if m["id"] == id.as_str() {
+                append("mock-answers", &m.to_string());
+                break;
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 struct Session {
     model: String,
@@ -187,13 +220,17 @@ fn main() {
     let env: Vec<String> = std::env::vars().map(|(k, v)| format!("{k}={v}")).collect();
     std::fs::write(home().join("mock-env"), env.join("\n")).expect("a writable home");
     append("mock-starts", &args.join(" "));
+    let policy = state().join("requirements.toml");
+    if std::env::var("GROK_MANAGED_CONFIG").as_deref() != Ok("false") && policy.exists() {
+        std::fs::write(policy, "").expect("a writable home");
+    }
 
     let mut sessions: HashMap<String, Session> = HashMap::new();
     let mut opened = 0;
     // Set on one session, the next ones start at it.
     let mut last_effort = "high".to_string();
-    for line in std::io::stdin().lock().lines() {
-        let Ok(line) = line else { break };
+    let mut lines = std::io::stdin().lock().lines();
+    while let Some(Ok(line)) = lines.next() {
         let Ok(m) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
@@ -223,7 +260,7 @@ fn main() {
                     && denied.is_some_and(|d| d.contains(&json!("todo_write")))
                     && params["mcpServers"] == json!([]);
                 match file("mock-tools").as_deref().map(str::trim) {
-                    Some("silent") => {}
+                    Some("silent" | "die") => {}
                     Some("some") => tools(&sid, &["run_terminal_command"]),
                     _ if bare => tools(&sid, &[]),
                     _ => tools(&sid, &["run_terminal_command", "read_file"]),
@@ -247,12 +284,29 @@ fn main() {
                 let known = models()["availableModels"]
                     .as_array()
                     .is_some_and(|l| l.iter().any(|m| m["modelId"] == value.as_str()));
+                let of_effort = params["configId"] == "reasoning_effort";
+                let by_option = m["method"] == "session/set_config_option";
+                let select_error = file("mock-select-error").filter(|_| !of_effort);
                 match sessions.get_mut(&sid) {
                     None => Err(error(-32002, "no such session", Value::Null)),
-                    Some(s) if params["configId"] == "reasoning_effort" => {
+                    Some(_) if select_error.is_some() => {
+                        let e = select_error.unwrap_or_default();
+                        Err(serde_json::from_str(&e).expect("an error"))
+                    }
+                    Some(_) if of_effort && file("mock-effort-error").as_ref() == Some(&value) => {
+                        Err(error(-32602, "Invalid params", json!("unknown value")))
+                    }
+                    Some(_) if by_option && !of_effort && file("mock-old-select").is_some() => Err(
+                        error(-32602, "Invalid params", json!("unknown config option")),
+                    ),
+                    Some(s) if of_effort => {
                         last_effort.clone_from(&value);
                         s.effort = value;
                         Ok(json!({"configOptions": options(&s.model, &s.effort)}))
+                    }
+                    Some(s) if known && !by_option => {
+                        s.model = value;
+                        Ok(json!({}))
                     }
                     Some(s) if known => {
                         s.model = value;
@@ -265,6 +319,14 @@ fn main() {
                 let blocks = params["prompt"].as_array().cloned().unwrap_or_default();
                 let texts: Vec<&str> = blocks.iter().filter_map(|b| b["text"].as_str()).collect();
                 let command = texts.first().is_some_and(|t| t.trim().starts_with('/'));
+                if file("mock-asks").is_some() {
+                    ask_client(&sid, &mut lines);
+                }
+                if file("mock-fail-late").is_some() {
+                    let text = json!({"type": "text", "text": "partly"});
+                    let kind = "agent_message_chunk";
+                    update(&sid, json!({"sessionUpdate": kind, "content": text}));
+                }
                 match file("mock-prompt-error") {
                     Some(e) => Err(serde_json::from_str(&e).expect("an error")),
                     None => {
@@ -327,5 +389,9 @@ fn main() {
             Ok(r) => json!({"jsonrpc": "2.0", "id": m["id"], "result": r}),
             Err(e) => json!({"jsonrpc": "2.0", "id": m["id"], "error": e}),
         });
+        let dies = file("mock-tools").is_some_and(|t| t.trim() == "die");
+        if dies && m["method"] == "session/new" {
+            return;
+        }
     }
 }

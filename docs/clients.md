@@ -61,8 +61,9 @@ is a `503` instead (**When no target can serve** below says when it says not to 
 coding CLI over `/v1/*`, give the model an API provider tier, or turn on **HTTP OAuth**
 (`http_oauth_enabled = true`) for a Claude Code or Codex account (Codex's own tools need more:
 see **Codex · Models** below). A Claude Code account added by sign-in starts with it on, unless
-the sign-in passes `http_oauth_enabled: false`. Antigravity, Muse and Grok are ACP-only: use them in
-tool-using sessions through `pill-router acp-stdio`.
+the sign-in passes `http_oauth_enabled: false`. Antigravity, Muse and Grok are ACP-only: use Antigravity
+and Muse in tool-using sessions through `pill-router acp-stdio`. A Grok subscription has no tools there
+either: for a coding CLI on Grok models, add an xAI API key as an API provider.
 
 **Company-managed computers.** If an administrator has installed a `managed-mcp.json` for Claude
 Code on the router's computer (in `/etc/claude-code/` on Linux, or

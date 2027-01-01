@@ -7,11 +7,13 @@
 //! says, so every Grok session is opened without tools:
 //!
 //! - [`write_settings`] writes the account home's `config.toml`, and the same
-//!   as `requirements.toml`, which the CLI lets nothing override: optional
-//!   features off, every tool denied (the `Read` denial is also what keeps
-//!   an `@path` text), other agents' files ignored, API keys refused;
-//! - [`environment`] says the same through the CLI's documented variables and
-//!   keeps its state in the account home;
+//!   as `requirements.toml`, which wins over every other settings file:
+//!   optional features off, every tool denied (the `Read` denial is also what
+//!   keeps an `@path` text), other agents' files ignored, API keys refused;
+//! - [`environment`] says the same through the CLI's variables and keeps its
+//!   state in the account home. `GROK_MANAGED_CONFIG=false` is what keeps
+//!   `requirements.toml` there: without it the CLI takes the file for a
+//!   company policy left behind and empties it as it starts;
 //! - [`harden_session`] opens each session on a profile with an empty tool
 //!   list and without MCP servers;
 //! - the CLI reports each session's tools. The router reads that report and
@@ -132,6 +134,12 @@ pub fn environment(home: &Path) -> Vec<(&'static str, String)> {
         ("GROK_SUBAGENTS", "0"),
         ("GROK_WORKFLOWS", "0"),
         ("GROK_CAMPAIGNS", "0"),
+        // Only this variable stops the CLI from emptying `requirements.toml`
+        // (see the module docs); `managed_config = false` does not.
+        ("GROK_MANAGED_CONFIG", "false"),
+        // Hooks, MCP servers and settings a working directory brings along
+        // stay off. `0` would trust every directory.
+        ("GROK_FOLDER_TRUST", "1"),
         ("GROK_MANAGED_MCPS_ENABLED", "false"),
         ("GROK_MANAGED_MCP_GATEWAY_TOOLS_ENABLED", "false"),
         ("GROK_BACKEND_SEARCH", "0"),
@@ -240,16 +248,34 @@ pub fn harden_session(params: &mut Value) {
 
 /// A prompt the CLI takes as plain text. It reads a command (`/compact`, a
 /// skill's name) only in the first text block, so that one is empty; and a
-/// block's `_meta` can carry a shell command, so none is passed on.
+/// block's `_meta` can carry a shell command, so none is passed on. Nor is a
+/// link to anything but the web: the CLI would look for the file on this host
+/// (its settings deny that too).
 pub fn plain_prompt(blocks: Vec<Value>) -> Vec<Value> {
     std::iter::once(json!({"type": "text", "text": ""}))
-        .chain(blocks.into_iter().map(|mut b| {
-            if let Some(o) = b.as_object_mut() {
-                o.remove("_meta");
-            }
-            b
-        }))
+        .chain(
+            blocks
+                .into_iter()
+                .filter(|b| !links_to_a_file(b))
+                .map(|mut b| {
+                    if let Some(o) = b.as_object_mut() {
+                        o.remove("_meta");
+                    }
+                    b
+                }),
+        )
         .collect()
+}
+
+/// Whether a prompt block is a link that is not an `http(s)` address: a
+/// `file:` one, or a bare path.
+fn links_to_a_file(block: &Value) -> bool {
+    block.get("type").and_then(Value::as_str) == Some("resource_link")
+        && !block
+            .get("uri")
+            .and_then(Value::as_str)
+            .and_then(|u| url::Url::parse(u.trim()).ok())
+            .is_some_and(|u| matches!(u.scheme(), "http" | "https"))
 }
 
 /// How many tools a `session/update` says its session has (`None`: it does
@@ -303,30 +329,45 @@ pub fn check_version(init: &Value) -> Result<(), String> {
 /// sign-in: the CLI empties it (`{}`) once its refresh token is refused. The
 /// text is kept verbatim, with whose it is.
 pub fn credential(text: &str) -> Option<OAuthCredential> {
-    let v: Value = serde_json::from_str(text).ok()?;
-    let entry = v.as_object()?.values().find(|e| {
-        let set = |k: &str| {
-            e.get(k)
-                .and_then(Value::as_str)
-                .is_some_and(|s| !s.trim().is_empty())
-        };
-        // An API key is billed apart from the plan: never a sign-in here.
-        set("key") && e.get("auth_mode").and_then(Value::as_str) != Some("api_key")
-    })?;
-    let text_of = |k: &str| {
-        entry
-            .get(k)
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-    };
+    let (_, entry) = sign_in(text)?;
     Some(OAuthCredential {
         access_token: SecretString::new(text.to_string()),
-        account_ref: text_of("user_id"),
-        email: text_of("email"),
+        account_ref: field(&entry, "user_id"),
+        email: field(&entry, "email"),
         ..Default::default()
     })
+}
+
+/// Whose sign-in the file holds, to tell one person from another: the first
+/// identifier it names that a token renewal leaves as it is, else only that
+/// someone is signed in. Compared, never logged or shown.
+pub fn identity(text: &str) -> Option<String> {
+    let (scope, entry) = sign_in(text)?;
+    ["user_id", "principal_id", "email"]
+        .iter()
+        .find_map(|k| Some(format!("{k}:{}", field(&entry, k)?)))
+        .or(Some(scope))
+}
+
+/// The sign-in in the CLI's file, with the key it is kept under.
+fn sign_in(text: &str) -> Option<(String, Value)> {
+    let Ok(Value::Object(entries)) = serde_json::from_str(text) else {
+        return None;
+    };
+    // An API key is billed apart from the plan: never a sign-in here.
+    entries.into_iter().find(|(_, e)| {
+        field(e, "key").is_some() && e.get("auth_mode").and_then(Value::as_str) != Some("api_key")
+    })
+}
+
+/// A text field of a sign-in, when it says something.
+fn field(entry: &Value, name: &str) -> Option<String> {
+    entry
+        .get(name)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
 }
 
 /// What an error of the CLI says, and the HTTP status behind it. It puts both
@@ -373,14 +414,49 @@ fn plan_spent(text: &str) -> bool {
         "out of credits",
         "credits",
         "quota",
+        // The code of a used-up free allowance, whatever follows it.
+        "free-usage-exhausted",
     ]
     .iter()
     .any(|p| t.contains(p))
 }
 
+/// Whether a refusal says the sign-in itself is no good. The CLI passes a
+/// refused usage request on without its status: as the server's own words, or
+/// as `HTTP 401` when it had none.
+fn refuses_sign_in(text: &str, status: Option<u16>) -> bool {
+    status == Some(401)
+        || status.is_none()
+            && text
+                .strip_prefix("Billing service error: ")
+                .is_some_and(|why| {
+                    let why = why.to_ascii_lowercase();
+                    why == "http 401"
+                        || ["unauthenticated", "unauthorized", "bad-credentials"]
+                            .iter()
+                            .any(|p| why.contains(p))
+                })
+}
+
+/// Whether `text` (lowercase) says a model it names takes a subscription:
+/// "The model 'x' requires a Grok subscription." Without a name it is about
+/// the account.
+fn needs_plan_for_model(text: &str) -> bool {
+    text.split_once("model ").is_some_and(|(_, named)| {
+        named.starts_with(['\'', '"', '`'])
+            && named
+                .split_once(" requires a")
+                .is_some_and(|(_, what)| what.contains("subscription"))
+    })
+}
+
 /// Whether a refusal is about the model asked for, not the account.
 fn refuses_model(text: &str, status: Option<u16>) -> bool {
     let t = text.to_ascii_lowercase();
+    // The CLI may pass this one on without its status (403).
+    if matches!(status, None | Some(403)) && needs_plan_for_model(&t) {
+        return true;
+    }
     matches!(status, Some(400 | 403 | 404))
         && t.contains("model")
         && [
@@ -414,7 +490,10 @@ pub fn plain_error(e: RpcError, model: Option<&str>) -> RpcError {
     match status {
         Some(402) => limit_of(text, LockKind::Hard),
         _ if limited || status == Some(429) => limit(text),
-        Some(401) => RpcError::new(e.code, "unauthorized (401): Grok refused the sign-in"),
+        _ if refuses_sign_in(&text, status) => RpcError::new(
+            AUTH_REQUIRED,
+            "unauthorized (401): Grok refused the sign-in",
+        ),
         _ if refuses_model(&text, status) => {
             let model = model.unwrap_or("asked for");
             RpcError::new(
@@ -471,20 +550,30 @@ pub fn pick_effort<'a>(offered: &[&'a str], asked: &str) -> Option<&'a str> {
         .map(|(_, e)| e)
 }
 
-/// The effort `model` runs at by itself, from the model list of a
-/// `session/new` result.
-pub fn default_effort<'a>(created: &'a Value, model: &str) -> Option<&'a str> {
-    created
+/// Id of the session option that sets the effort.
+pub const EFFORT_OPTION: &str = "reasoning_effort";
+
+/// The efforts `model` takes and the one it runs at by itself, from the model
+/// list of a `session/new` result (`None`: it is not listed). The list's own
+/// `reasoningEffort` is not that one: the CLI sets it to whatever was last
+/// asked for.
+pub fn model_efforts<'a>(
+    created: &'a Value,
+    model: &str,
+) -> Option<(Vec<&'a str>, Option<&'a str>)> {
+    let listed = created
         .pointer("/models/availableModels")?
         .as_array()?
         .iter()
-        .find(|m| m.get("modelId").and_then(Value::as_str) == Some(model))?
-        .pointer("/_meta/reasoningEfforts")?
-        .as_array()?
-        .iter()
-        .find(|e| e.get("default").and_then(Value::as_bool) == Some(true))?
-        .get("value")?
-        .as_str()
+        .find(|m| m.get("modelId").and_then(Value::as_str) == Some(model))?;
+    let efforts = listed.pointer("/_meta/reasoningEfforts");
+    let efforts = efforts.and_then(Value::as_array).into_iter().flatten();
+    let value = |e: &'a Value| e.get("value").and_then(Value::as_str);
+    let default = efforts
+        .clone()
+        .find(|e| e.get("default").and_then(Value::as_bool) == Some(true))
+        .and_then(value);
+    Some((efforts.filter_map(value).collect(), default))
 }
 
 /// Reads the link and the code out of what `grok login --device-auth` prints:
@@ -631,6 +720,19 @@ mod tests {
         }
     }
 
+    /// The CLI reads these two before any file, so a file cannot undo them.
+    #[test]
+    fn the_settings_stay_and_a_directory_is_never_trusted() {
+        let env = environment(Path::new("/h"));
+        let get = |k: &str| {
+            let found: Vec<_> = env.iter().filter(|(n, _)| *n == k).collect();
+            assert_eq!(found.len(), 1, "{k}");
+            found[0].1.clone()
+        };
+        assert_eq!(get("GROK_MANAGED_CONFIG"), "false");
+        assert_eq!(get("GROK_FOLDER_TRUST"), "1");
+    }
+
     #[test]
     fn a_session_is_opened_without_tools_whatever_the_client_sent() {
         let mut p = json!({
@@ -678,6 +780,32 @@ mod tests {
     }
 
     #[test]
+    fn a_link_to_a_file_is_dropped_and_other_blocks_stay() {
+        let link = |uri: &str| json!({"type": "resource_link", "uri": uri, "name": "x"});
+        for file in [
+            "file:///etc/hosts",
+            " FILE:///etc/hosts",
+            "file:/etc/hosts",
+            "/etc/hosts",
+            "notes.txt",
+            "",
+        ] {
+            assert_eq!(plain_prompt(vec![link(file)]).len(), 1, "{file:?}");
+        }
+        assert_eq!(
+            plain_prompt(vec![json!({"type": "resource_link"})]).len(),
+            1
+        );
+        let kept = [
+            link("https://example.com/a.png"),
+            link("http://example.com/a.png"),
+            json!({"type": "resource", "resource": {"uri": "file:///a.txt", "text": "hi"}}),
+            json!({"type": "text", "text": "file:///etc/hosts"}),
+        ];
+        assert_eq!(plain_prompt(kept.to_vec())[1..], kept);
+    }
+
+    #[test]
     fn tools_are_counted_only_where_the_cli_reports_them() {
         let list = |meta: Value| json!({"sessionUpdate": "available_commands_update", "availableCommands": [], "_meta": meta});
         assert_eq!(reported_tools(&list(json!({"tools": []}))), Some(0));
@@ -720,6 +848,30 @@ mod tests {
         }
     }
 
+    #[test]
+    fn an_identity_outlives_a_renewal_and_tells_people_apart() {
+        let file = |fields: Value| {
+            let mut e = json!({"key": "at-1", "auth_mode": "oidc", "refresh_token": "rt-1"});
+            let fields = fields.as_object().unwrap().clone();
+            e.as_object_mut().unwrap().extend(fields);
+            json!({"https://auth.x.ai::c": e}).to_string()
+        };
+        for field in ["user_id", "principal_id", "email"] {
+            let of = |who: &str, key: &str| {
+                let id = identity(&file(json!({field: who, "key": key, "refresh_token": key})));
+                assert!(!id.as_ref().unwrap().contains(key), "{field}");
+                id
+            };
+            assert_eq!(of("a", "at-1"), of("a", "at-2"), "{field}");
+            assert_ne!(of("a", "at-1"), of("b", "at-1"), "{field}");
+        }
+        // An empty id is no id; signed in as nobody known is still signed in.
+        let blank = file(json!({"user_id": "", "email": "a@example.com"}));
+        assert_eq!(identity(&blank).as_deref(), Some("email:a@example.com"));
+        assert!(identity(&file(json!({}))).is_some());
+        assert_eq!(identity("{}"), None);
+    }
+
     fn cli(code: i64, message: &str, data: Value) -> RpcError {
         RpcError::new(code, message).with_data(data)
     }
@@ -756,6 +908,10 @@ mod tests {
             limited("Too many requests, slow down").lock_kind(),
             Some(LockKind::Transient)
         );
+        assert_eq!(
+            limited("subscription:free-usage-exhausted: Come back later.").lock_kind(),
+            Some(LockKind::Hard)
+        );
         // The code alone, with nothing said.
         let bare = plain_error(RpcError::new(-32003, "Rate limited"), None);
         assert_eq!(bare.lock_kind(), Some(LockKind::Transient));
@@ -781,6 +937,7 @@ mod tests {
         use pill_router_core::routing::HarnessRejection;
         for (status, text) in [
             (403, "Your plan does not include access to this model"),
+            (403, "The model 'grok-9' requires a Grok subscription."),
             (
                 404,
                 "The model grok-9 does not exist or your team does not have access to it",
@@ -797,14 +954,43 @@ mod tests {
                 ProbeErrorClass::ModelDisabled
             );
         }
+        // The same words without their status.
+        let e = plain_error(
+            cli(
+                -32603,
+                "Internal error",
+                json!("The model 'grok-9' requires a Grok subscription."),
+            ),
+            Some("house"),
+        );
+        assert_eq!(
+            e.message,
+            "unknown model house: not available for your plan"
+        );
+        let e = http(403, "This model family requires a Grok subscription.");
+        assert!(!e.message.contains("unknown model"), "{e}");
         // No access at all is the account's own problem.
         let e = http(403, "Grok Build is not part of your subscription");
         assert_eq!(e.message, "Grok Build is not part of your subscription");
-        let e = http(401, "invalid token");
-        assert_eq!(
-            classify_probe_error_for(&e.message, None),
-            ProbeErrorClass::Auth
-        );
+        let billing = |text: &str| {
+            let text = format!("Billing service error: {text}");
+            plain_error(cli(-32603, "Internal error", json!(text)), None)
+        };
+        for e in [
+            http(401, "invalid token"),
+            billing("HTTP 401"),
+            billing("Token refused [WKE=unauthenticated:bad-credentials]"),
+        ] {
+            assert_eq!(e.code, AUTH_REQUIRED, "{e}");
+            assert_eq!(
+                classify_probe_error_for(&e.message, None),
+                ProbeErrorClass::Auth
+            );
+        }
+        for other in ["HTTP 403", "HTTP 503", "try again later"] {
+            assert_eq!(billing(other).code, -32603, "{other}");
+        }
+        assert_eq!(http(403, "unauthorized region").code, -32603);
         let e = http(500, "upstream broke");
         assert_eq!((e.message.as_str(), e.data), ("upstream broke", None));
         let e = plain_error(
@@ -818,6 +1004,23 @@ mod tests {
     fn the_routers_own_errors_are_left_alone() {
         let e = RpcError::internal("harness is not running");
         assert_eq!(plain_error(e.clone(), Some("grok-9")), e);
+    }
+
+    #[test]
+    fn only_a_marked_effort_is_a_models_default() {
+        let created = json!({"models": {"availableModels": [
+            {"modelId": "a", "_meta": {"reasoningEffort": "low",
+                "reasoningEfforts": [{"value": "low"}, {"value": "high", "default": true}]}},
+            {"modelId": "b", "_meta": {"reasoningEffort": "low",
+                "reasoningEfforts": [{"value": "low"}, {"value": "high"}]}},
+            {"modelId": "c"},
+        ]}});
+        let both = vec!["low", "high"];
+        let of = |model: &str| model_efforts(&created, model);
+        assert_eq!(of("a"), Some((both.clone(), Some("high"))));
+        assert_eq!(of("b"), Some((both, None)));
+        assert_eq!(of("c"), Some((vec![], None)));
+        assert_eq!(of("d"), None);
     }
 
     #[test]

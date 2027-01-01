@@ -376,6 +376,11 @@ where
                     .map(Ok)
                     .collect(),
                 PromptEvent::Error {
+                    needs_signin: true,
+                    message,
+                    ..
+                } => vec![Err(ExecError::Auth(message))],
+                PromptEvent::Error {
                     lock_kind: Some(kind),
                     resets_at,
                     ..
@@ -482,6 +487,10 @@ fn acp_exec_error(e: AcpError) -> ExecError {
         AcpError::AccountRemoved { .. } => ExecError::Busy(ACCOUNT_GONE.into()),
         // The harness rejected the model: scoped to (account, model).
         AcpError::ModelUnsupported(m, rejection) => ExecError::ModelUnsupported(m, rejection),
+        // Only for a Grok account. The error's own text names the account.
+        AcpError::NeedsSignin { reason, .. } => {
+            ExecError::Auth(format!("account needs sign-in: {reason}"))
+        }
         other => ExecError::Transient(other.to_string()),
     }
 }
@@ -1279,18 +1288,28 @@ mod tests {
                 message: "-32602: unsupported model".into(),
                 lock_kind: None,
                 resets_at: None,
+                needs_signin: false,
             },
             PromptEvent::Error {
                 quota: true,
                 message: "quota".into(),
                 lock_kind: None,
                 resets_at: None,
+                needs_signin: false,
             },
             PromptEvent::Error {
                 quota: false,
                 message: "slow down".into(),
                 lock_kind: Some(LockKind::Transient),
                 resets_at: None,
+                needs_signin: false,
+            },
+            PromptEvent::Error {
+                quota: false,
+                message: "account needs sign-in".into(),
+                lock_kind: None,
+                resets_at: None,
+                needs_signin: true,
             },
         ];
         let out: Vec<_> = map_prompt_events(futures::stream::iter(evs), UpdateMapper::images())
@@ -1305,6 +1324,7 @@ mod tests {
                 }),
                 Err(ExecError::QuotaExhausted { reset_at: None }),
                 Err(ExecError::RateLimited { retry_at: None }),
+                Err(ExecError::Auth("account needs sign-in".into())),
             ]
         );
     }
@@ -1316,6 +1336,7 @@ mod tests {
             message: message.into(),
             lock_kind: None,
             resets_at: None,
+            needs_signin: false,
         };
         let evs = vec![
             err("-32603: model `claude-wild-1` not found"),

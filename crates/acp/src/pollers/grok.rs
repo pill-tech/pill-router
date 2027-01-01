@@ -13,8 +13,9 @@
 //! - the older `{"config": {"monthlyLimit": {"val": 2000}, "used": {"val":
 //!   500}, "billingPeriodEnd": "..."}}`
 //!
-//! A period that is neither weekly nor monthly, or a reply without a usable
-//! percentage, gives no window: none is better than a wrong one. Prepaid and
+//! xAI leaves zeros out, so a weekly or monthly period without a percentage
+//! has nothing used yet. A period of any other kind, or a figure that cannot
+//! be read, gives no window: none is better than a wrong one. Prepaid and
 //! on-demand credit are not part of the plan and are not read.
 
 use async_trait::async_trait;
@@ -59,7 +60,9 @@ pub fn parse_grok_billing(v: &Value) -> PollResult {
 
 fn window(config: &Value) -> Option<QuotaBucket> {
     let of = |keys: &[&str]| first(config, keys);
-    let (kind, end) = match of(&["currentPeriod", "current_period"]) {
+    let limit = of(&["monthlyLimit", "monthly_limit"]);
+    let period = of(&["currentPeriod", "current_period"]);
+    let (kind, end) = match period {
         Some(p) => {
             let named = first(p, &["type", "period_type", "periodType"])?.as_str()?;
             let named = named.to_ascii_uppercase();
@@ -72,22 +75,30 @@ fn window(config: &Value) -> Option<QuotaBucket> {
         }
         // Only the older monthly budget comes without a period.
         None => {
-            of(&["monthlyLimit", "monthly_limit"])?;
+            limit?;
             (
                 BucketKind::SpendCap,
                 of(&["billingPeriodEnd", "billing_period_end"]),
             )
         }
     };
-    let used = num(of(&["creditUsagePercent", "credit_usage_percent"])).or_else(|| {
-        // An amount of zero is sent as `{}`.
-        let amount = |v: &Value| match v.get("val") {
-            Some(n) => num(Some(n)),
-            None => v.is_object().then_some(0.0),
-        };
-        let limit = amount(of(&["monthlyLimit", "monthly_limit"])?).filter(|l| *l > 0.0)?;
-        Some(amount(of(&["used"])?)? / limit * 100.0)
-    })?;
+    // An amount of zero is sent as `{}`.
+    let amount = |v: &Value| match v.get("val") {
+        Some(n) => num(Some(n)),
+        None => v.is_object().then_some(0.0),
+    };
+    // The older figures count a month, whatever the period is.
+    let budget = limit.filter(|_| kind == BucketKind::SpendCap);
+    let used = match (of(&["creditUsagePercent", "credit_usage_percent"]), budget) {
+        (Some(percent), _) => num(Some(percent))?,
+        (None, Some(budget)) => match (amount(budget)?, of(&["used"])) {
+            (budget, Some(used)) if budget > 0.0 => amount(used)? / budget * 100.0,
+            // No budget or no use of it given: a named period has the
+            // percentage for that, left out at zero.
+            _ => period.map(|_| 0.0)?,
+        },
+        (None, None) => 0.0,
+    };
     used.is_finite().then(|| {
         QuotaBucket::new(
             BucketKey::new(kind),
@@ -118,8 +129,7 @@ pub fn parse_grok_models(v: &Value) -> Vec<DiscoveredEntry> {
             let default = efforts
                 .iter()
                 .find(|e| e.get("default").and_then(Value::as_bool) == Some(true))
-                .and_then(|e| text(e, "value"))
-                .or_else(|| text(meta, "reasoningEffort"));
+                .and_then(|e| text(e, "value"));
             let (efforts, default_effort) = normalize_effort_pair(
                 efforts.iter().filter_map(|e| text(e, "value")),
                 default.as_deref(),
@@ -318,6 +328,40 @@ mod tests {
         assert_eq!(windows(old(json!({}))), [(BucketKind::SpendCap, 0.0, end)]);
     }
 
+    /// xAI leaves a zero out: a period just begun has no percentage.
+    #[test]
+    fn a_period_without_a_percentage_has_nothing_used() {
+        let config = |t: &str, more: Value| {
+            let mut c = json!({"currentPeriod": {"type": t, "end": "2027-01-04T00:00:00Z"}});
+            let fields = more.as_object().unwrap().clone();
+            c.as_object_mut().unwrap().extend(fields);
+            windows(json!({"config": c}))
+        };
+        let end = time("2027-01-04T00:00:00Z");
+        let (week, month) = ("USAGE_PERIOD_TYPE_WEEKLY", "USAGE_PERIOD_TYPE_MONTHLY");
+        assert_eq!(config(week, json!({})), [(BucketKind::SevenDay, 0.0, end)]);
+        for more in [json!({}), json!({"monthlyLimit": {}, "used": {}})] {
+            assert_eq!(config(month, more), [(BucketKind::SpendCap, 0.0, end)]);
+        }
+    }
+
+    /// The older figures are a month's: a full one says nothing of the week.
+    #[test]
+    fn a_week_never_takes_the_monthly_figures() {
+        let of = |t: &str| {
+            windows(json!({"config": {"currentPeriod": {"type": t},
+                "monthlyLimit": {"val": 2000}, "used": {"val": 2000}}}))
+        };
+        assert_eq!(
+            of("USAGE_PERIOD_TYPE_WEEKLY"),
+            [(BucketKind::SevenDay, 0.0, None)]
+        );
+        assert_eq!(
+            of("USAGE_PERIOD_TYPE_MONTHLY"),
+            [(BucketKind::SpendCap, 100.0, None)]
+        );
+    }
+
     #[test]
     fn nothing_usable_is_no_window() {
         let weekly = json!({"type": "USAGE_PERIOD_TYPE_WEEKLY"});
@@ -326,8 +370,11 @@ mod tests {
             json!({"config": null}),
             json!({"config": {}}),
             json!({"config": {"creditUsagePercent": 5}}),
-            json!({"config": {"currentPeriod": weekly}}),
             json!({"config": {"creditUsagePercent": "?", "currentPeriod": weekly}}),
+            json!({"config": {"creditUsagePercent": {}, "currentPeriod": weekly}}),
+            json!({"config": {"currentPeriod": {"type": "USAGE_PERIOD_TYPE_MONTHLY"},
+                "monthlyLimit": {"val": 2000}, "used": "?"}}),
+            json!({"config": {"currentPeriod": {"type": "USAGE_PERIOD_TYPE_DAILY"}}}),
             json!({"config": {"currentPeriod": {"end": "2027-01-04T00:00:00Z"}, "creditUsagePercent": 5}}),
             json!({"config": {"monthlyLimit": {"val": 0}, "used": {"val": 5}}}),
             json!({"config": {"onDemandUsed": {"val": 5}, "prepaidBalance": {"val": 9}}}),
@@ -357,6 +404,8 @@ mod tests {
                 "reasoningEffort": "low",
                 "reasoningEfforts": [{"value": "high", "default": true}, {"value": "low"}]}},
             {"modelId": "grok-9-mini", "name": "Grok 9 Mini"},
+            {"modelId": "grok-9-last", "_meta": {"reasoningEffort": "low",
+                "reasoningEfforts": [{"value": "low"}, {"value": "high"}]}},
             {"modelId": "grok-9-other", "_meta": {"agentType": "codex"}},
             {"name": "no id"},
         ]}})
@@ -366,7 +415,9 @@ mod tests {
     fn models_keep_their_context_window_and_efforts() {
         let m = parse_grok_models(&listed());
         let ids: Vec<&str> = m.iter().map(|m| m.model_id.as_str()).collect();
-        assert_eq!(ids, ["grok-9", "grok-9-mini"]);
+        assert_eq!(ids, ["grok-9", "grok-9-mini", "grok-9-last"]);
+        // `reasoningEffort` is the last one asked for, not a default.
+        assert_eq!((m[2].efforts.len(), &m[2].default_effort), (2, &None));
         assert_eq!(m[0].context_window, Some(300_000));
         assert_eq!(m[0].efforts, ["low", "high"]);
         assert_eq!(m[0].default_effort.as_deref(), Some("high"));
@@ -388,6 +439,6 @@ mod tests {
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].model_id, "grok-9");
         std::fs::write(&cache, r#"{"v2": []}"#).unwrap();
-        assert_eq!(only_fetched(home.path(), models()).len(), 2);
+        assert_eq!(only_fetched(home.path(), models()).len(), 3);
     }
 }

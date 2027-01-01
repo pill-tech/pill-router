@@ -62,7 +62,8 @@ use_keychain = false  # macOS Keychain for the master key (else PILL_ROUTER_MAST
 # scopes = ["org:create_api_key", "user:profile", "user:inference", "user:sessions:claude_code",
 #           "user:mcp_servers", "user:file_upload", "user:plugins"]
 
-# ACP sessions run in a fresh scratch dir outside data_dir unless allow_client_cwd is on.
+# ACP sessions run in a fresh scratch dir outside data_dir unless allow_client_cwd is on
+# (Grok sessions always do: they have no tools to use another with).
 [acp]
 allow_client_cwd = false
 # scratch_dir = "/var/tmp/pill-router-sessions"
