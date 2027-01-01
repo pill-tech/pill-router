@@ -40,6 +40,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, SystemTime};
 use tokio::sync::watch;
+use tokio::task::JoinHandle;
 
 const AG: SubscriptionProvider = SubscriptionProvider::Antigravity;
 const ID: &str = "ag-1";
@@ -875,6 +876,16 @@ impl Signals {
         std::fs::read_to_string(self.at(name)).unwrap()
     }
 
+    /// Waits for what a process says once it is asked to end, or for `ending`,
+    /// the task that ends it, to finish. Returns whether it was said: on a busy
+    /// machine the process may be killed before its trap runs.
+    async fn seen_before_end<T>(&self, name: &str, ending: &JoinHandle<T>) -> bool {
+        let said = self.at(name);
+        wait_until(name, || said.exists() || ending.is_finished()).await;
+        // Once more: it may have come just before the task finished.
+        said.exists()
+    }
+
     fn go(&self) {
         std::fs::write(self.at("go"), "").unwrap();
     }
@@ -1045,7 +1056,7 @@ async fn a_refused_renewal_says_nothing_of_a_removed_account() {
 #[tokio::test]
 async fn a_harness_retired_during_a_removal_leaves_no_home() {
     for idle in [false, true] {
-        until_it_wrote(|| async move {
+        until_it_counts(|| async move {
             let h = harness().await;
             let s = &h.services;
             let signals = Signals::new();
@@ -1061,7 +1072,10 @@ async fn a_harness_retired_during_a_removal_leaves_no_home() {
             });
             let child = s.harness.child(&account(&h, "cc-1")).await.unwrap();
             let retire = retire(&h, idle, child);
-            signals.seen("started").await;
+            if !signals.seen_before_end("started", &retire).await {
+                assert!(retire.await.unwrap(), "not retired, idle: {idle}");
+                return false;
+            }
             Fate::Removed.befall(&h, CC, "cc-1").await;
             signals.go();
             assert!(retire.await.unwrap());
@@ -1072,20 +1086,20 @@ async fn a_harness_retired_during_a_removal_leaves_no_home() {
     }
 }
 
-/// Runs `round` until its script wrote into the home. One asked to end is
-/// killed after a while, on a busy machine perhaps before it wrote: such a
-/// round proves nothing.
-async fn until_it_wrote<F: Future<Output = bool>>(round: impl Fn() -> F) {
+/// Runs `round` until its script did what the test is about, as the round says.
+/// A script asked to end is killed after a while, on a busy machine perhaps
+/// before its trap ran or before it wrote: such a round proves nothing.
+async fn until_it_counts<F: Future<Output = bool>>(round: impl Fn() -> F) {
     for _ in 0..20 {
         if round().await {
             return;
         }
     }
-    panic!("the script never got to write");
+    panic!("the script was killed too early in every round");
 }
 
 /// Retires the harness `child` of `cc-1`, by the idle sweep or before a turn.
-fn retire(h: &Harness, idle: bool, child: Arc<AcpChild>) -> tokio::task::JoinHandle<bool> {
+fn retire(h: &Harness, idle: bool, child: Arc<AcpChild>) -> JoinHandle<bool> {
     let harness = h.services.harness.clone();
     tokio::spawn(async move {
         if idle {
@@ -1126,13 +1140,16 @@ async fn stubborn_harness(
 #[tokio::test]
 async fn a_retired_harness_ends_before_its_home_goes_though_its_caller_left() {
     for idle in [false, true] {
-        until_it_wrote(|| async move {
+        until_it_counts(|| async move {
             let h = harness().await;
             let signals = Signals::new();
             let held = stubborn_harness(&h, &signals, CC, "cc-1").await;
             let pid = signals.seen("pid").await;
             let retire = retire(&h, idle, held.clone());
-            signals.seen("stopping").await;
+            if !signals.seen_before_end("stopping", &retire).await {
+                assert!(retire.await.unwrap(), "not retired, idle: {idle}");
+                return false;
+            }
             Fate::Removed.befall(&h, CC, "cc-1").await;
             retire.abort();
             let _ = retire.await;
@@ -1151,59 +1168,76 @@ async fn a_retired_harness_ends_before_its_home_goes_though_its_caller_left() {
 #[tokio::test]
 async fn a_shutdown_leaves_no_harness_that_was_being_ended() {
     for stopped in [false, true] {
-        let h = harness().await;
-        let signals = Signals::new();
-        let held = stubborn_harness(&h, &signals, CC, "cc-1").await;
-        let pid = signals.seen("pid").await;
-        let ending = if stopped {
-            let harness = h.services.harness.clone();
-            tokio::spawn(async move {
-                harness.stop("cc-1").await;
-                true
-            })
-        } else {
-            retire(&h, false, held.clone())
-        };
-        signals.seen("stopping").await;
-        ending.abort();
-        let shutdown = h.services.harness.shutdown();
-        tokio::time::timeout(Duration::from_secs(60), shutdown)
-            .await
-            .expect("the shutdown hangs");
-        assert!(!runs(&pid), "stopped: {stopped}");
-        drop(held);
+        until_it_counts(|| async move {
+            let h = harness().await;
+            let signals = Signals::new();
+            let held = stubborn_harness(&h, &signals, CC, "cc-1").await;
+            let pid = signals.seen("pid").await;
+            let ending = if stopped {
+                let harness = h.services.harness.clone();
+                tokio::spawn(async move {
+                    harness.stop("cc-1").await;
+                    true
+                })
+            } else {
+                retire(&h, false, held.clone())
+            };
+            if !signals.seen_before_end("stopping", &ending).await {
+                assert!(ending.await.unwrap(), "not retired");
+                return false;
+            }
+            ending.abort();
+            let shutdown = h.services.harness.shutdown();
+            tokio::time::timeout(Duration::from_secs(60), shutdown)
+                .await
+                .expect("the shutdown hangs");
+            assert!(!runs(&pid), "stopped: {stopped}");
+            drop(held);
+            true
+        })
+        .await;
     }
 }
 
 /// The client that removes the account hangs up while its login is ending.
 #[tokio::test]
 async fn a_removal_goes_on_though_its_caller_left() {
-    let h = harness().await;
-    add_muse(&h, MUSE_ID);
-    let login = Signals::new();
-    let script = format!(
-        "trap \"{}\" TERM; {} {URL} {}",
-        login.says("stopping"),
-        login.pid(),
-        login.stubborn("")
-    );
-    muse_script(&h, MUSE_ID, "login", &script);
-    start_login(&h, again()).await;
-    let signals = Signals::new();
-    let held = stubborn_harness(&h, &signals, MUSE, MUSE_ID).await;
-    let pids = [login.seen("pid").await, signals.seen("pid").await];
-    let control = h.services.control.clone();
-    let removal =
-        tokio::spawn(async move { control.account_remove(json!({"account_id": MUSE_ID})).await });
-    login.seen("stopping").await;
-    removal.abort();
-    let _ = removal.await;
-    for pid in pids {
-        ended(&pid).await;
-    }
-    assert!(h.services.harness.running().await.is_empty());
-    deleted(&h, MUSE, MUSE_ID).await;
-    drop(held);
+    until_it_counts(|| async {
+        let h = harness().await;
+        add_muse(&h, MUSE_ID);
+        let login = Signals::new();
+        let script = format!(
+            "trap \"{}\" TERM; {} {URL} {}",
+            login.says("stopping"),
+            login.pid(),
+            login.stubborn("")
+        );
+        muse_script(&h, MUSE_ID, "login", &script);
+        start_login(&h, again()).await;
+        let signals = Signals::new();
+        let held = stubborn_harness(&h, &signals, MUSE, MUSE_ID).await;
+        let pids = [login.seen("pid").await, signals.seen("pid").await];
+        let control = h.services.control.clone();
+        let removal = json!({"account_id": MUSE_ID});
+        let removal = tokio::spawn(async move { control.account_remove(removal).await });
+        if !login.seen_before_end("stopping", &removal).await {
+            removal.await.unwrap().unwrap();
+            return false;
+        }
+        removal.abort();
+        match removal.await {
+            Ok(removed) => drop(removed.unwrap()),
+            Err(e) => assert!(e.is_cancelled(), "{e}"),
+        }
+        for pid in pids {
+            ended(&pid).await;
+        }
+        assert!(h.services.harness.running().await.is_empty());
+        deleted(&h, MUSE, MUSE_ID).await;
+        drop(held);
+        true
+    })
+    .await;
 }
 
 /// Runs its closure once the account's row is gone and its locks are cleared,
