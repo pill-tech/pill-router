@@ -371,7 +371,7 @@ async fn monthly_and_daily_spend_caps_trip_to_next_tier() {
     h2.state
         .ledger
         .record(&UsageRecord {
-            ts: Utc::now() - Duration::minutes(5),
+            ts: h2.router.now(),
             model: "claude-opus-5-5".into(),
             target: "api:capped".into(),
             requests: 1,

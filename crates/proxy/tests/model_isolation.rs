@@ -641,7 +641,7 @@ async fn disabled_providers_and_spend_caps_still_block_every_model() {
     h.state
         .ledger
         .record(&UsageRecord {
-            ts: h.router.now() - Duration::minutes(5),
+            ts: h.router.now(),
             model: "model-a".into(),
             target: "api:shared".into(),
             requests: 1,
