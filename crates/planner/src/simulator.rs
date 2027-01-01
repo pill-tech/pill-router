@@ -2232,8 +2232,9 @@ pub(crate) mod tests {
         assert!((week.used_usd - (0.4 * cap + 2.0)).abs() < 1e-6);
     }
 
-    /// A Claude-shaped account: shared 5h + base week, plus `opus` and
-    /// `fable` scoped weekly lanes that draw on the base week.
+    /// The account of `provider` built from these windows (kind, percent used,
+    /// hours to its reset), `None` if it was never polled, and the capacity of
+    /// its week.
     fn built(
         provider: SubscriptionProvider,
         buckets: Option<Vec<(BucketKind, f64, i64)>>,
@@ -2298,6 +2299,8 @@ pub(crate) mod tests {
         assert_eq!(built(codex, Some(windows)).0, built(codex, Some(capped)).0);
     }
 
+    /// A Claude-shaped account: shared 5h + base week, plus `opus` and
+    /// `fable` scoped weekly lanes that draw on the base week.
     fn scoped_lanes_account(p: SubscriptionProvider) -> SimAccount {
         let mut acct = account("a", p, 100.0, 50.0, 100);
         let win = |used: f64, period_hours: i64| Window {

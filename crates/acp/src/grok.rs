@@ -421,11 +421,14 @@ fn plan_spent(text: &str) -> bool {
     .any(|p| t.contains(p))
 }
 
-/// Whether a refusal says the sign-in itself is no good. The CLI passes a
-/// refused usage request on without its status: as the server's own words, or
-/// as `HTTP 401` when it had none.
-fn refuses_sign_in(text: &str, status: Option<u16>) -> bool {
-    status == Some(401)
+/// What the CLI says of a usage request xAI refused for its token, from the
+/// error as the CLI sent it; `None` for any other error. The sign-in may well
+/// be fine: the CLI asks with the token it has, even an expired one it can
+/// renew. It leaves the status out and passes on the server's own words, or
+/// `HTTP 401` when there were none.
+pub fn refused_usage(e: &RpcError) -> Option<String> {
+    let (text, status) = details(e)?;
+    let refused = status == Some(401)
         || status.is_none()
             && text
                 .strip_prefix("Billing service error: ")
@@ -444,7 +447,8 @@ fn refuses_sign_in(text: &str, status: Option<u16>) -> bool {
                         ]
                         .iter()
                         .any(|p| why.contains(p))
-                })
+                });
+    refused.then_some(text)
 }
 
 /// Whether `text` (lowercase) says a model it names takes a subscription:
@@ -499,10 +503,14 @@ pub fn plain_error(e: RpcError, model: Option<&str>) -> RpcError {
     match status {
         Some(402) => limit_of(text, LockKind::Hard),
         _ if limited || status == Some(429) => limit(text),
-        _ if refuses_sign_in(&text, status) => RpcError::new(
+        Some(401) => RpcError::new(
             AUTH_REQUIRED,
             "unauthorized (401): Grok refused the sign-in",
         ),
+        // It may name the model it keeps from answering.
+        Some(403) if plan_spent(&text) && !needs_plan_for_model(&text.to_ascii_lowercase()) => {
+            limit_of(text, LockKind::Hard)
+        }
         _ if refuses_model(&text, status) => {
             let model = model.unwrap_or("asked for");
             RpcError::new(
@@ -976,30 +984,32 @@ mod tests {
             e.message,
             "unknown model house: not available for your plan"
         );
+        // A spent plan is the account's problem, whatever model it names.
+        for text in [
+            "You have run out of credits. Add more to keep access to this model",
+            "Your included usage of this model is not available until Monday",
+        ] {
+            let e = http(403, text);
+            assert_eq!(e.lock_kind(), Some(LockKind::Hard), "{e}");
+            assert_eq!(e.message, text);
+        }
+        let e = http(
+            403,
+            "The model 'grok-9' requires a Grok subscription or credits.",
+        );
+        assert_eq!(e.lock_kind(), None, "{e}");
+        assert!(e.message.starts_with("unknown model grok-9"), "{e}");
         let e = http(403, "This model family requires a Grok subscription.");
         assert!(!e.message.contains("unknown model"), "{e}");
         // No access at all is the account's own problem.
         let e = http(403, "Grok Build is not part of your subscription");
         assert_eq!(e.message, "Grok Build is not part of your subscription");
-        let billing = |text: &str| {
-            let text = format!("Billing service error: {text}");
-            plain_error(cli(-32603, "Internal error", json!(text)), None)
-        };
-        for e in [
-            http(401, "invalid token"),
-            billing("HTTP 401"),
-            billing("invalid token"),
-            billing("Token refused [WKE=unauthenticated:bad-credentials]"),
-        ] {
-            assert_eq!(e.code, AUTH_REQUIRED, "{e}");
-            assert_eq!(
-                classify_probe_error_for(&e.message, None),
-                ProbeErrorClass::Auth
-            );
-        }
-        for other in ["HTTP 403", "HTTP 503", "try again later"] {
-            assert_eq!(billing(other).code, -32603, "{other}");
-        }
+        let e = http(401, "invalid token");
+        assert_eq!(e.code, AUTH_REQUIRED, "{e}");
+        assert_eq!(
+            classify_probe_error_for(&e.message, None),
+            ProbeErrorClass::Auth
+        );
         assert_eq!(http(403, "unauthorized region").code, -32603);
         let e = http(500, "upstream broke");
         assert_eq!((e.message.as_str(), e.data), ("upstream broke", None));
@@ -1008,6 +1018,34 @@ mod tests {
             Some("grok-9"),
         );
         assert_eq!((e.code, e.message.as_str()), (-32602, "unknown model id"));
+    }
+
+    #[test]
+    fn a_usage_request_refused_for_its_token_is_told_from_other_errors() {
+        let billing = |text: &str| {
+            let text = format!("Billing service error: {text}");
+            cli(-32603, "Internal error", json!(text))
+        };
+        for why in [
+            "HTTP 401",
+            "invalid token",
+            "Token refused [WKE=unauthenticated:bad-credentials]",
+            "Unauthorized: billing is managed by your team admin",
+        ] {
+            let e = billing(why);
+            let text = format!("Billing service error: {why}");
+            assert_eq!(refused_usage(&e), Some(text.clone()));
+            // By itself it is no needed sign-in.
+            let e = plain_error(e, None);
+            assert_eq!((e.code, e.message), (-32603, text));
+        }
+        let message = "API error (status 401 X): invalid token";
+        let e = cli(-32603, "Internal error", json!(message));
+        assert_eq!(refused_usage(&e).as_deref(), Some("invalid token"));
+        for other in ["HTTP 403", "HTTP 503", "try again later"] {
+            assert_eq!(refused_usage(&billing(other)), None, "{other}");
+        }
+        assert_eq!(refused_usage(&RpcError::internal("unauthorized")), None);
     }
 
     #[test]

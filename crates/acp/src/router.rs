@@ -4242,7 +4242,7 @@ async fn apply_speed(
 
 /// Which effort a new Grok session is to run at.
 #[derive(Debug, PartialEq)]
-struct EffortPlan<'a> {
+pub(crate) struct EffortPlan<'a> {
     config_id: &'a str,
     /// What the session runs at, when its options say so.
     current: Option<&'a str>,
@@ -4294,8 +4294,20 @@ impl<'a> EffortPlan<'a> {
         }
     }
 
+    /// The lowest effort the model offers and no other, for an account check.
+    /// `created`, `options_current` and `model` as for [`EffortPlan::new`].
+    /// Always set: the check may have tried another model at another effort
+    /// since `created`.
+    pub(crate) fn lowest(created: &'a Value, options_current: bool, model: Option<&str>) -> Self {
+        let lowest = pill_router_core::catalog::CANONICAL_EFFORTS[0];
+        let mut plan = Self::new(created, options_current, model, [Some(lowest), None]);
+        plan.choices.truncate(1);
+        plan.current = None;
+        plan
+    }
+
     /// Whether the session now runs at a known effort.
-    async fn apply(mut self, child: &AcpChild, child_sid: &str) -> bool {
+    pub(crate) async fn apply(mut self, child: &AcpChild, child_sid: &str) -> bool {
         for value in std::mem::take(&mut self.choices) {
             if self.current == Some(value) {
                 return true;

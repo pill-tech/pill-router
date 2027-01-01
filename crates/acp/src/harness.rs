@@ -1585,7 +1585,9 @@ impl AcpChild {
         }
     }
 
-    async fn send(
+    /// [`AcpChild::request`] with the harness's error as it came, not put in
+    /// the router's words.
+    pub(crate) async fn send(
         &self,
         method: &str,
         params: Value,

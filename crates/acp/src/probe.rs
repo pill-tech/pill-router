@@ -67,7 +67,7 @@ use crate::protocol::{
     harness_validation_banner, methods, quota_signal,
 };
 use crate::router::{
-    HeadlessModeSelect, ModelSelect, ScratchDir, config_option, config_option_values,
+    EffortPlan, HeadlessModeSelect, ModelSelect, ScratchDir, config_option, config_option_values,
     headless_mode_select, headless_session_meta, model_select_explicit,
 };
 
@@ -508,8 +508,8 @@ async fn run_turn(
 
 /// One model's turn on the probe session: select `model` (when given and
 /// the session is not known to be on it already; `on` tracks that), set
-/// the headless mode (once per session), then run the prompt. `Err`
-/// carries the raw error text.
+/// the headless mode (once per session) and a Grok model's lowest effort,
+/// then run the prompt. `Err` carries the raw error text.
 #[allow(clippy::too_many_arguments)]
 async fn attempt(
     child: &Arc<AcpChild>,
@@ -547,6 +547,15 @@ async fn attempt(
         };
         let _ = child
             .request(method, params, Some(MODE_SELECT_TIMEOUT))
+            .await;
+    }
+
+    if provider == SubscriptionProvider::Grok {
+        // The CLI would run the check at the effort last set on any session.
+        // Best effort, like the mode.
+        let options_current = *on == current_model(created);
+        EffortPlan::lowest(created, options_current, on.as_deref())
+            .apply(child, sid)
             .await;
     }
 

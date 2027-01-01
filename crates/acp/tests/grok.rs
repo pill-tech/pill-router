@@ -7,8 +7,8 @@ use futures::StreamExt;
 use pill_router_acp::harness::provider_command;
 use pill_router_acp::signin::SigninSettings;
 use pill_router_acp::{
-    AcpError, CatalogSync, PollerLoop, PollerRegistry, ProbeModels, PromptEvent, PromptEvents,
-    QuotaPoller, RefreshScope, SigninKind, SigninManager, TurnUsage, TurnWishes,
+    AcpError, CatalogSync, GrokPoller, PollerLoop, PollerRegistry, ProbeModels, PromptEvent,
+    PromptEvents, QuotaPoller, RefreshScope, SigninKind, SigninManager, TurnUsage, TurnWishes,
     probe_account_with,
 };
 use pill_router_core::account_health::ProbeErrorClass;
@@ -525,6 +525,84 @@ async fn a_refused_effort_falls_back_to_the_default() {
     assert_eq!(ask_at(&e, MODEL, Some("low")).await, "[grok-9 high]  hi");
 }
 
+/// An account check of `g1` on `model`.
+async fn check(e: &Env, model: &str) {
+    let m = ProbeModels::Exact(model.into());
+    let r = probe_account_with(&e.harness, &account(e, "g1"), &m, Duration::from_secs(60)).await;
+    assert!(r.ok, "{model}: {r:?}");
+}
+
+/// The efforts the account's CLI was asked to set.
+fn efforts_set(e: &Env) -> Vec<String> {
+    requests(e, "g1", "session/set_config_option")
+        .iter()
+        .filter(|p| p["configId"] == "reasoning_effort")
+        .map(|p| p["value"].as_str().unwrap().to_string())
+        .collect()
+}
+
+/// A check runs at the lowest effort of the model it selects. A later request
+/// that names none does not, if its model or its route has a default. With
+/// neither the CLI's own rule is left: the effort last set, here the check's.
+#[tokio::test]
+async fn a_check_runs_at_the_lowest_effort_and_later_requests_do_not() {
+    for old_select in [false, true] {
+        let e = grok_env();
+        set(&e, "g1", "mock-models", EFFORT_MODELS);
+        if old_select {
+            set(&e, "g1", "mock-old-select", "");
+        }
+        add_route(&e, "grok-9-fast", "default_effort = \"medium\"");
+        add_route(&e, "grok-9-plain", "");
+        for (model, runs) in [
+            (MODEL, "high"),
+            ("grok-9-fast", "medium"),
+            ("grok-9-plain", "low"),
+        ] {
+            // Away from the lowest, so that the check has to set it.
+            ask_at(&e, model, Some("high")).await;
+            let before = efforts_set(&e).len();
+            check(&e, model).await;
+            assert_eq!(efforts_set(&e)[before..], ["low"], "{model}");
+            let said = ask_at(&e, model, None).await;
+            assert_eq!(said, format!("[{model} {runs}]  hi"), "{old_select}");
+        }
+    }
+}
+
+/// Back on the model the session opened on, its effort is the one set for the
+/// model tried in between.
+#[tokio::test]
+async fn a_check_that_returns_to_its_first_model_sets_the_effort_again() {
+    let e = grok_env();
+    set(
+        &e,
+        "g1",
+        "mock-models",
+        r#"[{"modelId": "grok-9", "_meta": {"reasoningEfforts": [{"value": "high"}]}},
+            {"modelId": "x", "_meta": {"reasoningEfforts": [{"value": "low"}]}}]"#,
+    );
+    set(&e, "g1", "mock-refused-model", "x");
+    let m = ProbeModels::Candidates(vec!["x".into(), MODEL.into()]);
+    let r = probe_account_with(&e.harness, &account(&e, "g1"), &m, Duration::from_secs(20)).await;
+    assert!(r.ok && r.model.as_deref() == Some(MODEL), "{r:?}");
+    assert_eq!(efforts_set(&e), ["low", "high"]);
+}
+
+/// A model without efforts has none set, and one the CLI refuses or never
+/// answers for does not fail the check.
+#[tokio::test]
+async fn a_check_passes_whatever_becomes_of_its_effort() {
+    let e = grok_env();
+    check(&e, "grok-9-mini").await;
+    assert!(efforts_set(&e).is_empty());
+    set(&e, "g1", "mock-effort-error", "low");
+    check(&e, MODEL).await;
+    set(&e, "g1", "mock-effort-silent", "");
+    check(&e, MODEL).await;
+    assert_eq!(efforts_set(&e), ["low", "low"]);
+}
+
 async fn ask_at(e: &Env, model: &str, effort: Option<&str>) -> String {
     let wishes = TurnWishes {
         speed: None,
@@ -572,6 +650,11 @@ async fn limits_and_missing_models_are_told_apart() {
             "The model 'grok-9' requires a Grok subscription.",
             None,
         ),
+        (
+            403,
+            "You have run out of credits. Add more to keep access to this model",
+            Some(LockKind::Hard),
+        ),
         (500, "upstream broke", None),
     ] {
         set(&e, "g1", "mock-prompt-error", &cli_error(status, says));
@@ -584,7 +667,7 @@ async fn limits_and_missing_models_are_told_apart() {
         };
         assert_eq!(lock_kind, kind, "{status} {says}");
         assert!(!message.contains("Model: x"), "{message}");
-        if status == 403 {
+        if status == 403 && kind.is_none() {
             assert_eq!(message, "unknown model grok-9: not available for your plan");
             assert_eq!(
                 HarnessRejection::classify(&message),
@@ -723,20 +806,133 @@ async fn a_pinned_turn_reports_a_refused_sign_in() {
     }
 }
 
-/// A sign-in xAI no longer takes, though the CLI still has it.
+/// The usage requests xAI refuses for their token, as the CLI passes them on.
+fn usage_refusals() -> Vec<String> {
+    let says = |text: &str| {
+        let data = format!("Billing service error: {text}");
+        json!({"code": -32603, "message": "Internal error", "data": data}).to_string()
+    };
+    vec![
+        cli_error(401, "invalid token"),
+        says("HTTP 401"),
+        says("Token refused [WKE=unauthenticated:bad-credentials]"),
+        says("Unauthorized: billing is managed by your team admin"),
+    ]
+}
+
+/// A loop whose Grok poller looks at a sign-in again after `wait`.
+fn poll_loop_waiting(e: &Env, wait: Duration) -> Arc<PollerLoop> {
+    let mut pollers = PollerRegistry::new();
+    let poller = GrokPoller::new(e.harness.clone()).with_second_look_after(wait);
+    pollers.insert(GROK, Arc::new(poller));
+    Arc::new(PollerLoop::new(
+        e.config.clone(),
+        e.pool.clone(),
+        e.db.clone(),
+        e.vault.clone(),
+        pollers,
+    ))
+}
+
+/// The CLI asks for the usage with a token it may still renew: refused again
+/// and again, it says nothing about a sign-in the CLI still has.
 #[tokio::test]
-async fn a_refused_usage_request_means_a_sign_in_is_needed() {
-    let e = grok_env();
-    let l = poll_loop(&e);
-    let plain = json!({"code": -32603, "message": "Internal error", "data": "Billing service error: HTTP 401"});
-    for refusal in [cli_error(401, "invalid token"), plain.to_string()] {
+async fn a_refused_usage_request_leaves_a_signed_in_account_in_use() {
+    for refusal in usage_refusals() {
+        for renewal in [None, Some("broken"), Some("at-2")] {
+            let e = grok_env();
+            sign_in_second(&e);
+            let l = poll_loop_waiting(&e, Duration::from_millis(50));
+            set(&e, "g1", "mock-billing-error", &refusal);
+            if let Some(r) = renewal {
+                set(&e, "g1", "mock-renewal", r);
+            }
+            for _ in 0..3 {
+                let h = l.account_health_check("g1").await.unwrap();
+                assert!(!h.needs_signin && !needs_signin(&e, "g1"), "{h:?}");
+                let why = h.error.expect("a failed poll");
+                assert!(why.contains("could not read the Grok usage"), "{why}");
+                // What the CLI renewed after its answer is kept at once.
+                let kept = vault_text(&e, "g1").unwrap();
+                let key = if renewal == Some("at-2") {
+                    "at-2"
+                } else {
+                    "at-1"
+                };
+                assert!(kept.contains(key), "{renewal:?}: {kept}");
+            }
+            assert_eq!(requests(&e, "g1", "_x.ai/billing").len(), 3);
+            assert_eq!(requests(&e, "g1", "_x.ai/auth/info").len(), 6);
+            let (locks, now) = (e.pool.locks(), e.pool.now());
+            assert!(locks.get(&account_key("g1"), now).is_none());
+
+            let mut c = Client::new(e.router.clone());
+            let (sid, _) = c.new_session().await;
+            c.prompt(&sid, "hi").await.unwrap();
+            assert_eq!(requests(&e, "g1", "session/prompt").len(), 1);
+            assert!(matches!(
+                ask(&e, "g1", "hi").await.1,
+                PromptEvent::Done { .. }
+            ));
+            assert!(requests(&e, "g2", "session/new").is_empty());
+        }
+    }
+}
+
+/// The renewal was refused as well: by the second look the sign-in is gone.
+#[tokio::test]
+async fn a_refused_usage_request_of_an_ended_sign_in_flags_the_account() {
+    for refusal in usage_refusals() {
+        let e = grok_env();
+        let l = poll_loop_waiting(&e, Duration::from_millis(50));
         set(&e, "g1", "mock-billing-error", &refusal);
+        set(&e, "g1", "mock-renewal", "refused");
         let h = l.account_health_check("g1").await.unwrap();
         assert!(h.needs_signin && needs_signin(&e, "g1"), "{h:?}");
+
         std::fs::remove_file(e.home(GROK, "g1").join("mock-billing-error")).unwrap();
+        sign_in(&e, "g1", "at-3", "user-1");
         let h = l.account_health_check("g1").await.unwrap();
         assert!(!h.needs_signin && !needs_signin(&e, "g1"), "{h:?}");
     }
+}
+
+/// The CLI's own word needs no second look.
+#[tokio::test]
+async fn a_cli_that_says_it_is_signed_out_is_believed_at_once() {
+    let e = grok_env();
+    let l = poll_loop_waiting(&e, Duration::from_secs(600));
+    set(&e, "g1", "mock-billing-error", &sign_in_refusals()[1]);
+    let h = tokio::time::timeout(Duration::from_secs(20), l.account_health_check("g1"));
+    let h = h.await.expect("no wait").unwrap();
+    assert!(h.needs_signin && needs_signin(&e, "g1"), "{h:?}");
+    assert_eq!(requests(&e, "g1", "_x.ai/auth/info").len(), 1);
+}
+
+/// While one account waits for its second look, the others are polled and it
+/// serves requests itself.
+#[tokio::test]
+async fn waiting_for_a_second_look_holds_nobody_up() {
+    let e = grok_env();
+    sign_in_second(&e);
+    set(&e, "g2", "mock-billing", WEEKLY);
+    set(&e, "g1", "mock-billing-error", &usage_refusals()[1]);
+    let l = poll_loop_waiting(&e, Duration::from_secs(600));
+    let pass = tokio::spawn(async move { l.poll_accounts(None, false).await });
+    wait_until("g1 refused and g2 polled", || {
+        let polled = e.pool.quotas().get("g2");
+        polled.is_some_and(|q| !q.buckets.is_empty())
+            && requests(&e, "g1", "_x.ai/billing").len() == 1
+    })
+    .await;
+    assert!(matches!(
+        ask(&e, "g1", "hi").await.1,
+        PromptEvent::Done { .. }
+    ));
+    e.harness.save_home_credential(&account(&e, "g1")).unwrap();
+    assert!(!pass.is_finished());
+    assert_eq!(requests(&e, "g1", "_x.ai/auth/info").len(), 1);
+    pass.abort();
 }
 
 fn needs_signin(e: &Env, id: &str) -> bool {

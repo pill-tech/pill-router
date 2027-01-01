@@ -19,15 +19,20 @@
 //!   (reports none and exits once the session is open);
 //! - `mock-prompt-error`, `mock-billing-error`, `mock-select-error`: a JSON-RPC
 //!   error to answer with; `mock-billing`: the usage reply;
+//! - `mock-refused-model`: a model whose turns are refused as not in the plan;
 //! - `mock-fail-late`: the prompt error comes after some output;
 //! - `mock-old-select`: only `session/set_model` changes the model;
 //! - `mock-effort-error`: an effort it refuses to set;
+//! - `mock-effort-silent`: it never answers when an effort is set;
 //! - `mock-asks`: a turn first asks its client for a permission, a file and a
 //!   terminal, and waits for the answers (kept in `mock-answers`);
 //! - `mock-models`: the account's models; without it none can be read, and the
 //!   built-in ones are offered instead;
 //! - `mock-rotate`: a usage request writes this as the new access token;
-//! - `mock-revoke`: a usage request has its refresh token refused.
+//! - `mock-revoke`: a usage request has its refresh token refused;
+//! - `mock-renewal`: what it has made of its sign-in when it is asked for it
+//!   after a `mock-billing-error`: `refused` (signed out), `broken` (it gives
+//!   an error) or the access token it got.
 //!
 //! Like the CLI, it empties `requirements.toml` as it starts, unless
 //! `GROK_MANAGED_CONFIG` is `false`.
@@ -230,6 +235,7 @@ fn main() {
     let mut opened = 0;
     // Set on one session, the next ones start at it.
     let mut last_effort = "high".to_string();
+    let mut usage_refused = false;
     let mut lines = std::io::stdin().lock().lines();
     while let Some(Ok(line)) = lines.next() {
         let Ok(m) = serde_json::from_str::<Value>(&line) else {
@@ -328,7 +334,15 @@ fn main() {
                     let kind = "agent_message_chunk";
                     update(&sid, json!({"sessionUpdate": kind, "content": text}));
                 }
+                let refused = sessions.get(&sid).is_some_and(|s| {
+                    file("mock-refused-model").is_some_and(|m| m.trim() == s.model)
+                });
                 match file("mock-prompt-error") {
+                    _ if refused => Err(error(
+                        -32603,
+                        "Internal error",
+                        json!("The model 'x' requires a Grok subscription."),
+                    )),
                     Some(e) => Err(serde_json::from_str(&e).expect("an error")),
                     None => {
                         let s = sessions.get(&sid).cloned();
@@ -358,11 +372,25 @@ fn main() {
             }
             "session/close" => Ok(json!({})),
             "_x.ai/auth/info" => {
+                let renewal = file("mock-renewal").filter(|_| std::mem::take(&mut usage_refused));
+                match renewal.as_deref() {
+                    None | Some("broken") => {}
+                    Some("refused") => {
+                        std::fs::write(state().join("auth.json"), "{}").expect("a sign-in file");
+                    }
+                    Some(key) => {
+                        let who = signed_in().unwrap_or_default();
+                        write_auth(key, who["user_id"].as_str().unwrap_or_default());
+                    }
+                }
                 let who = signed_in();
-                Ok(json!({
-                    "methodId": who.as_ref().map(|_| "cached_token"),
-                    "email": who.as_ref().map(|w| w["email"].clone()),
-                }))
+                match renewal.as_deref() {
+                    Some("broken") => Err(error(-32603, "Internal error", json!("no answer"))),
+                    _ => Ok(json!({
+                        "methodId": who.as_ref().map(|_| "cached_token"),
+                        "email": who.as_ref().map(|w| w["email"].clone()),
+                    })),
+                }
             }
             "_x.ai/models/list" => Ok(json!({"result": models()})),
             "_x.ai/billing" => {
@@ -371,7 +399,10 @@ fn main() {
                 }
                 match (signed_in(), file("mock-billing-error")) {
                     (None, _) => Err(signed_out()),
-                    (_, Some(e)) => Err(serde_json::from_str(&e).expect("an error")),
+                    (_, Some(e)) => {
+                        usage_refused = true;
+                        Err(serde_json::from_str(&e).expect("an error"))
+                    }
                     (Some(who), None) => {
                         if let Some(key) = file("mock-rotate") {
                             write_auth(key.trim(), who["user_id"].as_str().unwrap_or_default());
@@ -383,7 +414,9 @@ fn main() {
             }
             other => Err(error(-32601, "Method not found", json!(other))),
         };
-        if m.get("id").is_none() {
+        let silent =
+            params["configId"] == "reasoning_effort" && file("mock-effort-silent").is_some();
+        if m.get("id").is_none() || silent {
             continue;
         }
         send(match answer {

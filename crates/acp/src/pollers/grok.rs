@@ -17,6 +17,11 @@
 //! has nothing used yet. A period of any other kind, or a figure that cannot
 //! be read, gives no window: none is better than a wrong one. Prepaid and
 //! on-demand credit are not part of the plan and are not read.
+//!
+//! The CLI sends the usage request with the token it has, even an expired one,
+//! and renews it only afterwards. So a request refused for its token proves
+//! nothing about the sign-in: the poller waits for the renewal and asks
+//! `_x.ai/auth/info` again. Only a sign-in that is gone by then is reported.
 
 use async_trait::async_trait;
 use pill_router_core::catalog::{DiscoveredEntry, normalize_effort_pair};
@@ -33,7 +38,7 @@ use super::{
     removed_during_poll,
 };
 use crate::error::AcpError;
-use crate::grok::{AUTH_REQUIRED, STATE_DIR};
+use crate::grok::{AUTH_REQUIRED, STATE_DIR, plain_error, refused_usage};
 use crate::harness::{AcpChild, HarnessManager};
 use crate::protocol::{RpcError, codes};
 use crate::util::{first, num, parse_time};
@@ -41,6 +46,10 @@ use crate::util::{first, num, parse_time};
 /// How long the CLI may take to answer one of these (its own requests to xAI
 /// time out after 15 s).
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// How long after a refused usage request the sign-in is looked at again. The
+/// CLI was seen to renew its token, or to give the sign-in up, within 5 s.
+const SECOND_LOOK_AFTER: Duration = Duration::from_secs(6);
 
 /// Parse a `_x.ai/billing` reply.
 pub fn parse_grok_billing(v: &Value) -> PollResult {
@@ -166,13 +175,23 @@ fn only_fetched(home: &Path, models: Vec<DiscoveredEntry>) -> Vec<DiscoveredEntr
 
 pub struct GrokPoller {
     harness: Arc<HarnessManager>,
+    second_look_after: Duration,
 }
 
 impl GrokPoller {
     /// Polls through the harness that serves the account, started when none
     /// runs (an idle one ends like any other).
     pub fn new(harness: Arc<HarnessManager>) -> Self {
-        Self { harness }
+        Self {
+            harness,
+            second_look_after: SECOND_LOOK_AFTER,
+        }
+    }
+
+    /// Wait this long before looking at the sign-in again (tests shorten it).
+    pub fn with_second_look_after(mut self, wait: Duration) -> Self {
+        self.second_look_after = wait;
+        self
     }
 
     async fn child(&self, account: &AccountConfig) -> Result<Arc<AcpChild>, PollError> {
@@ -194,6 +213,32 @@ impl GrokPoller {
                 .any(|k| v.get(*k).is_some_and(|m| !m.is_null()))),
             Err(e) if e.code == AUTH_REQUIRED => Ok(false),
             Err(e) => Err(failed("sign-in", e)),
+        }
+    }
+
+    /// What a usage request refused for its token (`why`) comes to: a needed
+    /// sign-in if the CLI has none any more, else a failed poll like any other.
+    async fn look_again(
+        &self,
+        account: &AccountConfig,
+        child: &AcpChild,
+        why: &str,
+    ) -> Result<PollResult, PollError> {
+        tokio::time::sleep(self.second_look_after).await;
+        let signed_in = self.signed_in(child).await;
+        self.keep_sign_in(account);
+        match signed_in {
+            Ok(false) => Ok(PollResult::signin_required()),
+            Ok(true) | Err(_) => Err(PollError::Transport(format!(
+                "could not read the Grok usage: {why}"
+            ))),
+        }
+    }
+
+    /// Store the sign-in as the CLI has it now: it may have renewed its tokens.
+    fn keep_sign_in(&self, account: &AccountConfig) {
+        if let Err(e) = self.harness.save_home_credential(account) {
+            tracing::warn!(account = %account.id, error = %e, "could not store the Grok sign-in");
         }
     }
 
@@ -230,18 +275,22 @@ impl QuotaPoller for GrokPoller {
         _credential: Option<&OAuthCredential>,
     ) -> Result<PollResult, PollError> {
         let child = self.child(account).await?;
-        let billing = match self.signed_in(&child).await? {
-            true => ask(&child, "_x.ai/billing").await,
-            false => return Ok(PollResult::signin_required()),
-        };
-        // Whatever it answered, it may have renewed its tokens to do so.
-        if let Err(e) = self.harness.save_home_credential(account) {
-            tracing::warn!(account = %account.id, error = %e, "could not store the Grok sign-in");
+        if !self.signed_in(&child).await? {
+            return Ok(PollResult::signin_required());
         }
+        // In the CLI's own words: the router's would make a refused request
+        // look like a sign-in the CLI says is gone.
+        let billing = child
+            .send("_x.ai/billing", json!({}), Some(ANSWER_TIMEOUT))
+            .await;
+        self.keep_sign_in(account);
         let mut r = match billing {
             Ok(v) => parse_grok_billing(&v),
             Err(e) if e.code == AUTH_REQUIRED => return Ok(PollResult::signin_required()),
-            Err(e) => return Err(failed("usage", e)),
+            Err(e) => match refused_usage(&e) {
+                Some(why) => return self.look_again(account, &child, &why).await,
+                None => return Err(failed("usage", plain_error(e, None))),
+            },
         };
         // Usage counts without them; the next poll asks again.
         r.models = self.models(&child).await.ok().filter(|m| !m.is_empty());

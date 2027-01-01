@@ -51,8 +51,8 @@ fn user(text: &str) -> Value {
 }
 
 /// The reply every turn gets from a model whose blobs start with `blob`: the
-/// `n`th request's reasoning, then a message. Streamed if asked.
-/// The `n`th reply of a Responses upstream; an empty `model` is left out.
+/// `n`th request's reasoning, then a message. Streamed if asked. An empty
+/// `model` is left out.
 fn reply(n: usize, model: &str, blob: &str, summary: &[&str], stream: bool) -> Response {
     let output = vec![
         reasoning(&format!("rs_{n}"), summary, &format!("{blob}{n}")),
